@@ -74,6 +74,22 @@ priv fn is_ident_char(c: u8) -> bool {
     (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
 }
 
+priv fn has_word(lower: str, word: str) -> bool {
+    let bv = std.bytes.of_str(lower)
+    let b = bv.view_of()
+    let wlen = word.len()
+    let pos = 0u64
+    while pos < lower.len() {
+        let found = try { lower.find_from(word, pos)? } catch { std.NotFound { .. } => return false }
+        let ok_before = found == 0u64 || !is_ident_char(b[found - 1u64])
+        let after = found + wlen
+        let ok_after = after == b.len() || !is_ident_char(b[after])
+        if ok_before && ok_after { return true }
+        pos = after
+    }
+    false
+}
+
 priv fn parse_leading_u64(b: [u8], start: u64) -> Option<(u64, u64)> {
     let i = start
     if i >= b.len() || !is_digit(b[i]) { return .None }
@@ -107,23 +123,24 @@ pub fn extract_integrated_prs(body: str) -> Vec<u64> {
     out
 }
 
-/// Extract PR numbers for `repo` mentioned in review chat titles (e.g. `Review homelab 1235`, `Review cartwmic/dotfiles#3104 astra`).
+/// Extract PR numbers for `repo` mentioned in review chat titles (e.g. `Review homelab 1235`, `Review cartwmic/dotfiles#3104`).
 pub fn extract_chat_reviewed_prs(repo: str, titles: [str]) -> Set<u64> {
     let out = Set.new<u64>()
     let aliases = repo_aliases(repo)
     for title in titles {
         let lower = ascii_lower(title)
-        if !lower.contains("review") { continue }
+        if !has_word(lower, "review") && !has_word(lower, "reviewed") { continue }
         let bv = std.bytes.of_str(lower)
         let b = bv.view_of()
         for alias in aliases.view_of() {
+            let is_short = !alias.contains("/")
             let alen = alias.len()
             let pos = 0u64
             while pos < lower.len() {
                 let found = try { lower.find_from(alias, pos)? } catch { std.NotFound { .. } => break }
-                let ok_before = found == 0u64 || !is_ident_char(b[found - 1u64])
+                let prev_ok = found == 0u64 || (!is_ident_char(b[found - 1u64]) && (!is_short || b[found - 1u64] != 47u8))
                 let after = found + alen
-                if ok_before && after < b.len() {
+                if prev_ok && after < b.len() {
                     let sep = b[after]
                     let num_start = if sep == 35u8 {
                         after + 1u64
@@ -172,6 +189,60 @@ pub fn match_trace_folder(repo: str, folder_name: str) -> Option<u64> {
     .None
 }
 
+priv fn parse_pr_object(mut elem: std.json.Cursor) -> Option<MergedPr> fails { std.json.Bad } {
+    let number = 0u64
+    let title = ""
+    let merged_at = ""
+    let body = ""
+    let has_gh_review = false
+    while true {
+        let .Some(f) = elem.next_field()? else { break }
+        let k = f.key_str()?
+        if k == "number" {
+            number = f.value.as_u64()?
+        } else if k == "title" {
+            title = f.value.as_str()?
+        } else if k == "mergedAt" {
+            match f.value.kind()? {
+                .Str => {
+                    let raw = f.value.as_str()?
+                    merged_at = try { common.utc_time(raw)? } catch { common.BadTime { .. } => raw }
+                }
+                _ => {}
+            }
+        } else if k == "body" {
+            match f.value.kind()? {
+                .Str => { body = f.value.as_str()? }
+                _ => {}
+            }
+        } else if k == "reviews" {
+            match f.value.kind()? {
+                .Array => {
+                    if f.value.next_elem()?.is_some() {
+                        has_gh_review = true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if number > 0u64 && !merged_at.is_empty() {
+        .Some(MergedPr { number, title, merged_at, body, has_gh_review })
+    } else {
+        .None
+    }
+}
+
+/// Parse a GitHub `gh pr view --json number,title,mergedAt,body,reviews` JSON object.
+pub fn parse_gh_pr(json_text: str) -> Option<MergedPr> fails { std.json.Bad, std.Malformed } {
+    let bv = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(bv.view_of())
+    match root.kind()? {
+        .Object => parse_pr_object(mut root)?
+        _ => fail std.Malformed { at: 0 }
+    }
+}
+
 /// Parse a GitHub `gh pr list --json number,title,mergedAt,body,reviews` JSON array.
 pub fn parse_gh_prs(json_text: str) -> Vec<MergedPr> fails { std.json.Bad, std.Malformed } {
     let bv = std.bytes.of_str(json_text)
@@ -183,55 +254,38 @@ pub fn parse_gh_prs(json_text: str) -> Vec<MergedPr> fails { std.json.Bad, std.M
     }
     while true {
         let .Some(elem) = root.next_elem()? else { break }
-        let number = 0u64
-        let title = ""
-        let merged_at = ""
-        let body = ""
-        let has_gh_review = false
-        while true {
-            let .Some(f) = elem.next_field()? else { break }
-            let k = f.key_str()?
-            if k == "number" {
-                number = f.value.as_u64()?
-            } else if k == "title" {
-                title = f.value.as_str()?
-            } else if k == "mergedAt" {
-                match f.value.kind()? {
-                    .Str => {
-                        let raw = f.value.as_str()?
-                        merged_at = try { common.utc_time(raw)? } catch { common.BadTime { .. } => raw }
-                    }
-                    _ => {}
-                }
-            } else if k == "body" {
-                match f.value.kind()? {
-                    .Str => { body = f.value.as_str()? }
-                    _ => {}
-                }
-            } else if k == "reviews" {
-                match f.value.kind()? {
-                    .Array => {
-                        if f.value.next_elem()?.is_some() {
-                            has_gh_review = true
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if number > 0u64 && !merged_at.is_empty() {
-            out.push(MergedPr { number, title, merged_at, body, has_gh_review })
+        if parse_pr_object(mut elem)? is .Some(pr) {
+            out.push(move pr)
         }
     }
     out
 }
 
-priv fn in_window(ts: str, since_utc: str, until_utc: Option<str>) -> bool {
+pub fn in_window(ts: str, since_utc: str, until_utc: Option<str>) -> bool {
     if ts < since_utc { return false }
     if until_utc is .Some(u) {
         if ts >= u { return false }
     }
     true
+}
+
+/// Return bundle child PR numbers referenced by bundles in the window that are not present in `prs`.
+pub fn missing_bundle_children(prs: [MergedPr], since_utc: str, until_utc: Option<str>) -> Vec<u64> {
+    let eff_since = clamp_since(since_utc)
+    let present = Set.new<u64>()
+    for pr in prs { present.insert(pr.number) }
+    let missing: Vec<u64> = []
+    let seen = Set.new<u64>()
+    for pr in prs {
+        if !in_window(pr.merged_at, eff_since, until_utc) { continue }
+        for child in extract_integrated_prs(pr.body).view_of() {
+            if !present.contains(child) && !seen.contains(child) {
+                seen.insert(child)
+                missing.push(child)
+            }
+        }
+    }
+    missing
 }
 
 pub fn find_gaps(repo: str, prs: [MergedPr], reviewed: Set<u64>, since_utc: str, until_utc: Option<str>) -> RepoReport {
@@ -241,12 +295,10 @@ pub fn find_gaps(repo: str, prs: [MergedPr], reviewed: Set<u64>, since_utc: str,
         by_num.insert(prs[i].number, i)
     }
 
+    let bundle_of = Map.new<u64, u64>()
+    let bundle_nums = Set.new<u64>()
     let bundle_children: Vec<(u64, u64)> = []
-    let checked = Set.new<u64>()
-    let gaps: Vec<GapItem> = []
-    let merged = 0u64
     let bundles = 0u64
-    let reviewed_count = 0u64
 
     for i in 0u64..prs.len() {
         let pr = prs[i]
@@ -254,23 +306,37 @@ pub fn find_gaps(repo: str, prs: [MergedPr], reviewed: Set<u64>, since_utc: str,
         let integrated = extract_integrated_prs(pr.body)
         if !integrated.is_empty() {
             bundles = bundles + 1u64
+            bundle_nums.insert(pr.number)
             for child in integrated.view_of() {
+                if bundle_of.lookup(child).is_none() {
+                    bundle_of.insert(child, pr.number)
+                }
                 bundle_children.push((child, pr.number))
             }
+        }
+    }
+
+    let checked = Set.new<u64>()
+    let gaps: Vec<GapItem> = []
+    let merged = 0u64
+    let reviewed_count = 0u64
+
+    for i in 0u64..prs.len() {
+        let pr = prs[i]
+        if bundle_nums.contains(pr.number) { continue }
+        if !in_window(pr.merged_at, eff_since, until_utc) { continue }
+        if checked.contains(pr.number) { continue }
+        checked.insert(pr.number)
+        merged = merged + 1u64
+        if pr.has_gh_review || reviewed.contains(pr.number) {
+            reviewed_count = reviewed_count + 1u64
         } else {
-            if checked.contains(pr.number) { continue }
-            checked.insert(pr.number)
-            merged = merged + 1u64
-            if pr.has_gh_review || reviewed.contains(pr.number) {
-                reviewed_count = reviewed_count + 1u64
-            } else {
-                gaps.push(GapItem {
-                    number: pr.number,
-                    title: pr.title.clone(),
-                    merged_at: pr.merged_at.clone(),
-                    from_bundle: .None,
-                })
-            }
+            gaps.push(GapItem {
+                number: pr.number,
+                title: pr.title.clone(),
+                merged_at: pr.merged_at.clone(),
+                from_bundle: bundle_of.lookup(pr.number),
+            })
         }
     }
 
@@ -281,7 +347,7 @@ pub fn find_gaps(repo: str, prs: [MergedPr], reviewed: Set<u64>, since_utc: str,
         checked.insert(child_num)
         if by_num.lookup(child_num) is .Some(idx) {
             let child = prs[idx]
-            if child.merged_at < FLOOR_UTC { continue }
+            if !in_window(child.merged_at, eff_since, until_utc) { continue }
             merged = merged + 1u64
             if child.has_gh_review || reviewed.contains(child_num) {
                 reviewed_count = reviewed_count + 1u64

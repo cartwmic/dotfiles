@@ -1,8 +1,9 @@
-"""End-to-end tests for the review-gaps Blood command (WAL SQLite, bundles, chat reviews, traces, floor)."""
+"""End-to-end tests for the review-gaps Blood command (WAL SQLite, scripted gh, bundles, chats, traces, floor)."""
 import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -39,6 +40,30 @@ def _build_binary(out_dir: Path) -> Path:
     return binary
 
 
+def _write_fake_gh(bin_dir: Path, list_by_repo: dict[str, list[dict]], view_by_key: dict[str, dict]) -> Path:
+    data = bin_dir / "gh-data.json"
+    data.write_text(json.dumps({"list": list_by_repo, "view": view_by_key}))
+    script = bin_dir / "gh"
+    script.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+cfg = json.load(open({str(data)!r}))
+repo = args[args.index("--repo") + 1]
+if args[0] == "pr" and args[1] == "list":
+    assert "--search" in args, args
+    print(json.dumps(cfg["list"][repo]))
+elif args[0] == "pr" and args[1] == "view":
+    num = args[2]
+    print(json.dumps(cfg["view"][f"{{repo}}#{{num}}"]))
+else:
+    sys.exit(2)
+"""
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return script
+
+
 class ReviewGapsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -60,35 +85,37 @@ class ReviewGapsTests(unittest.TestCase):
             "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, created_at TEXT)"
         )
         conn.execute(
-            "INSERT INTO workflow_runs VALUES (?, ?, ?, ?)",
-            (
-                "r1",
-                "review",
-                json.dumps({"repo": "cartwmic/dotfiles", "pr": 3003}),
-                json.dumps({"outcome": "reviewed"}),
-            ),
+            "CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT)"
         )
         conn.execute(
             "INSERT INTO workflow_runs VALUES (?, ?, ?, ?)",
-            (
-                "r2",
-                "review",
-                json.dumps({"repo": "cartwmic/dotfiles", "pr": 3002}),
-                json.dumps({"outcome": "failed"}),
-            ),
+            ("r1", "review", json.dumps({"repo": "cartwmic/dotfiles", "pr": 3003}), json.dumps({"outcome": "reviewed"})),
         )
         conn.execute(
-            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
-            ("t1", "Review dotfiles #3004", "2026-12-26T10:00:00Z"),
+            "INSERT INTO workflow_runs VALUES (?, ?, ?, ?)",
+            ("r2", "review", json.dumps({"repo": "cartwmic/dotfiles", "pr": 3002}), json.dumps({"outcome": "incomplete"})),
         )
+        # Completed non-workflow chat review from BEFORE Dec 22 (still counts for a PR merged after Dec 22)
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
-            ("t2", "Unrelated dotfiles #3002 deploy", "2026-12-26T10:00:00Z"),
+            ("mcp:chat-1", "Review dotfiles #3004", "2026-12-20T10:00:00Z"),
+        )
+        conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?)", ("m1", "mcp:chat-1", "assistant"))
+        # Workflow child thread of an incomplete review run must NOT mark #3002 reviewed
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+            ("workflow:wf-incomplete", "Review cartwmic/dotfiles#3002 neon", "2026-12-27T10:00:00Z"),
+        )
+        conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?)", ("m2", "workflow:wf-incomplete", "assistant"))
+        # Unfinished non-workflow chat (no assistant reply) must NOT mark #3002 reviewed
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+            ("mcp:empty-review", "Review dotfiles #3002", "2026-12-27T11:00:00Z"),
         )
         conn.commit()
         return conn
 
-    def test_end_to_end_wal_bundles_traces_chats_and_floor(self):
+    def test_end_to_end_wal_scripted_gh_bundles_traces_chats_and_floor(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             db = root / "statev2.sqlite"
@@ -101,120 +128,114 @@ class ReviewGapsTests(unittest.TestCase):
                 (traces / "dotfiles#3002" / "body.src.md").write_text("draft\n")
                 (traces / "dotfiles#3002" / "pr-record.md").write_text("record\n")
 
-                prs_file = root / "prs.json"
-                prs_file.write_text(
-                    json.dumps(
-                        [
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                _write_fake_gh(
+                    bin_dir,
+                    {
+                        "cartwmic/dotfiles": [
                             {
                                 "number": 3010,
-                                "title": "Land #3001, #3003",
-                                "mergedAt": "2026-12-28T12:00:00Z",
-                                "body": "Integrates #3001 at aaaa\nIntegrates #3003 at bbbb",
+                                "title": "Land #3001, #3003, #3006",
+                                "mergedAt": "2026-12-28T11:59:00Z",
+                                "body": "Integrates #3001 at aaaa\nIntegrates #3003 at bbbb\nIntegrates #3006 at cccc",
                                 "reviews": [],
                             },
-                            {
-                                "number": 3001,
-                                "title": "Trace reviewed",
-                                "mergedAt": "2026-12-28T12:00:01Z",
-                                "body": "",
-                                "reviews": [],
-                            },
-                            {
-                                "number": 3002,
-                                "title": "Missing real review",
-                                "mergedAt": "2026-12-27T12:00:00Z",
-                                "body": "",
-                                "reviews": [],
-                            },
-                            {
-                                "number": 3003,
-                                "title": "Workflow reviewed",
-                                "mergedAt": "2026-12-28T12:00:02Z",
-                                "body": "",
-                                "reviews": [],
-                            },
-                            {
-                                "number": 3004,
-                                "title": "Chat reviewed",
-                                "mergedAt": "2026-12-26T12:00:00Z",
-                                "body": "",
-                                "reviews": [],
-                            },
-                            {
-                                "number": 3005,
-                                "title": "GitHub reviewed",
-                                "mergedAt": "2026-12-25T12:00:00Z",
-                                "body": "",
-                                "reviews": [{"state": "APPROVED"}],
-                            },
-                            {
-                                "number": 2500,
-                                "title": "Before Dec 22",
-                                "mergedAt": "2026-12-21T23:59:59Z",
-                                "body": "",
-                                "reviews": [],
-                            },
+                            {"number": 3001, "title": "Trace reviewed", "mergedAt": "2026-12-28T11:59:00Z", "body": "", "reviews": []},
+                            {"number": 3002, "title": "Missing real review", "mergedAt": "2026-12-27T12:00:00Z", "body": "", "reviews": []},
+                            {"number": 3003, "title": "Workflow reviewed", "mergedAt": "2026-12-28T11:59:00Z", "body": "", "reviews": []},
+                            {"number": 3004, "title": "Pre-Dec-22 chat reviewed", "mergedAt": "2026-12-26T12:00:00Z", "body": "", "reviews": []},
+                            {"number": 3005, "title": "GitHub reviewed", "mergedAt": "2026-12-25T12:00:00Z", "body": "", "reviews": [{"state": "APPROVED"}]},
+                            {"number": 2500, "title": "Before Dec 22", "mergedAt": "2026-12-21T23:59:59Z", "body": "", "reviews": []},
                         ]
-                    )
+                    },
+                    {
+                        "cartwmic/dotfiles#3006": {
+                            "number": 3006,
+                            "title": "Unlisted bundle child",
+                            "mergedAt": "2026-12-28T11:59:00Z",
+                            "body": "",
+                            "reviews": [],
+                        }
+                    },
                 )
 
-                env = {**os.environ, "XDG_STATE_HOME": str(root / "state")}
-                res = subprocess.run(
+                env = {
+                    **os.environ,
+                    "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                    "XDG_STATE_HOME": str(root / "state"),
+                }
+                base_cmd = [
+                    str(self.binary),
+                    "--repo",
+                    "cartwmic/dotfiles",
+                    "--since",
+                    "2026-12-10",
+                    "--until",
+                    "2026-12-28T12:00:00Z",
+                    "--db",
+                    str(db),
+                    "--traces-dir",
+                    str(traces),
+                ]
+                res_json = subprocess.run([*base_cmd, "--json"], env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(res_json.returncode, 0, res_json.stderr)
+                rep = json.loads(res_json.stdout)[0]
+                self.assertEqual(rep["since"], "2026-12-22T00:00:00")
+                self.assertEqual(rep["bundles"], 1)
+                self.assertEqual(rep["merged"], 6)
+                self.assertEqual(rep["reviewed"], 4)
+                self.assertEqual([(g["number"], g.get("from_bundle")) for g in rep["gaps"]], [(3006, 3010), (3002, None)])
+
+                res_txt = subprocess.run(base_cmd, env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(res_txt.returncode, 0, res_txt.stderr)
+                self.assertIn("#3006 (2026-12-28) [via #3010]: Unlisted bundle child", res_txt.stdout)
+                self.assertIn("#3002 (2026-12-27): Missing real review", res_txt.stdout)
+
+                log_file = root / "state/review-gaps/log.jsonl"
+                row = json.loads(log_file.read_text().splitlines()[-1])
+                self.assertEqual(row["outcome"], "ok")
+                self.assertEqual(row["repos"], ["cartwmic/dotfiles"])
+                self.assertEqual(row["gap_prs"], ["cartwmic/dotfiles#3006", "cartwmic/dotfiles#3002"])
+            finally:
+                conn.close()
+
+    def test_fails_closed_when_db_or_traces_dir_is_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = {**os.environ, "XDG_STATE_HOME": str(root / "state")}
+            res_db = subprocess.run(
+                [str(self.binary), "--repo", "cartwmic/dotfiles", "--db", str(root / "missing.sqlite")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res_db.returncode, 1)
+            self.assertIn("cannot open", res_db.stderr)
+
+            db = root / "statev2.sqlite"
+            conn = self._make_wal_db(db)
+            try:
+                res_tr = subprocess.run(
                     [
                         str(self.binary),
                         "--repo",
                         "cartwmic/dotfiles",
-                        "--since",
-                        "2026-12-10",
                         "--db",
                         str(db),
                         "--traces-dir",
-                        str(traces),
-                        "--prs-file",
-                        str(prs_file),
-                        "--json",
+                        str(root / "missing-traces"),
                     ],
                     env=env,
                     capture_output=True,
                     text=True,
                     timeout=30,
                 )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                reports = json.loads(res.stdout)
-                self.assertEqual(len(reports), 1)
-                rep = reports[0]
-                self.assertEqual(rep["since"], "2026-12-22T00:00:00")
-                self.assertEqual(rep["bundles"], 1)
-                self.assertEqual(rep["merged"], 5)
-                self.assertEqual(rep["reviewed"], 4)
-                self.assertEqual([g["number"] for g in rep["gaps"]], [3002])
-
-                log_file = root / "state/review-gaps/log.jsonl"
-                self.assertTrue(log_file.exists())
-                row = json.loads(log_file.read_text().splitlines()[-1])
-                self.assertEqual((row["outcome"], row["merged"], row["gaps"]), ("ok", 5, 1))
+                self.assertEqual(res_tr.returncode, 1)
+                self.assertIn("cannot read review traces dir", res_tr.stderr)
             finally:
                 conn.close()
-
-    def test_fails_closed_when_db_cannot_be_opened(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            env = {**os.environ, "XDG_STATE_HOME": str(root / "state")}
-            res = subprocess.run(
-                [
-                    str(self.binary),
-                    "--repo",
-                    "cartwmic/dotfiles",
-                    "--db",
-                    str(root / "missing.sqlite"),
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(res.returncode, 1)
-            self.assertIn("cannot open", res.stderr)
 
 
 if __name__ == "__main__":

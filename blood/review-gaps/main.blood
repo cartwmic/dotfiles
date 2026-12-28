@@ -9,6 +9,8 @@ priv struct LogRow {
     @std.Json(omit_empty: true)
     pub error: Option<str>,
     @std.Json(omit_empty: true)
+    pub gap_prs: Option<Vec<str>>,
+    @std.Json(omit_empty: true)
     pub gaps: Option<u64>,
     @std.Json(omit_empty: true)
     pub merged: Option<u64>,
@@ -17,7 +19,11 @@ priv struct LogRow {
     pub outcome: str,
     @std.Json(omit_empty: true)
     pub path: Option<str>,
+    @std.Json(omit_empty: true)
+    pub repos: Option<Vec<str>>,
     pub since: str,
+    @std.Json(omit_empty: true)
+    pub until: Option<str>,
     pub utc: str,
 }
 
@@ -27,7 +33,6 @@ priv struct Options {
     pub until: Option<str>,
     pub db: str,
     pub traces_dir: str,
-    pub prs_file: Option<str>,
     pub json_out: bool,
     pub show_help: bool,
 }
@@ -36,7 +41,7 @@ priv struct UsageErr {
     pub msg: str,
 }
 
-priv const HELP: str = "usage: review-gaps [--repo OWNER/REPO]... [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--db PATH] [--traces-dir PATH] [--prs-file PATH] [--json] [--help]\n\nLists PRs merged without a review in a given week (never before 2026-12-22).\nFollows land bundles (Integrates #N) to the changes inside them and reads:\n  - GitHub PR reviews\n  - T3 review workflow runs and review chat titles in statev2.sqlite\n  - agent-traces review folders with findings.jsonl, report.json, or round-*\n"
+priv const HELP: str = "usage: review-gaps [--repo OWNER/REPO]... [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--db PATH] [--traces-dir PATH] [--json] [--help]\n\nLists PRs merged without a review in a given week (never before 2026-12-22).\nFollows land bundles (Integrates #N) to the changes inside them and reads:\n  - GitHub PR reviews\n  - T3 review workflow runs and completed non-workflow review chats in statev2.sqlite\n  - agent-traces review folders with findings.jsonl, report.json, or round-*\n"
 
 priv fn home_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("HOME") ?? ""
@@ -50,7 +55,6 @@ priv fn parse_args(args: [str]) -> Options needs { std.sys.Env } fails { UsageEr
         until: .None,
         db: "${h}/.t3/userdata/statev2.sqlite",
         traces_dir: "${h}/.local/share/agent-traces/emitted/review",
-        prs_file: .None,
         json_out: false,
         show_help: false,
     }
@@ -62,7 +66,7 @@ priv fn parse_args(args: [str]) -> Options needs { std.sys.Env } fails { UsageEr
             return opts
         } else if a == "--json" {
             opts.json_out = true
-        } else if a == "--repo" || a == "--since" || a == "--until" || a == "--db" || a == "--traces-dir" || a == "--prs-file" {
+        } else if a == "--repo" || a == "--since" || a == "--until" || a == "--db" || a == "--traces-dir" {
             if i + 1u64 >= args.len() { fail UsageErr { msg: "missing value for ${a}" } }
             i = i + 1u64
             let v = args[i]
@@ -71,7 +75,6 @@ priv fn parse_args(args: [str]) -> Options needs { std.sys.Env } fails { UsageEr
             else if a == "--until" { opts.until = .Some(v.clone()) }
             else if a == "--db" { opts.db = v.clone() }
             else if a == "--traces-dir" { opts.traces_dir = v.clone() }
-            else if a == "--prs-file" { opts.prs_file = .Some(v.clone()) }
         } else {
             fail UsageErr { msg: "unknown argument: ${a}" }
         }
@@ -117,22 +120,21 @@ priv fn query_workflow_reviews(db_path: str, repo: str) -> Set<u64> needs { sqli
 priv fn query_chat_titles(db_path: str) -> Vec<str> needs { sqlite.SqlShim } fails { sqlite.DbErr } {
     sqlite.query(
         db_path,
-        "SELECT coalesce(title, '') FROM orchestration_v2_projection_threads WHERE created_at >= ?1 AND lower(title) LIKE '%review%'",
-        FLOOR_DATE,
+        "SELECT coalesce(t.title, '') FROM orchestration_v2_projection_threads t WHERE t.thread_id NOT LIKE 'workflow:%' AND lower(t.title) LIKE '%review%' AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'assistant')",
         "",
-        1,
+        "",
+        0,
         1,
     )?
 }
 
 priv fn read_trace_reviews(traces_dir: str, repo: str) -> Set<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out = Set.new<u64>()
-    if !std.sys.Fs.exists(traces_dir)? { return out }
     let entries = std.sys.Fs.list(traces_dir)?
     for e in entries.view_of() {
         if match_trace_folder(repo, e.name) is .Some(n) {
             let sub = std.path.join(traces_dir, e.name)
-            let files = try { std.sys.Fs.list(sub)? } catch { std.sys.IoError { .. } => [] }
+            let files = std.sys.Fs.list(sub)?
             let names: Vec<str> = []
             for f in files.view_of() { names.push(f.name.clone()) }
             if has_trace_review_files(names.view_of()) {
@@ -143,9 +145,17 @@ priv fn read_trace_reviews(traces_dir: str, repo: str) -> Set<u64> needs { std.s
     out
 }
 
-priv fn fetch_gh_prs(repo: str) -> str needs { std.sys.Process } fails { UsageErr } {
+priv fn fetch_gh_prs(repo: str, since_utc: str, until_utc: Option<str>) -> str needs { std.sys.Process } fails { UsageErr } {
+    let since_day = if since_utc.len() >= 10u64 { since_utc[0u64..10u64].clone() } else { FLOOR_DATE.clone() }
+    let search = if until_utc is .Some(u) {
+        let until_day = if u.len() >= 10u64 { u[0u64..10u64].clone() } else { u.clone() }
+        "merged:${since_day}..${until_day}"
+    } else {
+        "merged:>=${since_day}"
+    }
     let args: Vec<str> = [
-        "pr", "list", "--repo", repo.clone(), "--state", "merged", "--limit", "600",
+        "pr", "list", "--repo", repo.clone(), "--state", "merged", "--limit", "1000",
+        "--search", search,
         "--json", "number,title,mergedAt,body,reviews",
     ]
     let out = try { common.run_command("gh", args.view_of(), 60_000_000_000)? } catch {
@@ -159,6 +169,22 @@ priv fn fetch_gh_prs(repo: str) -> str needs { std.sys.Process } fails { UsageEr
     }
 }
 
+priv fn fetch_gh_pr(repo: str, pr_num: u64) -> str needs { std.sys.Process } fails { UsageErr } {
+    let args: Vec<str> = [
+        "pr", "view", "${pr_num}", "--repo", repo.clone(),
+        "--json", "number,title,mergedAt,body,reviews",
+    ]
+    let out = try { common.run_command("gh", args.view_of(), 30_000_000_000)? } catch {
+        std.sys.IoError { .. } => fail UsageErr { msg: "failed to run gh pr view #${pr_num} for ${repo}" }
+    }
+    if out.timed_out { fail UsageErr { msg: "gh pr view #${pr_num} timed out for ${repo}" } }
+    match out.status {
+        .Code { code } if code == 0 => out.stdout
+        .Code { code } => fail UsageErr { msg: "gh pr view #${pr_num} exited ${code} for ${repo}: ${out.stderr.trim()}" }
+        _ => fail UsageErr { msg: "gh pr view #${pr_num} terminated abnormally for ${repo}" }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, sqlite.SqlShim } {
         let run = common.start_run("review-gaps")
@@ -169,7 +195,7 @@ pub fn main() -> u8 {
         let opts = try { parse_args(std.os.args().view_of())? } catch {
             UsageErr { msg } => {
                 std.sys.Stdio.eprintln("review-gaps: ${msg}")
-                log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gaps: .None, merged: .None, operation: .Some("parse_args"), outcome: "usage", path: .None, since: default_since, utc: utc_z })
+                log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gap_prs: .None, gaps: .None, merged: .None, operation: .Some("parse_args"), outcome: "usage", path: .None, repos: .None, since: default_since, until: .None, utc: utc_z })
                 return 2u8
             }
         }
@@ -180,10 +206,10 @@ pub fn main() -> u8 {
 
         let since_utc = if opts.since is .Some(s) {
             let parsed = try { common.utc_time(s)? } catch {
-                _ => {
+                common.BadTime { .. } => {
                     let msg = "invalid --since date: ${s}"
                     std.sys.Stdio.eprintln("review-gaps: ${msg}")
-                    log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gaps: .None, merged: .None, operation: .Some("parse_since"), outcome: "usage", path: .None, since: s, utc: utc_z })
+                    log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gap_prs: .None, gaps: .None, merged: .None, operation: .Some("parse_since"), outcome: "usage", path: .None, repos: .Some(opts.repos.clone()), since: s, until: .None, utc: utc_z })
                     return 2u8
                 }
             }
@@ -194,10 +220,10 @@ pub fn main() -> u8 {
 
         let until_utc: Option<str> = if opts.until is .Some(u) {
             let parsed = try { common.utc_time(u)? } catch {
-                _ => {
+                common.BadTime { .. } => {
                     let msg = "invalid --until date: ${u}"
                     std.sys.Stdio.eprintln("review-gaps: ${msg}")
-                    log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gaps: .None, merged: .None, operation: .Some("parse_until"), outcome: "usage", path: .None, since: since_utc, utc: utc_z })
+                    log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gap_prs: .None, gaps: .None, merged: .None, operation: .Some("parse_until"), outcome: "usage", path: .None, repos: .Some(opts.repos.clone()), since: since_utc, until: .Some(u), utc: utc_z })
                     return 2u8
                 }
             }
@@ -206,11 +232,10 @@ pub fn main() -> u8 {
             .None
         }
 
-        common.step(mut run, "query_chats", .Some(opts.db.clone()))
         let chat_titles = try { query_chat_titles(opts.db)? } catch {
             sqlite.DbErr { op, detail } => {
                 std.sys.Stdio.eprintln("review-gaps: ${detail}")
-                log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(detail), gaps: .None, merged: .None, operation: .Some(op), outcome: "error", path: .Some(opts.db), since: since_utc, utc: utc_z })
+                log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(detail), gap_prs: .None, gaps: .None, merged: .None, operation: .Some(op), outcome: "error", path: .Some(opts.db), repos: .Some(opts.repos.clone()), since: since_utc, until: until_utc, utc: utc_z })
                 return 1u8
             }
         }
@@ -218,13 +243,13 @@ pub fn main() -> u8 {
         let reports: Vec<RepoReport> = []
         let total_merged = 0u64
         let total_gaps = 0u64
+        let gap_prs: Vec<str> = []
 
         for repo in opts.repos.view_of() {
-            common.step(mut run, "query_reviews", .Some(opts.db.clone()))
             let reviewed = try { query_workflow_reviews(opts.db, repo)? } catch {
                 sqlite.DbErr { op, detail } => {
                     std.sys.Stdio.eprintln("review-gaps: ${detail}")
-                    log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(detail), gaps: .None, merged: .None, operation: .Some(op), outcome: "error", path: .Some(opts.db), since: since_utc, utc: utc_z })
+                    log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(detail), gap_prs: .None, gaps: .None, merged: .None, operation: .Some(op), outcome: "error", path: .Some(opts.db), repos: .Some(opts.repos.clone()), since: since_utc, until: until_utc, utc: utc_z })
                     return 1u8
                 }
             }
@@ -232,49 +257,69 @@ pub fn main() -> u8 {
             let chat_prs = extract_chat_reviewed_prs(repo, chat_titles.view_of())
             for n in chat_prs.items_view() { reviewed.insert(n) }
 
-            common.step(mut run, "read_traces", .Some(opts.traces_dir.clone()))
             let trace_prs = try { read_trace_reviews(opts.traces_dir, repo)? } catch {
                 std.sys.IoError { .. } => {
                     let msg = "cannot read review traces dir: ${opts.traces_dir}"
                     std.sys.Stdio.eprintln("review-gaps: ${msg}")
-                    log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gaps: .None, merged: .None, operation: .Some("read_traces"), outcome: "error", path: .Some(opts.traces_dir), since: since_utc, utc: utc_z })
+                    log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gap_prs: .None, gaps: .None, merged: .None, operation: .Some("read_traces"), outcome: "error", path: .Some(opts.traces_dir), repos: .Some(opts.repos.clone()), since: since_utc, until: until_utc, utc: utc_z })
                     return 1u8
                 }
             }
             for n in trace_prs.items_view() { reviewed.insert(n) }
 
-            let pr_json = if opts.prs_file is .Some(pf) {
-                try { common.read_input(mut run, pf)? } catch {
-                    _ => {
-                        let msg = "cannot read PRs file: ${pf}"
-                        std.sys.Stdio.eprintln("review-gaps: ${msg}")
-                        log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gaps: .None, merged: .None, operation: .Some("read_prs"), outcome: "error", path: .Some(pf.clone()), since: since_utc, utc: utc_z })
-                        return 1u8
-                    }
-                }
-            } else {
-                common.step(mut run, "fetch_gh", .Some(repo.clone()))
-                try { fetch_gh_prs(repo)? } catch {
-                    UsageErr { msg } => {
-                        std.sys.Stdio.eprintln("review-gaps: ${msg}")
-                        log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gaps: .None, merged: .None, operation: .Some("fetch_gh"), outcome: "error", path: .Some(repo.clone()), since: since_utc, utc: utc_z })
-                        return 1u8
-                    }
+            let pr_json = try { fetch_gh_prs(repo, since_utc, until_utc)? } catch {
+                UsageErr { msg } => {
+                    std.sys.Stdio.eprintln("review-gaps: ${msg}")
+                    log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gap_prs: .None, gaps: .None, merged: .None, operation: .Some("fetch_gh"), outcome: "error", path: .Some(repo.clone()), repos: .Some(opts.repos.clone()), since: since_utc, until: until_utc, utc: utc_z })
+                    return 1u8
                 }
             }
 
             let prs = try { parse_gh_prs(pr_json)? } catch {
-                _ => {
+                std.json.Bad { .. } => {
                     let msg = "invalid PR JSON for ${repo}"
                     std.sys.Stdio.eprintln("review-gaps: ${msg}")
-                    log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gaps: .None, merged: .None, operation: .Some("parse_prs"), outcome: "error", path: .Some(repo.clone()), since: since_utc, utc: utc_z })
+                    log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gap_prs: .None, gaps: .None, merged: .None, operation: .Some("parse_prs"), outcome: "error", path: .Some(repo.clone()), repos: .Some(opts.repos.clone()), since: since_utc, until: until_utc, utc: utc_z })
                     return 1u8
                 }
+                std.Malformed { .. } => {
+                    let msg = "invalid PR JSON for ${repo}"
+                    std.sys.Stdio.eprintln("review-gaps: ${msg}")
+                    log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gap_prs: .None, gaps: .None, merged: .None, operation: .Some("parse_prs"), outcome: "error", path: .Some(repo.clone()), repos: .Some(opts.repos.clone()), since: since_utc, until: until_utc, utc: utc_z })
+                    return 1u8
+                }
+            }
+
+            let missing = missing_bundle_children(prs.view_of(), since_utc, until_utc)
+            for child_num in missing.view_of() {
+                let child_json = try { fetch_gh_pr(repo, child_num)? } catch {
+                    UsageErr { msg } => {
+                        std.sys.Stdio.eprintln("review-gaps: ${msg}")
+                        log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gap_prs: .None, gaps: .None, merged: .None, operation: .Some("fetch_gh_child"), outcome: "error", path: .Some("${repo}#${child_num}"), repos: .Some(opts.repos.clone()), since: since_utc, until: until_utc, utc: utc_z })
+                        return 1u8
+                    }
+                }
+                let parsed_child = try { parse_gh_pr(child_json)? } catch {
+                    std.json.Bad { .. } => {
+                        let msg = "invalid PR JSON for ${repo}#${child_num}"
+                        std.sys.Stdio.eprintln("review-gaps: ${msg}")
+                        log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gap_prs: .None, gaps: .None, merged: .None, operation: .Some("parse_pr_child"), outcome: "error", path: .Some("${repo}#${child_num}"), repos: .Some(opts.repos.clone()), since: since_utc, until: until_utc, utc: utc_z })
+                        return 1u8
+                    }
+                    std.Malformed { .. } => {
+                        let msg = "invalid PR JSON for ${repo}#${child_num}"
+                        std.sys.Stdio.eprintln("review-gaps: ${msg}")
+                        log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gap_prs: .None, gaps: .None, merged: .None, operation: .Some("parse_pr_child"), outcome: "error", path: .Some("${repo}#${child_num}"), repos: .Some(opts.repos.clone()), since: since_utc, until: until_utc, utc: utc_z })
+                        return 1u8
+                    }
+                }
+                if parsed_child is .Some(c) { prs.push(move c) }
             }
 
             let rep = find_gaps(repo, prs.view_of(), reviewed, since_utc, until_utc)
             total_merged = total_merged + rep.merged
             total_gaps = total_gaps + rep.gaps.len()
+            for g in rep.gaps.view_of() { gap_prs.push("${repo}#${g.number}") }
             reports.push(move rep)
         }
 
@@ -290,11 +335,11 @@ pub fn main() -> u8 {
         if !wrote {
             let msg = "failed to write output"
             std.sys.Stdio.eprintln("review-gaps: ${msg}")
-            log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gaps: .Some(total_gaps), merged: .Some(total_merged), operation: .Some("write_out"), outcome: "error", path: .None, since: since_utc, utc: utc_z })
+            log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .Some(msg), gap_prs: .Some(gap_prs), gaps: .Some(total_gaps), merged: .Some(total_merged), operation: .Some("write_out"), outcome: "error", path: .None, repos: .Some(opts.repos), since: since_utc, until: until_utc, utc: utc_z })
             return 1u8
         }
 
-        log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .None, gaps: .Some(total_gaps), merged: .Some(total_merged), operation: .None, outcome: "ok", path: .None, since: since_utc, utc: utc_z })
+        log_run(LogRow { action: "check", action_id: run.action_id, duration_ms: run.timer.elapsed_ms(), error: .None, gap_prs: .Some(gap_prs), gaps: .Some(total_gaps), merged: .Some(total_merged), operation: .None, outcome: "ok", path: .None, repos: .Some(opts.repos), since: since_utc, until: until_utc, utc: utc_z })
         0u8
     }
 }
