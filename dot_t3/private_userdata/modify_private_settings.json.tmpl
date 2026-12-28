@@ -452,15 +452,17 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
   | .autoResumeLimitedThreads = true
 {{- end }}
 {{- /* T3 passes its own default model to a new thread, so ~/.claude/settings.json does not decide there. No default, or Opus 5.5 on the ordinary Claude
-      instance, becomes session_default. A default picked in T3 stays; an Opus, Neon or Astra gets its effort from personal_efforts. */}}
+      instance, becomes session_default. A default picked in T3 stays, for all projects or for one; an Opus, Neon or Astra gets its effort from personal_efforts.
+      Pi knows no medium, so a Neon or Astra there keeps its level. */}}
 {{- $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson }}
 {{- $session := get $policy.models $policy.session_default.personal }}
-  | .defaultModelSelection |= (
-      if . == null or (.instanceId? == "claudeAgent" and .model? == "claude-opus-5-5") then {instanceId: "claudeAgent", model: "{{ $session.model }}"} else . end
-      | .model as $model | .instanceId as $on
-      | ([{{ $policy.personal_efforts | toJson }} | to_entries[] | select(.key as $name | ($model | strings? // "") | contains($name)) | .value] | first) as $level
-      | ({claudeAgent: "effort", antigravity: "thought_level", codex: "reasoningEffort", "codex-hub": "reasoningEffort"}[$on | strings? // ""]) as $id
-      | if $level and $id then .options = ([.options[]? | select(.id != $id)] + [{id: $id, value: $level}]) else . end)
+  | (.providerInstances // {} | map_values(.driver?)) as $drivers
+  | def decided: . as $pick
+      | ([{{ $policy.personal_efforts | toJson }} | to_entries[] | select(.key as $name | ($pick.model? // "") | contains($name)) | .value] | first) as $level
+      | {claudeAgent: "effort", antigravity: "thought_level", codex: "reasoningEffort", pi: "thinking"}[$drivers[$pick.instanceId? // ""] // $pick.instanceId? // ""] as $id
+      | if $level and $id and ([$id, $level] != ["thinking", "medium"]) then .options = ([.options[]? | select(.id != $id)] + [{id: $id, value: $level}]) else . end;
+    .defaultModelSelection |= (if . == null or (.instanceId? == "claudeAgent" and .model? == "claude-opus-5-5") then {instanceId: "claudeAgent", model: "{{ $session.model }}"} else . end | decided)
+  | if (.projectSettingsOverrides? | type) == "object" then .projectSettingsOverrides[] |= (if .defaultModelSelection? then .defaultModelSelection |= decided else . end) else . end
 {{- if (includeTemplate "container" . | fromJson).enabled }}
   | .linkedEnvironmentsEnabled = true
 {{- end }}')

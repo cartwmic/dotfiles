@@ -181,9 +181,13 @@ class FixtureTest(unittest.TestCase):
                 row["label"] = row["label"].replace(option["value"], "high")
                 option["value"] = "high"
         old["lead"].update(model="claude-sonnet-5-5", label="Sonnet 5.5 xhigh (mine)", options=[{"id": "effort", "value": "xhigh"}])
+        on_pi = {"instanceId": "pi", "options": [{"id": "thinking", "value": "high"}]}
+        old["builder"].update(on_pi, model="claude-compat/claude-opus-5-5", label="Opus 5.5 high (via Pi)")
+        old["computer"].update(on_pi, model="openai-codex/gpt-6-astra", label="Astra high (via Pi)")   # Pi knows no medium
         got = json.loads(self.apply_table(json.dumps(old)))
         want = load_fixture()
-        want["lead"] = old["lead"]
+        want.update(lead=old["lead"], computer=old["computer"],
+                    builder={**old["builder"], "label": "Opus 5.5 low (via Pi)", "options": [{"id": "thinking", "value": "low"}]})
         self.assertEqual(got, want)
         for same in (FIXTURE.read_text(encoding="utf-8"), json.dumps(want), "not json", "[]"):
             self.assertEqual(self.apply_table(same), same)

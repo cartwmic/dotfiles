@@ -209,7 +209,8 @@ class SettingsScriptTest(unittest.TestCase):
         self.assertEqual(json.loads(self.apply(FIXTURE, want="{}", idle=""))["idleCompaction"], "onReturn")
 
     def test_auto_compact_window_does_not_create_an_absent_instance(self):
-        self.assertEqual(json.loads(self.apply('{"a": 1}', want="{}")), {"a": 1, "idleCompaction": IDLE, "worktreesDirectory": WORKTREES, "workflowsEnabled": True})
+        self.assertEqual(json.loads(self.apply('{"a": 1}', want="{}")), {"a": 1, "idleCompaction": IDLE, "worktreesDirectory": WORKTREES, "workflowsEnabled": True,
+                         "defaultModelSelection": {"instanceId": "claudeAgent", "model": "claude-opus-5-6", "options": [{"id": "effort", "value": "low"}]}})
 
     def test_empty_auto_compact_window_removes_only_our_key(self):
         data = json.loads(self.apply(FIXTURE))
@@ -506,12 +507,20 @@ class LinuxSettingsTest(unittest.TestCase):
         for picked, want in ((None, low), ({"instanceId": "claudeAgent", "model": "claude-opus-5-5"}, low), ({**low, "options": [{"id": "effort", "value": "high"}]}, low),
                              ({**google, "options": [{"id": "thought_level", "value": "high"}]}, {**google, "options": [{"id": "thought_level", "value": "low"}]}),
                              *(({**row, "options": [{"id": key, "value": "high"}]}, {**row, "options": [{"id": key, "value": "medium"}]}) for row, key in (astra, neon)),
+                             ({"instanceId": "my-claude", "model": "claude-opus-5-5"}, {"instanceId": "my-claude", "model": "claude-opus-5-5", "options": low["options"]}),
+                             ({"instanceId": "pi", "model": "claude-compat/claude-opus-5-5"}, {"instanceId": "pi", "model": "claude-compat/claude-opus-5-5", "options": [{"id": "thinking", "value": "low"}]}),
+                             ({"instanceId": "pi", "model": "openai-codex/gpt-6-astra"}, {"instanceId": "pi", "model": "openai-codex/gpt-6-astra"}),
                              (sonnet, sonnet), ({"instanceId": "codex", "model": "gpt-6"}, {"instanceId": "codex", "model": "gpt-6"})):
             doc = json.loads(FIXTURE)
             doc.pop("defaultModelSelection")
             if picked:
                 doc["defaultModelSelection"] = picked
-            self.assertEqual(json.loads(run_script(script, json.dumps(doc))).get("defaultModelSelection"), want)
+                doc["projectSettingsOverrides"] = {"one": {"defaultModelSelection": picked, "kept": 1}, "two": {"kept": 2}}
+            doc["providerInstances"]["my-claude"] = {"driver": "claudeAgent"}
+            got = json.loads(run_script(script, json.dumps(doc)))
+            self.assertEqual(got.get("defaultModelSelection"), want)
+            if picked and picked["model"] != "claude-opus-5-5":   # for one project the picked model stays
+                self.assertEqual(got["projectSettingsOverrides"], {"one": {"defaultModelSelection": want, "kept": 1}, "two": {"kept": 2}})
 
     def reordered(self, script, **edit):
         """The script's own output as T3 would rewrite it: other key order and indent, same data. edit sets top-level keys first."""
