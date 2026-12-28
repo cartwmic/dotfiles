@@ -7,7 +7,7 @@ pub struct Problem {
 }
 
 pub enum PageRef {
-    Id { id: str, url_base: Option<str>, version: Option<u64> }
+    Id { id: str, url_base: Option<str>, version: Option<u64>, subfile: Option<str> }
     Title { query: str }
 }
 
@@ -50,7 +50,11 @@ priv fn parse_query_version(query: str) -> Option<u64> fails { Problem } {
         let key = std.text.ascii_lower_str(param[0..eq].trim())
         if key == "version" {
             let val = param[eq + 1..param.len()]
-            found = .Some(parse_positive_version(val)?)
+            let v = parse_positive_version(val)?
+            if found is .Some(prev) && prev != v {
+                fail Problem { msg: "URL specifies conflicting version numbers", code: 2, log_msg: "conflicting version" }
+            }
+            found = .Some(v)
         }
     }
     found
@@ -103,19 +107,26 @@ pub fn parse_page_ref(raw: str) -> PageRef fails { Problem } {
         }
         let last = segs[segs.len() - 1]
         if is_hex_id(last) {
-            return .Id { id: last.clone(), url_base: .Some(origin), version: query_ver }
+            return .Id { id: last.clone(), url_base: .Some(origin), version: query_ver, subfile: .None }
         }
         if segs.len() >= 3 && std.text.ascii_lower_str(segs[0]) == "preview" && is_hex_id(segs[1]) {
             let path_ver = parse_positive_version(segs[2])?
             if query_ver is .Some(qv) && qv != path_ver {
                 fail Problem { msg: "URL specifies conflicting versions in path and query", code: 2, log_msg: "conflicting version" }
             }
-            return .Id { id: segs[1].clone(), url_base: .Some(origin), version: .Some(path_ver) }
+            let subfile: Option<str> = if segs.len() > 3 {
+                let tail: Vec<str> = []
+                for k in 3u64..segs.len() { tail.push(segs[k].clone()) }
+                .Some(std.text.join(tail, "/"))
+            } else {
+                .None
+            }
+            return .Id { id: segs[1].clone(), url_base: .Some(origin), version: .Some(path_ver), subfile }
         }
         fail Problem { msg: "URL does not point to a 24-character page id", code: 2, log_msg: "invalid page URL" }
     }
     if is_hex_id(s) {
-        return .Id { id: s, url_base: .None, version: .None }
+        return .Id { id: s, url_base: .None, version: .None, subfile: .None }
     }
     .Title { query: s }
 }

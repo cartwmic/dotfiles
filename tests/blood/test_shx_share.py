@@ -193,14 +193,16 @@ class ShxShareCli(unittest.TestCase):
                             "title": "Easy Swap Plan",
                             "kind": "html",
                             "content": "<html><body><h1>Swap Plan V1</h1><p>Clean draft v1 only.</p></body></html>",
+                            "files": {
+                                "appendix.html": "<!doctype html><html><head><title>App</title><h1>Appendix Only</h1><p>Specific appendix words.</p></html>",
+                            },
                         },
                         {
                             "version": 2,
                             "title": "Easy Swap Plan",
                             "kind": "html",
                             "content": (
-                                "<html><head><style>p{color:blue}</style><script>initHead()</script>"
-                                "<body>"
+                                "<!doctype html><html><head><style>p{color:blue}</style><script>initHead()</script>"
                                 "<h1>Swap Plan</h1><p>Cost < 5 today — check <a href='https://example.test/p'>parts</a> and <a href='#costs'>See costs</a>.</p>"
                                 "<table><tr><th>Item<th>Qty<tr><td>Cable<td><table><tr><td>InnerA<td>InnerB</table></table>"
                                 "<details><summary>Visit 1</summary><ol><li>Label box</li><li>Plug in</li></ol></details>"
@@ -208,7 +210,7 @@ class ShxShareCli(unittest.TestCase):
                                 "<img src='/media/rack.png' alt='Front rack'>"
                                 "<svg><title>Power graph</title></svg>"
                                 "<script>console.log('hi')</script>"
-                                "</body></html>"
+                                "</html>"
                             ),
                         },
                     ],
@@ -270,7 +272,12 @@ class ShxShareCli(unittest.TestCase):
                         "version": 1,
                         "title": "Inline PNG Report",
                         "kind": "html",
-                        "content": f"<html><body><h1>Charts</h1><img alt='Big chart' src='data:image/png;base64,{big_b64}'><p>After image.</p></body></html>",
+                        "content": (
+                            f"<html><body><h1>Charts</h1>"
+                            f"<a href='data:image/png;base64,{big_b64}'><img alt='Big chart' src='data:image/png;base64,{big_b64}'></a>"
+                            + "".join(f"<img alt='Thumb {i}' src='/media/t{i}.png'>" for i in range(21))
+                            + "<script>draw()</script><p>After image.</p></body></html>"
+                        ),
                     }],
                 },
                 "777777777777777777777777": {
@@ -281,10 +288,25 @@ class ShxShareCli(unittest.TestCase):
                         "title": "Big Transcript",
                         "kind": "file",
                         "content": json.dumps({
-                            "url": "/media/big.txt",
-                            "name": "big.txt",
+                            "url": "/media/session.log",
+                            "name": "session.log",
                             "size": len(big_text_bytes),
-                            "mime_type": "text/plain",
+                            "mime_type": "application/octet-stream",
+                        }),
+                    }],
+                },
+                "999999999999999999999999": {
+                    "id": "999999999999999999999999",
+                    "source": None,
+                    "revisions": [{
+                        "version": 1,
+                        "title": "Raw Binary Blob",
+                        "kind": "file",
+                        "content": json.dumps({
+                            "url": "/media/blob.dat",
+                            "name": "blob.dat",
+                            "size": 16,
+                            "mime_type": "application/octet-stream",
                         }),
                     }],
                 },
@@ -301,7 +323,8 @@ class ShxShareCli(unittest.TestCase):
             },
             media={
                 "/media/notes.txt": ("text/plain", self.indented_txt.encode("utf-8")),
-                "/media/big.txt": ("text/plain", big_text_bytes),
+                "/media/session.log": ("application/octet-stream", big_text_bytes),
+                "/media/blob.dat": ("application/octet-stream", b"\x00\x01\x02\xffbinary-blob\x00"),
             },
         )
         self.addCleanup(self.server.close)
@@ -428,6 +451,18 @@ class ShxShareCli(unittest.TestCase):
         self.assertEqual(r_prev.returncode, 0, r_prev.stderr)
         self.assertIn("Clean draft v1 only.", r_prev.stdout)
 
+        r_sub = self._run("--print", f"{self.server.base}/preview/111111111111111111111111/1/appendix.html")
+        self.assertEqual(r_sub.returncode, 0, r_sub.stderr)
+        self.assertIn("Specific appendix words.", r_sub.stdout)
+        self.assertNotIn("Clean draft v1 only.", r_sub.stdout)
+        self.assertIn(f"URL: {self.server.base}/preview/111111111111111111111111/1/appendix.html", r_sub.stdout)
+
+        r_bad_sub = self._run(f"{self.server.base}/preview/111111111111111111111111/1/does-not-exist.html")
+        self.assertEqual(r_bad_sub.returncode, 2)
+
+        r_conflict = self._run(f"{self.server.base}/view/111111111111111111111111?version=1&version=2")
+        self.assertEqual(r_conflict.returncode, 2)
+
         r_missing = self._run(f"{self.server.base}/view/111111111111111111111111?version=99")
         self.assertEqual(r_missing.returncode, 2)
         self.assertEqual(len(self._t3_calls()), 1)
@@ -451,8 +486,9 @@ class ShxShareCli(unittest.TestCase):
         calls = self._t3_calls()
         self.assertEqual(len(calls), 1)
         msg = calls[0]["stdin"]
-        self.assertLess(_utf16_len(msg), 2000)
+        self.assertLess(_utf16_len(msg), 5000)
         self.assertIn("[image omitted: Big chart (data:image/png)]", msg)
+        self.assertIn("1 script block omitted", msg)
         self.assertIn("After image.", msg)
         self.assertNotIn("A" * 100, msg)
 
@@ -484,6 +520,8 @@ class ShxShareCli(unittest.TestCase):
             self.assertLessEqual(_utf16_len(c["stdin"]), 25000)
         self.assertEqual(split_calls[0]["argv"][:2], ["thread", "start"])
         self.assertEqual(split_calls[1]["argv"][:2], ["thread", "send"])
+        self.assertIn("Do not acknowledge or summarize yet", split_calls[0]["stdin"])
+        self.assertNotIn("Reply only 'OK'", split_calls[0]["stdin"])
         self.assertTrue(split_calls[-1]["stdin"].endswith("End of page: Long Council Report (222222222222222222222222, version 1)."))
 
         self.t3_record.unlink()
@@ -513,15 +551,25 @@ class ShxShareCli(unittest.TestCase):
         self.assertEqual(r_big.returncode, 0, r_big.stderr)
         big_calls = self._t3_calls()
         self.assertGreater(len(big_calls), 15)
-        for c in big_calls:
+        body_chunks = []
+        for idx, c in enumerate(big_calls):
             self.assertLessEqual(_utf16_len(c["stdin"]), 120000)
             self.assertNotIn("[binary file omitted:", c["stdin"])
-        self.assertIn("Large transcript line 0123456789abcdef", big_calls[0]["stdin"])
+            _, part_body = c["stdin"].split("wait for the final part.\n\n", 1) if idx + 1 < len(big_calls) else c["stdin"].split("Do not summarize the page.\n\n", 1)
+            if idx + 1 == len(big_calls):
+                part_body = part_body.split("\n\nEnd of page:", 1)[0]
+            body_chunks.append(part_body)
+        self.assertEqual("".join(body_chunks), self.big_text_str)
 
         self.t3_record.unlink()
         r_bin = self._run("555555555555555555555555")
         self.assertEqual(r_bin.returncode, 0, r_bin.stderr)
         self.assertIn("[binary file omitted: archive.pdf (application/pdf, 8192 bytes)]", self._t3_calls()[0]["stdin"])
+
+        self.t3_record.unlink()
+        r_nul = self._run("999999999999999999999999")
+        self.assertEqual(r_nul.returncode, 0, r_nul.stderr)
+        self.assertIn("[binary file omitted: blob.dat (application/octet-stream, 16 bytes)]", self._t3_calls()[0]["stdin"])
 
     def test_seeded_t3_failure_logs_safe_error_and_exits_five(self) -> None:
         r = self._run("333333333333333333333333", extra_env={"FAKE_T3_FAIL": "1"})

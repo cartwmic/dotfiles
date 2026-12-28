@@ -36,6 +36,7 @@ pub struct ArtifactMeta {
     pub kind: str
     pub version: u64
     pub writer_thread: Option<str>
+    pub subfile: Option<str> = .None
 }
 
 priv struct TableState {
@@ -274,41 +275,65 @@ priv fn find_close_tag(lower_html: str, tag: str, from: u64) -> u64 {
     n
 }
 
-priv fn find_open_tag(lower_html: str, tag: str, from: u64) -> u64 {
-    let needle = "<$tag"
-    let n = lower_html.len()
+priv fn is_head_metadata_tag(tag: str) -> bool {
+    tag == "head" || tag == "title" || tag == "base" || tag == "link" ||
+        tag == "meta" || tag == "style" || tag == "script" || tag == "noscript" || tag == "template"
+}
+
+priv fn scan_head(lower_html: str, from: u64) -> (u64, u64) {
+    let bytes = std.bytes.of_str(lower_html)
+    let n = bytes.len()
     let pos = from
+    let scripts = 0u64
     while pos < n {
-        let found = lower_html.find_from(needle, pos) ?? return n
-        let after = found + needle.len()
-        if after < n {
-            let b = lower_html.byte(after)
-            if b == 62 || b == 47 || is_ascii_ws(b) {
-                return found
-            }
+        while pos < n && is_ascii_ws(bytes[pos]) { pos += 1 }
+        if pos >= n { break }
+        if bytes[pos] != 60 || !starts_tag(bytes.view_of(), pos) {
+            return (pos, scripts)
         }
-        pos = found + 1
+        if pos + 4 <= n && bytes[pos + 1] == 33 && bytes[pos + 2] == 45 && bytes[pos + 3] == 45 {
+            let end_c = lower_html.find_from("-->", pos + 4) ?? n
+            pos = if end_c < n { end_c + 3 } else { n }
+            continue
+        }
+        if pos + 2 <= n && (bytes[pos + 1] == 33 || bytes[pos + 1] == 63) {
+            let gt = find_tag_end(bytes.view_of(), pos + 2)
+            pos = if gt < n { gt + 1 } else { n }
+            continue
+        }
+        let gt = find_tag_end(bytes.view_of(), pos + 1)
+        if gt >= n { return (pos, scripts) }
+        let closing = pos + 1 < gt && bytes[pos + 1] == 47
+        let ns = if closing { pos + 2 } else { pos + 1 }
+        while ns < gt && is_ascii_ws(bytes[ns]) { ns += 1 }
+        let ne = ns
+        while ne < gt && is_tag_name_byte(bytes[ne]) { ne += 1 }
+        if ne == ns {
+            pos = gt + 1
+            continue
+        }
+        let tag = lower_html[ns..ne]
+        let self_closing = gt > ne && bytes[gt - 1] == 47
+        if closing {
+            if tag == "head" { return (gt + 1, scripts) }
+            pos = gt + 1
+            continue
+        }
+        if !is_head_metadata_tag(tag) {
+            return (pos, scripts)
+        }
+        if tag == "script" {
+            scripts += 1
+            pos = if self_closing { gt + 1 } else { find_close_tag(lower_html, "script", gt + 1) }
+            continue
+        }
+        if tag == "style" || tag == "title" || tag == "noscript" || tag == "template" {
+            pos = if self_closing { gt + 1 } else { find_close_tag(lower_html, tag, gt + 1) }
+            continue
+        }
+        pos = gt + 1
     }
-    n
-}
-
-priv fn find_head_end(lower_html: str, from: u64) -> u64 {
-    let close_head = find_close_tag(lower_html, "head", from)
-    let open_body = find_open_tag(lower_html, "body", from)
-    if open_body < close_head { open_body } else { close_head }
-}
-
-priv fn count_scripts_in(lower_html: str, start: u64, end: u64) -> u64 {
-    let count = 0u64
-    let pos = start
-    while pos < end {
-        let hit = find_open_tag(lower_html, "script", pos)
-        if hit >= end { break }
-        count += 1
-        let close = find_close_tag(lower_html, "script", hit + 7)
-        pos = if close > hit && close <= end { close } else { hit + 7 }
-    }
-    count
+    (pos, scripts)
 }
 
 priv fn find_tag_end(bytes: [u8], from: u64) -> u64 {
@@ -562,8 +587,8 @@ pub fn html_to_markdown(html: str) -> Extracted {
 
         if !closing && tag == "head" {
             if !self_closing {
-                let head_end = find_head_end(lower, i)
-                script_count += count_scripts_in(lower, i, head_end)
+                let (head_end, head_scripts) = scan_head(lower, i)
+                script_count += head_scripts
                 i = head_end
             }
             continue
@@ -643,7 +668,14 @@ pub fn html_to_markdown(html: str) -> Extracted {
                 link_buf.clear()
             } else if closing && in_link {
                 let text = collapse_inline_ws(link_buf.to_str() ?? "").trim().clone()
-                let href = link_href.trim().clone()
+                let raw_href = link_href.trim().clone()
+                let href = if std.text.ascii_lower_str(raw_href).starts_with("data:") {
+                    let clean = sanitize_media_src(raw_href)
+                    record_omission(mut omissions, mut omission_kinds, "data", "data link: $clean")
+                    clean
+                } else {
+                    raw_href
+                }
                 let rendered = if href.is_empty() || text == href {
                     text
                 } else if text.is_empty() {
@@ -817,38 +849,71 @@ pub fn html_to_markdown(html: str) -> Extracted {
     Extracted { markdown: rendered, omissions, omission_kinds }
 }
 
-priv fn scan_markdown_images(text: str, mut omissions: Vec<str>, mut kinds: Vec<str>) {
+priv fn sanitize_markdown_media(text: str, mut omissions: Vec<str>, mut kinds: Vec<str>) -> str {
     let bytes = std.bytes.of_str(text)
     let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
     let i = 0u64
-    while i + 4 < n {
-        if bytes[i] == 33 && bytes[i + 1] == 91 {
-            let rb = text.find_from("](", i + 2) ?? n
+    while i < n {
+        let is_img = i + 4 < n && bytes[i] == 33 && bytes[i + 1] == 91
+        let is_lnk = !is_img && i + 3 < n && bytes[i] == 91
+        if is_img || is_lnk {
+            let label_start = if is_img { i + 2 } else { i + 1 }
+            let rb = text.find_from("](", label_start) ?? n
             if rb < n {
                 let rp = text.find_from(")", rb + 2) ?? n
                 if rp < n {
-                    let alt = text[i + 2..rb].trim()
-                    let url = text[rb + 2..rp].trim()
-                    let (_, entry) = format_media_label("image", if alt.is_empty() { .None } else { .Some(alt.clone()) }, if url.is_empty() { .None } else { .Some(url.clone()) })
-                    record_omission(mut omissions, mut kinds, "image", entry)
-                    i = rp + 1
-                    continue
+                    let label = text[label_start..rb]
+                    let url = text[rb + 2..rp]
+                    let url_trim = url.trim()
+                    let is_data = std.text.ascii_lower_str(url_trim).starts_with("data:")
+                    if is_img {
+                        let alt_t = label.trim()
+                        let (_, entry) = format_media_label("image", if alt_t.is_empty() { .None } else { .Some(alt_t.clone()) }, if url_trim.is_empty() { .None } else { .Some(url_trim.clone()) })
+                        record_omission(mut omissions, mut kinds, "image", entry)
+                        if is_data {
+                            out.push_str("![$label](${sanitize_media_src(url_trim)})")
+                        } else {
+                            out.push_str(text[i..rp + 1])
+                        }
+                        i = rp + 1
+                        continue
+                    } else if is_data {
+                        let clean = sanitize_media_src(url_trim)
+                        record_omission(mut omissions, mut kinds, "data", "data link: $clean")
+                        out.push_str("[$label]($clean)")
+                        i = rp + 1
+                        continue
+                    }
                 }
             }
         }
+        out.push_byte(bytes[i])
         i += 1
     }
+    out.to_str() ?? text.clone()
 }
 
-pub fn is_text_mime(mime: str, name: str) -> bool {
+pub fn is_definitely_binary_mime(mime: str, name: str) -> bool {
     let m = std.text.ascii_lower_str(mime.trim())
-    if m.starts_with("text/") || m == "application/json" || m == "application/xml" || m == "application/javascript" || m == "application/x-yaml" {
+    if (m.starts_with("image/") && m != "image/svg+xml") || m.starts_with("audio/") || m.starts_with("video/") || m.starts_with("font/") {
+        return true
+    }
+    if m == "application/pdf" || m == "application/zip" || m == "application/gzip" || m == "application/x-gzip" ||
+        m == "application/x-tar" || m == "application/x-bzip2" || m == "application/x-xz" || m == "application/zstd" ||
+        m == "application/wasm" || m == "application/msword" || m.starts_with("application/vnd.openxmlformats-") ||
+        m.starts_with("application/vnd.ms-") {
         return true
     }
     let n = std.text.ascii_lower_str(name.trim())
-    n.ends_with(".md") || n.ends_with(".txt") || n.ends_with(".json") || n.ends_with(".yaml") || n.ends_with(".yml") ||
-        n.ends_with(".csv") || n.ends_with(".xml") || n.ends_with(".html") || n.ends_with(".htm") || n.ends_with(".svg") ||
-        n.ends_with(".py") || n.ends_with(".ts") || n.ends_with(".js") || n.ends_with(".rs") || n.ends_with(".blood")
+    n.ends_with(".pdf") || n.ends_with(".png") || n.ends_with(".jpg") || n.ends_with(".jpeg") || n.ends_with(".gif") ||
+        n.ends_with(".webp") || n.ends_with(".ico") || n.ends_with(".bmp") || n.ends_with(".zip") || n.ends_with(".gz") ||
+        n.ends_with(".tgz") || n.ends_with(".tar") || n.ends_with(".bz2") || n.ends_with(".xz") || n.ends_with(".7z") ||
+        n.ends_with(".mp3") || n.ends_with(".mp4") || n.ends_with(".mov") || n.ends_with(".webm") || n.ends_with(".wav") ||
+        n.ends_with(".flac") || n.ends_with(".ogg") || n.ends_with(".woff") || n.ends_with(".woff2") || n.ends_with(".ttf") ||
+        n.ends_with(".otf") || n.ends_with(".exe") || n.ends_with(".dll") || n.ends_with(".so") || n.ends_with(".dylib") ||
+        n.ends_with(".wasm") || n.ends_with(".sqlite") || n.ends_with(".db") || n.ends_with(".parquet") || n.ends_with(".dmg") ||
+        n.ends_with(".iso")
 }
 
 pub fn parse_file_meta(content: str) -> Option<FileMeta> {
@@ -878,8 +943,8 @@ pub fn extract_document(
     } else if k == "markdown" || k == "slides" {
         let oms: Vec<str> = []
         let kinds: Vec<str> = []
-        scan_markdown_images(content, mut oms, mut kinds)
-        Extracted { markdown: content.clone(), omissions: oms, omission_kinds: kinds }
+        let cleaned = sanitize_markdown_media(content, mut oms, mut kinds)
+        Extracted { markdown: cleaned, omissions: oms, omission_kinds: kinds }
     } else if k == "file" {
         let oms: Vec<str> = []
         let kinds: Vec<str> = []
@@ -981,16 +1046,37 @@ pub fn split_body(body: str, limit_units: u64) -> Vec<str> {
     parts
 }
 
+priv fn is_priority_omission(entry: str) -> bool {
+    entry.starts_with("script ") || entry.starts_with("hidden ") || entry.starts_with("binary ") ||
+        entry.ends_with("visual rendering omitted; source text included")
+}
+
 pub fn format_omissions(omissions: [str]) -> str {
     if omissions.is_empty() { return "none" }
-    let shown = if omissions.len() > 20 { 20u64 } else { omissions.len() }
-    let out = std.bytes.Bytes.new()
-    for i in 0u64..shown {
-        if i > 0 { out.push_str("; ") }
-        out.push_str(omissions[i])
+    let priority: Vec<str> = []
+    let inline_media: Vec<str> = []
+    for entry in omissions {
+        if is_priority_omission(entry) {
+            priority.push(entry.clone())
+        } else {
+            inline_media.push(entry.clone())
+        }
     }
-    if omissions.len() > 20 {
-        out.push_str("; ... (+${omissions.len() - 20} more; see inline notes)")
+    let out = std.bytes.Bytes.new()
+    let written = 0u64
+    for p in priority {
+        if written > 0 { out.push_str("; ") }
+        out.push_str(p)
+        written += 1
+    }
+    let shown = if inline_media.len() > 20 { 20u64 } else { inline_media.len() }
+    for i in 0u64..shown {
+        if written > 0 { out.push_str("; ") }
+        out.push_str(inline_media[i])
+        written += 1
+    }
+    if inline_media.len() > 20 {
+        out.push_str("; ... (+${inline_media.len() - 20} more; see inline notes)")
     }
     out.to_str() ?? "none"
 }
@@ -999,8 +1085,13 @@ pub fn format_print_output(meta: ArtifactMeta, base: str, extracted: Extracted) 
     let om = format_omissions(extracted.omissions.view_of())
     let out = std.bytes.Bytes.new()
     out.push_str("Title: ${meta.title}\n")
-    out.push_str("Page: ${meta.id} (version ${meta.version}, ${meta.kind})\n")
-    out.push_str("URL: $base/view/${meta.id}?version=${meta.version}\n")
+    if meta.subfile is .Some(sf) {
+        out.push_str("Page: ${meta.id} (version ${meta.version}, ${meta.kind}, file $sf)\n")
+        out.push_str("URL: $base/preview/${meta.id}/${meta.version}/$sf\n")
+    } else {
+        out.push_str("Page: ${meta.id} (version ${meta.version}, ${meta.kind})\n")
+        out.push_str("URL: $base/view/${meta.id}?version=${meta.version}\n")
+    }
     if meta.writer_thread is .Some(wt) && !wt.is_empty() {
         out.push_str("Writing chat: $wt\n")
     }
@@ -1015,7 +1106,11 @@ pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message
     let header = std.bytes.Bytes.new()
     header.push_str("Shared Shartifacts page for discussion.\n")
     header.push_str("Title: ${meta.title}\n")
-    header.push_str("Page: ${meta.id} (version ${meta.version}, ${meta.kind})\n")
+    if meta.subfile is .Some(sf) {
+        header.push_str("Page: ${meta.id} (version ${meta.version}, ${meta.kind}, file $sf)\n")
+    } else {
+        header.push_str("Page: ${meta.id} (version ${meta.version}, ${meta.kind})\n")
+    }
     if meta.writer_thread is .Some(wt) && !wt.is_empty() {
         header.push_str("Writing chat: $wt\n")
     }
@@ -1039,11 +1134,11 @@ pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message
         if idx == 0 {
             msg.push_str(header_str)
             msg.push_str("Part $part_num of $total.\n")
-            msg.push_str("Instructions: More parts follow. Reply only 'OK' and wait for the final part.\n\n")
+            msg.push_str("Instructions: More parts follow. Do not acknowledge or summarize yet; wait for the final part.\n\n")
             msg.push_str(chunks[idx])
         } else if !is_last {
             msg.push_str("Page: ${meta.id} (version ${meta.version}) — Part $part_num of $total.\n")
-            msg.push_str("Instructions: More parts follow. Reply only 'OK' and wait for the final part.\n\n")
+            msg.push_str("Instructions: More parts follow. Do not acknowledge or summarize yet; wait for the final part.\n\n")
             msg.push_str(chunks[idx])
         } else {
             msg.push_str("Page: ${meta.id} (version ${meta.version}) — Part $part_num of $total (final part).\n")

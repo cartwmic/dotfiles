@@ -37,13 +37,13 @@ priv fn resolve_default_base() -> str needs { std.sys.Env, std.sys.Fs } {
     load_default_base(resolve_data_home()) ?? ""
 }
 
-priv fn resolve_target(req: Request) -> (str, Option<u64>) needs { std.sys.Process } fails { Problem } {
+priv fn resolve_target(req: Request) -> (str, Option<u64>, Option<str>) needs { std.sys.Process } fails { Problem } {
     match req.page_ref {
-        .Id { id, version, .. } => (id.clone(), version)
+        .Id { id, version, subfile, .. } => (id.clone(), version, subfile.clone())
         .Title { query } => {
             let pages = list_pages(req.base)?
             match resolve_title(query, pages.view_of()) {
-                .Found { page } => (page.id, .None)
+                .Found { page } => (page.id, .None, .None)
                 .NotFound => fail Problem { msg: "no Shartifacts page matched title '$query'", code: 2, log_msg: "page title not found" }
                 .Ambiguous { matches } => {
                     let msg = std.bytes.Bytes.new()
@@ -59,12 +59,43 @@ priv fn resolve_target(req: Request) -> (str, Option<u64>) needs { std.sys.Proce
     }
 }
 
+priv fn subfile_kind(name: str) -> str {
+    let n = std.text.ascii_lower_str(name.trim())
+    if n.ends_with(".html") || n.ends_with(".htm") { return "html" }
+    if n.ends_with(".md") || n.ends_with(".markdown") { return "markdown" }
+    if n.ends_with(".svg") { return "svg" }
+    if n.ends_with(".mmd") || n.ends_with(".mermaid") { return "mermaid" }
+    "file"
+}
+
+priv fn select_subfile(loaded: LoadedArtifact, subfile: str) -> LoadedArtifact fails { Problem } {
+    for ef in loaded.extra_files {
+        if ef.name == subfile {
+            let sk = subfile_kind(subfile)
+            return LoadedArtifact {
+                meta: ArtifactMeta {
+                    id: loaded.meta.id.clone(),
+                    title: loaded.meta.title.clone(),
+                    kind: sk,
+                    version: loaded.meta.version,
+                    writer_thread: loaded.meta.writer_thread.clone(),
+                    subfile: .Some(subfile.clone()),
+                },
+                raw_bytes: ef.content.len(),
+                content: ef.content.clone(),
+                extra_files: [],
+            }
+        }
+    }
+    fail Problem { msg: "page ${loaded.meta.id} version ${loaded.meta.version} has no supporting file '$subfile'", code: 2, log_msg: "supporting file not found" }
+}
+
 priv fn maybe_fetch_file_text(base: str, kind: str, content: str) -> (Option<FileMeta>, Option<str>) needs { std.sys.Process } fails { Problem } {
     if std.text.ascii_lower_str(kind.trim()) != "file" {
         return (.None, .None)
     }
     let meta = parse_file_meta(content) ?? return (.None, .None)
-    if !is_text_mime(meta.mime_type, meta.name) {
+    if is_definitely_binary_mime(meta.mime_type, meta.name) {
         return (.Some(meta), .None)
     }
     let url = if meta.url.starts_with("http://") || meta.url.starts_with("https://") {
@@ -99,9 +130,13 @@ priv fn run_share(args: Vec<str>, mut record: LogRecord) -> str needs { std.sys.
     }
     let req = parse_request(args, default_base, default_project, default_seat, default_limit)?
     record.action = if req.print_only { "print" } else { "share" }
-    let (page_id, wanted_version) = resolve_target(req)?
+    let (page_id, wanted_version, wanted_subfile) = resolve_target(req)?
     record.page_id = .Some(page_id.clone())
-    let loaded = load_artifact(req.base, page_id, wanted_version)?
+    let raw_loaded = load_artifact(req.base, page_id, wanted_version)?
+    let loaded = match wanted_subfile {
+        .Some(sf) => select_subfile(raw_loaded, sf)?
+        .None => raw_loaded
+    }
     record.version = .Some(loaded.meta.version)
     record.kind = .Some(loaded.meta.kind.clone())
     record.raw_bytes = .Some(loaded.raw_bytes)

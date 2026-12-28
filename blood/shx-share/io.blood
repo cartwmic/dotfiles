@@ -74,8 +74,12 @@ pub fn get_maybe_utf8_text(url: str, label: str) -> Option<str> needs { std.sys.
     let status = std.text.from_utf8_slice(bytes.view_of()[n - 3..n]) ?? fail Problem { msg: "$label invalid HTTP status", log_msg: "file invalid status" }
     if status == "404" { fail Problem { msg: "$label not found (HTTP 404)", code: 2, log_msg: "file not found" } }
     if !status.starts_with("2") { fail Problem { msg: "$label answered HTTP $status", log_msg: "file http error" } }
+    let body = bytes.view_of()[0..n - 3]
+    for b in body {
+        if b == 0u8 { return .None }
+    }
     let decoded: Option<str> = try {
-        .Some(std.text.from_utf8_slice(bytes.view_of()[0..n - 3])?)
+        .Some(std.text.from_utf8_slice(body)?)
     } catch { std.Malformed { .. } => .None }
     decoded
 }
