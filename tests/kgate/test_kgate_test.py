@@ -482,7 +482,9 @@ class Command(unittest.TestCase):
         code, _, err = self.ask("tests/x y/test_a.py", FAKE_DIE="1")
         self.assertEqual((code, self.last(err)[:len(last)]), (69, last), err)
         self.assertNotRegex(err, r"(?m)^ran ")
-        self.assertNotIn("before", self.last(err), "the test can have finished: only its answer is missing")
+        warning = "The result is unknown. The job may have run in part. Check what it changed before starting it again."
+        self.assertEqual(self.last(err), last + warning)
+        self.assertIn(warning, self.records()[-1]["reason"])
         self.assertEqual((self.records()[-1]["skipped"], self.records()[-1]["reason"][:34]), (None, "lost the pod before CMD finished ("), "the record keeps the words other tools read")
         self.assertStopNoticed()
 
