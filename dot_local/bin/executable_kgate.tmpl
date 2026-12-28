@@ -2812,10 +2812,14 @@ LOST_WARNING = "The result is unknown. " + LOST_ADVICE
 
 def workflow_pool(command):
     """Only the complete standalone workflow suite can use this booking."""
-    if not command or command[0] not in ("python3", "python"):
+    if len(command) not in (3, 4) or command[0] not in ("python3", "python"):
         return False
-    return command[1:] in (["scripts/ci-par.py", "--folder", "tests/t3-workflows"],
-                           ["scripts/ci-par.py", "tests/t3-workflows"])
+    if not os.path.isfile(command[1]) or os.path.realpath(command[1]) != os.path.realpath("scripts/ci-par.py"):
+        return False
+    if len(command) == 4 and command[2] not in ("--folder", "--"):
+        return False
+    folder = command[-1].removeprefix("--folder=") if len(command) == 3 else command[-1]
+    return folder == "tests/t3-workflows" or (os.path.isdir(folder) and os.path.realpath(folder) == os.path.realpath("tests/t3-workflows"))
 
 
 WIDE_CPUS = 8

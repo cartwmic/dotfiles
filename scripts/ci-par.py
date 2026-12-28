@@ -791,6 +791,10 @@ def main():
         if pool_shard or len(args.folder) != 1 or args.suites or flagged_suites(args) or args.change_path or ":" in args.folder[0]:
             ap.error("--folder takes one whole suite without other selections")
         args.suites = args.folder
+    # Resolve the standalone selection before choosing groups or checking names.
+    if (not pool_shard and len(args.suites) == 1 and not flagged_suites(args)
+            and os.path.isdir(args.suites[0]) and os.path.realpath(args.suites[0]) == os.path.realpath(SHARD_DIR)):
+        args.suites[0] = SHARD_DIR
     if len(args.shards) > 1:
         ap.error(f"--shards takes one folder, not {len(args.shards)}: {' '.join(d for _, d in args.shards)}")
     flagged = flagged_suites(args)
