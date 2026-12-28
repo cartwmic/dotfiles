@@ -711,8 +711,8 @@ The `kgate` binary lands on both desktop profiles. The homelab host file (`~/.co
 
 ## Overnight Linux checks
 
-On the personal Linux desktop, `nightly-full-check.timer` tries at 00:15,
-00:25 and 00:35 Pacific every night, including Sundays. The service journal
+On the personal Linux desktop, `nightly-full-check.timer` tries at 02:25,
+02:35 and 02:45 Pacific every night, including Sundays. The service journal
 records a skipped slot as `not run` with the reason. A missed slot stays missed. A run still in progress
 occupies the next slot. Each run makes a clean local copy of the installed
 main branch and checks its commit against the local origin/main history.
@@ -725,7 +725,7 @@ regular job arrives. The worker uses Linux idle scheduling and keeps its
 working files in memory. The fan controller must be in manual mode with a
 fresh reading and a target between 1 and 40 percent. This is the controller's
 command, not a measurement of fan speed. The check never changes the fans.
-The worker has a separate deadline before 00:50 in case the desktop goes away.
+The worker has a separate deadline before 03:00 in case the desktop goes away.
 
 Read `journalctl --user -u nightly-full-check.service` for starts and skips.
 Private logs in `~/.local/state/nightly-full-check/` are kept for about two

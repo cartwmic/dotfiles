@@ -18,7 +18,7 @@ priv fn checked(program: str, args: Vec<str>) -> str needs { std.sys.Process } f
 }
 
 priv fn slot(clock: str) -> bool {
-    clock == "00:15" || clock == "00:25" || clock == "00:35"
+    clock == "02:25" || clock == "02:35" || clock == "02:45"
 }
 
 priv fn early_catch(line: str) -> bool {
@@ -50,7 +50,7 @@ priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
         return 0
     }
     let _ = checked("find", [state.clone(), "-maxdepth", "1", "-type", "f", "-name", "????-??-??-??:??.log", "-mtime", "+14", "-delete"])?
-    let deadline = checked("date", ["-d", "${now[0]} 00:50", "+%s"])?
+    let deadline = checked("date", ["-d", "${now[0]} 03:00", "+%s"])?
     let origin = checked("git", ["config", "--get-all", "remote.origin.url"])?
     if origin != "https://github.com/cartwmic/dotfiles.git" { fail Problem { what: "unexpected source repository" } }
     let head = checked("git", ["rev-parse", "--verify", "refs/heads/main^{commit}"])?
@@ -94,8 +94,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
 }
 
 test "only the three approved minutes" {
-    assert slot("00:15") && slot("00:25") && slot("00:35")
-    assert !slot("00:50") && !slot("00:16") && !slot("12:15")
+    assert slot("02:25") && slot("02:35") && slot("02:45")
+    assert !slot("03:00") && !slot("00:15") && !slot("12:15")
 }
 
 test "fourteen nights unless an early catch was confirmed" {

@@ -70,28 +70,28 @@ if [ "$OUTCOME" = busy ]; then echo backup >&2; exit 75; fi
 exit "$OUTCOME"''')
             exe(root / "plane-item", 'echo reported >>"$HOME/calls"')
             exe(root / "systemctl", 'echo "$@" >>"$HOME/calls"')
-            def run(day, slot="00:25", outcome="busy", expected=0):
+            def run(day, slot="02:35", outcome="busy", expected=0):
                 env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY=day, SLOT=slot, OUTCOME=outcome)
                 result = subprocess.run([binary], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 return result.stderr
-            run("2027-01-03", "00:45")
+            run("2027-01-03", "00:15")
             self.assertFalse((root / "calls").exists())
-            for slot in ("00:15", "00:25", "00:35"):
+            for slot in ("02:25", "02:35", "02:45"):
                 run("2027-01-03", slot, "0")
-            self.assertIn("not run: backup", run("2027-01-04", "00:15"))
-            run("2027-01-04", "00:25", "1", expected=1)
-            run("2027-01-04", "00:35", "0")
+            self.assertIn("not run: backup", run("2027-01-04", "02:25"))
+            run("2027-01-04", "02:35", "1", expected=1)
+            run("2027-01-04", "02:45", "0")
             state = root / ".local/state/nightly-full-check"
             self.assertEqual((state / "until").read_text(), "2027-01-17")
             (state / "confirmed").write_text("early catch: AGENT-N")
             run("2027-01-17")
             self.assertEqual((root / "calls").read_text().splitlines(),
-                             ["2027-01-03 00:15", "2027-01-03 00:25", "2027-01-03 00:35",
-                              "2027-01-04 00:15", "2027-01-04 00:25", "reported", "2027-01-04 00:35", "--user disable --now nightly-full-check.timer"])
+                             ["2027-01-03 02:25", "2027-01-03 02:35", "2027-01-03 02:45",
+                              "2027-01-04 02:25", "2027-01-04 02:35", "reported", "2027-01-04 02:45", "--user disable --now nightly-full-check.timer"])
             (state / "confirmed").write_text("early catch: AGENT-123")
             run("2027-01-17")
-            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-17 00:25")
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-17 02:35")
 
 
 class PinAndChangedTests(unittest.TestCase):
