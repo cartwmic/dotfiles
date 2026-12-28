@@ -105,11 +105,10 @@ pub fn parse_page_ref(raw: str) -> PageRef fails { Problem } {
         if segs.is_empty() {
             fail Problem { msg: "URL does not contain a page id", code: 2, log_msg: "invalid page URL" }
         }
-        let last = segs[segs.len() - 1]
-        if is_hex_id(last) {
-            return .Id { id: last.clone(), url_base: .Some(origin), version: query_ver, subfile: .None }
-        }
-        if segs.len() >= 3 && std.text.ascii_lower_str(segs[0]) == "preview" && is_hex_id(segs[1]) {
+        if std.text.ascii_lower_str(segs[0]) == "preview" && segs.len() >= 2 && is_hex_id(segs[1]) {
+            if segs.len() == 2 {
+                return .Id { id: segs[1].clone(), url_base: .Some(origin), version: query_ver, subfile: .None }
+            }
             let path_ver = parse_positive_version(segs[2])?
             if query_ver is .Some(qv) && qv != path_ver {
                 fail Problem { msg: "URL specifies conflicting versions in path and query", code: 2, log_msg: "conflicting version" }
@@ -122,6 +121,10 @@ pub fn parse_page_ref(raw: str) -> PageRef fails { Problem } {
                 .None
             }
             return .Id { id: segs[1].clone(), url_base: .Some(origin), version: .Some(path_ver), subfile }
+        }
+        let last = segs[segs.len() - 1]
+        if is_hex_id(last) {
+            return .Id { id: last.clone(), url_base: .Some(origin), version: query_ver, subfile: .None }
         }
         fail Problem { msg: "URL does not point to a 24-character page id", code: 2, log_msg: "invalid page URL" }
     }

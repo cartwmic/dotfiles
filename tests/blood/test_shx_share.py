@@ -196,6 +196,7 @@ class ShxShareCli(unittest.TestCase):
                             "files": {
                                 "appendix.html": "<!doctype html><html><head><title>App</title><h1>Appendix Only</h1><p>Specific appendix words.</p></html>",
                                 "config.json": "{\"url\": \"http://127.0.0.1:1/should-never-fetch\", \"setting\": 42}",
+                                "exports/333333333333333333333333": "Exported subfile with ID-shaped name",
                             },
                         },
                         {
@@ -324,6 +325,21 @@ class ShxShareCli(unittest.TestCase):
                             "size": 4,
                             "mime_type": "application/octet-stream",
                         }),
+                    }],
+                },
+                "bbbbbbbbbbbbbbbbbbbbbbbb": {
+                    "id": "bbbbbbbbbbbbbbbbbbbbbbbb",
+                    "source": None,
+                    "revisions": [{
+                        "version": 1,
+                        "title": "Markdown Ref Image Report",
+                        "kind": "markdown",
+                        "content": (
+                            "    ![Indented](data:image/png;base64,KEEPIND)\n\n"
+                            "``![Double](data:image/png;base64,KEEPDBL)``\n\n"
+                            "See ![Plot][chart].\n\n"
+                            f"[chart]: data:image/png;base64,{big_b64} \"Big Chart\"\n"
+                        ),
                     }],
                 },
                 "888888888888888888888888": {
@@ -478,6 +494,12 @@ class ShxShareCli(unittest.TestCase):
         self.assertEqual(r_cfg.returncode, 0, r_cfg.stderr)
         self.assertIn("should-never-fetch", r_cfg.stdout)
 
+        r_idsub = self._run("--print", f"{self.server.base}/preview/111111111111111111111111/1/exports/333333333333333333333333")
+        self.assertEqual(r_idsub.returncode, 0, r_idsub.stderr)
+        self.assertIn("Exported subfile with ID-shaped name", r_idsub.stdout)
+        self.assertNotIn("indented_first_line", r_idsub.stdout)
+        self.assertIn(f"URL: {self.server.base}/preview/111111111111111111111111/1/exports/333333333333333333333333", r_idsub.stdout)
+
         r_dl = self._run("--print", f"{self.server.base}/preview/444444444444444444444444/1/download")
         self.assertEqual(r_dl.returncode, 0, r_dl.stderr)
         self.assertIn(self.indented_txt, r_dl.stdout)
@@ -516,6 +538,17 @@ class ShxShareCli(unittest.TestCase):
         self.assertIn("1 script block omitted", msg)
         self.assertIn("After image.", msg)
         self.assertNotIn("A" * 100, msg)
+
+        self.t3_record.unlink()
+        r_mdref = self._run("bbbbbbbbbbbbbbbbbbbbbbbb")
+        self.assertEqual(r_mdref.returncode, 0, r_mdref.stderr)
+        self.assertIn("messages: 1", r_mdref.stdout)
+        md_msg = self._t3_calls()[0]["stdin"]
+        self.assertLess(_utf16_len(md_msg), 2000)
+        self.assertIn("    ![Indented](data:image/png;base64,KEEPIND)", md_msg)
+        self.assertIn("``![Double](data:image/png;base64,KEEPDBL)``", md_msg)
+        self.assertIn('[chart]: data:image/png "Big Chart"', md_msg)
+        self.assertNotIn("A" * 100, md_msg)
 
     def test_long_page_and_unicode_use_utf16_limit_and_partial_split_failure_logs_thread(self) -> None:
         r_cjk = self._run("888888888888888888888888")

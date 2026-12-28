@@ -7,8 +7,8 @@ test "parse_page_ref extracts ids, versions, and subfiles and refuses conflicts"
     let r2 = parse_page_ref("https://example.test/preview/0123456789abcdef01234567/3/")?
     assert match r2 { .Id { id, url_base: .Some(b), version: .Some(v), subfile: .None } => id == "0123456789abcdef01234567" && b == "https://example.test" && v == 3, _ => false }
 
-    let r3 = parse_page_ref("https://example.test/preview/0123456789abcdef01234567/4/appendix/costs.html")?
-    assert match r3 { .Id { id, version: .Some(v), subfile: .Some(sf), .. } => id == "0123456789abcdef01234567" && v == 4 && sf == "appendix/costs.html", _ => false }
+    let r3 = parse_page_ref("https://example.test/preview/0123456789abcdef01234567/4/exports/fedcba9876543210fedcba98")?
+    assert match r3 { .Id { id, version: .Some(v), subfile: .Some(sf), .. } => id == "0123456789abcdef01234567" && v == 4 && sf == "exports/fedcba9876543210fedcba98", _ => false }
 
     let r4 = parse_page_ref("0123456789abcdef01234567")?
     assert match r4 { .Id { id, url_base: .None, version: .None, subfile: .None } => id == "0123456789abcdef01234567", _ => false }
@@ -112,14 +112,20 @@ test "html_to_markdown separates adjacent links cleanly" {
 }
 
 test "extract_document preserves indentation, strips markdown data URLs outside code, and handles binary and companion files" {
-    let md_src = "    code_line()\n\n![Diagram](<data:image/png;base64,ZZZZ>) and [![Plot](/thumb.png)](data:image/png;base64,YYYY)\n\n```md\n![Keep](data:image/png;base64,KEEPME)\n```\n"
+    let md_src = "    ![Indented](data:image/png;base64,KEEPIND)\n\n``![DoubleTick](data:image/png;base64,KEEPDBL)`` and \\`![AfterEsc](data:image/png;base64,STRIPESC)\n\n![Diagram](<data:image/png;base64,ZZZZ> \"Cap\") and [![Plot](/thumb.png)](data:image/png;base64,YYYY) and ![RefPlot][chart]\n\n[chart]: data:image/png;base64,STRIPREF \"Chart Title\"\n\n````md\n```\n![KeepFence](data:image/png;base64,KEEPME)\n```\n````\n"
     let md = extract_document("markdown", md_src, [], .None, .None)
-    assert md.markdown.starts_with("    code_line()\n")
-    assert md.markdown.contains("![Diagram](data:image/png)")
+    assert md.markdown.starts_with("    ![Indented](data:image/png;base64,KEEPIND)\n")
+    assert md.markdown.contains("``![DoubleTick](data:image/png;base64,KEEPDBL)``")
+    assert md.markdown.contains("![AfterEsc](data:image/png)")
+    assert md.markdown.contains("![Diagram](data:image/png \"Cap\")")
     assert md.markdown.contains("[![Plot](/thumb.png)](data:image/png)")
-    assert md.markdown.contains("![Keep](data:image/png;base64,KEEPME)")
+    assert md.markdown.contains("[chart]: data:image/png \"Chart Title\"")
+    assert md.markdown.contains("![KeepFence](data:image/png;base64,KEEPME)")
     assert !md.markdown.contains("ZZZZ")
     assert !md.markdown.contains("YYYY")
+    assert !md.markdown.contains("STRIPESC")
+    assert !md.markdown.contains("STRIPREF")
+    assert md.omission_kinds.contains("image")
 
     let fm = FileMeta { url: "/media/a.bin", name: "archive.pdf", size: 4096, mime_type: "application/pdf" }
     let bin = extract_document("file", "", [], .Some(fm), .None)
