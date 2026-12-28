@@ -27,6 +27,7 @@ pub struct QueuedMessage {
     pub ts: str
     pub sender: str
     pub prompt: str
+    pub source_id: str = ""
 }
 
 @derive(std.Json)

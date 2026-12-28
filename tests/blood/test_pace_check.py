@@ -447,15 +447,64 @@ class PaceCheckCli(unittest.TestCase):
             extra_env={"T3CODE_THREAD_ID": "t-agy"},
         )
         self.assertEqual(card_agy.stdout, "{}")
+        # Antigravity reactive wakeup (background task / server restart) has last transcript step != USER_INPUT,
+        # even when that trailing line exceeds 512 KB (e.g. a screenshot or huge tool output): must pass cleanly.
+        transcript = self.dir / "agy-transcript.jsonl"
+        transcript.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Earlier prompt"}) + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "x" * 600_000}) + "\n",
+            encoding="utf-8",
+        )
+        reactive = self.run_cli(
+            "hook", "antigravity",
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "Earlier prompt", "transcriptPath": str(transcript)}),
+            extra_env={"T3CODE_THREAD_ID": "t-agy"},
+        )
+        self.assertEqual(reactive.stdout, "{}")
+        # Unreadable / missing transcriptPath fails open on Antigravity (never risks a loop).
+        missing_tr = self.run_cli(
+            "hook", "antigravity",
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "Earlier prompt", "transcriptPath": str(self.dir / "missing.jsonl")}),
+            extra_env={"T3CODE_THREAD_ID": "t-agy"},
+        )
+        self.assertEqual(missing_tr.stdout, "{}")
+        # Fresh user turn appends USER_INPUT before PreInvocation: held once; retrying the same step_index is deduplicated,
+        # while consecutive distinct steps with identical text ("continue", "continue") and ("stop", "continue") are all preserved.
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "continue"}) + "\n")
         held_agy = self.run_cli(
             "hook", "antigravity",
-            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "Regular follow-up"}),
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "continue", "transcriptPath": str(transcript)}),
             extra_env={"T3CODE_THREAD_ID": "t-agy"},
         )
         held_agy_json = json.loads(held_agy.stdout)
         self.assertEqual(held_agy_json["terminationBehavior"], "terminate")
         self.assertIsInstance(held_agy_json["injectSteps"][0]["errorMessage"], dict)
         self.assertTrue(held_agy_json["injectSteps"][0]["errorMessage"]["userMessage"])
+        held_dup = self.run_cli(
+            "hook", "antigravity",
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "continue", "transcriptPath": str(transcript)}),
+            extra_env={"T3CODE_THREAD_ID": "t-agy"},
+        )
+        self.assertEqual(json.loads(held_dup.stdout)["terminationBehavior"], "terminate")
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 3, "type": "USER_INPUT", "content": "continue"}) + "\n")
+        self.run_cli(
+            "hook", "antigravity",
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "continue", "transcriptPath": str(transcript)}),
+            extra_env={"T3CODE_THREAD_ID": "t-agy"},
+        )
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 4, "type": "USER_INPUT", "content": "stop"}) + "\n")
+        self.run_cli(
+            "hook", "antigravity",
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "stop", "transcriptPath": str(transcript)}),
+            extra_env={"T3CODE_THREAD_ID": "t-agy"},
+        )
+        q_after = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        agy_held = [h for h in q_after["held"] if h["thread"] == "t-agy"]
+        self.assertEqual(len(agy_held), 1)
+        self.assertEqual([m["prompt"] for m in agy_held[0]["messages"]], ["continue", "continue", "stop"])
 
     def test_off_reports_flush_failure_retries_on_tick_and_leaves_no_stale_tokens_on_reenable(self) -> None:
         self._add_thread("t-agy", "antigravity", "gemini-4-neon", "Agy lead")
