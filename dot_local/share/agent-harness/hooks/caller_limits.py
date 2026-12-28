@@ -297,15 +297,25 @@ def codex_thread_id(raw):
         db.close()
 
 
+def restart_message(db, thread_id):
+    """The first message since the thread last started again with an empty history (T3's `freshContext`), or '' when it never did."""
+    import json
+    row = db.execute("SELECT m.payload_json FROM orchestration_v2_projection_runs AS r JOIN orchestration_v2_projection_messages AS m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') "
+                     "WHERE r.thread_id = ? AND json_extract(r.payload_json, '$.freshContext') = 1 AND json_extract(r.payload_json, '$.startedAt') IS NOT NULL ORDER BY r.ordinal DESC LIMIT 1", (thread_id,)).fetchone()
+    return (json.loads(row[0]).get("text") or "") if row else ""
+
+
 def remind(thread_id):
-    """The top of the thread's first message, which names its seat and its files. Main's names no seat, so its thread id tells. '' for any other thread that names none."""
+    """The top of the message the thread's present history starts with, which names its seat and its files. When a restart names no seat, as the Coordinator's does not, the thread keeps the seat of its
+    very first message. Main's names no seat, so its thread id tells. '' for any other thread that names none."""
     seats = seat_reader()
     db = open_record()
     try:
-        brief = seats.Seats(db).thread(thread_id).brief
+        first = seats.Seats(db).thread(thread_id).brief
+        brief = restart_message(db, thread_id) or first
     finally:
         db.close()
-    name = seats.named_seat(brief)
+    name = seats.named_seat(brief) or seats.named_seat(first)
     if not name:
         if thread_id != load("land-evidence", os.path.join(HARNESS, "workflow_clients")).main_thread_id():
             return ""
