@@ -32,6 +32,7 @@ class TurnCreation:
     kind: str
     description: str
     source_id: str = ""
+    verified: bool = True
 
 
 @dataclass(frozen=True)

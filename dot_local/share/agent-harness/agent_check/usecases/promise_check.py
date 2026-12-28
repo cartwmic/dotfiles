@@ -168,7 +168,8 @@ def run_empty_promise_check(
             record("pass", confidence=flag.confidence)
             return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
 
-    creations = list(evidence.read_turn_creations(transcript_path))
+    observed = evidence.read_turn_creations(transcript_path)
+    creations = [c for c in observed if c.verified]
     if not evidence.can_verify_turn:
         mode = CheckMode.COUNT
     context = scrubbed_reply + ("\n" + pending.reply if pending else "")
@@ -217,7 +218,7 @@ def run_empty_promise_check(
 
     state.set_pending_promise(PendingPromise(
         session=session_key, reply=context[:MAX_PROMPT_REPLY_CHARS],
-        pre_refusal_keys=creation_keys(creations), request_id=action_id, choices=record_keys(records),
+        pre_refusal_keys=creation_keys(observed), request_id=action_id, choices=record_keys(records),
         board_keys={record_keys(_format_backings([], [r]))[0]: r.ref for r in lookup.open_refs if r.kind == "plane"},
         retries=int(bool(pending)), created_epoch=now_epoch(),
     ))

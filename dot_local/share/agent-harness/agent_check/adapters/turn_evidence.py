@@ -368,6 +368,7 @@ class LiveTurnEvidenceAdapter:
         repos.update(Path(ev.cwd) for ev in events if ev.cwd and ev.confirmed and not ev.failed)
         repos.add(Path(self._session_cwd or os.getcwd()))
         reported = set()
+        seen_board = set()
         for ev in events:
             if ev.kind != "command" or ev.failed or not ev.confirmed:
                 continue
@@ -376,12 +377,16 @@ class LiveTurnEvidenceAdapter:
                 if card:
                     yield TurnCreation("card", f"Card decision ({card.ref}): {card.title}", source_id=card.ref)
             for key in re.findall(r"(?m)^([A-Z][A-Z0-9]+-[1-9]\d*) added$", ev.output):
-                if self._board_added(key, since):
-                    timeout = self._lookup_timeout()
-                    if timeout:
-                        item, _ = self._lookup_plane(key, timeout)
-                        if item:
-                            yield TurnCreation("board-item", f"{key}: {item.title}", source_id=key)
+                if key in seen_board:
+                    continue
+                seen_board.add(key)
+                timeout = self._lookup_timeout()
+                item = None
+                if timeout and self._board_added(key, since):
+                    item, _ = self._lookup_plane(key, timeout)
+                # Remember the action even when its proof is temporarily unavailable.
+                yield TurnCreation("board-item", f"{key}: {item.title}" if item else "",
+                                   source_id=key, verified=item is not None)
             reported.update(re.findall(r"(?m)^\[.+? ([a-f0-9]{4,64})\] ", ev.output))
         if reported:
             for repo in repos:

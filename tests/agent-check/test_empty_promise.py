@@ -762,6 +762,24 @@ for line in sys.stdin:
                 self.assertEqual(retry.returncode, 2)
                 self.assertEqual(self._log_rows()[-1]["outcome"], "dodged-retry")
 
+    def test_recovered_board_receipt_is_not_new_work(self):
+        payload = {"session_id": "recovered", "last_assistant_message": "From now on batch alerts.",
+                   "completed_tools": [dict(name="bash", input={}, output="PROJ-999 added", startedAt="2026-12-26T13:00:00Z")]}
+        env = {"AGENT_CHECK_HARNESS": "pi", "PLANE_STUB_FAIL": "1"}
+        first = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra=env)
+        self.assertIn("No work confirmed", first.stderr)
+        request = first.stderr.split("agent-check confirm ")[1].split()[0]
+        self.assertEqual(self._run_cli("confirm", request, "PROJ-999", env_extra=env).returncode, 0)
+        self._write_script("plane-stub", """#!/bin/sh
+echo '{"group":"started","title":"Do not batch alerts"}'
+""")
+        payload["stop_hook_active"] = True
+        del env["PLANE_STUB_FAIL"]
+        retry = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra=env)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "let-through")
+        self.assertIn("not verified, board away", self._log_rows()[-1]["detail"])
+
     def test_changed_board_comment_is_not_a_second_creation(self):
         payload = {"session_id": "changed", "last_assistant_message": "From now on I will batch notifications.",
                    "completed_tools": [dict(name="bash", input={}, output="PROJ-999 added", startedAt="2026-12-26T13:00:00Z")]}
