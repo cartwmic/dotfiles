@@ -16,7 +16,7 @@ really answers. It ran against the live Open API on 2026-12-04 (22:03Z): GET /op
 404 when it is gone). Task fields used: id, projectId, title, content or desc, dueDate, status (0 open, 2 completed; -1 is read as an explicit cancellation if it ever
 appears), tags, createdTime and modifiedTime (when present).
 
-Inbox: `GET /open/v1/project/inbox/data` is tried first; if it fails, the optional 1Password field `inbox_project_id` is tried; if neither works the scope names
+Inbox: `GET /open/v1/project/inbox/data` is tried first; if it fails, the optional setting `PLANE_SYNC_TICKTICK_INBOX` is tried; if neither works the scope names
 `ticktick-inbox:unreachable` in `skipped` and the summary says Inbox tasks are not mirrored. Never silent.
 
 Completion vs vanish: an item that left the undone listing is looked up per project; completed -> Done, status -1 -> Cancelled, 404 everywhere -> stays open and is
@@ -33,7 +33,6 @@ from plane_sync_plane import Failure, op_read
 
 DEFAULT_BASE = "https://api.ticktick.com"
 TOKEN_REF = "op://developer/TickTick/access_token"
-INBOX_REF = "op://developer/TickTick/inbox_project_id"
 COMPLETED = (1, 2)
 CANCELLED = (-1,)
 TIMEOUT_SECONDS = 30
@@ -161,14 +160,11 @@ class TickTick:
     # -- scope ---------------------------------------------------------------------------------------------------------------------------------------------
 
     def inbox(self, skipped):
-        """The Inbox project id when reachable, else None (and the skip is named). Literal `inbox` first, then the owner-supplied field."""
+        """The Inbox project id when reachable, else None (and the skip is named). Literal `inbox` first, then the configured override."""
         candidates = ["inbox"]
-        try:
-            supplied = op_read(INBOX_REF) if "PLANE_SYNC_TICKTICK_INBOX" not in os.environ else os.environ["PLANE_SYNC_TICKTICK_INBOX"]
-            if supplied.strip() and supplied.strip() != "inbox":
-                candidates.append(supplied.strip())
-        except Failure:
-            pass
+        supplied = os.environ.get("PLANE_SYNC_TICKTICK_INBOX", "").strip()
+        if supplied and supplied != "inbox":
+            candidates.append(supplied)
         for candidate in candidates:
             try:
                 self.get("/open/v1/project/%s/data" % candidate)

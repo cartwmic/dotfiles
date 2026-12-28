@@ -279,6 +279,9 @@ const mistakes = Array.from({ length: 8 }, (_, i) => ({ what: `pattern ${i + 1}`
 answer({ 'read-homelab-steward': (o) => computerRead(o, { t3_runs: { 'seat-lead': { completed: 100, failed: 70 }, pi: { completed: 2, failed: 1 } } }, mistakes) });
 r = await run('homelab-steward: 71 failed runs.\nLook at its lead seat.\nMost are timeouts.');
 same([r.outcome, r.summary], ['flagged', `homelab-steward: 71 failed runs.\nLook at its lead seat.\n${ALL_READ}\nMost are timeouts.\nFailed T3 runs on the other computers: homelab-steward 71 of 173.`], 'failed runs');
+for (const rule of ['check the current state', 'when it ran', 'Never address the owner', 'may be on purpose', 'suggested fix'])
+  if (!r.brief.includes(rule)) fail(`missing daily report rule: ${rule}`);
+if (r.brief.includes('what it needs from the Coordinator')) fail('the daily report must not solicit action');
 if (!r.brief.includes('"failed":70') || !r.brief.includes('- pattern 6 (4 times; guard.jsonl) Fix: do this') || r.brief.includes('pattern 7')) fail(`the look-back gets the counts and six findings: ${r.brief}`);
 
 // a log that is not there is named, and is no finding; one that is there and cannot be read is
