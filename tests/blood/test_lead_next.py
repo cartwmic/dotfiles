@@ -355,7 +355,8 @@ esac""")
         started_over = start("--start", "--rank", "4", "--top")
         self.assertIn("Started new", started_over.stdout, started_over.stderr)
         marks = [json.loads(line) for line in marks_log.read_text().splitlines()]
-        self.assertEqual(marks[-1], ["mark", "new", "--rank", "4", "--top"])
+        self.assertEqual(marks[-2], ["mark", "item:JOB-1", "--rank", "4", "--top"])
+        self.assertEqual(marks[-1], ["mark", "new", "--rank", "4", "--top", "--clear-item", "JOB-1"])
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
         # An exhausted (100% used) account or one that cannot cover the job's estimated cost still waits at start.

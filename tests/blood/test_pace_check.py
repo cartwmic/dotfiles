@@ -443,11 +443,15 @@ class PaceCheckCli(unittest.TestCase):
         h_again = self.run_cli("hook", "antigravity", now="2026-12-28T06:12:00Z", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "work again"}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
         self.assertEqual(json.loads(h_again.stdout)["terminationBehavior"], "terminate")
 
-        # Simulate a crash after T3 accepted the release message but before queue pruning saved:
-        # retry must see the accepted marker in T3 and prune without sending a duplicate.
+        # Simulate a crash after T3 accepted the release message for msg 1 (in_flight_max_seq=1)
+        # while a newer follow-up (msg 2) was also held: retry must prune ONLY msg 1 and deliver msg 2.
+        h_extra = self.run_cli("hook", "antigravity", now="2026-12-28T06:12:10Z", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "unsent follow-up"}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
+        self.assertEqual(json.loads(h_extra.stdout)["terminationBehavior"], "terminate")
         q_crash = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        first_seq = q_crash["held"][0]["messages"][0]["seq"]
         q_crash["held"][0]["in_flight_until_ms"] = 0
         q_crash["held"][0]["in_flight_nonce"] = "99-accepted"
+        q_crash["held"][0]["in_flight_max_seq"] = first_seq
         (self.state_dir / "queue.json").write_text(json.dumps(q_crash), encoding="utf-8")
         t3_store.add(
             self.t3_home,
@@ -462,7 +466,30 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(off_dedup.returncode, 0, off_dedup.stderr)
         sends_after_dedup = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(sends_after_dedup), 1)
+        rem_q = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        self.assertEqual([m["prompt"] for m in rem_q["held"][0]["messages"]], ["unsent follow-up"])
+        # Next tick while off flushes the preserved unsent follow-up cleanly.
+        tick_rem = self.run_cli("tick", "--json", now="2026-12-28T06:14:00Z")
+        self.assertEqual(json.loads(tick_rem.stdout)["released"], ["t-agy"])
+        sends_final = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(sends_final), 2)
+        self.assertIn("unsent follow-up", sends_final[-1]["body"])
+        self.assertNotIn("work again", sends_final[-1]["body"])
         self.assertEqual(json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))["held"], [])
+
+        # Pre-launch pending item rank promotes on Turn 1 of a brand-new thread before spending allowance.
+        self.assertEqual(self.run_cli("on", now="2026-12-28T06:15:00Z").returncode, 0)
+        self._add_thread("t-new-item", "antigravity", "gemini-4-neon", "New item lead")
+        self.assertEqual(self.run_cli("mark", "item:JOB-99", "--rank", "7", now="2026-12-28T06:15:01Z").returncode, 0)
+        h_turn1 = self.run_cli(
+            "hook", "antigravity", now="2026-12-28T06:15:02Z",
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "Seat: Lead\nBoard item: JOB-99\nStart work"}),
+            extra_env={"T3CODE_THREAD_ID": "t-new-item"},
+        )
+        self.assertEqual(json.loads(h_turn1.stdout)["terminationBehavior"], "terminate")
+        ranks_after = json.loads((self.state_dir / "ranks.json").read_text(encoding="utf-8"))["entries"]
+        self.assertTrue(any(e["thread"] == "t-new-item" and e["rank"] == 7 for e in ranks_after))
+        self.assertFalse(any(e["thread"] == "item:JOB-99" for e in ranks_after))
 
     def test_corrupt_queue_fails_open_without_overwriting_and_wal_codex_lookup_works(self) -> None:
         self._add_thread("t-wal", "codex", "gpt-6.3-astra", "WAL lead")

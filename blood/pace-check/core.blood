@@ -38,6 +38,7 @@ pub struct HeldChat {
     pub held_since_ms: i64
     pub in_flight_until_ms: i64 = 0
     pub in_flight_nonce: str = ""
+    pub in_flight_max_seq: u64 = 0
     pub messages: Vec<QueuedMessage> = []
 }
 
@@ -46,6 +47,7 @@ pub struct ReleaseToken {
     pub thread: str
     pub nonce: str
     pub plan: str = ""
+    pub created_ms: i64 = 0
 }
 
 @derive(std.Json)
@@ -422,6 +424,24 @@ pub fn decide_turn(
     }
 }
 
+pub fn extract_board_item(prompt: str) -> str {
+    for line in prompt.lines() {
+        let t = line.trim()
+        if t.starts_with("Board item:") {
+            let rest = t[11u64..t.len()].trim()
+            let end: u64 = 0
+            while end < rest.len() {
+                let b = rest.byte(end)
+                let ok = (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+                if !ok { break }
+                end += 1u64
+            }
+            if end > 0u64 { return rest[0u64..end].clone() }
+        }
+    }
+    ""
+}
+
 pub fn pick_next_release(
     queue: HoldQueue,
     ranks: [RankEntry],
@@ -431,13 +451,23 @@ pub fn pick_next_release(
     let to_release: Vec<str> = []
     for p in paces {
         if p.over_pace { continue }
-        // Do not release a lower-ranked chat while an earlier release on this plan has not started yet.
+        // Do not release a lower-ranked chat while an active release on this plan has not started yet.
+        // Ignore tokens older than 10 minutes (orphaned) or belonging to a chat still in queue.held
+        // whose in-flight reservation expired (interrupted sender needing retry).
         let plan_has_pending_release = false
         for tok in queue.releases {
-            if tok.plan == p.plan {
-                plan_has_pending_release = true
-                break
+            if tok.plan != p.plan { continue }
+            if tok.created_ms > 0 && (now_ms - tok.created_ms) >= 600_000 { continue }
+            let crashed_held = false
+            for h in queue.held {
+                if h.thread == tok.thread && h.in_flight_until_ms <= now_ms {
+                    crashed_held = true
+                    break
+                }
             }
+            if crashed_held { continue }
+            plan_has_pending_release = true
+            break
         }
         if plan_has_pending_release { continue }
         // Pick the highest-ranked held chat on this plan first; if it has not yet reached

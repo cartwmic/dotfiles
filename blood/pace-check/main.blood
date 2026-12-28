@@ -635,13 +635,14 @@ priv fn has_pending_token(xs: [ReleaseToken], thread_id: str) -> bool {
     false
 }
 
-priv fn set_in_flight(xs: Vec<HeldChat>, thread_id: str, until_ms: i64, nonce: str) -> Vec<HeldChat> {
+priv fn set_in_flight(xs: Vec<HeldChat>, thread_id: str, until_ms: i64, nonce: str, max_seq: u64) -> Vec<HeldChat> {
     let out: Vec<HeldChat> = []
     for h in xs {
         if h.thread == thread_id {
             let c = h.clone()
             c.in_flight_until_ms = until_ms
             c.in_flight_nonce = nonce.clone()
+            c.in_flight_max_seq = max_seq
             out.push(c)
         } else {
             out.push(h.clone())
@@ -650,11 +651,28 @@ priv fn set_in_flight(xs: Vec<HeldChat>, thread_id: str, until_ms: i64, nonce: s
     out
 }
 
-priv fn t3_has_message_containing(paths: Paths, thread_id: str, needle: str) -> bool needs { std.sys.Fs, sqlite.SqlShim } {
-    if thread_id.is_empty() || needle.is_empty() || !file_exists(paths.t3_db) { return false }
+priv fn clear_in_flight_timer(xs: Vec<HeldChat>, thread_id: str) -> Vec<HeldChat> {
+    // Clear only the in-flight expiry so a retry can run, while preserving in_flight_nonce and
+    // in_flight_max_seq to detect if T3 accepted the previous send before a timeout or crash.
+    let out: Vec<HeldChat> = []
+    for h in xs {
+        if h.thread == thread_id {
+            let c = h.clone()
+            c.in_flight_until_ms = 0
+            out.push(c)
+        } else {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+priv fn t3_has_message_containing(paths: Paths, thread_id: str, needle: str) -> Result<bool, str> needs { std.sys.Fs, sqlite.SqlShim } {
+    if thread_id.is_empty() || needle.is_empty() { return .Ok(false) }
+    if !file_exists(paths.t3_db) { return .Err("t3 db missing") }
     let sql = "SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND role = 'user' AND json_valid(payload_json) AND instr(COALESCE(json_extract(payload_json, '$.text'), ''), ?2) > 0 LIMIT 1"
-    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return false }
-    !rows.is_empty()
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { detail } => return .Err(detail) }
+    .Ok(!rows.is_empty())
 }
 
 priv fn prune_sent_messages(xs: Vec<HeldChat>, thread_id: str, max_sent_seq: u64) -> Vec<HeldChat> {
@@ -678,6 +696,7 @@ priv fn prune_sent_messages(xs: Vec<HeldChat>, thread_id: str, max_sent_seq: u64
                     held_since_ms: first_ms,
                     in_flight_until_ms: 0,
                     in_flight_nonce: "",
+                    in_flight_max_seq: 0,
                     messages: remaining,
                 })
             }
@@ -758,12 +777,26 @@ priv fn release_one_chat(
                         for m in chat.messages {
                             if m.seq > max_sent_seq { max_sent_seq = m.seq }
                         }
-                        // If a prior attempt was accepted by T3 before queue pruning completed, prune now without re-sending.
-                        if !chat.in_flight_nonce.is_empty() && t3_has_message_containing(paths, thread_id, release_marker(chat.in_flight_nonce)) {
-                            q.held = prune_sent_messages(q.held, thread_id, max_sent_seq)
-                            let pruned = write_json_atomic(paths.queue_file, q)
-                            std.sys.Fs.Lock.release(move lk)
-                            return if pruned { (true, "") } else { (false, "failed to prune already-accepted release from queue.json") }
+                        // If a prior attempt was accepted by T3 before queue pruning completed, prune only
+                        // up to chat.in_flight_max_seq (preserving any newer follow-ups) without re-sending.
+                        if !chat.in_flight_nonce.is_empty() {
+                            match t3_has_message_containing(paths, thread_id, release_marker(chat.in_flight_nonce)) {
+                                .Err(db_err) => {
+                                    std.sys.Fs.Lock.release(move lk)
+                                    return (false, "could not verify prior release acceptance in T3: $db_err")
+                                }
+                                .Ok(true) => {
+                                    let prune_seq = if chat.in_flight_max_seq > 0u64 { chat.in_flight_max_seq } else { max_sent_seq }
+                                    q.held = prune_sent_messages(q.held, thread_id, prune_seq)
+                                    let pruned = write_json_atomic(paths.queue_file, q)
+                                    std.sys.Fs.Lock.release(move lk)
+                                    return if pruned { (true, "") } else { (false, "failed to prune already-accepted release from queue.json") }
+                                }
+                                .Ok(false) => {
+                                    // Prior attempt never reached T3; clean up its orphaned release token before retrying.
+                                    q.releases = remove_token(q.releases, chat.in_flight_nonce)
+                                }
+                            }
                         }
                     }
                     .None => {}
@@ -772,10 +805,10 @@ priv fn release_one_chat(
                 q.next_seq += 1u64
                 nonce = "$seq-$now_ms"
                 if held_opt.is_some() {
-                    q.held = set_in_flight(q.held, thread_id, now_ms + 60_000, nonce)
+                    q.held = set_in_flight(q.held, thread_id, now_ms + 60_000, nonce, max_sent_seq)
                 }
                 if use_token {
-                    q.releases.push(ReleaseToken { thread: thread_id.clone(), nonce: nonce.clone(), plan: plan_name.clone() })
+                    q.releases.push(ReleaseToken { thread: thread_id.clone(), nonce: nonce.clone(), plan: plan_name.clone(), created_ms: now_ms })
                 }
                 let wrote = write_json_atomic(paths.queue_file, q)
                 std.sys.Fs.Lock.release(move lk)
@@ -808,10 +841,9 @@ priv fn release_one_chat(
                 if ok {
                     q2.held = prune_sent_messages(q2.held, thread_id, max_sent_seq)
                 } else {
-                    q2.held = set_in_flight(q2.held, thread_id, 0, "")
-                    if use_token && !nonce.is_empty() {
-                        q2.releases = remove_token(q2.releases, nonce)
-                    }
+                    // Keep in_flight_nonce + in_flight_max_seq so the next retry checks T3 before resending
+                    // in case t3 thread send timed out after T3 already accepted the message.
+                    q2.held = clear_in_flight_timer(q2.held, thread_id)
                 }
                 if write_json_atomic(paths.queue_file, q2) {
                     post_ok = true
@@ -952,6 +984,28 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         return 0
     }
     let ranks = read_ranks(paths)
+    // Promote a pre-launch pending item rank (written before t3 thread start) on turn 1 so a newly launched
+    // lead or player is already ranked before spending any allowance.
+    if find_rank(ranks.entries.view_of(), thread_id).is_none() {
+        let bitem = extract_board_item(prompt)
+        if !bitem.is_empty() {
+            let pkey = "item:$bitem"
+            if find_rank(ranks.entries.view_of(), pkey) is .Some(pe) {
+                let next_entries: Vec<RankEntry> = []
+                for e in ranks.entries {
+                    if e.thread != pkey && e.thread != thread_id { next_entries.push(e.clone()) }
+                }
+                next_entries.push(RankEntry { thread: thread_id.clone(), rank: pe.rank, top: pe.top, since: pe.since.clone() })
+                next_entries.sort_by { a, b =>
+                    if a.rank < b.rank { std.Ordering.Less }
+                    else if a.rank > b.rank { std.Ordering.Greater }
+                    else { std.text.cmp(a.thread, b.thread) }
+                }
+                ranks.entries = next_entries
+                let _ = write_json_atomic(paths.ranks_file, ranks)
+            }
+        }
+    }
     let turns = query_turns(paths, now_ms)
     let paces = compute_all_paces(paths, turns.view_of(), now_ms)
     let pace = find_pace(paces.view_of(), plan)
@@ -1060,6 +1114,7 @@ priv fn cmd_mark(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     let thread_id = args[1].clone()
     let rank_opt: Option<u64> = .None
     let top = false
+    let clear_item = ""
     let i: u64 = 2
     while i < args.len() {
         let a = args[i]
@@ -1068,6 +1123,9 @@ priv fn cmd_mark(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
             rank_opt = try { .Some(std.num.parse_u64(args[i])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
         } else if a == "--top" {
             top = true
+        } else if a == "--clear-item" && i + 1u64 < args.len() {
+            i += 1u64
+            clear_item = args[i].clone()
         } else {
             std.sys.Stdio.eprintln("pace-check mark: unknown argument $a")
             return 2
@@ -1084,9 +1142,10 @@ priv fn cmd_mark(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
         return 1
     }
     let store = read_ranks(paths)
+    let clear_key = if !clear_item.is_empty() { "item:$clear_item" } else { "" }
     let next: Vec<RankEntry> = []
     for e in store.entries {
-        if e.thread != thread_id { next.push(e.clone()) }
+        if e.thread != thread_id && (clear_key.is_empty() || e.thread != clear_key) { next.push(e.clone()) }
     }
     next.push(RankEntry { thread: thread_id.clone(), rank, top, since: utc.clone() })
     next.sort_by { a, b =>

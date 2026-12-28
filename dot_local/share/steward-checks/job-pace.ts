@@ -169,18 +169,37 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   const shortRoom = short ? a.sessionLeft! * (weekPoints ? weekPoints / sessionPoints : initial) : Infinity;
   const observed = (at - Date.parse(samples[0]?.at ?? "")) / HOUR;
   const standing = observed > 0 ? entries.reduce((n, j) => n + (j.turn.standing ? j.points : 0), 0) / observed : 0;
-  // Match pace-check's 2-hour short window from actual meter history so an older slow job
-  // cannot dilute a recent 2-hour burst when checking reviewer sustainability.
+  // Match pace-check's 2-hour short window and 24-hour points/agent-hour ratio so neither an older
+  // slow job nor a recent low-meter interval dilutes the 2h turn-check burn rate.
   let historyRate2h = 0;
+  let paceCheckRate2h = 0;
   const winStart = now - 2 * HOUR;
+  const dayStart = now - 24 * HOUR;
   const currentSamples = samples.filter((s) => sameReset(s.resetsAt, a.resetsAt) && s.usedPercent != null);
   let baseSample: (typeof currentSamples)[number] | undefined;
   let lastSample: (typeof currentSamples)[number] | undefined;
-  for (const s of currentSamples) {
+  let pts24h = 0;
+  for (let i = 0; i < currentSamples.length; i++) {
+    const s = currentSamples[i]!;
     const t = Date.parse(s.at);
     if (t > now) continue;
     lastSample = s;
     if (t <= winStart) baseSample = s;
+    if (i > 0) {
+      const prev = currentSamples[i - 1]!;
+      const prevT = Date.parse(prev.at);
+      const d = (s.usedPercent ?? 0) - (prev.usedPercent ?? 0);
+      if (d > 0 && t > dayStart && prevT <= now) {
+        const span = Math.max(1, t - prevT);
+        const ov = Math.max(0, Math.min(t, now) - Math.max(prevT, dayStart));
+        pts24h += (d * ov) / span;
+      }
+    }
+  }
+  const hours24h = turns.reduce((sum, t) => sum + overlap(t, dayStart, now), 0) / HOUR;
+  const hours2h = turns.reduce((sum, t) => sum + overlap(t, winStart, now), 0) / HOUR;
+  if (pts24h > 0 && hours24h > 0 && hours2h > 0) {
+    paceCheckRate2h = (hours2h / 2) * (pts24h / hours24h);
   }
   if (!baseSample && currentSamples.length) {
     baseSample = currentSamples.find((s) => Date.parse(s.at) >= winStart && Date.parse(s.at) <= now);
@@ -217,8 +236,8 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     turns,
     at,
     rate,
-    // Align with pace-check's 2-hour short window so a burst in the first half hour of a 2h window marks the plan unsustainable even after 90m idle.
-    measuredRate: Math.max(a.perHour ?? a.range?.perHour ?? 0, (turns.reduce((sum, t) => sum + overlap(t, now - 2 * HOUR, now), 0) * price) / 2, historyRate2h),
+    // Align with pace-check's 2-hour short window and 24-hour points/agent-hour ratio.
+    measuredRate: Math.max(a.perHour ?? a.range?.perHour ?? 0, (turns.reduce((sum, t) => sum + overlap(t, now - 2 * HOUR, now), 0) * price) / 2, historyRate2h, paceCheckRate2h),
     get recent() {
       return recentRate();
     },

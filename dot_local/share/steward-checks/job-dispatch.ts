@@ -369,6 +369,10 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           (kind === "lead" && next.hard ? " (hard-build)" : "") +
           "\n" +
           body;
+        // Save pending item rank BEFORE starting the thread so turn 1 is already ranked and
+        // a rank-save failure stops before launching any worker (nothing running is ever cut).
+        const preMark = await runCommandResult(paceBin, ["mark", `item:${item}`, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
+        if (preMark.code) throw Error(`Failed to record pre-launch rank for ${item}: pace-check mark failed (exit ${preMark.code}): ${preMark.stderr.trim()}`);
         // Save before sending. A lost reply must not cause a duplicate start.
         const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
         state.starts.push(start);
@@ -399,14 +403,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         let rankWarning: string | undefined;
-        const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : [])];
+        const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : []), "--clear-item", item!];
         const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
-        if (marked.code) {
-          rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
-          await runCommandResult(t3Bin(), ["thread", "interrupt", start.id], { timeout: 10000 }).catch(() => {});
-        }
+        if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost, reviewPlan: plans.get(chosen), rank, top, ...(rankWarning ? { rankWarning } : {}) });
-        if (rankWarning) throw Error(`Started ${start.id} (interrupt requested) but failed to record rank: ${rankWarning}`);
+        if (rankWarning) throw Error(`Started ${start.id} (pre-launch rank saved for ${item}) but failed to bind thread rank: ${rankWarning}`);
         return "Started " + start.id;
       }
       return "Recorded job costs";
