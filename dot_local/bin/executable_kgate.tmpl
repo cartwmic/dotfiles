@@ -1912,7 +1912,7 @@ def nightly_command(argv, cwd, env, as_user, emit):
     with tempfile.NamedTemporaryFile(mode="r", encoding="utf8", errors="replace") as journal:
         if "user" in as_user:
             os.fchown(journal.fileno(), as_user["user"], as_user["group"])
-        env = dict(env, CI_NIGHTLY_EVENTS=journal.name)
+        env = dict(env, CI_NIGHTLY_EVENTS=journal.name, CI_NIGHTLY_ROOT=os.path.realpath(cwd))
         expired = False
         with subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, **as_user) as proc:
             try:

@@ -7758,6 +7758,22 @@ for case in ('test_failure', 'test_a', 'test_b'):
                                                ["test_wait.T.test_failure", "test_failure (test_wait.py:5)"],
                                                ["timing.T.test_timer", "running test_timer"]])
 
+    @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
+    def test_nightly_preserves_a_failure_and_a_hang_with_the_same_test_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for suite, body in (("first", "self.fail('failed')"), ("second", "signal.pause()")):
+                folder = Path(tmp) / suite
+                folder.mkdir()
+                (folder / "test_retired.py").write_text(
+                    "import signal, unittest\nclass T(unittest.TestCase):\n    def test_stop(self): " + body + "\n")
+            lines = []
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 20))
+            cmd = [sys.executable, str(ROOT / "scripts/ci-par-suites.py"), "2", "first", "second"]
+            self.assertEqual(K.nightly_command(cmd, tmp, env, {"stdout": subprocess.DEVNULL}, lines.append), 124)
+            cases = dict(json.loads(line.removeprefix("nightly case: ")) for line in lines if line.startswith("nightly case: "))
+            self.assertEqual(cases, {"first / test_retired.T.test_stop": "test_stop (test_retired.py:3)",
+                                     "second / test_retired.T.test_stop": "running test_stop"})
+
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("node"), "Linux Node runner")
     def test_nightly_keeps_the_failed_callback_and_the_blocked_one(self):
         with tempfile.TemporaryDirectory() as tmp:

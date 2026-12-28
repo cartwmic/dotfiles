@@ -207,20 +207,23 @@ class PlaneItemTests(unittest.TestCase):
         parse = runpy.run_path(str(SCRIPT))["nightly_failures"]
         lines = ['nightly case: ["test_a.T.test_busy", "running test_busy"]\n', "kgate: interrupted (SIGTERM)\n"]
         self.assertEqual(list(parse(lines)), ["test_a.T.test_busy"])
-        self.assertCountEqual(list(parse(lines + ["FAIL tests/b (exit 1, 4s)", "FAIL: test_bad (test_b.T.test_bad)"])),
-                         ["test_a.T.test_busy", "test_b.T.test_bad"])
+        self.assertEqual(parse(["FAIL setup (exit 1, 4s)"]), {"setup": "suite failed"})
 
     def test_nightly_failure_repeats_on_the_same_item(self):
         log = Path(self.tmp.name) / "run.log"
-        log.write_text("FAIL tests/workflows (exit 1, 20s)\nERROR: test_stop (test_land.Land.test_stop)\n"
-                       "subprocess.TimeoutExpired: Command 'land: waiting for full-ci' timed out after 300 seconds\n")
+        prefix = "workflows / test_land.Land.test_stop_" + "x" * 184
+        names = [prefix + suffix for suffix in ("a", "b")]
+        log.write_text("FAIL tests/workflows (exit 1, 20s)\nERROR: test_stop (test_land.Land.test_stop)\n" +
+                       "".join("nightly case: " + json.dumps([name, "land: waiting for full-ci"]) + "\n" for name in names))
         for revision in ("a", "b"):
             result = self.run_script("nightly", "WORK", "--log", str(log), "--revision", revision * 40)
             self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(self.state["items"]), 6)
-        self.assertIn("test_land.Land.test_stop", self.state["items"][-1]["name"])
-        self.assertIn("waiting for full-ci", self.state["items"][-1]["description_html"])
-        self.assertIn("b" * 40, self.state["comments"]["item-6"][0]["comment_html"])
+        self.assertEqual(len(self.state["items"]), 7)
+        for index, name in enumerate(names, 6):
+            item = self.state["items"][index - 1]
+            self.assertEqual(item["name"], "Nightly Linux failure in " + name)
+            self.assertIn("waiting for full-ci", item["description_html"])
+            self.assertIn("b" * 40, self.state["comments"][f"item-{index}"][0]["comment_html"])
 
     def test_one_direct_read_and_legacy_fallback(self):
         self.assertEqual(self.run_script("exists", "work-5").returncode, 0)

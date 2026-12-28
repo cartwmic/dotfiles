@@ -728,7 +728,8 @@ The worker has a separate deadline before 00:50 in case the desktop goes away.
 
 Read `journalctl --user -u nightly-full-check.service` for starts and skips.
 Private logs in `~/.local/state/nightly-full-check/` are kept for about two
-weeks. Failures add a board entry per test and later occurrences add comments.
+weeks. Python workers include the suite directory in the test name. The board
+uses the full recorded name for each entry. Later occurrences add comments.
 If no test name reached the log, the entry identifies the suite or the Linux
 check. Python, Node and Bun workers record individual tests as they run. At
 the deadline the worker stops the group and reads those records, including

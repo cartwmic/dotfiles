@@ -13,10 +13,19 @@ def recording(base):
     if not path:
         return base
 
+    root = os.environ.get("CI_NIGHTLY_ROOT", os.getcwd())
+
+    def case_name(test):
+        source = getattr(sys.modules.get(type(test).__module__), "__file__", None)
+        if not source:
+            return test.id()
+        suite = os.path.relpath(os.path.dirname(os.path.realpath(source)), root)
+        return test.id() if suite == "." or suite.startswith("../") else f"{suite} / {test.id()}"
+
     class Result(base):
         def record(self, test, step):
             with open(path, "a", encoding="utf8") as stream:
-                stream.write(json.dumps([os.getpid(), test.id(), step]) + "\n")
+                stream.write(json.dumps([os.getpid(), case_name(test), step]) + "\n")
 
         def startTest(self, test):
             self.record(test, "running " + test.id().split(".")[-1])
