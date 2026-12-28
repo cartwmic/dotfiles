@@ -13,8 +13,8 @@ Subcommands:
   stamps                  Print each command’s source hash and name for the launcher.
   check                   Ensure pinned blood (cached), require clang 16+, check/test/build
                           tests/blood/smoke and every blood/*/ package, and run the smoke binary.
-  package OUT_DIR TAG     Build all blood/*/ entry packages (with -Wl,-z,nopack-relative-relocs via
-                          BLOOD_CC on Linux), verify --help and (on Linux) glibc <= 2.34 with no
+  package OUT_DIR TAG     Build all entry packages (BLOOD_NO_RELR=1 on Linux, x86-64-v2 on Linux
+                          amd64), verify --help and (on Linux) glibc <= 2.34 with no
                           RELR, write tarballs + pin rows.
 """
 from __future__ import annotations
@@ -27,7 +27,6 @@ import json
 import os
 import platform
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -867,25 +866,12 @@ def cmd_package(out_dir: Path, tag: str, source_dir: Path = REPO) -> int:
     with tempfile.TemporaryDirectory(prefix="blood-pkg-") as scratch:
         scratch_dir = Path(scratch)
         build_env = dict(os.environ)
+        if plat == "linux-amd64":
+            # The release runner may support instructions absent on older workers.
+            build_env["BLOOD_CPU"] = "x86-64-v2"
         if platform.system() == "Linux":
-            cc_real = os.environ.get("BLOOD_CC") or shutil.which("clang")
-            if not cc_real:
-                print("[blood] ERROR: clang not found for BLOOD_CC wrapper", file=sys.stderr)
-                return 1
-            cc_wrap = scratch_dir / "clang-norelr.sh"
-            quoted_cc = shlex.quote(cc_real)
-            cc_wrap.write_text(
-                "#!/bin/sh\n"
-                'for a in "$@"; do\n'
-                '  case "$a" in\n'
-                f'    -c|-S|-E|--version|-v) exec {quoted_cc} "$@" ;;\n'
-                "  esac\n"
-                "done\n"
-                f'exec {quoted_cc} "$@" -Wl,-z,nopack-relative-relocs\n',
-                encoding="utf-8",
-            )
-            cc_wrap.chmod(0o755)
-            build_env["BLOOD_CC"] = str(cc_wrap)
+            # Blood can invoke the linker directly, bypassing a clang wrapper.
+            build_env["BLOOD_NO_RELR"] = "1"
         for idx, pkg in enumerate(pkgs):
             name = pkg.name
             src12 = expected[name][:12]
@@ -967,7 +953,8 @@ def cmd_check() -> int:
     print(f"[blood] C compiler: {cc_detail} (clang {major})")
 
     smoke_dir = REPO / "tests/blood/smoke"
-    pkg_dirs = [smoke_dir, *find_packages(REPO)]
+    workspace = REPO / "blood"
+    pkg_dirs = [smoke_dir, workspace, *find_packages(REPO)]
     checked: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="blood-check-") as scratch:
@@ -977,16 +964,19 @@ def cmd_check() -> int:
             db = scratch_dir / f"db-{idx}"
             db.mkdir()
             print(f"[blood] checking {rel}")
-            if not fetch_locked_deps(blood_bin, pkg):
+            # Blood checks and tests the whole workspace even from a member.
+            # Fetch and test once, then still link every command separately.
+            check_scope = pkg in (smoke_dir, workspace)
+            if check_scope and not fetch_locked_deps(blood_bin, pkg):
                 msg = f"blood pkg fetch failed in {rel}"
                 log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
                 return 1
-            for verb in ("check", "test"):
+            for verb in (("check", "test") if check_scope else ()):
                 if subprocess.run([blood_bin, "--db", str(db), verb], cwd=pkg).returncode != 0:
                     msg = f"blood {verb} failed in {rel}"
                     log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
                     return 1
-            if has_entry(pkg):
+            if pkg != workspace and has_entry(pkg):
                 out_exe = scratch_dir / f"bin-{idx}"
                 if subprocess.run([blood_bin, "--db", str(db), "build", "--release", "-o", str(out_exe)], cwd=pkg).returncode != 0:
                     msg = f"blood build failed in {rel}"

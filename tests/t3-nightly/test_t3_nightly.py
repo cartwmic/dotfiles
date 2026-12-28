@@ -13,6 +13,7 @@ import io
 import json
 import os
 import plistlib
+import runpy
 import shutil
 import signal
 import sqlite3
@@ -73,6 +74,38 @@ class Case(unittest.TestCase):
         os.environ.update(HOME=str(self.home), PATH="%s:%s" % (self.home / "bin", before["PATH"]))
 
 
+class BloodReleases(Case):
+    def setUp(self):
+        super().setUp()
+        self.releases = runpy.run_path(str(SCRIPT.with_name("release_jobs.py")))
+
+    def test_each_new_stable_version_once_in_numeric_order(self):
+        pins = "blood v0.0.9 linux-amd64\nblood v0.0.9 darwin-arm64\n"
+        tags = "v0.0.11\nv0.0.10\nv0.0.10\nv0.0.9\nv0.0.8\nv0.0.12-rc1\nother"
+        newer = self.releases["newer_blood_versions"]
+        self.assertEqual(newer(pins, tags), ["v0.0.10", "v0.0.11"])
+        self.assertEqual(newer("blood v0.0.11 linux-amd64", tags), [])
+        with self.assertRaises(ValueError):
+            newer(pins + "blood v0.0.8 linux-arm64", tags)
+        with self.assertRaises(ValueError):
+            newer(pins, "v0.0.12-rc1")
+
+    def test_release_keeps_the_request_and_identifies_the_release(self):
+        board = runpy.run_path(str(ROOT / "dot_local/bin/executable_plane-item"))
+        render = board["comment_to_html"]
+        original = "Request\nSaid: original source\nFinished when: install v0.0.9"
+        fields = self.releases["blood_release_item"]("v0.0.10", "todo", original, render)
+        self.assertEqual(fields["state"], "todo")
+        self.assertEqual(fields["name"], "Check and integrate Blood v0.0.10")
+        self.assertEqual((fields["external_source"], fields["external_id"]), ("blood-release", "v0.0.10"))
+        description = board["plain_text"](fields["description_html"])
+        self.assertTrue(description.startswith("Request\nSaid: original source\nFinished when: Check Blood v0.0.10"))
+        self.assertNotIn("v0.0.9", description)
+        self.assertIn("releases/tag/v0.0.10", fields["description_html"])
+        with self.assertRaises(ValueError):
+            self.releases["blood_release_item"]("v0.0.10", "todo", render("Request"), render)
+
+
 class Nights(Case):
     """`after` says what an update does on a machine: good, never comes back, goes back, refused, or what T3 says when it refuses."""
 
@@ -92,6 +125,9 @@ class Nights(Case):
 
             def not_now(self):
                 return why(len(case.asked), clock[0]) if why else None
+
+            def release_jobs(self):
+                return super().release_jobs() if getattr(case, "check_releases", False) else []
 
             def newest(self):
                 return NEW
@@ -129,6 +165,77 @@ class Nights(Case):
         self.job.main([], World())
         log = self.home / ".local/state/agent-ops/t3-nightly.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def test_two_nights_open_one_stable_release_job(self):
+        self.live_here()
+        self.check_releases = True
+        self.put(self.home / "bin/gh", "#!/bin/sh\nprintf '%s\\n' v0.0.24 v0.0.25 v0.0.26-rc1\n")
+        self.put(self.home / ".local/share/chezmoi/scripts/ci-tool-pins.txt", "blood v0.0.24 linux-amd64\n")
+        self.put(self.home / ".local/bin/plane-item", (ROOT / "dot_local/bin/executable_plane-item").read_text())
+        self.put(self.home / ".local/share/agent-harness/t3-nightly/release_jobs.py", SCRIPT.with_name("release_jobs.py").read_text())
+        jobs = []
+        request = dict(external_source="blood-release", external_id="request", name="Renamed request",
+                       description_html="<p>Request</p><p>Said: source</p><p>Finished when: tested</p>")
+        class Board(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, data, status=200):
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+
+            def do_GET(self):
+                path, _, query = self.path.partition("?")
+                if path.endswith("/projects/"):
+                    return self.reply([dict(identifier="AGENT", id="p")])
+                if path.endswith("/p/states/"):
+                    return self.reply([dict(name="Todo", id="todo")])
+                if path.endswith("/p/issues/"):
+                    if query == "external_source=blood-release&external_id=request":
+                        return self.reply(request)
+                    if query == "external_source=blood-release&external_id=v0.0.25":
+                        return self.reply(jobs[0]) if jobs else self.reply({}, 404)
+                self.reply({}, 400)
+
+            def do_POST(self):
+                if not self.path.endswith("/p/issues/"):
+                    return self.reply({}, 400)
+                item = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                jobs.append(dict(item, sequence_id=2 + len(jobs)))
+                self.reply(jobs[-1], 201)
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Board) as board:
+            os.environ.update(PLANE_API_KEY="fixture", PLANE_BASE_URL=f"http://127.0.0.1:{board.server_port}",
+                              PLANE_WORKSPACE_SLUG="personal")
+            thread = threading.Thread(target=board.serve_forever)
+            thread.start()
+            try:
+                self.night()
+                self.assertEqual(len(jobs), 1)
+                self.assertEqual(jobs[0]["state"], "todo")
+                jobs[0]["state"] = "cancelled"
+                lines = self.night()
+            finally:
+                board.shutdown()
+                thread.join()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["external_id"], "v0.0.25")
+        self.assertEqual(jobs[0]["external_source"], "blood-release")
+        self.assertEqual([(line["result"], line.get("item")) for line in lines if line["machine"] == "releases"],
+                         [("opened", "AGENT-2")])
+
+    def test_missing_release_pins_leave_updates_running(self):
+        folder = self.home / ".local/share/agent-harness/t3-nightly"
+        folder.mkdir()
+        shutil.copy(SCRIPT.with_name("release_jobs.py"), folder)
+        self.check_releases = True
+        lines = self.night()
+        self.assertIn("FileNotFoundError", lines[-1]["why"])
+        self.assertEqual(lines[-1]["machine"], "releases")
+        self.assertEqual(lines[-1]["result"], "failed")
+        self.assertEqual(self.asked, [(name, NEW) for name in ALL])
+        self.assertNotIn("Release check failed", str(self.told))
 
     def test_a_new_build_reaches_every_machine_in_order_the_same_night(self):
         lines = self.night()
@@ -858,7 +965,7 @@ class WorkComputerFiles(Case):
 
     def test_only_the_work_mac_gets_the_launch_agent_and_it_starts_the_job_at_three(self):
         agent = {"Library/LaunchAgents/local.t3-nightly.plist", "98_t3_nightly_launchd.sh"}
-        timer = {".config/systemd/user/t3-nightly.timer", ".config/agent-harness/t3-nightly.json", "98_t3_nightly_systemd.sh"}
+        timer = {".local/share/agent-harness/t3-nightly/release_jobs.py", ".config/systemd/user/t3-nightly.timer", ".config/agent-harness/t3-nightly.json", "98_t3_nightly_systemd.sh"}
         scripts = {".local/share/agent-harness/t3-nightly/t3_nightly.py", ".local/share/agent-harness/tell_coordinator.py"}
         for profile, system, wanted in (("axon-work-computer", "darwin", agent | scripts), ("axon-work-computer", "linux", set()), ("personal", "darwin", set()), ("personal", "linux", timer | scripts), ("termux", "linux", set())):
             with self.subTest(profile=profile, system=system):
