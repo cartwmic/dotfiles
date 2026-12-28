@@ -480,7 +480,7 @@ class Command(unittest.TestCase):
         """The cluster runs the test, but kgate does not get the answer: the last line says NO RESULT, and no line says it ran."""
         last = "NO RESULT (neither a pass nor a fail): "
         code, _, err = self.ask("tests/x y/test_a.py", FAKE_DIE="1")
-        self.assertEqual((code, self.last(err)[:len(last)]), (69, last), err)
+        self.assertEqual(code, 69, err)
         self.assertNotRegex(err, r"(?m)^ran ")
         advice = "The job may have run in part. Check what it changed before starting it again"
         self.assertEqual(self.last(err), last + "The result is unknown. " + advice + ".")

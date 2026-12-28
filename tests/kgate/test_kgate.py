@@ -2944,7 +2944,10 @@ if a[0] == "exec" and "-i" in a:
         count, _, kinds = losing.partition(":")   # one kind per lost exec, comma separated; the last is used for any more
         kind = (kinds.split(",") or ["event"])[min(n, len(kinds.split(","))) - 1]
         if n <= int(count):
-            for line in ("start 1 node=fake-kcl-node cpus=1", "hash ok x", "preflight ok 0 tools", "running sh"):
+            lines = ["start 1 node=fake-kcl-node cpus=1", "hash ok x", "preflight ok 0 tools"]
+            if not os.environ.get("FAKE_BEFORE_RUN"):
+                lines.append("running sh")
+            for line in lines:
                 print("kgate[%s]: %s" % (job, line), flush=True)
             time.advance(float(os.environ.get("FAKE_LOST_DELAY", "0")))   # the pod ran that long, on the test's virtual clock
             open(lostfile, "a").write("%s %s\n" % (pod, kind))
@@ -5717,6 +5720,32 @@ class KubectlBlack(unittest.TestCase):
         self.assertEqual(self.steps()[-1], ("delete", rec["id"] + "-r2"), "nothing is left behind")
         self.assertEqual(done.stdout.count("rerunning once"), 1)
 
+    def test_loss_during_setup_keeps_the_original_message(self):
+        done = self.lose("1:none", env={"FAKE_BEFORE_RUN": "1"})
+        rec = self.records()[-1]
+        self.assertEqual((done.returncode, rec["ran"]), (69, False))
+        for text in (rec["reason"], done.stdout):
+            self.assertIn("lost the pod before CMD finished (kubectl exit 0); the result is unknown and the job is not rerun", text)
+            self.assertNotIn("Check what it changed", text)
+
+    def test_interrupt_after_eviction_reports_the_stop_and_partial_work(self):
+        self.stub_extra = """
+attempt = K.Job.attempt
+def stop_retry(job, *args):
+    if job.rec["attempts"] == 2:
+        raise KeyboardInterrupt("SIGINT", 2)
+    return attempt(job, *args)
+K.Job.attempt = stop_retry
+"""
+        (self.repo / "test_sample.py").write_text("import unittest\n")
+        done = self.run_kgate("test", "test_sample.py", env={"FAKE_LOST": "1:event"})
+        self.assertEqual(done.returncode, 130, done.stdout)
+        rec = self.records()[-1]
+        self.assertEqual((rec["ran"], rec["attempts"]), (True, 2))
+        for text in (rec["reason"], done.stdout.splitlines()[-1]):
+            self.assertIn("interrupted (SIGINT)", text)
+            self.assertIn("Check what it changed before starting it again", text)
+
     def test_a_lost_pod_with_no_sign_of_an_eviction_is_69_and_not_rerun(self):
         for kind in ("none", "other", "deadline"):   # no event / an unrelated event / the pod's own deadline ended it
             with self.subTest(kind):
@@ -5724,6 +5753,8 @@ class KubectlBlack(unittest.TestCase):
                 self.assertEqual(done.returncode, 69, done.stdout)
                 rec = self.records()[-1]
                 self.assertTrue(rec["reason"].startswith("lost the pod before CMD finished (kubectl exit 0); the result is unknown and the job is not rerun"), rec["reason"])   # the end reason follows it
+                for text in (rec["reason"], done.stdout):
+                    self.assertIn("The job may have run in part. Check what it changed before starting it again", text)
                 self.assertNotIn("rerunning", done.stdout)
                 self.assertEqual([p["metadata"]["name"] for p in self.pods_created() if p["metadata"]["labels"]["kgate-job"] == rec["id"]], [rec["id"]])
                 self.assertNotIn("evicted", rec)

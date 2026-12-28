@@ -4397,7 +4397,7 @@ class TestJob(Job):
         text = read_text(self.logpath)[-TEST_TAIL:]
         self.rec.update(test=self.ask, skipped=None if reason else skipped_tests(text))
         super().finish(code, reason)
-        if reason and self.lost_after_start:
+        if reason and self.lost_after_start and self.lost:
             reason = LOST_WARNING + "."
         self.note(no_result(reason, self.given, self.lost and not self.lost_after_start, self.ran_here) if reason else test_line("on the cluster", code, text), head="")   # no "kgate: ": the last line starts with NEVER RAN, NO RESULT or ran
 
@@ -5382,7 +5382,6 @@ def main(argv):
         except Unavailable as e:
             reason = str(e)
             if job.lost_after_start and not isinstance(e, Lost):
-                # Eviction replaces the connection failure with a more specific reason.
                 reason = reason.rstrip(".") + ". " + LOST_WARNING
             code = e.code
             job.note("%s; exit %d, CMD was not run on this Mac" % (reason, code))
@@ -5395,6 +5394,8 @@ def main(argv):
                 job.rec["cancelled"] = True
             else:
                 reason = "interrupted (%s)" % by
+            if job.lost_after_start:
+                reason += ". " + LOST_WARNING + "."
             job.note(reason)
             code = 128 + (e.args[1] if len(e.args) > 1 else signal.SIGINT)
         except Exception as e:  # a bug in kgate itself must not turn into a Mac run or a silent pass
