@@ -487,6 +487,11 @@ class Runs(Base):
         self.assertEqual(K.check(self.rundir())["verdict"], "PASS")
         self.assertEqual(self.shard_flags(), [[], []])
 
+        (folder / "test_new.py").write_text("def renamed(): pass\n")
+        empty = self.run_split(repo, "run", "--pods", "2", "--workers", "8")
+        self.assertNotEqual(empty.returncode, 0, empty.stdout + empty.stderr)
+        self.assertIn("test_new.py", empty.stdout + empty.stderr)
+
     def test_a_green_run_over_two_pods_and_two_lanes_reports_every_id_once(self):
         barrier = self.tmp / "lanes"
         barrier.mkdir()

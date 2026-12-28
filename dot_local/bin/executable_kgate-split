@@ -389,7 +389,12 @@ def run_one(claimed, pod, lane, number, out, scratch, run_cmd, median):
 # Both commands run inside the worker, without access to the queue credential.
 DISCOVER = """import json, runpy, sys
 m = runpy.run_path("scripts/ci-par.py")
-groups = m["queue_groups"](m["module_ids"](m["SHARD_DIR"]), int(sys.argv[1]))
+folder = m["SHARD_DIR"]
+files = m["module_ids"](folder)
+for spec in m["module_specs"](folder):
+    if not files.get(spec.split(":", 1)[1]):
+        sys.exit(f"no tests discovered in {spec}")
+groups = m["queue_groups"](files, int(sys.argv[1]))
 print(json.dumps(groups))
 """
 RUN_GROUP = """import json, os, runpy
