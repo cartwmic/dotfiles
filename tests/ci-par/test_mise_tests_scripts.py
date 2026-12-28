@@ -47,6 +47,30 @@ class PoolRunnerTest(unittest.TestCase):
         self.assertRegex(r.stdout, r"(?m)^--- 3 commands, ")
         self.assertRegex(r.stdout, r"(?m)^ +\d+ s  cpu +(\d+|\?)  exit 3  exit 3$")
 
+    def test_later_output_cannot_hide_the_failed_test_and_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "test_setup.py").write_text(textwrap.dedent("""\
+                import unittest
+
+                class Setup(unittest.TestCase):
+                    def test_record(self):
+                        self.fail("missing setup record")
+
+                    def test_script(self):
+                        raise RuntimeError("setup stopped")
+            """))
+            # One lane guarantees the verbose passing output comes after the failure.
+            commands = "python3 -m unittest test_setup -v\npython3 -c 'print(4096 * \"passed task\")'\n"
+            r = subprocess.run([sys.executable, str(PAR)], input=commands, cwd=d, capture_output=True,
+                               text=True, timeout=60, env={"PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin",
+                                                         "MISE_TESTS_JOBS": "1"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertGreater(r.stdout.count("passed task"), 4000)
+        tail = r.stdout[-32000:]
+        for detail in ("FAIL: test_record", "AssertionError: missing setup record",
+                       "ERROR: test_script", "RuntimeError: setup stopped"):
+            self.assertIn(detail, tail, detail)
+
     def test_time_lines_are_cut_from_the_group_and_give_the_cpu(self):
         """The /usr/bin/time path, on any host: a copy of the script uses a fake `time -p` that prints real, user and sys to stderr,
         as the real one does on macOS and Linux. The group holds only the command's output, and cpu is user plus sys."""
