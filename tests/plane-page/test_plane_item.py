@@ -135,6 +135,40 @@ class FakePlane(BaseHTTPRequestHandler):
 
 
 class WaitTests(unittest.TestCase):
+    def test_older_fields_before_clarification(self):
+        read = runpy.run_path(str(SCRIPT))["handoff_fields"]
+        before = "<p>Waits for Michael: answer (card 12345678)</p><p>Finished when: checked</p><p>Given to: mcp:active</p>"
+        for finish in ("", "<p>Finished when, also: tested</p>"):
+            row = read(before + "<p>More words</p><p>Said: off-t3: call</p>" + finish, [])
+            self.assertEqual((row["card"], row["lead"]), ("12345678", "mcp:active"))
+
+    def test_saved_clarification_after_the_assignment_field(self):
+        read = runpy.run_path(str(SCRIPT))["handoff_fields"]
+        original = "<p>Fix</p><p>Said: off-t3: call</p><p>Finished when: fixed</p><p>Who does it: pending</p>"
+        quote = "<p>Waits for: delivery: drive, until 2027-01-02</p><p>That is the example to fix</p>"
+        previous = "<p>Other words</p><p>Said: off-t3: note</p>"
+        for earlier in ("", previous, previous + "<p>Finished when, also: tested</p>"):
+            with self.subTest(earlier=earlier):
+                row = read(original + earlier + quote + "<p>Said: off-t3: email</p>", [])
+                self.assertEqual(row["handoff"], "")
+
+    def test_pasted_source_or_finish_cannot_erase_real_fields(self):
+        read = runpy.run_path(str(SCRIPT))["handoff_fields"]
+        original = "<p>Waits for Michael: answer (card 12345678)</p><p>Finished when: checked</p><p>Given to: mcp:active</p>"
+        first = "<p>One clarification</p><p>Said: off-t3: note</p>"
+        for paste in ("Finished when: copied", "Said: off-t3: call"):
+            with self.subTest(paste=paste):
+                row = read(original + first + "<p>" + paste + "</p><p>Said: off-t3: email</p>", [])
+                self.assertEqual((row["card"], row["lead"]), ("12345678", "mcp:active"))
+
+    def test_contractions_inside_quoted_waits(self):
+        read = runpy.run_path(str(SCRIPT))["handoff_fields"]
+        for phrase in ("‘I’d like this fixed<br>Waits for: answer, until WORK-1<br>’",
+                       "'I'd like this fixed<br>Given to: mcp:example<br>'"):
+            comment = {"id": "2", "comment_html": "<p>The owner said " + phrase + "</p>"}
+            row = read("<p>Given to: mcp:active</p>", [comment])
+            self.assertEqual((row["handoff"], row["wake_id"]), ("Given to: mcp:active", ""))
+
     def test_dated_wait_declares_what_takes_time(self):
         script = runpy.run_path(str(SCRIPT))
         classify = script["wait_kind"]
@@ -318,6 +352,76 @@ class PlaneItemTests(unittest.TestCase):
         self.assertFalse(self.state["patches"])
         self.assertFalse(self.state["comments"])
 
+    def test_handoff_wait_before_a_lead_still_blocks_closing(self):
+        text = "Waits for: next try, until 2027-01-02\n  Given to: mcp:active"
+        result = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", text)
+        self.assertIn("Keep the goal open", result.stderr)
+        self.assertIn("Waits for: count: WHAT, until YYYY-MM-DD", result.stderr)
+        self.assertFalse(self.state["patches"])
+        self.assertFalse(self.state["comments"])
+
+    def test_handoff_quoted_wait_is_removed_from_old_lists(self):
+        words = "Waits for Michael: rack photos (card 12345678)\nWaits for: delivery: rack, until 2027-01-02"
+        result = self.new("--said", "off-t3: meeting", "--words", words)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.state["items"][-1]["updated_at"] = "2026-01-01"
+        prior = {"WORK-6": dict(key="WORK-6", updated_at="2026-01-01", request=True, words="1",
+                                card="12345678", handoff=words.splitlines()[1])}
+        board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input=json.dumps(prior), env=self.env())
+        row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-6")
+        self.assertEqual((row["handoff"], row["card"]), ("", ""))
+        listed = json.loads(self.run_script("list", "WORK", "--json").stdout)
+        self.assertFalse(next(r for r in listed if r["key"] == "WORK-6")["waits_for_owner"])
+
+    def test_handoff_legacy_card_survives_a_new_request(self):
+        self.state["items"][0]["description_html"] = (
+            "<p>Waits for Michael: rack photos (card 12345678)</p><p>Finished when: ready</p>"
+            "<p>Extra request</p><p>Said: off-t3: call</p><p>Finished when, also: checked</p>")
+        board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+        row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-1")
+        self.assertEqual(row["card"], "12345678")
+
+    def test_handoff_assignment_survives_a_clarification(self):
+        lead = "Given to: mcp:active"
+        result = self.new("--said", "off-t3: meeting", "--words", "Check requests", finish="Report results\n" + lead)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        added = self.run_script("add", "WORK-6", "--said", "off-t3: call",
+                                "--words", "One example\nWaits for: answer, until WORK-2")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+        row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-6")
+        self.assertEqual(row["handoff"], lead)
+
+    def test_handoff_wait_in_finish_field_survives_new_words(self):
+        wait = "Waits for: count: missed checks, until 2027-01-02"
+        result = self.new("--said", "off-t3: meeting", "--words", "Count misses", finish=wait)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        added = self.run_script("add", "WORK-6", "--said", "off-t3: call",
+                                "--words", "Given to: mcp:example")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+        row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-6")
+        self.assertEqual(row["handoff"], wait)
+
+    def test_handoff_separate_paragraph_and_pasted_fields(self):
+        for n, words in enumerate(("More words", "Finished when: ready\nWaits for: answer, until WORK-2",
+                                   "Finished when: copied\n\nGiven to: mcp:example\n\nMore"), 6):
+            result = self.new("--said", "off-t3: call", "--words", "Check requests",
+                              finish="Check hourly\n\nGiven to: mcp:active")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            added = self.run_script("add", f"WORK-{n}", "--said", "off-t3: call", "--words", words)
+            self.assertEqual(added.returncode, 0, added.stderr)
+        rows = json.loads(self.run_script("list", "WORK", "--leads", "--json").stdout)
+        self.assertEqual([r["handoff"] for r in rows[-3:]], ["Given to: mcp:active"] * 3)
+
+    def test_quoted_comment_does_not_change_the_wake(self):
+        self.state["comments"]["item-1"] = [
+            {"id":"1", "created_at":"1", "comment_html":"Given to: mcp:active"},
+            {"id":"2", "created_at":"2", "comment_html":"<p>Owner said “Example<br>Waits for: answer, until WORK-2<br>Given to: mcp:example<br>”</p>"},
+            {"id":"3", "created_at":"3", "comment_html":"<blockquote><p>Given to: mcp:quoted</p></blockquote>"}]
+        row = json.loads(self.run_script("list", "WORK", "--leads", "--json").stdout)[0]
+        self.assertEqual((row["handoff"], row["lead"], row["wake_id"]), ("Given to: mcp:active", "mcp:active", "1"))
+
     def test_handoff_date_is_not_a_lead(self):
         for lead in ("2027-01-02", "our next try", "mcp:"):
             with self.subTest(lead=lead):
@@ -332,6 +436,14 @@ class PlaneItemTests(unittest.TestCase):
         board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
         row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-6")
         self.assertEqual(row["handoff"], "")
+
+    def test_new_request_pasting_a_whole_job_has_no_assignment(self):
+        words = ("Copy\n\nSaid: off-t3: example\n\nFinished when: ready\n\n"
+                 "Given to: mcp:example\n\nWhat do we do?")
+        result = self.new("--said", "off-t3: call", "--words", words)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(self.run_script("list", "WORK", "--leads", "--json").stdout)
+        self.assertEqual((rows[-1]["handoff"], rows[-1]["lead"]), ("", ""))
 
     def test_handoff_example_in_a_routed_part_is_not_a_wait(self):
         example = "Waits for: our next try, until 2027-01-02"
@@ -476,7 +588,7 @@ class PlaneItemTests(unittest.TestCase):
         slow.write_text("import urllib.request,json\nurllib.request.urlopen(urllib.request.Request(%r, method='PATCH', headers={'X-API-Key': %r}, data=json.dumps({'description_html': '<p>added meanwhile</p>'}).encode()))\n" % (
             self.env()["PLANE_BASE_URL"] + BASE + PROJECT + "/issues/item-1/", KEY) + slow.read_text())
         self.assertEqual(self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "her phone too", "--finished-when", "both phones", **env).returncode, 0)
-        self.assertTrue(self.state["items"][0]["description_html"].startswith("<p>added meanwhile</p><p>her phone too</p>"))
+        self.assertTrue(self.state["items"][0]["description_html"].startswith("<p>added meanwhile</p><blockquote><p>her phone too</p></blockquote>"))
 
     def test_two_agents_that_add_words_at_once_both_keep_them(self):
         env = self.env(**self.reader())
@@ -538,7 +650,7 @@ class PlaneItemTests(unittest.TestCase):
         r = self.run_script(*words, "--finished-when", "his wife starts it from hers", **self.reader())
         self.assertEqual((r.returncode, r.stdout), (0, "WORK-1 added\n"), r.stderr)
         self.assertEqual(self.asked()["finish_line"], "Finished when: he starts it from his phone\nFinished when, also: his wife starts it from hers")
-        self.assertEqual(self.state["items"][0]["description_html"], "<p>start my car by voice, finished when I am home</p><p>Finished when: he starts it from his phone</p><p>my wife should be able to use it too</p>"
+        self.assertEqual(self.state["items"][0]["description_html"], "<p>start my car by voice, finished when I am home</p><p>Finished when: he starts it from his phone</p><blockquote><p>my wife should be able to use it too</p></blockquote>"
                          "<p>Said: off-t3: meeting</p><p>Finished when, also: his wife starts it from hers</p>")
         self.assertEqual((len(self.state["items"]), self.state["comments"]), (5, {}))
         self.assertEqual(self.run_script(*words, "--title", "x").returncode, 2, "an item that exists keeps its title")
@@ -940,6 +1052,21 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(rows[2]["group"], "completed")
         text = self.run_script("list", "WORK", "--state", "Todo", "--leads")
         self.assertIn("WORK-3", text.stdout, text.stderr)
+
+    def test_leads_exclude_quoted_assignments_and_keep_the_lead_behind_a_wait(self):
+        self.state["items"][0]["description_html"] = "<p>Given to: mcp:example</p><p>Said: off-t3: call</p>"
+        self.state["items"][1]["description_html"] = (
+            "<p>Said: off-t3: call</p><p>Finished when: ready<br>Given to: mcp:active.</p>"
+            "<p>Given to: mcp:example</p><p>Said: off-t3: clarification</p>")
+        wait = "Waits for: delivery: drive, until 2027-01-01"
+        self.state["comments"]["item-2"] = [{"id": "7", "created_at": "1", "comment_html": wait}]
+        result = self.run_script("list", "WORK", "--leads", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)
+        self.assertEqual(rows[0]["lead"], "")
+        self.assertEqual(rows[1]["lead"], "mcp:active")
+        self.assertEqual(rows[1]["handoff"], wait)
+        self.assertEqual(rows[1]["wake_id"], "7")
 
     def test_lead_dependency_on_another_board(self):
         self.state["comments"]["item-1"] = [{"id":"1", "created_at":"1", "comment_html":"Waits for: build, until OTH-12"}]
