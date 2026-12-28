@@ -807,6 +807,16 @@ assert remote.startswith(prefix), remote
 a = shlex.split(remote[len(prefix):])
 log({"kubectl": a})
 scenario = os.environ.get("FAKE_POD", "ready")
+if os.environ.get("FAKE_WORKER_MEMORY"):
+    if a[:2] == ["patch", "pod"] and "--subresource=resize" in a:
+        request = json.loads(a[-1])["spec"]["containers"][0]["resources"]["requests"]
+        if int(request["cpu"]) > 1:
+            sys.stderr.write("exceeded quota: cpu")
+            sys.exit(1)
+        sys.exit(0)
+    if a[0] == "exec" and a[-1] == "/sys/fs/cgroup/memory.current":
+        print(os.environ["FAKE_WORKER_MEMORY"])
+        sys.exit(0)
 if a[:2] == ["get", "namespace"]:
     print("namespace/kgate"); sys.exit(0)
 if a[:2] == ["get", "networkpolicies"]:   # the rules for unknown code and for helpers that build, or with FAKE_NO_RULE another one
@@ -1832,6 +1842,23 @@ class Black(unittest.TestCase):
         self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("2", "6"), "a profile cpu_limit: the booking is the profile's cpu, not rounded up to a slot")
         self.assertEqual((self.records()[-1]["cpu"], self.records()[-1]["cpu_limit"]), (2, 6))
         self.assertNotIn("raised", done.stdout)
+
+    def test_a_worker_denied_more_cpu_returns_memory_as_groups_finish(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        self.profile(memory="512Mi", cpu=1)
+        active = self.tmp / "active-1"
+        active.write_text("3")
+        env = {"FAKE_NODES": "wide", "FAKE_LABELS": "wide=yes", "FAKE_LARGE": "wide",
+               "KGATE_SPLIT_TOKEN": "fixture", "KGATE_QUEUE_ACTIVE": str(active),
+               "FAKE_WORKER_MEMORY": str(2400 << 20)}
+        done = self.kgate("--node", "wide", "--", "env", "KGATE_SPLIT_URL=http://localhost",
+                          "KGATE_SPLIT_POD=1", "KGATE_WORKFLOW_QUEUE=1", "true", env=env)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        changes = [json.loads(c["kubectl"][-1])["spec"]["containers"][0]["resources"]["requests"]
+                   for c in self.calls() if "--subresource=resize" in c.get("kubectl", [])]
+        self.assertEqual([r["cpu"] for r in changes], ["8", "1"])
+        self.assertEqual(int(changes[-1]["memory"]), 3168 << 20)
+        self.assertGreaterEqual(3500 + 4864 - (int(changes[-1]["memory"]) >> 20), 4864)
 
     def test_wide_workflow_pool_uses_a_large_worker_and_respects_explicit_cpu(self):
         git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")

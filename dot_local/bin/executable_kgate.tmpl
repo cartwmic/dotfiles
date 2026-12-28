@@ -3445,21 +3445,21 @@ class Job:
             self.rec["queue_drained"] = True
             raise Unavailable("all workflow groups were claimed before this worker started")
 
-    def release_idle_capacity(self):
-        remaining = self.remaining_groups()
+    def resize_worker(self, remaining=None):
         booked = self.rec["reservation"]
-        if not remaining or remaining >= booked["cpu"]:
-            return
         used = None
-        try:
-            sample = self.cluster.run(["exec", self.pod, "--", "cat", "/sys/fs/cgroup/memory.current"], timeout=STREAM_TICK_S)
-            if sample.returncode == 0 and sample.stdout.strip().isdigit():
-                used = int(sample.stdout)
-        except subprocess.TimeoutExpired:
-            pass
-        self.resize_worker(workflow_reservation(booked, remaining, used, self.queue_headroom), used)
-
-    def resize_worker(self, request, used=None):
+        if remaining is None:
+            request = dict(booked, cpu=WIDE_CPUS)
+        else:
+            try:
+                sample = self.cluster.run(["exec", self.pod, "--", "cat", "/sys/fs/cgroup/memory.current"], timeout=STREAM_TICK_S)
+                if sample.returncode == 0 and sample.stdout.strip().isdigit():
+                    used = int(sample.stdout)
+            except subprocess.TimeoutExpired:
+                pass
+            request = workflow_reservation(booked, remaining, used, self.queue_headroom)
+            if request == booked:
+                return
         patch = {"spec": {"containers": [{"name": "job", "resources": {"requests": {k: str(v) for k, v in request.items()}}}]}}
         try:
             done = self.cluster.run(["patch", "pod", self.pod, "--subresource=resize", "-p", json.dumps(patch)], timeout=STREAM_TICK_S)
@@ -3471,7 +3471,6 @@ class Job:
             self.note("could not resize the reservation: " + done.stderr.decode(errors="replace")[:300])
         except subprocess.TimeoutExpired:
             self.note("could not confirm the reservation change")
-        self.queue_active = None
 
     def start_pod(self, manifests, cold=None):
         """Create the pod and wait until it runs. `cold`: the same pod without the cache claim. If the claim is held by another job
@@ -3623,6 +3622,7 @@ class Job:
         try:
             with os.fdopen(read, "rb", buffering=0) as stream:
                 deadline = None
+                last_groups = None
                 while True:
                     if "end" in markers.seen:   # CMD is over; a process it left behind can keep the stream open for hours, so the stream gets END_GRACE_S to finish
                         deadline = deadline or time.time() + END_GRACE_S
@@ -3631,8 +3631,10 @@ class Job:
                             break
 {{- if eq .profile "personal" }}
                     else:
-                        if self.queue_active:
-                            self.release_idle_capacity()
+                        remaining = self.remaining_groups()
+                        if remaining and remaining != last_groups:
+                            last_groups = remaining
+                            self.resize_worker(remaining)
                         if not select.select([stream], [], [], STREAM_TICK_S)[0]:
                             continue
 {{- end }}
@@ -3898,7 +3900,7 @@ class Job:
         self.start_pod(manifests, cold)
         if self.queue_active:
             self.check_queue()
-            self.resize_worker(dict(self.rec["reservation"], cpu=WIDE_CPUS))
+            self.resize_worker()
         self.rec["pod_start_s"] = round(time.time() - self.t_pod, 1)
         self.note("pod running on %s" % self.rec["node"])
         self.register()  # again, now that the node is known (kgate cancel --list shows it)
