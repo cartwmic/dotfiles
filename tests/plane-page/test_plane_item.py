@@ -1109,6 +1109,26 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [BASE + PROJECT + "/issues/item-5/comments/"])
         self.assertNotIn("please compare", self.log.read_text())
 
+    def test_snapshot_reads_open_item_descriptions_in_one_pass_without_comments(self):
+        self.state["items"] = items(3)
+        self.state["items"][0].update(state="s-done", updated_at="2026-01-01", description_html="<p>Finished when: done work</p>")
+        self.state["items"][1].update(state="s-prog", updated_at="2026-01-01", description_html="<p>Finished when: open one</p>")
+        self.state["items"][2].update(state="s-todo", updated_at="2026-01-01", description_html="<p>Finished when: open two</p>")
+        self.state["comments"]["item-2"] = [{"id": "c1", "created_at": "2026-01-01T01:00:00Z", "comment_html": "<p>secret comment</p>"}]
+        self.state["comments"]["item-3"] = [{"id": "c2", "created_at": "2026-01-01T02:00:00Z", "comment_html": "<p>another comment</p>"}]
+
+        self.state["requests"].clear()
+        r = inproc.run(SCRIPT, "list", "WORK", "--snapshot", env=self.env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = {row["key"]: row for row in json.loads(r.stdout)}
+        self.assertEqual(rows["WORK-1"]["text"], "Finished when: done work")
+        self.assertEqual(rows["WORK-2"]["text"], "Finished when: open one")
+        self.assertEqual(rows["WORK-3"]["text"], "Finished when: open two")
+        self.assertNotIn("comments", rows["WORK-1"])
+        self.assertNotIn("comments", rows["WORK-2"])
+        self.assertNotIn("comments", rows["WORK-3"])
+        self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [])
+
     def test_list_returns_items_with_labels_dates_priority_state_filter_and_never_logs_titles(self):
         self.state["items"][0].update(priority="urgent", target_date="2026-12-27", labels=["lb-hard"], created_at="2026-12-24T01:00:00Z", updated_at="2026-12-25T02:00:00Z")
         self.state["items"][1].update(state="s-prog", start_date="2026-12-30", labels=["lb-ops"])
