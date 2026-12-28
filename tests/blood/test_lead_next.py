@@ -574,9 +574,17 @@ fi
                                 (self.dir / "received").stat().st_mtime_ns // 1_000_000 / 1000)
         self.assertIn("Do the work",(self.dir/"received").read_text())
         self.assertIn("Already started", start().stdout)
-        # A test player must not start when the item waits for an owner answer (open card or description wait).
+        # When pace-check reports a plan over pace, lead-next must not start a job on it.
         (meters/"dispatch.json").unlink()
         (self.dir/"received").unlink()
+        over_pace_bin = self.dir / "pace-check-over"
+        over_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
+        over_pace_bin.chmod(0o755)
+        over_res = self.run_cli("--start", "JOB-1", str(brief), "--rank", "2", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
+        self.assertEqual(over_res.returncode, 0, over_res.stderr)
+        self.assertIn("over pace per pace-check", over_res.stdout)
+        self.assertFalse((self.dir/"received").exists())
+        # A test player must not start when the item waits for an owner answer (open card or description wait).
         self.open_items_file.write_text(json.dumps([{"kind": "card", "item": "JOB-1", "runId": "card-1"}]))
         waiting_player = start("--player")
         self.assertEqual(waiting_player.returncode, 0, waiting_player.stderr)
