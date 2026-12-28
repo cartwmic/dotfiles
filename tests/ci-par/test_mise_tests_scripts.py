@@ -60,7 +60,7 @@ class PoolRunnerTest(unittest.TestCase):
                         raise RuntimeError("setup stopped")
             """))
             # One lane guarantees the verbose passing output comes after the failure.
-            commands = "python3 -m unittest test_setup -v\npython3 -c 'print(4096 * \"passed task\")'\n"
+            commands = f"{DISCOVER} -v\npython3 -c 'print(4096 * \"passed task\")'\n"
             r = subprocess.run([sys.executable, str(PAR)], input=commands, cwd=d, capture_output=True,
                                text=True, timeout=60, env={"PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin",
                                                          "MISE_TESTS_JOBS": "1"})
