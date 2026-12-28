@@ -139,6 +139,7 @@ class RoleCost(unittest.TestCase):
 
     def test_grouped_assignment_is_one_job_for_lead_and_child(self):
         job = runpy.run_path(str(COMMAND))["job_of"]
+        self.assertEqual(job("Board item: JOB-1 (approved plan), and JOB-2, which measured the database"), "JOB-1")
         self.assertEqual(job("Board items: JOB-3, JOB-1, JOB-2 (see JOB-4). Other, JOB-5"), "JOB-1+JOB-2+JOB-3")
         self.turn("Seat: Lead\nBoard item: JOB-2 (hard-build)\nBoard items: JOB-2 (title) with JOB-1 (scope). See JOB-3.\nTask: JOB-2",
                   "codex", "codex", usage(1, 0, 0, 0, "a"))

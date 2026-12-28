@@ -94,13 +94,15 @@ def read_cost(t3, units=None):
 def job_of(text):
     # The dispatcher's routing item can precede the lead's full assignment.
     item = r"[A-Z][A-Z0-9]*-\d+\b"
-    label = r"Board items?:?|Plane:|Task:|Your job is(?:(?: the| one)? part of)?(?: board items?)?"
-    for field in (r"Board items:?", label):
-        assignment = re.search(rf"(?im)^(?:{field})[ \t]*({item}.*)", text)
-        if assignment:
-            line = re.sub(r"\([^()]*\)", "", assignment[1].upper())
-            group = re.match(rf"{item}(?:\s*(?:,\s*(?:AND\s+)?|(?:AND|WITH)\s+){item})*", line)
-            return "+".join(sorted(set(re.findall(item, group[0]))))
+    group = re.search(rf"(?im)^Board items:?[ \t]*({item}.*)", text)
+    if group:
+        line = re.sub(r"\([^()]*\)", "", group[1].upper())
+        members = re.match(rf"{item}(?:\s*(?:,\s*(?:AND\s+)?|(?:AND|WITH)\s+){item})*", line)
+        return "+".join(sorted(set(re.findall(item, members[0]))))
+    label = r"Board item:?|Plane:|Task:|Your job is(?:(?: the| one)? part of)?(?: board item)?"
+    single = re.search(rf"(?im)^(?:{label})[ \t]*({item})", text)
+    if single:
+        return single[1].upper()
     scope = re.search(r'(?im)^Scope: \["Final report for ([A-Z][A-Z0-9]*-\d+)\b', text)
     if scope:
         return scope[1].upper()
