@@ -272,34 +272,41 @@ class PaceCheckCli(unittest.TestCase):
         rel_mid = self.run_cli("hook", "codex", now="2026-12-28T08:30:02Z", stdin=json.dumps({"prompt": body_mid}), extra_env={"T3CODE_THREAD_ID": "t-mid"})
         self.assertEqual(rel_mid.stdout, "")
 
-        # Next tick releases t-mid's follow-up; while t-mid's release token is still unconsumed, t-low MUST NOT release yet.
+        # Next tick releases t-mid's follow-up; while t-mid's release run is queued, t-low MUST NOT release yet.
         t3 = self.run_cli("tick", "--json", now="2026-12-28T09:05:00Z")
         rep3 = json.loads(t3.stdout)
         self.assertEqual(rep3["released"], ["t-mid"])
-        t3_wait = self.run_cli("tick", "--json", now="2026-12-28T09:08:00Z")
-        self.assertEqual(json.loads(t3_wait.stdout)["released"], [])
         sends_mid2 = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines() if json.loads(line)["thread"] == "t-mid"]
-        # A cancelled run that never started (no startedAt) restores t-mid's undelivered messages and
-        # re-delivers t-mid first in rank order instead of stranding the plan or letting t-low jump ahead.
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_messages",
             message_id="m-mid2-rel",
             thread_id="t-mid",
             role="user",
-            created_at="2026-12-28T09:08:30Z",
+            created_at="2026-12-28T09:05:05Z",
             payload_json=json.dumps({"text": sends_mid2[-1]["body"]}),
         )
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_runs",
-            run_id="r-mid2-cancelled",
+            run_id="r-mid2-queued",
             thread_id="t-mid",
             provider_instance_id="codex",
-            requested_at="2026-12-28T09:08:31Z",
+            requested_at="2026-12-28T09:05:06Z",
+            completed_at=None,
+            status="queued",
+            payload_json=json.dumps({"userMessageId": "m-mid2-rel"}),
+        )
+        t3_wait = self.run_cli("tick", "--json", now="2026-12-28T09:08:00Z")
+        self.assertEqual(json.loads(t3_wait.stdout)["released"], [])
+        # If the queued run is cancelled before starting (no startedAt), tick retries t-mid first in rank order.
+        t3_store.update(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
+            "run_id",
+            "r-mid2-queued",
             completed_at="2026-12-28T09:08:35Z",
             status="cancelled",
-            payload_json=json.dumps({"userMessageId": "m-mid2-rel"}),
         )
         t3_retry_mid = self.run_cli("tick", "--json", now="2026-12-28T09:08:40Z")
         self.assertEqual(json.loads(t3_retry_mid.stdout)["released"], ["t-mid"])
@@ -469,55 +476,46 @@ class PaceCheckCli(unittest.TestCase):
         q_after_fail = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
         self.assertEqual([c["thread"] for c in q_after_fail["held"]], ["t-agy"])
 
-        # Once t3 recovers, watchdog `tick` retries and flushes even while off, inserting zero release tokens
-        # and preserving the full held prompt text even for Antigravity chats.
+        # Once t3 recovers, watchdog `tick` retries via the same release path while off.
+        # Messages remain in queue.held until the run carrying them starts.
         self.fail_flag.unlink()
         tick_retry = self.run_cli("tick", "--json", now="2026-12-28T06:10:00Z")
         rep = json.loads(tick_retry.stdout)
         self.assertTrue(rep["off"])
         self.assertEqual(rep["released"], ["t-agy"])
-        self.assertEqual(rep["held"], [])
         sends_off = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(sends_off), 1)
         self.assertIn("work", sends_off[0]["body"])
-        q_after_flush = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
-        self.assertEqual(q_after_flush["releases"], [])
+        # Once the resumed run starts in T3, the next tick prunes the held entry.
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_messages",
+            message_id="m-off-rel",
+            thread_id="t-agy",
+            role="user",
+            created_at="2026-12-28T06:10:05Z",
+            payload_json=json.dumps({"text": sends_off[0]["body"]}),
+        )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="r-off-rel",
+            thread_id="t-agy",
+            provider_instance_id="antigravity",
+            requested_at="2026-12-28T06:10:05Z",
+            completed_at="2026-12-28T06:10:20Z",
+            status="completed",
+            payload_json=json.dumps({"startedAt": "2026-12-28T06:10:06Z", "userMessageId": "m-off-rel"}),
+        )
+        tick_pruned = self.run_cli("tick", "--json", now="2026-12-28T06:10:30Z")
+        self.assertEqual(json.loads(tick_pruned.stdout)["held"], [])
 
-        # Re-enable with `pace-check on`: next over-pace turn is held immediately (no stale pass token).
+        # Re-enable with `pace-check on`: removes off switch and holds the next over-pace turn.
         self.assertEqual(self.run_cli("on", now="2026-12-28T06:11:00Z").returncode, 0)
         h_again = self.run_cli("hook", "antigravity", now="2026-12-28T06:12:00Z", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "work again"}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
         self.assertEqual(json.loads(h_again.stdout)["terminationBehavior"], "terminate")
 
-        # Simulate a crash after T3 accepted the release message for msg 1 (in_flight_max_seq=1)
-        # while a newer follow-up (msg 2) was also held: retry must prune ONLY msg 1 and deliver msg 2.
-        h_extra = self.run_cli("hook", "antigravity", now="2026-12-28T06:12:10Z", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "unsent follow-up"}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
-        self.assertEqual(json.loads(h_extra.stdout)["terminationBehavior"], "terminate")
-        q_crash = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
-        first_seq = q_crash["held"][0]["messages"][0]["seq"]
-        q_crash["held"][0]["in_flight_until_ms"] = 0
-        q_crash["held"][0]["in_flight_nonce"] = "99-accepted"
-        q_crash["held"][0]["in_flight_max_seq"] = first_seq
-        (self.state_dir / "queue.json").write_text(json.dumps(q_crash), encoding="utf-8")
-        t3_store.add(
-            self.t3_home,
-            "orchestration_v2_projection_messages",
-            message_id="m-already-accepted",
-            thread_id="t-agy",
-            role="user",
-            created_at="2026-12-28T06:12:30Z",
-            payload_json=json.dumps({"text": "[pace-check-release:99-accepted]\nPace check: resumed"}),
-        )
-        off_dedup = self.run_cli("off", now="2026-12-28T06:13:00Z")
-        self.assertEqual(off_dedup.returncode, 0, off_dedup.stderr)
-        # One `off` call prunes already-accepted msg 1 without duplicating it AND immediately delivers msg 2.
-        sends_final = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(sends_final), 2)
-        self.assertIn("unsent follow-up", sends_final[-1]["body"])
-        self.assertNotIn("work again", sends_final[-1]["body"])
-        self.assertEqual(json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))["held"], [])
-
         # Pre-launch pending item rank promotes on Turn 1 of a brand-new thread before spending allowance.
-        self.assertEqual(self.run_cli("on", now="2026-12-28T06:15:00Z").returncode, 0)
         self._add_thread("t-new-item", "antigravity", "gemini-4-neon", "New item lead")
         self.assertEqual(self.run_cli("mark", "item:JOB-99", "--rank", "7", now="2026-12-28T06:15:01Z").returncode, 0)
         h_turn1 = self.run_cli(

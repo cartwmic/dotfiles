@@ -76,16 +76,7 @@ export function refused({ code, timedOut, stderr }: { code: number; timedOut: bo
   );
 }
 
-export async function dispatch(
-  home: string,
-  dir: string,
-  rows: Judged[],
-  history: HistoryLine[],
-  args: string[],
-  now: number,
-  savedHistory?: HistoryLine[],
-  savedExpected?: { expected: Record<string, { resetsAt: string; keep?: number; since?: string }>; expectedSince?: number },
-) {
+export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
   const dbFile = join(home, ".t3/userdata/statev2.sqlite");
   const lock = join(dir, "dispatch.lock");
   const file = join(dir, "dispatch.json");
@@ -126,7 +117,19 @@ export async function dispatch(
       state.starts = state.starts.filter((s) => !s.reported || Date.parse(s.at) >= first);
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
       const measured = weekly
-        .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now, savedHistory, savedExpected));
+        .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
+      // Query pace-check once so the reviewer picker and turn-start hook share the exact same pace function.
+      const paceBinForRead = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
+      const overPacePlans = new Set<string>();
+      if (existsSync(paceBinForRead)) {
+        const listed = await runCommandResult(paceBinForRead, ["list", "--json"], { timeout: 10000 }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+        if (!listed.code && listed.stdout.trim()) {
+          try {
+            const parsed = JSON.parse(listed.stdout) as { paces?: { plan?: string; over_pace?: boolean }[] };
+            for (const p of parsed.paces ?? []) if (p.over_pace && p.plan) overPacePlans.add(p.plan);
+          } catch {}
+        }
+      }
       fillEstimates(measured);
       const accounts = measured.filter((a) => groups.has(a.key) && roster.some((r) => pool(r.instanceId, r.model) === a.key));
       const activity = [...groups].map(([key, turns]) => ({ key, turns }));
@@ -204,7 +207,7 @@ export async function dispatch(
         const writer = launch?.key ?? (author && pool(String(author.driver), String(author.model))) ?? "";
         const prior = args.slice(2);
         const unread = prior.filter(key => seats.reviewers.some(r => r.instanceId === key) && !reviewers.some(m => m.key === key));
-        const candidate = reviewPlan(reviewers, rule, writer, { prior, changesPerHour });
+        const candidate = reviewPlan(reviewers, rule, writer, { prior, changesPerHour, overPacePlans });
         const plan = unread.length && candidate?.accounts.some(key => !prior.includes(key)) ? null : candidate;
         const claude = weekly.find(a => account(a) === "claudeAgent");
         const detail = { rule, writer, prior,
@@ -212,7 +215,7 @@ export async function dispatch(
           forecast: launch?.reviews, repo: request.repo, pr: request.pr, reviewRun: args[1],
           ...(plan ?? { reason: unread.length ? "Wait for a fresh allowance reading for " + unread.join(", ") :
             "Wait for " + (rule === "three" ? "three" : "two") + " funded reviewer families",
-            budgets: reviewBudgets(reviewers, writer, { changesPerHour }) }) };
+            budgets: reviewBudgets(reviewers, writer, { changesPerHour, overPacePlans }) }) };
         if (plan) {
           panels[args[1]!] = plan.accounts;
           if (launch) delete launch.reviews;
@@ -248,7 +251,7 @@ export async function dispatch(
       const available = availableAccounts(accounts, state.starts);
       const usable = accounts.filter(a => a.usable);
       const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
-        ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost }) : undefined]));
+        ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
       const ready = available.filter(a => choose([a], kind, plans));
       // Keep estimate, remaining-balance affordability, and required review-family funding checks;
       // remove only the start-only over-pace and spacing blocks.

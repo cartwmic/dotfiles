@@ -202,33 +202,16 @@ test "pick next release never lets lower rank jump ahead of young higher rank" {
     let rel = pick_next_release(q_ready, ranks.view_of(), paces2.view_of(), now)
     assert rel.len() == 1u64 && rel[0] == "r2"
 
-    // While a higher-ranked release token is still pending on this plan (and not orphaned/crashed),
-    // do not release the lower-ranked chat yet.
+    // While a higher-ranked chat has a pending release that has not started yet,
+    // do not release the lower-ranked chat on that plan.
     let q_pending = HoldQueue {
         held: [
+            HeldChat { thread: "r2", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 2_000_000, pending_nonce: "1-123", pending_max_seq: 1, pending_sent_ms: now - 10_000, messages: [] },
             HeldChat { thread: "r5", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 2_000_000, messages: [] },
         ],
-        releases: [
-            ReleaseToken { thread: "r2", nonce: "1-123", plan: "codex", created_ms: now - 60_000 },
-        ],
     }
-    let paces3: Vec<PlanPace> = [ok_pace.clone()]
+    let paces3: Vec<PlanPace> = [ok_pace]
     assert pick_next_release(q_pending, ranks.view_of(), paces3.view_of(), now).is_empty()
-
-    // If the sender crashed after saving the release token and before pruning r2 (in_flight_until_ms expired),
-    // pick_next_release selects r2 again so release_one_chat recovers instead of wedging the plan.
-    let q_crashed = HoldQueue {
-        held: [
-            HeldChat { thread: "r2", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 2_000_000, in_flight_until_ms: now - 1_000, in_flight_nonce: "1-123", messages: [] },
-            HeldChat { thread: "r5", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 2_000_000, messages: [] },
-        ],
-        releases: [
-            ReleaseToken { thread: "r2", nonce: "1-123", plan: "codex", created_ms: now - 90_000 },
-        ],
-    }
-    let paces4: Vec<PlanPace> = [ok_pace]
-    let rec = pick_next_release(q_crashed, ranks.view_of(), paces4.view_of(), now)
-    assert rec.len() == 1u64 && rec[0] == "r2"
     assert extract_board_item("Seat: Lead\nBoard item: AGENT-713 (hard-build)\nDo work") == "AGENT-713"
 }
 

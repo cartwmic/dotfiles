@@ -36,21 +36,9 @@ pub struct HeldChat {
     pub harness: str
     pub held_since: str
     pub held_since_ms: i64
-    pub in_flight_until_ms: i64 = 0
-    pub in_flight_nonce: str = ""
-    pub in_flight_max_seq: u64 = 0
-    pub messages: Vec<QueuedMessage> = []
-}
-
-@derive(std.Json)
-pub struct ReleaseToken {
-    pub thread: str
-    pub nonce: str
-    pub plan: str = ""
-    pub created_ms: i64 = 0
-    pub harness: str = ""
-    pub held_since: str = ""
-    pub held_since_ms: i64 = 0
+    pub pending_nonce: str = ""
+    pub pending_max_seq: u64 = 0
+    pub pending_sent_ms: i64 = 0
     pub messages: Vec<QueuedMessage> = []
 }
 
@@ -58,7 +46,6 @@ pub struct ReleaseToken {
 pub struct HoldQueue {
     pub next_seq: u64 = 1
     pub held: Vec<HeldChat> = []
-    pub releases: Vec<ReleaseToken> = []
     pub alerted_top_plans: Vec<str> = []
     pub notified_top_plans: Vec<str> = []
     pub reported_unranked: Vec<str> = []
@@ -455,23 +442,10 @@ pub fn pick_next_release(
     let to_release: Vec<str> = []
     for p in paces {
         if p.over_pace { continue }
-        // Do not release a lower-ranked chat while an accepted release on this plan has not started yet.
-        // Only bypass a token whose thread is still in queue.held with an expired in-flight timer
-        // (an interrupted sender needing recovery), never an accepted release waiting behind a long turn.
-        let plan_has_pending_release = false
-        for tok in queue.releases {
-            if tok.plan != p.plan { continue }
-            let crashed_held = false
-            for h in queue.held {
-                if h.thread == tok.thread && h.in_flight_until_ms <= now_ms {
-                    crashed_held = true
-                    break
-                }
-            }
-            if crashed_held { continue }
-            plan_has_pending_release = true
-            break
-        }
+        // Do not release a lower-ranked chat while an earlier release on this plan has not started yet.
+        let plan_has_pending_release = for h in queue.held {
+            if h.plan == p.plan && !h.pending_nonce.is_empty() { break true }
+        } else { false }
         if plan_has_pending_release { continue }
         // Pick the highest-ranked held chat on this plan first; if it has not yet reached
         // MIN_HOLD_MS, wait rather than letting a lower-ranked background job jump ahead.

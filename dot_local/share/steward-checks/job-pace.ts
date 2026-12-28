@@ -27,14 +27,7 @@ export function account(a: Judged) {
 }
 const overlap = (t: Turn, a: number, b: number) => Math.max(0, Math.min(t.end ?? b, b) - Math.max(t.start, a));
 
-export function forecast(
-  a: Judged,
-  turns: Turn[],
-  history: HistoryLine[],
-  now: number,
-  savedHistory?: HistoryLine[],
-  savedExpected?: { expected: Record<string, { resetsAt: string; keep?: number; since?: string }>; expectedSince?: number },
-) {
+export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: number) {
   const at = Date.parse(a.readingAt!);
   const reset = Date.parse(a.expected?.resetsAt ?? a.resetsAt!);
   const remaining = Math.max(0, a.left! - (a.expected?.keep ?? a.heldBack ?? 0));
@@ -176,109 +169,6 @@ export function forecast(
   const shortRoom = short ? a.sessionLeft! * (weekPoints ? weekPoints / sessionPoints : initial) : Infinity;
   const observed = (at - Date.parse(samples[0]?.at ?? "")) / HOUR;
   const standing = observed > 0 ? entries.reduce((n, j) => n + (j.turn.standing ? j.points : 0), 0) / observed : 0;
-  // Match pace-check's exact 3-day reflected-interval points/agent-hour ratio over the 2-hour window
-  // (using the same 1-hour reset boundary and evaluating both with and without an unpersisted fresh sample).
-  let historyRate2h = 0;
-  const winStart = now - 2 * HOUR;
-  const cutoff3d = now - 72 * HOUR;
-  const hours2h = turns.reduce((sum, t) => sum + overlap(t, winStart, now), 0) / HOUR;
-  function computePaceCheckRate2h(list: typeof samples): number {
-    const valid = list.filter((s) => s.usedPercent != null && Date.parse(s.at) <= now);
-    const in3d = valid.filter((s) => Date.parse(s.at) >= cutoff3d);
-    const ws = in3d.length ? in3d : valid;
-    if (ws.length < 2 || hours2h <= 0) return 0;
-    let pts3d = 0;
-    let runtime3dMs = 0;
-    let reflected3d = Date.parse(ws[0]!.at);
-    for (let i = 1; i < ws.length; i++) {
-      const prev = ws[i - 1]!;
-      const next = ws[i]!;
-      const prevMs = Date.parse(prev.at);
-      const nextMs = Date.parse(next.at);
-      const delta = (next.usedPercent ?? 0) - (prev.usedPercent ?? 0);
-      const prevReset = Date.parse(prev.resetsAt ?? "");
-      const nextReset = Date.parse(next.resetsAt ?? "");
-      const samePaceReset = Number.isFinite(prevReset) && Number.isFinite(nextReset) && Math.abs(prevReset - nextReset) <= HOUR;
-      const resetChanged = !samePaceReset || delta < -1;
-      if (resetChanged) {
-        reflected3d = nextMs;
-        if ((next.usedPercent ?? 0) > 0) {
-          const activeMs = turns.reduce((sum, t) => sum + overlap(t, prevMs, nextMs), 0);
-          if (activeMs > 0) {
-            pts3d += next.usedPercent!;
-            runtime3dMs += activeMs;
-          }
-        }
-      } else if (delta > 0) {
-        const activeMs = turns.reduce((sum, t) => sum + overlap(t, reflected3d, nextMs), 0);
-        reflected3d = nextMs;
-        if (activeMs > 0) {
-          pts3d += delta;
-          runtime3dMs += activeMs;
-        }
-      }
-    }
-    return pts3d > 0 && runtime3dMs > 0 ? (hours2h / 2) * (pts3d / (runtime3dMs / HOUR)) : 0;
-  }
-  const savedSamples = savedHistory
-    ? savedHistory
-        .filter((h) => h.account === a.key && h.usedPercent != null && Date.parse(h.at) <= at)
-        .sort((x, y) => Date.parse(x.at) - Date.parse(y.at))
-    : undefined;
-  const savedRate2h = savedSamples ? computePaceCheckRate2h(savedSamples) : 0;
-  let savedOverPace = false;
-  if (savedSamples && savedSamples.length) {
-    const savedLatest = savedSamples[savedSamples.length - 1]!;
-    const rawSavedLeft = Math.max(0, 100 - (savedLatest.usedPercent ?? 0));
-    const latestResetMs = Date.parse(savedLatest.resetsAt ?? "");
-    let savedLeft = rawSavedLeft;
-    let savedResetMs = latestResetMs;
-    const rawExp = savedExpected?.expected[a.key] ?? (a.expected && sameReset(savedLatest.resetsAt, a.resetsAt) ? { resetsAt: a.expected.resetsAt, keep: a.expected.keep ?? a.heldBack } : undefined);
-    if (rawExp && Number.isFinite(latestResetMs)) {
-      const expResetMs = Date.parse(rawExp.resetsAt);
-      const inWeek = Number.isFinite(expResetMs) && expResetMs < latestResetMs && expResetMs > latestResetMs - 7 * 24 * HOUR;
-      if (inWeek) {
-        const sinceMs = rawExp.since ? Date.parse(rawExp.since) : (savedExpected?.expectedSince ?? expResetMs);
-        let peak = 0;
-        let renewed = false;
-        for (const s of savedSamples) {
-          const st = Date.parse(s.at);
-          if (st < sinceMs) peak = s.usedPercent ?? 0;
-          else {
-            if (peak > (s.usedPercent ?? 0) + 1) renewed = true;
-            if ((s.usedPercent ?? 0) > peak) peak = s.usedPercent ?? 0;
-          }
-        }
-        if (!renewed) {
-          savedLeft = Math.max(0, rawSavedLeft - (rawExp.keep ?? 0));
-          if (expResetMs > now) savedResetMs = expResetMs;
-        }
-      }
-    }
-    const savedHours = Number.isFinite(savedResetMs) ? Math.max(1 / 60, (savedResetMs - now) / HOUR) : Math.max(1 / 60, hours);
-    const savedAllowed = (savedLeft * REVIEW_RESERVE_FACTOR) / savedHours;
-    savedOverPace = savedLeft <= 0 || savedRate2h > savedAllowed;
-  }
-  const paceCheckRate2h = Math.max(computePaceCheckRate2h(samples), savedRate2h);
-  const currentSamples = samples.filter((s) => sameReset(s.resetsAt, a.resetsAt) && s.usedPercent != null);
-  let baseSample: (typeof currentSamples)[number] | undefined;
-  let lastSample: (typeof currentSamples)[number] | undefined;
-  for (const s of currentSamples) {
-    const t = Date.parse(s.at);
-    if (t > now) continue;
-    lastSample = s;
-    if (t <= winStart) baseSample = s;
-  }
-  if (!baseSample && currentSamples.length) {
-    baseSample = currentSamples.find((s) => Date.parse(s.at) >= winStart && Date.parse(s.at) <= now);
-  }
-  if (baseSample && lastSample && lastSample !== baseSample) {
-    const delta = (lastSample.usedPercent ?? 0) - (baseSample.usedPercent ?? 0);
-    if (delta > 0) {
-      const spanHours = Math.min(2, Math.max((Date.parse(lastSample.at) - Math.max(Date.parse(baseSample.at), winStart)) / HOUR, 0.25));
-      historyRate2h = delta / spanHours;
-    }
-  }
   let reviewHold = 0;
   function reviewBudget(cost: number) {
     const weekly = remaining - pendingCost(hours, true) - reviewHold;
@@ -304,9 +194,7 @@ export function forecast(
     turns,
     at,
     rate,
-    // Align with pace-check's 2-hour short window and 3-day reflected-interval ratio.
-    measuredRate: Math.max(a.perHour ?? a.range?.perHour ?? 0, (turns.reduce((sum, t) => sum + overlap(t, now - 2 * HOUR, now), 0) * price) / 2, historyRate2h, paceCheckRate2h),
-    savedOverPace,
+    measuredRate: a.perHour ?? a.range?.perHour ?? 0,
     get recent() {
       return recentRate();
     },
@@ -419,7 +307,7 @@ export function comparison(accounts: Pick<Forecast, "key" | "turns">[], since: n
 export const reviewCost: Record<string, number> = { claudeAgent: 0.15, codex: 0.18, antigravity: 0.15 };
 export const REVIEW_RESERVE_FACTOR = 0.90;
 export type ReviewRule = "any-two" | "three";
-type ReviewOptions = { changesPerHour?: number; leadCost?: number; prior?: string[] };
+type ReviewOptions = { changesPerHour?: number; leadCost?: number; prior?: string[]; overPacePlans?: Set<string> };
 
 export function reviewBudgets(meters: Forecast[], writer: string, options: ReviewOptions = {}) {
   const { leadCost } = options;
@@ -433,8 +321,8 @@ export function reviewBudgets(meters: Forecast[], writer: string, options: Revie
     const demand = (options.changesPerHour ?? 0) * cost;
     const recent = meter.measuredRate;
     const required = Math.max(recent, budget.standing + demand);
-    // Align sustainability with pace-check's 10% review reserve and saved-history state so an account the hook would hold is skipped when another allowed pair fits.
-    return [{ key, cost, ...budget, recent, demand, required, fits: budget.spare >= 0, sustainable: !meter.savedOverPace && (budget.margin + budget.standing) * REVIEW_RESERVE_FACTOR >= required }];
+    // Use pace-check's own over-pace result when available so picker and hook share one pace function.
+    return [{ key, cost, ...budget, recent, demand, required, fits: budget.spare >= 0, sustainable: !options.overPacePlans?.has(key) && (budget.margin + budget.standing) * REVIEW_RESERVE_FACTOR >= required }];
   });
 }
 
