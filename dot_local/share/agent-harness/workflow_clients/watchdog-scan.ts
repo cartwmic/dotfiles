@@ -1117,7 +1117,7 @@ const LEAD_LINE = /^lead (\S+) ".*" has been idle for (\d+) min with an open cha
 const leadLine = ({ threadId, minutes }: LeadStop, title = ""): string => `lead ${threadId} "${title}" has been idle for ${minutes} min with an open chat, and set no alarm after a reminder`;
 interface LeadMark { stop: string; remindedAt: number; told: boolean }
 interface LeadStop { threadId: string; stop: string; minutes: number }
-interface LeadRow { thread_id: string; title: string; stop: string; ended: string; excused: number }
+interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; excused: number }
 
 function leadMarks(v: unknown): Record<string, LeadMark> {
   const out: Record<string, LeadMark> = {};
@@ -1148,13 +1148,13 @@ function nonLeadThreads() {
 const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>) => `SELECT t.thread_id, t.title AS title,
   (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
   (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
+  json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL AS pinned,
   ${WILL_WAKE_SQL(nowIso, helperSince)} AS excused
 FROM orchestration_v2_projection_threads t
 WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%'
   AND json_extract(t.payload_json,'$.settledAt') IS NULL
   AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NULL
   AND json_extract(t.payload_json,'$.handoff.state') IS NOT 'departed'
-  AND json_extract(t.payload_json,'$.pinnedAt') IS NULL
   AND (t.thread_id IN (${[...assigned].map(sqlQuote).join(",") || "NULL"})
     OR (SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%');`;
 
@@ -1327,13 +1327,16 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
   const rows = candidates.filter(r => !excluded.has(bareId(r.thread_id)));
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
   const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: live(r) || held.has(r.thread_id) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || live(r) || held.has(r.thread_id) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
     noteStuck(found, leadLine(stop, rows.find((r) => r.thread_id === stop.threadId)?.title));
   }
-  return rows.filter(r => live(r) || assigned?.has(r.thread_id)).map(r => live(r) ? r : { ...r, title: "" });
+  return rows.flatMap(r => {
+    if (live(r)) return [r];
+    return !r.pinned && assigned?.has(r.thread_id) ? [{ ...r, title: "" }] : [];
+  });
 }
 
 const CIRCLES_RULE = "Rule: one last recheck, then cut or stop.";

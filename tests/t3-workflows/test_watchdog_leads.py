@@ -111,6 +111,26 @@ same(await notices(0), [['coord-thread',['AGENT-41']]], 'only the dated wait cov
 same(await notices(60), [['coord-thread',['AGENT-42']]], 'wait expired, no lead reminder');
 """)
 
+    def test_pinned_lead_covers_work_only_while_active(self):
+        scenario("pinned-active", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const board = [
+  {key:'AGENT-41',lead:'assigned',handoff:'Given to: assigned'},
+  {key:'AGENT-42',handoff:'Waits for: delivery, until AGENT-41'},
+  {key:'AGENT-43',handoff:''}
+].map(row=>({...row, request:true, created_at:at(-100), updated_at:at(0)}));
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+const payload = {pinnedAt:at(-1)};
+chats = {assigned: lead({turns:[['You lead this job.', 'running']],payload}),
+         'AGENT-43': lead({turns:[[LEAD,'running']],payload})};
+same(await who(0), [], 'running pinned leads cover assignment, dependent and title');
+chats.assigned.turns = ['You lead this job.'];
+chats['AGENT-43'].turns = [LEAD];
+same((await look(60)).map(([id,text])=>[id,text.match(/AGENT-\d+/g)]),
+     [['coord-thread',['AGENT-41','AGENT-42','AGENT-43']]], 'idle pinned leads get no reminders and cover nothing');
+""")
+
     def test_unclaimed_backlog_returns_after_a_lead_settles(self):
         scenario("unclaimed-backlog", r"""
 await begin();
