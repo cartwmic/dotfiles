@@ -50,20 +50,21 @@ def require_reviewed_build(root: Path, pr: str, head: str) -> None:
         raise SystemExit("Expected the reviewed pull request number")
     check = """
 const [root, number, head] = process.argv.slice(1);
-const { readRecord, requiredReviewers } = require(root + "/workflow_clients/land-io.ts");
+const { readRecord } = require(root + "/workflow_clients/land-io.ts");
 const { landReady } = require(root + "/workflow_clients/land-ready.ts");
-const { openReasons } = require(root + "/change/review.ts");
-const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
 const repo = "cartwmic/dotfiles", pr = Number(number);
 async function check() {
   const record = readRecord(repo, pr);
   const round = record?.rounds.at(-1);
   if (!round || round.head !== head) throw Error("No review of this commit");
   const gate = landReady({repo, projectPath: process.cwd()});
-  const reviewers = await requiredReviewers(record, loadSeatModels().reviewers, gate.evidence);
-  const reasons = openReasons(record, head, round.intent, reviewers);
-  if (reasons.length) throw Error("Review is incomplete: " + reasons.join("; "));
-  const target = {pr, head};
+  const info = await gate.api("pulls/" + pr);
+  if (info.head.sha !== head || info.head.repo?.full_name !== repo || info.base.ref !== "main" ||
+      info.draft || (info.state !== "open" && !info.merged)) {
+    throw Error("Expected the reviewed commit on an open or merged pull request to main");
+  }
+  const target = {pr, head, branch: info.head.ref || "", title: info.title, body: info.body || ""};
+  await gate.admit(target, round.fork);
   await gate.ci(target, {names: ["ci-ok"], strict: true}, [target], 0);
   await gate.ci(target, null, [target], 0);
 }
