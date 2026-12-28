@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -301,6 +302,64 @@ class FleetSourcesPure(unittest.TestCase):
 
 
 class EndToEnd(unittest.TestCase):
+    def test_writer_rows_are_visible_before_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "active.sqlite"
+            con = make_db(path)
+            self.addCleanup(con.close)
+            self.assertEqual(con.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            con.execute("PRAGMA wal_autocheckpoint=0")
+            add_thread(con, "active", "p", "Live", "codex", NOW_ISO, msg="Committed.")
+            con.commit()
+            con.execute("BEGIN IMMEDIATE")
+            add_thread(con, "pending", "p", "Uncommitted", "codex", NOW_ISO)
+            self.assertGreater(Path(str(path) + "-wal").stat().st_size, 0)
+            self.assertEqual(fs.read_threads_db(path, NOW)["last_messages"], {"active": "Committed."})
+            con.rollback()
+            con.close()
+
+    def test_source_json_preserves_dates_and_the_python_result_types(self):
+        path = self.coord / "actions.jsonl"
+        found, error = fs.read_actions(path)
+        self.assertIsNone(error)
+        self.assertEqual(found["merged"][0]["dt"], NOW.replace(hour=11, minute=0, second=0))
+        self.assertEqual(fs.parse_actions_lines(iter(path.read_text().splitlines())), found)
+        self.assertIsInstance(fs.load_steward_ids(self.ops)[0], frozenset)
+
+    if fs._READER:
+        def test_native_wire_and_refusals(self):
+            calls = [
+                ("read_actions", [self.coord / "actions.jsonl"], {"until": NOW}),
+                ("read_workflow_alerts", [self.ops / "workflows.jsonl"], {}),
+                ("read_state_fyis", [self.state_md], {}),
+                ("load_steward_ids", [self.ops], {}),
+                ("coordinator_thread_id", [self.ops], {}),
+                ("read_board_handoffs", [self.ops], {}),
+                ("read_talk", [self.db, "mcp:ag-lead", NOW], {}),
+                ("read_threads_db", [self.db, NOW], {"coordinator_id": "coord-1"}),
+                ("build_in_flight", [], {"db": {}, "now": NOW}),
+                ("format_in_flight_lines", [{}, NOW], {}),
+                ("parse_unsent_fyis", ["## Unsent FYIs\n- One\n- Two"], {}),
+                ("has_evidence", [{"action": "land", "outcome": "merged", "merge_sha": SHA}], {}),
+            ]
+            for name, args, kwargs in calls:
+                with self.subTest(function=name):
+                    expected = getattr(fs, name).__wrapped__(*args, **kwargs)
+                    request = dict(function=name, args=args, kwargs=kwargs)
+                    result = subprocess.run([fs._READER], input=json.dumps(request, default=fs._wire_value).encode(), capture_output=True)
+                    self.assertEqual((result.returncode, result.stderr), (0, b""))
+                    if name == "read_threads_db":
+                        actual = json.loads(result.stdout)
+                        self.assertGreaterEqual(actual["elapsed_ms"], 0)
+                        expected["elapsed_ms"] = actual["elapsed_ms"]
+                    wire = json.dumps(expected, default=fs._wire_value, ensure_ascii=False, separators=(",", ":"))
+                    self.assertEqual(result.stdout, wire.encode() + b"\n")
+            for data in (b"{", b"[]", b'{"function":"unknown","args":[],"kwargs":{}}'):
+                result = subprocess.run([fs._READER], input=data, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(result.stderr)
+                self.assertEqual(result.stdout, b"")
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp(prefix="fleet-sources-"))

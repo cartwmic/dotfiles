@@ -1,0 +1,88 @@
+namespace fleet
+
+pub fn s(t: str) -> std.json.Value { .Str { value: t.clone() } }
+pub fn flag(v: bool) -> std.json.Value { .Bool { value: v } }
+pub fn num(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+pub fn parse(t: str) -> std.json.Value { std.json.Value.parse(t) ?? .Null }
+pub fn get(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+pub fn at(v: std.json.Value, i: u64) -> std.json.Value { v.at(i) ?? .Null }
+pub fn string(v: std.json.Value) -> str { v.as_str() ?? "" }
+pub fn field(v: std.json.Value, key: str) -> str { string(get(v,key)) }
+pub fn fallback(a: str,b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+pub fn truth(v: std.json.Value) -> bool {
+    if v.is_bool() { return v.as_bool() ?? false }
+    if v.is_number() { return (v.as_f64() ?? 0.0) != 0.0 }
+    if v.is_str() { return !string(v).is_empty() }
+    v.len() > 0
+}
+pub fn list(xs: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in xs { items.push(x.clone()) }
+    .List { items: move items }
+}
+pub fn obj(names: Vec<str>, xs: Vec<std.json.Value>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for name in names { keys.push(name.clone()) }
+    for x in xs { values.push(x.clone()) }
+    .Object { keys: move keys, values: move values }
+}
+pub fn names_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, values: _ } {
+        for i in 0u64..keys.len() { out.push(keys[i].clone()) }
+    }
+    out
+}
+pub fn elements(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.is_array() {
+        for i in 0u64..v.len() { out.push(at(v,i)) }
+    }
+    out
+}
+pub fn strings(xs: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for x in xs { out.push(s(x)) }
+    list(out)
+}
+pub fn flat(t: str) -> str { std.text.join(std.text.split_whitespace(t)," ") }
+pub fn clip(t: str, limit: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = 0u64
+    for c in t.chars() {
+        if n == limit { break }
+        out.push_str(std.text.from_scalar(c))
+        n += 1
+    }
+    out.to_str() ?? ""
+}
+pub fn stamp(input: str) -> str {
+    let text = input.trim()
+    let base = common.utc_time(text) ?? return ""
+    let part = ""
+    if text.len() > 10 {
+        for sep in [".",","] {
+            let pieces = std.text.splitn(text,sep,2)
+            if pieces.len() == 2 {
+                for c in pieces[1].chars() {
+                    if c < 48 || c > 57 || part.len() == 6 { break }
+                    part.push(std.text.from_scalar(c))
+                }
+            }
+        }
+    }
+    while part.len() < 6 { part.push("0") }
+    "${base}.${part}Z"
+}
+pub fn inside(dt: str, low: str, high: str) -> bool {
+    !dt.is_empty() && !(std.text.cmp(dt,low) is .Less) && (high.is_empty() || std.text.cmp(dt,high) is .Less)
+}
+pub fn pair(value: std.json.Value, error: str) -> std.json.Value {
+    list([value.clone(), if error.is_empty() { .Null } else { s(error) }])
+}
+pub fn arg(req: std.json.Value, i: u64, name: str) -> std.json.Value {
+    let args = req.get_view("args") ?? return .Null
+    if i < args.len() { return at(args,i) }
+    get(get(req,"kwargs"),name)
+}

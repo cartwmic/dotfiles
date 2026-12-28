@@ -1,0 +1,47 @@
+namespace fleet
+
+test "corrupt rows do not turn a missing result into a landing" {
+    let ts = "2026-01-01T00:00:00Z"
+    let fields: Vec<str> = ["stage","action","run","ts","outcome","merge_sha"]
+    let merged = obj(fields,[s("result"),s("land"),s("r"),s(ts),s("merged"),s("0123456789012345678901234567890123456789")]).encode()
+    let refused = obj(fields,[s("result"),s("land"),s("r"),s(ts),s("refused"),s("")]).encode()
+    for lines in [[merged.clone(),refused.clone()],[refused.clone(),merged.clone()]] {
+        let result = actions(lines,"","")
+        assert get(result,"merged").len() == 1
+        assert get(result,"refused").len() == 0
+    }
+    assert get(actions(["bad",refused],"",stamp(ts)),"refused").len() == 0
+}
+
+test "an unknown outcome is visible and the detail is folded" {
+    let row = obj(["workflow","utc","outcome","reason"],[s("watchdog"),s("2026-06-01"),s("new"),s("A\n B")])
+    let result = alerts([row.encode()],"","")
+    assert field(at(result,0),"detail") == "A B"
+}
+
+test "state sections preserve paragraphs and ignore empty notes" {
+    let notes = state_notes("## Unsent FYIs (today)\n- None.\n- A\n\n  B\n## Held threads\nold")
+    assert get(notes,"fyis") == strings(["A B"])
+    assert field(notes,"held") == "old"
+}
+
+test "a delegated child is never counted as a lead" {
+    let child = obj(["createdBy","lineage"],[s("agent"),obj(["parentThreadId"],[s("p")])])
+    assert !lead("c",child,"",[])
+    assert lead("p",obj(["createdBy"],[s("agent")]),"",[])
+    assert !idle(obj(["status"],[s("preparing")]))
+    assert tasks(list([.Null,obj([],[]),s("other")])).len() == 1
+}
+
+test "quotes and comments keep their order" {
+    assert message("[Assistant quote](t3-citation://a?text=a+b&comment=yes%21)") == "“a b” yes!"
+}
+
+test "a multi-item title groups work once per key" {
+    let title = "Lead: example AGENT-1, 2 and agent-1"
+    assert strings(board_keys(title)) == strings(["AGENT-1","AGENT-2"])
+    let thread = obj(["threadId","title","createdBy"],[s("t"),s(title),s("agent")])
+    let grouped_rows = in_flight(obj(["db"],[obj(["running_threads"],[list([thread])])]))
+    assert get(grouped_rows,"running").len() == 2
+    assert string(at(render(grouped_rows,""),2)) == "## Running now (2)"
+}

@@ -1,0 +1,135 @@
+namespace fleet
+
+pub fn valid_id(t: str) -> bool {
+    if t.is_empty() || t.len() > 200 { return false }
+    for c in t.chars() {
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { continue }
+        if c != 46 && c != 95 && c != 58 && c != 45 { return false }
+    }
+    true
+}
+
+priv fn flush_note(mut notes: Vec<str>, mut current: str) {
+    let body = flat(current)
+    current = ""
+    let lower = std.text.lower(body)
+    while lower.ends_with(".") { lower = lower[0..lower.len()-1].clone() }
+    if !body.is_empty() && lower != "nothing" && lower != "none" && lower != "n/a" { notes.push(body) }
+}
+
+pub fn state_notes(text: str) -> std.json.Value {
+    let found = false
+    let held_found = false
+    let reading = false
+    let holding = false
+    let held = ""
+    let notes: Vec<str> = []
+    let nonempty: Vec<str> = []
+    let current = ""
+    let blank = false
+    for raw in std.text.split(text,"\n") {
+        let line = raw.trim()
+        if !line.is_empty() { nonempty.push(line.clone()) }
+        if raw.starts_with("## ") || raw.starts_with("##\t") {
+            let heading = std.text.lower(flat(raw))
+            reading = !found && heading.starts_with("## unsent fyis") && boundary(heading,14)
+            holding = !held_found && heading.starts_with("## held threads") && boundary(heading,15)
+            found = found || reading
+            held_found = held_found || holding
+            continue
+        }
+        if holding { held.push("$raw\n") }
+        if !reading { continue }
+        let words = std.text.split_whitespace(line)
+        let marker = if words.is_empty() { "" } else { words[0].clone() }
+        if marker == "-" || marker == "+" || marker == "*" {
+            flush_note(mut notes,mut current)
+            current = line[1..].trim()
+        } else if marker.starts_with("#") && marker.len() <= 6 && marker.replace("#","").is_empty() && words.len() > 1 && !raw.starts_with("    ") {
+            flush_note(mut notes,mut current)
+            current = line.clone()
+            flush_note(mut notes,mut current)
+        } else if !line.is_empty() {
+            if blank && !raw.starts_with(" ") && !raw.starts_with("\t") { flush_note(mut notes,mut current) }
+            current.push(" $line")
+        }
+        blank = line.is_empty()
+    }
+    flush_note(mut notes,mut current)
+    let empty = nonempty.len() == 2 && nonempty[0] == "# Coordinator State" && nonempty[1] == "None."
+    obj(["fyis","held","error","heading_found"],[strings(notes),s(held.trim()),.Null,flag(found || empty)])
+}
+
+priv fn boundary(text: str, n: u64) -> bool {
+    if text.len() <= n { return true }
+    let c = std.bytes.of_str(text)[n]
+    !(c >= 97 && c <= 122) && !(c >= 48 && c <= 57) && c != 95
+}
+
+pub fn stewards(data: std.json.Value) -> std.json.Value {
+    if !data.is_object() { return pair(list([]),"steward-threads.json: expected an object") }
+    let ids: Vec<str> = []
+    let seen = Set.new<str>()
+    let bad = 0u64
+    for key in names_of(data) {
+        let id = field(data,key)
+        if id.is_empty() { bad += 1 }
+        else if !seen.contains(id) {
+            let _ = seen.insert(id.clone())
+            ids.push(id.clone())
+        }
+    }
+    ids.sort()
+    pair(strings(ids),if bad == 0 { "" } else { "steward-threads.json: $bad of ${data.len()} entries hold no thread ID" })
+}
+
+pub fn state_file(name: str, root: str, mut run: common.Run) -> std.json.Value needs { std.sys.Fs,std.sys.Env } {
+    let file = if name == "coordinator_thread_id" { "coordinator-thread-id" } else if name == "load_steward_ids" { "steward-threads.json" } else { "watchdog-alerted.json" }
+    let empty = if name == "coordinator_thread_id" { s("") } else if name == "load_steward_ids" { list([]) } else { obj([],[]) }
+    let path = std.path.join(root,file)
+    if name == "coordinator_thread_id" {
+        let id = (std.sys.Env.var("AGENT_COORDINATOR_THREAD_ID") ?? "").trim()
+        if valid_id(id) { return pair(s(id),"") }
+    }
+    if name == "read_board_handoffs" { path = fallback(std.sys.Env.var("FLEET_VIEW_WATCHDOG_ALERTED") ?? "",path) }
+    if !(std.sys.Fs.exists(path) ?? true) { return pair(empty,"") }
+    let raw = common.read_input(mut run,path) ?? return pair(empty,"$file: cannot read $path")
+    if name == "coordinator_thread_id" {
+        return if valid_id(raw.trim()) { pair(s(raw.trim()),"") } else { pair(empty,"$file: holds no valid thread ID") }
+    }
+    let data = std.json.Value.parse(raw) ?? return pair(empty,"$file: invalid JSON")
+    if name == "load_steward_ids" { return stewards(data) }
+    let handoffs = get(data,"handoffs")
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.Value> = []
+    for key in names_of(handoffs) {
+        let v = get(handoffs,key)
+        if v.is_object() { keys.push(key.clone()); vals.push(move v) }
+    }
+    pair(obj(keys,vals),"")
+}
+
+pub fn pace(program: str, timeout: u64) -> std.json.Value needs { std.sys.Env,std.sys.Process } {
+    let explicit = fallback(program,std.sys.Env.var("FLEET_VIEW_PACE_CHECK_BIN") ?? "")
+    let home = std.sys.Env.var("HOME") ?? ""
+    let candidates: Vec<str> = if explicit.is_empty() { ["pace-check","$home/.local/share/blood/bin/pace-check","$home/.local/bin/pace-check"] } else { [explicit.clone()] }
+    let empty = obj([],[])
+    let args: Vec<str> = ["list","--json"]
+    for cmd in candidates {
+        let result = common.run_command(cmd,args.view_of(),timeout * 1000000000) ?? continue
+        if result.timed_out { return pair(empty,"pace-check timed out") }
+        match result.status {
+            .Code { code } if code == 0 => {
+                let data = std.json.Value.parse(fallback(result.stdout,"{}")) ?? return pair(empty,"pace-check returned invalid JSON")
+                return if data.is_object() { pair(data,"") } else { pair(empty,"pace-check returned non-object JSON") }
+            }
+            .Code { code } => {
+                let detail = clip(flat(fallback(result.stderr,result.stdout)),160)
+                let suffix = if detail.is_empty() { "" } else { ": $detail" }
+                return pair(empty,"pace-check exited $code$suffix")
+            }
+            _ => return pair(empty,"pace-check interrupted")
+        }
+    }
+    pair(empty,if explicit.is_empty() { "" } else { "pace-check not found" })
+}

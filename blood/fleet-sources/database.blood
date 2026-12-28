@@ -1,0 +1,164 @@
+namespace fleet
+
+priv fn lookup(db: sqlite.Snapshot, sql: str, tid: str) -> str needs { sqlite.SqlShim } fails { sqlite.DbErr } {
+    let vals = sqlite.read(db,sql,tid,"",1,1)?
+    if vals.is_empty() { "" } else { vals[0].clone() }
+}
+
+priv fn last_message(db: sqlite.Snapshot, tid: str) -> str needs { sqlite.SqlShim } fails { sqlite.DbErr } {
+    lookup(db,"SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages WHERE thread_id=? AND role='assistant' ORDER BY julianday(created_at) DESC, CAST('0' || substr(created_at,20) AS REAL) DESC,message_id DESC LIMIT 1",tid)?
+}
+
+priv fn omit(db: sqlite.Snapshot, child: str, result: str, time: str, task: str) -> bool needs { sqlite.SqlShim } fails { sqlite.DbErr } {
+    let text = result.trim()
+    if text.is_empty() || text.starts_with("Stopped with its parent.") || text.starts_with("Stopped with its parent:") { return true }
+    if child.is_empty() { return false }
+    let args = strings([child.clone(),time.clone(),task.clone()]).encode()
+    let sql = "WITH args AS (SELECT json_extract(?1,'$[0]') child,nullif(json_extract(?1,'$[1]'),'') ts,nullif(json_extract(?1,'$[2]'),'') task) SELECT 1 FROM args,orchestration_v2_projection_turn_items WHERE thread_id=child AND type='run_interrupt_request' AND status='completed' AND run_id=(SELECT run_id FROM orchestration_v2_projection_runs,args WHERE thread_id=child AND (ts IS NULL OR requested_at<=ts) AND (task IS NULL OR coalesce(json_extract(payload_json,'$.delegatedTaskId'),task)=task) ORDER BY json_extract(payload_json,'$.delegatedTaskId')=task DESC,ordinal DESC LIMIT 1) LIMIT 1"
+    !lookup(db,sql,args)?.is_empty()
+}
+
+priv fn failures(db: sqlite.Snapshot, parents: std.json.Value, helpers: Vec<std.json.Value>) -> std.json.Value needs { sqlite.SqlShim } fails { sqlite.DbErr } {
+    let failed: Vec<str> = []
+    let seen = Set.new<str>()
+    let ids = names_of(parents)
+    if ids.is_empty() { return list([]) }
+    let sql = "SELECT json_array(thread_id,child_thread_id,status,updated_at,payload_json) FROM orchestration_v2_projection_subagents WHERE thread_id IN (SELECT value FROM json_each(?)) AND status IN ('failed','interrupted')"
+    for row in query(db,sql,strings(ids).encode())? {
+        let parent = field(parents,string(at(row,0)))
+        let child = string(at(row,1))
+        let status = string(at(row,2))
+        let updated = string(at(row,3))
+        let helper = parse(string(at(row,4)))
+        let _ = seen.insert(child.clone())
+        if status == "interrupted" && omit(db,child,field(helper,"result"),updated,field(helper,"id"))? { continue }
+        let title = fallback(field(helper,"title"),"helper")
+        failed.push("$parent / $title: $status at $updated")
+    }
+    for row in helpers {
+        let tid = string(at(row,1))
+        let parent = field(parents,string(at(row,0)))
+        if parent.is_empty() || seen.contains(tid) { continue }
+        let status = string(at(row,3))
+        if status != "interrupted" && status != "failed" { continue }
+        let body = last_message(db,tid)?
+        if status == "interrupted" && omit(db,tid,body,"","")? { continue }
+        let title = fallback(string(at(row,2)),tid)
+        failed.push("$parent / $title: $status $body")
+    }
+    strings(failed)
+}
+
+priv fn active_threads(db: sqlite.Snapshot, candidates: Vec<str>, meta: Map<str,std.json.Value>, coordinator: str) -> (std.json.Value,std.json.Value) needs { sqlite.SqlShim } fails { sqlite.DbErr } {
+    let ids = candidates.clone()
+    if !coordinator.is_empty() && !has(ids,coordinator) { ids.push(coordinator.clone()) }
+    let threads: Vec<std.json.Value> = []
+    let helpers: Vec<std.json.Value> = []
+    let seen = Set.new<str>()
+    let keys = strings(ids).encode()
+    let sql = "SELECT json_array(thread_id,status,requested_at) FROM orchestration_v2_projection_runs WHERE thread_id IN (SELECT value FROM json_each(?)) AND status IN ('running','starting','preparing') ORDER BY ordinal DESC"
+    for row in query(db,sql,keys)? {
+        let id = string(at(row,0))
+        if seen.contains(id) { continue }
+        let m = meta.get_cloned(id) ?? continue
+        let _ = seen.insert(id.clone())
+        let requested = string(at(row,2))
+        let updated = field(m,"updatedAt")
+        threads.push(obj(["threadId","title","status","startedAt","lastActivityAt","createdBy","parentThreadId","rootThreadId","pullRequests","link"],
+            [s(id),get(m,"title"),at(row,1),s(fallback(requested,updated)),s(fallback(updated,requested)),get(m,"createdBy"),get(m,"parentThreadId"),get(m,"rootThreadId"),get(m,"pullRequests"),get(m,"link")]))
+    }
+    if !ids.is_empty() {
+        let sub = "SELECT json_array(thread_id,child_thread_id,status,updated_at,payload_json) FROM orchestration_v2_projection_subagents WHERE thread_id IN (SELECT value FROM json_each(?)) AND status IN ('running','starting')"
+        for row in query(db,sub,keys)? {
+            helpers.push(obj(["parentThreadId","childThreadId","status","title","lastActivityAt"],
+                [at(row,0),s(string(at(row,1))),at(row,2),s(fallback(field(parse(string(at(row,4))),"title"),"helper")),s(string(at(row,3)))]))
+        }
+    }
+    (list(threads),list(helpers))
+}
+
+pub fn snapshot(db: sqlite.Snapshot, req: std.json.Value, env: str) -> std.json.Value needs { sqlite.SqlShim,std.sys.Clock } fails { sqlite.DbErr } {
+    let clock = std.time.Timer.start()
+    let now = stamp(string(arg(req,1,"now")))
+    let low = fallback(stamp(string(arg(req,2,"cutoff"))),shifted(now,-86400))
+    let closed = fallback(stamp(string(arg(req,3,"closed_since"))),low)
+    let coordinator = string(arg(req,4,"coordinator_id"))
+    let excluded = labels(arg(req,5,"steward_ids"))
+    let high = stamp(string(arg(req,6,"until")))
+    let _ = sqlite.read(db,"SELECT 1 FROM orchestration_v2_projection_runs,orchestration_v2_projection_messages LIMIT 0","","",0,1)?
+    let wf = workflows(db,now,low,closed,high)?
+    let threads: Vec<std.json.Value> = []
+    let settled: Vec<std.json.Value> = []
+    let helpers: Vec<std.json.Value> = []
+    let unread: Vec<str> = []
+    let live: Vec<str> = []
+    let metadata: Vec<std.json.Value> = []
+    let meta = Map.new<str,std.json.Value>()
+    let candidates: Vec<str> = []
+    let ids: Vec<str> = []
+    let titles: Vec<std.json.Value> = []
+    let messages: Vec<std.json.Value> = []
+    let base = "SELECT json_array(t.thread_id,t.title,t.updated_at,t.payload_json,p.workspace_root,(SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id ORDER BY ordinal DESC LIMIT 1)) FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p ON p.project_id=t.project_id WHERE t.deleted_at IS NULL AND t.archived_at IS NULL"
+    let at_sql = "(CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.settledAt') END)"
+    for batch in 0u64..3 {
+        if batch == 2 && wf.steps.is_empty() { continue }
+        let sql = if batch == 0 { "$base AND $at_sql IS NULL" } else if batch == 1 { "$base AND julianday($at_sql)>=julianday(?) ORDER BY julianday($at_sql) DESC" } else { "$base AND t.thread_id IN (SELECT value FROM json_each(?))" }
+        for row in query(db,sql,if batch == 2 { strings(wf.steps).encode() } else { closed })? {
+            let id = string(at(row,0))
+            let p = parse(string(at(row,3)))
+            if batch == 0 && !p.is_object() { unread.push(id.clone()) }
+            let title = fallback(string(at(row,1)),fallback(field(p,"title"),id))
+            let link = if env.is_empty() { "" } else { "t3-thread://v2/$env/$id" }
+            let prs = pulls(get(p,"pullRequests"))
+            let lineage = get(p,"lineage")
+            let parent = field(lineage,"parentThreadId")
+            let root = field(lineage,"rootThreadId")
+            if batch != 1 {
+                let keys: Vec<str> = ["threadId","title","parentThreadId","rootThreadId","pullRequests","link"]
+                let vals: Vec<std.json.Value> = [s(id),s(title),s(parent),s(root),prs.clone(),s(link)]
+                if batch == 0 { live.push(id.clone()); metadata.push(obj(keys,vals)) }
+                keys.push("updatedAt")
+                keys.push("createdBy")
+                vals.push(at(row,2))
+                vals.push(s(field(p,"createdBy")))
+                meta.insert(id.clone(),obj(keys,vals))
+                candidates.push(id.clone())
+            }
+            if batch == 2 { continue }
+            let status = fallback(string(at(row,5)),"completed")
+            if !lead(id,p,coordinator,excluded) {
+                if !parent.is_empty() { helpers.push(strings([fallback(root,parent),id.clone(),string(at(row,1)),status.clone()])) }
+                continue
+            }
+            if batch == 1 && !inside(stamp(field(p,"settledAt")),closed,high) { continue }
+            let item = obj(["threadId","title","settledAt","updatedAt","workspaceRoot","link","status","pullRequests","openPullRequestCount","pendingBackgroundTasks","blockedOnThreadWait"],
+                [s(id),s(title),get(p,"settledAt"),if truth(at(row,2)) { at(row,2) } else { get(p,"updatedAt") },s(string(at(row,4))),s(link),s(status),prs.clone(),open_count(prs,get(p,"openPullRequestCount")),tasks(get(p,"pendingBackgroundTasks")),flag(truth(get(p,"blockedOnThreadWait")))])
+            ids.push(id.clone())
+            titles.push(s(title))
+            messages.push(s(last_message(db,id)?))
+            if batch == 0 { threads.push(move item) } else { settled.push(move item) }
+        }
+    }
+    unread.sort()
+    let errors = failures(db,obj(ids,titles),helpers)?
+    let (running_rows,subs) = active_threads(db,candidates,meta,coordinator)?
+    obj(["threads","threads_error","unreadable_thread_ids","closed_leads","active_runs","running_threads","running_subagents","unsettled_thread_meta","failures","failed_runs","decisions_ended","last_messages","elapsed_ms"],
+        [list(threads),unreadable(unread),strings(unread),list(settled),list(wf.active),running_rows,subs,obj(live,metadata),errors,list(wf.failed),list(wf.ended),obj(ids,messages),num(clock.elapsed_ms())])
+}
+
+pub fn database(req: std.json.Value, mut run: common.Run) -> std.json.Value needs { std.sys.Env,std.sys.Fs,std.sys.Clock,sqlite.SqlShim } fails { sqlite.DbErr } {
+    let path = string(arg(req,0,"db_path"))
+    common.step(mut run,"open",.Some(path.clone()))
+    let db = sqlite.snapshot_with_timeout(path,150)?
+    defer { sqlite.close(move db) }
+    run.inputs.push(path.clone())
+    if field(req,"function") == "read_talk" {
+        let prefix = owner_prefix(mut run)
+        common.step(mut run,"messages",.Some(path.clone()))
+        return talk(db,string(arg(req,1,"thread_id")),stamp(string(arg(req,2,"now"))),stamp(string(arg(req,3,"since"))),prefix)?
+    }
+    let sibling = std.path.join(std.path.parent(path) ?? ".","environment-id")
+    let env = (common.read_input(mut run,sibling) ?? "").trim()
+    common.step(mut run,"threads",.Some(path.clone()))
+    snapshot(db,req,if valid_id(env) { env } else { "" })?
+}

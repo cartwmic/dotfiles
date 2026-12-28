@@ -1,0 +1,114 @@
+namespace fleet
+
+pub fn terminal(row: std.json.Value) -> bool {
+    let action = field(row,"action")
+    let result = field(row,"outcome")
+    (action == "land" && (result == "refused" || result == "merged")) || (action == "owner-override" && result == "approved")
+}
+
+pub fn evidence(row: std.json.Value) -> bool {
+    if field(row,"outcome") == "refused" { return true }
+    let sha = field(row,"merge_sha")
+    if sha.len() != 40 { return false }
+    for c in sha.chars() {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    field(row,"action") != "owner-override" || (!field(row,"card").trim().is_empty() && !field(row,"reason").trim().is_empty())
+}
+
+pub fn receipt(row: std.json.Value) -> std.json.Value {
+    let keys: Vec<str> = ["change_id","run","action"]
+    let vals: Vec<std.json.Value> = [get(row,"change_id"),get(row,"run"),get(row,"action")]
+    if field(row,"change_id").is_empty() && field(row,"run").is_empty() {
+        for key in ["repo","prs","ts","outcome","merge_sha","failed_stage"] {
+            keys.push(key.clone())
+            vals.push(if key == "ts" { get(row,"dt") } else { get(row,key) })
+        }
+        let reason = field(row,"reason")
+        let digest = std.crypto.sha256(std.bytes.of_str(reason).view_of())
+        let prefix: Vec<u8> = []
+        for i in 0u64..8 { prefix.push(digest[i]) }
+        keys.push("reason_sha256")
+        vals.push(s(std.text.to_hex(prefix)))
+    }
+    obj(keys,vals)
+}
+
+priv fn record(row: std.json.Value, dt: str) -> std.json.Value {
+    let prs: Vec<std.json.Value> = []
+    for pr in elements(get(row,"prs")) {
+        if pr.is_number() && pr.as_i64() is .Some(_) { prs.push(pr.clone()) }
+    }
+    let keys: Vec<str> = ["dt","change_id","run","action","outcome","repo","prs","merge_sha","failed_stage","reason"]
+    let vals: Vec<std.json.Value> = []
+    for key in keys {
+        if key == "prs" { vals.push(list(prs)) }
+        else if key == "dt" { vals.push(s(dt)) }
+        else { vals.push(s(field(row,key))) }
+    }
+    obj(keys,vals)
+}
+
+pub fn actions(lines: Vec<str>, low: str, high: str) -> std.json.Value {
+    let index = Map.new<str,u64>()
+    let rows: Vec<std.json.Value> = []
+    for line in lines {
+        if !line.contains("\"result\"") { continue }
+        let row = parse(line)
+        if field(row,"stage") != "result" || !terminal(row) || !evidence(row) { continue }
+        let dt = stamp(field(row,"ts"))
+        if !inside(dt,low,high) { continue }
+        let rec = record(row,dt)
+        let key = receipt(rec).encode()
+        if index.get_cloned(key) is .Some(i) {
+            let previous = field(rows[i],"dt")
+            if std.text.cmp(dt,previous) is .Greater || (dt == previous && field(rows[i],"outcome") == "refused" && field(rec,"outcome") != "refused") {
+                rows[i] = move rec
+            }
+        } else {
+            index.insert(key,rows.len())
+            rows.push(move rec)
+        }
+    }
+    rows.sort_by() { a,b => std.text.cmp(field(b,"dt"),field(a,"dt")) }
+    let merged: Vec<std.json.Value> = []
+    let refused: Vec<std.json.Value> = []
+    for row in rows {
+        if field(row,"outcome") == "refused" { refused.push(row.clone()) }
+        else { merged.push(row.clone()) }
+    }
+    obj(["merged","refused"],[list(merged),list(refused)])
+}
+
+pub fn routine(outcome: str) -> bool {
+    let value = std.text.lower(outcome)
+    for word in [
+        "ok","healthy","quiet","proof","precheck-quiet","skipped-concurrent","skipped-disabled","skipped-interval","skipped-transient","skipped-weekday",
+        "candidates","info-logged","seen","told","reminded","told-coordinator","suppressed","carded","ask-notified","ask-answered","ask-timeout","open-carded","warned",
+        "cleared","open-cleared","sent","delivered","run-end-notified","relay-confirmed","thread-saved","released","model-chosen","run-cost",
+        "confirmed","superseded","judged","left","skipped","owner-lookup-error","off","relay-read-error","relay-queued-timeout"
+    ] {
+        if word == value { return true }
+    }
+    false
+}
+
+pub fn alerts(lines: Vec<str>, low: str, high: str) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for line in lines {
+        if !line.contains("\"watchdog") && !line.contains("\"steward") { continue }
+        let row = parse(line)
+        let workflow = field(row,"workflow")
+        if !workflow.starts_with("watchdog") && !workflow.starts_with("steward") { continue }
+        let outcome = fallback(field(row,"outcome"),"no outcome")
+        if routine(outcome) { continue }
+        let ts = fallback(field(row,"utc"),field(row,"ts"))
+        let dt = stamp(ts)
+        if !inside(dt,low,high) { continue }
+        let action = fallback(field(row,"action"),field(row,"stage"))
+        let detail = fallback(field(row,"detail"),fallback(field(row,"reason"),field(row,"summary")))
+        rows.push(obj(["ts","dt","workflow","action","outcome","detail"],[s(ts),s(dt),s(workflow),s(action),s(outcome),s(clip(flat(detail),240))]))
+    }
+    rows.sort_by() { a,b => std.text.cmp(field(b,"dt"),field(a,"dt")) }
+    list(rows)
+}

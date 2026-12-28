@@ -1,0 +1,16 @@
+namespace fleet
+
+test "windows preserve microseconds and exclude the upper bound" {
+    let dt = stamp("2026-06-01T02:00:00.12345+02:00")
+    assert(dt == "2026-06-01T00:00:00.123450Z")
+    assert(inside(dt,dt,""))
+    assert(!inside(dt,"",dt))
+}
+
+test "land results require evidence except for refusals" {
+    let row = obj(["action","outcome"],[s("land"),s("refused")])
+    assert(terminal(row) && evidence(row))
+    assert(!evidence(obj(["action","outcome"],[s("land"),s("merged")])))
+    assert(!routine("unexpected"))
+    assert(routine("Healthy"))
+}

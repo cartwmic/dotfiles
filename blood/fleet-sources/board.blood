@@ -1,0 +1,148 @@
+namespace fleet
+
+pub fn add_unique(mut xs: Vec<str>, more: Vec<str>) {
+    for key in more { if !has(xs,key) { xs.push(key.clone()) } }
+}
+
+priv fn word(c: u8) -> bool { (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 }
+
+pub fn board_keys(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower = std.text.ascii_lower_str(text)
+    let bytes = std.bytes.of_str(lower)
+    let i = 0u64
+    while i+6 < bytes.len() {
+        if bytes[i] != 97 || (i > 0 && word(bytes[i-1])) || !lower[i..].starts_with("agent-") { i += 1; continue }
+        i += 6
+        while i < bytes.len() {
+            let start = i
+            while i < bytes.len() && bytes[i] >= 48 && bytes[i] <= 57 { i += 1 }
+            if i == start || (i < bytes.len() && word(bytes[i])) { break }
+            add_unique(mut out,["AGENT-${lower[start..i]}"])
+            if i == bytes.len() || bytes[i] != 44 { break }
+            i += 1
+            while i < bytes.len() && (bytes[i] == 32 || (bytes[i] >= 9 && bytes[i] <= 13)) { i += 1 }
+        }
+    }
+    out
+}
+
+pub struct Board {
+    pub coordinator: str,
+    pub main_id: str,
+    pub stewards: Vec<str>,
+    pub items: std.json.Value,
+    pub handoffs: std.json.Value,
+    pub threads: Map<str,std.json.Value> = Map.new(),
+    pub watches: Vec<std.json.Value> = [],
+    pub refs: Map<str,Vec<str>> = Map.new(),
+    pub by_pr: Map<str,Vec<str>> = Map.new(),
+    pub direct: Map<str,Vec<str>> = Map.new(),
+    pub waiting: Map<str,Vec<str>> = Map.new(),
+}
+
+priv fn associate(mut index: Map<str,Vec<str>>, id: str, keys: Vec<str>) {
+    let prev: Vec<str> = index.get_cloned(id) ?? []
+    add_unique(mut prev,keys)
+    index.insert(id.clone(),prev)
+}
+
+pub fn pr_id(repo: str, n: std.json.Value) -> str { "$repo#${n.encode()}" }
+
+pub fn board(args: std.json.Value, db: std.json.Value) -> Board {
+    let b = Board { coordinator: field(args,"coordinator_id"),main_id: field(args,"main_thread_id"),stewards: labels(get(args,"steward_ids")),items: get(args,"plane_items"),handoffs: get(args,"handoffs") }
+    let metadata = get(db,"unsettled_thread_meta")
+    let all: Vec<std.json.Value> = []
+    for id in names_of(metadata) { all.push(get(metadata,id)) }
+    let leads = elements(get(db,"threads"))
+    let live = elements(get(db,"running_threads"))
+    let watched = Set.new<str>()
+    for rows in [leads.clone(),live.clone(),all.clone()] {
+        for row in rows {
+            let id = field(row,"threadId")
+            if !id.is_empty() && !watched.contains(id) {
+                b.watches.push(row.clone())
+                let _ = watched.insert(id.clone())
+            }
+        }
+    }
+    for rows in [all,leads,live] {
+        for row in rows {
+            let id = field(row,"threadId")
+            if id.is_empty() { continue }
+            if !b.threads.contains(id) || get(row,"openPullRequestCount").is_number() { b.threads.insert(id.clone(),row.clone()) }
+            for pr in elements(get(row,"pullRequests")) {
+                let repo = field(pr,"repository")
+                if !repo.is_empty() && truth(get(pr,"number")) { associate(mut b.refs,pr_id(repo,get(pr,"number")),[id.clone()]) }
+            }
+        }
+    }
+    for key in names_of(b.handoffs) {
+        let h = get(b.handoffs,key)
+        let handoff = field(h,"handoff").trim()
+        let id = field(h,"lead").trim()
+        if id.is_empty() && handoff.starts_with("Given to:") {
+            id = handoff[9..].trim()
+            while id.ends_with(".") { id = id[0..id.len()-1].clone() }
+        }
+        if id.is_empty() { continue }
+        if handoff.starts_with("Waits for:") { associate(mut b.waiting,id,[key.clone()]) }
+        else { associate(mut b.direct,id,[key.clone()]) }
+    }
+    for entry in elements(get(args,"pr_keys_map")) {
+        let key = at(entry,0)
+        let n = key.len()
+        if n == 2 || n == 3 { associate(mut b.by_pr,pr_id(string(at(key,n-2)),at(key,n-1)),labels(at(entry,1))) }
+    }
+    for pr in elements(get(args,"opened_prs")) {
+        let repo = field(get(pr,"repository"),"nameWithOwner")
+        let text = "${field(pr,"title")}\n${field(pr,"body")}"
+        associate(mut b.by_pr,pr_id(repo,get(pr,"number")),board_keys(text))
+    }
+    b
+}
+
+pub fn lookup_thread(b: Board, id: str) -> std.json.Value { b.threads.get_cloned(id) ?? .Null }
+
+pub fn thread_keys(b: Board, id: str, title: str, prs: std.json.Value, seen: Vec<str>) -> Vec<str> {
+    if has(seen,id) { return [] }
+    let keys = board_keys(title)
+    add_unique(mut keys,b.direct.get_cloned(id) ?? [])
+    for pr in elements(prs) {
+        if field(pr,"state") == "open" {
+            let key = pr_id(field(pr,"repository"),get(pr,"number"))
+            add_unique(mut keys,b.by_pr.get_cloned(key) ?? [])
+        }
+    }
+    if keys.is_empty() { add_unique(mut keys,b.waiting.get_cloned(id) ?? []) }
+    if keys.is_empty() {
+        let visited = seen.clone()
+        visited.push(id.clone())
+        let row = lookup_thread(b,id)
+        for col in ["parentThreadId","rootThreadId"] {
+            let parent = field(row,col)
+            if parent.is_empty() || parent == b.coordinator || has(visited,parent) { continue }
+            let anc = lookup_thread(b,parent)
+            add_unique(mut keys,thread_keys(b,parent,field(anc,"title"),get(anc,"pullRequests"),visited))
+        }
+    }
+    keys
+}
+
+pub fn pr_keys(b: Board, key: str) -> Vec<str> {
+    let keys: Vec<str> = b.by_pr.get_cloned(key) ?? []
+    if !keys.is_empty() { return keys }
+    let refs: Vec<str> = b.refs.get_cloned(key) ?? []
+    for id in refs { add_unique(mut keys,thread_keys(b,id,field(lookup_thread(b,id),"title"),.Null,[])) }
+    keys
+}
+
+pub fn plain(b: Board, title: str, key: str) -> str {
+    let name = flat(field(get(b.items,key),"name"))
+    if !key.is_empty() && !name.is_empty() { return name }
+    let text = flat(title)
+    let lower = std.text.lower(text)
+    if lower.starts_with("lead:") { text = text[5..].trim() }
+    else if lower.starts_with("report:") { text = text[7..].trim() }
+    fallback(text,fallback(key,"Untitled work"))
+}

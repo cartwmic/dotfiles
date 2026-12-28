@@ -1,0 +1,66 @@
+namespace fleet
+
+pub fn parens(t: str) -> str { if t.is_empty() { "" } else { " ($t)" } }
+
+priv fn age(now: str, text: str) -> str {
+    let dt = stamp(text)
+    if dt.is_empty() { return "" }
+    let seconds = std.num.max(0i64,(instant(now)-instant(dt))/1000000000)
+    let rel = if seconds < 60 { "${seconds}s" } else if seconds < 3600 { "${seconds/60}m" } else if seconds < 86400 { "${seconds/3600}h" } else { "${seconds/86400}d" }
+    "$rel ago (${dt[11..16]}Z)"
+}
+
+pub fn render(data: std.json.Value, now: str) -> std.json.Value {
+    let lines: Vec<str> = ["","# In flight"]
+    let titles: Vec<str> = ["Running now","Waiting on build, review, or merge","Held by allowance check","Resting"]
+    let groups: Vec<str> = ["running","waiting","held","resting"]
+    for i in 0u64..4 {
+        let rows = elements(get(data,groups[i]))
+        lines.push("## ${titles[i]} (${rows.len()})")
+        if rows.is_empty() { lines.push("- None.") }
+        for row in rows {
+            let keys = if i == 3 { field(row,"boardKey") } else { std.text.join(labels(get(row,"boardKeys")),", ") }
+            let line = "- ${field(row,"title")}${parens(keys)}: "
+            if i == 0 {
+                let actors = fallback(std.text.join(labels(get(row,"actors")),", "),"agent")
+                line.push("$actors running")
+                let ago = age(now,field(row,"lastActivityAt"))
+                if !ago.is_empty() { line.push(", last activity $ago") }
+            } else if i == 1 {
+                line.push(std.text.join(labels(get(row,"reasons")),"; "))
+            } else if i == 2 {
+                if truth(get(row,"alsoRunning")) { line.push("next turn held while current turn finishes; ") }
+                let since = age(now,field(row,"heldSince"))
+                if !since.is_empty() { line.push("held since $since; ") }
+                let count = get(row,"queuedCount").as_u64() ?? 0
+                if count > 0 { line.push("$count queued; ") }
+                line.push(field(row,"frees"))
+            } else { line.push("waits for ${field(row,"waitsFor")}") }
+            lines.push(line.clone())
+        }
+    }
+    let backlog = get(data,"backlog_resting_count").as_u64() ?? 0
+    if backlog > 0 { lines.push("  (+$backlog deferred Backlog items with board wait dates omitted)") }
+    strings(lines)
+}
+
+pub fn frees(plan: str, paces: std.json.Value) -> str {
+    let pace: std.json.Value = .Null
+    for p in elements(paces) {
+        if field(p,"plan") == plan { pace = p.clone() }
+    }
+    if pace.is_null() { return "frees when $plan drops under pace" }
+    let bits: Vec<str> = []
+    if get(pace,"left_pct").as_f64() is .Some(left) {
+        bits.push("${left.round_ties_even().to_i64()}% left")
+    }
+    if get(pace,"hours_to_reset").as_f64() is .Some(hours) {
+        if hours >= 48.0 {
+            let tenths = (hours/24.0*10.0).round_ties_even().to_i64()
+            bits.push("resets in ${tenths/10}.${tenths%10}d")
+        } else { bits.push("resets in ${hours.round_ties_even().to_i64()}h") }
+    }
+    let detail = parens(std.text.join(bits,", "))
+    if truth(get(pace,"over_pace")) { return "$plan over pace$detail; frees when pace drops below limit or resets" }
+    "$plan$detail; frees when next eligible pace check releases it (top-ranked after cooldown)"
+}

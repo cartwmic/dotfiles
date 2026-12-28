@@ -1,0 +1,98 @@
+namespace fleet
+
+pub fn query(db: sqlite.Snapshot, sql: str, param: str) -> Vec<std.json.Value> needs { sqlite.SqlShim } fails { sqlite.DbErr } {
+    let rows: Vec<std.json.Value> = []
+    let raw = sqlite.read(db,sql,param,"",if sql.contains("?") { 1 } else { 0 },1)?
+    for text in raw { rows.push(parse(text)) }
+    rows
+}
+
+priv fn col(cols: Vec<str>, key: str) -> str { if has(cols,key) { key.clone() } else { "NULL" } }
+
+pub struct Workflows {
+    pub active: Vec<std.json.Value> = [],
+    pub failed: Vec<std.json.Value> = [],
+    pub ended: Vec<std.json.Value> = [],
+    pub steps: Vec<str> = [],
+}
+
+priv fn steps(db: sqlite.Snapshot, id: str, cols: Vec<str>, mut tids: Vec<str>) -> std.json.Value needs { sqlite.SqlShim } fails { sqlite.DbErr } {
+    let tid = col(cols,"thread_id")
+    let start = col(cols,"started_at")
+    let condition = if has(cols,"ended_at") { "ended_at IS NULL" } else { "status IN ('running','starting','waiting')" }
+    let rows = query(db,"SELECT json_object('name',ifnull(name,''),'kind',ifnull(kind,''),'status',ifnull(status,''),'detail',ifnull(detail,''),'threadId',ifnull($tid,''),'startedAt',ifnull($start,'')) FROM workflow_steps WHERE run_id=? AND $condition",id)?
+    for row in rows {
+        let child = field(row,"threadId")
+        if !child.is_empty() && !has(tids,child) { tids.push(child.clone()) }
+    }
+    list(rows)
+}
+
+pub fn workflows(db: sqlite.Snapshot, now: str, low: str, closed: str, high: str) -> Workflows needs { sqlite.SqlShim } fails { sqlite.DbErr } {
+    let out = Workflows {}
+    let columns = sqlite.read(db,"SELECT name FROM pragma_table_info('workflow_runs')","","",0,1)?
+    let step_cols = sqlite.read(db,"SELECT name FROM pragma_table_info('workflow_steps')","","",0,1)?
+    let updated = col(columns,"updated_at")
+    let sql = "SELECT json_array(run_id,workflow,title,status,detail,started_at,input_json,result_json,ended_at,$updated) FROM workflow_runs WHERE (ended_at IS NULL AND status IN ('running','waiting','paused','failed','interrupted')) OR (workflow='review' AND ended_at IS NOT NULL) OR (julianday(ended_at)>=julianday(?) AND (workflow='steward-obligations' OR status IN ('failed','interrupted') OR CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.outcome') END IN ('incomplete','failed','interrupted','crashed'))) ORDER BY started_at DESC"
+    let later = Set.new<str>()
+    for row in query(db,sql,closed)? {
+        let rid = string(at(row,0))
+        let wf = string(at(row,1))
+        let started = string(at(row,5))
+        let ended = string(at(row,8))
+        let finish = stamp(ended)
+        if !ended.is_empty() && !inside(finish,if wf == "review" { "" } else { closed },high) { continue }
+        if !high.is_empty() && !(std.text.cmp(stamp(started),high) is .Less) { continue }
+        let request = as_object(string(at(row,6)))
+        let result = as_object(string(at(row,7)))
+        let status = string(at(row,3))
+        if status == "completed" { status = field(result,"outcome") }
+        let failed = has(["failed","interrupted","incomplete","crashed"],status)
+        let repo = get(request,"repo")
+        let pr = get(request,"pr")
+        if wf == "review" && truth(repo) && truth(pr) {
+            let key = list([repo.clone(),pr.clone()]).encode()
+            if failed && later.contains(key) { continue }
+            if failed || status == "reviewed" || (ended.is_empty() && (status == "running" || status == "waiting")) {
+                let _ = later.insert(key.clone())
+            }
+        }
+        if wf == "steward-obligations" {
+            if !ended.is_empty() && later.contains(wf) { continue }
+            if status == "healthy" { let _ = later.insert(wf.clone()) }
+        }
+        if !ended.is_empty() && !failed { continue }
+        let detail = if truth(get(result,"summary")) { get(result,"summary") } else { at(row,4) }
+        if failed && wf == "review" {
+            let reasons = sqlite.read(db,"SELECT name || ': ' || detail FROM workflow_steps WHERE run_id=? AND kind='agent' AND status='failed' AND detail IS NOT NULL AND detail<>''",rid,"",1,1)?
+            if !reasons.is_empty() {
+                reasons.push(string(detail))
+                detail = s(std.text.join(reasons," ").trim())
+            }
+        }
+        let prs = get(request,"prs")
+        let keys: Vec<str> = ["runId","workflow","title","status","detail","startedAt","updatedAt","endedAt","repo","prs"]
+        let vals: Vec<std.json.Value> = [s(rid),s(wf),s(fallback(string(at(row,2)),rid)),s(status),detail,at(row,5),s(fallback(string(at(row,9)),started)),at(row,8),repo,if truth(prs) { prs } else { list([pr]) }]
+        if wf == "review" && !ended.is_empty() && std.text.cmp(finish,closed) is .Less {
+            keys.push("needsOpenChange")
+            vals.push(flag(true))
+        }
+        if failed { out.failed.push(obj(keys,vals)) }
+        else {
+            keys.push("openSteps")
+            vals.push(if wf == "decision" { list([]) } else { steps(db,rid,step_cols,mut out.steps)? })
+            out.active.push(obj(keys,vals))
+        }
+    }
+    let off = shifted(now,-604800)
+    if std.text.cmp(low,off) is .Less { off = low.clone() }
+    if std.text.cmp(closed,off) is .Less { off = closed.clone() }
+    for row in query(db,"SELECT json_array(run_id,title,status,input_json,result_json,ended_at) FROM workflow_runs WHERE workflow='decision' AND ended_at IS NOT NULL ORDER BY julianday(ended_at) DESC","")? {
+        let response = parse(string(at(row,4)))
+        let outcome = field(response,"outcome")
+        if !inside(stamp(string(at(row,5))),if outcome == "off" { off } else { low },high) { continue }
+        out.ended.push(obj(["runId","title","status","key","outcome","choice","endedAt","asked"],
+            [at(row,0),s(fallback(string(at(row,1)),string(at(row,0)))),at(row,2),s(field(response,"key")),s(outcome),s(field(response,"choice")),at(row,5),as_object(string(at(row,3)))]))
+    }
+    out
+}
