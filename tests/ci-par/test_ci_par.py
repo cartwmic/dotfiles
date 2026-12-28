@@ -1130,7 +1130,9 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 def test_once(self): pass
             Alias = Land
         """)
-        for args in (["--folder", self.mod.SHARD_DIR], [self.mod.SHARD_DIR]):
+        folder = self.mod.SHARD_DIR
+        for args in (["--folder", folder], [folder], [folder + "/"], ["--folder", "./" + folder + "/"],
+                     [str(self.root / folder)], ["--folder=tests//t3-workflows/."]):
             for width in (4, 8, 16):
                 with self.subTest(args=args, width=width):
                     rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": str(width), "KGATE_WIDE_POOL": ""})
@@ -1178,7 +1180,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self._write_suite(self.mod.SHARD_DIR, self.mod.LAND_FILE,
                           "import unittest\nclass Land(unittest.TestCase):\n" + methods)
         for workers in (4, 8, 16, 48):
-            rc, out = self._run_ci_par(["--folder", self.mod.SHARD_DIR], {"CI_PAR_JOBS": str(workers)})
+            rc, out = self._run_ci_par(["--folder", "./" + self.mod.SHARD_DIR + "/"], {"CI_PAR_JOBS": str(workers)})
             self.assertEqual(rc, 0, out)
             parts = [line for line in out.splitlines() if line.startswith("ids run tests/t3-workflows:test_land_workflow.py#Land/")]
             self.assertEqual(len(parts), 32 if workers == 48 else 16)

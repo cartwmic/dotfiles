@@ -92,6 +92,11 @@ class Plan(unittest.TestCase):
         for args in (cmd + ["-k", "abc"], cmd + ["-p", "test_y.py"], ["sh", "-c", " ".join(cmd)]):
             self.assertEqual(K.folder_command(args, str(self.repo), scripts), args)
         self.assertEqual(K.folder_command(cmd, str(self.repo), []), cmd)
+        for path in (folder, folder + "/", "./" + folder, "tests//t3-workflows/.", str(self.repo / folder)):
+            for args in ([path], ["--folder", path], ["--folder=" + path]):
+                self.assertTrue(K.workflow_pool(["python3", "./" + scripts[0], *args]), args)
+        for args in ([folder, "tests/x"], [folder + ":test_y.py"], ["--per-test", folder], ["tests/x"], ["missing/../" + folder]):
+            self.assertFalse(K.workflow_pool(["python3", scripts[0], *args]), args)
 
     def test_a_path_is_read_from_the_folder_it_was_typed_in(self):
         write(self.repo, {"tests/x/test_y.py": UNIT})
