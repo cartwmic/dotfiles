@@ -55,6 +55,11 @@ class _StubHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"bad request")
             return
+        if mode == "http429_once" and nth == 1:
+            self.send_response(429)
+            self.send_header("Retry-After", "0")
+            self.end_headers()
+            return
         if mode == "http503_once" and nth == 1:
             self.send_response(503)
             self.end_headers()
@@ -976,7 +981,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
     def test_retry_a_503_and_a_truncated_body_are_retried_but_a_4xx_and_bad_json_are_not(self):
         msg = self._clean_message()
-        for behavior in ("http503_once", "truncated_once"):
+        for behavior in ("http503_once", "truncated_once", "http429_once"):
             _StubHandler.behavior = behavior
             _StubHandler.requests_seen = []
             r = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--timeout", "2", "--deadline", "5")

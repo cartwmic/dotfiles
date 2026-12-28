@@ -571,13 +571,14 @@ class InboxTest(Base):
         self.assertIn("note: ticktick-inbox:unreachable", out)
         self.assertIsNotNone(self.item("a"))
 
-    def test_the_inbox_id_comes_from_the_1password_field_when_the_env_override_is_absent(self):
+    def test_only_the_token_is_read_from_the_password_manager(self):
         self.tasks([], [], inbox=[task("c", "Loose", "inbox123")])
-        self.tick.world["hide_inbox_literal"] = True
-        helper = self.helper('case "$*" in *inbox_project_id*) echo inbox123;; *) echo tok-1;; esac\n')
+        calls = self.e.dir / "reads"
+        helper = self.helper(f'echo "$*" >> "{calls}"\necho tok-1\n')
         code, _, _ = self.sync(PLANE_SYNC_TICKTICK_INBOX=None, PLANE_SYNC_TICKTICK_TOKEN=None, PLANE_SYNC_OP_HELPER=helper)
         self.assertEqual(code, 0)
         self.assertIsNotNone(self.item("c"))
+        self.assertEqual([line.split("/")[-1] for line in calls.read_text().splitlines()], ["access_token"])
 
 
 class TokenTest(Base):

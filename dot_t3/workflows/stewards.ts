@@ -724,6 +724,8 @@ const STEWARDS: StewardSpec[] = [
     task:
       "Daily retro of today's agent work: find recurring mistakes and friction (the same correction twice, repeated review findings, failed or stalled runs) " +
       "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. " +
+      "Earlier answers: if a stop check cannot run, let the reply through and count it. The liveness and quiet-judge checks were removed deliberately. There is no cap on review rounds. Do not ask again about these decisions. " +
+      "Before asking the owner to act, check the current state with a read-only test or a later successful run on the affected computer. A past sign-in failure can already be repaired. If you cannot verify a current problem, say what remains unknown instead of asking the owner to fix it. " +
       "Also read the closing notes of finished work: the rows with stage `closeout` in ~/.local/state/agent-harness/agent-reports.jsonl whose message does not end in `: none`. Report such a note only when another note or a failure in the logs says the same, and name both. " +
       "The brief also has the counts, and the mistakes that repeat, of the other computers over the same time. Look for patterns there and across the computers too: many failed runs, jobs or landings on one of them are a pattern. Name the computer with every number that is not from this one. " +
       "This workflow adds to your reply which computers were read and what is missing there: do not write that yourself. Name each pattern with evidence and a suggested fix; with none, the status is `healthy`.",

@@ -11,6 +11,7 @@ import socket
 import ssl
 import sys
 import unittest
+from unittest.mock import patch
 import urllib.error
 from pathlib import Path
 
@@ -109,6 +110,35 @@ class RetryingClassifierTests(unittest.TestCase):
         inner = FakeInner(clock, script, cost)
         started = clock.now - started_ago if with_started else None
         return RetryingClassifier(inner, timeout_s=timeout_s, deadline_s=deadline_s, started_at=started, clock=clock), inner, clock
+
+    def test_stop_respects_retry_after_and_the_remaining_budget(self):
+        for hint in ("2", "Thu, 01 Jan 1970 00:01:42 GMT"):
+            with self.subTest(hint=hint):
+                error = classify_error(urllib.error.HTTPError("u", 429, "busy", {"Retry-After": hint}, io.BytesIO()))
+                rc, inner, clock = self.make([error, OK_MANY], deadline_s=3)
+                rc.retry_rate_limits = True
+                with patch("time.time", return_value=100), patch("time.sleep", side_effect=lambda s: setattr(clock, "now", clock.now + s)):
+                    self.assertIs(rc.classify_many("m", [], "t"), OK_MANY)
+                self.assertEqual(inner.timeouts, [3, 1])
+                self.assertEqual((rc.last_attempts, rc.last_retries), (2, 1))
+
+    def test_stop_does_not_retry_quota_key_or_unaffordable_wait(self):
+        for info in ({"limit_source": "key"}, {"error_type": "insufficient_quota"}, {"error_type": "quota_exceeded"},
+                     {"provider_code": 401}, {"retry_after_s": 20}, {"omitted": ["retry_after"]}):
+            with self.subTest(info=info):
+                rc, inner, _ = self.make([RateLimitError(info), OK])
+                rc.retry_rate_limits = True
+                with self.assertRaises(RateLimitError):
+                    rc.classify("m", "q", "t")
+                self.assertEqual(len(inner.timeouts), 1)
+
+    def test_stop_shares_one_retry_across_busy_and_network_errors(self):
+        for last in (TransientError("timeout"), RateLimitError({"status": 429})):
+            rc, inner, _ = self.make([RateLimitError({"status": 429}), last, OK])
+            rc.retry_rate_limits = True
+            with self.assertRaises(type(last)):
+                rc.classify("m", "q", "t")
+            self.assertEqual((rc.last_attempts, rc.last_retries), (2, 1))
 
     def test_a_transient_failure_is_retried_once_and_the_second_answer_returns(self):
         rc, inner, _ = self.make([TransientError("t"), OK])
