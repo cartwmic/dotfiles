@@ -288,7 +288,7 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
     | (if $acwant then on_stop($accmd) else . end);
   # First in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it.
   def strip_first:
-    def ours: holds($svmarker) or holds($callermarker){{ if eq .profile "personal" }} or holds("hooks/t3_text_gate.py") or holds("blood/bin/pace-check"){{ end }} or holds("hooks/browse_only_hook.py") or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired
+    def ours: holds($svmarker) or holds($callermarker) or holds("blood/bin/pace-check"){{ if eq .profile "personal" }} or holds("hooks/t3_text_gate.py"){{ end }} or holds("hooks/browse_only_hook.py") or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired
     strip("PreToolUse"; ours) | strip("UserPromptSubmit"; ours) | strip("SessionStart"; ours);
   def ensure_vouch:
     if $svwant then

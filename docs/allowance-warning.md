@@ -4,7 +4,7 @@
 
 The watchdog on omarchy reads weekly and monthly allowances from T3 (with account-hub refresh for Claude and Codex copies older than 10 minutes) every ten minutes and records readings in `~/.local/state/steward-checks/allowances/history.jsonl` (14 days, hashed account keys only).
 
-Main and the Coordinator both get one message per reset period when an allowance drops below 10% with more than a day to go, and one when it is used up. Five-hour allowances give none. Hourly pace-range messages to the Coordinator are retired.
+Main and the Coordinator both get one message per reset period when an allowance drops below 10% with more than a day to go, and one when it is used up. Five-hour allowances give none. Existing Coordinator pace-range warnings and ready-board slot-open wakes stay active alongside turn-start pacing.
 
 ### Announced earlier resets
 
@@ -24,13 +24,13 @@ echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/
 
 At each turn start, `pace-check` compares the plan's short-window (2-hour) agent-hour rate against the sustainable rate `(effective_left * 0.90) / hours_to_reset` (reserving 10% for reviews, recomputed at every turn so resets and fast hours self-correct).
 
-- Never held: Main, the Coordinator, Homelab and `Homelab Lead:*`, scheduled jobs (`workflow:*`), subagents (`thread:subagent:*`), and any answer from the owner on a card.
+- Never held: Main, the Coordinator, Homelab and `Homelab Lead:*`, scheduled jobs (`workflow:*` and scheduled task continuations), subagents (`thread:subagent:*`), one-shot `claude -p` helpers, and any answer from the owner on a card.
 - Every lead gets its rank from the Coordinator (`pace-check mark <thread> --rank <N> [--top]`, or at start via `lead-next --start ITEM BRIEF_FILE --rank N [--top]`). Unranked leads pass and are listed to the Coordinator once.
-- When a plan is over pace, the lowest-ranked active chat on that plan is held before its next turn; nothing running is cut and queued messages are saved in arrival order. If only top-ranked work remains active over pace, nothing is held and the Coordinator gets one line.
-- On the 10-minute watchdog scan, `pace-check tick` releases held chats in reverse order (highest rank first) once held at least 30 minutes and under pace, coalescing held messages with sender and `held_since`.
+- When a plan is over pace, the lowest-ranked active chat on that plan is held before its next turn; nothing running is cut and queued messages are saved atomically in arrival order (failing open if the queue cannot be read or written). If only top-ranked work remains active over pace, nothing is held and the Coordinator gets one line.
+- On the 10-minute watchdog scan, `pace-check tick` releases held chats in reverse order (highest rank first) once held at least 30 minutes and under pace, coalescing held messages with sender and `held_since` over `t3 thread send <thread> -` stdin.
 - Not covered: standalone hook-less Claude runs (`agent-cases` and `cluster-builder`, ~0.5 agent-hours/day).
 - Fail-open: any error or missing file logs a row to `~/.local/state/pace-check/log.jsonl` and lets the turn pass.
-- One-command off switch: `pace-check off` creates `~/.config/agent-harness/pace-check.off` and flushes all held chats immediately (`pace-check on` re-enables).
+- One-command off switch and rollback: run `pace-check off` first (creates `~/.config/agent-harness/pace-check.off`, flushes all held chats, exits non-zero if any send failed; the 10-minute watchdog tick retries any remaining unflushed chats until empty). Once `pace-check off` exits 0, `git revert` + `dotfiles-apply` cleanly removes the change. `pace-check on` re-enables holding and clears any stale release tokens.
 
 ## Reviewer picker
 

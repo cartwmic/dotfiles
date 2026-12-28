@@ -13,7 +13,6 @@ pub struct RankEntry {
     pub thread: str
     pub rank: u64
     pub top: bool = false
-    pub can_wait: bool = true
     pub since: str = ""
 }
 
@@ -41,10 +40,16 @@ pub struct HeldChat {
 }
 
 @derive(std.Json)
+pub struct ReleaseToken {
+    pub thread: str
+    pub nonce: str
+}
+
+@derive(std.Json)
 pub struct HoldQueue {
     pub next_seq: u64 = 1
     pub held: Vec<HeldChat> = []
-    pub releases: Vec<str> = []
+    pub releases: Vec<ReleaseToken> = []
     pub alerted_top_plans: Vec<str> = []
     pub notified_top_plans: Vec<str> = []
     pub reported_unranked: Vec<str> = []
@@ -73,6 +78,7 @@ pub struct TurnSpan {
     pub start_ms: i64
     pub end_ms: i64
     pub running: bool = false
+    pub thread_active: bool = true
 }
 
 @derive(std.Json)
@@ -152,16 +158,10 @@ pub fn is_never_held(ctx: ExemptionContext) -> bool {
     false
 }
 
-pub fn infer_sender(prompt: str, coord_id: str, fallback: str) -> str {
-    if prompt.contains("[run-and-wake") { return "run-and-wake" }
-    if prompt.contains("From the coordinator") || (!coord_id.is_empty() && prompt.contains(coord_id)) {
-        return "Coordinator"
-    }
-    if prompt.contains("Decision answered") || is_owner_card_answer(prompt) { return "owner-card" }
-    if prompt.contains("[review") || prompt.contains("review round") { return "review" }
-    if prompt.contains("[vouch") || prompt.contains("sign-off") { return "vouch" }
-    if prompt.contains("pull request") || prompt.contains("GitHub") || prompt.contains("checks") { return "pull-request" }
-    if !fallback.is_empty() { return fallback.clone() }
+pub fn sender_label(sender_thread: str, created_by: str, coord_id: str) -> str {
+    if !coord_id.is_empty() && sender_thread == coord_id { return "Coordinator" }
+    if !sender_thread.is_empty() { return sender_thread.clone() }
+    if !created_by.is_empty() { return created_by.clone() }
     "message"
 }
 
@@ -212,6 +212,45 @@ pub fn compute_plan_pace(
         if t.plan == plan { plan_turns.push(t.clone()) }
     }
     let latest = sorted[sorted.len() - 1]
+    let raw_left = std.num.max(0.0, 100.0 - latest.used_pct)
+    let resets_at_ms = latest.resets_at_ms
+    let effective_left = raw_left
+    if expected is .Some(exp) {
+        let in_week = exp.resets_at_ms < resets_at_ms && exp.resets_at_ms > resets_at_ms - 7 * DAY_MS
+        if in_week {
+            let since = if exp.since_ms > 0 { exp.since_ms } else { exp.resets_at_ms }
+            let peak: f64 = 0.0
+            let renewed = false
+            for s in sorted {
+                if s.at_ms < since {
+                    peak = s.used_pct
+                } else {
+                    if peak > s.used_pct + 1.0 { renewed = true }
+                    if s.used_pct > peak { peak = s.used_pct }
+                }
+            }
+            if !renewed {
+                effective_left = std.num.max(0.0, raw_left - exp.keep)
+                if exp.resets_at_ms > now_ms { resets_at_ms = exp.resets_at_ms }
+            }
+        }
+    }
+    let hours_to_reset = std.num.max(1.0 / 60.0, (resets_at_ms - now_ms).to_f64() / 3_600_000.0)
+    let allowed_pts_per_h = (effective_left * REVIEW_RESERVE_FACTOR) / hours_to_reset
+
+    let short_start = now_ms - SHORT_WINDOW_MS
+    let short_ms: i64 = 0
+    let day_start = now_ms - DAY_MS
+    let day_ms: i64 = 0
+    for t in turns {
+        if t.plan == plan {
+            short_ms += overlap_ms(t.start_ms, t.end_ms, short_start, now_ms)
+            day_ms += overlap_ms(t.start_ms, t.end_ms, day_start, now_ms)
+        }
+    }
+    let short_agent_h_per_h = (short_ms.to_f64() / 3_600_000.0) / SHORT_WINDOW_HOURS
+    let rolling_24h_hours = day_ms.to_f64() / 3_600_000.0
+
     let points: f64 = 0.0
     let runtime_ms: f64 = 0.0
     let reflected_at = sorted[0].at_ms
@@ -244,47 +283,38 @@ pub fn compute_plan_pace(
         }
         i += 1
     }
-    if runtime_ms <= 0.0 || points <= 0.0 { return .None }
+    // After a long quiet stretch or refill to 0%, no positive delta exists in the 3-day window;
+    // keep the plan visible with 0 burn so held chats can release once allowance returns.
+    if runtime_ms <= 0.0 || points <= 0.0 {
+        if effective_left <= 0.0 {
+            return .Some(PlanPace {
+                plan: plan.clone(),
+                left_pct: raw_left,
+                hours_to_reset,
+                allowed_pts_per_h: 0.0,
+                pts_per_agent_h: 0.0,
+                allowed_agent_h_per_h: 0.0,
+                short_agent_h_per_h,
+                rolling_24h_hours,
+                rolling_24h_pts: 0.0,
+                over_pace: true,
+            })
+        }
+        return .Some(PlanPace {
+            plan: plan.clone(),
+            left_pct: raw_left,
+            hours_to_reset,
+            allowed_pts_per_h,
+            pts_per_agent_h: 0.0,
+            allowed_agent_h_per_h: 999.0,
+            short_agent_h_per_h,
+            rolling_24h_hours,
+            rolling_24h_pts: 0.0,
+            over_pace: false,
+        })
+    }
     let pts_per_agent_h = points / (runtime_ms / 3_600_000.0)
-    let raw_left = std.num.max(0.0, 100.0 - latest.used_pct)
-    let resets_at_ms = latest.resets_at_ms
-    let effective_left = raw_left
-    if expected is .Some(exp) {
-        let in_week = exp.resets_at_ms < resets_at_ms && exp.resets_at_ms > resets_at_ms - 7 * DAY_MS
-        if in_week {
-            let since = if exp.since_ms > 0 { exp.since_ms } else { exp.resets_at_ms }
-            let peak: f64 = 0.0
-            let renewed = false
-            for s in sorted {
-                if s.at_ms < since {
-                    peak = s.used_pct
-                } else {
-                    if peak > s.used_pct + 1.0 { renewed = true }
-                    if s.used_pct > peak { peak = s.used_pct }
-                }
-            }
-            if !renewed {
-                effective_left = std.num.max(0.0, raw_left - exp.keep)
-                if exp.resets_at_ms > now_ms { resets_at_ms = exp.resets_at_ms }
-            }
-        }
-    }
-    let hours_to_reset = std.num.max(1.0, (resets_at_ms - now_ms).to_f64() / 3_600_000.0)
-    let allowed_pts_per_h = (effective_left * REVIEW_RESERVE_FACTOR) / hours_to_reset
     let allowed_agent_h_per_h = allowed_pts_per_h / pts_per_agent_h
-
-    let short_start = now_ms - SHORT_WINDOW_MS
-    let short_ms: i64 = 0
-    let day_start = now_ms - DAY_MS
-    let day_ms: i64 = 0
-    for t in turns {
-        if t.plan == plan {
-            short_ms += overlap_ms(t.start_ms, t.end_ms, short_start, now_ms)
-            day_ms += overlap_ms(t.start_ms, t.end_ms, day_start, now_ms)
-        }
-    }
-    let short_agent_h_per_h = (short_ms.to_f64() / 3_600_000.0) / SHORT_WINDOW_HOURS
-    let rolling_24h_hours = day_ms.to_f64() / 3_600_000.0
     let rolling_24h_pts = rolling_24h_hours * pts_per_agent_h
     let over_pace = effective_left <= 0.0 || short_agent_h_per_h > allowed_agent_h_per_h
 
@@ -326,10 +356,10 @@ pub fn has_lower_unheld_active(
     now_ms: i64,
 ) -> bool {
     for e in ranks {
-        if e.thread == thread_id || e.top || !e.can_wait || e.rank <= my_rank { continue }
+        if e.thread == thread_id || e.top || e.rank <= my_rank { continue }
         if is_held(queue, e.thread) { continue }
         for t in turns {
-            if t.thread == e.thread && t.plan == plan {
+            if t.thread == e.thread && t.plan == plan && t.thread_active {
                 if t.running || t.end_ms >= now_ms - ACTIVE_LOOKBACK_MS { return true }
             }
         }
@@ -356,7 +386,6 @@ pub fn best_room_plan(paces: [PlanPace], exclude_plan: str) -> Option<str> {
 pub struct TurnState {
     pub currently_held: bool
     pub has_lower_active: bool
-    pub has_release: bool
 }
 
 pub fn decide_turn(
@@ -367,11 +396,9 @@ pub fn decide_turn(
     ranks: [RankEntry],
     state: TurnState,
 ) -> TurnDecision {
-    if state.has_release { return TurnDecision.Pass }
     let .Some(entry) = find_rank(ranks, thread_id) else {
         return TurnDecision.PassUnranked
     }
-    if !entry.can_wait { return TurnDecision.Pass }
     let .Some(p) = pace else { return TurnDecision.Pass }
     let room = best_room_plan(all_paces, plan)
     if state.currently_held {
@@ -401,11 +428,13 @@ pub fn pick_next_release(
     let to_release: Vec<str> = []
     for p in paces {
         if p.over_pace { continue }
+        // Pick the highest-ranked held chat on this plan first; if it has not yet reached
+        // MIN_HOLD_MS, wait rather than letting a lower-ranked background job jump ahead.
         let best_thread = ""
         let best_rank: u64 = 18_446_744_073_709_551_615
+        let best_held_since_ms: i64 = 0
         for h in queue.held {
             if h.plan != p.plan { continue }
-            if (now_ms - h.held_since_ms) < MIN_HOLD_MS { continue }
             let rk: u64 = match find_rank(ranks, h.thread) {
                 .Some(e) => e.rank
                 .None => 999_999
@@ -413,15 +442,26 @@ pub fn pick_next_release(
             if rk < best_rank {
                 best_rank = rk
                 best_thread = h.thread.clone()
+                best_held_since_ms = h.held_since_ms
             }
         }
-        if !best_thread.is_empty() { to_release.push(best_thread) }
+        if !best_thread.is_empty() && (now_ms - best_held_since_ms) >= MIN_HOLD_MS {
+            to_release.push(best_thread)
+        }
     }
     to_release
 }
 
-pub fn format_resume_message(chat: HeldChat, release_note: Option<str>) -> str {
-    let out = "Pace check: this chat was held since ${chat.held_since} while ${chat.plan} was over pace; room is open now.\n"
+pub fn release_marker(nonce: str) -> str {
+    "[pace-check-release:$nonce]"
+}
+
+pub fn format_resume_message(chat: HeldChat, release_note: Option<str>, nonce: Option<str>) -> str {
+    let out = ""
+    if nonce is .Some(n) && !n.is_empty() {
+        out.push("${release_marker(n)}\n")
+    }
+    out.push("Pace check: this chat was held since ${chat.held_since} while ${chat.plan} was over pace; room is open now.\n")
     if chat.harness == "antigravity" {
         let count = chat.messages.len()
         let senders: Vec<str> = []
@@ -446,17 +486,12 @@ pub fn format_hook_output(harness: str, hold_reason: Option<str>) -> str {
     match hold_reason {
         .None => if harness == "antigravity" { "{}" } else { "" }
         .Some(msg) => {
-            let buf = std.bytes.Bytes.new()
+            let encoded = std.json.encode(msg)
             if harness == "antigravity" {
-                buf.push_str("{\"injectSteps\":[{\"errorMessage\":{\"userMessage\":")
-                common.push_json_str(mut buf, msg)
-                buf.push_str("}}],\"terminationBehavior\":\"terminate\"}")
+                "{\"terminationBehavior\":\"terminate\",\"injectSteps\":[{\"errorMessage\":$encoded}]}"
             } else {
-                buf.push_str("{\"decision\":\"block\",\"reason\":")
-                common.push_json_str(mut buf, msg)
-                buf.push_str("}")
+                "{\"decision\":\"block\",\"reason\":$encoded}"
             }
-            buf.to_str() ?? if harness == "antigravity" { "{}" } else { "" }
         }
     }
 }

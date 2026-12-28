@@ -1,7 +1,9 @@
+/// Thin CLI adapter for `lead-next` (AGENT-647). Uses Blood `std.json` + `std.time`; zero hand-written JSON/date parsers.
 namespace leadnext
 
 priv const CMD_TIMEOUT_NS: u64 = 30_000_000_000
 priv const WORKFLOWS_TAIL_BYTES: u64 = 2_097_152
+priv const LEAD_THREADS_SQL: str = "SELECT t.thread_id AS thread_id, json_extract(t.payload_json, '$.title') AS title, COALESCE(json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId')) AS driver, json_extract(t.payload_json, '$.modelSelection.model') AS model, t.created_at AS created_at, json_extract(t.payload_json, '$.settledAt') AS settled_at FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json) AND json_extract(t.payload_json, '$.createdBy') = 'agent' AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL AND json_extract(t.payload_json, '$.handoff.state') IS NOT 'departed' AND (SELECT json_extract(m.payload_json, '$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%' ORDER BY t.created_at;"
 
 pub struct CliArgs { pub as_json: bool = false, pub project: str = "AGENT", pub state: str = "Todo", pub show_help: bool = false }
 pub struct RunError { pub detail: str }
@@ -13,20 +15,13 @@ priv struct FoldedCardRow { @std.Json(rename: "runId") pub run_id: Option<str>, 
 @derive(std.Json)
 priv struct OpenItemRow { @std.Json(rename: "runId") pub run_id: Option<str>, pub kind: str = "", pub item: Option<str>, pub folded_cards: Vec<FoldedCardRow> = [] }
 @derive(std.Json)
+priv struct Launch { pub key: str, pub at: str, pub item: str = "", pub id: str = "", pub kind: str = "" }
+@derive(std.Json)
+priv struct Dispatch { pub starts: Vec<Launch> = [] }
+@derive(std.Json)
 priv struct WorkflowsRow { pub action: str = "", @std.Json(rename: "test") pub is_test: Option<bool>, pub utc: Option<str>, @std.Json(rename: "checkedAt") pub checked_at: Option<str>, pub allowances: Option<Vec<AllowanceRow>> }
 @derive(std.Json)
-priv struct ThreadShowInner { @std.Json(rename: "projectId") pub project_id: str = "" }
-@derive(std.Json)
-priv struct ThreadShowOut { pub thread: ThreadShowInner }
-@derive(std.Json)
-priv struct ThreadStartInner { @std.Json(rename: "threadId") pub thread_id: Option<str> }
-@derive(std.Json)
-priv struct ThreadStartOut {
-    @std.Json(rename: "threadId")
-    pub thread_id: Option<str>
-    pub id: Option<str>
-    pub thread: Option<ThreadStartInner>
-}
+pub struct SqlThreadRow { pub title: Option<str>, pub model: Option<str>, pub thread_id: str = "", pub driver: Option<str>, pub created_at: Option<str>, pub settled_at: Option<str> }
 @derive(std.Json)
 pub struct LogRow {
     pub utc: str
@@ -37,6 +32,13 @@ pub struct LogRow {
     pub pick_item: Option<str>
     pub pick_model: Option<str>
     pub reading_utc: Option<str>
+    pub running_count: u64 = 0
+    pub paused_count: u64 = 0
+    pub finished_count: u64 = 0
+    pub pause: Option<str> = .None
+    pub wake: Option<str> = .None
+    pub move_first: Option<str> = .None
+    pub wake_model: Option<str> = .None
     pub waiting_count: u64 = 0
     pub owner_wait_count: u64 = 0
     @std.Json(omit_empty: true)
@@ -89,7 +91,7 @@ priv fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
 priv fn read_tail(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open(path, .Read)?
-        let sz = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move fd); return .None } }
+        let sz = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { .. } => { let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }; return .None } }
         let start = if sz > max_bytes { sz - max_bytes } else { 0u64 }
         let want = sz - start
         let buf = std.bytes.Bytes.with_capacity(want)
@@ -100,7 +102,7 @@ priv fn read_tail(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs }
             }
             true
         } catch { std.sys.IoError { .. } => false }
-        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
         if !ok { return .None }
         let bytes = buf.view_of()
         let off: u64 = 0
@@ -127,8 +129,49 @@ priv fn latest_allowances(jsonl: str) -> (Option<str>, Vec<AllowanceRow>) {
     (last_utc, last_rows)
 }
 
+/// Computes each driver's actual reading timestamp (`readingAt`, else `scan_ns - ageMinutes * 60s`), using the newest overall weekly row per driver.
+pub fn reading_since_by_driver(allowances: Vec<AllowanceRow>, scan_ns: i64) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    for row in allowances {
+        if row.driver.is_empty() || row.kind != "weekly" || row.state == "not known" { continue }
+        let rns = row_reading_ns(row, scan_ns)
+        let id = budget_id(row.driver, row.scope)
+        let take = match out.lookup(id) { .None => true, .Some(prev) => rns > prev }
+        if take { out.insert(id, rns) }
+    }
+    out
+}
+
+pub fn thread_rows(json_text: str) -> Vec<SqlThreadRow> fails { RunError } {
+    if json_text.trim().is_empty() { return [] }
+    try { std.json.decode<Vec<SqlThreadRow>>(json_text)? } catch { e => fail RunError { detail: "sqlite JSON: ${e.format()}" } }
+}
+
+pub fn net_new_from_rows(rows: Vec<SqlThreadRow>, since_by_driver: Map<str, i64>, fallback_ns: i64, coord_id: str, steward_ids: Set<str>) -> Map<str, i64> {
+    let counts: Map<str, i64> = Map.new()
+    for r in rows {
+        if r.thread_id.is_empty() || r.thread_id == coord_id || steward_ids.contains(r.thread_id) { continue }
+        let .Some(instance) = r.driver else { continue }
+        let driver = budget_id(instance, allowance_scope(instance, r.model ?? ""))
+        if driver.is_empty() { continue }
+        let since_ns = since_by_driver.lookup(driver) ?? fallback_ns
+        let delta: i64 = 0
+        if r.created_at is .Some(ca) {
+            if (try { std.time.parse_rfc3339(ca)?.ns > since_ns } catch { std.Malformed { .. } => false }) { delta += 1 }
+        }
+        if r.settled_at is .Some(sa) {
+            if (try { std.time.parse_rfc3339(sa)?.ns > since_ns } catch { std.Malformed { .. } => false }) { delta -= 1 }
+        }
+        if delta != 0 { counts.insert(driver.clone(), (counts.lookup(driver) ?? 0) + delta) }
+    }
+    counts
+}
+
 pub fn format_table(r: PickReport) -> str {
-    let out = "${r.summary}\nLast allowance scan: ${r.reading_utc ?? "none"}\n\nModels:\n"
+    let out = "${r.summary}\nLast allowance scan: ${r.reading_utc ?? "none"}\n"
+    if r.pause is .Some(k) { out.push("Pause $k first.\n") }
+    if r.move_first is .Some(k) { out.push("Consider moving $k to the account with room.\n") }
+    out.push("${r.running.len()} running, ${r.paused.len()} paused, ${r.finished} finished.\n\nModels:\n")
     for m in r.models { out.push("  ${m.name} (${m.model}): ${if m.eligible { "ready" } else { "wait" }} — ${m.reason}\n") }
     out.push("\nWaiting (${r.waiting.len()} queued, ${r.owner_wait_count} waiting on owner")
     if !r.owner_waits.is_empty() {
@@ -170,6 +213,7 @@ priv fn build_rotation(seats: SeatModelsFile, defaults: Vec<RotationEntry>, play
         for r in rot { if allowed_model(r, player) { allowed.push(r.clone()) } }
         return allowed
     }
+    // Prefer the lead when multiple seats share an allowance.
     let fb: Vec<RotationEntry> = []
     let seen: Set<str> = Set.new()
     let candidates: Vec<RotationEntry> = []
@@ -180,7 +224,7 @@ priv fn build_rotation(seats: SeatModelsFile, defaults: Vec<RotationEntry>, play
         let key = budget_id(r.instance_id, allowance_scope(r.instance_id, r.model))
         if seen.contains(key) { continue }
         let _ = seen.insert(key.clone())
-        fb.push(RotationEntry { name: if r.name.is_empty() { "lead" } else { r.name.clone() }, label: r.label.clone(), instance_id: r.instance_id.clone(), model: r.model.clone(), options: r.options.clone() })
+        fb.push(RotationEntry { name: if r.name.is_empty() { "lead" } else { r.name.clone() }, label: r.label.clone(), instance_id: r.instance_id.clone(), model: r.model.clone() })
     }
     for r in defaults {
         if r.instance_id != "antigravity" { continue }
@@ -190,7 +234,9 @@ priv fn build_rotation(seats: SeatModelsFile, defaults: Vec<RotationEntry>, play
     fb
 }
 
-priv fn load_rotation(home: str, player: bool) -> Vec<RotationEntry> needs { std.sys.Env, std.sys.Fs } fails { RunError } {
+priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { RunError } {
+    let home = env_or("HOME", "")
+    let ops = env_or("LEAD_NEXT_STATE_DIR", std.path.join(env_or("XDG_STATE_HOME", std.path.join(home, ".local/state")), "agent-ops"))
     let seat_path = env_or("SEAT_MODELS_PATH", std.path.join(home, ".config/agent-harness/seat-models.json"))
     let seat_text = try { std.sys.Fs.read_text(seat_path)? } catch {
         std.sys.IoError { kind, .. } => fail RunError { detail: "cannot read $seat_path: ${kind.message()}" },
@@ -199,125 +245,9 @@ priv fn load_rotation(home: str, player: bool) -> Vec<RotationEntry> needs { std
     let seats = try { std.json.decode<SeatModelsFile>(seat_text)? } catch { e => fail RunError { detail: "seat-models JSON: ${e.format()}" } }
     let defaults_text = read_opt(std.path.join(home, ".local/share/agent-harness/seats/lead-defaults.json")) ?? "[]"
     let defaults = try { std.json.decode<Vec<RotationEntry>>(defaults_text)? } catch { e => fail RunError { detail: "lead defaults: ${e.format()}" } }
+    let player = env_or("LEAD_NEXT_JOB_KIND", "lead") == "player"
     let rotation = build_rotation(seats, defaults, player)
     if rotation.is_empty() { fail RunError { detail: "no lead_rotation or lead entries in $seat_path" } }
-    rotation
-}
-
-priv fn strip_seat_header(brief: str) -> str {
-    let s = brief.trim()
-    let lines = s.lines()
-    if lines.is_empty() { return "" }
-    let first = std.text.ascii_lower_str(lines[0].trim())
-    if first.starts_with("seat: lead") || first.starts_with("seat: player") || first.starts_with("seat: test player") || first.starts_with("seat: fresh player") {
-        let rest: Vec<str> = []
-        let i: u64 = 1
-        while i < lines.len() { rest.push(lines[i].clone()); i += 1 }
-        return std.text.join(rest, "\n").trim()
-    }
-    s
-}
-
-priv fn start_thread(raw_args: Vec<str>, now_ts: std.time.Timestamp) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RunError } {
-    if raw_args.len() < 3u64 {
-        fail RunError { detail: "usage: lead-next --start|--player ITEM BRIEF_FILE [--rank N] [--top] [--provider P --model M]" }
-    }
-    let player = raw_args[0] == "--player"
-    let item = raw_args[1].clone()
-    let brief_path = raw_args[2].clone()
-    let rank_opt: Option<u64> = .None
-    let is_top = false
-    let want_provider = ""
-    let want_model = ""
-    let i: u64 = 3
-    while i < raw_args.len() {
-        let a = raw_args[i]
-        if a == "--rank" && i + 1u64 < raw_args.len() {
-            i += 1u64
-            rank_opt = try { .Some(std.num.parse_u64(raw_args[i])?) } catch { std.Malformed { .. } => fail RunError { detail: "invalid --rank value" }, std.Overflow { .. } => fail RunError { detail: "invalid --rank value" } }
-        } else if a == "--top" {
-            is_top = true
-        } else if a == "--provider" && i + 1u64 < raw_args.len() {
-            i += 1u64
-            want_provider = raw_args[i].clone()
-        } else if a == "--model" && i + 1u64 < raw_args.len() {
-            i += 1u64
-            want_model = raw_args[i].clone()
-        } else {
-            fail RunError { detail: "unknown argument: $a" }
-        }
-        i += 1u64
-    }
-    let brief = (try { std.sys.Fs.read_text(brief_path)? } catch {
-        std.sys.IoError { kind, .. } => fail RunError { detail: "cannot read $brief_path: ${kind.message()}" },
-        std.Malformed { .. } => fail RunError { detail: "invalid UTF-8 in $brief_path" },
-    }).trim()
-    if extract_plane_key(item).is_none() || brief.is_empty() {
-        fail RunError { detail: "supply an item key and a nonempty brief" }
-    }
-    let home = env_or("HOME", "")
-    let ops = env_or("LEAD_NEXT_STATE_DIR", std.path.join(env_or("XDG_STATE_HOME", std.path.join(home, ".local/state")), "agent-ops"))
-    let rotation = load_rotation(home, player)?
-    let selected = rotation[0].clone()
-    if !want_provider.is_empty() || !want_model.is_empty() {
-        let matched = for r in rotation {
-            let p_ok = want_provider.is_empty() || r.instance_id == want_provider || r.name == want_provider
-            let m_ok = want_model.is_empty() || r.model == want_model
-            if p_ok && m_ok { selected = r.clone(); break true }
-        } else { false }
-        if !matched && !want_provider.is_empty() && !want_model.is_empty() {
-            selected = RotationEntry { name: want_model.clone(), label: want_model.clone(), instance_id: want_provider, model: want_model }
-        }
-    } else {
-        let (reading_utc, allowances) = latest_allowances(read_tail(env_or("LEAD_NEXT_WORKFLOWS_LOG", std.path.join(ops, "workflows.jsonl")), WORKFLOWS_TAIL_BYTES) ?? "")
-        let scan_ns: Option<i64> = match reading_utc {
-            .Some(ru) => try { .Some(std.time.parse_rfc3339(ru)?.ns) } catch { std.Malformed { .. } => .None },
-            .None => .None,
-        }
-        let (best_opt, _) = pick_model(rotation, allowances, now_ts.ns, scan_ns)
-        if best_opt is .Some(best) {
-            for r in rotation {
-                if r.instance_id == best.instance_id && r.model == best.model { selected = r.clone(); break }
-            }
-        }
-    }
-    let caller = env_or("T3CODE_THREAD_ID", "")
-    if caller.is_empty() { fail RunError { detail: "start from the requesting T3 thread (T3CODE_THREAD_ID unset)" } }
-    let t3_bin = env_or("LEAD_NEXT_T3_BIN", std.path.join(home, ".local/bin/t3"))
-    let show_json = run_cmd(t3_bin, ["thread", "show", caller, "--messages", "0", "--json"], false)?
-    let show_out = try { std.json.decode<ThreadShowOut>(show_json)? } catch { e => fail RunError { detail: "t3 thread show JSON: ${e.format()}" } }
-    let project = show_out.thread.project_id
-    if project.is_empty() { fail RunError { detail: "cannot read projectId from requesting thread" } }
-    let lbl = if selected.label.is_empty() { selected.model.clone() } else { selected.label.clone() }
-    let role = if player { "Test Player" } else { "Lead" }
-    let body = strip_seat_header(brief)
-    let text = "Seat: $role — $lbl\nBoard item: $item\n$body"
-    let argv: Vec<str> = ["thread", "start", project, text, "--provider", selected.instance_id.clone(), "--model", selected.model.clone()]
-    for opt in selected.options {
-        argv.push("--option")
-        argv.push("${opt.id}=${opt.value}")
-    }
-    argv.push("--json")
-    let start_json = run_cmd(t3_bin, argv, false)?
-    let start_out = try { std.json.decode<ThreadStartOut>(start_json)? } catch { e => fail RunError { detail: "t3 thread start JSON: ${e.format()}" } }
-    let new_id = start_out.thread_id ?? (match start_out.thread { .Some(t) => t.thread_id ?? "", .None => start_out.id ?? "" })
-    if new_id.is_empty() { fail RunError { detail: "t3 thread start returned no thread id" } }
-    if !player {
-        if rank_opt is .Some(rk) {
-            let pace_bin = env_or("LEAD_NEXT_PACE_CHECK_BIN", std.path.join(home, ".local/share/blood/bin/pace-check"))
-            let mark_argv: Vec<str> = ["mark", new_id.clone(), "--rank", "$rk"]
-            if is_top { mark_argv.push("--top") }
-            let _ = run_cmd(pace_bin, mark_argv, false)?
-        }
-    }
-    "Started $new_id\n"
-}
-
-priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { RunError } {
-    let home = env_or("HOME", "")
-    let ops = env_or("LEAD_NEXT_STATE_DIR", std.path.join(env_or("XDG_STATE_HOME", std.path.join(home, ".local/state")), "agent-ops"))
-    let player = env_or("LEAD_NEXT_JOB_KIND", "lead") == "player"
-    let rotation = load_rotation(home, player)?
 
     let query: Vec<str> = ["list", cli.project.clone(), "--state", cli.state.clone(), "--json"]
     if !player { query.push("--leads") }
@@ -344,10 +274,54 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
     }
 
     let (reading_utc, allowances) = latest_allowances(read_tail(env_or("LEAD_NEXT_WORKFLOWS_LOG", std.path.join(ops, "workflows.jsonl")), WORKFLOWS_TAIL_BYTES) ?? "")
+    let net_new: Map<str, i64> = Map.new()
+    let t3_db = env_or("LEAD_NEXT_T3_DB", std.path.join(home, ".t3/userdata/statev2.sqlite"))
+    let accounts: Map<str, str> = Map.new()
+    let threads: Vec<SqlThreadRow> = []
+    let db_ok = try { std.sys.Fs.exists(t3_db)? } catch { std.sys.IoError { .. } => false }
+    if db_ok {
+        let sql_json = run_cmd(env_or("LEAD_NEXT_SQLITE_BIN", "sqlite3"), ["-readonly", "-json", t3_db, LEAD_THREADS_SQL], false)?
+        threads = thread_rows(sql_json)?
+        for t in threads {
+            let driver = t.driver ?? ""
+            let pool = budget_id(driver, allowance_scope(driver, t.model ?? ""))
+            if t.settled_at.is_some() { continue }
+            accounts.insert(t.thread_id.clone(), pool.clone())
+            for key in plane_keys(t.title ?? "") { accounts.insert(key.clone(), pool.clone()) }
+        }
+    }
+    if reading_utc is .Some(ru) {
+        let since_opt: Option<i64> = try { .Some(std.time.parse_rfc3339(ru)?.ns) } catch { std.Malformed { .. } => .None }
+        if since_opt is .Some(scan_ns) && db_ok {
+            let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(std.path.join(ops, "coordinator-thread-id")) ?? "").trim())
+            let stewards_text = read_opt(std.path.join(ops, "steward-threads.json")) ?? ""
+            let steward_ids: Set<str> = Set.new()
+            let _ = try {
+                let m = std.json.decode<Map<str, str>>(stewards_text)?
+                m.for_each { _, v => { if !v.is_empty() { let _ = steward_ids.insert(v.clone()) } } }
+                true
+            } catch { std.json.Bad { .. } => false }
+            let since_map = reading_since_by_driver(allowances, scan_ns)
+            net_new = net_new_from_rows(threads, since_map, scan_ns, coord_id, steward_ids)
+            let root = env_or("XDG_STATE_HOME", std.path.join(home, ".local/state"))
+            if read_opt(std.path.join(root, "steward-checks/allowances/dispatch.json")) is .Some(raw) {
+                let dispatch = try { std.json.decode<Dispatch>(raw)? } catch { e => fail RunError { detail: "dispatch JSON: ${e.format()}" } }
+                for launch in dispatch.starts {
+                    if launch.kind == "lead" && accounts.lookup(launch.id) is .Some(pool) {
+                        accounts.insert(launch.item.clone(), pool.clone())
+                    }
+                    let at = try { std.time.parse_rfc3339(launch.at)?.ns } catch { std.Malformed { .. } => continue }
+                    if at >= (since_map.lookup(launch.key) ?? scan_ns) { net_new.insert(launch.key.clone(), 1) }
+                }
+            }
+        }
+    }
     let local_dt = try { std.time.local(now_ts)? } catch { std.sys.IoError { .. } => std.time.utc(now_ts) }
     let today = std.time.format_date(local_dt.date)
     let queue = current_waits(items, cards, std.time.format_date(std.time.utc(now_ts).date), now_ts.ns)
-    pick_next(queue, rotation, allowances, owner_waits, today, now_ts.ns, reading_utc)
+    let report = pick_next(queue, rotation, allowances, owner_waits, net_new, today, now_ts.ns, reading_utc)
+    if !player { plan_jobs(mut report, queue, accounts, owner_waits, today) }
+    report
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -363,12 +337,22 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     let (pid, nonce) = std.sys.Fs.temp_seed("lead-next")
     let action_id = env_or("LEAD_NEXT_ACTION_ID", "${now_ts.ns}-${pid}-${nonce}")
     let raw_args = std.os.args()
-    if !raw_args.is_empty() && (raw_args[0] == "--start" || raw_args[0] == "--player") {
-        let res: Result<str, RunError> = try { .Ok(start_thread(raw_args, now_ts)?) } catch { e => .Err(e) }
-        return match res {
-            .Ok(out) => try { std.sys.Stdio.write_out(out)?; 0 } catch { std.sys.IoError { .. } => 1 },
-            .Err(err) => { std.sys.Stdio.eprintln("lead-next: ${err.detail}"); 1 },
+    if raw_args.contains("--start") || raw_args.contains("--player") {
+        // The same allowance check as the watchdog owns the lock through the T3 start.
+        if raw_args.len() < 3 || (raw_args[0] != "--start" && raw_args[0] != "--player") {
+            std.sys.Stdio.eprintln("usage: lead-next --start|--player ITEM BRIEF_FILE [--rank N] [--top]")
+            return 2
         }
+        let script = std.path.join(home, ".local/share/steward-checks/allowance-check.ts")
+        let cmd = std.sys.command("node")
+        cmd.stdout = .Inherit
+        std.sys.arg(mut cmd, "--experimental-strip-types")
+        std.sys.arg(mut cmd, script)
+        for a in raw_args { std.sys.arg(mut cmd, a) }
+        let out = try { std.sys.Process.run_status(cmd)? } catch { e => { std.sys.Stdio.eprintln(e.kind.message()); return 1 } }
+        if !out.stderr.is_empty() { std.sys.Stdio.eprintln(out.stderr) }
+        try { std.sys.Stdio.write_out(out.stdout)? } catch { std.sys.IoError { .. } => return 1 }
+        return match out.status { .Code { code } if code == 0 => 0, _ => 1 }
     }
     let raw_fmt = if raw_args.contains("--json") { "json" } else { "text" }
 
@@ -380,7 +364,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
     }
     if cli.show_help {
-        return try { std.sys.Stdio.write_out("usage: lead-next [--json] [--project AGENT] [--state Todo] | lead-next --start|--player ITEM BRIEF_FILE [--rank N] [--top] [--provider P --model M]\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+        return try { std.sys.Stdio.write_out("usage: lead-next [--json] [--project AGENT] [--state Todo] | lead-next --start|--player ITEM BRIEF_FILE [--rank N] [--top]\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
     }
     let fmt = if cli.as_json { "json" } else { "text" }
     let res: Result<PickReport, RunError> = try { .Ok(execute(cli, now_ts)?) } catch { e => .Err(e) }
@@ -392,14 +376,15 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
                 .Some(p) => (.Some(p.item.key.clone()), .Some(p.model.name.clone())),
                 .None => (.None, .None),
             }
-            let outcome = if rep.pick.is_some() { "picked" } else if rep.waiting.is_empty() { "empty" } else { "wait" }
+            let outcome = if rep.wake.is_some() { "wait" } else if rep.pick.is_some() { "picked" } else if rep.waiting.is_empty() { "empty" } else { "wait" }
             let reasons: Option<Vec<str>> = if outcome == "wait" {
                 let rs: Vec<str> = []
+                if rep.wake.is_some() { rs.push(rep.summary.clone()) }
                 for m in rep.models { rs.push("${m.name}: ${m.reason}") }
                 .Some(rs)
             } else { .None }
             let logged_waits: Option<Vec<str>> = if rep.owner_waits.is_empty() { .None } else { .Some(rep.owner_waits.clone()) }
-            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome, pick_item: item_key, pick_model: model_name, reading_utc: rep.reading_utc.clone(), waiting_count: rep.waiting.len(), owner_wait_count: rep.owner_wait_count, owner_waits: logged_waits, duration_ms: timer.elapsed_ms(), wait_reasons: reasons, error: .None })
+            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome, pick_item: item_key, pick_model: model_name, reading_utc: rep.reading_utc.clone(), running_count: rep.running.len(), paused_count: rep.paused.len(), finished_count: rep.finished, pause: rep.pause.clone(), wake: rep.wake.clone(), move_first: rep.move_first.clone(), wake_model: rep.wake_model.clone(), waiting_count: rep.waiting.len(), owner_wait_count: rep.owner_wait_count, owner_waits: logged_waits, duration_ms: timer.elapsed_ms(), wait_reasons: reasons, error: .None })
             let text = if cli.as_json { "${std.json.encode(rep)}\n" } else { format_table(rep) }
             try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
         },

@@ -64,7 +64,7 @@ class Settings(unittest.TestCase):
         first = self.apply("personal", {"hooks": {"PreToolUse": [USER_PRE, old("gate")], "UserPromptSubmit": [USER_PROMPT, old("inject")]}})
         self.assertNotIn("comment_sync", json.dumps(first))
         self.assertEqual(first["hooks"]["PreToolUse"][0], USER_PRE)
-        self.assertEqual(first["hooks"]["UserPromptSubmit"], [USER_PROMPT])
+        self.assertEqual(first["hooks"]["UserPromptSubmit"][0], USER_PROMPT)
         self.assertEqual(self.apply("personal", first), first)
 
     def test_personal_registers_the_vouch_gate_on_the_publish_tools_plane_pages_and_bash_write_edit_once(self):

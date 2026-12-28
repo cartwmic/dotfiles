@@ -57,6 +57,43 @@ test "short window pace detects over pace and self corrects after reset" {
     assert p2.left_pct > 99.0
 }
 
+test "refilled plan after quiet stretch reports under pace so held chats release" {
+    let base: i64 = 1_800_000_000_000
+    let reset1 = base - HOUR_MS
+    let reset2 = base + 168 * HOUR_MS
+    let samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: base - 2 * HOUR_MS, account: "acc1", used_pct: 100.0, resets_at_ms: reset1 },
+        AllowanceSample { at_ms: base, account: "acc1", used_pct: 0.0, resets_at_ms: reset2 },
+    ]
+    let turns: Vec<TurnSpan> = []
+    let .Some(p) = compute_plan_pace("codex", samples.view_of(), .None, turns.view_of(), base) else {
+        assert false
+        return
+    }
+    assert !p.over_pace
+    assert p.left_pct > 99.0
+}
+
+test "last hour before reset uses real remaining time without a 1-hour floor" {
+    let base: i64 = 1_800_000_000_000
+    let reset_in_30m = base + 1_800_000
+    let samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: base - 2 * HOUR_MS, account: "acc1", used_pct: 92.0, resets_at_ms: reset_in_30m },
+        AllowanceSample { at_ms: base, account: "acc1", used_pct: 98.0, resets_at_ms: reset_in_30m },
+    ]
+    // 6 pts in 2h = 3 pts/agent-h, short rate = 1.0 agent-h/h (3 pts/h).
+    // 2 pts left * 0.90 / 0.5h = 3.6 pts/h >= 3 pts/h -> NOT over pace.
+    let turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "t1", plan: "codex", start_ms: base - 2 * HOUR_MS, end_ms: base, running: false },
+    ]
+    let .Some(p) = compute_plan_pace("codex", samples.view_of(), .None, turns.view_of(), base) else {
+        assert false
+        return
+    }
+    assert p.hours_to_reset < 0.6
+    assert !p.over_pace
+}
+
 test "expected early reset adjusts horizon and cushion" {
     let base: i64 = 1_800_000_000_000
     let official_reset = base + 120 * HOUR_MS
@@ -77,7 +114,8 @@ test "expected early reset adjusts horizon and cushion" {
     assert !p.over_pace
 }
 
-test "decide turn holds lowest ranked first and alerts when only top remains" {
+test "decide turn holds lowest ranked first and excludes settled threads from active check" {
+    let now: i64 = 1_800_000_000_000
     let over = PlanPace {
         plan: "codex",
         left_pct: 40.0,
@@ -104,20 +142,29 @@ test "decide turn holds lowest ranked first and alerts when only top remains" {
     }
     let all: Vec<PlanPace> = [over.clone(), room]
     let ranks: Vec<RankEntry> = [
-        RankEntry { thread: "top-1", rank: 1, top: true, can_wait: true, since: "2026-12-28T00:00:00Z" },
-        RankEntry { thread: "mid-2", rank: 2, top: false, can_wait: true, since: "2026-12-28T00:00:00Z" },
-        RankEntry { thread: "low-3", rank: 3, top: false, can_wait: true, since: "2026-12-28T00:00:00Z" },
+        RankEntry { thread: "top-1", rank: 1, top: true, since: "2026-12-28T00:00:00Z" },
+        RankEntry { thread: "mid-2", rank: 2, top: false, since: "2026-12-28T00:00:00Z" },
+        RankEntry { thread: "low-3", rank: 3, top: false, since: "2026-12-28T00:00:00Z" },
     ]
-    assert decide_turn("unknown", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: false, has_release: false }) is .PassUnranked
-    assert decide_turn("mid-2", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: true, has_release: false }) is .Pass
-    let d_low = decide_turn("low-3", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: false, has_release: false })
+    let q = HoldQueue {}
+    let settled_turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "low-3", plan: "codex", start_ms: now - 300_000, end_ms: now - 60_000, running: false, thread_active: false },
+    ]
+    assert !has_lower_unheld_active("mid-2", 2, "codex", ranks.view_of(), q, settled_turns.view_of(), now)
+    let active_turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "low-3", plan: "codex", start_ms: now - 300_000, end_ms: now - 60_000, running: false, thread_active: true },
+    ]
+    assert has_lower_unheld_active("mid-2", 2, "codex", ranks.view_of(), q, active_turns.view_of(), now)
+
+    assert decide_turn("unknown", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: false }) is .PassUnranked
+    assert decide_turn("mid-2", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: true }) is .Pass
+    let d_low = decide_turn("low-3", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: false })
     assert d_low is .Hold { room_plan: .Some(rp), .. } && rp == "antigravity"
-    assert decide_turn("top-1", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: true, has_release: false }) is .Pass
-    assert decide_turn("top-1", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: false, has_release: false }) is .PassTopOnlyAlert
-    assert decide_turn("low-3", "codex", .Some(over), all.view_of(), ranks.view_of(), TurnState { currently_held: true, has_lower_active: false, has_release: true }) is .Pass
+    assert decide_turn("top-1", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: true }) is .Pass
+    assert decide_turn("top-1", "codex", .Some(over), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: false }) is .PassTopOnlyAlert
 }
 
-test "pick next release enforces 30 minute minimum hold and releases highest rank first" {
+test "pick next release never lets lower rank jump ahead of young higher rank" {
     let now: i64 = 1_800_000_000_000
     let ok_pace = PlanPace {
         plan: "codex",
@@ -132,16 +179,18 @@ test "pick next release enforces 30 minute minimum hold and releases highest ran
         over_pace: false,
     }
     let ranks: Vec<RankEntry> = [
-        RankEntry { thread: "r2", rank: 2, top: false, can_wait: true, since: "" },
-        RankEntry { thread: "r5", rank: 5, top: false, can_wait: true, since: "" },
+        RankEntry { thread: "r2", rank: 2, top: false, since: "" },
+        RankEntry { thread: "r5", rank: 5, top: false, since: "" },
     ]
-    let q_too_soon = HoldQueue {
+    // r5 waited 35m, r2 waited only 10m -> must wait for r2, NOT release r5 ahead of r2.
+    let q_young_top = HoldQueue {
         held: [
+            HeldChat { thread: "r5", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 2_100_000, messages: [] },
             HeldChat { thread: "r2", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 600_000, messages: [] },
         ],
     }
     let paces: Vec<PlanPace> = [ok_pace.clone()]
-    assert pick_next_release(q_too_soon, ranks.view_of(), paces.view_of(), now).is_empty()
+    assert pick_next_release(q_young_top, ranks.view_of(), paces.view_of(), now).is_empty()
 
     let q_ready = HoldQueue {
         held: [
@@ -154,20 +203,22 @@ test "pick next release enforces 30 minute minimum hold and releases highest ran
     assert rel.len() == 1u64 && rel[0] == "r2"
 }
 
-test "format resume coalesces messages in order for claude codex and references trajectory for antigravity" {
+test "format resume coalesces messages with release nonce for claude codex and references trajectory for antigravity" {
     let msgs: Vec<QueuedMessage> = [
         QueuedMessage { seq: 1, ts: "2026-12-28T01:00:00Z", sender: "Coordinator", prompt: "First order" },
-        QueuedMessage { seq: 2, ts: "2026-12-28T01:10:00Z", sender: "run-and-wake", prompt: "Job finished" },
+        QueuedMessage { seq: 2, ts: "2026-12-28T01:10:00Z", sender: "agent", prompt: "Job finished" },
     ]
     let claude_chat = HeldChat { thread: "c1", plan: "claudeAgent", harness: "claude", held_since: "2026-12-28T01:00:00Z", held_since_ms: 0, messages: msgs.clone() }
-    let txt = format_resume_message(claude_chat, .Some("Go ahead"))
+    let txt = format_resume_message(claude_chat, .Some("Go ahead"), .Some("9-123"))
+    assert txt.starts_with("[pace-check-release:9-123]\n")
     assert txt.contains("held since 2026-12-28T01:00:00Z")
     assert txt.contains("[1] From Coordinator at 2026-12-28T01:00:00Z:\nFirst order")
-    assert txt.contains("[2] From run-and-wake at 2026-12-28T01:10:00Z:\nJob finished")
+    assert txt.contains("[2] From agent at 2026-12-28T01:10:00Z:\nJob finished")
     assert txt.contains("Go ahead")
 
     let ag_chat = HeldChat { thread: "a1", plan: "antigravity", harness: "antigravity", held_since: "2026-12-28T01:00:00Z", held_since_ms: 0, messages: msgs }
-    let ag_txt = format_resume_message(ag_chat, .None)
+    let ag_txt = format_resume_message(ag_chat, .None, .None)
+    assert !ag_txt.contains("[pace-check-release:")
     assert ag_txt.contains("2 held message(s) already in your conversation above")
     assert !ag_txt.contains("First order")
 }

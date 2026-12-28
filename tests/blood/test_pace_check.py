@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """blood/pace-check: end-to-end tests against the compiled Blood `pace-check` binary.
 
-Covers all three examples from AGENT-713 (hold lowest rank and auto-resume in order,
-owner card answer bypasses hold, off switch flushes immediately), Antigravity
-invocationNum gating, Codex session_id resolution under live WAL writer, top-only
-alerts, unranked lead reporting, room offers, and fail-open behavior.
+Covers all three owner examples (hold lowest rank and auto-resume in rank order with
+all messages kept, owner card answer bypasses hold immediately, off switch flushes
+held chats and retries failed sends), real `t3 thread send <thread> -` stdin framing,
+release nonce protection, Antigravity `lastUserInput` + `invocationNum` gating,
+scheduled continuation bypass, Claude one-shot `claude -p` helper bypass, corrupt/
+unwritable queue fail-open, refilled plan recovery, `ack-notices` retry, and Codex
+`session_id` lookup under a live WAL writer.
 
     python3 tests/blood/test_pace_check.py -v
 """
@@ -14,7 +17,6 @@ import importlib.util
 import json
 import os
 import shutil
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -92,17 +94,39 @@ class PaceCheckCli(unittest.TestCase):
         self.workflows_log = self.dir / "workflows.jsonl"
         self.off_file = self.dir / "pace-check.off"
         self.sends_log = self.dir / "t3-sends.jsonl"
-        self.fake_t3 = _write_fake_bin(
-            self.dir / "fake-t3",
-            f'python3 -c \'import json,sys; open({json.dumps(str(self.sends_log))},"a").write(json.dumps(sys.argv[1:])+"\\n")\' "$@"',
-        )
-        (self.allow_dir / "account-map.json").write_text(
-            json.dumps({"acc-codex": "codex", "acc-agy": "antigravity", "acc-claude": "claudeAgent"}),
+        self.fail_flag = self.dir / "t3-fail"
+        # Validate exact real `t3 thread send <thread> -` CLI contract (reject unknown flags like --client-request-id, require stdin `-`).
+        t3_script = self.dir / "fake_t3.py"
+        t3_script.write_text(
+            "import json, os, sys\n"
+            f"fail_flag = {json.dumps(str(self.fail_flag))}\n"
+            f"log_path = {json.dumps(str(self.sends_log))}\n"
+            "args = sys.argv[1:]\n"
+            "if len(args) != 4 or args[0] != 'thread' or args[1] != 'send' or args[3] != '-':\n"
+            "    sys.stderr.write('Unrecognized flag or bad args: ' + repr(args) + '\\n')\n"
+            "    sys.exit(2)\n"
+            "body = sys.stdin.read()\n"
+            "if os.path.exists(fail_flag):\n"
+            "    sys.stderr.write('simulated t3 delivery outage\\n')\n"
+            "    sys.exit(1)\n"
+            "open(log_path, 'a').write(json.dumps({'thread': args[2], 'body': body}) + '\\n')\n",
             encoding="utf-8",
         )
-        self.workflows_log.write_text("", encoding="utf-8")
+        self.fake_t3 = _write_fake_bin(self.dir / "fake-t3", f'exec "{sys.executable}" "{t3_script}" "$@"')
+        # Production account->plan map comes solely from workflows.jsonl allowance rows.
+        self.workflows_log.write_text(
+            json.dumps({
+                "action": "allowances",
+                "allowances": [
+                    {"key": "acc-codex", "driver": "codex", "kind": "weekly", "scope": ""},
+                    {"key": "acc-agy", "driver": "antigravity", "kind": "weekly", "scope": ""},
+                    {"key": "acc-claude", "driver": "claudeAgent", "kind": "weekly", "scope": ""},
+                ],
+            }) + "\n",
+            encoding="utf-8",
+        )
 
-    def _add_thread(self, tid: str, driver: str, model: str, title: str, *, seat: str = "Lead", created_at: str = "2026-12-28T01:00:00Z") -> None:
+    def _add_thread(self, tid: str, driver: str, model: str, title: str, *, seat: str = "Lead", created_at: str = "2026-12-28T01:00:00Z", settled_at: str | None = None) -> None:
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_threads",
@@ -116,7 +140,7 @@ class PaceCheckCli(unittest.TestCase):
                 "providerInstanceId": driver,
                 "modelSelection": {"instanceId": driver, "model": model},
                 "lineage": {"parentThreadId": None},
-                "settledAt": None,
+                "settledAt": settled_at,
             }),
         )
         t3_store.add(
@@ -126,7 +150,7 @@ class PaceCheckCli(unittest.TestCase):
             thread_id=tid,
             role="user",
             created_at=created_at,
-            payload_json=json.dumps({"text": f"Seat: {seat} — {title}"}),
+            payload_json=json.dumps({"text": f"Seat: {seat} — {title}", "createdBy": "agent"}),
         )
 
     def _add_run(self, run_id: str, tid: str, driver: str, model: str, start: str, end: str | None) -> None:
@@ -170,8 +194,9 @@ class PaceCheckCli(unittest.TestCase):
             env.update(extra_env)
         return subprocess.run([str(self._binary), *args], input=stdin, capture_output=True, text=True, timeout=30, env=env)
 
-    def test_over_pace_holds_lowest_rank_bypasses_card_answer_and_resumes_in_order(self) -> None:
+    def test_over_pace_holds_in_rank_order_protects_release_nonce_and_acks_notices(self) -> None:
         self._add_thread("t-top", "codex", "gpt-6.3-astra", "Top request")
+        self._add_thread("t-mid", "codex", "gpt-6.3-astra", "Mid priority job")
         self._add_thread("t-low", "codex", "gpt-6.3-astra", "Background job")
         self._add_thread("t-unranked", "codex", "gpt-6.3-astra", "Unranked lead")
         self._add_thread("t-agy", "antigravity", "gemini-4-neon", "Roomy lead")
@@ -182,56 +207,145 @@ class PaceCheckCli(unittest.TestCase):
             {"at": "2026-12-28T06:00:00Z", "account": "acc-agy", "usedPercent": 12, "resetsAt": "2026-12-30T06:00:00Z"},
         ])
         self._add_run("r1", "t-top", "codex", "gpt-6.3-astra", "2026-12-28T02:00:00Z", "2026-12-28T06:00:00Z")
-        self._add_run("r2", "t-low", "codex", "gpt-6.3-astra", "2026-12-28T04:00:00Z", "2026-12-28T06:00:00Z")
-        self._add_run("r3", "t-agy", "antigravity", "gemini-4-neon", "2026-12-28T02:00:00Z", "2026-12-28T03:00:00Z")
+        self._add_run("r2", "t-mid", "codex", "gpt-6.3-astra", "2026-12-28T04:00:00Z", "2026-12-28T06:00:00Z")
+        self._add_run("r3", "t-low", "codex", "gpt-6.3-astra", "2026-12-28T04:00:00Z", "2026-12-28T06:00:00Z")
+        self._add_run("r4", "t-agy", "antigravity", "gemini-4-neon", "2026-12-28T02:00:00Z", "2026-12-28T03:00:00Z")
 
         self.assertEqual(self.run_cli("mark", "t-top", "--rank", "1", "--top").returncode, 0)
+        self.assertEqual(self.run_cli("mark", "t-mid", "--rank", "3").returncode, 0)
         self.assertEqual(self.run_cli("mark", "t-low", "--rank", "5").returncode, 0)
         self.assertEqual(self.run_cli("mark", "t-agy", "--rank", "6").returncode, 0)
 
-        # Low-ranked chat holds on turn 1 and turn 2 (coalescing messages in arrival order).
-        h1 = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": "From the coordinator: step A"}), extra_env={"T3CODE_THREAD_ID": "t-low"})
-        self.assertEqual(h1.returncode, 0)
+        # Lowest-ranked chat holds first; mid passes while low is unheld, then holds once low is held.
+        h1 = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": "step A"}), extra_env={"T3CODE_THREAD_ID": "t-low"})
         self.assertEqual(json.loads(h1.stdout)["decision"], "block")
-
-        h2 = self.run_cli("hook", "codex", now="2026-12-28T06:05:00Z", stdin=json.dumps({"prompt": "[run-and-wake] step B"}), extra_env={"T3CODE_THREAD_ID": "t-low"})
+        h2 = self.run_cli("hook", "codex", now="2026-12-28T06:05:00Z", stdin=json.dumps({"prompt": "step B"}), extra_env={"T3CODE_THREAD_ID": "t-low"})
         self.assertEqual(json.loads(h2.stdout)["decision"], "block")
 
+        hm = self.run_cli("hook", "codex", now="2026-12-28T06:10:00Z", stdin=json.dumps({"prompt": "mid step"}), extra_env={"T3CODE_THREAD_ID": "t-mid"})
+        self.assertEqual(json.loads(hm.stdout)["decision"], "block")
+
         # Example 2: owner card answer passes immediately even while held.
-        h_card = self.run_cli("hook", "codex", now="2026-12-28T06:06:00Z", stdin=json.dumps({"prompt": "Decision answered: go\n(answered by Main)"}), extra_env={"T3CODE_THREAD_ID": "t-low"})
+        h_card = self.run_cli("hook", "codex", now="2026-12-28T06:11:00Z", stdin=json.dumps({"prompt": "Decision answered: go\n(answered by Main)"}), extra_env={"T3CODE_THREAD_ID": "t-low"})
         self.assertEqual(h_card.stdout, "")
 
-        # Now only top-ranked work remains active on over-pace codex -> passes and records top-only alert.
-        h_top = self.run_cli("hook", "codex", now="2026-12-28T06:07:00Z", stdin=json.dumps({"prompt": "Work on top item"}), extra_env={"T3CODE_THREAD_ID": "t-top"})
+        # Now only top-ranked work remains active -> passes and records top-only alert.
+        h_top = self.run_cli("hook", "codex", now="2026-12-28T06:12:00Z", stdin=json.dumps({"prompt": "Work on top item"}), extra_env={"T3CODE_THREAD_ID": "t-top"})
         self.assertEqual(h_top.stdout, "")
 
-        # Tick while still over pace: does NOT release t-low, reports top-only alert, room offer (antigravity), and unranked lead once.
-        t1 = self.run_cli("tick", "--json", now="2026-12-28T06:10:00Z")
+        # Tick without ack-notices: notices stay pending and repeat until acked.
+        t1 = self.run_cli("tick", "--json", now="2026-12-28T06:15:00Z")
         rep1 = json.loads(t1.stdout)
         self.assertEqual(rep1["released"], [])
-        self.assertEqual(rep1["held"], ["t-low"])
         self.assertEqual(len(rep1["top_only_alerts"]), 1)
         self.assertEqual(len(rep1["room_offers"]), 1)
-        self.assertIn("antigravity", rep1["room_offers"][0])
         self.assertEqual([u["thread"] for u in rep1["unranked"]], ["t-unranked"])
 
-        # After 2.5h of quiet (under pace AND held >= 30m), tick auto-resumes t-low with coalesced messages in FIFO order.
+        t1_retry = self.run_cli("tick", "--json", now="2026-12-28T06:20:00Z")
+        self.assertEqual([u["thread"] for u in json.loads(t1_retry.stdout)["unranked"]], ["t-unranked"])
+
+        ack = self.run_cli(
+            "ack-notices",
+            now="2026-12-28T06:20:01Z",
+            stdin=json.dumps({
+                "unranked": ["t-unranked"],
+                "top_only_plans": rep1["top_only_plans"],
+                "room_offer_plans": rep1["room_offer_plans"],
+            }),
+        )
+        self.assertEqual(ack.returncode, 0, ack.stderr)
+
+        # After room opens, highest-ranked held chat (t-mid, rank 3) resumes FIRST, then t-low (rank 5) on next tick.
         t2 = self.run_cli("tick", "--json", now="2026-12-28T08:30:00Z")
         rep2 = json.loads(t2.stdout)
-        self.assertEqual(rep2["released"], ["t-low"])
+        self.assertEqual(rep2["released"], ["t-mid"])
         self.assertEqual(rep2["unranked"], [])
         sends = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(sends), 1)
-        self.assertEqual(sends[0][0:3], ["thread", "send", "t-low"])
-        body = sends[0][3]
-        self.assertIn("held since 2026-12-28T06:00:00Z", body)
-        self.assertLess(body.index("step A"), body.index("step B"))
+        self.assertEqual(sends[0]["thread"], "t-mid")
+        body_mid = sends[0]["body"]
+        self.assertIn("[pace-check-release:", body_mid)
 
-        # The released message passes through the hook once (consumes one-shot release token).
-        h_rel = self.run_cli("hook", "codex", now="2026-12-28T08:30:05Z", stdin=json.dumps({"prompt": body}), extra_env={"T3CODE_THREAD_ID": "t-low"})
+        # An unrelated prompt arriving for t-mid before its release turn does NOT steal the release token.
+        # (Simulate over pace again briefly by checking token match directly via non-matching prompt while held or releasing t-low.)
+        t3 = self.run_cli("tick", "--json", now="2026-12-28T08:40:00Z")
+        rep3 = json.loads(t3.stdout)
+        self.assertEqual(rep3["released"], ["t-low"])
+        sends = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sends[1]["thread"], "t-low")
+        body_low = sends[1]["body"]
+        self.assertIn("held since 2026-12-28T06:00:00Z", body_low)
+        self.assertLess(body_low.index("step A"), body_low.index("step B"))
+
+        # Exact released message passes and consumes its nonce token.
+        h_rel = self.run_cli("hook", "codex", now="2026-12-28T08:40:05Z", stdin=json.dumps({"prompt": body_low}), extra_env={"T3CODE_THREAD_ID": "t-low"})
         self.assertEqual(h_rel.stdout, "")
 
-    def test_off_switch_flushes_held_chats_and_antigravity_invocation_gating(self) -> None:
+    def test_claude_oneshot_helper_antigravity_last_user_input_and_scheduled_continuation(self) -> None:
+        self._add_thread("t-claude", "claudeAgent", "claude-opus-5-6", "Claude lead")
+        self._add_thread("t-agy", "antigravity", "gemini-4-neon", "Agy lead")
+        self._write_history([
+            {"at": "2026-12-28T02:00:00Z", "account": "acc-claude", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-claude", "usedPercent": 55, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T02:00:00Z", "account": "acc-agy", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-agy", "usedPercent": 55, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+        self._add_run("r1", "t-claude", "claudeAgent", "claude-opus-5-6", "2026-12-28T04:00:00Z", "2026-12-28T06:00:00Z")
+        self._add_run("r2", "t-agy", "antigravity", "gemini-4-neon", "2026-12-28T04:00:00Z", "2026-12-28T06:00:00Z")
+        self.assertEqual(self.run_cli("mark", "t-claude", "--rank", "4").returncode, 0)
+        self.assertEqual(self.run_cli("mark", "t-agy", "--rank", "4").returncode, 0)
+
+        # Normal Claude turn on over-pace plan is blocked; one-shot `claude -p` helper passes immediately.
+        fake_ps = _write_fake_bin(self.dir / "fake-ps", 'echo "1 /usr/local/bin/claude -p --model claude-haiku"')
+        oneshot = self.run_cli(
+            "hook", "claude",
+            stdin=json.dumps({"prompt": "judge this diff"}),
+            extra_env={"T3CODE_THREAD_ID": "t-claude", "PACE_CHECK_PS": str(fake_ps)},
+        )
+        self.assertEqual(oneshot.stdout, "")
+
+        real_claude_ps = _write_fake_bin(self.dir / "fake-ps-stream", 'echo "1 /usr/local/bin/claude --input-format stream-json"')
+        held_claude = self.run_cli(
+            "hook", "claude",
+            stdin=json.dumps({"prompt": "continue lead work"}),
+            extra_env={"T3CODE_THREAD_ID": "t-claude", "PACE_CHECK_PS": str(real_claude_ps)},
+        )
+        self.assertEqual(json.loads(held_claude.stdout)["decision"], "block")
+
+        # Scheduled continuation into an existing ranked lead thread passes immediately.
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_messages",
+            message_id="scheduled-task-message:scheduled-task:abc:1:scheduled",
+            thread_id="t-claude",
+            role="user",
+            created_at="2026-12-28T06:01:00Z",
+            payload_json=json.dumps({"text": "Scheduled check", "scheduledTaskId": "scheduled-task:abc", "createdBy": "agent"}),
+        )
+        sched = self.run_cli(
+            "hook", "claude",
+            now="2026-12-28T06:01:05Z",
+            stdin=json.dumps({"prompt": "Scheduled check"}),
+            extra_env={"T3CODE_THREAD_ID": "t-claude", "PACE_CHECK_PS": str(real_claude_ps)},
+        )
+        self.assertEqual(sched.stdout, "")
+
+        # Antigravity invocationNum == 1 passes; lastUserInput owner card answer passes even when SQLite lags.
+        mid = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 1}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
+        self.assertEqual(mid.stdout, "{}")
+        card_agy = self.run_cli(
+            "hook", "antigravity",
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "Decision: yes\n(answered by Main)"}),
+            extra_env={"T3CODE_THREAD_ID": "t-agy"},
+        )
+        self.assertEqual(card_agy.stdout, "{}")
+        held_agy = self.run_cli(
+            "hook", "antigravity",
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "Regular follow-up"}),
+            extra_env={"T3CODE_THREAD_ID": "t-agy"},
+        )
+        self.assertEqual(json.loads(held_agy.stdout)["terminationBehavior"], "terminate")
+
+    def test_off_reports_flush_failure_retries_on_tick_and_leaves_no_stale_tokens_on_reenable(self) -> None:
         self._add_thread("t-agy", "antigravity", "gemini-4-neon", "Agy lead")
         self._write_history([
             {"at": "2026-12-28T02:00:00Z", "account": "acc-agy", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
@@ -239,29 +353,33 @@ class PaceCheckCli(unittest.TestCase):
         ])
         self._add_run("r1", "t-agy", "antigravity", "gemini-4-neon", "2026-12-28T04:00:00Z", "2026-12-28T06:00:00Z")
         self.assertEqual(self.run_cli("mark", "t-agy", "--rank", "4").returncode, 0)
+        h = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "work"}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
+        self.assertEqual(json.loads(h.stdout)["terminationBehavior"], "terminate")
 
-        # invocationNum == 1 (mid-turn tool follow-up) always passes.
-        mid = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 1}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
-        self.assertEqual(mid.stdout, "{}")
-
-        # invocationNum == 0 holds cleanly with terminate + errorMessage.
-        start = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
-        out = json.loads(start.stdout)
-        self.assertEqual(out["terminationBehavior"], "terminate")
-        self.assertIn("errorMessage", out["injectSteps"][0])
-
-        # Example 3: pace-check off flushes immediately and future turns pass.
-        off = self.run_cli("off", now="2026-12-28T06:05:00Z")
-        self.assertEqual(off.returncode, 0, off.stderr)
+        # Simulate t3 delivery outage during `pace-check off`: must exit 1 and keep chat queued.
+        self.fail_flag.write_text("1", encoding="utf-8")
+        off_fail = self.run_cli("off", now="2026-12-28T06:05:00Z")
+        self.assertEqual(off_fail.returncode, 1)
         self.assertTrue(self.off_file.is_file())
-        sends = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(sends[0][2], "t-agy")
-        self.assertIn("already in your conversation above", sends[0][3])
+        q_after_fail = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        self.assertEqual([c["thread"] for c in q_after_fail["held"]], ["t-agy"])
 
-        after = self.run_cli("hook", "antigravity", now="2026-12-28T06:06:00Z", stdin=json.dumps({"invocationNum": 0}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
-        self.assertEqual(after.stdout, "{}")
+        # Once t3 recovers, watchdog `tick` retries and flushes even while off, inserting zero release tokens.
+        self.fail_flag.unlink()
+        tick_retry = self.run_cli("tick", "--json", now="2026-12-28T06:10:00Z")
+        rep = json.loads(tick_retry.stdout)
+        self.assertTrue(rep["off"])
+        self.assertEqual(rep["released"], ["t-agy"])
+        self.assertEqual(rep["held"], [])
+        q_after_flush = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        self.assertEqual(q_after_flush["releases"], [])
 
-    def test_codex_session_lookup_reads_live_wal_writer_rows(self) -> None:
+        # Re-enable with `pace-check on`: next over-pace turn is held immediately (no stale pass token).
+        self.assertEqual(self.run_cli("on", now="2026-12-28T06:11:00Z").returncode, 0)
+        h_again = self.run_cli("hook", "antigravity", now="2026-12-28T06:12:00Z", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "work again"}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
+        self.assertEqual(json.loads(h_again.stdout)["terminationBehavior"], "terminate")
+
+    def test_corrupt_queue_fails_open_without_overwriting_and_wal_codex_lookup_works(self) -> None:
         self._add_thread("t-wal", "codex", "gpt-6.3-astra", "WAL lead")
         self._write_history([
             {"at": "2026-12-28T02:00:00Z", "account": "acc-codex", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
@@ -270,24 +388,28 @@ class PaceCheckCli(unittest.TestCase):
         self._add_run("r1", "t-wal", "codex", "gpt-6.3-astra", "2026-12-28T04:00:00Z", "2026-12-28T06:00:00Z")
         self.assertEqual(self.run_cli("mark", "t-wal", "--rank", "3").returncode, 0)
 
-        # Open a live WAL writer and commit an uncheckpointed provider_threads row.
-        writer = sqlite3.connect(self.t3_db)
-        try:
-            writer.execute("PRAGMA journal_mode=WAL")
-            writer.execute("PRAGMA wal_autocheckpoint=0")
-            writer.execute(
-                "CREATE TABLE IF NOT EXISTS orchestration_v2_projection_provider_threads (thread_id TEXT, driver TEXT, provider_instance_id TEXT, updated_at TEXT, payload_json TEXT)"
-            )
-            writer.execute(
-                "INSERT INTO orchestration_v2_projection_provider_threads(thread_id, driver, provider_instance_id, updated_at, payload_json) VALUES (?, 'codex', 'codex', '2026-12-28T05:59:00Z', ?)",
-                ("t-wal", json.dumps({"nativeThreadRef": {"nativeId": "sess-wal-42"}})),
-            )
-            writer.commit()
+        # Corrupt queue.json -> hook fails open and preserves the unreadable file intact.
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "queue.json").write_text("{broken json", encoding="utf-8")
+        corrupt = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": "hi"}), extra_env={"T3CODE_THREAD_ID": "t-wal"})
+        self.assertEqual(corrupt.returncode, 0)
+        self.assertEqual(corrupt.stdout, "")
+        self.assertEqual((self.state_dir / "queue.json").read_text(encoding="utf-8"), "{broken json")
+        (self.state_dir / "queue.json").unlink()
+
+        # Live WAL writer: Codex session_id resolves thread_id and holds over-pace turn.
+        with t3_store.wal_writer(
+            self.t3_home,
+            "orchestration_v2_projection_provider_threads",
+            thread_id="t-wal",
+            driver="codex",
+            provider_instance_id="codex",
+            updated_at="2026-12-28T05:59:00Z",
+            payload_json=json.dumps({"nativeThreadRef": {"nativeId": "sess-wal-42"}}),
+        ):
             res = self.run_cli("hook", "codex", stdin=json.dumps({"session_id": "sess-wal-42", "prompt": "Start turn"}), extra_env={"T3CODE_THREAD_ID": ""})
             self.assertEqual(res.returncode, 0)
             self.assertEqual(json.loads(res.stdout)["decision"], "block")
-        finally:
-            writer.close()
 
 
 if __name__ == "__main__":

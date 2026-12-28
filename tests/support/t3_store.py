@@ -1,4 +1,5 @@
 """A made-up T3 store in a scratch folder, for tests of commands that read who wrote a message. T3 has no command that makes one."""
+from contextlib import contextmanager
 import json
 import sqlite3
 
@@ -40,3 +41,19 @@ def finish_workflow(home, run_id):
         changed = db.execute("UPDATE workflow_runs SET status='completed' WHERE run_id=?", (run_id,))
         if changed.rowcount != 1:
             raise ValueError("Expected one fixture workflow run")
+
+
+@contextmanager
+def wal_writer(home, table, **row):
+    """Hold an open WAL-mode writer connection with one uncheckpointed row committed in `table`."""
+    (home / "userdata").mkdir(parents=True, exist_ok=True)
+    writer = sqlite3.connect(home / "userdata" / "statev2.sqlite")
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(f"create table if not exists {table} ({', '.join(row)})")
+        writer.execute(f"insert into {table} ({', '.join(row)}) values ({', '.join('?' * len(row))})", tuple(row.values()))
+        writer.commit()
+        yield writer
+    finally:
+        writer.close()
