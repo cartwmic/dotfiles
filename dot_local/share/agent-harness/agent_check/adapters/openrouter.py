@@ -588,6 +588,8 @@ class RetryingClassifier:
         retries: int = 1,
         retry_rate_limits: bool = False,
         clock: Callable[[], float] = time.monotonic,
+        wall_time: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.inner = inner
         self.timeout_s = timeout_s
@@ -596,6 +598,8 @@ class RetryingClassifier:
         self.retries = retries
         self.retry_rate_limits = retry_rate_limits
         self.clock = clock
+        self.wall_time = wall_time
+        self.sleep = sleep
         self.last_attempts = 0
         self.last_retries = 0
 
@@ -622,11 +626,11 @@ class RetryingClassifier:
                         raise
                     wait = info.get("retry_after_s", 0)
                     if "retry_after_utc" in info:
-                        wait = max(0, datetime.fromisoformat(info["retry_after_utc"]).timestamp() - time.time())
+                        wait = max(0, datetime.fromisoformat(info["retry_after_utc"]).timestamp() - self.wall_time())
                 if end - self.clock() - wait <= RETRY_MIN_REMAINING_S:
                     raise
                 if wait:
-                    time.sleep(wait)
+                    self.sleep(wait)
                 self.last_retries += 1
             finally:
                 self.last_attempts += getattr(self.inner, "last_attempts", 1)

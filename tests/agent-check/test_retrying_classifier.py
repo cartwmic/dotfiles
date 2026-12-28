@@ -11,7 +11,6 @@ import socket
 import ssl
 import sys
 import unittest
-from unittest.mock import patch
 import urllib.error
 from pathlib import Path
 
@@ -34,6 +33,9 @@ class FakeClock:
 
     def __call__(self):
         return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
 
 
 class FakeInner:
@@ -109,16 +111,18 @@ class RetryingClassifierTests(unittest.TestCase):
         clock = FakeClock()
         inner = FakeInner(clock, script, cost)
         started = clock.now - started_ago if with_started else None
-        return RetryingClassifier(inner, timeout_s=timeout_s, deadline_s=deadline_s, started_at=started, clock=clock), inner, clock
+        return RetryingClassifier(
+            inner, timeout_s=timeout_s, deadline_s=deadline_s, started_at=started,
+            clock=clock, wall_time=clock, sleep=clock.sleep,
+        ), inner, clock
 
     def test_stop_respects_retry_after_and_the_remaining_budget(self):
         for hint in ("2", "Thu, 01 Jan 1970 00:01:42 GMT"):
             with self.subTest(hint=hint):
                 error = classify_error(urllib.error.HTTPError("u", 429, "busy", {"Retry-After": hint}, io.BytesIO()))
-                rc, inner, clock = self.make([error, OK_MANY], deadline_s=3)
+                rc, inner, _ = self.make([error, OK_MANY], deadline_s=3)
                 rc.retry_rate_limits = True
-                with patch("time.time", return_value=100), patch("time.sleep", side_effect=lambda s: setattr(clock, "now", clock.now + s)):
-                    self.assertIs(rc.classify_many("m", [], "t"), OK_MANY)
+                self.assertIs(rc.classify_many("m", [], "t"), OK_MANY)
                 self.assertEqual(inner.timeouts, [3, 1])
                 self.assertEqual((rc.last_attempts, rc.last_retries), (2, 1))
 
