@@ -84,8 +84,10 @@ process.env.OPENROUTER_API_BASE='http://127.0.0.1:'+server.address().port+'/api/
 // The runs that this test stopped part way. The next test runs in this process too. A run left standing would end there, when
 // a time limit cuts its call off, and its end notice would take the place of the one that test expects. So each ends here.
 const standing=[];
+const landStep = step => fs.writeFileSync(path.join(os.tmpdir(), 'land-step'), step);
 async function endStanding(){
  process.env.MERGE_GATE_READBACK_MS='1'; fs.writeFileSync(file('over'),'');
+ if(standing.length) landStep("waiting for interrupted runs to finish");
  await Promise.allSettled(standing);
 }
 try {
@@ -266,11 +268,17 @@ async function stopAt(name,workflow,prs=[7],extra={}){
   const payload={project:'p',projectPath,repo,change_id:id,notifyThreadId:'lead-thread',prs,heads:heads(prs),override:'',...(prs.length>1&&{ready:true}),...extra};
   fs.writeFileSync(file('calls'),''); fs.rmSync(file('held'),{force:true});
   fs.writeFileSync(file('cut'),JSON.stringify({id,text,count,after:!!after}));
+  landStep('waiting for '+name);
   const rest=going('land',payload,id); standing.push(rest);
   let watch;
-  const reached=new Promise(done=>{ watch=fs.watch(path.dirname(file('held')),()=>{ if(fs.existsSync(file('held'))) done(true); }); });
+  const reached=new Promise(done=>{
+   const look=()=>{ if(fs.existsSync(file('held'))) done(true); };
+   watch=fs.watch(path.dirname(file('held')),look);
+   look(); // The backend may have moved the file before the watcher was ready.
+  });
   try { assert(await Promise.race([reached,rest.then(()=>fs.existsSync(file('held')))]),name+' was not reached'); } finally { watch.close(); }
-  return {workflow,payload,id,journal:{},answer:()=>{ fs.writeFileSync(file('go-'+id),''); return rest; }};
+  landStep('stopped at '+name);
+  return {workflow,payload,id,journal:{},answer:()=>{ landStep('answering '+name); fs.writeFileSync(file('go-'+id),''); return rest; }};
  }
  script.suspendAt=script.suspendStepAt=at=>at===name;
  const change_id='stopped-'+(++seq);
@@ -282,6 +290,7 @@ async function stopAt(name,workflow,prs=[7],extra={}){
  return {workflow,payload,id:change_id,journal:script.journal};
 }
 async function resume(run){
+ landStep("resuming "+run.id);
  script.replayJournal=run.journal; fs.writeFileSync(file('calls'),''); fs.rmSync(t3SendLog,{force:true});
  const {result}=await going(run.workflow,run.payload,run.id);
  script.replayJournal=null;
@@ -366,6 +375,17 @@ const run=()=>{ const {prs,heads,ready}=started(); return land('',prs,'',{change
 
     def journey(self, code, repo="cartwmic/dotfiles", *, prove_intent=False):
         self.assertTrue(run_harness(self._testMethodName, f"const landRepo='{repo}', proveIntent={str(prove_intent).lower()};\n" + SETUP + code + END)["ok"])
+
+    def test_stop_observes_a_marker_already_written_before_watch(self):
+        self.journey(r"""
+reviewed(7);
+const {promise,resolve}=Promise.withResolvers();
+going=()=>{ fs.renameSync(file('cut'),file('held')); return promise; };
+try {
+ const observed=await Promise.race([stopAt('start','land'),new Promise(done=>setImmediate(()=>done(null)))]);
+ assert.ok(observed,'a completed stop was missed');
+} finally { resolve(); }
+""")
 
     def test_owner_lock(self):
         self.journey(r"""
