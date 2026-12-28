@@ -506,29 +506,16 @@ def cmd_settle(a, stats):
             row["last_sent"], row["pending"] = today, run_id
 
 {{ if eq .profile "personal" }}        folded_promises = read_json_dict(os.path.join(a.out, "folded-promises.json"))
-        active_promise_sigs = {
-            (standing_narrow.normalize_space(r["target"]).lower(), standing_narrow.normalize_space(r["words"]).lower())
-            for r in ledger
-            if r.get("type") == "promise" and r.get("state") in ("open", "tracked")
-        }
 {{ end }}        dropped = set()
         for r in reg:
             v = verdict_of[r["id"]]
             tally[v["verdict"]] += 1
-{{ if eq .profile "personal" }}            if r.get("type") == "promise" and v["verdict"] != "DONE":
-                fold_target = folded_promises.get(r["id"], "")
-                if fold_target:
-                    target_led = by_id.get(fold_target)
-                    target_ver = verdict_of.get(fold_target)
-                    target_alive = (
-                        (target_led is not None and target_led["state"] in ("open", "tracked") and target_led["id"] not in dropped)
-                        or (target_ver is not None and target_ver["verdict"] != "DONE")
-                    )
-                    if target_alive:
-                        c["folded"] += 1
-                        if r["id"] in by_id:
-                            dropped.add(r["id"])
-                        continue
+{{ if eq .profile "personal" }}            fold_target = folded_promises.get(r["id"], "") if (r.get("type") == "promise" and v["verdict"] != "DONE") else ""
+            if fold_target and ((fold_target in verdict_of and verdict_of[fold_target]["verdict"] != "DONE") or (fold_target in by_id and by_id[fold_target]["state"] in ("open", "tracked"))):
+                c["folded"] += 1
+                if r["id"] in by_id:
+                    dropped.add(r["id"])
+                continue
 {{ end }}            led = by_id.get(r["id"])
             if led is not None:
                 if led["state"] in ("declined", "false"):
@@ -572,13 +559,7 @@ def cmd_settle(a, stats):
             if v["verdict"] == "DONE":
                 c["done"] += 1
                 continue
-{{ if eq .profile "personal" }}            if r.get("type") == "promise":
-                psig = (standing_narrow.normalize_space(r["target"]).lower(), standing_narrow.normalize_space(r["words"]).lower())
-                if psig in active_promise_sigs:
-                    c["folded"] += 1
-                    continue
-                active_promise_sigs.add(psig)
-{{ end }}            counter += 1
+            counter += 1
             thread = resolve(r["source"])
 {{ if eq .profile "personal" }}            if thread == "-":
                 plan_data = read_json_dict(os.path.join(a.out, "narrow-plan.json"))
@@ -629,10 +610,6 @@ def verdict_cache_path():
     return os.path.join(state_dir(), "verdict-cache.json")
 
 
-def dated_waits_cache_path():
-    return os.path.join(state_dir(), "dated-waits-cache.json")
-
-
 def read_json_dict(path):
     if not os.path.exists(path):
         return {}
@@ -661,27 +638,21 @@ def resolve_plane_bin(plane_bin=None):
 
 def fetch_board_snapshot(project, plane_bin=None):
     exe = resolve_plane_bin(plane_bin) or "plane-item"
-    prior_waits = read_json_dict(dated_waits_cache_path())
+    cache_path = os.path.join(state_dir(), "dated-waits-cache.json")
     listed = subprocess.run(
         [exe, "list", project, "--snapshot", "--dated-waits"],
         capture_output=True,
         text=True,
-        input=json.dumps(prior_waits),
+        input=json.dumps(read_json_dict(cache_path)),
         timeout=300,
     )
     if listed.returncode != 0:
         raise Refused(f"{exe} list {project} --snapshot --dated-waits failed: {(listed.stderr or listed.stdout).strip()[:200]}")
     items = json.loads(listed.stdout)
-    new_cache = {
-        it["key"]: {"key": it["key"], "updated_at": it.get("updated_at", ""), "dated_waits": it["dated_waits"]}
-        for it in items
-        if isinstance(it, dict) and it.get("key") and isinstance(it.get("dated_waits"), list)
-    }
+    new_cache = {it["key"]: {"updated_at": it.get("updated_at", ""), "dated_waits": it["dated_waits"]} for it in items if isinstance(it, dict) and it.get("key") and isinstance(it.get("dated_waits"), list)}
     if new_cache:
-        try:
-            write_json_atomic(dated_waits_cache_path(), new_cache)
-        except OSError:
-            pass
+        with contextlib.suppress(OSError):
+            write_json_atomic(cache_path, new_cache)
     return items
 
 
@@ -807,137 +778,50 @@ def earliest_request_time(reg, end_iso):
     return fmt(min(valid).replace(microsecond=0)) if valid else fmt(parse(end_iso) - datetime.timedelta(days=30))
 
 
-def agent_ops_dir():
-    return os.path.join(os.path.dirname(os.path.dirname(runlog.log_path())), "agent-ops")
-
-
-def main_thread_id():
-    env_id = os.environ.get("AGENT_MAIN_THREAD_ID", "").strip()
-    if env_id:
-        return env_id
-    path = os.path.expanduser("~/.t3/workflows/decision.ts")
-    try:
-        with open(path, encoding="utf-8") as f:
-            found = re.findall(r'^const MAIN_THREAD_ID\s*=\s*"([a-zA-Z0-9._:-]+)"', f.read(), re.MULTILINE)
-        return found[0] if found else None
-    except OSError:
-        return None
-
-
 def load_main_handoffs(t3_home, min_time, end_iso):
-    ops_dir = agent_ops_dir()
+    ops_dir = os.path.join(os.path.dirname(os.path.dirname(runlog.log_path())), "agent-ops")
     end_dt = parse(end_iso)
     end_ts = end_dt.timestamp()
     since_iso = fmt((parse(min_time) - datetime.timedelta(hours=1)).replace(microsecond=0)) if min_time else fmt(end_dt - datetime.timedelta(days=30))
     since_ts = parse(since_iso).timestamp()
-
-    log_by_id = {}
-    wf_log = os.path.join(ops_dir, "workflows.jsonl")
-    if os.path.isfile(wf_log):
-        try:
-            with open(wf_log, encoding="utf-8") as f:
-                for line in f:
-                    if '"chat-notices"' not in line or '"main"' not in line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        continue
-                    if rec.get("workflow") != "chat-notices" or rec.get("action") != "notice" or rec.get("chat") != "main":
-                        continue
-                    outcome = rec.get("outcome", "")
-                    if outcome not in ("queued", "sent", "confirmed"):
-                        continue
-                    utc = str(rec.get("utc") or "")
-                    if not utc or utc[:19] > end_iso[:19] or utc[:19] < since_iso[:19]:
-                        continue
-                    for nid in (rec.get("ids") or ()):
-                        if isinstance(nid, str) and nid:
-                            log_by_id[nid] = {
-                                "time": utc[:19] + ".000Z",
-                                "outcome": outcome,
-                                "purpose": str(rec.get("purpose") or ""),
-                            }
-        except OSError:
-            pass
-
-    handoffs = []
-    seen_texts = set()
+    handoffs, seen_texts = [], set()
     queue_path = os.path.join(ops_dir, "waiting-main.json")
     if os.path.isfile(queue_path):
-        try:
-            with open(queue_path, encoding="utf-8") as f:
-                pending = json.load(f)
-            if isinstance(pending, list):
-                for entry in pending:
-                    if not isinstance(entry, dict):
-                        continue
-                    at = entry.get("at")
-                    text = str(entry.get("text") or "").strip()
-                    if not text or not isinstance(at, (int, float)):
-                        continue
-                    if at > end_ts or at < since_ts:
-                        continue
-                    nid = str(entry.get("id") or "")
-                    logged_info = log_by_id.get(nid, {})
-                    at_iso = fmt(datetime.datetime.fromtimestamp(at, datetime.timezone.utc).replace(microsecond=0))
+        with contextlib.suppress(OSError, ValueError):
+            for entry in json.load(open(queue_path, encoding="utf-8")):
+                at, text = entry.get("at"), str(entry.get("text") or "").strip()
+                if text and isinstance(at, (int, float)) and since_ts <= at <= end_ts:
                     handoffs.append({
-                        "id": nid,
-                        "time": logged_info.get("time") or at_iso,
-                        "outcome": logged_info.get("outcome") or ("sent" if entry.get("chat_delivered") else "queued"),
-                        "purpose": logged_info.get("purpose") or ("routine" if entry.get("routine") else "now"),
-                        "sender": str(entry.get("sender") or ""),
+                        "id": str(entry.get("id") or ""),
+                        "time": fmt(datetime.datetime.fromtimestamp(at, datetime.timezone.utc).replace(microsecond=0)),
+                        "outcome": "sent" if entry.get("chat_delivered") else "queued",
                         "text": text,
                     })
                     seen_texts.add(standing_narrow.normalize_space(text))
-        except (OSError, ValueError):
-            pass
-
-    main_tid = main_thread_id()
+    main_tid = os.environ.get("AGENT_MAIN_THREAD_ID", "").strip()
+    if not main_tid:
+        with contextlib.suppress(OSError):
+            found = re.findall(r'^const MAIN_THREAD_ID\s*=\s*"([a-zA-Z0-9._:-]+)"', open(os.path.expanduser("~/.t3/workflows/decision.ts"), encoding="utf-8").read(), re.MULTILINE)
+            main_tid = found[0] if found else ""
     if main_tid:
         forms = coordinator_id_forms(main_tid)
-        try:
+        with contextlib.suppress(Refused, OSError, sqlite3.Error):
             db = open_store(t3_home)
             try:
                 rows = db.execute(
-                    f"SELECT m.created_at, json_extract(m.payload_json,'$.text') "
-                    f"FROM orchestration_v2_projection_messages m "
-                    f"WHERE m.thread_id IN (?, ?) AND m.role = 'user' AND {REAL.format(a='m')} "
-                    f"AND m.created_at >= ? AND m.created_at <= ? "
-                    f"ORDER BY m.created_at, m.message_id",
+                    f"SELECT m.created_at, json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m "
+                    f"WHERE m.thread_id IN (?, ?) AND m.role = 'user' AND {REAL.format(a='m')} AND m.created_at >= ? AND m.created_at <= ? ORDER BY m.created_at, m.message_id",
                     (forms[0], forms[1], since_iso, end_iso),
                 ).fetchall()
             finally:
                 db.close()
-        except (Refused, OSError, sqlite3.Error):
-            rows = []
-        for created_at, text in rows:
-            if not isinstance(text, str):
-                continue
-            if not (text.startswith("Agent update from ") or text.startswith("Earlier update (")):
-                continue
-            norm = standing_narrow.normalize_space(text)
-            if any(prev and prev in norm for prev in seen_texts):
-                continue
-            handoffs.append({
-                "id": "",
-                "time": created_at,
-                "outcome": "sent",
-                "purpose": "delivered",
-                "sender": "",
-                "text": text.strip(),
-            })
-            seen_texts.add(norm)
-
+            for created_at, text in rows:
+                if isinstance(text, str) and (text.startswith("Agent update from ") or text.startswith("Earlier update (")):
+                    norm = standing_narrow.normalize_space(text)
+                    if not any(prev and prev in norm for prev in seen_texts):
+                        handoffs.append({"id": "", "time": created_at, "outcome": "sent", "text": text.strip()})
+                        seen_texts.add(norm)
     return handoffs
-
-
-def open_promise_rows(ledger_rows):
-    return [
-        {"id": r["id"], "time": r.get("time", ""), "target": r.get("target", ""), "words": r.get("words", "")}
-        for r in ledger_rows
-        if r.get("type") == "promise" and r.get("state") in ("open", "tracked")
-    ]
 
 
 def quiet_board_check(carried, thread_map, prev_cache, t3_home, end_iso, today):
@@ -970,14 +854,12 @@ def cmd_prepare(a, stats):
             return refuse(stats, "; ".join(problems[:8]))
     board_items = fetch_board_snapshot(a.project)
     open_cards = load_waiting_cards(a.t3_home, end)
-    _, ledger_rows = read_ledger()
     thread_map = resolve_row_threads(a.out, reg)
     prev_cache = read_json_dict(verdict_cache_path())
     all_threads = set(thread_map.values()) | {e.get("thread", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE"}
     min_t = earliest_request_time(reg, end)
     answers = load_direct_answers(a.t3_home, all_threads, min_t, end)
     main_handoffs = load_main_handoffs(a.t3_home, min_t, end)
-    open_promises = open_promise_rows(ledger_rows)
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
     plan = standing_narrow.build_narrow_plan(
         reg,
@@ -990,7 +872,6 @@ def cmd_prepare(a, stats):
         place_digests=read_place_digests(place_paths),
         today=today,
         main_handoffs=main_handoffs,
-        open_promises=open_promises,
     )
     if plan["reopened_register_rows"]:
         write_table(register_path, obligations.COLUMNS, reg + plan["reopened_register_rows"])
@@ -1016,12 +897,11 @@ def cmd_prepare(a, stats):
         "open_cards": open_cards,
         "answers": plan["answers"],
         "main_handoffs": plan["main_handoffs"],
-        "open_promises": plan["open_promises"],
     })
 
     task_path = ""
     if plan["to_check"]:
-        bundle = standing_narrow.render_narrow_bundle(plan["to_check"], board_items, narrow_dir, run_id, end, today=today, open_promises=open_promises)
+        bundle = standing_narrow.render_narrow_bundle(plan["to_check"], board_items, narrow_dir, run_id, end, today=today)
         for key, content in bundle["board_files"].items():
             with open(os.path.join(board_dir, f"{key}.md"), "w", encoding="utf-8") as f:
                 f.write(content)

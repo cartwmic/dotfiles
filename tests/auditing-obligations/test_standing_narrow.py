@@ -970,7 +970,7 @@ class RealCallerJourneyTest(unittest.TestCase):
         r_prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
         self.assertEqual(r_prep.returncode, 0, r_prep.stderr)
         req_md = (out / "narrow" / "requests" / "O1.md").read_text(encoding="utf-8")
-        self.assertIn("== HANDED TO MAIN (notice_delivery.py main queue and log) ==", req_md)
+        self.assertIn("== HANDED TO MAIN (notice_delivery.py main) ==", req_md)
         self.assertIn("nid-before", req_md)
         self.assertIn("TASK-747 has a lead since 09:40Z", req_md)
         self.assertNotIn("nid-future", req_md)

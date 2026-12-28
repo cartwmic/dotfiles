@@ -815,13 +815,10 @@ def read_handoffs(plane, project_id, rows, prior, entries=None):
 
 def dated_waits_of(description_html, comments):
     written = [plain_text(description_html), *(plain_text(c.get("comment_html")) for c in comments)]
-    found = []
-    for field in written:
-        for line in field.splitlines():
-            stripped = line.strip()
-            if wait_kind(stripped) in ("count", "delivery", "renewal") and stripped not in found:
-                found.append(stripped)
-    return found
+    return list(dict.fromkeys(
+        s for field in written for line in field.splitlines()
+        if (s := line.strip()) and wait_kind(s) in ("count", "delivery", "renewal")
+    ))
 
 
 def read_dated_waits(plane, project_id, rows, prior, entries):
@@ -829,19 +826,13 @@ def read_dated_waits(plane, project_id, rows, prior, entries):
 
     def read(row):
         cached = prior.get(row["key"], {})
-        if (row["updated_at"] and cached.get("updated_at") == row["updated_at"]
-                and cached.get("key") == row["key"]
-                and isinstance(cached.get("dated_waits"), list)):
+        if row["updated_at"] and cached.get("updated_at") == row["updated_at"] and isinstance(cached.get("dated_waits"), list):
             return row["key"], cached["dated_waits"]
         entry = by_key.get(row["key"])
-        if entry is None:
-            return row["key"], []
-        comments = plane.comments(project_id, entry["id"])
-        return row["key"], dated_waits_of(entry.get("description_html"), comments)
+        return row["key"], dated_waits_of(entry.get("description_html"), plane.comments(project_id, entry["id"])) if entry else []
 
-    active = [r for r in rows if r["group"] not in ("completed", "cancelled")]
     with ThreadPoolExecutor(5) as pool:
-        return dict(pool.map(read, active))
+        return dict(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
 
 
 def snapshot_items(rows, entries):
@@ -1065,7 +1056,7 @@ def parser():
     p.add_argument("--leads", action="store_true", help="include started jobs with their handoffs and completed keys")
     p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
     p.add_argument("--snapshot", action="store_true", help="return open items with descriptions and no comments as JSON in one pass")
-    p.add_argument("--dated-waits", action="store_true", help="with --snapshot, include structured dated Waits for lines from open items and their comments (optional cache JSON on stdin)")
+    p.add_argument("--dated-waits", action="store_true", help="with --snapshot, include structured dated Waits for lines from open items and comments (optional cache JSON on stdin)")
     p = sub.add_parser("comment", help="add one comment to the item")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     source = p.add_mutually_exclusive_group(required=True)
@@ -1110,25 +1101,18 @@ def main(argv=None):
             prior = None
             if args.dated_waits and not args.snapshot:
                 raise Usage("--dated-waits requires --snapshot")
-            if args.handoffs:
-                try:
-                    prior = json.load(sys.stdin)
-                except ValueError:
-                    raise Usage("expected previous handoffs by key")
-                if not isinstance(prior, dict) or not all(isinstance(row, dict) for row in prior.values()):
-                    raise Usage("expected previous handoffs by key")
-                args.json = True
-            elif args.dated_waits:
-                raw_in = sys.stdin.read().strip() if not sys.stdin.isatty() else ""
-                if raw_in:
+            if args.handoffs or args.dated_waits:
+                raw_in = sys.stdin.read().strip() if (args.handoffs or not sys.stdin.isatty()) else ""
+                if raw_in or args.handoffs:
                     try:
                         prior = json.loads(raw_in)
                     except ValueError:
-                        raise Usage("expected previous dated waits cache by key")
+                        raise Usage("expected previous rows by key")
                     if not isinstance(prior, dict) or not all(isinstance(row, dict) for row in prior.values()):
-                        raise Usage("expected previous dated waits cache by key")
+                        raise Usage("expected previous rows by key")
                 else:
                     prior = {}
+                args.json = True
             if args.snapshot:
                 args.json = True
             rows = list_items(plane, args.item, args.state, prior, leads=args.leads, snapshot=args.snapshot, dated_waits=args.dated_waits)

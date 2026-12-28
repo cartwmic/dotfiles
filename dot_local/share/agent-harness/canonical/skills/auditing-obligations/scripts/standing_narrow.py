@@ -25,7 +25,7 @@ STOPWORDS = frozenset({
 
 TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]{2,}")
 ITEM_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
-DATED_WAIT_RE = re.compile(r"^Waits for:\s*(count|delivery|renewal):\s*(.+?),\s*until\s+(\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z)?)$")
+DATED_WAIT_RE = re.compile(r"^Waits for:\s*(?:count|delivery|renewal):\s*\S.*?,\s*until\s+(\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z)?)$")
 FINISH_HEAD_RE = re.compile(r"(?im)^(?:finished when|done when)\b")
 STOP_HEAD_RE = re.compile(r"(?im)^(who does it|start from|limits|said|elsewhere|comments|state|priority|created|updated|request)\s*[:\n]")
 QUOTE_LINE_RE = re.compile(r"^\s*>")
@@ -84,72 +84,38 @@ def extract_finish_line(text):
     return "\n".join(fallback[:8])
 
 
-def parse_dated_wait(line):
-    m = DATED_WAIT_RE.match((line or "").strip())
-    if not m:
-        return None
-    kind, detail, end_str = m.group(1), m.group(2).strip(), m.group(3)
-    if not detail:
-        return None
-    try:
-        datetime.datetime.fromisoformat(end_str.removesuffix("Z"))
-    except ValueError:
-        return None
-    return kind, detail, end_str
-
-
-def extract_dated_waits(item):
-    raw = []
-    for line in (item.get("dated_waits") or ()):
-        if isinstance(line, str):
-            raw.append(line.strip())
-    text = (item.get("text") or item.get("description") or "").split("\nComments:\n", 1)[0]
-    for line in text.splitlines():
-        raw.append(line.strip())
-    out = []
+def dated_waits_entries(item, today="", end_iso=""):
+    raw = [*(s.strip() for s in (item.get("dated_waits") or ()) if isinstance(s, str)),
+           *(s.strip() for s in (item.get("text") or item.get("description") or "").split("\nComments:\n", 1)[0].splitlines())]
+    ref_day = today or (end_iso or "")[:10]
+    out, seen = [], set()
     for line in raw:
-        if parse_dated_wait(line) and line not in out:
-            out.append(line)
+        m = DATED_WAIT_RE.match(line)
+        if not m or line in seen:
+            continue
+        end_str = m.group(1)
+        try:
+            wait_dt = datetime.datetime.fromisoformat(end_str.removesuffix("Z"))
+        except ValueError:
+            continue
+        if "T" in end_str:
+            try:
+                passed = datetime.datetime.fromisoformat((end_iso or "").removesuffix("Z")) > wait_dt
+            except ValueError:
+                passed = False
+        else:
+            passed = bool(ref_day) and ref_day > end_str
+        seen.add(line)
+        out.append((line, "PASSED" if passed else "ACTIVE", end_str))
     return out
 
 
-def is_wait_passed(end_str, today="", end_iso=""):
-    if "T" in end_str:
-        try:
-            wait_dt = datetime.datetime.fromisoformat(end_str.removesuffix("Z")).replace(tzinfo=datetime.timezone.utc)
-            now_dt = datetime.datetime.fromisoformat((end_iso or "").removesuffix("Z")).replace(tzinfo=datetime.timezone.utc)
-            return now_dt > wait_dt
-        except ValueError:
-            return False
-    ref_day = today or (end_iso or "")[:10]
-    return bool(ref_day) and ref_day > end_str
-
-
 def format_dated_waits(item, today="", end_iso=""):
-    waits = extract_dated_waits(item)
-    if not waits:
+    entries = dated_waits_entries(item, today=today, end_iso=end_iso)
+    if not entries:
         return ""
     ref_day = today or (end_iso or "")[:10]
-    lines = ["Dated waits:"]
-    for line in waits:
-        parsed = parse_dated_wait(line)
-        if not parsed:
-            continue
-        _, _, end_str = parsed
-        tag = f"PASSED as of {ref_day}" if is_wait_passed(end_str, today=today, end_iso=end_iso) else f"ACTIVE until {end_str}"
-        lines.append(f"- [{tag}] {line}")
-    return "\n".join(lines) if len(lines) > 1 else ""
-
-
-def dated_waits_digest_parts(item, today="", end_iso=""):
-    parts = []
-    for line in extract_dated_waits(item):
-        parsed = parse_dated_wait(line)
-        if not parsed:
-            continue
-        status = "PASSED" if is_wait_passed(parsed[2], today=today, end_iso=end_iso) else "ACTIVE"
-        parts.append(f"{status}:{normalize_space(line)}")
-    return parts
+    return "\n".join(["Dated waits:", *(f"- [{f'PASSED as of {ref_day}' if st == 'PASSED' else f'ACTIVE until {end}'}] {ln}" for ln, st, end in entries)])
 
 
 def board_item_summary(item, today="", end_iso=""):
@@ -158,19 +124,13 @@ def board_item_summary(item, today="", end_iso=""):
     title = normalize_space(item.get("title", ""))
     finish = extract_finish_line(item.get("text") or item.get("description") or "")
     waits = format_dated_waits(item, today=today, end_iso=end_iso)
-    parts = [f"{key} | state: {state} | {title}"]
-    if finish:
-        parts.append(finish)
-    if waits:
-        parts.append(waits)
-    return "\n".join(parts).strip()
+    return "\n".join(p for p in (f"{key} | state: {state} | {title}", finish, waits) if p).strip()
 
 
 def finish_line_digest(item, today="", end_iso=""):
     fl = extract_finish_line(item.get("text") or item.get("description") or "")
-    waits = "|".join(dated_waits_digest_parts(item, today=today, end_iso=end_iso))
-    payload = normalize_space(fl) + (f"\nWAITS:{waits}" if waits else "")
-    return sha256_hex(payload)[:12]
+    waits = "|".join(f"{st}:{normalize_space(ln)}" for ln, st, _ in dated_waits_entries(item, today=today, end_iso=end_iso))
+    return sha256_hex(normalize_space(fl) + (f"\nWAITS:{waits}" if waits else ""))[:12]
 
 
 def finish_lines_fingerprint(keys, open_by_key, today="", end_iso=""):
@@ -179,11 +139,8 @@ def finish_lines_fingerprint(keys, open_by_key, today="", end_iso=""):
         if key in open_by_key:
             it = open_by_key[key]
             fl = extract_finish_line(it.get("text") or it.get("description") or "")
-            waits = "|".join(dated_waits_digest_parts(it, today=today, end_iso=end_iso))
-            piece = f"{key}:{normalize_space(fl)}"
-            if waits:
-                piece += f":WAITS:{waits}"
-            parts.append(piece)
+            waits = "|".join(f"{st}:{normalize_space(ln)}" for ln, st, _ in dated_waits_entries(it, today=today, end_iso=end_iso))
+            parts.append(f"{key}:{normalize_space(fl)}" + (f":WAITS:{waits}" if waits else ""))
     return "\n===\n".join(parts)
 
 
@@ -302,7 +259,7 @@ def rank_board_items(words, target, items_by_key, limit=5):
     df = Counter()
     for key, it in items_by_key.items():
         full_body = (it.get("text") or it.get("description") or "").split("\nComments:\n", 1)[0]
-        waits_text = " ".join(extract_dated_waits(it))
+        waits_text = " ".join(ln for ln, _, _ in dated_waits_entries(it))
         toks = set(tokenize(f"{key} {it.get('title', '')} {full_body} {waits_text}"))
         docs.append((key, toks))
         for tok in toks:
@@ -524,34 +481,24 @@ def match_main_handoffs(words, target, time_str, main_handoffs, primary_item="")
     req_sec = (time_str or "")[:19]
     q_tokens = tokenize(f"{words} {target}")
     qset = set(q_tokens)
-    wanted_keys = set(ITEM_KEY_RE.findall(f"{words} {target}"))
-    if primary_item:
-        wanted_keys.add(primary_item)
+    wanted_keys = set(ITEM_KEY_RE.findall(f"{words} {target}")) | ({primary_item} if primary_item else set())
     min_overlap = min(2, len(qset)) if qset else 1
     scored = []
     for idx, entry in enumerate(main_handoffs):
-        etime = entry.get("time") or ""
-        if req_sec and etime[:19] < req_sec:
+        etime, text = entry.get("time") or "", entry.get("text") or ""
+        if (req_sec and etime[:19] < req_sec) or not text.strip():
             continue
-        text = entry.get("text") or ""
-        if not text.strip():
-            continue
-        ekeys = set(ITEM_KEY_RE.findall(text))
-        key_hits = len(wanted_keys & ekeys)
+        key_hits = len(wanted_keys & set(ITEM_KEY_RE.findall(text)))
         overlap = len(qset & set(tokenize(text))) if qset else 0
         if key_hits == 0 and overlap < min_overlap:
             continue
         scored.append((key_hits * 5 + overlap, etime, idx, entry))
     scored.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
-    chosen = [row[3] for row in scored[:2]]
-    picked = []
-    cache_parts = []
-    for entry in chosen:
-        meta = " ".join(p for p in (entry.get("outcome", ""), entry.get("purpose", "")) if p)
+    picked, cache_parts = [], []
+    for _, _, _, entry in scored[:2]:
         nid = f" id={entry['id']}" if entry.get("id") else ""
-        head = f"[{entry.get('time', '')} handed to Main via notice_delivery.py ({meta}{nid})]"
-        picked.append(f"{head}\n{best_paragraphs(entry.get('text') or '', q_tokens, 900)}")
-        cache_parts.append(f"{entry.get('time', '')}:{entry.get('outcome', '')}:{entry.get('id', '')}:{best_paragraphs(entry.get('text') or '', q_tokens, 600)}")
+        picked.append(f"[{entry.get('time', '')} handed to Main ({entry.get('outcome', 'queued')}{nid})]\n{best_paragraphs(entry.get('text') or '', q_tokens, 900)}")
+        cache_parts.append(f"{entry.get('time', '')}:{entry.get('id', '')}:{best_paragraphs(entry.get('text') or '', q_tokens, 600)}")
     return picked, "\n===\n".join(cache_parts)
 
 
@@ -599,7 +546,7 @@ def prune_verdict_cache(cache, ledger_rows):
     return kept
 
 
-def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cache, end_iso, thread_of=None, place_digests=None, today="", main_handoffs=None, open_promises=None):
+def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cache, end_iso, thread_of=None, place_digests=None, today="", main_handoffs=None):
     open_by_key = open_board_map(board_items)
     closed_by_key = closed_board_map(board_items)
     prev_cache = prev_cache or {}
@@ -607,7 +554,6 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
     thread_of = thread_of or {}
     place_digests = place_digests or {}
     main_handoffs = list(main_handoffs or [])
-    open_promises = list(open_promises or [])
     day_key = today or (end_iso or "")[:10]
 
     cached_verdicts = []
@@ -814,12 +760,11 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         "open_cards": list(open_cards or []),
         "answers": plan_answers,
         "main_handoffs": main_handoffs,
-        "open_promises": open_promises,
         "counts": counts,
     }
 
 
-def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso, today="", open_promises=None):
+def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso, today=""):
     open_by_key = open_board_map(board_items)
     closed_by_key = closed_board_map(board_items)
     day_key = today or (end_iso or "")[:10]
@@ -853,7 +798,7 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso, tod
             f"about: {row['target']}",
             f"matched open board items (in board/): {', '.join(item['picked_items']) or '(none)'}",
             "",
-            "== WHAT MATCHED BOARD TASKS PROMISE (Finished when and structured dated Waits for lines only, no other comments) ==",
+            "== WHAT MATCHED BOARD TASKS PROMISE (Finished when and dated Waits for lines only, no other comments) ==",
             "\n\n".join(finish_lines) if finish_lines else "(none)",
         ]
         if closed_lines:
@@ -878,7 +823,7 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso, tod
             "== LATEST DIRECT ANSWERS TO THE OWNER IN THIS THREAD ==",
             "\n\n".join(item["direct_answers"]) if item["direct_answers"] else "(none)",
             "",
-            "== HANDED TO MAIN (notice_delivery.py main queue and log) ==",
+            "== HANDED TO MAIN (notice_delivery.py main) ==",
             "\n\n".join(item.get("main_handoffs") or ()) if item.get("main_handoffs") else "(none)",
         ])
         request_files[item["id"]] = "\n".join(block) + "\n"
@@ -887,11 +832,8 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso, tod
     board_dir = f"{bundle_dir}/board"
     judged_path = f"{bundle_dir}/judged.jsonl"
     ids = [r["id"] for r in to_check]
-    to_check_ids = set(ids)
-    prior_promises = [p for p in (open_promises or ()) if p.get("id") and p["id"] not in to_check_ids]
-    has_promises = any(r["row"].get("type") == "promise" for r in to_check)
 
-    task_lines = [
+    task_md = "\n".join([
         f"Check {len(to_check)} uncached requests for run {run_id} (strictly as of {end_iso}).",
         "",
         f"Read each request file separately in {req_dir}/ ({', '.join(f'{i}.md' for i in ids)}) and only its matched board descriptions in {board_dir}/ ({len(uniq_items)} open items, comments stripped except structured dated Waits for lines).",
@@ -902,28 +844,16 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso, tod
         f"VERDICT RULES (strictly as of {end_iso}):",
         "- RULE: A standing rule or conditional guardrail with no end date when it already stands at an observable place (an open board task key in `item`, a waiting card named by id in `evidence`, or a live rule file path in `place_path`) AND no active board task's Finished when bypasses or contradicts it. A note in chat or agent memory alone is never an observable place or backing for a standing rule or promise. Evidence must start with 'stands as a rule at <PLACE>:'.",
         "- DONE: Every material part the owner would notice is done, answered directly to the owner in chat, handed to Main through notice_delivery.py main (shown in HANDED TO MAIN for a 'Main hears' / 'tell Main' promise), withdrawn/superseded by the owner, stands completely in an active open board task's Finished when line, or stands completely in the Finished when line of a board task completed (Done) after the request was made (unless the request asks to reopen or add new work after it closed). Completing a task whose Finished when omitted a material part (such as a previously INCOMPLETE task) does not cover the omitted part. A partial reply or promise to look later is not DONE unless every remaining open part stands in an open board task's Finished when line or an open card.",
-        "- GATED: Every material part is clearly looked after and waiting on a future date/condition, an active dated wait line (`Waits for: count|delivery|renewal: WHAT, until DATE`, marked ACTIVE) on the open board item the promise is about (counts as written down and kept until that date passes; name the item and date in `evidence`), an open card (name its card id in `evidence`), or open work whose Finished when line itself covers every material part and condition.",
-        "- INCOMPLETE: An open board task quotes or tracks the request/promise, but its Finished when line leaves out or contradicts a material part or condition the owner would notice, OR a dated wait line on the item is now marked PASSED without the outcome recorded. A free-form board comment or chat reply does not fix an incomplete Finished when line.",
+        "- GATED: Every material part is clearly looked after and waiting on a future date/condition, an active dated wait line (`Waits for: count|delivery|renewal: WHAT, until DATE`, marked ACTIVE) on the open board item the promise is about (kept until that date passes; name the item and date in `evidence`), an open card (name its card id in `evidence`), or open work whose Finished when line itself covers every material part and condition.",
+        "- INCOMPLETE: An open board task quotes or tracks the request/promise, but its Finished when line leaves out or contradicts a material part or condition the owner would notice, or a dated wait line on the item is marked PASSED without the outcome recorded. A free-form board comment or chat reply does not fix an incomplete Finished when line.",
         "- DROPPED: No open board task, active dated wait line, direct answer to the owner, handoff to Main, open card, or completed task covering every material part covers what the owner asked. Once a dated wait line is marked PASSED, it no longer keeps the promise. A cancelled task, a completed task whose Finished when omitted a requested part, or a request asking to reopen or extend an already-completed task with no open follow-up is not DONE.",
         "- UNVERIFIED: Cannot tell from the record whether a material part is covered.",
-    ]
-    if has_promises:
-        task_lines.extend([
-            "",
-            "ONE PROMISE RAISED ONCE:",
-            "If a `promise` row (`type == promise`) is the SAME promise as another `promise` row in this run or an already-open promise below (for example, Main and the Coordinator both promised to tell when the same change is live, or the Coordinator repeated the same promise), set `\"same_promise_as\": \"<primary id>\"` pointing to the earliest/primary promise ID. Never set `same_promise_as` on an `ask` row (owner asks stay separate).",
-        ])
-        if prior_promises:
-            task_lines.append("Already-open promises in the ledger (candidates for same_promise_as):")
-            for p in prior_promises:
-                task_lines.append(f"- {p['id']} ({p.get('time', '')}): {p.get('target', '')} | {p.get('words', '')}")
-    task_lines.extend([
+        "- ONE PROMISE RAISED ONCE: For a `promise` row that is the same promise as another `promise` row in this run (for example, Main and the Coordinator both promised to tell when the same change is live), set `\"same_promise_as\": \"<primary id>\"` pointing to the earliest promise ID. Never set `same_promise_as` on an `ask` row.",
         "",
         f"Write {len(to_check)} JSON lines (one per ID in order: {', '.join(ids)}) to {judged_path}:",
-        '{"id":"<exact id>","verdict":"RULE|DONE|GATED|INCOMPLETE|DROPPED|UNVERIFIED","item":"PROJ-NNN or empty string","place_path":"optional live rule file path for RULE","same_promise_as":"optional primary promise id when duplicate promise","evidence":"at most 45 words naming exact item/card/file/timestamp"}',
+        '{"id":"<exact id>","verdict":"RULE|DONE|GATED|INCOMPLETE|DROPPED|UNVERIFIED","item":"PROJ-NNN or empty string","place_path":"optional live rule file path for RULE","same_promise_as":"optional primary promise id","evidence":"at most 45 words naming exact item/card/file/timestamp"}',
         "",
     ])
-    task_md = "\n".join(task_lines)
     return {"request_files": request_files, "task_md": task_md, "board_files": board_files, "ids": ids}
 
 
@@ -975,44 +905,29 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
     known_card_ids = sorted(cid for cid in (card_id_of(c) for c in cards) if cid)
     tally = Counter()
 
-    to_check_by_id = {e["id"]: e for e in plan["to_check"]}
-    promise_ids = {e["id"] for e in plan["to_check"] if e["row"].get("type") == "promise"} | {
-        p["id"] for p in (plan.get("open_promises") or ()) if p.get("id")
-    }
+    promise_ids = {e["id"] for e in plan["to_check"] if e["row"].get("type") == "promise"}
     raw_folds = {}
-    for entry in plan["to_check"]:
-        rid = entry["id"]
-        target_id = judged_by_id[rid].get("same_promise_as", "")
+    for e in plan["to_check"]:
+        rid, target_id = e["id"], judged_by_id[e["id"]].get("same_promise_as", "")
         if not target_id:
             continue
-        if entry["row"].get("type") != "promise":
+        if e["row"].get("type") != "promise":
             problems.append(f"{rid}: same_promise_as is only allowed on promise rows")
-            continue
-        if target_id == rid:
-            problems.append(f"{rid}: same_promise_as cannot point to itself")
-            continue
-        if target_id not in promise_ids:
-            problems.append(f"{rid}: same_promise_as {target_id!r} is not an active promise")
-            continue
-        raw_folds[rid] = target_id
-
+        elif target_id == rid or target_id not in promise_ids:
+            problems.append(f"{rid}: invalid same_promise_as {target_id!r}")
+        else:
+            raw_folds[rid] = target_id
     resolved_folds = {}
     for rid, target_id in raw_folds.items():
-        cur = target_id
-        seen = {rid}
-        while cur in raw_folds:
-            if cur in seen:
-                problems.append(f"{rid}: cycle in same_promise_as")
-                cur = ""
-                break
+        cur, seen = target_id, {rid}
+        while cur in raw_folds and cur not in seen:
             seen.add(cur)
             cur = raw_folds[cur]
-        if not cur:
-            continue
-        if cur in judged_by_id and judged_by_id[cur]["verdict"] in ("DONE", "RULE") and judged_by_id[rid]["verdict"] not in ("DONE", "RULE"):
+        if cur in seen:
+            problems.append(f"{rid}: cycle in same_promise_as")
+        elif judged_by_id[cur]["verdict"] in ("DONE", "RULE") and judged_by_id[rid]["verdict"] not in ("DONE", "RULE"):
             problems.append(f"{rid}: cannot fold open promise into DONE/RULE promise {cur}")
-            continue
-        if judged_by_id[rid]["verdict"] not in ("DONE", "RULE"):
+        elif judged_by_id[rid]["verdict"] not in ("DONE", "RULE"):
             resolved_folds[rid] = cur
 
     for entry in plan["to_check"]:
