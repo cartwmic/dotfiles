@@ -27,6 +27,9 @@ function commit(branch, parent, files) {
 }
 const sources = {'price.py':"print('a b')\n", 'other':'second\n'};
 const head = commit('price',base,sources);
+const publishCheck=()=>command('python3','-IB','-c',
+ "import pathlib,runpy,sys; runpy.run_path(sys.argv[1])['require_reviewed_build'](pathlib.Path.cwd(),'7',sys.argv[2])",
+ path.join(repoRoot,'scripts/blood_release.py'),head);
 const member = commit('additional',base,{'third':'third\n'});
 const bin = path.join(scratchHome, '.local/bin');
 const installed = path.join(scratchHome, '.local/share/agent-harness');
@@ -1847,14 +1850,20 @@ await reject('',/Await owner decision risk/,[7],'',{change:null});
 assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner'),/Asked the owner: card risk/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left for a follow-up/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
+assert.throws(publishCheck,/Await owner decision risk/);
 const ask=JSON.parse(fs.readFileSync(file('decision')));
 decision('risk',ask,'reject','no');
+assert.throws(publishCheck,/answered owner card/);
 // The owner's "no" stands until the finding is fixed or the owner says yes.
 for(const kind of ['declined','follow-up']) assert.throws(()=>cli('settle','7',id,kind,'It is meant to.'),/The owner was asked about .*--owner/);
 await reject('',/answered owner card/,[7],'',{change:null});
 sql("DELETE FROM transcript WHERE event->>'$.id'='risk'");
 decision('risk',ask,'approve','yes');
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+github(d=>Object.assign(d[7],{state:'closed',merged:true}));
+publishCheck();
+github(d=>d[7].head.sha=member);
+assert.throws(publishCheck,/reviewed commit/);
 """)
 
     def test_a_withdrawn_question_allows_a_new_mark_but_never_cancels_an_answer(self):
@@ -2034,11 +2043,26 @@ event('review',{id:lead,request:{repo,pr:7}});
 const proof={head:last.head,accounts,rule:'any-two'};
 const writeProof=panel=>event('step',{id:lead,name:'review-panel',answer:JSON.stringify(JSON.stringify({value:panel}))});
 writeProof({...proof,head:'b'.repeat(40)});
+assert.throws(publishCheck,/has not finished/);
 assert.match(cli('settle','7'),/Still open/);
 sql("DELETE FROM transcript WHERE kind='step'");
+assert.throws(publishCheck,/has not finished/);
 writeProof(proof);
 assert.match(cli('settle','7'),/is complete/);
+publishCheck();
+github(d=>d.fault='red');
+assert.throws(publishCheck,/Require successful GitHub Actions ci-ok/);
+github(d=>d.fault='');
+const unfinished=structuredClone(one.record);
+unfinished.rounds.at(-1).reviewers.pop();
+saveRecord(unfinished);
+assert.throws(publishCheck,/has not finished/);
+saveRecord(one.record);
 setReviewRule('three');
+assert.throws(publishCheck,/has not finished/);
+reviewed(7);
+publishCheck();
+saveRecord(one.record);
 assert.match(cli('settle','7'),/Still open/);
 await reject('',/has not finished/,[7],'',{change:null});
 setReviewRule('any-two');
