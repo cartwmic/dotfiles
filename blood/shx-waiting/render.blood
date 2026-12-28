@@ -1,0 +1,96 @@
+namespace waiting
+
+pub fn field(row: std.json.Value, name: str) -> Option<str> {
+    let v = row.get_view(name) ?? return .None
+    v.as_str()
+}
+
+pub fn truthy(row: std.json.Value, name: str) -> bool {
+    let v = row.get_view(name) ?? return false
+    if v.is_null() { return false }
+    if v.is_str() { return !(v.as_str() ?? "").is_empty() }
+    if v.is_number() { return (v.as_f64() ?? 0.0) != 0.0 }
+    v.as_bool() ?? true
+}
+
+pub fn time_key(time: str) -> str {
+    let b = std.bytes.of_str(time)
+    if b.len() < 20 || !time.ends_with("Z") { return "" }
+    let pattern = std.bytes.of_str("0000-00-00T00:00:00")
+    for i in 0u64..(b.len()-1) {
+        if i < 19 && pattern[i] != 48 {
+            if b[i] != pattern[i] { return "" }
+        } else if i == 19 {
+            if b[i] != 46 || b.len() == 21 { return "" }
+        } else if b[i] < 48 || b[i] > 57 { return "" }
+    }
+    let key = if b.len() == 20 { "${time[0..19]}." } else { time[0..b.len()-1].clone() }
+    while key.len() < 29 { key = "${key}0" }
+    key
+}
+
+pub fn one_line(text: str) -> str {
+    let line = std.bytes.Bytes.new()
+    let gap = false
+    for c in text.chars() {
+        if (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) ||
+           c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279 {
+            gap = !line.is_empty()
+        } else {
+            if gap { line.push_byte(32); gap = false }
+            line.push_str(std.text.from_scalar(c))
+        }
+    }
+    line.to_str() ?? ""
+}
+
+pub fn pointed_at(root: std.json.Value) -> str {
+    let quote = one_line(field(root, "quote") ?? "")
+    if quote.is_empty() { return if truthy(root, "stroke") { "(a drawing)" } else { "(no text selected)" } }
+    // The original display limit counts UTF-16 units.
+    let units = 0u64
+    let end = 0u64
+    for c in quote.chars() {
+        units += if c > 65535 { 2 } else { 1 }
+        if units > 160 {
+            let split = if units == 161 && c > 65535 { "�" } else { "" }
+            return "${quote[0..end]}${split}..."
+        }
+        end += std.text.from_scalar(c).len()
+    }
+    quote
+}
+
+pub struct Block { pub root: str, pub key: str, pub text: str }
+
+pub fn blocks(page: str, data: std.json.Value) -> Vec<Block> fails { Problem } {
+    if !data.is_array() { fail Problem { msg: "page $page: expected a comment list" } }
+    let rows: Vec<Comment> = []
+    for i in 0u64..data.len() {
+        let row = data.at_view(i) ?? fail Problem { msg: "page $page: missing comment" }
+        let id = field(row, "id") ?? fail Problem { msg: "page $page: missing comment id" }
+        let author = field(row, "author") ?? fail Problem { msg: "page $page: missing author" }
+        rows.push(Comment { id, parent: field(row, "parent") ?? "", owner: author == "you",
+                            resolved: truthy(row, "resolved"), key: time_key(field(row, "created_at") ?? "") })
+    }
+    let result: Vec<Block> = []
+    for thread in unanswered(page, rows)? {
+        let first = thread.messages[0]
+        let since = field(data.at(first) ?? continue, "created_at") ?? ""
+        let root = rows[thread.root].id
+        let quote = pointed_at(data.at(thread.root) ?? continue)
+        let lines: Vec<str> = ["  thread $root  waiting since $since", "  on     $quote"]
+        for index in thread.messages {
+            let body = field(data.at(index) ?? continue, "body") ?? ""
+            lines.push("  he wrote: ${one_line(body)}")
+        }
+        result.push(Block { root: root.clone(), key: rows[first].key.clone(), text: std.text.join(lines, "\n") })
+    }
+    result
+}
+
+test "fractional seconds and whitespace" {
+    assert time_key("2026-12-01T00:00:00.1Z") == time_key("2026-12-01T00:00:00.100Z")
+    assert time_key("2026-12-01T00:00:00.Z") == ""
+    assert one_line("  line\n\t 📌  two  ") == "line 📌 two"
+}

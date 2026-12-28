@@ -454,27 +454,30 @@ def find_snapshot(state_dir, last_end, hash_):
     return best
 
 
-def http(base, method, path, body=None):
+def http(base, method, path, body=None, *, writer=None):
     req = urllib.request.Request(base + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Content-Type": "application/json"})
+    if writer:
+        req.add_header("X-Origin", "personal")
+        req.add_header("X-Thread", writer)
     with urllib.request.urlopen(req, timeout=60) as resp:
         return json.loads(resp.read())
 
 
-def publish(base, state_dir, html):
+def publish(base, state_dir, html, *, writer):
     """Create the page once, then update it in place. -> (page id, version before or None, version after, was_created)."""
     idfile = Path(state_dir) / "page-id"
     aid = idfile.read_text().strip() if idfile.exists() else ""
     if not aid:
         a = http(base, "POST", "/api/artifacts", {"title": TITLE, "kind": "html", "content": html, "tags": ["mistakes-report"],
-                                                  "description": ABOUT})
+                                                  "description": ABOUT}, writer=writer)
         idfile.parent.mkdir(parents=True, exist_ok=True)
         idfile.write_text(a["id"] + "\n")
         return a["id"], None, 1, True
     for _ in range(3):           # a version can land between the GET and the PUT (409)
         base_version = max(r["version"] for r in http(base, "GET", "/api/artifacts/" + aid)["revisions"])
         try:
-            http(base, "PUT", "/api/artifacts/" + aid, {"title": TITLE, "description": ABOUT, "content": html, "base_version": base_version})
+            http(base, "PUT", "/api/artifacts/" + aid, {"title": TITLE, "description": ABOUT, "content": html, "base_version": base_version}, writer=writer)
             return aid, base_version, base_version + 1, False
         except urllib.error.HTTPError as e:
             e.close()
@@ -602,8 +605,10 @@ def make(a, model_fn, now, paid):
     Path(a.state_dir).mkdir(parents=True, exist_ok=True)
     Path(a.state_dir, "page.html").write_text(html)
     result = {"run_id": model["run_id"], "page_html": str(Path(a.state_dir, "page.html")), "model": model}
+    writer = None
     if not a.no_publish:
-        aid, before, after, created = publish(a.shartifacts, a.state_dir, html)
+        writer = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+        aid, before, after, created = publish(a.shartifacts, a.state_dir, html, writer=writer)
         result.update(page_id=aid, url="%s/view/%s" % (a.shartifacts, aid), version_before=before, version_after=after, created=created)
     snapshot = {"start": stamp(wins["this"][0]), "end": stamp(now), "classes_hash": chash, "findings": {c: v["this"] for c, v in findings.items()},
                 "escapes": {c: v["this"] for c, v in escapes.items()}, "tool_errors": [[t, e, n] for (t, e), n in sorted(this_rows.items())],
@@ -611,7 +616,8 @@ def make(a, model_fn, now, paid):
     if not a.no_publish:                       # a preview must not replace the snapshot of a published run
         write_json(os.path.join(a.state_dir, "snapshots", now.strftime("%Y-%m-%d") + ".json"), snapshot)
     record = {"run_id": model["run_id"], "at": stamp(now), "duration_s": round(time.monotonic() - started, 1), "published": not a.no_publish,
-              "page_id": result.get("page_id"), "version": result.get("version_after"), "classified": usage["classified"], "calls": usage["calls"],
+              "page_id": result.get("page_id"), "version": result.get("version_after"), "writer_thread": writer,
+              "classified": usage["classified"], "calls": usage["calls"],
               "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"], "cost_usd": round(usage["cost_usd"], 6), **helpers(others),
               "blocking_this_week": sum(v["this"] for v in findings.values()), "escapes_all": sum(v["all"] for v in escapes.values()),
               "tool_results": stats["results"], "tool_failed": stats["failed"], "last_week_from": "snapshot" if snap else "logs", **process_record, **failures_record}

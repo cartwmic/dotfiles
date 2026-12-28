@@ -1,15 +1,128 @@
 namespace waiting
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    if std.os.args().contains("--help") {
-        try { std.sys.Stdio.write_out("shx-waiting: read comment metadata as JSON from stdin and write unanswered thread indices\n")? } catch { _ => return 3 }
+@derive(std.Json)
+pub struct Ref { pub page: str, pub thread: str }
+
+@derive(std.Json)
+pub struct ErrorRecord { pub code: str, pub message: str }
+
+@derive(std.Json)
+pub struct Record {
+    pub id: str
+    pub ts: str
+    pub command: str = "waiting"
+    pub base: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub page_ids: Option<Vec<str>> = .None
+    pub pages: Option<u64> = .None
+    pub native_pages: u64 = 0
+    pub waiting: Option<u64> = .None
+    pub threads: Option<Vec<Ref>> = .None
+    pub duration_ms: u64 = 0
+    pub error: Option<ErrorRecord> = .None
+}
+
+pub fn plural(n: u64, noun: str) -> str {
+    if n == 1 { "1 $noun" } else { "$n ${noun}s" }
+}
+
+// The log orders threads within each page. The display orders them across pages.
+pub fn oldest_first(found: Vec<Block>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0u64..found.len() { order.push(i) }
+    order.sort_by() { a,b =>
+        if found[a].key != found[b].key { std.text.cmp(found[a].key, found[b].key) }
+        else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    order
+}
+
+pub fn scan(req: Request, mut log: Record) -> str needs { std.sys.Process } fails { Problem } {
+    let base = req.base
+    let ids = req.ids.clone()
+    let titles = Map.new<str,str>()
+    if req.all_pages {
+        let pages = get_json("$base/api/artifacts?archived=include", "page list")?
+        if !pages.is_array() { fail Problem { msg: "expected a page list" } }
+        for i in 0u64..pages.len() {
+            let page = pages.at_view(i) ?? fail Problem { msg: "missing page" }
+            let id = field(page, "id") ?? fail Problem { msg: "missing page id" }
+            if field(page, "title") is .Some(title) { titles.insert(id.clone(), title) }
+            ids.push(id)
+        }
+        log.scope = .Some("all")
+    } else {
+        log.scope = .Some("ids")
+        log.page_ids = .Some(ids.clone())
+    }
+    log.pages = .Some(ids.len())
+    let refs: Vec<Ref> = []
+    let found: Vec<Block> = []
+    let count = 0u64
+    let start = 0u64
+    while start < ids.len() {
+        let end = if ids.len() - start > 12 { start + 12 } else { ids.len() }
+        let batch = comments(base, ids[start..end])?
+        for j in 0u64..batch.len() {
+            let id = ids[start+j]
+            let selected = blocks(id, batch[j])?
+            log.native_pages += 1
+            if selected.is_empty() { continue }
+            count += 1
+            let title = titles.lookup(id) ?? one_line(field(get_json("$base/api/artifacts/${component(id)}", "page $id")?, "title") ?? "")
+            let suffix = if title.is_empty() { "" } else { " ($title)" }
+            let header = "page $id$suffix\n  link   $base/view/$id\n"
+            for index in oldest_first(selected) {
+                let block = selected[index]
+                refs.push(Ref { page: id.clone(), thread: block.root.clone() })
+                found.push(Block { root: block.root.clone(), key: block.key.clone(), text: "$header${block.text}\n\n" })
+            }
+        }
+        start = end
+    }
+    let out = std.bytes.Bytes.new()
+    for i in oldest_first(found) { out.push_str(found[i].text) }
+    let summary = if found.is_empty() { "none waiting" } else {
+        "${plural(found.len(), "thread")} waiting on ${plural(count, "page")}"
+    }
+    let archive = if req.all_pages { ", archived pages included" } else { "" }
+    out.push_str("$summary (${plural(ids.len(), "page")} read$archive)\n")
+    log.waiting = .Some(found.len())
+    log.threads = .Some(refs)
+    out.to_str() ?? fail Problem { msg: "cannot render comments", code: 3 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--help" && std.sys.Env.var("SHX_WAITING_CLI") is .None {
+        std.sys.Stdio.write_out("${usage()}\n") ?? return 3
         return 0
     }
-    let buf = std.bytes.Bytes.new()
-    try {
-        while std.sys.Stdio.read_in(mut buf)? > 0 {}
-        let rows = std.json.decode<Vec<Comment>>(buf.to_str()?)?
-        std.sys.Stdio.write_out(std.json.encode(unanswered(rows)))?
-    } catch { _ => return 5 }
-    0
+    // An older Node launcher sends only metadata on stdin. Never start a full scan in its place.
+    if std.sys.Env.var("SHX_THREADS") is .Some(path) && !path.is_empty() && std.sys.Env.var("SHX_WAITING_CLI") is .None {
+        std.sys.Stdio.eprintln("update the shx-waiting launcher before running this collector")
+        return 3
+    }
+    let start = common.start_run("waiting")
+    let record = Record { id: start.action_id, ts: std.time.format_rfc3339(std.sys.Clock.wall()) }
+    let base = std.sys.Env.var("SHARTIFACTS_URL") ?? ""
+    let status = try {
+        let req = request(args, base)?
+        record.base = .Some(req.origin.clone())
+        let output = scan(req, mut record)?
+        std.sys.Stdio.write_out(output) ?? fail Problem { msg: "cannot write output", code: 3 }
+        if (record.waiting ?? 0) == 0 { 0u8 } else { 1u8 }
+    } catch {
+        Problem { msg, code } => {
+            let kind = if code == 2 { "bad_input" } else if code == 5 { "request_failed" } else { "render_failed" }
+            record.error = .Some(ErrorRecord { code: kind, message: msg.clone() })
+            std.sys.Stdio.eprintln("[shx-waiting] ERROR: $msg")
+            code
+        }
+    }
+    record.duration_ms = start.timer.elapsed_ms()
+    if !common.append_state_jsonl("shx", "waiting.log", "${std.json.encode(record)}\n") {
+        std.sys.Stdio.eprintln("[shx-waiting] WARN: cannot append the log record")
+    }
+    status
 }

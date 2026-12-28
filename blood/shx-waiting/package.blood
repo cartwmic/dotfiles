@@ -3,4 +3,5 @@ Package {
     version: "0.1.0"
     src: "."
     entry: "waiting.main"
+    deps: [Dep { name: "common", source: .Path { path: "../common" }, caps: [.Clock, .Env, .Fs, .Stdio, .Process] }]
 }

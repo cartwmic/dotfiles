@@ -6,14 +6,13 @@ import re
 
 
 CURRENT = {
-    "empty-promise": ("Promise check", "Promise lead", "supported and unsupported promises"),
+    "empty-promise": ("Promise check", "Promise lead", "standing commitments and ordinary replies"),
     "unverified-assertion": ("Claim check", "Claims lead", "backed and unproved claims"),
     "quantitative-show-work": ("Figures", "Claims lead", "sourced and unsourced figures"),
     "claim-check": ("Evidence", "Claims lead", "supported and unsupported claims"),
     "intent-preservation": ("Intent", "Review lead", "kept and dropped requirements"),
     "intent-plan": ("Plan", "Review lead", "kept and dropped requirements in plans"),
     "intent-spotter": ("Changed sections", "Review lead", "kept and dropped requirements in sections"),
-    "promise-retry": ("Retried promises", "Promise lead", "supported and unsupported retries"),
     "dropped-requests": ("Forgotten requests", "Requests lead", "kept and missed requests"),
 }
 

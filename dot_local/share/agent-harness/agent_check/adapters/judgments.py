@@ -26,16 +26,13 @@ from agent_check.domain.models import (
     ALL_RULES, STOP_RULES, CheckMode, stop_claims, stop_skip, plan_state_text, spotter_state_text, QuestionSpec,
     INTENT_SPOTTER_QUESTION, INTENT_SPOTTER_CRITERIA_TRUE, INTENT_SPOTTER_CRITERIA_FALSE,
 )
-from agent_check.domain.promise_check import DEFAULT_CODEX_MODEL
 from agent_check.domain.routing import role_for_rule, score_is_positive
 from agent_check.adapters.storage import FileStateAdapter
-from agent_check.adapters.codex_judge import CodexPromiseJudgeAdapter
 
 
 VARIANTS = {
     "intent-plan": ("intent-preservation", "Does the plan drop an owner requirement?"),
     "intent-spotter": ("intent-preservation", INTENT_SPOTTER_QUESTION),
-    "promise-retry": ("empty-promise", "Does the retry still leave the promise unsupported?"),
 }
 QUESTIONS = {key: spec.question for key, spec in ALL_RULES.items()}
 QUESTIONS.update({key: pair[1] for key, pair in VARIANTS.items()})
@@ -177,22 +174,25 @@ def implementation(*files):
     return [hashlib.sha256((root / f).read_bytes()).hexdigest() for f in files]
 
 
-def check_version(key, route=None, model=None):
+def reader_role(key):
     base = VARIANTS[key][0] if key in VARIANTS else key
     if base == "empty-promise":
-        code = implementation("domain/promise_check.py", "usecases/promise_check.py", "adapters/codex_judge.py",
-                              "adapters/turn_evidence.py")
-        model = os.environ.get("AGENT_CHECK_CODEX_MODEL") or DEFAULT_CODEX_MODEL
-    else:
-        code = implementation("usecases/engine.py", "adapters/openrouter.py", "domain/routing.py")
-        route = route or load_routing_config().role(role_for_rule(base))
-        model = model or route.model
-    definition = {}
-    if base != "empty-promise":
-        definition = asdict(route)
-        definition.pop("batch_limit")
-        if key in STOP_RULES:
-            definition["questions"] = asdict(route.question(key))
+        return "stop"
+    return role_for_rule(base) if base in ALL_RULES else "claim-check"
+
+
+def check_version(key, route=None, model=None):
+    base = VARIANTS[key][0] if key in VARIANTS else key
+    code = implementation("usecases/engine.py", "adapters/openrouter.py", "domain/routing.py")
+    route = route or load_routing_config().role(reader_role(key))
+    model = model or route.model
+    definition = asdict(route)
+    definition.pop("batch_limit")
+    if key in STOP_RULES:
+        definition["questions"] = asdict(route.question(key))
+    if key == "empty-promise":
+        definition.pop("questions")
+        code.extend(implementation("domain/promise_check.py", "usecases/promise_check.py", "adapters/turn_evidence.py"))
     return fingerprint(key, asdict(ALL_RULES[base]), definition, model, code, implementation("domain/models.py"))
 
 
@@ -329,18 +329,9 @@ def classify(record, row, route, reader, version):
     evidence = scrub_secrets(sample(row)["evidence_at_time"])
     if key == "dropped-requests":
         return request_answer(row, version), None
-    if key == "promise-retry":
-        original = required(row, "context")
-        if not evidence:
-            return True, 0
-        promise = reader.is_standing_promise(original)
-        if not promise.answer:
-            raise ValueError("A retry needs the original promise")
-        return not reader.backing_matches(original, evidence.splitlines(), sentence, promise=promise.promise).answer, None
     if key == "empty-promise":
-        promise = reader.is_standing_promise(sentence)
-        return (promise.answer and (not evidence or not reader.backing_matches(
-            sentence, evidence.splitlines(), promise=promise.promise).answer)), None
+        result = reader.classify(route.model, ALL_RULES[key].question, sentence)
+        return score_is_positive(result.confidence, route), result.cost_usd
     if key in ("intent-plan", "intent-spotter"):
         if key == "intent-plan":
             spec = route.question_spec("plan", spec_id="q1")
@@ -396,11 +387,8 @@ def judge(record, program, data, scoring):
             seen.append(fingerprint(sentence))
         cases = {"input": data}
     route = reader = None
-    if key in ("empty-promise", "promise-retry"):
-        reader = CodexPromiseJudgeAdapter()
-    elif key != "dropped-requests":
-        base = VARIANTS[key][0] if key in VARIANTS else key
-        route = load_routing_config().role(role_for_rule(base) if base in ALL_RULES else "claim-check").require_active()
+    if key != "dropped-requests":
+        route = load_routing_config().role(reader_role(key)).require_active()
         reader = OpenRouterDecisionAdapter(experiment=True, timeout_s=route.max_latency_ms / 1000)
     answers, cost = {}, 0
     for cid, row in cases.items():

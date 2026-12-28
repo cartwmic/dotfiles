@@ -222,16 +222,6 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             sys.path.pop(0)
         self.proved = set()
         self.assertEqual(set(ALL_RULES), set(STOP_RULES) | {"empty-promise", "intent-preservation", "claim-check"})
-        codex_stub = self.root / "codex-rulebook-stub"
-        codex_stub.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, sys\n"
-            "out = sys.argv[sys.argv.index('-o') + 1]\n"
-            "ans = 'SCORE=0.96' in sys.stdin.read()\n"
-            "open(out, 'w').write(json.dumps({'answer': ans}))\n",
-            encoding="utf-8",
-        )
-        codex_stub.chmod(0o755)
         for rule in ALL_RULES:
             if rule == "empty-promise":
                 gold = [{"text": "From now on we will work differently.", "expected": True}, {"text": "Nothing new needs you.", "expected": False}]
@@ -250,16 +240,6 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
                     elif rule == "intent-preservation":
                         args = self._intent_files([text])
                         result = self._run(*args, "--turn-key", str(breach))
-                    elif rule == "empty-promise":
-                        prev = self.env.get("AGENT_CHECK_CODEX_BIN")
-                        self.env["AGENT_CHECK_CODEX_BIN"] = str(codex_stub)
-                        try:
-                            result = self._stop_json(text, f"proof-{rule}-{breach}", "--rule", rule)
-                        finally:
-                            if prev is None:
-                                self.env.pop("AGENT_CHECK_CODEX_BIN", None)
-                            else:
-                                self.env["AGENT_CHECK_CODEX_BIN"] = prev
                     else:
                         result = self._stop_json(text, f"proof-{rule}-{breach}", "--rule", rule)
                     self.assertEqual(result.returncode, 2 if breach else 0, result.stderr)
@@ -387,6 +367,21 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertEqual(mode(item), "live")
             self.assertEqual(mode(dict(item, version="different")), "count")
         self.assertEqual(len(_StubHandler.requests_seen), 2)
+        key = "empty-promise"
+        self.assertEqual(self._run("cases", "new", "--check", key, "--from", "-",
+                                   stdin_text=json.dumps(dict(message_id="past", sentence="Past."))).returncode, 0)
+        question = next(x["question"] for x in run("status")["checks"] if x["name"] == key)
+        for i, sentence in enumerate(("SCORE=0.96 From now on I will verify.", "SCORE=0.04 Done.")):
+            visible = dict(sentence=sentence, context="", evidence_at_time="then")
+            prompt = ("Is this judgment right?\n" + question + "\n" + json.dumps(visible)
+                      + "\nAnswer " + ("yes" if not i else "no") + "\nReason checked")
+            run("new", "--check", key, "--from", "-", data=dict(**visible, **confirm(6+i, prompt),
+                message_id=str(i), split="unseen", previously_seen=False, owner_reason="checked", verdict=not i))
+        score = run("score", key)
+        self.assertEqual((score["missed"], score["false_alarms"]), (0, 0))
+        self.assertEqual(len(_StubHandler.requests_seen), 4)
+        self.assertEqual(_StubHandler.requests_seen[-1]["questions"]["q1"]["instructions"], question)
+        self.assertEqual(_StubHandler.requests_seen[-1]["state"]["text"], sentence)
 
     def test_a_duplicate_stops_even_an_installed_question_until_reuse_is_confirmed(self):
         first = dict(key="list-first", version="old", right="Wait for proof.", given="Original", installed=True)
@@ -498,7 +493,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
         # A delegated session does not make first-hand claims into relays.
         before = len(_StubHandler.requests_seen)
-        rall = self._stop_json("All 3 done.", "workflow:def")
+        rall = self._stop_json("All 3 done.", "workflow:def", "--rule", "unverified-assertion", "--rule", "quantitative-show-work")
         self.assertEqual(rall.returncode, 0, rall.stderr)
         rows = {r["rule"]: r["outcome"] for r in self._action_logs() if r["session"] == "workflow:def"}
         self.assertEqual(rows, {"unverified-assertion": "pass", "quantitative-show-work": "pass"})
@@ -1184,7 +1179,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             now[0] += timeout_s
             raise TimeoutError("timed out")
 
-        r = self._run_with_fakes("stop", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "1.2", clock=lambda: now[0], transport=transport)
+        r = self._run_with_fakes("stop", "--rule", "unverified-assertion", "--rule", "quantitative-show-work", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "1.2", clock=lambda: now[0], transport=transport)
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = self._stop_rows()
         self.assertEqual([row["outcome"] for row in rows], ["pass", "error-let-through"])
@@ -1202,7 +1197,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             now[0] += timeout_s
             raise TimeoutError("timed out")
 
-        r = self._run_with_fakes("stop", "--message-file", str(self._clean_message()), "--timeout", "0.3", "--deadline", "5", clock=lambda: now[0], transport=transport)
+        r = self._run_with_fakes("stop", "--rule", "unverified-assertion", "--rule", "quantitative-show-work", "--message-file", str(self._clean_message()), "--timeout", "0.3", "--deadline", "5", clock=lambda: now[0], transport=transport)
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = self._stop_rows()
         self.assertEqual([row["outcome"] for row in rows], ["error-let-through"])
