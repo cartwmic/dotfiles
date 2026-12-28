@@ -165,6 +165,65 @@ class Nights(Case):
         log = self.home / ".local/state/agent-ops/t3-nightly.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+    def test_two_nights_open_one_stable_release_job(self):
+        self.live_here()
+        self.check_releases = True
+        self.put(self.home / "bin/gh", "#!/bin/sh\nprintf '%s\\n' v0.0.24 v0.0.25 v0.0.26-rc1\n")
+        self.put(self.home / ".local/share/chezmoi/scripts/ci-tool-pins.txt", "blood v0.0.24 linux-amd64\n")
+        self.put(self.home / ".local/bin/plane-item", (ROOT / "dot_local/bin/executable_plane-item").read_text())
+        self.put(self.home / ".local/share/agent-harness/t3-nightly/release_jobs.py", SCRIPT.with_name("release_jobs.py").read_text())
+        jobs = []
+        request = dict(id="original", project="p", sequence_id=1, name="Our Blood is current: request",
+                       description_html="<p>Said: source</p><p>Finished when: tested</p>")
+        class Board(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, data, status=200):
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+
+            def do_GET(self):
+                path, _, query = self.path.partition("?")
+                if path.endswith("/projects/"):
+                    return self.reply([dict(identifier="AGENT", id="p")])
+                if path.endswith("/p/states/"):
+                    return self.reply([dict(name="Todo", id="todo")])
+                if path.endswith("/work-items/AGENT-1/"):
+                    return self.reply(request)
+                if path.endswith("/p/issues/"):
+                    if query == "external_source=blood-release&external_id=v0.0.25":
+                        return self.reply(jobs[0]) if jobs else self.reply({}, 404)
+                    return self.reply([request, *jobs])
+                self.reply({}, 400)
+
+            def do_POST(self):
+                if not self.path.endswith("/p/issues/"):
+                    return self.reply({}, 400)
+                item = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                jobs.append(dict(item, sequence_id=2 + len(jobs)))
+                self.reply(jobs[-1], 201)
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Board) as board:
+            os.environ.update(PLANE_API_KEY="fixture", PLANE_BASE_URL=f"http://127.0.0.1:{board.server_port}",
+                              PLANE_WORKSPACE_SLUG="personal")
+            thread = threading.Thread(target=board.serve_forever)
+            thread.start()
+            try:
+                self.night()
+                self.assertEqual(len(jobs), 1)
+                jobs[0]["state"] = "cancelled"
+                lines = self.night()
+            finally:
+                board.shutdown()
+                thread.join()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["external_id"], "v0.0.25")
+        self.assertEqual(jobs[0]["external_source"], "blood-release")
+        self.assertEqual([(line["result"], line.get("item")) for line in lines if line["machine"] == "releases"],
+                         [("opened", "AGENT-2")])
+
     def test_missing_release_pins_leave_updates_running(self):
         folder = self.home / ".local/share/agent-harness/t3-nightly"
         folder.mkdir()
