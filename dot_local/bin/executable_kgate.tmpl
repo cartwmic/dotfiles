@@ -2773,11 +2773,13 @@ def folder_command(command, root, files):
     args = [arg for arg in command[4:] if arg not in ("-v", "--verbose")]
     if args[:1] in (["-s"], ["--start-directory"]):
         args = args[1:]
+    elif len(args) == 1 and args[0].startswith(("--start-directory=", "-s")):
+        args = [args[0].removeprefix("--start-directory=").removeprefix("-s").removeprefix("=")]
     if len(args) != 1 or args[0].startswith("-") or os.getcwd() != root:
         return command
     folder = os.path.relpath(args[0], root)
     runner = "scripts/ci-par.py"
-    if (not folder.startswith("tests/") or any(c in folder for c in ":#=\n") or not os.path.isdir(folder)
+    if (folder == ".." or folder.startswith("../") or any(c in folder for c in ":#=\n") or not os.path.isdir(folder)
             or runner not in files or "scripts/ci-par-suites.py" not in files or os.path.islink(runner)):
         return command
     with open(runner, "rb") as source:
@@ -3605,7 +3607,6 @@ class Job:
         command = folder_command(o.command, wt, files)
         if command != o.command:
             self.note("parallel folder: " + shlex.join(command))
-            self.rec["cmd"] = shlex.join(command)
         job = {"id": self.id, "root": wt, "cwd": os.getcwd(), "files": files, "tree": tree, "argv": command,
                "uid": int(prof["user"].split(":")[0]), "gid": int(prof["user"].split(":")[1]),
                "own": [wt] + ([common] if not common.startswith(wt + "/") else []),

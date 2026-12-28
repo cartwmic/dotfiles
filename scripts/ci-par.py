@@ -86,23 +86,68 @@ if loader.errors:
     for err in loader.errors:
         sys.stderr.write(err + "\\n")
     sys.exit(1)
-def ids(suite):
+def cases(suite):
     for t in suite:
         if isinstance(t, unittest.TestSuite):
-            yield from ids(t)
+            yield from cases(t)
         else:
-            yield t.id()
-for tid in ids(suite):
-    print(tid)
+            yield t
+for test in cases(suite):
+    if len(sys.argv) < 3:
+        print(test.id())
+        continue
+    cls = type(test)
+    module = sys.modules[cls.__module__]
+    if hasattr(module, "setUpModule") or hasattr(module, "tearDownModule"):
+        group = cls.__module__
+    elif any("setUpClass" in base.__dict__ or "tearDownClass" in base.__dict__ for base in cls.__mro__ if base is not unittest.TestCase):
+        group = cls.__module__ + "." + cls.__qualname__
+    else:
+        group = test.id()
+    print(group, test.id())
 """
 
 
-def list_tests(d, pattern="test*.py"):
+def list_tests(d, pattern="test*.py", *, grouped=False):
     """The test ids `discover -s d -p pattern` finds, or raise with the listing's output."""
-    r = subprocess.run([sys.executable, "-c", LIST_TESTS, pattern], cwd=d, capture_output=True, text=True)
+    r = subprocess.run([sys.executable, "-c", LIST_TESTS, pattern, *(["groups"] if grouped else [])], cwd=d, capture_output=True, text=True)
     if r.returncode or not r.stdout.strip():
         raise RuntimeError(f"could not list tests in {d} (exit {r.returncode}):\n{r.stdout}{r.stderr}")
+    if grouped:
+        groups = {}
+        for row in r.stdout.splitlines():
+            key, tid = row.split(" ", 1)
+            groups.setdefault(key, []).append(tid)
+        return list(groups.values())
     return r.stdout.split()
+
+
+def folder_parts(d, n):
+    """Keep shared fixture lifetimes intact. Balance independent groups by case count."""
+    groups = list_tests(d, grouped=True)
+    parts = [[] for _ in range(n)]
+    for group in sorted(groups, key=len, reverse=True):
+        min(parts, key=len).extend(group)
+    return [tid for group in groups for tid in group], parts
+
+
+def folder_outcomes(ids, events):
+    """unittest counts a skipped setup once and never starts the methods under it."""
+    pending = set(ids)
+    ran = 0
+    for tid, outcome in events:
+        fixture = re.fullmatch(r"setUp(?:Class|Module) [(](.+)[)]", tid) if outcome == "skip" else None
+        if fixture:
+            covered = {name for name in pending if name.startswith(fixture[1] + ".")}
+            if not covered:
+                return -1
+            pending -= covered
+        elif tid in pending:
+            pending.remove(tid)
+            ran += 1
+        else:
+            return -1
+    return -1 if pending or len(set(ids)) != len(ids) else ran
 
 
 # Sum of case durations in the four-CPU run at 6a5ef6a99, with the measured plane-sync scenario replacing the old one in stewards.
@@ -828,8 +873,11 @@ def _run_pool(args, change):
             failures.append((spec, 0.0, "named more than once"))
             return
         try:
-            ids = list_tests(spec)
-            parts = [ids[k::n] for k in range(n)]
+            if args.folder:
+                ids, parts = folder_parts(spec, n)
+            else:
+                ids = list_tests(spec)
+                parts = [ids[k::n] for k in range(n)]
             check_parts(ids, parts, n)
         except RuntimeError as e:
             failures.append((spec, 0.0, str(e)))
@@ -899,7 +947,7 @@ def _run_pool(args, change):
         def submit_suites(specs):
             if not specs:
                 return
-            packed = [f"--packed={d}" for d in measured]
+            packed = [] if args.folder else [f"--packed={d}" for d in measured]
             ids = [f"--ids={spec}={path}" for spec, path in {**change_idfiles, **full_idfiles}.items()]   # the change path runs each listed job's ids by name; full mode does so for its whole-class jobs
             submit("the suite pool", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(SUITE_PROCESSES), *packed, *ids, *specs],
                    None, "suites", specs)
@@ -975,7 +1023,7 @@ def _run_pool(args, change):
                     if sorted(r["suite"] for r in records) != sorted(group):
                         failures.append(("suite pool", secs, "missing, extra or repeated suite result"))
                     for r in records:
-                        if not r["rc"] and not counts(r["out"])[0]:
+                        if not r["rc"] and not counts(r["out"])[0] and not (args.folder and r.get("events") and counts(r["out"])[1]):
                             failures.append((r["suite"], r["secs"], "ran 0 tests"))
                     results += [(r["suite"], r["rc"], r["out"], r["secs"], group_of.get(r["suite"], r["suite"])) for r in records]
                     planned.update({r["suite"]: r["ids"] for r in records if "ids" in r})
@@ -1029,7 +1077,10 @@ def _run_pool(args, change):
             f = name.split(":", 1)[1]
             ids = change_spec_ids[name] if name in change_spec_ids else expect[group].get(f, [])   # a whole-class or round-robin job has its own ids
             want, ran = len(ids), counts(output)[0]
-            if ran != want:
+            if args.folder and group in split_groups:
+                if folder_outcomes(ids, events_by_spec.get(name, ())) != ran:
+                    failures.append((name, secs, f"incomplete events: expected {want} ids in {f}"))
+            elif ran != want:
                 failures.append((name, secs, f"incomplete: ran {ran} tests, expected {want} in {f}"))
             elif rc == 0 and group in split_groups and sorted(tid for tid, _ in events_by_spec.get(name, ())) != sorted(ids):
                 failures.append((name, secs, f"incomplete events: expected {want} ids in {f}"))

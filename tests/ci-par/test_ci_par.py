@@ -990,7 +990,14 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 self.assertEqual(sum(f"ids run {d}:part-1-of-2:" in out for d in focused), extra, out)
 
     def test_folder_keeps_workflow_groups_and_refuses_an_empty_listing(self):
-        rc, out = self._run_ci_par(["--folder", self.mod.SHARD_DIR], {"CI_PAR_JOBS": "2"})
+        self._write_suite(self.mod.SHARD_DIR, self.mod.LAND_FILE, textwrap.dedent("""
+            import sys, unittest
+            class Land(unittest.TestCase):
+                def check_pool(self):
+                    self.assertEqual(sys.argv[1], "8")
+                    self.assertNotIn("--packed=tests/t3-workflows", sys.argv)
+        """) + "".join(f"Land.test_{i} = Land.check_pool\n" for i in range(self.mod.LAND_GROUPS)))
+        rc, out = self._run_ci_par(["--folder", self.mod.SHARD_DIR], {"CI_PAR_JOBS": "8"})
         self.assertEqual(rc, 0, out)
         for part in range(1, self.mod.LAND_GROUPS + 1):
             self.assertIn(f"test_land_workflow.py#Land/{part}:", out)
@@ -998,6 +1005,37 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         rc, out = self._run_ci_par(["--folder", "empty"], {"CI_PAR_JOBS": "2"})
         self.assertNotEqual(rc, 0, out)
         self.assertIn("could not list tests", out)
+
+    def test_folder_skips_a_shared_setup_once_without_losing_unrelated_tests(self):
+        directory = "tests/fixtures"
+        self._write_suite(directory, "test_class.py", """\
+            import unittest
+            class Missing(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls):
+                    raise unittest.SkipTest("compiler missing")
+                test_a = test_b = test_c = test_d = lambda self: self.fail()
+            class Present(unittest.TestCase):
+                def test_ok(self): pass
+        """)
+        self._write_suite(directory, "test_module.py", """\
+            import unittest
+            def setUpModule():
+                raise unittest.SkipTest("module missing")
+            class First(unittest.TestCase):
+                def test_a(self): self.fail()
+            class Second(unittest.TestCase):
+                def test_b(self): self.fail()
+        """)
+        rc, out = self._run_ci_par(["--folder", directory], {"CI_PAR_JOBS": "4"})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 ran, 2 skipped", out)
+        self.assertEqual(out.count("skipped setUpClass ("), 1)
+        self.assertEqual(out.count("skipped setUpModule ("), 1)
+        ids = ["m.C.test_a", "m.D.test_b"]
+        skip = ["setUpClass (m.C)", "skip"]
+        self.assertEqual(self.mod.folder_outcomes(ids, [skip]), -1)
+        self.assertEqual(self.mod.folder_outcomes(ids, [skip, skip, [ids[1], "ok"]]), -1)
 
     def test_folder_divides_an_unlisted_suite_between_available_workers(self):
         directory = "tests/ordinary"
