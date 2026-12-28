@@ -758,25 +758,38 @@ class PaceCheckCli(unittest.TestCase):
         rel_retry = self.run_cli("release", "t-agy608", now="2026-12-28T18:22:02Z")
         self.assertEqual(rel_retry.returncode, 0, rel_retry.stderr)
 
-        # 3) Thread holding LANDING.md INSTALL SLOT passes even while its plan is over pace.
-        landing_md = self.state_dir.parent / "LANDING.md"
-        landing_md.write_text("- INSTALL SLOT, 28 December 18:22Z: held by AGENT-731 per Coordinator. Previous 28 December 15:35Z: free.\n", encoding="utf-8")
-        self._add_thread("t-slot", "antigravity", "gemini-4-neon", "AGENT-731: install #3085")
-        self.assertEqual(self.run_cli("mark", "t-slot", "--rank", "9", now="2026-12-28T18:22:10Z").returncode, 0)
-        h_slot = self.run_cli(
-            "hook", "antigravity", now="2026-12-28T18:22:15Z",
-            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "install dotfiles"}),
-            extra_env={"T3CODE_THREAD_ID": "t-slot", "PACE_CHECK_LANDING_MD": str(landing_md)},
+        # 3) A lower-ranked held chat on a roomy plan waits behind a higher-ranked held chat on that plan.
+        self._write_history([
+            {"at": "2026-12-28T16:00:00Z", "account": "acc-codex", "usedPercent": 10, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T18:22:00Z", "account": "acc-codex", "usedPercent": 11, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+        self._add_thread("t-high-wait", "codex", "gpt-6.3-astra", "High waiting lead")
+        self._add_thread("t-low-wait", "codex", "gpt-6.3-astra", "Low waiting lead")
+        self.assertEqual(self.run_cli("mark", "t-high-wait", "--rank", "3", now="2026-12-28T18:22:10Z").returncode, 0)
+        self.assertEqual(self.run_cli("mark", "t-low-wait", "--rank", "9", now="2026-12-28T18:22:10Z").returncode, 0)
+        q_rank = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        q_rank["held"].extend([
+            {
+                "thread": "t-high-wait", "plan": "codex", "harness": "codex",
+                "held_since": "2026-12-28T18:10:00Z", "held_since_ms": 1798481400000,
+                "pending_nonce": "", "pending_max_seq": 0, "pending_sent_ms": 0,
+                "messages": [{"seq": 201, "ts": "2026-12-28T18:10:00Z", "sender": "agent", "prompt": "high task", "source_id": "msg:h1"}],
+            },
+            {
+                "thread": "t-low-wait", "plan": "codex", "harness": "codex",
+                "held_since": "2026-12-28T18:10:00Z", "held_since_ms": 1798481400000,
+                "pending_nonce": "", "pending_max_seq": 0, "pending_sent_ms": 0,
+                "messages": [{"seq": 202, "ts": "2026-12-28T18:10:00Z", "sender": "agent", "prompt": "low task", "source_id": "msg:l1"}],
+            },
+        ])
+        q_rank["next_seq"] = max(q_rank.get("next_seq", 1), 203)
+        (self.state_dir / "queue.json").write_text(json.dumps(q_rank), encoding="utf-8")
+        h_low = self.run_cli(
+            "hook", "codex", now="2026-12-28T18:22:15Z",
+            stdin=json.dumps({"prompt": "low follow-up"}),
+            extra_env={"T3CODE_THREAD_ID": "t-low-wait"},
         )
-        self.assertEqual(json.loads(h_slot.stdout), {})
-        # Once slot is free, the same thread is held again while over pace.
-        landing_md.write_text("- INSTALL SLOT, 28 December 18:30Z: free. Previous 28 December 18:22Z: held by AGENT-731.\n", encoding="utf-8")
-        h_slot_free = self.run_cli(
-            "hook", "antigravity", now="2026-12-28T18:22:20Z",
-            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "after install"}),
-            extra_env={"T3CODE_THREAD_ID": "t-slot", "PACE_CHECK_LANDING_MD": str(landing_md)},
-        )
-        self.assertEqual(json.loads(h_slot_free.stdout)["terminationBehavior"], "terminate")
+        self.assertEqual(json.loads(h_low.stdout)["decision"], "block")
 
 
 if __name__ == "__main__":

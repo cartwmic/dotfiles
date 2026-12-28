@@ -120,7 +120,6 @@ priv struct Paths {
     pub workflows_log: str
     pub coord_file: str
     pub t3_bin: str
-    pub landing_md: str
 }
 
 priv struct ThreadMeta {
@@ -162,7 +161,6 @@ priv fn resolve_paths() -> Paths needs { std.sys.Env } {
         workflows_log: env_or("PACE_CHECK_WORKFLOWS_LOG", std.path.join(xdg_state, "agent-ops/workflows.jsonl")),
         coord_file: env_or("PACE_CHECK_COORD_FILE", std.path.join(xdg_state, "agent-ops/coordinator-thread-id")),
         t3_bin: env_or("PACE_CHECK_T3_BIN", std.path.join(home, ".local/bin/t3")),
-        landing_md: env_or("PACE_CHECK_LANDING_MD", std.path.join(home, ".local/share/coordinator-workspace/LANDING.md")),
     }
 }
 
@@ -1121,28 +1119,6 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
         return 0
     }
-    let slot_item = match read_opt(paths.landing_md) {
-        .Some(txt) => active_install_slot_item(txt)
-        .None => ""
-    }
-    if !slot_item.is_empty() && (meta.title.contains(slot_item) || extract_board_item(prompt) == slot_item) {
-        let slot_out = pass_text.clone()
-        if file_exists(paths.queue_file) {
-            if acquire_lock(paths) is .Some(lk_sl) {
-                if read_queue_strict(paths) is .Ok(q_sl) {
-                    slot_out = drain_held_for_passing_turn(paths, mut q_sl, thread_id, harness)
-                }
-                std.sys.Fs.Lock.release(move lk_sl)
-            }
-        }
-        append_log(paths, LogRow {
-            utc, action: "hook", outcome: "pass-install-slot", harness: .Some(harness.clone()),
-            thread: .Some(thread_id.clone()), plan: .None, rank: .None, rate_2h: .None, allowed_rate: .None,
-            detail: .Some("slot=$slot_item"), error: .None, duration_ms: timer.elapsed_ms(),
-        })
-        let _ = try { std.sys.Stdio.write_out(slot_out)?; true } catch { std.sys.IoError { .. } => false }
-        return 0
-    }
     let plan = if !meta.driver.is_empty() { normalize_plan(meta.driver, meta.model) } else { harness_to_default_plan(harness) }
     let .Some(lk) = acquire_lock(paths) else {
         append_log(paths, LogRow {
@@ -1245,7 +1221,8 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     let my_rank: u64 = match rank_entry { .Some(e) => e.rank, .None => 0u64 }
     let rank_opt: Option<u64> = match rank_entry { .Some(e) => .Some(e.rank), .None => .None }
     let lower_active = has_lower_unheld_active(thread_id, my_rank, plan, ranks.entries.view_of(), queue, turns.view_of(), now_ms)
-    let decision = decide_turn(thread_id, plan, pace, paces.view_of(), ranks.entries.view_of(), TurnState { currently_held, has_lower_active: lower_active })
+    let higher_waiting = has_higher_held_or_pending(thread_id, my_rank, plan, ranks.entries.view_of(), queue)
+    let decision = decide_turn(thread_id, plan, pace, paces.view_of(), ranks.entries.view_of(), TurnState { currently_held, has_lower_active: lower_active, has_higher_held_or_pending: higher_waiting })
     let out_text = pass_text
     match decision {
         .Pass => {

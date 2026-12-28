@@ -383,6 +383,26 @@ pub fn best_room_plan(paces: [PlanPace], exclude_plan: str) -> Option<str> {
 pub struct TurnState {
     pub currently_held: bool
     pub has_lower_active: bool
+    pub has_higher_held_or_pending: bool = false
+}
+
+pub fn has_higher_held_or_pending(
+    thread_id: str,
+    my_rank: u64,
+    plan: str,
+    ranks: [RankEntry],
+    queue: HoldQueue,
+) -> bool {
+    for h in queue.held {
+        if h.thread == thread_id || h.plan != plan { continue }
+        if !h.pending_nonce.is_empty() { return true }
+        let rk: u64 = match find_rank(ranks, h.thread) {
+            .Some(e) => e.rank
+            .None => 999_999
+        }
+        if rk < my_rank { return true }
+    }
+    false
 }
 
 pub fn decide_turn(
@@ -397,12 +417,20 @@ pub fn decide_turn(
         return TurnDecision.PassUnranked
     }
     let .Some(p) = pace else { return TurnDecision.Pass }
-    if !p.over_pace { return TurnDecision.Pass }
     if entry.top {
-        if !state.has_lower_active { return TurnDecision.PassTopOnlyAlert }
+        if p.over_pace && !state.has_lower_active { return TurnDecision.PassTopOnlyAlert }
         return TurnDecision.Pass
     }
     let room = best_room_plan(all_paces, plan)
+    if !p.over_pace {
+        if state.currently_held && state.has_higher_held_or_pending {
+            return TurnDecision.Hold {
+                reason: "Held while higher-ranked work resumes on $plan; saved and will resume in rank order.",
+                room_plan: room,
+            }
+        }
+        return TurnDecision.Pass
+    }
     if state.currently_held {
         return TurnDecision.Hold {
             reason: "Held while $plan is over pace; saved and will resume automatically in rank order.",
@@ -414,29 +442,6 @@ pub fn decide_turn(
         reason: "Held while $plan is over pace; saved and will resume automatically in rank order.",
         room_plan: room,
     }
-}
-
-pub fn active_install_slot_item(landing_text: str) -> str {
-    for line in landing_text.lines() {
-        let t = line.trim()
-        if !t.starts_with("- INSTALL SLOT") { continue }
-        let prev_idx = try { t.find("Previous ")? } catch { std.NotFound { .. } => t.len() }
-        let cur = t[0u64..prev_idx]
-        let hb = try { cur.find("held by ")? } catch { std.NotFound { .. } => return "" }
-        let rest = cur[hb + 8u64..cur.len()].trim()
-        let end: u64 = 0
-        while end < rest.len() {
-            let b = rest.byte(end)
-            let ok = (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
-            if !ok { break }
-            end += 1u64
-        }
-        if end > 0u64 && rest[0u64..end].contains("-") {
-            return rest[0u64..end].clone()
-        }
-        return ""
-    }
-    ""
 }
 
 pub fn extract_board_item(prompt: str) -> str {
