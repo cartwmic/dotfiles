@@ -41,6 +41,7 @@ priv struct HookInput {
     pub session_id: str
     pub prompt: str
     pub invocation_num: Option<i64>
+    pub transcript_path: str
 }
 
 @derive(std.Json)
@@ -244,7 +245,7 @@ priv fn acquire_lock(paths: Paths) -> Option<std.sys.Fs.Lock> needs { std.sys.Cl
 }
 
 priv fn parse_hook_stdin(raw: str) -> HookInput {
-    let empty = HookInput { session_id: "", prompt: "", invocation_num: .None }
+    let empty = HookInput { session_id: "", prompt: "", invocation_num: .None, transcript_path: "" }
     let trimmed = raw.trim()
     if trimmed.is_empty() { return empty }
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
@@ -256,6 +257,10 @@ priv fn parse_hook_stdin(raw: str) -> HookInput {
     let inv: Option<i64> = match v.get_view("invocationNum") {
         .Some(f) => f.as_i64()
         .None => .None
+    }
+    let transcript_path = match v.get_view("transcriptPath") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
     }
     let prompt = ""
     // Antigravity PreInvocation supplies lastUserInput (string or {text: ...}); prefer it over SQLite fallback.
@@ -276,7 +281,23 @@ priv fn parse_hook_stdin(raw: str) -> HookInput {
             if uf.as_str() is .Some(s) && !s.is_empty() { prompt = s.clone() }
         }
     }
-    HookInput { session_id: sid, prompt, invocation_num: inv }
+    HookInput { session_id: sid, prompt, invocation_num: inv, transcript_path }
+}
+
+priv fn last_transcript_step_type(path: str) -> str needs { std.sys.Fs } {
+    let .Some(tail) = read_tail(path, 524_288u64) else { return "" }
+    let last_line = ""
+    for line in std.text.lines(tail) {
+        let t = line.trim()
+        if !t.is_empty() { last_line = t.clone() }
+    }
+    if last_line.is_empty() { return "" }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(last_line)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(v) = parsed else { return "" }
+    match v.get_view("type") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
 }
 
 priv fn split_ws(s: str) -> Vec<str> {
@@ -911,6 +932,20 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
             return 0
         }
+        if !payload.transcript_path.is_empty() {
+            let last_step = last_transcript_step_type(payload.transcript_path)
+            if !last_step.is_empty() && last_step != "USER_INPUT" {
+                let env_tid = env_or("T3CODE_THREAD_ID", "")
+                append_log(paths, LogRow {
+                    utc, action: "hook", outcome: "pass-reactive-wakeup", harness: .Some(harness.clone()),
+                    thread: if env_tid.is_empty() { .None } else { .Some(env_tid) },
+                    plan: .None, rank: .None, rate_2h: .None, allowed_rate: .None,
+                    detail: .Some("last_step=$last_step"), error: .None, duration_ms: timer.elapsed_ms(),
+                })
+                let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+                return 0
+            }
+        }
     }
     let env_thread = env_or("T3CODE_THREAD_ID", "")
     let thread_id = env_thread.clone()
@@ -1062,47 +1097,20 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         }
         .Hold { reason, room_plan } => {
             let clean = strip_t3_wrapper(prompt)
-            let sender = sender_label(latest_msg.sender_thread, latest_msg.created_by, coord_id)
-            let seq = queue.next_seq
-            queue.next_seq += 1u64
-            let qmsg = QueuedMessage { seq, ts: utc.clone(), sender, prompt: clean }
-            let updated = false
-            let new_held: Vec<HeldChat> = []
-            for h in queue.held {
+            let clean_key = clean.trim()
+            let already_saved = for h in queue.held {
                 if h.thread == thread_id {
-                    let hc = h.clone()
-                    hc.messages.push(qmsg.clone())
-                    new_held.push(hc)
-                    updated = true
-                } else {
-                    new_held.push(h.clone())
+                    let dup = for m in h.messages {
+                        if m.prompt.trim() == clean_key { break true }
+                    } else { false }
+                    if dup { break true }
                 }
-            }
-            if !updated {
-                new_held.push(HeldChat {
-                    thread: thread_id.clone(),
-                    plan: plan.clone(),
-                    harness: harness.clone(),
-                    held_since: utc.clone(),
-                    held_since_ms: now_ms,
-                    messages: [qmsg],
-                })
-            }
-            queue.held = new_held
-            let wrote = write_json_atomic(paths.queue_file, queue)
-            std.sys.Fs.Lock.release(move lk)
-            if !wrote {
-                // Never tell a sender a message was saved when writing the queue failed: fail open.
-                append_log(paths, LogRow {
-                    utc, action: "hook", outcome: "fault-write", harness: .Some(harness.clone()),
-                    thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: rank_opt,
-                    rate_2h, allowed_rate, detail: .Some("failed to save held message; failed open"),
-                    error: .Some("write_json_atomic failed for queue.json"), duration_ms: timer.elapsed_ms(),
-                })
-            } else {
+            } else { false }
+            if already_saved {
+                std.sys.Fs.Lock.release(move lk)
                 let room_detail = match room_plan {
-                    .Some(rp) => "seq=$seq room=$rp"
-                    .None => "seq=$seq"
+                    .Some(rp) => "duplicate room=$rp"
+                    .None => "duplicate"
                 }
                 append_log(paths, LogRow {
                     utc, action: "hook", outcome: "hold", harness: .Some(harness.clone()),
@@ -1110,6 +1118,56 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                     rate_2h, allowed_rate, detail: .Some(room_detail), error: .None, duration_ms: timer.elapsed_ms(),
                 })
                 out_text = format_hook_output(harness, .Some(reason))
+            } else {
+                let sender = sender_label(latest_msg.sender_thread, latest_msg.created_by, coord_id)
+                let seq = queue.next_seq
+                queue.next_seq += 1u64
+                let qmsg = QueuedMessage { seq, ts: utc.clone(), sender, prompt: clean }
+                let updated = false
+                let new_held: Vec<HeldChat> = []
+                for h in queue.held {
+                    if h.thread == thread_id {
+                        let hc = h.clone()
+                        hc.messages.push(qmsg.clone())
+                        new_held.push(hc)
+                        updated = true
+                    } else {
+                        new_held.push(h.clone())
+                    }
+                }
+                if !updated {
+                    new_held.push(HeldChat {
+                        thread: thread_id.clone(),
+                        plan: plan.clone(),
+                        harness: harness.clone(),
+                        held_since: utc.clone(),
+                        held_since_ms: now_ms,
+                        messages: [qmsg],
+                    })
+                }
+                queue.held = new_held
+                let wrote = write_json_atomic(paths.queue_file, queue)
+                std.sys.Fs.Lock.release(move lk)
+                if !wrote {
+                    // Never tell a sender a message was saved when writing the queue failed: fail open.
+                    append_log(paths, LogRow {
+                        utc, action: "hook", outcome: "fault-write", harness: .Some(harness.clone()),
+                        thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: rank_opt,
+                        rate_2h, allowed_rate, detail: .Some("failed to save held message; failed open"),
+                        error: .Some("write_json_atomic failed for queue.json"), duration_ms: timer.elapsed_ms(),
+                    })
+                } else {
+                    let room_detail = match room_plan {
+                        .Some(rp) => "seq=$seq room=$rp"
+                        .None => "seq=$seq"
+                    }
+                    append_log(paths, LogRow {
+                        utc, action: "hook", outcome: "hold", harness: .Some(harness.clone()),
+                        thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: rank_opt,
+                        rate_2h, allowed_rate, detail: .Some(room_detail), error: .None, duration_ms: timer.elapsed_ms(),
+                    })
+                    out_text = format_hook_output(harness, .Some(reason))
+                }
             }
         }
     }

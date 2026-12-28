@@ -447,15 +447,43 @@ class PaceCheckCli(unittest.TestCase):
             extra_env={"T3CODE_THREAD_ID": "t-agy"},
         )
         self.assertEqual(card_agy.stdout, "{}")
+        # Antigravity reactive wakeup (background task / server restart) has last transcript step != USER_INPUT:
+        # must pass without terminating or saving stale lastUserInput.
+        transcript = self.dir / "agy-transcript.jsonl"
+        transcript.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Earlier prompt"}) + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Waiting on background task"}) + "\n",
+            encoding="utf-8",
+        )
+        reactive = self.run_cli(
+            "hook", "antigravity",
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "Earlier prompt", "transcriptPath": str(transcript)}),
+            extra_env={"T3CODE_THREAD_ID": "t-agy"},
+        )
+        self.assertEqual(reactive.stdout, "{}")
+        # Fresh user turn appends USER_INPUT before PreInvocation: held once, and identical prompt is never saved twice.
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "Regular follow-up"}) + "\n")
         held_agy = self.run_cli(
             "hook", "antigravity",
-            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "Regular follow-up"}),
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "Regular follow-up", "transcriptPath": str(transcript)}),
             extra_env={"T3CODE_THREAD_ID": "t-agy"},
         )
         held_agy_json = json.loads(held_agy.stdout)
         self.assertEqual(held_agy_json["terminationBehavior"], "terminate")
         self.assertIsInstance(held_agy_json["injectSteps"][0]["errorMessage"], dict)
         self.assertTrue(held_agy_json["injectSteps"][0]["errorMessage"]["userMessage"])
+        held_dup = self.run_cli(
+            "hook", "antigravity",
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "Regular follow-up", "transcriptPath": str(transcript)}),
+            extra_env={"T3CODE_THREAD_ID": "t-agy"},
+        )
+        self.assertEqual(json.loads(held_dup.stdout)["terminationBehavior"], "terminate")
+        q_after = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        agy_held = [h for h in q_after["held"] if h["thread"] == "t-agy"]
+        self.assertEqual(len(agy_held), 1)
+        self.assertEqual(len(agy_held[0]["messages"]), 1)
+        self.assertEqual(agy_held[0]["messages"][0]["prompt"], "Regular follow-up")
 
     def test_off_reports_flush_failure_retries_on_tick_and_leaves_no_stale_tokens_on_reenable(self) -> None:
         self._add_thread("t-agy", "antigravity", "gemini-4-neon", "Agy lead")
