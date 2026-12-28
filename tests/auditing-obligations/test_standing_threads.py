@@ -33,7 +33,7 @@ class OwnerSide(unittest.TestCase):
     def read(self, info):
         """{thread: [(author, text)]} as the files of a run hold it."""
         files = {r["thread_id"]: json.loads(Path(r["file"]).read_text()) for r in world.tsv_rows(Path(info["out"]) / "THREADS.tsv")}
-        self.assertEqual(sorted(p.name for p in (Path(info["out"]) / "threads").iterdir()), sorted(f"{t}.json" for t in files))
+        self.assertEqual(sorted(p.name for p in (Path(info["out"]) / "threads").iterdir()), sorted(f"{world.standing.safe(t)}.json" for t in files))
         return {t: [(m["author"], m["text"]) for m in f["messages"]] for t, f in files.items()}
 
     def settled(self, k):
@@ -209,6 +209,81 @@ class OwnerSide(unittest.TestCase):
         text = (Path(out) / source["file"]).read_text()
         self.assertIn(f"## message 1 at {self.at(1)} [written by: owner]\n\nmove the export\n", text)
         self.assertIn(f"## message 2 at {self.at(2)} [written by: answer to the owner]\n\n# Done\n", text)
+
+    def test_coordinator_replies_are_read_only_when_configured_and_ignore_incoming_messages(self):
+        coord = "mcp:t-coord-uuid"
+        self.w.thread(coord, "Coordinator", json.dumps({"createdBy": "agent"}))
+        self.w.thread("t-other-agent", "Lead 1", json.dumps({"createdBy": "agent"}))
+        self.agent(1, "steward-obligations: unvouched leads", thread=coord, run="r-1")
+        self.answer(2, "Saved the rule in memory for future launches.", thread=coord, run="r-1")
+        self.agent(3, "a notice", thread=coord, run="r-2", payload={"notification": {"outcome": "completed"}})
+        self.answer(4, "If I read the board again, I will split it.", thread=coord, run="r-2")
+        self.agent(5, "Seat: Lead", thread="t-other-agent", run="r-3")
+        self.answer(6, "Lead promise should stay unread.", thread="t-other-agent", run="r-3")
+        self.assertEqual(self.w.inputs(0)["wake"], False)
+        coord_file = Path(support.STATE) / "agent-ops" / "coordinator-thread-id"
+        coord_file.parent.mkdir(parents=True, exist_ok=True)
+        coord_file.write_text("t-coord-uuid\n")
+        self.addCleanup(lambda: coord_file.unlink(missing_ok=True))
+        info = self.w.inputs(0)
+        self.assertEqual(info["wake"], True)
+        self.assertIn("answers to them: 0", info["text"])
+        self.assertIn("coordinator replies: 2", info["text"])
+        self.assertEqual(self.read(info), {
+            coord: [
+                ("coordinator", "Saved the rule in memory for future launches."),
+                ("coordinator", "If I read the board again, I will split it."),
+            ]
+        })
+        out = info["out"]
+        r = support.run("adapt_inputs.py", out, *shlex.split((Path(out) / "ADAPT-ARGS.txt").read_text()))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [source] = world.tsv_rows(Path(out) / "SOURCES.tsv")
+        adapted = (Path(out) / source["file"]).read_text()
+        self.assertIn("[written by: coordinator]", adapted)
+        self.assertNotIn("steward-obligations: unvouched leads", adapted)
+
+    def test_coordinator_replies_respect_window_and_use_coordinator_label_when_owner_writes_there(self):
+        coord = "mcp:t-coord-mix"
+        self.w.thread(coord, "Coordinator", json.dumps({"createdBy": "agent"}))
+        self.owner(1, "what changed?", thread=coord, run="r-1")
+        self.answer(2, "saved the rule in memory", thread=coord, run="r-1")
+        self.agent(3, "from a lead", thread=coord, run="r-2")
+        self.answer(4, "noted the relay for next sessions", thread=coord, run="r-2")
+        self.answer(24 * 60 + 5, "after window reply", thread=coord, run="r-1")
+        info = self.w.inputs(0, env={"AGENT_COORDINATOR_THREAD_ID": "t-coord-mix"})
+        self.assertEqual(self.read(info), {
+            coord: [
+                ("owner", "what changed?"),
+                ("coordinator", "saved the rule in memory"),
+                ("coordinator", "noted the relay for next sessions"),
+            ]
+        })
+        self.settled(0)
+        info1 = self.w.inputs(1, env={"AGENT_COORDINATOR_THREAD_ID": "t-coord-mix"})
+        self.assertEqual(self.read(info1), {coord: [("coordinator", "after window reply")]})
+
+    def test_coordinator_reply_streaming_across_window_boundary_is_read_in_next_window(self):
+        coord = "mcp:t-coord-stream"
+        self.w.thread(coord, "Coordinator", json.dumps({"createdBy": "agent"}))
+        self.answer(10, "completed before cutoff", thread=coord, run="r-1")
+        world.t3_store.add_column(self.w.t3, world.TABLES + "messages", "updated_at", copy_from="created_at")
+        world.t3_store.add(
+            self.w.t3, world.TABLES + "messages",
+            message_id="m-stream", thread_id=coord, run_id="r-2", role="assistant",
+            created_at=self.at(24 * 60 - 1), updated_at=self.at(24 * 60 - 1), streaming=1,
+            payload_json=json.dumps({"createdBy": "agent", "text": "still streaming"}),
+        )
+        info0 = self.w.inputs(0, env={"AGENT_COORDINATOR_THREAD_ID": coord})
+        self.assertEqual(self.read(info0), {coord: [("coordinator", "completed before cutoff")]})
+        self.settled(0)
+        world.t3_store.update(
+            self.w.t3, world.TABLES + "messages", "message_id", "m-stream",
+            streaming=0, updated_at=self.at(24 * 60 + 2),
+            payload_json=json.dumps({"createdBy": "agent", "text": "finished after cutoff"}),
+        )
+        info1 = self.w.inputs(1, env={"AGENT_COORDINATOR_THREAD_ID": coord})
+        self.assertEqual(self.read(info1), {coord: [("coordinator", "finished after cutoff")]})
 
 
 if __name__ == "__main__":
