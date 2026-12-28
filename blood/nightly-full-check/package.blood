@@ -1,7 +1,0 @@
-Package {
-    name: "nightly_full_check"
-    version: "0.1.0"
-    src: "."
-    entry: "nightly.main"
-    deps: [Dep { name: "common", source: .Path { path: "../common" }, caps: [.Env, .Fs, .Process, .Stdio, .Clock] }]
-}

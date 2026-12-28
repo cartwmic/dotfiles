@@ -718,8 +718,8 @@ main branch and checks its commit against the local origin/main history.
 It never downloads a pull request. A previous hosted pass cannot answer
 whether this repeat hangs.
 
-The runner skips a slot while the backup is active or another test is running
-or waiting. It checks again during the run and stops its own worker if a
+The runner skips a slot during the desktop backup, active cluster backups,
+the weekly failover check or another running or waiting test. It checks again during the run and stops its own worker if a
 regular job arrives. The worker uses Linux idle scheduling and keeps its
 working files in memory. The fan controller must be in manual mode with a
 fresh reading and a target between 1 and 40 percent. This is the controller's
@@ -730,7 +730,8 @@ Read `journalctl --user -u nightly-full-check.service` for starts and skips.
 Private logs in `~/.local/state/nightly-full-check/` are kept for about two
 weeks. Failures add a board entry per test and later occurrences add comments.
 If no test name reached the log, the entry identifies the suite or the Linux
-check. A test still running near the deadline is a lead to investigate.
+check. At the deadline the worker stops the test group before reading unfinished
+Python cases. For the JavaScript runners it records the active command group.
 No agent starts. If the board is unavailable, the service fails and the log
 remains available for replay with `plane-item nightly AGENT --log FILE --revision COMMIT`.
 

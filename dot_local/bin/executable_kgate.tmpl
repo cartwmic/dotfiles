@@ -1907,6 +1907,41 @@ def fetch_languages(languages, node, mise, folder, env, as_user, out):
     return env, ["%s@%s" % (name.partition("@")[0], os.path.basename(at) or "?") for name, at in zip(languages, where)]
 
 
+def nightly_command(argv, cwd, env, as_user, emit):
+    """Cut off the test group before the pod expires. Read the final worker
+    logs only after the stop, so the names cannot change under the reporter."""
+    with subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, **as_user) as proc:
+        try:
+            return proc.wait(timeout=max(0, int(env["CI_NIGHTLY_DEADLINE"]) - time.time() - 15))
+        except subprocess.TimeoutExpired:
+            if proc.poll() is not None:
+                return proc.returncode
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+    from pathlib import Path
+    folder = Path(env.get("TMPDIR", "/tmp"))
+    for pattern in ("ci-par-suites-*/*", "ci-par-fork-*/*", "ci-nightly-shard-*",
+                    "ci-linux-logs.*/kgate-timing.*.log", "ci-nightly-stage-*"):
+        for path in folder.glob(pattern):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                with path.open("rb") as log:
+                    log.seek(max(0, os.fstat(log.fileno()).st_size - 8192))
+                    tail = log.read(8192).decode(errors="replace")
+            except OSError:
+                continue
+            if path.name.startswith("ci-nightly-stage-"):
+                if re.fullmatch(r"[\w./-]+", tail):
+                    emit(f"nightly pending: {tail}\n")
+                continue
+            case = re.search(r"^(\w+) \(((?:\w+\.)+\1)\)(?:\n[^\n]*)? \.\.\. \Z", tail, re.M)
+            if case:
+                emit(f"nightly pending: {case[2]}\n")
+    emit("nightly deadline reached\n")
+    return 124
+
+
 def pod_main(jobfile):
     """Inside the pod: verify the tree hash, check the tool versions, run CMD, report peak memory and its exit code."""
     sys.dont_write_bytecode = True   # root's later imports add nothing to the bytecode folder that prepare_user hands to CMD's user
@@ -2013,7 +2048,10 @@ def pod_main(jobfile):
     t0 = time.monotonic()
     out("kgate: running %s\n" % json.dumps(job["argv"]))
     try:
-        code = subprocess.call(job["argv"], cwd=job["cwd"], env=env, **as_user)
+        if job.get("idle"):
+            code = nightly_command(job["argv"], job["cwd"], env, as_user, out)
+        else:
+            code = subprocess.call(job["argv"], cwd=job["cwd"], env=env, **as_user)
     except OSError as e:
         out("kgate: cannot start %s: %s\n" % (job["argv"][0], e))
         code = 127
@@ -5555,6 +5593,16 @@ def idle_room(cluster, sensor, pid):
             continue
         if pod["metadata"]["name"] not in own:
             return "another pod"
+    # The Sunday failover does not set the test quota hold. Read its own
+    # active jobs and the overlapping database backups, including hourly ones.
+    columns = "jsonpath={range .items[*]}{.metadata.name}{' '}{.status.active[*].name}{'\\n'}{end}"
+    jobs = cluster.run(["get", "cronjobs", "-A", "-o", columns], timeout=5)
+    jobs.check_returncode()
+    schedules = [row.split() for row in jobs.stdout.decode().splitlines() if row.strip()]
+    if not any(row[0] == "failover-check" for row in schedules):
+        return "maintenance status missing"
+    if any(len(row) > 1 and (row[0] == "failover-check" or row[0].endswith("-backup")) for row in schedules):
+        return "maintenance or backup"
     return idle_fan(read, sensor)
 
 
@@ -5569,6 +5617,17 @@ def idle_fan(read, sensor):
     return None
 
 
+def idle_result(code, log):
+    if code == 0:
+        return 0
+    if code in (69, 75) and log is not None:
+        with open(log.name, errors="replace") as stream:
+            if not any(re.match(r"kgate\[kgate-\d+-\d+\]: running ", line) for line in stream):
+                print("idle check unavailable before test start", file=sys.stderr)
+                return 75
+    return 1
+
+
 def idle_run(node, sensor, deadline, log):
     """Run a disposable check. Only its own client receives TERM, so normal pod cleanup still runs."""
     cluster = Cluster(HOSTS, KEY)
@@ -5578,7 +5637,7 @@ def idle_run(node, sensor, deadline, log):
         while True:
             reason = idle_room(cluster, sensor, child.pid if child else None)
             if child and child.poll() is not None:
-                return int(child.returncode != 0)
+                return idle_result(child.returncode, log)
             remaining = int(deadline - time.time())
             if reason or remaining <= 5:
                 print("idle check stopped:", reason or "time limit", file=sys.stderr)
@@ -5587,12 +5646,12 @@ def idle_run(node, sensor, deadline, log):
                 child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--node", node, "--wait", str(remaining),
                                           "--", "scripts/ci-linux.sh"], stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, KGATE_IDLE_UNTIL=str(deadline)))
             try:
-                return int(child.wait(timeout=min(3, remaining)) != 0)
+                return idle_result(child.wait(timeout=min(3, remaining)), log)
             except subprocess.TimeoutExpired:
                 pass
     except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError, Unavailable) as exc:
         if child and child.poll() is not None:
-            return int(child.returncode != 0)
+            return idle_result(child.returncode, log)
         print("idle check unavailable:", type(exc).__name__, file=sys.stderr)
         return 75
     finally:
@@ -5646,7 +5705,6 @@ def main(argv):
               file=sys.stderr)
         return USAGE
     job = {{ if eq .profile "personal" }}kind{{ else }}Job{{ end }}(opts)
-
 {{- if eq .profile "personal" }}
     if os.environ.get("KGATE_IDLE_UNTIL", "").isdigit():
         job.idle_until = int(os.environ["KGATE_IDLE_UNTIL"])

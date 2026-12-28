@@ -41,6 +41,47 @@ def tree_hashes(root: Path) -> dict[str, str]:
     }
 
 
+class NightlyTimerTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "desktop timer uses GNU date")
+    def test_nightly_disables_the_timer_and_skips_the_worker_without_an_early_catch(self):
+        compiler = os.environ.get("BLOOD_BIN") or shutil.which("blood")
+        if not compiler or not (os.environ.get("BLOOD_CC") or shutil.which("clang")):
+            self.skipTest("needs the desktop Blood toolchain")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "nightly"
+            subprocess.run([compiler, "--db", root / "db", "build", "--release", "-o", binary],
+                           cwd=ROOT / "scripts/nightly-full-check", check=True, timeout=180)
+            repo = root / "repo"
+            def git(*args):
+                subprocess.run(["git", "-C", repo, *args], check=True)
+            repo.mkdir()
+            git("init", "-q", "-b", "main")
+            git("-c", "user.email=t@t", "-c", "user.name=test", "commit", "-qm", "base", "--allow-empty")
+            git("remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            exe(root / "date", """case "$1" in
+"+%F %H:%M") echo "$TODAY 00:15";;
+"+%H:%M") echo 00:15;;
+*) exec /usr/bin/date "$@";;
+esac""")
+            exe(root / "kgate", 'echo "$1" >>"$HOME/calls"; exit 75')
+            exe(root / "systemctl", 'echo "$@" >>"$HOME/calls"')
+            def run(day):
+                env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY=day)
+                subprocess.run([binary], cwd=repo, env=env, check=True, timeout=60)
+            run("2026-12-29")
+            state = root / ".local/state/nightly-full-check"
+            self.assertEqual((state / "until").read_text(), "2027-01-12")
+            (state / "confirmed").write_text("early catch: AGENT-N")
+            run("2027-01-12")
+            self.assertEqual((root / "calls").read_text().splitlines(),
+                             ["idle", "--user disable --now nightly-full-check.timer"])
+            (state / "confirmed").write_text("early catch: AGENT-123")
+            run("2027-01-12")
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "idle")
+
+
 class PinAndChangedTests(unittest.TestCase):
     def test_workspace_covers_every_package_checked_by_ci(self):
         root = ROOT / "blood"

@@ -8,5 +8,5 @@ UMask=0077
 Environment=TZ=America/Los_Angeles
 Environment=PATH={{ .chezmoi.homeDir | replace "%" "%%" }}/.local/share/op-shim:{{ .chezmoi.homeDir | replace "%" "%%" }}/.local/bin:/usr/local/bin:/usr/bin:/bin
 WorkingDirectory=%h/.local/share/chezmoi
-ExecStart=%h/.local/share/blood/bin/nightly-full-check
+ExecStart=%h/.local/state/nightly-full-check/check
 TimeoutStartSec=40min

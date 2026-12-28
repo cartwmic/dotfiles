@@ -8,9 +8,19 @@ set -eu
 systemctl --user show-environment >/dev/null 2>&1 || exit 0
 systemctl --user daemon-reload
 {{ if and $row.enabled (has .chezmoi.hostname $row.hosts) -}}
-test -x "$HOME/.local/share/blood/bin/nightly-full-check"
 state="$HOME/.local/state/nightly-full-check"
+umask 077
 mkdir -p "$state"
+# This desktop service is built only here. It is not a downloadable command.
+# {{ include "scripts/nightly-full-check/main.blood" | sha256sum }}
+# {{ include "scripts/nightly-full-check/package.blood" | sha256sum }}
+export PATH="$HOME/.local/bin:$PATH"
+cd {{ joinPath .chezmoi.sourceDir "scripts/nightly-full-check" | quote }}
+tmp=$(mktemp -d "$state/build.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+blood --db "$tmp/db" build --release -o "$tmp/check"
+"$tmp/check" --help
+mv "$tmp/check" "$state/check"
 if [ ! -e "$state/installed" ]; then
     systemctl --user enable --now nightly-full-check.timer
     touch "$state/installed"

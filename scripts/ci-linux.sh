@@ -415,9 +415,14 @@ node_tests() {
   # Every test file is run here or named, with the reason it cannot run, in scripts/ci-not-run.txt: tests/ci-coverage fails on one that is neither.
   # A Pi extension is TypeScript: node 22.6 or newer runs it by stripping the types (CI's setup-node step gives it).
   # The extensions that import bun:test, run by bun.
+  if [ -n "${CI_NIGHTLY_DEADLINE:-}" ]; then
+    stage=$(mktemp "${TMPDIR:-/tmp}/ci-nightly-stage-XXXXXX")
+    printf %s bun-tests >"$stage"
+  fi
   bun test \
     dot_pi/private_agent/extensions/auto-compact/index.test.ts \
     dot_pi/private_agent/extensions/goal/helpers.test.ts
+  if [ -n "${CI_NIGHTLY_DEADLINE:-}" ]; then printf %s node-tests >"$stage"; fi
   # Two node runners at once. The first gives each test file its own process: the tests that start processes or set
   # top-level hooks, and the guard's own test. The second runs
   # every other extension test file in one process, which saves a node start and the test runner's start per file (about half the CPU of the node tests).
@@ -465,6 +470,7 @@ node_tests() {
   wait "$iso_pid" || node_rc=1
   cat "$iso_log"
   rm -f "$iso_log"
+  if [ -n "${CI_NIGHTLY_DEADLINE:-}" ]; then rm -f "$stage"; fi
   [ "$node_rc" -eq 0 ]
 }
 if [ "$is_secondary_pool" -eq 0 ]; then
@@ -694,11 +700,16 @@ cat "$node_log"
 rm -f "$node_log"
 # The terminal must display typed input within 35 seconds. Competing with the
 # split Python suites exhausted that deadline on a two-core runner.
+if [ -n "${CI_NIGHTLY_DEADLINE:-}" ]; then
+  terminal_stage=$(mktemp "${TMPDIR:-/tmp}/ci-nightly-stage-XXXXXX")
+  printf %s tests/pi-trim/runtime.test.mjs >"$terminal_stage"
+fi
 pi_started=$(date +%s)
 if [ -d "$node_compile_cache" ]; then NODE_COMPILE_CACHE=$node_compile_cache; export NODE_COMPILE_CACHE; fi
 node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/pi-trim/runtime.test.mjs &
 pi_pid=$!
 ci_wait pi-terminal "$pi_pid" "$pi_started"
+if [ -n "${CI_NIGHTLY_DEADLINE:-}" ]; then rm -f "$terminal_stage"; fi
 # The pass-text check: no code outside vouch compares the pass text (the sign-off answer is verify --json's sign_off). Under ci_wait, so a failure prints the FAIL line the gate reads.
 vps_started=$(date +%s)
 sh scripts/check-vouch-pass-string.sh &

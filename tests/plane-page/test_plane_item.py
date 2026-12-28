@@ -208,7 +208,7 @@ class PlaneItemTests(unittest.TestCase):
         lines = ["nightly pending: test_a.T.test_busy\n", "kgate: interrupted (SIGTERM)\n"]
         self.assertEqual(list(parse(lines)), ["test_a.T.test_busy"])
         self.assertEqual(list(parse(lines + ["FAIL tests/b (exit 1, 4s)", "FAIL: test_bad (test_b.T.test_bad)"])),
-                         ["test_b.T.test_bad"])
+                         ["test_a.T.test_busy", "test_b.T.test_bad"])
 
     def test_nightly_failure_repeats_on_the_same_item(self):
         log = Path(self.tmp.name) / "run.log"

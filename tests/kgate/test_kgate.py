@@ -7666,9 +7666,96 @@ class GithubReceiptTree(unittest.TestCase):
 
 
 class IdleTest(unittest.TestCase):
-    def room(self, fan="20", backup="inactive", pods=(), pid=None):
+    @unittest.skipUnless(sys.platform == "linux", "personal Linux timer")
+    def test_idle_cli_stops_its_real_client_when_another_job_arrives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "-c", "user.email=t@t", "-c", "user.name=test", "commit", "--allow-empty", "-qm", "base")
+            git(repo, "remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
+            (root / "systemctl").write_text("#!/bin/sh\necho inactive\n")
+            os.mkfifo(root / "block")
+            (root / "ssh").write_text("""#!/bin/sh
+for last do :; done
+case "$last" in
+  *'get pods'*)
+    if test -e "$HOME/started"; then
+      echo '{"items":[{"status":{"phase":"Pending"},"metadata":{"name":"ordinary"}}]}'
+    else echo '{"items":[]}'; fi ;;
+  *'get cronjobs'*) echo 'failover-check ' ;;
+  *'get --raw'*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
+  *'get namespace '*) touch "$HOME/started"; exec cat "$HOME/block" ;;
+  *) exit 2 ;;
+esac
+""")
+            for f in ("ssh", "systemctl"):
+                (root / f).chmod(0o755)
+            env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake", PATH=tmp + ":" + os.environ["PATH"])
+            log = root / "job.log"
+            result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(int(time.time()) + 600), log],
+                                    env=env, cwd=repo, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 75, result.stderr + log.read_text())
+            self.assertIn("another pod", result.stderr)
+            self.assertIn("SIGTERM", log.read_text())
+
+    def test_idle_cli_checks_the_backup_queue_and_meter_before_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "systemctl").write_text("""#!/bin/sh
+test "$3" = mac-backup.service || exit 2
+echo "$BACKUP"
+""")
+            (root / "ssh").write_text("""#!/bin/sh
+for last do :; done
+case "$last" in
+  *'get pods'*) echo "$PODS" ;;
+  *'get cronjobs'*) echo 'failover-check ' ;;
+  *'get --raw'*ipmi_fancontrol_target_pwm*ipmi_fancontrol_manual*node_textfile_mtime_seconds*host*) echo '{"data":{"result":[]}}' ;;
+  *) exit 2 ;;
+esac
+""")
+            for f in ("ssh", "systemctl"):
+                (root / f).chmod(0o755)
+            for backup, pods, reason in (("active", [], "backup"),
+                                          ("inactive", [{"status": {"phase": "Pending"}, "metadata": {"name": "other"}}], "another pod"),
+                                          ("inactive", [], "fan command missing")):
+                env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake", BACKUP=backup,
+                           PODS=json.dumps({"items": pods}), PATH=tmp + ":" + os.environ["PATH"])
+                log = root / "job.log"
+                result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(int(time.time()) + 600), log],
+                                        env=env, cwd=root, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 75, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(log.read_text(), "")
+
+    @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
+    def test_the_deadline_stops_a_real_shard_and_keeps_only_its_unfinished_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "test_wait.py").write_text(
+                "import signal, unittest\nclass T(unittest.TestCase):\n"
+                "    def test_a(self): pass\n    def test_b(self): signal.pause()\n")
+            folder = root / "ci-linux-logs.test"
+            folder.mkdir()
+            (folder / "kgate-timing.case.log").write_text("test_timer (timing.T.test_timer) ... ")
+            (root / "ci-nightly-stage-one").write_text("tests/pi-trim/runtime.test.mjs")
+            runner = ROOT / "scripts/ci-par.py"
+            launch = ("import runpy, sys; runpy.run_path(sys.argv[1])['run']("
+                      "[sys.executable, '-m', 'unittest', '-v', 'test_wait'], '.')")
+            lines = []
+            env = dict(os.environ, TMPDIR=tmp, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 20))
+            rc = K.nightly_command([sys.executable, "-c", launch, str(runner)], tmp, env, {}, lines.append)
+            self.assertEqual(rc, 124)
+            self.assertEqual(set(lines), {"nightly pending: timing.T.test_timer\n", "nightly pending: test_wait.T.test_b\n",
+                                         "nightly pending: tests/pi-trim/runtime.test.mjs\n", "nightly deadline reached\n"})
+
+    def room(self, fan="20", backup="inactive", pods=(), pid=None, schedules=b"failover-check "):
         cluster = mock.Mock()
         def read(args, timeout):
+            if args[1] == "cronjobs":
+                return subprocess.CompletedProcess(args, 0, schedules)
             payload = ({"items": list(pods)} if args[1] == "pods" else
                        {"data": {"result": [] if fan is None else [{"value": [0, fan]}]}})
             return subprocess.CompletedProcess(args, 0, json.dumps(payload))
@@ -7682,9 +7769,18 @@ class IdleTest(unittest.TestCase):
         for value in (None, "41", "0", "NaN"):
             self.assertTrue(self.room(value))
         self.assertTrue(self.room(backup="activating"))
+        for jobs in (b"", b"failover-check active", b"failover-check \ndb-backup active"):
+            self.assertTrue(self.room(schedules=jobs))
         pod = {"metadata": {"name": "kgate-123-45"}, "status": {"phase": "Pending"}}
         self.assertIsNone(self.room(pods=[pod], pid=45))
         self.assertTrue(self.room(pods=[pod], pid=46))
+
+    def test_unavailable_before_the_command_is_not_a_test_failure(self):
+        with tempfile.NamedTemporaryFile("w") as log:
+            self.assertEqual(K.idle_result(69, log), 75)
+            log.write("kgate[kgate-123-45]: running [scripts/ci-linux.sh]\n")
+            log.flush()
+            self.assertEqual(K.idle_result(69, log), 1)
 
     def test_a_failure_during_the_probe_is_not_a_skip(self):
         with mock.patch.object(K, "Cluster"), mock.patch.object(K, "idle_room", side_effect=[None, "busy"]), \
