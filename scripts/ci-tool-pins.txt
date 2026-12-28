@@ -10,9 +10,9 @@ mise    v2026.11.8 darwin-arm64 jdx/mise mise-v2026.11.8-macos-arm64.tar.gz     
 mise    v2026.11.8 darwin-amd64 jdx/mise mise-v2026.11.8-macos-x64.tar.gz             355729a12f3d3b23059ad372855a82f5c8720d1d3fb63dbe5068bc9b4952201c mise/bin/mise
 bun     bun-v1.4.5 linux-amd64  oven-sh/bun bun-linux-x64-baseline.zip                                  dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463 bun-linux-x64-baseline/bun
 pwsh    v7.7.0 linux-amd64  PowerShell/PowerShell powershell-7.7.0-linux-x64.tar.gz c89d9c682d2c403dfe726f3df948e359675235a5bd6fab535776de69729ca0cb +pwsh
-blood   v0.0.22 linux-amd64 anomalyco/blood blood-0.0.22-linux-x86_64.tar.gz f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b +blood
-blood   v0.0.22 linux-arm64 anomalyco/blood blood-0.0.22-linux-arm64.tar.gz  2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 +blood
-blood   v0.0.22 darwin-arm64 anomalyco/blood blood-0.0.22-macos-arm64.tar.gz c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 +blood
+blood   v0.0.25 linux-amd64 anomalyco/blood blood-0.0.25-linux-x86_64.tar.gz 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 +blood
+blood   v0.0.25 linux-arm64 anomalyco/blood blood-0.0.25-linux-arm64.tar.gz  68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 +blood
+blood   v0.0.25 darwin-arm64 anomalyco/blood blood-0.0.25-macos-arm64.tar.gz d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 +blood
 decision-measures blood-bins-f09cf7b96661 darwin-arm64 cartwmic/dotfiles decision-measures-1f8af63fd7ee-darwin-arm64.tar.gz 44c991d21cb333d5c27ec96f8f634a9cbdd34851c3cab5550fd286c09e3c26bc decision-measures
 decision-measures blood-bins-f09cf7b96661 linux-amd64 cartwmic/dotfiles decision-measures-1f8af63fd7ee-linux-amd64.tar.gz c53a1594b3f55f2b9a738f8053555b9be05585382fb4d050b4eb0058b6682997 decision-measures
 decision-measures blood-bins-f09cf7b96661 linux-arm64 cartwmic/dotfiles decision-measures-1f8af63fd7ee-linux-arm64.tar.gz bee5d3fe81c40641ca16dfd4e70db22fa496d89f8794800a1debd3f2ff6d1054 decision-measures

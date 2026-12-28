@@ -967,7 +967,8 @@ def cmd_check() -> int:
     print(f"[blood] C compiler: {cc_detail} (clang {major})")
 
     smoke_dir = REPO / "tests/blood/smoke"
-    pkg_dirs = [smoke_dir, *find_packages(REPO)]
+    workspace = REPO / "blood"
+    pkg_dirs = [smoke_dir, workspace, *find_packages(REPO)]
     checked: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="blood-check-") as scratch:
@@ -977,16 +978,19 @@ def cmd_check() -> int:
             db = scratch_dir / f"db-{idx}"
             db.mkdir()
             print(f"[blood] checking {rel}")
-            if not fetch_locked_deps(blood_bin, pkg):
+            # Blood checks and tests the whole workspace even from a member.
+            # Fetch and test once, then still link every command separately.
+            check_scope = pkg in (smoke_dir, workspace)
+            if check_scope and not fetch_locked_deps(blood_bin, pkg):
                 msg = f"blood pkg fetch failed in {rel}"
                 log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
                 return 1
-            for verb in ("check", "test"):
+            for verb in (("check", "test") if check_scope else ()):
                 if subprocess.run([blood_bin, "--db", str(db), verb], cwd=pkg).returncode != 0:
                     msg = f"blood {verb} failed in {rel}"
                     log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
                     return 1
-            if has_entry(pkg):
+            if pkg != workspace and has_entry(pkg):
                 out_exe = scratch_dir / f"bin-{idx}"
                 if subprocess.run([blood_bin, "--db", str(db), "build", "--release", "-o", str(out_exe)], cwd=pkg).returncode != 0:
                     msg = f"blood build failed in {rel}"

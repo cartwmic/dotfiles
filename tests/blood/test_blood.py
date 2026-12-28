@@ -42,6 +42,12 @@ def tree_hashes(root: Path) -> dict[str, str]:
 
 
 class PinAndChangedTests(unittest.TestCase):
+    def test_workspace_covers_every_package_checked_by_ci(self):
+        root = ROOT / "blood"
+        manifest = (root / "workspace.blood").read_text()
+        members, _ = json.JSONDecoder().raw_decode(manifest.split("members:", 1)[1].lstrip())
+        self.assertCountEqual(members, [p.parent.name for p in root.glob("*/package.blood")])
+
     def test_reviewed_downloads_are_the_tag_build(self):
         sys.path.insert(0, str(ROOT / "scripts"))
         import blood_release as release
@@ -146,7 +152,7 @@ class PinAndChangedTests(unittest.TestCase):
         ]
         blood = {row[2]: row for row in rows if row[0] == "blood"}
         self.assertEqual(set(blood), {"linux-amd64", "linux-arm64", "darwin-arm64"})
-        self.assertEqual({row[1] for row in blood.values()}, {"v0.0.22"})
+        self.assertEqual({row[1] for row in blood.values()}, {"v0.0.25"})
         for plat, row in blood.items():
             with self.subTest(plat=plat):
                 self.assertEqual(len(row), 7)
@@ -380,7 +386,7 @@ class ProfileGateAndRenderTests(unittest.TestCase):
             self.assertIn("blood/demo/data.txt", r1)
             self.assertIn("# Clang: \n", r1)
             for line in r1.splitlines():
-                if "blood-0.0.22-" in line:
+                if "blood-0.0.25-" in line:
                     self.assertTrue(line.startswith("# "), line)
             self.assertEqual(subprocess.run(["sh", "-n"], input=r1, text=True, capture_output=True, timeout=30).returncode, 0)
 
@@ -421,7 +427,7 @@ class BloodBuildAndCheckTests(unittest.TestCase):
         self.fake_blood = exe(
             self.fake_bin / "blood",
             """
-if [ "$1" = "--version" ]; then echo "blood 0.0.22 (test)"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "blood 0.0.25 (test)"; exit 0; fi
 if [ "$1" = "pkg" ] && [ "$2" = "fetch" ]; then exit 0; fi
 if [ "$1" = "--db" ]; then db="$2"; shift 2; fi
 [ -n "${db:-}" ] || { echo "missing --db" >&2; exit 2; }
@@ -1211,7 +1217,7 @@ printf "LN=%s\\n" "$ln_out"
         crash_blood = exe(
             self.tmp / "crash-blood",
             """
-if [ "$1" = "--version" ]; then echo "blood 0.0.22 (test)"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "blood 0.0.25 (test)"; exit 0; fi
 if [ "$1" = "pkg" ] && [ "$2" = "fetch" ]; then exit 0; fi
 if [ "$1" = "--db" ]; then shift 2; fi
 case "$1" in
