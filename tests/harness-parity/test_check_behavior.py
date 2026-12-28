@@ -796,40 +796,34 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                 self._check_programs(check)
             return
 
+        checks = [(check, self._new_check_case()) for check in pt.BEHAVIORAL_CHECKS]
+        for check, result in self._parallel_checks(checks, workers):
+            with self.subTest(check=check):
+                result.result()
+
+    def _new_check_case(self):
+        # Copy the SQLite fixture on its owning thread before workers use their private homes.
+        case = type(self)(self._testMethodName)
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        return case
+
+    @staticmethod
+    def _parallel_checks(checks, workers):
         from concurrent.futures import ThreadPoolExecutor
-        # Each check writes its own home. Copy the SQLite fixture on its owning thread.
+
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = []
-            for check in pt.BEHAVIORAL_CHECKS:
-                case = type(self)(self._testMethodName)
-                self.addCleanup(case.doCleanups)
-                case.setUp()
-                results.append((check, pool.submit(case._check_programs, check)))
-            for check, result in results:
-                with self.subTest(check=check):
-                    result.result()
+            return [(check, pool.submit(case._check_programs, check)) for check, case in checks]
 
     def test_parallel_checks_use_separate_homes_and_report_worker_failures(self):
-        from unittest.mock import patch
-
-        name = "test_every_check_triggers_through_each_programs_real_hook_or_has_an_open_gap"
-        for broken in (False, True):
-            homes = {}
-
-            def check(case, key):
-                homes[key] = case.home
-                if broken and key == "second":
-                    case.fail("second check failed")
-
-            with patch.dict(os.environ, KGATE_PARITY_WORKERS="2"), \
-                    patch.object(pt, "BEHAVIORAL_CHECKS", ("first", "second")), \
-                    patch.object(type(self), "_check_programs", check):
-                result = type(self)(name).run()
-            self.assertEqual(len(set(homes.values())), 2)
-            self.assertFalse(result.errors, result.errors)
-            self.assertEqual(len(result.failures), int(broken))
-            if broken:
-                self.assertIn("second check failed", result.failures[0][1])
+        enabled, disabled = self._new_check_case(), self._new_check_case()
+        self.assertNotEqual(enabled.home, disabled.home)
+        (disabled.home / ".config/agent-harness/caller-limits.off").write_text("1\n", encoding="utf-8")
+        checks = [("caller-limits", enabled), ("caller-limits", disabled)]
+        (_, healthy), (_, broken) = self._parallel_checks(checks, 2)
+        healthy.result()
+        with self.assertRaisesRegex(AssertionError, "caller-limits did NOT pass"):
+            broken.result()
 
     def _check_programs(self, check):
         runner = self.RUNNERS[check]
