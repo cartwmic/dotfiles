@@ -9,7 +9,11 @@ const { compareBuilding, planLines, takeBuilding } = require(root + "/agent_case
 const { caseRows, planCases, resultOf, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
 const { appendWorkflowRow, safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
 
-const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
+const USAGE = `agent-cases corrections [ID]
+    list private correction ids or read one candidate, without scoring it
+agent-cases corrections --from REPLY --correction LATER
+    save an earlier reply and its correction from the same conversation by message id
+agent-cases run [--agent NAME] [--all-models] [--dry-run]
     every list, at main: runs what has no three answers yet
 agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH] [the options above]
     only the agents whose prompts differ between the two commits, the old and the new version
@@ -33,6 +37,12 @@ A new agent, or one that made a mistake, gets its cases in three steps:
 Each morning the newest instructions and model are tried if they need answers. All fields: ~/.local/share/chezmoi/docs/agent-cases.md`;
 
 async function main() {
+  if (process.argv[2] === "corrections") {
+    const result = require("node:child_process").spawnSync("python3", ["-IB", path.join(root, "workflow_clients/unread_results.py"), ...process.argv.slice(2)], { stdio: "inherit" });
+    if (result.error) throw result.error;
+    process.exitCode = result.status ?? 1;
+    return { outcome: process.exitCode ? "refused" : "ok", operation: "corrections" };
+  }
   const text = { type: "string" }, flag = { type: "boolean" };
   const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, daily: flag, faults: text, version: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
   if (values.daily && (positionals.join() !== "run" || Object.keys(values).some(key => !["daily", "all-models"].includes(key)))) throw Error("Use agent-cases run --all-models --daily");

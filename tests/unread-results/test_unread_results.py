@@ -64,6 +64,17 @@ def add_thread(t3_home: Path, tid: str, project_id: str, title: str, updated_at:
 
 
 class PureDomainTests(unittest.TestCase):
+    def test_links_must_start_in_this_batch_and_refer_to_a_shown_reply(self):
+        prior = [dict(id="reply", raw_id="original", speaker="MAIN")]
+        batch = [dict(id="owner-voice:1", raw_id="voice", speaker="OWNER_VOICE"),
+                 dict(id="agent", raw_id="agent", speaker="COORDINATOR")]
+        link = dict(target="reply", correction="owner-voice:1", sentence="Sent.")
+        links = [None, {}, dict(link, sentence=[]), dict(link, target="unknown"),
+                 dict(link, correction="agent"), dict(link, target="agent"), link]
+        self.assertEqual(list(UR.correction_links(links, batch, prior)), [("original", "voice", "Sent.")])
+        self.assertEqual(list(UR.correction_links(links, prior, batch)), [])
+        self.assertEqual(list(UR.correction_links(None, batch, prior)), [])
+
     def test_scrub_removes_secrets_private_terms_and_voice_sign_in(self):
         raw = (
             "token ghp_1234567890abcdefghij1234 key sk-abc1234567890abcdef "
@@ -1004,6 +1015,73 @@ print(json.dumps({{"adds": adds, "updates": [], "clears": [{{"id": "m-0001", "se
             r_ok = self.run_cli(runner, ["seen", "all", "--thread", "thread-many", "--owner-message", "owner-many-all"], state=st_m, log=lg_m)
             self.assertEqual(r_ok.returncode, 0, f"{name}: {r_ok.stderr}")
             self.assertEqual(r_ok.stdout, "Cleared 2 items: Homelab plan, Fresh post-backlog item.\n")
+
+    def test_sync_keeps_one_correction_out_of_the_passage(self):
+        add_msg(self.t3_home, "task", "correction", "user", "2026-12-26T06:57:00Z", "Check the install.", "user")
+        add_msg(self.t3_home, "first", "correction", "assistant", "2026-12-26T07:00:00Z", "It is installed." + " More." * 500)
+        add_msg(self.t3_home, "aside", "correction", "assistant", "2026-12-26T07:00:15Z", "Separate update.")
+        link = dict(correction="later", target="first", sentence="It is installed.")
+        runner = self.tmp / "sorter.py"
+        runner.write_text("import sys, json\nassert 'It is installed.' in sys.stdin.read()\nprint(json.dumps("
+                          + repr(dict(adds=[], updates=[], corrections=[dict(link, sentence="invented"), dict(link, sentence="More."), link, link, dict(link, correction="task")], cost_usd=0)) + "))")
+        env = dict(os.environ, XDG_STATE_HOME=str(self.tmp), FLEET_VIEW_T3_DB=str(self.db),
+                   UNREAD_RESULTS_RUNNER=f"{sys.executable} {runner}", UNREAD_RESULTS_MODEL="test-small-model",
+                   UNREAD_RESULTS_STATE=str(self.tmp / "state.json"), UNREAD_RESULTS_LOG=str(self.tmp / "log"),
+                   UNREAD_RESULTS_SCRUB_TERMS=str(self.scrub_file), UNREAD_RESULTS_NOW=NOW)
+        env["UNREAD_RESULTS_PY"] = str(PY_SCRIPT)
+        command = [*self.runners()[-1][1], "sync", "--thread", "correction", "--since", "2026-12-26T07:00:30Z"]
+        subprocess.run(command, capture_output=True, text=True, env=env, check=True)
+        add_msg(self.t3_home, "later", "correction", "user", "2026-12-26T07:01:00Z", "You only merged it.", "user")
+        result = subprocess.run(command, capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cmd = [str(REPO / "dot_local/bin/executable_agent-cases"), "corrections"]
+        ids = json.loads(subprocess.check_output(cmd, env=env))
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(json.loads(result.stdout)["correction_ids"], ids)
+        row = json.loads(subprocess.check_output([*cmd, ids[0]], env=env))
+        self.assertEqual(row.pop("correction"), "You only merged it.")
+        self.assertEqual(row["source"], "owner")
+        self.assertEqual(row["passage"], "It is installed.")
+        self.assertEqual(row["evidence_at_time"], "Check the install.")
+        self.assertNotIn("merged", str(row))
+        self.assertNotIn("verdict", row)
+        self.assertEqual((self.tmp / "state.corrections" / ids[0]).stat().st_mode & 0o777, 0o600)
+        for file in (self.tmp / "log", self.tmp / "state.json", self.tmp / "agent-ops/workflows.jsonl"):
+            self.assertNotIn("You only merged it.", file.read_text())
+
+    def test_importing_an_assistant_correction_is_private_and_has_no_vote(self):
+        for i, (mid, role, thread, text) in enumerate((
+            ("ask", "user", "here", "Check AcmeCorp."),
+            ("reply", "assistant", "here", "I filed those findings."),
+            ("unrelated", "user", "here", "A later request."),
+            ("correction", "assistant", "here", "I opened unwanted cards."),
+            ("wrong", "assistant", "elsewhere", "Other thread."),
+        )):
+            add_msg(self.t3_home, mid, thread, role, f"2026-12-26T07:0{i}:00Z", text, "user" if role == "user" else None)
+        env = dict(os.environ, XDG_STATE_HOME=str(self.tmp), FLEET_VIEW_T3_DB=str(self.db),
+                   UNREAD_RESULTS_SCRUB_TERMS=str(self.scrub_file), UNREAD_RESULTS_STATE=str(self.tmp / "state.json"),
+                   UNREAD_RESULTS_LOG=str(self.tmp / "log"))
+        def run(*args):
+            return subprocess.run([str(REPO / "dot_local/bin/executable_agent-cases"), "corrections", *args],
+                                  env=env, capture_output=True, text=True)
+        add_msg(self.t3_home, "other", "thread-main", "assistant", "2026-12-26T07:01:00Z", "No owner answer.")
+        args = ("--from", "reply", "--correction", "correction")
+        saved = run(*args)
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertEqual(saved.stdout, run(*args).stdout)
+        add_msg(self.t3_home, "second", "here", "assistant", "2026-12-26T07:01:59Z", "Another reply.")
+        for earlier, later in (("reply", "wrong"), ("correction", "reply"), ("ask", "reply"), ("second", "correction")):
+            self.assertNotEqual(run("--from", earlier, "--correction", later).returncode, 0)
+        self.assertNotEqual(run("../state.json").returncode, 0)
+        self.assertNotEqual(run("--from", "other", "--correction", "agent-msg-1").returncode, 0)
+        self.assertEqual(json.loads(run().stdout), [saved.stdout.strip()])
+        row = json.loads(run(saved.stdout.strip()).stdout)
+        self.assertEqual(row["source"], "assistant")
+        self.assertEqual(row["passage"], "I filed those findings.")
+        self.assertEqual(row["correction"], "I opened unwanted cards.")
+        self.assertIn("REDACTED", row["evidence_at_time"])
+        self.assertNotIn("later request", str(row))
+        self.assertNotIn("verdict", row)
 
     def test_sync_atomic_pass1_pass2_rollback_on_pass2_failure(self):
         add_msg(self.t3_home, "a1-ask", "thread-atomic", "user", "2026-12-26T07:00:00Z", "Ask?", "user")

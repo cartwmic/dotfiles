@@ -17,6 +17,18 @@ Every morning the job that makes the page of repeated failures starts `agent-cas
 
 The Coordinator hears about a daily run only when a case loses at least two right answers out of three, a run fails or is incomplete, or a case has fewer than three graded answers.
 
+## Find a correction
+
+During catch-up, the chat sorter can link an owner's correction to an exact passage in an earlier reply. It uses the same call. If it misses a correction, or an assistant corrected itself, save the pair by message id.
+
+```sh
+agent-cases corrections --from REPLY --correction LATER
+agent-cases corrections                 # list private ids
+agent-cases corrections ID              # read one, including the correction
+```
+
+Each correction keeps one candidate in the private state directory beside the unread list. Automatic capture uses the quoted passage. Manual capture uses the full reply. The evidence is the preceding user message in that conversation, left empty if missing or edited later. The correction stays separate. Repeating the import keeps the first copy. The unread log records the operation and candidate id. No candidate is a verdict or starts a test.
+
 ## Give an agent a list, in one sitting
 
 1. Add `agent-cases/NAME.json` to a repository that `~/.config/agent-harness/agent-cases.json` names (source: `dot_config/private_agent-harness/agent-cases.json`). The lists are read from main there.
