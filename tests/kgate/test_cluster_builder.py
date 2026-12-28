@@ -254,6 +254,7 @@ for name in [n for n in dir(T.Black) if n.startswith("test_")]:   # the journeys
     for case in (ClusterBuilder, TheClass):
         if name not in vars(case):
             setattr(case, name, None)
+del case  # unittest discovers every module-level reference to a TestCase.
 
 if __name__ == "__main__":
     unittest.main()

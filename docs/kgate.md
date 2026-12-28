@@ -45,6 +45,12 @@ kgate test src/a.test.ts "adds two numbers"   # JavaScript or TypeScript
 
 In dotfiles, a whole unittest folder in the checkout uses the checkout's parallel runner. This applies to `kgate test tests/FOLDER` and direct `kgate -- python3 -m unittest discover -s tests/FOLDER` from the repository root. The workflow folder keeps its file and class groups. Other folders divide discovered tests among the CPUs available to the job and keep shared class and module fixtures together. File, pattern and name selections keep their original runner. Shell commands are passed through unchanged.
 
+The workflow folder can also be selected from a subdirectory. For example, from `tests`, `kgate --cpu 8 -- python3 ../scripts/ci-par.py t3-workflows/` uses the same groups and name checks as `--folder t3-workflows`.
+
+The workflow folder and full Linux check request eight CPUs and can use spare processors. The full Linux check needs a large worker with AVX2 for the compiler. A job waiting for that instruction set does not hold back jobs that can run elsewhere. On a single worker the runner splits the longest workflow class into 32 groups when more than sixteen CPUs are available.
+
+An explicit `--node`, `--cpu` or `--profile` keeps the usual booking and limit. Other folders keep their profile settings.
+
 Which runner:
 
 1. A Python test file is `test*.py` or `*_test.py`; a JavaScript one is `*.test.*` or `*.spec.*` (js, ts, mjs and the like).
@@ -234,6 +240,8 @@ The pod's own node affinity does the choosing: an ordinary job requires `yes` or
 - Pods may share a machine with the live agent host. Each pod's CPU limit is its request unless its profile sets `cpu_limit` or it is given `--cpu` (see "CPU slots"), and the `kgate-cpu` quota caps all kgate pods together.
 
 ## CPU slots
+
+The uncapped workflow and Linux checks described above use their own reservations. The slot and limit rules below describe ordinary jobs.
 
 On the homelab, nodes are split into slots of 4 CPUs (`SLOT_CPU` in the client; homelab ask 1187). The rounding is there so that a pod of 1, 3 or 6 CPUs does not strand a part slot. The client therefore rounds a homelab pod's CPU up to a whole number of slots: 1 to 3 become 4, 4 stays 4, 5 and 6 become 8, 12 stays 12. This applies to the profile's `cpu` and to `--cpu`, before any pod is made. For the profile's `cpu` the result is the request; for `--cpu` it is what the job may use, and the request has a rule of its own: see "`--cpu` books half" below. A profile that sets `cpu_limit` is not rounded: see "A booking that bursts" below. The job record's `cpu` is the request. `CARGO_BUILD_JOBS`, `RAYON_NUM_THREADS` and `MAKEFLAGS` follow the CPU limit, which is the rounded-up number here. When the client raises a request it prints one line, `kgate: cpu request raised from N to M: a homelab pod takes whole 4-cpu slots` (to the console and the job log, like every kgate note), and the pod line shows the new value.
 
@@ -590,7 +598,7 @@ Every pod starts CMD with these variables set, so no repo has to remember them (
 | `NODE_COMPILE_CACHE` | `/var/tmp/kgate-node-cache` | Every Node process in the job shares one compile cache; only the first start pays. The cache is keyed on file content, so it cannot go stale. |
 | `PYTHONPYCACHEPREFIX` | `/var/tmp/kgate-pycache` | The same for Python bytecode, written outside the checkout (so a test run leaves the tree clean). |
 | `KGATE_CPUS` | the pod's CPUs | The number `CARGO_BUILD_JOBS`, `RAYON_NUM_THREADS` and `MAKEFLAGS` already use: the pod's CPU limit, which is the CPU request when the profile sets no `cpu_limit` and the job has no `--cpu`. A pod sees the node's CPUs, not its own, so a tool that reads the machine oversizes its pool. |
-| `VITEST_MAX_WORKERS`, `CI_PAR_JOBS` | `KGATE_CPUS` times the profile's `workers_per_cpu` (default 1) | Worker pools sized from the pod. Raise `workers_per_cpu` only where a measured run shows it pays. |
+| `VITEST_MAX_WORKERS`, `CI_PAR_JOBS` | `KGATE_CPUS` times the profile's `workers_per_cpu` (default 1) | The uncapped workflow and Linux jobs leave `CI_PAR_JOBS` unset and use their reservation for `KGATE_CPUS`. Raise `workers_per_cpu` only where a measured run shows it pays. |
 | `TMPDIR` | `/tmp` | `/tmp` is in memory (see "Files in memory"). With `files_on_disk` it is `/kgate-scratch`, the memory-backed folder below, and not set with `scratch_tmpfs = false` or `tmp_tmpfs`. On a kubectl cluster it is set only when the profile sets `scratch_tmpfs`. |
 
 A profile secret with one of these names wins (kgate leaves that variable out). A CMD that sets one itself wins too, since CMD starts after the pod's environment is in place: `kgate -- sh -c 'VITEST_MAX_WORKERS=2 npm test'`. The compile caches live in `/var/tmp`: in memory with the job's other files, or on the pod's disk with `files_on_disk` and on a kubectl cluster, where `tmp_tmpfs` can put `/tmp` in memory without them.
