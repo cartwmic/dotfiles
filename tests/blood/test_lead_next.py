@@ -408,6 +408,10 @@ esac""")
         page_state = json.loads((meters / "dispatch.json").read_text())
         self.assertEqual(page_state["starts"][-1]["reviews"], saved["reviews"])
         self.assertEqual(page_state["panels"]["page"], ["codex","antigravity"])
+        # --exclude drops a failed reviewer family and lets the remaining funded pair step in.
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0], google, competing])))
+        self.assertEqual(sorted(select("page", "--exclude", "antigravity")["accounts"]), ["claudeAgent", "codex"])
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0], google])))
         t3_store.finish_workflow(self.t3_home, "page")
         import threading
         with sqlite3.connect(meters / "dispatch.lock", check_same_thread=False) as lock:
