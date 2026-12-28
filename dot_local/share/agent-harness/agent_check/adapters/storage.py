@@ -250,6 +250,7 @@ class FileStateAdapter:
             request_id=raw.get("request_id", ""),
             choices=tuple(raw.get("choices") or ()),
             selected=raw.get("selected", ""),
+            selected_key=raw.get("selected_key", ""),
         )
 
     def set_pending_promise(self, pending: PendingPromise) -> None:
@@ -270,19 +271,26 @@ class FileStateAdapter:
                 "request_id": pending.request_id,
                 "choices": pending.choices,
                 "selected": pending.selected,
+                "selected_key": pending.selected_key,
             },
             mode=0o600,
         )
 
-    def confirm_record(self, request: str, number: int) -> str:
+    def confirm_record(self, request: str, choice: str, board_hash: str = "") -> str:
         for path in self.pending_promises_dir.glob("*.json"):
             raw = self._read_json(path)
             if raw.get("request_id") != request:
                 continue
             pending = self.get_pending_promise(raw["session"])
-            if pending and pending.accepts(request, number):
-                self.set_pending_promise(replace(pending, selected=pending.choices[number - 1]))
-                return pending.session
+            if not pending or not request or pending.request_id != request:
+                continue
+            if board_hash:
+                self.set_pending_promise(replace(pending, selected=board_hash, selected_key=choice))
+            elif choice.isdecimal() and pending.accepts(request, int(choice)):
+                self.set_pending_promise(replace(pending, selected=pending.choices[int(choice) - 1], selected_key=""))
+            else:
+                break
+            return pending.session
         raise ValueError("No such pending record. Use the command from the latest stop feedback.")
 
     def clear_pending_promise(self, session: str) -> None:

@@ -85,6 +85,7 @@ PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
 NO_REQUEST = "Request: none"
+HANDOFF_READER = 4
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
@@ -293,7 +294,7 @@ class Plane:
     def set_state(self, project_id, item_id, state_id):
         self.change(project_id, item_id, {"state": state_id})
 
-    def append_text(self, item_ref, text, *, request=False):
+    def append_text(self, item_ref, text, *, request_words=None):
         """Adds paragraphs to the item's text as it is now. One run at a time on this computer, because Plane only takes the whole text."""
         lock = log_path().with_name("plane-item.lock")
         lock.parent.mkdir(parents=True, exist_ok=True)
@@ -304,9 +305,11 @@ class Plane:
             if plain_text(description).splitlines()[-1:] == [NO_REQUEST]:
                 if text == NO_REQUEST:
                     return
-                if request:
+                if request_words is not None:
                     before, _, after = description.rpartition(comment_to_html(NO_REQUEST))
                     description = before + after
+            if request_words is not None:
+                description += "<blockquote>" + comment_to_html(request_words) + "</blockquote>"
             self.change(project_id, now["id"], {"description_html": description + comment_to_html(text)})
 
     def change(self, project_id, item_id, fields):
@@ -665,12 +668,12 @@ def add(plane, args, extra):
     extra.update(record, source=source, elsewhere=len(elsewhere))
     if first_hold(board, "\n".join([args.title or "", args.said, words]), "\n".join([also, *told]), extra) and missing:
         raise Failure('nothing was saved: these parts of the owner\'s words have no place yet. Put each into --finished-when, or say where it stands with --elsewhere "PART => PLACE" (--help names the places):\n- ' + "\n- ".join(missing), "parts without a place")
-    text = "\n\n".join(filter(None, [args.words, "Said: " + args.said, also, "\n".join("Elsewhere: " + line for line in elsewhere), open_parts(missing), "Who does it: " + args.who if args.who else ""]))
+    text = "\n\n".join(filter(None, ["Said: " + args.said, also, "\n".join("Elsewhere: " + line for line in elsewhere), open_parts(missing), "Who does it: " + args.who if args.who else ""]))
     if old:
-        plane.append_text(args.item, text, request=True)
+        plane.append_text(args.item, text, request_words=args.words)
         key = board
     else:
-        fields["description_html"] = comment_to_html(text)
+        fields["description_html"] = comment_to_html(args.words) + comment_to_html(text)
         key = "%s-%s" % (board, plane.add_item(project_id, fields)["sequence_id"])
     tell_open(missing, extra)
     return key
@@ -732,37 +735,79 @@ def last_handoff(texts):
                  if line.lstrip().startswith(("Given to:", "Waits for:"))), "")
 
 
-def handoff_fields(texts):
-    decisions = sum(map(request_evidence, texts[1:]))
-    request = texts[0].splitlines()[-1:] != [NO_REQUEST] or decisions > 0
-    written = [SAID_LINE.split(texts[0])[-1], *texts[1:]]
+BOARD_QUOTE = re.compile(r"<blockquote\b[^>]*>.*?</blockquote>", re.I | re.S)
+QUOTED_PASSAGE = re.compile(r'''"[^"]*"|“[^”]*”|‘(?:[^’]|(?<=\w)’(?=\w))*’|(?<!\w)'(?:[^']|(?<=\w)'(?=\w))*'(?!\w)''')
+
+
+def writer_fields(description):
+    markup = BOARD_QUOTE.sub("<p></p>", description or "")
+    paragraphs = [plain_text(p) for p in re.split(r"</p>", markup, flags=re.I)]
+    fields = []
+    end = len(paragraphs)
+    while end:
+        source = next((i for i in range(end - 1, -1, -1) if SAID_LINE.match(paragraphs[i])), None)
+        if source is None:
+            fields[:0] = paragraphs[:end]
+            break
+        section = paragraphs[source + 1:end]
+        fields[:0] = section
+        if section and section[0].startswith("Finished when:"):
+            break
+        end = max(0, source - 1)
+        if end and paragraphs[end]:
+            for i in range(end - 1, -1, -1):
+                if SAID_LINE.match(paragraphs[i]):
+                    boundary = i + 1
+                    while boundary < end and paragraphs[boundary].startswith(
+                            ("Finished when:", "Finished when, also:", "Elsewhere:", OPEN_PART)):
+                        boundary += 1
+                    end = boundary
+                    break
+                if paragraphs[i].startswith("Who does it:"):
+                    end = i + 1
+                    break
+    return re.sub(r"(?m)^(?:Who does it|Finished when(?:, also)?): ", "", "\n".join(fields)).strip()
+
+
+def comment_fields(markup):
+    text = plain_text(BOARD_QUOTE.sub("\n", markup or ""))
+    return QUOTED_PASSAGE.sub(lambda match: " " if "\n" in match[0] else match[0], text)
+
+
+def handoff_fields(description, comments):
+    text = plain_text(description)
+    markup = [c.get("comment_html") for c in comments]
+    decisions = sum(request_evidence(plain_text(body)) for body in markup)
+    request = text.splitlines()[-1:] != [NO_REQUEST] or decisions > 0
+    notes = [comment_fields(body) for body in markup]
+    wake_id = next((str(c["id"]) for c, note in zip(reversed(comments), reversed(notes))
+                    if last_handoff([note])), "")
+    written = [writer_fields(description), *notes]
     card = ""
-    for text in texts:
-        for line in text.splitlines():
+    for field in written:
+        for line in field.splitlines():
             if not card and line.startswith("Waits for Michael:"):
                 ref = re.search(r"\(card ([a-f0-9]{8,32})\)", line)
                 card = ref[1] if ref else ""
-    words = str(request_evidence(texts[0]) + decisions)
-    return {"request": request, "handoff": last_handoff(written), "card": card, "words": words}
+    words = str(request_evidence(text) + decisions)
+    lead = next((line.split()[2].removesuffix(".") for field in reversed(written) for line in reversed(field.splitlines())
+                 if line.strip().startswith("Given to: ") and len(line.split()) >= 3), "")
+    return {"request": request, "handoff": last_handoff(written), "card": card, "words": words, "lead": lead, "wake_id": wake_id}
 
 
 def read_handoffs(plane, project_id, rows, prior, entries=None):
     def read(row):
         cached = prior.get(row["key"], {})
         if (row["updated_at"] and cached.get("updated_at") == row["updated_at"]
-                and cached.get("key") == row["key"] and isinstance(cached.get("request"), bool)
-                and isinstance(cached.get("handoff"), str) and cached.get("words")
-                and (not cached["handoff"].startswith("Waits for:") or "wake_id" in cached)):
+                and cached.get("reader") == HANDOFF_READER and cached.get("key") == row["key"]
+                and isinstance(cached.get("request"), bool) and isinstance(cached.get("handoff"), str)
+                and cached.get("words") and "lead" in cached and "wake_id" in cached):
             return cached
         entry = entries[row["key"]] if entries is not None else plane.lookup(row["key"])[1]
-        texts = [plain_text(entry.get("description_html"))]
         comments = plane.comments(project_id, entry["id"])
-        texts.extend(plain_text(c.get("comment_html")) for c in comments)
-        lead = next((line.strip().split()[2] for text in reversed(texts) for line in reversed(text.splitlines())
-                     if line.strip().startswith("Given to: ") and len(line.split()) >= 3), "")
-        wake_id = next((str(c["id"]) for c, text in zip(reversed(comments), reversed(texts))
-                        if last_handoff([text])), "")
-        return {**handoff_fields(texts), "lead": lead, "wake_id": wake_id, "key": row["key"], "updated_at": row["updated_at"], "created_at": row["created_at"]}
+        fields = handoff_fields(entry.get("description_html"), comments)
+        return {**fields, "reader": HANDOFF_READER, "key": row["key"],
+                "updated_at": row["updated_at"], "created_at": row["created_at"]}
 
     with ThreadPoolExecutor(5) as pool:
         return list(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
@@ -805,7 +850,7 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False):
             "target_date": entry.get("target_date") or None,
             "start_date": entry.get("start_date") or None,
             "labels": resolved,
-            "waits_for_owner": plain_text(entry.get("description_html")).lower().startswith("waits for michael"),
+            "waits_for_owner": writer_fields(entry.get("description_html")).lower().startswith("waits for michael"),
             "created_at": str(entry.get("created_at") or ""),
             "updated_at": str(entry.get("updated_at") or ""),
         })
@@ -865,16 +910,21 @@ def wait_kind(line):
     return None
 
 
+HANDOFF_HELP = ("Name the new try with 'Given to: THREAD' or use 'Waits for: REASON, until WORK-2' "
+                "(another item in progress), 'Waits for: answer, until card FULL_RUN_ID' or "
+                "'Waits for: count: WHAT, until YYYY-MM-DD' (also delivery: or renewal:).")
+
+
 def check_handoff(plane, item_ref, text, extra, *, finishing=False):
     text = text.strip()
     missed = any(line.strip().startswith("Missed:") for line in text.splitlines())
     handoff = last_handoff([text])
+    if finishing and (missed or any(line.lstrip().startswith("Waits for:") for line in text.splitlines())):
+        extra.update(missed=missed, handoff="unfinished")
+        raise Failure("Keep the goal open. Report a miss or wait with plane-item comment instead of Done. " + HANDOFF_HELP)
     if not missed and not handoff.startswith("Waits for:"):
         return
-    if finishing:
-        extra.update(missed=missed, handoff="unfinished")
-        raise Failure("Keep the goal open. Report a miss or wait with plane-item comment instead of Done.")
-    lead = re.match(r"Given to: (?:(?:mcp:|thread:)[\w.:%-]+|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})(?:\s|$)", handoff)
+    lead = re.match(r"Given to: (?:(?:mcp:|thread:)[\w.:%-]+|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})\.?(?:\s|$)", handoff)
     kind = "lead" if lead else wait_kind(handoff)
     extra.update(missed=missed, handoff=kind or "invalid")
     if kind == "item":
@@ -884,9 +934,7 @@ def check_handoff(plane, item_ref, text, extra, *, finishing=False):
         if (current and other == f"{current[1]}-{int(current[2])}") or plane.group(project, item) != "started":
             kind = None
     if not kind:
-        raise Failure("Name the new try with 'Given to: THREAD' or use 'Waits for: REASON, until WORK-2' "
-                      "(another item in progress), 'Waits for: answer, until card FULL_RUN_ID' or "
-                      "'Waits for: count: WHAT, until YYYY-MM-DD' (also delivery: or renewal:).",
+        raise Failure(HANDOFF_HELP,
                       "missing next try or outside wait")
 
 

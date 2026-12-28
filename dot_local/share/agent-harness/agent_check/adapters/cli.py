@@ -39,7 +39,7 @@ from agent_check.domain.models import (
     validate_model,
 )
 from agent_check.domain.routing import role_for_rule
-from agent_check.usecases.promise_check import run_empty_promise_check
+from agent_check.usecases.promise_check import board_choice_hash, run_empty_promise_check
 from agent_check.usecases.engine import (
     run_bench,
     run_intent_check,
@@ -160,7 +160,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     confirm = sub.add_parser("confirm", help="Confirm a matching record from the latest stop feedback.")
     confirm.add_argument("request")
-    confirm.add_argument("number", type=int)
+    confirm.add_argument("choice", help="Record number or matching open board key")
 
     p_stop = sub.add_parser("stop", help="Run Stop-hook checks on an assistant reply.")
     p_stop.add_argument("--message-file", type=Path, help="File holding the assistant reply text.")
@@ -266,12 +266,13 @@ def main(
 
     try:
         if args.cmd == "confirm":
-            session = state.confirm_record(args.request, args.number)
+            board_hash = "" if args.choice.isdecimal() else board_choice_hash(args.choice, LiveTurnEvidenceAdapter())
+            session = state.confirm_record(args.request, args.choice, board_hash)
             log.record_action(action_id=_new_id(), utc=_utc_now(), action="confirm", rule=EMPTY_PROMISE_RULE.name,
                               playbook_id=EMPTY_PROMISE_RULE.playbook_id, model="", mode="", outcome="selected",
                               confidence=None, duration_ms=int((clock() - started) * 1000), session=session,
-                              invocation_id=args.request, detail=f"record={args.number}")
-            print("Record selected. Finish your reply.")
+                              invocation_id=args.request, detail=f"record={args.choice}")
+            print("Choice saved. Finish your reply.")
             return 0
 
         if args.cmd == "mode":
