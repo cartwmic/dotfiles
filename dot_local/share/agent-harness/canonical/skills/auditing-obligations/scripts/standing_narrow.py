@@ -444,10 +444,40 @@ def format_board_file(item):
     return "\n".join(lines).strip() + "\n"
 
 
+def cache_run_snapshot(entry, cache_runs):
+    if not isinstance(entry, dict) or not isinstance(cache_runs, dict):
+        return {}
+    snap = cache_runs.get(str(entry.get("judged_run", "")))
+    return snap if isinstance(snap, dict) else {}
+
+
+def prune_verdict_cache(cache, ledger_rows):
+    if not isinstance(cache, dict):
+        return {"_runs": {}}
+    live_keys = {
+        wish_key(r["words"], r["target"], r["time"])
+        for r in ledger_rows
+        if r.get("state") in ("open", "tracked")
+    }
+    kept = {}
+    used_runs = set()
+    for wkey, entry in cache.items():
+        if wkey == "_runs" or not isinstance(entry, dict):
+            continue
+        if entry.get("verdict") == "RULE" or wkey in live_keys:
+            kept[wkey] = entry
+            if entry.get("judged_run"):
+                used_runs.add(str(entry["judged_run"]))
+    old_runs = cache.get("_runs") if isinstance(cache.get("_runs"), dict) else {}
+    kept["_runs"] = {rid: snap for rid, snap in old_runs.items() if rid in used_runs}
+    return kept
+
+
 def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cache, end_iso, thread_of=None, place_digests=None, today=""):
     open_by_key = open_board_map(board_items)
     closed_by_key = closed_board_map(board_items)
     prev_cache = prev_cache or {}
+    cache_runs = prev_cache.get("_runs") if isinstance(prev_cache.get("_runs"), dict) else {}
     thread_of = thread_of or {}
     place_digests = place_digests or {}
     day_key = today or (end_iso or "")[:10]
@@ -461,7 +491,10 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
     def evaluate_row(row, row_thread, reopened_rule=False):
         wkey = wish_key(row["words"], row["target"], row["time"], row.get("tag_id", ""))
         seen_keys.add(wkey)
-        cached = prev_cache.get(wkey)
+        cached = prev_cache.get(wkey) if wkey != "_runs" else None
+        if not isinstance(cached, dict):
+            cached = None
+        run_snap = cache_run_snapshot(cached, cache_runs) if cached else {}
         picked_items = match_board_items(row["words"], row["target"], board_items)
         cached_items = list(cached.get("tracked_items", [])) if cached else []
         cached_closed = list(cached.get("tracked_closed", [])) if cached else []
@@ -480,10 +513,10 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
                     tracked_items.append(k)
             watch_other_open = cached.get("verdict") in ("DROPPED", "INCOMPLETE", "UNVERIFIED", "RULE") or not tracked_items
             if watch_other_open:
-                for k in changed_open_matches(picked_items, open_by_key, cached.get("known_open_fl")):
+                for k in changed_open_matches(picked_items, open_by_key, run_snap.get("open_fl")):
                     if k not in tracked_items:
                         tracked_items.append(k)
-                prev_closed = set(cached.get("known_closed_keys", []))
+                prev_closed = set(run_snap.get("closed_keys", []))
                 fresh_closed = {k: it for k, it in recent_closed_map(row["time"], closed_by_key).items() if k not in prev_closed}
                 newly_closed = rank_board_items(row["words"], row["target"], fresh_closed, limit=3)
             for k in tracked_items:
@@ -500,7 +533,7 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         closed_fp = closed_refs_fingerprint(bound_closed + newly_closed, closed_by_key)
         matched_card = match_open_card(row["words"], row["target"], open_cards, matched_items=tracked_items or picked_items)
         bound_card_fp = bound_cards_fingerprint(cached_cards, open_cards) if cached else ""
-        fresh_card = new_matching_card(row["words"], row["target"], open_cards, cached.get("known_card_ids"), matched_items=tracked_items or picked_items) if (cached and watch_other_open) else ""
+        fresh_card = new_matching_card(row["words"], row["target"], open_cards, run_snap.get("card_ids"), matched_items=tracked_items or picked_items) if (cached and watch_other_open) else ""
         card_mark_val = bound_card_fp + ("\n++\n" + fresh_card if fresh_card else "")
         picked_ans, relevant_ans = match_direct_answers(row["words"], row["target"], row["time"], answers, primary_item, thread_id=row_thread)
         place_path = cached.get("place_path", "") if cached else ""
@@ -516,7 +549,7 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             cached_items if cached else [],
             cached_cards if cached else (),
             p_digest,
-            known_open_fl=cached.get("known_open_fl") if cached else None,
+            known_open_fl=run_snap.get("open_fl") if cached else None,
         )
 
         if cached and not reopened_rule:
@@ -574,13 +607,14 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
     existing_ids = {r["id"] for r in register_rows}
     rule_seq = 0
     for wkey, entry in sorted(prev_cache.items()):
-        if entry.get("verdict") != "RULE" or wkey in seen_keys:
+        if wkey == "_runs" or not isinstance(entry, dict) or entry.get("verdict") != "RULE" or wkey in seen_keys:
             continue
         saved_row = entry.get("row")
         if not saved_row:
             continue
         saved_tracked = list(entry.get("tracked_items", []))
         saved_cards = list(entry.get("tracked_cards", []))
+        run_snap = cache_run_snapshot(entry, cache_runs)
         place_path = entry.get("place_path", "")
         p_digest = place_digests.get(place_path, "") if place_path else ""
         if compute_rule_mark(
@@ -592,7 +626,7 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             saved_tracked,
             saved_cards,
             p_digest,
-            known_open_fl=entry.get("known_open_fl"),
+            known_open_fl=run_snap.get("open_fl"),
         ) == entry.get("rule_mark"):
             continue
         rule_seq += 1
@@ -610,12 +644,33 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         counts["rules_reopened"] += 1
         evaluate_row(row_copy, saved_thread, reopened_rule=True)
 
+    check_threads = {e["thread"] for e in to_check if e.get("thread") and e.get("thread") != "-"}
+    plan_answers = []
+    if check_threads:
+        min_t = min((e["row"].get("time", "") for e in to_check), default="")
+        q_sets = [set(tokenize(f"{e['row']['words']} {e['row']['target']}")) for e in to_check]
+        req_secs = {(e["row"].get("time", "") or "")[:19] for e in to_check}
+        for a in (answers or ()):
+            if a.get("thread_id") not in check_threads:
+                continue
+            text = a.get("text") or ""
+            rtimes = {t[:19] for t in (a.get("run_times") or ())}
+            in_run = bool(rtimes & req_secs) or (a.get("time") or "")[:19] in req_secs
+            if not in_run and (a.get("time") or "") <= min_t:
+                continue
+            has_key = any(k in open_by_key for k in ITEM_KEY_RE.findall(text))
+            mtoks = set(tokenize(text)) if not (in_run or has_key) else set()
+            has_words = any(len(qs & mtoks) >= min(2, len(qs)) for qs in q_sets if qs) if mtoks else False
+            if in_run or has_key or has_words:
+                plan_answers.append(a)
+
     return {
         "cached_verdicts": cached_verdicts,
         "to_check": to_check,
         "reopened_register_rows": reopened_register_rows,
         "reopened_threads": reopened_threads,
         "open_cards": list(open_cards or []),
+        "answers": plan_answers,
         "counts": counts,
     }
 
@@ -745,8 +800,10 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
         return [], dict(prev_cache or {}), {}, problems
 
     updated_cache = dict(prev_cache or {})
+    runs = dict(updated_cache.get("_runs") or {}) if isinstance(updated_cache.get("_runs"), dict) else {}
     verdict_rows = list(plan["cached_verdicts"])
     cards = plan.get("open_cards", [])
+    plan_answers = plan.get("answers")
     known_open_fl = {k: finish_line_digest(it) for k, it in open_by_key.items()}
     known_closed_keys = sorted(closed_by_key)
     known_card_ids = sorted(cid for cid in (card_id_of(c) for c in cards) if cid)
@@ -793,25 +850,34 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
         tally[nv] += 1
         fl_fp = finish_lines_fingerprint(tracked_items, open_by_key)
         closed_fp = closed_refs_fingerprint(tracked_closed, closed_by_key)
+        new_primary = tracked_items[0] if tracked_items else item
+        if plan_answers is not None and new_primary != entry["primary_item"]:
+            _, relevant_ans = match_direct_answers(
+                entry["row"]["words"],
+                entry["row"]["target"],
+                entry["row"]["time"],
+                plan_answers,
+                new_primary,
+                thread_id=entry.get("thread", ""),
+            )
+        else:
+            relevant_ans = entry["cache_relevant_answer"]
         cmark = content_mark(
             entry["row"]["words"],
             entry["row"]["target"],
             fl_fp,
             bound_card_fp,
-            entry["cache_relevant_answer"],
+            relevant_ans,
             day_salt=gated_day_salt(nv, tracked_items, bound_card_fp, day_key),
             closed_fp=closed_fp,
         )
         rmark = rule_mark(fl_fp, bound_card_fp, p_digest)
 
         updated_cache[entry["wish_key"]] = {
-            "primary_item": tracked_items[0] if tracked_items else item,
+            "primary_item": new_primary,
             "tracked_items": tracked_items,
             "tracked_closed": tracked_closed,
             "tracked_cards": tracked_cards,
-            "known_open_fl": known_open_fl,
-            "known_closed_keys": known_closed_keys,
-            "known_card_ids": known_card_ids,
             "place_path": place_path if p_digest else "",
             "mark": cmark,
             "rule_mark": rmark,
@@ -833,4 +899,11 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
 
     if problems:
         return [], dict(prev_cache or {}), {}, problems
+    if plan["to_check"]:
+        runs[str(run_id)] = {
+            "open_fl": known_open_fl,
+            "closed_keys": known_closed_keys,
+            "card_ids": known_card_ids,
+        }
+    updated_cache["_runs"] = runs
     return verdict_rows, updated_cache, dict(tally), []

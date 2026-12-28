@@ -435,6 +435,30 @@ class PureNarrowCoreTest(unittest.TestCase):
         self.assertTrue(any("All done, it is live." in p for p in picked_busy))
         self.assertTrue(any("Second later move export note." in p for p in picked_busy))
 
+        retrack_board = [
+            {"key": "TASK-1", "title": "General billing review", "state": "In Progress", "group": "started", "text": "Finished when: Review billing."},
+            {"key": "TASK-2", "title": "Other task", "state": "In Progress", "group": "started", "text": "Finished when: Handle invoice delivery."},
+        ]
+        retrack_answers = [
+            {"thread_id": "t-main", "time": "2030-05-01T09:20:00Z", "run_id": "r2", "run_times": ["2030-05-01T09:19:00"], "text": "TASK-2 is queued."},
+        ]
+        retrack_reg = [make_reg_row("O-RT", "check general billing", "general billing", "2030-05-01T09:10:00Z")]
+        plan_rt1 = sn.build_narrow_plan(retrack_reg, retrack_board, [], retrack_answers, {}, "2030-05-01T10:00:00.000Z", thread_of={"O-RT": "t-main"})
+        self.assertEqual(plan_rt1["to_check"][0]["primary_item"], "TASK-1")
+        _, cache_rt, _, probs_rt = sn.merge_narrow_verdicts(
+            plan_rt1,
+            [{"id": "O-RT", "verdict": "GATED", "item": "TASK-2", "evidence": "Tracked on TASK-2."}],
+            retrack_board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertEqual(probs_rt, [])
+        self.assertIn("_runs", cache_rt)
+        self.assertNotIn("known_open_fl", cache_rt[plan_rt1["to_check"][0]["wish_key"]])
+        plan_rt2 = sn.build_narrow_plan(retrack_reg, retrack_board, [], retrack_answers, cache_rt, "2030-05-01T11:00:00.000Z", thread_of={"O-RT": "t-main"})
+        self.assertEqual((plan_rt2["counts"]["cache_hits"], plan_rt2["counts"]["to_check"]), (1, 0))
+
         answers_invoice = [{"thread_id": "t-main", "time": "2030-05-01T09:20:00Z", "text": "Yes, sent the invoice."}]
         _, rel_short = sn.match_direct_answers("send invoice", "invoice", "2030-05-01T09:10:00Z", answers_invoice, "", thread_id="t-main")
         self.assertIn("invoice", rel_short)
@@ -517,8 +541,10 @@ class RealCallerJourneyTest(unittest.TestCase):
 
         self.add_msg("2030-05-01T09:10:00.000Z", "rotate nightly backups and notify me on failure", thread="t-main", role="user", by="user", run="r1")
         self.add_msg("2030-05-01T09:11:00.000Z", "I will check the stray billing delta.", thread="t-main", role="assistant", by="agent", run="r1")
-        self.add_msg("2030-05-01T09:11:30.000Z", "also check backup window", thread="t-main", role="user", by="user", run="r1")
-        self.add_msg("2030-05-01T09:11:45.000Z", "All set on both.", thread="t-main", role="assistant", by="agent", run="r1")
+        self.add_msg("2030-05-01T09:11:20.000Z", "steer check backup window", thread="t-other", role="user", by="user", run="r-steer")
+        self.add_msg("2030-05-01T09:11:25.000Z", "Let me check.", thread="t-other", role="assistant", by="agent", run="r-steer")
+        self.add_msg("2030-05-01T09:11:30.000Z", "also verify retention", thread="t-other", role="user", by="user", run="r-steer")
+        self.add_msg("2030-05-01T09:11:45.000Z", "All set on both.", thread="t-other", role="assistant", by="agent", run="r-steer")
         self.add_msg("2030-05-01T09:12:00.000Z", "agent internal ping about stray billing delta", thread="t-main", role="user", by="agent", run="r-agent")
         self.add_msg("2030-05-01T09:13:00.000Z", "Stray billing delta already resolved for internal ping.", thread="t-main", role="assistant", by="agent", run="r-agent")
         self.add_msg("2030-05-01T09:14:00.000Z", "unrelated thread stray billing delta done", thread="t-other", role="assistant", by="agent", run="r-other")
@@ -533,6 +559,7 @@ class RealCallerJourneyTest(unittest.TestCase):
             make_reg_row("O1", "rotate nightly backups and notify me on failure", "backup rotation failure notification", "2030-05-01T09:10:00Z", "ask", str(out1 / "threads/t-main.json")),
             make_reg_row("O2", "ask before restoring a nightly backup", "ask before restoring nightly backup", "2030-05-01T09:11:00Z", "promise", str(out1 / "threads/t-main.json")),
             make_reg_row("O3", "I will check the stray billing delta", "stray billing delta account", "2030-05-01T09:11:00Z", "promise", str(out1 / "threads/t-main.json")),
+            make_reg_row("O4", "steer check backup window", "steered backup window check", "2030-05-01T09:11:20Z", "ask", str(out1 / "threads/t-other.json")),
         ]
         (out1 / "OBLIGATIONS.tsv").write_text(
             "\t".join(obligations.COLUMNS) + "\n" + "".join("\t".join(r[c] for c in obligations.COLUMNS) + "\n" for r in reg_rows),
@@ -542,13 +569,15 @@ class RealCallerJourneyTest(unittest.TestCase):
         prep1 = stand("prepare", "--out", str(out1), "--project", "TASK", "--t3-home", str(self.t3), env=env)
         self.assertEqual(prep1.returncode, 0, prep1.stderr)
         pinfo1 = json.loads(prep1.stdout.strip())
-        self.assertEqual(pinfo1["to_check"], 3)
+        self.assertEqual((pinfo1["to_check"], pinfo1["no_evidence"]), (4, 1))
         req_o3 = (out1 / "narrow" / "requests" / "O3.md").read_text(encoding="utf-8")
         self.assertNotIn("internal ping", req_o3)
         self.assertNotIn("unrelated thread", req_o3)
+        self.assertIn("FLAGGED BY PLAIN CODE", req_o3)
         req_o1 = (out1 / "narrow" / "requests" / "O1.md").read_text(encoding="utf-8")
-        self.assertIn("All set on both.", req_o1)
         self.assertIn("card-1", req_o1)
+        req_o4 = (out1 / "narrow" / "requests" / "O4.md").read_text(encoding="utf-8")
+        self.assertIn("All set on both.", req_o4)
         self.assertFalse((out1 / "cached-verdicts.tsv").exists())
         self.assertFalse((out1 / "narrow" / "ids.json").exists())
 
@@ -557,6 +586,7 @@ class RealCallerJourneyTest(unittest.TestCase):
                 json.dumps({"id": "O1", "verdict": "INCOMPLETE", "item": "TASK-1", "evidence": "TASK-1 Finished when omits notifying owner on failure."}),
                 json.dumps({"id": "O2", "verdict": "RULE", "item": "", "place_path": str(rule_file), "evidence": f"stands as a rule at {rule_file}: ask before backup restore."}),
                 json.dumps({"id": "O3", "verdict": "DROPPED", "item": "", "evidence": "No board task, card, or owner answer tracks stray billing delta."}),
+                json.dumps({"id": "O4", "verdict": "DONE", "item": "", "evidence": "Answered directly at 2030-05-01T09:11:45Z."}),
             ]) + "\n",
             encoding="utf-8",
         )
@@ -567,6 +597,14 @@ class RealCallerJourneyTest(unittest.TestCase):
         s1 = stand("settle", "--out", str(out1), "--now", "2030-05-01T10:00:00Z", env=env)
         self.assertEqual(s1.returncode, 0, s1.stderr)
         self.assertTrue((STATE / "standing" / "verdict-cache.json").exists())
+        self.assertFalse((out1 / "pending-verdict-cache.json").exists())
+        settled_cache = json.loads((STATE / "standing" / "verdict-cache.json").read_text(encoding="utf-8"))
+        self.assertIn("_runs", settled_cache)
+        self.assertEqual(len([k for k in settled_cache if k != "_runs"]), 3)
+        for k, entry in settled_cache.items():
+            if k != "_runs":
+                self.assertNotIn("known_open_fl", entry)
+                self.assertNotIn("known_closed_keys", entry)
         self.assertEqual(stand("ack", "--run-id", "1001", env=env).returncode, 0)
         new1 = tsv_rows(out1 / "NEW.tsv")
         self.assertEqual([(r["target"], r["verdict"]) for r in new1], [

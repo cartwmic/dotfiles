@@ -185,7 +185,8 @@ STARTED_BY_SQL = """WITH RECURSIVE back(run_id) AS (SELECT m.run_id UNION SELECT
 UNNAMED_SQL = """SELECT (SELECT b.message_id FROM orchestration_v2_projection_messages b WHERE b.thread_id = m.thread_id AND b.created_at >= :start AND b.created_at <= n.created_at AND b.role = 'user' AND %s
     ORDER BY b.created_at DESC, b.message_id DESC LIMIT 1)
   FROM orchestration_v2_projection_messages n WHERE n.run_id IN (%s) AND n.role = 'user' AND n.created_at <= m.created_at AND json_type(n.payload_json,'$.notification') IS NOT NULL""" % (REAL.format(a="b"), STARTED_BY_SQL)
-MESSAGES_SQL = MESSAGES_SQL.replace("o.run_id = m.run_id", f"(o.run_id IN ({STARTED_BY_SQL}) OR o.message_id IN ({UNNAMED_SQL}))").replace("o.created_at <= m.created_at", "o.created_at <= m.created_at AND (o.run_id = m.run_id OR o.created_at < :end)")
+PERSONAL_OWNER_COND = f"(o.run_id IN ({STARTED_BY_SQL}) OR o.message_id IN ({UNNAMED_SQL})) AND o.created_at <= m.created_at AND (o.run_id = m.run_id OR o.created_at < :end) AND {OWNER.format(a='o')}"
+MESSAGES_SQL = MESSAGES_SQL.replace("o.run_id = m.run_id AND o.created_at <= m.created_at AND " + OWNER.format(a="o"), PERSONAL_OWNER_COND)
 #{{ end }}
 
 def open_store(t3_home):
@@ -277,7 +278,7 @@ def cmd_inputs(a, stats):
         if not threads and not comments and not due and not unacked and start < end:
             prev_cache = read_json_dict(verdict_cache_path())
             carried = [register_row(r) for r in rows if r["state"] == "tracked"]
-            has_rules = any(e.get("verdict") == "RULE" for e in prev_cache.values())
+            has_rules = any(k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" for k, e in prev_cache.items())
             if prev_cache and (carried or has_rules) and resolve_plane_bin():
                 thread_map = {r["id"]: r.get("thread", "") for r in rows}
                 plan_counts = quiet_board_check(carried, thread_map, prev_cache, a.t3_home, end, today)
@@ -514,7 +515,9 @@ def cmd_settle(a, stats):
         write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, out_rows)
 {{ if eq .profile "personal" }}        pending_cache = os.path.join(a.out, "pending-verdict-cache.json")
         if os.path.isfile(pending_cache):
-            write_json_atomic(verdict_cache_path(), read_json_dict(pending_cache))
+            pruned = standing_narrow.prune_verdict_cache(read_json_dict(pending_cache), out_rows)
+            write_json_atomic(verdict_cache_path(), pruned)
+            os.unlink(pending_cache)
 {{ end }}    print(f"settled {run_id}: {len(sent)} to send ({c['new']} new, {c['changed']} changed, {c['resend']} standing, {c['redeliver']} redelivered); {counts['open']} open, {counts['tracked']} tracked, {c['done']} done")
     return 0
 
@@ -623,11 +626,10 @@ def load_direct_answers(t3_home, threads, min_time, end_iso):
     since_iso = fmt((parse(min_time) - datetime.timedelta(hours=1)).replace(microsecond=0)) if min_time else fmt(parse(end_iso) - datetime.timedelta(days=30))
     db = open_store(t3_home)
     answers = []
-    owner_cond = f"(o.run_id IN ({STARTED_BY_SQL}) OR o.message_id IN ({UNNAMED_SQL})) AND o.created_at <= m.created_at AND (o.run_id = m.run_id OR o.created_at < :end) AND {OWNER.format(a='o')}"
     sql = f"""SELECT time, author, text, owner_run FROM (
       SELECT m.message_id, m.created_at AS time, CASE m.role WHEN 'user' THEN 'owner' ELSE 'answer to the owner' END AS author, json_extract(m.payload_json,'$.text') AS text,
-        (SELECT max(o.created_at) FROM orchestration_v2_projection_messages o WHERE {owner_cond}) AS asked,
-        (SELECT o.run_id FROM orchestration_v2_projection_messages o WHERE {owner_cond} ORDER BY o.created_at DESC, o.message_id DESC LIMIT 1) AS owner_run
+        (SELECT max(o.created_at) FROM orchestration_v2_projection_messages o WHERE {PERSONAL_OWNER_COND}) AS asked,
+        (SELECT o.run_id FROM orchestration_v2_projection_messages o WHERE {PERSONAL_OWNER_COND} ORDER BY o.created_at DESC, o.message_id DESC LIMIT 1) AS owner_run
       FROM orchestration_v2_projection_messages m WHERE m.thread_id = :thread AND m.created_at >= :start AND (m.role = 'assistant' AND {REAL.format(a='m')} OR {OWNER.format(a='m')})
     ) WHERE asked >= :start AND asked < :end ORDER BY time, author DESC, message_id"""
     try:
@@ -701,7 +703,7 @@ def quiet_board_check(carried, thread_map, prev_cache, t3_home, end_iso, today):
         answers = load_direct_answers(t3_home, thread_map.values(), earliest_request_time(carried, end_iso), end_iso) if carried else []
     except (Refused, OSError, sqlite3.Error, ValueError):
         return None
-    place_paths = {e.get("place_path", "") for e in prev_cache.values() if e.get("verdict") == "RULE" and e.get("place_path")}
+    place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
     plan = standing_narrow.build_narrow_plan(carried, board_items, open_cards, answers, prev_cache, end_iso, thread_of=thread_map, place_digests=read_place_digests(place_paths), today=today)
     return plan["counts"]
 
@@ -724,9 +726,9 @@ def cmd_prepare(a, stats):
     open_cards = load_waiting_cards(a.t3_home, end)
     thread_map = resolve_row_threads(a.out, reg)
     prev_cache = read_json_dict(verdict_cache_path())
-    all_threads = set(thread_map.values()) | {e.get("thread", "") for e in prev_cache.values() if e.get("verdict") == "RULE"}
+    all_threads = set(thread_map.values()) | {e.get("thread", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE"}
     answers = load_direct_answers(a.t3_home, all_threads, earliest_request_time(reg, end), end)
-    place_paths = {e.get("place_path", "") for e in prev_cache.values() if e.get("verdict") == "RULE" and e.get("place_path")}
+    place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
     plan = standing_narrow.build_narrow_plan(
         reg,
         board_items,
@@ -760,6 +762,7 @@ def cmd_prepare(a, stats):
         "to_check": plan["to_check"],
         "reopened_threads": plan["reopened_threads"],
         "open_cards": open_cards,
+        "answers": plan["answers"],
     })
 
     task_path = ""
