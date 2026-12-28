@@ -1141,8 +1141,8 @@ const WILL_WAKE_SQL = (nowIso: string, helperSince: string) => `(COALESCE(json_e
     AND (SELECT json_extract(m.payload_json,'$.senderThreadId') FROM orchestration_v2_projection_messages m WHERE m.thread_id = r.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) = t.thread_id)
   OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads p, json_each(p.payload_json,'$.pendingBackgroundTasks') WHERE p.provider_thread_id = json_extract(t.payload_json,'$.activeProviderThreadId')))`;
 
-// Every open chat whose first message makes it a lead (LIKE takes `Seat: lead` too).
-const LEADS_SQL = (nowIso: string, helperSince: string) => `SELECT t.thread_id, t.title AS title,
+// A dispatcher can add a preamble before the seat line.
+const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>) => `SELECT t.thread_id, t.title AS title,
   (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
   (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
   json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL AS pinned,
@@ -1152,7 +1152,8 @@ WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'w
   AND json_extract(t.payload_json,'$.settledAt') IS NULL
   AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NULL
   AND json_extract(t.payload_json,'$.handoff.state') IS NOT 'departed'
-  AND (SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%';`;
+  AND (t.thread_id IN (${[...assigned].map(sqlQuote).join(",") || "NULL"})
+    OR (SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%');`;
 
 // The leads to remind and the ones the Coordinator is told about. It forgets the leads that are not open any more.
 export function dueLeads(rows: LeadRow[], marks: Record<string, LeadMark>, now: number): { remind: LeadStop[]; tell: LeadStop[] } {
@@ -1231,11 +1232,11 @@ async function deliverInstallWakes(): Promise<boolean> {
 }
 
 // Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails.
-interface Handoff { key: string; created_at: string; updated_at: string; request: boolean; handoff: string; card?: string; words?: string }
+interface Handoff { key: string; created_at: string; updated_at: string; request: boolean; handoff: string; lead?: string; card?: string; words?: string }
 interface DecisionRef { item?: string; runId?: string }
 export interface DecisionRow extends DecisionRef { kind: string; folded_cards?: DecisionRef[] }
 
-export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title" | "thread_id">[], cards: DecisionRow[], now: number): string[] {
+export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title" | "thread_id">[], cards: DecisionRow[], now: number, reasons: Record<string, string> = {}): string[] {
   const threads = new Set(leads.map(row => row.thread_id));
   const titles = new Set<string>();
   for (const lead of leads) {
@@ -1252,7 +1253,10 @@ export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title"
     while (row && !seen.has(row.key)) {
       const { key, handoff, card } = row;
       seen.add(key);
-      if (titles.has(key) || waiting.has(key) || (card && decisions.some(d => d.runId?.startsWith(card)))) return true;
+      const via = row === start ? "" : start.handoff;
+      if (row.lead && threads.has(row.lead)) return via || "Given to: " + row.lead;
+      if (titles.has(key)) return via || "lead title";
+      if (waiting.has(key) || (card && decisions.some(d => d.runId?.startsWith(card)))) return via || "open card";
       const given = /^Given to: (\S+)/.exec(handoff);
       if (given) return threads.has(given[1].replace(/\.$/, ""));
       const end = /^Waits for: \S.*, until (.+)$/.exec(handoff)?.[1];
@@ -1263,25 +1267,36 @@ export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title"
     }
     return false;
   };
-  return board.filter(row => row.request && !covered(row)).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(row => row.key);
+  return board.filter(row => {
+    if (!row.request) return false;
+    const reason = covered(row);
+    if (!reason) return true;
+    reasons[row.key] = typeof reason === "string" ? reason : row.handoff;
+    return false;
+  }).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(row => row.key);
 }
 
 const REQUEST_NOTICE = "Check for a lead or a named wait, oldest first: ";
-async function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, found: Candidates, cards?: DecisionRow[]) {
+async function readBoard(alerted: Alerted) {
   if (stewardHostname() !== "omarchy" || watchdogCheckOff("STEWARD_WATCHDOG_REQUESTS")) return;
   const started = Date.now();
-  if (!cards) throw Error("open-items returned no decision list");
   const result = await runCommandResult(planeItemBin(process.env.WATCHDOG_PLANE_ITEM_BIN), ["list", "AGENT", "--handoffs"],
     { input: JSON.stringify(alerted.handoffs ?? {}), timeout: WATCHDOG_PERIOD_MS });
   if (result.timedOut || result.code !== 0) throw Error(result.timedOut ? "plane-item timed out" : `plane-item exited ${result.code}`);
   let board: Handoff[];
   try {
     board = JSON.parse(result.stdout);
-    if (!board.every(row => typeof row.request === "boolean" && typeof row.handoff === "string")) throw Error();
+    if (!board.every(row => typeof row.request === "boolean" && typeof row.handoff === "string" && (row.lead == null || typeof row.lead === "string"))) throw Error();
   } catch {
     throw Error("plane-item returned invalid handoffs");
   }
-  const gaps = unclaimedRequests(board, leads, cards, now);
+  return { board, started };
+}
+
+function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, found: Candidates, board: Handoff[], started: number, cards?: DecisionRow[]) {
+  if (!cards) throw Error("open-items returned no decision list");
+  const covered: Record<string, string> = {};
+  const gaps = unclaimedRequests(board, leads, cards, now, covered);
   const changed = board.filter(row => alerted.handoffs?.[row.key]?.updated_at !== row.updated_at).length;
   alerted.handoffs = Object.fromEntries(board.map(row => [row.key, row]));
   // A second request can arrive while the first is still unclaimed. Ignore metadata edits.
@@ -1297,11 +1312,11 @@ async function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, fou
   if (due.length) noteStuck(found, REQUEST_NOTICE + due.join(", ") +
     ". Record “Given to: THREAD” or “Waits for: count: WHAT, until YYYY-MM-DD”. Use delivery or renewal for those waits. For another active job or an answer use “Waits for: REASON, until ACTIVE_ITEM” or “Waits for: answer, until card FULL_RUN_ID”. For unrelated work use plane-item comment ITEM --text 'Request: none'.");
   found.requestAlerts = due.length;
-  appendWorkflowLog("watchdog-hourly", "ok", "", { action: "watchdog-requests", changed, gaps, fresh, duration_ms: Date.now() - started });
+  appendWorkflowLog("watchdog-hourly", "ok", "", { action: "watchdog-requests", changed, gaps, fresh, covered, duration_ms: Date.now() - started });
 }
 
-async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>): Promise<LeadRow[]> {
-  const rows = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString()))) as unknown as LeadRow[];
+async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>, assigned: Set<string>): Promise<LeadRow[]> {
+  const rows = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString(), assigned))) as unknown as LeadRow[];
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
   const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
   const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || live(r) || held.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
@@ -1310,7 +1325,8 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
     alerted.leads[stop.threadId].told = true;
     noteStuck(found, leadLine(stop, rows.find((r) => r.thread_id === stop.threadId)?.title));
   }
-  return rows.filter(live);
+  // An idle assignee covers its explicit items only. Title matches still need a live lead.
+  return rows.filter(r => live(r) || assigned.has(r.thread_id)).map(r => live(r) ? r : { ...r, title: "" });
 }
 
 const CIRCLES_RULE = "Rule: one last recheck, then cut or stop.";
@@ -1728,12 +1744,21 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   const installWaiters = readInstallWaiters();
   if (installWaiters.size > 0) found.hasInstallWaiters = true;
   if (found.threadCheckStreak === 0) {
+    const boardError = (err: unknown) => {
+      crash("cannot check open requests", err);
+      appendWorkflowLog("watchdog-hourly", "unavailable", found.details.at(-1) ?? "", { action: "watchdog-requests" });
+    };
+    const snapshot = await readBoard(alerted).catch(boardError);
+    const assigned = new Set(snapshot ? snapshot.board.flatMap(row => row.lead ? [row.lead] : []) : []);
     try {
-      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads, installWaiters);
-      await scanRequests(now, leads, alerted, found, cards).catch(err => {
-        crash("cannot check open requests", err);
-        appendWorkflowLog("watchdog-hourly", "unavailable", found.details.at(-1) ?? "", { action: "watchdog-requests" });
-      });
+      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads, installWaiters, assigned);
+      if (snapshot) {
+        try {
+          scanRequests(now, leads, alerted, found, snapshot.board, snapshot.started, cards);
+        } catch (err) {
+          boardError(err);
+        }
+      }
     } catch (err) {
       crash("cannot read which leads have an alarm", err);
     }

@@ -69,6 +69,28 @@ same(unclaimedRequests([linked('A','card open')], [], [{kind:'card',runId:'open'
 same(unclaimedRequests([linked('A','card open')], [], [], T0), ['A'], 'answered card');
 """)
 
+    def test_board_assignment_covers_a_prefaced_lead_and_reminds_it_until_settled(self):
+        scenario("prefaced-lead", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const board = [
+  {key:'AGENT-41',lead:'assigned',handoff:'Given to: assigned'},
+  {key:'AGENT-42',lead:'assigned',handoff:'Waits for: delivery, until AGENT-41'},
+  {key:'AGENT-43',handoff:'Waits for: delivery, until AGENT-42'}
+].map(row=>({...row, request:true, created_at:at(-100), updated_at:at(0)}));
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+const turns = ['Please pick this up.\n'+LEAD];
+chats = {assigned: lead({turns}), unrelated: lead({turns})};
+same(await who(0), [], 'open assignment without a seat prefix');
+same(await who(60), ['assigned'], 'one reminder, no abandonment');
+const log = wdRows().filter(r=>r.action==='watchdog-requests').at(-1);
+same(log.covered['AGENT-41'], 'Given to: assigned', 'assignment source');
+same(log.covered['AGENT-43'], board[2].handoff, 'wait source');
+chats.assigned.payload = {settledAt: at(61)};
+const sent = await look(70);
+same(sent.map(([id,text])=>[id,text.match(/AGENT-\d+/g)]), [['coord-thread',['AGENT-41','AGENT-42','AGENT-43']]], 'settled lead no longer covers the chain');
+""")
+
     def test_unclaimed_backlog_returns_after_a_lead_settles(self):
         scenario("unclaimed-backlog", r"""
 await begin();
