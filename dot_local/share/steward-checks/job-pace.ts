@@ -249,8 +249,7 @@ export function choose(accounts: Forecast[], kind: Kind, plans?: Map<Forecast, R
       if (!quote) return [];
       const plan = plans?.get(a);
       if (plan === null) return [];
-      const writer = plan && !plan.accounts.includes(a.key) ? a.reviewBudget(quote.cost).spare : Infinity;
-      const spare = Math.min(a.room(quote.cost), writer, plan?.spare ?? Infinity);
+      const spare = Math.min(a.room(quote.cost), a.reviewBudget(quote.cost).spare, plan?.spare ?? Infinity);
       return spare >= 0 ? [{ key: a.key, quote, spare }] : [];
     })
     .sort((a, b) => b.spare - a.spare)[0];

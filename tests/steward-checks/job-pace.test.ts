@@ -407,7 +407,25 @@ it("protects standing work on a quiet writer when two other accounts review", as
     assert.equal(writer.reviewBudget(leadCost).spare, left - 16);
     const plan = reviewPlan(pair, "any-two", writer.key, { leadCost });
     assert.deepEqual(plan?.accounts, ["codex", "antigravity"]);
-    assert.equal(choose([writer], "lead", new Map([[writer, plan]]))?.key, left === 15 ? undefined : writer.key);
+    const expected = left === 15 ? undefined : writer.key;
+    assert.equal(choose([writer], "lead", new Map([[writer, plan]]))?.key, expected);
+    fillEstimates([writer]);
+    assert.equal(choose([writer], "player", new Map([[writer, undefined]]))?.key, expected);
+  }
+});
+
+it("keeps standing work funded when a test player starts with no review plan", () => {
+  const turns: Turn[] = [
+    { ...done, kind: "other", standing: true, end: now - hour },
+    { ...done, id: "player", kind: "player", start: now - hour },
+  ];
+  for (const left of [5, 6]) {
+    const samples = history.map((r, i) => ({ ...r, usedPercent: 100 - left - [0.742, 0.11, 0][i]!, resetsAt: time(15.7) }));
+    const meter = forecast({ ...row, driver: "claudeAgent", expected: undefined, resetsAt: time(15.7),
+      left, perHour: 0, sessionLeft: 100, sessionResetsAt: time(5) }, turns, samples, now);
+    assert.ok(Math.abs(meter.estimates.player!.cost - 0.11) < 1e-8);
+    assert.ok(Math.abs(meter.reviewBudget(0).standing - 0.316) < 1e-8);
+    assert.equal(choose([meter], "player")?.key, left === 5 ? undefined : meter.key);
   }
 });
 
