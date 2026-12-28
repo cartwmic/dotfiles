@@ -355,16 +355,16 @@ commit('o/lists', { 'agent-cases/lead.json': list({ allModels: ['reviewers.opus'
 await start({ why: 'daily' }); assert.equal(asked().length, 6);
 const efforts = () => asked().slice(-6).map(({ args }) => [args[args.indexOf('--model') + 1], args.includes('--effort') && args[args.indexOf('--effort') + 1]].join());
 eq([...new Set(efforts())], ['claude-sonnet-5-5,high']);
-process.env.SEAT_MODELS_PATH = seatFile(m => { m.lead = { ...m.lead, model: 'claude-opus-5-6', options: [{ id: 'effort', value: 'low' }] }; });
+process.env.SEAT_MODELS_PATH = seatFile(m => { m.lead = { ...m.lead, model: 'claude-opus-5-6', options: [{ id: 'effort', value: 'high' }] }; });
 await start(); assert.equal(asked().length, 12);
-eq([...new Set(efforts())], ['claude-opus-5-6,low']);
-has(last().text, 'lead, board, claude-opus-5-6 low: 3 of 3 right on claude-sonnet-5-5 high before, 3 of 3 right now');
+eq([...new Set(efforts())], ['claude-opus-5-6,high']);
+has(last().text, 'lead, board, claude-opus-5-6 high: 3 of 3 right on claude-sonnet-5-5 high before, 3 of 3 right now');
 // The other models of the list get the same text: they run when it changed, or when they are asked for.
 const changed = commit('o/rules', { 'lead.md': 'Say compare now' });
-eq([...new Set((await planCases({ repo: 'o/rules', base: before, head: changed })).jobs.map(job => job.label))], ['claude-opus-5-6 low', 'claude-opus-5-6 medium', 'claude-x max']);
+eq([...new Set((await planCases({ repo: 'o/rules', base: before, head: changed })).jobs.map(job => job.label))], ['claude-opus-5-6 high', 'claude-opus-5-6 low', 'claude-x max']);
 commit('o/rules', { 'lead.md': 'Say compare' });
 const all = (await planCases({ allModels: true })).jobs;
-eq([...new Set(all.map(job => job.label))], ['claude-opus-5-6 medium', 'claude-x max']);
+eq([...new Set(all.map(job => job.label))], ['claude-opus-5-6 low', 'claude-x max']);
 await start({ allModels: true }); assert.equal(asked().length, 24);
 eq([...new Set(efforts())], ['claude-x,max']);
 """)

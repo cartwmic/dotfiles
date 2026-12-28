@@ -455,7 +455,8 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
       session_default at its decided effort; any other choice made in T3 is kept. */}}
 {{- $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson }}
 {{- $session := get $policy.models $policy.session_default.personal }}
-  | if (.defaultModelSelection? | .instanceId? == "claudeAgent" and (.model? | IN("claude-opus-5-5", "{{ $session.model }}"))) then .defaultModelSelection = {instanceId: "claudeAgent", model: "{{ $session.model }}", options: [{id: "effort", value: "{{ includeTemplate "session_effort" (dict "policy" $policy "row" $session "side" "personal") }}"}]} else . end
+{{- $effort := includeTemplate "session_effort" (dict "policy" $policy "row" $session "side" "personal") }}
+  | if (.defaultModelSelection? | .instanceId? == "claudeAgent" and (.model? | IN("claude-opus-5-5", "{{ $session.model }}"))) then .defaultModelSelection = {instanceId: "claudeAgent", model: "{{ $session.model }}", options: [{id: "effort", value: "{{ $effort }}"}]} else . end
 {{- if (includeTemplate "container" . | fromJson).enabled }}
   | .linkedEnvironmentsEnabled = true
 {{- end }}')
