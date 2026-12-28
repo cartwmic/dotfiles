@@ -169,6 +169,9 @@ class PinAndChangedTests(unittest.TestCase):
             )
         )
         for path in (
+            "dot_local/bin/executable_phone-notice",
+            "dot_local/bin/executable_phone-notice.py",
+            "tests/t3-workflows/test_phone_notice.py",
             "dot_local/bin/executable_shx-waiting",
             "dot_local/share/shx/core/waiting.mjs",
             "tests/shx/test_waiting.py",
@@ -202,6 +205,7 @@ class PinAndChangedTests(unittest.TestCase):
             "+decision-measures blood-bins-abc linux-amd64 cartwmic/dotfiles ...\n",
             "+design-matrix blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
             "+lead-next blood-bins-abc darwin-arm64 cartwmic/dotfiles ...\n",
+            "+phone-notice blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
             "+repo-facts blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
         ):
             self.assertTrue(BLOOD_CHANGED.paths_touch_blood(["scripts/ci-tool-pins.txt"], pin_line), pin_line)
@@ -236,6 +240,17 @@ class ProfileGateAndRenderTests(unittest.TestCase):
         cm = source_tree.ScratchChezmoi(profile)
         out = cm.run("managed", "--override-data", json.dumps(data), "--path-style=relative", text=True, check=True).stdout
         return set(out.splitlines())
+
+    def test_phone_notice_wrapper_and_fallback_have_the_same_scope(self):
+        for profile, platform, want in (
+            ("personal", "linux", True),
+            ("personal", "darwin", True),
+            ("axon-work-computer", "darwin", False),
+        ):
+            data = {} if profile == "personal" else dict(WORK_DATA)
+            managed = self.managed(profile, {**data, "chezmoi": {"os": platform}})
+            for name in ("phone-notice", "phone-notice.py"):
+                self.assertEqual(f".local/bin/{name}" in managed, want, (profile, platform, name))
 
     def render_target(self, profile: str, data: dict, target: str) -> str:
         cm = source_tree.ScratchChezmoi(profile)

@@ -1,0 +1,46 @@
+namespace notice
+
+priv struct Trouble { detail: str }
+
+priv fn open_items() -> Vec<Item> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let local = "${env("HOME", "")}/.local/bin/open-items"
+    let command = env("OPEN_ITEMS_BIN", if common.is_regular_file(local) { local } else { "open-items" })
+    let args: Vec<str> = ["--json"]
+    let done = common.run_command(command, args.view_of(), 30000000000) ?? fail Trouble { detail: "cannot start open-items" }
+    let .Code { code } = done.status else { fail Trouble { detail: "open-items did not complete" } }
+    if done.timed_out || (code != 0 && code != 2) { fail Trouble { detail: "open-items exited $code" } }
+    let bytes = std.bytes.of_str(done.stdout)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let bad = Trouble { detail: "open-items printed invalid JSON" }
+    let kind = root.kind() ?? fail bad
+    if !(kind is .Array) { fail Trouble { detail: "open-items did not print a JSON array" } }
+    let items: Vec<Item> = []
+    while true {
+        let .Some(c) = root.next_elem() ?? fail bad else { break }
+        let raw = c.raw() ?? fail bad
+        let item = std.json.decode_bytes<Item>(raw) ?? continue
+        items.push(item)
+    }
+    items
+}
+
+priv fn deliver(cfg: Config, title: str, body: str, urgent: bool) -> str needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.command("curl")
+    let priority = if urgent { "high" } else { "default" }
+    for word in ["-q", "--silent", "--max-time", "10", "--proto", "=http,https", "--globoff",
+        "--output", "/dev/null", "--write-out", "%{http_code}", "-H", "Title: $title",
+        "-H", "Priority: $priority", "-H", "Content-Type: text/plain; charset=utf-8",
+        "-H", "Click: ${cfg.click}", "--data-binary", "@-", "--", "${cfg.url}/${cfg.topic}"] {
+        std.sys.arg(mut cmd, word)
+    }
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: false }
+    let bad = Trouble { detail: "notice delivery failed" }
+    let child = std.sys.spawn_io(cmd, opts) ?? fail bad
+    try { child.write_all(std.bytes.of_str(body).view_of())? } catch { e => { std.sys.IoChild.abort(move child); fail bad } }
+    child.close_stdin()
+    let out = std.sys.IoChild.close(move child) ?? fail bad
+    let .Code { code } = out.status else { fail bad }
+    if code != 0 { fail bad }
+    if !out.stdout.starts_with("2") { fail Trouble { detail: "http ${out.stdout}" } }
+    out.stdout.clone()
+}

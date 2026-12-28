@@ -126,6 +126,60 @@ class BloodPythonParityTests(unittest.TestCase):
     _build_dir: tempfile.TemporaryDirectory[str] | None = None
     _bins: dict[str, Path] = {}
 
+    def test_phone_notice(self) -> None:
+        suite = REPO / "tests/t3-workflows/test_phone_notice.py"
+        binary = self._bins["phone-notice"]
+        subprocess.run([sys.executable, str(suite), "PhoneNoticeTests"],
+                       env={**os.environ, "PHONE_NOTICE_TEST_BIN": str(binary)}, check=True, timeout=120)
+
+        cases = _load_module("phone_cases", suite)
+        fixture = cases.Fixture()
+        self.addCleanup(fixture.close)
+        local = fixture.root / ".local/bin"
+        local.mkdir(parents=True)
+        stamps = fixture.root / "expected.txt"
+        stamps.write_text("paired phone-notice\n")
+        (binary.parent / ".phone-notice.stamp").write_text("paired\n")
+        env = {"BLOOD_EXEC": str(BLOOD_EXEC), "BLOOD_INSTALL_BIN": str(binary.parent),
+               "BLOOD_INSTALL_NATIVE": str(binary.parent), "BLOOD_EXPECTED_STAMPS": str(stamps), "COLUMNS": "80"}
+        wrapper = REPO / "dot_local/bin/executable_phone-notice"
+        state = fixture.state_dir / "agent-ops/phone-notice-state.json"
+        now = 1800000000000
+        for args in [
+            *(prefix + [flag] for prefix in ([], ["on"], ["off"], ["status"], ["check"]) for flag in ("-h", "--help")),
+            [], ["status", "--urgent"], ["check", "--kind", "invalid"],
+            ["status"], ["status", "--json"], ["off"], ["check", "--json"], ["on"],
+            ["check", "--json"], ["check", "--urgent", "--key=test", "--question", "Ship?", "--json"],
+        ]:
+            with self.subTest(args=args):
+                before = state.read_bytes() if state.exists() else None
+                py = fixture.run(*args, now_ms=now, PHONE_NOTICE_TEST_BIN=str(cases.PHONE_NOTICE_BIN))
+                expected = json.loads(state.read_bytes()) if state.exists() else None
+                if before is None:
+                    state.unlink(missing_ok=True)
+                else:
+                    state.write_bytes(before)
+                native = fixture.run(*args, now_ms=now, PHONE_NOTICE_TEST_BIN=str(wrapper), **env)
+                self.assertEqual((native.returncode, native.stdout, bool(native.stderr)),
+                                 (py.returncode, py.stdout, bool(py.stderr)))
+                self.assertEqual(json.loads(state.read_bytes()) if state.exists() else None, expected)
+                if state.exists():
+                    self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+        (local / "phone-notice.py").symlink_to(cases.PHONE_NOTICE_BIN)
+        for width in ("45", "118"):
+            py = fixture.run("check", "--help", COLUMNS=width, PHONE_NOTICE_TEST_BIN=str(cases.PHONE_NOTICE_BIN))
+            wrapped = fixture.run("check", "--help", PHONE_NOTICE_TEST_BIN=str(wrapper), **{**env, "COLUMNS": width})
+            self.assertEqual((wrapped.returncode, wrapped.stdout), (0, py.stdout))
+        log = fixture.state_dir / "agent-ops/workflows.jsonl"
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        actions = [row for row in records if "action_id" in row]
+        self.assertEqual(len({row["action_id"] for row in actions}), len(actions))
+        self.assertTrue(any(row["outcome"] == "refused" for row in actions))
+        self.assertTrue(any(row["outcome"] == "sent" for row in actions))
+        self.assertNotIn("Ship?", log.read_text())
+        self.assertEqual([r["body"] for r in fixture.ntfy.requests], ["Ship?", "Ship?"])
+
+
     @classmethod
     def setUpClass(cls) -> None:
         blood_bin = _find_blood()
@@ -138,7 +192,7 @@ class BloodPythonParityTests(unittest.TestCase):
         cls._build_dir = tempfile.TemporaryDirectory(prefix="blood-parity-bins-")
         root = Path(cls._build_dir.name)
         cls._bins = {}
-        for name in ("decision-measures", "repo-facts", "shx-waiting", "test-changed", "unread-results"):
+        for name in ("decision-measures", "phone-notice", "repo-facts", "shx-waiting", "test-changed", "unread-results"):
             pkg = REPO / "blood" / name
             if not BLOOD_CLI.fetch_locked_deps(blood_bin, pkg):
                 cls._build_dir.cleanup()

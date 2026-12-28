@@ -238,6 +238,7 @@ bin/**
 .local/bin/open-items
 # phone-notice: ntfy phone notice when owner questions wait in Main (personal only; reads open-items).
 .local/bin/phone-notice
+.local/bin/phone-notice.py
 # gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
 .local/bin/gate-park
 # cluster-builder: hands a task to a helper in a throwaway container on the cluster (personal only: the work computer has no such cluster; docs/cluster-builder.md).

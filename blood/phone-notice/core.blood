@@ -1,0 +1,126 @@
+namespace notice
+
+@derive(std.Json)
+priv struct Intent { lines: Option<Vec<str>> }
+
+@derive(std.Json)
+priv struct Item {
+    key: str,
+    kind: Option<str>,
+    mover: Option<str>,
+    urgent: Option<bool>,
+    @std.Json(rename: "askedAt")
+    asked: Option<str>,
+    question: Option<str>,
+    card_key: Option<str>,
+    missing: Option<str>,
+    recommendation: Option<str>,
+    intent: Option<Intent>,
+}
+
+@derive(std.Json)
+priv struct State {
+    version: u64 = 1,
+    @std.Json(rename: "quietUntilMs")
+    quiet: i64 = 0,
+    @std.Json(rename: "notifiedKeys")
+    notified: Map<str, i64> = Map.new(),
+}
+
+priv fn timestamp(text: str) -> Option<i64> {
+    let raw = text.trim()
+    let ts = std.time.parse_rfc3339(raw) ?? {
+        let normalized = common.utc_time(raw) ?? return .None
+        std.time.parse_rfc3339("${normalized}Z") ?? return .None
+    }
+    .Some(ts.ns / 1000000)
+}
+
+priv fn sentence(raw: str) -> str {
+    let flat = std.text.join(std.text.split_whitespace(raw), " ")
+    let end = std.text.skip_bytes(flat, 0, { b => std.text.is_ascii_digit(b) })
+    if end > 0 && end < flat.len() && flat.byte(end) == '.' && (end+1 == flat.len() || !std.text.is_ascii_digit(flat.byte(end+1))) {
+        flat = flat[end+1..flat.len()].trim()
+    }
+    for i in 1..flat.len() {
+        if flat.byte(i) != ' ' || i+1 >= flat.len() { continue }
+        let p = flat.byte(i-1)
+        let n = flat.byte(i+1)
+        if (p == '.' || p == '!' || p == '?') && ((n >= 'A' && n <= 'Z') || n == 34 || n == 39 || n == 96 || n == '(') {
+            return flat[0..i].clone()
+        }
+    }
+    flat
+}
+
+priv fn brief(item: Item) -> str {
+    if item.intent is .Some(intent) && intent.lines is .Some(lines) && !lines.is_empty() {
+        let first = sentence(lines[0])
+        if !first.is_empty() { return first }
+    }
+    let text = std.text.splitn(item.question ?? "", "\n--- private reasons (not for notices) ---\n", 2)[0].trim()
+    if item.kind == .Some("card") {
+        let key = (item.card_key ?? "").trim()
+        if !key.is_empty() {
+            text = std.text.strip_prefix(text, "$key: ") ?? text.clone()
+        } else if (try std.text.find(text, ": ")) is .Ok(pos) && pos > 0 {
+            let prefix = text[0..pos]
+            let n = std.text.skip_bytes(prefix, 0, { b => (b >= 'a' && b <= 'z') || std.text.is_ascii_digit(b) || b == '.' || b == '-' || b == '_' })
+            if n == pos { text = text[pos+2..text.len()].trim() }
+        }
+        let missing = (item.missing ?? "").trim()
+        if !missing.is_empty() { text = std.text.strip_suffix(text, " Missing: $missing") ?? text.clone() }
+        let rec = (item.recommendation ?? "").trim()
+        if !rec.is_empty() {
+            text = std.text.strip_suffix(text, " Recommendation: $rec") ?? text.clone()
+        } else if (try std.text.rfind(text, " Recommendation: ")) is .Ok(pos) && pos > 0 {
+            text = text[0..pos].clone()
+        }
+    } else { text = std.text.splitn(text, "\n", 2)[0].trim() }
+    if text.starts_with("Approve this intent? ") {
+        let raw = std.text.strip_prefix(text, "Approve this intent? ") ?? ""
+        let bytes = std.bytes.of_str(raw)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if (try cur.raw()) is .Ok(part) && (try std.json.decode_bytes<Intent>(part)) is .Ok(intent) && intent.lines is .Some(lines) && !lines.is_empty() {
+            text = lines[0].clone()
+        }
+    }
+    let first = sentence(text)
+    if first.is_empty() { "Open Main to answer." } else { first }
+}
+
+priv struct Candidate { urgent: bool, time: i64, key: str, index: u64 }
+priv struct Plan { outcome: str, urgent: bool, keys: Vec<str>, body: str, state: State }
+
+priv fn evaluate(items: [Item], st: State, now: i64, direct: str) -> Plan {
+    let state = State { quiet: st.quiet }
+    let live: Set<str> = Set.new()
+    let ready: Vec<Candidate> = []
+    let urgent = false
+    let waiting = false
+    for i in 0..items.len() {
+        let it = items[i]
+        if it.key.trim().is_empty() || it.mover == .Some("agent") { continue }
+        if it.kind != .Some("card") && it.mover.is_some() && it.mover != .Some("owner") { continue }
+        let _ = live.insert(it.key.clone())
+        if st.notified.contains(it.key) { continue }
+        let when = timestamp(it.asked ?? "")
+        let immediate = it.urgent ?? false
+        if immediate { urgent = true }
+        else if when.is_none() { continue }
+        else if now - (when ?? now) < 600000 { waiting = true; continue }
+        ready.push(Candidate { urgent: immediate, time: when ?? now, key: it.key.clone(), index: i })
+    }
+    st.notified.for_each { k, v => if live.contains(k) || now - v < 1209600000 { state.notified.insert(k.clone(), v) } }
+    let outcome = if ready.is_empty() { if waiting { "waiting" } else { "none" } } else if !urgent && now < st.quiet { "suppressed-quiet" } else { "sent" }
+    ready.sort_by { a, b =>
+        if a.key != b.key && a.key == direct { .Less }
+        else if a.key != b.key && b.key == direct { .Greater }
+        else if a.urgent != b.urgent { if a.urgent { .Less } else { .Greater } }
+        else if a.time != b.time { if a.time < b.time { .Less } else { .Greater } }
+        else { std.text.cmp(a.key, b.key) }
+    }
+    let keys = [c.key.clone() for c in ready.view_of()]
+    let body = if outcome == "sent" { brief(items[ready[0].index]) } else { "" }
+    Plan { outcome, urgent, keys, body, state }
+}
