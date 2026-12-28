@@ -523,5 +523,35 @@ same(await who(110), [], 'it is there already');
 """)
 
 
+    def test_pace_check_held_lead_is_not_reminded_or_reported_idle(self):
+        scenario("lead-pace-held", r"""
+const paceBin = path.join(tmpRoot, 'pace-check');
+const setHeld = (ids) => fs.writeFileSync(paceBin, `#!/bin/sh\necho '${JSON.stringify({held: ids.map(thread => ({thread}))})}'\n`, {mode: 0o755});
+setHeld(['held_lead']);
+process.env.WATCHDOG_PACE_CHECK_BIN = paceBin;
+await begin();
+chats = {held_lead: lead(), idle_lead: lead()};
+same(await who(50), ['idle_lead'], 'only unheld idle lead is reminded');
+same(await who(100), ['coord-thread'], 'only unheld idle lead is reported to coordinator');
+setHeld([]);
+same(await who(110), ['held_lead'], 'released lead is reminded once pace-check no longer holds it');
+""")
+
+    def test_assigned_coordinator_helper_covers_board_item_while_open(self):
+        scenario("assigned-helper", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const helperId = 'thread:delegated-task:helper-1';
+const board = [{key:'AGENT-650', lead:helperId, handoff:'Given to: ' + helperId, request:true, created_at:at(-100), updated_at:at(0)}];
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+chats = {[helperId]: {turns:['Inspect watchdog.'], payload:{lineage:{relationshipToParent:'subagent'}}}};
+same(await who(0), [], 'open coordinator helper covers board item');
+same(await who(60), [], 'open coordinator helper is not reminded as a top-level lead and still covers item');
+chats[helperId].payload = {lineage:{relationshipToParent:'subagent'}, settledAt: at(61)};
+const sent = await look(70);
+same(sent.map(([id, text]) => [id, text.match(/AGENT-\d+/g)]), [['coord-thread', ['AGENT-650']]], 'settled helper no longer covers item');
+""")
+
+
 if __name__ == "__main__":
     unittest.main()
