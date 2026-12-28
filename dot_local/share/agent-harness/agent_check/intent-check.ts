@@ -62,7 +62,7 @@ export interface CommandResult {
 
 const RATE_LIMIT_LINE = /^rate-limit: (\{.*\})$/m;
 // The field names that `omitted` may list: the diagnostic's own keys for present values that did not pass (names only, never values).
-const OMITTABLE_FIELDS: readonly string[] = ["provider_name", "provider_code", "error_type", "limit_source"];
+const OMITTABLE_FIELDS: readonly string[] = ["provider_name", "provider_code", "error_type", "limit_source", "retry_after"];
 const isSafeInt = (v: unknown, lo: number, hi: number): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= lo && v <= hi;
 const isShortText = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 64;
 

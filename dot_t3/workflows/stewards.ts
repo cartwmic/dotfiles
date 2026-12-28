@@ -494,6 +494,11 @@ const BARE_ALL_CLEAR = /^\W*(healthy|none|nothing to report)\W*$/i;
 // How a finding is told, by the model (FINDING_RULE, in every brief whose reply is the report) and by this file (ownFinding, with OWN_FINDING_NEEDS as its second line).
 const FINDING_RULE =
   "When you report something, line 1 of your reply says in one plain sentence what you found, and line 2 what it needs from the Coordinator. Everything else goes below those two lines. The Coordinator gets your whole reply as one message.";
+const RETRO_FINDING_RULE =
+  "Report to the Coordinator only. Never address the owner, ask for a decision or ask anyone to act on the owner’s behalf. " +
+  "When you report something, line 1 of your reply says in one plain sentence what you found, and line 2 a suggested fix. " +
+  "Before reporting a problem as open, check the current state on that computer with a read-only test or a later run. Give the evidence, which check you used, when it ran and its result. If you cannot check, say what is unknown. " +
+  "If the behavior could be intentional, say ‘may be on purpose’ and name where the setting or text is recorded.";
 const OWN_FINDING_NEEDS = "It needs you to find out why, and to get the missing part checked or accept the gap.";
 // The first two lines that are not blank, and all that follows them.
 function firstTwoLines(text: string): { head: string; rest: string } {
@@ -1143,7 +1148,8 @@ for (const spec of STEWARDS) {
       const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${seat} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
       // Scout is a model setting with no role file, so the brief itself carries the standing rules of a daily read.
       const dailyRule = seatTitle === "Scout" ? "This is one thread, continued on every run: read your earlier turns first and report only what changed. Give the source of every number.\n" : "";
-      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${spec.ack ? "" : ` ${FINDING_RULE}`}${tryOut ? `\n\n${tryOutRule(seat === "scout")}` : ""}\n\n${RESULT_RULE}\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      const findingRule = spec.name === "steward-retro" ? RETRO_FINDING_RULE : FINDING_RULE;
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${spec.ack ? "" : ` ${findingRule}`}${tryOut ? `\n\n${tryOutRule(seat === "scout")}` : ""}\n\n${RESULT_RULE}\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
       const fresh = { project: spec.project, model: seatModel, title: tryOut ? `${spec.name} (try-out)` : spec.name, brief, returns: StewardResult, quiet, timeout: turnTimeout };
 
       // Continue the saved thread.
