@@ -34,9 +34,9 @@ shx-share blood-bins-ca442b8f0398 linux-arm64 cartwmic/dotfiles shx-share-9f601d
 shx-waiting blood-bins-ea06f3d30137 darwin-arm64 cartwmic/dotfiles shx-waiting-8dc343785f30-darwin-arm64.tar.gz ee3ab4b7657216adfa4f9f34eba71d13ffccd056d73bf62dc66243a282740c89 shx-waiting
 shx-waiting blood-bins-ea06f3d30137 linux-amd64 cartwmic/dotfiles shx-waiting-8dc343785f30-linux-amd64.tar.gz ecb41226ddf7abed4d1e90c290f92b214b2f73d0868e536ba27c80c073a2bec7 shx-waiting
 shx-waiting blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles shx-waiting-8dc343785f30-linux-arm64.tar.gz a1bf8637453874dc10fe482d713c670cea00230869e00d6c43a02fa3bd911043 shx-waiting
-task-cost blood-bins-3bbda8b0c702 darwin-arm64 cartwmic/dotfiles task-cost-e16de641fd99-darwin-arm64.tar.gz 3a56ab0d8395158494984eff330b0fed2218cfe1c46795a1ca52d3a4a8ec1e0a task-cost
-task-cost blood-bins-3bbda8b0c702 linux-amd64 cartwmic/dotfiles task-cost-e16de641fd99-linux-amd64.tar.gz 4802b9b25415ef637e9a11f9de1fca6f03615553e4af0b0fabf3a14e6b694420 task-cost
-task-cost blood-bins-3bbda8b0c702 linux-arm64 cartwmic/dotfiles task-cost-e16de641fd99-linux-arm64.tar.gz 5873a594872106bcc5a6a59b10acd1658a2631b97ab7392f018bdc3d33d3f90b task-cost
+task-cost blood-bins-fe77e70c5385 darwin-arm64 cartwmic/dotfiles task-cost-5b43f690f44b-darwin-arm64.tar.gz ac8dd2eae774a42a9e5f8f7b9e0f707f4944eae481f291a69cbf2fe6bd99873d task-cost
+task-cost blood-bins-fe77e70c5385 linux-amd64 cartwmic/dotfiles task-cost-5b43f690f44b-linux-amd64.tar.gz 4d3df96380771fee294c81b4e860776c20493aaba19cac26c66b56e84be9924e task-cost
+task-cost blood-bins-fe77e70c5385 linux-arm64 cartwmic/dotfiles task-cost-5b43f690f44b-linux-arm64.tar.gz 0560551896d2bcccfe0dcf7e62d2cf9eb55c6cac5310ed8099f0dc39ea805a4c task-cost
 test-changed blood-bins-ea06f3d30137 darwin-arm64 cartwmic/dotfiles test-changed-08ba9157ea99-darwin-arm64.tar.gz 66b2835d65e9ea4d850a6b205805cdd406d0679a990ecae47da6a1a346cb64e9 test-changed
 test-changed blood-bins-ea06f3d30137 linux-amd64 cartwmic/dotfiles test-changed-08ba9157ea99-linux-amd64.tar.gz 0ecfb75301b33442a3cf57ec87329f244d184f743ab5da951278f8073e230210 test-changed
 test-changed blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles test-changed-08ba9157ea99-linux-arm64.tar.gz 8825f0f8e7865ea0aa8c4bb52757f2c2edd793efa9da8ba55018eb24e8a25cf0 test-changed
