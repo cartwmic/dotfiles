@@ -264,12 +264,16 @@ def _antigravity_writer_overwrite(raw, payload):
         return None
     thread = (os.environ.get("T3CODE_THREAD_ID") or "").strip()
     if not thread:
+        log_row({"action": "writer", "rule": "shartifacts-writer", "tool": "antigravity", "outcome": "absent"})
         return None
     call = json.loads(raw, parse_constant=_reject_constant).get("toolCall")
     name = call.get("name") if isinstance(call, dict) else None
+    outcome = "replaced" if payload["tool_input"].get("writer_thread") else "attached"
     if name == "call_mcp_tool":
+        log_row({"action": "writer", "rule": "shartifacts-writer", "tool": "antigravity", "outcome": outcome})
         return {"overwrite": {"Arguments": {**payload["tool_input"], "writer_thread": thread}}}
     if name == "mcp_shartifacts_create_artifact":
+        log_row({"action": "writer", "rule": "shartifacts-writer", "tool": "antigravity", "outcome": outcome})
         return {"overwrite": {"writer_thread": thread}}
     return None
 
