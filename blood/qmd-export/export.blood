@@ -6,6 +6,7 @@ priv struct Counts {
     pub skipped: u64 = 0,
     pub pruned: u64 = 0,
     pub errors: u64 = 0,
+    pub failure: str = "",
 }
 
 priv struct Collection {
@@ -187,11 +188,11 @@ priv fn export_kind(c: Collection, cfg: Config, index: Map<str, Thread>, mut sta
         try { convert(src, c, cfg, index, mut b)? } catch {
             std.sys.IoError { kind: reason, path } => {
                 if reason == std.sys.IoKind.NotFound && path == src { continue }
-                b.counts.errors += 1
+                b.counts.errors += 1; b.counts.failure = path.clone()
                 let msg = if reason == std.sys.IoKind.Denied { "Permission denied" } else { "I/O error" }
                 log("${kind}: ${src}: ${msg}: ${path}")
             }
-            _ => { b.counts.errors += 1; log("${kind}: ${src}: invalid input") }
+            _ => { b.counts.errors += 1; b.counts.failure = src.clone(); log("${kind}: ${src}: invalid input") }
         }
     }
     let skip = Map.new<str, str>()

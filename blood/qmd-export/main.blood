@@ -7,16 +7,21 @@ priv fn env(key: str, fallback: str) -> str needs { std.sys.Env } {
     if value.is_empty() { fallback.clone() } else { value }
 }
 
-priv fn collect(cfg: Config, sources: [Collection], now: f64) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } fails { std.sys.IoError } {
+priv fn collect(cfg: Config, sources: [Collection], now: f64, mut action: common.Run) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } fails { std.sys.IoError } {
     let path = "${cfg.out}/.qmd-export-state.json"
     let state = object(std.sys.Fs.read_text(path) ?? "{}")
     let available = true
     let index = try { index_threads(cfg.db, mut state, now)? } catch { _ => { available = false; Map.new<str, Thread>() } }
+    if available { action.inputs.push(cfg.db.clone()) }
     let status = 0u8
     let output = ""
     for c in sources {
         let r = if c.kind == "requests" { requests(cfg, c.roots[0], now, available)? } else { export_kind(c, cfg, index, mut state)? }
-        if r.errors > 0 { status = 1 }
+        if r.errors > 0 {
+            status = 1
+            let failed = if r.failure.is_empty() { c.roots[0].clone() } else { r.failure.clone() }
+            common.step(mut action, "export ${c.kind}", .Some(move failed))
+        }
         let errors = if r.errors == 0 { "" } else { ", ${r.errors} ERRORS" }
         output.push("qmd-export: ${c.kind}: ${r.written} written, ${r.unchanged} unchanged, ${r.skipped} older than ${cfg.days} days, ${r.pruned} pruned${errors}\n")
     }
@@ -25,14 +30,14 @@ priv fn collect(cfg: Config, sources: [Collection], now: f64) -> u8 needs { std.
     status
 }
 
-priv fn run(cfg: Config, sources: [Collection], now: f64) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } fails { std.sys.IoError } {
+priv fn run(cfg: Config, sources: [Collection], now: f64, mut action: common.Run) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } fails { std.sys.IoError } {
     let marker = "${cfg.out}/.qmd-corpus"
     let made = std.sys.Fs.exists(marker)?
     if !made && is_dir(cfg.out) && !std.sys.Fs.list(cfg.out)?.is_empty() {
         log("${cfg.out} is not empty and was not made by qmd-export (no .qmd-corpus): refusing to touch it")
         return 2
     }
-    if cfg.dry { return collect(cfg, sources, now)? }
+    if cfg.dry { return collect(cfg, sources, now, mut action)? }
     std.sys.Fs.make_dir_all(cfg.out)?
     if !made {
         std.sys.write_text(marker, "made by qmd-export; its sessions/, claude-sessions/, codex-sessions/, cursor-sessions/, antigravity-sessions/ and recaps/ are rewritten and pruned on every run\n")?
@@ -43,7 +48,7 @@ priv fn run(cfg: Config, sources: [Collection], now: f64) -> u8 needs { std.sys.
     try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
         std.sys.IoError { .. } => { log("another qmd-export is running (${path})"); return 3 }
     }
-    collect(cfg, sources, now)?
+    collect(cfg, sources, now, mut action)?
 }
 
 priv fn usage(flag: str) -> u8 needs { std.sys.Stdio } {
@@ -78,7 +83,7 @@ priv fn cli(args: [str], mut action: common.Run) -> u8 needs { std.sys.Process, 
     if days < 1 { return usage("--days") }
     let home = env("HOME", "")
     let conf = env("QMD_CONFIG_DIR", "${env("XDG_CONFIG_HOME", "${home}/.config")}/qmd")
-    let yaml = std.sys.Fs.read_text("${conf}/index.yml") ?? ""
+    let yaml = try { common.read_input(mut action, "${conf}/index.yml")? } catch { _ => "" }
     let head = std.text.splitn(yaml, "\nmodels:", 2)[0].clone()
     let lines = head.lines()
     let cursor = lines.contains("  cursor-sessions:")
@@ -105,7 +110,7 @@ priv fn cli(args: [str], mut action: common.Run) -> u8 needs { std.sys.Process, 
     let now = std.sys.Clock.wall().ns.to_f64() / 1000000000.0
     let cfg = Config { db, out, dry, quiet, days, cutoff: now - days.to_f64() * 86400.0 }
     common.step(mut action, if dry { "dry_run" } else { "export" }, .Some(cfg.out.clone()))
-    run(cfg, sources.view_of(), now)?
+    run(cfg, sources.view_of(), now, mut action)?
 }
 
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -122,7 +127,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys
         let outcome = if code == 0 { "ok" } else if code == 1 { "failed" } else { "refused" }
         let row = Action {
             ts: "${common.format_utc_secs(std.sys.Clock.wall().ns / 1000000000)}Z",
-            action_id: action.action_id.clone(), action: "qmd-export", engine: "native",
+            inputs: action.inputs.clone(), action_id: action.action_id.clone(), action: "qmd-export", engine: "native",
             operation: action.operation.clone(), path: action.path.clone(), exit: code.to_u64(), outcome,
             duration_s: common.format_duration_s_3(action.timer.elapsed_ms()),
         }
@@ -135,6 +140,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys
 priv struct Action {
     pub ts: str,
     pub action_id: str,
+    pub inputs: Vec<str>,
     pub action: str,
     pub engine: str,
     pub operation: str,

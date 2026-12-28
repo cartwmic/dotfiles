@@ -81,6 +81,8 @@ class ExportParity(unittest.TestCase):
         db = sqlite3.connect(f.t3db)
         self.addCleanup(db.close)
         self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("UPDATE orchestration_v2_projection_threads SET title='Only in WAL'")
         db.execute("CREATE INDEX lookup ON orchestration_v2_projection_messages(thread_id) WHERE role='user'")
         db.commit()
         for path in f.t3db.parent.glob("statev2.sqlite*"):
@@ -95,6 +97,7 @@ class ExportParity(unittest.TestCase):
                 state = json.loads(files.pop(".qmd-export-state.json"))
                 self.assertGreater(state["t3_digests"].pop("full"), 0)
                 self.assertEqual(state["t3_digests"]["sequence"], 1)
+                self.assertIn(b"Only in WAL", files["claude-sessions/2026-10-20/cc1.md"])
                 self.assertIn(b"## ownerturn", files["claude-sessions/2026-10-20/cc1.md"])
                 results.append((files, state, result.stdout, result.stderr))
             if binary:
@@ -116,11 +119,15 @@ class ExportParity(unittest.TestCase):
             other.write_bytes(b"mine")
             note = dest.with_suffix(".txt")
             note.write_bytes(b"also mine")
+            extra = dest.with_name("not-generated.md")
+            extra.write_bytes(b"unclaimed")
             dest.unlink()
             dest.symlink_to(other)
             os.utime(other, (1, 1))
             replaced = self.call(binary, *args)
             self.assertFalse(dest.is_symlink())
+            self.assertFalse(extra.exists())
+            self.assertIn(b"1 pruned", replaced.stdout)
             self.assertIn(b"hello world", dest.read_bytes())
             source.unlink()
             removed = self.call(binary, *args)
@@ -128,6 +135,7 @@ class ExportParity(unittest.TestCase):
             self.assertEqual((other.read_bytes(), note.read_bytes()), (b"mine", b"also mine"))
             self.assertEqual((replaced.returncode, removed.returncode), (0, 0))
             self.assertIn(b"1 pruned", removed.stdout)
+            print("native" if binary else "python", "removed unclaimed not-generated.md and deleted source page, preserved notes.md and sibling .txt, replaced symlink without touching target")
             results.append((replaced.stdout, removed.stdout, self.snapshot()))
             f.out.rename(f.root / f"done-{binary}")
         self.assertEqual(*results)
@@ -150,6 +158,8 @@ class ExportParity(unittest.TestCase):
         rows = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual([(r["engine"], r["exit"]) for r in rows], [("native", 0), ("native", 1)])
         self.assertEqual(rows[-1]["outcome"], "failed")
+        self.assertEqual(rows[-1]["operation"], "export sessions")
+        self.assertIn("first.md", rows[-1]["path"])
         self.assertNotEqual(rows[0]["action_id"], rows[1]["action_id"])
 
     def test_alternating_isolated_exports(self):
@@ -174,6 +184,46 @@ class ExportParity(unittest.TestCase):
             print(path.name, "native" if binary else "python", path.stat().st_size, "bytes",
                   "ms", times, "median", statistics.median(times), "range", min(times), max(times))
 
+    def test_private_requests_and_link_refusal(self):
+        f = self.f
+        store = f.root / ".t3"
+        f.t3db = store / "userdata/statev2.sqlite"
+        f.put(f.qmd_cfg / "index.yml", "collections:\n  requests:\n")
+        f.put(store / "workflows/decision.ts", 'const MAIN_THREAD_ID = "main";')
+        t3_store.add(store, "projection_projects", project_id="p", title="sample")
+        t3_store.add(store, "orchestration_v2_projection_threads", thread_id="main", project_id="p",
+                     title="Main", updated_at="now", payload_json="{}")
+        t3_store.add(store, "orchestration_v2_projection_provider_threads", thread_id="main",
+                     driver="codex", payload_json="{}")
+        t3_store.add(store, "orchestration_v2_projection_runs", thread_id="main", run_id="turn", status="completed")
+        for role, text in (("user", "Find [quote](t3-citation://x?text=hidden&comment=the+guide)"),
+                           ("assistant", "See [docs](https://example.org)")):
+            t3_store.add(store, "orchestration_v2_projection_messages", message_id=role,
+                         created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                         payload_json=json.dumps(dict(createdBy="user", creationSource="web", text=text)),
+                         role=role, thread_id="main", run_id="turn", streaming=0)
+        t3_store.message_run_index(store)
+        results = []
+        for binary in (False, True):
+            ok = self.call(binary)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            folder = f.out / "requests"
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            body = (folder / "user.md").read_bytes()
+            self.assertIn(b"# Find the guide", body)
+            self.assertNotIn(b"hidden", body)
+            self.assertIn(b"See docs", body)
+            saved = f.root / f"saved-{binary}"
+            folder.rename(saved)
+            folder.symlink_to(saved)
+            bad = self.call(binary)
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn(b"refusing linked request directory", bad.stderr)
+            self.assertEqual((saved / "user.md").read_bytes(), body)
+            results.append((ok.stdout, ok.stderr, body, bad.stdout, bad.stderr))
+            f.out.rename(f.root / f"previous-{binary}")
+        self.assertEqual(*results)
+
     def test_options(self):
         for args, code in [(("--help",), 0), (("-h",), 0), (("--days", "0"), 2),
                            (("--days=1", "-q", "--dry-run"), 0), (("--invalid",), 2)]:
@@ -182,6 +232,10 @@ class ExportParity(unittest.TestCase):
                 new = self.call(True, *args)
                 self.assertEqual((ref.returncode, new.returncode), (code, code))
                 self.assertEqual(ref.stdout, new.stdout)
+                if code:
+                    for run in (ref, new):
+                        self.assertIn(b"qmd-export:", run.stderr)
+                        self.assertIn(args[0].encode(), run.stderr)
                 self.assertFalse(self.f.out.exists())
 
     def test_config_controls_implicit_roots_and_codex_matching(self):
