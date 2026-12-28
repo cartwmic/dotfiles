@@ -15,9 +15,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402
 FLEET = ".claude/fleet"
-CHAT_FILES = (".local/bin/homelab-chat-live-check", ".local/share/agent-harness/hooks/homelab_chat_allowlist.py")
+CHAT_FILES = (".local/bin/homelab-chat-live-check", ".local/share/agent-harness/hooks/homelab_chat_allowlist.py", ".claude/fleet/seat-homelab-chat.json")
 WORK_FILES = {"mcp.json", "mcp-computer.json", "mcp-homelab-chat.json", "mcp-scout.json", "worker/CLAUDE.md",
-              *("seat-%s.json" % seat for seat in ("builder", "computer", "coordinator", "homelab-chat", "lead", "planner", "reviewer", "scout"))}
+              *("seat-%s.json" % seat for seat in ("builder", "computer", "coordinator", "lead", "planner", "reviewer", "scout"))}
 THEIRS = "my-own.json"   # a file no apply of ours ever wrote
 WORK = {"profile": "axon-work-computer", "workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
         "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
@@ -54,7 +54,7 @@ class RetiredClaudeFilesTest(unittest.TestCase):
     def test_a_personal_machine_loses_every_file_we_installed_and_keeps_a_file_of_its_owner(self):
         for os_name, container in (("linux", False), ("linux", True), ("darwin", False)):
             with self.subTest(os=os_name, container=container):
-                self.put(*("%s/%s" % (FLEET, name) for name in (*WORK_FILES, "judge.json", THEIRS)))
+                self.put(*("%s/%s" % (FLEET, name) for name in (*WORK_FILES, "seat-homelab-chat.json", "judge.json", THEIRS)))
                 self.apply({"profile": "personal", "container": {"enabled": container}}, os_name, "--include=remove")
                 self.assertEqual(self.files(), {THEIRS: ("old %s/%s" % (FLEET, THEIRS)).encode()})
 
@@ -68,7 +68,9 @@ class RetiredClaudeFilesTest(unittest.TestCase):
                 self.put(*CHAT_FILES)
                 self.apply(WORK, os_name, "--include=remove")
                 self.apply(WORK, os_name, "--exclude=scripts,externals", str(self.home / FLEET), *(str((self.home / name).parent) for name in CHAT_FILES))
-                self.assertEqual(self.files(), before)
+                expected = dict(before)
+                expected["seat-homelab-chat.json"] = b"old .claude/fleet/seat-homelab-chat.json"
+                self.assertEqual(self.files(), expected)
                 for name in CHAT_FILES:
                     self.assertEqual((self.home / name).read_text(), "old " + name)
                 shutil.rmtree(self.home)

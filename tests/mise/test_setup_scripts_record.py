@@ -141,9 +141,11 @@ class SetupScriptsRecordTest(unittest.TestCase):
         for name in [MISE_SCRIPT, *MISE_FILES]:
             (self.src / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(REPO / name, self.src / name)
+        self.script("run_onchange_after_20_x.sh.tmpl", "#!/bin/sh\necho other-script\n")
         self.stand_in("mise", "#!/bin/sh\ncase \"$1\" in --version) echo '2026.12.0 linux-x64 (2026-12-01)' ;; esac\n")
-        code, _, stderr = self.apply(setting=False, profile="axon-work-computer")
+        code, stdout, stderr = self.apply(setting=True, profile="axon-work-computer")
         self.assertEqual(code, 0, stderr)
+        self.assertIn("other-script", stdout)
         self.assertEqual(self.records(), [])
 
 

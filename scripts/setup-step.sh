@@ -104,8 +104,11 @@ case "$mode" in
     ;;
   --script)
     name="$(basename "$1" | sed 's/^[0-9]*\.//')" # chezmoi runs a copy named <number>.<script>
-    if [ "$name" = 10_mise_bootstrap.sh ]; then
-      "$@" || status=$? # it records its own steps
+    cfg="${CHEZMOI_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/chezmoi/chezmoi.yaml}"
+    prof=""
+    [ ! -r "$cfg" ] || prof="$(awk '/^[[:space:]]*profile[[:space:]]*:/ { sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); gsub(/^["'\'']|["'\'']$/, ""); print; exit }' "$cfg" 2>/dev/null)"
+    if [ "$name" = 10_mise_bootstrap.sh ] || { [ -n "$prof" ] && [ "$prof" != personal ]; }; then
+      "$@" || status=$? # 10_mise_bootstrap records its own steps; non-personal profiles do not write steps.jsonl
     else
       ls "${CHEZMOI_SOURCE_DIR:-.}"/run_on*_"$name"* >/dev/null 2>&1 || only_failures=yes
       run_recorded "$name" "$@"

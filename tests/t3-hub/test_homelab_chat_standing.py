@@ -1,7 +1,7 @@
 """Standing check on the homelab chat (ledger ask #1233, guard G5): it can only do what the golden list says, and CI fails when that stops being true.
 
 The tool limit is Michael's requirement (ask #1228; tool set decision #3441). Everything here goes through the real files: the seat settings file rendered from its
-chezmoi template (`dot_claude/fleet/seat-homelab-chat.json.tmpl`, which only the work computer still gets) and the hook command that file names. On a personal machine
+chezmoi template (`dot_claude/fleet/seat-homelab-chat.json.tmpl`, retired on all profiles) and the hook command that file names. On a personal machine
 hooks/caller_limits.py puts the same script in front of every tool call of the homelab chat's threads (tests/caller-limits). Nothing is a hand copy of the template output.
 
   1. the denial set (kubectl delete, git push, board add, `queue; rm -rf ~`, Edit, Write, delegate_task, schedule_task, t3_thread_send, an approval of the chat's own reminder) is refused by that command

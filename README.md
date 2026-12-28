@@ -100,8 +100,10 @@ if [ "$(uname -s)" = Linux ]; then
   fi
 fi
 mkdir -p "$(dirname "$config")"
-# Runs each set-up script through scripts/setup-step.sh: one that fails leaves its name and last lines in ~/.local/state/mise-bootstrap/steps.jsonl.
-cat > "$config" <<'EOF'
+: > "$config"
+if [ "$profile" = "personal" ]; then
+# Runs each set-up script through scripts/setup-step.sh on personal machines: one that fails leaves its name and last lines in ~/.local/state/mise-bootstrap/steps.jsonl.
+cat >> "$config" <<'EOF'
 interpreters:
   sh:
     command: sh
@@ -110,6 +112,7 @@ interpreters:
       - 's="$CHEZMOI_SOURCE_DIR/scripts/setup-step.sh"; [ ! -r "$s" ] || exec sh "$s" --script "$@"; exec "$@"'
       - sh
 EOF
+fi
 printf 'data:\n  profile: "%s"\n' "$profile" >> "$config"
 sh -c "$(curl -fsLS get.chezmoi.io)" -- -b "$HOME/.local/bin" init cartwmic
 )

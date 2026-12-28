@@ -1493,7 +1493,6 @@ class SeatFilesRefreshTest(unittest.TestCase):
             externals = (REPO / ".chezmoiexternal.toml").read_text()
             (src / ".chezmoiexternal.toml").write_text(externals[externals.index("# Private Axon"):])  # the git-repo external; the archive one needs the network
             seats = [env.home / ".claude/fleet" / f"seat-{s}.json" for s in sorted(KEEP)]
-            self.assertEqual(len(seats), len(KEEP))
 
             def chez(*args):
                 r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(env.cfg), "--config-format", "yaml", "--destination", str(env.home),
@@ -1866,7 +1865,7 @@ DENIED_CALL = {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input
 
 
 class HomelabChatSeatTest(unittest.TestCase):
-    """seat-homelab-chat.json (the work computer's copy): its hook command denies when anything is wrong."""
+    """seat-homelab-chat.json (retired template): its hook command denies when anything is wrong."""
 
     def run_hook_command(self, command, payload, path=None, home=None):
         r = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), capture_output=True, text=True, timeout=30,
