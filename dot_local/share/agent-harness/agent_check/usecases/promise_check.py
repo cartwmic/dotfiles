@@ -78,10 +78,11 @@ def board_choice_hash(key: str, evidence: TurnEvidencePort, state: PendingPromis
     result = evidence.lookup_open_references([ref])
     if result.had_error:
         cached = state.cached_board_open(key)
-        if cached is not False:
-            return BOARD_CACHED if cached else BOARD_UNVERIFIED
+        if cached is False:
+            raise ValueError("The board is slow or unavailable. The local copy shows this item is closed.")
+        return BOARD_CACHED if cached else BOARD_UNVERIFIED
     if not result.open_refs:
-        raise ValueError("Cannot verify this open board item. Check the key and try again.")
+        raise ValueError("This board item is missing or closed. Choose an open item.")
     return record_keys(_format_backings([], result.open_refs))[0]
 
 

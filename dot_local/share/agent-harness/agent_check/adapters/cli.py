@@ -264,6 +264,10 @@ def main(
                               confidence=None, duration_ms=int((clock() - started) * 1000), session=session,
                               invocation_id=args.request,
                               detail=board_hash if board_hash in (BOARD_CACHED, BOARD_UNVERIFIED) else f"record={args.choice}")
+            if board_hash == BOARD_CACHED:
+                print("The board is slow or unavailable. The local copy shows this item is open.")
+            elif board_hash == BOARD_UNVERIFIED:
+                print("The board is slow or unavailable. The local copy could not verify this item.")
             print("Choice saved. Finish your reply.")
             return 0
 

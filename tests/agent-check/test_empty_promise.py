@@ -1163,6 +1163,8 @@ echo '{"group":"started","title":"Do not batch alerts"}'
                 item = {"state_name": status, "fetched_at": time.time() - age}
                 (self.state_dir / "plane-context-cache.json").write_text(json.dumps({"items": {"PROJ-101": item}}))
                 saved = self._run_cli("confirm", request, "PROJ-101", env_extra=outage)
+                self.assertIn("the board is slow", (saved.stdout + saved.stderr).lower())
+                self.assertNotIn("Check the key", saved.stderr)
                 if expected is None:
                     self.assertEqual(saved.returncode, 2)
                     continue
