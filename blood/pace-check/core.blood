@@ -397,6 +397,11 @@ pub fn decide_turn(
         return TurnDecision.PassUnranked
     }
     let .Some(p) = pace else { return TurnDecision.Pass }
+    if !p.over_pace { return TurnDecision.Pass }
+    if entry.top {
+        if !state.has_lower_active { return TurnDecision.PassTopOnlyAlert }
+        return TurnDecision.Pass
+    }
     let room = best_room_plan(all_paces, plan)
     if state.currently_held {
         return TurnDecision.Hold {
@@ -404,16 +409,34 @@ pub fn decide_turn(
             room_plan: room,
         }
     }
-    if !p.over_pace { return TurnDecision.Pass }
-    if entry.top {
-        if !state.has_lower_active { return TurnDecision.PassTopOnlyAlert }
-        return TurnDecision.Pass
-    }
     if state.has_lower_active { return TurnDecision.Pass }
     TurnDecision.Hold {
         reason: "Held while $plan is over pace; saved and will resume automatically in rank order.",
         room_plan: room,
     }
+}
+
+pub fn active_install_slot_item(landing_text: str) -> str {
+    for line in landing_text.lines() {
+        let t = line.trim()
+        if !t.starts_with("- INSTALL SLOT") { continue }
+        let prev_idx = try { t.find("Previous ")? } catch { std.NotFound { .. } => t.len() }
+        let cur = t[0u64..prev_idx]
+        let hb = try { cur.find("held by ")? } catch { std.NotFound { .. } => return "" }
+        let rest = cur[hb + 8u64..cur.len()].trim()
+        let end: u64 = 0
+        while end < rest.len() {
+            let b = rest.byte(end)
+            let ok = (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+            if !ok { break }
+            end += 1u64
+        }
+        if end > 0u64 && rest[0u64..end].contains("-") {
+            return rest[0u64..end].clone()
+        }
+        return ""
+    }
+    ""
 }
 
 pub fn extract_board_item(prompt: str) -> str {
@@ -469,13 +492,18 @@ pub fn pick_next_release(
             to_release.push(best_thread)
         }
     }
-    // Any held chat whose plan is empty, renamed, or unknown is never held and goes out on the next tick.
+    // Any held chat whose plan is empty/unknown, or that is now top or unranked,
+    // is never held and goes out on the next tick.
     for h in queue.held {
         if !h.pending_nonce.is_empty() { continue }
         let known = for p in paces {
             if p.plan == h.plan { break true }
         } else { false }
-        if !known && !to_release.contains(h.thread) {
+        let exempt_now = match find_rank(ranks, h.thread) {
+            .None => true
+            .Some(e) => e.top
+        }
+        if (!known || exempt_now) && !to_release.contains(h.thread) {
             to_release.push(h.thread.clone())
         }
     }
@@ -504,13 +532,33 @@ pub fn format_resume_message(chat: HeldChat, release_note: Option<str>, nonce: O
     out
 }
 
+pub fn format_carryover_context(chat: HeldChat) -> str {
+    let out = "Pace check: this chat had waiting messages from while it was held (in arrival order). Handle them together with the new message below:\n"
+    let idx: u64 = 1
+    for m in chat.messages {
+        out.push("\n[$idx] From ${m.sender} at ${m.ts}:\n${m.prompt}\n")
+        idx += 1
+    }
+    out
+}
+
+pub fn format_hook_pass_with_context(harness: str, context: str) -> str {
+    if context.is_empty() { return format_hook_output(harness, .None) }
+    let encoded = std.json.encode(context)
+    if harness == "antigravity" {
+        "{\"terminationBehavior\":\"\",\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":$encoded}}]}"
+    } else {
+        "{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":$encoded}}"
+    }
+}
+
 pub fn format_hook_output(harness: str, hold_reason: Option<str>) -> str {
     match hold_reason {
         .None => if harness == "antigravity" { "{}" } else { "" }
         .Some(msg) => {
             let encoded = std.json.encode(msg)
             if harness == "antigravity" {
-                "{\"terminationBehavior\":\"terminate\",\"injectSteps\":[{\"errorMessage\":{\"userMessage\":$encoded}}]}"
+                "{\"terminationBehavior\":\"terminate\",\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"\",\"metadata\":{\"user_markdown\":$encoded}}}]}"
             } else {
                 "{\"decision\":\"block\",\"reason\":$encoded}"
             }

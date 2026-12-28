@@ -208,26 +208,17 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           FROM orchestration_v2_projection_runs WHERE thread_id=? AND requested_at<=?
           AND json_extract(payload_json,'$.startedAt') IS NOT NULL ORDER BY requested_at DESC LIMIT 1`).get(lead, utc);
         const writer = launch?.key ?? (author && pool(String(author.driver), String(author.model))) ?? "";
-        const prior: string[] = [];
-        const excluded = new Set<string>();
-        for (let i = 2; i < args.length; i++) {
-          if (args[i] === "--exclude" && i + 1 < args.length) {
-            excluded.add(args[++i]!);
-          } else {
-            prior.push(args[i]!);
-          }
-        }
-        const eligibleReviewers = excluded.size ? reviewers.filter(m => !excluded.has(m.key)) : reviewers;
-        const unread = prior.filter(key => !excluded.has(key) && seats.reviewers.some(r => r.instanceId === key) && !eligibleReviewers.some(m => m.key === key));
-        const candidate = reviewPlan(eligibleReviewers, rule, writer, { prior, changesPerHour, overPacePlans });
+        const prior = args.slice(2);
+        const unread = prior.filter(key => seats.reviewers.some(r => r.instanceId === key) && !reviewers.some(m => m.key === key));
+        const candidate = reviewPlan(reviewers, rule, writer, { prior, changesPerHour, overPacePlans });
         const plan = unread.length && candidate?.accounts.some(key => !prior.includes(key)) ? null : candidate;
         const claude = weekly.find(a => account(a) === "claudeAgent");
-        const detail = { rule, writer, prior, ...(excluded.size ? { excluded: [...excluded] } : {}),
+        const detail = { rule, writer, prior,
           reading: claude?.resetsAt ? { claude_left: claude.left, claude_at: claude.readingAt, claude_reset: claude.resetsAt } : undefined,
           forecast: launch?.reviews, workflow: request.workflow, repo: request.repo, pr: request.pr, reviewRun: args[1],
           ...(plan ?? { reason: unread.length ? "Wait for a fresh allowance reading for " + unread.join(", ") :
             "Wait for " + (rule === "three" ? "three" : "two") + " funded reviewer families",
-            budgets: reviewBudgets(eligibleReviewers, writer, { changesPerHour, overPacePlans }) }) };
+            budgets: reviewBudgets(reviewers, writer, { changesPerHour, overPacePlans }) }) };
         if (plan) {
           panels[args[1]!] = plan.accounts;
           if (launch) delete launch.reviews;
