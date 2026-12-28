@@ -53,21 +53,24 @@ class PoolRunnerTest(unittest.TestCase):
                 import unittest
 
                 class Setup(unittest.TestCase):
+                    @unittest.expectedFailure
+                    def test_unexpected(self):
+                        pass
+
                     def test_record(self):
                         self.fail("missing setup record")
 
                     def test_script(self):
                         raise RuntimeError("setup stopped")
             """))
-            # One lane guarantees the verbose passing output comes after the failure.
-            commands = f"{DISCOVER} -v\npython3 -c 'print(4096 * \"passed task\")'\n"
+            commands = f"echo runtime-unavailable >&2; exit 7\n{DISCOVER} -k test_unexpected -v\n{DISCOVER} -k test_record -k test_script -v\npython3 -c 'print(4096 * \"passed task\")'\n"
             r = subprocess.run([sys.executable, str(PAR)], input=commands, cwd=d, capture_output=True,
                                text=True, timeout=60, env={"PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin",
                                                          "MISE_TESTS_JOBS": "1"})
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertGreater(r.stdout.count("passed task"), 4000)
         tail = r.stdout[-32000:]
-        for detail in ("FAIL: test_record", "AssertionError: missing setup record",
+        for detail in ("UNEXPECTED SUCCESS: test_unexpected", "\nruntime-unavailable\n", "FAIL: test_record", "AssertionError: missing setup record",
                        "ERROR: test_script", "RuntimeError: setup stopped"):
             self.assertIn(detail, tail, detail)
 

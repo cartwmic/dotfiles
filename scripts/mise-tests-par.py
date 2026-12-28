@@ -78,11 +78,10 @@ def main():
                 print(out, end="" if out.endswith("\n") else "\n")
                 print("::endgroup::", flush=True)
                 rows.append((secs, rc, cmd, cpu))
-                # Later passing suites can push an early traceback out of the visible log tail.
                 if rc:
-                    report = re.search(r"^(?:FAIL|ERROR): ", out, re.M)
-                    if report:
-                        failures.append((cmd, out[report.start():]))
+                    report = re.search(r"^(?:FAIL|ERROR|UNEXPECTED SUCCESS): ", out, re.M)
+                    detail = out[report.start():] if report else out
+                    failures.append((cmd, detail or f"Exited {rc} without output"))
         total = sum(r[3] or 0 for r in rows)
         print("--- %d commands, %d at a time, %.0f s wall, %.0f cpu-s" % (len(cmds), jobs, time.time() - t0, total))
         for secs, rc, cmd, cpu in sorted(rows, reverse=True):
