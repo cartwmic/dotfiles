@@ -194,6 +194,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     turns,
     at,
     rate,
+    measuredRate: a.perHour ?? a.range?.perHour ?? 0,
     get recent() {
       return recentRate();
     },
@@ -248,7 +249,7 @@ export function choose(accounts: Forecast[], kind: Kind, plans?: Map<Forecast, R
       if (!quote) return [];
       const plan = plans?.get(a);
       if (plan === null) return [];
-      const spare = Math.min(a.room(quote.cost), plan?.spare ?? Infinity);
+      const spare = Math.min(a.room(quote.cost), a.reviewBudget(quote.cost).spare, plan?.spare ?? Infinity);
       return spare >= 0 ? [{ key: a.key, quote, spare }] : [];
     })
     .sort((a, b) => b.spare - a.spare)[0];
@@ -317,7 +318,9 @@ export function reviewBudgets(meters: Forecast[], writer: string, options: Revie
     const charge = cost + (writer === key ? leadCost ?? 0 : 0);
     const budget = meter.reviewBudget(charge);
     const demand = (options.changesPerHour ?? 0) * cost;
-    return [{ key, cost, ...budget, demand, fits: budget.spare >= 0, sustainable: budget.margin >= demand }];
+    const recent = meter.measuredRate;
+    const required = Math.max(recent, budget.standing + demand);
+    return [{ key, cost, ...budget, recent, demand, required, fits: budget.spare >= 0, sustainable: budget.margin + budget.standing >= required }];
   });
 }
 
