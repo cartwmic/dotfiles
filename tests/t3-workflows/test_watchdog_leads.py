@@ -66,7 +66,69 @@ same(unclaimedRequests(chain, [], [], T0), [], 'a dated wait at the end of a cha
 same(unclaimedRequests(chain.slice(0,2), [], [], T0), ['A','B'], 'finished job releases its dependants');
 same(unclaimedRequests([...chain.slice(0,2),linked('C','A')], [], [], T0), ['A','B','C'], 'circular wait');
 same(unclaimedRequests([linked('A','card open')], [], [{kind:'card',runId:'open'}], T0), [], 'named card');
+const reasons = {};
+unclaimedRequests([linked('AGENT-7','card open'),row('AGENT-8')], [{thread_id:'running',title:'AGENT-8'}],
+  [{kind:'card',runId:'open',item:'AGENT-7'}], T0, reasons);
+same(reasons, {'AGENT-7':'open card: open','AGENT-8':'lead title: running'}, 'specific coverage sources');
 same(unclaimedRequests([linked('A','card open')], [], [], T0), ['A'], 'answered card');
+""")
+
+    def test_board_assignment_covers_a_prefaced_lead_and_reminds_it_until_settled(self):
+        scenario("prefaced-lead", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const board = [
+  {key:'AGENT-41',lead:'assigned',handoff:'Given to: assigned'},
+  {key:'AGENT-42',lead:'assigned',handoff:'Waits for: delivery, until '+at(30)},
+  {key:'AGENT-43',handoff:'Waits for: delivery, until AGENT-42'}
+].map(row=>({...row, request:true, created_at:at(-100), updated_at:at(0)}));
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+const turns = ['Please pick this up.\n'+LEAD];
+chats = {assigned: lead({turns}), unrelated: lead({turns})};
+same(await who(0), [], 'open assignment without a seat prefix');
+same(await who(60), ['assigned'], 'one reminder, no abandonment');
+const log = wdRows().filter(r=>r.action==='watchdog-requests').at(-1);
+same(log.covered['AGENT-41'], 'Given to: assigned', 'assignment source');
+same(log.covered['AGENT-43'], board[2].handoff, 'wait source');
+chats.assigned.payload = {settledAt: at(61)};
+const sent = await look(120);
+same(sent.map(([id,text])=>[id,text.match(/AGENT-\d+/g)]), [['coord-thread',['AGENT-41','AGENT-42','AGENT-43']]], 'settled lead no longer covers the chain');
+""")
+
+    def test_assignments_to_main_and_coordinator_do_not_count_as_leads(self):
+        scenario("assigned-nonleads", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const main = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts').MAIN_THREAD_ID;
+const board = [
+  {key:'AGENT-41',lead:main,handoff:'Given to: '+main},
+  {key:'AGENT-42',lead:'coord-thread',handoff:'Waits for: delivery, until '+at(30)}
+].map(row=>({...row, request:true, created_at:at(-100), updated_at:at(0)}));
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+chats = {[main]: {turns:['Hello'],payload:{pinnedAt:at(-20)}}, 'coord-thread': {turns:['Seat: Coordinator']}};
+const notices = async m => (await look(m)).map(([id,text])=>[id,text.match(/AGENT-\d+/g)]);
+same(await notices(0), [['coord-thread',['AGENT-41']]], 'only the dated wait covers work');
+same(await notices(60), [['coord-thread',['AGENT-42']]], 'wait expired, no lead reminder');
+""")
+
+    def test_pinned_lead_covers_work_only_while_active(self):
+        scenario("pinned-active", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const board = [
+  {key:'AGENT-41',lead:'assigned',handoff:'Given to: assigned'},
+  {key:'AGENT-42',handoff:'Waits for: delivery, until AGENT-41'},
+  {key:'AGENT-43',handoff:''}
+].map(row=>({...row, request:true, created_at:at(-100), updated_at:at(0)}));
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+const payload = {pinnedAt:at(-1)};
+chats = {assigned: lead({turns:[['You lead this job.', 'running']],payload}),
+         'AGENT-43': lead({turns:[[LEAD,'running']],payload})};
+same(await who(0), [], 'running pinned leads cover assignment, dependent and title');
+chats.assigned.turns = ['You lead this job.'];
+chats['AGENT-43'].turns = [LEAD];
+same((await look(60)).map(([id,text])=>[id,text.match(/AGENT-\d+/g)]),
+     [['coord-thread',['AGENT-41','AGENT-42','AGENT-43']]], 'idle pinned leads get no reminders and cover nothing');
 """)
 
     def test_unclaimed_backlog_returns_after_a_lead_settles(self):
@@ -74,7 +136,7 @@ same(unclaimedRequests([linked('A','card open')], [], [], T0), ['A'], 'answered 
 await begin();
 process.env.STEWARD_HOSTNAME = 'omarchy';
 const board = ['Backlog','In Progress','Todo'].map((state,i) => ({
-  key: 'AGENT-' + (41+i), state, request:true, handoff: i===2 ? 'Given to: assigned' : '', created_at:at(-100-i), updated_at:at(0)
+  key: 'AGENT-' + (41+i), state, request:true, lead: i===2 ? 'assigned' : '', handoff: i===2 ? 'Given to: assigned' : '', created_at:at(-100-i), updated_at:at(0)
 }));
 standIn('plane-item', `test "$*" = "list AGENT --handoffs" || exit 1
 echo '${JSON.stringify(board)}'`);
@@ -303,6 +365,10 @@ same([await who(125), leadRows().length], [[], 2], 'and that was all');
 await begin();
 chats = {one: lead({payload: {settledAt: at(5)}}), open: lead()};
 same(await who(300), ['open'], 'only the open one');
+process.env.STEWARD_WATCHDOG_REQUESTS = '0';
+chats.open.payload = {settledAt: at(301)};
+same(await who(360), [], 'settled after reminder');
+same(JSON.parse(fs.readFileSync(path.join(opsDir,'watchdog-alerted.json'),'utf8')).leads, {}, 'forget closed leads even when board checks are off');
 """)
 
 
@@ -393,6 +459,20 @@ console.log(JSON.stringify({ok: true}));
 
 
 class Failures(unittest.TestCase):
+    def test_assignment_reminder_survives_a_board_outage(self):
+        scenario("lead-board-outage", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const board = `echo '[{"key":"AGENT-41","lead":"one","handoff":"Given to: one","request":true}]'`;
+standIn('plane-item', board);
+chats = {one: lead({turns:['You lead this job.']})};
+same(await who(60), ['one'], 'assigned lead reminded');
+standIn('plane-item', 'exit 1');
+same(await who(70), ['coord-thread'], 'board failure');
+standIn('plane-item', board);
+same(await who(110), ['coord-thread'], 'escalate the original stop instead of repeating the reminder');
+""")
+
     def test_unclaimed_notice_survives_failed_send_and_board_outage(self):
         scenario("unclaimed-retry", r"""
 await begin();
