@@ -1,6 +1,6 @@
 ---
 name: correcting-repeated-mistakes
-description: Use to retro your own failure, miss or bug, whether a code change or a process went wrong, when one serious failure or incident needs a retro, when the same correction or review finding comes up a second time, when a finding is labelled repeat or follow-on, or when a rule is already written down and agents still break it. Traces the failure to a mechanism you can change, names its class, climbs to the larger pattern, generalizes a stack-wide rule for a brand-new repo, proposes both a local fix across the enforcement pyramid (paired with a paved road) and the stack-wide rule, runs a dual-answer blind pass, proves the new check fails on the real failure, and records what now enforces it. Not for a trivial one-off bug; fix that and move on.
+description: Use to retro your own failure, miss or bug, whether a code change or a process went wrong, when one serious failure or incident needs a retro, when the same correction or review finding comes up a second time, when a finding is labelled repeat or follow-on, or when a rule is already written down and agents still break it. Traces the failure to a mechanism you can change, names its class, climbs to the larger pattern, generalizes a stack-wide rule for a brand-new repo, proposes both a local fix across the enforcement pyramid (paired with a paved road) and the stack-wide rule, runs a dual-answer blind pass, proves the fix on the real failure, and records what now enforces it. Not for a trivial one-off bug; fix that and move on.
 ---
 
 # Correcting repeated mistakes
@@ -51,7 +51,7 @@ Mandatory for every pattern before Step 3. Ask what rule would prevent this fail
 - Show **how it works in that brand-new repo**. A general rule need not add a second gate (§9).
 - If none applies, explain why the cause is strictly local.
 
-## 3. Compare the tiers and pair the gate with the paved road
+## 3. Compare the tiers and choose the fix
 
 For each pattern, write one fix at each tier of the enforcement pyramid (the canonical instructions' "Enforcement: the inverted pyramid", with the same tier contents), top first. "No fix at this tier" is allowed, with the reason.
 
@@ -86,9 +86,11 @@ If your session cannot start subagents, do the pass yourself as a separate writt
 
 ## 5. Prove it
 
+If the fix removed the step or made the right way the normal one, repeat what led to the past failure and show that it now ends right. No refusal is needed.
+
 For each new check, show it fails on the real past failure and passes now: rerun the old commit, or a copy of the bad code. Run it the way the repo's gate runs it (CI, kgate or whatever the repo uses). A check you only saw pass is not proven.
 
-Capture the actual refusal on the old mistake, even when the paved road removes its cause. Follow the printed instruction and show the gate accepts the result. For a pure ban, show the refusal and its message.
+Capture the check's actual refusal on the old mistake. Follow the printed instruction and show the gate accepts the result. For a pure ban, show the refusal and its message.
 
 ## 6. Keep the record
 
