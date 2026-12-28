@@ -1,0 +1,256 @@
+namespace pacecheck
+
+test "owner card answer detection covers Main and T3 clients" {
+    assert is_owner_card_answer("Decision answered: yes\n(answered by Main)")
+    assert is_owner_card_answer("Choice A\n(answered by T3 Code client)")
+    assert is_owner_card_answer("Proceed\n(answered by Chrome on Linux)")
+    assert !is_owner_card_answer("From the coordinator: please continue")
+    assert !is_owner_card_answer("")
+}
+
+test "never held covers Main Coordinator Homelab workflows subagents and card answers" {
+    let main_id = "main-thread-1"
+    let coord = "mcp:coord-1"
+    assert is_never_held(ExemptionContext { thread_id: main_id.clone(), title: "Main", main_id: main_id.clone(), coord_id: coord.clone(), is_scheduled: false, prompt: "hello" })
+    assert is_never_held(ExemptionContext { thread_id: coord.clone(), title: "Coordinator", main_id: main_id.clone(), coord_id: coord.clone(), is_scheduled: false, prompt: "hello" })
+    assert is_never_held(ExemptionContext { thread_id: "t-1", title: "Homelab Lead: dns", main_id: main_id.clone(), coord_id: coord.clone(), is_scheduled: false, prompt: "hello" })
+    assert is_never_held(ExemptionContext { thread_id: "workflow:review:123", title: "Review", main_id: main_id.clone(), coord_id: coord.clone(), is_scheduled: false, prompt: "hello" })
+    assert is_never_held(ExemptionContext { thread_id: "thread:subagent:abc", title: "Helper", main_id: main_id.clone(), coord_id: coord.clone(), is_scheduled: false, prompt: "hello" })
+    assert is_never_held(ExemptionContext { thread_id: "t-2", title: "Steward", main_id: main_id.clone(), coord_id: coord.clone(), is_scheduled: true, prompt: "hello" })
+    assert is_never_held(ExemptionContext { thread_id: "t-3", title: "Regular Lead", main_id: main_id.clone(), coord_id: coord.clone(), is_scheduled: false, prompt: "Approved\n(answered by Main)" })
+    assert !is_never_held(ExemptionContext { thread_id: "t-3", title: "Regular Lead", main_id: main_id, coord_id: coord, is_scheduled: false, prompt: "Continue building" })
+}
+
+test "short window pace detects over pace and self corrects after reset" {
+    let base: i64 = 1_800_000_000_000
+    let reset1 = base + 48 * HOUR_MS
+    let samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: base - 4 * HOUR_MS, account: "acc1", used_pct: 40.0, resets_at_ms: reset1 },
+        AllowanceSample { at_ms: base, account: "acc1", used_pct: 48.0, resets_at_ms: reset1 },
+    ]
+    let turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "t1", plan: "codex", start_ms: base - 4 * HOUR_MS, end_ms: base, running: false },
+        TurnSpan { thread: "t2", plan: "codex", start_ms: base - 2 * HOUR_MS, end_ms: base, running: true },
+    ]
+    let .Some(p) = compute_plan_pace("codex", samples.view_of(), .None, turns.view_of(), base) else {
+        assert false
+        return
+    }
+    assert p.over_pace
+    assert p.short_agent_h_per_h > p.allowed_agent_h_per_h
+
+    let reset2 = base + 168 * HOUR_MS
+    let after_reset: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: base - 6 * HOUR_MS, account: "acc1", used_pct: 40.0, resets_at_ms: reset1 },
+        AllowanceSample { at_ms: base - 1 * HOUR_MS, account: "acc1", used_pct: 48.0, resets_at_ms: reset1 },
+        AllowanceSample { at_ms: base, account: "acc1", used_pct: 0.0, resets_at_ms: reset2 },
+    ]
+    let light_turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "t1", plan: "codex", start_ms: base - 6 * HOUR_MS, end_ms: base - 9_000_000, running: false },
+        TurnSpan { thread: "t2", plan: "codex", start_ms: base - 10 * 60_000, end_ms: base, running: false },
+    ]
+    let .Some(p2) = compute_plan_pace("codex", after_reset.view_of(), .None, light_turns.view_of(), base) else {
+        assert false
+        return
+    }
+    assert !p2.over_pace
+    assert p2.left_pct > 99.0
+}
+
+test "refilled plan after quiet stretch reports under pace so held chats release" {
+    let base: i64 = 1_800_000_000_000
+    let reset1 = base - HOUR_MS
+    let reset2 = base + 168 * HOUR_MS
+    let samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: base - 2 * HOUR_MS, account: "acc1", used_pct: 100.0, resets_at_ms: reset1 },
+        AllowanceSample { at_ms: base, account: "acc1", used_pct: 0.0, resets_at_ms: reset2 },
+    ]
+    let turns: Vec<TurnSpan> = []
+    let .Some(p) = compute_plan_pace("codex", samples.view_of(), .None, turns.view_of(), base) else {
+        assert false
+        return
+    }
+    assert !p.over_pace
+    assert p.left_pct > 99.0
+}
+
+test "last hour before reset uses real remaining time without a 1-hour floor" {
+    let base: i64 = 1_800_000_000_000
+    let reset_in_30m = base + 1_800_000
+    let samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: base - 2 * HOUR_MS, account: "acc1", used_pct: 92.0, resets_at_ms: reset_in_30m },
+        AllowanceSample { at_ms: base, account: "acc1", used_pct: 98.0, resets_at_ms: reset_in_30m },
+    ]
+    // 6 pts in 2h = 3 pts/agent-h, short rate = 1.0 agent-h/h (3 pts/h).
+    // 2 pts left * 0.90 / 0.5h = 3.6 pts/h >= 3 pts/h -> NOT over pace.
+    let turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "t1", plan: "codex", start_ms: base - 2 * HOUR_MS, end_ms: base, running: false },
+    ]
+    let .Some(p) = compute_plan_pace("codex", samples.view_of(), .None, turns.view_of(), base) else {
+        assert false
+        return
+    }
+    assert p.hours_to_reset < 0.6
+    assert !p.over_pace
+}
+
+test "expected early reset adjusts horizon and cushion" {
+    let base: i64 = 1_800_000_000_000
+    let official_reset = base + 120 * HOUR_MS
+    let early_reset = base + 12 * HOUR_MS
+    let samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: base - 2 * HOUR_MS, account: "acc1", used_pct: 50.0, resets_at_ms: official_reset },
+        AllowanceSample { at_ms: base, account: "acc1", used_pct: 54.0, resets_at_ms: official_reset },
+    ]
+    let turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "t1", plan: "codex", start_ms: base - 2 * HOUR_MS, end_ms: base, running: false },
+    ]
+    let exp = ExpectedReset { resets_at_ms: early_reset, keep: 10.0, since_ms: base - 3 * HOUR_MS }
+    let .Some(p) = compute_plan_pace("codex", samples.view_of(), .Some(exp), turns.view_of(), base) else {
+        assert false
+        return
+    }
+    assert p.hours_to_reset < 13.0
+    assert !p.over_pace
+}
+
+test "decide turn holds lowest ranked first and excludes settled threads from active check" {
+    let now: i64 = 1_800_000_000_000
+    let over = PlanPace {
+        plan: "codex",
+        left_pct: 40.0,
+        hours_to_reset: 40.0,
+        allowed_pts_per_h: 0.9,
+        pts_per_agent_h: 1.5,
+        allowed_agent_h_per_h: 0.6,
+        short_agent_h_per_h: 1.2,
+        rolling_24h_hours: 20.0,
+        rolling_24h_pts: 30.0,
+        over_pace: true,
+    }
+    let room = PlanPace {
+        plan: "antigravity",
+        left_pct: 80.0,
+        hours_to_reset: 40.0,
+        allowed_pts_per_h: 1.8,
+        pts_per_agent_h: 0.8,
+        allowed_agent_h_per_h: 2.25,
+        short_agent_h_per_h: 0.5,
+        rolling_24h_hours: 10.0,
+        rolling_24h_pts: 8.0,
+        over_pace: false,
+    }
+    let all: Vec<PlanPace> = [over.clone(), room]
+    let ranks: Vec<RankEntry> = [
+        RankEntry { thread: "top-1", rank: 1, top: true, since: "2026-12-28T00:00:00Z" },
+        RankEntry { thread: "mid-2", rank: 2, top: false, since: "2026-12-28T00:00:00Z" },
+        RankEntry { thread: "low-3", rank: 3, top: false, since: "2026-12-28T00:00:00Z" },
+    ]
+    let q = HoldQueue {}
+    let settled_turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "low-3", plan: "codex", start_ms: now - 300_000, end_ms: now - 60_000, running: false, thread_active: false },
+    ]
+    assert !has_lower_unheld_active("mid-2", 2, "codex", ranks.view_of(), q, settled_turns.view_of(), now)
+    let active_turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "low-3", plan: "codex", start_ms: now - 300_000, end_ms: now - 60_000, running: false, thread_active: true },
+    ]
+    assert has_lower_unheld_active("mid-2", 2, "codex", ranks.view_of(), q, active_turns.view_of(), now)
+
+    assert decide_turn("unknown", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: false }) is .PassUnranked
+    assert decide_turn("mid-2", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: true }) is .Pass
+    let d_low = decide_turn("low-3", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: false })
+    assert d_low is .Hold { room_plan: .Some(rp), .. } && rp == "antigravity"
+    assert decide_turn("top-1", "codex", .Some(over.clone()), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: true }) is .Pass
+    assert decide_turn("top-1", "codex", .Some(over), all.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: false }) is .PassTopOnlyAlert
+}
+
+test "pick next release never lets lower rank jump ahead of young higher rank" {
+    let now: i64 = 1_800_000_000_000
+    let ok_pace = PlanPace {
+        plan: "codex",
+        left_pct: 70.0,
+        hours_to_reset: 40.0,
+        allowed_pts_per_h: 1.5,
+        pts_per_agent_h: 1.0,
+        allowed_agent_h_per_h: 1.5,
+        short_agent_h_per_h: 0.4,
+        rolling_24h_hours: 10.0,
+        rolling_24h_pts: 10.0,
+        over_pace: false,
+    }
+    let ranks: Vec<RankEntry> = [
+        RankEntry { thread: "r2", rank: 2, top: false, since: "" },
+        RankEntry { thread: "r5", rank: 5, top: false, since: "" },
+    ]
+    // r5 waited 35m, r2 waited only 10m -> must wait for r2, NOT release r5 ahead of r2.
+    let q_young_top = HoldQueue {
+        held: [
+            HeldChat { thread: "r5", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 2_100_000, messages: [] },
+            HeldChat { thread: "r2", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 600_000, messages: [] },
+        ],
+    }
+    let paces: Vec<PlanPace> = [ok_pace.clone()]
+    assert pick_next_release(q_young_top, ranks.view_of(), paces.view_of(), now).is_empty()
+
+    let q_ready = HoldQueue {
+        held: [
+            HeldChat { thread: "r5", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 2_000_000, messages: [] },
+            HeldChat { thread: "r2", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 1_900_000, messages: [] },
+        ],
+    }
+    let paces2: Vec<PlanPace> = [ok_pace.clone()]
+    let rel = pick_next_release(q_ready, ranks.view_of(), paces2.view_of(), now)
+    assert rel.len() == 1u64 && rel[0] == "r2"
+
+    // While a higher-ranked chat has a pending release that has not started yet,
+    // do not release the lower-ranked chat on that plan.
+    let q_pending = HoldQueue {
+        held: [
+            HeldChat { thread: "r2", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 2_000_000, pending_nonce: "1-123", pending_max_seq: 1, pending_sent_ms: now - 10_000, messages: [] },
+            HeldChat { thread: "r5", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 2_000_000, messages: [] },
+        ],
+    }
+    let paces3: Vec<PlanPace> = [ok_pace.clone()]
+    assert pick_next_release(q_pending, ranks.view_of(), paces3.view_of(), now).is_empty()
+
+    // A held chat with an empty or unknown plan is never stranded and goes out on the next tick.
+    let q_unknown_plan = HoldQueue {
+        held: [
+            HeldChat { thread: "orphan", plan: "", harness: "", held_since: "t", held_since_ms: now, messages: [] },
+        ],
+    }
+    let paces4: Vec<PlanPace> = [ok_pace]
+    let rel_orphan = pick_next_release(q_unknown_plan, ranks.view_of(), paces4.view_of(), now)
+    assert rel_orphan.len() == 1u64 && rel_orphan[0] == "orphan"
+    assert extract_board_item("Seat: Lead\nBoard item: AGENT-713 (hard-build)\nDo work") == "AGENT-713"
+}
+
+test "format resume coalesces messages with release nonce for all harnesses including antigravity" {
+    let msgs: Vec<QueuedMessage> = [
+        QueuedMessage { seq: 1, ts: "2026-12-28T01:00:00Z", sender: "Coordinator", prompt: "First order" },
+        QueuedMessage { seq: 2, ts: "2026-12-28T01:10:00Z", sender: "agent", prompt: "Job finished" },
+    ]
+    let claude_chat = HeldChat { thread: "c1", plan: "claudeAgent", harness: "claude", held_since: "2026-12-28T01:00:00Z", held_since_ms: 0, messages: msgs.clone() }
+    let txt = format_resume_message(claude_chat, .Some("Go ahead"), .Some("9-123"))
+    assert txt.starts_with("[pace-check-release:9-123]\n")
+    assert txt.contains("held since 2026-12-28T01:00:00Z")
+    assert txt.contains("[1] From Coordinator at 2026-12-28T01:00:00Z:\nFirst order")
+    assert txt.contains("[2] From agent at 2026-12-28T01:10:00Z:\nJob finished")
+    assert txt.contains("Go ahead")
+
+    let ag_chat = HeldChat { thread: "a1", plan: "antigravity", harness: "antigravity", held_since: "2026-12-28T01:00:00Z", held_since_ms: 0, messages: msgs }
+    let ag_txt = format_resume_message(ag_chat, .None, .Some("10-456"))
+    assert ag_txt.starts_with("[pace-check-release:10-456]\n")
+    assert ag_txt.contains("[1] From Coordinator at 2026-12-28T01:00:00Z:\nFirst order")
+    assert ag_txt.contains("[2] From agent at 2026-12-28T01:10:00Z:\nJob finished")
+}
+
+test "format hook output matches provider schemas" {
+    assert format_hook_output("claude", .None) == ""
+    assert format_hook_output("codex", .None) == ""
+    assert format_hook_output("antigravity", .None) == "{}"
+    let c = format_hook_output("claude", .Some("held"))
+    assert c == "{\"decision\":\"block\",\"reason\":\"held\"}"
+    let a = format_hook_output("antigravity", .Some("held"))
+    assert a == "{\"terminationBehavior\":\"terminate\",\"injectSteps\":[{\"errorMessage\":{\"userMessage\":\"held\"}}]}"
+}

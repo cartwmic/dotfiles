@@ -78,7 +78,7 @@ def start_reason(tool, args):
             continue
         flag = "--start" if seat[1].lower() == "lead" else "--player"
         item = re.search(r"\b[A-Z][A-Z0-9]*-[0-9]+\b", brief)
-        return "Save the brief in a file and run lead-next %s %s BRIEF_FILE. For an immediate request, use the ordinary direct call without the automatic job seat line." % (flag, item[0] if item else "ITEM")
+        return "Save the brief in a file and run lead-next %s %s BRIEF_FILE --rank N (add --top for active owner requests). For an immediate request, use the ordinary direct call without the automatic job seat line." % (flag, item[0] if item else "ITEM")
     return None
 
 

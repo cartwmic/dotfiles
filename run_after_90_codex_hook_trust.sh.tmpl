@@ -14,6 +14,7 @@ STOP_CMD={{ includeTemplate "shquote" (includeTemplate "codex_agent_check_stop_c
 VOUCH_CMD={{ includeTemplate "shquote" (includeTemplate "codex_vouch_command" .) }}
 T3_TEXT_CMD={{ includeTemplate "shquote" (includeTemplate "t3_text_gate_command" (dict "harness" "codex")) }}
 REMIND_CMD={{ includeTemplate "shquote" (includeTemplate "codex_remind_command" .) }}
+PACE_CMD={{ includeTemplate "shquote" (includeTemplate "codex_pace_check_command" .) }}
 {{- end }}
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 script="$HOME/.local/user_scripts/codex_trust_hooks.py"
@@ -41,6 +42,10 @@ if [ -f "$stop_script" ]; then
   fi
   if ! python3 "$stop_script" --command "$REMIND_CMD" --event sessionStart --label "role reminder"; then
     echo "[codex_hook_trust] ERROR: the Codex role reminder hook is not confirmed trusted, so Codex skips it. Next step: read the WARN line above, then run dotfiles-update again; this script runs again and trusts the hook."
+    failed=1
+  fi
+  if ! python3 "$stop_script" --command "$PACE_CMD" --event userPromptSubmit --label "pace check"; then
+    echo "[codex_hook_trust] ERROR: the Codex pace check hook is not confirmed trusted, so Codex skips it. Next step: read the WARN line above, then run dotfiles-update again; this script runs again and trusts the hook."
     failed=1
   fi
 fi
