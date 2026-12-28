@@ -132,8 +132,25 @@ class PureNarrowCoreTest(unittest.TestCase):
         self.assertEqual((plan3["counts"]["cache_hits"], plan3["counts"]["to_check"]), (19, 1))
         self.assertEqual(plan3["to_check"][0]["id"], "F20300501-5")
 
-        plan_next_day = sn.build_narrow_plan(reg[:1], board[:1], [], [], cache1, "2030-05-02T10:00:00.000Z", thread_of=tmap, today="2030-05-02")
-        self.assertEqual(plan_next_day["counts"]["to_check"], 1)
+        plan_next_day_board = sn.build_narrow_plan(reg, board, [], [], cache1, "2030-05-02T10:00:00.000Z", thread_of=tmap, today="2030-05-02")
+        self.assertEqual((plan_next_day_board["counts"]["cache_hits"], plan_next_day_board["counts"]["to_check"]), (20, 0))
+
+        date_only_reg = [make_reg_row("O-DATE", "send the weekly usefulness report tomorrow", "weekly usefulness report", rtype="promise")]
+        plan_date1 = sn.build_narrow_plan(date_only_reg, [], [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O-DATE": "t-main"}, today="2030-05-01")
+        _, cache_date, _, probs_date = sn.merge_narrow_verdicts(
+            plan_date1,
+            [{"id": "O-DATE", "verdict": "GATED", "item": "", "evidence": "Agent promised to report tomorrow."}],
+            [],
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+            today="2030-05-01",
+        )
+        self.assertEqual(probs_date, [])
+        plan_date_same = sn.build_narrow_plan(date_only_reg, [], [], [], cache_date, "2030-05-01T18:00:00.000Z", thread_of={"O-DATE": "t-main"}, today="2030-05-01")
+        self.assertEqual((plan_date_same["counts"]["cache_hits"], plan_date_same["counts"]["to_check"]), (1, 0))
+        plan_date_next = sn.build_narrow_plan(date_only_reg, [], [], [], cache_date, "2030-05-02T10:00:00.000Z", thread_of={"O-DATE": "t-main"}, today="2030-05-02")
+        self.assertEqual(plan_date_next["counts"]["to_check"], 1)
 
     def test_second_matched_board_item_edit_invalidates_cache(self):
         board = [
@@ -197,6 +214,28 @@ class PureNarrowCoreTest(unittest.TestCase):
         }]
         plan_new_task = sn.build_narrow_plan([], contradicting_board, [], [], cache1, "2030-05-01T12:00:00.000Z", place_digests=digests1)
         self.assertEqual(plan_new_task["counts"]["rules_reopened"], 1)
+
+        two_backup_board = [
+            {"key": "TASK-10", "title": "Nightly backup restore check", "state": "In Progress", "group": "started", "text": "Finished when: Ask owner before restoring nightly backup."},
+            {"key": "TASK-11", "title": "Nightly backup retention schedule", "state": "In Progress", "group": "started", "text": "Finished when: Keep 14 nightly backups."},
+        ]
+        plan_two = sn.build_narrow_plan(reg, two_backup_board, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O1": "t-main"})
+        _, cache_two, _, probs_two = sn.merge_narrow_verdicts(
+            plan_two,
+            [{"id": "O1", "verdict": "RULE", "item": "TASK-10", "evidence": "stands as a rule at TASK-10: ask before restoring nightly backup."}],
+            two_backup_board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertEqual(probs_two, [])
+        plan_two_unchanged = sn.build_narrow_plan([], two_backup_board, [], [], cache_two, "2030-05-01T11:00:00.000Z")
+        self.assertEqual(plan_two_unchanged["counts"]["rules_reopened"], 0)
+        plan_two_reextracted = sn.build_narrow_plan(reg, two_backup_board, [], [], cache_two, "2030-05-01T11:00:00.000Z", thread_of={"O1": "t-main"})
+        self.assertEqual((plan_two_reextracted["counts"]["rule_settled"], plan_two_reextracted["counts"]["to_check"]), (1, 0))
+        edited_second = [two_backup_board[0], {**two_backup_board[1], "text": "Finished when: Restore nightly backup automatically after failed update."}]
+        plan_two_edited = sn.build_narrow_plan([], edited_second, [], [], cache_two, "2030-05-01T12:00:00.000Z")
+        self.assertEqual(plan_two_edited["counts"]["rules_reopened"], 1)
 
     def test_owner_example_4_completed_item_never_suppresses_no_evidence_flag(self):
         board = [{"key": "TASK-9", "title": "Old billing check", "state": "Done", "group": "completed", "text": "Finished when: Old check."}]
@@ -389,31 +428,67 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(prep_logs[-1]["rules_reopened"], 1)
         self.assertEqual(merge_logs[-1]["dropped"], 1)
 
-    def test_unchanged_tracked_rows_stay_quiet_without_starting_a_model(self):
-        items = [{"key": "TASK-1", "title": "Export job", "state": "In Progress", "group": "started", "updated_at": "2030-05-01T08:00:00Z", "text": "Finished when: Export job finishes."}]
+    def test_quiet_hours_tracked_board_edits_daily_cache_bypass_and_page_comments(self):
+        items = [
+            {"key": "TASK-1", "title": "Export job", "state": "In Progress", "group": "started", "updated_at": "2030-05-01T08:00:00Z", "text": "Finished when: Export job finishes and alerts owner."},
+            {"key": "TASK-2", "title": "Nightly backup restore check", "state": "In Progress", "group": "started", "updated_at": "2030-05-01T08:00:00Z", "text": "Finished when: Ask before restoring nightly backup."},
+            {"key": "TASK-3", "title": "Nightly backup archive rotation", "state": "In Progress", "group": "started", "updated_at": "2030-05-01T08:00:00Z", "text": "Finished when: Rotate nightly backup archives."},
+        ]
         plane_bin = self.make_fake_plane(items)
-        env = {"STANDING_PLANE_ITEM_BIN": plane_bin}
-        self.add_msg("2030-05-01T09:10:00.000Z", "finish export job", thread="t-main", role="user", by="user", run="r1")
+        page_comments = []
+        broken_pages = {}
+        pages_url = support.page_server(self, {"p1": page_comments}, broken_pages)
+        env = {"STANDING_PLANE_ITEM_BIN": plane_bin, "SHARTIFACTS_URL": pages_url}
+        self.add_msg("2030-05-01T09:10:00.000Z", "finish export job and ask before restoring nightly backup", thread="t-main", role="user", by="user", run="r1")
         out1 = Path(json.loads(stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3001", "--t3-home", str(self.t3), env=env).stdout.strip().splitlines()[-1])["out"])
-        row = make_reg_row("O1", "finish export job", "export job", "2030-05-01T09:10:00Z", "ask", str(out1 / "threads/t-main.json"))
-        (out1 / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n", encoding="utf-8")
+        rows = [
+            make_reg_row("O1", "finish export job", "export job", "2030-05-01T09:10:00Z", "ask", str(out1 / "threads/t-main.json")),
+            make_reg_row("O2", "ask before restoring nightly backup", "ask before restoring nightly backup", "2030-05-01T09:10:00Z", "promise", str(out1 / "threads/t-main.json")),
+        ]
+        (out1 / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "".join("\t".join(r[c] for c in obligations.COLUMNS) + "\n" for r in rows), encoding="utf-8")
         self.assertEqual(stand("prepare", "--out", str(out1), "--project", "TASK", "--t3-home", str(self.t3), env=env).returncode, 0)
-        (out1 / "narrow" / "judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "GATED", "item": "TASK-1", "evidence": "TASK-1 waiting on release."}) + "\n", encoding="utf-8")
+        (out1 / "narrow" / "judged.jsonl").write_text(
+            "\n".join([
+                json.dumps({"id": "O1", "verdict": "GATED", "item": "TASK-1", "evidence": "TASK-1 waiting on release."}),
+                json.dumps({"id": "O2", "verdict": "RULE", "item": "TASK-2", "evidence": "stands as a rule at TASK-2: ask before restoring nightly backup."}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
         self.assertEqual(stand("merge-verdicts", "--out", str(out1), env=env).returncode, 0)
         self.assertEqual(stand("settle", "--out", str(out1), "--now", "2030-05-01T10:00:00Z", env=env).returncode, 0)
 
-        cache_path = STATE / "standing" / "verdict-cache.json"
-        cache_data = json.loads(cache_path.read_text(encoding="utf-8"))
-        for v in cache_data.values():
-            v["verdict"] = "DONE"
-            v["mark"] = sn.content_mark(v["row"]["words"], v["row"]["target"], sn.finish_lines_fingerprint(["TASK-1"], sn.open_board_map(items)), "", "")
-        cache_path.write_text(json.dumps(cache_data), encoding="utf-8")
+        quiet_same = stand("inputs", "--now", "2030-05-01T11:00:00Z", "--run-id", "3002", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(quiet_same.returncode, 0, quiet_same.stderr)
+        self.assertFalse(json.loads(quiet_same.stdout.strip().splitlines()[-1])["wake"])
 
-        quiet_next = stand("inputs", "--now", "2030-05-02T10:00:00Z", "--run-id", "3002", "--t3-home", str(self.t3), env=env)
+        page_comments.append({"author": "you", "created_at": "2030-05-02T09:30:00Z"})
+        wake_page = stand("inputs", "--now", "2030-05-02T10:00:00Z", "--run-id", "3003", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(wake_page.returncode, 0, wake_page.stderr)
+        wp = json.loads(wake_page.stdout.strip().splitlines()[-1])
+        self.assertTrue(wp["wake"])
+        self.assertIn("comments of the owner on pages: 1", wp["text"])
+        self.assertIn("window_end=2030-05-01T10:00:00.000Z", (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines()[0])
+
+        page_comments.clear()
+        broken_pages["p1"] = 500
+        fail_page = stand("inputs", "--now", "2030-05-02T10:00:00Z", "--run-id", "3004", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(fail_page.returncode, 1)
+        self.assertIn("window_end=2030-05-01T10:00:00.000Z", (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines()[0])
+
+        broken_pages.clear()
+        quiet_next = stand("inputs", "--now", "2030-05-02T10:00:00Z", "--run-id", "3005", "--t3-home", str(self.t3), env=env)
         self.assertEqual(quiet_next.returncode, 0, quiet_next.stderr)
         qinfo = json.loads(quiet_next.stdout.strip().splitlines()[-1])
         self.assertFalse(qinfo["wake"])
         self.assertIn("without starting a model", qinfo["text"])
+        self.assertIn("window_end=2030-05-02T10:00:00.000Z", (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines()[0])
+
+        items_edited = [dict(it) for it in items]
+        items_edited[0]["text"] = "Finished when: Export job runs silently without alerting owner."
+        self.board_data.write_text(json.dumps({"items": items_edited}), encoding="utf-8")
+        wake_same_day_edit = stand("inputs", "--now", "2030-05-02T11:00:00Z", "--run-id", "3006", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(wake_same_day_edit.returncode, 0, wake_same_day_edit.stderr)
+        self.assertTrue(json.loads(wake_same_day_edit.stdout.strip().splitlines()[-1])["wake"])
 
     def test_work_profile_is_byte_identical_to_base_and_ignores_standing_narrow(self):
         ignore_text = (REPO / ".chezmoiignore").read_text(encoding="utf-8")

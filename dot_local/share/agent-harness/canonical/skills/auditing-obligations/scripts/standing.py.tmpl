@@ -273,24 +273,30 @@ def cmd_inputs(a, stats):
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
         comments, unread = (0, "") if threads or due or unacked or look or start >= end else page_comments(start, end)   # any run reads the pages itself
         stats["page_comments"] = comments
-{{ if eq .profile "personal" }}        reopened_rules = 0
+{{ if eq .profile "personal" }}        quiet_wake = False
         if not threads and not comments and not due and not unacked and start < end:
             prev_cache = read_json_dict(verdict_cache_path())
-            if prev_cache and resolve_plane_bin():
-                if not look and any(e.get("verdict") == "RULE" for e in prev_cache.values()):
-                    reopened_rules = quiet_rule_reopens(prev_cache, a.t3_home, end, today)
-                elif look:
-                    win_tmp = {"start": start, "end": end, "run_id": run_id, "today": today}
-                    carried = [register_row(r) for r in rows if to_judge(r, win_tmp)]
-                    thread_map = {r["id"]: r.get("thread", "") for r in rows}
-                    if quiet_cache_clears_all(carried, thread_map, prev_cache, a.t3_home, end, today):
-                        with locked():
-                            _, live_rows = read_ledger()
-                            write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, live_rows)
-                        stats["cache_quiet"] = len(carried)
-                        print(json.dumps({"wake": False, "text": f"all {len(carried)} carried requests unchanged in [{start}, {end}) (reused saved answers without starting a model)"}))
-                        return 0
-{{ end }}        if not (threads or due or unacked or look or comments{{ if eq .profile "personal" }} or reopened_rules{{ end }}):
+            carried = [register_row(r) for r in rows if r["state"] == "tracked"]
+            has_rules = any(e.get("verdict") == "RULE" for e in prev_cache.values())
+            if prev_cache and (carried or has_rules) and resolve_plane_bin():
+                thread_map = {r["id"]: r.get("thread", "") for r in rows}
+                plan_counts = quiet_board_check(carried, thread_map, prev_cache, a.t3_home, end, today)
+                if plan_counts is not None:
+                    if plan_counts["to_check"] > 0 or plan_counts["rules_reopened"] > 0:
+                        quiet_wake = True
+                    elif look:
+                        comments, unread = page_comments(start, end)
+                        stats["page_comments"] = comments
+                        if not comments:
+                            if unread:
+                                raise Refused(f"the comments on pages could not all be read, and the next check looks at this window again: {unread}")
+                            with locked():
+                                _, live_rows = read_ledger()
+                                write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, live_rows)
+                            stats["cache_quiet"] = len(carried)
+                            print(json.dumps({"wake": False, "text": f"all {len(carried)} carried requests unchanged in [{start}, {end}) (reused saved answers without starting a model)"}))
+                            return 0
+{{ end }}        if not (threads or due or unacked or look or comments{{ if eq .profile "personal" }} or quiet_wake{{ end }}):
             if unread:
                 raise Refused(f"the comments on pages could not all be read, and the next check looks at this window again: {unread}")
             print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing due, nothing unacked, and the {len(tracked)} tracked were looked at today"}))
@@ -670,27 +676,16 @@ def earliest_request_time(reg, end_iso):
     return fmt(min(valid).replace(microsecond=0)) if valid else fmt(parse(end_iso) - datetime.timedelta(days=30))
 
 
-def quiet_rule_reopens(prev_cache, t3_home, end_iso, today):
+def quiet_board_check(carried, thread_map, prev_cache, t3_home, end_iso, today):
     try:
         board_items = fetch_board_snapshot("AGENT")
         open_cards = load_waiting_cards(t3_home, end_iso)
+        answers = load_direct_answers(t3_home, thread_map.values(), earliest_request_time(carried, end_iso), end_iso) if carried else []
     except (Refused, OSError, sqlite3.Error, ValueError):
-        return 0
-    place_paths = {e.get("place_path", "") for e in prev_cache.values() if e.get("verdict") == "RULE" and e.get("place_path")}
-    plan = standing_narrow.build_narrow_plan([], board_items, open_cards, [], prev_cache, end_iso, place_digests=read_place_digests(place_paths), today=today)
-    return plan["counts"]["rules_reopened"]
-
-
-def quiet_cache_clears_all(carried, thread_map, prev_cache, t3_home, end_iso, today):
-    try:
-        board_items = fetch_board_snapshot("AGENT")
-        open_cards = load_waiting_cards(t3_home, end_iso)
-        answers = load_direct_answers(t3_home, thread_map.values(), earliest_request_time(carried, end_iso), end_iso)
-    except (Refused, OSError, sqlite3.Error, ValueError):
-        return False
+        return None
     place_paths = {e.get("place_path", "") for e in prev_cache.values() if e.get("verdict") == "RULE" and e.get("place_path")}
     plan = standing_narrow.build_narrow_plan(carried, board_items, open_cards, answers, prev_cache, end_iso, thread_of=thread_map, place_digests=read_place_digests(place_paths), today=today)
-    return plan["counts"]["to_check"] == 0 and plan["counts"]["rules_reopened"] == 0
+    return plan["counts"]
 
 
 def cmd_prepare(a, stats):
@@ -746,6 +741,7 @@ def cmd_prepare(a, stats):
         "cached_verdicts": plan["cached_verdicts"],
         "to_check": plan["to_check"],
         "reopened_threads": plan["reopened_threads"],
+        "open_cards": open_cards,
     })
 
     task_path = ""

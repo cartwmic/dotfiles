@@ -121,6 +121,26 @@ def rule_mark(finish_fingerprint, matched_card, place_digest=""):
     )
 
 
+def rule_watch_items(words, target, board_items, open_by_key, tracked_items=()):
+    picked = match_board_items(words, target, board_items)
+    out = []
+    for k in list(tracked_items or ()) + picked:
+        if k and k in open_by_key and k not in out:
+            out.append(k)
+    return out
+
+
+def compute_rule_mark(words, target, board_items, open_by_key, open_cards, tracked_items, place_digest=""):
+    watch_items = rule_watch_items(words, target, board_items, open_by_key, tracked_items)
+    fl_fp = finish_lines_fingerprint(watch_items, open_by_key)
+    card = match_open_card(words, target, open_cards, matched_items=watch_items)
+    return rule_mark(fl_fp, card, place_digest)
+
+
+def gated_day_salt(verdict, tracked_items, matched_card, day_key):
+    return day_key if (verdict == "GATED" and not tracked_items and not matched_card) else ""
+
+
 def best_paragraphs(text, query_tokens, max_chars=900):
     raw = (text or "").strip()
     if len(raw) <= max_chars:
@@ -333,9 +353,9 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         picked_ans, relevant_ans = match_direct_answers(row["words"], row["target"], row["time"], answers, primary_item, thread_id=row_thread)
         place_path = cached.get("place_path", "") if cached else ""
         p_digest = place_digests.get(place_path, "") if place_path else ""
-        day_salt = day_key if (cached and cached.get("verdict") == "GATED") else ""
+        day_salt = gated_day_salt(cached.get("verdict", ""), tracked_items, matched_card, day_key) if cached else ""
         cmark = content_mark(row["words"], row["target"], fl_fp, matched_card, relevant_ans, day_salt=day_salt)
-        rmark = rule_mark(fl_fp, matched_card, p_digest)
+        rmark = compute_rule_mark(row["words"], row["target"], board_items, open_by_key, open_cards, tracked_items, p_digest)
 
         if cached and not reopened_rule:
             if cached.get("verdict") == "RULE" and cached.get("rule_mark") == rmark:
@@ -375,9 +395,6 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             "matched_card": matched_card,
             "direct_answers": picked_ans,
             "cache_relevant_answer": relevant_ans,
-            "mark": content_mark(row["words"], row["target"], fl_fp, matched_card, relevant_ans),
-            "gated_mark": content_mark(row["words"], row["target"], fl_fp, matched_card, relevant_ans, day_salt=day_key),
-            "rule_mark": rmark,
             "place_path": place_path,
             "no_evidence": no_evidence,
             "reopened_rule": reopened_rule,
@@ -396,15 +413,10 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         saved_row = entry.get("row")
         if not saved_row:
             continue
-        picked_items = match_board_items(saved_row["words"], saved_row["target"], board_items)
-        saved_item = entry.get("primary_item", "")
-        if saved_item and saved_item in open_by_key and saved_item not in picked_items:
-            picked_items = [saved_item] + picked_items[:4]
-        fl_fp = finish_lines_fingerprint(picked_items, open_by_key)
-        matched_card = match_open_card(saved_row["words"], saved_row["target"], open_cards, matched_items=picked_items)
+        saved_tracked = entry.get("tracked_items") or ([entry["primary_item"]] if entry.get("primary_item") else [])
         place_path = entry.get("place_path", "")
         p_digest = place_digests.get(place_path, "") if place_path else ""
-        if rule_mark(fl_fp, matched_card, p_digest) == entry.get("rule_mark"):
+        if compute_rule_mark(saved_row["words"], saved_row["target"], board_items, open_by_key, open_cards, saved_tracked, p_digest) == entry.get("rule_mark"):
             continue
         rule_seq += 1
         rid = f"R{rule_seq}"
@@ -426,6 +438,7 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         "to_check": to_check,
         "reopened_register_rows": reopened_register_rows,
         "reopened_threads": reopened_threads,
+        "open_cards": list(open_cards or []),
         "counts": counts,
     }
 
@@ -530,6 +543,7 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
 
     updated_cache = dict(prev_cache or {})
     verdict_rows = list(plan["cached_verdicts"])
+    cards = plan.get("open_cards", [])
     tally = Counter()
 
     for entry in plan["to_check"]:
@@ -545,8 +559,17 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
         place_path = judged["place_path"]
         p_digest = place_digests.get(place_path, "") if place_path else ""
 
+        cited = [k for k in ITEM_KEY_RE.findall(judged["evidence"]) if k in open_by_key]
+        explicit = [k for k in ITEM_KEY_RE.findall(f"{entry['row']['words']} {entry['row']['target']}") if k in open_by_key]
+        tracked_items = []
+        for k in ([item] if item else []) + cited + explicit:
+            if k and k in open_by_key and k not in tracked_items:
+                tracked_items.append(k)
+        watch_items = rule_watch_items(entry["row"]["words"], entry["row"]["target"], board_items, open_by_key, tracked_items)
+        card_for_rule = match_open_card(entry["row"]["words"], entry["row"]["target"], cards, matched_items=watch_items) if cards else entry["matched_card"]
+
         if nv == "RULE":
-            if not item and not entry["matched_card"] and not p_digest:
+            if not item and not card_for_rule and not p_digest:
                 problems.append(f"{rid}: RULE requires an open board item, waiting card, or readable place_path")
                 continue
             if not judged["evidence"].lower().startswith("stands as a rule at "):
@@ -554,22 +577,17 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
                 continue
 
         tally[nv] += 1
-        cited = [k for k in ITEM_KEY_RE.findall(judged["evidence"]) if k in open_by_key]
-        explicit = [k for k in ITEM_KEY_RE.findall(f"{entry['row']['words']} {entry['row']['target']}") if k in open_by_key]
-        tracked_items = []
-        for k in ([item] if item else []) + cited + explicit:
-            if k and k in open_by_key and k not in tracked_items:
-                tracked_items.append(k)
         fl_fp = finish_lines_fingerprint(tracked_items, open_by_key)
+        card_for_mark = match_open_card(entry["row"]["words"], entry["row"]["target"], cards, matched_items=tracked_items or entry["picked_items"]) if cards else entry["matched_card"]
         cmark = content_mark(
             entry["row"]["words"],
             entry["row"]["target"],
             fl_fp,
-            entry["matched_card"],
+            card_for_mark,
             entry["cache_relevant_answer"],
-            day_salt=day_key if nv == "GATED" else "",
+            day_salt=gated_day_salt(nv, tracked_items, card_for_mark, day_key),
         )
-        rmark = rule_mark(fl_fp, entry["matched_card"], p_digest)
+        rmark = rule_mark(finish_lines_fingerprint(watch_items, open_by_key), card_for_rule, p_digest)
 
         updated_cache[entry["wish_key"]] = {
             "primary_item": tracked_items[0] if tracked_items else item,
