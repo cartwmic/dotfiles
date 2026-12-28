@@ -111,7 +111,7 @@ class SeatRules(unittest.TestCase):
         self.assertEqual(set(policy["seats"]), {"coordinator", "lead", "reviewer", "computer", "homelab-chat"})  # main's role runs in its own app
         self.assertEqual(set(policy["helper_settings"]), {"builder", "scout"})
         self.assertEqual({p.stem for p in SEATS.glob("*.md")} - {"CONTRACT"}, {"main", "coordinator", "lead", "reviewer", "computer"})
-        seed = json.loads((REPO / "dot_config/private_agent-harness/create_seat-models.json").read_text())
+        seed = json.loads((REPO / "tests/seat-models/fixtures/seat-models.json").read_text())
         for name, setting in policy["helper_settings"].items():
             self.assertNotIn("playbook", setting)
             self.assertIn(name, seed)  # the owner still picks what helpers and scheduled reads run on

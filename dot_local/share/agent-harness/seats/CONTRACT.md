@@ -15,7 +15,7 @@ computer's settings for them are under `helper_settings` in `seats.json`.
 ## Models on personal hosts
 
 Chezmoi seeds `~/.config/agent-harness/seat-models.json` once, from
-`dot_config/private_agent-harness/create_seat-models.json`. Existing files
+`dot_config/private_agent-harness/create_seat-models.json.tmpl`. Existing files
 belong to the owner. The work profile receives no table or command.
 
 Version 1 requires main, coordinator, lead, builder,
@@ -61,8 +61,7 @@ set-up in T3. Both model readers check model and effort against `seats.json`
 under `harnesses` and refuse a row that names a removed set-up.
 What a session may do depends on the thread that started it:
 `hooks/caller_limits.py` asks T3's record. A scheduled job is read-only unless
-`lead_jobs` in `seats.json` names it. A job named there always starts on high
-effort, whatever effort its row has; by default it takes its model from the
+`lead_jobs` in `seats.json` names it. A job named there takes model and effort from the
 `lead` row, except `steward-obligations`, which chooses between `lead` and
 `reviewers.neon` by recent allowance headroom.
 
@@ -71,6 +70,13 @@ renders them from `seats.json`: `deny_tool_classes` names what a seat may not
 use, `tool_classes` says which tools that is, and `except` lets one tool of a
 connection through. On personal machines a read-only thread is refused every
 class; `scripts/rules.py check` proves both.
+
+`personal_efforts` is the one place that decides the effort of every Opus,
+Neon and Astra on personal machines. The seed of the seat table, the list of
+leads (`lead-defaults.json`) and the defaults of Claude Code, Pi and T3 are
+rendered from it. A machine that already has its seat table keeps it: set
+those rows there with `seat-models set`. The effort in a row of `models`
+counts for other models and for the work computer.
 
 `session_default` names, per profile, the row in `models` that a new Claude
 Code or Pi session starts on when nobody picks a model. Both settings

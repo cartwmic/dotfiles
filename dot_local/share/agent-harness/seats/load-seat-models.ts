@@ -217,26 +217,6 @@ export function effortOptionOf(harness: string | null): string | null {
   return effortOptionIn(readPolicy(), harness);
 }
 
-// The seat with its harness's own effort option set to `value`. Throws when the instance has no harness, the harness has
-// no effort option, or the value is not allowed for the model that runs.
-export function withEffort(seat: SeatModel, value: string): SeatModel {
-  const policy = readPolicy();
-  const harness = harnessOfInstance(seat.instanceId);
-  const option = effortOptionIn(policy, harness);
-  if (!harness || !option) {
-    throw new Error(`${seat.instanceId} runs on ${harness ?? "no known harness"}, which has no effort option`);
-  }
-  const { allowed, label } = allowedEffortsIn(policy, harness, seat.model);
-  if (!allowed.includes(value)) {
-    throw new Error(`effort ${value} is not allowed on ${label} (allowed: ${allowed.length ? allowed.join(", ") : "none"})`);
-  }
-  const found = seat.options.some((o) => o.id === option);
-  const options = found
-    ? seat.options.map((o) => (o.id === option ? { id: option, value } : o))
-    : [...seat.options, { id: option, value }];
-  return { ...seat, options };
-}
-
 export function reviewRule(): "any-two" | "three" {
   const rule = readPolicy()?.review_rule;
   if (rule == null) return "any-two";

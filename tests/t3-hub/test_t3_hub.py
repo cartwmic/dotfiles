@@ -67,7 +67,7 @@ WORKER_SEATS = ("builder", "planner", "reviewer", "computer", "scout")
 def with_window(data):
     """data without the retired set-ups, with the autoCompactWindow added to claudeAgent's config (appended last, the way the script does), idleCompaction set and Opus 5.6 as the default model."""
     out = json.loads(json.dumps(data))
-    out["defaultModelSelection"]["model"] = "claude-opus-5-6"
+    out["defaultModelSelection"].update(model="claude-opus-5-6", options=[{"id": "effort", "value": "low"}])
     for i in RETIRED_CLAUDE:
         out.get("providerInstances", {}).pop(i, None)
     for i, w in WINDOWS.items():
@@ -496,9 +496,9 @@ class LinuxSettingsTest(unittest.TestCase):
                 off = {**json.loads(FIXTURE), "autoResumeLimitedThreads": False}
                 self.assertIs(json.loads(run_script(script, json.dumps(off)))["autoResumeLimitedThreads"], bool(expected))
 
-    def test_a_new_thread_starts_on_opus_5_6_unless_another_model_was_picked_in_t3(self):
+    def test_a_new_thread_starts_on_opus_5_6_low_unless_another_model_was_picked_in_t3(self):
         script, _ = self.render()
-        self.assertEqual(json.loads(run_script(script, FIXTURE))["defaultModelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-6"})
+        self.assertEqual(json.loads(run_script(script, FIXTURE))["defaultModelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-6", "options": [{"id": "effort", "value": "low"}]})
         for picked in ({"instanceId": "codex", "model": "gpt-6"}, {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, {"instanceId": "claude-hub", "model": "claude-opus-5-5"}, None):
             doc = json.loads(FIXTURE)
             doc.pop("defaultModelSelection")
@@ -1946,7 +1946,7 @@ class RetiredInstancesTest(unittest.TestCase):
                 self.assertEqual(json.loads(run_modify(client, json.dumps({"providerModelPreferences": old}))), {})
 
     def test_seed_uses_the_default_providers(self):
-        seed = json.loads((REPO / "dot_config/private_agent-harness/create_seat-models.json").read_text())
+        seed = json.loads((REPO / "tests/seat-models/fixtures/seat-models.json").read_text())
         self.assertEqual(seed["main"]["instanceId"], "antigravity")
         for seat in ("coordinator", "lead", "builder", "computer", "scout"):
             self.assertEqual(seed[seat]["instanceId"], "claudeAgent")

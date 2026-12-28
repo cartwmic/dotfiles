@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
 import { createHash } from "node:crypto";
-import { effortOptionOf, harnessOfInstance, isLeadJob, loadSeatModels, modelOf, withEffort } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import { harnessOfInstance, isLeadJob, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModel } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel, t3Bin } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -366,7 +366,7 @@ interface StewardSpec {
   deliver?: "coordinator";
   // A run that finds an earlier one of this job still going starts nothing (`skipped-concurrent`): T3 has no such setting.
   oneAtATime?: true;
-  // The lead's model or the `neon` reviewer's, on high: the one with more recent burn-rate headroom from the allowance log (falling back to raw week left per hour), respecting the live 15% five-hour floor (roomiest).
+  // The lead's model or the `neon` reviewer's: the one with more recent burn-rate headroom from the allowance log (falling back to raw week left per hour), respecting the live 15% five-hour floor (roomiest).
   sharesAllowance?: true;
   // Every run has a new thread: a continued one copies its tools and its question from its earlier runs, and reads all of them again each hour.
   newThread?: true;
@@ -525,16 +525,6 @@ const ARCHIVED_RULE =
   "Merged pull requests and closed items still count, from every repository, archived or not. " +
   "Ask GitHub on every run which repositories are archived: `gh repo list OWNER --limit 1000 --json nameWithOwner,isArchived`. " +
   "With `gh search`, pass `--archived=false` only in a search for open items. The scripts you kept from earlier days must do the same.";
-
-// The jobs that run as a lead take the lead row for their model and rights, but are nobody's lead: they start on high whatever effort the row has, and the label in their brief says so.
-// An app without an effort option keeps its row.
-function onHigh(row: SeatModel): SeatModel {
-  const option = effortOptionOf(harnessOfInstance(row.instanceId));
-  if (!option) return row;
-  const was = row.options.find((o) => o.id === option)?.value;
-  const words = row.label.split(" ").map((word) => (word === was ? "high" : word));
-  return { ...withEffort(row, "high"), label: (words.includes("high") ? words : [...words, "high"]).join(" ") };
-}
 
 interface LimitWindow { kind?: string; label?: string; remainingPercent?: number; resetsAt?: string }
 interface LimitAccount { driver?: string; limits?: { checkedAt?: string; windows?: LimitWindow[] } }
@@ -1113,12 +1103,12 @@ for (const spec of STEWARDS) {
         Effect.gen(function* () {
           try {
             const models = loadSeatModels();
-            let seatEntry = seat === "lead" ? onHigh(models.lead) : models.scout;
+            let seatEntry = seat === "lead" ? models.lead : models.scout;
             const neon = models.reviewers.find((row) => row.name === "neon");
             if (spec.sharesAllowance && neon) {
               const nowMs = Date.now();
               const limits = yield* Effect.promise(() => runCommandResult(t3Bin(), ["usage", "limits"], { timeout: 60_000, maxBuffer: Infinity, env: { ...process.env, PATH: checkPath() } }));
-              const pick = roomiest([seatEntry, onHigh(neon)], limits.code === 0 ? limits.stdout : "", nowMs, latestAllowancesRow(nowMs));
+              const pick = roomiest([seatEntry, neon], limits.code === 0 ? limits.stdout : "", nowMs, latestAllowancesRow(nowMs));
               seatEntry = pick.seat;
               appendWorkflowLog(spec.name, "model-chosen", `${seatEntry.model}. ${pick.why}`, runExtra);
             }

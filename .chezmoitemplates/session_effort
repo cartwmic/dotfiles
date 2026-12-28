@@ -1,0 +1,7 @@
+{{- /* The effort of one row of `models` in seats/seats.json: dict "policy" <seats.json> "row" <the row> "side" "personal"|"work".
+  On personal machines `personal_efforts` decides for every Opus, Neon and Astra; any other model, and the work computer, keeps its row's own effort. */ -}}
+{{- $effort := dig "effort" "" .row -}}
+{{- if eq .side "personal" -}}
+{{-   range $name, $level := .policy.personal_efforts -}}{{- if contains $name $.row.model -}}{{- $effort = $level -}}{{- end -}}{{- end -}}
+{{- end -}}
+{{- $effort -}}

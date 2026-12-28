@@ -234,20 +234,21 @@ class SettingsHookTest(unittest.TestCase):
 
     def test_other_profiles_prune_keys_they_emptied_and_touch_nothing_else(self):
         s = self.run_modify(PERSONAL, json.dumps(self.run_modify(WORK, '{"a": 1}')))
-        owned = {"cleanupPeriodDays": 365, "model": "claude-opus-5-6", "promptCacheTtl": "1h", "advisorModel": "claude-fable-5-2", "modelSettings": {"claude-opus-5-6": {"effortLevel": "high"}}}  # keys the script sets on every apply
-        self.assertEqual(s["modelSettings"].pop("claude-opus-5-5"), {"effortLevel": "medium"})  # another model's entry (here the work default's) is never touched
+        owned = {"cleanupPeriodDays": 365, "model": "claude-opus-5-6", "promptCacheTtl": "1h", "advisorModel": "claude-fable-5-2", "modelSettings": {"claude-opus-5-6": {"effortLevel": "low"}, "claude-opus-5-5": {"effortLevel": "low"}}}  # keys the script sets on every apply
         self.assertEqual(s, {"a": 1, **owned})
         untouched = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo user"}]}]}, **owned}
         self.assertEqual(self.run_modify(PERSONAL, json.dumps(untouched)), untouched)
 
     def test_a_new_session_starts_on_opus_5_6_on_personal_and_5_5_on_work(self):
-        for profile, model, effort in ((PERSONAL, "claude-opus-5-6", "high"), (WORK, "claude-opus-5-5", "medium")):
+        low = {"claude-opus-5-6": {"effortLevel": "low"}, "claude-opus-5-5": {"effortLevel": "low"}}
+        for profile, model, want in ((PERSONAL, "claude-opus-5-6", low), (WORK, "claude-opus-5-5", {"claude-opus-5-5": {"effortLevel": "medium"}})):
             with self.subTest(profile=profile):
                 for text in ("", '{"model": "something-else"}', json.dumps({"modelSettings": {model: {"effortLevel": "medium"}}})):  # the last: what personal wrote before
                     s = self.run_modify(profile, text)
-                    self.assertEqual((s["model"], s["modelSettings"]), (model, {model: {"effortLevel": effort}}))
-                picked = {"modelSettings": {model: {"effortLevel": "xhigh"}, "claude-opus-5-5": {"effortLevel": "low"}}}
-                self.assertEqual(self.run_modify(profile, json.dumps(picked))["modelSettings"], picked["modelSettings"])  # an effort picked by hand stays
+                    self.assertEqual((s["model"], s["modelSettings"]), (model, want))
+                picked = {"modelSettings": {model: {"effortLevel": "xhigh"}, "claude-sonnet-5-5": {"effortLevel": "low"}}}
+                kept = {**picked["modelSettings"], **(low if profile == PERSONAL else {})}  # a level picked by hand stays, but for an Opus on personal
+                self.assertEqual(self.run_modify(profile, json.dumps(picked))["modelSettings"], kept)
 
     def test_prompt_cache_ttl_is_one_hour_on_both_desktop_profiles(self):
         for profile in (WORK, PERSONAL):

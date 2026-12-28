@@ -10,7 +10,7 @@
 #     defaultProvider, defaultModel, tuiMode, defaultTools, codemode, compaction, {{ if eq .profile "personal" }}and no helper preferences.{{ else }}and subagents (the default model of every sub-agent: Haiku 5.5 on personal, the work builder's work-glm model on work; work also disableThinking).{{ end }}
 #   SEEDED, set only while the key is absent (a choice made in Pi or by hand is kept):
 #     defaultThinkingLevel, theme, hideThinkingBlock, lastChangelogVersion, and each entry of modelThinkingLevels on its own
-#     (an entry you changed stays, except a medium for Opus 5.6 on personal, see below; a model this repository adds an entry for gets it).
+#     (an entry you changed stays, except on personal one for an Opus or Astra, see below; a model this repository adds an entry for gets it).
 #   UNIONED (ours first, in our order; anything else you added stays):
 #     packages (an entry of ours replaces yours with the same source, so a pin bump arrives; a package you installed stays). When every entry of ours is
 #     already in the list exactly as we want it, the list and its order are left alone: a package this repository drops then causes no rewrite, and so no hold
@@ -51,8 +51,8 @@ out=$(printf '%s' "$input" | jq -s --argjson want "$WANT" '
   | .hideThinkingBlock //= false
   | .lastChangelogVersion //= "0.70.2"
 {{- if eq .profile "personal" }}
-  # A medium for Opus 5.6 is what this script wrote before 24 December 2026, when Michael chose high: it counts as absent.
-  | del(.modelThinkingLevels["claude-compat/claude-opus-5-6"]? | select(. == "medium"))
+  # personal_efforts in seats/seats.json decides for these models, on every apply (28 December 2026).
+  | (if .modelThinkingLevels then .modelThinkingLevels |= with_entries(select((.key | IN($want.modelThinkingLevels | keys[]) and test("opus|neon|astra")) | not)) else . end)
 {{- end }}
   | .modelThinkingLevels = ($want.modelThinkingLevels + (.modelThinkingLevels // {}))
   | .enabledModels = ((.enabledModels // []) | union_by($want.enabledModels; .))

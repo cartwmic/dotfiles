@@ -27,7 +27,7 @@
   "modelThinkingLevels": {
 {{- range $i, $key := get $policy.pi.thinkingLevels $side }}{{ if $i }},{{ end }}
 {{- $m := get $policy.models $key }}
-    "{{ get $m.pi.providers $side }}/{{ $m.model }}": "{{ $m.effort }}"
+    "{{ get $m.pi.providers $side }}/{{ $m.model }}": "{{ includeTemplate "session_effort" (dict "policy" $policy "row" $m "side" $side) }}"
 {{- end }}
   },
 {{- if ne .profile "personal" }}

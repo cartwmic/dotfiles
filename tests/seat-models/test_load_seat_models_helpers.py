@@ -74,35 +74,6 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
                         ("effortOptionOf", "nonesuch"))
         self.assertEqual([r["ok"] for r in got], ["effort", "thought_level", "thinking", "reasoningEffort", None, None, None])
 
-    def test_withEffort_sets_the_harness_option_when_the_value_is_allowed(self):
-        claude = seat("claudeAgent", ("effort", "medium"), model="claude-sonnet-5-5")
-        codex = seat("codex")
-        got = self.call(("withEffort", claude, "high"), ("withEffort", codex, "xhigh"))
-        self.assertEqual(got[0]["ok"]["options"], [{"id": "effort", "value": "high"}])
-        self.assertEqual(got[1]["ok"]["options"], [{"id": "reasoningEffort", "value": "xhigh"}])
-
-    def test_withEffort_refuses_a_value_the_harness_does_not_allow(self):
-        antigravity = seat("antigravity", ("thought_level", "medium"))
-        pi = seat("pi")
-        got = self.call(("withEffort", antigravity, "xhigh"), ("withEffort", pi, "medium"))
-        self.assertIn("not allowed on antigravity", got[0]["throws"])
-        self.assertIn("not allowed on pi", got[1]["throws"])
-
-    def test_withEffort_checks_claude_values_against_the_model_that_runs(self):
-        haiku = seat("claudeAgent", ("effort", "xhigh"), model="claude-haiku-5-5")
-        opus45 = seat("claudeAgent", ("effort", "medium"), model="claude-opus-4-5")
-        unlisted = seat("claudeAgent", ("effort", "medium"), model="claude-unlisted-9")
-        got = self.call(("withEffort", haiku, "xhigh"), ("withEffort", opus45, "xhigh"), ("withEffort", opus45, "max"), ("withEffort", unlisted, "low"))
-        self.assertEqual(got[0]["ok"]["options"], [{"id": "effort", "value": "xhigh"}])
-        self.assertIn("not allowed on claude model claude-opus-4-5", got[1]["throws"])
-        self.assertEqual(got[2]["ok"]["options"], [{"id": "effort", "value": "max"}])
-        self.assertEqual(got[3]["ok"]["options"], [{"id": "effort", "value": "low"}])
-
-    def test_withEffort_refuses_a_harness_with_no_effort_option_or_no_known_harness(self):
-        got = self.call(("withEffort", seat("cursor-seat-scout"), "low"), ("withEffort", seat("mystery-1"), "low"))
-        self.assertIn("which has no effort option", got[0]["throws"])
-        self.assertIn("no known harness", got[1]["throws"])
-
 
 class HelpersWithoutAPolicyFileTest(unittest.TestCase):
     def test_loading_a_missing_policy_gives_no_effort_option_or_retired_harness_and_does_not_throw(self):
@@ -115,11 +86,6 @@ class HelpersWithoutAPolicyFileTest(unittest.TestCase):
         ], missing)
         self.assertEqual([r["ok"] for r in got], [None] * 4)
         self.assertNotIn("throws", json.dumps(got))
-
-    def test_withEffort_still_refuses_when_the_policy_is_missing(self):
-        missing = Path("/nonexistent-run3-seats/seats.json")
-        got = run_calls([{"fn": "withEffort", "args": [seat("claudeAgent", ("effort", "high")), "high"]}], missing)
-        self.assertIn("which has no effort option", got[0]["throws"])
 
 
 if __name__ == "__main__":
