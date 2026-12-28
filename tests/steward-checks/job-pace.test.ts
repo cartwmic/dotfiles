@@ -391,6 +391,38 @@ it("replaces a reservation with measured reviewer work once, then releases it on
   assert.equal(reserveReviews(rooms, [start], () => []).codex, 0.18);
 });
 
+it("uses the December 27 hourly readings when the preferred pair cannot keep pace", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const sample = [
+    { key: "codex", standing: 0, margin: 3.057, recent: 7.99 },
+    { key: "antigravity", standing: 0, margin: 0.447, recent: 1.71 },
+    { key: "claudeAgent", standing: 0.316, margin: 0.115, recent: 0.67 },
+  ];
+  const meters = sample.map(({ key, standing, margin, recent }) => ({
+    ...forecast({ ...row, driver: key, perHour: recent }, [], history, now),
+    reviewBudget: () => ({ standing, margin, spare: 1 }),
+  }));
+  const options = { changesPerHour: 125 / 48 };
+  const pair = ["codex", "antigravity"];
+  assert.deepEqual(reviewPlan(meters, "any-two", "codex", options)?.accounts, ["codex", "claudeAgent"]);
+  assert.deepEqual(reviewPlan(meters, "any-two", "codex", { ...options, prior: pair })?.accounts, pair);
+  meters[1]!.measuredRate = 0.4;
+  assert.deepEqual(reviewPlan(meters, "any-two", "codex", options)?.accounts, pair);
+  meters[0]!.measuredRate = 0;
+  meters[2]!.measuredRate = 0;
+  assert.deepEqual(reviewPlan(meters, "any-two", "codex", options)?.accounts, pair);
+});
+
+it("counts recent use once and lets a third reader join only at a sustainable pace", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const readers = (rate: number) => ["codex", "antigravity", "claudeAgent"].map(driver =>
+    forecast({ ...row, driver, perHour: driver === "claudeAgent" ? rate : 0.2 }, [], history, now));
+  const pick = (rate: number) => reviewPlan(readers(rate), "any-two", "", { changesPerHour: 2 })?.accounts;
+  assert.deepEqual(pick(3), ["codex", "antigravity", "claudeAgent"]);
+  assert.deepEqual(pick(4), ["codex", "antigravity"]);
+  assert.deepEqual(reviewPlan(readers(4), "three", "")?.accounts, ["codex", "antigravity", "claudeAgent"]);
+});
+
 it("keeps Codex through a planned burn and budgets standing work through renewal", async () => {
   const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
   const meters = ["claudeAgent", "antigravity", "codex"].map(driver =>

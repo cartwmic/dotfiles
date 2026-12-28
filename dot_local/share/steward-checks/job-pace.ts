@@ -194,6 +194,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     turns,
     at,
     rate,
+    measuredRate: a.perHour ?? a.range?.perHour ?? 0,
     get recent() {
       return recentRate();
     },
@@ -317,14 +318,21 @@ export function reviewBudgets(meters: Forecast[], writer: string, options: Revie
     const charge = cost + (writer === key ? leadCost ?? 0 : 0);
     const budget = meter.reviewBudget(charge);
     const demand = (options.changesPerHour ?? 0) * cost;
-    return [{ key, cost, ...budget, demand, fits: budget.spare >= 0, sustainable: budget.margin >= demand }];
+    // The margin already excludes standing work. Measured use includes both
+    // that work and reviews, so take the larger estimate instead of adding them.
+    const recent = meter.measuredRate;
+    const required = Math.max(demand, recent - budget.standing);
+    return [{ key, cost, ...budget, recent, demand, required, fits: budget.spare >= 0, sustainable: budget.margin >= required }];
   });
 }
 
 export function reviewPlan(meters: Forecast[], rule: ReviewRule, writer: string, options: ReviewOptions = {}) {
   const prior = options.prior ?? [];
   const budgets = reviewBudgets(meters, writer, options);
-  const ranked = budgets.filter(b => b.fits);
+  // Keep the preferred order among sustainable readers. When fewer than two
+  // can keep up, prefer the smallest proportional overrun for the remaining seat.
+  const pressure = (b: typeof budgets[number]) => b.sustainable ? 1 : b.margin > 0 ? b.required / b.margin : Infinity;
+  const ranked = budgets.filter(b => b.fits).sort((a, b) => pressure(a) - pressure(b));
   const minimum = rule === "three" ? 3 : 2;
   const accounts = [...new Set(prior.filter(key => ranked.some(b => b.key === key)))];
   for (const b of ranked) {
@@ -333,8 +341,10 @@ export function reviewPlan(meters: Forecast[], rule: ReviewRule, writer: string,
   }
   if (accounts.length < minimum) return null;
   if (!prior.length) for (const b of ranked) if (b.sustainable && !accounts.includes(b.key)) accounts.push(b.key);
-  const spare = Math.min(...budgets.filter(b => accounts.includes(b.key)).map(b => b.spare));
-  return { accounts, budgets, spare };
+
+  const selected = budgets.filter(b => accounts.includes(b.key));
+  const spare = Math.min(...selected.map(b => b.spare));
+  return { accounts: prior.length ? accounts : selected.map(b => b.key), budgets, spare };
 }
 
 type Reserved = { id: string; reviews?: string[]; reported?: boolean };
