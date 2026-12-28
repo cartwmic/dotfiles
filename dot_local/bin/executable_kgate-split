@@ -759,11 +759,11 @@ def cmd_run(args):
         print("kgate-split: not in a git worktree", file=sys.stderr)
         return 64
     profile = Path(args.profile or Path(root) / "kgate.toml")
-    nodes = args.workflow_node
-    if nodes:
-        if args.profile or args.pods or args.lanes or not args.workers or args.workers < 1 or len(set(nodes)) != len(nodes):
+    workflow = args.workers is not None
+    if workflow:
+        if args.profile or not args.pods or args.pods < 1 or args.lanes or args.workers < 1:
             return 64
-        settings = {"pods": len(nodes), "lanes": 0, "claim_seconds": 0, "files": {}, "durations": "",
+        settings = {"pods": args.pods, "lanes": 0, "claim_seconds": 0, "files": {}, "durations": "",
                     "setup": "", "run": shlex.join(["python3", "-c", RUN_GROUP])}
         ids, durations = [], {}
     else:
@@ -794,7 +794,7 @@ def cmd_run(args):
         except OSError as e:
             print(f"kgate-split: NOT RUN: [split] files.{name}: cannot read {where}: {e.strerror or e}. No kgate job was started.", file=sys.stderr)
             return 69
-    if nodes:
+    if workflow:
         seed, order, est, median = None, [], {}, None
     else:
         seed = args.seed if args.seed is not None else secrets.randbelow(2**32)
@@ -817,7 +817,7 @@ def cmd_run(args):
     n = settings["pods"]
     queue = Queue(order, limits, n, settings["claim_seconds"], log)
     config = {"setup": settings["setup"], "run": settings["run"], "lanes": settings["lanes"], "median": median, "files": sorted(served)}
-    if nodes:
+    if workflow:
         queue.workflow_dir = rundir
         config["workers"] = args.workers
     try:
@@ -826,16 +826,16 @@ def cmd_run(args):
         print(f"kgate-split: NOT RUN: {e}", file=sys.stderr)
         return 69
     url = f"http://{host}:{port}"
-    rerun = ["kgate", "test", "tests/t3-workflows"] if nodes else ["kgate-split", "run", "--seed", str(seed)] + (["--profile", args.profile] if args.profile else []) + (["--pods", str(args.pods)] if args.pods else []) \
+    rerun = ["kgate", "test", "tests/t3-workflows"] if workflow else ["kgate-split", "run", "--seed", str(seed)] + (["--profile", args.profile] if args.profile else []) + (["--pods", str(args.pods)] if args.pods else []) \
         + (["--lanes", str(args.lanes)] if args.lanes else []) + (["--", *args.kgate_args] if args.kgate_args else [])
     plan = {"run": rundir.name, "repo": repo_name(root), "head": git_out(root, "rev-parse", "HEAD"), "seed": seed, "ids": sorted(ids), "order": order,
             "est": est, "median": median, "recorded": sum(1 for i in ids if i in durations), "pods": n, "lanes": settings["lanes"],
             "claim_seconds": settings["claim_seconds"], "files": {name: hashlib.sha256(data).hexdigest() for name, data in sorted(served.items())}, "queue": url, "profile": str(profile), "durations": settings["durations"], "rerun": rerun, "started": started}
-    if nodes:
+    if workflow:
         plan["workflow"] = True
         del plan["seed"]
     (rundir / "plan.json").write_text(json.dumps(plan, indent=1))
-    if nodes:
+    if workflow:
         print(f"kgate-split: discovering workflow tests on {n} workers; run dir {rundir}", flush=True)
     else:
         print(f"kgate-split: seed {seed}; {len(ids)} tests, {n} pods x {settings['lanes']} lanes; queue {url}; run dir {rundir}", flush=True)
@@ -855,12 +855,11 @@ def cmd_run(args):
 
     def pod_thread(k):
         env_words = [f"KGATE_SPLIT_URL={url}", f"KGATE_SPLIT_POD={k}"]
-        if nodes:
+        if workflow:
             env_words.append("KGATE_WORKFLOW_QUEUE=1")
         (rundir / "pods" / str(k)).mkdir(exist_ok=True)
         with open(rundir / "pods" / f"{k}.console.log", "w") as plog:
-            flags = [*kgate_argv, "--node", nodes[k - 1]] if nodes else kgate_argv
-            done[k] = run_pod(k, n, pods, flags, env_words, BOOTSTRAP, plog, state, stop, token, rundir / f"active-{k}" if nodes else None)
+            done[k] = run_pod(k, n, pods, kgate_argv, env_words, BOOTSTRAP, plog, state, stop, token, rundir / f"active-{k}" if workflow else None)
 
     def run_pods(numbers):
         threads = []
@@ -875,19 +874,19 @@ def cmd_run(args):
                 t.join(0.5)
 
     run_pods(list(range(1, n + 1)))
-    if not nodes and not queue.drained():
+    if not workflow and not queue.drained():
         print(f"kgate-split: leftover pod {n + 1}: tests are still unclaimed", flush=True)
         run_pods([n + 1])
     server.shutdown()
     log.close()
-    if nodes:
+    if workflow:
         plan.update(ids=sorted(queue.order), order=queue.order, groups=queue.groups or {}, conflict=queue.conflict)
         (rundir / "plan.json").write_text(json.dumps(plan, indent=1))
     merge_pod_outputs(done, state, rundir)   # each pod's /out folder, by the job id run_pod found
     (rundir / "pods.json").write_text(json.dumps({"elapsed_s": time.time() - started, "pods": [done[k] for k in sorted(done)]}, indent=1))
     code, text = receipt(rundir)
     (rundir / "receipt.txt").write_text(text + "\n")
-    if nodes and code == 0:
+    if workflow and code == 0:
         names = [tid for ids in queue.groups.values() for tid in ids]
         print("ids run tests/t3-workflows:", *names)
         print(f"Ran {len(names)} tests in {time.time() - started:.3f}s")
@@ -961,7 +960,6 @@ def main(argv=None):
     r.add_argument("--seed", type=int, help="the run's seed (default random); the same seed hands the tests out in the same order")
     r.add_argument("--pods", type=int, help="override [split] pods")
     r.add_argument("--lanes", type=int, help="override [split] lanes")
-    r.add_argument("--workflow-node", action="append", help=argparse.SUPPRESS)
     r.add_argument("--workers", type=int, help=argparse.SUPPRESS)
     r.add_argument("kgate_args", nargs="*", help="after --: extra arguments for every kgate job (for example --node N)")
     c = sub.add_parser("check", help="judge a saved run directory again")

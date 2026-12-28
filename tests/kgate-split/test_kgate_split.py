@@ -477,13 +477,13 @@ class Runs(Base):
             "import unittest\nclass T3WorkflowsTests(unittest.TestCase):\n"
             "    def test_watchdog_is_crash_aware_and_logs_every_scan_first(self): pass\n")
         (folder / "test_new.py").write_text("import unittest\nclass New(unittest.TestCase):\n    def test_added(self): pass\n")
-        done = self.run_split(repo, "run", "--workflow-node", "left", "--workflow-node", "right", "--workers", "8")
+        done = self.run_split(repo, "run", "--pods", "2", "--workers", "8")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("Ran 2 tests", done.stdout)
         self.assertNotIn("seed:", done.stdout)
         self.assertIn("test_new.New.test_added", done.stdout)
         self.assertEqual(K.check(self.rundir())["verdict"], "PASS")
-        self.assertCountEqual(self.shard_flags(), [["--node", "left"], ["--node", "right"]])
+        self.assertEqual(self.shard_flags(), [[], []])
 
     def test_a_green_run_over_two_pods_and_two_lanes_reports_every_id_once(self):
         barrier = self.tmp / "lanes"

@@ -3205,7 +3205,7 @@ class Job:
                 raise Unavailable("cannot check --node %s: %s" % (pin, e))
             return
         if pool_labels and not any(
-                (not pin or n["metadata"]["name"] == pin) and node_label(n) == "yes"
+                node_label(n) == "yes"
                 and all(n["metadata"]["labels"].get(label) == "true" for label in pool_labels) for n in nodes):
             raise Unavailable("no large worker takes this job now; check kgate nodes --all")
         labels = {n["metadata"]["name"]: node_label(n) for n in nodes}
@@ -3349,7 +3349,10 @@ class Job:
                     if time.time() >= self.wait_deadline():
                         raise quota.timeout() if pause or (last or "").startswith("waiting for quota") else Unavailable("pod did not start within %s: Unschedulable (queued, %s)" % (wait_limit(self.o.wait, self.hold_s), last or why))
                     delay = pause or (QUEUE_LOCAL_POLL_S if local else QUEUE_POLL_S)
-                    self.wait_for_placement(min(delay, self.wait_deadline() - time.time()))
+                    if self.queue_active and not quota.hold_t:
+                        # A finishing group can free the next CPU at any queue check.
+                        delay = min(delay, QUEUE_POLL_S)
+                    time.sleep(max(0, min(delay, self.wait_deadline() - time.time())))
             finally:
                 forget(ticket)
         quota.made()
@@ -3421,16 +3424,6 @@ class Job:
                 return
             time.sleep(0.3)
 
-    def wait_for_placement(self, delay):
-        if not self.queue_active:
-            time.sleep(max(0, delay))
-            return
-        until = time.time() + delay
-        while delay > 0:
-            self.check_queue()
-            time.sleep(min(delay, QUEUE_LOCAL_POLL_S))
-            delay = until - time.time()
-
     def remaining_groups(self):
         if self.queue_active:
             try:
@@ -3487,7 +3480,7 @@ class Job:
                 err = done.stderr.decode(errors="replace").strip()
                 failing_since = failing_since or time.time()
                 if "NotFound" not in err and time.time() - failing_since < POLL_RETRY_S:   # the API server or the ssh hiccuped (etcd timeouts, 2026-11-16): the pod is probably fine
-                    self.wait_for_placement(2)
+                    time.sleep(2)
                     continue
                 raise Unavailable("lost the pod while waiting for it: " + err + (self.end_reason_text() if "NotFound" in err else ""))
             failing_since = None
@@ -3532,7 +3525,7 @@ class Job:
                 last = what
             if time.time() > self.wait_deadline():
                 raise Unavailable("pod did not start within %s: %s %s" % (wait_limit(self.o.wait, self.hold_s), what, detail[:300]))
-            self.wait_for_placement(2)
+            time.sleep(2)
 
     def job_container(self):
         return ["-c", "job"] if self.sidecar else []     # a pod with a sidecar has two containers: say which one runs CMD
@@ -3711,8 +3704,7 @@ class Job:
         workers = sum(int(node["status"]["capacity"]["cpu"]) for node in nodes)
         client = os.path.dirname(os.path.realpath(__file__))
         args = [sys.executable, os.path.join(client, "kgate-split"), "run", "--workers", str(workers)]
-        for node in nodes:
-            args.extend(["--workflow-node", node["metadata"]["name"]])
+        args.extend(["--pods", str(len(nodes))])
         args.extend(["--", "--wait", str(self.o.wait), "--sched-wait", str(self.o.sched_wait)])
         self.shared = True
         self.rec.update(cpu=None, cpu_limit=None, workers=workers)
@@ -3756,14 +3748,14 @@ class Job:
         pool_labels = ()
 {{- if eq .profile "personal" }}
         if (self.rec["repo"] == "dotfiles" and not self.unknown and not self.kcfg
-                and not o.profile and o.cpu is None and not prof["services"]
+                and not o.node and not o.profile and o.cpu is None and not prof["services"]
                 and not prof["files_on_disk"] and not prof["docker"] and os.getcwd() == wt):
             queued = command[:1] == ["env"] and command[3:4] == ["KGATE_WORKFLOW_QUEUE=1"] and os.environ.get("KGATE_SPLIT_TOKEN")
             if queued:
                 self.queue_active = os.environ.get("KGATE_QUEUE_ACTIVE")
             if queued and os.environ.get("KGATE_QUEUE_TREE", tree) != tree:
                 raise Unavailable("the source tree changed before the workflow worker started")
-            if workflow_pool(command) and not (o.node or o.mem or o.mem_limit or o.image or o.languages):
+            if workflow_pool(command) and not (o.mem or o.mem_limit or o.image or o.languages):
                 result = self.shared_workflows(wt)
                 if result is not None:
                     return result

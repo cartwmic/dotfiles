@@ -1851,7 +1851,7 @@ class Black(unittest.TestCase):
         env = {"FAKE_NODES": "wide", "FAKE_LABELS": "wide=yes", "FAKE_LARGE": "wide",
                "KGATE_SPLIT_TOKEN": "fixture", "KGATE_QUEUE_ACTIVE": str(active),
                "FAKE_WORKER_MEMORY": str(2400 << 20)}
-        done = self.kgate("--node", "wide", "--", "env", "KGATE_SPLIT_URL=http://localhost",
+        done = self.kgate("--", "env", "KGATE_SPLIT_URL=http://localhost",
                           "KGATE_SPLIT_POD=1", "KGATE_WORKFLOW_QUEUE=1", "true", env=env)
         self.assertEqual(done.returncode, 0, done.stdout)
         changes = [json.loads(c["kubectl"][-1])["spec"]["containers"][0]["resources"]["requests"]
@@ -1871,8 +1871,8 @@ class Black(unittest.TestCase):
             done = self.kgate(*command, env={**nodes, "FAKE_LARGE": node})
             self.assertNotEqual(done.returncode, 0, done.stdout)
             self.assertIn("no large worker", done.stdout)
-        for flags in ((), ("--cpu", "4"), ("--profile", "kgate.toml")):
-            done = self.kgate(*flags, *command, env={**nodes, "FAKE_LARGE": "wide"} if not flags else {})
+        for flags in ((), ("--cpu", "4"), ("--profile", "kgate.toml"), ("--node", "pin")):
+            done = self.kgate(*flags, *command, env={**nodes, "FAKE_LARGE": "wide"})
             self.assertEqual(done.returncode, 0, done.stdout)
             spec = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]
             job = spec["containers"][0]
@@ -6487,7 +6487,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
         active = self.tmp / "active-2"
         env = {**self.full(self.waiting(cpu="1")), "FAKE_NODES": "wide", "FAKE_LABELS": "wide=yes", "FAKE_LARGE": "wide",
                "KGATE_SPLIT_TOKEN": "fixture", "KGATE_QUEUE_ACTIVE": str(active)}
-        proc = self.start("--node", "wide", "--", "env", "KGATE_SPLIT_URL=http://localhost",
+        proc = self.start("--", "env", "KGATE_SPLIT_URL=http://localhost",
                           "KGATE_SPLIT_POD=2", "KGATE_WORKFLOW_QUEUE=1", "true", env=env)
         self.read_until(proc, "queued: ")
         active.write_text("0")
@@ -6832,7 +6832,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         active = self.tmp / "active-2"
         env = {**self.full(used=8, limit=8), "FAKE_NODES": "wide", "FAKE_LABELS": "wide=yes", "FAKE_LARGE": "wide",
                "KGATE_SPLIT_TOKEN": "fixture", "KGATE_QUEUE_ACTIVE": str(active)}
-        proc = self.start("--node", "wide", "--wait", "90", "--", "env", "KGATE_SPLIT_URL=http://localhost",
+        proc = self.start("--wait", "90", "--", "env", "KGATE_SPLIT_URL=http://localhost",
                           "KGATE_SPLIT_POD=2", "KGATE_WORKFLOW_QUEUE=1", "true", env=env)
         self.read_until(proc, "queued: waiting for quota")
         self.wait_until_secrets_are_taken_out(proc, 1)
@@ -6840,12 +6840,14 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         return proc, active
 
     def test_a_second_workflow_starts_on_the_first_cpu_returned_from_a_full_pool(self):
+        self.delays = (8, 8)
         proc, _ = self.waiting_workflow()
         booking = K.workflow_reservation({"cpu": 8, "memory": 4864 << 20}, 7, None, 0)
         self.full(used=booking["cpu"], limit=8)
         out, _ = proc.communicate(timeout=120)
         self.assertEqual(proc.returncode, 0, out)
         self.assertEqual(self.created_cpus(), [1])
+        self.assertLess(self.records()[-1]["quota_wait_s"], self.delays[0])
 
     def test_a_drained_worker_releases_its_ticket_during_quota_backoff(self):
         self.delays = (60, 60)
