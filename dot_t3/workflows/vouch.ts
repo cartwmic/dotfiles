@@ -125,18 +125,30 @@ workflow("vouch", {
     }
     const sources = [...p.sources, ...(p.contextPaths ?? "").split("\n").map((s) => s.trim().replace(/^[-*]\s+/, "")).filter(Boolean)];
     try {
+      const configured = loadSeatModels().reviewers;
       const meter = path.join(os.homedir(), ".local/share/steward-checks/allowance-check.ts");
       const selection = yield* Effect.promise(() => runCommand("node", ["--experimental-strip-types", meter, "--review", run.id],
         { timeout: 120_000, cwd: os.homedir() }));
-      if (selection.code !== 0 || !selection.stdout.trim().startsWith("{")) return failed("Cannot read reviewer allowances");
-      const choice = JSON.parse(selection.stdout);
-      if (!choice.accounts) return failed(choice.reason ?? "Wait for reviewer allowances");
-      const reviewers = selectedReviewers(loadSeatModels().reviewers, choice.accounts);
+      let selectionError = "";
+      let reviewers = configured;
+      if (selection.code !== 0 || !selection.stdout.trim().startsWith("{")) {
+        selectionError = "Cannot read reviewer allowances";
+      } else {
+        const choice = JSON.parse(selection.stdout);
+        if (!choice.accounts) {
+          selectionError = choice.reason ?? "Wait for reviewer allowances";
+        } else {
+          try {
+            reviewers = selectedReviewers(configured, choice.accounts);
+          } catch (e) {
+            selectionError = String(e);
+          }
+        }
+      }
       const args = ["check", file, "--json", "--by", p.writer,
         "--scope", JSON.stringify([p.project, p.bar, p.scope, p.instructions])];
       if (p.projectPath) args.push("--root", path.resolve(p.projectPath));
       args.push("--sources", ...sources);
-      // Give the check a private snapshot. Its receipt binds the page to exactly these readers.
       const result = yield* Effect.promise(async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vouch-"));
         try {
@@ -147,6 +159,7 @@ workflow("vouch", {
           fs.rmSync(dir, { recursive: true, force: true });
         }
       });
+      if (selectionError) return failed(selectionError);
       if (!result.stdout.trim()) return failed(result.stderr.trim() || "Missing check receipt");
       const receipt: Receipt = JSON.parse(result.stdout);
       if (result.code === 1 && receipt.errors.length) return { started, receipt: result.stdout, seats: "", error: "" };

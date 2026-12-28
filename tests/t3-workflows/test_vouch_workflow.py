@@ -1,4 +1,4 @@
-"""Run the workflow and installed-form CLI against real files. Only the reviewers' replies are scripted."""
+"""Run the workflow and installed-form CLI against real files. Reviewers' replies and allowance choices are scripted."""
 import unittest
 
 from harness_lib import run_harness
@@ -73,12 +73,19 @@ same(replacement.result.passed,true,'replacement read');
 
     def test_no_pair_stops_before_review(self):
         self.replay(r"""
+const signed = await submit();
+same([signed.result.passed, verify().sign_off], [true, true], 'signed first');
+const extra = path.join(tmpRoot, 'extra.md');
+fs.writeFileSync(extra, 'Extra evidence.\n');
 for (const choice of [{accounts:['codex']}, {accounts:['codex','codex']}, {reason:'Wait for weekly allowance readings'}]) {
   select(choice);
-  const r = await submit();
-  same([r.calls.length,r.result.passed],[0,false],'no pair');
+  const r = await submit({sources: [source, extra], instructions: 'Check extra evidence'});
+  same([r.calls.length, r.result.passed, verify().sign_off], [0, false, false], 'no pair clears prior sign-off');
   if (choice.reason && !r.result.summary.includes(choice.reason)) fail(r.result.summary);
 }
+fs.writeFileSync(meter, 'process.exit(1);\n');
+const broken = await submit({sources: [source, extra]});
+same([broken.calls.length, broken.result.passed, verify().sign_off], [0, false, false], 'meter error clears prior sign-off');
 """)
 
     def test_every_configured_reviewer_reads_whoever_wrote_the_page(self):
