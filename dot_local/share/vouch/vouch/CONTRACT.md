@@ -50,8 +50,11 @@ Its readers ask first whether it gives the owner what they asked for, then wheth
 way, then what could lose data or break something. Only a run that every reviewer finished
 is a reading: one with a `reviewer-failed` finding, or one that stopped before any reader started, is not.
 
-1. The workflow adds `--by WRITER` to the check. The check itself takes every
-   reviewer from the seat table, whoever wrote the page; a caller cannot choose them.
+1. The workflow uses the code review allowance rule. It selects at least two
+   families, including the writer’s family when it fits, and all three when
+   they can keep up. With no funded pair it waits for another submission.
+   The workflow adds `--by WRITER` and gives the check a snapshot of the selected
+   seats. Every selected reader must finish. A caller cannot choose the readers.
    Mechanical errors stop it before any reader starts.
 2. One fresh thread per reviewer runs in parallel, told to write nothing. All but
    the Claude reviewer also run in plan mode, where Claude would ask a person before

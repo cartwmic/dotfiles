@@ -6,14 +6,20 @@ task-cost --since DAY [--until DAY] [--rows]: what each board task cost and whic
 Every dollar is T3's own figure from `t3 usage cost` (API-equivalent, UTC days). Each row of it (day, provider,
 model) is shared over the chats whose finished turns used that model that day, each kind of token by itself.
 A chat is placed on a task by its links, and each cost says which link placed it:
-  given to       the board item has a "Given to: <chat>" line (items updated since DAY)
+  given to       the board item has a "Given to: <chat>" line (items changed since DAY)
   pull request   a pull request linked to the chat has a "Plane: KEY" line
+  review title   the chat reviews a pull request named in its title, and that has a "Plane: KEY" line
   title          the chat's title names the item, e.g. "(AGENT-713)"
+  message        a message that gave the chat work gives it an item: "AGENT-7: ..." or an "Item:" line. It counts from
+                 the owner, the chats titled Coordinator or Main, the parent chat, and as the chat's first message
   parent chat    the chat has none of these, and a parent chat has (helpers, delegates)
-A chat with links to several tasks, a chat with no link, and cost with no matching turn stand on lines of their
-own; nothing is spread by guess. Lines add up to T3's total.
+A chat tied to several tasks is split by time: each turn goes to the task given last before it began ("Given to:"
+comments and messages), which holds for a day unless renewed, and the line says since when. Turns before the first known time, after a message for several
+tasks or one that only names another task, or during which the task changed stay "several tasks". Main and the Coordinator with their helpers
+("all tasks") and workflow checks and landings with no link ("checks") are shared. They, "several tasks", chats with
+no link, and cost with no matching turn stand on lines of their own; nothing is spread by guess. Lines add up to T3's total.
 
---rows prints tab-separated lines: day, task, link, provider/model, micro-dollars.
+--rows prints tab-separated lines: day, task, link, provider/model, micro-dollars, chat.
 It reads T3's database read-only and prints no message text.
 Exit 0: done. 1: T3, the board or GitHub could not be read as expected. 2: bad arguments or the sum is off.
 """
@@ -84,19 +90,33 @@ priv fn pct(part: f64, whole: f64) -> str {
     "${p / 10u64}.${p % 10u64}%"
 }
 
+/// One indented line: a name, dollars, share.
+priv fn line(name: str, d: f64, total: f64) needs { std.sys.Stdio } {
+    out("  ${name}${std.text.repeat(" ", std.num.max(28u64, name.len() + 1u64) - name.len())}${money(d)}  ${pct(d, total)}\n")
+}
+
 priv const COST_HEAD: str = "select json_extract(?1,'$.contractVersion'), json_extract(?1,'$.timeZone'), coalesce(json_extract(?1,'$.costUsd'),0), coalesce(json_extract(?1,'$.unpricedRecords'),0)"
 priv const COST_ROWS: str = "select json_extract(value,'$.day'), json_extract(value,'$.provider'), json_extract(value,'$.model'), coalesce(json_extract(value,'$.costUsd'),0), coalesce(json_extract(value,'$.categoryCostUsd.input'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheRead'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheWrite'),0), coalesce(json_extract(value,'$.categoryCostUsd.output'),0) from json_each(?1,'$.buckets')"
 /// Turns have no index on time: start from the provider threads updated since the first day (T3 updates one whenever its turn finishes).
-priv const TURNS: str = "with x as (select t.thread_id th, substr(t.completed_at,1,10) d, p.driver dr, json_extract(t.payload_json,'$.turnTokenUsage') u from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id where p.updated_at >= ?1 and t.completed_at >= ?1 and t.completed_at < ?2) select th, d, dr, coalesce(m.value,''), coalesce(json_extract(u,'$.inputTokens'),0), coalesce(json_extract(u,'$.cachedInputTokens'),0), coalesce(json_extract(u,'$.cacheCreationTokens'),0), coalesce(json_extract(u,'$.outputTokens'),0), case when u is null or json_extract(u,'$.usageStatus') = 'unavailable' then 1 else 0 end from x left join json_each(json_extract(x.u,'$.models')) m"
-priv const THREAD_COLS: str = "select thread_id, coalesce(json_extract(payload_json,'$.lineage.parentThreadId'),''), title, coalesce((select group_concat(json_extract(value,'$.repository') || '#' || json_extract(value,'$.number'), ' ') from json_each(payload_json,'$.pullRequests')),'') from orchestration_v2_projection_threads"
+priv const TURNS: str = "with x as (select t.thread_id th, substr(t.completed_at,1,10) d, coalesce(t.started_at,t.completed_at) st, t.completed_at en, p.driver dr, json_extract(t.payload_json,'$.turnTokenUsage') u from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id where p.updated_at >= ?1 and t.completed_at >= ?1 and t.completed_at < ?2) select th, d, dr, coalesce(m.value,''), coalesce(json_extract(u,'$.inputTokens'),0), coalesce(json_extract(u,'$.cachedInputTokens'),0), coalesce(json_extract(u,'$.cacheCreationTokens'),0), coalesce(json_extract(u,'$.outputTokens'),0), case when u is null or json_extract(u,'$.usageStatus') = 'unavailable' then 1 else 0 end, st, en from x left join json_each(json_extract(x.u,'$.models')) m"
+priv const THREAD_COLS: str = "select thread_id, coalesce(json_extract(payload_json,'$.lineage.parentThreadId'),''), title, coalesce((select group_concat(json_extract(value,'$.repository') || '#' || json_extract(value,'$.number'), ' ') from json_each(payload_json,'$.pullRequests')),''), created_at, coalesce(json_extract(payload_json,'$.lineage.workflowStep'),0) from orchestration_v2_projection_threads"
 priv const PR_ROWS: str = "select json_extract(value,'$.number'), coalesce(json_extract(value,'$.body'),'') from json_each(?1)"
-priv const ITEM_ROWS: str = "select json_extract(value,'$.key'), coalesce(json_extract(value,'$.updated_at'),'') from json_each(?1)"
+/// The item's own text has no time ("Given to:" there is a link, not an event); each comment has one.
+priv const GIVEN_ROWS: str = "select k, at, tx, coalesce(strftime('%Y-%m-%dT%H:%M:%f',at,'+1 day'),'') from (select json_extract(i.value,'$.key') k, '' at, json_extract(i.value,'$.text') tx from json_each(?1) i union all select json_extract(i.value,'$.key'), json_extract(c.value,'$.created_at'), json_extract(c.value,'$.text') from json_each(?1) i, json_each(i.value,'$.comments') c) where tx like '%Given to:%'"
+/// Messages that can give work: from the owner, Main, the Coordinator or the parent chat, and each chat's first one.
+priv const MESSAGES: str = "select m.thread_id, m.created_at, substr(json_extract(m.payload_json,'$.text'),1,2000), m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id), strftime('%Y-%m-%dT%H:%M:%f',m.created_at,'+1 day') from orchestration_v2_projection_threads t cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_threads s on s.thread_id = json_extract(m.payload_json,'$.senderThreadId') where t.updated_at >= ?1 and t.title not in ('Coordinator','Main') and m.role = 'user' and substr(json_extract(m.payload_json,'$.text'),1,2000) glob '*[A-Z][A-Z]-[0-9]*' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (s.title in ('Coordinator','Main') or s.thread_id = json_extract(t.payload_json,'$.lineage.parentThreadId') or json_extract(m.payload_json,'$.createdBy') = 'user' or m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id)) order by m.created_at"
 
 priv fn add_link(mut links: Map<str, Vec<Link>>, thread: str, item: str, how: str) {
     let v = links.lookup(thread) ?? []
     for l in v.view_of() { if l.item == item && l.how == how { return } }
     v.push(Link { item: item.clone(), how: how.clone() })
     links.insert(thread.clone(), v)
+}
+
+priv fn add_event(mut events: Map<str, Vec<Event>>, thread: str, at: str, until: str, item: str, how: str) {
+    let v = events.lookup(thread) ?? []
+    v.push(Event { at: at.clone(), until: until.clone(), item: item.clone(), how: how.clone() })
+    events.insert(thread.clone(), v)
 }
 
 priv fn bump(mut m: Map<str, f64>, k: str, d: f64) {
@@ -109,14 +129,32 @@ priv struct Chats {
     links: Map<str, Vec<Link>>,
     prs: Map<str, Vec<str>>,
     seen: Set<str>,
+    created: Map<str, str>,
+    shared: Set<str>,
+    checks: Set<str>,
+    reviews: Map<str, Vec<str>>,
+}
+
+priv struct Span {
+    start: str,
+    end: str,
 }
 
 /// Reads rows of THREAD_COLS: parent, keys in the title, linked pull requests.
 priv fn take(mut c: Chats, cols: Vec<str>) {
     let k = 0u64
-    while k + 4u64 <= cols.len() {
+    while k + 6u64 <= cols.len() {
         let th = cols[k].clone()
         if c.seen.insert(th.clone()) {
+            if cols[k + 2u64] == "Main" || cols[k + 2u64] == "Coordinator" { let _ = c.shared.insert(th.clone()) }
+            if cols[k + 5u64] == "1" && is_check(cols[k + 2u64]) { let _ = c.checks.insert(th.clone()) }
+            let pr = reviewed(cols[k + 2u64])
+            if !pr.is_empty() {
+                let v = c.reviews.lookup(pr) ?? []
+                v.push(th.clone())
+                c.reviews.insert(pr, v)
+            }
+            c.created.insert(th.clone(), cols[k + 4u64].clone())
             if !cols[k + 1u64].is_empty() { c.parents.insert(th.clone(), cols[k + 1u64].clone()) }
             for key in item_keys(cols[k + 2u64]) { add_link(mut c.links, th, key, "title") }
             if !cols[k + 3u64].is_empty() {
@@ -127,7 +165,7 @@ priv fn take(mut c: Chats, cols: Vec<str>) {
                 }
             }
         }
-        k = k + 4u64
+        k = k + 6u64
     }
 }
 
@@ -170,12 +208,13 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
     }
 
     // Turns and their tokens.
-    let tflat = q(db, TURNS, since, "${until}~", 2, 9)?
+    let tflat = q(db, TURNS, since, "${until}~", 2, 11)?
     let turns: Vec<Turn> = []
+    let spans: Vec<Span> = []
     let threads: Set<str> = Set.new()
     let no_count = 0u64
     let j = 0u64
-    while j + 9u64 <= tflat.len() {
+    while j + 11u64 <= tflat.len() {
         if tflat[j + 8u64] == "1" {
             no_count = no_count + 1u64
         } else {
@@ -184,14 +223,15 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
             let written = u64_of(tflat[j + 6u64])
             let fresh = if all_in > cached + written { all_in - cached - written } else { 0u64 }
             turns.push(Turn { thread: tflat[j].clone(), day: tflat[j + 1u64].clone(), provider: cost_provider(tflat[j + 2u64]), model: tflat[j + 3u64].clone(), tokens: [fresh, cached, written, u64_of(tflat[j + 7u64])] })
+            spans.push(Span { start: tflat[j + 9u64].clone(), end: tflat[j + 10u64].clone() })
             threads.insert(tflat[j].clone())
         }
-        j = j + 9u64
+        j = j + 11u64
     }
 
     // Chats: parent, title, pull requests. Parents may be older; read them one by one.
-    let c = Chats { parents: Map.new(), links: Map.new(), prs: Map.new(), seen: Set.new() }
-    take(mut c, q(db, "${THREAD_COLS} where updated_at >= ?1", since, "", 1, 4)?)
+    let c = Chats { parents: Map.new(), links: Map.new(), prs: Map.new(), seen: Set.new(), created: Map.new(), shared: Set.new(), checks: Set.new(), reviews: Map.new() }
+    take(mut c, q(db, "${THREAD_COLS} where updated_at >= ?1", since, "", 1, 6)?)
     let todo: Vec<str> = []
     for th in threads.items_view() { if !c.seen.contains(th) { todo.push(th.clone()) } }
     c.parents.for_each { th, p => if !c.seen.contains(p) { todo.push(p.clone()) } }
@@ -200,7 +240,7 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
         let th = todo.pop() catch { _ => break }
         guard = guard + 1u64
         if c.seen.contains(th) { continue }
-        take(mut c, q(db, "${THREAD_COLS} where thread_id = ?1", th, "", 1, 4)?)
+        take(mut c, q(db, "${THREAD_COLS} where thread_id = ?1", th, "", 1, 6)?)
         if !c.seen.contains(th) { let _ = c.seen.insert(th.clone()) }
         let p = c.parents.lookup(th) ?? ""
         if !p.is_empty() && !c.seen.contains(p) { todo.push(p) }
@@ -208,7 +248,9 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
 
     // Pull requests: their "Plane:" lines.
     let repos: Set<str> = Set.new()
-    for pr in c.prs.keys_view() {
+    let named = c.prs.keys()
+    for pr in c.reviews.keys_view() { named.push(pr.clone()) }
+    for pr in named.view_of() {
         let hash = pr.find("#") catch { _ => continue }
         let _ = repos.insert(pr[0u64..hash].clone())
     }
@@ -224,60 +266,88 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
         let k = 0u64
         while k + 2u64 <= pflat.len() {
             let key = "${repo}#${pflat[k]}"
-            if c.prs.lookup(key) is .Some(chats) {
+            let chats = c.prs.lookup(key) ?? []
+            let reviews = c.reviews.lookup(key) ?? []
+            if !chats.is_empty() || !reviews.is_empty() {
                 for item in keys_on_lines(pflat[k + 1u64], "Plane:") {
                     for th in chats.view_of() { add_link(mut c.links, th, item, "pull request") }
+                    for th in reviews.view_of() { if !chats.contains(th) { add_link(mut c.links, th, item, "review title") } }
                 }
             }
             k = k + 2u64
         }
     }
 
-    // The board: "Given to:" lines of items updated since the first day.
+    // The board: "Given to:" lines of items changed since the first day, with the time of each comment.
+    let events: Map<str, Vec<Event>> = Map.new()
     let projects = std.sys.Env.var("TASK_COST_PROJECTS") ?? "AGENT"
-    let shown = 0u64
+    let plane_item = std.sys.Env.var("TASK_COST_PLANE_ITEM") ?? "plane-item"
     for project in projects.split(",") {
-        let items = q(db, ITEM_ROWS, run("plane-item", ["list", project.trim(), "--json"])?, "", 1, 2)?
+        let given = q(db, GIVEN_ROWS, run(plane_item, ["list", project.trim(), "--comments-since", since.clone()])?, "", 1, 4)?
         let k = 0u64
-        while k + 2u64 <= items.len() {
-            if items[k + 1u64] >= since {
-                let text = run("plane-item", ["show", items[k].clone()])?
-                shown = shown + 1u64
-                for th in given_to(text) { add_link(mut c.links, th, items[k], "given to") }
+        while k + 4u64 <= given.len() {
+            for th in given_to(given[k + 2u64]) {
+                add_link(mut c.links, th, given[k], "given to")
+                if !given[k + 1u64].is_empty() { add_event(mut events, th, given[k + 1u64], given[k + 3u64], given[k], "given to") }
             }
-            k = k + 2u64
+            k = k + 4u64
         }
     }
 
-    // Share and place.
+    // The messages that gave work.
+    let mflat = q(db, MESSAGES, since, "", 1, 5)?
+    let g = 0u64
+    while g + 5u64 <= mflat.len() {
+        if subject(mflat[g + 2u64], mflat[g + 3u64] == "1") is .Some(e) { add_event(mut events, mflat[g], mflat[g + 1u64], mflat[g + 4u64], e.item, e.how) }
+        g = g + 5u64
+    }
+    for th in events.keys() {
+        let v: Vec<Event> = (events.lookup(th) ?? []).clone()
+        v.sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } }
+        events.insert(th.clone(), v)
+    }
+
+    // Place every turn, then share the cost over chat and place together.
+    let book = Book { links: c.links, events: events, parents: c.parents, created: c.created, shared: c.shared, checks: c.checks }
+    let placed: Map<str, Placed> = Map.new()
+    let chat_of: Map<str, str> = Map.new()
+    for t in 0u64..turns.len() {
+        let th = turns[t].thread.clone()
+        let p = place(th, spans[t].start, spans[t].end, book)
+        let key = "${th}\t${p.bucket}\t${p.how}"
+        turns[t].thread = key.clone()
+        chat_of.insert(key.clone(), th)
+        placed.insert(key, p)
+    }
     let shares = share(costs.view_of(), turns.view_of())
     let by_task: Map<str, f64> = Map.new()
     let by_how: Map<str, f64> = Map.new()
+    let by_why: Map<str, f64> = Map.new()
     let task_models: Map<str, Vec<str>> = Map.new()
-    let placed: Map<str, Placed> = Map.new()
     let sum = 0.0
     for s in shares.view_of() {
         let pl = if s.thread.is_empty() {
             Placed { bucket: "no turn", how: "none" }
-        } else if placed.lookup(s.thread) is .Some(p) { p } else {
-            let p = place(s.thread, c.links, c.parents)
-            placed.insert(s.thread.clone(), p.clone())
-            p
-        }
+        } else { placed.lookup(s.thread) ?? Placed { bucket: "no turn", how: "none" } }
         sum = sum + s.dollars
         bump(mut by_task, pl.bucket, s.dollars)
-        let kind = if pl.bucket == "several tasks" || pl.bucket == "no link" || pl.bucket == "no turn" { pl.bucket.clone() } else {
+        let kind = if is_rest(pl.bucket) { pl.bucket.clone() } else {
             let paren = pl.how.find(" (") catch { _ => pl.how.len() }
             pl.how[0u64..paren].clone()
         }
         bump(mut by_how, kind, s.dollars)
+        if pl.bucket == "several tasks" {
+            let why = pl.how.replace("parent chat (", "")
+            let colon = why.find(":") catch { _ => why.len() }
+            bump(mut by_why, why[0u64..colon].clone(), s.dollars)
+        }
         let m = "${s.provider}/${s.model}"
         let ms = task_models.lookup(pl.bucket) ?? []
         if !ms.contains(m) { ms.push(m.clone()) }
         task_models.insert(pl.bucket.clone(), ms)
         if rows {
             let micro = (s.dollars * 1000000.0 + 0.5).to_u64()
-            out("${s.day}\t${pl.bucket}\t${pl.how}\t${m}\t${micro}\n")
+            out("${s.day}\t${pl.bucket}\t${pl.how}\t${m}\t${micro}\t${chat_of.lookup(s.thread) ?? ""}\n")
         }
     }
     let off = sum - total
@@ -287,22 +357,24 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
     out("Cost per task, ${period} (UTC), API-equivalent dollars from t3 usage cost\n\n")
     out("T3's total            ${money(total)}\n")
     out("Sum of the lines      ${money(sum)}\n\n")
-    out("Placed on one task by its link:\n")
-    by_how.for_each { how, d =>
-        if how != "several tasks" && how != "no link" && how != "no turn" {
-            out("  ${how}${std.text.repeat(" ", std.num.max(28u64, how.len() + 1u64) - how.len())}${money(d)}  ${pct(d, total)}\n")
-        }
+    let on_task = 0.0
+    by_how.for_each { how, d => if !is_rest(how) { on_task = on_task + d } }
+    out("On one task           ${money(on_task)}  ${pct(on_task, total)}\n")
+    by_how.for_each { how, d => if !is_rest(how) { line(how, d, total) } }
+    for group in ["Shared", "Cannot be told"] {
+        let names: Vec<str> = if group == "Shared" { ["all tasks", "checks"] } else { ["several tasks", "no link", "no turn"] }
+        let d = 0.0
+        for how in names.view_of() { d = d + (by_how.lookup(how) ?? 0.0) }
+        out("${group}${std.text.repeat(" ", 22u64 - group.len())}${money(d)}  ${pct(d, total)}\n")
+        for how in names.view_of() { line(how, by_how.lookup(how) ?? 0.0, total) }
     }
-    out("Not placed:\n")
-    for how in ["several tasks", "no link", "no turn"] {
-        let d = by_how.lookup(how) ?? 0.0
-        out("  ${how}${std.text.repeat(" ", 28u64 - how.len())}${money(d)}  ${pct(d, total)}\n")
-    }
-    out("\nChats ${c.seen.len()}, turns with tokens ${turns.len()}, turns without a token count ${no_count}, board items read ${shown}.\n")
+    if !by_why.is_empty() { out("Why several tasks stay together:\n") }
+    by_why.for_each { why, d => line(why, d, total) }
+    out("\nChats ${c.seen.len()}, turns with tokens ${turns.len()}, turns without a token count ${no_count}.\n")
     if !unread_repos.is_empty() { out("GitHub could not read ${std.text.join(unread_repos, ", ")}; their pull requests placed nothing.\n") }
     out("T3 had no price for ${unpriced} records; what they cost is not in these figures.\n\n")
     let tasks = 0u64
-    by_task.for_each { k, _d => if k != "several tasks" && k != "no link" && k != "no turn" { tasks = tasks + 1u64 } }
+    by_task.for_each { k, _d => if !is_rest(k) { tasks = tasks + 1u64 } }
     out("Tasks with cost: ${tasks}. Most expensive:\n")
     let keys: Vec<str> = []
     by_task.for_each { k, _d => keys.push(k.clone()) }

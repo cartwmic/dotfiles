@@ -85,7 +85,8 @@ class AntigravityVouchHooks(unittest.TestCase):
         self.assertNotIn("--event", COMMAND)
         for name, hook in self.personal.items():
             for event in hook:
-                if event not in ("enabled", "PreToolUse", "Stop"):
+                allowed = ("enabled", "PreToolUse", "Stop", "PreInvocation") if name == "pace-check" else ("enabled", "PreToolUse", "Stop")
+                if event not in allowed:
                     self.fail("unexpected event %s in %s" % (event, name))
         self.assertEqual([c for c in json.dumps(self.personal["agent-check-stop"]).split('"') if "vouch" in c], [])
 

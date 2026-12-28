@@ -31,7 +31,7 @@ ROUTINE_OUTCOMES = frozenset({
     "candidates", "info-logged", "seen", "told", "reminded", "told-coordinator", "suppressed", "carded",
     "ask-notified", "ask-answered", "ask-timeout", "open-carded", "warned",
     # Over, delivered or saved.
-    "cleared", "open-cleared", "sent", "delivered", "run-end-notified", "relay-confirmed", "thread-saved",
+    "cleared", "open-cleared", "sent", "delivered", "run-end-notified", "relay-confirmed", "thread-saved", "released",
     # Which model a run took and what it cost: for whoever looks it up.
     "model-chosen", "run-cost",
     # The watchdog wrote these until 24 December 2026, one for nearly every message. They stay here until those rows are older than a check-in looks back.

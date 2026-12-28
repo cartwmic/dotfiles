@@ -53,16 +53,103 @@ test "given to reads chat ids" {
     assert(ids[1u64] == "thread:d1")
 }
 
-test "place uses own links, then the parent, and never guesses" {
+priv fn book() -> Book {
     let links: Map<str, Vec<Link>> = Map.new()
     links.insert("lead", [Link { item: "AGENT-1", how: "given to" }])
     links.insert("both", [Link { item: "AGENT-1", how: "title" }, Link { item: "AGENT-2", how: "pull request" }])
+    let events: Map<str, Vec<Event>> = Map.new()
+    events.insert("both", [
+        Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-1", how: "given to" },
+        Event { at: "2026-12-27T05", until: "2026-12-28T05", item: "AGENT-2", how: "message" },
+        Event { at: "2026-12-27T08", until: "2026-12-28T08", item: "several tasks", how: "message" },
+    ])
+    events.insert("told", [Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-3", how: "message" }])
     let parents: Map<str, str> = Map.new()
     parents.insert("helper", "lead")
+    parents.insert("helper2", "both")
     parents.insert("orphan", "gone")
-    let a = place("helper", links, parents)
+    let created: Map<str, str> = Map.new()
+    created.insert("helper2", "2026-12-27T03")
+    links.insert("main", [Link { item: "AGENT-1", how: "given to" }])
+    parents.insert("helper3", "main")
+    let shared: Set<str> = Set.new()
+    let _ = shared.insert("main")
+    let checks: Set<str> = Set.new()
+    let _ = checks.insert("vouch")
+    let _ = checks.insert("lead")
+    Book { links: links, events: events, parents: parents, created: created, shared: shared, checks: checks }
+}
+
+test "a chat with one task keeps all its turns, and a helper follows its parent" {
+    let b = book()
+    let a = place("helper", "2026-12-27T01", "2026-12-27T02", b)
     assert(a.bucket == "AGENT-1")
     assert(a.how == "parent chat (given to)")
-    assert(place("both", links, parents).bucket == "several tasks")
-    assert(place("orphan", links, parents).bucket == "no link")
+    assert(place("orphan", "2026-12-27T01", "2026-12-27T02", b).bucket == "no link")
+    assert(place("main", "2026-12-27T01", "2026-12-27T02", b).bucket == "all tasks")
+    assert(place("helper3", "2026-12-27T01", "2026-12-27T02", b).bucket == "all tasks")
+    assert(place("vouch", "2026-12-27T01", "2026-12-27T02", b).bucket == "checks")
+    assert(place("lead", "2026-12-27T01", "2026-12-27T02", b).bucket == "AGENT-1")
+    assert(place("told", "2026-12-27T01", "2026-12-27T01", b).bucket == "AGENT-3")
+}
+
+test "a chat with several tasks is split by the time each was given" {
+    let b = book()
+    let early = place("both", "2026-12-27T01", "2026-12-27T01", b)
+    assert(early.bucket == "several tasks")
+    assert(early.how == "before the first known time: AGENT-1 AGENT-2")
+    let one = place("both", "2026-12-27T03", "2026-12-27T04", b)
+    assert(one.bucket == "AGENT-1")
+    assert(one.how == "by time, given to (since 2026-12-27T02)")
+    assert(place("both", "2026-12-27T06", "2026-12-27T07", b).bucket == "AGENT-2")
+    assert(place("both", "2026-12-27T03", "2026-12-27T06", b).how == "changed during the turn: AGENT-1 AGENT-2")
+    assert(place("both", "2026-12-27T09", "2026-12-27T09", b).how == "one message for several: AGENT-1 AGENT-2")
+}
+
+test "a helper stays with the task its parent had when the helper was made" {
+    let p = place("helper2", "2026-12-27T06", "2026-12-27T07", book())
+    assert(p.bucket == "AGENT-1")
+    assert(p.how == "parent chat (by time, given to (since 2026-12-27T02))")
+}
+
+priv fn told(text: str, first: bool) -> str {
+    let e = subject(text, first) ?? Event { at: "", until: "", item: "nothing", how: "" }
+    "${e.how} ${e.item}"
+}
+
+test "a message gives a task when it addresses it, and otherwise only names it" {
+    assert(told("Seat: Lead\nItem: AGENT-7 (see AGENT-7)\nafter AGENT-9", false) == "message AGENT-7")
+    assert(told("AGENT-7, order of your next pieces, after AGENT-9", false) == "message AGENT-7")
+    assert(told("From the Coordinator, AGENT-7: good", false) == "message AGENT-7")
+    assert(told("One small job more for you, AGENT-7, because you know it", false) == "message AGENT-7")
+    assert(told("AGENT-7/8: accepted", false) == "message several tasks")
+    assert(told("${std.text.repeat("word ", 30u64)}AGENT-9", false) == " nothing")
+    // Real openings of 27 December that were taken for a new task and were none.
+    assert(told("Close AGENT-709 when Michael has read it. Now the main job, AGENT-654: 8 of 13", false) == "named AGENT-709")
+    assert(told("Do not widen AGENT-485: its approved text lists its files", false) == "named AGENT-485")
+    assert(told("The council on the browser check is AGENT-672.", false) == "named AGENT-672")
+    assert(told("One small addition: AGENT-547 (setup errors) is proven", false) == "named AGENT-547")
+    assert(told("Lead. CI speed (AGENT-95) goal", true) == "message AGENT-95")
+}
+
+test "a turn after a message that only named another task is not placed" {
+    let b = book()
+    b.events.insert("both", [
+        Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-1", how: "given to" },
+        Event { at: "2026-12-27T03", until: "2026-12-28T03", item: "AGENT-1", how: "named" },
+        Event { at: "2026-12-27T05", until: "2026-12-28T05", item: "AGENT-2", how: "named" },
+        Event { at: "2026-12-27T07", until: "2026-12-28T07", item: "AGENT-2", how: "message" },
+    ])
+    assert(place("both", "2026-12-27T04", "2026-12-27T04", b).bucket == "AGENT-1")
+    assert(place("both", "2026-12-27T06", "2026-12-27T06", b).how == "a message only named another task: AGENT-1 AGENT-2")
+    assert(place("both", "2026-12-27T08", "2026-12-27T08", b).bucket == "AGENT-2")
+    assert(place("both", "2026-12-28T06", "2026-12-28T06", b).bucket == "AGENT-2")
+    assert(place("both", "2026-12-28T08", "2026-12-28T08", b).how == "nothing newer than a day: AGENT-1 AGENT-2")
+}
+
+test "a review chat's title names its pull request, and workflow checks are known by name" {
+    assert(reviewed("Review cartwmic/dotfiles#2876 astra") == "cartwmic/dotfiles#2876")
+    assert(reviewed("Land cartwmic/dotfiles#2876") == "")
+    assert(reviewed("Review the plan #3") == "")
+    assert(is_check("Vouch r1 facts: page") && !is_check("Implement: page"))
 }

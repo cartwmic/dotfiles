@@ -440,12 +440,14 @@ class T3WaiveAdapterAndCli(unittest.TestCase):
             reviewer = {"name": "neon", "model": "gemini-4-neon"}
             seats = self.root / ".config/agent-harness/seat-models.json"
             seats.parent.mkdir(parents=True, exist_ok=True)
-            seats.write_text(json.dumps(dict(reviewers=[reviewer])))
+            seats.write_text(json.dumps(dict(reviewers=[reviewer, dict(name="astra", model="gpt-6.3-astra")])))
             checked = run_cli("check", str(target), "--by", "alice", "--json")
             self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
             receipt = json.loads(checked.stdout)
             replies = {"neon": {"model": reviewer["model"], "tries": [{"reader": "r-n", "reply": {"file_sha256": receipt["sha256"], "unread": [], "findings": [
                 {"kind": "hidden-risk", "section": "1", "detail": "omission", "misleads": "Thinks it can be undone"}]}}]}}
+            replies["astra"] = dict(model="gpt-6.3-astra", tries=[dict(reader="r-a", reply=dict(
+                file_sha256=receipt["sha256"], unread=[], findings=[]))])
             judged = run_cli("judge", str(target), "--submission", receipt["submission"], stdin=json.dumps(replies))
             self.assertEqual(judged.returncode, 0, judged.stderr + judged.stdout)
 

@@ -459,9 +459,35 @@ it("counts recent use once and lets a third reader join only at a sustainable pa
   const readers = (rate: number) => ["codex", "antigravity", "claudeAgent"].map(driver =>
     forecast({ ...row, driver, perHour: driver === "claudeAgent" ? rate : 0.2 }, [], history, now));
   const pick = (rate: number) => reviewPlan(readers(rate), "any-two", "", { changesPerHour: 2 })?.accounts;
-  assert.deepEqual(pick(3), ["codex", "antigravity", "claudeAgent"]);
+  assert.deepEqual(pick(2.5), ["codex", "antigravity", "claudeAgent"]);
+  assert.deepEqual(pick(3), ["codex", "antigravity"]);
   assert.deepEqual(pick(4), ["codex", "antigravity"]);
   assert.deepEqual(reviewPlan(readers(4), "three", "")?.accounts, ["codex", "antigravity", "claudeAgent"]);
+});
+
+it("refuses an unsustainable reviewer family when another sustainable pair fits (AGENT-737)", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  // 20 pts left for 10 hours -> 2.0 raw pts/h, 1.8 pts/h with 10% review reserve.
+  // Codex at 1.9 pts/h is over the 90% turn pace -> sustainable: false and must be skipped when antigravity + claudeAgent fit sustainably.
+  const tenHours = new Date(now + 10 * hour).toISOString();
+  const meters = [
+    forecast({ ...row, driver: "codex", left: 20, resetsAt: tenHours, perHour: 1.9 }, [], history, now),
+    forecast({ ...row, driver: "antigravity", left: 20, resetsAt: tenHours, perHour: 0.5 }, [], history, now),
+    forecast({ ...row, driver: "claudeAgent", left: 20, resetsAt: tenHours, perHour: 0.4 }, [], history, now),
+  ];
+  const plan = reviewPlan(meters, "any-two", "");
+  assert.deepEqual(plan?.accounts, ["antigravity", "claudeAgent"]);
+  assert.equal(plan?.budgets.find(b => b.key === "codex")?.sustainable, false);
+  // Prior panel carrying unsustainable codex still drops codex when a sustainable pair fits.
+  assert.deepEqual(reviewPlan(meters, "any-two", "", { prior: ["codex", "antigravity"] })?.accounts, ["antigravity", "claudeAgent"]);
+  // When pace-check reports a plan over pace (e.g. fresh refill before saved scan), reviewPlan skips it via overPacePlans.
+  const healthyMeters = [
+    forecast({ ...row, driver: "codex", left: 100, resetsAt: new Date(now + 168 * hour).toISOString(), perHour: 0 }, [], history, now),
+    forecast({ ...row, driver: "antigravity", left: 20, resetsAt: tenHours, perHour: 0.5 }, [], history, now),
+    forecast({ ...row, driver: "claudeAgent", left: 20, resetsAt: tenHours, perHour: 0.4 }, [], history, now),
+  ];
+  assert.equal(reviewPlan(healthyMeters, "any-two", "", { overPacePlans: new Set(["codex"]) })?.budgets.find(b => b.key === "codex")?.sustainable, false);
+  assert.deepEqual(reviewPlan(healthyMeters, "any-two", "", { overPacePlans: new Set(["codex"]) })?.accounts, ["antigravity", "claudeAgent"]);
 });
 
 it("keeps Codex through a planned burn and budgets standing work through renewal", async () => {

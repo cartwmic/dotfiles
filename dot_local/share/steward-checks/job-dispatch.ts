@@ -118,6 +118,18 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
       const measured = weekly
         .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
+      // Query pace-check once so the reviewer picker and turn-start hook share the exact same pace function.
+      const paceBinForRead = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
+      const overPacePlans = new Set<string>();
+      if (existsSync(paceBinForRead)) {
+        const listed = await runCommandResult(paceBinForRead, ["list", "--json"], { timeout: 10000 }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+        if (!listed.code && listed.stdout.trim()) {
+          try {
+            const parsed = JSON.parse(listed.stdout) as { paces?: { plan?: string; over_pace?: boolean }[] };
+            for (const p of parsed.paces ?? []) if (p.over_pace && p.plan) overPacePlans.add(p.plan);
+          } catch {}
+        }
+      }
       fillEstimates(measured);
       const accounts = measured.filter((a) => groups.has(a.key) && roster.some((r) => pool(r.instanceId, r.model) === a.key));
       const activity = [...groups].map(([key, turns]) => ({ key, turns }));
@@ -164,15 +176,18 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       }
       const rule = reviewRule();
       const changesPerHour = Number(db.prepare(`SELECT count(DISTINCT
-        json_array(json_extract(input_json,'$.repo'),json_extract(input_json,'$.pr'))) AS changes
-        FROM workflow_runs WHERE workflow='review' AND started_at>=? AND started_at<=?`)
+        CASE WHEN workflow='vouch' THEN json_extract(input_json,'$.file')
+          ELSE json_array(json_extract(input_json,'$.repo'),json_extract(input_json,'$.pr')) END) AS changes
+        FROM workflow_runs WHERE workflow IN ('review','vouch') AND started_at>=? AND started_at<=?`)
         .get(new Date(now - 48 * 3600000).toISOString(), utc)?.changes) / 48;
-      const request = args[0] === "--review" && db.prepare(`SELECT json_extract(input_json,'$.notifyThreadId') AS lead,
+      // Only a code review can spend the lead's reservation for that change.
+      const request = args[0] === "--review" && db.prepare(`SELECT workflow,
+        CASE WHEN workflow='review' THEN json_extract(input_json,'$.notifyThreadId') END AS lead,
         json_extract(input_json,'$.repo') AS repo, json_extract(input_json,'$.pr') AS pr
-        FROM workflow_runs WHERE workflow='review' AND run_id=?`).get(args[1]!);
+        FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?`).get(args[1]!);
       const reviewers = measured.filter(m => seats.reviewers.some(r => r.instanceId === m.key));
       const panels = state.panels ??= {};
-      const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow='review' AND run_id=?
+      const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?
         AND status NOT IN ('completed','failed','cancelled')`);
       for (const id of Object.keys(panels)) if (!active.get(id)) delete panels[id];
       const holds = Object.entries(panels).filter(([id]) => id !== args[1]).map(([id, reviews]) => ({ id, reviews }));
@@ -181,7 +196,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           holds.push({ id: "", reviews: s.reviews });
       }
       reserveReviews(measured, holds, id => db.prepare(`SELECT DISTINCT turn_id FROM workflow_steps
-        WHERE run_id=? AND kind='agent' AND name LIKE 'review-%' AND turn_id IS NOT NULL`)
+        WHERE run_id=? AND kind='agent' AND (name LIKE 'review-%' OR name LIKE 'retry-%') AND turn_id IS NOT NULL`)
         .all(id).map(row => String(row.turn_id)));
       if (!args.length) save();
       if (args[0] === "--review") {
@@ -195,15 +210,15 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const writer = launch?.key ?? (author && pool(String(author.driver), String(author.model))) ?? "";
         const prior = args.slice(2);
         const unread = prior.filter(key => seats.reviewers.some(r => r.instanceId === key) && !reviewers.some(m => m.key === key));
-        const candidate = reviewPlan(reviewers, rule, writer, { prior, changesPerHour });
+        const candidate = reviewPlan(reviewers, rule, writer, { prior, changesPerHour, overPacePlans });
         const plan = unread.length && candidate?.accounts.some(key => !prior.includes(key)) ? null : candidate;
         const claude = weekly.find(a => account(a) === "claudeAgent");
         const detail = { rule, writer, prior,
           reading: claude?.resetsAt ? { claude_left: claude.left, claude_at: claude.readingAt, claude_reset: claude.resetsAt } : undefined,
-          forecast: launch?.reviews, repo: request.repo, pr: request.pr, reviewRun: args[1],
+          forecast: launch?.reviews, workflow: request.workflow, repo: request.repo, pr: request.pr, reviewRun: args[1],
           ...(plan ?? { reason: unread.length ? "Wait for a fresh allowance reading for " + unread.join(", ") :
             "Wait for " + (rule === "three" ? "three" : "two") + " funded reviewer families",
-            budgets: reviewBudgets(reviewers, writer, { changesPerHour }) }) };
+            budgets: reviewBudgets(reviewers, writer, { changesPerHour, overPacePlans }) }) };
         if (plan) {
           panels[args[1]!] = plan.accounts;
           if (launch) delete launch.reviews;
@@ -237,17 +252,40 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       });
       log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
       const available = availableAccounts(accounts, state.starts);
-      const plans = new Map(available.map(a => [a, kind === "lead" && a.estimates.lead
-        ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost }) : undefined]));
+      const usable = accounts.filter(a => a.usable);
+      const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
+        ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
       const ready = available.filter(a => choose([a], kind, plans));
+      // Keep estimate, remaining-balance affordability, and required review-family funding checks;
+      // remove only the start-only over-pace and spacing blocks.
+      const launchable = usable.filter(a => {
+        const quote = a.estimates[kind];
+        return quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
+      });
       for (const row of weekly) {
         const a = accounts.find(f => f.key === account(row));
-        Object.assign(row, { jobReady: !!a && ready.includes(a), overPace: !!a && a.recent > a.rate });
+        Object.assign(row, { jobReady: !!a && launchable.includes(a), overPace: !!a && a.recent > a.rate });
       }
       if (args.length) {
-        const [, item, path] = args as [string, string, string];
-        const brief = readFileSync(path, "utf8").trim();
-        if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item) || !brief) throw Error("Supply an item and a nonempty brief");
+        const [, item, path, ...rest] = args;
+        let rank: number | null = null;
+        let top = false;
+        for (let i = 0; i < rest.length; i++) {
+          if (rest[i] === "--rank") {
+            const rawRank = rest[++i];
+            if (!rawRank || !/^[1-9][0-9]*$/.test(rawRank)) throw Error("Supply a positive integer after --rank");
+            rank = Number(rawRank);
+          } else if (rest[i] === "--top") {
+            top = true;
+          } else {
+            throw Error("Unknown option: " + rest[i]);
+          }
+        }
+        if (rank == null) throw Error("Supply --rank N when starting a lead or player");
+        const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
+        if (!existsSync(paceBin)) throw Error("pace-check binary missing at " + paceBin);
+        const brief = readFileSync(path!, "utf8").trim();
+        if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
         function wait(statuses: Status[] = []) {
           const reasons = roster.map((r) => {
@@ -256,22 +294,21 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             const name = (roster.some(other => other !== r && other.name === r.name) ? r.name + " (" + r.model + ")" : r.name) + ": ";
             if (!a) return name + (weekly.some((w) => account(w) === key) ? "no usage history yet" : "weekly reading failed");
             if (!(a.expires > now)) return name + "waiting for a fresh reset time";
-            if (a.recent >= a.rate) return name + "current use " + a.recent.toFixed(2) + " points/hour, budget " + a.rate.toFixed(2);
-            if (!available.includes(a)) return name + "waiting for the previous start to clear its share of the budget";
+            if (!a.usable) return name + "allowance exhausted";
             const quote = a.estimates[kind];
             if (!quote) return name + "no comparable jobs yet";
             if (plans.get(a) === null) return name + (rule === "three" ? "three" : "two") + " review families cannot fit this job";
-            if (!ready.includes(a)) return name + "after allowing for current work, the weekly or five-hour budget cannot cover " + quote.cost.toFixed(2) + " more points";
+            if (a.reviewBudget(quote.cost).spare < 0) return name + "after allowing for current work, the weekly or five-hour budget cannot cover " + quote.cost.toFixed(2) + " more points";
             return name + (modelStatus(r, statuses)?.reason ?? "not eligible for this job");
           });
           log("wait", { item, kind, reasons });
           return "Wait in Todo. " + reasons.join(". ");
         }
-        if (!ready.length) return wait();
-        const allowances = rows.filter(row => ready.some(a => a.key === account(row)));
+        if (!launchable.length) return wait();
+        const allowances = rows.filter(row => launchable.some(a => a.key === account(row)));
         const snapshot = join(dir, "dispatch-reading.jsonl");
         writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
-        const board = await runCommandResult(picker, ["--json", "--project", item.split("-")[0]!], {
+        const board = await runCommandResult(picker, ["--json", "--project", item!.split("-")[0]!], {
           timeout: 90000,
           env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot, LEAD_NEXT_JOB_KIND: kind },
         }).finally(() => unlinkSync(snapshot));
@@ -288,22 +325,30 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           return "Wait in Todo. " + report.summary;
         }
         const allowed = eligibleModels(roster, report.models);
-        const candidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
-        const pick = choose(candidates, kind, plans);
+        const readyCandidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
+        const launchCandidates = launchable.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
+        const fallback = [...launchCandidates].sort((a, b) => (b.rate - b.recent) - (a.rate - a.recent))[0];
+        const pick = choose(readyCandidates, kind, plans) ?? (fallback ? { key: fallback.key, quote: fallback.estimates[kind]!, spare: fallback.rate - fallback.recent } : undefined);
         if (!pick) return wait(report.models);
         const selected = allowed.find((r) => pool(r.instanceId, r.model) === pick.key)!;
         const prior = state.starts.find(
           (s) => s.item === item && s.kind === kind && (!s.id ||
             (!ended.get(s.id) && ![...groups.values()].some((ts) => ts.some((t) => t.id === s.id && t.finished)))),
         );
-        if (prior)
-          return prior.id ? "Already started. Check " + prior.id : "Unconfirmed start. Check T3 for " + item + " before clearing its empty-id entry in " + file;
+        if (prior) {
+          if (prior.id) {
+            const repair = await runCommandResult(paceBin, ["mark", prior.id, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
+            if (repair.code) throw Error(`Already started ${prior.id} but failed to record rank: pace-check mark failed (exit ${repair.code}): ${repair.stderr.trim()}`);
+            return "Already started. Check " + prior.id;
+          }
+          return "Unconfirmed start. Check T3 for " + item + " before clearing its empty-id entry in " + file;
+        }
         const caller = process.env.T3CODE_THREAD_ID;
         if (!caller) throw Error("Start from the requesting T3 thread");
         const context = await runCommandResult(t3Bin(), ["thread", "show", caller, "--messages", "0", "--json"], { timeout: 30000 });
         if (context.code) throw Error("Cannot read the requesting thread");
         const project = JSON.parse(context.stdout).thread.projectId;
-        const chosen = candidates.find((a) => a.key === pick.key)!;
+        const chosen = launchCandidates.find((a) => a.key === pick.key)!;
         const reviewAccounts = plans.get(chosen)?.accounts;
         if (Date.now() >= chosen.expires || measured.some(m => reviewAccounts?.includes(m.key) && Date.now() >= m.expires)) {
           log("wait", { kind, item, reason: "renewal during lookup" });
@@ -339,6 +384,10 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           (kind === "lead" && next.hard ? " (hard-build)" : "") +
           "\n" +
           body;
+        // Save pending item rank BEFORE starting the thread so turn 1 is already ranked and
+        // a rank-save failure stops before launching any worker (nothing running is ever cut).
+        const preMark = await runCommandResult(paceBin, ["mark", `item:${item}`, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
+        if (preMark.code) throw Error(`Failed to record pre-launch rank for ${item}: pace-check mark failed (exit ${preMark.code}): ${preMark.stderr.trim()}`);
         // Save before sending. A lost reply must not cause a duplicate start.
         const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
         state.starts.push(start);
@@ -368,7 +417,12 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         start.at = new Date().toISOString();
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
-        log("started", { id: start.id, item, kind, account: pick.key, points: start.cost, reviewPlan: plans.get(chosen) });
+        let rankWarning: string | undefined;
+        const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : []), "--clear-item", item!];
+        const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
+        if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
+        log("started", { id: start.id, item, kind, account: pick.key, points: start.cost, reviewPlan: plans.get(chosen), rank, top, ...(rankWarning ? { rankWarning } : {}) });
+        if (rankWarning) throw Error(`Started ${start.id} (pre-launch rank saved for ${item}) but failed to bind thread rank: ${rankWarning}`);
         return "Started " + start.id;
       }
       return "Recorded job costs";

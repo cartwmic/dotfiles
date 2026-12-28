@@ -19,7 +19,7 @@ BLOOD_PATHS = re.compile(
     r"tests/designing-the-smallest-version/test_rust_edges\.py$|"
     r"dot_local/share/agent-harness/canonical/skills/(?:designing-the-smallest-version/scripts/(?:test_repo_facts|repo_facts|repo_facts_io|rust_imports)|deriving-readable-docs/scripts/surfaces)\.py$)"
 )
-BLOOD_PIN_TOOLS = ("blood", "decision-measures", "design-matrix", "lead-next", "repo-facts", "shx-share", "shx-waiting", "test-changed", "unread-results")
+BLOOD_PIN_TOOLS = ("blood", "decision-measures", "design-matrix", "lead-next", "pace-check", "repo-facts", "shx-share", "shx-waiting", "task-cost", "test-changed", "unread-results")
 
 
 def paths_touch_blood(changed_paths: list[str], pins_diff: str = "") -> bool:

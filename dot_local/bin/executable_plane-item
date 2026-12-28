@@ -6,7 +6,7 @@ usage: plane-item add PROJECT --title TITLE [--words WORDS | --words -] --said R
        plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT] [--goes-on PROJECT-SEQ] [--signed-off WORDS]
        plane-item exists PROJECT-SEQ
        plane-item show PROJECT-SEQ [--no-comments]
-       plane-item list PROJECT [--state STATE] [--json] [--handoffs]
+       plane-item list PROJECT [--state STATE] [--json] [--handoffs | --comments-since DAY]
        plane-item comment PROJECT-SEQ (--text TEXT | --text-file FILE | --text -)
 
 PROJECT-SEQ is the item's short id as Plane shows it (WORK-12: the project's identifier, a dash, the item's sequence number). STATE is the exact
@@ -32,6 +32,8 @@ Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT
 `t3:<thread_id>/<message_id>` of their message, which is looked up). It becomes a comment. Whether the message means this item, nobody checks.
 
 With `list PROJECT --handoffs`, pass the previous open rows keyed by item on stdin as JSON ({} at first). The list reads only the number, state and timestamps on each page. It fetches the description and comments for new or changed open items.
+`list PROJECT --comments-since YYYY-MM-DD` prints, as JSON, the items changed since that day with the fields of `list` and their whole `text` and `comments` (as in `show`), read in one pass. Comments of an item that has not changed since the last such run come from
+plane-item-comments.json beside the log.
 Every open item counts. For an unrelated item, `comment WORK-12 --text "Request: none"` puts that exact line at the end of its description instead of posting a comment. Adding a request clears it in the same save. A board-page Now or Later choice, a Said line or a recognized owner quote in a comment counts even on a marked item. The hourly check reads original messages and page feedback. Neither check finds a request written only in plain prose on a marked board item.
 Report a failed goal as `Missed: <result>` with the next try's `Given to: <thread>` or a wait in the same note. Use the full thread id (UUID, mcp: or thread:).
 Use `Waits for: <reason>, until WORK-2` for another item in progress or `Waits for: answer, until card <run id>`.
@@ -700,6 +702,10 @@ def comment_to_html(text):
     return "".join("<p>%s</p>" % re.sub(r"https?://[^\s<>&\"']+", link, html.escape(p, quote=False)).replace("\n", "<br>") for p in paragraphs)
 
 
+def comment_row(comment):
+    return {"id": str(comment.get("id")), "created_at": str(comment.get("created_at") or ""), "text": plain_text(comment.get("comment_html"))}
+
+
 def show(plane, item_ref, with_comments=True):
     """The item's title, text/description, state, group, parent, children, extracted message pointers, off_t3 flag and (oldest first) its comments, as the JSON object `show` prints."""
     project_id, item = plane.lookup(item_ref)
@@ -708,7 +714,7 @@ def show(plane, item_ref, with_comments=True):
         notes = pool.submit(plane.comments, project_id, item["id"]) if with_comments else None
         item, state, parent, children, _ = family(plane, project_id, item_ref, states.result(), item)
     description = plain_text(item.get("description_html"))
-    comments = [{"id": str(c.get("id")), "created_at": str(c.get("created_at") or ""), "text": plain_text(c.get("comment_html"))} for c in notes.result()] if notes else []
+    comments = [comment_row(c) for c in notes.result()] if notes else []
     messages, off_t3 = extract_said_messages(description, comments)
     return {"key": item_ref, "title": str(item.get("name") or ""), "text": description, "description": description,
             "state": state.get("name"), "group": state.get("group"), "parent": parent, "children": children,
@@ -825,7 +831,37 @@ def snapshot_items(rows, entries):
     return out
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False, snapshot=False):
+def with_comments(plane, project_id, rows, entries, since):
+    """The rows changed since that day, each with its whole text and its comments (oldest first)."""
+    by_number = {str(e.get("sequence_id")): e for e in entries}
+    path = log_path().with_name("plane-item-comments.json")
+    try:
+        kept = json.loads(path.read_text())
+        kept = kept if isinstance(kept, dict) else {}
+    except (OSError, ValueError):
+        kept = {}
+
+    def read(row):
+        entry = by_number[row["key"].rpartition("-")[2]]
+        known = kept.get(entry["id"])
+        if not (isinstance(known, dict) and known.get("updated_at") == row["updated_at"]):  # a new comment changes the item's time
+            known = {"updated_at": row["updated_at"], "comments": [comment_row(c) for c in plane.comments(project_id, entry["id"])]}
+        return entry["id"], known, {**row, "text": plain_text(entry.get("description_html")), "comments": known["comments"]}
+
+    with ThreadPoolExecutor(5) as pool:
+        done = list(pool.map(read, (r for r in rows if r["updated_at"] >= since)))
+    kept.update({item_id: known for item_id, known, _ in done})
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fresh = path.with_name("%s.%d" % (path.name, os.getpid()))
+        fresh.write_text(json.dumps(kept))
+        os.replace(fresh, path)
+    except OSError:
+        pass  # the next run reads them again
+    return [row for _, _, row in done]
+
+
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, snapshot=False, comments_since=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
@@ -886,6 +922,8 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
                 row["dependency_done"] = external[dependency]
     if snapshot:
         return snapshot_items(rows, entries)
+    if comments_since:
+        return with_comments(plane, project_id, rows, entries, comments_since)
     return rows if prior is None else read_handoffs(plane, project_id, rows, prior)
 
 
@@ -1028,6 +1066,7 @@ def parser():
     p.add_argument("--leads", action="store_true", help="include started jobs with their handoffs and completed keys")
     p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
     p.add_argument("--snapshot", action="store_true", help="return open items with descriptions and no comments as JSON in one pass")
+    p.add_argument("--comments-since", metavar="DAY", help="return the items changed since YYYY-MM-DD with their text and comments as JSON in one pass")
     p = sub.add_parser("comment", help="add one comment to the item")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     source = p.add_mutually_exclusive_group(required=True)
@@ -1057,6 +1096,8 @@ def main(argv=None):
                 raise Usage("project must be an identifier such as WORK, not %r" % args.item)
             if args.state is not None and not args.state.strip():
                 raise Usage("--state must name a state")
+            if args.comments_since is not None and (not re.fullmatch(r"\d{4}-\d\d-\d\d", args.comments_since) or args.handoffs or args.leads or args.snapshot):
+                raise Usage("--comments-since takes a day such as 2026-12-14, without --handoffs, --leads or --snapshot")
         elif not ITEM.fullmatch(args.item):
             raise Usage("item must look like PROJECT-12 (the project's identifier, a dash, the sequence number), not %r" % args.item)
         if args.command == "transition" and not args.state.strip():
@@ -1078,9 +1119,9 @@ def main(argv=None):
                 if not isinstance(prior, dict) or not all(isinstance(row, dict) for row in prior.values()):
                     raise Usage("expected previous handoffs by key")
                 args.json = True
-            if args.snapshot:
+            if args.snapshot or args.comments_since:
                 args.json = True
-            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, snapshot=args.snapshot)
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, snapshot=args.snapshot, comments_since=args.comments_since)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
             if args.json:

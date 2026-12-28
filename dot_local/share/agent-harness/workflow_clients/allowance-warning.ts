@@ -172,4 +172,76 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
   }
 }
 
-export { warnAllowances, wakeOnSlotOpen };
+// Ten-minute turn-start pace-check tick (AGENT-713): releases eligible held chats (or flushes remaining held chats while pace-check.off is present),
+// delivers Coordinator notices (top-only over-pace alerts, unranked leads, room offers), and acknowledges ONLY delivered notices so failed sends retry.
+async function tickPaceCheck(now: number): Promise<string> {
+  const bin = process.env.WATCHDOG_PACE_CHECK_BIN || path.join(os.homedir(), ".local/share/blood/bin/pace-check");
+  if (stewardHostname() !== "omarchy" || !fs.existsSync(bin)) return "not here";
+  const row = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => {
+    appendWorkflowLog("watchdog-hourly", outcome, detail, { action: "pace-check", ...extra });
+    return outcome;
+  };
+  try {
+    if (isEnvSwitchOff("STEWARD_WATCHDOG_ALLOWANCES")) return row("off", "STEWARD_WATCHDOG_ALLOWANCES=0");
+    const res = await runCommandResult(bin, ["tick", "--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } });
+    if (res.code !== 0) return row("unavailable", res.timedOut ? "pace-check tick timed out" : `pace-check exited ${res.code}: ${lastLineOf(res.stderr)}`);
+    const report = JSON.parse(lastLineOf(res.stdout)) as {
+      released?: string[];
+      held?: string[];
+      top_only_alerts?: string[];
+      room_offers?: string[];
+      unranked?: { thread: string; title: string; plan: string }[];
+      unranked_threads?: string[];
+      top_only_plans?: string[];
+      room_offer_plans?: string[];
+      flush_errors?: number;
+    };
+    const released = Array.isArray(report.released) ? report.released : [];
+    const held = Array.isArray(report.held) ? report.held : [];
+    const topAlerts = Array.isArray(report.top_only_alerts) ? report.top_only_alerts : [];
+    const roomOffers = Array.isArray(report.room_offers) ? report.room_offers : [];
+    const unranked = Array.isArray(report.unranked) ? report.unranked : [];
+    const coord = readThreadId().threadId;
+    let unsent = 0;
+    const ackUnranked: string[] = [];
+    const ackTopPlans: string[] = [];
+    const ackRoomPlans: string[] = [];
+
+    for (let i = 0; i < topAlerts.length; i++) {
+      const sent = await deliverNotice("pace-check", coord, topAlerts[i]!, { items: ["pace-check-top-only"] });
+      if (sent.ok) {
+        const p = report.top_only_plans?.[i];
+        if (p) ackTopPlans.push(p);
+      } else unsent += 1;
+    }
+    if (unranked.length > 0) {
+      const lines = unranked.map((u) => `- ${u.thread} (${u.plan}): ${u.title} — run \`pace-check mark ${u.thread} --rank N\``);
+      const text = `Unranked lead(s) passed pace-check:\n${lines.join("\n")}`;
+      const sent = await deliverNotice("pace-check", coord, text, { items: unranked.map((u) => u.thread) });
+      if (sent.ok) {
+        for (const u of unranked) ackUnranked.push(u.thread);
+      } else unsent += 1;
+    }
+    for (let i = 0; i < roomOffers.length; i++) {
+      const sent = await deliverNotice("pace-check", coord, roomOffers[i]!, { items: ["pace-check-room"] });
+      if (sent.ok) {
+        const p = report.room_offer_plans?.[i];
+        if (p) ackRoomPlans.push(p);
+      } else unsent += 1;
+    }
+    if (ackUnranked.length || ackTopPlans.length || ackRoomPlans.length) {
+      await runCommandResult(bin, ["ack-notices"], {
+        timeout: 15_000,
+        input: JSON.stringify({ unranked: ackUnranked, top_only_plans: ackTopPlans, room_offer_plans: ackRoomPlans }),
+        env: { ...process.env, PATH: checkPath() },
+      });
+    }
+    const flushErrors = typeof report.flush_errors === "number" ? report.flush_errors : 0;
+    const outcome = unsent > 0 || flushErrors > 0 ? "not-sent" : (topAlerts.length + unranked.length + roomOffers.length) > 0 ? "told" : released.length > 0 ? "released" : "ok";
+    return row(outcome, "", { released, heldCount: held.length, topAlerts: topAlerts.length, unrankedCount: unranked.length, roomOffers: roomOffers.length, flushErrors, checkedAt: new Date(now).toISOString() });
+  } catch (err) {
+    return row("unavailable", String((err as Error).message ?? err).split("\n")[0]);
+  }
+}
+
+export { warnAllowances, wakeOnSlotOpen, tickPaceCheck };

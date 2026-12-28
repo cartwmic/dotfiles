@@ -1109,6 +1109,30 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [BASE + PROJECT + "/issues/item-5/comments/"])
         self.assertNotIn("please compare", self.log.read_text())
 
+    def test_comments_since_gives_changed_items_whole_and_keeps_what_did_not_change(self):
+        self.state["items"] = items(3)
+        for row, day in zip(self.state["items"], ("2026-01-01", "2026-01-05", "2026-01-06")):
+            row.update(state="s-done", updated_at=day + "T01:00:00Z", description_html="<p>Given to: early</p>")
+        self.state["comments"]["item-2"] = [{"id": "c1", "created_at": "2026-01-05T01:00:00Z", "comment_html": "<p>Given to: chat-1</p>"}]
+
+        def read():
+            self.state["requests"].clear()
+            r = self.run_script("list", "WORK", "--comments-since", "2026-01-05")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout), [url for _, url in self.state["requests"] if "/comments/" in url]
+
+        rows, asked = read()
+        self.assertEqual([r["key"] for r in rows], ["WORK-2", "WORK-3"], "done items count, older ones do not")
+        shown = json.loads(self.run_script("show", "WORK-2").stdout)
+        self.assertEqual((rows[0]["text"], rows[0]["comments"]), (shown["text"], shown["comments"]))
+        self.assertEqual(len(asked), 2)
+        self.assertEqual(read(), (rows, []), "nothing changed, so no comment is read again")
+        self.state["items"][1]["updated_at"] = "2026-01-07T01:00:00Z"
+        self.state["comments"]["item-2"].append({"id": "c2", "created_at": "2026-01-07T01:00:00Z", "comment_html": "<p>Given to: chat-2</p>"})
+        rows, asked = read()
+        self.assertEqual((len(rows[0]["comments"]), len(asked)), (2, 1))
+        self.assertEqual(self.run_script("list", "WORK", "--comments-since", "5 January").returncode, 2)
+
     def test_snapshot_reads_open_item_descriptions_in_one_pass_without_comments(self):
         self.state["items"] = items(3)
         self.state["items"][0].update(state="s-done", updated_at="2026-01-01", description_html="<p>Finished when: done work</p>")
