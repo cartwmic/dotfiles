@@ -76,7 +76,7 @@ export function refused({ code, timedOut, stderr }: { code: number; timedOut: bo
   );
 }
 
-export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
+export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number, savedHistory?: HistoryLine[]) {
   const dbFile = join(home, ".t3/userdata/statev2.sqlite");
   const lock = join(dir, "dispatch.lock");
   const file = join(dir, "dispatch.json");
@@ -117,7 +117,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       state.starts = state.starts.filter((s) => !s.reported || Date.parse(s.at) >= first);
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
       const measured = weekly
-        .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
+        .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now, savedHistory));
       fillEstimates(measured);
       const accounts = measured.filter((a) => groups.has(a.key) && roster.some((r) => pool(r.instanceId, r.model) === a.key));
       const activity = [...groups].map(([key, turns]) => ({ key, turns }));

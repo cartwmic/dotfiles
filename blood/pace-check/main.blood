@@ -677,7 +677,7 @@ priv fn t3_has_message_containing(paths: Paths, thread_id: str, needle: str) -> 
 
 priv fn t3_release_run_started(paths: Paths, thread_id: str, needle: str) -> bool needs { std.sys.Fs, sqlite.SqlShim } {
     if thread_id.is_empty() || needle.is_empty() || !file_exists(paths.t3_db) { return false }
-    let sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND (r.completed_at IS NOT NULL OR COALESCE(r.status, '') <> 'queued') LIMIT 1"
+    let sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND json_extract(r.payload_json, '$.startedAt') IS NOT NULL LIMIT 1"
     let rows = try { sqlite.query(db_uri(paths.t3_db), sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return false }
     !rows.is_empty()
 }

@@ -27,7 +27,7 @@ export function account(a: Judged) {
 }
 const overlap = (t: Turn, a: number, b: number) => Math.max(0, Math.min(t.end ?? b, b) - Math.max(t.start, a));
 
-export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: number) {
+export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: number, savedHistory?: HistoryLine[]) {
   const at = Date.parse(a.readingAt!);
   const reset = Date.parse(a.expected?.resetsAt ?? a.resetsAt!);
   const remaining = Math.max(0, a.left! - (a.expected?.keep ?? a.heldBack ?? 0));
@@ -213,9 +213,14 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     }
     return pts3d > 0 && runtime3dMs > 0 ? (hours2h / 2) * (pts3d / (runtime3dMs / HOUR)) : 0;
   }
+  const savedSamples = savedHistory
+    ? savedHistory
+        .filter((h) => h.account === a.key && h.usedPercent != null && Date.parse(h.at) <= at)
+        .sort((x, y) => Date.parse(x.at) - Date.parse(y.at))
+    : undefined;
   const paceCheckRate2h = Math.max(
     computePaceCheckRate2h(samples),
-    samples.length > 2 ? computePaceCheckRate2h(samples.slice(0, -1)) : 0,
+    savedSamples ? computePaceCheckRate2h(savedSamples) : 0,
   );
   const currentSamples = samples.filter((s) => sameReset(s.resetsAt, a.resetsAt) && s.usedPercent != null);
   let baseSample: (typeof currentSamples)[number] | undefined;
