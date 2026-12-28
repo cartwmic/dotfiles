@@ -6443,10 +6443,22 @@ class QueueHomelab(OnThreads, unittest.TestCase):
         self.assertIn(text, seen)
         return seen
 
+    def test_a_compiler_wait_blocks_only_a_pin_to_the_compiler_node(self):
+        pending = self.waiting()
+        expressions = pending["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
+        expressions.extend({"key": K.NODE_LABEL + label, "operator": "In", "values": ["true"]} for label in ("-large", "-avx2"))
+        env = {**self.full(pending), "FAKE_NODES": "first second", "FAKE_LABELS": "first=yes second=yes",
+               "FAKE_LARGE": "first second", "FAKE_AVX2": "first"}
+        other = self.kgate("--node", "second", "--", "true", env=env)
+        self.assertEqual(other.returncode, 0, other.stdout)
+        same = self.kgate("--wait", "1", "--node", "first", "--", "true", env=env)
+        self.assertIn("the cluster is full", same.stdout)
+        self.assertEqual(self.creates(), 1)
+
     def test_a_pending_worker_leaves_when_the_other_worker_claims_the_last_group(self):
         git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
         active = self.tmp / "active-2"
-        env = {**self.full(self.waiting()), "FAKE_NODES": "wide", "FAKE_LABELS": "wide=yes", "FAKE_LARGE": "wide",
+        env = {**self.full(self.waiting(cpu="1")), "FAKE_NODES": "wide", "FAKE_LABELS": "wide=yes", "FAKE_LARGE": "wide",
                "KGATE_SPLIT_TOKEN": "fixture", "KGATE_QUEUE_ACTIVE": str(active)}
         proc = self.start("--node", "wide", "--", "env", "KGATE_SPLIT_URL=http://localhost",
                           "KGATE_SPLIT_POD=2", "KGATE_WORKFLOW_QUEUE=1", "true", env=env)
@@ -6787,6 +6799,38 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["ran"], rec["cleanup"]), (0, True, True))
         self.assertGreater(rec["quota_wait_s"], 0.5)
+
+    def waiting_workflow(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        active = self.tmp / "active-2"
+        env = {**self.full(used=8, limit=8), "FAKE_NODES": "wide", "FAKE_LABELS": "wide=yes", "FAKE_LARGE": "wide",
+               "KGATE_SPLIT_TOKEN": "fixture", "KGATE_QUEUE_ACTIVE": str(active)}
+        proc = self.start("--node", "wide", "--wait", "90", "--", "env", "KGATE_SPLIT_URL=http://localhost",
+                          "KGATE_SPLIT_POD=2", "KGATE_WORKFLOW_QUEUE=1", "true", env=env)
+        self.read_until(proc, "queued: waiting for quota")
+        self.wait_until_secrets_are_taken_out(proc, 1)
+        self.assertEqual(self.created(), 0)
+        return proc, active
+
+    def test_a_second_workflow_starts_on_the_first_cpu_returned_from_a_full_pool(self):
+        proc, _ = self.waiting_workflow()
+        booking = K.workflow_reservation({"cpu": 8, "memory": 4864 << 20}, 7, None, 0)
+        self.full(used=booking["cpu"], limit=8)
+        out, _ = proc.communicate(timeout=120)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertEqual(self.created_cpus(), [1])
+
+    def test_a_drained_worker_releases_its_ticket_during_quota_backoff(self):
+        self.delays = (60, 60)
+        proc, active = self.waiting_workflow()
+        (ticket,) = (self.state / "kgate" / "queue").glob("kgate-*.json")
+        active.write_text("0")
+        out, _ = proc.communicate(timeout=60)
+        self.assertFalse(ticket.exists())
+        self.assertLess(self.records()[-1]["duration_s"], self.delays[0])
+        self.assertEqual(proc.returncode, 69, out)
+        self.assertTrue(self.records()[-1]["queue_drained"])
+        self.assertEqual(self.refused_creates(), 1)
 
     def refused_job(self, env, *args, wait="60"):
         """A job the quota refuses (it asks more than is free), started and waiting in the queue: the process, its ticket and what it said so far."""

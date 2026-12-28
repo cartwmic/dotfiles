@@ -8,6 +8,8 @@ It generalises the coordinator's journey queue (coordinator#1098, #1101). The co
 
 For the default dotfiles workflow folder, kgate supplies the eligible nodes and their combined processor count. This path needs no split table. Discovery runs on each worker, never on the client. The first worker supplies the queue order. The runner divides groups heavier than one processor’s share of the measured work, then hands out the longest groups first. The other workers check the same groups before claiming work. Each group runs once. The saved result compares the workers’ source trees and checks the names in each group log against discovery.
 
+A shared worker asks for one CPU to start. Once placed it requests eight in place, with no CPU ceiling. It can run even if the cluster cannot grant the increase. A worker waiting for quota checks for an empty queue at the local ticket interval without retrying the cluster request early.
+
 When the last group is claimed, the queue records the number of active groups on each worker in `active-N`. A worker still waiting for placement withdraws if it has no work. Its job record must confirm it never started and the other workers must still report every test exactly once. A running worker reduces its CPU request in place as its active group count falls below the reservation. It keeps the memory currently in use plus the profile and shared memory allowances, up to its current reservation. If the measurement is unavailable, the memory request stays unchanged. Limits stay unchanged. The job log records each change or refusal.
 
 Workflow groups use the existing deadlines for each scenario and the whole job. The per-test timer and seeded ordering below apply to explicit split profiles.
@@ -68,7 +70,7 @@ A pure function of the run directory (`kgate-split check RUN_DIR` reads only tha
 | 64 | bad usage or settings, or `list` printed nothing or an id twice |
 | 69 | nothing failed, and a pod did not run to its end: ids handed to it have no result (`lost:`), or ids nobody took because a pod did not run (`missing:`); also `list` failed, no port was free, or this host's address is unknown. A setup failure is "did not run" |
 
-1 wins over 69. The workflow folder requires every worker to finish. For explicit split profiles, a pod that did not run, took nothing, and whose ids all ran elsewhere is left out of the verdict with a `note:` line. This is the coordinator's `journeys-complete.py` rule, except that an id lost by a pod that ended normally is INCOMPLETE (1), not 69: a pod that ran to its end and did not report an id has a reporting fault, not an outage.
+1 wins over 69. Every workflow worker that started must finish. Only a worker confirmed to have withdrawn before starting with no claims can be left out, and the other workers must report every test. For explicit split profiles, a pod that did not run, took nothing, and whose ids all ran elsewhere is left out of the verdict with a `note:` line. This is the coordinator's `journeys-complete.py` rule, except that an id lost by a pod that ended normally is INCOMPLETE (1), not 69: a pod that ran to its end and did not report an id has a reporting fault, not an outage.
 
 Finding lines: `FAIL <id>: ...`, `INCOMPLETE: dup: ...`, `INCOMPLETE: lost: <id> handed out to pod K, no result`, `NOT RUN: pod K did not run to its end (...)`.
 

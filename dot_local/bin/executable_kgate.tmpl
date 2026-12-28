@@ -694,7 +694,7 @@ def blocks(ahead, mine):
     of any resource, it is pinned to no node or to the node `mine` is pinned to, and its priority is at least `mine`'s (a lower one is placed after `mine`).
     An unpinned pod competes for the nodes that take unpinned pods, and a node labelled `pinned` is not one of them: so it does not block a pod pinned to one
     (admit() sets `pin_only` on `mine` from the node's label)."""
-    if not set(ahead.get("pool_labels", ())).issubset(mine.get("pool_labels", ())):
+    if not set(ahead.get("pool_labels", ())).issubset(mine.get("pin_labels") or mine.get("pool_labels", ())):
         return False
     if ahead["pin"] is None and mine.get("pin_only"):
         return False
@@ -2812,6 +2812,9 @@ def workflow_pool(command):
                            ["scripts/ci-par.py", "tests/t3-workflows"])
 
 
+WIDE_CPUS = 8
+
+
 def workflow_reservation(booked, groups, used, headroom):
     memory = booked["memory"] if used is None else min(booked["memory"], used + headroom)
     return {"cpu": min(groups, booked["cpu"]), "memory": memory}
@@ -2846,6 +2849,7 @@ class Job:
         self.kcfg = None
         self.receipt_refused = False
         self.seen = {}              # the marker lines of the last pod's exec
+        self.pin_labels = []
         self.pin_only = False       # --node names a machine that takes only such jobs (check_nodes)
         self.create_tried = False   # set before the first create: a create that errored may still have made the pod
         self.pod_left = False       # a pod may exist: set with create_tried, cleared only when its delete is confirmed. The registry entry stays while it is set.
@@ -3215,6 +3219,8 @@ class Job:
         if labels[pin] not in PINNABLE:
             raise Unavailable("--node %s cannot be pinned: its label %s is %s, not yes or pinned; the nodes a pin can name are: %s" % (pin, NODE_LABEL, labels[pin] or "not set", can))
         self.pin_only = labels[pin] == "pinned"
+        pinned = next(n["metadata"]["labels"] for n in nodes if n["metadata"]["name"] == pin)
+        self.pin_labels = [key for key, value in pinned.items() if key.startswith(NODE_LABEL + "-") and value == "true"]
 
     def reap(self):
         try:
@@ -3291,7 +3297,7 @@ class Job:
         waits for (a 12-CPU job waited out its whole --wait behind 4-CPU jobs that retry every 3 s). The `kgate-docker` quota counts only Docker jobs, so a Docker job it refuses holds
         back only later Docker jobs and not the ordinary ones (coordinator decision #5350). The flock is still let go for the sleep, so a job ordered before it
         (a higher priority, or an earlier one) is placed meanwhile, and nobody sleeps holding it."""
-        mine = {**pod_shape(next(i for i in manifests["items"] if i["kind"] == "Pod")), "pin_only": self.pin_only}
+        mine = {**pod_shape(next(i for i in manifests["items"] if i["kind"] == "Pod")), "pin_only": self.pin_only, "pin_labels": self.pin_labels}
         queue = os.path.join(self.state, "queue")
         os.makedirs(queue, exist_ok=True)
         ticket = os.path.join(queue, self.id + ".json")
@@ -3342,7 +3348,8 @@ class Job:
                         self.rec["queue_wait_s"] = round(time.time() - t_wait, 1)
                     if time.time() >= self.wait_deadline():
                         raise quota.timeout() if pause or (last or "").startswith("waiting for quota") else Unavailable("pod did not start within %s: Unschedulable (queued, %s)" % (wait_limit(self.o.wait, self.hold_s), last or why))
-                    time.sleep(max(0, min(pause or (QUEUE_LOCAL_POLL_S if local else QUEUE_POLL_S), self.wait_deadline() - time.time())))
+                    delay = pause or (QUEUE_LOCAL_POLL_S if local else QUEUE_POLL_S)
+                    self.wait_for_placement(min(delay, self.wait_deadline() - time.time()))
             finally:
                 forget(ticket)
         quota.made()
@@ -3414,6 +3421,16 @@ class Job:
                 return
             time.sleep(0.3)
 
+    def wait_for_placement(self, delay):
+        if not self.queue_active:
+            time.sleep(max(0, delay))
+            return
+        until = time.time() + delay
+        while delay > 0:
+            self.check_queue()
+            time.sleep(min(delay, QUEUE_LOCAL_POLL_S))
+            delay = until - time.time()
+
     def remaining_groups(self):
         if self.queue_active:
             try:
@@ -3440,18 +3457,20 @@ class Job:
                 used = int(sample.stdout)
         except subprocess.TimeoutExpired:
             pass
-        request = workflow_reservation(booked, remaining, used, self.queue_headroom)
+        self.resize_worker(workflow_reservation(booked, remaining, used, self.queue_headroom), used)
+
+    def resize_worker(self, request, used=None):
         patch = {"spec": {"containers": [{"name": "job", "resources": {"requests": {k: str(v) for k, v in request.items()}}}]}}
         try:
             done = self.cluster.run(["patch", "pod", self.pod, "--subresource=resize", "-p", json.dumps(patch)], timeout=STREAM_TICK_S)
             if done.returncode == 0:
                 self.rec["reservation"] = request
-                self.note("workflow groups remaining: %d, reserved %d CPUs and %d bytes, memory in use: %s" %
-                          (remaining, request["cpu"], request["memory"], used))
+                self.note("workflow request: %d CPUs and %d bytes, memory in use: %s" %
+                          (request["cpu"], request["memory"], used))
                 return
-            self.note("could not reduce the reservation: " + done.stderr.decode(errors="replace")[:300])
+            self.note("could not resize the reservation: " + done.stderr.decode(errors="replace")[:300])
         except subprocess.TimeoutExpired:
-            self.note("could not confirm the reduced reservation")
+            self.note("could not confirm the reservation change")
         self.queue_active = None
 
     def start_pod(self, manifests, cold=None):
@@ -3469,7 +3488,7 @@ class Job:
                 err = done.stderr.decode(errors="replace").strip()
                 failing_since = failing_since or time.time()
                 if "NotFound" not in err and time.time() - failing_since < POLL_RETRY_S:   # the API server or the ssh hiccuped (etcd timeouts, 2026-11-16): the pod is probably fine
-                    time.sleep(2)
+                    self.wait_for_placement(2)
                     continue
                 raise Unavailable("lost the pod while waiting for it: " + err + (self.end_reason_text() if "NotFound" in err else ""))
             failing_since = None
@@ -3514,7 +3533,7 @@ class Job:
                 last = what
             if time.time() > self.wait_deadline():
                 raise Unavailable("pod did not start within %s: %s %s" % (wait_limit(self.o.wait, self.hold_s), what, detail[:300]))
-            time.sleep(2)
+            self.wait_for_placement(2)
 
     def job_container(self):
         return ["-c", "job"] if self.sidecar else []     # a pod with a sidecar has two containers: say which one runs CMD
@@ -3752,10 +3771,10 @@ class Job:
                 pool_labels = (NODE_LABEL + "-large", NODE_LABEL + "-avx2")
 {{- end }}
         if pool_labels:
-            cpu = self.rec["cpu"] = 8
+            cpu = self.rec["cpu"] = 1 if self.queue_active else WIDE_CPUS
             prof["cpu_limit"] = self.rec["cpu_limit"] = None
             prof["files_in_memory"] = self.rec["files_in_memory"] = "12Gi"
-            self.note("parallel tests: 8 CPUs reserved, no CPU ceiling")
+            self.note("parallel tests: initial CPU request %d, no CPU ceiling" % cpu)
         job = {"id": self.id, "root": wt, "cwd": os.getcwd(), "files": files, "tree": tree, "argv": command,
                "uid": int(prof["user"].split(":")[0]), "gid": int(prof["user"].split(":")[1]),
                "own": [wt] + ([common] if not common.startswith(wt + "/") else []),
@@ -3877,6 +3896,9 @@ class Job:
         self.t_pod = time.time()
         self.pod_t0 = self.pod_t0 or self.t_pod
         self.start_pod(manifests, cold)
+        if self.queue_active:
+            self.check_queue()
+            self.resize_worker(dict(self.rec["reservation"], cpu=WIDE_CPUS))
         self.rec["pod_start_s"] = round(time.time() - self.t_pod, 1)
         self.note("pod running on %s" % self.rec["node"])
         self.register()  # again, now that the node is known (kgate cancel --list shows it)
