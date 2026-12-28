@@ -1129,6 +1129,40 @@ class PlaneItemTests(unittest.TestCase):
         self.assertNotIn("comments", rows["WORK-3"])
         self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [])
 
+    def test_snapshot_with_dated_waits_extracts_only_structured_dated_waits_and_caches_by_updated_at(self):
+        self.state["items"] = items(3)
+        self.state["items"][0].update(state="s-done", updated_at="2026-01-01", description_html="<p>Finished when: done work</p>")
+        self.state["items"][1].update(state="s-prog", updated_at="2026-01-01", description_html="<p>Finished when: open one</p>")
+        self.state["items"][2].update(state="s-todo", updated_at="2026-01-01", description_html="<p>Finished when: open two</p>")
+        self.state["comments"]["item-2"] = [
+            {"id": "c1", "created_at": "2026-01-01T01:00:00Z", "comment_html": "<p>secret comment\nWaits for: count: stalls in full runs, until 2027-01-04</p>"},
+            {"id": "c2", "created_at": "2026-01-01T02:00:00Z", "comment_html": "<p>Given to: mcp:lead-1</p>"},
+        ]
+        self.state["comments"]["item-3"] = [
+            {"id": "c3", "created_at": "2026-01-01T02:00:00Z", "comment_html": "<p>Waits for: something, until WORK-2</p>"},
+        ]
+
+        self.state["requests"].clear()
+        r = inproc.run(SCRIPT, "list", "WORK", "--snapshot", "--dated-waits", input="{}", env=self.env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = {row["key"]: row for row in json.loads(r.stdout)}
+        self.assertNotIn("dated_waits", rows["WORK-1"])
+        self.assertEqual(rows["WORK-2"]["dated_waits"], ["Waits for: count: stalls in full runs, until 2027-01-04"])
+        self.assertEqual(rows["WORK-3"]["dated_waits"], [])
+        self.assertNotIn("secret comment", json.dumps(rows))
+        self.assertEqual(len([url for _, url in self.state["requests"] if "/comments/" in url]), 2)
+
+        cache = {k: {"key": k, "updated_at": v["updated_at"], "dated_waits": v["dated_waits"]} for k, v in rows.items() if "dated_waits" in v}
+        self.state["requests"].clear()
+        r2 = inproc.run(SCRIPT, "list", "WORK", "--snapshot", "--dated-waits", input=json.dumps(cache), env=self.env())
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        rows2 = {row["key"]: row for row in json.loads(r2.stdout)}
+        self.assertEqual(rows2["WORK-2"]["dated_waits"], ["Waits for: count: stalls in full runs, until 2027-01-04"])
+        self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [])
+
+        bad = inproc.run(SCRIPT, "list", "WORK", "--dated-waits", env=self.env())
+        self.assertEqual(bad.returncode, 2)
+
     def test_list_returns_items_with_labels_dates_priority_state_filter_and_never_logs_titles(self):
         self.state["items"][0].update(priority="urgent", target_date="2026-12-27", labels=["lb-hard"], created_at="2026-12-24T01:00:00Z", updated_at="2026-12-25T02:00:00Z")
         self.state["items"][1].update(state="s-prog", start_date="2026-12-30", labels=["lb-ops"])
