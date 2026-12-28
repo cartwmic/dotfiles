@@ -12,7 +12,7 @@ const { appendWorkflowRow, safeWorkflowRow } = require(root + "/workflow_clients
 const USAGE = `agent-cases corrections [ID]
     list private correction ids or read one candidate, without scoring it
 agent-cases corrections --from REPLY --correction LATER
-    save an earlier reply and its correction from the same conversation by message id
+    save an earlier reply and the owner’s correction from the same conversation by message id
 agent-cases run [--agent NAME] [--all-models] [--dry-run]
     every list, at main: runs what has no three answers yet
 agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH] [the options above]

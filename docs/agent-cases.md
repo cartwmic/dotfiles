@@ -19,7 +19,7 @@ The Coordinator hears about a daily run only when a case loses at least two righ
 
 ## Find a correction
 
-During catch-up, the chat sorter can link an owner's correction to an exact passage in an earlier reply. It uses the same call. If it misses a correction, or an assistant corrected itself, save the pair by message id.
+During catch-up, the chat sorter can link an owner's correction to an exact passage in an earlier reply. It uses the same call. If it misses a correction, save the pair by message id. Both routes require a correction from the owner.
 
 ```sh
 agent-cases corrections --from REPLY --correction LATER
@@ -27,7 +27,7 @@ agent-cases corrections                 # list private ids
 agent-cases corrections ID              # read one, including the correction
 ```
 
-Each correction keeps one candidate in the private state directory beside the unread list. Automatic capture uses the quoted passage. Manual capture uses the full reply. The evidence is the preceding user message in that conversation, left empty if missing or edited later. The correction stays separate. Repeating the import keeps the first copy. The unread log records the operation and candidate id. No candidate is a verdict or starts a test.
+Each corrected passage gets its own candidate in the private state directory beside the unread list. Automatic capture uses the quoted passage. A citation travels with the correction even in a full batch. For older replies outside the batch, the sorter can also use words repeated by the owner if they identify one passage in the same conversation. Manual capture uses the full reply. The evidence is the preceding user message in that conversation, left empty if missing or edited later. The correction stays separate. Repeating the import keeps the first copy. The unread log records candidate ids and counts invalid links and unverified passages. No candidate is a verdict or starts a test.
 
 ## Give an agent a list, in one sitting
 

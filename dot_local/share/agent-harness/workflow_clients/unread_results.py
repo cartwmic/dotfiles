@@ -123,7 +123,7 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
 }
 
 Rules:
-For each explicit correction of MAIN by the owner in <messages>, link it to the earlier reply in corrections. Use [] if none. Never infer a verdict. Use <prior> only to locate corrected passages, never to add or update an item.
+For each explicit correction of MAIN by the owner in <messages>, return a separate link per corrected passage, even if one message corrects several replies. For a reply outside the supplied context, use target="" and quote the original words repeated by the owner exactly. Use [] if none. Never infer a verdict. Use <prior> only to locate corrected passages, never to add or update an item.
 1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER emit UPDATE — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
 2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
 3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet." and "open_question": true.
@@ -2069,11 +2069,16 @@ def correction_history(db_path: Path):
 
 def prior_replies(db_path, chunk, prefix, terms, remaining):
     owners = [m for m in chunk if m["speaker"] in ("OWNER", "OWNER_VOICE")]
-    if not owners or remaining <= 0:
+    if not owners:
         return []
     seen = {m["raw_id"] for m in chunk}
     prior = []
-    queries = [(m["thread_id"], m["at"], mid) for m in owners for cite in m["raw_citations"] for mid in cite[:2]]
+    citations = defaultdict(list)
+    for m in owners:
+        for raw, decoded, text, _ in m["raw_citations"]:
+            for mid in {raw, decoded}:
+                citations[m["thread_id"], m["at"], mid].append(text)
+    queries = list(citations)
     first_owner = {}
     for m in owners:
         first_owner.setdefault(m["thread_id"], m["at"])
@@ -2088,6 +2093,11 @@ def prior_replies(db_path, chunk, prefix, terms, remaining):
                 if mid in seen:
                     continue
                 seen.add(mid)
+                if cited:
+                    excerpts = "\n".join(citations[thread, at, cited])
+                    prior.append(dict(raw_id=mid, id=scrub_text(mid, prefix, terms), at=created,
+                                      text=scrub_text(excerpts, prefix, terms), speaker="MAIN"))
+                    continue
                 try:
                     body = json.loads(raw or "{}")
                 except ValueError:
@@ -2105,7 +2115,7 @@ def prior_replies(db_path, chunk, prefix, terms, remaining):
 
 
 def correction_links(links, chunk, prior):
-    owners = {m["id"]: m["raw_id"] for m in chunk if m["speaker"] in ("OWNER", "OWNER_VOICE")}
+    owners = {m["id"]: m for m in chunk if m["speaker"] in ("OWNER", "OWNER_VOICE")}
     replies = {m["id"]: m["raw_id"] for m in chunk + prior if m["speaker"] == "MAIN"}
     for link in links if isinstance(links, list) else []:
         if not isinstance(link, dict):
@@ -2113,12 +2123,24 @@ def correction_links(links, chunk, prior):
         earlier = replies.get(str(link.get("target")))
         later = owners.get(str(link.get("correction")))
         quote = link.get("sentence")
-        if earlier and later and isinstance(quote, str) and quote.strip():
-            yield earlier, later, quote.strip()
+        if not later or not isinstance(quote, str) or not quote.strip():
+            continue
+        if earlier or (link.get("target") == "" and quote.strip() in later["text"]):
+            yield earlier, later["raw_id"], quote.strip()
 
 
 def save_correction(state_path, db_path, prefix, terms, earlier, later, quote=None):
     with correction_history(db_path) as db:
+        if earlier is None:
+            matches = db.execute(
+                "SELECT a.message_id FROM orchestration_v2_projection_messages a "
+                "JOIN orchestration_v2_projection_messages b ON a.thread_id=b.thread_id "
+                "WHERE b.message_id=? AND a.role='assistant' AND a.created_at<b.created_at "
+                "AND json_valid(a.payload_json) AND instr(json_extract(a.payload_json, '$.text'), ?) LIMIT 2",
+                (later, quote)).fetchall()
+            if len(matches) != 1:
+                return None
+            earlier = matches[0]["message_id"]
         messages = {row["message_id"]: row for row in db.execute(
             "SELECT message_id, thread_id, role, created_at, payload_json FROM orchestration_v2_projection_messages "
             "WHERE message_id IN (?, ?)", (earlier, later))}
@@ -2140,11 +2162,7 @@ def save_correction(state_path, db_path, prefix, terms, earlier, later, quote=No
         return None
     if not all(isinstance(p, dict) and isinstance(p.get("text", ""), str) for p in (original, corrected, before)):
         return None
-    if fix["role"] == "user" and (corrected.get("createdBy") == "user" or (prefix and later.startswith(prefix))):
-        source = "owner"
-    elif fix["role"] == "assistant" and quote is None:
-        source = "assistant"
-    else:
+    if fix["role"] != "user" or not (corrected.get("createdBy") == "user" or (prefix and later.startswith(prefix))):
         return None
 
     def clean(payload):
@@ -2155,20 +2173,13 @@ def save_correction(state_path, db_path, prefix, terms, earlier, later, quote=No
         return None
     if quote is not None and passage.count(quote) != 1:
         return None
-    key = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([reply["thread_id"], later])).hex
+    key = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([reply["thread_id"], earlier, later, quote or passage])).hex
     path = state_path.with_suffix(".corrections") / key
-    if path.exists():
-        try:
-            saved = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise Failure("cannot read saved correction", 1) from exc
-        if saved.get("reply_id") != scrub_text(earlier, prefix, terms):
-            return None
-    else:
+    if not path.exists():
         write_private_json(path, dict(
             reply_id=scrub_text(earlier, prefix, terms),
             passage=quote or passage, evidence_at_time=clean(before) if (before.get("updatedAt") or "") < cutoff else "",
-            cutoff_utc=cutoff, correction=correction, corrected_at=fix["created_at"], source=source,
+            cutoff_utc=cutoff, correction=correction, corrected_at=fix["created_at"], source="owner",
         ))
     return key
 
@@ -2189,7 +2200,7 @@ def correction_command(args):
         with state_lock(state_path):
             key = save_correction(state_path, db_path, prefix, read_scrub_terms(), ns.earlier, ns.correction)
         if not key:
-            raise Failure("choose an earlier assistant reply and a later owner or assistant correction in the same thread", 2)
+            raise Failure("choose an earlier assistant reply and a later owner correction in the same thread", 2)
         print(key)
         return dict(operation="capture", candidate=key)
     valid = re.compile("[a-f0-9]{32}")
@@ -2375,6 +2386,7 @@ def run_sync(
             "messages": len(flushed_bundles), "added": len(det_added_ids), "updated": 0, "cleared": 0,
             "added_ids": list(det_added_ids), "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
             "cost_usd": 0.0, "model": model, "chunks": 0, "remaining_chunks": 0,
+            "correction_ids": [], "invalid_correction_links": 0, "unverified_passages": 0,
             "pending_from_utc": None, "pending_to_utc": None,
         }
 
@@ -2394,7 +2406,8 @@ def run_sync(
                 + board_section
                 + (f"<prior>\n{context}\n</prior>\n\n" if prior else "")
                 + "<messages>\n" + formatted + "\n</messages>\n\n"
-                "Return the single JSON object with adds, updates and corrections."
+                "Return the single JSON object with adds, updates and corrections. "
+                "Link each passage the owner corrected to its earlier MAIN reply."
             )
             return invoke_model(model, effort, prompt)
 
@@ -2412,8 +2425,7 @@ def run_sync(
                 continue
 
             by_sid = {m["id"]: m for m in ch}
-            room = chunk_limit - sum(len(m["text"]) + len(m["id"]) + len(m["at"]) + 20 for m in ch)
-            prior = prior_replies(db_path, ch, prefix, extra_terms, room)
+            prior = prior_replies(db_path, ch, prefix, extra_terms, chunk_limit)
             raw_ops, cost = _invoke_pass1(cur_snap["items"], ch, prior)
             totals["cost_usd"] = float(totals["cost_usd"]) + cost
             norm_ops = normalize_chunk_ops(raw_ops, by_sid, id_map, ch)
@@ -2474,12 +2486,15 @@ def run_sync(
                     if bl_updates:
                         merge_board_links(state_path, bl_updates)
 
-                    for pair in correction_links(raw_ops.get("corrections"), ch, prior):
+                    links = raw_ops.get("corrections", [])
+                    pairs = list(correction_links(links, ch, prior))
+                    totals["invalid_correction_links"] += len(links) - len(pairs) if isinstance(links, list) else 1
+                    for pair in dict.fromkeys(pairs):
                         key = save_correction(state_path, db_path, prefix, extra_terms, *pair)
-                        if key:
-                            ids = totals.setdefault("correction_ids", [])
-                            if key not in ids:
-                                ids.append(key)
+                        if not key:
+                            totals["unverified_passages"] += 1
+                        elif key not in totals["correction_ids"]:
+                            totals["correction_ids"].append(key)
 
                     cursors_map = store.setdefault("cursors", {})
                     touched_bf_threads: set[str] = set()

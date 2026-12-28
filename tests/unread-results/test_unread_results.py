@@ -1016,6 +1016,65 @@ print(json.dumps({{"adds": adds, "updates": [], "clears": [{{"id": "m-0001", "se
             self.assertEqual(r_ok.returncode, 0, f"{name}: {r_ok.stderr}")
             self.assertEqual(r_ok.stdout, "Cleared 2 items: Homelab plan, Fresh post-backlog item.\n")
 
+    def capture_batch(self, thread, text, links, expected):
+        expected = [*expected, "Link each passage the owner corrected"]
+        runner = self.tmp / "correction-sorter.py"
+        runner.write_text(
+            "import sys, json\nprompt = sys.stdin.read()\n"
+            "if 'OWNER id=fix' not in prompt:\n    print(json.dumps(dict(adds=[])))\n    sys.exit()\n"
+            f"assert all(part in prompt for part in {expected!r}), [s for s in {expected!r} if s not in prompt]\n"
+            f"print(json.dumps({dict(adds=[], updates=[], corrections=links)!r}))\n")
+        add_msg(self.t3_home, "fix", thread, "user", "2026-12-26T07:20:00Z", text, "user")
+        env = dict(os.environ, XDG_STATE_HOME=str(self.tmp), FLEET_VIEW_T3_DB=str(self.db),
+                   UNREAD_RESULTS_RUNNER=f"{sys.executable} {runner}", UNREAD_RESULTS_MODEL="test-small-model",
+                   UNREAD_RESULTS_STATE=str(self.tmp / "state.json"), UNREAD_RESULTS_LOG=str(self.tmp / "log"),
+                   UNREAD_RESULTS_SCRUB_TERMS=str(self.scrub_file), UNREAD_RESULTS_NOW=NOW, UNREAD_RESULTS_PY=str(PY_SCRIPT))
+        result = subprocess.run([*self.runners()[-1][1], "sync", "--thread", thread, "--since", "2026-12-26T07:19:00Z"],
+                                capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cmd = [str(REPO / "dot_local/bin/executable_agent-cases"), "corrections"]
+        ids = json.loads(subprocess.check_output(cmd, env=env))
+        self.assertCountEqual(json.loads(result.stdout)["correction_ids"], ids)
+        return [json.loads(subprocess.check_output([*cmd, key], env=env)) for key in ids]
+
+    def test_one_message_can_correct_two_replies_and_two_passages(self):
+        add_msg(self.t3_home, "a", "many", "assistant", "2026-12-26T07:00:00Z", "Built. Installed.")
+        add_msg(self.t3_home, "b", "many", "assistant", "2026-12-26T07:10:00Z", "Tested.")
+        links = [dict(target=mid, correction="fix", sentence=s) for mid, s in
+                 [("a", "Built."), ("b", "Tested."), ("a", "Installed.")]]
+        rows = self.capture_batch("many", "None of those three things happened.", links + links,
+                                  ["Built.", "Installed.", "Tested.", "None of those three things happened."])
+        self.assertCountEqual([row["passage"] for row in rows], ["Built.", "Installed.", "Tested."])
+
+    def test_corrections_survive_a_full_batch_and_long_intervening_replies(self):
+        add_msg(self.t3_home, "a", "busy", "assistant", "2026-12-26T07:00:00Z", "Shipment is ready.")
+        add_msg(self.t3_home, "b", "busy", "assistant", "2026-12-26T07:05:00Z", "Details " * 3000 + "Paid.")
+        add_msg(self.t3_home, "c", "busy", "assistant", "2026-12-26T07:10:00Z", "Other " * 4000)
+        text = ("[Assistant quote](t3-citation://v1/env/busy/b?text=Paid.&comment=Still+due.) "
+                "You also said Shipment is ready. It is on hold. " + "Notes " * 3000)
+        links = [dict(target="b", correction="fix", sentence="Paid."),
+                 dict(target="", correction="fix", sentence="Shipment is ready.")]
+        rows = self.capture_batch("busy", text, links, ["MAIN id=b", "Still due.", "It is on hold."])
+        self.assertCountEqual([row["passage"] for row in rows], ["Paid.", "Shipment is ready."])
+
+    def test_only_the_owner_can_correct_and_late_edits_are_excluded(self):
+        t3_store.add(self.t3_home, MSG_TABLE, message_id="evidence", thread_id="edited", role="user",
+                     created_at="2026-12-26T07:00:00Z",
+                     payload_json=json.dumps(dict(text="Later evidence", createdBy="user", updatedAt="2026-12-26T07:18:00Z")))
+        add_msg(self.t3_home, "a", "edited", "assistant", "2026-12-26T07:05:00Z", "Deployed.")
+        add_msg(self.t3_home, "b", "edited", "assistant", "2026-12-26T07:10:00Z", "I correct myself.")
+        cmd = [str(REPO / "dot_local/bin/executable_agent-cases"), "corrections", "--from", "a", "--correction", "b"]
+        env = dict(os.environ, XDG_STATE_HOME=str(self.tmp), FLEET_VIEW_T3_DB=str(self.db),
+                   UNREAD_RESULTS_SCRUB_TERMS=str(self.scrub_file), UNREAD_RESULTS_STATE=str(self.tmp / "state.json"))
+        refused = subprocess.run(cmd, env=env, capture_output=True)
+        self.assertNotEqual(refused.returncode, 0)
+        rows = self.capture_batch("edited", "Still pending.", [dict(target="a", correction="fix", sentence="Deployed.")],
+                                  ["Deployed.", "Still pending."])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["passage"], "Deployed.")
+        self.assertEqual(rows[0]["evidence_at_time"], "")
+        self.assertEqual(rows[0]["correction"], "Still pending.")
+
     def test_sync_keeps_one_correction_out_of_the_passage(self):
         add_msg(self.t3_home, "task", "correction", "user", "2026-12-26T06:57:00Z", "Check the install.", "user")
         add_msg(self.t3_home, "first", "correction", "assistant", "2026-12-26T07:00:00Z", "It is installed." + " More." * 500)
@@ -1039,23 +1098,27 @@ print(json.dumps({{"adds": adds, "updates": [], "clears": [{{"id": "m-0001", "se
         self.assertEqual(len(ids), 1)
         self.assertEqual(json.loads(result.stdout)["correction_ids"], ids)
         row = json.loads(subprocess.check_output([*cmd, ids[0]], env=env))
-        self.assertEqual(row.pop("correction"), "You only merged it.")
+        logs = [json.loads(line) for line in (self.tmp / "log").read_text().splitlines()]
+        log = next(row for row in logs if row.get("correction_ids") == ids and row["action"] == "sync")
+        self.assertEqual(log["invalid_correction_links"], 1)
+        self.assertEqual(log["unverified_passages"], 2)
+        self.assertEqual(row["correction"], "You only merged it.")
         self.assertEqual(row["source"], "owner")
         self.assertEqual(row["passage"], "It is installed.")
         self.assertEqual(row["evidence_at_time"], "Check the install.")
-        self.assertNotIn("merged", str(row))
+        self.assertNotIn("merged", row["passage"] + row["evidence_at_time"])
         self.assertNotIn("verdict", row)
         self.assertEqual((self.tmp / "state.corrections" / ids[0]).stat().st_mode & 0o777, 0o600)
         for file in (self.tmp / "log", self.tmp / "state.json", self.tmp / "agent-ops/workflows.jsonl"):
             self.assertNotIn("You only merged it.", file.read_text())
 
-    def test_importing_an_assistant_correction_is_private_and_has_no_vote(self):
+    def test_importing_an_owner_correction_is_private_and_has_no_vote(self):
         for i, (mid, role, thread, text) in enumerate((
             ("ask", "user", "here", "Check AcmeCorp."),
             ("reply", "assistant", "here", "I filed those findings."),
             ("unrelated", "user", "here", "A later request."),
-            ("correction", "assistant", "here", "I opened unwanted cards."),
-            ("wrong", "assistant", "elsewhere", "Other thread."),
+            ("correction", "user", "here", "You opened unwanted cards."),
+            ("wrong", "user", "elsewhere", "Other thread."),
         )):
             add_msg(self.t3_home, mid, thread, role, f"2026-12-26T07:0{i}:00Z", text, "user" if role == "user" else None)
         env = dict(os.environ, XDG_STATE_HOME=str(self.tmp), FLEET_VIEW_T3_DB=str(self.db),
@@ -1070,15 +1133,18 @@ print(json.dumps({{"adds": adds, "updates": [], "clears": [{{"id": "m-0001", "se
         self.assertEqual(saved.returncode, 0, saved.stderr)
         self.assertEqual(saved.stdout, run(*args).stdout)
         add_msg(self.t3_home, "second", "here", "assistant", "2026-12-26T07:01:59Z", "Another reply.")
-        for earlier, later in (("reply", "wrong"), ("correction", "reply"), ("ask", "reply"), ("second", "correction")):
+        for earlier, later in (("reply", "wrong"), ("correction", "reply"), ("ask", "correction"), ("second", "ask")):
             self.assertNotEqual(run("--from", earlier, "--correction", later).returncode, 0)
         self.assertNotEqual(run("../state.json").returncode, 0)
         self.assertNotEqual(run("--from", "other", "--correction", "agent-msg-1").returncode, 0)
-        self.assertEqual(json.loads(run().stdout), [saved.stdout.strip()])
+        second = run("--from", "second", "--correction", "correction")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertNotEqual(saved.stdout, second.stdout)
+        self.assertCountEqual(json.loads(run().stdout), [saved.stdout.strip(), second.stdout.strip()])
         row = json.loads(run(saved.stdout.strip()).stdout)
-        self.assertEqual(row["source"], "assistant")
+        self.assertEqual(row["source"], "owner")
         self.assertEqual(row["passage"], "I filed those findings.")
-        self.assertEqual(row["correction"], "I opened unwanted cards.")
+        self.assertEqual(row["correction"], "You opened unwanted cards.")
         self.assertIn("REDACTED", row["evidence_at_time"])
         self.assertNotIn("later request", str(row))
         self.assertNotIn("verdict", row)
