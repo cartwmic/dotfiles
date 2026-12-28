@@ -71,6 +71,20 @@ same(replacement.calls.map(c => c.name), ['review-opus','review-astra'], 'Claude
 same(replacement.result.passed,true,'replacement read');
 """)
 
+    def test_fallback_reviewer_steps_in_when_chosen_reviewer_fails(self):
+        self.replay(r"""
+fs.writeFileSync(meter, `
+if (process.argv[2] !== '--review' || !process.argv[3]) process.exit(1);
+const excluded = process.argv.includes('--exclude') ? process.argv[process.argv.indexOf('--exclude') + 1] : '';
+if (excluded === 'antigravity') console.log(JSON.stringify({accounts:['codex','claudeAgent']}));
+else console.log(JSON.stringify({accounts:['codex','antigravity']}));
+`);
+script.fails = name => name.includes('neon') ? 'the agent could not be started: no such model' : null;
+const r = await submit();
+same(r.calls.map(c => c.name), ['review-neon', 'retry-neon', 'review-astra', 'fallback-opus'], 'opus steps in for failed neon');
+same([r.result.passed, verify().sign_off], [true, true], 'fallback pair signs off');
+""")
+
     def test_no_pair_stops_before_review(self):
         self.replay(r"""
 const signed = await submit();

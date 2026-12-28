@@ -135,6 +135,7 @@ priv struct LatestMessage {
     pub sender_thread: str
     pub created_by: str
     pub is_scheduled: bool
+    pub attachments_json: str
 }
 
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -597,34 +598,77 @@ priv fn lookup_codex_thread_id(paths: Paths, session_id: str) -> str needs { std
 }
 
 priv fn lookup_latest_user_message(paths: Paths, thread_id: str) -> LatestMessage needs { std.sys.Fs, sqlite.SqlShim } {
-    let empty = LatestMessage { message_id: "", text: "", sender_thread: "", created_by: "", is_scheduled: false }
+    let empty = LatestMessage { message_id: "", text: "", sender_thread: "", created_by: "", is_scheduled: false, attachments_json: "" }
     if thread_id.is_empty() || !file_exists(paths.t3_db) { return empty }
     // Prefer the actually running turn's userMessageId (excluding queued follow-ups) so a scheduled alarm keeps its identity even when a newer follow-up run is queued.
     let run_sql = "SELECT COALESCE(json_extract(payload_json, '$.userMessageId'), '') FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND completed_at IS NULL AND COALESCE(status, '') <> 'queued' AND json_valid(payload_json) ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, COALESCE(json_extract(payload_json, '$.startedAt'), requested_at) ASC, rowid ASC LIMIT 1"
     let run_rows = try { sqlite.query(db_uri(paths.t3_db), run_sql, thread_id, "", 1, 1)? } catch { sqlite.DbErr { .. } => [] }
     if !run_rows.is_empty() && !run_rows[0].is_empty() {
-        let by_id_sql = "SELECT COALESCE(json_extract(payload_json, '$.text'), ''), COALESCE(json_extract(payload_json, '$.senderThreadId'), ''), COALESCE(json_extract(payload_json, '$.createdBy'), ''), CASE WHEN message_id LIKE 'scheduled-task-message:%' OR (json_valid(payload_json) AND json_extract(payload_json, '$.scheduledTaskId') IS NOT NULL) THEN '1' ELSE '0' END FROM orchestration_v2_projection_messages WHERE message_id = ?1 LIMIT 1"
-        let id_rows = try { sqlite.query(db_uri(paths.t3_db), by_id_sql, run_rows[0], "", 1, 4)? } catch { sqlite.DbErr { .. } => [] }
-        if id_rows.len() >= 4u64 {
+        let by_id_sql = "SELECT COALESCE(json_extract(payload_json, '$.text'), ''), COALESCE(json_extract(payload_json, '$.senderThreadId'), ''), COALESCE(json_extract(payload_json, '$.createdBy'), ''), CASE WHEN message_id LIKE 'scheduled-task-message:%' OR (json_valid(payload_json) AND json_extract(payload_json, '$.scheduledTaskId') IS NOT NULL) THEN '1' ELSE '0' END, COALESCE(json_extract(payload_json, '$.attachments'), '') FROM orchestration_v2_projection_messages WHERE message_id = ?1 LIMIT 1"
+        let id_rows = try { sqlite.query(db_uri(paths.t3_db), by_id_sql, run_rows[0], "", 1, 5)? } catch { sqlite.DbErr { .. } => [] }
+        if id_rows.len() >= 5u64 {
             return LatestMessage {
                 message_id: run_rows[0].clone(),
                 text: id_rows[0].clone(),
                 sender_thread: id_rows[1].clone(),
                 created_by: id_rows[2].clone(),
                 is_scheduled: id_rows[3] == "1",
+                attachments_json: id_rows[4].clone(),
             }
         }
     }
-    let sql = "SELECT COALESCE(message_id, ''), COALESCE(json_extract(payload_json, '$.text'), ''), COALESCE(json_extract(payload_json, '$.senderThreadId'), ''), COALESCE(json_extract(payload_json, '$.createdBy'), ''), CASE WHEN message_id LIKE 'scheduled-task-message:%' OR (json_valid(payload_json) AND json_extract(payload_json, '$.scheduledTaskId') IS NOT NULL) THEN '1' ELSE '0' END FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND role = 'user' ORDER BY rowid DESC LIMIT 1"
-    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, thread_id, "", 1, 5)? } catch { sqlite.DbErr { .. } => return empty }
-    if rows.len() < 5u64 { return empty }
+    let sql = "SELECT COALESCE(message_id, ''), COALESCE(json_extract(payload_json, '$.text'), ''), COALESCE(json_extract(payload_json, '$.senderThreadId'), ''), COALESCE(json_extract(payload_json, '$.createdBy'), ''), CASE WHEN message_id LIKE 'scheduled-task-message:%' OR (json_valid(payload_json) AND json_extract(payload_json, '$.scheduledTaskId') IS NOT NULL) THEN '1' ELSE '0' END, COALESCE(json_extract(payload_json, '$.attachments'), '') FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND role = 'user' ORDER BY rowid DESC LIMIT 1"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, thread_id, "", 1, 6)? } catch { sqlite.DbErr { .. } => return empty }
+    if rows.len() < 6u64 { return empty }
     LatestMessage {
         message_id: rows[0].clone(),
         text: rows[1].clone(),
         sender_thread: rows[2].clone(),
         created_by: rows[3].clone(),
         is_scheduled: rows[4] == "1",
+        attachments_json: rows[5].clone(),
     }
+}
+
+@derive(std.Json)
+priv struct AttachmentItem {
+    pub id: str = ""
+    pub name: str = ""
+    @std.Json(rename: "mimeType")
+    pub mime_type: str = ""
+}
+
+priv fn format_attachments_note(t3_db_path: str, attachments_json: str) -> str needs { std.sys.Fs } {
+    let trimmed = attachments_json.trim()
+    if trimmed.is_empty() || trimmed == "[]" || trimmed == "null" { return "" }
+    let parsed: Option<Vec<AttachmentItem>> = try { .Some(std.json.decode<Vec<AttachmentItem>>(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(items) = parsed else { return "" }
+    if items.is_empty() { return "" }
+    let att_dir = std.path.join(std.path.parent(t3_db_path) ?? ".", "attachments")
+    let dir_entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(att_dir)? } catch { std.sys.IoError { .. } => [] }
+    let out = "Attachments:"
+    for item in items {
+        let id = item.id.trim()
+        let name = item.name.trim()
+        let mime = item.mime_type.trim()
+        let label = if !name.is_empty() { name.clone() } else if !id.is_empty() { id.clone() } else { "attachment" }
+        let resolved = ""
+        if !id.is_empty() {
+            for entry in dir_entries {
+                if entry.name.starts_with(id) {
+                    resolved = std.path.join(att_dir, entry.name)
+                    break
+                }
+            }
+        }
+        let loc = if !resolved.is_empty() { resolved } else if !id.is_empty() { "id=$id" } else { "unknown" }
+        if !mime.is_empty() {
+            out.push("\n- $label ($mime): $loc")
+        } else {
+            out.push("\n- $label: $loc")
+        }
+    }
+    out
 }
 
 priv fn lookup_thread_meta(paths: Paths, thread_id: str) -> ThreadMeta needs { std.sys.Fs, sqlite.SqlShim } {
@@ -757,24 +801,33 @@ priv fn reconcile_held_locked(paths: Paths, mut q: HoldQueue, now_ms: i64) -> bo
     let changed = false
     let next_held: Vec<HeldChat> = []
     for h in q.held {
-        if h.pending_nonce.is_empty() {
-            next_held.push(h.clone())
+        let hc_cur = h.clone()
+        let live_meta = lookup_thread_meta(paths, h.thread)
+        if !live_meta.driver.is_empty() {
+            let live_plan = normalize_plan(live_meta.driver, live_meta.model)
+            if !live_plan.is_empty() && live_plan != hc_cur.plan {
+                hc_cur.plan = live_plan
+                changed = true
+            }
+        }
+        if hc_cur.pending_nonce.is_empty() {
+            next_held.push(hc_cur)
             continue
         }
-        let st = t3_release_run_state(paths, h.thread, release_marker(h.pending_nonce))
+        let st = t3_release_run_state(paths, hc_cur.thread, release_marker(hc_cur.pending_nonce))
         if st == "started" {
             changed = true
             let remaining: Vec<QueuedMessage> = []
-            for m in h.messages {
-                if m.seq > h.pending_max_seq { remaining.push(m.clone()) }
+            for m in hc_cur.messages {
+                if m.seq > hc_cur.pending_max_seq { remaining.push(m.clone()) }
             }
             if !remaining.is_empty() {
                 let first_ts = remaining[0].ts.clone()
-                let first_ms = parse_iso_ms(first_ts) ?? h.held_since_ms
+                let first_ms = parse_iso_ms(first_ts) ?? hc_cur.held_since_ms
                 next_held.push(HeldChat {
-                    thread: h.thread.clone(),
-                    plan: h.plan.clone(),
-                    harness: h.harness.clone(),
+                    thread: hc_cur.thread.clone(),
+                    plan: hc_cur.plan.clone(),
+                    harness: hc_cur.harness.clone(),
                     held_since: first_ts,
                     held_since_ms: first_ms,
                     pending_nonce: "",
@@ -783,8 +836,8 @@ priv fn reconcile_held_locked(paths: Paths, mut q: HoldQueue, now_ms: i64) -> bo
                     messages: remaining,
                 })
             }
-        } else if st == "cancelled" || ((now_ms - h.pending_sent_ms) >= 60_000 && st == "pending" && !t3_has_queued_run(paths, h.thread, release_marker(h.pending_nonce))) {
-            let c = h.clone()
+        } else if st == "cancelled" || ((now_ms - hc_cur.pending_sent_ms) >= 60_000 && st == "pending" && !t3_has_queued_run(paths, hc_cur.thread, release_marker(hc_cur.pending_nonce))) {
+            let c = hc_cur.clone()
             c.pending_nonce = ""
             c.pending_max_seq = 0
             c.pending_sent_ms = 0
@@ -1122,6 +1175,30 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     let rate_2h: Option<f64> = match pace { .Some(p) => .Some(p.short_agent_h_per_h), .None => .None }
     let allowed_rate: Option<f64> = match pace { .Some(p) => .Some(p.allowed_agent_h_per_h), .None => .None }
     let currently_held = is_held(queue, thread_id)
+    // If a held chat was moved to a different plan, move its queue entry with it and judge it by the plan it runs on now.
+    let plan_moved = false
+    if find_held(queue.held.view_of(), thread_id) is .Some(h_old) {
+        if h_old.plan != plan {
+            plan_moved = true
+            let moved_held: Vec<HeldChat> = []
+            for h in queue.held {
+                if h.thread == thread_id {
+                    let hc = h.clone()
+                    hc.plan = plan.clone()
+                    hc.harness = harness.clone()
+                    moved_held.push(hc)
+                } else {
+                    moved_held.push(h.clone())
+                }
+            }
+            queue.held = moved_held
+            let _ = write_json_atomic(paths.queue_file, queue)
+        }
+    }
+    let current_plan_over_pace = match pace { .Some(p) => p.over_pace, .None => false }
+    if plan_moved && !current_plan_over_pace {
+        currently_held = false
+    }
     let rank_entry = find_rank(ranks.entries.view_of(), thread_id)
     let my_rank: u64 = match rank_entry { .Some(e) => e.rank, .None => 0u64 }
     let rank_opt: Option<u64> = match rank_entry { .Some(e) => .Some(e.rank), .None => .None }
@@ -1159,13 +1236,22 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             })
         }
         .Hold { reason, room_plan } => {
-            let clean = strip_t3_wrapper(prompt)
+            let base_clean = strip_t3_wrapper(prompt)
+            let att_note = format_attachments_note(paths.t3_db, latest_msg.attachments_json)
+            let clean = if att_note.is_empty() {
+                base_clean.clone()
+            } else if base_clean.trim().is_empty() {
+                att_note
+            } else {
+                "$base_clean\n\n$att_note"
+            }
             let clean_key = clean.trim()
+            let base_key = base_clean.trim()
             let sender = sender_label(latest_msg.sender_thread, latest_msg.created_by, coord_id)
             let source_id = if !ag_step_id.is_empty() {
                 ag_step_id.clone()
             } else if !latest_msg.message_id.is_empty()
-                && (latest_msg.text.is_empty() || strip_t3_wrapper(latest_msg.text).trim() == clean_key)
+                && (latest_msg.text.is_empty() || strip_t3_wrapper(latest_msg.text).trim() == base_key)
             {
                 "msg:${latest_msg.message_id}"
             } else {

@@ -180,25 +180,82 @@ workflow("vouch", {
   let verifyExit = -1;
   let signed = false;
   if (receipt && !findings.length) {
-    const sent = yield* Effect.all(seats.map((seat) => Effect.gen(function* () {
+    const runReviewer = (seat: Reviewer, prefix: string) => Effect.gen(function* () {
       const review = (name: string) => agent.try(name, {
         project: p.project, model: modelOf(seat), title: "Vouch " + seat.name + ": " + p.name,
         // In plan mode Claude asks a person before it uses a connected tool that is not marked read-only, and nobody answers. For Claude only the brief says to write nothing.
         interactionMode: harnessOfInstance(seat.instanceId) === "claude" ? "default" : "plan", timeout: "20 minutes", returns: ReplySchema, brief: brief(seat, p, file, receipt),
       });
-      const first = yield* review("review-" + seat.name);
+      const first = yield* review(prefix + "-" + seat.name);
       // A prefix, not a suffix: reviewers named x and x-retry may both be configured.
       return { seat, tries: cutShort(first) ? [first, yield* review("retry-" + seat.name)] : [first] };
-    })), { concurrency: "unbounded" });
+    });
+    const sent = yield* Effect.all(seats.map((seat) => runReviewer(seat, "review")), { concurrency: "unbounded" });
+    const doneSent = sent.filter(({ tries }) => tries.at(-1)?.outcome === "done");
+    const failedSent = sent.filter(({ tries }) => tries.at(-1)?.outcome !== "done");
+    let finalSubmission = receipt.submission;
+    let finalSent = sent;
+    if (failedSent.length > 0 && doneSent.length >= 1 && doneSent.length < 2) {
+      const replacementSeat = yield* step("fallback-select", {
+        returns: Schema.String,
+      }, Effect.gen(function* () {
+        const configured = loadSeatModels().reviewers;
+        const meter = path.join(os.homedir(), ".local/share/steward-checks/allowance-check.ts");
+        const excludeArgs = failedSent.flatMap(({ seat }) => ["--exclude", seat.instanceId]);
+        const sel = yield* Effect.promise(() => runCommand("node", ["--experimental-strip-types", meter, "--review", run.id, ...excludeArgs],
+          { timeout: 120_000, cwd: os.homedir() }));
+        if (sel.code !== 0 || !sel.stdout.trim().startsWith("{")) return "";
+        const choice = JSON.parse(sel.stdout);
+        if (!Array.isArray(choice.accounts)) return "";
+        try {
+          const picked = selectedReviewers(configured, choice.accounts);
+          const candidate = picked.find((c) => !seats.some((s) => s.name === c.name));
+          return candidate ? JSON.stringify(candidate) : "";
+        } catch {
+          return "";
+        }
+      }));
+      if (replacementSeat) {
+        const altSeat: Reviewer = JSON.parse(replacementSeat);
+        const altResult = yield* runReviewer(altSeat, "fallback");
+        if (altResult.tries.at(-1)?.outcome === "done") {
+          const recheck = yield* step("fallback-check", {
+            returns: Schema.String,
+          }, Effect.gen(function* () {
+            const finalSeats = [...doneSent.map((d) => d.seat), altSeat];
+            const args = ["check", file, "--json", "--by", p.writer,
+              "--scope", JSON.stringify([p.project, p.bar, p.scope, p.instructions])];
+            if (p.projectPath) args.push("--root", path.resolve(p.projectPath));
+            const srcs = [...p.sources, ...(p.contextPaths ?? "").split("\n").map((s) => s.trim().replace(/^[-*]\s+/, "")).filter(Boolean)];
+            args.push("--sources", ...srcs);
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vouch-"));
+            try {
+              const seatsPath = path.join(dir, "seats.json");
+              fs.writeFileSync(seatsPath, JSON.stringify({ reviewers: finalSeats }));
+              const res = yield* Effect.promise(() => runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seatsPath } }));
+              if (res.code !== 0 || !res.stdout.trim()) return "";
+              const r2: Receipt = JSON.parse(res.stdout);
+              return r2.sha256 === receipt.sha256 && r2.submission ? r2.submission : "";
+            } finally {
+              fs.rmSync(dir, { recursive: true, force: true });
+            }
+          }));
+          if (recheck) {
+            finalSubmission = recheck;
+            finalSent = [...doneSent, altResult];
+          }
+        }
+      }
+    }
     const result = yield* step("record", {
       returns: Schema.Struct({ code: Schema.Number, judged: Schema.String, signed: Schema.Boolean, error: Schema.String }),
     }, Effect.gen(function* () {
-      const replies = Object.fromEntries(sent.map(({ seat, tries }) => [seat.name, { model: seat.model, tries: tries.map((t: any) => ({
+      const replies = Object.fromEntries(finalSent.map(({ seat, tries }) => [seat.name, { model: seat.model, tries: tries.map((t: any) => ({
         reader: t.thread?.threadId ?? "", ...(t.outcome === "done" ? { reply: t.value }
           // Its turn ran to the end and T3 took nothing from it, so it may have said something in its thread.
           : { failed: t.reason ?? "", refused: !cutShort(t) && !!t.thread }),
       })) }]));
-      const saved = yield* Effect.promise(() => runCommand(bin, ["judge", file, "--submission", receipt.submission],
+      const saved = yield* Effect.promise(() => runCommand(bin, ["judge", file, "--submission", finalSubmission],
         { timeout: 60_000, input: JSON.stringify(replies) }));
       if (saved.code !== 0) return { code: -1, judged: saved.stdout, signed: false, error: saved.stderr || "Cannot record the reviews" };
       const v = yield* Effect.promise(() => vouchVerify(runCommand, bin, file));

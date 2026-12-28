@@ -506,6 +506,78 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(len(agy_held), 1)
         self.assertEqual([m["prompt"] for m in agy_held[0]["messages"]], ["continue", "continue", "stop"])
 
+        # Held message with attachments preserves attachment name and disk path in queue.json.
+        import sqlite3
+        con = sqlite3.connect(self.t3_db)
+        con.execute("UPDATE orchestration_v2_projection_runs SET completed_at = '2026-12-28T06:01:30Z', status = 'completed' WHERE thread_id = 't-claude'")
+        con.commit()
+        con.close()
+        att_dir = self.t3_home / "userdata" / "attachments"
+        att_dir.mkdir(parents=True, exist_ok=True)
+        att_file = att_dir / "att-img-1.png"
+        att_file.write_bytes(b"PNG")
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_messages",
+            message_id="m-att-1",
+            thread_id="t-claude",
+            role="user",
+            created_at="2026-12-28T06:02:00Z",
+            payload_json=json.dumps({
+                "text": "See screenshot",
+                "attachments": [{"type": "image", "id": "att-img-1", "name": "shot.png", "mimeType": "image/png"}],
+            }),
+        )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="r-att-1",
+            thread_id="t-claude",
+            provider_instance_id="claudeAgent",
+            requested_at="2026-12-28T06:02:00Z",
+            completed_at=None,
+            status="running",
+            payload_json=json.dumps({"userMessageId": "m-att-1"}),
+        )
+        self.run_cli(
+            "hook", "claude",
+            now="2026-12-28T06:02:01Z",
+            stdin=json.dumps({"prompt": "See screenshot"}),
+            extra_env={"T3CODE_THREAD_ID": "t-claude", "PACE_CHECK_PS": str(real_claude_ps)},
+        )
+        q_att = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        claude_held = [h for h in q_att["held"] if h["thread"] == "t-claude"]
+        self.assertEqual(len(claude_held), 1)
+        self.assertIn("shot.png", claude_held[0]["messages"][-1]["prompt"])
+        self.assertIn(str(att_file), claude_held[0]["messages"][-1]["prompt"])
+
+        # Moving a held chat to a plan that has room (codex is under pace here) lets its next turn pass
+        # and moves its queue entry to the new plan instead of holding on the old over-pace plan.
+        self._write_history([
+            {"at": "2026-12-28T02:00:00Z", "account": "acc-agy", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-agy", "usedPercent": 55, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T02:00:00Z", "account": "acc-codex", "usedPercent": 10, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-codex", "usedPercent": 11, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+        import sqlite3
+        con = sqlite3.connect(self.t3_db)
+        con.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = ? WHERE thread_id = ?",
+            (json.dumps({"title": "Agy lead", "providerInstanceId": "codex", "modelSelection": {"instanceId": "codex", "model": "gpt-6.3-astra"}}), "t-agy"),
+        )
+        con.commit()
+        con.close()
+        moved_res = self.run_cli(
+            "hook", "codex",
+            now="2026-12-28T06:03:00Z",
+            stdin=json.dumps({"prompt": "Start on Codex"}),
+            extra_env={"T3CODE_THREAD_ID": "t-agy"},
+        )
+        self.assertEqual(moved_res.stdout, "")
+        q_moved = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        moved_entry = [h for h in q_moved["held"] if h["thread"] == "t-agy"][0]
+        self.assertEqual(moved_entry["plan"], "codex")
+
     def test_off_reports_flush_failure_retries_on_tick_and_leaves_no_stale_tokens_on_reenable(self) -> None:
         self._add_thread("t-agy", "antigravity", "gemini-4-neon", "Agy lead")
         self._write_history([
