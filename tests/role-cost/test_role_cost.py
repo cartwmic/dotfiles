@@ -108,6 +108,7 @@ class RoleCost(unittest.TestCase):
         for time, count in [(first + "T23:53:58Z", 248_972_805), (second + "T02:36:02Z", 37_676_807),
                             (second + "T02:44:21Z", 7_753_465)]:
             self.turn(brief, "codex", "codex", usage(0, count, 0, 0, "a", "b"), at=time)
+        self.turn(brief, "codex", "codex", usage(0, 0, 0, 0), at=first + "T23:55:00Z")
         # Daily billing includes cache reads missing from the finished-turn log.
         self.cost(dict(bucket("codex", "a", 0, 100, 0, 0, first), pricedCachedInputTokens=250_000_000),
                   dict(bucket("codex", "a", 0, 20, 0, 0, second), pricedCachedInputTokens=50_000_000))
@@ -115,7 +116,7 @@ class RoleCost(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["rows"], [dict(job="JOB-12", role="lead", kind="cacheRead", tokens=286_649_612, cents=11466)])
-        self.assertEqual((report["totalCents"], report["turns"]), (11466, 2))
+        self.assertEqual((report["totalCents"], report["turns"]), (11466, 3))
 
     def test_breakdown_inherits_only_missing_jobs_and_keeps_helper_counts_separate(self):
         self.turn("Seat: Lead\nYour job is the part of JOB-12", "codex", "codex", usage(1, 0, 0, 0, "a"))
@@ -139,7 +140,7 @@ class RoleCost(unittest.TestCase):
     def test_grouped_assignment_is_one_job_for_lead_and_child(self):
         job = runpy.run_path(str(COMMAND))["job_of"]
         self.assertEqual(job("Board items: JOB-3, JOB-1, JOB-2 (see JOB-4). Other, JOB-5"), "JOB-1+JOB-2+JOB-3")
-        self.turn("Seat: Lead\nBoard items: JOB-2 (title) and JOB-1 (scope). See JOB-3.\nTask: JOB-2",
+        self.turn("Seat: Lead\nBoard item: JOB-2 (hard-build)\nBoard items: JOB-2 (title) with JOB-1 (scope). See JOB-3.\nTask: JOB-2",
                   "codex", "codex", usage(1, 0, 0, 0, "a"))
         self.turn("Seat: Builder", "codex", "codex", usage(2, 0, 0, 0, "a"))
         t3_store.add(self.userdata.parent, TABLES + "threads", thread_id="t3",

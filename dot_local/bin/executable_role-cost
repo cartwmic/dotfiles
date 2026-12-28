@@ -92,18 +92,15 @@ def read_cost(t3, units=None):
 
 
 def job_of(text):
-    # A lead may own several items as one job. Read just the assignment
-    # list, skipping titles and stopping before any references in the prose.
+    # The dispatcher's routing item can precede the lead's full assignment.
     item = r"[A-Z][A-Z0-9]*-\d+\b"
     label = r"Board items?:?|Plane:|Task:|Your job is(?:(?: the| one)? part of)?(?: board items?)?"
-    assignment = re.search(rf"(?im)^(?:{label})[ \t]*({item})(.*)", text)
-    if assignment:
-        group = {assignment[1].upper()}
-        rest = assignment[2].upper()
-        while more := re.match(rf"[ \t]*(?:\([^()]*\)[ \t]*)?(?:,[ \t]*(?:AND[ \t]+)?|AND[ \t]+)({item})", rest):
-            group.add(more[1])
-            rest = rest[more.end():]
-        return "+".join(sorted(group))
+    for field in (r"Board items:?", label):
+        assignment = re.search(rf"(?im)^(?:{field})[ \t]*({item}.*)", text)
+        if assignment:
+            line = re.sub(r"\([^()]*\)", "", assignment[1].upper())
+            group = re.match(rf"{item}(?:\s*(?:,\s*(?:AND\s+)?|(?:AND|WITH)\s+){item})*", line)
+            return "+".join(sorted(set(re.findall(item, group[0]))))
     scope = re.search(r'(?im)^Scope: \["Final report for ([A-Z][A-Z0-9]*-\d+)\b', text)
     if scope:
         return scope[1].upper()
@@ -224,7 +221,8 @@ def share(costs, tokens, breakdown=False, units=None):
             if units is not None:
                 # A partial day has no bill to reconcile. Use the provider's per-token rate
                 # unless turns have to be shared between models with unknown identities.
-                if None not in tokens.get((day, provider), {}):
+                unknown = tokens.get((day, provider), {}).get(None, {})
+                if not any(counts[kind] for counts in unknown.values()):
                     everyone = units[day, provider, model][kind] or everyone
             elif not everyone:
                 dollars[("unassigned", "not placed", kind) if breakdown else "not placed"] += cost
