@@ -297,25 +297,24 @@ def codex_thread_id(raw):
         db.close()
 
 
-def restart_message(db, thread_id):
-    """The first message since the thread last started again with an empty history (T3's `freshContext`), or '' when it never did."""
+def restart_messages(db, thread_id):
+    """The first message after each time the thread started again with an empty history (T3's `freshContext`), the newest first."""
     import json
-    row = db.execute("SELECT m.payload_json FROM orchestration_v2_projection_runs AS r JOIN orchestration_v2_projection_messages AS m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') "
-                     "WHERE r.thread_id = ? AND json_extract(r.payload_json, '$.freshContext') = 1 AND json_extract(r.payload_json, '$.startedAt') IS NOT NULL ORDER BY r.ordinal DESC LIMIT 1", (thread_id,)).fetchone()
-    return (json.loads(row[0]).get("text") or "") if row else ""
+    rows = db.execute("SELECT m.payload_json FROM orchestration_v2_projection_runs AS r JOIN orchestration_v2_projection_messages AS m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') "
+                      "WHERE r.thread_id = ? AND json_extract(r.payload_json, '$.freshContext') = 1 AND json_extract(r.payload_json, '$.startedAt') IS NOT NULL ORDER BY r.ordinal DESC", (thread_id,)).fetchall()
+    return [text for (raw,) in rows if (text := json.loads(raw).get("text"))]
 
 
 def remind(thread_id):
-    """The top of the message the thread's present history starts with, which names its seat and its files. When a restart names no seat, as the Coordinator's does not, the thread keeps the seat of its
-    very first message. Main's names no seat, so its thread id tells. '' for any other thread that names none."""
+    """The top of the message the thread's present history starts with, which names its seat and its files. When a restart names no seat, as the Coordinator's does not, the thread keeps the last one
+    named before it. Main's messages name no seat, so its thread id tells. '' for any other thread that names none."""
     seats = seat_reader()
     db = open_record()
     try:
-        first = seats.Seats(db).thread(thread_id).brief
-        brief = restart_message(db, thread_id) or first
+        starts = [*restart_messages(db, thread_id), seats.Seats(db).thread(thread_id).brief]
     finally:
         db.close()
-    name = seats.named_seat(brief) or seats.named_seat(first)
+    brief, name = starts[0], next(filter(None, map(seats.named_seat, starts)), "")
     if not name:
         if thread_id != load("land-evidence", os.path.join(HARNESS, "workflow_clients")).main_thread_id():
             return ""
