@@ -1254,7 +1254,7 @@ export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title"
       seen.add(key);
       if (titles.has(key) || waiting.has(key) || (card && decisions.some(d => d.runId?.startsWith(card)))) return true;
       const given = /^Given to: (\S+)/.exec(handoff);
-      if (given) return threads.has(given[1]);
+      if (given) return threads.has(given[1].replace(/\.$/, ""));
       const end = /^Waits for: \S.*, until (.+)$/.exec(handoff)?.[1];
       if (!end) return false;
       if (end.startsWith("card ")) return decisions.some(d => d.runId === end.slice(5));
@@ -1295,7 +1295,7 @@ async function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, fou
   });
   const due = gaps.filter(key => pending.has(key));
   if (due.length) noteStuck(found, REQUEST_NOTICE + due.join(", ") +
-    ". Record “Given to: THREAD” or “Waits for: REASON, until YYYY-MM-DD”. A job key or “card RUN” can replace the date. For unrelated work use plane-item comment ITEM --text 'Request: none'.");
+    ". Record “Given to: THREAD” or “Waits for: count: WHAT, until YYYY-MM-DD”. Use delivery or renewal for those waits. For another active job or an answer use “Waits for: REASON, until ACTIVE_ITEM” or “Waits for: answer, until card FULL_RUN_ID”. For unrelated work use plane-item comment ITEM --text 'Request: none'.");
   found.requestAlerts = due.length;
   appendWorkflowLog("watchdog-hourly", "ok", "", { action: "watchdog-requests", changed, gaps, fresh, duration_ms: Date.now() - started });
 }

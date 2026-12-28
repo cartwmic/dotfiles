@@ -52,6 +52,7 @@ class Examples(unittest.TestCase):
         scenario("unclaimed-fields", r"""
 const {unclaimedRequests} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const row = (key, handoff = '', request = true) => ({key, handoff, request, created_at: at(Number(key.split("-")[1] || 0))});
+same(unclaimedRequests([row('AGENT-8', 'Given to: mcp:active.')], [{thread_id:'mcp:active', title:'lead'}], [], T0), [], 'sentence punctuation');
 const board = [row('AGENT-9'), row('AGENT-1', 'Given to: one for group A'), row('AGENT-2', 'Waits for: build, until ' + at(5)),
   row('AGENT-3', 'Waits for: '), row('AGENT-4', '', false), row('AGENT-5'), row('AGENT-6'), row('AGENT-7', 'Given to: closed')];
 const cards = [{kind: 'card', item: 'Plane: agent-5-alerts'}, {kind: 'gate', folded_cards: [{item: 'AGENT-6'}]}];
@@ -79,7 +80,10 @@ standIn('plane-item', `test "$*" = "list AGENT --handoffs" || exit 1
 echo '${JSON.stringify(board)}'`);
 const running = lead({turns: [[LEAD, 'running']]});
 chats = {'AGENT-41': running, 'AGENT-42': running, assigned: running};
-const alerts = async m => (await look(m)).filter(([,text]) => text.includes('AGENT-')).map(([who,text]) => [who,text.match(/AGENT-\d+/g)]);
+const alerts = async m => (await look(m)).filter(([,text]) => text.includes('AGENT-')).map(([who,text]) => {
+  if (!text.includes('Waits for: count: WHAT, until YYYY-MM-DD')) throw Error(text);
+  return [who,text.match(/AGENT-\d+/g)];
+});
 same(await alerts(0), [], 'leads running');
 const pin = lead({payload: {pinnedAt: at(1)}});
 chats = {'AGENT-41': lead({payload: {settledAt: at(1)}}), 'AGENT-42': pin, assigned: pin};
