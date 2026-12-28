@@ -619,5 +619,163 @@ class EndToEnd(unittest.TestCase):
                 self.assertIn("no such table: " + table, row["errors"]["threads"])
 
 
+class InFlight(unittest.TestCase):
+    """Real case from 28 Dec 2026: watchdog was the only workflow listed while leads, helpers, and reviewers ran."""
+
+    def test_real_case_in_flight_buckets_and_no_idle_open_chat_as_working(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "statev2.sqlite"
+            con = make_db(db_path)
+            now = datetime.datetime(2026, 12, 28, 17, 42, 0, tzinfo=datetime.timezone.utc)
+            coord_id = "mcp:coord"
+            main_id = "thread-main"
+
+            # 1. Watchdog running (previously the ONLY thing in Active jobs)
+            add_workflow(con, "wf-wd", "watchdog", "watchdog", "running", "2026-12-28T17:40:00Z")
+            # 2. Running lead thread covering TWO board items (AGENT-337, AGENT-612) -> each gets its own line!
+            add_thread(
+                con, "lead-337", "p-dot", "Our own checks on Gitea (AGENT-337, 612)", "codex", "2026-12-28T17:41:58Z",
+                run_status="running",
+                prs=[{
+                    "repository": "cartwmic/dotfiles", "number": 3074, "url": "https://github.com/cartwmic/dotfiles/pull/3074",
+                    "snapshot": {"state": "open", "title": "Fix set-up test"},
+                    "watch": {"until": "merged", "checksPending": True, "owedChecks": ["linux-1", "linux-2", "linux-3", "linux-4"], "passed": False, "failedChecks": [], "awaitingApproval": [], "startedAt": "2026-12-28T17:38:00Z"},
+                }],
+            )
+            # 3. Running delegated helper under Coordinator (AGENT-715)
+            add_thread(con, "helper-715", "p-hq", "One iMessage to himself (AGENT-715)", "antigravity", "2026-12-28T17:41:55Z", parent=coord_id, run_status="running")
+            # 4. Running review workflow with 2 active reviewer agents on dotfiles#3074 (AGENT-759)
+            add_workflow(con, "wf-rev-3074", "review", "review 3074", "waiting", "2026-12-28T17:39:00Z",
+                         asked={"repo": "cartwmic/dotfiles", "pr": 3074})
+            for rname, rtid, rts in (("review-neon", "workflow:rev-neon", "2026-12-28T17:41:50Z"),
+                                     ("review-astra", "workflow:rev-astra", "2026-12-28T17:41:52Z")):
+                add_thread(con, rtid, "p-dot", f"Review cartwmic/dotfiles#3074 {rname}", "antigravity", rts, created_by="workflow", run_status="running")
+                con.execute(
+                    "INSERT INTO fixture_rows VALUES ('workflow_step', ?)",
+                    (json.dumps({"run_id": "wf-rev-3074", "kind": "agent", "name": rname, "status": "running", "thread_id": rtid, "started_at": rts}),),
+                )
+            # 5. Running land workflow on dotfiles#3083 (AGENT-573)
+            add_workflow(con, "wf-land-3083", "land", "land 3083", "running", "2026-12-28T17:35:00Z",
+                         asked={"repo": "cartwmic/dotfiles", "prs": [3083]})
+            # 6. Idle lead with watched open PR waiting on CI checks (AGENT-757)
+            add_thread(
+                con, "lead-757", "p-dot", "Lead: restart reminder (AGENT-757)", "codex", "2026-12-28T17:10:00Z",
+                run_status="completed",
+                prs=[{
+                    "repository": "cartwmic/dotfiles", "number": 3070, "url": "https://github.com/cartwmic/dotfiles/pull/3070",
+                    "snapshot": {"state": "open", "title": "Fix restart reminder"},
+                    "watch": {"until": "merged", "checksPending": True, "owedChecks": ["linux-1"], "passed": False, "failedChecks": [], "awaitingApproval": [], "startedAt": "2026-12-28T17:00:00Z"},
+                }],
+            )
+            # 6b. Idle non-lead helper thread watching a PR with BOTH failedChecks and checksPending (2-astra-1 & 2-astra-2)
+            add_thread(
+                con, "helper-idle-watch", "p-dot", "Helper: CI fix (AGENT-760)", "codex", "2026-12-28T17:15:00Z",
+                parent="lead-757", run_status="completed",
+                prs=[{
+                    "repository": "cartwmic/dotfiles", "number": 3088, "url": "https://github.com/cartwmic/dotfiles/pull/3088",
+                    "snapshot": {"state": "open", "title": "Helper CI fix"},
+                    "watch": {"until": "checks", "checksPending": True, "owedChecks": ["linux-1", "linux-2"], "passed": False, "failedChecks": ["linux-1"], "awaitingApproval": [], "startedAt": "2026-12-28T17:14:00Z"},
+                }],
+            )
+            # 7. Open chat with NOTHING running (completed + blockedOnThreadWait, and a queued-only thread) -> NEVER Running now!
+            add_thread(con, "open-idle", "p-hq", "Quiet open chat (AGENT-800)", "codex", "2026-12-28T17:00:00Z", run_status="completed", blockedOnThreadWait=True)
+            add_thread(con, "queued-only", "p-hq", "Queued only chat (AGENT-801)", "codex", "2026-12-28T17:41:00Z", run_status="queued")
+            # 8. Main's own active turn -> excluded from Running now, BUT a watched PR on it stays visible in Waiting (4-astra-1)
+            add_thread(
+                con, main_id, "p-hq", "Main", "antigravity", "2026-12-28T17:42:00Z", created_by="user", run_status="running",
+                prs=[{
+                    "repository": "cartwmic/dotfiles", "number": 3089, "url": "https://github.com/cartwmic/dotfiles/pull/3089",
+                    "snapshot": {"state": "open", "title": "Personal watch PR"},
+                    "watch": {"until": "checks", "checksPending": True, "owedChecks": ["ci-ok"], "passed": False, "failedChecks": [], "awaitingApproval": [], "startedAt": "2026-12-28T17:40:00Z"},
+                }],
+            )
+            con.commit()
+            con.close()
+
+            db = fs.read_threads_db(db_path, now, coordinator_id=coord_id)
+            pace_data = {
+                "paces": [{"plan": "codex", "left_pct": 75.0, "hours_to_reset": 150.0, "over_pace": True}],
+                "held": [{
+                    "thread": "lead-337", "plan": "codex", "harness": "codex",
+                    "held_since": "2026-12-28T17:33:26Z", "messages": [{"seq": 1}, {"seq": 2}],
+                }],
+            }
+            handoffs = {
+                "AGENT-95": {"handoff": "Waits for: the lead that goes on with tests, until AGENT-337", "lead": "lead-337"},
+                "AGENT-404": {"handoff": "Waits for: count: 24 hours of alerts, until 2026-12-29", "lead": ""},
+                "AGENT-998": {"handoff": "Waits for: deferred work, until 2027-01-25", "lead": ""},
+                "AGENT-999": {"handoff": "Waits for: old wait, until 2026-12-20", "lead": ""},
+            }
+            plane_items = {
+                "AGENT-337": {"name": "Reliable CI runners on Gitea and homelab", "state_name": "In Progress"},
+                "AGENT-612": {"name": "Offsite backup copy for T3 history", "state_name": "In Progress"},
+                "AGENT-715": {"name": "Room on the Mac mini for Mac-only tests", "state_name": "In Progress"},
+                "AGENT-759": {"name": "Set-up script test no longer flakes", "state_name": "In Progress"},
+                "AGENT-573": {"name": "Small repairs in the agents set-up", "state_name": "In Progress"},
+                "AGENT-757": {"name": "Empty-history restart reminds chat of new job", "state_name": "In Progress"},
+                "AGENT-760": {"name": "Helper CI fix watched after turn ended", "state_name": "In Progress"},
+                "AGENT-761": {"name": "Personal chat watched PR", "state_name": "In Progress"},
+                "AGENT-95": {"name": "Full test suite under 120s on GitHub runners", "state_name": "In Progress"},
+                "AGENT-404": {"name": "Collapse stewards into plain T3 threads", "state_name": "In Progress"},
+                "AGENT-998": {"name": "Deferred backlog item", "state_name": "Backlog"},
+                "AGENT-999": {"name": "Already finished item", "state_name": "Done"},
+            }
+            pr_keys_map = {
+                ("github.com", "cartwmic/dotfiles", 3074): ["AGENT-759"],
+                ("github.com", "cartwmic/dotfiles", 3083): ["AGENT-573"],
+                ("github.com", "cartwmic/dotfiles", 3070): ["AGENT-757"],
+                ("github.com", "cartwmic/dotfiles", 3089): ["AGENT-761"],
+            }
+            inf = fs.build_in_flight(
+                db=db, now=now, pace_data=pace_data, handoffs=handoffs, plane_items=plane_items,
+                pr_keys_map=pr_keys_map, main_thread_id=main_id, coordinator_id=coord_id,
+            )
+            # 1-astra-2: multi-item lead (AGENT-337, 612) gets ONE line per board item, each with its own plain title!
+            running_by_key = {r["boardKeys"][0]: r for r in inf["running"] if r["boardKeys"]}
+            self.assertEqual(set(running_by_key), {"AGENT-337", "AGENT-612", "AGENT-715", "AGENT-759", "AGENT-573"})
+            self.assertEqual(running_by_key["AGENT-337"]["title"], "Reliable CI runners on Gitea and homelab")
+            self.assertEqual(running_by_key["AGENT-612"]["title"], "Offsite backup copy for T3 history")
+            self.assertNotIn("AGENT-800", running_by_key)
+            self.assertNotIn("AGENT-801", running_by_key)
+            # Reviewer agents collapsed into one line for AGENT-759
+            rev_entry = running_by_key["AGENT-759"]
+            self.assertEqual(rev_entry["title"], "Set-up script test no longer flakes")
+            self.assertIn("reviewer (neon)", rev_entry["actors"])
+            self.assertIn("reviewer (astra)", rev_entry["actors"])
+            # 1-astra-1 / 2-astra-1 / 2-astra-2 / 4-astra-1 / 4-astra-2:
+            # - watched PR with checksPending stays visible alongside active review
+            # - idle non-lead helper watch AND asking-chat watch both stay visible
+            # - helper naming AGENT-760 does NOT leak its failed check onto parent AGENT-757
+            waiting_by_key = {w["boardKeys"][0]: w for w in inf["waiting"] if w["boardKeys"]}
+            self.assertEqual(set(waiting_by_key), {"AGENT-757", "AGENT-759", "AGENT-760", "AGENT-761"})
+            self.assertEqual(waiting_by_key["AGENT-757"]["reasons"], ["waiting on build/checks for dotfiles#3070 (linux-1)"])
+            self.assertIn("dotfiles#3074 (linux-1, linux-2, linux-3, linux-4)", waiting_by_key["AGENT-759"]["reasons"][0])
+            self.assertIn("checks failed on dotfiles#3088 (linux-1); still waiting on checks (linux-2)", waiting_by_key["AGENT-760"]["reasons"][0])
+            self.assertEqual(waiting_by_key["AGENT-761"]["reasons"], ["waiting on build/checks for dotfiles#3089 (ci-ok)"])
+            # Held bucket emits one entry per board item for multi-item lead-337 (title + open PR 3074)
+            self.assertEqual([h["boardKeys"][0] for h in inf["held"]], ["AGENT-337", "AGENT-612", "AGENT-759"])
+            self.assertEqual(inf["held"][0]["title"], "Reliable CI runners on Gitea and homelab")
+            self.assertEqual(inf["held"][1]["title"], "Offsite backup copy for T3 history")
+            self.assertEqual(inf["held"][2]["title"], "Set-up script test no longer flakes")
+            self.assertTrue(inf["held"][0]["alsoRunning"])
+            self.assertIn("codex over pace", inf["held"][0]["frees"])
+            # Resting bucket has AGENT-95 and AGENT-404, excludes Done AGENT-999, counts Backlog AGENT-998
+            self.assertEqual([r["boardKey"] for r in inf["resting"]], ["AGENT-95", "AGENT-404"])
+            self.assertEqual(inf["backlog_resting_count"], 1)
+
+            rendered = "\n".join(fs.format_in_flight_lines(inf, now))
+            self.assertIn("## Running now (5)", rendered)
+            self.assertIn("last activity 2s ago (17:41Z)", rendered)
+            self.assertIn("## Waiting on build, review, or merge (4)", rendered)
+            self.assertIn("## Held by allowance check (3)", rendered)
+            self.assertIn("## Resting (2)", rendered)
+            self.assertIn("waits for count: 24 hours of alerts, until 2026-12-29", rendered)
+            self.assertIn("(+1 deferred Backlog items with board wait dates omitted)", rendered)
+            self.assertNotIn("watchdog", rendered.lower())
+            self.assertNotIn("AGENT-800", rendered)
+            self.assertNotIn("AGENT-801", rendered)
+
+
+
 if __name__ == "__main__":
     unittest.main()

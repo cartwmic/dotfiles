@@ -2,7 +2,7 @@
 """Run the macOS suites of job `mise-tests` at once, one unittest process per command line on stdin, MISE_TESTS_JOBS at a time (default: the CPUs; most of these tests wait, so the job sets more).
 
 usage: scripts/mise-tests-par.py < commands.txt      one shell command per line, slowest first (a worker takes the next line when it is free)
-Prints each command's whole output as one group when it ends, then a table (seconds, exit code). Exits 1 if any command exited non-zero.
+Prints each command's whole output as one group when it ends, then a table (seconds, exit code). Repeats unittest failures after the table. Exits 1 if any command exited non-zero.
 Each suite already keeps its state in its own scratch HOME or temp dir, so the suites do not share anything on disk.
 """
 import concurrent.futures as cf
@@ -69,6 +69,7 @@ def main():
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
         t0 = time.time()
         rows = []
+        failures = []
         with cf.ThreadPoolExecutor(jobs) as ex:
             futs = [ex.submit(run, c, env) for c in cmds]
             for f in cf.as_completed(futs):
@@ -77,10 +78,16 @@ def main():
                 print(out, end="" if out.endswith("\n") else "\n")
                 print("::endgroup::", flush=True)
                 rows.append((secs, rc, cmd, cpu))
+                if rc:
+                    report = re.search(r"^(?:FAIL|ERROR|UNEXPECTED SUCCESS): ", out, re.M)
+                    detail = out[report.start():] if report else out
+                    failures.append((cmd, detail or f"Exited {rc} without output"))
         total = sum(r[3] or 0 for r in rows)
         print("--- %d commands, %d at a time, %.0f s wall, %.0f cpu-s" % (len(cmds), jobs, time.time() - t0, total))
         for secs, rc, cmd, cpu in sorted(rows, reverse=True):
             print("%6.0f s  cpu %5s  exit %d  %s" % (secs, "?" if cpu is None else "%.0f" % cpu, rc, cmd))
+        for cmd, report in failures:
+            print(f"Failed tests from {cmd}\n{report}")
         sys.exit(1 if any(r[1] for r in rows) else 0)
     finally:
         for d in owned:

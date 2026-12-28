@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import time
 from urllib.parse import parse_qs, unquote_plus
 
@@ -19,6 +20,7 @@ DEFAULT_HQ_ROOT = Path.home() / ".local/share/coordinator-workspace"
 DEFAULT_STATE_MD = DEFAULT_HQ_ROOT / "STATE.md"
 THREAD_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
 WORKING_STATUSES = frozenset({"running", "starting", "preparing", "queued"})
+ACTUALLY_RUNNING_STATUSES = frozenset({"running", "starting", "preparing"})
 IDLE_FOLD = timedelta(hours=24)
 # The outcomes of watchdog and steward rows that the check-in leaves out. Every other outcome is shown, a new or unknown one too.
 # A word belongs here only when nobody needs to act on it: nothing was wrong, or the run goes on and any finding has its own row.
@@ -127,6 +129,18 @@ def normalize_prs(raw_prs):
         state = snap.get("state")
         if state is not None:
             state = str(state).lower()
+        watch = pr.get("watch") if isinstance(pr.get("watch"), dict) else None
+        watch_norm = None
+        if watch is not None:
+            watch_norm = {
+                "until": str(watch.get("until") or ""),
+                "checksPending": bool(watch.get("checksPending")),
+                "passed": bool(watch.get("passed")),
+                "failedChecks": [str(x) for x in (watch.get("failedChecks") or []) if x],
+                "owedChecks": [str(x) for x in (watch.get("owedChecks") or []) if x],
+                "awaitingApproval": [str(x) for x in (watch.get("awaitingApproval") or []) if x],
+                "startedAt": str(watch.get("startedAt") or ""),
+            }
         out.append({
             "repository": str(pr.get("repository") or ""),
             "number": num,
@@ -134,6 +148,7 @@ def normalize_prs(raw_prs):
             "state": state,
             "host": pr.get("host") or "",
             "title": str(snap.get("title") or ""),
+            "watch": watch_norm,
         })
     return out
 
@@ -554,9 +569,12 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                     continue
                 failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, message))
         active_runs, failed_runs, later = [], [], set()
-        for rid, wf, title, status, detail, started, raw, result, ended in con.execute(
-            """
-            SELECT run_id, workflow, title, status, detail, started_at, input_json, result_json, ended_at
+        wfr_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_runs)")}
+        has_wfr_updated = "updated_at" in wfr_cols
+        wfr_sel = "run_id, workflow, title, status, detail, started_at, input_json, result_json, ended_at" + (", updated_at" if has_wfr_updated else "")
+        for wrow in con.execute(
+            f"""
+            SELECT {wfr_sel}
             FROM workflow_runs
             WHERE (ended_at IS NULL AND status IN ('running', 'waiting', 'paused', 'failed', 'interrupted'))
                OR (workflow = 'review' AND ended_at IS NOT NULL)
@@ -567,6 +585,8 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             ORDER BY started_at DESC
             """, (closed_since.isoformat(),)
         ):
+            rid, wf, title, status, detail, started, raw, result, ended = wrow[:9]
+            wf_updated = wrow[9] if has_wfr_updated else None
             if ended and not in_window(parse_time(ended), None if wf == "review" else closed_since, until):
                 continue
             if until and (at := parse_time(started)) and at >= until:
@@ -597,7 +617,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                 if reasons:
                     detail = " ".join([*reasons, detail or ""]).strip()
             run = {"runId": rid, "workflow": wf, "title": title or rid, "status": status,
-                   "detail": detail, "startedAt": started, "endedAt": ended,
+                   "detail": detail, "startedAt": started, "updatedAt": wf_updated or started, "endedAt": ended,
                    "repo": request.get("repo"), "prs": request.get("prs") or [request.get("pr")]}
             if wf == "review" and ended and parse_time(ended) < closed_since:
                 run["needsOpenChange"] = True
@@ -620,6 +640,124 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                 decisions_ended.append({"runId": rid, "title": title or rid, "status": status, "key": key, "outcome": outcome,
                                         "choice": choice, "endedAt": ended_at, "asked": json_object(input_json)})
 
+        # Open steps for active non-decision workflows (e.g. active reviewer agents).
+        wf_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_steps)")}
+        has_step_thread = "thread_id" in wf_cols
+        has_step_ended = "ended_at" in wf_cols
+        active_non_decision_ids = [r["runId"] for r in active_runs if r["workflow"] != "decision"]
+        steps_by_run = {}
+        wf_step_tids = set()
+        if active_non_decision_ids:
+            ph_wf = ",".join("?" * len(active_non_decision_ids))
+            sel_cols = "run_id, name, kind, status, detail" + (", thread_id" if has_step_thread else "") + (", started_at" if "started_at" in wf_cols else "")
+            where_open = " AND ended_at IS NULL" if has_step_ended else " AND status IN ('running', 'starting', 'waiting')"
+            for srow in con.execute(f"SELECT {sel_cols} FROM workflow_steps WHERE run_id IN ({ph_wf}){where_open}", active_non_decision_ids):
+                idx = 5
+                step_tid = srow[idx] if has_step_thread else None
+                if has_step_thread:
+                    idx += 1
+                step_started = srow[idx] if "started_at" in wf_cols else None
+                stid_s = str(step_tid or "")
+                if stid_s:
+                    wf_step_tids.add(stid_s)
+                steps_by_run.setdefault(srow[0], []).append({
+                    "name": str(srow[1] or ""),
+                    "kind": str(srow[2] or ""),
+                    "status": str(srow[3] or ""),
+                    "detail": str(srow[4] or ""),
+                    "threadId": stid_s,
+                    "startedAt": str(step_started or ""),
+                })
+        for run in active_runs:
+            run["openSteps"] = steps_by_run.get(run["runId"], [])
+
+        # Active running T3 runs (indexed by thread_id + status; never scans the full runs table).
+        unsettled_meta = {}
+        for tid, title, updated_at, raw, _root in unsettled_rows:
+            unsettled_meta[tid] = (title, updated_at, raw)
+        extra_step_tids = [t for t in wf_step_tids if t not in unsettled_meta]
+        for i in range(0, len(extra_step_tids), 500):
+            batch = extra_step_tids[i : i + 500]
+            ph = ",".join("?" * len(batch))
+            for tid, title, updated_at, raw in con.execute(
+                f"SELECT thread_id, title, updated_at, payload_json FROM orchestration_v2_projection_threads "
+                f"WHERE thread_id IN ({ph}) AND deleted_at IS NULL AND archived_at IS NULL",
+                batch,
+            ):
+                unsettled_meta[tid] = (title, updated_at, raw)
+
+        candidate_tids = list(unsettled_meta)
+        if coordinator_id and coordinator_id not in unsettled_meta:
+            candidate_tids.append(coordinator_id)
+
+        running_threads = []
+        seen_running_tids = set()
+        for i in range(0, len(candidate_tids), 500):
+            batch = candidate_tids[i : i + 500]
+            ph = ",".join("?" * len(batch))
+            for tid, run_status, req_at in con.execute(
+                f"""
+                SELECT thread_id, status, requested_at
+                FROM orchestration_v2_projection_runs
+                WHERE thread_id IN ({ph}) AND status IN ('running', 'starting', 'preparing')
+                ORDER BY ordinal DESC
+                """,
+                batch,
+            ):
+                if tid in seen_running_tids or tid not in unsettled_meta:
+                    continue
+                seen_running_tids.add(tid)
+                title, updated_at, raw = unsettled_meta[tid]
+                payload = json_object(raw)
+                lineage = payload.get("lineage") if isinstance(payload.get("lineage"), dict) else {}
+                running_threads.append({
+                    "threadId": tid,
+                    "title": title or payload.get("title") or tid,
+                    "status": str(run_status),
+                    "startedAt": req_at or updated_at,
+                    "lastActivityAt": updated_at or req_at,
+                    "createdBy": str(payload.get("createdBy") or ""),
+                    "parentThreadId": str(lineage.get("parentThreadId") or ""),
+                    "rootThreadId": str(lineage.get("rootThreadId") or ""),
+                    "pullRequests": normalize_prs(payload.get("pullRequests")),
+                    "link": _thread_link(env_id, tid),
+                })
+
+        running_subagents = []
+        for i in range(0, len(candidate_tids), 500):
+            batch = candidate_tids[i : i + 500]
+            ph = ",".join("?" * len(batch))
+            for parent_tid, child_tid, status, updated, raw in con.execute(
+                f"""
+                SELECT thread_id, child_thread_id, status, updated_at, payload_json
+                FROM orchestration_v2_projection_subagents
+                WHERE thread_id IN ({ph}) AND status IN ('running', 'starting')
+                """,
+                batch,
+            ):
+                helper = json_object(raw)
+                running_subagents.append({
+                    "parentThreadId": str(parent_tid or ""),
+                    "childThreadId": str(child_tid or ""),
+                    "status": str(status or "running"),
+                    "title": str(helper.get("title") or "helper"),
+                    "lastActivityAt": str(updated or ""),
+                })
+
+        # Lightweight metadata for all live unsettled threads (so held non-lead helpers also resolve plain titles/board keys).
+        unsettled_thread_meta = {}
+        for tid, title, updated_at, raw in [(r[0], r[1], r[2], r[3]) for r in unsettled_rows]:
+            payload = json_object(raw)
+            lineage = payload.get("lineage") if isinstance(payload.get("lineage"), dict) else {}
+            unsettled_thread_meta[tid] = {
+                "threadId": tid,
+                "title": title or payload.get("title") or tid,
+                "parentThreadId": str(lineage.get("parentThreadId") or ""),
+                "rootThreadId": str(lineage.get("rootThreadId") or ""),
+                "pullRequests": normalize_prs(payload.get("pullRequests")),
+                "link": _thread_link(env_id, tid),
+            }
+
         last_messages = {thread["threadId"]: _last_message_text(con, thread["threadId"]) for thread in threads + closed_leads}
 
         unreadable_ids = sorted(unreadable)
@@ -629,6 +767,9 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             "unreadable_thread_ids": unreadable_ids,
             "closed_leads": closed_leads,
             "active_runs": active_runs,
+            "running_threads": running_threads,
+            "running_subagents": running_subagents,
+            "unsettled_thread_meta": unsettled_thread_meta,
             "failures": failures,
             "failed_runs": failed_runs,
             "decisions_ended": decisions_ended,
@@ -740,3 +881,597 @@ def read_state_fyis(state_md_path):
     return {"fyis": parse_unsent_fyis(text), "held": held[1].strip() if held else "", "error": None,
             "heading_found": FYI_SECTION.search(text) is not None
             or [line.rstrip() for line in text.splitlines() if line.strip()] == EMPTY_STATE}
+
+
+def read_pace_check(bin_name=None, timeout=15):
+    """Run `pace-check list --json` read-only. Returns (data_dict, error_or_none)."""
+    explicit = bin_name or os.environ.get("FLEET_VIEW_PACE_CHECK_BIN")
+    candidates = [explicit] if explicit else [
+        "pace-check",
+        str(Path.home() / ".local/share/blood/bin/pace-check"),
+        str(Path.home() / ".local/bin/pace-check"),
+    ]
+    res = None
+    for cmd in candidates:
+        try:
+            res = subprocess.run([cmd, "list", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            break
+        except FileNotFoundError:
+            continue
+        except subprocess.TimeoutExpired:
+            return {}, "pace-check timed out"
+        except OSError as error:
+            return {}, "pace-check: %s" % error
+    if res is None:
+        return ({}, "pace-check not found") if explicit else ({}, None)
+    if res.returncode != 0:
+        detail = " ".join((res.stderr or res.stdout or "").split())[:160]
+        return {}, "pace-check exited %d%s" % (res.returncode, (": " + detail) if detail else "")
+    try:
+        data = json.loads(res.stdout or "{}")
+    except ValueError as error:
+        return {}, "pace-check returned invalid JSON: %s" % error
+    return (data, None) if isinstance(data, dict) else ({}, "pace-check returned non-object JSON")
+
+
+def read_board_handoffs(agent_ops_dir):
+    """Read cached board handoffs (`Waits for:` / `Given to:` / `lead`) from watchdog-alerted.json.
+
+    A missing file is not an error (returns {}, None).
+    """
+    override = os.environ.get("FLEET_VIEW_WATCHDOG_ALERTED")
+    path = Path(override) if override else Path(agent_ops_dir) / "watchdog-alerted.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        return {}, "watchdog-alerted.json: %s" % error
+    handoffs = raw.get("handoffs") if isinstance(raw, dict) else None
+    if not isinstance(handoffs, dict):
+        return {}, None
+    return {k: v for k, v in handoffs.items() if isinstance(k, str) and isinstance(v, dict)}, None
+
+
+BOARD_KEY_GROUP_RE = re.compile(r"\b(AGENT)-(\d+)\b((?:,\s*\d+\b)*)", re.IGNORECASE)
+REVIEW_TITLE_PR_RE = re.compile(r"\bReview\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b(?:\s+([A-Za-z0-9_-]+))?", re.IGNORECASE)
+SYSTEM_WORKFLOWS = frozenset({"decision", "watchdog", "steward-watchdog", "steward-obligations"})
+
+
+def extract_board_keys_from_text(text):
+    """Extract ordered, deduplicated AGENT-N keys (expanding comma lists like 'AGENT-642, 612')."""
+    if not isinstance(text, str) or not text:
+        return []
+    out = []
+    seen = set()
+    for m in BOARD_KEY_GROUP_RE.finditer(text):
+        prefix = m.group(1).upper()
+        nums = [m.group(2)]
+        if m.group(3):
+            nums.extend(re.findall(r"\d+", m.group(3)))
+        for n in nums:
+            k = "%s-%s" % (prefix, n)
+            if k not in seen:
+                seen.add(k)
+                out.append(k)
+    return out
+
+
+def _fmt_ago_short(now, ts_str):
+    dt = parse_time(ts_str)
+    if dt is None:
+        return ""
+    secs = max(0, int((now - dt).total_seconds()))
+    if secs < 60:
+        rel = "%ds ago" % secs
+    elif secs < 3600:
+        rel = "%dm ago" % (secs // 60)
+    elif secs < 86400:
+        rel = "%dh ago" % (secs // 3600)
+    else:
+        rel = "%dd ago" % (secs // 86400)
+    return "%s (%s)" % (rel, dt.strftime("%H:%MZ"))
+
+
+def _clean_plain_title(raw_title, board_key, plane_items):
+    if board_key and isinstance(plane_items, dict):
+        pe = plane_items.get(board_key)
+        if isinstance(pe, dict) and str(pe.get("name") or "").strip():
+            return " ".join(str(pe["name"]).split())
+    title = " ".join(str(raw_title or "").split())
+    title = re.sub(r"^(?:Lead:\s*|Report:\s*)", "", title, flags=re.IGNORECASE).strip()
+    return title or board_key or "Untitled work"
+
+
+def _fmt_what_frees_plan(plan_name, paces_by_plan):
+    pace = paces_by_plan.get(plan_name)
+    if not isinstance(pace, dict):
+        return "frees when %s drops under pace" % (plan_name or "its plan")
+    bits = []
+    left = pace.get("left_pct")
+    if isinstance(left, (int, float)):
+        bits.append("%d%% left" % round(left))
+    hrs = pace.get("hours_to_reset")
+    if isinstance(hrs, (int, float)):
+        if hrs >= 48:
+            bits.append("resets in %.1fd" % (hrs / 24.0))
+        else:
+            bits.append("resets in %.0fh" % hrs)
+    detail = (" (%s)" % ", ".join(bits)) if bits else ""
+    if pace.get("over_pace"):
+        return "%s over pace%s; frees when pace drops below limit or resets" % (plan_name, detail)
+    return "%s%s; frees when next eligible pace check releases it (top-ranked after cooldown)" % (plan_name, detail)
+
+
+def build_in_flight(
+    *,
+    db,
+    now,
+    opened_prs=(),
+    pace_data=None,
+    handoffs=None,
+    plane_items=None,
+    pr_keys_map=None,
+    main_thread_id=None,
+    coordinator_id=None,
+    steward_ids=frozenset(),
+):
+    """Build the four-bucket in-flight snapshot from T3's live run records, pace-check, and board Waits-for lines.
+
+    Buckets (facts only, plain titles, one line per board item):
+      1. running: active T3 runs/subagents/reviewers/merges right now (never idle/open chats)
+      2. waiting: open watched PR checks/reviews/merges, waiting review/land workflows, or pending background tasks
+      3. held: threads held by pace-check with what frees them
+      4. resting: active (non-Done/Cancelled/Backlog) board items with a 'Waits for:' line
+    """
+    db = db or {}
+    pace_data = pace_data if isinstance(pace_data, dict) else {}
+    handoffs = handoffs if isinstance(handoffs, dict) else {}
+    plane_items = plane_items if isinstance(plane_items, dict) else {}
+    pr_keys_map = pr_keys_map if isinstance(pr_keys_map, dict) else {}
+    steward_set = set(steward_ids or ())
+
+    # Index lead threads, running threads, and unsettled thread metadata (including non-lead helpers)
+    threads_by_id = {}
+    pr_to_thread_ids = {}
+    for tid, meta in (db.get("unsettled_thread_meta") or {}).items():
+        if tid and isinstance(meta, dict):
+            threads_by_id[tid] = meta
+            for pr in meta.get("pullRequests") or []:
+                repo, num = pr.get("repository"), pr.get("number")
+                if repo and num and tid not in pr_to_thread_ids.get((repo, num), []):
+                    pr_to_thread_ids.setdefault((repo, num), []).append(tid)
+    for t in db.get("threads") or []:
+        tid = t.get("threadId")
+        if tid:
+            threads_by_id[tid] = t
+            for pr in t.get("pullRequests") or []:
+                repo, num = pr.get("repository"), pr.get("number")
+                if repo and num:
+                    pr_to_thread_ids.setdefault((repo, num), []).append(tid)
+    for rt in db.get("running_threads") or []:
+        tid = rt.get("threadId")
+        if tid:
+            if tid not in threads_by_id:
+                threads_by_id[tid] = rt
+            for pr in rt.get("pullRequests") or []:
+                repo, num = pr.get("repository"), pr.get("number")
+                if repo and num and tid not in pr_to_thread_ids.get((repo, num), []):
+                    pr_to_thread_ids.setdefault((repo, num), []).append(tid)
+
+    # Reverse map: thread_id -> active board keys from handoffs (`Given to:` / non-resting `lead`),
+    # keeping resting `Waits for:` keys as a fallback only when a thread has no other board key.
+    thread_to_active_keys = {}
+    thread_to_waiting_keys = {}
+    for bk, h in handoffs.items():
+        if not isinstance(h, dict):
+            continue
+        ho = str(h.get("handoff") or "").strip()
+        lead_tid = str(h.get("lead") or "").strip()
+        if not lead_tid and ho.startswith("Given to:"):
+            lead_tid = ho.removeprefix("Given to:").strip().rstrip(".")
+        if lead_tid:
+            if ho.startswith("Waits for:"):
+                thread_to_waiting_keys.setdefault(lead_tid, []).append(bk)
+            else:
+                thread_to_active_keys.setdefault(lead_tid, []).append(bk)
+
+    # Normalize pr_keys_map (may be keyed by (host, repo, num) or (repo, num))
+    repo_num_to_keys = {}
+    for pk, ks in pr_keys_map.items():
+        if not ks:
+            continue
+        if isinstance(pk, tuple) and len(pk) == 3:
+            _, repo, num = pk
+        elif isinstance(pk, tuple) and len(pk) == 2:
+            repo, num = pk
+        else:
+            continue
+        for k in ks:
+            lst = repo_num_to_keys.setdefault((repo, num), [])
+            if k not in lst:
+                lst.append(k)
+    for pr in opened_prs or []:
+        repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
+        num = pr.get("number")
+        if repo and num:
+            for k in extract_board_keys_from_text(str(pr.get("title") or "") + "\n" + str(pr.get("body") or "")):
+                lst = repo_num_to_keys.setdefault((repo, num), [])
+                if k not in lst:
+                    lst.append(k)
+
+    def keys_for_thread(tid, title="", prs=(), visited=None):
+        visited = set(visited or ())
+        if tid in visited:
+            return []
+        visited.add(tid)
+        keys = []
+        for k in extract_board_keys_from_text(title):
+            if k not in keys:
+                keys.append(k)
+        for k in thread_to_active_keys.get(tid, []):
+            if k not in keys:
+                keys.append(k)
+        for pr in prs or []:
+            repo, num = pr.get("repository"), pr.get("number")
+            if repo and num and pr.get("state") == "open":
+                for k in repo_num_to_keys.get((repo, num), []):
+                    if k not in keys:
+                        keys.append(k)
+        if not keys:
+            for k in thread_to_waiting_keys.get(tid, []):
+                if k not in keys:
+                    keys.append(k)
+        # Check parent/root ONLY when this helper did not name its own board item (4-astra-2)
+        if not keys:
+            t_rec = threads_by_id.get(tid) or {}
+            parent = str(t_rec.get("parentThreadId") or "")
+            root = str(t_rec.get("rootThreadId") or "")
+            for anc in (parent, root):
+                if anc and anc != tid and anc != coordinator_id and anc not in visited:
+                    anc_rec = threads_by_id.get(anc) or {}
+                    for k in keys_for_thread(anc, anc_rec.get("title", ""), anc_rec.get("pullRequests") or (), visited):
+                        if k not in keys:
+                            keys.append(k)
+        return keys
+
+    def keys_for_pr(repo, num):
+        keys = list(repo_num_to_keys.get((repo, num), []))
+        if keys:
+            return keys
+        for tid in pr_to_thread_ids.get((repo, num), []):
+            t_rec = threads_by_id.get(tid) or {}
+            for k in keys_for_thread(tid, t_rec.get("title", ""), ()):
+                if k not in keys:
+                    keys.append(k)
+        return keys
+
+    # Map active workflow agent threads -> (workflow, repo, prs, step_name)
+    wf_thread_info = {}
+    for run in db.get("active_runs") or []:
+        wf = str(run.get("workflow") or "")
+        if wf in SYSTEM_WORKFLOWS:
+            continue
+        for step in run.get("openSteps") or []:
+            stid = step.get("threadId")
+            if stid:
+                wf_thread_info[stid] = (wf, run.get("repo"), [p for p in (run.get("prs") or []) if p], step.get("name") or "")
+
+    # 1. RUNNING NOW (grouped one entry per board item, or per thread/PR if no board item)
+    running_groups = {}  # group_key -> dict
+
+    def _add_running(group_key, board_keys, fallback_title, role_label, last_at, link_str=""):
+        targets = [(bk, [bk]) for bk in board_keys] if board_keys else [(group_key, [])]
+        for gk, bk_list in targets:
+            entry = running_groups.get(gk)
+            if entry is None:
+                primary_bk = bk_list[0] if bk_list else ""
+                entry = {
+                    "groupKey": gk,
+                    "boardKeys": list(bk_list),
+                    "title": _clean_plain_title(fallback_title, primary_bk, plane_items),
+                    "actors": [],
+                    "lastActivityAt": last_at or "",
+                    "link": link_str or "",
+                }
+                running_groups[gk] = entry
+            else:
+                if not entry["link"] and link_str:
+                    entry["link"] = link_str
+                dt_new = parse_time(last_at)
+                dt_cur = parse_time(entry["lastActivityAt"])
+                if dt_new and (dt_cur is None or dt_new > dt_cur):
+                    entry["lastActivityAt"] = last_at
+            if role_label and role_label not in entry["actors"]:
+                entry["actors"].append(role_label)
+
+    # Track which threads are actively running
+    running_tids = set()
+    for rt in db.get("running_threads") or []:
+        tid = rt.get("threadId") or ""
+        if not tid or tid == main_thread_id or tid == coordinator_id or tid in steward_set:
+            continue
+        title = str(rt.get("title") or "")
+        last_at = rt.get("lastActivityAt") or rt.get("startedAt") or ""
+        running_tids.add(tid)
+
+        # Reviewer workflow thread?
+        if tid in wf_thread_info:
+            wf, repo, prs, step_name = wf_thread_info[tid]
+            bks = []
+            for pnum in prs:
+                for k in keys_for_pr(repo, pnum):
+                    if k not in bks:
+                        bks.append(k)
+            reviewer_name = step_name.removeprefix("review-") if step_name.startswith("review-") else (step_name or "reviewer")
+            pr_label = "%s#%s" % (repo.split("/")[-1], prs[0]) if (repo and prs) else ""
+            gk = bks[0] if bks else ("pr:%s#%s" % (repo, prs[0]) if (repo and prs) else "thread:" + tid)
+            role = "reviewer (%s)" % reviewer_name if wf == "review" else "%s (%s)" % (wf, reviewer_name)
+            _add_running(gk, bks, title or pr_label, role, last_at, rt.get("link") or "")
+            continue
+
+        rev_m = REVIEW_TITLE_PR_RE.search(title)
+        if tid.startswith("workflow:") and rev_m:
+            repo, pnum, rev_who = rev_m.group(1), int(rev_m.group(2)), (rev_m.group(3) or "reviewer")
+            bks = keys_for_pr(repo, pnum)
+            gk = bks[0] if bks else "pr:%s#%d" % (repo, pnum)
+            _add_running(gk, bks, title, "reviewer (%s)" % rev_who, last_at, rt.get("link") or "")
+            continue
+
+        # Helper / delegated child thread?
+        parent = str(rt.get("parentThreadId") or "")
+        if parent:
+            bks = keys_for_thread(tid, title, rt.get("pullRequests") or ())
+            gk = bks[0] if bks else ("thread:" + (parent if parent != coordinator_id else tid))
+            _add_running(gk, bks, title, "helper", last_at, rt.get("link") or "")
+            continue
+
+        # Ordinary person-started non-agent thread (other than leads)?
+        if rt.get("createdBy") and rt.get("createdBy") != "agent":
+            continue
+
+        # Top-level lead thread
+        bks = keys_for_thread(tid, title, rt.get("pullRequests") or ())
+        gk = bks[0] if bks else "thread:" + tid
+        _add_running(gk, bks, title, "lead", last_at, rt.get("link") or "")
+
+    # Also include active running subagents whose child thread wasn't already in running_threads
+    for sub in db.get("running_subagents") or []:
+        child_tid = sub.get("childThreadId") or ""
+        if child_tid and child_tid in running_tids:
+            continue
+        parent_tid = sub.get("parentThreadId") or ""
+        if not parent_tid or parent_tid == main_thread_id or parent_tid in steward_set:
+            continue
+        p_rec = threads_by_id.get(parent_tid) or {}
+        sub_title = sub.get("title") or p_rec.get("title") or "helper"
+        bks = keys_for_thread(child_tid or parent_tid, sub_title, ()) if parent_tid == coordinator_id else keys_for_thread(parent_tid, p_rec.get("title", ""), p_rec.get("pullRequests") or ())
+        gk = bks[0] if bks else ("thread:" + (child_tid if parent_tid == coordinator_id and child_tid else parent_tid))
+        _add_running(gk, bks, sub_title, "helper", sub.get("lastActivityAt") or "", p_rec.get("link") or "")
+
+    # Active running `land` workflows (actively rebasing/merging right now)
+    active_review_prs = set()
+    active_land_prs = set()
+    waiting_groups = {}
+
+    def _add_waiting(group_key, board_keys, fallback_title, reason, link_str=""):
+        targets = [(bk, [bk]) for bk in board_keys] if board_keys else [(group_key, [])]
+        for gk, bk_list in targets:
+            entry = waiting_groups.get(gk)
+            if entry is None:
+                primary_bk = bk_list[0] if bk_list else ""
+                entry = {
+                    "groupKey": gk,
+                    "boardKeys": list(bk_list),
+                    "title": _clean_plain_title(fallback_title, primary_bk, plane_items),
+                    "reasons": [],
+                    "link": link_str or "",
+                }
+                waiting_groups[gk] = entry
+            if reason and reason not in entry["reasons"]:
+                entry["reasons"].append(reason)
+
+    for run in db.get("active_runs") or []:
+        wf = str(run.get("workflow") or "")
+        if wf in SYSTEM_WORKFLOWS:
+            continue
+        repo = str(run.get("repo") or "")
+        prs = [p for p in (run.get("prs") or []) if p]
+        bks = []
+        for pnum in prs:
+            for k in keys_for_pr(repo, pnum):
+                if k not in bks:
+                    bks.append(k)
+        pr_short = ", ".join("%s#%s" % (repo.split("/")[-1], p) for p in prs) if (repo and prs) else str(run.get("title") or wf)
+        gk = bks[0] if bks else ("pr:%s#%s" % (repo, prs[0]) if (repo and prs) else "wf:" + str(run.get("runId") or wf))
+        if wf == "review":
+            for pnum in prs:
+                active_review_prs.add((repo, pnum))
+            running_rev_steps = [s for s in (run.get("openSteps") or []) if s.get("kind") == "agent" and s.get("status") in ACTUALLY_RUNNING_STATUSES]
+            if running_rev_steps:
+                for st in running_rev_steps:
+                    rname = str(st.get("name") or "reviewer").removeprefix("review-")
+                    _add_running(gk, bks, pr_short, "reviewer (%s)" % rname, st.get("startedAt") or run.get("startedAt") or "")
+            else:
+                detail = (" (%s)" % run["detail"]) if run.get("detail") else ""
+                _add_waiting(gk, bks, pr_short, "waiting on review of %s%s" % (pr_short, detail))
+        elif wf == "land":
+            for pnum in prs:
+                active_land_prs.add((repo, pnum))
+            if run.get("status") in ACTUALLY_RUNNING_STATUSES:
+                _add_running(gk, bks, pr_short, "merge (%s)" % pr_short, run.get("updatedAt") or run.get("startedAt") or "")
+            else:
+                detail = (" (%s)" % run["detail"]) if run.get("detail") else ""
+                _add_waiting(gk, bks, pr_short, "waiting on merge of %s%s" % (pr_short, detail))
+        elif run.get("status") == "waiting":
+            detail = (" (%s)" % run["detail"]) if run.get("detail") else ""
+            _add_waiting(gk, bks, str(run.get("title") or wf), "waiting on %s%s" % (wf, detail))
+
+    # 2. WAITING ON BUILD, REVIEW, OR MERGE (from watched open PRs on ANY live unsettled thread, including asking/coordinator/steward chats)
+    watch_threads = []
+    seen_watch_tids = set()
+    for t in list(db.get("threads") or []) + list(db.get("running_threads") or []) + list((db.get("unsettled_thread_meta") or {}).values()):
+        tid = t.get("threadId") or ""
+        if not tid or tid in seen_watch_tids:
+            continue
+        seen_watch_tids.add(tid)
+        watch_threads.append(t)
+
+    for t in watch_threads:
+        tid = t.get("threadId") or ""
+        bks = keys_for_thread(tid, t.get("title", ""), t.get("pullRequests") or ())
+        gk = bks[0] if bks else "thread:" + tid
+        for pr in t.get("pullRequests") or []:
+            watch = pr.get("watch")
+            if not isinstance(watch, dict) or pr.get("state") != "open":
+                continue
+            repo, num = pr.get("repository") or "", pr.get("number")
+            pr_bks = keys_for_pr(repo, num) or bks
+            pr_gk = pr_bks[0] if pr_bks else ("pr:%s#%s" % (repo, num) if (repo and num) else gk)
+            pr_short = "%s#%s" % (repo.split("/")[-1] if repo else "PR", num)
+            failed = watch.get("failedChecks") or []
+            pending = bool(watch.get("checksPending"))
+            owed = [c for c in (watch.get("owedChecks") or []) if c not in failed]
+            if failed and pending:
+                owed_s = (" (%s)" % ", ".join(owed)) if owed else ""
+                _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "checks failed on %s (%s); still waiting on checks%s" % (pr_short, ", ".join(failed), owed_s), t.get("link") or "")
+            elif failed:
+                _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "checks failed on %s (%s)" % (pr_short, ", ".join(failed)), t.get("link") or "")
+            elif pending:
+                owed_s = (" (%s)" % ", ".join(owed)) if owed else ""
+                _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "waiting on build/checks for %s%s" % (pr_short, owed_s), t.get("link") or "")
+            elif (repo, num) in active_review_prs or (repo, num) in active_land_prs:
+                continue
+            elif watch.get("until") == "merged":
+                _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "waiting on review or merge of %s" % pr_short, t.get("link") or "")
+            elif watch.get("until") == "checks":
+                _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "waiting on checks for %s" % pr_short, t.get("link") or "")
+        bg_tasks = t.get("pendingBackgroundTasks") or []
+        if bg_tasks and tid not in running_tids:
+            _add_waiting(gk, bks, t.get("title", ""), "waiting on %d background job%s" % (len(bg_tasks), "" if len(bg_tasks) == 1 else "s"), t.get("link") or "")
+
+    # 3. HELD BY ALLOWANCE CHECK (pace-check list --json)
+    paces_by_plan = {}
+    for p in pace_data.get("paces") or []:
+        if isinstance(p, dict) and p.get("plan"):
+            paces_by_plan[str(p["plan"])] = p
+    held_items = []
+    held_board_keys = set()
+    for h in pace_data.get("held") or []:
+        if not isinstance(h, dict):
+            continue
+        tid = str(h.get("thread") or "")
+        t_rec = threads_by_id.get(tid) or {}
+        bks = keys_for_thread(tid, t_rec.get("title", ""), t_rec.get("pullRequests") or ())
+        for bk in bks:
+            held_board_keys.add(bk)
+        plan = str(h.get("plan") or h.get("harness") or "allowance")
+        msgs = h.get("messages") if isinstance(h.get("messages"), list) else []
+        targets = [[bk] for bk in bks] if bks else [[]]
+        for bk_list in targets:
+            primary_bk = bk_list[0] if bk_list else ""
+            held_items.append({
+                "boardKeys": bk_list,
+                "title": _clean_plain_title(t_rec.get("title") or tid, primary_bk, plane_items),
+                "plan": plan,
+                "heldSince": str(h.get("held_since") or ""),
+                "queuedCount": len(msgs),
+                "frees": _fmt_what_frees_plan(plan, paces_by_plan),
+                "link": t_rec.get("link") or "",
+                "alsoRunning": tid in running_tids,
+            })
+
+    # 4. RESTING (from board "Waits for:" lines, active items not already running/waiting/held)
+    active_board_keys = set(held_board_keys)
+    for g in list(running_groups.values()) + list(waiting_groups.values()):
+        active_board_keys.update(g.get("boardKeys") or [])
+
+    resting_items = []
+    backlog_resting_count = 0
+    for bk, h in sorted(handoffs.items(), key=lambda kv: (int(kv[0].split("-")[1]) if "-" in kv[0] and kv[0].split("-")[1].isdigit() else 999999, kv[0])):
+        ho = str(h.get("handoff") or "").strip()
+        if not ho.startswith("Waits for:"):
+            continue
+        if bk in active_board_keys:
+            continue
+        pe = plane_items.get(bk) if isinstance(plane_items.get(bk), dict) else {}
+        st_name = str(pe.get("state_name") or "").strip().lower()
+        if st_name in ("done", "cancelled", "canceled"):
+            continue
+        if st_name == "backlog":
+            backlog_resting_count += 1
+            continue
+        waits_text = ho.removeprefix("Waits for:").strip()
+        resting_items.append({
+            "boardKey": bk,
+            "title": _clean_plain_title(bk, bk, plane_items),
+            "waitsFor": waits_text,
+        })
+
+    # Sort running newest activity first
+    running_list = sorted(
+        running_groups.values(),
+        key=lambda e: parse_time(e["lastActivityAt"]) or datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )
+    waiting_list = sorted(waiting_groups.values(), key=lambda e: e["title"].lower())
+    return {
+        "running": running_list,
+        "waiting": waiting_list,
+        "held": held_items,
+        "resting": resting_items,
+        "backlog_resting_count": backlog_resting_count,
+    }
+
+
+def format_in_flight_lines(in_flight, now):
+    """Render `# In flight` as four factual subsections with plain titles."""
+    out = ["", "# In flight"]
+    running = in_flight.get("running") or []
+    out.append("## Running now (%d)" % len(running))
+    if not running:
+        out.append("- None.")
+    else:
+        for item in running:
+            bks = ", ".join(item["boardKeys"])
+            bk_s = (" (%s)" % bks) if bks else ""
+            actors = ", ".join(item["actors"]) if item["actors"] else "agent"
+            ago_s = _fmt_ago_short(now, item.get("lastActivityAt"))
+            act_s = (", last activity %s" % ago_s) if ago_s else ""
+            out.append("- %s%s: %s running%s" % (item["title"], bk_s, actors, act_s))
+
+    waiting = in_flight.get("waiting") or []
+    out.append("## Waiting on build, review, or merge (%d)" % len(waiting))
+    if not waiting:
+        out.append("- None.")
+    else:
+        for item in waiting:
+            bks = ", ".join(item["boardKeys"])
+            bk_s = (" (%s)" % bks) if bks else ""
+            out.append("- %s%s: %s" % (item["title"], bk_s, "; ".join(item["reasons"])))
+
+    held = in_flight.get("held") or []
+    out.append("## Held by allowance check (%d)" % len(held))
+    if not held:
+        out.append("- None.")
+    else:
+        for item in held:
+            bks = ", ".join(item["boardKeys"])
+            bk_s = (" (%s)" % bks) if bks else ""
+            since_s = _fmt_ago_short(now, item.get("heldSince"))
+            held_for = ("held since %s; " % since_s) if since_s else ""
+            q_s = ("%d queued; " % item["queuedCount"]) if item.get("queuedCount") else ""
+            also_s = "next turn held while current turn finishes; " if item.get("alsoRunning") else ""
+            out.append("- %s%s: %s%s%s%s" % (item["title"], bk_s, also_s, held_for, q_s, item["frees"]))
+
+    resting = in_flight.get("resting") or []
+    backlog_cnt = int(in_flight.get("backlog_resting_count") or 0)
+    out.append("## Resting (%d)" % len(resting))
+    if not resting:
+        out.append("- None.")
+    else:
+        for item in resting:
+            out.append("- %s (%s): waits for %s" % (item["title"], item["boardKey"], item["waitsFor"]))
+    if backlog_cnt > 0:
+        out.append("  (+%d deferred Backlog items with board wait dates omitted)" % backlog_cnt)
+    return out
