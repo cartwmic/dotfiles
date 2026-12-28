@@ -785,13 +785,13 @@ class RealCallerJourneyTest(unittest.TestCase):
                      payload_json=json.dumps({"createdBy": "agent", "text": "steward-obligations: unvouched leads"}))
         t3_store.add(self.t3, TABLES + "messages", message_id="m-coord", thread_id=coord, run_id="r-1", role="assistant", created_at="2030-05-01T02:02:34.000Z", streaming=0,
                      payload_json=json.dumps({"createdBy": "agent", "text": "I saved the rule for future launches in my memory. It is a note, not something the code enforces."}))
-        t3_store.add(self.t3, "workflow_runs", run_id="card-unrelated", workflow="decision", status="waiting",
-                     started_at="2030-05-01T01:00:00.000Z", title="Unrelated card", subject_key="unrelated-1",
-                     input_json=json.dumps({"decision": "Approve changing backup window?", "item": "TASK-9"}))
+        t3_store.add(self.t3, "workflow_runs", run_id="card-launch", workflow="decision", status="waiting",
+                     started_at="2030-05-01T01:00:00.000Z", title="Lead launch timeout", subject_key="launch-timeout-1",
+                     input_json=json.dumps({"decision": "Approve increasing lead launch timeout to 10 minutes?", "item": "TASK-9"}))
         plane_bin = self.make_fake_plane([{
-            "key": "TASK-9", "title": "Nightly backup window", "state": "In Progress", "group": "started",
+            "key": "TASK-9", "title": "Lead launch timeout checks", "state": "In Progress", "group": "started",
             "updated_at": "2030-05-01T01:00:00Z",
-            "text": "Finished when: Backup runs at 03:00 UTC.",
+            "text": "Finished when: Lead launch timeout is raised to 10 minutes.",
         }])
         coord_file = Path(support.STATE) / "agent-ops" / "coordinator-thread-id"
         coord_file.parent.mkdir(parents=True, exist_ok=True)
@@ -830,9 +830,11 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(r_prep.returncode, 0, r_prep.stderr)
         prep = json.loads(r_prep.stdout.strip())
         self.assertEqual(prep["to_check"], 1)
-        self.assertEqual(prep["no_evidence"], 1)
+        self.assertEqual(prep["board_items"], 1)
         self.assertIn("A note in chat or agent memory alone is never an observable place or backing", (out / "narrow" / "TASK.md").read_text(encoding="utf-8"))
-        self.assertIn("FLAGGED BY PLAIN CODE", (out / "narrow" / "requests" / "O1.md").read_text(encoding="utf-8"))
+        req_md = (out / "narrow" / "requests" / "O1.md").read_text(encoding="utf-8")
+        self.assertIn("TASK-9 | state: In Progress | Lead launch timeout checks", req_md)
+        self.assertIn("[card card-launch", req_md)
 
         # Mechanical refusal: RULE without observable item/card/place_path is refused
         (out / "narrow" / "judged.jsonl").write_text(
@@ -843,7 +845,7 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(r_bad.returncode, 1)
 
         (out / "narrow" / "judged.jsonl").write_text(
-            json.dumps({"id": "O1", "verdict": "DROPPED", "item": "", "place_path": "", "evidence": "No open board task or waiting card covers the 2030-05-01T02:02:34Z memory-only launch rule."}) + "\n",
+            json.dumps({"id": "O1", "verdict": "DROPPED", "item": "", "place_path": "", "evidence": "Matched TASK-9 and card-launch cover timeouts only; no open task or card covers the 2030-05-01T02:02:34Z memory-only launch rule."}) + "\n",
             encoding="utf-8",
         )
         r_mv = stand("merge-verdicts", "--out", str(out), env=env)
@@ -853,6 +855,10 @@ class RealCallerJourneyTest(unittest.TestCase):
         new_rows = tsv_rows(out / "NEW.tsv")
         self.assertEqual(len(new_rows), 1)
         self.assertEqual((new_rows[0]["thread"], new_rows[0]["verdict"], new_rows[0]["reason"]), (coord, "DROPPED", "new"))
+        ledger_lines = [ln for ln in (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+        cols = ledger_lines[0].split("\t")
+        [led_row] = [dict(zip(cols, ln.split("\t"))) for ln in ledger_lines[1:]]
+        self.assertEqual((led_row["state"], led_row["pending"], led_row["thread"], led_row["verdict"]), ("open", "4001", coord, "DROPPED"))
 
     def test_work_profile_is_byte_identical_to_base_and_ignores_standing_narrow(self):
         ignore_text = (REPO / ".chezmoiignore").read_text(encoding="utf-8")
