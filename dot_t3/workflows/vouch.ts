@@ -181,11 +181,11 @@ workflow("vouch", {
   let signed = false;
   let finalSubmission = receipt?.submission;
   if (receipt && !findings.length) {
-    const runReviewer = (seat: Reviewer, prefix: string) => Effect.gen(function* () {
+    const runReviewer = (seat: Reviewer, prefix: string, useReceipt: Receipt = receipt) => Effect.gen(function* () {
       const review = (name: string) => agent.try(name, {
         project: p.project, model: modelOf(seat), title: "Vouch " + seat.name + ": " + p.name,
         // In plan mode Claude asks a person before it uses a connected tool that is not marked read-only, and nobody answers. For Claude only the brief says to write nothing.
-        interactionMode: harnessOfInstance(seat.instanceId) === "claude" ? "default" : "plan", timeout: "20 minutes", returns: ReplySchema, brief: brief(seat, p, file, receipt),
+        interactionMode: harnessOfInstance(seat.instanceId) === "claude" ? "default" : "plan", timeout: "20 minutes", returns: ReplySchema, brief: brief(seat, p, file, useReceipt),
       });
       const first = yield* review(prefix + "-" + seat.name);
       // A prefix, not a suffix: reviewers named x and x-retry may both be configured.
@@ -202,7 +202,6 @@ workflow("vouch", {
       return last && last.outcome !== "done" && !cutShort(last);
     });
     let finalSent = sent;
-    let unrecordedFallbackFindings: any[] = [];
     if (cutShortFailed.length > 0 && refusedSent.length === 0 && doneSent.length >= 1 && doneSent.length < 2) {
       const replacementSeat = yield* step("fallback-select", {
         returns: Schema.String,
@@ -225,41 +224,36 @@ workflow("vouch", {
       }));
       if (replacementSeat) {
         const altSeat: Reviewer = JSON.parse(replacementSeat);
-        const altResult = yield* runReviewer(altSeat, "fallback");
-        if (altResult.tries.at(-1)?.outcome === "done") {
-          const recheck = yield* step("fallback-check", {
-            returns: Schema.String,
-          }, Effect.gen(function* () {
-            const finalSeats = [...doneSent.map((d) => d.seat), altSeat];
-            const args = ["check", file, "--json", "--by", p.writer,
-              "--scope", JSON.stringify([p.project, p.bar, p.scope, p.instructions])];
-            if (p.projectPath) args.push("--root", path.resolve(p.projectPath));
-            const srcs = [...p.sources, ...(p.contextPaths ?? "").split("\n").map((s) => s.trim().replace(/^[-*]\s+/, "")).filter(Boolean)];
-            args.push("--sources", ...srcs);
-            const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vouch-"));
-            try {
-              const seatsPath = path.join(dir, "seats.json");
-              fs.writeFileSync(seatsPath, JSON.stringify({ reviewers: finalSeats }));
-              const res = yield* Effect.promise(() => runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seatsPath } }));
-              if (res.code !== 0 || !res.stdout.trim()) return "";
-              const r2: Receipt = JSON.parse(res.stdout);
-              const sameSources = JSON.stringify(r2.sources ?? {}) === JSON.stringify(receipt.sources ?? {});
-              return r2.sha256 === receipt.sha256 && sameSources && r2.submission ? r2.submission : "";
-            } finally {
-              fs.rmSync(dir, { recursive: true, force: true });
-            }
-          }));
-          if (recheck) {
-            finalSubmission = recheck;
-            finalSent = [...doneSent, altResult];
-          } else {
-            const altLast = altResult.tries.at(-1);
-            if (altLast?.outcome === "done" && Array.isArray(altLast.value?.findings)) {
-              unrecordedFallbackFindings = altLast.value.findings.map((f: any) => ({
-                ...f, reviewer: altSeat.name, line: Number(f.section) || 0, column: 0,
-              }));
-            }
+        // Run fallback-check BEFORE invoking altSeat so altSeat reviews against the final panel's
+        // receipt (same page, sources, and cached sections) and its judgment is always recorded.
+        const fallbackReceiptJson = yield* step("fallback-check", {
+          returns: Schema.String,
+        }, Effect.gen(function* () {
+          const finalSeats = [...doneSent.map((d) => d.seat), altSeat];
+          const args = ["check", file, "--json", "--by", p.writer,
+            "--scope", JSON.stringify([p.project, p.bar, p.scope, p.instructions])];
+          if (p.projectPath) args.push("--root", path.resolve(p.projectPath));
+          const srcs = [...p.sources, ...(p.contextPaths ?? "").split("\n").map((s) => s.trim().replace(/^[-*]\s+/, "")).filter(Boolean)];
+          args.push("--sources", ...srcs);
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vouch-"));
+          try {
+            const seatsPath = path.join(dir, "seats.json");
+            fs.writeFileSync(seatsPath, JSON.stringify({ reviewers: finalSeats }));
+            const res = yield* Effect.promise(() => runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seatsPath } }));
+            if (res.code !== 0 || !res.stdout.trim()) return "";
+            const r2: Receipt = JSON.parse(res.stdout);
+            const sameSources = JSON.stringify(r2.sources ?? {}) === JSON.stringify(receipt.sources ?? {});
+            const sameCached = JSON.stringify(r2.cached ?? []) === JSON.stringify(receipt.cached ?? []);
+            return r2.sha256 === receipt.sha256 && sameSources && sameCached && r2.submission ? res.stdout.trim() : "";
+          } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
           }
+        }));
+        if (fallbackReceiptJson) {
+          const fallbackReceipt: Receipt = JSON.parse(fallbackReceiptJson);
+          const altResult = yield* runReviewer(altSeat, "fallback", fallbackReceipt);
+          finalSubmission = fallbackReceipt.submission;
+          finalSent = [...doneSent, altResult];
         }
       }
     }
@@ -287,7 +281,6 @@ workflow("vouch", {
     const said = result.judged ? judged.findings : finalSent.flatMap(({ seat, tries }) => tries.flatMap((t: any) =>
       t.outcome === "done" ? t.value.findings.map((f: any) => ({ ...f, reviewer: seat.name })) : []));
     findings.unshift(...said.map((f) => ({ ...f, line: Number(f.section) || 0, column: 0 })));
-    if (unrecordedFallbackFindings.length) findings.push(...unrecordedFallbackFindings);
     for (const f of judged.incomplete) {
       findings.push({ ...problem("Its review is not complete: " + f.reason + (f.thread ? " (thread " + f.thread + ")" : ""), "reviewer-failed"), reviewer: f.reviewer });
     }
