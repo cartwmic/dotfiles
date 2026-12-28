@@ -382,7 +382,7 @@ def sort_threads(db, compact=False, results_since=None):
             key, detail = "closed", clock(at) + " " + detail
         elif status in ("failed", "interrupted", "cancelled"):
             key, detail = "idle", flat(status + " " + detail)
-        elif status not in fs.ACTUALLY_RUNNING_STATUSES or fs.is_idle_thread(thread):
+        elif status not in fs.ACTUALLY_RUNNING_STATUSES:
             key = "held" if re.search(r"^Idle:[ \t]*\S", message, re.M) else "idle"
         out[key].append(item + (": " + detail if detail else ""))
     return out
@@ -1528,6 +1528,14 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         for k, v in data["plane_prefetched"]["index"].items():
             if k not in plane_items_map and isinstance(v, dict):
                 plane_items_map[k] = v
+    # Fall back to cached plane-context-cache.json items when live Plane API was rate-limited/disabled.
+    try:
+        cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
+        for k, v in (cached_plane.get("items") or {}).items():
+            if k not in plane_items_map and isinstance(v, dict):
+                plane_items_map[k] = v
+    except (OSError, ValueError):
+        pass
     in_flight = fs.build_in_flight(
         db=data["db"],
         now=now,

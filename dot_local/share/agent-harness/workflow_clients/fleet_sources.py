@@ -569,9 +569,12 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                     continue
                 failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, message))
         active_runs, failed_runs, later = [], [], set()
-        for rid, wf, title, status, detail, started, raw, result, ended in con.execute(
-            """
-            SELECT run_id, workflow, title, status, detail, started_at, input_json, result_json, ended_at
+        wfr_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_runs)")}
+        has_wfr_updated = "updated_at" in wfr_cols
+        wfr_sel = "run_id, workflow, title, status, detail, started_at, input_json, result_json, ended_at" + (", updated_at" if has_wfr_updated else "")
+        for wrow in con.execute(
+            f"""
+            SELECT {wfr_sel}
             FROM workflow_runs
             WHERE (ended_at IS NULL AND status IN ('running', 'waiting', 'paused', 'failed', 'interrupted'))
                OR (workflow = 'review' AND ended_at IS NOT NULL)
@@ -582,6 +585,8 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             ORDER BY started_at DESC
             """, (closed_since.isoformat(),)
         ):
+            rid, wf, title, status, detail, started, raw, result, ended = wrow[:9]
+            wf_updated = wrow[9] if has_wfr_updated else None
             if ended and not in_window(parse_time(ended), None if wf == "review" else closed_since, until):
                 continue
             if until and (at := parse_time(started)) and at >= until:
@@ -612,7 +617,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                 if reasons:
                     detail = " ".join([*reasons, detail or ""]).strip()
             run = {"runId": rid, "workflow": wf, "title": title or rid, "status": status,
-                   "detail": detail, "startedAt": started, "endedAt": ended,
+                   "detail": detail, "startedAt": started, "updatedAt": wf_updated or started, "endedAt": ended,
                    "repo": request.get("repo"), "prs": request.get("prs") or [request.get("pr")]}
             if wf == "review" and ended and parse_time(ended) < closed_since:
                 run["needsOpenChange"] = True
@@ -739,6 +744,20 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                     "lastActivityAt": str(updated or ""),
                 })
 
+        # Lightweight metadata for all live unsettled threads (so held non-lead helpers also resolve plain titles/board keys).
+        unsettled_thread_meta = {}
+        for tid, title, updated_at, raw in [(r[0], r[1], r[2], r[3]) for r in unsettled_rows]:
+            payload = json_object(raw)
+            lineage = payload.get("lineage") if isinstance(payload.get("lineage"), dict) else {}
+            unsettled_thread_meta[tid] = {
+                "threadId": tid,
+                "title": title or payload.get("title") or tid,
+                "parentThreadId": str(lineage.get("parentThreadId") or ""),
+                "rootThreadId": str(lineage.get("rootThreadId") or ""),
+                "pullRequests": normalize_prs(payload.get("pullRequests")),
+                "link": _thread_link(env_id, tid),
+            }
+
         last_messages = {thread["threadId"]: _last_message_text(con, thread["threadId"]) for thread in threads + closed_leads}
 
         unreadable_ids = sorted(unreadable)
@@ -750,6 +769,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             "active_runs": active_runs,
             "running_threads": running_threads,
             "running_subagents": running_subagents,
+            "unsettled_thread_meta": unsettled_thread_meta,
             "failures": failures,
             "failed_runs": failed_runs,
             "decisions_ended": decisions_ended,
@@ -866,15 +886,24 @@ def read_state_fyis(state_md_path):
 def read_pace_check(bin_name=None, timeout=15):
     """Run `pace-check list --json` read-only. Returns (data_dict, error_or_none)."""
     explicit = bin_name or os.environ.get("FLEET_VIEW_PACE_CHECK_BIN")
-    cmd = explicit or "pace-check"
-    try:
-        res = subprocess.run([cmd, "list", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
-    except FileNotFoundError:
+    candidates = [explicit] if explicit else [
+        "pace-check",
+        str(Path.home() / ".local/share/blood/bin/pace-check"),
+        str(Path.home() / ".local/bin/pace-check"),
+    ]
+    res = None
+    for cmd in candidates:
+        try:
+            res = subprocess.run([cmd, "list", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            break
+        except FileNotFoundError:
+            continue
+        except subprocess.TimeoutExpired:
+            return {}, "pace-check timed out"
+        except OSError as error:
+            return {}, "pace-check: %s" % error
+    if res is None:
         return ({}, "pace-check not found") if explicit else ({}, None)
-    except subprocess.TimeoutExpired:
-        return {}, "pace-check timed out"
-    except OSError as error:
-        return {}, "pace-check: %s" % error
     if res.returncode != 0:
         detail = " ".join((res.stderr or res.stdout or "").split())[:160]
         return {}, "pace-check exited %d%s" % (res.returncode, (": " + detail) if detail else "")
@@ -971,7 +1000,7 @@ def _fmt_what_frees_plan(plan_name, paces_by_plan):
     detail = (" (%s)" % ", ".join(bits)) if bits else ""
     if pace.get("over_pace"):
         return "%s over pace%s; frees when pace drops below limit or resets" % (plan_name, detail)
-    return "%s%s; frees on next pace check" % (plan_name, detail)
+    return "%s%s; frees when next eligible pace check releases it (top-ranked after cooldown)" % (plan_name, detail)
 
 
 def build_in_flight(
@@ -1002,9 +1031,12 @@ def build_in_flight(
     pr_keys_map = pr_keys_map if isinstance(pr_keys_map, dict) else {}
     steward_set = set(steward_ids or ())
 
-    # Index lead threads and PR -> thread/board mappings
+    # Index lead threads, running threads, and unsettled thread metadata (including non-lead helpers)
     threads_by_id = {}
     pr_to_thread_ids = {}
+    for tid, meta in (db.get("unsettled_thread_meta") or {}).items():
+        if tid and isinstance(meta, dict):
+            threads_by_id[tid] = meta
     for t in db.get("threads") or []:
         tid = t.get("threadId")
         if tid:
@@ -1015,11 +1047,12 @@ def build_in_flight(
                     pr_to_thread_ids.setdefault((repo, num), []).append(tid)
     for rt in db.get("running_threads") or []:
         tid = rt.get("threadId")
-        if tid and tid not in threads_by_id:
-            threads_by_id[tid] = rt
+        if tid:
+            if tid not in threads_by_id:
+                threads_by_id[tid] = rt
             for pr in rt.get("pullRequests") or []:
                 repo, num = pr.get("repository"), pr.get("number")
-                if repo and num:
+                if repo and num and tid not in pr_to_thread_ids.get((repo, num), []):
                     pr_to_thread_ids.setdefault((repo, num), []).append(tid)
 
     # Reverse map: thread_id -> active board keys from handoffs (`Given to:` / non-resting `lead`),
@@ -1123,30 +1156,29 @@ def build_in_flight(
     running_groups = {}  # group_key -> dict
 
     def _add_running(group_key, board_keys, fallback_title, role_label, last_at, link_str=""):
-        entry = running_groups.get(group_key)
-        if entry is None:
-            primary_bk = board_keys[0] if board_keys else ""
-            entry = {
-                "groupKey": group_key,
-                "boardKeys": list(board_keys),
-                "title": _clean_plain_title(fallback_title, primary_bk, plane_items),
-                "actors": [],
-                "lastActivityAt": last_at or "",
-                "link": link_str or "",
-            }
-            running_groups[group_key] = entry
-        else:
-            for bk in board_keys:
-                if bk not in entry["boardKeys"]:
-                    entry["boardKeys"].append(bk)
-            if not entry["link"] and link_str:
-                entry["link"] = link_str
-            dt_new = parse_time(last_at)
-            dt_cur = parse_time(entry["lastActivityAt"])
-            if dt_new and (dt_cur is None or dt_new > dt_cur):
-                entry["lastActivityAt"] = last_at
-        if role_label and role_label not in entry["actors"]:
-            entry["actors"].append(role_label)
+        targets = [(bk, [bk]) for bk in board_keys] if board_keys else [(group_key, [])]
+        for gk, bk_list in targets:
+            entry = running_groups.get(gk)
+            if entry is None:
+                primary_bk = bk_list[0] if bk_list else ""
+                entry = {
+                    "groupKey": gk,
+                    "boardKeys": list(bk_list),
+                    "title": _clean_plain_title(fallback_title, primary_bk, plane_items),
+                    "actors": [],
+                    "lastActivityAt": last_at or "",
+                    "link": link_str or "",
+                }
+                running_groups[gk] = entry
+            else:
+                if not entry["link"] and link_str:
+                    entry["link"] = link_str
+                dt_new = parse_time(last_at)
+                dt_cur = parse_time(entry["lastActivityAt"])
+                if dt_new and (dt_cur is None or dt_new > dt_cur):
+                    entry["lastActivityAt"] = last_at
+            if role_label and role_label not in entry["actors"]:
+                entry["actors"].append(role_label)
 
     # Track which threads are actively running
     running_tids = set()
@@ -1218,21 +1250,21 @@ def build_in_flight(
     waiting_groups = {}
 
     def _add_waiting(group_key, board_keys, fallback_title, reason, link_str=""):
-        if group_key in running_groups:
-            return
-        entry = waiting_groups.get(group_key)
-        if entry is None:
-            primary_bk = board_keys[0] if board_keys else ""
-            entry = {
-                "groupKey": group_key,
-                "boardKeys": list(board_keys),
-                "title": _clean_plain_title(fallback_title, primary_bk, plane_items),
-                "reasons": [],
-                "link": link_str or "",
-            }
-            waiting_groups[group_key] = entry
-        if reason and reason not in entry["reasons"]:
-            entry["reasons"].append(reason)
+        targets = [(bk, [bk]) for bk in board_keys] if board_keys else [(group_key, [])]
+        for gk, bk_list in targets:
+            entry = waiting_groups.get(gk)
+            if entry is None:
+                primary_bk = bk_list[0] if bk_list else ""
+                entry = {
+                    "groupKey": gk,
+                    "boardKeys": list(bk_list),
+                    "title": _clean_plain_title(fallback_title, primary_bk, plane_items),
+                    "reasons": [],
+                    "link": link_str or "",
+                }
+                waiting_groups[gk] = entry
+            if reason and reason not in entry["reasons"]:
+                entry["reasons"].append(reason)
 
     for run in db.get("active_runs") or []:
         wf = str(run.get("workflow") or "")
@@ -1262,7 +1294,7 @@ def build_in_flight(
             for pnum in prs:
                 active_land_prs.add((repo, pnum))
             if run.get("status") in ACTUALLY_RUNNING_STATUSES:
-                _add_running(gk, bks, pr_short, "merge (%s)" % pr_short, run.get("startedAt") or "")
+                _add_running(gk, bks, pr_short, "merge (%s)" % pr_short, run.get("updatedAt") or run.get("startedAt") or "")
             else:
                 detail = (" (%s)" % run["detail"]) if run.get("detail") else ""
                 _add_waiting(gk, bks, pr_short, "waiting on merge of %s%s" % (pr_short, detail))
@@ -1270,35 +1302,42 @@ def build_in_flight(
             detail = (" (%s)" % run["detail"]) if run.get("detail") else ""
             _add_waiting(gk, bks, str(run.get("title") or wf), "waiting on %s%s" % (wf, detail))
 
-    # 2. WAITING ON BUILD, REVIEW, OR MERGE (from watched open PRs and pending background jobs on unsettled leads)
-    for t in db.get("threads") or []:
+    # 2. WAITING ON BUILD, REVIEW, OR MERGE (from watched open PRs on any live thread and pending background jobs)
+    watch_threads = []
+    seen_watch_tids = set()
+    for t in list(db.get("threads") or []) + list(db.get("running_threads") or []):
         tid = t.get("threadId") or ""
-        if not tid or tid == main_thread_id or tid == coordinator_id or tid in steward_set:
+        if not tid or tid in seen_watch_tids or tid == main_thread_id or tid == coordinator_id or tid in steward_set:
             continue
+        seen_watch_tids.add(tid)
+        watch_threads.append(t)
+
+    for t in watch_threads:
+        tid = t.get("threadId") or ""
         bks = keys_for_thread(tid, t.get("title", ""), t.get("pullRequests") or ())
         gk = bks[0] if bks else "thread:" + tid
-        if gk in running_groups:
-            continue
         for pr in t.get("pullRequests") or []:
             watch = pr.get("watch")
             if not isinstance(watch, dict) or pr.get("state") != "open":
                 continue
             repo, num = pr.get("repository") or "", pr.get("number")
-            if (repo, num) in active_review_prs or (repo, num) in active_land_prs:
-                continue
+            pr_bks = keys_for_pr(repo, num) or bks
+            pr_gk = pr_bks[0] if pr_bks else ("pr:%s#%s" % (repo, num) if (repo and num) else gk)
             pr_short = "%s#%s" % (repo.split("/")[-1] if repo else "PR", num)
             if watch.get("checksPending"):
                 owed = watch.get("owedChecks") or []
-                owed_s = (" (%s)" % ", ".join(owed[:3])) if owed else ""
-                _add_waiting(gk, bks, t.get("title", pr_short), "waiting on build/checks for %s%s" % (pr_short, owed_s), t.get("link") or "")
+                owed_s = (" (%s)" % ", ".join(owed)) if owed else ""
+                _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "waiting on build/checks for %s%s" % (pr_short, owed_s), t.get("link") or "")
             elif watch.get("failedChecks"):
-                _add_waiting(gk, bks, t.get("title", pr_short), "checks failed on %s (%s)" % (pr_short, ", ".join(watch["failedChecks"][:3])), t.get("link") or "")
+                _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "checks failed on %s (%s)" % (pr_short, ", ".join(watch["failedChecks"])), t.get("link") or "")
+            elif (repo, num) in active_review_prs or (repo, num) in active_land_prs:
+                continue
             elif watch.get("until") == "merged":
-                _add_waiting(gk, bks, t.get("title", pr_short), "waiting on review or merge of %s" % pr_short, t.get("link") or "")
+                _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "waiting on review or merge of %s" % pr_short, t.get("link") or "")
             elif watch.get("until") == "checks":
-                _add_waiting(gk, bks, t.get("title", pr_short), "waiting on checks for %s" % pr_short, t.get("link") or "")
+                _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "waiting on checks for %s" % pr_short, t.get("link") or "")
         bg_tasks = t.get("pendingBackgroundTasks") or []
-        if bg_tasks:
+        if bg_tasks and tid not in running_tids:
             _add_waiting(gk, bks, t.get("title", ""), "waiting on %d background job%s" % (len(bg_tasks), "" if len(bg_tasks) == 1 else "s"), t.get("link") or "")
 
     # 3. HELD BY ALLOWANCE CHECK (pace-check list --json)
@@ -1316,19 +1355,21 @@ def build_in_flight(
         bks = keys_for_thread(tid, t_rec.get("title", ""), t_rec.get("pullRequests") or ())
         for bk in bks:
             held_board_keys.add(bk)
-        primary_bk = bks[0] if bks else ""
         plan = str(h.get("plan") or h.get("harness") or "allowance")
         msgs = h.get("messages") if isinstance(h.get("messages"), list) else []
-        held_items.append({
-            "boardKeys": bks,
-            "title": _clean_plain_title(t_rec.get("title") or tid, primary_bk, plane_items),
-            "plan": plan,
-            "heldSince": str(h.get("held_since") or ""),
-            "queuedCount": len(msgs),
-            "frees": _fmt_what_frees_plan(plan, paces_by_plan),
-            "link": t_rec.get("link") or "",
-            "alsoRunning": (primary_bk in running_groups) if primary_bk else (("thread:" + tid) in running_groups),
-        })
+        targets = [[bk] for bk in bks] if bks else [[]]
+        for bk_list in targets:
+            primary_bk = bk_list[0] if bk_list else ""
+            held_items.append({
+                "boardKeys": bk_list,
+                "title": _clean_plain_title(t_rec.get("title") or tid, primary_bk, plane_items),
+                "plan": plan,
+                "heldSince": str(h.get("held_since") or ""),
+                "queuedCount": len(msgs),
+                "frees": _fmt_what_frees_plan(plan, paces_by_plan),
+                "link": t_rec.get("link") or "",
+                "alsoRunning": tid in running_tids,
+            })
 
     # 4. RESTING (from board "Waits for:" lines, active items not already running/waiting/held)
     active_board_keys = set(held_board_keys)

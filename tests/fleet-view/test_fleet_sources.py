@@ -632,8 +632,16 @@ class InFlight(unittest.TestCase):
 
             # 1. Watchdog running (previously the ONLY thing in Active jobs)
             add_workflow(con, "wf-wd", "watchdog", "watchdog", "running", "2026-12-28T17:40:00Z")
-            # 2. Running lead thread (AGENT-337)
-            add_thread(con, "lead-337", "p-dot", "Our own checks on Gitea (AGENT-337)", "codex", "2026-12-28T17:41:58Z", run_status="running")
+            # 2. Running lead thread covering TWO board items (AGENT-337, AGENT-612) -> each gets its own line!
+            add_thread(
+                con, "lead-337", "p-dot", "Our own checks on Gitea (AGENT-337, 612)", "codex", "2026-12-28T17:41:58Z",
+                run_status="running",
+                prs=[{
+                    "repository": "cartwmic/dotfiles", "number": 3074, "url": "https://github.com/cartwmic/dotfiles/pull/3074",
+                    "snapshot": {"state": "open", "title": "Fix set-up test"},
+                    "watch": {"until": "merged", "checksPending": True, "owedChecks": ["linux-1", "linux-2", "linux-3", "linux-4"], "passed": False, "failedChecks": [], "awaitingApproval": [], "startedAt": "2026-12-28T17:38:00Z"},
+                }],
+            )
             # 3. Running delegated helper under Coordinator (AGENT-715)
             add_thread(con, "helper-715", "p-hq", "One iMessage to himself (AGENT-715)", "antigravity", "2026-12-28T17:41:55Z", parent=coord_id, run_status="running")
             # 4. Running review workflow with 2 active reviewer agents on dotfiles#3074 (AGENT-759)
@@ -683,6 +691,7 @@ class InFlight(unittest.TestCase):
             }
             plane_items = {
                 "AGENT-337": {"name": "Reliable CI runners on Gitea and homelab", "state_name": "In Progress"},
+                "AGENT-612": {"name": "Offsite backup copy for T3 history", "state_name": "In Progress"},
                 "AGENT-715": {"name": "Room on the Mac mini for Mac-only tests", "state_name": "In Progress"},
                 "AGENT-759": {"name": "Set-up script test no longer flakes", "state_name": "In Progress"},
                 "AGENT-573": {"name": "Small repairs in the agents set-up", "state_name": "In Progress"},
@@ -701,21 +710,29 @@ class InFlight(unittest.TestCase):
                 db=db, now=now, pace_data=pace_data, handoffs=handoffs, plane_items=plane_items,
                 pr_keys_map=pr_keys_map, main_thread_id=main_id, coordinator_id=coord_id,
             )
-            running_keys = {k for r in inf["running"] for k in r["boardKeys"]}
-            self.assertEqual(running_keys, {"AGENT-337", "AGENT-715", "AGENT-759", "AGENT-573"})
-            self.assertNotIn("AGENT-800", running_keys)
-            self.assertNotIn("AGENT-801", running_keys)
+            # 1-astra-2: multi-item lead (AGENT-337, 612) gets ONE line per board item, each with its own plain title!
+            running_by_key = {r["boardKeys"][0]: r for r in inf["running"] if r["boardKeys"]}
+            self.assertEqual(set(running_by_key), {"AGENT-337", "AGENT-612", "AGENT-715", "AGENT-759", "AGENT-573"})
+            self.assertEqual(running_by_key["AGENT-337"]["title"], "Reliable CI runners on Gitea and homelab")
+            self.assertEqual(running_by_key["AGENT-612"]["title"], "Offsite backup copy for T3 history")
+            self.assertNotIn("AGENT-800", running_by_key)
+            self.assertNotIn("AGENT-801", running_by_key)
             # Reviewer agents collapsed into one line for AGENT-759
-            rev_entry = next(r for r in inf["running"] if "AGENT-759" in r["boardKeys"])
+            rev_entry = running_by_key["AGENT-759"]
             self.assertEqual(rev_entry["title"], "Set-up script test no longer flakes")
             self.assertIn("reviewer (neon)", rev_entry["actors"])
             self.assertIn("reviewer (astra)", rev_entry["actors"])
-            # Waiting bucket has AGENT-757 on dotfiles#3070 (linux-1)
-            self.assertEqual([w["boardKeys"] for w in inf["waiting"]], [["AGENT-757"]])
-            self.assertIn("dotfiles#3070 (linux-1)", inf["waiting"][0]["reasons"][0])
-            # Held bucket has AGENT-337 with what frees it
-            self.assertEqual(len(inf["held"]), 1)
+            # 1-astra-1: watched PR with checksPending (dotfiles#3074 on AGENT-759) stays visible in Waiting EVEN WHILE
+            # its lead and review workflow are running, and all 4 checks are listed without truncation!
+            waiting_by_key = {w["boardKeys"][0]: w for w in inf["waiting"] if w["boardKeys"]}
+            self.assertEqual(set(waiting_by_key), {"AGENT-757", "AGENT-759"})
+            self.assertIn("dotfiles#3070 (linux-1)", waiting_by_key["AGENT-757"]["reasons"][0])
+            self.assertIn("dotfiles#3074 (linux-1, linux-2, linux-3, linux-4)", waiting_by_key["AGENT-759"]["reasons"][0])
+            # Held bucket emits one entry per board item for multi-item lead-337 (title + open PR 3074)
+            self.assertEqual([h["boardKeys"][0] for h in inf["held"]], ["AGENT-337", "AGENT-612", "AGENT-759"])
             self.assertEqual(inf["held"][0]["title"], "Reliable CI runners on Gitea and homelab")
+            self.assertEqual(inf["held"][1]["title"], "Offsite backup copy for T3 history")
+            self.assertEqual(inf["held"][2]["title"], "Set-up script test no longer flakes")
             self.assertTrue(inf["held"][0]["alsoRunning"])
             self.assertIn("codex over pace", inf["held"][0]["frees"])
             # Resting bucket has AGENT-95 and AGENT-404, excludes Done AGENT-999, counts Backlog AGENT-998
@@ -723,10 +740,12 @@ class InFlight(unittest.TestCase):
             self.assertEqual(inf["backlog_resting_count"], 1)
 
             rendered = "\n".join(fs.format_in_flight_lines(inf, now))
-            self.assertIn("## Running now (4)", rendered)
-            self.assertIn("## Waiting on build, review, or merge (1)", rendered)
-            self.assertIn("## Held by allowance check (1)", rendered)
+            self.assertIn("## Running now (5)", rendered)
+            self.assertIn("last activity 2s ago (17:41Z)", rendered)
+            self.assertIn("## Waiting on build, review, or merge (2)", rendered)
+            self.assertIn("## Held by allowance check (3)", rendered)
             self.assertIn("## Resting (2)", rendered)
+            self.assertIn("waits for count: 24 hours of alerts, until 2026-12-29", rendered)
             self.assertIn("(+1 deferred Backlog items with board wait dates omitted)", rendered)
             self.assertNotIn("watchdog", rendered.lower())
             self.assertNotIn("AGENT-800", rendered)
