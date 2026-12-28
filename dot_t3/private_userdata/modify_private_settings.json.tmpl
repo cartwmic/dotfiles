@@ -451,12 +451,16 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
 {{- if or (includeTemplate "plane_shared" . | fromJson).host (eq (includeTemplate "on_agent_host" .) "true") }}
   | .autoResumeLimitedThreads = true
 {{- end }}
-{{- /* T3 passes its own default model to a new thread, so ~/.claude/settings.json does not decide there. An Opus on the ordinary Claude instance becomes
-      session_default at its decided effort; any other choice made in T3 is kept. */}}
+{{- /* T3 passes its own default model to a new thread, so ~/.claude/settings.json does not decide there. No default, or Opus 5.5 on the ordinary Claude
+      instance, becomes session_default. A default picked in T3 stays; an Opus, Neon or Astra gets its effort from personal_efforts. */}}
 {{- $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson }}
 {{- $session := get $policy.models $policy.session_default.personal }}
-{{- $effort := includeTemplate "session_effort" (dict "policy" $policy "row" $session "side" "personal") }}
-  | if (.defaultModelSelection? | .instanceId? == "claudeAgent" and (.model? | IN("claude-opus-5-5", "{{ $session.model }}"))) then .defaultModelSelection = {instanceId: "claudeAgent", model: "{{ $session.model }}", options: [{id: "effort", value: "{{ $effort }}"}]} else . end
+  | .defaultModelSelection |= (
+      if . == null or (.instanceId? == "claudeAgent" and .model? == "claude-opus-5-5") then {instanceId: "claudeAgent", model: "{{ $session.model }}"} else . end
+      | .model as $model | .instanceId as $on
+      | ([{{ $policy.personal_efforts | toJson }} | to_entries[] | select(.key as $name | ($model | strings? // "") | contains($name)) | .value] | first) as $level
+      | ({claudeAgent: "effort", antigravity: "thought_level", codex: "reasoningEffort", "codex-hub": "reasoningEffort"}[$on | strings? // ""]) as $id
+      | if $level and $id then .options = ([.options[]? | select(.id != $id)] + [{id: $id, value: $level}]) else . end)
 {{- if (includeTemplate "container" . | fromJson).enabled }}
   | .linkedEnvironmentsEnabled = true
 {{- end }}')

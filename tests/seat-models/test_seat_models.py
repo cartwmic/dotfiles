@@ -28,7 +28,8 @@ CLI = REPO / "dot_local/bin/executable_seat-models"
 LOADER = REPO / "dot_local/share/agent-harness/seats/load-seat-models.ts"
 FIXTURE = Path(__file__).resolve().parent / "fixtures/seat-models.json"
 # Use this checkout for both readers, including in pods with no deployed policy.
-SEED = REPO / "dot_config/private_agent-harness/create_seat-models.json.tmpl"
+SEED = REPO / ".chezmoitemplates/seat_models_seed"
+TABLE_SCRIPT = REPO / "dot_config/private_agent-harness/modify_seat-models.json.tmpl"
 REPO_POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
 SEATS = ("main", "coordinator", "lead", "builder", "scout", "computer")
 HAS_NODE = subprocess.run(["sh", "-c", "command -v node"], capture_output=True).returncode == 0
@@ -144,7 +145,7 @@ class FixtureTest(unittest.TestCase):
             self.assertIn(seat, obj, seat)
         self.assertEqual([r["name"] for r in obj["reviewers"]], ["opus", "neon", "astra"])
 
-    def test_the_seed_the_chezmoi_apply_creates_is_this_fixture(self):
+    def test_the_seed_a_missing_table_is_created_from_is_this_fixture(self):
         self.assertEqual(render(SEED), FIXTURE.read_text(encoding="utf-8"))
 
     def test_every_opus_is_low_and_every_neon_and_astra_medium_wherever_a_level_is_decided(self):
@@ -153,21 +154,40 @@ class FixtureTest(unittest.TestCase):
         policy = json.loads(REPO_POLICY.read_text(encoding="utf-8"))
         self.assertEqual(policy["personal_efforts"], want)
         table, leads = json.loads(render(SEED)), json.loads(render(REPO / "dot_local/share/agent-harness/seats/lead-defaults.json.tmpl"))
-        rows = [table[seat] for seat in SEATS] + table["reviewers"] + table["lead_rotation"] + leads
+        self.assertEqual([r["name"] for r in leads], ["lead", "opus", "neon", "astra", "google-opus"])
+        self.assertEqual(leads, table["lead_rotation"])
+        self.assertEqual(self.levels([table[seat] for seat in SEATS] + table["reviewers"]), {(name, level) for name, level in want.items()})
+        self.assertEqual(self.levels(leads), {(name, level) for name, level in want.items()})
+        self.assertIn("opus", policy["models"][policy["session_default"]["personal"]]["model"])
+
+    def levels(self, rows):
+        """(model family, level) of every Opus, Neon and Astra in rows; the label must say the same level."""
         found = set()
         for row in rows:
-            for name, level in want.items():
+            for name in ("opus", "neon", "astra"):
                 if name in row["model"]:
-                    found.add(name)
-                    self.assertEqual([o["value"] for o in row["options"]], [level], row)
+                    [level] = [o["value"] for o in row["options"]]
                     self.assertIn(" %s (" % level, row["label"])
-        self.assertEqual(found, set(want))
-        self.assertIn("opus", policy["models"][policy["session_default"]["personal"]]["model"])
-        for key, row in policy["models"].items():
-            for side in ("personal", "work"):
-                got = render(REPO / ".chezmoitemplates/session_effort", {"policy": policy, "row": row, "side": side})
-                decided = next((level for name, level in want.items() if name in row["model"]), None) if side == "personal" else None
-                self.assertEqual(got, decided or row.get("effort", ""), (key, side))
+                    found.add((name, level))
+        return found
+
+    def apply_table(self, text):
+        return subprocess.run(["sh", "-c", render(TABLE_SCRIPT)], input=text, capture_output=True, text=True, check=True).stdout
+
+    def test_an_apply_sets_only_those_levels_in_a_table_that_exists(self):
+        old = load_fixture()
+        for row in [old["coordinator"], *old["reviewers"], *old["lead_rotation"]]:   # as an earlier install or `seat-models set` left them
+            for option in row["options"]:
+                row["label"] = row["label"].replace(option["value"], "high")
+                option["value"] = "high"
+        old["lead"].update(model="claude-sonnet-5-5", label="Sonnet 5.5 xhigh (mine)", options=[{"id": "effort", "value": "xhigh"}])
+        got = json.loads(self.apply_table(json.dumps(old)))
+        want = load_fixture()
+        want["lead"] = old["lead"]
+        self.assertEqual(got, want)
+        for same in (FIXTURE.read_text(encoding="utf-8"), json.dumps(want), "not json", "[]"):
+            self.assertEqual(self.apply_table(same), same)
+        self.assertEqual(self.apply_table(""), FIXTURE.read_text(encoding="utf-8"))
 
 
 class CommandTest(ScratchFile):

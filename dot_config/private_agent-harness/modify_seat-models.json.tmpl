@@ -1,0 +1,24 @@
+#!/bin/sh
+# The seat table belongs to the owner (`seat-models set`). A missing one is created from .chezmoitemplates/seat_models_seed. In one that exists only the effort of
+# every Opus, Neon and Astra is set, with the word in its label, from personal_efforts in seats/seats.json; everything else stays, and so do the bytes when nothing changes.
+# A row on Pi keeps its level: Pi knows only low and high.
+# A table that is not a JSON object is left as it is: `seat-models check` says what is wrong with it.
+{{- $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson }}
+input=$(cat; printf x)
+input=${input%x}
+if [ -z "$input" ]; then
+  printf '%s' {{ includeTemplate "shquote" (includeTemplate "seat_models_seed" .) }}
+  exit 0
+fi
+out=$(printf '%s' "$input" | jq --argjson efforts {{ includeTemplate "shquote" ($policy.personal_efforts | toJson) }} '
+  if type != "object" then error("not an object") else . end
+  | walk(if type == "object" and (.model? | type) == "string" and (.options? | type) == "array" then
+      .model as $model
+      | ([$efforts | to_entries[] | select(.key as $name | $model | contains($name)) | .value] | first) as $level
+      | ([.options[] | select(.id? | IN("effort", "thought_level", "reasoningEffort")) | .value] | first) as $was
+      | if $level == null or $was == null or $was == $level then . else
+          .options |= map(if .id? | IN("effort", "thought_level", "reasoningEffort") then .value = $level else . end)
+          | .label |= (if type == "string" then split(" ") | map(if . == $was then $level else . end) | join(" ") else . end)
+        end
+    else . end)' 2>/dev/null) || { printf '%s' "$input"; exit 0; }
+if [ "$(printf '%s' "$input" | jq -S .)" = "$(printf '%s' "$out" | jq -S .)" ]; then printf '%s' "$input"; else printf '%s\n' "$out"; fi

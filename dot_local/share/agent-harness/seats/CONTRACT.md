@@ -15,8 +15,9 @@ computer's settings for them are under `helper_settings` in `seats.json`.
 ## Models on personal hosts
 
 Chezmoi seeds `~/.config/agent-harness/seat-models.json` once, from
-`dot_config/private_agent-harness/create_seat-models.json.tmpl`. Existing files
-belong to the owner. The work profile receives no table or command.
+`.chezmoitemplates/seat_models_seed`. An existing file
+belongs to the owner: an apply changes only the effort of an Opus, Neon or
+Astra in it (`personal_efforts`, below). The work profile receives no table or command.
 
 Version 1 requires main, coordinator, lead, builder,
 scout, computer and a nonempty reviewers array. `lead_rotation` is
@@ -72,10 +73,10 @@ connection through. On personal machines a read-only thread is refused every
 class; `scripts/rules.py check` proves both.
 
 `personal_efforts` is the one place that decides the effort of every Opus,
-Neon and Astra on personal machines. The seed of the seat table, the list of
-leads (`lead-defaults.json`) and the defaults of Claude Code, Pi and T3 are
-rendered from it. A machine that already has its seat table keeps it: set
-those rows there with `seat-models set`. The effort in a row of `models`
+Neon and Astra on personal machines. The seat table, the list of leads
+(`lead-defaults.json`) and the defaults of Claude Code, Pi and T3 take it
+with every apply. Another level that `seat-models set` gives one of them lasts
+until the next apply. The effort in a row of `models`
 counts for other models and for the work computer.
 
 `session_default` names, per profile, the row in `models` that a new Claude
