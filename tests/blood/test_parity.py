@@ -138,7 +138,7 @@ class BloodPythonParityTests(unittest.TestCase):
         cls._build_dir = tempfile.TemporaryDirectory(prefix="blood-parity-bins-")
         root = Path(cls._build_dir.name)
         cls._bins = {}
-        for name in ("decision-measures", "repo-facts", "shx-waiting", "test-changed", "unread-results"):
+        for name in ("decision-measures", "qmd-export", "repo-facts", "shx-waiting", "test-changed", "unread-results"):
             pkg = REPO / "blood" / name
             if not BLOOD_CLI.fetch_locked_deps(blood_bin, pkg):
                 cls._build_dir.cleanup()
@@ -271,6 +271,15 @@ class BloodPythonParityTests(unittest.TestCase):
                 self.assertTrue(bl_row.get("error"), (name, label, bl_row))
                 self.assertTrue(py_row.get("error"), (name, label, py_row))
         return r_bl, r_py
+
+    def test_export_matches_python(self) -> None:
+        self.assertTrue(BLOOD_CLI.has_fallback_wrapper(REPO, "qmd-export"))
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home, QMD_EXPORT_BIN=str(self._bins["qmd-export"]),
+                       QMD_CONFIG_DIR=home + "/config", QMD_EXPORT_T3_DB=home + "/absent")
+            for script in ("tests/qmd/test_export.py", "tests/blood/export_cases.py"):
+                with self.subTest(script=script):
+                    subprocess.run([sys.executable, "-IB", str(REPO / script)], check=True, env=env, timeout=180)
 
     def test_repo_facts_matches_python(self) -> None:
         subprocess.run(

@@ -169,6 +169,9 @@ class PinAndChangedTests(unittest.TestCase):
             )
         )
         for path in (
+            "dot_local/bin/executable_qmd-export.tmpl",
+            "scripts/qmd-export",
+            "tests/qmd/test_export.py",
             "dot_local/bin/executable_shx-waiting",
             "dot_local/share/shx/core/waiting.mjs",
             "tests/shx/test_waiting.py",
@@ -202,6 +205,7 @@ class PinAndChangedTests(unittest.TestCase):
             "+decision-measures blood-bins-abc linux-amd64 cartwmic/dotfiles ...\n",
             "+design-matrix blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
             "+lead-next blood-bins-abc darwin-arm64 cartwmic/dotfiles ...\n",
+            "+qmd-export blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
             "+repo-facts blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
         ):
             self.assertTrue(BLOOD_CHANGED.paths_touch_blood(["scripts/ci-tool-pins.txt"], pin_line), pin_line)

@@ -33,7 +33,7 @@ Check `qmd-refresh status` and run `qmd-refresh` to refresh manually. Work keeps
 | Collections | `dot_config/qmd/index.yml.tmpl` | `~/.config/qmd/index.yml` |
 | Skill | `dot_local/share/agent-harness/canonical/skills/searching-with-qmd` | skill sync links it into Claude, Codex, Pi, Cursor and agy (below); keyword-only |
 | Refresh wrapper | `dot_local/bin/executable_qmd-refresh` | `~/.local/bin/qmd-refresh` |
-| Exporter | `dot_local/bin/executable_qmd-export` | `~/.local/bin/qmd-export`; writes `~/.local/share/qmd-corpus/{sessions,claude-sessions,codex-sessions,cursor-sessions,antigravity-sessions,recaps}` |
+| Exporter | `dot_local/bin/executable_qmd-export.tmpl` | `~/.local/bin/qmd-export`; writes `~/.local/share/qmd-corpus/{sessions,claude-sessions,codex-sessions,cursor-sessions,antigravity-sessions,recaps}` |
 | `qmd` on PATH | `dot_local/bin/executable_qmd` | `~/.local/bin/qmd`, a wrapper around the mise shim that also appends one line per call to the search log ([qmd on PATH](#qmd-on-path), [Search log](#search-log)) |
 | Search log stats | `dot_local/bin/executable_qmd-search-stats` | `~/.local/bin/qmd-search-stats` (manual; [Search log](#search-log)) |
 | Search check | `dot_local/bin/executable_qmd-search-check`, `tests/qmd/search-check/queries.json` | `~/.local/bin/qmd-search-check` (manual; [Search check](#search-check)); the 25 questions stay in the checkout |
@@ -498,7 +498,7 @@ Two ways, both Michael's call:
 ## The session corpus: `qmd-export`
 
 QMD indexes markdown files, so the Pi, Claude Code, Codex, Cursor and Antigravity sessions and the session-recap records are exported to markdown first (`qmd-refresh` does
-this as the first step of its job; `qmd-export` also runs alone). Stdlib Python 3.9+, no network.
+this as the first step of its job; `qmd-export` also runs alone). On personal desktops the launcher uses the verified Blood binary when its source stamp matches. Otherwise it uses the Python 3.9+ fallback in `scripts/qmd-export`. The work profile and containers keep the Python command. Both implementations run offline.
 
 | Reads | Writes |
 |---|---|

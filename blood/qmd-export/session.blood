@@ -1,0 +1,210 @@
+namespace corpus
+
+priv const PI: str = "sessions"
+priv const CLAUDE: str = "claude-sessions"
+priv const CODEX: str = "codex-sessions"
+priv const CURSOR: str = "cursor-sessions"
+priv const AG: str = "antigravity-sessions"
+priv const RECAP: str = "recaps"
+
+priv struct Turn {
+    pub role: str,
+    pub stamp: str,
+    pub text: str,
+}
+
+priv struct Session {
+    pub sid: str = "",
+    pub started: str = "",
+    pub cwd: str = "",
+    pub title: str = "",
+    pub rank: u64 = 0,
+    pub first: str = "",
+    pub turns: Vec<Turn>,
+}
+
+priv fn field(c: std.json.Cursor, key: str) -> str {
+    c.str_or(key, "") ?? ""
+}
+
+priv fn identifier(c: std.json.Cursor, name: str, fallback: str) -> str {
+    let value = c.field(name) ?? return fallback.clone()
+    match (value.kind() ?? return fallback.clone()) {
+        .Str => value.as_str() ?? fallback.clone()
+        .Number => std.text.from_utf8_slice(value.raw() ?? return fallback.clone()) ?? fallback.clone()
+        .Bool => if (value.as_bool() ?? false) { "True" } else { "False" }
+        _ => fallback.clone()
+    }
+}
+
+priv fn nested(o: std.json.Cursor, first: str, second: str, name: str) -> str {
+    let outer = o.field(first) ?? return ""
+    identifier(outer.field(second) ?? return "", name, "")
+}
+
+priv fn flag(c: std.json.Cursor, key: str) -> bool {
+    c.bool_or(key, false) ?? false
+}
+
+priv fn content(m: std.json.Cursor, codex: bool, user: bool) -> str {
+    let value = m.field("content") ?? return ""
+    if !codex && (value.kind() ?? return "") == std.json.Kind.Str { return value.as_str() ?? "" }
+    let parts: Vec<str> = []
+    while true {
+        let .Some(block) = (value.next_elem() ?? break) else { break }
+        let kind = field(block, "type")
+        let text = field(block, "text")
+        if codex {
+            if kind != "input_text" && kind != "output_text" { continue }
+            if !text.trim().is_empty() && (!user || !injected(text)) { parts.push(text.trim()) }
+        } else if kind == "text" { parts.push(move text) }
+    }
+    std.text.join(parts, if codex { "\n\n" } else { "\n" })
+}
+
+priv fn add(mut s: Session, role: str, stamp: str, text: str) {
+    if text.is_empty() { return }
+    if role == "user" && s.first.is_empty() { s.first = prefix(text, 80) }
+    s.turns.push(Turn { role: role.clone(), stamp: stamp.clone(), text: text.clone() })
+}
+
+priv fn parse_pi(mut s: Session, o: std.json.Cursor, t: str, ts: str) {
+    if t == "session" {
+        s.sid = identifier(o, "id", "")
+        s.cwd = o.str_or("cwd", "None") ?? "None"
+        s.started = ts.clone()
+    } else if t == "session_info" {
+        let name = field(o, "name")
+        if !name.is_empty() { s.title = name }
+    } else if t == "compaction" {
+        add(mut s, "compaction", ts, field(o, "summary"))
+    } else if t == "message" {
+        let m = o.field("message") ?? return
+        let role = field(m, "role")
+        if role == "user" || role == "assistant" { add(mut s, role, ts, content(m, false, false).trim()) }
+    }
+}
+
+priv fn parse_claude(mut s: Session, o: std.json.Cursor, t: str, ts: str) {
+    if s.sid.is_empty() && !ts.is_empty() {
+        s.sid = identifier(o, "sessionId", "")
+        s.started = ts.clone()
+    }
+    let rank = match t {
+        "custom-title" => 3u64
+        "ai-title" => 2u64
+        "summary" => 1u64
+        _ => 0u64
+    }
+    if rank > 0 && rank >= s.rank {
+        let key = if rank == 3 { "customTitle" } else if rank == 2 { "aiTitle" } else { "summary" }
+        let title = field(o, key).trim()
+        if !title.is_empty() { s.title = title; s.rank = rank }
+    }
+    if (t != "user" && t != "assistant") || flag(o, "isMeta") { return }
+    if s.cwd.is_empty() { s.cwd = field(o, "cwd") }
+    let x = content(o.field("message") ?? return, false, false).trim()
+    let stamp = o.str_or("timestamp", "None") ?? "None"
+    if t == "user" && flag(o, "isCompactSummary") {
+        add(mut s, "compaction", stamp, x)
+    } else if t == "assistant" || !injected(x) { add(mut s, t, stamp, x) }
+}
+
+priv fn parse_codex(mut s: Session, o: std.json.Cursor, t: str, ts: str) {
+    let p = o.field("payload") ?? return
+    if t == "session_meta" && s.sid.is_empty() {
+        s.sid = identifier(p, "id", "")
+        s.cwd = p.str_or("cwd", "None") ?? "None"
+        s.started = field(p, "timestamp")
+        if s.started.is_empty() { s.started = ts.clone() }
+    } else if t == "compacted" {
+        add(mut s, "compaction", ts, field(p, "message").trim())
+    } else if t == "response_item" && field(p, "type") == "message" {
+        let role = field(p, "role")
+        if role == "user" || role == "assistant" { add(mut s, role, ts, content(p, true, role == "user")) }
+    }
+}
+
+priv fn parse_wrapped(mut s: Session, o: std.json.Cursor, kind: str, t: str, key: str) {
+    let ts = ""
+    let raw = ""
+    let user = false
+    if kind == CURSOR {
+        let role = field(o, "role")
+        if role != "user" && role != "assistant" { return }
+        let m = o.field("message") ?? return
+        if (m.kind() ?? return) != std.json.Kind.Object { return }
+        s.sid = key.clone()
+        raw = content(m, false, false)
+        user = role == "user"
+        if user { ts = cursor_time(raw) }
+    } else {
+        if t != "USER_INPUT" && t != "PLANNER_RESPONSE" { return }
+        user = t == "USER_INPUT"
+        ts = field(o, "created_at")
+        if !ts.is_empty() { s.sid = key.clone() }
+        raw = field(o, "content")
+    }
+    if s.started.is_empty() { s.started = ts.clone() }
+    if user {
+        if s.cwd.is_empty() { s.cwd = cwd_from(raw) }
+        let x = unwrap_user(raw)
+        if !injected(x) { add(mut s, "user", ts, x) }
+    } else { add(mut s, "assistant", ts, raw.trim()) }
+}
+
+priv fn parse_line(mut s: Session, kind: str, key: str, line: str) {
+    if kind == PI {
+        let head = prefix(line, 300)
+        if head.contains("\"role\":\"toolResult\"") || head.contains("\"type\":\"custom\"") || head.contains("\"type\":\"thinking_level_change\"") || head.contains("\"type\":\"model_change\"") || head.contains("\"role\":\"system\"") { return }
+    } else if kind == CODEX {
+        let head = prefix(line, 200)
+        if !head.contains("\"session_meta\"") && !head.contains("\"response_item\"") && !head.contains("\"compacted\"") { return }
+    } else if kind == AG && !line.contains("\"USER_INPUT\"") && !line.contains("\"PLANNER_RESPONSE\"") { return }
+    let data = common.jsonl_bytes(line)
+    let o = common.jsonl_object(data.view_of()) ?? return
+    let line_cursor = o
+    line_cursor.skip_value() ?? return
+    if !line_cursor.at_end() { return }
+    let t = field(o, "type")
+    let ts = field(o, "timestamp")
+    if kind == PI { parse_pi(mut s, o, t, o.str_or("timestamp", "None") ?? "None") }
+    else if kind == CLAUDE { parse_claude(mut s, o, t, ts) }
+    else if kind == CODEX { parse_codex(mut s, o, t, ts) }
+    else { parse_wrapped(mut s, o, kind, t, key) }
+}
+
+priv fn recap(text: str) -> str fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(text)
+    let o = std.json.Cursor.new(bytes.view_of())
+    let doc = o
+    doc.skip_value()?
+    if !doc.at_end() { fail std.Malformed { at: 0 } }
+    let summary = field(o, "summary")
+    if summary.is_empty() { return "" }
+    let created = o.str_or("created_at", "None") ?? "None"
+    let day = if created == "None" || created.is_empty() { "0000-00-00" } else { prefix(created, 10) }
+    let sid = nested(o, "metadata", "pi", "nativeSessionId")
+    if sid.is_empty() { sid = identifier(o, "source_id", "None") }
+    let pane = nested(o, "annotations", "herdr", "pane_id")
+    if pane.is_empty() { pane = identifier(o, "pane_id", "None") }
+    let kind = o.str_or("kind", "None") ?? "None"
+    "---\nsession: ${sid}\nkind: ${kind}\npane: \"${pane}\"\ncreated: \"${created}\"\n---\n# recap ${day} ${sid}\n\n${escape_headings(summary)}\n"
+}
+
+test "retain human text and drop injected or hidden blocks" {
+    let s = Session { turns: [] }
+    parse_line(mut s, CLAUDE, "", r#"{"type":"user","message":{"content":"<context>ignore me</context>"}}"#)
+    parse_line(mut s, CLAUDE, "", r#"{"type":"assistant","message":{"content":[{"type":"thinking","text":"ignore"},{"type":"text","text":"kept"}]}}"#)
+    assert s.turns.len() == 1
+    assert s.turns[0].text == "kept"
+}
+
+test "numeric identifiers survive and trailing junk invalidates the whole record" {
+    let s = Session { turns: [] }
+    parse_line(mut s, PI, "", r#"{"type":"session","id":23}"#)
+    parse_line(mut s, PI, "", r#"{"type":"message","message":{"role":"user","content":"ignored"}} junk"#)
+    assert s.sid == "23"
+    assert s.turns.is_empty()
+    assert recap(r#"{"summary":"summary","pane_id":42}"#)?.contains("pane: \"42\"")
+}

@@ -1,0 +1,208 @@
+namespace corpus
+
+priv struct Counts {
+    pub written: u64 = 0,
+    pub unchanged: u64 = 0,
+    pub skipped: u64 = 0,
+    pub pruned: u64 = 0,
+    pub errors: u64 = 0,
+}
+
+priv struct Collection {
+    pub kind: str,
+    pub roots: Vec<str>,
+    pub driver: str = "",
+}
+
+priv struct Book {
+    pub counts: Counts,
+    pub previous: Map<str, Vec<str>>,
+    pub signatures: Map<str, str>,
+    pub skip: Map<str, str>,
+    pub taken: Map<str, str>,
+    pub owners: Map<str, str>,
+    pub stamps: Map<str, str>,
+}
+
+priv struct Config {
+    pub db: str,
+    pub out: str,
+    pub dry: bool,
+    pub quiet: bool,
+    pub days: i64,
+    pub cutoff: f64,
+}
+
+priv fn log(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("qmd-export: ${s}")
+}
+
+priv fn keep(mut b: Book, dest: str, src: str, sig: str) {
+    b.owners.insert(dest.clone(), src.clone())
+    if !sig.is_empty() { b.stamps.insert(dest.clone(), sig.clone()) }
+}
+
+priv fn reusable(old: [str], name: str, sig: str, mtime: i64, signatures: Map<str, str>) -> bool needs { std.sys.Fs } {
+    if old.is_empty() { return false }
+    for dest in old {
+        if linked(dest) || !named_output(dest, name) || (signatures.get(dest) ?? "") != sig { return false }
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dest)) ?? return false
+        if st.modified.ns < mtime { return false }
+    }
+    true
+}
+
+priv fn convert(src: str, c: Collection, cfg: Config, index: Map<str, Thread>, mut b: Book) needs { std.sys.Fs, sqlite.SqlShim } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(src))?
+    let ns = st.modified.ns
+    let seconds = (ns / 1000000000).to_f64() + (ns % 1000000000).to_f64() / 1000000000.0
+    if seconds < cfg.cutoff { b.counts.skipped += 1; return }
+    if (std.num.parse_f64(b.skip.get(src) ?? "") ?? -1.0) == seconds { return }
+    let name = ""
+    let info = Thread {}
+    let kind = c.kind
+    let prior = b.previous.get(src) ?? []
+    if kind == RECAP {
+        name = std.text.strip_suffix(leaf(src), ".json") ?? ""
+    } else {
+        let head = read_session(src, kind, true, ns)?
+        if head.sid.is_empty() { b.skip.insert(src.clone(), std.json.encode(seconds)); return }
+        info = index.get("${c.driver}/${head.sid}") ?? Thread {}
+        name = head.sid.clone()
+        if kind == CLAUDE {
+            let stem = std.text.strip_suffix(leaf(src), ".jsonl") ?? ""
+            if stem != head.sid { name.push("-${stem}") }
+        }
+        if (b.taken.get(name) ?? src.clone()) != src { name.push("-${prefix(sha(src), 6)}") }
+        else { b.taken.insert(name.clone(), src.clone()) }
+    }
+    if reusable(prior.view_of(), name, info.signature, ns, b.signatures) {
+        for dest in prior { keep(mut b, dest, src, info.signature) }
+        b.counts.unchanged += prior.len()
+        return
+    }
+    let pages: Vec<Page> = []
+    if kind == RECAP {
+        let body = recap(std.sys.Fs.read_text(src)?)?
+        if !body.is_empty() { pages.push(Page { day: leaf(parent(src)), suffix: "", body }) }
+    } else {
+        let s = read_session(src, kind, false, ns)?
+        let marks: Vec<Mark> = []
+        if !info.id.is_empty() && !(kind == CLAUDE && leaf(parent(src)) == "subagents") {
+            marks = marks_for(cfg.db, info.id)
+        }
+        let split_days = kind == AG || (kind == CODEX && !info.id.is_empty())
+        pages = render(s, info, marks.view_of(), split_days)
+    }
+    if pages.is_empty() { b.skip.insert(src.clone(), std.json.encode(seconds)); return }
+    let batch: Vec<str> = []
+    for page in pages {
+        if !safe_component(name) || !safe_component(page.day) { fail std.Malformed { at: 0 } }
+        let dest = "${cfg.out}/${kind}/${page.day}/${name}${page.suffix}.md"
+        if linked(parent(dest)) { fail std.Malformed { at: 0 } }
+        if !cfg.dry { write_atomic(dest, page.body)? }
+        batch.push(move dest)
+    }
+    for dest in batch { keep(mut b, dest, src, info.signature) }
+    b.counts.written += batch.len()
+}
+
+priv fn under(path: str, roots: [str]) -> bool {
+    for root in roots {
+        if path == root || path.starts_with("${root}/") { return true }
+    }
+    false
+}
+
+priv fn save_kind(mut state: Map<str, str>, section: str, kind: str, mut entries: Map<str, str>, old: Map<str, str>, errors: u64) {
+    let all = object(state.get(section) ?? "{}")
+    if errors > 0 {
+        let combined = old.clone()
+        for k in entries.keys_view() { combined.insert(k.clone(), entries.get(k) ?? "") }
+        entries = combined
+    }
+    all.insert(kind.clone(), string_map(entries))
+    state.insert(section.clone(), encode_object(all))
+}
+
+priv fn load_kind(state: Map<str, str>, section: str, kind: str) -> Map<str, str> {
+    let all = object(state.get(section) ?? "{}")
+    std.json.decode<Map<str, str>>(all.get(kind) ?? "{}") ?? Map.new<str, str>()
+}
+
+priv fn export_kind(c: Collection, cfg: Config, index: Map<str, Thread>, mut state: Map<str, str>) -> Counts needs { std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } fails { std.sys.IoError } {
+    let kind = c.kind
+    let dir = "${cfg.out}/${kind}"
+    if linked(dir) { log("${kind}: refusing linked collection directory"); return Counts { errors: 1 } }
+    if !cfg.dry { std.sys.Fs.make_dir_all(dir)? }
+    let missing: Vec<str> = []
+    let files: Vec<str> = []
+    for root in c.roots {
+        if !is_dir(root) { missing.push(root.clone()); continue }
+        try {
+            if kind == AG { logs(root, true, mut files)? }
+            else { walk(root, if kind == RECAP { ".json" } else { ".jsonl" }, mut files)? }
+        } catch {
+            std.sys.IoError { .. } => {
+                log("${kind}: could not read all of ${std.text.join(c.roots, ", ")}: nothing exported, nothing pruned")
+                return Counts { errors: 1 }
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let all = missing.len() == c.roots.len()
+        let note = if all { "nothing exported, nothing pruned" } else { "its prior exports are kept, not pruned" }
+        log("${kind}: source ${std.text.join(missing, ", ")} does not exist: ${note}")
+        if all { return Counts {} }
+    }
+    if kind == AG { files.sort() }
+    let old = load_kind(state, "owners", kind)
+    let b = Book {
+        counts: Counts {}, previous: Map.new<str, Vec<str>>(), signatures: load_kind(state, "signatures", kind),
+        skip: object(state.get(kind) ?? "{}"), taken: Map.new<str, str>(), owners: Map.new<str, str>(), stamps: Map.new<str, str>(),
+    }
+    let brains: Vec<str> = []
+    for dest in old.keys_view() {
+        let src = old.get(dest) ?? continue
+        let outputs = b.previous.remove(src) ?? []
+        outputs.push(dest.clone())
+        b.previous.insert(src.clone(), move outputs)
+        if kind == AG {
+            let base = brain(src)
+            let absent = !is_dir(base)
+            if absent && !brains.contains(base) { brains.push(base.clone()) }
+            if (absent || under(src, missing.view_of())) && (std.sys.Fs.exists(dest) ?? false) {
+                let sig = b.signatures.get(dest) ?? ""
+                keep(mut b, dest, src, sig)
+            }
+        }
+    }
+    brains.sort()
+    for base in brains {
+        if !under(base, missing.view_of()) { log("${kind}: brain folder ${base} does not exist: its prior exports are kept, not pruned") }
+    }
+    let seen = Set.new<str>()
+    for src in files {
+        let _ = seen.insert(src.clone())
+        try { convert(src, c, cfg, index, mut b)? } catch {
+            std.sys.IoError { kind: reason, path } => {
+                if reason == std.sys.IoKind.NotFound && path == src { continue }
+                b.counts.errors += 1
+                let msg = if reason == std.sys.IoKind.Denied { "Permission denied" } else { "I/O error" }
+                log("${kind}: ${src}: ${msg}: ${path}")
+            }
+            _ => { b.counts.errors += 1; log("${kind}: ${src}: invalid input") }
+        }
+    }
+    let skip = Map.new<str, str>()
+    for src in b.skip.keys_view() {
+        if seen.contains(src) || under(src, missing.view_of()) || under(src, brains.view_of()) {
+            skip.insert(src.clone(), b.skip.get(src) ?? "0")
+        }
+    }
+    state.insert(kind.clone(), encode_object(skip))
+    save_kind(mut state, "owners", kind, mut b.owners, old, b.counts.errors)
+    save_kind(mut state, "signatures", kind, mut b.stamps, b.signatures, b.counts.errors)
+    if b.counts.errors == 0 && is_dir(dir) { b.counts.pruned = prune(dir, b.owners, cfg.dry)? }
+    b.counts
+}

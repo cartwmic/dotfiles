@@ -1,4 +1,4 @@
-"""Black-box tests for dot_local/bin/executable_qmd-export (runs the real script on fixture trees)."""
+"""Black-box tests for scripts/qmd-export (runs the real script on fixture trees)."""
 import fcntl
 import hashlib
 import importlib.machinery
@@ -25,7 +25,9 @@ import source_tree  # noqa: E402
 import t3_store  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
-SCRIPT = Path(os.environ.get("QMD_EXPORT_SCRIPT") or REPO / "dot_local/bin/executable_qmd-export")
+SCRIPT = Path(os.environ.get("QMD_EXPORT_SCRIPT") or REPO / "scripts/qmd-export")
+NATIVE = os.environ.get("QMD_EXPORT_BIN")
+COMMAND = [NATIVE] if NATIVE else [sys.executable, str(SCRIPT)]
 DAY = 86400
 
 
@@ -121,8 +123,8 @@ class Fx:
             argv += ["--antigravity-root", str(self.antigravity)]
         argv += list(args)
         env = dict(os.environ, QMD_EXPORT_T3_DB=str(self.t3db), QMD_CONFIG_DIR=str(self.qmd_cfg))
-        if real:
-            p = subprocess.run([sys.executable, str(SCRIPT), *argv], capture_output=True, text=True, timeout=120, env=env)
+        if real or NATIVE:
+            p = subprocess.run([*COMMAND, *argv], capture_output=True, text=True, timeout=120, env=env)
         else:
             p = inproc.run_script(SCRIPT, *argv, env=env)
         self.p = p
@@ -808,7 +810,7 @@ class ArgsTest(Base):
                    json.dumps({"record_id": "rr", "created_at": "2026-10-26T00:00:00Z", "summary": "s"}))
         # Without index.yml, fail closed: Pi/Claude/Codex/recaps run, Cursor/Antigravity stay skipped.
         env = dict(os.environ, HOME=str(home), QMD_CONFIG_DIR=str(home / ".config/qmd"), QMD_EXPORT_T3_DB=str(self.f.t3db))
-        p = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+        p = subprocess.run(COMMAND, env=env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue((home / ".local/share/qmd-corpus/sessions/2026-10-20/hs.md").exists())
         self.assertTrue((home / ".local/share/qmd-corpus/recaps/2026-10-26/rr.md").exists())
@@ -819,7 +821,7 @@ class ArgsTest(Base):
         # With personal index.yml declaring cursor-sessions and antigravity-sessions, defaults use $HOME paths.
         (home / ".config/qmd").mkdir(parents=True)
         (home / ".config/qmd/index.yml").write_text("collections:\n  cursor-sessions:\n  antigravity-sessions:\nmodels:\n")
-        p2 = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+        p2 = subprocess.run(COMMAND, env=env, capture_output=True, text=True)
         self.assertEqual(p2.returncode, 0, p2.stderr)
         self.assertIn("cursor-sessions: source %s/.cursor/projects does not exist" % home, p2.stderr)
         self.assertIn("antigravity-sessions: source", p2.stderr)
@@ -848,7 +850,7 @@ class ArgsTest(Base):
                     (home / ".config/qmd").mkdir(parents=True)
                     (home / ".config/qmd/index.yml").write_text("")
                 env = dict(os.environ, HOME=str(home), QMD_CONFIG_DIR=str(home / ".config/qmd"), QMD_EXPORT_T3_DB=str(self.f.t3db))
-                p = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+                p = subprocess.run(COMMAND, env=env, capture_output=True, text=True)
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertTrue((home / ".local/share/qmd-corpus/sessions/2026-10-20/ws.md").exists())
                 self.assertFalse((home / ".local/share/qmd-corpus/cursor-sessions").exists())
@@ -1178,7 +1180,7 @@ class T3Test(Base):
                           "messages": [("2026-12-12T10:00:00.000Z", "work turn 0 " + ("note " * 300), "user")]}])
             env = dict(os.environ, HOME=str(home), QMD_CONFIG_DIR=str(home / ".config/qmd"), QMD_EXPORT_T3_DB=str(t3db))
             # Even when --cursor-root / --antigravity-root are passed on a work index.yml, codex-sessions stays single-file and unmarked.
-            p = subprocess.run([sys.executable, str(SCRIPT), "--cursor-root", str(root / "c"), "--antigravity-root", str(root / "a")],
+            p = subprocess.run([*COMMAND, "--cursor-root", str(root / "c"), "--antigravity-root", str(root / "a")],
                                env=env, capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, p.stderr)
             out_dir = home / ".local/share/qmd-corpus/codex-sessions"
@@ -1288,7 +1290,7 @@ class RequestTest(unittest.TestCase):
         for profile in ("axon-work-computer", "personal"):
             index = renderer.render_template(REPO / "dot_config/qmd/index.yml.tmpl", profile, self.home)
             (config / "index.yml").write_text(index)
-            subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, check=True)
+            subprocess.run(COMMAND, env=env, capture_output=True, check=True)
             if profile == "axon-work-computer":
                 self.assertFalse(folder.exists())
                 self.assertFalse(fixture.state["requests"])
@@ -1307,11 +1309,11 @@ class RequestTest(unittest.TestCase):
             self.assertEqual(hits[0]["file"], "qmd://requests/one.md")
             self.assertIn(body.strip(), re.sub(r"(?m)^\d+: ", "", command("get", hits[0]["file"])))
             self.assertEqual(json.loads(command("search", "orion handbook", "--json")), [])
-        stale = subprocess.run([sys.executable, str(SCRIPT)], env=dict(env, QMD_EXPORT_T3_DB=str(self.home / "gone")),
+        stale = subprocess.run(COMMAND, env=dict(env, QMD_EXPORT_T3_DB=str(self.home / "gone")),
                                capture_output=True, text=True, check=True)
         self.assertIn("stale", stale.stderr)
         self.assertEqual((folder / "one.md").read_text(), body)
-        subprocess.run([sys.executable, str(SCRIPT), "--days", "1"], env=env, capture_output=True, check=True)
+        subprocess.run([*COMMAND, "--days", "1"], env=env, capture_output=True, check=True)
         self.assertFalse((folder / "one.md").exists())
 
     def test_matched_answer_board_and_pruning(self):
@@ -1628,7 +1630,7 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
         t3_db(t3db, t3_threads)
 
         env = dict(os.environ, HOME=str(home), QMD_CONFIG_DIR=str(home / ".config/qmd"), QMD_EXPORT_T3_DB=str(t3db))
-        p = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+        p = subprocess.run(COMMAND, env=env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         return home, idx_yml, skill_c_flags, owner_c_flags, env
 
@@ -1725,7 +1727,7 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
             wenv = dict(os.environ, HOME=str(whome), MISE_DATA_DIR=mise_dir, QMD_CONFIG_DIR=str(whome / ".config/qmd"),
                         QMD_EXPORT_T3_DB=str(root / "no-t3.sqlite"), INDEX_PATH=str(root / "work.sqlite"),
                         XDG_STATE_HOME=str(root / "wstate"))
-            subprocess.run([sys.executable, str(SCRIPT)], env=wenv, capture_output=True, text=True, check=True)
+            subprocess.run(COMMAND, env=wenv, capture_output=True, text=True, check=True)
             subprocess.run([qmd, "update"], env=wenv, capture_output=True, text=True, check=True)
             ws = subprocess.run([qmd, "search", "work zebra", *wflags, "-n", "5", "--format", "json"],
                                 env=wenv, capture_output=True, text=True, check=True)

@@ -1,0 +1,196 @@
+namespace corpus
+
+priv const REQUESTS: str = """
+    SELECT m.message_id, m.created_at, json_extract(m.payload_json,'$$.text'),
+    CASE WHEN r.status='completed' AND
+     (SELECT count(*) FROM orchestration_v2_projection_messages b
+      WHERE b.run_id=m.run_id AND b.thread_id=m.thread_id AND b.role='user')=1
+    THEN (SELECT json_extract(a.payload_json,'$$.text') FROM orchestration_v2_projection_messages a INDEXED BY orchestration_v2_projection_messages_run_idx
+          WHERE a.run_id=m.run_id AND a.thread_id=m.thread_id AND a.role='assistant'
+            AND a.streaming=0 AND a.created_at>=m.created_at
+          ORDER BY a.created_at DESC, a.message_id DESC LIMIT 1) END
+    FROM orchestration_v2_projection_messages m
+    LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=m.run_id AND r.thread_id=m.thread_id
+    WHERE m.thread_id=? AND m.role='user' AND m.streaming=0
+     AND json_extract(m.payload_json,'$$.createdBy')='user'
+     AND json_extract(m.payload_json,'$$.creationSource') IN ('web','mobile')
+     AND json_type(m.payload_json,'$$.notification') IS NULL
+     AND json_type(m.payload_json,'$$.delegatedCompletion') IS NULL
+    """
+
+priv fn valid_id(id: str, thread: bool) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if std.text.is_ascii_alnum(b) || b == 45 || b == 95 { continue }
+        if !thread || (b != 46 && b != 58) { return false }
+    }
+    true
+}
+
+priv fn main_thread(workflow: str) -> str {
+    let found = ""
+    for line in workflow.lines() {
+        let tail = std.text.strip_prefix(line, "const MAIN_THREAD_ID") ?? continue
+        let rhs = std.text.strip_prefix(tail.trim(), "=") ?? continue
+        let value = std.text.strip_prefix(rhs.trim(), "\"") ?? continue
+        let end = value.find("\"") ?? continue
+        let id = value[0..end]
+        if !valid_id(id, true) { continue }
+        if !found.is_empty() { return "" }
+        found = id.clone()
+    }
+    found
+}
+
+priv fn request_text(raw: str, reply: bool) -> str {
+    let s = std.text.splitn(raw, "<assistant_citations>", 2)[0].clone()
+    let out = ""
+    let at = 0u64
+    while at < s.len() {
+        let start = s.find_from("[", at) ?? break
+        out.push(s[at..start])
+        at = start + 1
+        let .Some(close) = s.find_from("]", at) else { out.push("["); break }
+        let label = s[at..close]
+        if close + 1 >= s.len() || s.byte(close+1) != 40 { out.push("["); continue }
+        let .Some(end) = s.find_from(")", close+2) else { out.push("["); break }
+        let url = s[(close+2)..end]
+        if reply && !url.is_empty() {
+            out.push(label)
+        } else if url.starts_with("t3-citation:") && !url.contains("\n") && !label.contains("\n") {
+            out.push(" ")
+            if url.find("?") is .Some(pos) {
+                for pair in url[(pos+1)..url.len()].split("&") {
+                    let kv = std.text.splitn(pair, "=", 2)
+                    if kv.len() != 2 { continue }
+                    let key = ""
+                    std.enc.push_percent_decode_form_lossy(mut key, kv[0])
+                    if key == "comment" {
+                        std.enc.push_percent_decode_form_lossy(mut out, kv[1])
+                        out.push(" ")
+                    }
+                }
+            }
+        } else { out.push("["); continue }
+        at = end + 1
+    }
+    out.push(s[at..s.len()])
+    norm(out)
+}
+
+priv fn command_output(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let result = common.run_command(program, args.view_of(), 0) ?? return .None
+    match result.status {
+        .Code { code } if code == 0 => .Some(result.stdout)
+        _ => .None
+    }
+}
+
+priv fn board(home: str, thread: str, today: str) -> Option<Map<str, Vec<str>>> needs { std.sys.Process } {
+    let .Some(text) = command_output("${home}/.local/bin/plane-item", ["list", "AGENT", "--snapshot"]) else { return .None }
+    let bytes = std.bytes.of_str(text)
+    let rows = std.json.Cursor.new(bytes.view_of())
+    let links = Map.new<str, Vec<str>>()
+    let pointer = "t3:${thread}/"
+    while true {
+        let .Some(row) = (rows.next_elem() ?? return .None) else { break }
+        let key = field(row, "key")
+        let state = row.str_or("state", "unknown") ?? "unknown"
+        let status = "${key} ${state} as of ${today} UTC"
+        for line in field(row, "text").lines() {
+            if !std.text.ascii_lower_str(line).starts_with("said:") { continue }
+            let at = 0u64
+            while at < line.len() {
+                let pos = line.find_from(pointer, at) ?? break
+                at = pos + pointer.len()
+                if pos > 0 && (std.text.is_ascii_alnum(line.byte(pos-1)) || (line.is_char_boundary(pos-1) && "._:/-".contains(line[(pos-1)..pos]))) { continue }
+                let start = at
+                while at < line.len() && (std.text.is_ascii_alnum(line.byte(at)) || line.byte(at) == 45 || line.byte(at) == 95) { at += 1 }
+                if at == start { continue }
+                let mid = line[start..at]
+                let values = links.remove(mid) ?? []
+                if !values.contains(status) { values.push(status.clone()) }
+                links.insert(mid.clone(), move values)
+            }
+        }
+    }
+    .Some(move links)
+}
+
+priv fn requests(cfg: Config, home: str, now: f64, available: bool) -> Counts needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } fails { std.sys.IoError } {
+    let dir = "${cfg.out}/requests"
+    if linked(dir) { log("refusing linked request directory"); return Counts { errors: 1 } }
+    if !cfg.dry {
+        if !is_dir(dir) && command_output("/bin/mkdir", ["-m", "700", dir.clone()]) is .None {
+            log("cannot create private request directory")
+            return Counts { errors: 1 }
+        }
+        if command_output("/bin/chmod", ["700", dir.clone()]) is .None {
+            log("cannot secure request directory")
+            return Counts { errors: 1 }
+        }
+    }
+    let thread = main_thread(std.sys.Fs.read_text("${home}/.t3/workflows/decision.ts") ?? "")
+    if !available || thread.is_empty() {
+        log("Main source unavailable, request collection skipped and previous results may be stale")
+        return Counts {}
+    }
+    let rows = try { sqlite.query(cfg.db, REQUESTS, thread, "", 1, 4)? } catch { _ => {
+        log("Main source unavailable (OperationalError), previous requests may be stale")
+        return Counts {}
+    } }
+    let today = prefix(common.format_utc_secs(now.to_i64()), 10)
+    let states: Option<Map<str, Vec<str>>> = if cfg.dry { .None } else { board(home, thread, today) }
+    let stale = states is .None
+    if stale && !cfg.dry {
+        let reason = if common.is_regular_file("${home}/.local/bin/plane-item") { "Failure" } else { "FileNotFoundError" }
+        log("board unavailable (${reason}), retaining prior dated states")
+    }
+    let links = states ?? Map.new<str, Vec<str>>()
+    let counts = Counts {}
+    let keepers = Set.new<str>()
+    let i = 0u64
+    while i < rows.len() {
+        let mid = rows[i]
+        let stamp = rows[i+1]
+        let words = request_text(rows[i+2], false)
+        let answer = request_text(rows[i+3], true)
+        i += 4
+        if millis(stamp).to_f64() < cfg.cutoff * 1000.0 { counts.skipped += 1; continue }
+        if words.is_empty() || !valid_id(mid, false) { continue }
+        let path = "${dir}/${mid}.md"
+        let old = if !linked(path) && common.is_regular_file(path) { std.sys.Fs.read_text(path)? } else { "" }
+        let reply = if answer.is_empty() { "Unavailable" } else { answer }
+        let items = links.get(mid) ?? []
+        items.sort()
+        let status = if items.is_empty() { "Unavailable" } else { std.text.join(items, ", ") }
+        if stale && !old.is_empty() {
+            let parts = old.trim().split("\n\nBoard · ")
+            if parts.len() > 1 && !parts[parts.len()-1].contains("\n") { status = parts[parts.len()-1].clone() }
+        }
+        let body = "# ${words}\n\nMain request · ${stamp}\n\nReply · ${reply}\n\nBoard · ${status}\n"
+        let _ = keepers.insert(path.clone())
+        if old == body { counts.unchanged += 1 }
+        else {
+            if !cfg.dry { write_atomic(path, body)? }
+            counts.written += 1
+        }
+    }
+    if is_dir(dir) {
+        for entry in std.sys.Fs.list(dir)? {
+            let path = "${dir}/${entry.name}"
+            if entry.name.ends_with(".md") && !keepers.contains(path) && entry.kind != std.sys.FileKind.Dir {
+                if !cfg.dry { std.sys.Fs.remove(path)? }
+                counts.pruned += 1
+            }
+        }
+    }
+    counts
+}
+
+test "request citations retain only comments and replies show link labels" {
+    assert request_text("ask [quote](t3-citation://v1/a?text=ignore&comment=a+b%21&comment=two)", false) == "ask a b! two"
+    assert request_text("[docs](https://example.org)<assistant_citations>hidden", true) == "docs"
+    assert !valid_id("../escape", false)
+}

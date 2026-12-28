@@ -1,0 +1,7 @@
+{{- if and (eq .profile "personal") (not (includeTemplate "container" . | fromJson).enabled) -}}
+#!/bin/sh
+set -eu
+exec "${BLOOD_EXEC:-$HOME/.local/bin/blood-exec}" qmd-export python3 -I "${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}/scripts/qmd-export" -- "$@"
+{{ else -}}
+{{ include "scripts/qmd-export" -}}
+{{ end -}}

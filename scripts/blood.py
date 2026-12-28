@@ -222,7 +222,8 @@ def expected_source_hashes(source_dir: Path, pkgs: list[Path] | None = None) -> 
 
 
 def has_fallback_wrapper(source_dir: Path, name: str) -> bool:
-    return (source_dir / f"dot_local/bin/executable_{name}").is_file()
+    launcher = source_dir / f"dot_local/bin/executable_{name}"
+    return launcher.is_file() or launcher.with_name(launcher.name + ".tmpl").is_file()
 
 
 def read_pin(pins_path: Path, tool: str, plat: str) -> tuple[str, str, str, str, str] | None:
