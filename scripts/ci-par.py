@@ -687,6 +687,7 @@ def format_task_timings(results, wall):
 
 def arg_parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--folder", action="store_true", help="split one whole folder over the available suite workers")
     ap.add_argument("--per-test", action="append", default=[], metavar="DIR")
     ap.add_argument("--split", nargs=2, action="append", default=[], metavar=("N", "DIR"))
     ap.add_argument("--shards", nargs=2, action="append", default=[], metavar=("N", "DIR"))
@@ -712,6 +713,8 @@ def main():
         return run_change_shard(int(argv[1][0]))
     ap = arg_parser()
     args = ap.parse_intermixed_args()   # test-changed puts suites after a flag too
+    if args.folder and (pool_shard or len(args.suites) != 1 or flagged_suites(args) or args.change_path or ":" in args.suites[0]):
+        ap.error("--folder takes one whole suite without other selections")
     if len(args.shards) > 1:
         ap.error(f"--shards takes one folder, not {len(args.shards)}: {' '.join(d for _, d in args.shards)}")
     flagged = flagged_suites(args)
@@ -858,6 +861,8 @@ def _run_pool(args, change):
                         if "#" in name:
                             write_full_idfile(name, job_ids)
             expanded += measured[spec]
+        elif args.folder:
+            split_suite(spec, SUITE_PROCESSES, range(1, SUITE_PROCESSES + 1))
         elif not change and spec in args.pooled_parts:
             split_suite(spec, *args.pooled_parts[spec])
         else:
@@ -1097,6 +1102,10 @@ def _run_pool(args, change):
         os.unlink(path)
     if full_idir:
         os.rmdir(full_idir)
+    if args.folder:
+        ran, skipped = next(iter(totals.values()), (0, 0))
+        print(f"Ran {ran} tests in {wall:.3f}s")
+        print(("FAILED" if failed else "OK") + f" (skipped={skipped})")
     if change:
         for spec in change_idfiles.values():
             os.unlink(spec)

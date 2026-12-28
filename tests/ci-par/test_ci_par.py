@@ -989,6 +989,33 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                     self.assertIn(f"  {d}: 2 ran, 0 skipped", out)
                 self.assertEqual(sum(f"ids run {d}:part-1-of-2:" in out for d in focused), extra, out)
 
+    def test_folder_keeps_workflow_groups_and_refuses_an_empty_listing(self):
+        rc, out = self._run_ci_par(["--folder", self.mod.SHARD_DIR], {"CI_PAR_JOBS": "2"})
+        self.assertEqual(rc, 0, out)
+        for part in range(1, self.mod.LAND_GROUPS + 1):
+            self.assertIn(f"test_land_workflow.py#Land/{part}:", out)
+        (self.root / "empty").mkdir()
+        rc, out = self._run_ci_par(["--folder", "empty"], {"CI_PAR_JOBS": "2"})
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("could not list tests", out)
+
+    def test_folder_divides_an_unlisted_suite_between_available_workers(self):
+        directory = "tests/ordinary"
+        self._write_suite(directory, "test_calls.py", """\
+            import os, unittest
+            class Calls(unittest.TestCase):
+                def record(self):
+                    with open(os.environ["MARKS"], "a") as f:
+                        print(self.id(), os.getpid(), file=f)
+                test_a = test_b = test_c = test_d = record
+        """)
+        rc, out = self._run_ci_par(["--folder", directory], {"CI_PAR_JOBS": "3"})
+        self.assertEqual(rc, 0, out)
+        rows = [line.split() for line in self.marks.read_text().splitlines()]
+        self.assertCountEqual([name for name, _ in rows], ["test_calls.Calls.test_" + c for c in "abcd"])
+        self.assertEqual(len({pid for _, pid in rows}), 3)
+        self.assertIn("4 ran, 0 skipped", out)
+
     def test_parallel_cases_import_private_state_in_each_worker(self):
         directory = "tests/distilling-requirements"
         self._write_suite(directory, "test_state.py", """\

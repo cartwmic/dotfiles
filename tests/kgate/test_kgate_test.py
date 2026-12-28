@@ -79,6 +79,20 @@ class Plan(unittest.TestCase):
         self.assertEqual(self.plan("tests/x"), (".", UNITTEST + " -s tests/x", False))
         self.assertTrue(self.settings, "a repository of ours needs no settings file (without that rule: test_any_repository.WayBack)")
 
+    def test_folder_discovery_uses_the_checkout_runner_only_for_whole_folders(self):
+        folder = "tests/t3-workflows"
+        write(self.repo, {folder + "/test_y.py": UNIT})
+        scripts = ["scripts/ci-par.py", "scripts/ci-par-suites.py"]
+        for script in scripts:
+            write(self.repo, {script: (Path(__file__).resolve().parents[2] / script).read_text()})
+        _, cmd, *_ = K.test_plan([folder])
+        expected = ["python3", scripts[0], "--folder", folder]
+        for args in (cmd, [*cmd, "-v"], cmd[:4] + ["./" + folder + "/"]):
+            self.assertEqual(K.folder_command(args, str(self.repo), scripts), expected)
+        for args in (cmd + ["-k", "abc"], cmd + ["-p", "test_y.py"], ["sh", "-c", " ".join(cmd)]):
+            self.assertEqual(K.folder_command(args, str(self.repo), scripts), args)
+        self.assertEqual(K.folder_command(cmd, str(self.repo), []), cmd)
+
     def test_a_path_is_read_from_the_folder_it_was_typed_in(self):
         write(self.repo, {"tests/x/test_y.py": UNIT})
         os.chdir(self.repo / "tests" / "x")
@@ -349,6 +363,16 @@ class Command(unittest.TestCase):
         self.assertEqual(self.last(err), "ran on the cluster, exit 1, 1 skipped")
         self.assertEqual([(r["exit"], r["skipped"], r["node"]) for r in self.records()], [(1, 1, "fake-node")])
         self.assertEqual(self.here(), [])
+
+    def test_parallel_folder_reports_the_failure_and_total_skips(self):
+        for script in ("scripts/ci-par.py", "scripts/ci-par-suites.py"):
+            write(self.repo, {script: (Path(__file__).resolve().parents[2] / script).read_text()})
+        code, out, err = self.ask("tests/x y")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("ci-par:", out)
+        self.assertIn("FAIL: test_c", out)
+        self.assertIn("3 ran, 1 skipped", out)
+        self.assertEqual(self.last(err), "ran on the cluster, exit 1, 1 skipped")
 
     def test_a_test_not_done_in_time_stops_here_and_the_cluster_answers(self):
         """A named test that is not done after a minute stops here, runs on the cluster, and shows the cluster's result, never a pass from the stopped run."""
