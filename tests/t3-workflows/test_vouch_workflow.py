@@ -1,4 +1,4 @@
-"""Run the workflow and installed-form CLI against real files. Only the reviewers' replies are scripted."""
+"""Run the workflow and installed-form CLI against real files. Reviewers' replies and allowance choices are scripted."""
 import unittest
 
 from harness_lib import run_harness
@@ -24,6 +24,11 @@ const pass = (...findings) => ({ file_sha256: digest(), unread: [], findings });
 script.reply = () => pass();
 const NAMES = ['opus', 'neon', 'astra'];
 process.env.SEAT_MODELS_PATH = seatFile(m => m);
+const meter = path.join(scratchHome, '.local/share/steward-checks/allowance-check.ts');
+fs.mkdirSync(path.dirname(meter), {recursive:true});
+const select = choice => fs.writeFileSync(meter, `if (process.argv[2] !== '--review' || !process.argv[3]) process.exit(1);
+console.log(JSON.stringify(${JSON.stringify(choice)}));`);
+select({accounts:['codex','antigravity','claudeAgent']});
 const risk = {kind: 'hidden-risk', section: '3', detail: 'Existing parallelism omitted', misleads: 'Would buy runners that are not needed'};
 const falseClaim = {kind: 'false-claim', section: '3', detail: 'Headline contradicts the 5.3x gap', misleads: 'Thinks CI is as fast'};
 const clumsy = {kind: 'note', section: '3', detail: 'Clumsy sentence'};
@@ -47,6 +52,40 @@ for (const missing of [{sources:undefined}, {sources:[]}, {sources:[' ']}, {sour
   const r = await submit(missing);
   same([r.calls.length,r.result.passed,r.result.outcome], [0,false,'check-failed'], 'missing submission inputs');
 }
+""")
+
+    def test_page_uses_the_funded_pair_and_requires_both(self):
+        self.replay(r"""
+select({accounts:['codex','antigravity']});
+const pair = await submit();
+same(pair.calls.map(c => c.name), ['review-neon','review-astra'], 'funded pair with writer family');
+same([pair.result.passed,verify().sign_off], [true,true], 'both readers signed');
+fs.appendFileSync(file, 'Edited.\n');
+script.fails = name => name.includes('neon') ? 'the agent could not be started: no such model' : null;
+const missed = await submit();
+same([missed.result.passed,verify().sign_off], [false,false], 'one finished reader cannot sign');
+script.fails = () => null;
+select({accounts:['codex','claudeAgent']});
+const replacement = await submit();
+same(replacement.calls.map(c => c.name), ['review-opus','review-astra'], 'Claude fills in');
+same(replacement.result.passed,true,'replacement read');
+""")
+
+    def test_no_pair_stops_before_review(self):
+        self.replay(r"""
+const signed = await submit();
+same([signed.result.passed, verify().sign_off], [true, true], 'signed first');
+const extra = path.join(tmpRoot, 'extra.md');
+fs.writeFileSync(extra, 'Extra evidence.\n');
+for (const choice of [{accounts:['codex']}, {accounts:['codex','codex']}, {reason:'Wait for weekly allowance readings'}]) {
+  select(choice);
+  const r = await submit({sources: [source, extra], instructions: 'Check extra evidence'});
+  same([r.calls.length, r.result.passed, verify().sign_off], [0, false, false], 'no pair clears prior sign-off');
+  if (choice.reason && !r.result.summary.includes(choice.reason)) fail(r.result.summary);
+}
+fs.writeFileSync(meter, 'process.exit(1);\n');
+const broken = await submit({sources: [source, extra]});
+same([broken.calls.length, broken.result.passed, verify().sign_off], [0, false, false], 'meter error clears prior sign-off');
 """)
 
     def test_every_configured_reviewer_reads_whoever_wrote_the_page(self):
@@ -183,7 +222,7 @@ same([verify().sign_off,(await submit()).calls.length], [false,0], 'the finding 
 
     def test_reviewer_names_cannot_clash_with_a_retry(self):
         self.replay(r"""
-process.env.SEAT_MODELS_PATH = seatFile(m => ['neon-retry', 'retry-neon'].forEach(name => m.reviewers.push({...m.reviewers[1], name})));
+process.env.SEAT_MODELS_PATH = seatFile(m => { m.reviewers[0].name = 'neon-retry'; m.reviewers[2].name = 'retry-neon'; });
 script.fails = name => name.startsWith('review-') ? "the agent's turn was stopped: timeout" : null;
 const {calls, result} = await submit();
 same([new Set(calls.map(c => c.name)).size,result.passed], [2 * logged().reviewers,true], 'every try has its own name');

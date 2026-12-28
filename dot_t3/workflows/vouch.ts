@@ -1,10 +1,10 @@
 // Personal only. The CLI owns the submitted bytes, evidence hashes, coverage and sign-off.
-// Each submission gets one mechanical check, then one read-only review from every configured reviewer.
+// Each submission gets one mechanical check, then one read-only review from each selected family.
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { harnessOfInstance, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import { harnessOfInstance, loadSeatModels, modelOf, selectedReviewers } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -125,12 +125,41 @@ workflow("vouch", {
     }
     const sources = [...p.sources, ...(p.contextPaths ?? "").split("\n").map((s) => s.trim().replace(/^[-*]\s+/, "")).filter(Boolean)];
     try {
-      const { reviewers } = loadSeatModels();
+      const configured = loadSeatModels().reviewers;
+      const meter = path.join(os.homedir(), ".local/share/steward-checks/allowance-check.ts");
+      const selection = yield* Effect.promise(() => runCommand("node", ["--experimental-strip-types", meter, "--review", run.id],
+        { timeout: 120_000, cwd: os.homedir() }));
+      let selectionError = "";
+      let reviewers = configured;
+      if (selection.code !== 0 || !selection.stdout.trim().startsWith("{")) {
+        selectionError = "Cannot read reviewer allowances";
+      } else {
+        const choice = JSON.parse(selection.stdout);
+        if (!choice.accounts) {
+          selectionError = choice.reason ?? "Wait for reviewer allowances";
+        } else {
+          try {
+            reviewers = selectedReviewers(configured, choice.accounts);
+          } catch (e) {
+            selectionError = String(e);
+          }
+        }
+      }
       const args = ["check", file, "--json", "--by", p.writer,
         "--scope", JSON.stringify([p.project, p.bar, p.scope, p.instructions])];
       if (p.projectPath) args.push("--root", path.resolve(p.projectPath));
       args.push("--sources", ...sources);
-      const result = yield* Effect.promise(() => runCommand(bin, args, { timeout: 60_000 }));
+      const result = yield* Effect.promise(async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vouch-"));
+        try {
+          const seats = path.join(dir, "seats.json");
+          fs.writeFileSync(seats, JSON.stringify({ reviewers }));
+          return await runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seats } });
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      });
+      if (selectionError) return failed(selectionError);
       if (!result.stdout.trim()) return failed(result.stderr.trim() || "Missing check receipt");
       const receipt: Receipt = JSON.parse(result.stdout);
       if (result.code === 1 && receipt.errors.length) return { started, receipt: result.stdout, seats: "", error: "" };
