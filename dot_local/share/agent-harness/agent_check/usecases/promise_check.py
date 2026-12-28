@@ -63,11 +63,16 @@ def _format_backings(
     return out
 
 
+BOARD_UNVERIFIED = "not verified, board slow"
+
+
 def board_choice_hash(key: str, evidence: TurnEvidencePort) -> str:
     ref = NamedReference("plane", key)
     if extract_named_references(key) != (ref,):
         raise ValueError("Choose a record number or an open board key.")
     result = evidence.lookup_open_references([ref])
+    if result.had_error:
+        return BOARD_UNVERIFIED
     if not result.open_refs:
         raise ValueError("Cannot verify this open board item. Check the key and try again.")
     return record_keys(_format_backings([], result.open_refs))[0]
@@ -170,6 +175,15 @@ def run_empty_promise_check(
     records = _format_backings(creations, lookup.open_refs)
     sizes = (len(creations), len(named), len(lookup.open_refs), 0)
     if pending:
+        if pending.selected_key and (
+            pending.selected_key in lookup.unavailable_keys
+            or (selected == BOARD_UNVERIFIED and any(
+                ref.kind == "plane" and ref.ref == pending.selected_key for ref in lookup.open_refs
+            ))
+        ):
+            state.clear_pending_promise(session_key)
+            record("counted", detail=backing_detail(BOARD_UNVERIFIED, *sizes))
+            return CheckOutcome(0, spec.name, spec.playbook_id, "counted", "")
         fresh = diff_new_creations(pending.pre_refusal_keys, creations)
         confirmed = selected in record_keys(records)
         if scrubbed_reply.strip() and (fresh or confirmed):
@@ -192,6 +206,7 @@ def run_empty_promise_check(
     state.set_pending_promise(PendingPromise(
         session=session_key, reply=context[:MAX_PROMPT_REPLY_CHARS],
         pre_refusal_keys=creation_keys(creations), request_id=action_id, choices=record_keys(records),
+        board_keys={record_keys(_format_backings([], [r]))[0]: r.ref for r in lookup.open_refs if r.kind == "plane"},
         retries=int(bool(pending)), created_epoch=now_epoch(),
     ))
     outcome = "dodged-retry" if pending else "refused"

@@ -675,15 +675,15 @@ class LiveTurnEvidenceAdapter:
             data = json.loads(proc.stdout)
         except ValueError:
             return None, f"plane lookup returned invalid JSON for {key}"
-        if not isinstance(data, dict):
-            return None, None
+        if not isinstance(data, dict) or data.get("key", key) != key:
+            return None, f"plane lookup returned invalid item for {key}"
         grp = str(data.get("group") or "").lower()
         st = str(data.get("state") or "").lower()
         if grp in CLOSED_PLANE_GROUPS or st in CLOSED_PLANE_STATES:
             return None, None
         title = str(data.get("title") or "").strip()
-        if not title:
-            return None, None
+        if not title or not (grp or st):
+            return None, f"plane lookup returned incomplete item for {key}"
         comments = [c for c in data.get("comments") or () if isinstance(c, dict) and isinstance(c.get("text"), str)]
         status = next((line.strip() for c in reversed(comments) for line in c["text"].splitlines()
                        if line.strip() and not line.startswith("Given to:")), "")
@@ -757,6 +757,7 @@ class LiveTurnEvidenceAdapter:
     def lookup_open_references(self, refs: Sequence[NamedReference]) -> LookupResult:
         out: List[OpenReference] = []
         errors: List[str] = []
+        unavailable_keys = []
         candidate_repos = list(self._turn_repos)
         for r in refs:
             if r.kind == "pr" and "/" in r.ref and "#" in r.ref:
@@ -766,12 +767,16 @@ class LiveTurnEvidenceAdapter:
         for ref in refs:
             timeout = self._lookup_timeout()
             if timeout is None:
+                if ref.kind == "plane":
+                    unavailable_keys.append(ref.ref)
                 errors.append(f"lookup deadline exhausted before {ref.ref}")
                 break
             found: Optional[OpenReference] = None
             err: Optional[str] = None
             if ref.kind == "plane":
                 found, err = self._lookup_plane(ref.ref, timeout)
+                if err:
+                    unavailable_keys.append(ref.ref)
             elif ref.kind == "pr":
                 found, err = self._lookup_pr(ref.ref, timeout, candidate_repos)
             elif ref.kind == "card":
@@ -780,4 +785,5 @@ class LiveTurnEvidenceAdapter:
                 out.append(found)
             if err:
                 errors.append(err)
-        return LookupResult(open_refs=tuple(out), had_error=bool(errors), error_detail="; ".join(errors[:2]))
+        return LookupResult(open_refs=tuple(out), had_error=bool(errors), error_detail="; ".join(errors[:2]),
+                            unavailable_keys=tuple(unavailable_keys))

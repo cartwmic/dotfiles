@@ -251,6 +251,7 @@ class FileStateAdapter:
             choices=tuple(raw.get("choices") or ()),
             selected=raw.get("selected", ""),
             selected_key=raw.get("selected_key", ""),
+            board_keys=raw.get("board_keys", {}),
         )
 
     def set_pending_promise(self, pending: PendingPromise) -> None:
@@ -272,6 +273,7 @@ class FileStateAdapter:
                 "choices": pending.choices,
                 "selected": pending.selected,
                 "selected_key": pending.selected_key,
+                "board_keys": pending.board_keys,
             },
             mode=0o600,
         )
@@ -287,7 +289,8 @@ class FileStateAdapter:
             if board_hash:
                 self.set_pending_promise(replace(pending, selected=board_hash, selected_key=choice))
             elif choice.isdecimal() and pending.accepts(request, int(choice)):
-                self.set_pending_promise(replace(pending, selected=pending.choices[int(choice) - 1], selected_key=""))
+                selected = pending.choices[int(choice) - 1]
+                self.set_pending_promise(replace(pending, selected=selected, selected_key=pending.board_keys.get(selected, "")))
             else:
                 break
             return pending.session

@@ -1085,6 +1085,42 @@ for line in sys.stdin:
         self.assertNotIn("empty-promise", still_refuses.stderr)
         self.assertEqual(self._log_rows()[-1]["outcome"], "skipped-off")
 
+    def test_private_board_choice_counts_outages_but_rejects_missing_or_closed(self):
+        outage = {"PLANE_STUB_FAIL": "1"}
+        for session, choice, selecting, retrying in [
+            ("offline", "PROJ-101", outage, outage),
+            ("recovered", "PROJ-101", outage, {}),
+            ("lost", "PROJ-101", {}, outage),
+            ("number", "1", {}, outage),
+        ]:
+            with self.subTest(session=session):
+                payload = {"session_id": session, "last_assistant_message": "From now on check every reply. PROJ-101."}
+                first = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
+                request = first.stderr.split("agent-check confirm ")[1].split()[0]
+                for invalid in ("PROJ-103", "PROJ-404", "not-a-key"):
+                    self.assertEqual(self._run_cli("confirm", request, invalid).returncode, 2)
+                saved = self._run_cli("confirm", request, choice, env_extra=selecting)
+                self.assertEqual(saved.returncode, 0, saved.stderr)
+                payload["stop_hook_active"] = True
+                result = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra=retrying)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self._log_rows()[-1]["outcome"], "counted")
+                self.assertIn("not verified, board slow", self._log_rows()[-1]["detail"])
+                self.assertEqual(self._run_cli("confirm", request, choice).returncode, 2)
+
+    def test_closed_board_item_after_outage_cannot_pass_on_another_lookup_error(self):
+        payload = {"session_id": "closed", "last_assistant_message": "From now on check replies."}
+        first = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
+        request = first.stderr.split("agent-check confirm ")[1].split()[0]
+        saved = self._run_cli("confirm", request, "PROJ-103", env_extra={"PLANE_STUB_FAIL": "1"})
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        payload.update(stop_hook_active=True, last_assistant_message="See PROJ-101.")
+        self._write_script("plane-stub", """#!/bin/sh
+[ "$2" = PROJ-103 ] || exit 1
+echo '{"group":"completed","title":"Closed"}'
+""")
+        self.assertEqual(self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload).returncode, 2)
+
     def test_writer_resolves_restart_schedule_and_next_experiment_on_first_retry(self):
         for session, reply, choice in [
             ("restart", "When capacity returns I restart the queued tests first, then tagging.", "PROJ-101"),
