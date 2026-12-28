@@ -776,7 +776,29 @@ def flagged_suites(args):
     return [*args.per_test, *(spec for _, spec in args.split), *(d for _, d in args.shards)]
 
 
+def nightly_snapshot(folder):
+    """The worker pools buffer their results until everyone finishes. Before the
+    pod deadline, save just the unfinished names from their live verbose logs."""
+    for pattern in ("ci-par-suites-*/*", "ci-par-fork-*/*"):
+        for path in glob.glob(os.path.join(glob.escape(folder), pattern)):
+            try:
+                with open(path, "rb") as log:
+                    log.seek(max(0, os.fstat(log.fileno()).st_size - 8192))
+                    tail = log.read().decode(errors="replace")
+            except OSError:
+                continue  # the worker finished and its parent consumed the result
+            case = re.search(r"^(\w+) \(((?:\w+\.)+\1)\)(?:\n[^\n]*)? \.\.\. \Z", tail, re.M)
+            if case:
+                print(f"nightly pending: {case[2]}", flush=True)
+
+
 def main():
+    deadline = os.environ.pop("CI_NIGHTLY_DEADLINE", "")
+    if deadline:
+        # Allow for the client's five-second cleanup margin and log transport.
+        snapshot = threading.Timer(max(0, int(deadline) - time.time() - 15), nightly_snapshot, (tempfile.gettempdir(),))
+        snapshot.daemon = True
+        snapshot.start()
     # Taken before any child starts, so no child (or nested ci-par run) inherits a shard name. Unsharded runs set none, so they pop nothing.
     pool_shard = os.environ.pop("CI_POOL_SHARD", "")
     if any(a.startswith("--change-shard") for a in sys.argv[1:]):   # the two-pod change check: exactly one of two argument lists, and no shard environment

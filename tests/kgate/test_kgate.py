@@ -7664,5 +7664,47 @@ class GithubReceiptTree(unittest.TestCase):
         self.assertEqual(len(self.gh_calls(dirty=False)), 1)
 
 
+
+class IdleTest(unittest.TestCase):
+    def room(self, fan="20", backup="inactive", pods=(), pid=None):
+        cluster = mock.Mock()
+        def read(args, timeout):
+            payload = ({"items": list(pods)} if args[1] == "pods" else
+                       {"data": {"result": [] if fan is None else [{"value": [0, fan]}]}})
+            return subprocess.CompletedProcess(args, 0, json.dumps(payload))
+        cluster.run.side_effect = read
+        with mock.patch.object(K, "active_entries", return_value=[{"pid": pid, "id": "kgate-123-45"}] if pid == 45 else []), mock.patch.object(
+                K.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, backup)):
+            return K.idle_room(cluster, "host", pid)
+
+    def test_only_a_fresh_manual_setting_and_no_other_job_allow_the_slot(self):
+        self.assertIsNone(self.room("40"))
+        for value in (None, "41", "0", "NaN"):
+            self.assertTrue(self.room(value))
+        self.assertTrue(self.room(backup="activating"))
+        pod = {"metadata": {"name": "kgate-123-45"}, "status": {"phase": "Pending"}}
+        self.assertIsNone(self.room(pods=[pod], pid=45))
+        self.assertTrue(self.room(pods=[pod], pid=46))
+
+    def test_a_failure_during_the_probe_is_not_a_skip(self):
+        with mock.patch.object(K, "Cluster"), mock.patch.object(K, "idle_room", side_effect=[None, "busy"]), \
+             mock.patch.object(K.subprocess, "Popen") as start:
+            child = start.return_value
+            child.poll.return_value = 75
+            child.returncode = 75
+            child.wait.side_effect = subprocess.TimeoutExpired("job", 3)
+            self.assertEqual(K.idle_run("node", "host", time.time() + 60, None), 1)
+            child.terminate.assert_not_called()
+
+    def test_a_regular_test_takes_the_place_of_an_idle_run(self):
+        with mock.patch.object(K, "Cluster"), mock.patch.object(K, "idle_room", side_effect=[None, "busy"]), \
+             mock.patch.object(K.subprocess, "Popen") as start:
+            child = start.return_value
+            child.poll.return_value = None
+            child.wait.side_effect = [subprocess.TimeoutExpired("job", 3), 143]
+            self.assertEqual(K.idle_run("node", "host", time.time() + 60, None), 75)
+            child.terminate.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

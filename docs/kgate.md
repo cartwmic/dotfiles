@@ -708,3 +708,36 @@ The `kgate` binary lands on both desktop profiles. The homelab host file (`~/.co
 ## Gates in this repo
 
 `kgate.toml` is the profile of the dotfiles heavy suites (`tests/heavy-gate`, `tests/workstream-rank`); the command is in `AGENTS.md`. Parity at 141c0d04 on the Mac and on agent-1: 115 + 35 tests, OK on both (tests only: Mac 550.7 s, kgate 466.6 s; 2 tests skip on kgate because the image has no chezmoi, CI runs them). At 26726636 the counts are 138 + 35 on agent-1 and on the G14 (2 skip on both), OK on both (agent-1 495.9 s, G14 477.7 s for heavy-gate). The first runs on the G14 failed on process-table and clock tests while its clock stepped (before homelab#101); the G14 is back in the pool since 2026-11-06 with the same counts.
+
+## Overnight Linux checks
+
+On the personal Linux desktop, `nightly-full-check.timer` tries at 00:15,
+00:25 and 00:35 Pacific. A missed slot stays missed. A run still in progress
+occupies the next slot. Each run makes a clean local copy of the installed
+main branch and checks its commit against the local origin/main history.
+It never downloads a pull request. A previous hosted pass cannot answer
+whether this repeat hangs.
+
+The runner skips a slot while the backup is active or another test is running
+or waiting. It checks again during the run and stops its own worker if a
+regular job arrives. The worker uses Linux idle scheduling and keeps its
+working files in memory. The fan controller must be in manual mode with a
+fresh reading and a target between 1 and 40 percent. This is the controller's
+command, not a measurement of fan speed. The check never changes the fans.
+The worker has a separate deadline before 00:50 in case the desktop goes away.
+
+Read `journalctl --user -u nightly-full-check.service` for starts and skips.
+Private logs in `~/.local/state/nightly-full-check/` are kept for about two
+weeks. Failures add a board entry per test and later occurrences add comments.
+If no test name reached the log, the entry identifies the suite or the Linux
+check. A test still running near the deadline is a lead to investigate.
+No agent starts. If the board is unavailable, the service fails and the log
+remains available for replay with `plane-item nightly AGENT --log FILE --revision COMMIT`.
+
+The first scheduled attempt records the date fourteen days later in `until`.
+On that date the timer disables itself unless a person has confirmed an
+intermittent failure caught before it delayed a change. Record the evidence
+on its board item and write `early catch: AGENT-N` with the actual item number
+to `confirmed` in the same directory. A failure alone never extends the schedule.
+
+Stop future attempts with `systemctl --user disable --now nightly-full-check.timer`.

@@ -57,6 +57,18 @@ class CiParTest(unittest.TestCase):
         r = subprocess.run([sys.executable, str(RUNNER), *args], cwd=self.root, capture_output=True, text=True, timeout=120)
         return r.returncode, r.stdout
 
+    def test_nightly_only_names_tests_still_without_a_result(self):
+        from contextlib import redirect_stdout
+        for prefix in ("ci-par-suites-", "ci-par-fork-"):
+            folder = self.root / (prefix + "123")
+            folder.mkdir()
+            (folder / "0").write_text("test_done (test_a.T.test_done) ... ok\ntest_busy (test_a.T.test_busy) ... ")
+            (folder / "1").write_text("test_done (test_b.T.test_done) ... ok\n")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            load_runner().nightly_snapshot(str(self.root))
+        self.assertEqual(output.getvalue().splitlines(), ["nightly pending: test_a.T.test_busy"] * 2)
+
     def test_unlock_runs_after_the_pool_once_and_still_fails_the_check(self):
         unlock = "tests/omarchy-remote-unlock"
         (self.root / unlock).mkdir(parents=True)

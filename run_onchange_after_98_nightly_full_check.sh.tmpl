@@ -1,0 +1,21 @@
+{{- if and (eq .profile "personal") (eq .chezmoi.os "linux") -}}
+{{- $row := index (include "dot_config/private_agent-harness/schedule-approvals.yaml" | fromYaml).schedules "nightly-full-check" -}}
+#!/bin/sh
+# Run on changes only. A manual stop or the end of the fortnight must survive ordinary applies.
+# {{ include "dot_config/systemd/user/nightly-full-check.timer" | sha256sum }}
+# {{ include "dot_config/systemd/user/nightly-full-check.service.tmpl" | sha256sum }}
+set -eu
+systemctl --user show-environment >/dev/null 2>&1 || exit 0
+systemctl --user daemon-reload
+{{ if and $row.enabled (has .chezmoi.hostname $row.hosts) -}}
+test -x "$HOME/.local/share/blood/bin/nightly-full-check"
+state="$HOME/.local/state/nightly-full-check"
+mkdir -p "$state"
+if [ ! -e "$state/installed" ]; then
+    systemctl --user enable --now nightly-full-check.timer
+    touch "$state/installed"
+fi
+{{ else -}}
+systemctl --user disable --now nightly-full-check.timer
+{{ end -}}
+{{ end -}}

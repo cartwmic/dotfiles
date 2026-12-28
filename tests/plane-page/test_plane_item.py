@@ -203,6 +203,25 @@ class PlaneItemTests(unittest.TestCase):
     def rows(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
+    def test_nightly_timeout_without_a_summary_names_the_unfinished_test(self):
+        parse = runpy.run_path(str(SCRIPT))["nightly_failures"]
+        lines = ["nightly pending: test_a.T.test_busy\n", "kgate: interrupted (SIGTERM)\n"]
+        self.assertEqual(list(parse(lines)), ["test_a.T.test_busy"])
+        self.assertEqual(list(parse(lines + ["FAIL tests/b (exit 1, 4s)", "FAIL: test_bad (test_b.T.test_bad)"])),
+                         ["test_b.T.test_bad"])
+
+    def test_nightly_failure_repeats_on_the_same_item(self):
+        log = Path(self.tmp.name) / "run.log"
+        log.write_text("FAIL tests/workflows (exit 1, 20s)\nERROR: test_stop (test_land.Land.test_stop)\n"
+                       "subprocess.TimeoutExpired: Command 'land: waiting for full-ci' timed out after 300 seconds\n")
+        for revision in ("a", "b"):
+            result = self.run_script("nightly", "WORK", "--log", str(log), "--revision", revision * 40)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.state["items"]), 6)
+        self.assertIn("test_land.Land.test_stop", self.state["items"][-1]["name"])
+        self.assertIn("waiting for full-ci", self.state["items"][-1]["description_html"])
+        self.assertIn("b" * 40, self.state["comments"]["item-6"][0]["comment_html"])
+
     def test_one_direct_read_and_legacy_fallback(self):
         self.assertEqual(self.run_script("exists", "work-5").returncode, 0)
         self.assertEqual(self.state["requests"], [("GET", "/api/v1/workspaces/personal/work-items/WORK-5/")])

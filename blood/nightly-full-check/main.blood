@@ -1,0 +1,86 @@
+namespace nightly
+
+priv struct Problem { pub what: str }
+
+priv fn checked(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let out = common.run_command(program, args, 60_000_000_000) ?? fail Problem { what: "cannot run $program" }
+    match out.status {
+        .Code { code } if code == 0 && !out.timed_out => out.stdout.trim(),
+        _ => fail Problem { what: "$program failed: ${out.stderr.trim()}" }
+    }
+}
+
+priv fn slot(clock: str) -> bool {
+    clock == "00:15" || clock == "00:25" || clock == "00:35"
+}
+
+priv fn expired(today: str, until: str, confirmed: bool) -> bool {
+    !confirmed && today >= until
+}
+
+priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError, std.Malformed } {
+    let home = std.os.env("HOME") ?? fail Problem { what: "HOME missing" }
+    let state = "$home/.local/state/nightly-full-check"
+    std.sys.Fs.make_dir_all(state)?
+    let now = checked("date", ["+%F %H:%M"])?.split(" ")
+    if now.len() != 2 || !slot(now[1]) { return 0 }
+    let last = "$state/until"
+    if !std.sys.Fs.exists(last)? {
+        let end = checked("date", ["-d", "${now[0]} +14 days", "+%F"])?
+        std.sys.Fs.write_atomic(last, std.bytes.of_str(end).view_of())?
+    }
+    let until = std.sys.Fs.read_text(last)?.trim()
+    let evidence = "$state/confirmed"
+    let confirmed = std.sys.Fs.exists(evidence)? && std.sys.Fs.read_text(evidence)?.trim().starts_with("early catch: AGENT-")
+    if expired(now[0], until, confirmed) {
+        let _ = checked("systemctl", ["--user", "disable", "--now", "nightly-full-check.timer"])?
+        return 0
+    }
+    let _ = checked("find", [state.clone(), "-maxdepth", "1", "-type", "f", "-name", "????-??-??-??:??.log", "-mtime", "+14", "-delete"])?
+    let deadline = checked("date", ["-d", "${now[0]} 00:50", "+%s"])?
+    let origin = checked("git", ["config", "--get-all", "remote.origin.url"])?
+    if origin != "https://github.com/cartwmic/dotfiles.git" { fail Problem { what: "unexpected source repository" } }
+    let head = checked("git", ["rev-parse", "--verify", "refs/heads/main^{commit}"])?
+    let _ = checked("git", ["merge-base", "--is-ancestor", head.clone(), "refs/remotes/origin/main"])?
+    let root = checked("mktemp", ["-d", "$state/run.XXXXXXXX"])?
+    defer { let _ = checked("rm", ["-rf", "--", root]) ?? "" }
+    let _ = checked("git", ["clone", "--quiet", "--no-hardlinks", "--single-branch", "--branch", "main", ".", root.clone()])?
+    if checked("git", ["-C", root.clone(), "rev-parse", "HEAD"])? != head { fail Problem { what: "main changed during checkout" } }
+    let _ = checked("git", ["-C", root.clone(), "remote", "set-url", "origin", origin])?
+    if checked("date", ["+%H:%M"])? != now[1] { return 0 }
+    std.sys.Stdio.eprintln("nightly Linux ${now[0]} ${now[1]} $head")
+    let log = "$state/${now[0]}-${now[1]}.log"
+    let out = common.run_command("env", ["-C", root.clone(), "kgate", "idle", "ubuntu-server-k8s-r730xd-1", "pve2", deadline, log.clone()], 2_200_000_000_000)?
+    std.sys.Stdio.eprintln(out.stderr)
+    match out.status {
+        .Code { code } if code == 0 && !out.timed_out => 0,
+        .Code { code } if code == 75 && !out.timed_out => 0,
+        _ => {
+            let result = checked("plane-item", ["nightly", "AGENT", "--log", log, "--revision", head])?
+            std.sys.Stdio.eprintln(result)
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if std.os.args().contains("--help") {
+        try { std.sys.Stdio.write_out("nightly-full-check: check main in a free overnight slot and record failures\n")? } catch { _ => { std.sys.Stdio.eprintln("cannot write help"); return 1 } }
+        return 0
+    }
+    try { schedule()? } catch {
+        Problem { what } => { std.sys.Stdio.eprintln(what); 1 }
+        _ => { std.sys.Stdio.eprintln("nightly-full-check: cannot read or write run state"); 1 }
+    }
+}
+
+test "only the three approved minutes" {
+    assert slot("00:15") && slot("00:25") && slot("00:35")
+    assert !slot("00:50") && !slot("00:16") && !slot("12:15")
+}
+
+test "fourteen nights unless an early catch was confirmed" {
+    assert !expired("2027-01-11", "2027-01-12", false)
+    assert expired("2027-01-12", "2027-01-12", false)
+    assert !expired("2027-01-12", "2027-01-12", true)
+}
