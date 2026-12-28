@@ -196,7 +196,7 @@
     },
     {
       "name": "workout-partner",
-      "host": "omarchy",
+      "host": "agent-host",
       "brain": "thread:workout-partner",
       "seat": "lead",
       "owner_repo": "cartwmic/workout-partner",
@@ -205,10 +205,10 @@
           "trigger": "t3-thread:workout-partner",
           "schedule": "event: T3 messages",
           "approval_row": "none",
-          "note": "event-driven plain T3 thread on omarchy; no schedule."
+          "note": "event-driven plain T3 thread on agent-host; no schedule."
         }
       ],
-      "note": "Durable workout partner T3 thread on omarchy backed by a homelab PostgreSQL database; recovery from a fresh thread reads PLAYBOOK.md and the database."
+      "note": "Durable workout partner T3 thread on agent-host backed by a homelab PostgreSQL database; recovery from a fresh thread reads PLAYBOOK.md and the database."
     },
     {
       "name": "media-steward",
