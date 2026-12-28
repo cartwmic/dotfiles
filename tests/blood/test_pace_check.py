@@ -279,9 +279,29 @@ class PaceCheckCli(unittest.TestCase):
         t3_wait = self.run_cli("tick", "--json", now="2026-12-28T09:08:00Z")
         self.assertEqual(json.loads(t3_wait.stdout)["released"], [])
         sends_mid2 = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines() if json.loads(line)["thread"] == "t-mid"]
-        rel_mid2 = self.run_cli("hook", "codex", now="2026-12-28T09:09:00Z", stdin=json.dumps({"prompt": sends_mid2[-1]["body"]}), extra_env={"T3CODE_THREAD_ID": "t-mid"})
-        self.assertEqual(rel_mid2.stdout, "")
-        # Once t-mid has started its resumed turn, t-low (rank 5) releases on the next tick.
+        # Simulate the hook missing token removal (e.g., lock timeout) while T3 already started/completed the release run:
+        # tick must reconcile from T3 runs and release t-low without getting stuck.
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_messages",
+            message_id="m-mid2-rel",
+            thread_id="t-mid",
+            role="user",
+            created_at="2026-12-28T09:08:30Z",
+            payload_json=json.dumps({"text": sends_mid2[-1]["body"]}),
+        )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="r-mid2-rel",
+            thread_id="t-mid",
+            provider_instance_id="codex",
+            requested_at="2026-12-28T09:08:31Z",
+            completed_at="2026-12-28T09:09:00Z",
+            status="completed",
+            payload_json=json.dumps({"userMessageId": "m-mid2-rel"}),
+        )
+        # Once t-mid's resumed turn started in T3, t-low (rank 5) releases on the next tick.
         t4 = self.run_cli("tick", "--json", now="2026-12-28T09:10:00Z")
         rep4 = json.loads(t4.stdout)
         self.assertEqual(rep4["released"], ["t-low"])

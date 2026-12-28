@@ -675,6 +675,13 @@ priv fn t3_has_message_containing(paths: Paths, thread_id: str, needle: str) -> 
     .Ok(!rows.is_empty())
 }
 
+priv fn t3_release_run_started(paths: Paths, thread_id: str, needle: str) -> bool needs { std.sys.Fs, sqlite.SqlShim } {
+    if thread_id.is_empty() || needle.is_empty() || !file_exists(paths.t3_db) { return false }
+    let sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND (r.completed_at IS NOT NULL OR COALESCE(r.status, '') <> 'queued') LIMIT 1"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return false }
+    !rows.is_empty()
+}
+
 priv fn prune_sent_messages(xs: Vec<HeldChat>, thread_id: str, max_sent_seq: u64) -> Vec<HeldChat> {
     let out: Vec<HeldChat> = []
     for h in xs {
@@ -1416,6 +1423,28 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
         .Err(err) => {
             std.sys.Stdio.eprintln("pace-check tick: $err")
             return 1
+        }
+    }
+    // Reconcile any release tokens whose turn already started/completed in T3 (e.g., if the hook timed out on the lock)
+    // without expiring still-queued releases by age.
+    if !queue_snap.releases.is_empty() {
+        let stale_nonces: Vec<str> = []
+        for tok in queue_snap.releases {
+            if t3_release_run_started(paths, tok.thread, release_marker(tok.nonce)) {
+                stale_nonces.push(tok.nonce.clone())
+            }
+        }
+        if !stale_nonces.is_empty() {
+            if acquire_lock(paths) is .Some(lk_rec) {
+                if read_queue_strict(paths) is .Ok(q_rec) {
+                    for sn in stale_nonces {
+                        q_rec.releases = remove_token(q_rec.releases, sn)
+                    }
+                    let _ = write_json_atomic(paths.queue_file, q_rec)
+                    queue_snap = q_rec
+                }
+                std.sys.Fs.Lock.release(move lk_rec)
+            }
         }
     }
     let to_release = pick_next_release(queue_snap, ranks.entries.view_of(), paces.view_of(), now_ms)
