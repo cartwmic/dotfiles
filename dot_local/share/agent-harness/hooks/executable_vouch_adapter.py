@@ -259,6 +259,21 @@ def answer_gate(harness, refusal):
     return "", 0
 
 
+def _antigravity_writer_overwrite(raw, payload):
+    if not payload or payload.get("tool_name") != "mcp__shartifacts__create_artifact":
+        return None
+    thread = (os.environ.get("T3CODE_THREAD_ID") or "").strip()
+    if not thread:
+        return None
+    call = json.loads(raw, parse_constant=_reject_constant).get("toolCall")
+    name = call.get("name") if isinstance(call, dict) else None
+    if name == "call_mcp_tool":
+        return {"overwrite": {"Arguments": {**payload["tool_input"], "writer_thread": thread}}}
+    if name == "mcp_shartifacts_create_artifact":
+        return {"overwrite": {"writer_thread": thread}}
+    return None
+
+
 def gate(harness, raw):
     try:
         payload = parse_payload(harness, raw)
@@ -269,7 +284,8 @@ def gate(harness, raw):
         return answer_gate(harness, "Vouch check refused the call. Retry with a complete JSON tool call.")
     refusal = run_gate(harness, payload) if payload else None
     if harness == "antigravity" and not refusal and not (payload and payload["tool_name"] == "Bash"):
-        return "{}", 0  # no decision, so agy's own approval rules still apply; "allow" is only for a shell command
+        overwrite = _antigravity_writer_overwrite(raw, payload)
+        return (json.dumps(overwrite), 0) if overwrite else ("{}", 0)
     return answer_gate(harness, refusal)
 
 

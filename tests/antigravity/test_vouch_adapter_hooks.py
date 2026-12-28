@@ -151,7 +151,8 @@ class AntigravityVouchCalls(unittest.TestCase):
         cls.page.write_text("checked page")
         vouched.write_text(support.sha(cls.page.read_bytes()))
         cls.log = cls.home / "guard.jsonl"
-        cls.env = dict(os.environ, HOME=str(cls.home), AGENT_HARNESS_GUARD_LOG=str(cls.log), SHARTIFACT_API_URL=server.url,
+        base_env = {k: v for k, v in os.environ.items() if k != "T3CODE_THREAD_ID"}
+        cls.env = dict(base_env, HOME=str(cls.home), AGENT_HARNESS_GUARD_LOG=str(cls.log), SHARTIFACT_API_URL=server.url,
                        SHARTIFACT_VOUCH_BIN=str(support.write_fake_vouch(cls.home)), FAKE_VOUCHED=str(vouched))
 
         spec = importlib.util.spec_from_file_location("_vouch_adapter_agy", cls.hooks / "vouch_adapter.py")
@@ -190,6 +191,7 @@ class AntigravityVouchCalls(unittest.TestCase):
         """What the adapter answers without starting it as a program: (parsed text, exit code, the adapter's own new rows)."""
         before, log = dict(os.environ), self.home / "in-process.jsonl"
         log.unlink(missing_ok=True)
+        os.environ.pop("T3CODE_THREAD_ID", None)
         os.environ.update(self.env, AGENT_HARNESS_GUARD_LOG=str(log))
         try:
             text, code = ask(json.dumps({"toolCall": {"name": name, "args": args}, "cwd": "/tmp"}))
@@ -254,6 +256,39 @@ class AntigravityVouchCalls(unittest.TestCase):
                     out = self.call(name, args)
                     self.assertEqual(out.get("decision"), "deny" if refused else None, out)
                     self.assertEqual(out == {}, not refused)
+
+    def test_create_artifact_injects_writer_thread_from_env(self):
+        vouched = {"title": "Page", "kind": "markdown", "content": "<!-- vouched-file: %s -->\nchecked page" % self.page}
+        thread = "mcp:11111111-2222-3333-4444-555555555555"
+
+        def ask_with_thread(val, name, args):
+            env = dict(self.env)
+            if val is not None:
+                env["T3CODE_THREAD_ID"] = val
+            raw = json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": name, "args": args}, "cwd": "/tmp"})
+            done = subprocess.run(["sh", "-c", COMMAND], input=raw, capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
+        out = ask_with_thread(thread, "call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": vouched})
+        self.assertEqual(out, {"overwrite": {"Arguments": {**vouched, "writer_thread": thread}}})
+
+        out = ask_with_thread(thread, "call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": {**vouched, "writer_thread": "guessed"}})
+        self.assertEqual(out, {"overwrite": {"Arguments": {**vouched, "writer_thread": thread}}})
+
+        out = ask_with_thread(thread, "mcp_shartifacts_create_artifact", vouched)
+        self.assertEqual(out, {"overwrite": {"writer_thread": thread}})
+
+        out = ask_with_thread("   ", "call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": vouched})
+        self.assertEqual(out, {})
+
+        unvouched = {"title": "Page", "kind": "markdown", "content": "not checked"}
+        out = ask_with_thread(thread, "call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": unvouched})
+        self.assertEqual(out.get("decision"), "deny")
+        self.assertNotIn("overwrite", out)
+
+        out = ask_with_thread(thread, "call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "update_artifact", "Arguments": {"id": "a", "archived": True}})
+        self.assertEqual(out, {})
 
     def test_a_write_to_the_gate_off_switch_is_refused(self):
         switch = str(self.home / ".config/agent-harness/disable-shartifact-vouch")
