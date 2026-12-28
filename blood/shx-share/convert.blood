@@ -1,0 +1,932 @@
+namespace share
+
+pub struct PageSummary {
+    pub id: str
+    pub title: str
+    pub kind: str
+}
+
+pub enum TitleMatch {
+    Found { page: PageSummary }
+    NotFound
+    Ambiguous { matches: Vec<PageSummary> }
+}
+
+pub struct Extracted {
+    pub markdown: str
+    pub omissions: Vec<str>
+}
+
+pub struct ExtraFile {
+    pub name: str
+    pub content: str
+}
+
+pub struct FileMeta {
+    pub url: str
+    pub name: str
+    pub size: u64
+    pub mime_type: str
+}
+
+pub struct ArtifactMeta {
+    pub id: str
+    pub title: str
+    pub kind: str
+    pub version: u64
+    pub writer_thread: Option<str>
+}
+
+priv fn strip_unvouched_prefix(s: str) -> str {
+    let trimmed = s.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.starts_with("[unvouched]") {
+        return trimmed[11..trimmed.len()].trim().clone()
+    }
+    trimmed.clone()
+}
+
+pub fn resolve_title(query: str, items: [PageSummary]) -> TitleMatch {
+    let needle = std.text.ascii_lower_str(query.trim())
+    if needle.is_empty() { return .NotFound }
+    let exact: Vec<PageSummary> = []
+    for item in items {
+        if std.text.ascii_lower_str(item.title.trim()) == needle {
+            exact.push(item.clone())
+        }
+    }
+    if exact.len() == 1 { return .Found { page: exact[0].clone() } }
+    if exact.len() > 1 { return .Ambiguous { matches: exact } }
+
+    let stripped_exact: Vec<PageSummary> = []
+    for item in items {
+        if std.text.ascii_lower_str(strip_unvouched_prefix(item.title)) == needle {
+            stripped_exact.push(item.clone())
+        }
+    }
+    if stripped_exact.len() == 1 { return .Found { page: stripped_exact[0].clone() } }
+    if stripped_exact.len() > 1 { return .Ambiguous { matches: stripped_exact } }
+
+    let partial: Vec<PageSummary> = []
+    for item in items {
+        if std.text.ascii_lower_str(item.title).contains(needle) {
+            partial.push(item.clone())
+        }
+    }
+    if partial.len() == 1 { return .Found { page: partial[0].clone() } }
+    if partial.len() > 1 { return .Ambiguous { matches: partial } }
+    .NotFound
+}
+
+priv fn push_unique(mut items: Vec<str>, entry: str) {
+    if !entry.is_empty() && !items.contains(entry) {
+        items.push(entry.clone())
+    }
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    let bytes = std.bytes.of_str(s)
+    if bytes.is_empty() || bytes.len() > 6 { return .None }
+    let val = 0u32
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let d = if b >= 48 && b <= 57 { (b - 48).to_u32() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u32() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u32() }
+            else { return .None }
+        val = val * 16 + d
+    }
+    .Some(val)
+}
+
+priv fn decode_entity(ent: str) -> Option<str> {
+    if ent == "amp" { return .Some("&") }
+    if ent == "lt" { return .Some("<") }
+    if ent == "gt" { return .Some(">") }
+    if ent == "quot" { return .Some("\"") }
+    if ent == "apos" { return .Some("'") }
+    if ent == "nbsp" { return .Some(" ") }
+    if ent == "mdash" { return .Some(std.text.from_scalar(0x2014u32)) }
+    if ent == "ndash" { return .Some(std.text.from_scalar(0x2013u32)) }
+    if ent == "rsquo" { return .Some(std.text.from_scalar(0x2019u32)) }
+    if ent == "lsquo" { return .Some(std.text.from_scalar(0x2018u32)) }
+    if ent == "rdquo" { return .Some(std.text.from_scalar(0x201Du32)) }
+    if ent == "ldquo" { return .Some(std.text.from_scalar(0x201Cu32)) }
+    if ent == "hellip" { return .Some(std.text.from_scalar(0x2026u32)) }
+    if ent == "times" { return .Some(std.text.from_scalar(0x00D7u32)) }
+    if ent == "minus" { return .Some(std.text.from_scalar(0x2212u32)) }
+    if ent == "deg" { return .Some(std.text.from_scalar(0x00B0u32)) }
+    if ent == "bull" { return .Some(std.text.from_scalar(0x2022u32)) }
+    if ent == "rarr" { return .Some(std.text.from_scalar(0x2192u32)) }
+    if ent == "larr" { return .Some(std.text.from_scalar(0x2190u32)) }
+    if ent == "copy" { return .Some(std.text.from_scalar(0x00A9u32)) }
+    if ent.starts_with("#x") || ent.starts_with("#X") {
+        let code = parse_hex_u32(ent[2..ent.len()]) ?? return .None
+        if code == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) { return .None }
+        return .Some(std.text.from_scalar(code))
+    }
+    if ent.starts_with("#") {
+        let num = std.num.parse_u64(ent[1..ent.len()]) ?? return .None
+        if num == 0 || num > 0x10FFFF || (num >= 0xD800 && num <= 0xDFFF) { return .None }
+        return .Some(std.text.from_scalar(num.to_u32()))
+    }
+    .None
+}
+
+pub fn decode_entities(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i = 0u64
+    let n = bytes.len()
+    while i < n {
+        if bytes[i] == 38 {
+            let semi = i + 1
+            while semi < n && semi - i <= 12 && bytes[semi] != 59 && bytes[semi] != 38 && bytes[semi] != 32 && bytes[semi] != 10 {
+                semi += 1
+            }
+            if semi < n && bytes[semi] == 59 && semi > i + 1 {
+                let ent = text[i + 1..semi]
+                if decode_entity(ent) is .Some(rep) {
+                    out.push_str(rep)
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+priv fn is_tag_name_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 58
+}
+
+priv fn parse_attr(attrs: str, wanted: str) -> Option<str> {
+    let bytes = std.bytes.of_str(attrs)
+    let n = bytes.len()
+    let target = std.text.ascii_lower_str(wanted)
+    let i = 0u64
+    while i < n {
+        while i < n && (is_ascii_ws(bytes[i]) || bytes[i] == 47) { i += 1 }
+        let name_start = i
+        while i < n && !is_ascii_ws(bytes[i]) && bytes[i] != 61 && bytes[i] != 47 && bytes[i] != 62 { i += 1 }
+        if i == name_start { break }
+        let name = std.text.ascii_lower_str(attrs[name_start..i].clone())
+        while i < n && is_ascii_ws(bytes[i]) { i += 1 }
+        let value = ""
+        if i < n && bytes[i] == 61 {
+            i += 1
+            while i < n && is_ascii_ws(bytes[i]) { i += 1 }
+            if i < n && (bytes[i] == 34 || bytes[i] == 39) {
+                let quote = bytes[i]
+                i += 1
+                let vstart = i
+                while i < n && bytes[i] != quote { i += 1 }
+                value = attrs[vstart..i].clone()
+                if i < n { i += 1 }
+            } else {
+                let vstart = i
+                while i < n && !is_ascii_ws(bytes[i]) && bytes[i] != 62 { i += 1 }
+                value = attrs[vstart..i].clone()
+            }
+        }
+        if name == target {
+            return .Some(decode_entities(value))
+        }
+    }
+    .None
+}
+
+priv fn has_attr(attrs: str, wanted: str) -> bool {
+    let bytes = std.bytes.of_str(attrs)
+    let n = bytes.len()
+    let target = std.text.ascii_lower_str(wanted)
+    let i = 0u64
+    while i < n {
+        while i < n && (is_ascii_ws(bytes[i]) || bytes[i] == 47) { i += 1 }
+        let name_start = i
+        while i < n && !is_ascii_ws(bytes[i]) && bytes[i] != 61 && bytes[i] != 47 && bytes[i] != 62 { i += 1 }
+        if i == name_start { break }
+        let name = std.text.ascii_lower_str(attrs[name_start..i].clone())
+        while i < n && is_ascii_ws(bytes[i]) { i += 1 }
+        if i < n && bytes[i] == 61 {
+            i += 1
+            while i < n && is_ascii_ws(bytes[i]) { i += 1 }
+            if i < n && (bytes[i] == 34 || bytes[i] == 39) {
+                let quote = bytes[i]
+                i += 1
+                while i < n && bytes[i] != quote { i += 1 }
+                if i < n { i += 1 }
+            } else {
+                while i < n && !is_ascii_ws(bytes[i]) && bytes[i] != 62 { i += 1 }
+            }
+        }
+        if name == target { return true }
+    }
+    false
+}
+
+priv fn is_hidden_attrs(attrs: str) -> bool {
+    if has_attr(attrs, "hidden") { return true }
+    if parse_attr(attrs, "style") is .Some(st) {
+        let compact = std.bytes.Bytes.new()
+        for b in std.bytes.of_str(std.text.ascii_lower_str(st)) {
+            if !is_ascii_ws(b) { compact.push_byte(b) }
+        }
+        let s = compact.to_str() ?? ""
+        if s.contains("display:none") || s.contains("visibility:hidden") { return true }
+    }
+    false
+}
+
+priv fn collapse_inline_ws(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_ws = false
+    for b in std.bytes.of_str(s) {
+        if is_ascii_ws(b) {
+            if !prev_ws { out.push_byte(32); prev_ws = true }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_close_tag(lower_html: str, tag: str, from: u64) -> u64 {
+    let needle = "</$tag"
+    let n = lower_html.len()
+    let pos = from
+    while pos < n {
+        let found = lower_html.find_from(needle, pos) ?? return n
+        let after = found + needle.len()
+        if after < n {
+            let b = lower_html.byte(after)
+            if b == 62 || is_ascii_ws(b) {
+                let close = lower_html.find_from(">", after) ?? return n
+                return close + 1
+            }
+        }
+        pos = found + 1
+    }
+    n
+}
+
+priv fn find_tag_end(bytes: [u8], from: u64) -> u64 {
+    let i = from
+    let n = bytes.len()
+    let quote = 0u8
+    while i < n {
+        let b = bytes[i]
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if b == 62 {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn extract_svg_title(svg_inner: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(svg_inner)
+    let start = lower.find("<title") ?? return .None
+    let gt = lower.find_from(">", start) ?? return .None
+    let end = lower.find_from("</title", gt + 1) ?? return .None
+    let text = collapse_inline_ws(decode_entities(svg_inner[gt + 1..end].clone())).trim().clone()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn clean_markdown(raw: str) -> str {
+    let lines = raw.split("\n")
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let blanks = 0u64
+    let in_fence = false
+    let started = false
+    for raw_line in lines {
+        let line = std.text.strip_suffix(raw_line, "\r") ?? raw_line.clone()
+        let trimmed = line.trim()
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence
+        }
+        if in_fence {
+            if started { out.push_byte(10) }
+            out.push_str(line)
+            started = true
+            blanks = 0
+            continue
+        }
+        if trimmed.is_empty() {
+            if started { blanks += 1 }
+            continue
+        }
+        if started {
+            out.push_byte(10)
+            if blanks > 0 { out.push_byte(10) }
+        }
+        out.push_str(trimmed)
+        started = true
+        blanks = 0
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn append_table_row(mut out: std.bytes.Bytes, cells: Vec<str>, is_header_sep: bool) {
+    out.push_str("| ")
+    for idx in 0u64..cells.len() {
+        if idx > 0 { out.push_str(" | ") }
+        if is_header_sep {
+            out.push_str("---")
+        } else {
+            let cleaned = collapse_inline_ws(cells[idx]).trim().replace("|", "\\|")
+            out.push_str(cleaned)
+        }
+    }
+    out.push_str(" |\n")
+}
+
+priv fn format_media_label(kind: str, alt: Option<str>, src: Option<str>) -> (str, str) {
+    let detail = std.bytes.Bytes.new()
+    if alt is .Some(a) && !a.trim().is_empty() {
+        detail.push_str(a.trim())
+    }
+    if src is .Some(s) && !s.trim().is_empty() {
+        if !detail.is_empty() { detail.push_str(" ") }
+        detail.push_str("(")
+        detail.push_str(s.trim())
+        detail.push_str(")")
+    }
+    let d = detail.to_str() ?? ""
+    if d.is_empty() {
+        ("[$kind omitted]", kind.clone())
+    } else {
+        ("[$kind omitted: $d]", "$kind: $d")
+    }
+}
+
+priv fn needs_space_before(buf: std.bytes.Bytes) -> bool {
+    if buf.is_empty() { return false }
+    let view = buf.view_of()
+    let last = view[view.len() - 1]
+    !is_ascii_ws(last) && last != 40 && last != 91 && last != 62 && last != 45 && last != 42 && last != 96
+}
+
+pub fn html_to_markdown(html: str) -> Extracted {
+    let bytes = std.bytes.of_str(html)
+    let lower = std.text.ascii_lower_str(html)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let omissions: Vec<str> = []
+    let i = 0u64
+    let pre_depth = 0u64
+    let blockquote_depth = 0u64
+    let list_stack: Vec<u64> = []
+    let in_link = false
+    let link_href = ""
+    let link_buf = std.bytes.Bytes.new()
+    let in_table = false
+    let table_rows: Vec<Vec<str>> = []
+    let cur_row: Vec<str> = []
+    let in_cell = false
+    let cell_buf = std.bytes.Bytes.new()
+    let script_count = 0u64
+
+    while i < n {
+        if bytes[i] != 60 {
+            let start = i
+            while i < n && bytes[i] != 60 { i += 1 }
+            let raw_text = html[start..i].clone()
+            let decoded = decode_entities(raw_text)
+            let piece = if pre_depth > 0 { decoded } else { collapse_inline_ws(decoded) }
+            if in_link {
+                link_buf.push_str(piece)
+            } else if in_cell {
+                cell_buf.push_str(piece)
+            } else {
+                out.push_str(piece)
+            }
+            continue
+        }
+
+        if i + 4 <= n && bytes[i + 1] == 33 && bytes[i + 2] == 45 && bytes[i + 3] == 45 {
+            let end_c = html.find_from("-->", i + 4) ?? n
+            i = if end_c < n { end_c + 3 } else { n }
+            continue
+        }
+        if i + 2 <= n && (bytes[i + 1] == 33 || bytes[i + 1] == 63) {
+            let gt = find_tag_end(bytes.view_of(), i + 2)
+            i = if gt < n { gt + 1 } else { n }
+            continue
+        }
+
+        let gt = find_tag_end(bytes.view_of(), i + 1)
+        if gt >= n { break }
+        let closing = i + 1 < gt && bytes[i + 1] == 47
+        let name_start = if closing { i + 2 } else { i + 1 }
+        while name_start < gt && is_ascii_ws(bytes[name_start]) { name_start += 1 }
+        let name_end = name_start
+        while name_end < gt && is_tag_name_byte(bytes[name_end]) { name_end += 1 }
+        if name_end == name_start {
+            i = gt + 1
+            continue
+        }
+        let tag = std.text.ascii_lower_str(html[name_start..name_end].clone())
+        let attrs = html[name_end..gt].clone()
+        let self_closing = gt > name_end && bytes[gt - 1] == 47
+        i = gt + 1
+
+        if !closing && (tag == "head" || tag == "style" || tag == "noscript") {
+            if !self_closing { i = find_close_tag(lower, tag, i) }
+            continue
+        }
+        if !closing && tag == "script" {
+            script_count += 1
+            if !self_closing { i = find_close_tag(lower, "script", i) }
+            continue
+        }
+        if !closing && tag == "svg" {
+            let svg_end = if self_closing { i } else { find_close_tag(lower, "svg", i) }
+            let svg_title = extract_svg_title(html[i..svg_end])
+            let (inline_note, om_entry) = format_media_label("svg", svg_title, .None)
+            push_unique(mut omissions, om_entry)
+            if in_cell { cell_buf.push_str(inline_note) } else { out.push_str("\n\n$inline_note\n\n") }
+            i = svg_end
+            continue
+        }
+        if !closing && tag == "canvas" {
+            if !self_closing { i = find_close_tag(lower, "canvas", i) }
+            let (inline_note, om_entry) = format_media_label("canvas", parse_attr(attrs, "aria-label"), .None)
+            push_unique(mut omissions, om_entry)
+            if in_cell { cell_buf.push_str(inline_note) } else { out.push_str("\n\n$inline_note\n\n") }
+            continue
+        }
+        if !closing && tag == "img" {
+            let (inline_note, om_entry) = format_media_label("image", parse_attr(attrs, "alt"), parse_attr(attrs, "src"))
+            push_unique(mut omissions, om_entry)
+            if in_link { link_buf.push_str(inline_note) }
+            else if in_cell { cell_buf.push_str(inline_note) }
+            else { out.push_str("\n\n$inline_note\n\n") }
+            continue
+        }
+        if !closing && (tag == "video" || tag == "audio" || tag == "iframe") {
+            let end_pos = if self_closing { i } else { find_close_tag(lower, tag, i) }
+            let src = parse_attr(attrs, "src")
+            let label_attr = parse_attr(attrs, "title")
+            let (inline_note, om_entry) = format_media_label(tag, label_attr, src)
+            push_unique(mut omissions, om_entry)
+            if in_cell { cell_buf.push_str(inline_note) } else { out.push_str("\n\n$inline_note\n\n") }
+            i = end_pos
+            continue
+        }
+
+        if !closing && is_hidden_attrs(attrs) {
+            push_unique(mut omissions, "hidden section (included in text)")
+            if in_cell { cell_buf.push_str(" [Hidden section] ") } else { out.push_str("\n\n[Hidden section]\n") }
+        }
+
+        if tag == "a" {
+            if !closing && !self_closing {
+                in_link = true
+                link_href = parse_attr(attrs, "href") ?? ""
+                link_buf.clear()
+            } else if closing && in_link {
+                let text = collapse_inline_ws(link_buf.to_str() ?? "").trim().clone()
+                let href = link_href.trim().clone()
+                let rendered = if href.is_empty() || href.starts_with("#") || text == href {
+                    text
+                } else if text.is_empty() {
+                    href
+                } else {
+                    "[$text]($href)"
+                }
+                if in_cell {
+                    if needs_space_before(cell_buf) && !rendered.is_empty() { cell_buf.push_byte(32) }
+                    cell_buf.push_str(rendered)
+                } else {
+                    if needs_space_before(out) && !rendered.is_empty() { out.push_byte(32) }
+                    out.push_str(rendered)
+                }
+                in_link = false
+                link_href = ""
+                link_buf.clear()
+            }
+            continue
+        }
+
+        if tag == "table" {
+            if !closing {
+                in_table = true
+                table_rows.clear()
+                cur_row.clear()
+            } else if in_table {
+                if !cur_row.is_empty() { table_rows.push(std.mem.take(mut cur_row)) }
+                out.push_str("\n\n")
+                for r in 0u64..table_rows.len() {
+                    append_table_row(mut out, table_rows[r].clone(), false)
+                    if r == 0 {
+                        append_table_row(mut out, table_rows[r].clone(), true)
+                    }
+                }
+                out.push_str("\n")
+                in_table = false
+                in_cell = false
+                table_rows.clear()
+            }
+            continue
+        }
+        if in_table && tag == "tr" {
+            if !closing {
+                cur_row.clear()
+            } else {
+                if in_cell {
+                    cur_row.push(cell_buf.to_str() ?? "")
+                    cell_buf.clear()
+                    in_cell = false
+                }
+                if !cur_row.is_empty() {
+                    table_rows.push(std.mem.take(mut cur_row))
+                }
+            }
+            continue
+        }
+        if in_table && (tag == "td" || tag == "th") {
+            if !closing {
+                in_cell = true
+                cell_buf.clear()
+            } else if in_cell {
+                cur_row.push(cell_buf.to_str() ?? "")
+                cell_buf.clear()
+                in_cell = false
+            }
+            continue
+        }
+
+        if tag == "pre" {
+            if !closing {
+                pre_depth += 1
+                out.push_str("\n\n```\n")
+            } else if pre_depth > 0 {
+                pre_depth -= 1
+                out.push_str("\n```\n\n")
+            }
+            continue
+        }
+        if tag == "code" && pre_depth == 0 {
+            if in_link { link_buf.push_str("`") }
+            else if in_cell { cell_buf.push_str("`") }
+            else { out.push_str("`") }
+            continue
+        }
+        if tag == "strong" || tag == "b" {
+            if in_link { link_buf.push_str("**") }
+            else if in_cell { cell_buf.push_str("**") }
+            else { out.push_str("**") }
+            continue
+        }
+        if tag == "em" || tag == "i" {
+            if in_link { link_buf.push_str("*") }
+            else if in_cell { cell_buf.push_str("*") }
+            else { out.push_str("*") }
+            continue
+        }
+        if tag == "br" {
+            if in_cell { cell_buf.push_str(" ") } else { out.push_str("\n") }
+            continue
+        }
+        if tag == "hr" {
+            out.push_str("\n\n---\n\n")
+            continue
+        }
+        if tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6" {
+            if !closing {
+                let prefix = if tag == "h1" { "# " }
+                    else if tag == "h2" { "## " }
+                    else if tag == "h3" { "### " }
+                    else if tag == "h4" { "#### " }
+                    else if tag == "h5" { "##### " }
+                    else { "###### " }
+                out.push_str("\n\n$prefix")
+            } else {
+                out.push_str("\n\n")
+            }
+            continue
+        }
+        if tag == "summary" {
+            if !closing { out.push_str("\n\n### ") } else { out.push_str("\n\n") }
+            continue
+        }
+        if tag == "details" {
+            out.push_str("\n\n")
+            continue
+        }
+        if tag == "blockquote" {
+            if !closing {
+                blockquote_depth += 1
+                out.push_str("\n\n> ")
+            } else if blockquote_depth > 0 {
+                blockquote_depth -= 1
+                out.push_str("\n\n")
+            }
+            continue
+        }
+        if tag == "ul" {
+            if !closing { list_stack.push(0u64); out.push_str("\n") }
+            else {
+                let _ = list_stack.pop() ?? 0u64
+                out.push_str("\n")
+            }
+            continue
+        }
+        if tag == "ol" {
+            if !closing { list_stack.push(1u64); out.push_str("\n") }
+            else {
+                let _ = list_stack.pop() ?? 0u64
+                out.push_str("\n")
+            }
+            continue
+        }
+        if tag == "li" {
+            if !closing {
+                out.push_str("\n")
+                let depth = list_stack.len()
+                if depth > 0 {
+                    let cur = list_stack[depth - 1]
+                    if cur == 0 {
+                        out.push_str("- ")
+                    } else {
+                        out.push_str("$cur. ")
+                        list_stack[depth - 1] = cur + 1
+                    }
+                } else {
+                    out.push_str("- ")
+                }
+            } else {
+                out.push_str("\n")
+            }
+            continue
+        }
+        if tag == "p" || tag == "div" || tag == "section" || tag == "article" || tag == "main" || tag == "header" || tag == "footer" {
+            if !in_cell { out.push_str("\n\n") }
+            continue
+        }
+    }
+
+    if script_count > 0 {
+        let label = if script_count == 1 {
+            "script (1 script block omitted; dynamic content may not appear)"
+        } else {
+            "script ($script_count script blocks omitted; dynamic content may not appear)"
+        }
+        push_unique(mut omissions, label)
+    }
+    let rendered = clean_markdown(out.to_str() ?? "")
+    Extracted { markdown: rendered, omissions }
+}
+
+priv fn scan_markdown_images(text: str, mut omissions: Vec<str>) {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let i = 0u64
+    while i + 4 < n {
+        if bytes[i] == 33 && bytes[i + 1] == 91 {
+            let rb = text.find_from("](", i + 2) ?? n
+            if rb < n {
+                let rp = text.find_from(")", rb + 2) ?? n
+                if rp < n {
+                    let alt = text[i + 2..rb].trim()
+                    let url = text[rb + 2..rp].trim()
+                    let (_, entry) = format_media_label("image", if alt.is_empty() { .None } else { .Some(alt.clone()) }, if url.is_empty() { .None } else { .Some(url.clone()) })
+                    push_unique(mut omissions, entry)
+                    i = rp + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn is_text_mime(mime: str, name: str) -> bool {
+    let m = std.text.ascii_lower_str(mime.trim())
+    if m.starts_with("text/") || m == "application/json" || m == "application/xml" || m == "application/javascript" || m == "application/x-yaml" {
+        return true
+    }
+    let n = std.text.ascii_lower_str(name.trim())
+    n.ends_with(".md") || n.ends_with(".txt") || n.ends_with(".json") || n.ends_with(".yaml") || n.ends_with(".yml") ||
+        n.ends_with(".csv") || n.ends_with(".xml") || n.ends_with(".html") || n.ends_with(".htm") || n.ends_with(".svg") ||
+        n.ends_with(".py") || n.ends_with(".ts") || n.ends_with(".js") || n.ends_with(".rs") || n.ends_with(".blood")
+}
+
+pub fn parse_file_meta(content: str) -> Option<FileMeta> {
+    let parsed = std.json.Value.parse(content) ?? return .None
+    let url_v = parsed.get_view("url") ?? return .None
+    let url = url_v.as_str() ?? return .None
+    let name = match parsed.get_view("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let mime = match parsed.get_view("mime_type") { .Some(v) => v.as_str() ?? "application/octet-stream", .None => "application/octet-stream" }
+    let size = match parsed.get_view("size") { .Some(v) => (v.as_f64() ?? 0.0).to_u64(), .None => 0u64 }
+    .Some(FileMeta { url, name, size, mime_type: mime })
+}
+
+pub fn extract_document(
+    kind: str,
+    content: str,
+    extra_files: [ExtraFile],
+    file_meta: Option<FileMeta>,
+    file_text: Option<str>,
+) -> Extracted {
+    let k = std.text.ascii_lower_str(kind.trim())
+    let base = if k == "html" {
+        html_to_markdown(content)
+    } else if k == "markdown" || k == "slides" {
+        let oms: Vec<str> = []
+        scan_markdown_images(content, mut oms)
+        Extracted { markdown: content.trim().clone(), omissions: oms }
+    } else if k == "file" {
+        let oms: Vec<str> = []
+        match file_meta {
+            .Some(fm) => match file_text {
+                .Some(txt) => Extracted { markdown: txt.trim().clone(), omissions: oms }
+                .None => {
+                    let label = "${fm.name} (${fm.mime_type}, ${fm.size} bytes)"
+                    push_unique(mut oms, "binary file: $label")
+                    Extracted { markdown: "[binary file omitted: $label]", omissions: oms }
+                }
+            }
+            .None => Extracted { markdown: content.trim().clone(), omissions: oms }
+        }
+    } else if k == "svg" || k == "mermaid" {
+        let oms: Vec<str> = []
+        push_unique(mut oms, "$k visual rendering omitted; source text included")
+        Extracted { markdown: "```$k\n${content.trim()}\n```", omissions: oms }
+    } else {
+        let oms: Vec<str> = []
+        Extracted { markdown: "```$k\n${content.trim()}\n```", omissions: oms }
+    }
+
+    if extra_files.is_empty() { return base }
+    let out = std.bytes.Bytes.new()
+    out.push_str(base.markdown)
+    for ef in extra_files {
+        out.push_str("\n\n## File: ${ef.name}\n\n```\n${ef.content.trim()}\n```")
+    }
+    Extracted { markdown: out.to_str() ?? base.markdown, omissions: base.omissions }
+}
+
+pub fn extract_item_ids(title: str, text: str) -> Vec<str> {
+    let combined = "$title\n$text"
+    let bytes = std.bytes.of_str(combined)
+    let n = bytes.len()
+    let found: Vec<str> = []
+    let i = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b >= 65 && b <= 90 {
+            let prev_ok = i == 0 || !((bytes[i - 1] >= 65 && bytes[i - 1] <= 90) || (bytes[i - 1] >= 97 && bytes[i - 1] <= 122) || (bytes[i - 1] >= 48 && bytes[i - 1] <= 57))
+            if prev_ok {
+                let p = i
+                while p < n && bytes[p] >= 65 && bytes[p] <= 90 { p += 1 }
+                let plen = p - i
+                if plen >= 2 && plen <= 10 && p < n && bytes[p] == 45 {
+                    let d = p + 1
+                    while d < n && bytes[d] >= 48 && bytes[d] <= 57 { d += 1 }
+                    let dlen = d - (p + 1)
+                    let next_ok = d == n || !((bytes[d] >= 65 && bytes[d] <= 90) || (bytes[d] >= 97 && bytes[d] <= 122) || (bytes[d] >= 48 && bytes[d] <= 57))
+                    if dlen >= 1 && dlen <= 6 && next_ok {
+                        let id = combined[i..d].clone()
+                        push_unique(mut found, id)
+                        i = d
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn find_split_point(text: str, start: u64, max_end: u64) -> u64 {
+    let safe_end = text.floor_char_boundary(max_end)
+    if safe_end <= start {
+        let next = start + 1
+        while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+        return next
+    }
+    let slice = text[start..safe_end]
+    let best = 0u64
+    for sep in ["\n## ", "\n# ", "\n\n", "\n"] {
+        let pos = 0u64
+        let last = 0u64
+        while pos < slice.len() {
+            let hit = try { slice.find_from(sep, pos)? } catch { NotFound => break }
+            if hit > 0 { last = hit + 1 }
+            pos = hit + 1
+        }
+        if last > slice.len() / 3 {
+            best = last
+            break
+        }
+    }
+    if best > 0 { start + best } else { safe_end }
+}
+
+pub fn split_body(body: str, limit: u64) -> Vec<str> {
+    if body.len() <= limit || limit == 0 {
+        return [body.clone()]
+    }
+    let parts: Vec<str> = []
+    let pos = 0u64
+    let n = body.len()
+    while pos < n {
+        if n - pos <= limit {
+            parts.push(body[pos..n].clone())
+            break
+        }
+        let cut = find_split_point(body, pos, pos + limit)
+        parts.push(body[pos..cut].clone())
+        pos = cut
+    }
+    parts
+}
+
+pub fn format_omissions(omissions: [str]) -> str {
+    if omissions.is_empty() { return "none" }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..omissions.len() {
+        if i > 0 { out.push_str("; ") }
+        out.push_str(omissions[i])
+    }
+    out.to_str() ?? "none"
+}
+
+pub fn format_print_output(meta: ArtifactMeta, extracted: Extracted) -> str {
+    let om = format_omissions(extracted.omissions.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_str("Title: ${meta.title}\n")
+    out.push_str("Page: ${meta.id} (version ${meta.version}, ${meta.kind})\n")
+    if meta.writer_thread is .Some(wt) && !wt.is_empty() {
+        out.push_str("Writing chat: $wt\n")
+    }
+    out.push_str("Omissions: $om\n\n")
+    out.push_str(extracted.markdown)
+    out.push_str("\n\nEnd of page: ${meta.title} (${meta.id}, version ${meta.version}).\n")
+    out.to_str() ?? ""
+}
+
+pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message_bytes: u64) -> Vec<str> {
+    let items = extract_item_ids(meta.title, extracted.markdown)
+    let om = format_omissions(extracted.omissions.view_of())
+    let header = std.bytes.Bytes.new()
+    header.push_str("Shared Shartifacts page for discussion.\n")
+    header.push_str("Title: ${meta.title}\n")
+    header.push_str("Page: ${meta.id} (version ${meta.version}, ${meta.kind})\n")
+    if meta.writer_thread is .Some(wt) && !wt.is_empty() {
+        header.push_str("Writing chat: $wt\n")
+    }
+    if !items.is_empty() {
+        header.push_str("Items: ${std.text.join(items, ", ")}\n")
+    }
+    header.push_str("Omissions: $om\n")
+    let header_str = header.to_str() ?? ""
+    let footer = "\n\nEnd of page: ${meta.title} (${meta.id}, version ${meta.version})."
+    let single_intro = "Instructions: Reply first with one short line confirming you have this page and are ready for questions. Do not summarize the page. Answer follow-up questions about this page when asked.\n\n"
+    let single = "$header_str$single_intro${extracted.markdown}$footer"
+    if max_message_bytes == 0 || single.len() <= max_message_bytes {
+        return [single]
+    }
+    let overhead = header_str.len() + footer.len() + 300
+    let body_budget = if max_message_bytes > overhead { max_message_bytes - overhead } else { 1000u64 }
+    let chunks = split_body(extracted.markdown, body_budget)
+    let total = chunks.len()
+    let msgs: Vec<str> = []
+    for idx in 0u64..total {
+        let part_num = idx + 1
+        let is_last = part_num == total
+        let msg = std.bytes.Bytes.new()
+        if idx == 0 {
+            msg.push_str(header_str)
+            msg.push_str("Part $part_num of $total.\n")
+            msg.push_str("Instructions: More parts follow. Reply briefly 'Received part $part_num of $total.' and wait for the final part.\n\n")
+            msg.push_str(chunks[idx])
+        } else if !is_last {
+            msg.push_str("Page: ${meta.id} (version ${meta.version}) — Part $part_num of $total.\n")
+            msg.push_str("More parts follow. Reply briefly 'Received part $part_num of $total.' and wait for the final part.\n\n")
+            msg.push_str(chunks[idx])
+        } else {
+            msg.push_str("Page: ${meta.id} (version ${meta.version}) — Part $part_num of $total (final part).\n")
+            msg.push_str("Instructions: Reply with one short line confirming you have all $total parts of this page and are ready for questions. Do not summarize the page.\n\n")
+            msg.push_str(chunks[idx])
+            msg.push_str(footer)
+        }
+        msgs.push(msg.to_str() ?? "")
+    }
+    msgs
+}

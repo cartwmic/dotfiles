@@ -1,0 +1,121 @@
+namespace share
+
+test "parse_page_ref extracts ids from view, a, preview and api URLs" {
+    let r1 = parse_page_ref("https://example.test/view/0123456789abcdef01234567?v=2#sec")?
+    assert match r1 { .Id { id, url_base: .Some(b) } => id == "0123456789abcdef01234567" && b == "https://example.test", _ => false }
+
+    let r2 = parse_page_ref("0123456789abcdef01234567")?
+    assert match r2 { .Id { id, url_base: .None } => id == "0123456789abcdef01234567", _ => false }
+
+    let r3 = parse_page_ref("My Document Title")?
+    assert match r3 { .Title { query } => query == "My Document Title", _ => false }
+}
+
+test "resolve_title prefers exact match and refuses ambiguous titles" {
+    let items: Vec<PageSummary> = [
+        PageSummary { id: "aaaaaaaaaaaaaaaaaaaaaaaa", title: "[UNVOUCHED] Server Plan", kind: "html" },
+        PageSummary { id: "bbbbbbbbbbbbbbbbbbbbbbbb", title: "Server Plan Details", kind: "markdown" },
+    ]
+    let m1 = resolve_title("server plan", items.view_of())
+    assert match m1 { .Found { page } => page.id == "aaaaaaaaaaaaaaaaaaaaaaaa", _ => false }
+
+    let m2 = resolve_title("plan", items.view_of())
+    assert match m2 { .Ambiguous { matches } => matches.len() == 2, _ => false }
+
+    let m3 = resolve_title("missing", items.view_of())
+    assert match m3 { .NotFound => true, _ => false }
+}
+
+test "html_to_markdown opens folded details, preserves tables and links, and lists non-text omissions" {
+    let html = """
+    <html><head><title>Ignored</title><style>body { color: red; }</style></head>
+    <body>
+      <h1>Swap Plan</h1>
+      <p>Cost is $405.78 &mdash; see <a href="https://example.test/list">shopping list</a>.</p>
+      <table><tr><th>Part</th><th>Price</th></tr><tr><td>SSD</td><td>$95</td></tr></table>
+      <details><summary>Visit 1</summary><ol><li>Label servers.</li><li>Insert drive.</li></ol></details>
+      <div hidden><p>Secret tab text</p></div>
+      <img src="/media/a.png" alt="Rack photo">
+      <svg><title>Load chart</title><rect width="10" height="10"/></svg>
+      <canvas aria-label="Memory graph"></canvas>
+      <script>window.x = 1;</script>
+    </body></html>
+    """
+    let ex = html_to_markdown(html)
+    assert ex.markdown.contains("# Swap Plan")
+    assert ex.markdown.contains("[shopping list](https://example.test/list)")
+    assert ex.markdown.contains("| Part | Price |")
+    assert ex.markdown.contains("| --- | --- |")
+    assert ex.markdown.contains("| SSD | $95 |")
+    assert ex.markdown.contains("### Visit 1")
+    assert ex.markdown.contains("1. Label servers.")
+    assert ex.markdown.contains("2. Insert drive.")
+    assert ex.markdown.contains("[Hidden section]")
+    assert ex.markdown.contains("Secret tab text")
+    assert !ex.markdown.contains("color: red")
+    assert !ex.markdown.contains("window.x")
+    assert ex.markdown.contains("[image omitted: Rack photo (/media/a.png)]")
+    assert ex.markdown.contains("[svg omitted: Load chart]")
+    assert ex.markdown.contains("[canvas omitted: Memory graph]")
+    assert ex.omissions.len() == 5
+}
+
+test "html_to_markdown handles multibyte UTF-8 immediately after short tags without trapping" {
+    let html = "<p>5½ hours — don’t pull</p><b>→</b><!-- comment --><i>—</i>"
+    let ex = html_to_markdown(html)
+    assert ex.markdown.contains("5½ hours — don’t pull")
+    assert ex.markdown.contains("**→**")
+    assert ex.markdown.contains("*—*")
+    assert !ex.markdown.contains("comment")
+}
+
+test "html_to_markdown separates adjacent links cleanly" {
+    let html = "<p>Private screening<a href=\"/view/a\">Look A</a><a href=\"/view/b\">Look B</a></p>"
+    let ex = html_to_markdown(html)
+    assert ex.markdown.contains("Private screening [Look A](/view/a) [Look B](/view/b)")
+}
+
+test "extract_document handles markdown images, text files, binary files and companion files" {
+    let md = extract_document("markdown", "# Title\n\n![Diagram](/media/x.png)\n\nBody text.", [], .None, .None)
+    assert md.markdown.contains("# Title")
+    assert md.markdown.contains("Body text.")
+    assert md.omissions.len() == 1
+    assert md.omissions[0].contains("Diagram")
+
+    let fm = FileMeta { url: "/media/a.bin", name: "archive.pdf", size: 4096, mime_type: "application/pdf" }
+    let bin = extract_document("file", "", [], .Some(fm), .None)
+    assert bin.markdown.contains("[binary file omitted: archive.pdf (application/pdf, 4096 bytes)]")
+    assert bin.omissions.len() == 1
+
+    let fm_txt = FileMeta { url: "/media/a.md", name: "notes.md", size: 12, mime_type: "text/markdown" }
+    let txt = extract_document("file", "", [ExtraFile { name: "extra.txt", content: "bonus" }], .Some(fm_txt), .Some("hello world"))
+    assert txt.markdown.contains("hello world")
+    assert txt.markdown.contains("## File: extra.txt")
+    assert txt.markdown.contains("bonus")
+}
+
+test "build_chat_messages keeps pages under limit in one message with end marker and splits only above limit" {
+    let meta = ArtifactMeta {
+        id: "0123456789abcdef01234567",
+        title: "Long Plan (AGENT-731)",
+        kind: "markdown",
+        version: 3,
+        writer_thread: .Some("thread-writer-1"),
+    }
+    let ex = Extracted { markdown: "Section one.\n\nSection two.", omissions: [] }
+    let msgs = build_chat_messages(meta, ex, 115000)
+    assert msgs.len() == 1
+    assert msgs[0].contains("Writing chat: thread-writer-1")
+    assert msgs[0].contains("Items: AGENT-731")
+    assert msgs[0].contains("Do not summarize the page.")
+    assert msgs[0].ends_with("End of page: Long Plan (AGENT-731) (0123456789abcdef01234567, version 3).")
+
+    let big = std.bytes.Bytes.new()
+    for _ in 0u64..80 { big.push_str("Paragraph line with words for testing split behavior.\n\n") }
+    let big_str = big.to_str() ?? ""
+    let split = split_body(big_str, 500)
+    assert split.len() > 2
+    let rejoined = std.bytes.Bytes.new()
+    for p in split { rejoined.push_str(p) }
+    assert (rejoined.to_str() ?? "") == big_str
+}

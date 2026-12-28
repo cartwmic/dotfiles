@@ -1,3 +1,3 @@
 Workspace {
-    members: ["common", "decision-measures", "design-matrix", "lead-next", "sqlite", "components", "repo-facts", "shx-waiting", "test-changed", "unread-results"]
+    members: ["common", "decision-measures", "design-matrix", "lead-next", "sqlite", "components", "repo-facts", "shx-share", "shx-waiting", "test-changed", "unread-results"]
 }

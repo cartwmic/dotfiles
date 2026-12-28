@@ -210,6 +210,23 @@ With no page ids it reads every page the server has, archived ones too. `--file 
 block gives the page, the link, the thread id (the `parent` for your reply), the text he pointed at and his words.
 It changes nothing: reply with `artifact_comments` (see "Reply and resolve").
 
+{{- if not $work }}
+
+## Share a page with the voice assistant
+
+Only share a page the owner explicitly names. Never make the page public or expose the home network.
+
+Before sharing, inspect the page (`shx-share --print <page-url>` or with `SHARTIFACTS_URL` set for an id or title) and stop if it contains passwords, keys, or employer details — tell the owner why instead of sharing it.
+
+When clean, run:
+
+```sh
+shx-share <page-url>
+```
+
+Pass `SHARTIFACTS_URL` when naming a page by id or title instead of its full URL. The command reads the page, opens any folded `<details>` sections, lists anything that could not become text (pictures, charts, hidden sections, scripts, binary files), opens a dedicated T3 chat using the configured allowance seat from `seat-models.json` (instructed to reply with one short confirmation line and wait for questions), posts the full text in one message (splitting only if above T3's message limit) ending with an end-of-page line, prints the `thread_id`, and logs one JSONL record to `~/.local/state/shx/share.log`. Reply as a normal assistant message (never `send_to_user`) with the new `thread_id`, page title, version, and omissions list. The voice assistant reads that chat via `t3_thread_read` (`view="messages"`, `maxCharsPerItem=20000`, paging with `itemId`/`textOffset` when truncated) while still writing only to Main; forward follow-up questions between Main and the page's chat.
+{{- end }}
+
 ## When it fails
 
 `shx-note-image` always prints one JSON object. On failure it is
