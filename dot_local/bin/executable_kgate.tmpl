@@ -2788,7 +2788,12 @@ def folder_command(command, root, files):
     return [command[0], runner, "--folder", folder]
 
 
+LOST_ADVICE = "The job may have run in part. Check what it changed before starting it again"
+LOST_WARNING = "The result is unknown. " + LOST_ADVICE
+
+
 class Job:
+    lost_after_start = False
     typed_in = None   # the folder where the command was typed, when kgate went to another one
 
     def __init__(self, opts):
@@ -3694,6 +3699,8 @@ class Job:
             try:
                 return self.attempt(manifests, cold, tar_bytes)
             except Lost as lost:
+                self.lost_after_start = self.rec["ran"]
+                message = str(lost) + (". " + LOST_ADVICE if self.lost_after_start else "")
                 if self.cluster.kind != "kubectl":
                     gone = self.evicted()
                     if gone:   # read before cleanup deletes the pod; the result is still unknown (CMD may have had effects), so exit 69 and no rerun
@@ -3703,10 +3710,10 @@ class Job:
                     if trouble:   # part of why the pod went, so the record's lost_pod says it too
                         self.rec["lost_pod"] = "; ".join(filter(None, (self.rec.get("lost_pod"), trouble)))
                         why = "; pod end reason: " + self.rec["lost_pod"]
-                    raise Lost(str(lost) + why)
+                    raise Lost(message + why)
                 why = self.eviction()
                 if not why:
-                    raise Lost(str(lost) + self.end_reason_text())   # no sign that the cluster took the pod: the result is unknown and CMD may have had effects, so it is not rerun
+                    raise Lost(message + self.end_reason_text())   # no sign that the cluster took the pod: the result is unknown and CMD may have had effects, so it is not rerun
                 manifests, cold = self.rerun(why, make)
                 self.rec["cache"] = "pvc" if cold else "none"   # the record names the cache of the pod that ends the job: the rerun pod starts with the claim again
 
@@ -4390,7 +4397,9 @@ class TestJob(Job):
         text = read_text(self.logpath)[-TEST_TAIL:]
         self.rec.update(test=self.ask, skipped=None if reason else skipped_tests(text))
         super().finish(code, reason)
-        self.note(no_result(reason, self.given, self.lost, self.ran_here) if reason else test_line("on the cluster", code, text), head="")   # no "kgate: ": the last line starts with NEVER RAN, NO RESULT or ran
+        if reason and self.lost_after_start and self.lost:
+            reason = LOST_WARNING + "."
+        self.note(no_result(reason, self.given, self.lost and not self.lost_after_start, self.ran_here) if reason else test_line("on the cluster", code, text), head="")   # no "kgate: ": the last line starts with NEVER RAN, NO RESULT or ran
 
 
 AGENTS_SLICE = "/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/app.slice/app-t3code.slice"   # the group every agent session of this computer is in
@@ -5372,6 +5381,8 @@ def main(argv):
             started = True
         except Unavailable as e:
             reason = str(e)
+            if job.lost_after_start and not isinstance(e, Lost):
+                reason = reason.rstrip(".") + ". " + LOST_WARNING
             code = e.code
             job.note("%s; exit %d, CMD was not run on this Mac" % (reason, code))
         except KeyboardInterrupt as e:
@@ -5383,6 +5394,8 @@ def main(argv):
                 job.rec["cancelled"] = True
             else:
                 reason = "interrupted (%s)" % by
+            if job.lost_after_start:
+                reason += ". " + LOST_WARNING + "."
             job.note(reason)
             code = 128 + (e.args[1] if len(e.args) > 1 else signal.SIGINT)
         except Exception as e:  # a bug in kgate itself must not turn into a Mac run or a silent pass
