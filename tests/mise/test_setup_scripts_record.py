@@ -53,9 +53,9 @@ class SetupScriptsRecordTest(unittest.TestCase):
     def env(self):
         return {"HOME": str(self.home), "PATH": str(self.bin), "GITHUB_TOKEN": "stand-in-value", "CI_OFFLINE_REAL_CHEZMOI": REAL_CHEZMOI}
 
-    def apply(self, setting=True):
+    def apply(self, setting=True, profile="personal"):
         config = self.root / "chezmoi.yaml"
-        config.write_text((SETTING.group(1) if setting else "") + "data:\n  profile: personal\n")
+        config.write_text((SETTING.group(1) if setting else "") + f"data:\n  profile: {profile}\n")
         r = subprocess.run([CHEZMOI, "--source", str(self.src), "--config", str(config), "--destination", str(self.home), "--persistent-state",
                             str(self.root / "state.boltdb"), "--no-tty", "apply", "--force"],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, env=self.env(), timeout=60)
@@ -136,6 +136,15 @@ class SetupScriptsRecordTest(unittest.TestCase):
         code, _, stderr = self.apply()
         self.assertEqual(code, 0, stderr)
         self.assertEqual([s["step"] for s in self.records()], ["setup-ubuntu-essentials", "mise install", "bootstrap"])
+
+    def test_work_profile_mise_script_skips_setup_step_logging(self):
+        for name in [MISE_SCRIPT, *MISE_FILES]:
+            (self.src / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(REPO / name, self.src / name)
+        self.stand_in("mise", "#!/bin/sh\ncase \"$1\" in --version) echo '2026.12.0 linux-x64 (2026-12-01)' ;; esac\n")
+        code, _, stderr = self.apply(setting=False, profile="axon-work-computer")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(self.records(), [])
 
 
 if __name__ == "__main__":

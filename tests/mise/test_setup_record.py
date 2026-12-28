@@ -79,10 +79,13 @@ class SetupRecordTest(unittest.TestCase):
             with self.subTest(profile=profile):
                 r, records = self.run_script(profile)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual([(s["step"], s["result"]) for s in records],
-                                 [(n, "ok") for n in ("setup-ubuntu-essentials", "mise install", "install-uv", "install-rust", "bootstrap")])
-                self.assertEqual(len({s["run"] for s in records}), 1)
-                self.assertNotIn("last_lines", self.text)
+                if profile == "personal":
+                    self.assertEqual([(s["step"], s["result"]) for s in records],
+                                     [(n, "ok") for n in ("setup-ubuntu-essentials", "mise install", "install-uv", "install-rust", "bootstrap")])
+                    self.assertEqual(len({s["run"] for s in records}), 1)
+                    self.assertNotIn("last_lines", self.text)
+                else:
+                    self.assertEqual(records, [])
                 self.assertEqual(r.stdout.splitlines(), ["setup-ubuntu-essentials", "uv ready", "cleaned", "rust ready", "all done"])
                 self.assertEqual([l for l in r.stderr.splitlines() if " INFO: " not in l], [])
 
@@ -93,10 +96,13 @@ class SetupRecordTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 7)
                 self.assertIn('Installing "rustup"...', r.stdout)
                 self.assertIn("Could not resolve host", r.stderr)
-                failed = [s for s in records if s["step"] == "install-rust"]
-                self.assertEqual([(s["result"], s["status"]) for s in failed], [("failed", 7)])
-                self.assertEqual(sorted(failed[0]["last_lines"].splitlines()), ['Installing "rustup"...', "curl: (6) Could not resolve host"])
-                self.assertNotIn("bootstrap", [s["step"] for s in records])
+                if profile == "personal":
+                    failed = [s for s in records if s["step"] == "install-rust"]
+                    self.assertEqual([(s["result"], s["status"]) for s in failed], [("failed", 7)])
+                    self.assertEqual(sorted(failed[0]["last_lines"].splitlines()), ['Installing "rustup"...', "curl: (6) Could not resolve host"])
+                    self.assertNotIn("bootstrap", [s["step"] for s in records])
+                else:
+                    self.assertEqual(records, [])
 
     def test_every_real_task_goes_through_the_record(self):
         """mise starts a task that names its own shell, or begins with #!, without the record; and Rust must still be part of the bootstrap."""

@@ -158,6 +158,8 @@ bin/**
 .local/bin/homelab-chat-live-check
 # homelab_chat_allowlist.py: what the homelab chat may do. Only personal hosts run the chat. The copy installed earlier on the work computer is left as it is.
 .local/share/agent-harness/hooks/homelab_chat_allowlist.py
+# seat-homelab-chat.json: settings file for the homelab-chat seat, which only personal hosts run. Any copy installed earlier on the work computer is left as it is.
+.claude/fleet/seat-homelab-chat.json
 {{- end }}
 
 {{- if ne .profile "personal" }}

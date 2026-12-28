@@ -1492,8 +1492,8 @@ class SeatFilesRefreshTest(unittest.TestCase):
                         shutil.copy2(REPO / canonical / skill / f, src / canonical / skill / f)
             externals = (REPO / ".chezmoiexternal.toml").read_text()
             (src / ".chezmoiexternal.toml").write_text(externals[externals.index("# Private Axon"):])  # the git-repo external; the archive one needs the network
-            seats = [env.home / ".claude/fleet" / p.name.removesuffix(".tmpl") for p in sorted((src / "dot_claude/fleet").glob("seat-*.json.tmpl"))]
-            self.assertEqual(len(seats), len(KEEP) + 1)  # the seats plus homelab-chat
+            seats = [env.home / ".claude/fleet" / f"seat-{s}.json" for s in sorted(KEEP)]
+            self.assertEqual(len(seats), len(KEEP))
 
             def chez(*args):
                 r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(env.cfg), "--config-format", "yaml", "--destination", str(env.home),
@@ -1647,7 +1647,7 @@ class FleetFilesTest(unittest.TestCase):
             env.close()
 
     def test_the_fleet_files_deploy_on_the_work_computer_only_and_the_reader_everywhere(self):
-        fleet = {".claude/fleet/%s.json" % f for f in ("mcp", "mcp-computer", "mcp-homelab-chat", "mcp-scout", "seat-homelab-chat", *("seat-" + s for s in KEEP))} | {".claude/fleet/worker/CLAUDE.md"}
+        fleet = {".claude/fleet/%s.json" % f for f in ("mcp", "mcp-computer", "mcp-homelab-chat", "mcp-scout", *("seat-" + s for s in KEEP))} | {".claude/fleet/worker/CLAUDE.md"}
         for profile, want in (("personal", set()), (WORK, fleet)):
             managed = set(fleet_chezmoi(profile, "managed", "--include=files").split())
             self.assertEqual({m for m in managed if m.startswith(".claude/fleet")}, want, profile)
