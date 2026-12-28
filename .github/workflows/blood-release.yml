@@ -111,6 +111,14 @@ jobs:
           node --version
           SHX_EXPECT_NATIVE=1 python3 -IB tests/shx/test_waiting.py -v
 
+      - name: Run packaged phone notices against a local recording server
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          tar xzf "$RUNNER_TEMP"/dist/phone-notice-*.tar.gz -C "$scratch"
+          PHONE_NOTICE_TEST_BIN="$scratch/phone-notice" python3 -IB tests/t3-workflows/test_phone_notice.py PhoneNoticeTests -v
+
       - name: Upload platform artifacts
         uses: actions/upload-artifact@v4
         with:
