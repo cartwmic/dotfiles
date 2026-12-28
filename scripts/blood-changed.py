@@ -12,7 +12,7 @@ import sys
 
 BLOOD_PATHS = re.compile(
     r"^(?:dot_local/share/steward-checks/(?:job-(?:pace|dispatch|records)|allowance-check|allowances)\.ts$|"
-    r"dot_local/share/agent-harness/hooks/t3_text_gate\.py$|blood/|scripts/blood-release/|scripts/blood_release\.py$|tests/blood/|scripts/blood\.py$|scripts/blood-changed\.py$|scripts/ci-install-tool\.sh$|scripts/decision-measures\.py$|run_onchange_after_68_blood\.sh\.tmpl$|dot_config/mise/conf\.d/blood-bin\.toml$|dot_local/bin/executable_blood-exec$|dot_local/bin/executable_decision-measures$|dot_local/bin/executable_design-matrix$|dot_local/bin/executable_repo-facts$|dot_local/bin/executable_unread-results$|"
+    r"dot_local/share/agent-harness/hooks/t3_text_gate\.py$|blood/|scripts/blood-release/|scripts/blood_release\.py$|tests/blood/|scripts/blood\.py$|scripts/blood-changed\.py$|scripts/ci-install-tool\.sh$|scripts/decision-measures\.py$|run_onchange_after_68_blood\.sh\.tmpl$|dot_config/mise/conf\.d/blood-bin\.toml$|dot_local/bin/executable_blood-exec$|dot_local/bin/executable_decision-measures$|dot_local/bin/executable_design-matrix$|dot_local/bin/executable_repo-facts$|dot_local/bin/executable_task-cost$|dot_local/bin/executable_unread-results$|"
     r"dot_local/share/blood/expected\.txt$|\.github/workflows/blood-release\.yml$|"
     r"dot_local/bin/executable_shx-waiting$|dot_local/share/shx/(?:core/)?waiting\.mjs$|tests/shx/test_waiting\.py$|"
     r"scripts/test-changed$|tests/ci-par/(?:selector_fixture|test_test_changed[^/]*)\.py$|"
