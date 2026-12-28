@@ -1,0 +1,337 @@
+/// Pure core for review-gaps: date floor clamping, bundle parsing, chat review matching, and gap classification.
+namespace rg
+
+pub const FLOOR_DATE: str = "2026-12-22"
+pub const FLOOR_UTC: str = "2026-12-22T00:00:00"
+
+pub struct MergedPr {
+    pub number: u64,
+    pub title: str,
+    pub merged_at: str,
+    pub body: str,
+    pub has_gh_review: bool,
+}
+
+@derive(std.Json)
+pub struct GapItem {
+    pub number: u64,
+    pub title: str,
+    pub merged_at: str,
+    @std.Json(omit_empty: true)
+    pub from_bundle: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct RepoReport {
+    pub repo: str,
+    pub since: str,
+    @std.Json(omit_empty: true)
+    pub until: Option<str>,
+    pub merged: u64,
+    pub bundles: u64,
+    pub reviewed: u64,
+    pub gaps: Vec<GapItem>,
+}
+
+pub fn clamp_since(requested_utc: str) -> str {
+    if requested_utc < FLOOR_UTC { FLOOR_UTC.clone() } else { requested_utc.clone() }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let bv = std.bytes.of_str(s)
+    let b = bv.view_of()
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn short_repo(repo: str) -> str {
+    let parts = repo.split("/")
+    if parts.len() >= 2u64 { parts[parts.len() - 1u64].clone() } else { repo.clone() }
+}
+
+pub fn repo_aliases(repo: str) -> Vec<str> {
+    let full = ascii_lower(repo)
+    let short = ascii_lower(short_repo(repo))
+    let out: Vec<str> = [full.clone()]
+    if short != full { out.push(short.clone()) }
+    if short.contains("homelab") && short != "homelab" { out.push("homelab") }
+    out
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn is_ident_char(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+}
+
+priv fn parse_leading_u64(b: [u8], start: u64) -> Option<(u64, u64)> {
+    let i = start
+    if i >= b.len() || !is_digit(b[i]) { return .None }
+    let val = 0u64
+    while i < b.len() && is_digit(b[i]) {
+        let d = (b[i] - 48u8).to_u64()
+        if val > (std.u64.MAX - d) / 10u64 { return .None }
+        val = val * 10u64 + d
+        i = i + 1u64
+    }
+    if i < b.len() && is_ident_char(b[i]) { return .None }
+    .Some((val, i))
+}
+
+/// Extract PR numbers from `Integrates #N ...` lines in a land bundle PR body.
+pub fn extract_integrated_prs(body: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen = Set.new<u64>()
+    for raw_line in body.lines() {
+        let line = ascii_lower(raw_line.trim())
+        let stripped = std.text.strip_prefix(line, "- ") ?? (std.text.strip_prefix(line, "* ") ?? line.clone())
+        let after = try { std.text.strip_prefix(stripped.trim(), "integrates #")? } catch { std.NotFound { .. } => continue }
+        let bv = std.bytes.of_str(after)
+        if parse_leading_u64(bv.view_of(), 0u64) is .Some((n, _)) {
+            if n > 0u64 && !seen.contains(n) {
+                seen.insert(n)
+                out.push(n)
+            }
+        }
+    }
+    out
+}
+
+/// Extract PR numbers for `repo` mentioned in review chat titles (e.g. `Review homelab 1235`, `Review cartwmic/dotfiles#3104 astra`).
+pub fn extract_chat_reviewed_prs(repo: str, titles: [str]) -> Set<u64> {
+    let out = Set.new<u64>()
+    let aliases = repo_aliases(repo)
+    for title in titles {
+        let lower = ascii_lower(title)
+        if !lower.contains("review") { continue }
+        let bv = std.bytes.of_str(lower)
+        let b = bv.view_of()
+        for alias in aliases.view_of() {
+            let alen = alias.len()
+            let pos = 0u64
+            while pos < lower.len() {
+                let found = try { lower.find_from(alias, pos)? } catch { std.NotFound { .. } => break }
+                let ok_before = found == 0u64 || !is_ident_char(b[found - 1u64])
+                let after = found + alen
+                if ok_before && after < b.len() {
+                    let sep = b[after]
+                    let num_start = if sep == 35u8 {
+                        after + 1u64
+                    } else if sep == 32u8 {
+                        let j = after
+                        while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
+                        if j < b.len() && b[j] == 35u8 { j + 1u64 } else { j }
+                    } else {
+                        b.len()
+                    }
+                    if num_start < b.len() {
+                        if parse_leading_u64(b, num_start) is .Some((n, _)) {
+                            if n > 0u64 { out.insert(n) }
+                        }
+                    }
+                }
+                pos = after
+            }
+        }
+    }
+    out
+}
+
+/// Check whether an agent-traces review directory listing holds an actual review result.
+pub fn has_trace_review_files(entries: [str]) -> bool {
+    for name in entries {
+        if name == "findings.jsonl" || name == "report.json" || name.starts_with("round-") {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse the folder name `<repo>#<N>` for `repo`, returning `N` when it matches `short_repo` or `owner-short_repo`.
+pub fn match_trace_folder(repo: str, folder_name: str) -> Option<u64> {
+    let lower = ascii_lower(folder_name)
+    let short = ascii_lower(short_repo(repo))
+    let dash = ascii_lower(repo.replace("/", "-"))
+    let rest = try { std.text.strip_prefix(lower, "${short}#")? } catch {
+        std.NotFound { .. } => try { std.text.strip_prefix(lower, "${dash}#")? } catch { std.NotFound { .. } => return .None }
+    }
+    let bv = std.bytes.of_str(rest)
+    if parse_leading_u64(bv.view_of(), 0u64) is .Some((n, end)) {
+        if end == bv.len() && n > 0u64 { return .Some(n) }
+    }
+    .None
+}
+
+/// Parse a GitHub `gh pr list --json number,title,mergedAt,body,reviews` JSON array.
+pub fn parse_gh_prs(json_text: str) -> Vec<MergedPr> fails { std.json.Bad, std.Malformed } {
+    let bv = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(bv.view_of())
+    let out: Vec<MergedPr> = []
+    match root.kind()? {
+        .Array => {}
+        _ => fail std.Malformed { at: 0 }
+    }
+    while true {
+        let .Some(elem) = root.next_elem()? else { break }
+        let number = 0u64
+        let title = ""
+        let merged_at = ""
+        let body = ""
+        let has_gh_review = false
+        while true {
+            let .Some(f) = elem.next_field()? else { break }
+            let k = f.key_str()?
+            if k == "number" {
+                number = f.value.as_u64()?
+            } else if k == "title" {
+                title = f.value.as_str()?
+            } else if k == "mergedAt" {
+                match f.value.kind()? {
+                    .Str => {
+                        let raw = f.value.as_str()?
+                        merged_at = try { common.utc_time(raw)? } catch { common.BadTime { .. } => raw }
+                    }
+                    _ => {}
+                }
+            } else if k == "body" {
+                match f.value.kind()? {
+                    .Str => { body = f.value.as_str()? }
+                    _ => {}
+                }
+            } else if k == "reviews" {
+                match f.value.kind()? {
+                    .Array => {
+                        if f.value.next_elem()?.is_some() {
+                            has_gh_review = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if number > 0u64 && !merged_at.is_empty() {
+            out.push(MergedPr { number, title, merged_at, body, has_gh_review })
+        }
+    }
+    out
+}
+
+priv fn in_window(ts: str, since_utc: str, until_utc: Option<str>) -> bool {
+    if ts < since_utc { return false }
+    if until_utc is .Some(u) {
+        if ts >= u { return false }
+    }
+    true
+}
+
+pub fn find_gaps(repo: str, prs: [MergedPr], reviewed: Set<u64>, since_utc: str, until_utc: Option<str>) -> RepoReport {
+    let eff_since = clamp_since(since_utc)
+    let by_num = Map.new<u64, u64>()
+    for i in 0u64..prs.len() {
+        by_num.insert(prs[i].number, i)
+    }
+
+    let bundle_children: Vec<(u64, u64)> = []
+    let checked = Set.new<u64>()
+    let gaps: Vec<GapItem> = []
+    let merged = 0u64
+    let bundles = 0u64
+    let reviewed_count = 0u64
+
+    for i in 0u64..prs.len() {
+        let pr = prs[i]
+        if !in_window(pr.merged_at, eff_since, until_utc) { continue }
+        let integrated = extract_integrated_prs(pr.body)
+        if !integrated.is_empty() {
+            bundles = bundles + 1u64
+            for child in integrated.view_of() {
+                bundle_children.push((child, pr.number))
+            }
+        } else {
+            if checked.contains(pr.number) { continue }
+            checked.insert(pr.number)
+            merged = merged + 1u64
+            if pr.has_gh_review || reviewed.contains(pr.number) {
+                reviewed_count = reviewed_count + 1u64
+            } else {
+                gaps.push(GapItem {
+                    number: pr.number,
+                    title: pr.title.clone(),
+                    merged_at: pr.merged_at.clone(),
+                    from_bundle: .None,
+                })
+            }
+        }
+    }
+
+    for pair in bundle_children.view_of() {
+        let child_num = pair.0
+        let bundle_num = pair.1
+        if checked.contains(child_num) { continue }
+        checked.insert(child_num)
+        if by_num.lookup(child_num) is .Some(idx) {
+            let child = prs[idx]
+            if child.merged_at < FLOOR_UTC { continue }
+            merged = merged + 1u64
+            if child.has_gh_review || reviewed.contains(child_num) {
+                reviewed_count = reviewed_count + 1u64
+            } else {
+                gaps.push(GapItem {
+                    number: child.number,
+                    title: child.title.clone(),
+                    merged_at: child.merged_at.clone(),
+                    from_bundle: .Some(bundle_num),
+                })
+            }
+        } else {
+            merged = merged + 1u64
+            if reviewed.contains(child_num) {
+                reviewed_count = reviewed_count + 1u64
+            } else {
+                gaps.push(GapItem {
+                    number: child_num,
+                    title: "(from bundle #${bundle_num})",
+                    merged_at: "",
+                    from_bundle: .Some(bundle_num),
+                })
+            }
+        }
+    }
+
+    gaps.sort_by { a, b =>
+        if a.number > b.number { .Less } else if a.number < b.number { .Greater } else { .Equal }
+    }
+
+    RepoReport {
+        repo: repo.clone(),
+        since: eff_since,
+        until: until_utc.clone(),
+        merged,
+        bundles,
+        reviewed: reviewed_count,
+        gaps,
+    }
+}
+
+pub fn format_text(reports: [RepoReport]) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in reports {
+        out.push_str("${r.repo} (since ${r.since}): ${r.merged} merged (${r.bundles} bundles followed), ${r.reviewed} reviewed, ${r.gaps.len()} without review\n")
+        for g in r.gaps.view_of() {
+            let via = if g.from_bundle is .Some(b) { " [via #${b}]" } else { "" }
+            let day = if g.merged_at.len() >= 10u64 { " (${g.merged_at[0u64..10u64]})" } else { "" }
+            out.push_str("  #${g.number}${day}${via}: ${g.title}\n")
+        }
+    }
+    out.to_str() ?? ""
+}

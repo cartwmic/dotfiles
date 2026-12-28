@@ -1,0 +1,65 @@
+namespace rg
+
+test "floor clamps dates before 22 December 2026" {
+    assert clamp_since("2026-12-15T00:00:00") == "2026-12-22T00:00:00"
+    assert clamp_since("2026-12-22T00:00:00") == "2026-12-22T00:00:00"
+    assert clamp_since("2026-12-25T12:00:00") == "2026-12-25T12:00:00"
+}
+
+test "extract_integrated_prs follows land bundles" {
+    let body = "Integrates #3092 at 4769353297f7e3452b02a8fdfc25e771b3b43898\nIntegrates #3104 at da49efd940e730823f1daaa29b4cc7041173013\n\nPlane: AGENT-767"
+    let got = extract_integrated_prs(body)
+    assert got.len() == 2u64
+    assert got[0u64] == 3092u64
+    assert got[1u64] == 3104u64
+    assert extract_integrated_prs("Closes #123\nNormal PR body").is_empty()
+}
+
+test "extract_chat_reviewed_prs matches real review chat titles" {
+    let titles: Vec<str> = [
+        "Review cartwmic/cartwmic-homelab-v2#1203 neon",
+        "Review homelab 1235",
+        "Review homelab #1354",
+        "Unrelated homelab 9999 deploy",
+        "Review cartwmic/dotfiles#3104 astra",
+    ]
+    let hl = extract_chat_reviewed_prs("cartwmic/cartwmic-homelab-v2", titles.view_of())
+    assert hl.contains(1203u64)
+    assert hl.contains(1235u64)
+    assert hl.contains(1354u64)
+    assert !hl.contains(9999u64)
+    assert !hl.contains(3104u64)
+
+    let df = extract_chat_reviewed_prs("cartwmic/dotfiles", titles.view_of())
+    assert df.contains(3104u64)
+    assert !df.contains(1203u64)
+}
+
+test "trace folder matching and review result files" {
+    assert match_trace_folder("cartwmic/dotfiles", "dotfiles#3083") == .Some(3083u64)
+    assert match_trace_folder("cartwmic/cartwmic-homelab-v2", "cartwmic-homelab-v2#997") == .Some(997u64)
+    assert match_trace_folder("cartwmic/dotfiles", "homelab#997") == .None
+    assert has_trace_review_files(["body.src.md", "findings.jsonl"])
+    assert has_trace_review_files(["report.json"])
+    assert has_trace_review_files(["round-1"])
+    assert !has_trace_review_files(["body.src.md", "pr-record.md"])
+}
+
+test "find_gaps follows bundles and leaves out pre-Dec-22 changes" {
+    let prs: Vec<MergedPr> = [
+        MergedPr { number: 3106u64, title: "Land #3092, #3104", merged_at: "2026-12-28T21:32:32", body: "Integrates #3092 at aaaa\nIntegrates #3104 at bbbb", has_gh_review: false },
+        MergedPr { number: 3092u64, title: "Reviewed change", merged_at: "2026-12-28T21:32:34", body: "", has_gh_review: false },
+        MergedPr { number: 3104u64, title: "Unreviewed change", merged_at: "2026-12-28T21:32:34", body: "", has_gh_review: false },
+        MergedPr { number: 3000u64, title: "Reviewed on GitHub", merged_at: "2026-12-25T10:00:00", body: "", has_gh_review: true },
+        MergedPr { number: 2500u64, title: "Old change before Dec 22", merged_at: "2026-12-21T23:59:59", body: "", has_gh_review: false },
+    ]
+    let reviewed = Set.new<u64>()
+    reviewed.insert(3092u64)
+    let rep = find_gaps("cartwmic/dotfiles", prs.view_of(), reviewed, "2026-12-10T00:00:00", .None)
+    assert rep.since == "2026-12-22T00:00:00"
+    assert rep.bundles == 1u64
+    assert rep.merged == 3u64
+    assert rep.reviewed == 2u64
+    assert rep.gaps.len() == 1u64
+    assert rep.gaps[0u64].number == 3104u64
+}
