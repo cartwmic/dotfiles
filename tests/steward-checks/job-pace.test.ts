@@ -498,20 +498,20 @@ it("refuses an unsustainable reviewer family when another sustainable pair fits 
   ];
   assert.equal(reviewPlan(burstMeters, "any-two", "")?.budgets.find(b => b.key === "codex")?.sustainable, false);
   assert.deepEqual(reviewPlan(burstMeters, "any-two", "")?.accounts, ["antigravity", "claudeAgent"]);
-  // 24h points/agent-hour ratio check: 8h=8pts 4 days ago, 1h=8pts 12h ago, 1h=1pt in last 2h -> 24h price = 9/2 = 4.5 pts/h,
-  // 2h burn = 0.5 agent-h/h * 4.5 = 2.25 pts/h > 1.8 -> codex skipped even though weekly price (17/10) and 2h meter delta (0.5/h) are lower.
+  // 3-day reflected-interval ratio check: 8h=8pts 4 days ago, 1h=8pts 36h ago, 1h=1pt in last 2h -> 3d price = 9/2 = 4.5 pts/h,
+  // 2h burn = 0.5 agent-h/h * 4.5 = 2.25 pts/h > 1.8 -> codex skipped even though 24h price (0.5/h) and weekly price (17/10) are lower.
   const ratioHistory = [
     { at: new Date(now - 96 * hour).toISOString(), account: "k", usedPercent: 63, resetsAt: tenHours },
     { at: new Date(now - 88 * hour).toISOString(), account: "k", usedPercent: 71, resetsAt: tenHours },
-    { at: new Date(now - 13 * hour).toISOString(), account: "k", usedPercent: 71, resetsAt: tenHours },
-    { at: new Date(now - 12 * hour).toISOString(), account: "k", usedPercent: 79, resetsAt: tenHours },
+    { at: new Date(now - 37 * hour).toISOString(), account: "k", usedPercent: 71, resetsAt: tenHours },
+    { at: new Date(now - 36 * hour).toISOString(), account: "k", usedPercent: 79, resetsAt: tenHours },
     { at: new Date(now - 2 * hour).toISOString(), account: "k", usedPercent: 79, resetsAt: tenHours },
     { at: new Date(now - 1 * hour).toISOString(), account: "k", usedPercent: 80, resetsAt: tenHours },
     { at: new Date(now).toISOString(), account: "k", usedPercent: 80, resetsAt: tenHours },
   ];
   const ratioTurns = [
     { id: "old4d", kind: "lead" as const, start: now - 96 * hour, end: now - 88 * hour, finished: true },
-    { id: "yest", kind: "lead" as const, start: now - 13 * hour, end: now - 12 * hour, finished: true },
+    { id: "yest36h", kind: "lead" as const, start: now - 37 * hour, end: now - 36 * hour, finished: true },
     { id: "recent1h", kind: "lead" as const, start: now - 2 * hour, end: now - 1 * hour, finished: true },
   ];
   const ratioMeters = [

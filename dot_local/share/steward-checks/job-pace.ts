@@ -169,37 +169,56 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   const shortRoom = short ? a.sessionLeft! * (weekPoints ? weekPoints / sessionPoints : initial) : Infinity;
   const observed = (at - Date.parse(samples[0]?.at ?? "")) / HOUR;
   const standing = observed > 0 ? entries.reduce((n, j) => n + (j.turn.standing ? j.points : 0), 0) / observed : 0;
-  // Match pace-check's 2-hour short window and 24-hour points/agent-hour ratio so neither an older
-  // slow job nor a recent low-meter interval dilutes the 2h turn-check burn rate.
+  // Match pace-check's exact 3-day reflected-interval points/agent-hour ratio over the 2-hour window
+  // (including cross-reset samples and positive-delta reflected runtime).
   let historyRate2h = 0;
   let paceCheckRate2h = 0;
   const winStart = now - 2 * HOUR;
-  const dayStart = now - 24 * HOUR;
+  const cutoff3d = now - 72 * HOUR;
+  const recentSamples = samples.filter((s) => s.usedPercent != null && Date.parse(s.at) >= cutoff3d && Date.parse(s.at) <= now);
+  const windowSamples = recentSamples.length ? recentSamples : samples.filter((s) => s.usedPercent != null && Date.parse(s.at) <= now);
+  if (windowSamples.length >= 2) {
+    let pts3d = 0;
+    let runtime3dMs = 0;
+    let reflected3d = Date.parse(windowSamples[0]!.at);
+    for (let i = 1; i < windowSamples.length; i++) {
+      const prev = windowSamples[i - 1]!;
+      const next = windowSamples[i]!;
+      const prevMs = Date.parse(prev.at);
+      const nextMs = Date.parse(next.at);
+      const delta = (next.usedPercent ?? 0) - (prev.usedPercent ?? 0);
+      const resetChanged = !sameReset(prev.resetsAt, next.resetsAt) || delta < -1;
+      if (resetChanged) {
+        reflected3d = nextMs;
+        if ((next.usedPercent ?? 0) > 0) {
+          const activeMs = turns.reduce((sum, t) => sum + overlap(t, prevMs, nextMs), 0);
+          if (activeMs > 0) {
+            pts3d += next.usedPercent!;
+            runtime3dMs += activeMs;
+          }
+        }
+      } else if (delta > 0) {
+        const activeMs = turns.reduce((sum, t) => sum + overlap(t, reflected3d, nextMs), 0);
+        reflected3d = nextMs;
+        if (activeMs > 0) {
+          pts3d += delta;
+          runtime3dMs += activeMs;
+        }
+      }
+    }
+    const hours2h = turns.reduce((sum, t) => sum + overlap(t, winStart, now), 0) / HOUR;
+    if (pts3d > 0 && runtime3dMs > 0 && hours2h > 0) {
+      paceCheckRate2h = (hours2h / 2) * (pts3d / (runtime3dMs / HOUR));
+    }
+  }
   const currentSamples = samples.filter((s) => sameReset(s.resetsAt, a.resetsAt) && s.usedPercent != null);
   let baseSample: (typeof currentSamples)[number] | undefined;
   let lastSample: (typeof currentSamples)[number] | undefined;
-  let pts24h = 0;
-  for (let i = 0; i < currentSamples.length; i++) {
-    const s = currentSamples[i]!;
+  for (const s of currentSamples) {
     const t = Date.parse(s.at);
     if (t > now) continue;
     lastSample = s;
     if (t <= winStart) baseSample = s;
-    if (i > 0) {
-      const prev = currentSamples[i - 1]!;
-      const prevT = Date.parse(prev.at);
-      const d = (s.usedPercent ?? 0) - (prev.usedPercent ?? 0);
-      if (d > 0 && t > dayStart && prevT <= now) {
-        const span = Math.max(1, t - prevT);
-        const ov = Math.max(0, Math.min(t, now) - Math.max(prevT, dayStart));
-        pts24h += (d * ov) / span;
-      }
-    }
-  }
-  const hours24h = turns.reduce((sum, t) => sum + overlap(t, dayStart, now), 0) / HOUR;
-  const hours2h = turns.reduce((sum, t) => sum + overlap(t, winStart, now), 0) / HOUR;
-  if (pts24h > 0 && hours24h > 0 && hours2h > 0) {
-    paceCheckRate2h = (hours2h / 2) * (pts24h / hours24h);
   }
   if (!baseSample && currentSamples.length) {
     baseSample = currentSamples.find((s) => Date.parse(s.at) >= winStart && Date.parse(s.at) <= now);

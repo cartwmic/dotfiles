@@ -788,9 +788,22 @@ priv fn release_one_chat(
                                 .Ok(true) => {
                                     let prune_seq = if chat.in_flight_max_seq > 0u64 { chat.in_flight_max_seq } else { max_sent_seq }
                                     q.held = prune_sent_messages(q.held, thread_id, prune_seq)
-                                    let pruned = write_json_atomic(paths.queue_file, q)
-                                    std.sys.Fs.Lock.release(move lk)
-                                    return if pruned { (true, "") } else { (false, "failed to prune already-accepted release from queue.json") }
+                                    held_opt = find_held(q.held.view_of(), thread_id)
+                                    match held_opt {
+                                        .None => {
+                                            let pruned = write_json_atomic(paths.queue_file, q)
+                                            std.sys.Fs.Lock.release(move lk)
+                                            return if pruned { (true, "") } else { (false, "failed to prune already-accepted release from queue.json") }
+                                        }
+                                        .Some(rem_chat) => {
+                                            // Newer follow-ups remain after pruning the accepted batch; deliver them now
+                                            // so `pace-check off` leaves zero unsent messages before returning success.
+                                            max_sent_seq = 0u64
+                                            for m in rem_chat.messages {
+                                                if m.seq > max_sent_seq { max_sent_seq = m.seq }
+                                            }
+                                        }
+                                    }
                                 }
                                 .Ok(false) => {
                                     // Prior attempt never reached T3; clean up its orphaned release token before retrying.

@@ -464,13 +464,7 @@ class PaceCheckCli(unittest.TestCase):
         )
         off_dedup = self.run_cli("off", now="2026-12-28T06:13:00Z")
         self.assertEqual(off_dedup.returncode, 0, off_dedup.stderr)
-        sends_after_dedup = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(sends_after_dedup), 1)
-        rem_q = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
-        self.assertEqual([m["prompt"] for m in rem_q["held"][0]["messages"]], ["unsent follow-up"])
-        # Next tick while off flushes the preserved unsent follow-up cleanly.
-        tick_rem = self.run_cli("tick", "--json", now="2026-12-28T06:14:00Z")
-        self.assertEqual(json.loads(tick_rem.stdout)["released"], ["t-agy"])
+        # One `off` call prunes already-accepted msg 1 without duplicating it AND immediately delivers msg 2.
         sends_final = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(sends_final), 2)
         self.assertIn("unsent follow-up", sends_final[-1]["body"])
