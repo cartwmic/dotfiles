@@ -469,8 +469,8 @@ class PaceCheckCli(unittest.TestCase):
         q_after_fail = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
         self.assertEqual([c["thread"] for c in q_after_fail["held"]], ["t-agy"])
 
-        # Once t3 recovers, watchdog `tick` retries and flushes even while off, inserting zero release tokens
-        # and preserving the full held prompt text even for Antigravity chats.
+        # Once t3 recovers, watchdog `tick` retries and flushes even while off, tracking the delivery token
+        # for cancellation recovery and preserving the full held prompt text even for Antigravity chats.
         self.fail_flag.unlink()
         tick_retry = self.run_cli("tick", "--json", now="2026-12-28T06:10:00Z")
         rep = json.loads(tick_retry.stdout)
@@ -481,9 +481,9 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(len(sends_off), 1)
         self.assertIn("work", sends_off[0]["body"])
         q_after_flush = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
-        self.assertEqual(q_after_flush["releases"], [])
+        self.assertEqual(len(q_after_flush["releases"]), 1)
 
-        # Re-enable with `pace-check on`: next over-pace turn is held immediately (no stale pass token).
+        # Re-enable with `pace-check on`: an unrelated over-pace turn is still held immediately (token only matches its nonce).
         self.assertEqual(self.run_cli("on", now="2026-12-28T06:11:00Z").returncode, 0)
         h_again = self.run_cli("hook", "antigravity", now="2026-12-28T06:12:00Z", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "work again"}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
         self.assertEqual(json.loads(h_again.stdout)["terminationBehavior"], "terminate")

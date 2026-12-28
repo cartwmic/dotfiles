@@ -233,15 +233,21 @@ export function forecast(
     const latestResetMs = Date.parse(savedLatest.resetsAt ?? "");
     let savedLeft = rawSavedLeft;
     let savedResetMs = latestResetMs;
-    const rawExp = savedExpected?.expected[a.key] ?? (a.expected && sameReset(savedLatest.resetsAt, a.resetsAt) ? { resetsAt: a.expected.resetsAt, keep: a.expected.keep ?? a.heldBack } : undefined);
+    const rawExp =
+      savedExpected?.expected[account(a)] ??
+      savedExpected?.expected[a.driver] ??
+      savedExpected?.expected[a.key] ??
+      (a.expected && sameReset(savedLatest.resetsAt, a.resetsAt) ? { resetsAt: a.expected.resetsAt, keep: a.expected.keep ?? a.heldBack } : undefined);
     if (rawExp && Number.isFinite(latestResetMs)) {
       const expResetMs = Date.parse(rawExp.resetsAt);
       const inWeek = Number.isFinite(expResetMs) && expResetMs < latestResetMs && expResetMs > latestResetMs - 7 * 24 * HOUR;
       if (inWeek) {
         const sinceMs = rawExp.since ? Date.parse(rawExp.since) : (savedExpected?.expectedSince ?? expResetMs);
+        const saved3d = savedSamples.filter((s) => Date.parse(s.at) >= cutoff3d);
+        const renewSamples = saved3d.length ? saved3d : savedSamples;
         let peak = 0;
         let renewed = false;
-        for (const s of savedSamples) {
+        for (const s of renewSamples) {
           const st = Date.parse(s.at);
           if (st < sinceMs) peak = s.usedPercent ?? 0;
           else {

@@ -926,8 +926,19 @@ priv fn release_one_chat(
                                     }
                                 }
                                 .Ok(false) => {
-                                    // Prior attempt never reached T3; clean up its orphaned release token before retrying.
+                                    // Prior attempt never reached T3; restore any Coordinator release note saved on its
+                                    // token before cleaning up the orphaned token and retrying.
+                                    if find_token_by_nonce(q.releases.view_of(), chat.in_flight_nonce) is .Some(otok) {
+                                        q.held = restore_cancelled_token(q.held, otok)
+                                    }
                                     q.releases = remove_token(q.releases, chat.in_flight_nonce)
+                                    held_opt = find_held(q.held.view_of(), thread_id)
+                                    if held_opt is .Some(restored_chat) {
+                                        max_sent_seq = 0u64
+                                        for m in restored_chat.messages {
+                                            if m.seq > max_sent_seq { max_sent_seq = m.seq }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1419,8 +1430,9 @@ priv fn cmd_off(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) ->
     let failed: u64 = unresolved_tokens
     let last_err = if unresolved_tokens > 0u64 { "could not verify queued release state in T3" } else { "" }
     for tid in to_flush {
-        // Off-file already passes every hook; do not insert stale release tokens, and skip chats already emptied by a concurrent release.
-        let (ok, err) = release_one_chat(paths, tid, .Some("Pace check was switched off; continuing immediately."), utc, now_ms, false, true)
+        // Track off-flush deliveries until they start so a cancellation before start is still recovered,
+        // and skip chats already emptied by a concurrent release.
+        let (ok, err) = release_one_chat(paths, tid, .Some("Pace check was switched off; continuing immediately."), utc, now_ms, true, true)
         if ok {
             flushed += 1u64
         } else {
@@ -1553,7 +1565,7 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
         }
         let released: Vec<str> = []
         for tid in to_flush {
-            let (ok, _) = release_one_chat(paths, tid, .Some("Pace check was switched off; continuing immediately."), utc, now_ms, false, true)
+            let (ok, _) = release_one_chat(paths, tid, .Some("Pace check was switched off; continuing immediately."), utc, now_ms, true, true)
             if ok { released.push(tid.clone()) } else { flush_errors += 1u64 }
         }
         let remaining: Vec<str> = []
