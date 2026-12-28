@@ -210,7 +210,9 @@ class QueueTest(unittest.TestCase):
         q = K.Queue([], {}, 2, 0, io.StringIO())
         groups = {"large": ["a", "b"], "small": ["c"]}
         q.register(groups)
-        self.assertEqual(q.claim(1)["item"], "large")
+        first = q.claim(1)
+        self.assertEqual(first["item"], "large")
+        self.assertIsNone(first["limit_s"], "workflow groups keep the harness and job deadlines")
         q.register(groups)
         self.assertEqual(q.claim(2)["item"], "small")
         self.assertTrue(q.drained())
@@ -363,20 +365,6 @@ class PodWorker(Base):
         else:
             os.kill(child, signal.SIGKILL)
             self.fail("a child of the killed test survived")
-
-    def test_timeout_names_the_last_test_started_in_a_group(self):
-        out = self.tmp / "out"
-        (out / "logs").mkdir(parents=True)
-        suite = self.tmp / "test_wait.py"
-        suite.write_text("import unittest, signal\nclass Wait(unittest.TestCase):\n"
-                         "    def test_first(self): pass\n    def test_stuck(self): signal.pause()\n")
-        claimed = {"item": "test_wait.Wait.test_first\ntest_wait.Wait.test_stuck", "limit_s": 3}
-        spec = f"{self.tmp}:test_wait.py"
-        command = f"python3 {ROOT}/scripts/ci-par-suites.py 1 --ids={spec}={{items}} {spec}"
-        # real-clock: The actual worker must kill the group while its second test is waiting.
-        result = K.run_one(claimed, 1, 0, 1, out, self.tmp, command, 1.0)
-        self.assertEqual(result["exit"], 124)
-        self.assertIn("last started: test_wait.Wait.test_stuck", result["message"])
 
     def test_the_command_gets_the_id_in_the_file_and_its_pod_and_lane_in_the_environment(self):
         out = self.tmp / "out"

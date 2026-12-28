@@ -182,7 +182,7 @@ class Queue:
                 return
             self.groups = groups
             self.order = list(groups)
-            self.limits = {name: (stuck_limit(None, 1)[0], None) for name in groups}
+            self.limits = {name: (None, None) for name in groups}
 
     def claim(self, pod):
         """The answer to one claim: {"item", "limit_s", "recorded_s"} or {"item": None}. Pods 1..N are capped; a later pod (the leftover one) is not."""
@@ -336,8 +336,6 @@ def run_one(claimed, pod, lane, number, out, scratch, run_cmd, median):
     items_file.write_text(item + "\n")
     log = Path("logs") / f"{pod}-{lane}-{number}.log"
     env = dict(os.environ, KGATE_SPLIT_ID=item, KGATE_SPLIT_POD=str(pod), KGATE_SPLIT_LANE=str(lane))
-    progress = items_file.with_suffix(".progress")
-    env["KGATE_SPLIT_PROGRESS"] = str(progress)
     for name in ("KGATE_SPLIT_URL", "KGATE_SPLIT_TOKEN"):
         env.pop(name, None)
     started, t0, killed = time.time(), time.monotonic(), False
@@ -369,12 +367,6 @@ def run_one(claimed, pod, lane, number, out, scratch, run_cmd, median):
     if killed:
         result["killed"] = True
         result["message"] = killed_message(seconds, claimed.get("recorded_s"), median)
-        try:
-            last = progress.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeError):
-            last = ""
-        if last:
-            result["message"] += f"; last started: {last}"
     return result
 
 
