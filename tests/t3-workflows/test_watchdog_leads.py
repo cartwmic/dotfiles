@@ -19,8 +19,8 @@ let chats = {}, more = {}, lost = false;
 const lead = (over = {}) => ({turns: [LEAD], ...over});
 const store = () => {
   const rows = {threads: [], runs: [], messages: [], ...more};
-  for (const [id, {turns, payload, sender}] of Object.entries(chats)) {
-    rows.threads.push({id, title: `Title ${id}`, payload});
+  for (const [id, {turns, payload, sender, ago}] of Object.entries(chats)) {
+    rows.threads.push({id, title: `Title ${id}`, payload, ago});
     turns.map((turn) => [turn].flat()).forEach(([text, status = 'completed'], i) => {
       rows.messages.push({id: `${id}-m${i}`, thread: id, role: 'user', at: T0 - 5 * MIN + i, text, extra: {senderThreadId: sender}});
       rows.runs.push({id: `${id}-r${i}`, thread: id, ordinal: i + 1, status, done: status === 'completed'});
@@ -39,6 +39,9 @@ const look = async (m) => {
 };
 const who = async (m) => (await look(m)).map(([thread]) => thread);
 const begin = async () => same(await who(-10), [], 'the first scan');
+const paceBin = path.join(tmpRoot, 'pace-check');
+const setHeld = (ids) => fs.writeFileSync(paceBin, `#!/bin/sh\necho '${JSON.stringify({held: ids.map(thread => ({thread}))})}'\n`, {mode: 0o755});
+process.env.WATCHDOG_PACE_CHECK_BIN = paceBin;
 const leadRows = () => wdRows().filter((r) => r.action === 'watchdog-lead').map((r) => [r.outcome, r.threadId, r.minutes >= 45]);
 """
 
@@ -525,16 +528,48 @@ same(await who(110), [], 'it is there already');
 
     def test_pace_check_held_lead_is_not_reminded_or_reported_idle(self):
         scenario("lead-pace-held", r"""
-const paceBin = path.join(tmpRoot, 'pace-check');
-const setHeld = (ids) => fs.writeFileSync(paceBin, `#!/bin/sh\necho '${JSON.stringify({held: ids.map(thread => ({thread}))})}'\n`, {mode: 0o755});
 setHeld(['held_lead']);
-process.env.WATCHDOG_PACE_CHECK_BIN = paceBin;
 await begin();
 chats = {held_lead: lead(), idle_lead: lead()};
 same(await who(50), ['idle_lead'], 'only unheld idle lead is reminded');
-same(await who(100), ['coord-thread'], 'only unheld idle lead is reported to coordinator');
+same((await look(100)).map(([id,text]) => [id, text.match(/lead [^ ]+/g)]),
+     [['coord-thread',['lead idle_lead']]], 'only unheld idle lead is reported to coordinator');
 setHeld([]);
 same(await who(110), ['held_lead'], 'released lead is reminded once pace-check no longer holds it');
+""")
+
+    def test_held_lead_covers_only_its_assignment(self):
+        scenario("held-title", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const id = 'mentions-AGENT-651';
+setHeld([id]);
+chats = {[id]: lead()};
+const board = [{key:'AGENT-650',lead:id,handoff:'Given to: '+id},{key:'AGENT-651',handoff:''}]
+  .map(row => ({...row,request:true,created_at:at(-100)}));
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+same((await look(60)).map(([dest,text]) => [dest,text.match(/AGENT-\d+/g)]),
+     [['coord-thread',['AGENT-651']]], 'a hold does not claim the task mentioned in the title');
+""")
+
+    def test_hold_cancels_pending_idle_and_stalled_reports_until_release(self):
+        scenario("held-retry", r"""
+await begin();
+chats = {idle:lead()};
+same(await who(50), ['idle'], 'reminder');
+chats.stalled = {turns:[['Check status','waiting']],ago:45};
+const reports = async m => (await look(m)).map(([dest,text]) => [dest,text.includes('lead idle '),text.includes('stalled thread stalled ')]);
+setHeld(['stalled']);
+same(await reports(60), [], 'no initial stall report during hold');
+setHeld([]);
+setSendMode('fail');
+same(await reports(100), [['coord-thread',true,true]], 'both reports failed delivery');
+setHeld(['idle','stalled']);
+setSendMode('ok');
+same(await reports(110), [], 'no retries during hold');
+setHeld([]);
+same(await reports(120), [['coord-thread',true,true]], 'both still due after release');
+same(await reports(130), [], 'once');
 """)
 
     def test_assigned_coordinator_helper_covers_board_item_while_open(self):
@@ -546,6 +581,7 @@ const board = [{key:'AGENT-650', lead:helperId, handoff:'Given to: ' + helperId,
 standIn('plane-item', `echo '${JSON.stringify(board)}'`);
 chats = {[helperId]: {turns:['Inspect watchdog.'], payload:{lineage:{relationshipToParent:'subagent'}}}};
 same(await who(0), [], 'open coordinator helper covers board item');
+chats[helperId].payload.pinnedAt = at(1);
 same(await who(60), [], 'open coordinator helper is not reminded as a top-level lead and still covers item');
 chats[helperId].payload = {lineage:{relationshipToParent:'subagent'}, settledAt: at(61)};
 const sent = await look(70);

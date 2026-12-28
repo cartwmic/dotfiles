@@ -513,11 +513,23 @@ function updateAlerted(change: (saved: Alerted) => void): void {
   writeAlerted(file, saved);
 }
 
-function takeUntold(alerted: Alerted, found: Candidates): void {
+function takeUntold(alerted: Alerted, found: Candidates, held: Set<string>): void {
+  const pending = alerted.untold.stuck.filter(line => {
+    const lead = LEAD_LINE.exec(line)?.[1];
+    const thread = lead ?? /^stalled thread (\S+) /.exec(line)?.[1];
+    if (!thread || !held.has(thread)) return true;
+    if (lead && alerted.leads[lead]) alerted.leads[lead].told = false;
+    if (!lead) {
+      for (const key of Object.keys(alerted.threads)) {
+        if (key.startsWith(thread + "|")) delete alerted.threads[key];
+      }
+    }
+    return false;
+  });
   found.main.push(...alerted.untold.main);
-  found.stuck.unshift(...alerted.untold.stuck);
-  found.details.unshift(...alerted.untold.stuck);
-  found.carriedOver = alerted.untold.stuck.length;
+  found.stuck.unshift(...pending);
+  found.details.unshift(...pending);
+  found.carriedOver = pending.length;
 }
 
 // The Coordinator has these lines. What is left was found by another scan and gets a marker of its own.
@@ -785,12 +797,12 @@ function scanIncompleteApprovals(raw: string, host: string, entries: string[], a
 
 // The watchdog's own entry is the one nobody else watches: when it is enabled on this host but incomplete, the watchdog does not run its scans, but it still says so, once (the same alert, the same dedupe).
 // It reads and alerts only: nothing else it would do runs.
-function scanOwnIncompleteApproval(): Candidates {
+async function scanOwnIncompleteApproval(): Promise<Candidates> {
   const found = emptyCandidates();
   const file = commonPaths().alertedPath;
   const alerted = readAlerted(file);
   const before = JSON.stringify(alerted);
-  takeUntold(alerted, found);
+  takeUntold(alerted, found, await readPaceHeld());
   try {
     const raw = fs.readFileSync(approvalsPath(), "utf8");
     const entries = scheduleEntryNames(raw);
@@ -1342,16 +1354,16 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
   const candidates = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString(), assigned ?? new Set()))) as unknown as LeadRow[];
   const rows = candidates.filter(r => !excluded.has(bareId(r.thread_id)));
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
-  const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id) || held.has(r.thread_id);
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || r.child || live(r) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
+  const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || r.child || held.has(r.thread_id) || live(r) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
     noteStuck(found, leadLine(stop, rows.find((r) => r.thread_id === stop.threadId)?.title));
   }
   return rows.flatMap(r => {
-    if (live(r)) return [r];
-    return !r.pinned && assigned?.has(r.thread_id) ? [{ ...r, title: "" }] : [];
+    if (!r.child && live(r)) return [r];
+    return (r.child || !r.pinned) && assigned?.has(r.thread_id) ? [{ ...r, title: "" }] : [];
   });
 }
 
@@ -1797,7 +1809,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   // 11. AGENT-506: count how often agents hit their memory limit (app-t3code.slice memory.events `high`) since the last scan; alert Coordinator after 3 scans in a row > 1,000.
   scanMemoryLimit(alerted, found);
 
-  takeUntold(alerted, found);
+  takeUntold(alerted, found, allHeld);
   // Every check has run by now, so one that is not in `broken` works. A broken one stays a candidate on every scan and is told once.
   found.stuck.push(...raiseFaults(alerted.crashes, broken).map((line) => `a watchdog check does not work: ${line}`));
 
