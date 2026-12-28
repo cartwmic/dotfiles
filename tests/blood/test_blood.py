@@ -436,6 +436,7 @@ case "$1" in
   build)
     if [ -n "${EXPECT_NO_RELR:-}" ] && [ "${BLOOD_NO_RELR:-}" != "$EXPECT_NO_RELR" ]; then exit 1; fi
     if [ -n "${EXPECT_CPU:-}" ] && [ "${BLOOD_CPU:-}" != "$EXPECT_CPU" ]; then echo "wrong target" >&2; exit 1; fi
+    if [ -n "${EXPECT_NO_LTO:-}" ] && [ "${BLOOD_NO_LTO:-}" != "$EXPECT_NO_LTO" ]; then echo "wrong LTO setting" >&2; exit 1; fi
     if [ -f fail.flag ]; then echo "forced build failure" >&2; exit 1; fi
     shift; out=""
     while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac; done
@@ -1159,6 +1160,8 @@ printf "LN=%s\\n" "$ln_out"
         if mod.host_platform().startswith("linux-"):
             pkg_env["EXPECT_NO_RELR"] = "1"
         pkg_env["BLOOD_CPU"] = "native"
+        pkg_env["BLOOD_NO_LTO"] = "0"
+        pkg_env["EXPECT_NO_LTO"] = "1" if mod.host_platform() == "linux-amd64" else "0"
         pkg_env["EXPECT_CPU"] = "x86-64-v2" if mod.host_platform() == "linux-amd64" else "native"
         r_bad_tag = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "package", str(self.tmp / "dist-badtag"), "blood-bins-nothex", str(self.src)], env=pkg_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_bad_tag.returncode, 1)
