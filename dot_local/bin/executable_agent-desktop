@@ -363,6 +363,25 @@ cmd_key() {  # KEY [MOD...]
   try_dispatch "hl.dsp.send_key_state({mods=\"$HY_MODS\",key=\"$key\",state=\"down\",window=\"address:$ADDR\"})" || down_ok=0
   down_rc=$rc down_out=$out
   if [ "$down_ok" -eq 0 ]; then
+    case "$down_rc:$down_out" in
+      7:"error: "*": send_key_state: key not found")
+        require wtype
+        set --
+        for mod in $HY_MODS; do
+          case $mod in
+            CTRL) set -- "$@" -M ctrl ;;
+            SHIFT) set -- "$@" -M shift ;;
+            ALT) set -- "$@" -M alt ;;
+          esac
+        done
+        require_raised_window key
+        if wtype "$@" -k "$key"; then
+          record "key $key mods=${HY_MODS:-none} window=$ADDR via=wtype"
+          return 0
+        fi
+        record "FAIL key $key mods=${HY_MODS:-none} window=$ADDR via=wtype"
+        fail 1 "wtype failed for key $key" ;;
+    esac
     record "FAIL key $key mods=${HY_MODS:-none} window=$ADDR"
     fail 1 "hyprctl send_key_state down failed for key $key (exit $down_rc): $down_out"
   fi
