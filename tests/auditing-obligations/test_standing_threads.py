@@ -264,29 +264,24 @@ class OwnerSide(unittest.TestCase):
         self.assertEqual(self.read(info1), {coord: [("coordinator", "after window reply")]})
 
     def test_coordinator_reply_streaming_across_window_boundary_is_read_in_next_window(self):
-        import sqlite3
         coord = "mcp:t-coord-stream"
         self.w.thread(coord, "Coordinator", json.dumps({"createdBy": "agent"}))
         self.answer(10, "completed before cutoff", thread=coord, run="r-1")
-        db = sqlite3.connect(self.w.t3 / "userdata" / "statev2.sqlite")
-        db.execute("ALTER TABLE orchestration_v2_projection_messages ADD COLUMN updated_at TEXT")
-        db.execute("UPDATE orchestration_v2_projection_messages SET updated_at = created_at")
-        db.execute(
-            "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, role, created_at, updated_at, streaming, payload_json) VALUES (?, ?, ?, 'assistant', ?, ?, 1, ?)",
-            ("m-stream", coord, "r-2", self.at(24 * 60 - 1), self.at(24 * 60 - 1), json.dumps({"createdBy": "agent", "text": "still streaming"})),
+        world.t3_store.add_column(self.w.t3, world.TABLES + "messages", "updated_at", copy_from="created_at")
+        world.t3_store.add(
+            self.w.t3, world.TABLES + "messages",
+            message_id="m-stream", thread_id=coord, run_id="r-2", role="assistant",
+            created_at=self.at(24 * 60 - 1), updated_at=self.at(24 * 60 - 1), streaming=1,
+            payload_json=json.dumps({"createdBy": "agent", "text": "still streaming"}),
         )
-        db.commit()
-        db.close()
         info0 = self.w.inputs(0, env={"AGENT_COORDINATOR_THREAD_ID": coord})
         self.assertEqual(self.read(info0), {coord: [("coordinator", "completed before cutoff")]})
         self.settled(0)
-        db = sqlite3.connect(self.w.t3 / "userdata" / "statev2.sqlite")
-        db.execute(
-            "UPDATE orchestration_v2_projection_messages SET streaming = 0, updated_at = ?, payload_json = ? WHERE message_id = 'm-stream'",
-            (self.at(24 * 60 + 2), json.dumps({"createdBy": "agent", "text": "finished after cutoff"})),
+        world.t3_store.update(
+            self.w.t3, world.TABLES + "messages", "message_id", "m-stream",
+            streaming=0, updated_at=self.at(24 * 60 + 2),
+            payload_json=json.dumps({"createdBy": "agent", "text": "finished after cutoff"}),
         )
-        db.commit()
-        db.close()
         info1 = self.w.inputs(1, env={"AGENT_COORDINATOR_THREAD_ID": coord})
         self.assertEqual(self.read(info1), {coord: [("coordinator", "finished after cutoff")]})
 
