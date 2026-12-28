@@ -279,29 +279,9 @@ const mistakes = Array.from({ length: 8 }, (_, i) => ({ what: `pattern ${i + 1}`
 answer({ 'read-homelab-steward': (o) => computerRead(o, { t3_runs: { 'seat-lead': { completed: 100, failed: 70 }, pi: { completed: 2, failed: 1 } } }, mistakes) });
 r = await run('homelab-steward: 71 failed runs.\nLook at its lead seat.\nMost are timeouts.');
 same([r.outcome, r.summary], ['flagged', `homelab-steward: 71 failed runs.\nLook at its lead seat.\n${ALL_READ}\nMost are timeouts.\nFailed T3 runs on the other computers: homelab-steward 71 of 173.`], 'failed runs');
-if (!r.brief.includes('answers unavailable')) fail('missing index must be visible');
-const index = path.join(tmpState, 'agent-ops', 'plane-context-cache.json');
-fs.writeFileSync(index, JSON.stringify({items: {
-  'WORK-1': {description_html: '<p>Said: off-t3: daily look-back job, yesterday</p>'},
-  'WORK-2': {description_html: '<p>Another job</p>'}
-}}));
-const record = path.join(tmpRoot, 'answer.json');
-process.env.STEWARD_PLANE_BIN = fakeBin('board', `[ "$*" = 'show WORK-1' ] || exit 1
-cat '${record}'`);
-const save = (text) => fs.writeFileSync(record, JSON.stringify({comments: [
-  {created_at: '2026-12-27', text: 'Answer to the look-back: ' + text + '\nNew here: Unrelated progress'},
-  {text: 'Unrelated progress'}
-]}));
-save('Keep the existing schedule.');
-const firstBrief = (await run()).brief;
-for (const part of ['Keep the existing schedule.', 'show the check', 'current state'])
-  if (!firstBrief.includes(part)) fail(`the daily look-back lacks: ${part}`);
-if (firstBrief.includes('Unrelated progress')) fail('only answers belong in the brief');
-save('Move the report to Monday.');
-if (!(await run()).brief.includes('Move the report to Monday.')) fail('read new answers even when the index has not changed');
-fs.rmSync(record);
-if (!(await run()).brief.includes('answers unavailable')) fail('failed lookup must be visible');
-fs.rmSync(index);
+for (const rule of ['check the current state', 'when it ran', 'Never address the owner', 'may be on purpose', 'suggested fix'])
+  if (!r.brief.includes(rule)) fail(`missing daily report rule: ${rule}`);
+if (r.brief.includes('what it needs from the Coordinator')) fail('the daily report must not solicit action');
 if (!r.brief.includes('"failed":70') || !r.brief.includes('- pattern 6 (4 times; guard.jsonl) Fix: do this') || r.brief.includes('pattern 7')) fail(`the look-back gets the counts and six findings: ${r.brief}`);
 
 // a log that is not there is named, and is no finding; one that is there and cannot be read is

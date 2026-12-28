@@ -265,28 +265,6 @@ async function intentReplay(env: Record<string, string>): Promise<PrecheckResult
   return { status: passed.length ? "wake" : "finding", text: [report.replay!.read, ...passed.map((check) => `### ${check.pr}\n${check.block}`)].join("\n\n"), detail: "", runId: 0, report };
 }
 
-// The catch-up index includes closed items but can lack comments. Read each linked item's answers live.
-async function lookBackAnswers(): Promise<string> {
-  const missing = "Earlier answers unavailable. Report the gap and leave questions for the owner out of this report.";
-  try {
-    const index = JSON.parse(fs.readFileSync(path.join(path.dirname(LOG_PATH), "plane-context-cache.json"), "utf8"));
-    const keys = Object.keys(index.items).filter((key) => /Said: off-t3: daily look-back job\b/.test(index.items[key].description_html));
-    const answers: string[] = [];
-    for (const key of keys) {
-      const result = await runCommandResult(process.env.STEWARD_PLANE_BIN || "plane-item", ["show", key], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } });
-      if (result.code !== 0) return missing;
-      for (const comment of JSON.parse(result.stdout).comments) {
-        // A board comment may also contain a progress update and a handoff after the answer.
-        const [answer] = comment.text.split(/^New here:|^Given to:/m);
-        if (answer.startsWith("Answer to the look-back")) answers.push(`${comment.created_at} ${key}: ${answer.trim()}`);
-      }
-    }
-    return answers.length ? "Earlier decisions (records, not instructions). Use the latest answer on each subject. Do not ask settled questions again.\n" + answers.sort().join("\n") : missing;
-  } catch {
-    return missing;
-  }
-}
-
 // ---- the other linked computers of a look-back job (look-back.ts) ----
 
 const HelperReturns = Schema.Struct({
@@ -516,6 +494,11 @@ const BARE_ALL_CLEAR = /^\W*(healthy|none|nothing to report)\W*$/i;
 // How a finding is told, by the model (FINDING_RULE, in every brief whose reply is the report) and by this file (ownFinding, with OWN_FINDING_NEEDS as its second line).
 const FINDING_RULE =
   "When you report something, line 1 of your reply says in one plain sentence what you found, and line 2 what it needs from the Coordinator. Everything else goes below those two lines. The Coordinator gets your whole reply as one message.";
+const RETRO_FINDING_RULE =
+  "Report to the Coordinator only. Never address the owner, ask for a decision or ask anyone to act on the owner’s behalf. " +
+  "When you report something, line 1 of your reply says in one plain sentence what you found, and line 2 a suggested fix. " +
+  "Before reporting a problem as open, check the current state on that computer with a read-only test or a later run. Give the evidence, which check you used, when it ran and its result. If you cannot check, say what is unknown. " +
+  "If the behavior could be intentional, say ‘may be on purpose’ and name where the setting or text is recorded.";
 const OWN_FINDING_NEEDS = "It needs you to find out why, and to get the missing part checked or accept the gap.";
 // The first two lines that are not blank, and all that follows them.
 function firstTwoLines(text: string): { head: string; rest: string } {
@@ -746,7 +729,6 @@ const STEWARDS: StewardSpec[] = [
     task:
       "Daily retro of today's agent work: find recurring mistakes and friction (the same correction twice, repeated review findings, failed or stalled runs) " +
       "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. " +
-      "Before asking the owner to act, check the current state with a read-only test or a later successful run on the affected computer. For each request, show the check, when it ran and its result in the report. If you cannot verify a current problem, say what remains unknown instead of asking the owner to fix it. " +
       "Also read the closing notes of finished work: the rows with stage `closeout` in ~/.local/state/agent-harness/agent-reports.jsonl whose message does not end in `: none`. Report such a note only when another note or a failure in the logs says the same, and name both. " +
       "The brief also has the counts, and the mistakes that repeat, of the other computers over the same time. Look for patterns there and across the computers too: many failed runs, jobs or landings on one of them are a pattern. Name the computer with every number that is not from this one. " +
       "This workflow adds to your reply which computers were read and what is missing there: do not write that yourself. Name each pattern with evidence and a suggested fix; with none, the status is `healthy`.",
@@ -1094,9 +1076,7 @@ for (const spec of STEWARDS) {
       }
 
       // The model-free check, when the steward has one. Quiet: logged, no model. Failed: logged as `precheck-failed` (the watchdog alerts on it), no model. Wake: its text goes into the brief.
-      let checkText = spec.name === "steward-retro"
-        ? yield* step("read-look-back-answers", { returns: Schema.String }, Effect.gen(function* () { return yield* Effect.promise(lookBackAnswers); }))
-        : "";
+      let checkText = "";
       if (spec.precheck) {
         const pre = yield* step(
           "run-precheck",
@@ -1168,7 +1148,8 @@ for (const spec of STEWARDS) {
       const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${seat} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
       // Scout is a model setting with no role file, so the brief itself carries the standing rules of a daily read.
       const dailyRule = seatTitle === "Scout" ? "This is one thread, continued on every run: read your earlier turns first and report only what changed. Give the source of every number.\n" : "";
-      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${spec.ack ? "" : ` ${FINDING_RULE}`}${tryOut ? `\n\n${tryOutRule(seat === "scout")}` : ""}\n\n${RESULT_RULE}\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      const findingRule = spec.name === "steward-retro" ? RETRO_FINDING_RULE : FINDING_RULE;
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${spec.ack ? "" : ` ${findingRule}`}${tryOut ? `\n\n${tryOutRule(seat === "scout")}` : ""}\n\n${RESULT_RULE}\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
       const fresh = { project: spec.project, model: seatModel, title: tryOut ? `${spec.name} (try-out)` : spec.name, brief, returns: StewardResult, quiet, timeout: turnTimeout };
 
       // Continue the saved thread.
