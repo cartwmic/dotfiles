@@ -481,6 +481,27 @@ class PureNarrowCoreTest(unittest.TestCase):
         plan_pr3 = sn.build_narrow_plan(promise_reg, retrack_board, [], promise_answers, cache_pr, "2030-05-01T12:00:00.000Z", thread_of={"O-PR": "t-main"}, today="2030-05-01")
         self.assertEqual((plan_pr3["counts"]["cache_hits"], plan_pr3["counts"]["to_check"]), (1, 0))
 
+        prefix_board = [
+            {"key": "TASK-12", "title": "Short key task", "state": "In Progress", "group": "started", "text": "Finished when: Finish short key task."},
+            {"key": "TASK-120", "title": "Longer key task", "state": "Done", "group": "completed", "text": "Finished when: Done."},
+        ]
+        prefix_answers = [
+            {"thread_id": "t-main", "time": "2030-05-01T09:20:00Z", "run_id": "r-p2", "run_times": ["2030-05-01T09:19:00"], "text": "TASK-120 wrapped up."},
+        ]
+        prefix_reg = [make_reg_row("O-PX", "finish short key task", "short key task", "2030-05-01T09:10:00Z")]
+        plan_px1 = sn.build_narrow_plan(prefix_reg, prefix_board, [], prefix_answers, {}, "2030-05-01T10:00:00.000Z", thread_of={"O-PX": "t-main"})
+        _, cache_px, _, probs_px = sn.merge_narrow_verdicts(
+            plan_px1,
+            [{"id": "O-PX", "verdict": "GATED", "item": "TASK-12", "evidence": "Tracked on TASK-12."}],
+            prefix_board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertEqual(probs_px, [])
+        plan_px2 = sn.build_narrow_plan(prefix_reg, prefix_board, [], prefix_answers, cache_px, "2030-05-01T11:00:00.000Z", thread_of={"O-PX": "t-main"})
+        self.assertEqual((plan_px2["counts"]["cache_hits"], plan_px2["counts"]["to_check"]), (1, 0))
+
         answers_invoice = [{"thread_id": "t-main", "time": "2030-05-01T09:20:00Z", "text": "Yes, sent the invoice."}]
         _, rel_short = sn.match_direct_answers("send invoice", "invoice", "2030-05-01T09:10:00Z", answers_invoice, "", thread_id="t-main")
         self.assertIn("invoice", rel_short)
@@ -620,6 +641,7 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(s1.returncode, 0, s1.stderr)
         self.assertTrue((STATE / "standing" / "verdict-cache.json").exists())
         self.assertFalse((out1 / "pending-verdict-cache.json").exists())
+        self.assertNotIn("answers", json.loads((out1 / "narrow-plan.json").read_text(encoding="utf-8")))
         settled_cache = json.loads((STATE / "standing" / "verdict-cache.json").read_text(encoding="utf-8"))
         self.assertIn("_runs", settled_cache)
         self.assertEqual(len([k for k in settled_cache if k != "_runs"]), 3)

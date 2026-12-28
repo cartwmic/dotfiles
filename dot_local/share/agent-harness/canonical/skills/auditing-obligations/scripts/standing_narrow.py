@@ -403,7 +403,7 @@ def match_direct_answers(words, target, time_str, answers, primary_item, thread_
         text = msg.get("text") or ""
         mtoks = set(tokenize(text))
         overlap = len(qset & mtoks)
-        item_hit = bool(primary_item and primary_item in text)
+        item_hit = bool(primary_item and primary_item in ITEM_KEY_RE.findall(text))
         if item_hit or overlap >= min_overlap:
             matched_other.append(msg)
 
