@@ -572,13 +572,13 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(list(self.logs.glob(".run.*")), [], "the temporary files are removed")
 
     def test_a_process_left_holding_the_output_does_not_hang_the_run(self):
-        # The fake leaves "sleep 30" behind with the output pipe open; the run still ends, within the 5 s grace.
-        (self.fake / "out").write_text("before\n")
+        # A child keeps the pipe open indefinitely. The last message lacks a newline.
+        (self.fake / "out").write_text("before")
         self.addCleanup(self.stop_leftover)
-        # The child sleeps ten minutes and holds the output pipe, so the run ends only because it does not wait for it (run_ fails a run
-        # that does at its 60 s hang guard); there is no bar on the wall time of a run that ends.
         self.assertEqual(self.run_(FAKE_LEAVE_CHILD="1"), 0)
         self.assertIn("before", self.day)
+        self.assertEqual(self.day.splitlines()[1:-1], ["before"])
+        self.assertEqual(self.clock.sleeps(), [], "drain the output without timing out the reader")
         self.assertIn("end rc=0", self.day)
 
 

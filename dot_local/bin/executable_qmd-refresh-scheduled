@@ -59,17 +59,24 @@ if [ ! -x "$refresh" ]; then
     exit 127
 fi
 
+if ! command -v perl >/dev/null 2>&1; then
+    say "$started rc=127: perl not found"
+    exit 127
+fi
+
 tmp=$(mktemp -d "$logdir/.run.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-mkfifo "$tmp/fifo" "$tmp/lines"
+mkfifo "$tmp/fifo"
 # The output is filtered as it arrives, and at most the room left in today's file (less 512 bytes for the start, end and cut lines)
 # is kept; the rest is still read, so qmd-refresh never blocks on a full pipe. LC_ALL=C: awk counts bytes, and the progress-bar
 # pattern is matched as byte sequences (no bracket expression, which would split multi-byte characters).
 room=$(( cap - $(size "$log") - 512 ))
 esc=$(printf '\033')
-cat < "$tmp/fifo" > "$tmp/lines" &
-tpid=$!
-tr '\r' '\n' < "$tmp/lines" | sed "s/${esc}\[[0-9;?]*[A-Za-z]//g" | LC_ALL=C awk -v room="$room" '
+# A descendant may keep stdout open after the refresh exits. End the stream with
+# a private line from the same pipe, so even a delayed reader gets every earlier
+# write. Perl is already required by qmd-refresh on both platforms.
+end=${tmp##*/}
+QMD_END="$end" perl -ne 'last if $_ eq "$ENV{QMD_END}\n"; tr/\r/\n/; print' < "$tmp/fifo" | sed "s/${esc}\[[0-9;?]*[A-Za-z]//g" | LC_ALL=C awk -v room="$room" '
     function out(s) {
         if (cut) return
         if (used + length(s) + 1 > room) { cut = 1; return }
@@ -88,7 +95,8 @@ tr '\r' '\n' < "$tmp/lines" | sed "s/${esc}\[[0-9;?]*[A-Za-z]//g" | LC_ALL=C awk
         if (cut) print "(output cut: the day log is near its size cap)"
     }' > "$tmp/out" &
 fpid=$!
-"$refresh" --wait "$wait_s" > "$tmp/fifo" 2>&1 < /dev/null &
+exec 3> "$tmp/fifo"
+"$refresh" --wait "$wait_s" >&3 2>&1 3>&- < /dev/null &
 pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || :' TERM INT HUP
 # A trapped signal interrupts wait with a status above 128; keep waiting until qmd-refresh itself has exited.
@@ -97,11 +105,9 @@ while :; do
     wait "$pid" || rc=$?
     kill -0 "$pid" 2>/dev/null || break
 done
-# A process that outlived qmd-refresh's job could hold the pipe open: give the reader 5 s, then stop it. It is cat, which keeps
-# nothing buffered, so nothing is lost and the filter after it ends cleanly.
-i=0
-while kill -0 "$tpid" 2>/dev/null && [ "$i" -lt 5 ]; do sleep 1; i=$((i + 1)); done
-kill "$tpid" 2>/dev/null || :
+# Start the marker on its own line even if the last message had no newline.
+printf '\n%s\n' "$end" >&3
+exec 3>&-
 while kill -0 "$fpid" 2>/dev/null; do wait "$fpid" || :; done
 secs=$(( $(date +%s) - t0 ))
 
