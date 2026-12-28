@@ -43,7 +43,7 @@ case $name in
       activewindow) cat "$FAKE_FIXTURES/activewindow.json" ;;
       binds) cat "$FAKE_FIXTURES/binds.json" ;;
       dispatch)
-        if [ -n "${FAKE_DISPATCH_EXIT:-}" ]; then echo "error: lua syntax" >&2; exit "$FAKE_DISPATCH_EXIT"; fi
+        if [ -n "${FAKE_DISPATCH_EXIT:-}" ]; then echo "${FAKE_DISPATCH_OUT:-error: lua syntax}" >&2; exit "$FAKE_DISPATCH_EXIT"; fi
         case $2 in *hl.dsp.focus*) if [ -n "${FAKE_FOCUS_OUT:-}" ]; then printf '%s\\n' "$FAKE_FOCUS_OUT"; exit 0; fi ;; esac
         case $2 in *send_key_state*up*) if [ -n "${FAKE_KEY_UP_OUT:-}" ]; then printf '%s\\n' "$FAKE_KEY_UP_OUT"; exit 0; fi ;; esac
         # Like Hyprland: a focus by address or class makes that window active; FAKE_MOVE_FOCUS is a window follow_mouse hands focus to
@@ -401,6 +401,26 @@ class DesktopTest(unittest.TestCase):
             f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="",key="Return",state="down",window="address:{WIN_CHROME}"}})]',
             f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="",key="Return",state="up",window="address:{WIN_CHROME}"}})]',
         ])
+
+    def test_key_after_typing_with_a_partial_keymap(self):
+        self.raise_window(WIN_CHROME)
+        missing = "error: =[C]:-1: send_key_state: key not found"
+        for args, expected in [(("Return",), "[-k] [Return]"), (("a", "CTRL"), "[-M] [ctrl] [-k] [a]")]:
+            with self.subTest(args=args):
+                self.calls_file.unlink(missing_ok=True)
+                typed = self.run_script("type", "hello")
+                self.assertEqual(typed.returncode, 0, typed.stderr)
+                r = self.run_script("key", *args, FAKE_DISPATCH_EXIT="7", FAKE_DISPATCH_OUT=missing)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual([c for c in self.calls() if c.startswith("wtype ")],
+                                 ["wtype [--] [hello]", "wtype " + expected])
+                self.assertEqual(self.calls()[-2], "hyprctl [activewindow] [-j]")
+                self.assertEqual(len(self.dispatches("send_key_state")), 1)
+        for error in (dict(FAKE_KEY_UP_OUT=missing), dict(FAKE_DISPATCH_EXIT="7")):
+            self.calls_file.unlink(missing_ok=True)
+            r = self.run_script("key", "Return", **error)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertFalse(any(call.startswith("wtype ") for call in self.calls()))
 
     def test_key_refuses_compositor_and_unknown_modifiers_and_logs_them(self):
         self.raise_window(WIN_CHROME)

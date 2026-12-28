@@ -562,6 +562,8 @@ def omarchy_rows(rec, dev):
         r = rec.ad("key d ctrl", "key", "d", "ctrl")  # Ctrl+D is end of input: `cat` ends and the terminal closes
         expect(r.exit == 0, "key d ctrl exited %d: %s" % (r.exit, r.out.strip()[:200]))
         wait_for("the typing terminal to close after Ctrl+D", lambda: "rad-proof-type" not in windows())
+        final = rec.sh("final terminal input", "cat %s/typed.txt" % sc)
+        expect(final.exit == 0 and final.out == "hello agent-desktop\n", "expected exactly one typed line, got %r" % final.out)
 
     def j8(rec):
         r = rec.ad("move", "move", 123, 234)
