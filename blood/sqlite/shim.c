@@ -21,6 +21,8 @@ static struct {
     const char *(*errmsg)(sqlite3 *);
     int (*prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
     int (*bind_text)(sqlite3_stmt *, int, const char *, int, void (*)(void *));
+    int (*columns)(sqlite3_stmt *);
+    int (*params)(sqlite3_stmt *);
     int (*step)(sqlite3_stmt *);
     int (*busy_timeout)(sqlite3 *, int);
     const unsigned char *(*col_text)(sqlite3_stmt *, int);
@@ -48,10 +50,12 @@ static int load_sqlite(char *err, size_t err_cap) {
     }
     struct { void **dst; const char *name; } syms[] = {
         {(void **)&S.open_v2, "sqlite3_open_v2"},
-        {(void **)&S.close, "sqlite3_close"},
+        {(void **)&S.close, "sqlite3_close_v2"},
         {(void **)&S.errmsg, "sqlite3_errmsg"},
         {(void **)&S.prepare_v2, "sqlite3_prepare_v2"},
         {(void **)&S.bind_text, "sqlite3_bind_text"},
+        {(void **)&S.columns, "sqlite3_column_count"},
+        {(void **)&S.params, "sqlite3_bind_parameter_count"},
         {(void **)&S.step, "sqlite3_step"},
         {(void **)&S.busy_timeout, "sqlite3_busy_timeout"},
         {(void **)&S.col_text, "sqlite3_column_text"},
@@ -95,71 +99,113 @@ void reader_take(uint64_t handle, char *dst, size_t cap) {
     free(b);
 }
 
-/* Return codes: 0 ok, -1 open/oom error, -2 schema/sql error. */
-int reader_query(
-    const char *path, const char *sql, const char *p1, const char *p2,
-    int32_t nparams, int32_t ncols, uint64_t *handle_out, size_t *out_len,
-    char *err, size_t err_cap
-) {
-    *handle_out = 0u;
-    *out_len = 0u;
-    if (load_sqlite(err, err_cap) != 0) return -1;
+typedef struct {
+    sqlite3 *db;
+    sqlite3_stmt *statement;
+    int columns;
+    int done;
+} reader_cursor;
+
+uint64_t reader_open(const char *path, char *err, size_t cap) {
+    if (load_sqlite(err, cap) != 0) return 0;
     sqlite3 *db = NULL;
     int rc = S.open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
-    if (rc != SQLITE_OK) {
-        snprintf(err, err_cap, "%s", db ? S.errmsg(db) : "open failed");
+    if (rc == SQLITE_OK) rc = S.busy_timeout(db, 5000);
+    sqlite3_stmt *begin = NULL;
+    if (rc == SQLITE_OK) rc = S.prepare_v2(db, "BEGIN", -1, &begin, NULL);
+    if (rc == SQLITE_OK) rc = S.step(begin);
+    if (begin) S.finalize(begin);
+    if (rc != SQLITE_DONE) {
+        snprintf(err, cap, "%s", db ? S.errmsg(db) : "open failed");
         if (db) S.close(db);
-        return -1;
+        return 0;
     }
-    S.busy_timeout(db, 5000);
+    return (uint64_t)(uintptr_t)db;
+}
+
+void reader_close(uint64_t handle) {
+    S.close((sqlite3 *)(uintptr_t)handle);
+}
+
+uint64_t reader_prepare(uint64_t handle, const char *sql, const char *p1, const char *p2,
+                        int32_t nparams, int32_t ncols, char *err, size_t cap) {
+    sqlite3 *db = (sqlite3 *)(uintptr_t)handle;
     sqlite3_stmt *st = NULL;
-    if (S.prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
-        snprintf(err, err_cap, "%s", S.errmsg(db));
-        S.close(db);
-        return -2;
+    int rc = S.prepare_v2(db, sql, -1, &st, NULL);
+    if (rc != SQLITE_OK) {
+        snprintf(err, cap, "%s", S.errmsg(db));
+        return 0;
     }
-    if (nparams >= 1) S.bind_text(st, 1, p1, -1, SQLITE_TRANSIENT);
-    if (nparams >= 2) S.bind_text(st, 2, p2, -1, SQLITE_TRANSIENT);
-    row_buffer *buf = calloc(1u, sizeof(row_buffer));
-    if (!buf) {
+    if (!st || nparams < 0 || nparams > 2 || S.params(st) != nparams ||
+        ncols <= 0 || S.columns(st) != ncols) {
+        snprintf(err, cap, "unexpected parameter or column count");
+        if (st) S.finalize(st);
+        return 0;
+    }
+    if (nparams >= 1) rc = S.bind_text(st, 1, p1, -1, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK && nparams == 2) rc = S.bind_text(st, 2, p2, -1, SQLITE_TRANSIENT);
+    if (rc != SQLITE_OK) {
+        snprintf(err, cap, "%s", S.errmsg(db));
         S.finalize(st);
-        S.close(db);
-        snprintf(err, err_cap, "out of memory");
+        return 0;
+    }
+    reader_cursor *cur = calloc(1, sizeof(*cur));
+    if (!cur) {
+        snprintf(err, cap, "out of memory");
+        S.finalize(st);
+        return 0;
+    }
+    cur->db = db;
+    cur->statement = st;
+    cur->columns = ncols;
+    return (uint64_t)(uintptr_t)cur;
+}
+
+void reader_finish(uint64_t handle) {
+    reader_cursor *cur = (reader_cursor *)(uintptr_t)handle;
+    S.finalize(cur->statement);
+    free(cur);
+}
+
+int reader_batch(uint64_t handle, uint64_t *out, size_t *len, char *err, size_t cap) {
+    reader_cursor *cur = (reader_cursor *)(uintptr_t)handle;
+    *out = 0;
+    *len = 0;
+    if (cur->done) return 0;
+    row_buffer *buf = calloc(1, sizeof(*buf));
+    if (!buf) {
+        snprintf(err, cap, "out of memory");
         return -1;
     }
-    int oom = 0;
-    while ((rc = S.step(st)) == SQLITE_ROW && !oom) {
-        for (int c = 0; c < ncols; c++) {
-            const unsigned char *v = S.col_text(st, c);
-            int n = S.col_bytes(st, c);
-            if (buf_push(buf, v, n > 0 ? (size_t)n : 0u) != 0) {
-                oom = 1;
-                break;
+    while (buf->len < 65536) {
+        int rc = S.step(cur->statement);
+        if (rc == SQLITE_DONE) {
+            cur->done = 1;
+            break;
+        }
+        if (rc != SQLITE_ROW) {
+            snprintf(err, cap, "%s", S.errmsg(cur->db));
+            goto failed;
+        }
+        for (int c = 0; c < cur->columns; c++) {
+            const unsigned char *v = S.col_text(cur->statement, c);
+            int n = S.col_bytes(cur->statement, c);
+            if (buf_push(buf, v, (size_t)n) != 0) {
+                snprintf(err, cap, "out of memory");
+                goto failed;
             }
         }
     }
-    int fin = S.finalize(st);
-    if (oom) {
-        free(buf->data);
+    if (buf->len) {
+        *out = (uint64_t)(uintptr_t)buf;
+        *len = buf->len;
+    } else {
         free(buf);
-        S.close(db);
-        snprintf(err, err_cap, "out of memory");
-        return -1;
     }
-    if ((rc != SQLITE_DONE && rc != SQLITE_OK) || fin != SQLITE_OK) {
-        free(buf->data);
-        free(buf);
-        snprintf(err, err_cap, "%s", S.errmsg(db));
-        S.close(db);
-        return -2;
-    }
-    S.close(db);
-    if (!buf->len) {
-        free(buf->data);
-        free(buf);
-        return 0;
-    }
-    *handle_out = (uint64_t)(uintptr_t)buf;
-    *out_len = buf->len;
     return 0;
+failed:
+    cur->done = 1;
+    free(buf->data);
+    free(buf);
+    return -1;
 }
