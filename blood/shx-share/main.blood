@@ -65,10 +65,13 @@ priv fn subfile_kind(name: str) -> str {
     if n.ends_with(".md") || n.ends_with(".markdown") { return "markdown" }
     if n.ends_with(".svg") { return "svg" }
     if n.ends_with(".mmd") || n.ends_with(".mermaid") { return "mermaid" }
-    "file"
+    "text"
 }
 
 priv fn select_subfile(loaded: LoadedArtifact, subfile: str) -> LoadedArtifact fails { Problem } {
+    if subfile == "download" && std.text.ascii_lower_str(loaded.meta.kind.trim()) == "file" {
+        return loaded.clone()
+    }
     for ef in loaded.extra_files {
         if ef.name == subfile {
             let sk = subfile_kind(subfile)
@@ -90,12 +93,12 @@ priv fn select_subfile(loaded: LoadedArtifact, subfile: str) -> LoadedArtifact f
     fail Problem { msg: "page ${loaded.meta.id} version ${loaded.meta.version} has no supporting file '$subfile'", code: 2, log_msg: "supporting file not found" }
 }
 
-priv fn maybe_fetch_file_text(base: str, kind: str, content: str) -> (Option<FileMeta>, Option<str>) needs { std.sys.Process } fails { Problem } {
-    if std.text.ascii_lower_str(kind.trim()) != "file" {
+priv fn maybe_fetch_file_text(base: str, meta_in: ArtifactMeta, content: str) -> (Option<FileMeta>, Option<str>) needs { std.sys.Process } fails { Problem } {
+    if meta_in.subfile.is_some() || std.text.ascii_lower_str(meta_in.kind.trim()) != "file" {
         return (.None, .None)
     }
     let meta = parse_file_meta(content) ?? return (.None, .None)
-    if is_definitely_binary_mime(meta.mime_type, meta.name) {
+    if is_known_binary_mime(meta.mime_type) {
         return (.Some(meta), .None)
     }
     let url = if meta.url.starts_with("http://") || meta.url.starts_with("https://") {
@@ -140,7 +143,7 @@ priv fn run_share(args: Vec<str>, mut record: LogRecord) -> str needs { std.sys.
     record.version = .Some(loaded.meta.version)
     record.kind = .Some(loaded.meta.kind.clone())
     record.raw_bytes = .Some(loaded.raw_bytes)
-    let (file_meta, file_text) = maybe_fetch_file_text(req.base, loaded.meta.kind, loaded.content)?
+    let (file_meta, file_text) = maybe_fetch_file_text(req.base, loaded.meta, loaded.content)?
     let extracted = extract_document(loaded.meta.kind, loaded.content, loaded.extra_files.view_of(), file_meta, file_text)
     record.extracted_chars = .Some(extracted.markdown.len())
     record.omissions_count = extracted.omissions.len()

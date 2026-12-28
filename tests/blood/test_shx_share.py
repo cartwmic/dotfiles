@@ -195,6 +195,7 @@ class ShxShareCli(unittest.TestCase):
                             "content": "<html><body><h1>Swap Plan V1</h1><p>Clean draft v1 only.</p></body></html>",
                             "files": {
                                 "appendix.html": "<!doctype html><html><head><title>App</title><h1>Appendix Only</h1><p>Specific appendix words.</p></html>",
+                                "config.json": "{\"url\": \"http://127.0.0.1:1/should-never-fetch\", \"setting\": 42}",
                             },
                         },
                         {
@@ -288,8 +289,8 @@ class ShxShareCli(unittest.TestCase):
                         "title": "Big Transcript",
                         "kind": "file",
                         "content": json.dumps({
-                            "url": "/media/session.log",
-                            "name": "session.log",
+                            "url": "/media/example.db",
+                            "name": "example.db",
                             "size": len(big_text_bytes),
                             "mime_type": "application/octet-stream",
                         }),
@@ -310,6 +311,21 @@ class ShxShareCli(unittest.TestCase):
                         }),
                     }],
                 },
+                "aaaaaaaaaaaaaaaaaaaaaaaa": {
+                    "id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                    "source": None,
+                    "revisions": [{
+                        "version": 1,
+                        "title": "Invalid UTF8 Blob",
+                        "kind": "file",
+                        "content": json.dumps({
+                            "url": "/media/badutf8.dat",
+                            "name": "badutf8.dat",
+                            "size": 4,
+                            "mime_type": "application/octet-stream",
+                        }),
+                    }],
+                },
                 "888888888888888888888888": {
                     "id": "888888888888888888888888",
                     "source": None,
@@ -323,8 +339,9 @@ class ShxShareCli(unittest.TestCase):
             },
             media={
                 "/media/notes.txt": ("text/plain", self.indented_txt.encode("utf-8")),
-                "/media/session.log": ("application/octet-stream", big_text_bytes),
-                "/media/blob.dat": ("application/octet-stream", b"\x00\x01\x02\xffbinary-blob\x00"),
+                "/media/example.db": ("application/octet-stream", big_text_bytes),
+                "/media/blob.dat": ("application/octet-stream", b"\x00\x01\x02binary-blob\x00"),
+                "/media/badutf8.dat": ("application/octet-stream", b"\xff\xfe\xfd\xfc"),
             },
         )
         self.addCleanup(self.server.close)
@@ -457,6 +474,14 @@ class ShxShareCli(unittest.TestCase):
         self.assertNotIn("Clean draft v1 only.", r_sub.stdout)
         self.assertIn(f"URL: {self.server.base}/preview/111111111111111111111111/1/appendix.html", r_sub.stdout)
 
+        r_cfg = self._run("--print", f"{self.server.base}/preview/111111111111111111111111/1/config.json")
+        self.assertEqual(r_cfg.returncode, 0, r_cfg.stderr)
+        self.assertIn("should-never-fetch", r_cfg.stdout)
+
+        r_dl = self._run("--print", f"{self.server.base}/preview/444444444444444444444444/1/download")
+        self.assertEqual(r_dl.returncode, 0, r_dl.stderr)
+        self.assertIn(self.indented_txt, r_dl.stdout)
+
         r_bad_sub = self._run(f"{self.server.base}/preview/111111111111111111111111/1/does-not-exist.html")
         self.assertEqual(r_bad_sub.returncode, 2)
 
@@ -570,6 +595,11 @@ class ShxShareCli(unittest.TestCase):
         r_nul = self._run("999999999999999999999999")
         self.assertEqual(r_nul.returncode, 0, r_nul.stderr)
         self.assertIn("[binary file omitted: blob.dat (application/octet-stream, 16 bytes)]", self._t3_calls()[0]["stdin"])
+
+        self.t3_record.unlink()
+        r_badutf = self._run("aaaaaaaaaaaaaaaaaaaaaaaa")
+        self.assertEqual(r_badutf.returncode, 0, r_badutf.stderr)
+        self.assertIn("[binary file omitted: badutf8.dat (application/octet-stream, 4 bytes)]", self._t3_calls()[0]["stdin"])
 
     def test_seeded_t3_failure_logs_safe_error_and_exits_five(self) -> None:
         r = self._run("333333333333333333333333", extra_env={"FAKE_T3_FAIL": "1"})

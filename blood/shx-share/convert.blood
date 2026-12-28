@@ -849,71 +849,110 @@ pub fn html_to_markdown(html: str) -> Extracted {
     Extracted { markdown: rendered, omissions, omission_kinds }
 }
 
+priv fn unwrap_md_dest(raw_dest: str) -> str {
+    let trimmed = raw_dest.trim()
+    if trimmed.starts_with("<") {
+        let gt = trimmed.find(">") ?? trimmed.len()
+        if gt > 1 { return trimmed[1..gt].trim().clone() }
+    }
+    let sp = trimmed.find(" ") ?? trimmed.len()
+    trimmed[0..sp].trim().clone()
+}
+
+priv fn is_code_fence_line(text: str, pos: u64) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let p = pos
+    while p < n && bytes[p] == 32 { p += 1 }
+    if p + 2 >= n { return false }
+    (bytes[p] == 96 && bytes[p + 1] == 96 && bytes[p + 2] == 96) ||
+        (bytes[p] == 126 && bytes[p + 1] == 126 && bytes[p + 2] == 126)
+}
+
 priv fn sanitize_markdown_media(text: str, mut omissions: Vec<str>, mut kinds: Vec<str>) -> str {
     let bytes = std.bytes.of_str(text)
     let n = bytes.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i = 0u64
+    let at_line_start = true
+    let in_fence = false
+    let in_inline_code = false
     while i < n {
-        let is_img = i + 4 < n && bytes[i] == 33 && bytes[i + 1] == 91
-        let is_lnk = !is_img && i + 3 < n && bytes[i] == 91
-        if is_img || is_lnk {
-            let label_start = if is_img { i + 2 } else { i + 1 }
-            let rb = text.find_from("](", label_start) ?? n
+        if at_line_start && is_code_fence_line(text, i) {
+            in_fence = !in_fence
+            let eol = text.find_from("\n", i) ?? n
+            let end = if eol < n { eol + 1 } else { n }
+            out.push_str(text[i..end])
+            i = end
+            at_line_start = true
+            in_inline_code = false
+            continue
+        }
+        if in_fence {
+            let eol = text.find_from("\n", i) ?? n
+            let end = if eol < n { eol + 1 } else { n }
+            out.push_str(text[i..end])
+            i = end
+            at_line_start = true
+            continue
+        }
+        if bytes[i] == 96 {
+            in_inline_code = !in_inline_code
+            out.push_byte(96)
+            i += 1
+            at_line_start = false
+            continue
+        }
+        if !in_inline_code && i + 2 < n && bytes[i] == 93 && bytes[i + 1] == 40 {
+            let rp = text.find_from(")", i + 2) ?? n
+            if rp < n {
+                let unwrapped = unwrap_md_dest(text[i + 2..rp])
+                let is_data = std.text.ascii_lower_str(unwrapped).starts_with("data:")
+                if is_data {
+                    let clean = sanitize_media_src(unwrapped)
+                    record_omission(mut omissions, mut kinds, "data", "data link: $clean")
+                    out.push_str("]($clean)")
+                    i = rp + 1
+                    at_line_start = false
+                    continue
+                }
+            }
+        }
+        if !in_inline_code && i + 4 < n && bytes[i] == 33 && bytes[i + 1] == 91 {
+            let rb = text.find_from("](", i + 2) ?? n
             if rb < n {
                 let rp = text.find_from(")", rb + 2) ?? n
                 if rp < n {
-                    let label = text[label_start..rb]
-                    let url = text[rb + 2..rp]
-                    let url_trim = url.trim()
-                    let is_data = std.text.ascii_lower_str(url_trim).starts_with("data:")
-                    if is_img {
-                        let alt_t = label.trim()
-                        let (_, entry) = format_media_label("image", if alt_t.is_empty() { .None } else { .Some(alt_t.clone()) }, if url_trim.is_empty() { .None } else { .Some(url_trim.clone()) })
-                        record_omission(mut omissions, mut kinds, "image", entry)
-                        if is_data {
-                            out.push_str("![$label](${sanitize_media_src(url_trim)})")
-                        } else {
-                            out.push_str(text[i..rp + 1])
-                        }
+                    let label = text[i + 2..rb]
+                    let unwrapped = unwrap_md_dest(text[rb + 2..rp])
+                    let alt_t = label.trim()
+                    let (_, entry) = format_media_label("image", if alt_t.is_empty() { .None } else { .Some(alt_t.clone()) }, if unwrapped.is_empty() { .None } else { .Some(unwrapped.clone()) })
+                    record_omission(mut omissions, mut kinds, "image", entry)
+                    if std.text.ascii_lower_str(unwrapped).starts_with("data:") {
+                        out.push_str("![$label](${sanitize_media_src(unwrapped)})")
                         i = rp + 1
-                        continue
-                    } else if is_data {
-                        let clean = sanitize_media_src(url_trim)
-                        record_omission(mut omissions, mut kinds, "data", "data link: $clean")
-                        out.push_str("[$label]($clean)")
-                        i = rp + 1
+                        at_line_start = false
                         continue
                     }
                 }
             }
         }
+        at_line_start = bytes[i] == 10
         out.push_byte(bytes[i])
         i += 1
     }
     out.to_str() ?? text.clone()
 }
 
-pub fn is_definitely_binary_mime(mime: str, name: str) -> bool {
+pub fn is_known_binary_mime(mime: str) -> bool {
     let m = std.text.ascii_lower_str(mime.trim())
     if (m.starts_with("image/") && m != "image/svg+xml") || m.starts_with("audio/") || m.starts_with("video/") || m.starts_with("font/") {
         return true
     }
-    if m == "application/pdf" || m == "application/zip" || m == "application/gzip" || m == "application/x-gzip" ||
+    m == "application/pdf" || m == "application/zip" || m == "application/gzip" || m == "application/x-gzip" ||
         m == "application/x-tar" || m == "application/x-bzip2" || m == "application/x-xz" || m == "application/zstd" ||
         m == "application/wasm" || m == "application/msword" || m.starts_with("application/vnd.openxmlformats-") ||
-        m.starts_with("application/vnd.ms-") {
-        return true
-    }
-    let n = std.text.ascii_lower_str(name.trim())
-    n.ends_with(".pdf") || n.ends_with(".png") || n.ends_with(".jpg") || n.ends_with(".jpeg") || n.ends_with(".gif") ||
-        n.ends_with(".webp") || n.ends_with(".ico") || n.ends_with(".bmp") || n.ends_with(".zip") || n.ends_with(".gz") ||
-        n.ends_with(".tgz") || n.ends_with(".tar") || n.ends_with(".bz2") || n.ends_with(".xz") || n.ends_with(".7z") ||
-        n.ends_with(".mp3") || n.ends_with(".mp4") || n.ends_with(".mov") || n.ends_with(".webm") || n.ends_with(".wav") ||
-        n.ends_with(".flac") || n.ends_with(".ogg") || n.ends_with(".woff") || n.ends_with(".woff2") || n.ends_with(".ttf") ||
-        n.ends_with(".otf") || n.ends_with(".exe") || n.ends_with(".dll") || n.ends_with(".so") || n.ends_with(".dylib") ||
-        n.ends_with(".wasm") || n.ends_with(".sqlite") || n.ends_with(".db") || n.ends_with(".parquet") || n.ends_with(".dmg") ||
-        n.ends_with(".iso")
+        m.starts_with("application/vnd.ms-")
 }
 
 pub fn parse_file_meta(content: str) -> Option<FileMeta> {
@@ -959,6 +998,8 @@ pub fn extract_document(
             }
             .None => Extracted { markdown: content.clone(), omissions: oms, omission_kinds: kinds }
         }
+    } else if k == "text" {
+        Extracted { markdown: content.clone(), omissions: [], omission_kinds: [] }
     } else if k == "svg" || k == "mermaid" {
         let oms: Vec<str> = []
         let kinds: Vec<str> = []

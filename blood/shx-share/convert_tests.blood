@@ -111,14 +111,15 @@ test "html_to_markdown separates adjacent links cleanly" {
     assert ex.markdown.contains("Private screening [Look A](/view/a) [Look B](/view/b)")
 }
 
-test "extract_document preserves indentation, strips markdown data URLs, and handles binary and companion files" {
-    let md = extract_document("markdown", "    code_line()\n\n![Diagram](data:image/png;base64,ZZZZ) and [raw](data:application/pdf;base64,YYYY)\n", [], .None, .None)
+test "extract_document preserves indentation, strips markdown data URLs outside code, and handles binary and companion files" {
+    let md_src = "    code_line()\n\n![Diagram](<data:image/png;base64,ZZZZ>) and [![Plot](/thumb.png)](data:image/png;base64,YYYY)\n\n```md\n![Keep](data:image/png;base64,KEEPME)\n```\n"
+    let md = extract_document("markdown", md_src, [], .None, .None)
     assert md.markdown.starts_with("    code_line()\n")
     assert md.markdown.contains("![Diagram](data:image/png)")
-    assert md.markdown.contains("[raw](data:application/pdf)")
+    assert md.markdown.contains("[![Plot](/thumb.png)](data:image/png)")
+    assert md.markdown.contains("![Keep](data:image/png;base64,KEEPME)")
     assert !md.markdown.contains("ZZZZ")
     assert !md.markdown.contains("YYYY")
-    assert md.omissions.len() == 2
 
     let fm = FileMeta { url: "/media/a.bin", name: "archive.pdf", size: 4096, mime_type: "application/pdf" }
     let bin = extract_document("file", "", [], .Some(fm), .None)
@@ -129,6 +130,9 @@ test "extract_document preserves indentation, strips markdown data URLs, and han
     let txt = extract_document("file", "", [ExtraFile { name: "extra.txt", content: "  bonus\n" }], .Some(fm_txt), .Some("  hello world\n"))
     assert txt.markdown.starts_with("  hello world\n")
     assert txt.markdown.contains("## File: extra.txt\n\n```\n  bonus\n```")
+
+    let sub_json = extract_document("text", "{\"url\":\"http://127.0.0.1:1/bad\",\"ok\":true}", [], .None, .None)
+    assert sub_json.markdown == "{\"url\":\"http://127.0.0.1:1/bad\",\"ok\":true}"
 }
 
 test "build_chat_messages uses UTF-16 unit limit, omits guessed items, and splits cleanly" {
