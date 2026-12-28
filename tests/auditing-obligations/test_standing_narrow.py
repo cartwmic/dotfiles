@@ -459,6 +459,28 @@ class PureNarrowCoreTest(unittest.TestCase):
         plan_rt2 = sn.build_narrow_plan(retrack_reg, retrack_board, [], retrack_answers, cache_rt, "2030-05-01T11:00:00.000Z", thread_of={"O-RT": "t-main"})
         self.assertEqual((plan_rt2["counts"]["cache_hits"], plan_rt2["counts"]["to_check"]), (1, 0))
 
+        promise_reg = [make_reg_row("O-PR", "send general billing update tomorrow", "general billing update", "2030-05-01T09:11:00Z", rtype="promise")]
+        promise_answers = [
+            {"thread_id": "t-main", "time": "2030-05-01T09:11:00Z", "run_id": "r-pr", "run_times": ["2030-05-01T09:10:00"], "text": "I will send the general billing update tomorrow."},
+            {"thread_id": "t-main", "time": "2030-05-01T09:15:00Z", "run_id": "r-pr", "run_times": ["2030-05-01T09:10:00"], "text": "All set for now."},
+        ]
+        plan_pr1 = sn.build_narrow_plan(promise_reg, retrack_board, [], promise_answers, {}, "2030-05-01T10:00:00.000Z", thread_of={"O-PR": "t-main"}, today="2030-05-01")
+        self.assertEqual(plan_pr1["to_check"][0]["primary_item"], "TASK-1")
+        _, cache_pr, _, probs_pr = sn.merge_narrow_verdicts(
+            plan_pr1,
+            [{"id": "O-PR", "verdict": "GATED", "item": "", "evidence": "Waiting until tomorrow as promised."}],
+            retrack_board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+            today="2030-05-01",
+        )
+        self.assertEqual(probs_pr, [])
+        plan_pr2 = sn.build_narrow_plan(promise_reg, retrack_board, [], promise_answers, cache_pr, "2030-05-01T11:00:00.000Z", thread_of={"O-PR": "t-main"}, today="2030-05-01")
+        self.assertEqual((plan_pr2["counts"]["cache_hits"], plan_pr2["counts"]["to_check"]), (1, 0))
+        plan_pr3 = sn.build_narrow_plan(promise_reg, retrack_board, [], promise_answers, cache_pr, "2030-05-01T12:00:00.000Z", thread_of={"O-PR": "t-main"}, today="2030-05-01")
+        self.assertEqual((plan_pr3["counts"]["cache_hits"], plan_pr3["counts"]["to_check"]), (1, 0))
+
         answers_invoice = [{"thread_id": "t-main", "time": "2030-05-01T09:20:00Z", "text": "Yes, sent the invoice."}]
         _, rel_short = sn.match_direct_answers("send invoice", "invoice", "2030-05-01T09:10:00Z", answers_invoice, "", thread_id="t-main")
         self.assertIn("invoice", rel_short)

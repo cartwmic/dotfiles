@@ -535,7 +535,8 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         bound_card_fp = bound_cards_fingerprint(cached_cards, open_cards) if cached else ""
         fresh_card = new_matching_card(row["words"], row["target"], open_cards, run_snap.get("card_ids"), matched_items=tracked_items or picked_items) if (cached and watch_other_open) else ""
         card_mark_val = bound_card_fp + ("\n++\n" + fresh_card if fresh_card else "")
-        picked_ans, relevant_ans = match_direct_answers(row["words"], row["target"], row["time"], answers, primary_item, thread_id=row_thread)
+        answer_item = tracked_items[0] if (cached and tracked_items) else ("" if cached else primary_item)
+        picked_ans, relevant_ans = match_direct_answers(row["words"], row["target"], row["time"], answers, answer_item, thread_id=row_thread)
         place_path = cached.get("place_path", "") if cached else ""
         p_digest = place_digests.get(place_path, "") if place_path else ""
         day_salt = gated_day_salt(cached.get("verdict", ""), tracked_items, bound_card_fp, day_key) if cached else ""
@@ -650,12 +651,18 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         min_t = min((e["row"].get("time", "") for e in to_check), default="")
         q_sets = [set(tokenize(f"{e['row']['words']} {e['row']['target']}")) for e in to_check]
         req_secs = {(e["row"].get("time", "") or "")[:19] for e in to_check}
+        req_runs = set()
+        for a in (answers or ()):
+            if a.get("thread_id") not in check_threads or not a.get("run_id"):
+                continue
+            rtimes = {t[:19] for t in (a.get("run_times") or ())}
+            if (rtimes & req_secs) or (a.get("time") or "")[:19] in req_secs:
+                req_runs.add(a["run_id"])
         for a in (answers or ()):
             if a.get("thread_id") not in check_threads:
                 continue
             text = a.get("text") or ""
-            rtimes = {t[:19] for t in (a.get("run_times") or ())}
-            in_run = bool(rtimes & req_secs) or (a.get("time") or "")[:19] in req_secs
+            in_run = (bool(a.get("run_id")) and a["run_id"] in req_runs) or (not a.get("run_id") and (a.get("time") or "") > min_t)
             if not in_run and (a.get("time") or "") <= min_t:
                 continue
             has_key = any(k in open_by_key for k in ITEM_KEY_RE.findall(text))
@@ -850,8 +857,8 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
         tally[nv] += 1
         fl_fp = finish_lines_fingerprint(tracked_items, open_by_key)
         closed_fp = closed_refs_fingerprint(tracked_closed, closed_by_key)
-        new_primary = tracked_items[0] if tracked_items else item
-        if plan_answers is not None and new_primary != entry["primary_item"]:
+        new_primary = tracked_items[0] if tracked_items else ""
+        if plan_answers is not None:
             _, relevant_ans = match_direct_answers(
                 entry["row"]["words"],
                 entry["row"]["target"],
