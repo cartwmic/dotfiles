@@ -79,7 +79,7 @@ class ModifyScript(unittest.TestCase):
                     self.assertNotIn("subagents", s)
                     custom = {"defaultModel": "local/custom"}
                     self.assertEqual(self.modify(profile, {"subagents": custom})["subagents"], custom)
-                    self.assertEqual(s["modelThinkingLevels"][DEFAULT[profile]], "high")
+                    self.assertEqual(s["modelThinkingLevels"][DEFAULT[profile]], "low")
                     self.assertIn(DEFAULT[profile], s["enabledModels"])
                     self.assertIn("claude-compat/claude-opus-5-5", s["enabledModels"])  # still there to pick
 
@@ -110,9 +110,9 @@ class ModifyScript(unittest.TestCase):
                 self.assertIn("npm:my-own-package", s["packages"])
                 self.assertIn({"source": "npm:object-form", "extensions": ["x"]}, s["packages"])
 
-    def test_owned_keys_are_set_again_and_a_changed_thinking_entry_of_ours_is_kept(self):
+    def test_owned_keys_are_set_again_and_a_changed_thinking_entry_is_kept_except_an_opus_or_astra_on_personal(self):
         live = {"defaultModel": "something-else", "defaultProvider": "other", "tuiMode": "fullscreen", "compaction": {"enabled": True}, "codemode": {"mode": "off"},
-                "modelThinkingLevels": {key: "xhigh" for key in DEFAULT.values()}}
+                "modelThinkingLevels": {key: "xhigh" for key in (*DEFAULT.values(), "openai-codex/gpt-6-astra", "claude-compat/claude-sonnet-5-5", "other/claude-opus-4")}}
         for profile in self.scripts:
             with self.subTest(profile=profile):
                 s = self.modify(profile, live)
@@ -120,13 +120,11 @@ class ModifyScript(unittest.TestCase):
                 self.assertEqual(s["tuiMode"], "regular")  # owned: the documented way to change it is the template
                 self.assertEqual(s["compaction"]["enabled"], False)
                 self.assertEqual(s["codemode"], {"mode": "only"})
-                self.assertEqual(s["modelThinkingLevels"][DEFAULT[profile]], "xhigh")
-
-    def test_the_medium_we_wrote_before_becomes_high_on_personal_only(self):
-        for profile, level in (("personal", "high"), ("axon-work-computer", "medium")):
-            with self.subTest(profile=profile):
-                s = self.modify(profile, {"modelThinkingLevels": {DEFAULT[profile]: "medium", "my/model": "medium"}})
-                self.assertEqual((s["modelThinkingLevels"][DEFAULT[profile]], s["modelThinkingLevels"]["my/model"]), (level, "medium"))
+                levels = s["modelThinkingLevels"]
+                personal = profile == "personal"
+                self.assertEqual(levels[DEFAULT[profile]], "low" if personal else "xhigh")
+                self.assertEqual(levels["openai-codex/gpt-6-astra"], "medium" if personal else "xhigh")
+                self.assertEqual((levels["claude-compat/claude-sonnet-5-5"], levels["other/claude-opus-4"]), ("xhigh", "xhigh"))  # not ours to decide, or not a model we list
 
     def test_a_pin_bump_replaces_the_old_pin_and_a_missing_package_comes_back_in_our_order(self):
         live = {"packages": ["npm:mine", {"source": "git:github.com/cartwmic/pi-claude-request-compat@0000000000000000000000000000000000000000", "extensions": []}]}

@@ -1297,18 +1297,18 @@ class SeatModelsFile(unittest.TestCase):
         for seat in SEAT_NAMES:
             self.assert_selection(seat, self.models[seat])
 
-    def test_reviewers_default_to_opus_medium_gemini_neon_medium_and_astra_high(self):
+    def test_reviewers_default_to_opus_low_and_neon_and_astra_medium(self):
         reviewers = self.models["reviewers"]
         self.assertEqual([r["name"] for r in reviewers], ["opus", "neon", "astra"])
         for r in reviewers:
             self.assert_selection(f"reviewers.{r['name']}", r)
-        self.assertEqual((reviewers[0]["model"], reviewers[0]["options"]), ("claude-opus-5-6", [{"id": "effort", "value": "medium"}]))
+        self.assertEqual((reviewers[0]["model"], reviewers[0]["options"]), ("claude-opus-5-6", [{"id": "effort", "value": "low"}]))
         self.assertEqual((reviewers[1]["model"], reviewers[1]["options"]), ("gemini-4-neon", [{"id": "thought_level", "value": "medium"}]))
-        self.assertEqual((reviewers[2]["model"], reviewers[2]["options"]), ("gpt-6.3-astra", [{"id": "reasoningEffort", "value": "high"}]))
+        self.assertEqual((reviewers[2]["model"], reviewers[2]["options"]), ("gpt-6.3-astra", [{"id": "reasoningEffort", "value": "medium"}]))
 
     def test_seats_follow_the_seat_table(self):
         m = self.models
-        self.assertEqual((m["coordinator"]["instanceId"], m["coordinator"]["model"], m["coordinator"]["options"]), ("claudeAgent", "claude-opus-5-6", [{"id": "effort", "value": "medium"}]))
+        self.assertEqual((m["coordinator"]["instanceId"], m["coordinator"]["model"], m["coordinator"]["options"]), ("claudeAgent", "claude-opus-5-6", [{"id": "effort", "value": "low"}]))
         self.assertNotIn("planner", m)
         self.assertEqual((m["lead"]["model"], m["lead"]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
         for seat in ("builder", "scout"):
@@ -1379,19 +1379,19 @@ for (const [other, want, what] of [
   [going('a', '2029-12-31T00:00:00.000Z', { workflow: 'another' }), undefined, 'another job'],
 ]) same(earlierRun([me, other], NAME, 'b'), want, what);
 
-// the model with more room runs it, on high; without a reading it is the lead's
+// the model with more room runs it, at its row's effort; without a reading it is the lead's
 const lead = modelOf(seatModels.lead).model;
 const neon = seatModels.reviewers.find((x) => x.name === 'neon');
-for (const [answer, model, effort] of [
-  [limits(50, 50), lead, 'effort'], [limits(10, 90), neon.model, 'thought_level'],
-  [limits(10, 90, 5), lead, 'effort'],   // Neon's few-hours window is nearly used up
-  [{ accounts: [] }, lead, 'effort'], [undefined, lead, 'effort'],
+for (const [answer, row] of [
+  [limits(50, 50), seatModels.lead], [limits(10, 90), neon],
+  [limits(10, 90, 5), seatModels.lead],   // Neon's few-hours window is nearly used up
+  [{ accounts: [] }, seatModels.lead], [undefined, seatModels.lead],
 ]) {
   setStanding(woke);
   setT3Answers({ list: [], limits: answer });
   r = await runAsync(NAME, {});
-  same([r.result.outcome, r.calls[0].opts.model.model, r.calls[0].opts.model.options.find((o) => o.id === effort)?.value], ['healthy', model, 'high'], `room ${JSON.stringify(answer)}`);
-  if (!logRows().filter((x) => x.outcome === 'model-chosen').at(-1).detail.startsWith(`${model}. `)) fail('the choice is logged with its reason');
+  same([r.result.outcome, r.calls[0].opts.model], ['healthy', modelOf(row)], `room ${JSON.stringify(answer)}`);
+  if (!logRows().filter((x) => x.outcome === 'model-chosen').at(-1).detail.startsWith(`${row.model}. `)) fail('the choice is logged with its reason');
 }
 same(roomiest([neon], 'not json', 0).seat.model, neon.model, 'an answer that is no JSON');
 // Logged burn-rate headroom overrides raw remainingPercent/hours and respects live & logged 15% 5h floors, live 0% weekly, live checkedAt freshness, total reading age, and weekly resets.
@@ -1482,8 +1482,8 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
-# The lead row is low here, as the owner may set it: the two jobs that run as a lead start on high all the same, on a new thread and on a continued one. A read-only job keeps its row.
-LEAD_JOBS_ON_HIGH = r"""
+# The two jobs that run as a lead start on the lead row as the owner set it, on a new thread and on a continued one. A read-only job keeps the scout row.
+LEAD_JOBS = r"""
 runScenario(async () => {
 const data = JSON.parse(fs.readFileSync(modelsPath, 'utf8'));
 const row = (label, instanceId, model, id, value) => ({ label, instanceId, model, options: [{ id, value }] });
@@ -1498,26 +1498,25 @@ const configured = () => configures().at(-1).slice(3);
 const asArgs = (m) => ['--provider', m.instanceId, '--model', m.model, ...m.options.flatMap((o) => ['--option', `${o.id}=${o.value}`])];
 
 const opus = row('Opus 5.6 low (via Claude Code)', 'claudeAgent', 'claude-opus-5-6', 'effort', 'low');
-const opusHigh = { ...modelOf(opus), options: [{ id: 'effort', value: 'high' }] };
 for (const name of ['steward-obligations', 'steward-retro-intent-replay']) {
   useLead(opus);
   const fresh = (await runHome(name)).calls[0];
-  same([fresh.opts.thread, fresh.opts.model], [undefined, opusHigh], `${name}: a new thread starts on high`);
-  same(firstLine(fresh), 'Seat: Lead — Opus 5.6 high (via Claude Code)', `${name}: the brief says high too`);
+  same([fresh.opts.thread, fresh.opts.model], [undefined, modelOf(opus)], `${name}: a new thread starts on the lead row`);
+  same(firstLine(fresh), 'Seat: Lead — Opus 5.6 low (via Claude Code)', `${name}: the brief says it too`);
   if (name === 'steward-obligations') {   // a new thread for every run
     const again = (await runHome(name)).calls[0];
-    same([again.opts.thread, again.opts.model], [undefined, opusHigh], `${name}: no thread is continued`);
+    same([again.opts.thread, again.opts.model], [undefined, modelOf(opus)], `${name}: no thread is continued`);
     continue;
   }
   const next = (await runHome(name)).calls[0];
   if (!next.opts.thread?.threadId) fail(`${name}: the second run must continue the thread`);
-  same(configured(), asArgs(opusHigh), `${name}: a continued thread is set to high before its turn`);
-  same(firstLine(next), 'Seat: Lead — Opus 5.6 high (via Claude Code)', `${name}: the brief of a continued thread says high too`);
-  // another app names its effort differently, and a label need not name it at all
-  useLead(row('Neon', 'antigravity', 'gemini-4-neon', 'thought_level', 'low'));
+  same(configured(), asArgs(modelOf(opus)), `${name}: a continued thread is set to the lead row before its turn`);
+  same(firstLine(next), 'Seat: Lead — Opus 5.6 low (via Claude Code)', `${name}: the brief of a continued thread says it too`);
+  // another app names its effort differently
+  useLead(row('Neon medium', 'antigravity', 'gemini-4-neon', 'thought_level', 'medium'));
   const other = (await runHome(name)).calls[0];
-  same(configured(), ['--provider', 'antigravity', '--model', 'gemini-4-neon', '--option', 'thought_level=high'], `${name}: high through the app's own option`);
-  same(firstLine(other), 'Seat: Lead — Neon high', `${name}: a label without an effort gets it`);
+  same(configured(), ['--provider', 'antigravity', '--model', 'gemini-4-neon', '--option', 'thought_level=medium'], `${name}: the row through the app's own option`);
+  same(firstLine(other), 'Seat: Lead — Neon medium', `${name}: with its label`);
 }
 const scout = (await runAsync('steward-board-grooming', {})).calls[0];
 same([scout.opts.model, firstLine(scout)], [modelOf(data.scout), `Seat: Scout — ${data.scout.label}`], 'a read-only job keeps its row');
@@ -1527,8 +1526,8 @@ console.log(JSON.stringify({ ok: true }));
 
 
 class T3WorkflowsTests(unittest.TestCase):
-    def test_the_two_jobs_that_run_as_a_lead_start_on_high_whatever_the_lead_row_says(self):
-        run_harness("lead-jobs-on-high", LEAD_JOBS_ON_HIGH)
+    def test_the_two_jobs_that_run_as_a_lead_start_on_the_lead_row(self):
+        run_harness("lead-jobs", LEAD_JOBS)
 
     def test_the_hourly_job_runs_alone_on_the_model_with_more_room_and_logs_its_cost(self):
         run_harness("steward-hourly", HOURLY)

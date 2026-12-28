@@ -1,10 +1,10 @@
 #!/bin/sh
 # Own a few keys in ~/.claude/settings.json and keep everything else Claude Code writes there.
-# model + modelSettings (both desktop profiles): the default comes from session_default in seats/seats.json, the row Pi uses too: Opus 5.6 at
-# high effort on personal, Opus 5.5 at medium effort on work. model is set on every apply.
-# Claude Code ignores a top-level effortLevel in user settings for these models (it reads modelSettings), so the effort is seeded under
-# modelSettings.<model>.effortLevel only when absent: a level picked later with /effort or /model is kept, and so is an older model's entry.
-# On personal a medium counts as absent: this script wrote it before 24 December 2026, when Michael chose high.
+# model + modelSettings (both desktop profiles): the default comes from session_default in seats/seats.json, the row Pi uses too: Opus 5.6 on
+# personal, Opus 5.5 at medium effort on work. model is set on every apply.
+# Claude Code ignores a top-level effortLevel in user settings for these models (it reads modelSettings), so the effort is written under
+# modelSettings.<model>.effortLevel. On work only when absent: a level picked later with /effort or /model is kept, and so is another model's entry.
+# On personal personal_efforts in seats/seats.json decides for every Opus, on every apply (28 December 2026), so an Opus level saved in Claude Code lasts until the next apply.
 # promptCacheTtl (both desktop profiles): "1h" keeps the main conversation's prompt cache for an hour instead of five minutes (Claude Code
 # v2.1.242+; settings-reference#promptcachettl). The hub routes through an API key, so Claude Code would otherwise use the 5 minute default.
 # 1 hour cache writes cost more than 5 minute writes. Set on every apply. CLAUDE_CODE_PROMPT_CACHE_TTL in the environment still wins.
@@ -199,8 +199,14 @@ if [ "$T3_WANT" = true ]; then
 fi
 
 {{ $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson -}}
-{{- $session := get $policy.models (get $policy.session_default (ternary "personal" "work" (eq .profile "personal"))) -}}
-exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session.model "effort" $session.effort | toJson) }} --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd "$HOOK_COMMAND" --arg marker "$HOOK_MARKER" \
+{{- $side := ternary "personal" "work" (eq .profile "personal") -}}
+{{- $session := get $policy.models (get $policy.session_default $side) -}}
+{{- $effort := includeTemplate "session_effort" (dict "policy" $policy "row" $session "side" $side) -}}
+{{- $decided := dict -}}
+{{- if eq $side "personal" -}}
+{{-   range $policy.models -}}{{- if contains "opus" .model -}}{{- $_ := set $decided .model (dict "effortLevel" (includeTemplate "session_effort" (dict "policy" $policy "row" . "side" $side))) -}}{{- end -}}{{- end -}}
+{{- end -}}
+exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session.model "effort" $effort | toJson) }}{{ if $decided }} --argjson decided {{ includeTemplate "shquote" ($decided | toJson) }}{{ end }} --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd "$HOOK_COMMAND" --arg marker "$HOOK_MARKER" \
   --arg t3mode "$T3_MODE" --argjson t3printed "$T3_JSON" \
   --arg t3repo "$T3_REPO" --arg t3state "$T3_STATE" --arg t3node "$T3_NODE" --arg t3marker "$T3_MARKER" \
   --argjson hubwant "$HUB_WANT" --arg huburl "$HUB_URL" --arg hubhelper "$HUB_HELPER" \
@@ -335,7 +341,10 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
   | .model = $session.model
   | .promptCacheTtl = "1h"
   | .advisorModel = "claude-fable-5-2"
-  | .modelSettings[$session.model].effortLevel |= (if . == null or ($personal and . == "medium") then $session.effort else . end)
+  | .modelSettings[$session.model].effortLevel |= (. // $session.effort)
+{{- if $decided }}
+  | .modelSettings *= $decided
+{{- end }}
   | ensure_hub  # before the hook defs: they delete and re-append .hooks, so anything added after it would reorder on the next apply
   | ensure_code_mode
   | (if $limits then .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = "1" elif $personal then drop_env("CLAUDE_CODE_DISABLE_ADVISOR_TOOL") else . end)

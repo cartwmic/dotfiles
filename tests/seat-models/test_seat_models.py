@@ -15,16 +15,21 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import source_slice  # noqa: E402
 CLI = REPO / "dot_local/bin/executable_seat-models"
 LOADER = REPO / "dot_local/share/agent-harness/seats/load-seat-models.ts"
 FIXTURE = Path(__file__).resolve().parent / "fixtures/seat-models.json"
 # Use this checkout for both readers, including in pods with no deployed policy.
+SEED = REPO / ".chezmoitemplates/seat_models_seed"
+TABLE_SCRIPT = REPO / "dot_config/private_agent-harness/modify_seat-models.json.tmpl"
 REPO_POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
 SEATS = ("main", "coordinator", "lead", "builder", "scout", "computer")
 HAS_NODE = subprocess.run(["sh", "-c", "command -v node"], capture_output=True).returncode == 0
@@ -47,6 +52,16 @@ def run_cli(args, path=None, home=None, extra=None):
         else:
             env[k] = v
     return subprocess.run(["python3", str(CLI), *args], capture_output=True, text=True, env=env)
+
+
+def render(template, data=None):
+    """One template of this checkout as the real chezmoi renders it for a personal machine."""
+    text = template.read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as home:
+        config = Path(home) / "chezmoi.yaml"
+        config.write_text("{}\n")
+        return subprocess.run(["chezmoi", "--source", str(source_slice.source_for(text)), "--config", str(config), "--destination", home, "execute-template",
+                               "--override-data", json.dumps(data or {"profile": "personal"})], input=text, capture_output=True, text=True, check=True).stdout
 
 
 def load_fixture():
@@ -130,9 +145,53 @@ class FixtureTest(unittest.TestCase):
             self.assertIn(seat, obj, seat)
         self.assertEqual([r["name"] for r in obj["reviewers"]], ["opus", "neon", "astra"])
 
-    def test_the_seed_the_chezmoi_apply_creates_is_this_fixture(self):
-        seed = REPO / "dot_config/private_agent-harness/create_seat-models.json"
-        self.assertEqual(seed.read_bytes(), FIXTURE.read_bytes())
+    def test_the_seed_a_missing_table_is_created_from_is_this_fixture(self):
+        self.assertEqual(render(SEED), FIXTURE.read_text(encoding="utf-8"))
+
+    def test_every_opus_is_low_and_every_neon_and_astra_medium_wherever_a_level_is_decided(self):
+        """Michael, 28 December 2026. The levels stand here once more on purpose: a change of personal_efforts alone fails too."""
+        want = {"opus": "low", "neon": "medium", "astra": "medium"}
+        policy = json.loads(REPO_POLICY.read_text(encoding="utf-8"))
+        self.assertEqual(policy["personal_efforts"], want)
+        table, leads = json.loads(render(SEED)), json.loads(render(REPO / "dot_local/share/agent-harness/seats/lead-defaults.json.tmpl"))
+        self.assertEqual([r["name"] for r in leads], ["lead", "opus", "neon", "astra", "google-opus"])
+        self.assertEqual(leads, table["lead_rotation"])
+        self.assertEqual(self.levels([table[seat] for seat in SEATS] + table["reviewers"]), {(name, level) for name, level in want.items()})
+        self.assertEqual(self.levels(leads), {(name, level) for name, level in want.items()})
+        self.assertIn("opus", policy["models"][policy["session_default"]["personal"]]["model"])
+
+    def levels(self, rows):
+        """(model family, level) of every Opus, Neon and Astra in rows; the label must say the same level."""
+        found = set()
+        for row in rows:
+            for name in ("opus", "neon", "astra"):
+                if name in row["model"]:
+                    [level] = [o["value"] for o in row["options"]]
+                    self.assertIn(" %s (" % level, row["label"])
+                    found.add((name, level))
+        return found
+
+    def apply_table(self, text):
+        return subprocess.run(["sh", "-c", render(TABLE_SCRIPT)], input=text, capture_output=True, text=True, check=True).stdout
+
+    def test_an_apply_sets_only_those_levels_in_a_table_that_exists(self):
+        old = load_fixture()
+        for row in [old["coordinator"], *old["reviewers"], *old["lead_rotation"]]:   # as an earlier install or `seat-models set` left them
+            for option in row["options"]:
+                row["label"] = row["label"].replace(option["value"], "high")
+                option["value"] = "high"
+        old["lead"].update(model="claude-sonnet-5-5", label="Sonnet 5.5 xhigh (mine)", options=[{"id": "effort", "value": "xhigh"}])
+        on_pi = {"instanceId": "pi", "options": [{"id": "thinking", "value": "high"}]}
+        old["builder"].update(on_pi, model="claude-compat/claude-opus-5-5", label="Opus 5.5 high (via Pi)")
+        old["computer"].update(on_pi, model="openai-codex/gpt-6-astra", label="Astra high (via Pi)")
+        got = json.loads(self.apply_table(json.dumps(old)))
+        want = load_fixture()
+        want.update(lead=old["lead"], computer={**old["computer"], "label": "Astra medium (via Pi)", "options": [{"id": "thinking", "value": "medium"}]},
+                    builder={**old["builder"], "label": "Opus 5.5 low (via Pi)", "options": [{"id": "thinking", "value": "low"}]})
+        self.assertEqual(got, want)
+        for same in (FIXTURE.read_text(encoding="utf-8"), json.dumps(want), "not json", "[]"):
+            self.assertEqual(self.apply_table(same), same)
+        self.assertEqual(self.apply_table(""), FIXTURE.read_text(encoding="utf-8"))
 
 
 class CommandTest(ScratchFile):
@@ -181,10 +240,10 @@ class CommandTest(ScratchFile):
         self.assertEqual(lines[0].split(), ["seat", "model", "effort", "instance", "harness"])
         self.assertEqual(len(lines), 1 + len(SEATS) + 3 + len(json.loads(FIXTURE.read_text())["lead_rotation"]))
         rows = {line.split()[0]: line.split() for line in lines[1:]}
-        self.assertEqual(rows["coordinator"], ["coordinator", "claude-opus-5-6", "medium", "claudeAgent", "claude-code"])
+        self.assertEqual(rows["coordinator"], ["coordinator", "claude-opus-5-6", "low", "claudeAgent", "claude-code"])
         self.assertEqual(rows["main"], ["main", "gemini-4-neon", "medium", "antigravity", "antigravity"])
         self.assertEqual(rows["reviewers.neon"], ["reviewers.neon", "gemini-4-neon", "medium", "antigravity", "antigravity"])
-        self.assertEqual(rows["reviewers.astra"], ["reviewers.astra", "gpt-6.3-astra", "high", "codex", "codex"])
+        self.assertEqual(rows["reviewers.astra"], ["reviewers.astra", "gpt-6.3-astra", "medium", "codex", "codex"])
 
     def test_an_entry_without_its_harness_effort_option_is_refused_by_show_and_get(self):
         # Test-edit (AGENT-41 run 4, Slice 3): the old dash fallback (AGENT-218) cannot be reached by a valid table. Every harness a seat can run
@@ -200,8 +259,8 @@ class CommandTest(ScratchFile):
     def test_get_prints_key_value_lines_and_json_prints_the_files_own_object(self):
         r = run_cli(["get", "coordinator"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.splitlines(), ["model=claude-opus-5-6", "effort=medium", "instance=claudeAgent", "harness=claude-code",
-                                                 "label=Opus 5.6 medium (via Claude Code)"])
+        self.assertEqual(r.stdout.splitlines(), ["model=claude-opus-5-6", "effort=low", "instance=claudeAgent", "harness=claude-code",
+                                                 "label=Opus 5.6 low (via Claude Code)"])
         r = run_cli(["get", "coordinator", "--json"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout), load_fixture()["coordinator"])

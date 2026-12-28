@@ -159,7 +159,7 @@ CASES = {
 if sys.platform.startswith("linux"):  # container mode is Linux only
     CASES["agent_host"] = {"profile": PERSONAL, "container": {"enabled": True}, "instances": {"coordinator": {"repo": NEW}}}
 PERSONAL_CASES = [name for name, data in CASES.items() if data["profile"] == PERSONAL]
-OPUS_HIGH = {"claude-opus-5-6": {"effortLevel": "high"}}  # the personal default; the work profile stays on Opus 5.5
+OPUS_LOW = {"claude-opus-5-6": {"effortLevel": "low"}, "claude-opus-5-5": {"effortLevel": "low"}}  # the personal default; the work profile stays on Opus 5.5
 USER_HOOK = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user"}]}
 USER = {
     "theme": "dark",
@@ -267,18 +267,18 @@ class T3HookSettingsTest(unittest.TestCase):
     def test_file_gone_after_on_restores_the_original(self):
         original = self.modify("missing", USER)
         self.assertEqual(self.modify("missing", self.modify("on", original)), original)
-        self.assertEqual(self.modify("personal_missing", ""), {"cleanupPeriodDays": 365, "model": "claude-opus-5-6", "promptCacheTtl": "1h", "advisorModel": "claude-fable-5-2", "modelSettings": OPUS_HIGH})
+        self.assertEqual(self.modify("personal_missing", ""), {"cleanupPeriodDays": 365, "model": "claude-opus-5-6", "promptCacheTtl": "1h", "advisorModel": "claude-fable-5-2", "modelSettings": OPUS_LOW})
 
-    def test_default_model_is_opus_and_a_saved_level_is_kept(self):
+    def test_default_model_is_opus_and_a_saved_level_is_kept_on_work_only(self):
         # Claude Code ignores a top-level effortLevel for these models; the level it reads lives under modelSettings.
-        for case, model, effort in (("personal", "claude-opus-5-6", "high"), ("on", "claude-opus-5-5", "medium")):
+        for case, model, effort in (("personal", "claude-opus-5-6", "low"), ("on", "claude-opus-5-5", "medium")):
             s = self.modify(case, {"model": "sonnet", "modelSettings": {"claude-sonnet-5-5": {"effortLevel": "high"}}})
             self.assertEqual(s["model"], model, case)
             self.assertEqual(s["modelSettings"][model], {"effortLevel": effort}, case)
             self.assertEqual(s["modelSettings"]["claude-sonnet-5-5"], {"effortLevel": "high"}, case)  # other models untouched
             self.assertNotIn("effortLevel", s, case)
-            saved = {"modelSettings": {model: {"effortLevel": "low"}}}
-            self.assertEqual(self.modify(case, saved)["modelSettings"], saved["modelSettings"], case)  # a later pick wins
+            saved = {"modelSettings": {model: {"effortLevel": "xhigh"}}}
+            self.assertEqual(self.modify(case, saved)["modelSettings"], OPUS_LOW if case == "personal" else saved["modelSettings"], case)
 
     def test_every_personal_machine_loses_the_entries_even_with_a_printing_hook_and_keeps_the_rest(self):
         for case in PERSONAL_CASES:  # an older hook would otherwise be the "keep" mode: a personal machine must not land there
