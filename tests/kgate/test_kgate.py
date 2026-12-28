@@ -1581,7 +1581,7 @@ class Black(unittest.TestCase):
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["ran"]), (69, True))
         for text in (rec["reason"], done.stdout):
-            self.assertIn("The job may have run in part. Check what it changed before starting it again.", text)
+            self.assertIn("The job may have run in part. Check what it changed before starting it again", text)
         self.assertEqual(sum(1 for c in self.calls() if c.get("kubectl", [""])[0] == "exec" and "-i" in c["kubectl"]), 1)  # one exec: no rerun
 
     EVICTION = ("The node was low on resource: ephemeral-storage. Threshold quantity: 17.7Gi, available: 17.0Gi. "
@@ -6929,7 +6929,7 @@ class PodLostReason(unittest.TestCase):
         done = self.kgate("--", "sh", "-c", "echo started; sleep infinity", env={"FAKE_DIE": "1", "FAKE_OOM_KILLS": "1"})
         self.assertEqual(done.returncode, 69, done.stdout)
         rec = self.records()[-1]
-        self.assertTrue(rec["reason"].startswith("lost the pod before CMD finished (kubectl exit 255); the result is unknown and the job is not rerun; pod end reason: "), rec["reason"])
+        self.assertTrue(rec["reason"].startswith("lost the pod before CMD finished (kubectl exit 255); the result is unknown and the job is not rerun. " + K.LOST_ADVICE + "; pod end reason: "), rec["reason"])
         self.assertIn("memory cgroup killed 1 process(es) for running out of memory", rec["reason"])
         self.assertIn("container still running", rec["reason"])
         self.assertEqual(rec["lost_pod"], rec["reason"].split("pod end reason: ")[1])
