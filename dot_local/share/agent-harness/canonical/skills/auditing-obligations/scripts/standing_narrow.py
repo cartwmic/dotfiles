@@ -209,15 +209,13 @@ def closed_board_map(board_items):
     }
 
 
-def match_board_items(words, target, board_items, limit=5):
-    open_by_key = open_board_map(board_items)
-    explicit = [k for k in ITEM_KEY_RE.findall(f"{words} {target}") if k in open_by_key]
+def rank_board_items(words, target, items_by_key, limit=5):
     q_tokens = tokenize(f"{words} {target}")
-    if not q_tokens:
-        return explicit[:limit]
+    if not q_tokens or not items_by_key:
+        return []
     docs = []
     df = Counter()
-    for key, it in open_by_key.items():
+    for key, it in items_by_key.items():
         full_body = (it.get("text") or it.get("description") or "").split("\nComments:\n", 1)[0]
         toks = set(tokenize(f"{key} {it.get('title', '')} {full_body}"))
         docs.append((key, toks))
@@ -234,16 +232,43 @@ def match_board_items(words, target, board_items, limit=5):
         score = sum(math.log((n_docs + 1.0) / (df[t] + 1.0)) + 1.0 for t in shared)
         ranked.append((score, len(shared), key))
     ranked.sort(reverse=True)
+    return [key for _, _, key in ranked[:limit]]
+
+
+def match_board_items(words, target, board_items, limit=5):
+    open_by_key = open_board_map(board_items)
+    explicit = [k for k in ITEM_KEY_RE.findall(f"{words} {target}") if k in open_by_key]
+    ranked = rank_board_items(words, target, open_by_key, limit=limit)
     picked = []
-    for key in explicit:
-        if key not in picked:
-            picked.append(key)
-    for _, _, key in ranked:
+    for key in explicit + ranked:
         if key not in picked:
             picked.append(key)
         if len(picked) >= limit:
             break
     return picked[:limit]
+
+
+def recent_closed_map(time_str, closed_by_key):
+    req_sec = (time_str or "")[:19]
+    if not req_sec:
+        return {}
+    return {
+        k: it for k, it in closed_by_key.items()
+        if (it.get("updated_at") or it.get("created_at") or "")[:19] >= req_sec
+    }
+
+
+def match_closed_items(words, target, time_str, board_items, bound_keys=(), limit=3):
+    closed_by_key = closed_board_map(board_items)
+    picked = []
+    for k in bound_keys:
+        if k in closed_by_key and k not in picked:
+            picked.append(k)
+    recent = recent_closed_map(time_str, closed_by_key)
+    for key in rank_board_items(words, target, recent, limit=limit):
+        if key not in picked:
+            picked.append(key)
+    return picked
 
 
 def card_searchable_text(card):
@@ -264,46 +289,6 @@ def card_searchable_text(card):
                         if isinstance(sv, str) and sv.strip():
                             pieces.append(sv.strip())
     return "\n".join(pieces)
-
-
-def match_closed_items(words, target, time_str, board_items, tracked_or_explicit=(), limit=3):
-    closed_by_key = closed_board_map(board_items)
-    picked = []
-    for k in tracked_or_explicit:
-        if k in closed_by_key and k not in picked:
-            picked.append(k)
-    req_sec = (time_str or "")[:19]
-    recent = {
-        k: it for k, it in closed_by_key.items()
-        if (it.get("updated_at") or it.get("created_at") or "")[:19] >= req_sec
-    } if req_sec else {}
-    q_tokens = tokenize(f"{words} {target}")
-    if recent and q_tokens:
-        docs = []
-        df = Counter()
-        for key, it in recent.items():
-            full_body = (it.get("text") or it.get("description") or "").split("\nComments:\n", 1)[0]
-            toks = set(tokenize(f"{key} {it.get('title', '')} {full_body}"))
-            docs.append((key, toks))
-            for tok in toks:
-                df[tok] += 1
-        n_docs = max(len(docs), 1)
-        q_unique = set(q_tokens)
-        min_shared = min(2, len(q_unique))
-        ranked = []
-        for key, toks in docs:
-            shared = q_unique & toks
-            if len(shared) < min_shared:
-                continue
-            score = sum(math.log((n_docs + 1.0) / (df[t] + 1.0)) + 1.0 for t in shared)
-            ranked.append((score, len(shared), key))
-        ranked.sort(reverse=True)
-        for _, _, key in ranked:
-            if key not in picked:
-                picked.append(key)
-            if len(picked) >= max(limit, len(tracked_or_explicit)):
-                break
-    return picked
 
 
 def card_id_of(card):
@@ -387,44 +372,64 @@ def match_open_card(words, target, open_cards, matched_items=()):
 def match_direct_answers(words, target, time_str, answers, primary_item, thread_id=""):
     if not thread_id or thread_id == "-":
         return [], ""
-    later = [
-        a for a in answers
-        if a.get("thread_id") == thread_id and (a.get("time") or "") > (time_str or "")
-    ]
+    thread_answers = [a for a in answers if a.get("thread_id") == thread_id]
+    later = [a for a in thread_answers if (a.get("time") or "") > (time_str or "")]
     if not later:
         return [], ""
     q_tokens = tokenize(f"{words} {target}")
     qset = set(q_tokens)
     min_overlap = min(2, len(qset)) if qset else 1
     req_sec = (time_str or "")[:19]
-    with_asked = [a for a in later if a.get("asked")]
-    if with_asked:
-        own_run = [a for a in with_asked if a["asked"][:19] == req_sec]
-        if not own_run:
-            prior_asked = max((a["asked"] for a in with_asked if a["asked"][:19] <= req_sec), default="")
-            own_run = [a for a in with_asked if a["asked"] == prior_asked] if prior_asked else []
-    else:
-        own_run = later
-    own_last = own_run[-1] if own_run else None
-    picked = []
-    seen_times = set()
-    relevant_for_cache = ""
 
+    own_last = None
+    with_run = [a for a in thread_answers if a.get("run_id")]
+    if with_run:
+        req_run = ""
+        for a in with_run:
+            rtimes = [t[:19] for t in (a.get("run_times") or ())]
+            if req_sec in rtimes or (a.get("time") or "")[:19] == req_sec:
+                req_run = a["run_id"]
+                break
+        if req_run:
+            own_run = [a for a in later if a.get("run_id") == req_run]
+            own_last = own_run[-1] if own_run else None
+    else:
+        own_last = later[-1]
+
+    matched_other = []
     for msg in reversed(later):
+        if msg is own_last:
+            continue
         text = msg.get("text") or ""
         mtoks = set(tokenize(text))
         overlap = len(qset & mtoks)
         item_hit = bool(primary_item and primary_item in text)
-        is_own_last = msg is own_last
-        if item_hit or overlap >= min_overlap or is_own_last:
-            if not relevant_for_cache:
-                relevant_for_cache = f"{msg.get('time', '')}:{best_paragraphs(text, q_tokens, 600)}"
-            if len(picked) < 2 and msg.get("time") not in seen_times:
-                seen_times.add(msg.get("time"))
-                picked.append(f"[{msg.get('time', '')} answer to the owner]\n{best_paragraphs(text, q_tokens, 900)}")
-        if relevant_for_cache and len(picked) >= 2:
+        if item_hit or overlap >= min_overlap:
+            matched_other.append(msg)
+
+    chosen = []
+    seen_times = set()
+    if own_last is not None:
+        chosen.append(own_last)
+        seen_times.add(own_last.get("time"))
+    for msg in matched_other:
+        if len(chosen) >= 2:
             break
-    return picked, relevant_for_cache
+        if msg.get("time") not in seen_times:
+            seen_times.add(msg.get("time"))
+            chosen.append(msg)
+
+    picked = [
+        f"[{msg.get('time', '')} answer to the owner]\n{best_paragraphs(msg.get('text') or '', q_tokens, 900)}"
+        for msg in chosen
+    ]
+    cache_parts = []
+    if own_last is not None:
+        cache_parts.append(f"{own_last.get('time', '')}:{best_paragraphs(own_last.get('text') or '', q_tokens, 600)}")
+    if matched_other:
+        top = matched_other[0]
+        cache_parts.append(f"{top.get('time', '')}:{best_paragraphs(top.get('text') or '', q_tokens, 600)}")
+    return picked, "\n===\n".join(cache_parts)
 
 
 def format_board_file(item):
@@ -458,37 +463,29 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         seen_keys.add(wkey)
         cached = prev_cache.get(wkey)
         picked_items = match_board_items(row["words"], row["target"], board_items)
-        cached_items = cached.get("tracked_items", []) if cached else []
-        if not cached_items and cached and cached.get("primary_item"):
-            cached_items = [cached["primary_item"]]
-        cached_closed = cached.get("tracked_closed", []) if cached else []
-        cached_cards = cached.get("tracked_cards", []) if cached else []
+        cached_items = list(cached.get("tracked_items", [])) if cached else []
+        cached_closed = list(cached.get("tracked_closed", [])) if cached else []
+        cached_cards = list(cached.get("tracked_cards", [])) if cached else []
         all_explicit = ITEM_KEY_RE.findall(f"{row['words']} {row['target']}")
-        closed_refs = match_closed_items(
-            row["words"],
-            row["target"],
-            row["time"],
-            board_items,
-            tracked_or_explicit=list(cached_items) + list(cached_closed) + all_explicit,
-        )
-        closed_fp = closed_refs_fingerprint(closed_refs, closed_by_key)
+        bound_closed = []
+        for k in cached_items + cached_closed + all_explicit:
+            if k in closed_by_key and k not in bound_closed:
+                bound_closed.append(k)
         tracked_items = [k for k in cached_items if k in open_by_key] if cached else []
         explicit_items = [k for k in all_explicit if k in open_by_key]
+        newly_closed = []
         if cached:
             for k in explicit_items:
                 if k not in tracked_items:
                     tracked_items.append(k)
             watch_other_open = cached.get("verdict") in ("DROPPED", "INCOMPLETE", "UNVERIFIED", "RULE") or not tracked_items
             if watch_other_open:
-                prev_fl = cached.get("known_open_fl")
-                if prev_fl is None and "known_open_keys" in cached:
-                    prev_known = set(cached.get("known_open_keys", []))
-                    changed_matches = [k for k in picked_items if k not in prev_known]
-                else:
-                    changed_matches = changed_open_matches(picked_items, open_by_key, prev_fl)
-                for k in changed_matches:
+                for k in changed_open_matches(picked_items, open_by_key, cached.get("known_open_fl")):
                     if k not in tracked_items:
                         tracked_items.append(k)
+                prev_closed = set(cached.get("known_closed_keys", []))
+                fresh_closed = {k: it for k, it in recent_closed_map(row["time"], closed_by_key).items() if k not in prev_closed}
+                newly_closed = rank_board_items(row["words"], row["target"], fresh_closed, limit=3)
             for k in tracked_items:
                 if k not in picked_items:
                     picked_items = [k] + [x for x in picked_items if x != k]
@@ -499,6 +496,8 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             watch_other_open = False
             primary_item = picked_items[0] if picked_items else ""
             fl_fp = finish_lines_fingerprint(picked_items, open_by_key)
+        closed_refs = match_closed_items(row["words"], row["target"], row["time"], board_items, bound_keys=bound_closed + newly_closed)
+        closed_fp = closed_refs_fingerprint(bound_closed + newly_closed, closed_by_key)
         matched_card = match_open_card(row["words"], row["target"], open_cards, matched_items=tracked_items or picked_items)
         bound_card_fp = bound_cards_fingerprint(cached_cards, open_cards) if cached else ""
         fresh_card = new_matching_card(row["words"], row["target"], open_cards, cached.get("known_card_ids"), matched_items=tracked_items or picked_items) if (cached and watch_other_open) else ""
@@ -580,8 +579,8 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         saved_row = entry.get("row")
         if not saved_row:
             continue
-        saved_tracked = entry.get("tracked_items") or ([entry["primary_item"]] if entry.get("primary_item") else [])
-        saved_cards = entry.get("tracked_cards", [])
+        saved_tracked = list(entry.get("tracked_items", []))
+        saved_cards = list(entry.get("tracked_cards", []))
         place_path = entry.get("place_path", "")
         p_digest = place_digests.get(place_path, "") if place_path else ""
         if compute_rule_mark(
@@ -749,6 +748,7 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
     verdict_rows = list(plan["cached_verdicts"])
     cards = plan.get("open_cards", [])
     known_open_fl = {k: finish_line_digest(it) for k, it in open_by_key.items()}
+    known_closed_keys = sorted(closed_by_key)
     known_card_ids = sorted(cid for cid in (card_id_of(c) for c in cards) if cid)
     tally = Counter()
 
@@ -770,10 +770,15 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
         cited_closed = [k for k in cited_all if k in closed_by_key]
         all_explicit = ITEM_KEY_RE.findall(f"{entry['row']['words']} {entry['row']['target']}")
         explicit = [k for k in all_explicit if k in open_by_key]
+        explicit_closed = [k for k in all_explicit if k in closed_by_key]
         tracked_items = []
         for k in ([item] if item else []) + cited + explicit:
             if k and k in open_by_key and k not in tracked_items:
                 tracked_items.append(k)
+        tracked_closed = []
+        for k in cited_closed + explicit_closed:
+            if k not in tracked_closed:
+                tracked_closed.append(k)
         tracked_cards = bound_card_ids(cards, judged["evidence"], tracked_items + all_explicit)
         bound_card_fp = bound_cards_fingerprint(tracked_cards, cards)
 
@@ -787,14 +792,7 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
 
         tally[nv] += 1
         fl_fp = finish_lines_fingerprint(tracked_items, open_by_key)
-        closed_refs = match_closed_items(
-            entry["row"]["words"],
-            entry["row"]["target"],
-            entry["row"]["time"],
-            board_items,
-            tracked_or_explicit=tracked_items + all_explicit + cited_closed + list(entry.get("closed_refs", [])),
-        )
-        closed_fp = closed_refs_fingerprint(closed_refs, closed_by_key)
+        closed_fp = closed_refs_fingerprint(tracked_closed, closed_by_key)
         cmark = content_mark(
             entry["row"]["words"],
             entry["row"]["target"],
@@ -809,9 +807,10 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
         updated_cache[entry["wish_key"]] = {
             "primary_item": tracked_items[0] if tracked_items else item,
             "tracked_items": tracked_items,
-            "tracked_closed": [k for k in closed_refs if k in closed_by_key],
+            "tracked_closed": tracked_closed,
             "tracked_cards": tracked_cards,
             "known_open_fl": known_open_fl,
+            "known_closed_keys": known_closed_keys,
             "known_card_ids": known_card_ids,
             "place_path": place_path if p_digest else "",
             "mark": cmark,

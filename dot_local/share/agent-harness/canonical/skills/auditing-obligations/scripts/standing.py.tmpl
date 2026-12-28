@@ -623,13 +623,30 @@ def load_direct_answers(t3_home, threads, min_time, end_iso):
     since_iso = fmt((parse(min_time) - datetime.timedelta(hours=1)).replace(microsecond=0)) if min_time else fmt(parse(end_iso) - datetime.timedelta(days=30))
     db = open_store(t3_home)
     answers = []
-    sql = MESSAGES_SQL.replace("SELECT time, author, text FROM (", "SELECT time, author, text, asked FROM (", 1)
+    owner_cond = f"(o.run_id IN ({STARTED_BY_SQL}) OR o.message_id IN ({UNNAMED_SQL})) AND o.created_at <= m.created_at AND (o.run_id = m.run_id OR o.created_at < :end) AND {OWNER.format(a='o')}"
+    sql = f"""SELECT time, author, text, owner_run FROM (
+      SELECT m.message_id, m.created_at AS time, CASE m.role WHEN 'user' THEN 'owner' ELSE 'answer to the owner' END AS author, json_extract(m.payload_json,'$.text') AS text,
+        (SELECT max(o.created_at) FROM orchestration_v2_projection_messages o WHERE {owner_cond}) AS asked,
+        (SELECT o.run_id FROM orchestration_v2_projection_messages o WHERE {owner_cond} ORDER BY o.created_at DESC, o.message_id DESC LIMIT 1) AS owner_run
+      FROM orchestration_v2_projection_messages m WHERE m.thread_id = :thread AND m.created_at >= :start AND (m.role = 'assistant' AND {REAL.format(a='m')} OR {OWNER.format(a='m')})
+    ) WHERE asked >= :start AND asked < :end ORDER BY time, author DESC, message_id"""
     try:
         window = {"start": since_iso, "end": end_iso, "sign_in": owner_sign_in()}
         for tid in valid_threads:
-            for created_at, author, text, asked in db.execute(sql, {"thread": tid, **window}).fetchall():
+            rows = db.execute(sql, {"thread": tid, **window}).fetchall()
+            run_times = {}
+            for created_at, author, _, owner_run in rows:
+                if author == "owner" and owner_run:
+                    run_times.setdefault(owner_run, set()).add(created_at[:19])
+            for created_at, author, text, owner_run in rows:
                 if author == "answer to the owner" and created_at <= end_iso:
-                    answers.append({"thread_id": tid, "time": created_at, "asked": asked or "", "text": text})
+                    answers.append({
+                        "thread_id": tid,
+                        "time": created_at,
+                        "run_id": owner_run or "",
+                        "run_times": sorted(run_times.get(owner_run, ())),
+                        "text": text,
+                    })
     finally:
         db.close()
     return answers
