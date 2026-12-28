@@ -1,7 +1,7 @@
 namespace sqlite
 
 pub extern service SqlShim {
-    fn open(path: std.ffi.CStr, mut err: [u8]) -> u64 = "reader_open"
+    fn open(path: std.ffi.CStr, timeout_ms: i32, mut err: [u8]) -> u64 = "reader_open"
     fn close(handle: u64) = "reader_close"
     fn prepare(handle: u64, sql: std.ffi.CStr, p1: std.ffi.CStr, p2: std.ffi.CStr, nparams: i32, ncols: i32, mut err: [u8]) -> u64 = "reader_prepare"
     fn finish(handle: u64) = "reader_finish"
@@ -38,6 +38,10 @@ pub linear struct Snapshot { priv handle: u64 }
 pub linear struct Cursor { priv handle: u64 }
 
 pub fn snapshot(db_path: str) -> Snapshot needs { SqlShim } fails { DbErr } {
+    snapshot_with_timeout(db_path, 5000)?
+}
+
+pub fn snapshot_with_timeout(db_path: str, timeout_ms: i32) -> Snapshot needs { SqlShim } fails { DbErr } {
     provide { std.mem.Arena } {
         let err = alloc_zero_vec(512u64)
         let c_db = try { std.ffi.CStr.from_str(db_path)? } catch {
@@ -46,7 +50,7 @@ pub fn snapshot(db_path: str) -> Snapshot needs { SqlShim } fails { DbErr } {
                 fail DbErr { op: "open_db", detail: msg }
             }
         }
-        let handle = SqlShim.open(c_db, mut err.slice_mut(0u64, err.len()))
+        let handle = SqlShim.open(c_db, timeout_ms, mut err.slice_mut(0u64, err.len()))
         if handle == 0 {
             fail DbErr { op: "open_db", detail: "cannot open ${db_path}: ${c_err_str(err.view_of())}" }
         }
@@ -121,7 +125,11 @@ pub fn read(db: Snapshot, sql: str, p1: str, p2: str, nparams: i32, ncols: i32) 
 
 /// Accepts a filesystem path or a file: URI. SQLite opens either read-only.
 pub fn query(db_path: str, sql: str, p1: str, p2: str, nparams: i32, ncols: i32) -> Vec<str> needs { SqlShim } fails { DbErr } {
-    let db = snapshot(db_path)?
+    query_with_timeout(db_path, sql, p1, p2, nparams, ncols, 5000)?
+}
+
+pub fn query_with_timeout(db_path: str, sql: str, p1: str, p2: str, nparams: i32, ncols: i32, timeout_ms: i32) -> Vec<str> needs { SqlShim } fails { DbErr } {
+    let db = snapshot_with_timeout(db_path, timeout_ms)?
     defer { close(move db) }
     read(db, sql, p1, p2, nparams, ncols)?
 }

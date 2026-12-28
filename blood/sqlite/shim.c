@@ -25,6 +25,7 @@ static struct {
     int (*params)(sqlite3_stmt *);
     int (*step)(sqlite3_stmt *);
     int (*busy_timeout)(sqlite3 *, int);
+    int (*exec)(sqlite3 *, const char *, int (*)(void *, int, char **, char **), void *, char **);
     const unsigned char *(*col_text)(sqlite3_stmt *, int);
     int (*col_bytes)(sqlite3_stmt *, int);
     int (*finalize)(sqlite3_stmt *);
@@ -58,6 +59,7 @@ static int load_sqlite(char *err, size_t err_cap) {
         {(void **)&S.params, "sqlite3_bind_parameter_count"},
         {(void **)&S.step, "sqlite3_step"},
         {(void **)&S.busy_timeout, "sqlite3_busy_timeout"},
+        {(void **)&S.exec, "sqlite3_exec"},
         {(void **)&S.col_text, "sqlite3_column_text"},
         {(void **)&S.col_bytes, "sqlite3_column_bytes"},
         {(void **)&S.finalize, "sqlite3_finalize"},
@@ -106,16 +108,13 @@ typedef struct {
     int done;
 } reader_cursor;
 
-uint64_t reader_open(const char *path, char *err, size_t cap) {
+uint64_t reader_open(const char *path, int32_t timeout_ms, char *err, size_t cap) {
     if (load_sqlite(err, cap) != 0) return 0;
     sqlite3 *db = NULL;
     int rc = S.open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
-    if (rc == SQLITE_OK) rc = S.busy_timeout(db, 5000);
-    sqlite3_stmt *begin = NULL;
-    if (rc == SQLITE_OK) rc = S.prepare_v2(db, "BEGIN", -1, &begin, NULL);
-    if (rc == SQLITE_OK) rc = S.step(begin);
-    if (begin) S.finalize(begin);
-    if (rc != SQLITE_DONE) {
+    if (rc == SQLITE_OK) rc = S.busy_timeout(db, timeout_ms);
+    if (rc == SQLITE_OK) rc = S.exec(db, "PRAGMA query_only=1; BEGIN", NULL, NULL, NULL);
+    if (rc != SQLITE_OK) {
         snprintf(err, cap, "%s", db ? S.errmsg(db) : "open failed");
         if (db) S.close(db);
         return 0;

@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     src: "."
     ffi: Ffi {
-        symbols: ["reader_*"]
+        symbols: ["reader_open", "reader_close", "reader_prepare", "reader_finish", "reader_batch", "reader_take"]
         common: Link {
             c_sources: ["shim.c"]
         }
