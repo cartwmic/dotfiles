@@ -23,6 +23,7 @@ from agent_check.usecases.engine import ClassifierPort, CheckOutcome, LogPort, S
 
 class TurnEvidencePort(Protocol):
     can_verify_turn: bool
+    observed_receipts: Sequence[TurnCreation]
 
     def read_turn_creations(self, transcript_path: Optional[str]) -> Sequence[TurnCreation]:
         ...
@@ -32,6 +33,9 @@ class TurnEvidencePort(Protocol):
 
 
 class PendingPromiseStatePort(StatePort, Protocol):
+    def cached_board_open(self, key: str) -> Optional[bool]:
+        ...
+
     def get_pending_promise(self, session: str) -> Optional[PendingPromise]:
         ...
 
@@ -63,13 +67,22 @@ def _format_backings(
     return out
 
 
-def board_choice_hash(key: str, evidence: TurnEvidencePort) -> str:
+BOARD_UNVERIFIED = "not verified, board away"
+BOARD_CACHED = "cached-open"
+
+
+def board_choice_hash(key: str, evidence: TurnEvidencePort, state: PendingPromiseStatePort) -> str:
     ref = NamedReference("plane", key)
     if extract_named_references(key) != (ref,):
         raise ValueError("Choose a record number or an open board key.")
     result = evidence.lookup_open_references([ref])
+    if result.had_error:
+        cached = state.cached_board_open(key)
+        if cached is False:
+            raise ValueError("The board is slow or unavailable. The local copy shows this item is closed.")
+        return BOARD_CACHED if cached else BOARD_UNVERIFIED
     if not result.open_refs:
-        raise ValueError("Cannot verify this open board item. Check the key and try again.")
+        raise ValueError("This board item is missing or closed. Choose an open item.")
     return record_keys(_format_backings([], result.open_refs))[0]
 
 
@@ -157,7 +170,7 @@ def run_empty_promise_check(
             record("pass", confidence=flag.confidence)
             return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
 
-    creations = list(evidence.read_turn_creations(transcript_path))
+    creations = evidence.read_turn_creations(transcript_path)
     if not evidence.can_verify_turn:
         mode = CheckMode.COUNT
     context = scrubbed_reply + ("\n" + pending.reply if pending else "")
@@ -180,6 +193,21 @@ def run_empty_promise_check(
             state.clear_pending_promise(session_key)
             record("error-let-through", error="empty retry reply")
             return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", "empty retry reply")
+        key = pending.selected_key
+        fallback = ""
+        if key and key in lookup.unavailable_keys:
+            cached = state.cached_board_open(key)
+            if cached is not False:
+                fallback = BOARD_CACHED if cached else BOARD_UNVERIFIED
+        elif key and selected in (BOARD_UNVERIFIED, BOARD_CACHED) and any(
+            ref.kind == "plane" and ref.ref == key for ref in lookup.open_refs
+        ):
+            # The board recovered, but there was no live version to compare at selection.
+            fallback = selected
+        if fallback:
+            state.clear_pending_promise(session_key)
+            record("let-through", detail=backing_detail(fallback, *sizes))
+            return CheckOutcome(0, spec.name, spec.playbook_id, "let-through", "")
 
     reason = "writer-review" if records else "refs-not-open" if named else "no-backing"
     detail = backing_detail(reason, *sizes)
@@ -189,9 +217,13 @@ def run_empty_promise_check(
         record(outcome, detail=detail, confidence=None if pending else flag.confidence)
         return CheckOutcome(0, spec.name, spec.playbook_id, outcome, "")
 
+    # Non-shell actions are observed directly. A shell receipt may verify only on a later retry.
+    observed = [c for c in creations if not c.source_id]
+    observed.extend(evidence.observed_receipts)
     state.set_pending_promise(PendingPromise(
         session=session_key, reply=context[:MAX_PROMPT_REPLY_CHARS],
-        pre_refusal_keys=creation_keys(creations), request_id=action_id, choices=record_keys(records),
+        pre_refusal_keys=creation_keys(observed), request_id=action_id, choices=record_keys(records),
+        board_keys={record_keys(_format_backings([], [r]))[0]: r.ref for r in lookup.open_refs if r.kind == "plane"},
         retries=int(bool(pending)), created_epoch=now_epoch(),
     ))
     outcome = "dodged-retry" if pending else "refused"

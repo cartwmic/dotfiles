@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Sequence, Tuple
 
 from agent_check.domain.models import EMPTY_PROMISE_RULE
@@ -52,6 +52,7 @@ class LookupResult:
     open_refs: Tuple[OpenReference, ...] = ()
     had_error: bool = False
     error_detail: str = ""
+    unavailable_keys: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,7 @@ class PendingPromise:
     choices: Tuple[str, ...] = ()
     selected: str = ""
     selected_key: str = ""
+    board_keys: dict[str, str] = field(default_factory=dict)
 
     def accepts(self, request: str, number: int) -> bool:
         return bool(request and self.request_id == request and 1 <= number <= len(self.choices))

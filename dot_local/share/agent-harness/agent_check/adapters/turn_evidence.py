@@ -319,6 +319,7 @@ class LiveTurnEvidenceAdapter:
         self.turn_id = turn_id
         self.harness = os.environ.get("AGENT_CHECK_HARNESS") or ("codex" if os.environ.get("CODEX_THREAD_ID") else "")
         self.can_verify_turn = False
+        self.observed_receipts: Tuple[TurnCreation, ...] = ()
         self._turn_start: Optional[str] = None
         self._thread_id: Optional[str] = None
         self.plane_bin = plane_bin or os.environ.get("AGENT_CHECK_PLANE_BIN") or "plane-item"
@@ -357,6 +358,16 @@ class LiveTurnEvidenceAdapter:
         return None
 
     def _receipts(self, events):
+        # Snapshot identities before any clock, board, decision or Git lookup can fail.
+        outputs = [e.output for e in events if e.kind == "command" and e.confirmed and not e.failed]
+        cards = dict.fromkeys(rid.lower() for out in outputs for rid in _CARD_OPEN_RUN_RE.findall(out))
+        items = dict.fromkeys(key for out in outputs for key in re.findall(r"(?m)^([A-Z][A-Z0-9]+-[1-9]\d*) added$", out))
+        reported = dict.fromkeys(sha for out in outputs for sha in re.findall(r"(?m)^\[.+? ([a-f0-9]{4,64})\] ", out))
+        self.observed_receipts = tuple(
+            TurnCreation(kind, "", source_id=key)
+            for kind, keys in (("card", cards), ("board-item", items), ("commit", reported))
+            for key in keys
+        )
         if not self._turn_start:
             return
         try:
@@ -367,22 +378,16 @@ class LiveTurnEvidenceAdapter:
         repos = {Path(ev.path).parent for ev in events if ev.path and ev.confirmed and not ev.failed}
         repos.update(Path(ev.cwd) for ev in events if ev.cwd and ev.confirmed and not ev.failed)
         repos.add(Path(self._session_cwd or os.getcwd()))
-        reported = set()
-        for ev in events:
-            if ev.kind != "command" or ev.failed or not ev.confirmed:
-                continue
-            for rid in dict.fromkeys(_CARD_OPEN_RUN_RE.findall(ev.output)):
-                card, _ = self._lookup_card(rid.lower(), since=self._turn_start)
-                if card:
-                    yield TurnCreation("card", f"Card decision ({card.ref}): {card.title}", source_id=card.ref)
-            for key in re.findall(r"(?m)^([A-Z][A-Z0-9]+-[1-9]\d*) added$", ev.output):
-                if self._board_added(key, since):
-                    timeout = self._lookup_timeout()
-                    if timeout:
-                        item, _ = self._lookup_plane(key, timeout)
-                        if item:
-                            yield TurnCreation("board-item", f"{key}: {item.title}", source_id=key)
-            reported.update(re.findall(r"(?m)^\[.+? ([a-f0-9]{4,64})\] ", ev.output))
+        for rid in cards:
+            card, _ = self._lookup_card(rid, since=self._turn_start)
+            if card:
+                yield TurnCreation("card", f"Card decision ({card.ref}): {card.title}", source_id=rid)
+        for key in items:
+            timeout = self._lookup_timeout()
+            if timeout and self._board_added(key, since):
+                item, _ = self._lookup_plane(key, timeout)
+                if item:
+                    yield TurnCreation("board-item", f"{key}: {item.title}", source_id=key)
         if reported:
             for repo in repos:
                 yield from self._commits(repo, since, reported)
@@ -425,7 +430,8 @@ class LiveTurnEvidenceAdapter:
             stamp = re.fullmatch(r"(?:worktrees/[^/]+/)?HEAD@\{(\d+)\}", selector)
             if not stamp or int(stamp[1]) < since:
                 continue
-            if not action.startswith(("commit:", "commit (")) or not sha.startswith(tuple(hashes)):
+            receipt = next((prefix for prefix in hashes if sha.startswith(prefix)), None)
+            if not receipt or not action.startswith(("commit:", "commit (")):
                 continue
             # A subject alone cannot distinguish a real change from a committed note.
             timeout = self._lookup_timeout()
@@ -440,7 +446,7 @@ class LiveTurnEvidenceAdapter:
             except (OSError, subprocess.SubprocessError):
                 continue
             if any(path and not is_note_path(os.fsdecode(path)) for path in paths.split(b"\0")):
-                yield TurnCreation("commit", f"{sha}: {subject}", source_id=sha)
+                yield TurnCreation("commit", f"{sha}: {subject}", source_id=receipt)
 
     def _pi_events(self) -> List[TurnToolEvent]:
         events = []
@@ -675,15 +681,15 @@ class LiveTurnEvidenceAdapter:
             data = json.loads(proc.stdout)
         except ValueError:
             return None, f"plane lookup returned invalid JSON for {key}"
-        if not isinstance(data, dict):
-            return None, None
+        if not isinstance(data, dict) or data.get("key", key) != key:
+            return None, f"plane lookup returned invalid item for {key}"
         grp = str(data.get("group") or "").lower()
         st = str(data.get("state") or "").lower()
         if grp in CLOSED_PLANE_GROUPS or st in CLOSED_PLANE_STATES:
             return None, None
         title = str(data.get("title") or "").strip()
-        if not title:
-            return None, None
+        if not title or not (grp or st):
+            return None, f"plane lookup returned incomplete item for {key}"
         comments = [c for c in data.get("comments") or () if isinstance(c, dict) and isinstance(c.get("text"), str)]
         status = next((line.strip() for c in reversed(comments) for line in c["text"].splitlines()
                        if line.strip() and not line.startswith("Given to:")), "")
@@ -757,6 +763,7 @@ class LiveTurnEvidenceAdapter:
     def lookup_open_references(self, refs: Sequence[NamedReference]) -> LookupResult:
         out: List[OpenReference] = []
         errors: List[str] = []
+        unavailable_keys = []
         candidate_repos = list(self._turn_repos)
         for r in refs:
             if r.kind == "pr" and "/" in r.ref and "#" in r.ref:
@@ -766,12 +773,16 @@ class LiveTurnEvidenceAdapter:
         for ref in refs:
             timeout = self._lookup_timeout()
             if timeout is None:
+                if ref.kind == "plane":
+                    unavailable_keys.append(ref.ref)
                 errors.append(f"lookup deadline exhausted before {ref.ref}")
                 break
             found: Optional[OpenReference] = None
             err: Optional[str] = None
             if ref.kind == "plane":
                 found, err = self._lookup_plane(ref.ref, timeout)
+                if err:
+                    unavailable_keys.append(ref.ref)
             elif ref.kind == "pr":
                 found, err = self._lookup_pr(ref.ref, timeout, candidate_repos)
             elif ref.kind == "card":
@@ -780,4 +791,5 @@ class LiveTurnEvidenceAdapter:
                 out.append(found)
             if err:
                 errors.append(err)
-        return LookupResult(open_refs=tuple(out), had_error=bool(errors), error_detail="; ".join(errors[:2]))
+        return LookupResult(open_refs=tuple(out), had_error=bool(errors), error_detail="; ".join(errors[:2]),
+                            unavailable_keys=tuple(unavailable_keys))
