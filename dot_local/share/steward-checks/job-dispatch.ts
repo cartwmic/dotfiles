@@ -125,8 +125,10 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const listed = await runCommandResult(paceBinForRead, ["list", "--json"], { timeout: 10000 }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
         if (!listed.code && listed.stdout.trim()) {
           try {
-            const parsed = JSON.parse(listed.stdout) as { paces?: { plan?: string; over_pace?: boolean }[] };
-            for (const p of parsed.paces ?? []) if (p.over_pace && p.plan) overPacePlans.add(p.plan);
+            const parsed = JSON.parse(listed.stdout) as { off?: boolean; paces?: { plan?: string; over_pace?: boolean }[] };
+            if (!parsed.off) {
+              for (const p of parsed.paces ?? []) if (p.over_pace && p.plan) overPacePlans.add(p.plan);
+            }
           } catch {}
         }
       }
@@ -264,12 +266,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const usable = accounts.filter(a => a.usable);
       const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
         ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
-      const ready = available.filter(a => !overPacePlans.has(a.key) && choose([a], kind, plans));
-      // Keep estimate, remaining-balance affordability, and required review-family funding checks;
-      // remove only the start-only over-pace and spacing blocks.
+      const isTopStart = args.includes("--top");
+      const ready = available.filter(a => (isTopStart || !overPacePlans.has(a.key)) && choose([a], kind, plans));
       const launchable = usable.filter(a => {
         const quote = a.estimates[kind];
-        return !overPacePlans.has(a.key) && quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
+        return (isTopStart || !overPacePlans.has(a.key)) && quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
       });
       for (const row of weekly) {
         const a = accounts.find(f => f.key === account(row));
@@ -304,7 +305,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             if (!a) return name + (weekly.some((w) => account(w) === key) ? "no usage history yet" : "weekly reading failed");
             if (!(a.expires > now)) return name + "waiting for a fresh reset time";
             if (!a.usable) return name + "allowance exhausted";
-            if (overPacePlans.has(key)) return name + "over pace per pace-check";
+            if (!isTopStart && overPacePlans.has(key)) return name + "over pace per pace-check";
             const quote = a.estimates[kind];
             if (!quote) return name + "no comparable jobs yet";
             if (plans.get(a) === null) return name + (rule === "three" ? "three" : "two") + " review families cannot fit this job";
