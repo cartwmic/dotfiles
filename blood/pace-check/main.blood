@@ -1177,11 +1177,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                 for h in queue.held {
                     if h.thread == thread_id {
                         let dup = for m in h.messages {
-                            if m.source_id == source_id
-                                || (m.source_id.is_empty() && m.sender == sender && m.prompt.trim() == clean_key)
-                            {
-                                break true
-                            }
+                            if m.source_id == source_id { break true }
                         } else { false }
                         if dup { break true }
                     }
