@@ -509,7 +509,7 @@ class LinuxSettingsTest(unittest.TestCase):
                              *(({**row, "options": [{"id": key, "value": "high"}]}, {**row, "options": [{"id": key, "value": "medium"}]}) for row, key in (astra, neon)),
                              ({"instanceId": "my-claude", "model": "claude-opus-5-5"}, {"instanceId": "my-claude", "model": "claude-opus-5-5", "options": low["options"]}),
                              ({"instanceId": "pi", "model": "claude-compat/claude-opus-5-5"}, {"instanceId": "pi", "model": "claude-compat/claude-opus-5-5", "options": [{"id": "thinking", "value": "low"}]}),
-                             ({"instanceId": "pi", "model": "openai-codex/gpt-6-astra"}, {"instanceId": "pi", "model": "openai-codex/gpt-6-astra"}),
+                             ({"instanceId": "pi", "model": "openai-codex/gpt-6-astra"}, {"instanceId": "pi", "model": "openai-codex/gpt-6-astra", "options": [{"id": "thinking", "value": "medium"}]}),
                              (sonnet, sonnet), ({"instanceId": "codex", "model": "gpt-6"}, {"instanceId": "codex", "model": "gpt-6"})):
             doc = json.loads(FIXTURE)
             doc.pop("defaultModelSelection")

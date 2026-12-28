@@ -30,7 +30,7 @@
     },
     "pi": {
       "effort_option": "thinking",
-      "effort_values": ["low", "high"]
+      "effort_values": ["low", "medium", "high"]
     },
     "codex": {
       "effort_option": "reasoningEffort",
