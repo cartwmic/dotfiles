@@ -25,11 +25,11 @@ Inner layers never import outer ones; external concerns are reached only through
 **Gate:** dependency checks fail the build on any outward import.
 
 ## 4. YAGNI and KISS
-Don't add code, abstractions, configuration or files the current need doesn't require, and don't design for requests that haven't been made. Prefer the smallest thing that works: a function beats a new layer, a script beats a service. The structure in §2 and §3 defines dependency boundaries. It does not justify speculative abstraction. Smallest means least scope, not lowest quality (§16).
+Don't add code, abstractions, configuration or files the current need doesn't require, and don't design for requests that haven't been made. Prefer the smallest thing that works: a function beats a new layer, a script beats a service. The structure in §2 and §3 defines dependency boundaries. It does not justify speculative abstraction.
 
 Design and plan review may be skipped when the diff fits in one sentence and git can revert it.
 
-Unless asked otherwise, start with the smallest design that completes the required user journey. Add machinery when a concrete requirement or demonstrated failure makes that baseline insufficient; explain why a simpler fix would fail. A requirement citation alone does not justify a particular mechanism.
+Unless asked otherwise, start with the smallest design that completes the required user journey. Add machinery only for a concrete requirement or demonstrated failure that a simpler fix cannot meet. One job, one part: before adding a part, name the job and what does it today, and change or replace that. A second part for it comes only when the first goes.
 
 Count runtime code, configuration, recovery paths, test harnesses, review work and operator burden when judging simplicity.
 
@@ -54,8 +54,8 @@ The same split applies to repeated work: a deterministic pattern (same inputs, s
 An answer belongs to the request. A later step may refuse because of a fact a machine can check, or hand a finding back to the worker. It asks the owner only what they have not answered, and the answer goes to whoever is waiting.
 
 ## 9. Fix the cause; no arbitrary caps or unrequested defense in depth
-- Don't add budgets, caps, rate limits or thresholds to cover for behavior that is incorrect. If something is noisy, wrong or too frequent, fix its cause. Do not paper over it with an arbitrary limit.
-- Don't add layered safeguards (defense in depth) unless explicitly asked, when the problem would be visible and easy to fix. Prefer visibility and fast fixes over redundant guards.
+- Don't add budgets, caps, rate limits or thresholds to cover for behavior that is incorrect. If something is noisy, wrong or too frequent, fix its cause.
+- Don't add layered safeguards (defense in depth) unless explicitly asked, when the problem would be visible and easy to fix. Each part that guards or reports names the harm it prevents. A weekly look asks whether it still earns its place; if not, it goes. Guards against rare harm that cannot be undone (passwords, lost data, purchases) are judged by what one miss would cost, not by how seldom they act.
 - Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. A fresh reviewer checks the reasoning against the request and the actual behavior. Challenge a copied number even if it was set before the test. A retry costs time, but switching off a check can let requests disappear. Ask for the missing reasoning, never a replacement number by default.
 - Limits that reflect a real external constraint (an API's message size or rate limit) are fine; they are part of the contract.
 
@@ -120,10 +120,7 @@ The Gate lines in §2, §3 and §7 and items 1 and 2 below apply to new componen
 1. Build gates: dependency-boundary and layer checks (§2, §3, §7) and conformance suites (§6).
 2. Scaffold: new components start with the core/adapter split, the clean-architecture layers, a contract file, an empty conformance suite and the boundary checks configured.
 3. Design review: designs are reviewed against this document before code is written (§1, §3, §4, §8, §9, §10, §11, §12, §13, §14, §16).
-4. Agent instructions: AGENTS.md files should reference this document. Instructions alone do not enforce compliance.
 
-Fix a mistake agents repeat at the highest level that works, aimed at the pattern above the class, not the one case. Tiers, top first, as in the pyramid in the canonical instructions: codebase (API design, architecture, refactoring), static analysis (lints, types, compilers, tests, CI), verification (runtime, formal), prose, human review. Write an instruction late, because nothing fails when an agent skips it. The `correcting-repeated-mistakes` skill walks this.
+For a mistake agents repeat, fix the pattern above the class, not the case. First remove the step that produces it, then make the right way the normal one, then add a check. A written rule comes last, because nothing fails when an agent skips it. The `correcting-repeated-mistakes` skill walks this.
 
-**Two-Halves Rule.** Pair a hard gate (pyramid Tier 2 or 3) that refuses the wrong path with a paved road (Tier 1) that takes fewer steps or lines than improvising. Every refusal must print the exact command, helper or pattern to use instead. Only a pure ban, such as force-pushing `main`, has no alternative. In that case, say exactly what to stop doing.
-
-Use the proportionality and trade-off checks in the existing design and review steps. Do not add separate gates for each check.
+**Two-Halves Rule.** Where a check is needed, pair a hard gate (Tier 2 or 3 in the canonical instructions' pyramid) that refuses the wrong path with a paved road (Tier 1) that takes fewer steps or lines than improvising. Every refusal must print the exact command, helper or pattern to use instead. Only a pure ban, such as force-pushing `main`, has no alternative. In that case, say exactly what to stop doing.
