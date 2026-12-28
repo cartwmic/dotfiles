@@ -2766,6 +2766,28 @@ def cluster_setup(argv):
     return 0
 
 
+def folder_command(command, root, files):
+    """Use the checkout's parallel runner for a whole unittest folder, keeping narrower selections intact."""
+    if len(command) < 5 or command[0] not in ("python", "python3") or command[1:4] != ["-m", "unittest", "discover"]:
+        return command
+    args = [arg for arg in command[4:] if arg not in ("-v", "--verbose")]
+    if args[:1] in (["-s"], ["--start-directory"]):
+        args = args[1:]
+    elif len(args) == 1 and args[0].startswith(("--start-directory=", "-s")):
+        args = [args[0].removeprefix("--start-directory=").removeprefix("-s").removeprefix("=")]
+    if len(args) != 1 or args[0].startswith("-") or os.getcwd() != root:
+        return command
+    folder = os.path.relpath(args[0], root)
+    runner = "scripts/ci-par.py"
+    if (folder == ".." or folder.startswith("../") or any(c in folder for c in ":#=\n") or not os.path.isdir(folder)
+            or runner not in files or "scripts/ci-par-suites.py" not in files or os.path.islink(runner)):
+        return command
+    with open(runner, "rb") as source:
+        if b'"--folder"' not in source.read():
+            return command
+    return [command[0], runner, "--folder", folder]
+
+
 class Job:
     typed_in = None   # the folder where the command was typed, when kgate went to another one
 
@@ -3582,7 +3604,10 @@ class Job:
             self.note("not shipping submodules: " + ", ".join(skipped))
         self.github_receipt(wt, prof["github_ci"])
         tree = self.rec["tree"] = tree_hash(wt, files)
-        job = {"id": self.id, "root": wt, "cwd": os.getcwd(), "files": files, "tree": tree, "argv": o.command,
+        command = folder_command(o.command, wt, files)
+        if command != o.command:
+            self.note("parallel folder: " + shlex.join(command))
+        job = {"id": self.id, "root": wt, "cwd": os.getcwd(), "files": files, "tree": tree, "argv": command,
                "uid": int(prof["user"].split(":")[0]), "gid": int(prof["user"].split(":")[1]),
                "own": [wt] + ([common] if not common.startswith(wt + "/") else []),
                "head": self.rec["head"], "tools": {k: list(v) for k, v in prof["tools"].items()},

@@ -43,6 +43,8 @@ run-and-wake -- kgate test tests/x            # a folder
 kgate test src/a.test.ts "adds two numbers"   # JavaScript or TypeScript
 ```
 
+In dotfiles, a whole unittest folder in the checkout uses the checkout's parallel runner. This applies to `kgate test tests/FOLDER` and direct `kgate -- python3 -m unittest discover -s tests/FOLDER` from the repository root. The workflow folder keeps its file and class groups. Other folders divide discovered tests among the CPUs available to the job and keep shared class and module fixtures together. File, pattern and name selections keep their original runner. Shell commands are passed through unchanged.
+
 Which runner:
 
 1. A Python test file is `test*.py` or `*_test.py`; a JavaScript one is `*.test.*` or `*.spec.*` (js, ts, mjs and the like).
