@@ -60,6 +60,11 @@ class ParArgparse(unittest.TestCase):
 
 
 class Parsing(unittest.TestCase):
+    def test_folder_selects_the_entire_directory(self):
+        root = tree({"tests/a/test_x.py": ""})
+        text = ci_linux("python3 scripts/ci-par.py --folder tests/a || status=1\n")
+        self.assertEqual(runlist.linux_suites(text, str(root)), [("tests/a", "test*.py")])
+
     def test_a_flag_value_is_skipped_and_the_folder_is_kept(self):
         root = tree({"tests/a/test_x.py": "", "tests/b/test_y.py": ""})
         text = ci_linux("python3 scripts/ci-par.py \\\n  --hold X --split 2 tests/a \\\n  tests/b || status=1\n")

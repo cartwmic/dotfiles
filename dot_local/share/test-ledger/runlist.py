@@ -13,6 +13,7 @@ import re
 
 # Each scripts/ci-par.py flag and its arguments. DIR identifies the suite folder.
 PAR_FLAGS = {
+    "--folder": ("DIR",),
     "--per-test": ("DIR",),
     "--split": ("N", "DIR"),
     "--shards": ("N", "DIR"),

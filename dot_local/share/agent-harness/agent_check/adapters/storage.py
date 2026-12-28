@@ -251,6 +251,7 @@ class FileStateAdapter:
             choices=tuple(raw.get("choices") or ()),
             selected=raw.get("selected", ""),
             selected_key=raw.get("selected_key", ""),
+            board_keys=raw.get("board_keys", {}),
         )
 
     def set_pending_promise(self, pending: PendingPromise) -> None:
@@ -272,9 +273,24 @@ class FileStateAdapter:
                 "choices": pending.choices,
                 "selected": pending.selected,
                 "selected_key": pending.selected_key,
+                "board_keys": pending.board_keys,
             },
             mode=0o600,
         )
+
+    def cached_board_open(self, key: str) -> Optional[bool]:
+        items = self._read_json(self.state_dir / "plane-context-cache.json").get("items")
+        item = items.get(key) if isinstance(items, dict) else None
+        if not isinstance(item, dict) or item.get("key", key) != key:
+            return None
+        fetched = item.get("fetched_at")
+        # Match the catch-up reader's refresh interval for an item without a live index.
+        if not isinstance(fetched, (int, float)) or not 0 <= time.time() - fetched <= 120:
+            return None
+        status = str(item.get("state_name")).lower()
+        if status in ("done", "cancelled", "canceled"):
+            return False
+        return True if status in ("backlog", "todo", "in progress") else None
 
     def confirm_record(self, request: str, choice: str, board_hash: str = "") -> str:
         for path in self.pending_promises_dir.glob("*.json"):
@@ -287,7 +303,8 @@ class FileStateAdapter:
             if board_hash:
                 self.set_pending_promise(replace(pending, selected=board_hash, selected_key=choice))
             elif choice.isdecimal() and pending.accepts(request, int(choice)):
-                self.set_pending_promise(replace(pending, selected=pending.choices[int(choice) - 1], selected_key=""))
+                selected = pending.choices[int(choice) - 1]
+                self.set_pending_promise(replace(pending, selected=selected, selected_key=pending.board_keys.get(selected, "")))
             else:
                 break
             return pending.session
