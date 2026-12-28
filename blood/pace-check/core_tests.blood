@@ -252,5 +252,54 @@ test "format hook output matches provider schemas" {
     let c = format_hook_output("claude", .Some("held"))
     assert c == "{\"decision\":\"block\",\"reason\":\"held\"}"
     let a = format_hook_output("antigravity", .Some("held"))
-    assert a == "{\"terminationBehavior\":\"terminate\",\"injectSteps\":[{\"errorMessage\":{\"userMessage\":\"held\"}}]}"
+    assert a == "{\"terminationBehavior\":\"terminate\",\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"\",\"metadata\":{\"user_markdown\":\"held\"}}}]}"
+    let cp = format_hook_pass_with_context("codex", "carry")
+    assert cp == "{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"carry\"}}"
+    let ap = format_hook_pass_with_context("antigravity", "carry")
+    assert ap == "{\"terminationBehavior\":\"\",\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"carry\"}}]}"
+}
+
+test "old queue entry never holds top, unranked, or highest-ranked under-pace chat" {
+    let over_pace = PlanPace {
+        plan: "codex", left_pct: 10.0, hours_to_reset: 40.0,
+        allowed_pts_per_h: 0.25, pts_per_agent_h: 1.0, allowed_agent_h_per_h: 0.25,
+        short_agent_h_per_h: 1.4, rolling_24h_hours: 10.0, rolling_24h_pts: 10.0,
+        over_pace: true,
+    }
+    let ok_pace = PlanPace {
+        plan: "codex", left_pct: 70.0, hours_to_reset: 40.0,
+        allowed_pts_per_h: 1.5, pts_per_agent_h: 1.0, allowed_agent_h_per_h: 1.5,
+        short_agent_h_per_h: 0.4, rolling_24h_hours: 10.0, rolling_24h_pts: 10.0,
+        over_pace: false,
+    }
+    let ranks: Vec<RankEntry> = [
+        RankEntry { thread: "t_top", rank: 2, top: true, since: "" },
+        RankEntry { thread: "t_mid", rank: 3, top: false, since: "" },
+        RankEntry { thread: "t_low", rank: 5, top: false, since: "" },
+    ]
+    let paces_over: Vec<PlanPace> = [over_pace.clone()]
+    let paces_ok: Vec<PlanPace> = [ok_pace]
+    // Top chat with currently_held=true MUST pass even while plan is over pace or others are waiting.
+    assert decide_turn("t_top", "codex", .Some(over_pace.clone()), paces_over.view_of(), ranks.view_of(), TurnState { currently_held: true, has_lower_active: true, has_higher_held_or_pending: true }) is TurnDecision.Pass
+    // Under-pace chat with currently_held=true MUST pass when no higher-ranked chat is waiting on that plan.
+    assert decide_turn("t_mid", "codex", .Some(paces_ok[0].clone()), paces_ok.view_of(), ranks.view_of(), TurnState { currently_held: true, has_lower_active: false, has_higher_held_or_pending: false }) is TurnDecision.Pass
+    // Lower-ranked held chat on an under-pace plan MUST wait behind a higher-ranked held/pending chat on that plan.
+    assert decide_turn("t_low", "codex", .Some(paces_ok[0].clone()), paces_ok.view_of(), ranks.view_of(), TurnState { currently_held: true, has_lower_active: false, has_higher_held_or_pending: true }) is TurnDecision.Hold { .. }
+    // Unranked chat with currently_held=true MUST pass.
+    assert decide_turn("t_unranked", "codex", .Some(over_pace.clone()), paces_over.view_of(), ranks.view_of(), TurnState { currently_held: true, has_lower_active: false, has_higher_held_or_pending: true }) is TurnDecision.PassUnranked
+    // has_higher_held_or_pending detects higher-ranked held chat or pending release on same plan.
+    let q_wait = HoldQueue {
+        held: [
+            HeldChat { thread: "t_mid", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 1000, messages: [] },
+            HeldChat { thread: "t_low", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 1000, messages: [] },
+        ],
+    }
+    assert has_higher_held_or_pending("t_low", 5, "codex", ranks.view_of(), q_wait)
+    assert !has_higher_held_or_pending("t_mid", 3, "codex", ranks.view_of(), q_wait)
+    // pick_next_release releases top chat immediately even while plan is over pace.
+    let q_top = HoldQueue {
+        held: [HeldChat { thread: "t_top", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 1000, messages: [] }],
+    }
+    let rel = pick_next_release(q_top, ranks.view_of(), paces_over.view_of(), 1000)
+    assert rel.len() == 1u64 && rel[0] == "t_top"
 }

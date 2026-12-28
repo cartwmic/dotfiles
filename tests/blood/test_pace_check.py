@@ -265,53 +265,42 @@ class PaceCheckCli(unittest.TestCase):
         body_mid = sends[0]["body"]
         self.assertIn("[pace-check-release:", body_mid)
 
-        # An unrelated prompt arriving for t-mid before its release turn starts MUST be held instead of running ahead of the backlog.
-        unrelated = self.run_cli("hook", "codex", now="2026-12-28T08:30:01Z", stdin=json.dumps({"prompt": "unrelated follow-up"}), extra_env={"T3CODE_THREAD_ID": "t-mid"})
-        self.assertEqual(json.loads(unrelated.stdout)["decision"], "block")
-        # The actual released message for t-mid matches its nonce and passes.
-        rel_mid = self.run_cli("hook", "codex", now="2026-12-28T08:30:02Z", stdin=json.dumps({"prompt": body_mid}), extra_env={"T3CODE_THREAD_ID": "t-mid"})
-        self.assertEqual(rel_mid.stdout, "")
-
-        # Next tick releases t-mid's follow-up; while t-mid's release run is queued, t-low MUST NOT release yet.
-        t3 = self.run_cli("tick", "--json", now="2026-12-28T09:05:00Z")
-        rep3 = json.loads(t3.stdout)
-        self.assertEqual(rep3["released"], ["t-mid"])
-        sends_mid2 = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines() if json.loads(line)["thread"] == "t-mid"]
+        # While t-mid's release run is queued in T3, t-low MUST NOT release yet.
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_messages",
-            message_id="m-mid2-rel",
+            message_id="m-mid-rel",
             thread_id="t-mid",
             role="user",
-            created_at="2026-12-28T09:05:05Z",
-            payload_json=json.dumps({"text": sends_mid2[-1]["body"]}),
+            created_at="2026-12-28T08:30:05Z",
+            payload_json=json.dumps({"text": body_mid}),
         )
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_runs",
-            run_id="r-mid2-queued",
+            run_id="r-mid-queued",
             thread_id="t-mid",
             provider_instance_id="codex",
-            requested_at="2026-12-28T09:05:06Z",
+            requested_at="2026-12-28T08:30:06Z",
             completed_at=None,
             status="queued",
-            payload_json=json.dumps({"userMessageId": "m-mid2-rel"}),
+            payload_json=json.dumps({"userMessageId": "m-mid-rel"}),
         )
-        t3_wait = self.run_cli("tick", "--json", now="2026-12-28T09:08:00Z")
+        t3_wait = self.run_cli("tick", "--json", now="2026-12-28T08:35:00Z")
         self.assertEqual(json.loads(t3_wait.stdout)["released"], [])
         # If the queued run is cancelled before starting (no startedAt), tick retries t-mid first in rank order.
         t3_store.update(
             self.t3_home,
             "orchestration_v2_projection_runs",
             "run_id",
-            "r-mid2-queued",
-            completed_at="2026-12-28T09:08:35Z",
+            "r-mid-queued",
+            completed_at="2026-12-28T08:35:35Z",
             status="cancelled",
         )
-        t3_retry_mid = self.run_cli("tick", "--json", now="2026-12-28T09:08:40Z")
+        t3_retry_mid = self.run_cli("tick", "--json", now="2026-12-28T08:35:40Z")
         self.assertEqual(json.loads(t3_retry_mid.stdout)["released"], ["t-mid"])
         sends_mid3 = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines() if json.loads(line)["thread"] == "t-mid"]
-        self.assertIn("unrelated follow-up", sends_mid3[-1]["body"])
+        self.assertIn("[pace-check-release:", sends_mid3[-1]["body"])
         # Once T3 actually started the retried release run (startedAt present), tick reconciles and releases t-low.
         t3_store.add(
             self.t3_home,
@@ -319,7 +308,7 @@ class PaceCheckCli(unittest.TestCase):
             message_id="m-mid3-rel",
             thread_id="t-mid",
             role="user",
-            created_at="2026-12-28T09:08:42Z",
+            created_at="2026-12-28T08:35:42Z",
             payload_json=json.dumps({"text": sends_mid3[-1]["body"]}),
         )
         t3_store.add(
@@ -328,13 +317,13 @@ class PaceCheckCli(unittest.TestCase):
             run_id="r-mid3-rel",
             thread_id="t-mid",
             provider_instance_id="codex",
-            requested_at="2026-12-28T09:08:45Z",
-            completed_at="2026-12-28T09:09:00Z",
+            requested_at="2026-12-28T08:35:45Z",
+            completed_at="2026-12-28T08:36:00Z",
             status="completed",
-            payload_json=json.dumps({"startedAt": "2026-12-28T09:08:46Z", "userMessageId": "m-mid3-rel"}),
+            payload_json=json.dumps({"startedAt": "2026-12-28T08:35:46Z", "userMessageId": "m-mid3-rel"}),
         )
         # Once t-mid's resumed turn started in T3, t-low (rank 5) releases on the next tick.
-        t4 = self.run_cli("tick", "--json", now="2026-12-28T09:10:00Z")
+        t4 = self.run_cli("tick", "--json", now="2026-12-28T08:40:00Z")
         rep4 = json.loads(t4.stdout)
         self.assertEqual(rep4["released"], ["t-low"])
         sends = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
@@ -344,7 +333,7 @@ class PaceCheckCli(unittest.TestCase):
         self.assertLess(body_low.index("step A"), body_low.index("step B"))
 
         # Exact released message passes and consumes its nonce token.
-        h_rel = self.run_cli("hook", "codex", now="2026-12-28T09:10:05Z", stdin=json.dumps({"prompt": body_low}), extra_env={"T3CODE_THREAD_ID": "t-low"})
+        h_rel = self.run_cli("hook", "codex", now="2026-12-28T08:40:05Z", stdin=json.dumps({"prompt": body_low}), extra_env={"T3CODE_THREAD_ID": "t-low"})
         self.assertEqual(h_rel.stdout, "")
 
     def test_claude_oneshot_helper_antigravity_last_user_input_and_scheduled_continuation(self) -> None:
@@ -479,8 +468,10 @@ class PaceCheckCli(unittest.TestCase):
         )
         held_agy_json = json.loads(held_agy.stdout)
         self.assertEqual(held_agy_json["terminationBehavior"], "terminate")
-        self.assertIsInstance(held_agy_json["injectSteps"][0]["errorMessage"], dict)
-        self.assertTrue(held_agy_json["injectSteps"][0]["errorMessage"]["userMessage"])
+        self.assertIsInstance(held_agy_json["injectSteps"][0]["systemMessage"], dict)
+        self.assertIn("user_markdown", held_agy_json["injectSteps"][0]["systemMessage"]["metadata"])
+        self.assertNotIn("errorMessage", held_agy_json["injectSteps"][0])
+        self.assertTrue(held_agy_json["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
         held_dup = self.run_cli(
             "hook", "antigravity",
             stdin=json.dumps({"invocationNum": 0, "lastUserInput": "continue", "transcriptPath": str(transcript)}),
@@ -505,6 +496,88 @@ class PaceCheckCli(unittest.TestCase):
         agy_held = [h for h in q_after["held"] if h["thread"] == "t-agy"]
         self.assertEqual(len(agy_held), 1)
         self.assertEqual([m["prompt"] for m in agy_held[0]["messages"]], ["continue", "continue", "stop"])
+
+        # Held message with attachments preserves attachment name and disk path in queue.json.
+        self._add_thread("t-claude-att", "claudeAgent", "claude-opus-5-6", "Claude att lead")
+        self.run_cli("mark", "t-claude-att", "--rank", "30")
+        att_dir = self.t3_home / "userdata" / "attachments"
+        att_dir.mkdir(parents=True, exist_ok=True)
+        att_file = att_dir / "att-img-1.png"
+        att_file.write_bytes(b"PNG")
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_messages",
+            message_id="m-att-1",
+            thread_id="t-claude-att",
+            role="user",
+            created_at="2026-12-28T06:02:00Z",
+            payload_json=json.dumps({
+                "text": "See screenshot",
+                "attachments": [{"type": "image", "id": "att-img-1", "name": "shot.png", "mimeType": "image/png"}],
+            }),
+        )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="r-att-1",
+            thread_id="t-claude-att",
+            provider_instance_id="claudeAgent",
+            requested_at="2026-12-28T06:02:00Z",
+            completed_at=None,
+            status="running",
+            payload_json=json.dumps({"userMessageId": "m-att-1"}),
+        )
+        self.run_cli(
+            "hook", "claude",
+            now="2026-12-28T06:02:01Z",
+            stdin=json.dumps({"prompt": "See screenshot"}),
+            extra_env={"T3CODE_THREAD_ID": "t-claude-att", "PACE_CHECK_PS": str(real_claude_ps)},
+        )
+        q_att = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        claude_held = [h for h in q_att["held"] if h["thread"] == "t-claude-att"]
+        self.assertEqual(len(claude_held), 1)
+        self.assertIn("shot.png", claude_held[0]["messages"][-1]["prompt"])
+        self.assertIn(str(att_file), claude_held[0]["messages"][-1]["prompt"])
+
+        # Moving a held chat to a plan that has room (codex is under pace here) lets the follow-up pass
+        # immediately and carries the earlier waiting message in additionalContext even if t3 send is down.
+        self._write_history([
+            {"at": "2026-12-28T02:00:00Z", "account": "acc-agy", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-agy", "usedPercent": 55, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T02:00:00Z", "account": "acc-codex", "usedPercent": 10, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-codex", "usedPercent": 11, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+        self._add_thread("t-moved", "codex", "gpt-6.3-astra", "Moved lead")
+        self.run_cli("mark", "t-moved", "--rank", "25")
+        q_cur = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        q_cur["held"].append({
+            "thread": "t-moved",
+            "plan": "antigravity",
+            "harness": "antigravity",
+            "held_since": "2026-12-28T05:50:00Z",
+            "held_since_ms": 1798437000000,
+            "pending_nonce": "",
+            "pending_max_seq": 0,
+            "pending_sent_ms": 0,
+            "messages": [
+                {"seq": 100, "ts": "2026-12-28T05:50:00Z", "sender": "agent", "prompt": "earlier stop", "source_id": "ag-step:1"}
+            ],
+        })
+        q_cur["next_seq"] = max(q_cur.get("next_seq", 1), 101)
+        (self.state_dir / "queue.json").write_text(json.dumps(q_cur), encoding="utf-8")
+        self.fail_flag.write_text("1", encoding="utf-8")
+        moved_res = self.run_cli(
+            "hook", "codex",
+            now="2026-12-28T06:03:00Z",
+            stdin=json.dumps({"prompt": "Start on Codex"}),
+            extra_env={"T3CODE_THREAD_ID": "t-moved"},
+        )
+        self.fail_flag.unlink()
+        moved_out = json.loads(moved_res.stdout)
+        self.assertNotIn("decision", moved_out)
+        self.assertIn("earlier stop", moved_out["hookSpecificOutput"]["additionalContext"])
+        q_moved = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        self.assertEqual([h for h in q_moved["held"] if h["thread"] == "t-moved"], [])
 
     def test_off_reports_flush_failure_retries_on_tick_and_leaves_no_stale_tokens_on_reenable(self) -> None:
         self._add_thread("t-agy", "antigravity", "gemini-4-neon", "Agy lead")
@@ -608,6 +681,115 @@ class PaceCheckCli(unittest.TestCase):
             res = self.run_cli("hook", "codex", stdin=json.dumps({"session_id": "sess-wal-42", "prompt": "Start turn"}), extra_env={"T3CODE_THREAD_ID": ""})
             self.assertEqual(res.returncode, 0)
             self.assertEqual(json.loads(res.stdout)["decision"], "block")
+
+    def test_top_mark_releases_immediately_and_queue_held_release_and_install_slot_work(self) -> None:
+        # Replays the 2026-12-28 17:49-18:24 UTC faults:
+        # 1) A held chat marked --top releases at once and never holds further messages on an old queue entry.
+        self._add_thread("t-top337", "codex", "gpt-6.3-astra", "AGENT-337 lead")
+        self._write_history([
+            {"at": "2026-12-28T16:00:00Z", "account": "acc-codex", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T17:48:00Z", "account": "acc-codex", "usedPercent": 58, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+        self._add_run("r-337", "t-top337", "codex", "gpt-6.3-astra", "2026-12-28T16:00:00Z", "2026-12-28T17:48:00Z")
+        self.assertEqual(self.run_cli("mark", "t-top337", "--rank", "2", now="2026-12-28T17:48:00Z").returncode, 0)
+
+        h1 = self.run_cli("hook", "codex", now="2026-12-28T17:49:00Z", stdin=json.dumps({"prompt": "queued msg 1"}), extra_env={"T3CODE_THREAD_ID": "t-top337"})
+        self.assertEqual(json.loads(h1.stdout)["decision"], "block")
+
+        # Mark --top: immediately sends release for queued msg 1.
+        m_top = self.run_cli("mark", "t-top337", "--rank", "2", "--top", now="2026-12-28T17:49:17Z")
+        self.assertEqual(m_top.returncode, 0)
+        sends = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(sends), 1)
+        self.assertIn("queued msg 1", sends[0]["body"])
+
+        # A new message arrives while release is still queued: must PASS (not hold) and carry queued msg 1.
+        h2 = self.run_cli("hook", "codex", now="2026-12-28T18:07:03Z", stdin=json.dumps({"prompt": "review arrived"}), extra_env={"T3CODE_THREAD_ID": "t-top337"})
+        h2_out = json.loads(h2.stdout)
+        self.assertNotIn("decision", h2_out)
+        self.assertIn("queued msg 1", h2_out["hookSpecificOutput"]["additionalContext"])
+        q_after_top = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        self.assertEqual(q_after_top["held"], [])
+
+        # Subsequent messages pass straight through with empty output.
+        h3 = self.run_cli("hook", "codex", now="2026-12-28T18:07:10Z", stdin=json.dumps({"prompt": "merge notice"}), extra_env={"T3CODE_THREAD_ID": "t-top337"})
+        self.assertEqual(h3.stdout, "")
+
+        # 2) Antigravity hold uses systemMessage (not errorMessage) and a queueHeld=true release in T3
+        # is immediately cleared on pace-check release instead of returning "release already in flight".
+        self._add_thread("t-agy608", "antigravity", "gemini-4-neon", "Agy lead 608")
+        self._write_history([
+            {"at": "2026-12-28T16:00:00Z", "account": "acc-agy", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T18:20:00Z", "account": "acc-agy", "usedPercent": 58, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+        self._add_run("r-agy-hist", "t-agy608", "antigravity", "gemini-4-neon", "2026-12-28T16:00:00Z", "2026-12-28T18:20:00Z")
+        self.assertEqual(self.run_cli("mark", "t-agy608", "--rank", "3", now="2026-12-28T18:20:00Z").returncode, 0)
+        h_agy = self.run_cli("hook", "antigravity", now="2026-12-28T18:21:00Z", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "important work"}), extra_env={"T3CODE_THREAD_ID": "t-agy608"})
+        h_agy_out = json.loads(h_agy.stdout)
+        self.assertEqual(h_agy_out["terminationBehavior"], "terminate")
+        self.assertIn("systemMessage", h_agy_out["injectSteps"][0])
+        self.assertNotIn("errorMessage", h_agy_out["injectSteps"][0])
+
+        # First release creates a T3 run that ends up queueHeld=true (stranded behind a failed run).
+        self.assertEqual(self.run_cli("release", "t-agy608", now="2026-12-28T18:21:57Z").returncode, 0)
+        sends_agy = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
+        first_rel_body = sends_agy[-1]["body"]
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_messages",
+            message_id="m-rel-609",
+            thread_id="t-agy608",
+            role="user",
+            created_at="2026-12-28T18:21:57Z",
+            payload_json=json.dumps({"text": first_rel_body}),
+        )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="r-rel-609",
+            thread_id="t-agy608",
+            provider_instance_id="antigravity",
+            requested_at="2026-12-28T18:21:57Z",
+            completed_at=None,
+            status="queued",
+            payload_json=json.dumps({"userMessageId": "m-rel-609", "queueHeld": True, "explicitQueue": True}),
+        )
+        # Immediate retry (only 5s later, well inside 60s window) must NOT fail with "release already in flight".
+        rel_retry = self.run_cli("release", "t-agy608", now="2026-12-28T18:22:02Z")
+        self.assertEqual(rel_retry.returncode, 0, rel_retry.stderr)
+
+        # 3) A lower-ranked held chat on a roomy plan waits behind a higher-ranked held chat on that plan.
+        self._write_history([
+            {"at": "2026-12-28T16:00:00Z", "account": "acc-codex", "usedPercent": 10, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T18:22:00Z", "account": "acc-codex", "usedPercent": 11, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+        self._add_thread("t-high-wait", "codex", "gpt-6.3-astra", "High waiting lead")
+        self._add_thread("t-low-wait", "codex", "gpt-6.3-astra", "Low waiting lead")
+        self.assertEqual(self.run_cli("mark", "t-high-wait", "--rank", "3", now="2026-12-28T18:22:10Z").returncode, 0)
+        self.assertEqual(self.run_cli("mark", "t-low-wait", "--rank", "9", now="2026-12-28T18:22:10Z").returncode, 0)
+        q_rank = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        q_rank["held"].extend([
+            {
+                "thread": "t-high-wait", "plan": "codex", "harness": "codex",
+                "held_since": "2026-12-28T18:10:00Z", "held_since_ms": 1798481400000,
+                "pending_nonce": "", "pending_max_seq": 0, "pending_sent_ms": 0,
+                "messages": [{"seq": 201, "ts": "2026-12-28T18:10:00Z", "sender": "agent", "prompt": "high task", "source_id": "msg:h1"}],
+            },
+            {
+                "thread": "t-low-wait", "plan": "codex", "harness": "codex",
+                "held_since": "2026-12-28T18:10:00Z", "held_since_ms": 1798481400000,
+                "pending_nonce": "", "pending_max_seq": 0, "pending_sent_ms": 0,
+                "messages": [{"seq": 202, "ts": "2026-12-28T18:10:00Z", "sender": "agent", "prompt": "low task", "source_id": "msg:l1"}],
+            },
+        ])
+        q_rank["next_seq"] = max(q_rank.get("next_seq", 1), 203)
+        (self.state_dir / "queue.json").write_text(json.dumps(q_rank), encoding="utf-8")
+        h_low = self.run_cli(
+            "hook", "codex", now="2026-12-28T18:22:15Z",
+            stdin=json.dumps({"prompt": "low follow-up"}),
+            extra_env={"T3CODE_THREAD_ID": "t-low-wait"},
+        )
+        self.assertEqual(json.loads(h_low.stdout)["decision"], "block")
 
 
 if __name__ == "__main__":
