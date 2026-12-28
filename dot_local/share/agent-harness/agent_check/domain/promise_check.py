@@ -203,6 +203,6 @@ def empty_promise_refusal(request: str) -> str:
     return (
         f"For a current job or standing promise, privately run agent-check confirm {request} KEY "
         "(replace KEY with the matching open board key or record number below) — mentioning it in your reply is not enough. "
-        "Otherwise start real work now using the inverted pyramid (design-principles.md, code first); "
+        "Otherwise start work in the same turn at the highest layer of the inverted pyramid that works (design-principles.md, code first) and "
         "never say it is only an intention, reword it away or rely on notes."
     )
