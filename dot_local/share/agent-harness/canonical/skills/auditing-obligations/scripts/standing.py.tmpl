@@ -187,6 +187,27 @@ UNNAMED_SQL = """SELECT (SELECT b.message_id FROM orchestration_v2_projection_me
   FROM orchestration_v2_projection_messages n WHERE n.run_id IN (%s) AND n.role = 'user' AND n.created_at <= m.created_at AND json_type(n.payload_json,'$.notification') IS NOT NULL""" % (REAL.format(a="b"), STARTED_BY_SQL)
 PERSONAL_OWNER_COND = f"(o.run_id IN ({STARTED_BY_SQL}) OR o.message_id IN ({UNNAMED_SQL})) AND o.created_at <= m.created_at AND (o.run_id = m.run_id OR o.created_at < :end) AND {OWNER.format(a='o')}"
 MESSAGES_SQL = MESSAGES_SQL.replace("o.run_id = m.run_id AND o.created_at <= m.created_at AND " + OWNER.format(a="o"), PERSONAL_OWNER_COND)
+# Read-only Coordinator promise scan: only the Coordinator's own completed assistant replies in [start, end), never incoming notices or steward deliveries.
+COORDINATOR_THREAD_SQL = """SELECT t.thread_id, substr(t.title,1,80) FROM orchestration_v2_projection_threads t
+  WHERE t.deleted_at IS NULL AND t.thread_id = :coord
+    AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.created_at >= :start AND m.created_at < :end AND m.role = 'assistant' AND %s)""" % REAL.format(a="m")
+COORDINATOR_MESSAGES_SQL = """SELECT m.created_at AS time, 'coordinator' AS author, json_extract(m.payload_json,'$.text') AS text
+  FROM orchestration_v2_projection_messages m
+  WHERE m.thread_id = :thread AND m.created_at >= :start AND m.created_at < :end AND m.role = 'assistant' AND %s
+  ORDER BY time, message_id""" % REAL.format(a="m")
+
+
+def coordinator_thread_id():
+    """The Coordinator's T3 thread id (read-only source for standing promises), or None when unset."""
+    env_id = os.environ.get("AGENT_COORDINATOR_THREAD_ID", "").strip()
+    if env_id:
+        return env_id
+    path = os.path.join(os.path.dirname(os.path.dirname(runlog.log_path())), "agent-ops", "coordinator-thread-id")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip() or None
+    except FileNotFoundError:
+        return None
 #{{ end }}
 
 def open_store(t3_home):
@@ -267,7 +288,13 @@ def cmd_inputs(a, stats):
     try:
         window = {"start": start, "end": end, "sign_in": owner_sign_in()}
         threads = db.execute(THREADS_SQL, window).fetchall() if start < end else []
-        due = [r["id"] for r in rows if is_due(r, today)]
+{{ if eq .profile "personal" }}        owner_thread_ids = {tid for tid, _ in threads}
+        coord_id = coordinator_thread_id()
+        if coord_id and start < end and coord_id not in owner_thread_ids:
+            coord_row = db.execute(COORDINATOR_THREAD_SQL, {"coord": coord_id, "start": start, "end": end}).fetchone()
+            if coord_row:
+                threads.append(coord_row)
+{{ end }}        due = [r["id"] for r in rows if is_due(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]
         look = tracked and day_of(parse(start)) < today   # once a day also without a message of the owner: work that has stopped makes none. `start` is when the last run looked, not when it ended, which can be after midnight
@@ -309,19 +336,33 @@ def cmd_inputs(a, stats):
         write_table(os.path.join(out, "OPEN-TARGETS.tsv"), ["id", "target"], rows)
         db.row_factory = sqlite3.Row
         tsv = []
-        for thread_id, title in threads:
-            messages = [{"ref": f"message {n}", **m} for n, m in enumerate(db.execute(MESSAGES_SQL, {"thread": thread_id, **window}), 1)]
-            path = os.path.realpath(os.path.join(out, "threads", safe(thread_id) + ".json"))
+{{ if eq .profile "personal" }}        coord_msgs = 0
+{{ end }}        for thread_id, title in threads:
+{{ if eq .profile "personal" }}            if thread_id in owner_thread_ids:
+                raw_msgs = [dict(m) for m in db.execute(MESSAGES_SQL, {"thread": thread_id, **window})]
+                if coord_id and thread_id == coord_id:
+                    seen_pairs = {(m["time"], m["text"]) for m in raw_msgs}
+                    for cm in db.execute(COORDINATOR_MESSAGES_SQL, {"thread": thread_id, "start": start, "end": end}):
+                        if (cm["time"], cm["text"]) not in seen_pairs:
+                            raw_msgs.append(dict(cm))
+                    raw_msgs.sort(key=lambda m: (m["time"], 0 if m["author"] == "owner" else 1))
+            else:
+                raw_msgs = [dict(m) for m in db.execute(COORDINATOR_MESSAGES_SQL, {"thread": thread_id, "start": start, "end": end})]
+            coord_msgs += sum(m["author"] == "coordinator" for m in raw_msgs)
+            messages = [{"ref": f"message {n}", **m} for n, m in enumerate(raw_msgs, 1)]
+{{ else }}            messages = [{"ref": f"message {n}", **m} for n, m in enumerate(db.execute(MESSAGES_SQL, {"thread": thread_id, **window}), 1)]
+{{ end }}            path = os.path.realpath(os.path.join(out, "threads", safe(thread_id) + ".json"))
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({"thread_id": thread_id, "title": title, "messages": messages}, f, ensure_ascii=False, indent=1)
             asked = sum(m["author"] == "owner" for m in messages)
             tsv.append({"thread_id": thread_id, "title": title, "messages": asked, "answers": len(messages) - asked, "file": path})
-        write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv)
+{{ if eq .profile "personal" }}        stats["coordinator_replies"] = coord_msgs
+{{ end }}        write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv)
         with open(os.path.join(out, "ADAPT-ARGS.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
         text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
-                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
+                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + {{ if eq .profile "personal" }}(f"coordinator replies: {coord_msgs}; " if coord_msgs else "") + {{ end }}(f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
         print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:

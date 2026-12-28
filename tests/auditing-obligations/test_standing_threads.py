@@ -210,6 +210,58 @@ class OwnerSide(unittest.TestCase):
         self.assertIn(f"## message 1 at {self.at(1)} [written by: owner]\n\nmove the export\n", text)
         self.assertIn(f"## message 2 at {self.at(2)} [written by: answer to the owner]\n\n# Done\n", text)
 
+    def test_coordinator_replies_are_read_only_when_configured_and_ignore_incoming_messages(self):
+        coord = "t-coord"
+        self.w.thread(coord, "Coordinator", json.dumps({"createdBy": "agent"}))
+        self.w.thread("t-other-agent", "Lead 1", json.dumps({"createdBy": "agent"}))
+        self.agent(1, "steward-obligations: unvouched leads", thread=coord, run="r-1")
+        self.answer(2, "Saved the rule in memory for future launches.", thread=coord, run="r-1")
+        self.agent(3, "a notice", thread=coord, run="r-2", payload={"notification": {"outcome": "completed"}})
+        self.answer(4, "If I read the board again, I will split it.", thread=coord, run="r-2")
+        self.agent(5, "Seat: Lead", thread="t-other-agent", run="r-3")
+        self.answer(6, "Lead promise should stay unread.", thread="t-other-agent", run="r-3")
+        # Without coordinator-thread-id, nothing wakes
+        self.assertEqual(self.w.inputs(0)["wake"], False)
+        # With coordinator-thread-id file under XDG_STATE_HOME/agent-ops/, only Coordinator assistant replies are read
+        coord_file = Path(support.STATE) / "agent-ops" / "coordinator-thread-id"
+        coord_file.parent.mkdir(parents=True, exist_ok=True)
+        coord_file.write_text(coord + "\n")
+        self.addCleanup(lambda: coord_file.unlink(missing_ok=True))
+        info = self.w.inputs(0)
+        self.assertEqual(info["wake"], True)
+        self.assertIn("coordinator replies: 2", info["text"])
+        self.assertEqual(self.read(info), {
+            coord: [
+                ("coordinator", "Saved the rule in memory for future launches."),
+                ("coordinator", "If I read the board again, I will split it."),
+            ]
+        })
+        # adapt_inputs labels them [written by: coordinator]
+        out = info["out"]
+        r = support.run("adapt_inputs.py", out, *shlex.split((Path(out) / "ADAPT-ARGS.txt").read_text()))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [source] = world.tsv_rows(Path(out) / "SOURCES.tsv")
+        adapted = (Path(out) / source["file"]).read_text()
+        self.assertIn("[written by: coordinator]", adapted)
+        self.assertNotIn("steward-obligations: unvouched leads", adapted)
+
+    def test_coordinator_replies_respect_window_and_merge_without_duplicates_if_owner_writes_there(self):
+        coord = "t-coord"
+        self.w.thread(coord, "Coordinator", json.dumps({"createdBy": "agent"}))
+        self.owner(1, "what changed?", thread=coord, run="r-1")
+        self.answer(2, "answered the owner", thread=coord, run="r-1")
+        self.agent(3, "from a lead", thread=coord, run="r-2")
+        self.answer(4, "noted the relay for next sessions", thread=coord, run="r-2")
+        self.answer(24 * 60 + 5, "after window reply", thread=coord, run="r-3")
+        info = self.w.inputs(0, env={"AGENT_COORDINATOR_THREAD_ID": coord})
+        self.assertEqual(self.read(info), {
+            coord: [
+                ("owner", "what changed?"),
+                ("answer to the owner", "answered the owner"),
+                ("coordinator", "noted the relay for next sessions"),
+            ]
+        })
+
 
 if __name__ == "__main__":
     unittest.main()

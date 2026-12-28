@@ -22,6 +22,7 @@ SCRATCH = tempfile.mkdtemp(prefix="audit-skill-test-")
 STATE = os.path.join(SCRATCH, "state")
 os.environ["HOME"] = SCRATCH
 os.environ["XDG_STATE_HOME"] = STATE
+os.environ.pop("AGENT_COORDINATOR_THREAD_ID", None)
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 sys.dont_write_bytecode = True
 atexit.register(shutil.rmtree, SCRATCH, True)

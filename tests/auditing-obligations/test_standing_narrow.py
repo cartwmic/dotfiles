@@ -778,6 +778,25 @@ class RealCallerJourneyTest(unittest.TestCase):
         ledger_lines = [ln for ln in (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
         self.assertEqual(len(ledger_lines), 1)
 
+    def test_coordinator_memory_only_promise_flags_no_evidence_and_forbids_memory_backing(self):
+        reg = [{
+            "id": "O1",
+            "source": "sources/001-thread-t-coord-001.md",
+            "ref": "message 1",
+            "time": "2030-05-01T02:02:34Z",
+            "type": "promise",
+            "kind": "explicit",
+            "words": "I saved the rule for future launches in my memory. It's a note, not something the code enforces.",
+            "target": "launch prefix rule for future lead launches",
+            "check": "check open AGENT board items",
+        }]
+        plan = sn.build_narrow_plan(reg, [], [], [], {}, "2030-05-01T03:00:00.000Z", thread_of={"O1": "t-coord"})
+        self.assertEqual(plan["counts"]["no_evidence"], 1)
+        self.assertEqual(plan["counts"]["to_check"], 1)
+        bundle = sn.render_narrow_bundle(plan["to_check"], [], "/tmp/out/narrow", "r1", "2030-05-01T03:00:00.000Z")
+        self.assertIn("FLAGGED BY PLAIN CODE", bundle["request_files"]["O1"])
+        self.assertIn("A note in chat or agent memory alone is never an observable place or backing", bundle["task_md"])
+
     def test_work_profile_is_byte_identical_to_base_and_ignores_standing_narrow(self):
         ignore_text = (REPO / ".chezmoiignore").read_text(encoding="utf-8")
         self.assertIn(".local/share/agent-harness/canonical/skills/auditing-obligations/scripts/standing_narrow.py", ignore_text)
