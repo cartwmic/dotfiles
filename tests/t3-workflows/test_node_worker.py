@@ -37,6 +37,7 @@ class NodeWorker(unittest.TestCase):
             raise subprocess.TimeoutExpired("node worker", timeout)
 
         with mock.patch.object(node_worker, "run_node", side_effect=stall):
+            # real-clock: the stub raises the worker timeout immediately. This checks its message without waiting.
             with self.assertRaises(subprocess.TimeoutExpired) as caught:
                 run_harness("interrupted-landing", "")
         self.assertEqual(caught.exception.timeout, HANG_GUARD)
