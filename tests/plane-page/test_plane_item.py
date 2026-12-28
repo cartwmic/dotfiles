@@ -994,9 +994,10 @@ class PlaneItemTests(unittest.TestCase):
         r = inproc.run(SCRIPT, "list", "WORK", "--snapshot", env=self.env())
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = {row["key"]: row for row in json.loads(r.stdout)}
-        self.assertNotIn("text", rows["WORK-1"])
+        self.assertEqual(rows["WORK-1"]["text"], "Finished when: done work")
         self.assertEqual(rows["WORK-2"]["text"], "Finished when: open one")
         self.assertEqual(rows["WORK-3"]["text"], "Finished when: open two")
+        self.assertNotIn("comments", rows["WORK-1"])
         self.assertNotIn("comments", rows["WORK-2"])
         self.assertNotIn("comments", rows["WORK-3"])
         self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [])

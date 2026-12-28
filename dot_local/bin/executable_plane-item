@@ -772,9 +772,8 @@ def snapshot_items(rows, entries):
     by_key = {f"{rows[0]['key'].split('-', 1)[0]}-{e.get('sequence_id')}": e for e in entries} if rows else {}
     out = []
     for row in rows:
-        key = row["key"]
-        entry = by_key.get(key)
-        if row["group"] in ("completed", "cancelled") or entry is None:
+        entry = by_key.get(row["key"])
+        if entry is None:
             out.append(row)
             continue
         out.append({**row, "text": plain_text(entry.get("description_html"))})

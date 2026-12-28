@@ -620,15 +620,16 @@ def load_direct_answers(t3_home, threads, min_time, end_iso):
     valid_threads = sorted({t for t in threads if t and t != "-"})
     if not valid_threads:
         return []
-    since_iso = fmt(parse(min_time).replace(microsecond=0)) if min_time else fmt(parse(end_iso) - datetime.timedelta(days=30))
+    since_iso = fmt((parse(min_time) - datetime.timedelta(hours=1)).replace(microsecond=0)) if min_time else fmt(parse(end_iso) - datetime.timedelta(days=30))
     db = open_store(t3_home)
     answers = []
+    sql = MESSAGES_SQL.replace("SELECT time, author, text FROM (", "SELECT time, author, text, asked FROM (", 1)
     try:
         window = {"start": since_iso, "end": end_iso, "sign_in": owner_sign_in()}
         for tid in valid_threads:
-            for created_at, author, text in db.execute(MESSAGES_SQL, {"thread": tid, **window}).fetchall():
+            for created_at, author, text, asked in db.execute(sql, {"thread": tid, **window}).fetchall():
                 if author == "answer to the owner" and created_at <= end_iso:
-                    answers.append({"thread_id": tid, "time": created_at, "text": text})
+                    answers.append({"thread_id": tid, "time": created_at, "asked": asked or "", "text": text})
     finally:
         db.close()
     return answers

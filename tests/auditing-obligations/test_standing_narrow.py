@@ -150,9 +150,15 @@ class PureNarrowCoreTest(unittest.TestCase):
             "group": "started",
             "text": "Finished when: Archive weekly usefulness report pages.",
         }]
+        unrelated_cards = [{
+            "run_id": "card-loose-1",
+            "started_at": "2030-05-01T09:00:00Z",
+            "decision": "Keep weekly usefulness report archive?",
+        }]
         date_only_reg = [make_reg_row("O-DATE", "send the weekly usefulness report tomorrow", "weekly usefulness report", rtype="promise")]
-        plan_date1 = sn.build_narrow_plan(date_only_reg, unrelated_board, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O-DATE": "t-main"}, today="2030-05-01")
+        plan_date1 = sn.build_narrow_plan(date_only_reg, unrelated_board, unrelated_cards, [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O-DATE": "t-main"}, today="2030-05-01")
         self.assertEqual(plan_date1["to_check"][0]["primary_item"], "TASK-99")
+        self.assertIn("card-loose-1", plan_date1["to_check"][0]["matched_card"])
         _, cache_date, _, probs_date = sn.merge_narrow_verdicts(
             plan_date1,
             [{"id": "O-DATE", "verdict": "GATED", "item": "", "evidence": "Agent promised to report tomorrow."}],
@@ -163,10 +169,11 @@ class PureNarrowCoreTest(unittest.TestCase):
             today="2030-05-01",
         )
         self.assertEqual(probs_date, [])
-        self.assertEqual(cache_date[plan_date1["to_check"][0]["wish_key"]]["tracked_items"], [])
-        plan_date_same = sn.build_narrow_plan(date_only_reg, unrelated_board, [], [], cache_date, "2030-05-01T18:00:00.000Z", thread_of={"O-DATE": "t-main"}, today="2030-05-01")
+        wkey_date = plan_date1["to_check"][0]["wish_key"]
+        self.assertEqual((cache_date[wkey_date]["tracked_items"], cache_date[wkey_date]["tracked_cards"]), ([], []))
+        plan_date_same = sn.build_narrow_plan(date_only_reg, unrelated_board, unrelated_cards, [], cache_date, "2030-05-01T18:00:00.000Z", thread_of={"O-DATE": "t-main"}, today="2030-05-01")
         self.assertEqual((plan_date_same["counts"]["cache_hits"], plan_date_same["counts"]["to_check"]), (1, 0))
-        plan_date_next = sn.build_narrow_plan(date_only_reg, unrelated_board, [], [], cache_date, "2030-05-02T10:00:00.000Z", thread_of={"O-DATE": "t-main"}, today="2030-05-02")
+        plan_date_next = sn.build_narrow_plan(date_only_reg, unrelated_board, unrelated_cards, [], cache_date, "2030-05-02T10:00:00.000Z", thread_of={"O-DATE": "t-main"}, today="2030-05-02")
         self.assertEqual(plan_date_next["counts"]["to_check"], 1)
 
     def test_second_matched_board_item_edit_invalidates_cache(self):
@@ -198,8 +205,14 @@ class PureNarrowCoreTest(unittest.TestCase):
             "group": "started",
             "text": "Finished when: Graph nightly backup disk usage.",
         }]
-        plan_loose = sn.build_narrow_plan(reg, unrelated_backup, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O1": "t-main"})
+        unrelated_backup_cards = [{
+            "run_id": "card-backup-loose",
+            "started_at": "2030-05-01T09:00:00Z",
+            "decision": "Keep nightly backup disk usage metrics?",
+        }]
+        plan_loose = sn.build_narrow_plan(reg, unrelated_backup, unrelated_backup_cards, [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O1": "t-main"})
         self.assertEqual(plan_loose["to_check"][0]["primary_item"], "TASK-77")
+        self.assertIn("card-backup-loose", plan_loose["to_check"][0]["matched_card"])
         _, _, _, problems = sn.merge_narrow_verdicts(
             plan_loose,
             [{"id": "O1", "verdict": "RULE", "item": "", "evidence": "stands as a rule at chat: ask before backup restore."}],
@@ -261,7 +274,7 @@ class PureNarrowCoreTest(unittest.TestCase):
         plan_two_reextracted = sn.build_narrow_plan(reg, two_backup_board, [], [], cache_two, "2030-05-01T11:00:00.000Z", thread_of={"O1": "t-main"})
         self.assertEqual((plan_two_reextracted["counts"]["rule_settled"], plan_two_reextracted["counts"]["to_check"]), (1, 0))
         closed_unrelated = [two_backup_board[0], {**two_backup_board[1], "state": "Done", "group": "completed"}]
-        plan_unrelated_closed = sn.build_narrow_plan([], closed_unrelated, [], [], cache_two, "2030-05-01T11:30:00.000Z")
+        plan_unrelated_closed = sn.build_narrow_plan([], closed_unrelated, unrelated_backup_cards, [], cache_two, "2030-05-01T11:30:00.000Z")
         self.assertEqual(plan_unrelated_closed["counts"]["rules_reopened"], 0)
         edited_cited = [{**two_backup_board[0], "text": "Finished when: Restore nightly backup automatically after failed update."}, two_backup_board[1]]
         plan_cited_edited = sn.build_narrow_plan([], edited_cited, [], [], cache_two, "2030-05-01T12:00:00.000Z")
@@ -269,6 +282,78 @@ class PureNarrowCoreTest(unittest.TestCase):
         new_matching = two_backup_board + [{"key": "TASK-12", "title": "Auto restore nightly backup", "state": "In Progress", "group": "started", "text": "Finished when: Auto restore nightly backup."}]
         plan_new_matching = sn.build_narrow_plan([], new_matching, [], [], cache_two, "2030-05-01T12:00:00.000Z")
         self.assertEqual(plan_new_matching["counts"]["rules_reopened"], 1)
+
+    def test_dropped_request_rechecks_on_existing_task_edit_or_between_check_closure_and_incomplete_closure_shows_gap(self):
+        board_day1 = [{
+            "key": "TASK-5",
+            "title": "Homelab dashboard polish",
+            "state": "In Progress",
+            "group": "started",
+            "updated_at": "2030-05-01T08:00:00Z",
+            "text": "Finished when: Tidy homelab dashboard layout.",
+        }]
+        reg_drop = [make_reg_row("O-DROP", "rotate vault audit token weekly", "vault audit token rotation", "2030-05-01T09:10:00Z")]
+        plan1 = sn.build_narrow_plan(reg_drop, board_day1, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O-DROP": "t-main"})
+        _, cache_drop, _, probs = sn.merge_narrow_verdicts(
+            plan1,
+            [{"id": "O-DROP", "verdict": "DROPPED", "item": "", "evidence": "No board task covers vault audit token rotation."}],
+            board_day1,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertEqual(probs, [])
+
+        board_existing_edited = [{
+            **board_day1[0],
+            "updated_at": "2030-05-01T11:00:00Z",
+            "text": "Finished when: Tidy homelab dashboard layout.\nFinished when, also: Rotate vault audit token weekly.",
+        }]
+        plan_edited = sn.build_narrow_plan(reg_drop, board_existing_edited, [], [], cache_drop, "2030-05-01T12:00:00.000Z", thread_of={"O-DROP": "t-main"})
+        self.assertEqual(plan_edited["counts"]["to_check"], 1)
+
+        board_closed_between = board_day1 + [{
+            "key": "TASK-50",
+            "title": "Vault audit token rotation",
+            "state": "Done",
+            "group": "completed",
+            "created_at": "2030-05-01T10:20:00Z",
+            "updated_at": "2030-05-01T11:40:00Z",
+            "text": "rotate vault audit token weekly\nFinished when: Rotate vault audit token weekly and verify.",
+        }]
+        plan_closed = sn.build_narrow_plan(reg_drop, board_closed_between, [], [], cache_drop, "2030-05-01T12:00:00.000Z", thread_of={"O-DROP": "t-main"})
+        self.assertEqual((plan_closed["counts"]["to_check"], plan_closed["to_check"][0]["picked_items"], plan_closed["to_check"][0]["closed_refs"]), (1, [], ["TASK-50"]))
+        bundle_closed = sn.render_narrow_bundle(plan_closed["to_check"], board_closed_between, "/tmp/narrow", "2", "2030-05-01T12:00:00.000Z")
+        self.assertIn("Finished when: Rotate vault audit token weekly and verify.", bundle_closed["request_files"]["O-DROP"])
+
+        board_inc = [{
+            "key": "TASK-10",
+            "title": "Export job",
+            "state": "In Progress",
+            "group": "started",
+            "updated_at": "2030-05-01T08:00:00Z",
+            "text": "Finished when: Run nightly export job.",
+        }]
+        reg_inc = [make_reg_row("O-INC", "run nightly export and alert on failure", "nightly export alert safeguard", "2030-05-01T09:10:00Z")]
+        plan_inc1 = sn.build_narrow_plan(reg_inc, board_inc, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O-INC": "t-main"})
+        _, cache_inc, _, probs_inc = sn.merge_narrow_verdicts(
+            plan_inc1,
+            [{"id": "O-INC", "verdict": "INCOMPLETE", "item": "TASK-10", "evidence": "TASK-10 Finished when omits alerting owner on failure."}],
+            board_inc,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertEqual(probs_inc, [])
+        board_inc_done = [{**board_inc[0], "state": "Done", "group": "completed", "updated_at": "2030-05-01T11:30:00Z"}]
+        plan_inc_done = sn.build_narrow_plan(reg_inc, board_inc_done, [], [], cache_inc, "2030-05-01T12:00:00.000Z", thread_of={"O-INC": "t-main"})
+        self.assertEqual(plan_inc_done["counts"]["to_check"], 1)
+        bundle_inc = sn.render_narrow_bundle(plan_inc_done["to_check"], board_inc_done, "/tmp/narrow", "2", "2030-05-01T12:00:00.000Z")
+        req_inc = bundle_inc["request_files"]["O-INC"]
+        self.assertIn("Finished when: Run nightly export job.", req_inc)
+        self.assertIn("prior verdict: INCOMPLETE (item: TASK-10)", req_inc)
+        self.assertIn("omits alerting owner on failure", req_inc)
+        self.assertIn("does not cover the omitted part", bundle_inc["task_md"])
 
     def test_owner_example_4_completed_item_never_suppresses_no_evidence_flag(self):
         board = [{"key": "TASK-9", "title": "Old billing check", "state": "Done", "group": "completed", "updated_at": "2030-04-30T10:00:00Z", "text": "Finished when: Old check."}]
@@ -292,14 +377,22 @@ class PureNarrowCoreTest(unittest.TestCase):
         self.assertIn("Moved.", rel_terse)
 
         interim_then_final = [
-            {"thread_id": "t-main", "time": "2030-05-01T09:11:00Z", "text": "Let me check."},
-            {"thread_id": "t-main", "time": "2030-05-01T09:16:00Z", "text": "All done, it is live."},
+            {"thread_id": "t-main", "time": "2030-05-01T09:11:00Z", "asked": "2030-05-01T09:10:00Z", "text": "Let me check."},
+            {"thread_id": "t-main", "time": "2030-05-01T09:16:00Z", "asked": "2030-05-01T09:10:00Z", "text": "All done, it is live."},
         ]
         _, rel_interim = sn.match_direct_answers("move export", "move export", "2030-05-01T09:10:00Z", interim_then_final[:1], "", thread_id="t-main")
         picked_final, rel_final = sn.match_direct_answers("move export", "move export", "2030-05-01T09:10:00Z", interim_then_final, "", thread_id="t-main")
         self.assertTrue(any("All done, it is live." in p for p in picked_final))
         self.assertIn("All done, it is live.", rel_final)
         self.assertNotEqual(rel_interim, rel_final)
+
+        with_unrelated_later = interim_then_final + [
+            {"thread_id": "t-main", "time": "2030-05-01T09:21:00Z", "asked": "2030-05-01T09:20:00Z", "text": "Sunny and 72F outside."},
+        ]
+        picked_after_later, rel_after_later = sn.match_direct_answers("move export", "move export", "2030-05-01T09:10:00Z", with_unrelated_later, "", thread_id="t-main")
+        self.assertTrue(any("All done, it is live." in p for p in picked_after_later))
+        self.assertFalse(any("Sunny" in p for p in picked_after_later))
+        self.assertEqual(rel_after_later, rel_final)
 
         answers_invoice = [{"thread_id": "t-main", "time": "2030-05-01T09:20:00Z", "text": "Yes, sent the invoice."}]
         _, rel_short = sn.match_direct_answers("send invoice", "invoice", "2030-05-01T09:10:00Z", answers_invoice, "", thread_id="t-main")
@@ -365,13 +458,7 @@ class RealCallerJourneyTest(unittest.TestCase):
             "import json, sys\n"
             f"data = json.load(open({str(self.board_data)!r}))\n"
             f"with open({str(self.call_log)!r}, 'a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
-            "out = []\n"
-            "for it in data['items']:\n"
-            "    if it['group'] in ('completed', 'cancelled'):\n"
-            "        out.append({k: v for k, v in it.items() if k != 'text'})\n"
-            "    else:\n"
-            "        out.append(it)\n"
-            "print(json.dumps(out))\n",
+            "print(json.dumps(data['items']))\n",
             encoding="utf-8",
         )
         os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
@@ -553,10 +640,11 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(p_done["to_check"], 1)
         req_id = tsv_rows(out_done / "OBLIGATIONS.tsv")[0]["id"]
         req_text = (out_done / "narrow" / "requests" / f"{req_id}.md").read_text(encoding="utf-8")
-        self.assertIn("EARLIER TRACKED OR NAMED BOARD TASKS NOW CLOSED", req_text)
+        self.assertIn("CLOSED BOARD TASKS", req_text)
         self.assertIn("TASK-1 | state: Done (completed)", req_text)
+        self.assertIn("Finished when: Export job finishes and alerts owner.", req_text)
         (out_done / "narrow" / "judged.jsonl").write_text(
-            json.dumps({"id": req_id, "verdict": "DONE", "item": "", "evidence": "Earlier tracked task TASK-1 moved to Done (completed)."}) + "\n",
+            json.dumps({"id": req_id, "verdict": "DONE", "item": "", "evidence": "Earlier tracked task TASK-1 moved to Done (completed) with alerts covered."}) + "\n",
             encoding="utf-8",
         )
         self.assertEqual(stand("merge-verdicts", "--out", str(out_done), env=env).returncode, 0)
