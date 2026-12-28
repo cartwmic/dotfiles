@@ -45,6 +45,8 @@ kgate test src/a.test.ts "adds two numbers"   # JavaScript or TypeScript
 
 In dotfiles, a whole unittest folder in the checkout uses the checkout's parallel runner. This applies to `kgate test tests/FOLDER` and direct `kgate -- python3 -m unittest discover -s tests/FOLDER` from the repository root. The workflow folder keeps its file and class groups. Other folders divide discovered tests among the CPUs available to the job and keep shared class and module fixtures together. File, pattern and name selections keep their original runner. Shell commands are passed through unchanged.
 
+The workflow folder can also be selected from a subdirectory. For example, from `tests`, `kgate --cpu 8 -- python3 ../scripts/ci-par.py t3-workflows/` uses the same groups and name checks as `--folder t3-workflows`.
+
 The workflow folder and full Linux check request eight CPUs and can use spare processors. The full Linux check needs a large worker with AVX2 for the compiler. A job waiting for that instruction set does not hold back jobs that can run elsewhere. On a single worker the runner splits the longest workflow class into 32 groups when more than sixteen CPUs are available.
 
 An explicit `--node`, `--cpu` or `--profile` keeps the usual booking and limit. Other folders keep their profile settings.

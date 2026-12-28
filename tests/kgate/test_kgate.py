@@ -1825,6 +1825,7 @@ class Black(unittest.TestCase):
     def test_wide_workflow_pool_uses_a_large_worker_and_respects_explicit_cpu(self):
         git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
         self.profile(cpu=1, extra="cpu_limit = 4")
+        (self.repo / "tests/t3-workflows").mkdir(parents=True)
         (self.repo / "scripts").mkdir()
         (self.repo / "scripts/ci-par.py").write_text('print("ok")\n')
         command = ("--", "python3", "scripts/ci-par.py", "--folder", "tests/t3-workflows")

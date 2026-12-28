@@ -2787,33 +2787,36 @@ def folder_command(command, root, files):
         args = args[1:]
     elif len(args) == 1 and args[0].startswith(("--start-directory=", "-s")):
         args = [args[0].removeprefix("--start-directory=").removeprefix("-s").removeprefix("=")]
-    if len(args) != 1 or args[0].startswith("-") or os.getcwd() != root:
+    if len(args) != 1 or args[0].startswith("-") or not os.path.isdir(args[0]):
         return command
-    folder = os.path.relpath(args[0], root)
-    runner = "scripts/ci-par.py"
-    if (folder == ".." or folder.startswith("../") or any(c in folder for c in ":#=\n") or not os.path.isdir(folder)
-            or runner not in files or "scripts/ci-par-suites.py" not in files or os.path.islink(runner)):
+    folder = os.path.realpath(args[0])
+    relative = os.path.relpath(folder, root)
+    if os.getcwd() != root and relative != "tests/t3-workflows":
+        return command
+    runner = os.path.join(root, "scripts/ci-par.py")
+    if (relative == ".." or relative.startswith("../") or any(c in relative for c in ":#=\n")
+            or "scripts/ci-par.py" not in files or "scripts/ci-par-suites.py" not in files or os.path.islink(runner)):
         return command
     with open(runner, "rb") as source:
         if b'"--folder"' not in source.read():
             return command
-    return [command[0], runner, "--folder", folder]
+    return [command[0], os.path.relpath(runner), "--folder", os.path.relpath(folder)]
 
 
 LOST_ADVICE = "The job may have run in part. Check what it changed before starting it again"
 LOST_WARNING = "The result is unknown. " + LOST_ADVICE
 
 
-def workflow_pool(command):
+def workflow_pool(command, root):
     """Only the complete standalone workflow suite can use this booking."""
     if len(command) not in (3, 4) or command[0] not in ("python3", "python"):
         return False
-    if not os.path.isfile(command[1]) or os.path.realpath(command[1]) != os.path.realpath("scripts/ci-par.py"):
+    if not os.path.isfile(command[1]) or os.path.realpath(command[1]) != os.path.realpath(os.path.join(root, "scripts/ci-par.py")):
         return False
     if len(command) == 4 and command[2] not in ("--folder", "--"):
         return False
     folder = command[-1].removeprefix("--folder=") if len(command) == 3 else command[-1]
-    return folder == "tests/t3-workflows" or (os.path.isdir(folder) and os.path.realpath(folder) == os.path.realpath("tests/t3-workflows"))
+    return os.path.isdir(folder) and os.path.realpath(folder) == os.path.realpath(os.path.join(root, "tests/t3-workflows"))
 
 
 WIDE_CPUS = 8
@@ -3651,10 +3654,10 @@ class Job:
 {{- if eq .profile "personal" }}
         if (self.rec["repo"] == "dotfiles" and not self.unknown and not self.kcfg
                 and not o.node and not o.profile and o.cpu is None and not prof["services"]
-                and not prof["files_on_disk"] and not prof["docker"] and os.getcwd() == wt):
-            if workflow_pool(command):
+                and not prof["files_on_disk"] and not prof["docker"]):
+            if workflow_pool(command, wt):
                 pool_labels = (NODE_LABEL + "-large",)
-            elif len(command) == 1 and os.path.normpath(command[0]) == "scripts/ci-linux.sh":
+            elif os.getcwd() == wt and len(command) == 1 and os.path.normpath(command[0]) == "scripts/ci-linux.sh":
                 pool_labels = (NODE_LABEL + "-large", NODE_LABEL + "-avx2")
 {{- end }}
         if pool_labels:

@@ -762,10 +762,14 @@ def main():
         if pool_shard or len(args.folder) != 1 or args.suites or flagged_suites(args) or args.change_path or ":" in args.folder[0]:
             ap.error("--folder takes one whole suite without other selections")
         args.suites = args.folder
-    # Resolve the standalone selection before choosing groups or checking names.
+    # Both spellings of the standalone workflow command use the same folder
+    # plan. Resolve the caller's path before switching to checkout-relative job names.
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     if (not pool_shard and len(args.suites) == 1 and not flagged_suites(args)
-            and os.path.isdir(args.suites[0]) and os.path.realpath(args.suites[0]) == os.path.realpath(SHARD_DIR)):
-        args.suites[0] = SHARD_DIR
+            and os.path.isdir(args.suites[0])
+            and os.path.realpath(args.suites[0]) == os.path.realpath(os.path.join(root, SHARD_DIR))):
+        os.chdir(root)
+        args.folder = args.suites = [SHARD_DIR]
     if len(args.shards) > 1:
         ap.error(f"--shards takes one folder, not {len(args.shards)}: {' '.join(d for _, d in args.shards)}")
     flagged = flagged_suites(args)
@@ -848,7 +852,7 @@ def _run_pool(args, change):
     wide = os.environ.pop("KGATE_WIDE_POOL", "") == "1"
     unpack = args.folder or (wide and not change)
     # Comparing the standalone workflow suite at fixed widths must count the same names once.
-    check_unique = wide or (not change and args.suites == [SHARD_DIR] and not (args.per_test or args.split or args.shards))
+    check_unique = wide or args.folder == [SHARD_DIR]
     n_suites = len(args.suites)   # the suites named on the command line: a measured suite counts once, however many files it runs
     change_expect, change_idfiles, change_idir, change_spec_ids = {}, {}, None, {}
     if change:
