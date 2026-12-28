@@ -224,6 +224,25 @@ class ShardJobsTest(unittest.TestCase):
 CRASH_JOB = CP.SHARD_CRASH_JOB
 
 
+class QueueGroupsTest(unittest.TestCase):
+    def test_free_processors_split_long_groups_and_keep_the_crash_case_alone(self):
+        ids = [f"test_land_workflow.Land.test_{i}" for i in range(160)]
+        files = {CP.LAND_FILE: ids, CP.CRASH_ID.split(".")[0] + ".py": [CP.CRASH_ID]}
+        small = CP.queue_groups(files, 4)
+        wide = CP.queue_groups(files, 80)
+        self.assertGreater(len(wide), len(small))
+        for groups in (small, wide):
+            self.assertEqual(groups[CP.SHARD_CRASH_JOB], [CP.CRASH_ID])
+            self.assertCountEqual([t for group in groups.values() for t in group], ids + [CP.CRASH_ID])
+            self.assertTrue(all(groups.values()))
+
+    def test_bad_discovery_cannot_start_the_queue(self):
+        key = CP.CRASH_ID.split(".")[0] + ".py"
+        for files in ({}, {key: [CP.CRASH_ID, CP.CRASH_ID]}, {"test_x.py": ["test_x.X.test_one"]}):
+            with self.subTest(files=files), self.assertRaises(CP.ShardFail):
+                CP.queue_groups(files, 8)
+
+
 class ShardAssignTest(unittest.TestCase):
     def test_each_case_is_placed_on_the_expected_shards_and_launch_order(self):
         cases = [

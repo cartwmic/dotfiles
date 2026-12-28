@@ -47,9 +47,9 @@ In dotfiles, a whole unittest folder in the checkout uses the checkout's paralle
 
 The workflow folder can also be selected from a subdirectory. For example, from `tests`, `kgate --cpu 8 -- python3 ../scripts/ci-par.py t3-workflows/` uses the same groups and name checks as `--folder t3-workflows`.
 
-The workflow folder and full Linux check request eight CPUs and can use spare processors. The full Linux check needs a large worker with AVX2 for the compiler. A job waiting for that instruction set does not hold back jobs that can run elsewhere. On a single worker the runner splits the longest workflow class into 32 groups when more than sixteen CPUs are available.
+Shared workflow workers start with one CPU and request eight after placement. A single worker and the full Linux check request eight at placement. All can use spare processors. The full Linux check needs a large worker with AVX2 for the compiler. A job waiting for that instruction set does not hold back jobs that can run elsewhere. On a single worker the runner splits the longest workflow class into 32 groups when more than sixteen CPUs are available.
 
-An explicit `--node`, `--cpu` or `--profile` keeps the usual booking and limit. Other folders keep their profile settings.
+With multiple ready large workers, the default workflow folder command shares a [queue](kgate-split.md) across them. Each worker discovers the tests inside the job. They must agree on the source tree and the test list. Each takes another group when it finishes one. A lost worker, a missing or repeated test, a skip or a failure prevents a pass. Check the run directory before repeating an interrupted run. Use `--node` to stay on one worker. An explicit `--node`, `--cpu` or `--profile` keeps the usual booking and limit. Other folders keep their profile settings.
 
 Which runner:
 

@@ -47,6 +47,10 @@ FAKE_KGATE = '''#!/usr/bin/env python3
 import json, os, signal, subprocess, sys, time
 args = sys.argv[1:]
 cmd = args[args.index("--") + 1:]
+if "KGATE_WORKFLOW_QUEUE=1" in cmd and os.environ.get("RUN_AND_WAKE_JOB"):
+    sys.exit("worker inherited the parent cancellation id")
+if any(arg.startswith("KGATE_SPLIT_TOKEN=") for arg in cmd):
+    sys.exit("queue credential supplied as command argument")
 state = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "kgate")
 os.makedirs(state, exist_ok=True)
 with open(os.path.join(state, "argv.jsonl"), "a") as f:   # what kgate was given before `--`: the profile and any pin
@@ -56,7 +60,7 @@ print("kgate: pod %s on fake" % kid, flush=True)
 pod = next((w.split("=", 1)[1] for w in cmd if w.startswith("KGATE_SPLIT_POD=")), "?")
 def record(code, ran=True):
     with open(os.path.join(state, "log.jsonl"), "a") as f:
-        f.write(json.dumps({"id": kid, "exit": code, "ran": ran, "node": "fake-node"}) + "\\n")
+        f.write(json.dumps({"id": kid, "exit": code, "ran": ran, "node": "fake-node", "tree": "fixture"}) + "\\n")
 def on_term(*_):
     open(os.path.join(state, "termed-" + kid), "w").write("x")
     try:
@@ -204,6 +208,35 @@ class QueueTest(unittest.TestCase):
         import io
         return K.Queue(["a", "b", "c"], {i: (120, None) for i in "abc"}, pods, cap, io.StringIO())
 
+    def test_a_waiting_worker_can_leave_and_running_workers_return_idle_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            q = K.Queue([], {}, 2, 0, io.StringIO())
+            q.workflow_dir = Path(tmp)
+            q.register({"first": ["a"], "last": ["b"]})
+            self.assertEqual(q.claim(1, 0)["item"], "first")
+            self.assertFalse((Path(tmp) / "active-2").exists())
+            self.assertEqual(q.claim(1, 1)["item"], "last")
+            self.assertEqual((Path(tmp) / "active-2").read_text(), "0")
+            self.assertEqual((Path(tmp) / "active-1").read_text(), "2")
+            for lane in (0, 0, 1):
+                self.assertIsNone(q.claim(1, lane)["item"])
+                self.assertEqual((Path(tmp) / "active-1").read_text(), str(1 - lane))
+
+    def test_workers_agree_on_every_group_before_claiming_and_never_reset_the_cursor(self):
+        q = K.Queue([], {}, 2, 0, io.StringIO())
+        groups = {"large": ["a", "b"], "small": ["c"]}
+        q.register(groups)
+        first = q.claim(1)
+        self.assertEqual(first["item"], "large")
+        self.assertIsNone(first["limit_s"], "workflow groups keep the harness and job deadlines")
+        q.register(groups)
+        self.assertEqual(q.claim(2)["item"], "small")
+        self.assertTrue(q.drained())
+        for invalid in ({}, {"large": ["a", "b"], "small": ["a"]}, {"large": ["a", "b"]}):
+            with self.subTest(groups=invalid), self.assertRaises(ValueError):
+                q.register(invalid)
+        self.assertIsNone(q.claim(2)["item"])
+
     def test_every_id_is_handed_out_once_in_order_and_then_none(self):
         q = self.queue()
         self.assertEqual([q.claim(1)["item"] for _ in range(4)], ["a", "b", "c", None])
@@ -239,6 +272,64 @@ class Verdict(Base):
     def test_every_id_once_and_every_pod_ended_is_a_pass(self):
         got = K.check(self.make())
         self.assertEqual((got["exit"], got["verdict"]), (0, "PASS"))
+
+    def test_workflow_receipt_needs_one_tree_and_matching_test_names_per_group(self):
+        d = self.make()
+        plan = json.loads((d / "plan.json").read_text())
+        plan.update(workflow=True, groups={name: [name + ".test"] for name in plan["ids"]})
+        (d / "plan.json").write_text(json.dumps(plan))
+        meta = json.loads((d / "pods.json").read_text())
+        for pod in meta["pods"]:
+            pod["tree"] = "same"
+            folder = d / "pods" / str(pod["pod"])
+            path = folder / "results.jsonl"
+            records = K.read_jsonl(path)
+            for r in records:
+                name = r["id"]
+                r["log"] = name + ".log"
+                (folder / r["log"]).write_text(f"ids run {name}: {name}.test\n")
+            path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        (d / "pods.json").write_text(json.dumps(meta))
+        self.assertEqual(K.check(d)["exit"], 0)
+        meta["pods"][1]["tree"] = "different"
+        (d / "pods.json").write_text(json.dumps(meta))
+        self.assertEqual(K.check(d)["exit"], 1)
+        meta["pods"][1]["tree"] = "same"
+        (d / "pods.json").write_text(json.dumps(meta))
+        for wrong in ("", "ids run b: a.test", "ids run b: b.test b.test"):
+            (d / "pods/2/b.log").write_text(wrong)
+            self.assertEqual(K.check(d)["exit"], 1)
+
+    def test_only_a_worker_released_before_starting_can_be_absent(self):
+        d = self.make(ids=("a",), pods=((1, 69), (2, 0)), handed={"a": 2}, results={2: [("a", 0)]})
+        plan = json.loads((d / "plan.json").read_text())
+        plan.update(workflow=True, groups={"a": ["a.test"]})
+        (d / "plan.json").write_text(json.dumps(plan))
+        meta = json.loads((d / "pods.json").read_text())
+        meta["pods"][1]["tree"] = "same"
+        folder = d / "pods/2"
+        (folder / "a.log").write_text("ids run a: a.test\n")
+        records = folder / "results.jsonl"
+        records.write_text(json.dumps(dict(K.read_jsonl(records)[0], log="a.log")) + "\n")
+        for unused, expected in ((False, 69), (True, 0)):
+            meta["pods"][0]["unused"] = unused
+            (d / "pods.json").write_text(json.dumps(meta))
+            self.assertEqual(K.check(d)["exit"], expected)
+        records.write_text("")
+        self.assertNotEqual(K.check(d)["exit"], 0)
+
+    def test_unfinished_workflow_worker_is_not_a_test_failure(self):
+        for handed in ({}, {"a": 1}):
+            d = self.make(ids=("a",), pods=((1, 69), (2, 0)), handed=handed, results={})
+            plan = json.loads((d / "plan.json").read_text())
+            plan.update(workflow=True, groups={"a": ["a.test"]})
+            (d / "plan.json").write_text(json.dumps(plan))
+            meta = json.loads((d / "pods.json").read_text())
+            meta["pods"][1]["tree"] = "same"
+            (d / "pods.json").write_text(json.dumps(meta))
+            code, text = K.receipt(d)
+            self.assertEqual(code, 69, text)
+            self.assertIn("NOT RUN: pod 1", text)
 
     def test_an_id_removed_from_the_outputs_is_incomplete_and_exit_1(self):
         got = K.check(self.make(results={1: [("a", 0)], 2: [("b", 0)]}))
@@ -349,7 +440,7 @@ class PodOwnId(Base):
                 return subprocess.Popen(["cat", str(fixture / "output.txt")], **kw)
 
         with contextlib.redirect_stdout(io.StringIO()):   # run_pod echoes every pod line
-            done = {5: K.run_pod(5, 7, Replay(), [], [], "", io.StringIO(), state, threading.Event())}
+            done = {5: K.run_pod(5, 7, Replay(), [], [], "", io.StringIO(), state, threading.Event(), "fixture")}
         K.merge_pod_outputs(done, state, rundir)
         (rundir / "pods.json").write_text(json.dumps({"pods": [done[5]]}))
         code, text = K.receipt(rundir)
@@ -376,6 +467,30 @@ class Runs(Base):
         repo = write_repo(self.tmp / "b", {f"t{i}.sh": "exit 0\n" for i in range(4)}, "pods = 2\nlanes = 1\n")
         self.assertEqual(self.run_split(repo, "run", "--", "--node", "cartwmic-g14-wsl").returncode, 0)
         self.assertTrue(all(f[-2:] == ["--node", "cartwmic-g14-wsl"] for f in self.shard_flags()))
+
+    def test_workflow_workers_discover_and_report_the_checkout_tests(self):
+        repo = write_repo(self.tmp, {})
+        (repo / "scripts").mkdir()
+        for script in ("ci-par.py", "ci-par-suites.py"):
+            shutil.copy(ROOT / "scripts" / script, repo / "scripts" / script)
+        folder = repo / "tests" / "t3-workflows"
+        folder.mkdir()
+        (folder / "test_t3_workflows_gate_and_watchdog.py").write_text(
+            "import unittest\nclass T3WorkflowsTests(unittest.TestCase):\n"
+            "    def test_watchdog_is_crash_aware_and_logs_every_scan_first(self): pass\n")
+        (folder / "test_new.py").write_text("import unittest\nclass New(unittest.TestCase):\n    def test_added(self): pass\n")
+        done = self.run_split(repo, "run", "--pods", "2", "--workers", "8", env={"RUN_AND_WAKE_JOB": "parent"})
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("Ran 2 tests", done.stdout)
+        self.assertNotIn("seed:", done.stdout)
+        self.assertIn("test_new.New.test_added", done.stdout)
+        self.assertEqual(K.check(self.rundir())["verdict"], "PASS")
+        self.assertEqual(self.shard_flags(), [[], []])
+
+        (folder / "test_new.py").write_text("def renamed(): pass\n")
+        empty = self.run_split(repo, "run", "--pods", "2", "--workers", "8")
+        self.assertNotEqual(empty.returncode, 0, empty.stdout + empty.stderr)
+        self.assertIn("test_new.py", empty.stdout + empty.stderr)
 
     def test_a_green_run_over_two_pods_and_two_lanes_reports_every_id_once(self):
         barrier = self.tmp / "lanes"

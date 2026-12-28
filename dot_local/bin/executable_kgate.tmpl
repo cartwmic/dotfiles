@@ -949,7 +949,7 @@ def shm_resources(memory, memory_limit, shm, scratch_extra=None, booked=None):
     return plus_mem(memory, on_top(booked or scratch_extra)), plus_mem(memory_limit or memory, on_top(scratch_extra))
 
 
-def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None, files=None, unknown=None, pool_labels=()):
+def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None, files=None, unknown=None, pool_labels=(), queue_active=None):
     """The Secrets and the Pod for one job, as one List. job = the id (also the pod's name). `ephemeral` is the pod's ephemeral-storage request (with `docker`, the pod's total: the sidecar's share is taken out for the job container);
     `ephemeral_limit` is the limit (the kubelet evicts a pod that writes past it); unset, it is EPHEMERAL_LIMIT_DEFAULT, or the request when that is larger.
     `priority_class` is the pod's PriorityClass; `cpu_limit` is the CPU limit, default `cpu` (the request). `files` is {"size", "own"} for a profile's files_in_memory (files_volume). `docker` is the profile's [docker] table: the pod then has a
@@ -1011,6 +1011,12 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
     if not node:   # the machines get about as many jobs each; soft, so a job still starts when they cannot
         pod["topologySpreadConstraints"] = [{"maxSkew": SPREAD_SKEW, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway",
                                              "labelSelector": {"matchLabels": {"app": "kgate"}}}]
+    if queue_active:
+        # Each run gets at most one worker per host. The scheduler chooses the first host.
+        run = hashlib.sha256(os.fsencode(os.path.dirname(queue_active))).hexdigest()[:32]
+        labels["kgate-workflow"] = run
+        pod["affinity"]["podAntiAffinity"] = {"requiredDuringSchedulingIgnoredDuringExecution": [
+            {"topologyKey": "kubernetes.io/hostname", "labelSelector": {"matchLabels": {"kgate-workflow": run}}}]}
     for volume, mount in tmpfs_volumes(scratch, tmp, shm):
         pod["volumes"].append(volume)
         container["volumeMounts"].append(mount)
@@ -2822,7 +2828,14 @@ def workflow_pool(command, root):
 WIDE_CPUS = 8
 
 
+def workflow_reservation(booked, groups, used, headroom):
+    memory = booked["memory"] if used is None else min(booked["memory"], used + headroom)
+    return {"cpu": min(groups, booked["cpu"]), "memory": memory}
+
+
 class Job:
+    queue_active = None
+    shared = False
     lost_after_start = False
     typed_in = None   # the folder where the command was typed, when kgate went to another one
 
@@ -3310,6 +3323,7 @@ class Job:
         with open(os.path.join(queue, ".lock"), "a") as lock:
             try:
                 while True:
+                    self.check_queue()
                     why, pause = self.queued_behind(queue, mine), None
                     if not why:
                         try:
@@ -3348,7 +3362,11 @@ class Job:
                         self.rec["queue_wait_s"] = round(time.time() - t_wait, 1)
                     if time.time() >= self.wait_deadline():
                         raise quota.timeout() if pause or (last or "").startswith("waiting for quota") else Unavailable("pod did not start within %s: Unschedulable (queued, %s)" % (wait_limit(self.o.wait, self.hold_s), last or why))
-                    time.sleep(max(0, min(pause or (QUEUE_LOCAL_POLL_S if local else QUEUE_POLL_S), self.wait_deadline() - time.time())))
+                    delay = pause or (QUEUE_LOCAL_POLL_S if local else QUEUE_POLL_S)
+                    if self.queue_active and not quota.hold_t:
+                        # A finishing group can free the next CPU at any queue check.
+                        delay = min(delay, QUEUE_POLL_S)
+                    time.sleep(max(0, min(delay, self.wait_deadline() - time.time())))
             finally:
                 forget(ticket)
         quota.made()
@@ -3393,7 +3411,14 @@ class Job:
             self.note("could not read the waiting pods; creating the pod without queueing")
             return None
         waiting = []
+        # A sibling waiting for a different host says nothing about capacity on
+        # the host already running this queue. Other runs can still start there.
+        placed = {p["metadata"].get("labels", {}).get("kgate-workflow") for p in items
+                  if p.get("spec", {}).get("nodeName") and (p.get("status") or {}).get("phase") in ("Pending", "Running")}
         for pod in items:
+            run = pod["metadata"].get("labels", {}).get("kgate-workflow")
+            if run and run in placed:
+                continue
             status = pod.get("status") or {}
             sched = next((c for c in status.get("conditions") or [] if c.get("type") == "PodScheduled" and c.get("status") == "False"), None)
             if (pod["metadata"]["name"] != self.pod and status.get("phase") == "Pending" and sched and sched.get("reason") == "Unschedulable"
@@ -3420,6 +3445,47 @@ class Job:
                 return
             time.sleep(0.3)
 
+    def remaining_groups(self):
+        if self.queue_active:
+            try:
+                with open(self.queue_active) as source:
+                    return int(source.read())
+            except FileNotFoundError:
+                pass
+        return None
+
+    def check_queue(self):
+        if self.remaining_groups() == 0:
+            self.rec["queue_drained"] = True
+            raise Unavailable("all workflow groups were claimed before this worker started")
+
+    def resize_worker(self, remaining=None):
+        booked = self.rec["reservation"]
+        used = None
+        if remaining is None:
+            request = dict(booked, cpu=WIDE_CPUS)
+        else:
+            try:
+                sample = self.cluster.run(["exec", self.pod, "--", "cat", "/sys/fs/cgroup/memory.current"], timeout=STREAM_TICK_S)
+                if sample.returncode == 0 and sample.stdout.strip().isdigit():
+                    used = int(sample.stdout)
+            except subprocess.TimeoutExpired:
+                pass
+            request = workflow_reservation(booked, remaining, used, self.queue_headroom)
+            if request == booked:
+                return
+        patch = {"spec": {"containers": [{"name": "job", "resources": {"requests": {k: str(v) for k, v in request.items()}}}]}}
+        try:
+            done = self.cluster.run(["patch", "pod", self.pod, "--subresource=resize", "-p", json.dumps(patch)], timeout=STREAM_TICK_S)
+            if done.returncode == 0:
+                self.rec["reservation"] = request
+                self.note("workflow request: %d CPUs and %d bytes, memory in use: %s" %
+                          (request["cpu"], request["memory"], used))
+                return
+            self.note("could not resize the reservation: " + done.stderr.decode(errors="replace")[:300])
+        except subprocess.TimeoutExpired:
+            self.note("could not confirm the reservation change")
+
     def start_pod(self, manifests, cold=None):
         """Create the pod and wait until it runs. `cold`: the same pod without the cache claim. If the claim is held by another job
         (ReadWriteOncePod: the pod stays Pending for CACHE_BUSY_S), the pod is deleted and `cold` is created in its place."""
@@ -3429,6 +3495,7 @@ class Job:
         last = None
         failing_since = None
         while True:
+            self.check_queue()
             done = self.cluster.run(["get", "pod", self.pod, "-o", "json"])
             if done.returncode != 0:
                 err = done.stderr.decode(errors="replace").strip()
@@ -3569,6 +3636,7 @@ class Job:
         try:
             with os.fdopen(read, "rb", buffering=0) as stream:
                 deadline = None
+                last_groups = None
                 while True:
                     if "end" in markers.seen:   # CMD is over; a process it left behind can keep the stream open for hours, so the stream gets END_GRACE_S to finish
                         deadline = deadline or time.time() + END_GRACE_S
@@ -3576,8 +3644,13 @@ class Job:
                             self.cut = True
                             break
 {{- if eq .profile "personal" }}
-                    elif not select.select([stream], [], [], STREAM_TICK_S)[0]:
-                        continue
+                    else:
+                        remaining = self.remaining_groups()
+                        if remaining and remaining != last_groups:
+                            last_groups = remaining
+                            self.resize_worker(remaining)
+                        if not select.select([stream], [], [], STREAM_TICK_S)[0]:
+                            continue
 {{- end }}
                     chunk = stream.read(65536)
                     if not chunk:
@@ -3619,7 +3692,7 @@ class Job:
         self.note("/out -> %s (%d files)" % (target, self.rec["out_files"]))
 
     def cleanup(self):
-        if self.receipt_refused:   # refused before anything was created: no cluster call, not even a delete
+        if self.shared or self.receipt_refused:   # refused before anything was created: no cluster call, not even a delete
             return
         if not self.cluster.configured():  # no cluster address or kubeconfig: nothing was created, and an attempt would only add noise to the exit-69 message
             return
@@ -3632,6 +3705,49 @@ class Job:
             self.pod_left = False
         else:
             self.note("cleanup not confirmed for %s: %s" % (self.pod, done.stderr.decode(errors="replace").strip()[:200]))
+{{- if eq .profile "personal" }}
+
+    def shared_workflows(self, root):
+        """Only installed clients start workers. Discovery and test code stay in the pods."""
+        # Older checkouts still support a single worker. Never import checkout code here.
+        runner = os.path.join(root, "scripts", "ci-par.py")
+        if not os.path.isfile(runner) or os.path.islink(runner):
+            return None
+        with open(runner, "rb") as source:
+            text = source.read()
+        if b"def queue_groups(" not in text or b"def run_workflow_groups(" not in text:
+            return None
+        self.reachable()
+        nodes = [node for node in read_nodes(self.cluster) if node_label(node) == "yes" and not node_reason(node)
+                 and node["metadata"]["labels"].get(NODE_LABEL + "-large") == "true"]
+        if len(nodes) < 2:
+            return None
+        workers = sum(int(node["status"]["capacity"]["cpu"]) for node in nodes)
+        client = os.path.dirname(os.path.realpath(__file__))
+        args = [sys.executable, os.path.join(client, "kgate-split"), "run", "--workers", str(workers)]
+        args.extend(["--pods", str(len(nodes))])
+        args.extend(["--", "--wait", str(self.o.wait), "--sched-wait", str(self.o.sched_wait)])
+        self.shared = True
+        self.rec.update(cpu=None, cpu_limit=None, workers=workers)
+        env = dict(os.environ, PATH=client + os.pathsep + os.environ["PATH"], KGATE_QUEUE_TREE=self.rec["tree"])
+        proc = subprocess.Popen(args, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        self.given = True
+        try:
+            for line in proc.stdout:
+                if b"]: running " in line:
+                    self.rec["ran"] = True
+                self.emit(line)
+            self.flush()
+            code = proc.wait()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.communicate()  # drain worker output while the queue stops its children
+        if code not in (0, 1):
+            self.lost_after_start = self.rec["ran"]
+            raise Unavailable("shared tests did not finish; check the worker logs")
+        return code
+{{- end }}
 
     # -- the whole job
 
@@ -3655,13 +3771,23 @@ class Job:
         if (self.rec["repo"] == "dotfiles" and not self.unknown and not self.kcfg
                 and not o.node and not o.profile and o.cpu is None and not prof["services"]
                 and not prof["files_on_disk"] and not prof["docker"]):
-            if workflow_pool(command, wt):
+            queued = command[:1] == ["env"] and command[3:4] == ["KGATE_WORKFLOW_QUEUE=1"] and os.environ.get("KGATE_SPLIT_TOKEN")
+            if queued:
+                self.queue_active = os.environ.get("KGATE_QUEUE_ACTIVE")
+            if queued and os.environ.get("KGATE_QUEUE_TREE", tree) != tree:
+                raise Unavailable("the source tree changed before the workflow worker started")
+            standalone = workflow_pool(command, wt)
+            if standalone and not (o.mem or o.mem_limit or o.image or o.languages):
+                result = self.shared_workflows(wt)
+                if result is not None:
+                    return result
+            if standalone or queued:
                 pool_labels = (NODE_LABEL + "-large",)
             elif os.getcwd() == wt and len(command) == 1 and os.path.normpath(command[0]) == "scripts/ci-linux.sh":
                 pool_labels = (NODE_LABEL + "-large", NODE_LABEL + "-avx2")
 {{- end }}
         if pool_labels:
-            cpu = self.rec["cpu"] = WIDE_CPUS
+            cpu = self.rec["cpu"] = 1 if self.queue_active else WIDE_CPUS
             prof["cpu_limit"] = self.rec["cpu_limit"] = None
             if self.default_file_space:
                 prof["files_in_memory"] = self.rec["files_in_memory"] = "12Gi"
@@ -3706,6 +3832,14 @@ class Job:
         self.reap()
         self.sweep()
         secret_env = {k: op_read(ref) for k, ref in prof["secrets"].items()}
+{{- if eq .profile "personal" }}
+        # Split workers authenticate through the pod's existing secret channel.
+        # Command arguments are printed and saved in the job record.
+        if (not self.unknown and not self.kcfg and command[:1] == ["env"]
+                and any(word.startswith("KGATE_SPLIT_URL=") for word in command[1:3])
+                and os.environ.get("KGATE_SPLIT_TOKEN")):
+            secret_env["KGATE_SPLIT_TOKEN"] = os.environ["KGATE_SPLIT_TOKEN"].encode()
+{{- end }}
         host = image.split("/")[0]
         pull = None
         if host in PULL and self.cluster.kind != "kubectl":
@@ -3713,6 +3847,9 @@ class Job:
         req, req_limit = shm_resources(mem, mem_limit, prof["shm"], prof["files_in_memory"] or prof["scratch_extra"],
                                        files_booked(prof["files_in_memory"], prof["docker"]))   # what the pod asks for: the profile's memory, /dev/shm and the default TMPDIR folder or files_in_memory
         self.pod_memory = req_limit
+        if self.queue_active:
+            self.rec["reservation"] = {"cpu": cpu, "memory": mem_bytes(req)}
+            self.queue_headroom = mem_bytes(req) - mem_bytes(files_booked(prof["files_in_memory"], None))
         limit = "" if req_limit == req else ", %s limit" % req_limit
         if prof["cpu_limit"] is not None:
             limit += ", %d cpu limit" % prof["cpu_limit"]
@@ -3744,7 +3881,7 @@ class Job:
             manifests = pod_manifests(self.id, image, cpu, mem, o.node, secret_env, pull, job["uid"], memory_limit=mem_limit,
                                       ephemeral=prof["ephemeral_storage"] or (EPHEMERAL_IN_MEMORY if prof["files_in_memory"] else EPHEMERAL_DEFAULT), ephemeral_limit=prof["ephemeral_storage_limit"],
                                       priority_class=prof["priority_class"] or PRIORITY_CLASS, cpu_limit=prof["cpu_limit"],
-                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"], files=memory_files, unknown=self.code_label, pool_labels=pool_labels)
+                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"], files=memory_files, unknown=self.code_label, pool_labels=pool_labels, queue_active=self.queue_active)
             if prof["docker"]:
                 self.sidecar = "dind"
                 self.rec["services"] = ["docker"]
@@ -3776,6 +3913,9 @@ class Job:
         self.t_pod = time.time()
         self.pod_t0 = self.pod_t0 or self.t_pod
         self.start_pod(manifests, cold)
+        if self.queue_active:
+            self.check_queue()
+            self.resize_worker()
         self.rec["pod_start_s"] = round(time.time() - self.t_pod, 1)
         self.note("pod running on %s" % self.rec["node"])
         self.register()  # again, now that the node is known (kgate cancel --list shows it)
@@ -5457,7 +5597,7 @@ def main(argv):
             job.note(reason)
         finally:
             try:
-                if job.rec["ran"] or started:
+                if not job.shared and (job.rec["ran"] or started):
                     job.fetch_out()
             except Exception as e:
                 job.note("could not copy /out back: %s" % e)

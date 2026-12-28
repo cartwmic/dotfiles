@@ -37,6 +37,7 @@ import argparse
 import concurrent.futures as cf
 import glob
 import json
+import math
 import os
 import re
 import subprocess
@@ -559,6 +560,28 @@ def shard_jobs(files):
     return jobs
 
 
+def queue_groups(files, workers):
+    """Split jobs heavier than one worker's share, then put the longest pieces first."""
+    discovered = [tid for ids in files.values() for tid in ids]
+    if workers < 1 or not discovered or len(set(discovered)) != len(discovered):
+        raise ShardFail("invalid worker count or empty or duplicate workflow discovery")
+    jobs = shard_jobs(files)
+    share = sum(weight for weight, _ in jobs.values()) / workers
+    pieces = []
+    for name, (weight, ids) in jobs.items():
+        if not ids:
+            raise ShardFail(f"empty workflow group: {name}")
+        count = min(len(ids), max(1, math.ceil(weight / share)))
+        for index in range(count):
+            part = ids[index::count]
+            label = name if count == 1 else f"{name}@{index + 1}"
+            pieces.append((weight * len(part) / len(ids), label, part))
+    groups = {name: ids for _, name, ids in sorted(pieces, key=lambda row: (-row[0], row[1]))}
+    if sorted(t for group in groups.values() for t in group) != sorted(discovered):
+        raise ShardFail("workflow groups must cover discovery exactly once")
+    return groups
+
+
 def shard_assign(jobs, shards=2, base_loads=None):
     """({job name: shard 1..shards}, {shard: [job names in launch order]}). The crash job is pinned to shard 2 and launches first there. The other jobs are
     dealt longest first into the lightest shard (starting from base_loads, or 0.0), a tie going to the lowest shard number. Each shard then launches its jobs
@@ -624,7 +647,14 @@ def run_workflow_shard(n, emit=print, shards=None, base_loads=None):
         raise ShardFail("workflow jobs must cover discovery exactly once")
     names = order[n]
     assigned = {name: jobs[name][1] for name in names}
-    rc, text = _run_packed(names, assigned, min(4, available_cpus()))
+    run_workflow_groups(assigned, min(4, available_cpus()), emit)
+    emit(f"workflow shard {n}/{shards}: {sum(map(len, assigned.values()))} of {len(discovered)} ids verified")
+
+
+def run_workflow_groups(assigned, slots, emit=print):
+    """Check every job and every test outcome before reporting success."""
+    names = list(assigned)
+    rc, text = _run_packed(names, assigned, slots)
     if rc:
         raise ShardFail(text)
     records = json.loads(text)
@@ -637,7 +667,6 @@ def run_workflow_shard(n, emit=print, shards=None, base_loads=None):
         if problem:
             raise ShardFail(f"{name}: failed or unexpected test outcomes ({problem}).\n{r['out']}")
         emit(f"ids run {name}: {' '.join(assigned[name])}")
-    emit(f"workflow shard {n}/{shards}: {sum(map(len, assigned.values()))} of {len(discovered)} ids verified")
 
 
 def _change_record_problem(r, ids):
