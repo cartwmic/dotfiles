@@ -802,6 +802,10 @@ if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separ
                     "status": {"conditions": [{"type": "Ready", "status": "False" if n in down else "True"}]}}
             if n in labels:
                 node["metadata"]["labels"]["homelab.cartwmic.com/kgate"] = labels[n]
+            if n in os.environ.get("FAKE_LARGE", "").split():
+                node["metadata"]["labels"]["homelab.cartwmic.com/kgate-large"] = "true"
+            if n in os.environ.get("FAKE_AVX2", "").split():
+                node["metadata"]["labels"]["homelab.cartwmic.com/kgate-avx2"] = "true"
             if n in cordoned:
                 node["spec"]["unschedulable"] = True
             if n in tainted:
@@ -1805,6 +1809,51 @@ class Black(unittest.TestCase):
         self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("2", "6"), "a profile cpu_limit: the booking is the profile's cpu, not rounded up to a slot")
         self.assertEqual((self.records()[-1]["cpu"], self.records()[-1]["cpu_limit"]), (2, 6))
         self.assertNotIn("raised", done.stdout)
+
+    def test_wide_workflow_pool_uses_a_large_worker_and_respects_explicit_cpu(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        self.profile(cpu=1, extra="cpu_limit = 4")
+        (self.repo / "scripts").mkdir()
+        (self.repo / "scripts/ci-par.py").write_text('print("ok")\n')
+        command = ("--", "python3", "scripts/ci-par.py", "--folder", "tests/t3-workflows")
+        for node in ("", "cartwmic-g14-wsl", "ubuntu-server-k8s-agent-4"):
+            done = self.kgate(*command, env={"FAKE_LARGE": node})
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn("no large worker", done.stdout)
+        for flags in ((), ("--cpu", "4"), ("--profile", "kgate.toml")):
+            done = self.kgate(*flags, *command, env={"FAKE_LARGE": "ubuntu-server-k8s-agent-1"} if not flags else {})
+            self.assertEqual(done.returncode, 0, done.stdout)
+            spec = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]
+            job = spec["containers"][0]
+            if flags:
+                self.assertEqual(job["resources"]["limits"]["cpu"], "4")
+                continue
+            self.assertEqual(job["resources"]["requests"]["cpu"], "8")
+            self.assertNotIn("cpu", job["resources"]["limits"])
+            self.assertNotIn("CI_PAR_JOBS", {x["name"] for x in job["env"]})
+            self.assertIn(K.NODE_LABEL + "-large", str(spec["affinity"]))
+            self.assertIsNone(self.records()[-1]["cpu_limit"])
+
+    def test_full_linux_pool_needs_both_capacity_and_instruction_support(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        self.profile(cpu=1, extra="cpu_limit = 4")
+        script = self.repo / "scripts/ci-linux.sh"
+        script.parent.mkdir()
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        node = "ubuntu-server-k8s-agent-1"
+        command = ("--", "scripts/ci-linux.sh")
+        for env in ({"FAKE_LARGE": node}, {"FAKE_AVX2": node}):
+            done = self.kgate(*command, env=env)
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn("no large worker", done.stdout)
+        done = self.kgate(*command, env={"FAKE_LARGE": node, "FAKE_AVX2": node})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        spec = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]
+        self.assertNotIn("cpu", spec["containers"][0]["resources"]["limits"])
+        self.assertIn({"name": "KGATE_WIDE_POOL", "value": "1"}, spec["containers"][0]["env"])
+        for label in ("-large", "-avx2"):
+            self.assertIn(K.NODE_LABEL + label, str(spec["affinity"]))
 
     def test_the_cpu_flag_books_more_and_lifts_a_profile_cpu_limit_below_it(self):
         self.profile(extra="cpu_limit = 4")

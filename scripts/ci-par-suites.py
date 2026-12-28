@@ -140,7 +140,15 @@ def run_listed(spec, out_path):
     sys.path.insert(0, os.path.join(START_CWD, suite_dir))
     events = open(out_path + EVENTS_SUFFIX, "w", encoding="utf-8")
 
+    progress = os.environ.pop("KGATE_SPLIT_PROGRESS", None)
+
     class EventResult(unittest.TextTestResult):
+        def startTest(self, test):
+            super().startTest(test)
+            if progress:
+                with open(progress, "w", encoding="utf-8") as marker:
+                    marker.write(test.id())
+
         def _record(self, test, outcome):
             events.write(json.dumps([test.id(), outcome]) + "\n")
             events.flush()

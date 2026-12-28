@@ -1109,6 +1109,43 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             self.assertIn(f"  {self.mod.SHARD_DIR}:{self.mod.LAND_FILE}#Land/{k}:", out)
         self.assertIn(f"  {self.mod.SHARD_DIR}:{self.mod.LAND_FILE}#ReviewRecord:", out)
 
+    def test_duplicate_discovery_cannot_pass_even_when_split_between_jobs(self):
+        self._write_suite("tests/aliases", "test_alias.py", """\
+            import unittest
+            class Case(unittest.TestCase):
+                def test_once(self): pass
+            Alias = Case
+        """)
+        for args in (["tests/aliases"], ["--shards", "2", "tests/aliases"], ["--per-test", "tests/aliases"]):
+            rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": "2"})
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn("duplicate test id test_alias.Case.test_once", out)
+
+    def test_wide_workflow_pool_with_other_suites_uses_all_workers(self):
+        self._write_suite("tests/other", "test_other.py", "import unittest\nclass Other(unittest.TestCase):\n    def test_other(self): pass\n")
+        self._write_suite(self.mod.SHARD_DIR, self.mod.LAND_FILE, """
+            import os, sys, unittest
+            class Land(unittest.TestCase):
+                def test_pool(self):
+                    self.assertNotIn("--packed=tests/t3-workflows", sys.argv)
+                    self.assertNotIn("KGATE_WIDE_POOL", os.environ)
+        """)
+        rc, out = self._run_ci_par(["tests/other", self.mod.SHARD_DIR], {"CI_PAR_JOBS": "8", "KGATE_WIDE_POOL": "1"})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("tests/other: 1 ran, 0 skipped", out)
+
+    def test_wide_workflow_pool_keeps_all_methods_once(self):
+        methods = "".join(f"    def test_{i:02d}(self): pass\n" for i in range(64))
+        self._write_suite(self.mod.SHARD_DIR, self.mod.LAND_FILE,
+                          "import unittest\nclass Land(unittest.TestCase):\n" + methods)
+        for workers in (4, 8, 16, 48):
+            rc, out = self._run_ci_par(["--folder", self.mod.SHARD_DIR], {"CI_PAR_JOBS": str(workers)})
+            self.assertEqual(rc, 0, out)
+            parts = [line for line in out.splitlines() if line.startswith("ids run tests/t3-workflows:test_land_workflow.py#Land/")]
+            self.assertEqual(len(parts), 32 if workers == 48 else 16)
+            self.assertCountEqual([tid for line in parts for tid in line.split()[3:]],
+                                  [f"test_land_workflow.Land.test_{i:02d}" for i in range(64)])
+
     def test_empty_land_or_class_split_file_fails_closed_in_unsharded_workflow_run(self):
         for fname in (self.mod.LAND_FILE, "test_vouch_workflow.py"):
             with self.subTest(file=fname):

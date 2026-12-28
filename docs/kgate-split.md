@@ -4,6 +4,12 @@
 
 It generalises the coordinator's journey queue (coordinator#1098, #1101). The coordinator's own numbers decided the design: on a calm cluster the slowest of 7 journey pods took 225 to 236 s with a shared queue against 260 to 288 s for a fixed 6-pod split, and 267 to 285 s against 351 s on a busy one. A per-pod claim cap was needed: without it, staggered pod starts let early pods drain the queue (428 s).
 
+## Workflow folder
+
+For the default dotfiles workflow folder, kgate supplies the eligible nodes and their combined processor count. This path needs no split table. Discovery runs on each worker, never on the client. The first worker supplies the queue order. The runner divides groups heavier than one processor’s share of the measured work, then hands out the longest groups first. The other workers check the same groups before claiming work. Each group runs once. The saved result compares the workers’ source trees and checks the names in each group log against discovery.
+
+The settings and seeded ordering below apply to explicit split profiles.
+
 ## Settings
 
 A `[split]` table in the repo's `kgate.toml` (or the file given with `--profile`). `kgate` ignores the table; every other key in the file is kgate's own.
@@ -41,7 +47,7 @@ kgate-split durations [--profile FILE] [--runs N]
 ### `run`
 
 1. Runs `list` here, makes the deal from the durations file and the seed, and starts a queue on this host: the first free port of 47390 to 47399 (`KGATE_SPLIT_PORTS` changes the range; the host firewall opens that range to the cluster's LAN, homelab#524), with a random token per run. The pods reach it at this host's address toward the kgate control plane, or `KGATE_SPLIT_HOST`. The run directory is `<kgate state>/split-<epoch>-<pid>/`.
-2. Starts the pods two seconds apart, each a plain `kgate` job (`kgate -- env KGATE_SPLIT_URL=... KGATE_SPLIT_TOKEN=... KGATE_SPLIT_POD=K python3 -c <bootstrap>`). The bootstrap fetches the worker (this same file) from the queue server, so nothing is added to the tree and the command in kgate's log stays short. The pod needs `python3` (the profile's `[tools]` pins it).
+2. Starts the pods two seconds apart, each a plain `kgate` job (`kgate -- env KGATE_SPLIT_URL=... KGATE_SPLIT_POD=K python3 -c <bootstrap>`). The temporary queue token travels in the pod’s secret environment, outside the logged command. The bootstrap fetches the worker (this same file) from the queue server, so nothing is added to the tree and the command in kgate's log stays short. The pod needs `python3` (the profile's `[tools]` pins it).
 3. In the pod: run `setup`, then `lanes` threads each claim the next id from the queue, run `run` on it, and write its result to `/out/results.jsonl` and its output to `/out/logs/`. A failed test prints its last 20 lines in the pod output (shown live with a `[pod K/N]` prefix). Everything else the test leaves in `/out` comes back too, per pod, under `pods/K/` in the run directory.
 4. A pod stops claiming once its `claim_seconds` have passed since its first claim; tests it already holds run to the end. When every capped pod has ended and ids remain unclaimed, one more pod, with no cap, takes them (the leftover pod, number pods+1).
 5. A pod that never started (kgate exit 75, or 69 with `"ran": false` in kgate's record) is started once more. A pod whose command ran and failed is not.

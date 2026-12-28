@@ -37,6 +37,7 @@ import argparse
 import concurrent.futures as cf
 import glob
 import json
+import math
 import os
 import re
 import subprocess
@@ -55,7 +56,7 @@ def read(path):
 
 def available_cpus(cgroup="/sys/fs/cgroup", env=os.environ):
     """CI_PAR_JOBS (a positive integer) wins. Otherwise the CPUs this process may use: the smallest of the cgroup CPU quota (rounded up), the affinity mask and os.cpu_count().
-    In a pod os.cpu_count() is the node's CPUs, not the pod's limit, and a kgate pod has a CPU request but no limit, so set CI_PAR_JOBS there. No quota or no cgroup file: no cap from that source."""
+    A CPU reservation alone leaves the pool free to use all CPUs in the affinity mask."""
     forced = env.get("CI_PAR_JOBS", "")
     if forced.isdigit() and int(forced) > 0:
         return int(forced)
@@ -188,7 +189,7 @@ MEASURED_CLASS_SECONDS = {
 CLASS_SPLIT = ("test_vouch_workflow.py", "test_t3_workflows.py")   # each of these files runs as one job per group of its classes (change_path_jobs): one job per group, packed first-fit so no group's table weight exceeds the heaviest class weight; classes keep their listing order; each group's process pays its cold setup once
 LAND_FILE = "test_land_workflow.py"
 LAND_CLASS = "test_land_workflow.Land"
-LAND_GROUPS = 16   # 16 round-robin parts of Land spread across the four workflow legs (linux-4, linux-2, linux-3 and linux-8), and 16 in unsharded runs
+LAND_GROUPS = 16   # 16 round-robin parts of Land spread across the four workflow legs (linux-4, linux-2, linux-3 and linux-8), and 16 by default in unsharded runs
 
 
 def pack_class_groups(weights, cap):
@@ -223,7 +224,7 @@ def round_robin_class_parts(f, cls, members, groups):
             yield f"{f}#{short}/{k + 1}", part
 
 
-def change_path_jobs(d, files):
+def change_path_jobs(d, files, land_groups=LAND_GROUPS):
     """The change path's jobs, heaviest first: one per file, for LAND_FILE LAND_GROUPS round-robin parts of Land plus one job per other class,
     and for a CLASS_SPLIT file one per group of its classes, SUITE:FILE#A+B. An empty file keeps its file job so the runner rejects zero tests.
     CLASS_SPLIT classes are packed by pack_class_groups under the heaviest class weight, keeping listing order so the group's one process pays
@@ -244,7 +245,7 @@ def change_path_jobs(d, files):
         if f == LAND_FILE:
             for cls, members in owners.items():
                 if cls == LAND_CLASS:
-                    for suffix, part in round_robin_class_parts(f, cls, members, LAND_GROUPS):
+                    for suffix, part in round_robin_class_parts(f, cls, members, land_groups):
                         weighed.append((SHARD_JOB_SECONDS.get(suffix, mean), f"{d}:{suffix}", part))
                 else:
                     short = cls.split(".", 1)[1]
@@ -559,6 +560,28 @@ def shard_jobs(files):
     return jobs
 
 
+def queue_groups(files, workers):
+    """Split jobs heavier than one worker's share, then put the longest pieces first."""
+    discovered = [tid for ids in files.values() for tid in ids]
+    if workers < 1 or not discovered or len(set(discovered)) != len(discovered):
+        raise ShardFail("invalid worker count or empty or duplicate workflow discovery")
+    jobs = shard_jobs(files)
+    share = sum(weight for weight, _ in jobs.values()) / workers
+    pieces = []
+    for name, (weight, ids) in jobs.items():
+        if not ids:
+            raise ShardFail(f"empty workflow group: {name}")
+        count = min(len(ids), max(1, math.ceil(weight / share)))
+        for index in range(count):
+            part = ids[index::count]
+            label = name if count == 1 else f"{name}@{index + 1}"
+            pieces.append((weight * len(part) / len(ids), label, part))
+    groups = {name: ids for _, name, ids in sorted(pieces, key=lambda row: (-row[0], row[1]))}
+    if sorted(t for group in groups.values() for t in group) != sorted(discovered):
+        raise ShardFail("workflow groups must cover discovery exactly once")
+    return groups
+
+
 def shard_assign(jobs, shards=2, base_loads=None):
     """({job name: shard 1..shards}, {shard: [job names in launch order]}). The crash job is pinned to shard 2 and launches first there. The other jobs are
     dealt longest first into the lightest shard (starting from base_loads, or 0.0), a tie going to the lowest shard number. Each shard then launches its jobs
@@ -624,7 +647,14 @@ def run_workflow_shard(n, emit=print, shards=None, base_loads=None):
         raise ShardFail("workflow jobs must cover discovery exactly once")
     names = order[n]
     assigned = {name: jobs[name][1] for name in names}
-    rc, text = _run_packed(names, assigned, min(4, available_cpus()))
+    run_workflow_groups(assigned, min(4, available_cpus()), emit)
+    emit(f"workflow shard {n}/{shards}: {sum(map(len, assigned.values()))} of {len(discovered)} ids verified")
+
+
+def run_workflow_groups(assigned, slots, emit=print):
+    """Check every job and every test outcome before reporting success."""
+    names = list(assigned)
+    rc, text = _run_packed(names, assigned, slots)
     if rc:
         raise ShardFail(text)
     records = json.loads(text)
@@ -637,7 +667,6 @@ def run_workflow_shard(n, emit=print, shards=None, base_loads=None):
         if problem:
             raise ShardFail(f"{name}: failed or unexpected test outcomes ({problem}).\n{r['out']}")
         emit(f"ids run {name}: {' '.join(assigned[name])}")
-    emit(f"workflow shard {n}/{shards}: {sum(map(len, assigned.values()))} of {len(discovered)} ids verified")
 
 
 def _change_record_problem(r, ids):
@@ -841,6 +870,8 @@ FOCUSED_SUITES = ("tests/git-credential", "tests/distilling-requirements", "test
 
 def _run_pool(args, change):
     start = time.monotonic()
+    wide = os.environ.pop("KGATE_WIDE_POOL", "") == "1"
+    unpack = not change and (wide or (args.suites == [SHARD_DIR] and not (args.per_test or args.split or args.shards)))
     n_suites = len(args.suites)   # the suites named on the command line: a measured suite counts once, however many files it runs
     change_expect, change_idfiles, change_idir, change_spec_ids = {}, {}, None, {}
     if change:
@@ -868,12 +899,16 @@ def _run_pool(args, change):
         full_idfiles[job_name] = path
         change_spec_ids[job_name] = job_ids
 
+    parallel_parity = wide and "tests/harness-parity" in args.suites
+    if parallel_parity:
+        os.environ["KGATE_PARITY_WORKERS"] = str(SUITE_PROCESSES)
+
     def split_suite(spec, n, wanted_parts):
         if spec in split_groups:
             failures.append((spec, 0.0, "named more than once"))
             return
         try:
-            if args.folder:
+            if args.folder or (parallel_parity and spec == "tests/harness-parity"):
                 ids, parts = folder_parts(spec, n)
             else:
                 ids = list_tests(spec)
@@ -905,13 +940,14 @@ def _run_pool(args, change):
                     listed_failed.add(spec)
                     measured[spec] = module_specs(spec)
                 else:
-                    jobs = change_path_jobs(spec, full_expect[spec])
+                    groups = 2 * LAND_GROUPS if unpack and SUITE_PROCESSES > LAND_GROUPS else LAND_GROUPS
+                    jobs = change_path_jobs(spec, full_expect[spec], groups)
                     measured[spec] = list(jobs)
                     for name, job_ids in jobs.items():
                         if "#" in name:
                             write_full_idfile(name, job_ids)
             expanded += measured[spec]
-        elif args.folder:
+        elif args.folder or (parallel_parity and spec == "tests/harness-parity"):
             split_suite(spec, SUITE_PROCESSES, range(1, SUITE_PROCESSES + 1))
         elif not change and spec in args.pooled_parts:
             split_suite(spec, *args.pooled_parts[spec])
@@ -947,7 +983,7 @@ def _run_pool(args, change):
         def submit_suites(specs):
             if not specs:
                 return
-            packed = [] if args.folder else [f"--packed={d}" for d in measured]
+            packed = [] if unpack else [f"--packed={d}" for d in measured]
             ids = [f"--ids={spec}={path}" for spec, path in {**change_idfiles, **full_idfiles}.items()]   # the change path runs each listed job's ids by name; full mode does so for its whole-class jobs
             submit("the suite pool", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(SUITE_PROCESSES), *packed, *ids, *specs],
                    None, "suites", specs)
@@ -964,6 +1000,7 @@ def _run_pool(args, change):
             forks[fut] = (d, parts)
 
         forks = {}   # a fork job's future -> its directory
+        per_test_jobs = set()
         for d in args.per_test:
             submit_fork(d, "test*.py", 0, TEST_PROCESSES, d, d)
         for n, spec in args.split:
@@ -1047,6 +1084,8 @@ def _run_pool(args, change):
                 results += [(r["name"], r["rc"], r["out"], r["secs"], group) for r in answer["results"]]
                 planned.update({r["name"]: r["ids"] for r in answer["results"]})
                 parts = [r["name"] for r in answer["results"]]
+                if not requested:  # --per-test is an independent request, even if the whole suite was also named.
+                    per_test_jobs.update((group, part) for part in parts)
                 ran = [counts(r["out"])[0] for r in answer["results"]]
                 expected = min(requested or answer["listed"], answer["listed"])
                 if (rc or not all(ran) or not parts or len(set(parts)) != len(parts)
@@ -1067,7 +1106,14 @@ def _run_pool(args, change):
             for f in sorted(set(expect[d]) - run_files):
                 failures.append((f"{d}:{f}", 0.0, f"not run: the listing finds {len(expect[d][f])} tests in {f}, and no job runs that file"))
     seen = {}
-    for name, _, _, _, _ in results:
+    discovered = set()
+    for name, _, _, _, group in results:
+        # unittest discovers aliases too. The same id can even reach two different workers.
+        for tid in planned.get(name, ()):
+            key = ((group, name) in per_test_jobs, group.partition(":")[0], tid)
+            if key in discovered:
+                failures.append((name, 0.0, f"duplicate test id {tid}"))
+            discovered.add(key)
         seen[name] = seen.get(name, 0) + 1
     for spec in group_of:
         if seen.get(spec, 0) != 1:   # a spec named twice on the command line runs twice; a job that gave no record ran zero times
