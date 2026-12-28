@@ -1,0 +1,98 @@
+namespace fleet
+
+pub struct Options {
+    pub action: str = "check-in"
+    pub arg: str = ""
+    pub save: bool = true
+    pub chat: bool = false
+    pub all: bool = false
+    pub memo: bool = true
+    pub batch: bool = false
+    pub keys: Vec<str> = []
+    pub body: Option<str> = .None
+}
+
+pub fn options(args: Vec<str>) -> Options fails { Problem } {
+    let opts = Options {}
+    let mode = ""
+    let i = 0u64
+    if !args.is_empty() && args[0] == "cache-put" { opts.action = "cache-put"; i = 1 }
+    while i < args.len() {
+        let token = args[i]
+        i += 1
+        if token == "--help" || token == "-h" { opts.action = "help"; return opts }
+        if opts.action == "cache-put" {
+            if token == "--batch" { opts.batch = true }
+            else if token == "--text" && i < args.len() { opts.body = .Some(args[i].clone()); i += 1 }
+            else if !token.starts_with("--") && opts.keys.len() < 2 { opts.keys.push(token.clone()) }
+            else { fail Problem { code: 2, msg: "unrecognized arguments: $token" } }
+            continue
+        }
+        if token == "--with-chat" { opts.chat = true; continue }
+        if token == "--no-memo" { opts.memo = false; continue }
+        if token == "--all-sections" { opts.all = true; continue }
+        if token == "--no-save-shown" { opts.save = false; continue }
+        let key = token.split("=")[0].clone()
+        let arg = key == "--since" || key == "--item" || key == "--chat-for"
+        if !arg && token != "--allowances" && token != "--gate-measures" {
+            fail Problem { code: 2, msg: "unrecognized arguments: $token" }
+        }
+        if !mode.is_empty() && mode != key { fail Problem { code: 2, msg: "argument $key: not allowed with argument $mode" } }
+        mode = key.clone()
+        if arg {
+            if token.contains("=") { opts.arg = token[key.len()+1..token.len()].clone() }
+            else if i < args.len() && !args[i].starts_with("--") { opts.arg = args[i].clone(); i += 1 }
+            else { fail Problem { code: 2, msg: "argument $key: expected one argument" } }
+            if key == "--item" {
+                let _ = std.num.parse_i64(opts.arg) ?? fail Problem { code: 2, msg: "argument --item: invalid int value: '${opts.arg}'" }
+            }
+        }
+        if key != "--since" { opts.action = key[2..key.len()].clone() }
+    }
+    opts
+}
+
+pub fn asking_thread(s: str) -> str {
+    if s.is_empty() || s.len() > 200 { return "cli" }
+    for b in std.bytes.of_str(s) {
+        if (b >= 48 && b <= 58) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 95 || b == 45 { continue }
+        return "cli"
+    }
+    s.clone()
+}
+
+test "one selection with independent display switches" {
+    let o = options(["--since=2026-01-01","--no-save-shown","--with-chat"])?
+    assert o.action == "check-in" && o.chat && !o.save && o.arg == "2026-01-01"
+    assert (try options(["--allowances","--gate-measures"])).is_err()
+    assert asking_thread("mcp:thread-1") == "mcp:thread-1"
+    assert asking_thread("../outside") == "cli"
+}
+
+pub fn help() -> str {
+    r#"usage: fleet-view [-h] [--since ISO_TIME | --item N | --chat-for ITEM |
+                  --gate-measures | --allowances] [--no-save-shown]
+                  [--with-chat] [--all-sections] [--no-memo]
+
+Live material for one check-in.
+
+options:
+  -h, --help        show this help message and exit
+  --since ISO_TIME  start of the last check-in that covered finished work, UTC
+                    unless an offset is given
+  --item N          item N of the shown check-in in full, with the command
+                    that answers it
+  --chat-for ITEM   raw Main chat history for one board item (e.g. AGENT-725)
+                    or search term
+  --gate-measures   the live counts about gates and cards
+  --allowances      the last allowance reading: headroom, burn rate and reset
+                    time
+  --no-save-shown   do not overwrite the last shown unread-results list (use
+                    when reading context without posting)
+  --with-chat       include raw '# Said in this chat since then' history
+  --all-sections    include chat history plus merged PRs and historical
+                    waiting/idle/failed sections
+  --no-memo         ignore saved memoized item text and print full fresh
+                    material
+"#
+}

@@ -1,0 +1,115 @@
+namespace fleet
+
+pub struct Problem { pub msg: str, pub code: u8 = 1 }
+
+pub fn value<T: std.Json>(x: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(x)) ?? .Null
+}
+
+pub fn field(x: std.json.Value, k: str) -> std.json.Value { x.get(k) ?? .Null }
+
+pub fn at(x: std.json.Value, i: u64) -> std.json.Value { x.at(i) ?? .Null }
+
+pub fn text(x: std.json.Value, k: str) -> str {
+    let v = x.get_view(k) ?? return ""
+    v.as_str() ?? ""
+}
+
+pub fn flag(x: std.json.Value, k: str) -> bool { field(x,k).as_bool() ?? false }
+
+pub fn number(x: std.json.Value, k: str) -> u64 { field(x,k).as_u64() ?? 0 }
+
+pub fn fallback(x: str, alt: str) -> str {
+    if x.is_empty() { alt.clone() } else { x.clone() }
+}
+
+pub fn array(x: std.json.Value) -> Vec<std.json.Value> {
+    let a: Vec<std.json.Value> = []
+    if x.is_array() {
+        for i in 0u64..x.len() { a.push(at(x,i)) }
+    }
+    a
+}
+
+pub fn strings(x: std.json.Value) -> Vec<str> {
+    let a: Vec<str> = []
+    for item in array(x) { a.push(item.as_str() ?? "") }
+    a
+}
+
+pub fn object(x: std.json.Value) -> Map<str, std.json.Value> {
+    std.json.decode<Map<str, std.json.Value>>(std.json.encode(x)) ?? Map.new()
+}
+
+pub fn add(mut out: Vec<str>, lines: Vec<str>) {
+    for line in lines { out.push(line.clone()) }
+}
+
+pub fn markdown(lines: Vec<str>) -> str {
+    let out = ""
+    for i in 0u64..lines.len() {
+        out.push(lines[i])
+        if !lines[i].is_empty() && i+1 < lines.len() && !lines[i+1].is_empty() { out.push("  ") }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn flat(s: str) -> str { std.text.join(std.text.split_whitespace(s)," ") }
+
+pub fn chars(s: str) -> u64 {
+    let n = 0u64
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+pub fn short(s: str, limit: u64) -> str {
+    let line = flat(s)
+    if chars(line) <= limit { return line }
+    let out = ""
+    let n = 1u64
+    for c in line.chars() {
+        if n >= limit { break }
+        out.push(std.text.from_scalar(c))
+        n += 1
+    }
+    "${out.trim()}…"
+}
+
+pub fn time(s: str) -> Option<i64> {
+    let ts = std.time.parse_rfc3339(s) ?? {
+        let utc = common.utc_time(s) ?? return .None
+        std.time.parse_rfc3339("${utc}Z") ?? return .None
+    }
+    .Some(ts.ns)
+}
+
+pub fn stamp(t: i64) -> str { "${common.format_utc_secs(t / 1000000000)}Z" }
+
+pub fn rounded(x: f64) -> i64 {
+    let n = x.to_i64()
+    let d = x - n.to_f64()
+    if d > 0.5 || (d == 0.5 && n % 2 != 0) { n + 1 } else { n }
+}
+
+pub fn ago(ns: i64) -> str {
+    let hours = ns.to_f64() / 3600000000000.0
+    if hours < 1.0 { return "less than an hour" }
+    let unit = if hours >= 36.0 { "day" } else { "hour" }
+    let n = rounded(if hours >= 36.0 { hours / 24.0 } else { hours })
+    if n == 1 { "1 $unit" } else { "$n ${unit}s" }
+}
+
+test "markdown keeps adjacent lines but leaves blank lines empty" {
+    assert markdown(["heading","body","","next"]) == "heading  \nbody\n\nnext\n"
+    assert short("  hé\nllo  ", 4) == "hé…"
+    assert ago(5400000000000) == "2 hours"
+    assert ago(9000000000000) == "2 hours"
+}
+
+pub fn utc(t: i64) -> str {
+    let whole = stamp(t)
+    let part = (t % 1000000000 + 1000000000) % 1000000000 / 1000
+    let padded = "${1000000 + part}"
+    "${whole[0..19]}.${padded[1..7]}Z"
+}

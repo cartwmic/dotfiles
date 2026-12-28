@@ -1,0 +1,81 @@
+namespace fleet
+
+pub fn fixed(x: f64, scale: i64) -> str { std.text.fmt_f64_fixed_ties_even(x, if scale == 100 { 2 } else { 1 }) }
+
+priv fn percent(n: f64) -> str {
+    if n == n.to_i64().to_f64() { "${n.to_i64()}%" } else { "$n%" }
+}
+
+priv fn rank(item: std.json.Value) -> str {
+    let name = text(item,"name")
+    match name {
+        "Claude weekly allowance" => "0"
+        "Antigravity weekly allowance" => "1"
+        "Codex weekly allowance" => "2"
+        _ => "3$name"
+    }
+}
+
+priv fn display_time(s: str) -> str {
+    if s.len() >= 16 && s.is_char_boundary(16) { "${s[0..16].replace("T"," ")}Z" }
+    else { fallback(s,"unknown time") }
+}
+
+priv fn reading(item: std.json.Value, now: i64, age: f64) -> str {
+    let name = fallback(text(item,"name"),"unknown")
+    let state = fallback(text(item,"state"),"not known")
+    if state == "not known" { return "  $name: not known (${fallback(text(item,"why"),"no reading")})" }
+    let head = "not known yet"
+    if field(item,"headroomPerHour").as_f64() is .Some(h) {
+        let sign = if h >= 0.0 { "+" } else { "" }
+        head = "$sign${fixed(h,100)} pts/h"
+    }
+    let parts: Vec<str> = []
+    if field(item,"left").as_f64() is .Some(n) { parts.push("${percent(n)} left") }
+    if field(item,"perHour").as_f64() is .Some(n) { parts.push("uses ${fixed(n,100)}/h") }
+    if field(item,"mayUsePerHour").as_f64() is .Some(n) { parts.push("may use ${fixed(n,100)}/h") }
+    if field(item,"sessionLeft").as_f64() is .Some(n) && n < 15.0 && (time(text(item,"sessionResetsAt")) ?? std.i64.MAX) > now {
+        parts.push("5h: ${percent(n)} left")
+    }
+    let reset = text(item,"resetsAt")
+    if reset.len() >= 16 { parts.push("resets ${display_time(reset)}") }
+    if field(item,"ageMinutes").as_f64() is .Some(n) && n > 0.0 { parts.push("reading ${rounded(n+age)}m old") }
+    if state != "ok" { parts.push(state) }
+    let detail = if parts.is_empty() { "" } else { " (${std.text.join(parts,", ")})" }
+    "  $name: headroom $head$detail"
+}
+
+pub fn allowances(raw: str, now: i64, mut log: Map<str, std.json.Value>) -> str fails { Problem } {
+    let last: std.json.Value = .Null
+    for line in raw.lines() {
+        if !line.contains("allowances") { continue }
+        let entry = std.json.Value.parse(line) ?? continue
+        if text(entry,"action") == "allowances" && !flag(entry,"test") { last = entry }
+    }
+    if last.is_null() { fail Problem { msg: "no allowance reading in workflows.jsonl yet" } }
+    let items = array(field(last,"allowances"))
+    log.insert("count",value(items.len()))
+    log.insert("reading_utc",field(last,"utc"))
+    let ts = text(last,"utc")
+    let when = display_time(ts)
+    let age = 0.0
+    if time(ts) is .Some(t) {
+        age = std.num.max(0.0,(now-t).to_f64()/60000000000.0)
+        let mins = rounded(age)
+        when.push(if mins < 120 { ", ${mins}m ago" } else { ", ${fixed(mins.to_f64()/60.0,10)}h ago" })
+    }
+    let status = text(last,"outcome")
+    if status == "off" { return "Allowances ($when): switched off (${fallback(text(last,"detail"),"STEWARD_WATCHDOG_ALLOWANCES=0")}).\n" }
+    if items.is_empty() { return "Allowances ($when): no readings (${fallback(status,"unknown")}).\n" }
+    items.sort_by() { a,b => std.text.cmp(rank(a),rank(b)) }
+    let lines: Vec<str> = ["Allowances (last scan $when; headroom = % left / hours to reset - pts/h used):"]
+    for item in items { lines.push(reading(item,now,age)) }
+    markdown(lines)
+}
+
+test "ignore a later test scan and hide a reset session" {
+    let log = Map.new<str,std.json.Value>()
+    let raw = r#"{"action":"allowances","allowances":[{"name":"weekly","state":"ok","headroomPerHour":0.4,"sessionLeft":5,"sessionResetsAt":"1970-01-01T00:00:00Z"}]}"#
+    let report = allowances("$raw\n{\"action\":\"allowances\",\"test\":true}",0,mut log)?
+    assert report.ends_with("  weekly: headroom +0.40 pts/h\n")
+}

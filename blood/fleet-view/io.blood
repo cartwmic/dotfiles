@@ -1,0 +1,60 @@
+namespace fleet
+
+pub fn env(key: str, alt: str) -> str needs { std.sys.Env } {
+    fallback(std.sys.Env.var(key) ?? "",alt)
+}
+
+pub fn state_dir() -> str needs { std.sys.Env } { env("FLEET_VIEW_STATE","${common.state_dir()}/agent-ops") }
+
+pub fn db_path() -> str needs { std.sys.Env } { env("FLEET_VIEW_T3_DB","${env("HOME","")}/.t3/userdata/statev2.sqlite") }
+
+pub fn launcher() -> str needs { std.sys.Env } { env("FLEET_VIEW_SCRIPT","${env("HOME","")}/.local/bin/fleet-view") }
+
+pub fn read_state(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let path = "${state_dir()}/$name"
+    if !(std.sys.Fs.exists(path) ?? true) { return "" }
+    std.sys.Fs.read_text(path) ?? fail Problem { msg: "$name: could not read $path" }
+}
+
+pub fn append_log(log: Map<str, std.json.Value>) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = env("FLEET_VIEW_LOG","${state_dir()}/fleet.jsonl")
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let fd = std.sys.Fs.open(path,.Append)?
+    let result = try std.sys.Fs.write_all(fd,std.bytes.of_str("${std.json.encode(log)}\n").view_of())
+    std.sys.Fs.close(move fd)?
+    result?
+}
+
+pub fn run(program: str, args: Vec<str>, input: str) -> std.sys.Output needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd,arg) }
+    std.sys.timeout(mut cmd,60000000000)
+    let child = std.sys.spawn_stdin(cmd) ?? fail Problem { msg: "could not start $program" }
+    let wrote = try child.write_all(std.bytes.of_str(input).view_of())
+    child.close_stdin()
+    let out = std.sys.PipeChild.close(move child) ?? fail Problem { msg: "could not finish $program" }
+    if wrote.is_err() { fail Problem { msg: "could not write to $program" } }
+    out
+}
+
+pub fn status(out: std.sys.Output) -> i64 {
+    match out.status { .Code { code } => code.to_i64(), _ => -1 }
+}
+
+pub fn response(out: std.sys.Output, name: str) -> std.json.Value fails { Problem } {
+    if status(out) != 0 { fail Problem { msg: fallback(out.stderr.trim(),"$name failed") } }
+    std.json.Value.parse(out.stdout) ?? fail Problem { msg: "$name printed no JSON" }
+}
+
+@derive(std.Json)
+pub struct Request { pub function: str, pub args: Vec<std.json.Value>, pub kwargs: Map<str, std.json.Value> }
+
+pub fn source(name: str, args: Vec<std.json.Value>, kwargs: Map<str, std.json.Value>) -> std.json.Value needs { std.sys.Env,std.sys.Process } fails { Problem } {
+    let body = std.json.encode(Request { function: name.clone(), args: args.clone(), kwargs: kwargs.clone() })
+    response(run(env("FLEET_VIEW_SOURCES","fleet-sources"),[],body)?,name)?
+}
+
+pub fn adapter(name: str, payload: Map<str, std.json.Value>) -> std.json.Value needs { std.sys.Env,std.sys.Process } fails { Problem } {
+    let args: Vec<str> = ["-I","-c","import runpy,sys;runpy.run_path(sys.argv[1])['native_io'](sys.argv[2])",launcher(),name.clone()]
+    response(run("python3",args,std.json.encode(payload))?,name)?
+}
