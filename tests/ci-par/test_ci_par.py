@@ -710,11 +710,17 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             """,
         )
 
-    def _run_ci_par(self, args, extra_env):
+    def _run_ci_par(self, args, extra_env, cwd=None):
         env = {k: v for k, v in os.environ.items() if k != "CI_POOL_SHARD"}
         env.update({"MARKS": str(self.marks), "GITHUB_RUN_ID": "99", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "deadbeef"})
         env.update(extra_env)
-        r = subprocess.run([sys.executable, str(RUNNER), *args], cwd=self.root, env=env, capture_output=True, text=True, timeout=120)
+        scripts = self.root / "scripts"
+        scripts.mkdir(exist_ok=True)
+        for script in ("ci-par.py", "ci-par-suites.py", "ci-par-fork.py"):
+            shutil.copyfile(RUNNER.with_name(script), scripts / script)
+        cwd = cwd or self.root
+        r = subprocess.run([sys.executable, os.path.relpath(scripts / RUNNER.name, cwd), *args],
+                           cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
         return r.returncode, r.stdout + r.stderr
 
     def test_native_launch_keeps_crash_first_and_runs_the_retained_suites_in_weight_order(self):
@@ -1109,6 +1115,91 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             self.assertIn(f"  {self.mod.SHARD_DIR}:{self.mod.LAND_FILE}#Land/{k}:", out)
         self.assertIn(f"  {self.mod.SHARD_DIR}:{self.mod.LAND_FILE}#ReviewRecord:", out)
 
+    def test_duplicate_discovery_cannot_pass_even_when_split_between_jobs(self):
+        self._write_suite("tests/aliases", "test_alias.py", """\
+            import unittest
+            class Case(unittest.TestCase):
+                def test_once(self): pass
+            Alias = Case
+        """)
+        for args in (["tests/aliases"], ["--shards", "2", "tests/aliases"], ["--per-test", "tests/aliases"]):
+            rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": "2", "KGATE_WIDE_POOL": "1"})
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn("duplicate test id test_alias.Case.test_once", out)
+        rc, out = self._run_ci_par(["tests/aliases"], {"CI_PAR_JOBS": "2", "KGATE_WIDE_POOL": ""})
+        self.assertEqual(rc, 0, out)
+
+    def test_workflow_comparisons_reject_aliases_at_every_requested_width(self):
+        self._write_suite(self.mod.SHARD_DIR, self.mod.LAND_FILE, """
+            import unittest
+            class Land(unittest.TestCase):
+                def test_once(self): pass
+            Alias = Land
+        """)
+        folder = self.mod.SHARD_DIR
+        for args in (["--folder", folder], [folder], [folder + "/"], ["--folder", "./" + folder + "/"],
+                     [str(self.root / folder)], ["--folder=tests//t3-workflows/."]):
+            for width in (4, 8, 16):
+                with self.subTest(args=args, width=width):
+                    rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": str(width), "KGATE_WIDE_POOL": ""})
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertIn("duplicate test id test_land_workflow.Land.test_once", out)
+        for args in (["t3-workflows/"], ["--folder", "t3-workflows"]):
+            rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": "8", "KGATE_WIDE_POOL": ""}, self.root / "tests")
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn("duplicate test id test_land_workflow.Land.test_once", out)
+        # The ordinary multi-suite backup keeps its existing result rules.
+        rc, out = self._run_ci_par(["tests/release-skills", self.mod.SHARD_DIR],
+                                   {"CI_PAR_JOBS": "4", "KGATE_WIDE_POOL": ""})
+        self.assertEqual(rc, 0, out)
+
+    def test_wide_workflow_pool_with_other_suites_uses_all_workers(self):
+        self._write_suite("tests/other", "test_other.py", "import unittest\nclass Other(unittest.TestCase):\n    def test_other(self): pass\n")
+        for args, width, wide, cwd in ((["--folder", self.mod.SHARD_DIR], "8", "", self.root),
+                                       ([self.mod.SHARD_DIR + "/"], "8", "", self.root),
+                                       (["t3-workflows/"], "16", "", self.root / "tests"),
+                                       (["tests/other", self.mod.SHARD_DIR], "8", "1", self.root)):
+            sock_path, arrived, thread = self._barrier(5)
+            self._write_suite(self.mod.SHARD_DIR, self.mod.LAND_FILE, f"""
+                import os, socket, unittest
+                class Land(unittest.TestCase):
+                    def meet(self):
+                        self.assertNotIn("KGATE_WIDE_POOL", os.environ)
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                            conn.settimeout(5)
+                            conn.connect({sock_path!r})
+                            self.assertEqual(conn.recv(2), b"ok")
+                    test_a = test_b = test_c = test_d = test_e = meet
+            """)
+            rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": width, "KGATE_WIDE_POOL": wide}, cwd)
+            thread.join(timeout=5)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(len(arrived), 5, out)
+
+    def test_interrupted_wide_workflow_group_cannot_pass(self):
+        self._write_suite(self.mod.SHARD_DIR, self.mod.LAND_FILE, """
+            import os, unittest
+            class Land(unittest.TestCase):
+                def test_interrupted(self):
+                    os._exit(0)
+        """)
+        for args in (["--folder", self.mod.SHARD_DIR], [self.mod.SHARD_DIR]):
+            rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": "8", "KGATE_WIDE_POOL": "1"})
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn(self.mod.LAND_FILE, out)
+
+    def test_wide_workflow_pool_keeps_all_methods_once(self):
+        methods = "".join(f"    def test_{i:02d}(self): pass\n" for i in range(64))
+        self._write_suite(self.mod.SHARD_DIR, self.mod.LAND_FILE,
+                          "import unittest\nclass Land(unittest.TestCase):\n" + methods)
+        for workers in (4, 8, 16, 48):
+            rc, out = self._run_ci_par(["--folder", "./" + self.mod.SHARD_DIR + "/"], {"CI_PAR_JOBS": str(workers)})
+            self.assertEqual(rc, 0, out)
+            parts = [line for line in out.splitlines() if line.startswith("ids run tests/t3-workflows:test_land_workflow.py#Land/")]
+            self.assertEqual(len(parts), 32 if workers == 48 else 16)
+            self.assertCountEqual([tid for line in parts for tid in line.split()[3:]],
+                                  [f"test_land_workflow.Land.test_{i:02d}" for i in range(64)])
+
     def test_empty_land_or_class_split_file_fails_closed_in_unsharded_workflow_run(self):
         for fname in (self.mod.LAND_FILE, "test_vouch_workflow.py"):
             with self.subTest(file=fname):
@@ -1120,21 +1211,22 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 if fname == self.mod.LAND_FILE:
                     (self.root / self.mod.SHARD_DIR / fname).unlink()
 
-    def test_workflow_shard_overlaps_dedicated_pool_in_real_leg_4(self):
+    def _barrier(self, count):
         import socket
         import threading
 
         sock_path = str(self.root / "barrier.sock")
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        Path(sock_path).unlink(missing_ok=True)
         server.bind(sock_path)
-        server.listen(2)
+        server.listen(count)
         server.settimeout(5)
         arrived = []
 
         def barrier():
             conns = []
             try:
-                for _ in range(2):
+                for _ in range(count):
                     conn, _ = server.accept()
                     conns.append(conn)
                     arrived.append(True)
@@ -1149,6 +1241,10 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
 
         t = threading.Thread(target=barrier, daemon=True)
         t.start()
+        return sock_path, arrived, t
+
+    def test_workflow_shard_overlaps_dedicated_pool_in_real_leg_4(self):
+        sock_path, arrived, t = self._barrier(2)
         body = f"""
             import socket, unittest
             class T(unittest.TestCase):
