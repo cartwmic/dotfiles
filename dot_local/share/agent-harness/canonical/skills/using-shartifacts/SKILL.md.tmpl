@@ -1,7 +1,7 @@
 {{- $work := eq .profile "axon-work-computer" -}}
 ---
 name: using-shartifacts
-description: Use when you publish a page, chart, diagram or picture on shartifacts for Michael, read the comments and drawings he leaves on it, need a drawing as a picture (shx-note-image), run the check after changing a page, or wait for his feedback.
+description: Use when you publish a page, chart, diagram or picture on shartifacts for Michael, read the comments and drawings he leaves on it, need a drawing as a picture (shx-note-image), run the check after changing a page,{{- if not $work }} share or open a page with the voice assistant,{{- end }} or wait for his feedback.
 ---
 
 # Using shartifacts
@@ -209,6 +209,23 @@ shx-waiting [--file F]... [<page-id>...]
 With no page ids it reads every page the server has, archived ones too. `--file F` takes page ids from any text file. Each
 block gives the page, the link, the thread id (the `parent` for your reply), the text he pointed at and his words.
 It changes nothing: reply with `artifact_comments` (see "Reply and resolve").
+
+{{- if not $work }}
+
+## Share a page with the voice assistant
+
+Only share a page the owner explicitly names. Never make the page public or expose the home network.
+
+Before sharing, inspect the page with `shx-share --print <page>` (accepts a full URL, page id, or title, using the configured Shartifacts server URL by default, or `SHARTIFACTS_URL` / `--base` to override). Stop if it contains passwords, keys, or employer details — tell the owner why instead of sharing it.
+
+When clean, copy the exact versioned `URL:` line that `--print` printed (`https://.../view/<id>?version=<N>`) and run:
+
+```sh
+shx-share '<versioned-url>'
+```
+
+Passing that exact versioned URL pins the share to the revision you just inspected (do not re-run by bare title or unversioned URL). The command reads that revision, opens any folded `<details>` sections, lists anything that could not become text (pictures, charts, hidden sections, scripts, binary files), opens a dedicated T3 chat using the configured allowance seat from `seat-models.json` (instructed to reply with one short confirmation line and wait for questions), posts the full text in one message (splitting only above T3's 120,000-unit message limit) ending with an end-of-page line, prints the `thread_id`, and appends one metadata-only JSONL record (no page text, titles, or URLs) to `~/.local/state/shx/share.log`. Reply as a normal assistant message (never `send_to_user`) with the new `thread_id`, page title, version, and omissions list. The voice assistant reads that chat via `t3_thread_read` (`view="messages"`, `maxCharsPerItem=20000`, paging with `itemId`/`textOffset` when truncated) while still writing only to Main; forward follow-up questions between Main and the page's chat.
+{{- end }}
 
 ## When it fails
 

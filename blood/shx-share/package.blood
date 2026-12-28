@@ -1,0 +1,7 @@
+Package {
+    name: "shx-share"
+    version: "0.1.0"
+    src: "."
+    entry: "share.main"
+    deps: [Dep { name: "common", source: .Path { path: "../common" }, caps: [.Clock, .Env, .Fs, .Stdio, .Process] }]
+}

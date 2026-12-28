@@ -1,0 +1,273 @@
+namespace share
+
+pub struct ModelOption {
+    pub id: str
+    pub value: str
+}
+
+pub struct ModelSpec {
+    pub provider: str
+    pub model: str
+    pub options: Vec<ModelOption>
+}
+
+pub struct LoadedArtifact {
+    pub meta: ArtifactMeta
+    pub content: str
+    pub raw_bytes: u64
+    pub extra_files: Vec<ExtraFile>
+}
+
+pub fn url_component(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(id) {
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126 {
+            out.push_byte(b)
+        } else {
+            out.push_str("%")
+            out.push_str(std.text.fmt_hex_u64_upper(b.to_u64(), 2))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn curl_command(url: str) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    for arg in ["-q", "--globoff", "--proto", "=http,https", "--silent", "--location", "--max-redirs", "20", "--max-time", "30", "--write-out", "%{http_code}", "--url", url.clone()] {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd
+}
+
+priv fn check_http(result: std.sys.Output, label: str, log_prefix: str) -> str fails { Problem } {
+    match result.status {
+        .Code { code } if code == 0 => {}
+        .Code { code } => fail Problem { msg: "$label request failed (curl exit $code)", log_msg: "$log_prefix curl failed" }
+        _ => fail Problem { msg: "$label request interrupted", log_msg: "$log_prefix interrupted" }
+    }
+    let n = result.stdout.len()
+    if n < 3 || !result.stdout.is_char_boundary(n - 3) {
+        fail Problem { msg: "$label missing HTTP status", log_msg: "$log_prefix missing status" }
+    }
+    let status = result.stdout[n - 3..n]
+    if status == "404" { fail Problem { msg: "$label not found (HTTP 404)", code: 2, log_msg: "$log_prefix not found" } }
+    if !status.starts_with("2") { fail Problem { msg: "$label answered HTTP $status", log_msg: "$log_prefix http error" } }
+    result.stdout[0..n - 3].clone()
+}
+
+pub fn get_json(url: str, label: str, log_prefix: str) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let result = std.sys.Process.run_status(curl_command(url)) ?? fail Problem { msg: "$label could not start curl", log_msg: "curl start failed" }
+    let body = check_http(result, label, log_prefix)?
+    std.json.Value.parse(body) ?? fail Problem { msg: "$label did not answer with JSON", log_msg: "$log_prefix invalid json" }
+}
+
+pub fn get_maybe_utf8_text(url: str, label: str) -> Option<str> needs { std.sys.Process } fails { Problem } {
+    let result = std.sys.run_bytes(curl_command(url), std.u64.MAX) ?? fail Problem { msg: "$label could not start curl", log_msg: "curl start failed" }
+    match result.status {
+        .Code { code } if code == 0 => {}
+        .Code { code } => fail Problem { msg: "$label request failed (curl exit $code)", log_msg: "file curl failed" }
+        _ => fail Problem { msg: "$label request interrupted", log_msg: "file interrupted" }
+    }
+    let bytes = result.stdout
+    let n = bytes.len()
+    if n < 3 { fail Problem { msg: "$label missing HTTP status", log_msg: "file missing status" } }
+    let status = std.text.from_utf8_slice(bytes.view_of()[n - 3..n]) ?? fail Problem { msg: "$label invalid HTTP status", log_msg: "file invalid status" }
+    if status == "404" { fail Problem { msg: "$label not found (HTTP 404)", code: 2, log_msg: "file not found" } }
+    if !status.starts_with("2") { fail Problem { msg: "$label answered HTTP $status", log_msg: "file http error" } }
+    let body = bytes.view_of()[0..n - 3]
+    for b in body {
+        if b == 0u8 { return .None }
+    }
+    let decoded: Option<str> = try {
+        .Some(std.text.from_utf8_slice(body)?)
+    } catch { std.Malformed { .. } => .None }
+    decoded
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    let f = v.get_view(key) ?? return .None
+    f.as_str()
+}
+
+pub fn load_default_base(data_home: str) -> Option<str> needs { std.sys.Fs } {
+    let path = "$data_home/agent-harness/canonical/mcp/servers.json"
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    let root = std.json.Value.parse(raw) ?? return .None
+    let servers = root.get_view("mcpServers") ?? return .None
+    let shx = servers.get_view("shartifacts") ?? return .None
+    let url = json_str(shx, "url") ?? return .None
+    let base = url.trim().clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if std.text.ascii_lower_str(base).ends_with("/mcp") {
+        base = base[0..base.len() - 4].clone()
+    }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if base.is_empty() { .None } else { .Some(base) }
+}
+
+pub fn list_pages(base: str) -> Vec<PageSummary> needs { std.sys.Process } fails { Problem } {
+    let root = get_json("$base/api/artifacts?archived=include", "page list", "page list")?
+    let arr = if root.is_array() {
+        root.clone()
+    } else {
+        root.get("artifacts") ?? fail Problem { msg: "expected a page list from Shartifacts", log_msg: "invalid page list" }
+    }
+    if !arr.is_array() { fail Problem { msg: "expected a page list from Shartifacts", log_msg: "invalid page list" } }
+    let out: Vec<PageSummary> = []
+    for i in 0u64..arr.len() {
+        let row = arr.at_view(i) ?? continue
+        let id = json_str(row, "id") ?? continue
+        let title = json_str(row, "title") ?? ""
+        let kind = json_str(row, "kind") ?? ""
+        out.push(PageSummary { id, title, kind })
+    }
+    out
+}
+
+priv fn revision_version(rev: std.json.Value, fallback: u64) -> u64 {
+    match rev.get_view("version") {
+        .Some(v) => (v.as_f64() ?? fallback.to_f64()).to_u64()
+        .None => fallback
+    }
+}
+
+pub fn load_artifact(base: str, id: str, wanted_version: Option<u64>) -> LoadedArtifact needs { std.sys.Process } fails { Problem } {
+    let doc = get_json("$base/api/artifacts/${url_component(id)}", "page $id", "page")?
+    let revs = doc.get_view("revisions") ?? fail Problem { msg: "page $id has no revisions", log_msg: "page missing revisions" }
+    if !revs.is_array() || revs.len() == 0 {
+        fail Problem { msg: "page $id has no revisions", log_msg: "page missing revisions" }
+    }
+    let chosen_idx = revs.len() - 1
+    if wanted_version is .Some(want) {
+        let matched: Option<u64> = .None
+        for idx in 0u64..revs.len() {
+            let rv = revs.at_view(idx) ?? continue
+            if revision_version(rv, idx + 1) == want {
+                matched = .Some(idx)
+                break
+            }
+        }
+        let .Some(found_idx) = matched else {
+            fail Problem { msg: "page $id has no version $want", code: 2, log_msg: "page version not found" }
+        }
+        chosen_idx = found_idx
+    }
+    let chosen = revs.at_view(chosen_idx) ?? fail Problem { msg: "page $id missing selected revision", log_msg: "page missing revision" }
+    let title = json_str(chosen, "title") ?? (json_str(doc, "title") ?? id.clone())
+    let kind = json_str(chosen, "kind") ?? (json_str(doc, "kind") ?? "markdown")
+    let content = json_str(chosen, "content") ?? ""
+    let version = revision_version(chosen, chosen_idx + 1)
+    let writer_thread: Option<str> = match doc.get_view("source") {
+        .Some(src) => json_str(src, "thread")
+        .None => .None
+    }
+    let extra_files: Vec<ExtraFile> = []
+    if chosen.get_view("files") is .Some(files_val) && files_val.is_object() {
+        let encoded = files_val.encode()
+        let bv = std.bytes.of_str(encoded)
+        let cur = std.json.Cursor.new(bv.view_of())
+        let _ = try {
+            while true {
+                let .Some(f) = cur.next_field()? else { break }
+                let fname = f.key_str()?
+                match f.value.kind()? {
+                    .Str => extra_files.push(ExtraFile { name: fname, content: f.value.as_str()? })
+                    _ => {}
+                }
+            }
+        } catch { std.json.Bad { .. } => fail Problem { msg: "page $id has unreadable companion files", log_msg: "unreadable companion files" } }
+    }
+    LoadedArtifact {
+        meta: ArtifactMeta { id: id.clone(), title, kind, version, writer_thread },
+        raw_bytes: content.len(),
+        content,
+        extra_files,
+    }
+}
+
+pub fn load_seat_model(seat_name: str, config_path: str) -> Option<ModelSpec> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(config_path) ?? return .None
+    let root = std.json.Value.parse(raw) ?? return .None
+    let entry = root.get_view(seat_name) ?? return .None
+    let provider = json_str(entry, "instanceId") ?? return .None
+    let model = json_str(entry, "model") ?? return .None
+    let opts: Vec<ModelOption> = []
+    if entry.get_view("options") is .Some(arr) && arr.is_array() {
+        for i in 0u64..arr.len() {
+            let item = arr.at_view(i) ?? continue
+            let oid = json_str(item, "id") ?? continue
+            let oval = json_str(item, "value") ?? continue
+            opts.push(ModelOption { id: oid, value: oval })
+        }
+    }
+    .Some(ModelSpec { provider, model, options: opts })
+}
+
+priv fn run_with_stdin(cmd: std.sys.Command, input: str, label: str, log_prefix: str) -> std.sys.Output needs { std.sys.Process } fails { Problem } {
+    let child = std.sys.spawn_stdin(cmd) ?? fail Problem { msg: "$label could not start", log_msg: "$log_prefix start failed" }
+    let write_ok = try {
+        child.write_all(std.bytes.of_str(input).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    if !write_ok {
+        let _ = try { std.sys.PipeChild.close(move child)? } catch { std.sys.IoError { .. } => std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "" } }
+        fail Problem { msg: "$label failed while writing message", log_msg: "$log_prefix write failed" }
+    }
+    std.sys.PipeChild.close(move child) ?? fail Problem { msg: "$label failed to complete", log_msg: "$log_prefix close failed" }
+}
+
+pub fn start_chat(
+    t3_bin: str,
+    project: str,
+    title: str,
+    spec: Option<ModelSpec>,
+    message: str,
+) -> str needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command(t3_bin)
+    for arg in ["thread", "start", "--title", title.clone(), "--json"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    if spec is .Some(ms) {
+        std.sys.arg(mut cmd, "--provider")
+        std.sys.arg(mut cmd, ms.provider)
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, ms.model)
+        for opt in ms.options {
+            std.sys.arg(mut cmd, "--option")
+            std.sys.arg(mut cmd, "${opt.id}=${opt.value}")
+        }
+    }
+    std.sys.arg(mut cmd, project)
+    std.sys.arg(mut cmd, "-")
+    let out = run_with_stdin(cmd, message, "t3 thread start", "t3 thread start")?
+    match out.status {
+        .Code { code } if code == 0 => {}
+        .Code { code } => fail Problem { msg: "t3 thread start failed (exit $code): ${out.stderr.trim()}", log_msg: "t3 thread start failed" }
+        _ => fail Problem { msg: "t3 thread start interrupted", log_msg: "t3 thread start interrupted" }
+    }
+    let trimmed = out.stdout.trim()
+    let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    if parsed_opt is .Some(parsed) {
+        if json_str(parsed, "threadId") is .Some(tid) && !tid.is_empty() {
+            return tid
+        }
+    }
+    if !trimmed.is_empty() && !trimmed.contains("\n") && !trimmed.contains(" ") {
+        return trimmed.clone()
+    }
+    fail Problem { msg: "t3 thread start returned no threadId", log_msg: "t3 thread start missing id" }
+}
+
+pub fn send_chat(t3_bin: str, thread_id: str, message: str) -> () needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command(t3_bin)
+    for arg in ["thread", "send", "--json", thread_id.clone(), "-"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    let out = run_with_stdin(cmd, message, "t3 thread send", "t3 thread send")?
+    match out.status {
+        .Code { code } if code == 0 => {}
+        .Code { code } => fail Problem { msg: "t3 thread send failed (exit $code): ${out.stderr.trim()}", log_msg: "t3 thread send failed" }
+        _ => fail Problem { msg: "t3 thread send interrupted", log_msg: "t3 thread send interrupted" }
+    }
+}
