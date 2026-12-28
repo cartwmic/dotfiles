@@ -1550,5 +1550,50 @@ class Allowances(FleetCase):
         self.assertIn("switched off", off.stdout)
 
 
+class InFlightCLI(FleetCase):
+    """End-to-end fleet-view check-in renders # In flight with all four buckets and degrades gracefully on pace-check failure."""
+
+    def test_cli_renders_in_flight_and_never_marks_idle_open_chat_working(self):
+        con = make_db(self.db)
+        add_thread(con, "lead-run", "p-dot", "Build new thing (AGENT-736)", "codex", "2026-12-08T19:59:50Z", run_status="running")
+        add_thread(con, "lead-idle", "p-dot", "Quiet open chat (AGENT-800)", "codex", "2026-12-08T19:00:00Z", run_status="completed", blockedOnThreadWait=True)
+        con.commit()
+        con.close()
+        pc = self.dir / "fake-pace-check.py"
+        pc.write_text(
+            "#!/usr/bin/env python3\nimport json\nprint(json.dumps({"
+            "'paces': [{'plan': 'codex', 'left_pct': 60.0, 'hours_to_reset': 48.0, 'over_pace': True}],"
+            "'held': [{'thread': 'lead-idle', 'plan': 'codex', 'held_since': '2026-12-08T19:50:00Z', 'messages': [{'seq': 1}]}]"
+            "}))\n",
+            encoding="utf-8",
+        )
+        pc.chmod(0o755)
+        wa = self.state / "watchdog-alerted.json"
+        wa.write_text(json.dumps({
+            "handoffs": {"AGENT-404": {"handoff": "Waits for: count: 24h alerts, until 2026-12-29", "lead": ""}},
+        }), encoding="utf-8")
+
+        out = self.view(FLEET_VIEW_PACE_CHECK_BIN=str(pc), FLEET_VIEW_WATCHDOG_ALERTED=str(wa))
+        self.assertIn("# In flight", out)
+        self.assertIn("## Running now (1)", out)
+        self.assertIn("AGENT-736", out)
+        self.assertIn("## Held by allowance check (1)", out)
+        self.assertIn("codex over pace", out)
+        self.assertIn("## Resting (1)", out)
+        self.assertIn("AGENT-404", out)
+        # Quiet open chat with blockedOnThreadWait=True must NOT appear under Running now or # Working
+        running_sec = out.split("## Running now")[1].split("## Waiting")[0]
+        self.assertNotIn("AGENT-800", running_sec)
+        self.assertNotIn("AGENT-800", out.split("# Working")[1].split("# ")[0] if "# Working" in out else "")
+
+        # Failing pace-check degrades gracefully without crashing
+        bad_pc = self.dir / "bad-pace-check.py"
+        bad_pc.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n", encoding="utf-8")
+        bad_pc.chmod(0o755)
+        partial = self.run_view(FLEET_VIEW_PACE_CHECK_BIN=str(bad_pc))
+        self.assertEqual(partial.returncode, 0, partial.stderr)
+        self.assertIn("Could not be read: allowance holds.", partial.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

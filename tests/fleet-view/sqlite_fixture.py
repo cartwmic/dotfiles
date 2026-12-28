@@ -67,7 +67,9 @@ def _empty_db():
             FROM fixture_rows WHERE kind = 'provider_thread';
         CREATE VIEW workflow_steps AS
             SELECT data->>'$.run_id' run_id, data->>'$.kind' kind, data->>'$.name' name,
-                   data->>'$.status' status, data->>'$.detail' detail
+                   data->>'$.status' status, data->>'$.detail' detail,
+                   data->>'$.thread_id' thread_id, data->>'$.started_at' started_at,
+                   data->>'$.ended_at' ended_at
             FROM fixture_rows WHERE kind = 'workflow_step';
         CREATE VIEW workflow_runs AS
             SELECT data->>'$.run_id' run_id,
