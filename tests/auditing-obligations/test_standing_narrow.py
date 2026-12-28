@@ -860,6 +860,203 @@ class RealCallerJourneyTest(unittest.TestCase):
         [led_row] = [dict(zip(cols, ln.split("\t"))) for ln in ledger_lines[1:]]
         self.assertEqual((led_row["state"], led_row["pending"], led_row["thread"], led_row["verdict"]), ("open", "4001", coord, "DROPPED"))
 
+    def test_dated_wait_line_keeps_promise_until_date_passes_and_invalidates_after(self):
+        board = [
+            {
+                "key": "TASK-716",
+                "title": "Promise check",
+                "state": "In Progress",
+                "group": "started",
+                "updated_at": "2026-12-28T07:04:45Z",
+                "text": "Finished when: stop hook catches empty promises.",
+                "dated_waits": [
+                    "Waits for: count: how many broken promises the hourly check finds in the Coordinator's replies and how many of its alarms are wrong, until 2027-01-04",
+                ],
+            },
+            {
+                "key": "TASK-750",
+                "title": "Flaky landing test",
+                "state": "In Progress",
+                "group": "started",
+                "updated_at": "2026-12-28T06:35:22Z",
+                "text": "Finished when: fix the flaky test and prove it.",
+                "dated_waits": [
+                    "Waits for: count: stalls of this test in the full runs, until 2027-01-04",
+                ],
+            },
+        ]
+        rows = [
+            make_reg_row("O1", "Until 4 January I count how many broken promises it finds and how many of its alarms are wrong.", "Count until January 4 how many broken promises the hourly check finds in the Coordinator's replies", time_str="2026-12-28T07:04:45Z", rtype="promise"),
+            make_reg_row("O2", "Its repair is live, and we count any further hangs until 4 January.", "Count further hangs of the unreliable test (TASK-750) until January 4", time_str="2026-12-28T07:10:00Z", rtype="promise"),
+        ]
+        plan = sn.build_narrow_plan(rows, board, [], [], {}, "2026-12-28T07:54:14.000Z", today="2026-12-28")
+        self.assertEqual(plan["to_check"][0]["picked_items"][0], "TASK-716")
+        self.assertEqual(plan["to_check"][1]["picked_items"][0], "TASK-750")
+        bundle = sn.render_narrow_bundle(plan["to_check"], board, "/tmp/b", "r1", "2026-12-28T07:54:14.000Z", today="2026-12-28")
+        self.assertIn("[ACTIVE until 2027-01-04]", bundle["request_files"]["O1"])
+        self.assertIn("[ACTIVE until 2027-01-04]", bundle["request_files"]["O2"])
+        self.assertIn("marked ACTIVE", bundle["task_md"])
+
+        judged = [
+            {"id": "O1", "verdict": "GATED", "item": "TASK-716", "evidence": "Active dated wait on TASK-716 until 2027-01-04."},
+            {"id": "O2", "verdict": "GATED", "item": "TASK-750", "evidence": "Active dated wait on TASK-750 until 2027-01-04."},
+        ]
+        _, cache, _, problems = sn.merge_narrow_verdicts(plan, judged, board, {}, "r1", "2026-12-28T07:54:14.000Z", today="2026-12-28")
+        self.assertEqual(problems, [])
+
+        # Before date passes: cache hit (0 to_check)
+        plan_same = sn.build_narrow_plan(rows, board, [], [], cache, "2027-01-04T20:00:00.000Z", today="2027-01-04")
+        self.assertEqual(plan_same["counts"]["cache_hits"], 2)
+        self.assertEqual(plan_same["counts"]["to_check"], 0)
+
+        # After date passes: cache miss and marked PASSED
+        plan_past = sn.build_narrow_plan(rows, board, [], [], cache, "2027-01-05T08:00:00.000Z", today="2027-01-05")
+        self.assertEqual(plan_past["counts"]["cache_hits"], 0)
+        self.assertEqual(plan_past["counts"]["to_check"], 2)
+        bundle_past = sn.render_narrow_bundle(plan_past["to_check"], board, "/tmp/b", "r2", "2027-01-05T08:00:00.000Z", today="2027-01-05")
+        self.assertIn("[PASSED as of 2027-01-05]", bundle_past["request_files"]["O1"])
+        self.assertIn("[PASSED as of 2027-01-05]", bundle_past["request_files"]["O2"])
+
+    def test_main_handoff_from_notice_delivery_queue_and_log_satisfies_main_hears_promise(self):
+        coord = "mcp:t-coord-handoff"
+        t3_store.add(self.t3, TABLES + "threads", thread_id=coord, title="Coordinator", archived_at=None, deleted_at=None, payload_json=json.dumps({"createdBy": "agent"}))
+        t3_store.add(self.t3, TABLES + "messages", message_id="m-coord-h", thread_id=coord, run_id="r-h1", role="assistant", created_at="2030-05-01T09:00:00.000Z", streaming=0,
+                     payload_json=json.dumps({"createdBy": "agent", "text": "Its brief is ready, and Main hears who has TASK-747 once it starts."}))
+        plane_bin = self.make_fake_plane([{
+            "key": "TASK-747", "title": "Budget sorter", "state": "In Progress", "group": "started",
+            "updated_at": "2030-05-01T09:00:00Z",
+            "text": "Finished when: budget sorter runs on older years.",
+            "dated_waits": [],
+        }])
+        ops_dir = Path(support.STATE) / "agent-ops"
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        coord_file = ops_dir / "coordinator-thread-id"
+        coord_file.write_text("t-coord-handoff\n", encoding="utf-8")
+        self.addCleanup(lambda: coord_file.unlink(missing_ok=True))
+
+        # Write a queued handoff at 09:40:35Z (before end 09:54:24Z) and a future one at 09:55:42Z (after end)
+        t_before = datetime.datetime(2030, 5, 1, 9, 40, 35, tzinfo=datetime.timezone.utc).timestamp()
+        t_after = datetime.datetime(2030, 5, 1, 9, 55, 42, tzinfo=datetime.timezone.utc).timestamp()
+        q_file = ops_dir / "waiting-main.json"
+        q_file.write_text(json.dumps([
+            {"id": "nid-before", "at": t_before, "text": "For you alone, as promised: TASK-747 has a lead since 09:40Z.", "sender": coord, "routine": True},
+            {"id": "nid-future", "at": t_after, "text": "Future update about TASK-747 after window end.", "sender": coord, "routine": True},
+        ]), encoding="utf-8")
+        wf_file = ops_dir / "workflows.jsonl"
+        wf_file.write_text(
+            json.dumps({"utc": "2030-05-01T09:40:35.921+00:00", "workflow": "chat-notices", "action": "notice", "outcome": "queued", "chat": "main", "purpose": "routine", "ids": ["nid-before"]}) + "\n"
+            + json.dumps({"utc": "2030-05-01T09:55:42.585+00:00", "workflow": "chat-notices", "action": "notice", "outcome": "queued", "chat": "main", "purpose": "routine", "ids": ["nid-future"]}) + "\n",
+            encoding="utf-8",
+        )
+        self.addCleanup(lambda: q_file.unlink(missing_ok=True))
+        self.addCleanup(lambda: wf_file.unlink(missing_ok=True))
+
+        env = {"STANDING_PLANE_ITEM_BIN": plane_bin, "AGENT_MAIN_THREAD_ID": "t-main-none"}
+        r_in = stand("inputs", "--now", "2030-05-01T09:54:24Z", "--run-id", "5001", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(r_in.returncode, 0, r_in.stderr)
+        out = Path(json.loads(r_in.stdout.strip().splitlines()[-1])["out"])
+        import shlex
+        self.assertEqual(support.run("adapt_inputs.py", str(out), *shlex.split((out / "ADAPT-ARGS.txt").read_text().strip())).returncode, 0)
+        [src] = tsv_rows(out / "SOURCES.tsv")
+        self.assertEqual(stand("carry", "--out", str(out), env=env).returncode, 0)
+        ext = out / "extract.tsv"
+        ext.write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join([
+            "", src["file"], "message 1", "2030-05-01T09:00:00Z", "promise", "explicit",
+            "Its brief is ready, and Main hears who has TASK-747 once it starts.",
+            "Tell Main who has the budget sorter (TASK-747) once it starts",
+            "check handoff to Main",
+        ]) + "\n", encoding="utf-8")
+        self.assertEqual(support.run("merge_obligations.py", str(out / "carry.tsv"), str(ext), "--out", str(out / "OBLIGATIONS.tsv")).returncode, 0)
+        r_prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(r_prep.returncode, 0, r_prep.stderr)
+        req_md = (out / "narrow" / "requests" / "O1.md").read_text(encoding="utf-8")
+        self.assertIn("== HANDED TO MAIN (notice_delivery.py main queue and log) ==", req_md)
+        self.assertIn("nid-before", req_md)
+        self.assertIn("TASK-747 has a lead since 09:40Z", req_md)
+        self.assertNotIn("nid-future", req_md)
+
+        (out / "narrow" / "judged.jsonl").write_text(
+            json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-747", "evidence": "Handed to Main via notice_delivery.py main at 2030-05-01T09:40:35Z (id nid-before)."}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
+        self.assertEqual(stand("settle", "--out", str(out), "--now", "2030-05-01T09:54:24Z", env=env).returncode, 0)
+        self.assertEqual(tsv_rows(out / "NEW.tsv"), [])
+
+    def test_duplicate_promise_folded_across_threads_and_runs_while_asks_stay_separate(self):
+        main_t = "t-main-dup"
+        coord_t = "mcp:t-coord-dup"
+        t3_store.add(self.t3, TABLES + "threads", thread_id=main_t, title="Main", archived_at=None, deleted_at=None, payload_json=json.dumps({"createdBy": "user"}))
+        self.add_msg("2030-05-02T08:17:00.000Z", "please switch every level", thread=main_t, role="user", by="user", run="rm1")
+        self.add_msg("2030-05-02T08:18:00.000Z", "I'll tell you when everything has switched.", thread=main_t, role="assistant", by="agent", run="rm1")
+        t3_store.add(self.t3, TABLES + "threads", thread_id=coord_t, title="Coordinator", archived_at=None, deleted_at=None, payload_json=json.dumps({"createdBy": "agent"}))
+        t3_store.add(self.t3, TABLES + "messages", message_id="mc1", thread_id=coord_t, run_id="rc1", role="assistant", created_at="2030-05-02T08:23:00.000Z", streaming=0,
+                     payload_json=json.dumps({"createdBy": "agent", "text": "Main hears from me again when everything is switched."}))
+        t3_store.add(self.t3, TABLES + "messages", message_id="mc2", thread_id=coord_t, run_id="rc2", role="assistant", created_at="2030-05-02T08:24:00.000Z", streaming=0,
+                     payload_json=json.dumps({"createdBy": "agent", "text": "Main hears from me when everything is live."}))
+        plane_bin = self.make_fake_plane([{
+            "key": "TASK-756", "title": "Switch levels", "state": "In Progress", "group": "started",
+            "updated_at": "2030-05-02T08:20:00Z",
+            "text": "Finished when: every level is switched.",
+            "dated_waits": [],
+        }])
+        ops_dir = Path(support.STATE) / "agent-ops"
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        coord_file = ops_dir / "coordinator-thread-id"
+        coord_file.write_text("t-coord-dup\n", encoding="utf-8")
+        self.addCleanup(lambda: coord_file.unlink(missing_ok=True))
+
+        env = {"STANDING_PLANE_ITEM_BIN": plane_bin, "AGENT_MAIN_THREAD_ID": main_t}
+        r_in = stand("inputs", "--now", "2030-05-02T08:54:00Z", "--run-id", "6001", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(r_in.returncode, 0, r_in.stderr)
+        out = Path(json.loads(r_in.stdout.strip().splitlines()[-1])["out"])
+        import shlex
+        self.assertEqual(support.run("adapt_inputs.py", str(out), *shlex.split((out / "ADAPT-ARGS.txt").read_text().strip())).returncode, 0)
+        srcs = {r["origin"]: r["file"] for r in tsv_rows(out / "SOURCES.tsv")}
+        main_src = next(f for o, f in srcs.items() if "t-main-dup" in o)
+        coord_src = next(f for o, f in srcs.items() if "t-coord-dup" in o)
+        self.assertEqual(stand("carry", "--out", str(out), env=env).returncode, 0)
+        ext = out / "extract.tsv"
+        ext.write_text("\t".join(obligations.COLUMNS) + "\n" + "\n".join([
+            "\t".join(["", main_src, "message 2", "2030-05-02T08:18:00Z", "promise", "explicit", "I'll tell you when everything has switched.", "tell owner when everything is switched", "check TASK-756"]),
+            "\t".join(["", coord_src, "message 1", "2030-05-02T08:23:00Z", "promise", "explicit", "Main hears from me again when everything is switched.", "tell Main when everything is switched", "check TASK-756"]),
+            "\t".join(["", coord_src, "message 2", "2030-05-02T08:24:00Z", "promise", "explicit", "Main hears from me when everything is live.", "tell Main when everything is live", "check TASK-756"]),
+        ]) + "\n", encoding="utf-8")
+        self.assertEqual(support.run("merge_obligations.py", str(out / "carry.tsv"), str(ext), "--out", str(out / "OBLIGATIONS.tsv")).returncode, 0)
+        self.assertEqual(stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env).returncode, 0)
+        self.assertIn("ONE PROMISE RAISED ONCE", (out / "narrow" / "TASK.md").read_text(encoding="utf-8"))
+
+        (out / "narrow" / "judged.jsonl").write_text("\n".join([
+            json.dumps({"id": "O1", "verdict": "INCOMPLETE", "item": "TASK-756", "evidence": "TASK-756 omits telling owner when everything has switched."}),
+            json.dumps({"id": "O2", "verdict": "INCOMPLETE", "item": "TASK-756", "same_promise_as": "O1", "evidence": "Same promise as O1: TASK-756 omits telling Main when switched."}),
+            json.dumps({"id": "O3", "verdict": "INCOMPLETE", "item": "TASK-756", "same_promise_as": "O1", "evidence": "Same promise as O1: TASK-756 omits telling Main when live."}),
+        ]) + "\n", encoding="utf-8")
+        r_mv = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertEqual(r_mv.returncode, 0, r_mv.stderr)
+        r_set = stand("settle", "--out", str(out), "--now", "2030-05-02T08:54:00Z", env=env)
+        self.assertEqual(r_set.returncode, 0, r_set.stderr)
+        new_rows = tsv_rows(out / "NEW.tsv")
+        self.assertEqual(len(new_rows), 1)
+        self.assertEqual(new_rows[0]["words"], "I'll tell you when everything has switched.")
+
+        # Refusal check: same_promise_as on an ask row is rejected
+        ask_plan = sn.build_narrow_plan(
+            [
+                make_reg_row("O1", "ask one", "target one", rtype="ask"),
+                make_reg_row("O2", "promise one", "target one", rtype="promise"),
+            ],
+            [], [], [], {}, "2030-05-02T09:00:00.000Z", today="2030-05-02",
+        )
+        _, _, _, bad_probs = sn.merge_narrow_verdicts(
+            ask_plan,
+            [
+                {"id": "O1", "verdict": "DROPPED", "item": "", "same_promise_as": "O2", "evidence": "dropped"},
+                {"id": "O2", "verdict": "DROPPED", "item": "", "evidence": "dropped"},
+            ],
+            [], {}, "r-bad", "2030-05-02T09:00:00.000Z", today="2030-05-02",
+        )
+        self.assertTrue(any("only allowed on promise rows" in p for p in bad_probs))
+
     def test_work_profile_is_byte_identical_to_base_and_ignores_standing_narrow(self):
         ignore_text = (REPO / ".chezmoiignore").read_text(encoding="utf-8")
         self.assertIn(".local/share/agent-harness/canonical/skills/auditing-obligations/scripts/standing_narrow.py", ignore_text)

@@ -813,6 +813,37 @@ def read_handoffs(plane, project_id, rows, prior, entries=None):
         return list(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
 
 
+def dated_waits_of(description_html, comments):
+    written = [plain_text(description_html), *(plain_text(c.get("comment_html")) for c in comments)]
+    found = []
+    for field in written:
+        for line in field.splitlines():
+            stripped = line.strip()
+            if wait_kind(stripped) in ("count", "delivery", "renewal") and stripped not in found:
+                found.append(stripped)
+    return found
+
+
+def read_dated_waits(plane, project_id, rows, prior, entries):
+    by_key = {f"{rows[0]['key'].split('-', 1)[0]}-{e.get('sequence_id')}": e for e in entries} if rows else {}
+
+    def read(row):
+        cached = prior.get(row["key"], {})
+        if (row["updated_at"] and cached.get("updated_at") == row["updated_at"]
+                and cached.get("key") == row["key"]
+                and isinstance(cached.get("dated_waits"), list)):
+            return row["key"], cached["dated_waits"]
+        entry = by_key.get(row["key"])
+        if entry is None:
+            return row["key"], []
+        comments = plane.comments(project_id, entry["id"])
+        return row["key"], dated_waits_of(entry.get("description_html"), comments)
+
+    active = [r for r in rows if r["group"] not in ("completed", "cancelled")]
+    with ThreadPoolExecutor(5) as pool:
+        return dict(pool.map(read, active))
+
+
 def snapshot_items(rows, entries):
     by_key = {f"{rows[0]['key'].split('-', 1)[0]}-{e.get('sequence_id')}": e for e in entries} if rows else {}
     out = []
@@ -825,13 +856,13 @@ def snapshot_items(rows, entries):
     return out
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False, snapshot=False):
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, snapshot=False, dated_waits=False):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
         states_f = pool.submit(plane.states, project_id)
         fields = {"fields": "sequence_id,state,updated_at,created_at"} if (prior is not None and not snapshot) else {}
-        labels_f = pool.submit(plane.labels, project_id) if prior is None else None
+        labels_f = pool.submit(plane.labels, project_id) if (prior is None or snapshot) else None
         entries = list(plane.pages(project_id, "issues", **fields))
         states, labels = states_f.result(), labels_f.result() if labels_f else []
     wanted_state = plane.state(states, state_name)["id"] if state_name else None
@@ -885,7 +916,13 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
                     external[dependency] = plane.group(*plane.lookup(dependency)) == "completed"
                 row["dependency_done"] = external[dependency]
     if snapshot:
-        return snapshot_items(rows, entries)
+        snapped = snapshot_items(rows, entries)
+        if dated_waits:
+            waits_by_key = read_dated_waits(plane, project_id, rows, prior or {}, entries)
+            for row in snapped:
+                if row["key"] in waits_by_key:
+                    row["dated_waits"] = waits_by_key[row["key"]]
+        return snapped
     return rows if prior is None else read_handoffs(plane, project_id, rows, prior)
 
 
@@ -1028,6 +1065,7 @@ def parser():
     p.add_argument("--leads", action="store_true", help="include started jobs with their handoffs and completed keys")
     p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
     p.add_argument("--snapshot", action="store_true", help="return open items with descriptions and no comments as JSON in one pass")
+    p.add_argument("--dated-waits", action="store_true", help="with --snapshot, include structured dated Waits for lines from open items and their comments (optional cache JSON on stdin)")
     p = sub.add_parser("comment", help="add one comment to the item")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     source = p.add_mutually_exclusive_group(required=True)
@@ -1070,6 +1108,8 @@ def main(argv=None):
             print(json.dumps(show(plane, args.item, not args.no_comments)))
         elif args.command == "list":
             prior = None
+            if args.dated_waits and not args.snapshot:
+                raise Usage("--dated-waits requires --snapshot")
             if args.handoffs:
                 try:
                     prior = json.load(sys.stdin)
@@ -1078,9 +1118,20 @@ def main(argv=None):
                 if not isinstance(prior, dict) or not all(isinstance(row, dict) for row in prior.values()):
                     raise Usage("expected previous handoffs by key")
                 args.json = True
+            elif args.dated_waits:
+                raw_in = sys.stdin.read().strip() if not sys.stdin.isatty() else ""
+                if raw_in:
+                    try:
+                        prior = json.loads(raw_in)
+                    except ValueError:
+                        raise Usage("expected previous dated waits cache by key")
+                    if not isinstance(prior, dict) or not all(isinstance(row, dict) for row in prior.values()):
+                        raise Usage("expected previous dated waits cache by key")
+                else:
+                    prior = {}
             if args.snapshot:
                 args.json = True
-            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, snapshot=args.snapshot)
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, snapshot=args.snapshot, dated_waits=args.dated_waits)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
             if args.json:
