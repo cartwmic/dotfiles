@@ -29,6 +29,20 @@ def both(src, argv=(), timeout=30, env=None):
 
 
 class NodeWorker(unittest.TestCase):
+    def test_timeout_reports_scenario_and_last_land_step(self):
+        from harness_lib import HANG_GUARD, run_harness
+
+        def stall(src, argv, timeout, env):
+            Path(env["TMPDIR"], "land-step").write_text("waiting for full-ci")
+            raise subprocess.TimeoutExpired("node worker", timeout)
+
+        with mock.patch.object(node_worker, "run_node", side_effect=stall):
+            # real-clock: the stub raises the worker timeout immediately. This checks its message without waiting.
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                run_harness("interrupted-landing", "")
+        self.assertEqual(caught.exception.timeout, HANG_GUARD)
+        self.assertIn("interrupted-landing: waiting for full-ci", str(caught.exception))
+
     def test_real_commands_see_only_the_current_scenario(self):
         from harness_lib import run_harness
 
