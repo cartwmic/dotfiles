@@ -63,6 +63,16 @@ def _format_backings(
     return out
 
 
+def board_choice_hash(key: str, evidence: TurnEvidencePort) -> str:
+    ref = NamedReference("plane", key)
+    if extract_named_references(key) != (ref,):
+        raise ValueError("Choose a record number or an open board key.")
+    result = evidence.lookup_open_references([ref])
+    if not result.open_refs:
+        raise ValueError("Cannot verify this open board item. Check the key and try again.")
+    return record_keys(_format_backings([], result.open_refs))[0]
+
+
 def _refusal_message(request: str, model: str) -> str:
     spec = EMPTY_PROMISE_RULE
     return f"agent-check [{spec.name} / playbook:{spec.playbook_id}]: {empty_promise_refusal(request)} (model={model})"
@@ -147,23 +157,21 @@ def run_empty_promise_check(
             record("pass", confidence=flag.confidence)
             return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
 
-    if pending and pending.selected == "one-job" and scrubbed_reply.strip():
-        state.clear_pending_promise(session_key)
-        record("pass", detail="writer-one-job")
-        return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
-
     creations = list(evidence.read_turn_creations(transcript_path))
     if not evidence.can_verify_turn:
         mode = CheckMode.COUNT
     context = scrubbed_reply + ("\n" + pending.reply if pending else "")
     selected = pending.selected if pending else ""
-    named = extract_named_references(selected + "\n" + context)
+    named = extract_named_references(context)
+    if pending and pending.selected_key:
+        choice = NamedReference("plane", pending.selected_key)
+        named = (choice, *(ref for ref in named if ref != choice))
     lookup = evidence.lookup_open_references(named)
     records = _format_backings(creations, lookup.open_refs)
     sizes = (len(creations), len(named), len(lookup.open_refs), 0)
     if pending:
         fresh = diff_new_creations(pending.pre_refusal_keys, creations)
-        confirmed = selected in record_keys(records) or any(r.kind == "plane" and r.ref == selected for r in lookup.open_refs)
+        confirmed = selected in record_keys(records)
         if scrubbed_reply.strip() and (fresh or confirmed):
             state.clear_pending_promise(session_key)
             record("followed-through", detail=backing_detail("new-work" if fresh else "writer-confirmed", *sizes))
@@ -197,7 +205,7 @@ def run_empty_promise_check(
     if not records:
         message += "\nNo work confirmed."
     for number, record in enumerate(records, 1):
-        summary = " ".join(record.split())
+        summary = " ".join(record.partition("\n")[0].split())
         if len(summary) > 240:
             summary = summary[:239] + "…"
         message += f"\n{summary}\nConfirmation command: agent-check confirm {action_id} {number}"

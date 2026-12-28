@@ -113,13 +113,11 @@ class _FakeEvidence:
         *,
         creations: Sequence[TurnCreation] = (),
         open_refs: Sequence[OpenReference] = (),
-        waiting_cards: Sequence[OpenReference] = (),
         had_error: bool = False,
         error_detail: str = "",
     ) -> None:
         self.creations = list(creations)
         self.open_refs = tuple(open_refs)
-        self.waiting_cards = tuple(waiting_cards)
         self.had_error = had_error
         self.error_detail = error_detail
         self.looked_up: List[Sequence[NamedReference]] = []
@@ -130,9 +128,6 @@ class _FakeEvidence:
     def lookup_open_references(self, refs: Sequence[NamedReference]) -> LookupResult:
         self.looked_up.append(list(refs))
         return LookupResult(open_refs=self.open_refs, had_error=self.had_error, error_detail=self.error_detail)
-
-    def list_waiting_cards(self) -> Sequence[OpenReference]:
-        return self.waiting_cards
 
 
 class PureEmptyPromiseTests(unittest.TestCase):
@@ -248,8 +243,8 @@ class PureEmptyPromiseTests(unittest.TestCase):
         self.assertEqual(out.outcome, "refused")
         self.assertIn("inverted pyramid", out.message)
         self.assertIn("design-principles.md", out.message)
-        self.assertIn("Never say it is only an intention", out.message)
-        self.assertIn("exact open board key", out.message)
+        self.assertIn("never say it is only an intention", out.message)
+        self.assertIn("matching open board key", out.message)
         self.assertEqual(log.actions[-1]["detail"], "no-backing (creations=0 refs=0 open=0 cards=0)")
         self.assertIsNotNone(state.get_pending_promise("sess-1"))
         self.assertEqual(len(log.refusals), 1)
@@ -263,11 +258,10 @@ class PureEmptyPromiseTests(unittest.TestCase):
         out_err = self._run_uc("From now on do X.", judge=_Flag(error=RuntimeError("boom")), evidence=_FakeEvidence(), state=state_err, log=log_err)
         self.assertEqual((out_err.exit_code, out_err.outcome), (0, "error-let-through"))
 
-    def test_uncited_waiting_card_is_not_sent_while_cited_card_and_retry_reply_are(self):
-        card = OpenReference("card", "111111112222", "Turn on the empty-promise check")
+    def test_generic_approval_mention_does_not_show_unrelated_cards(self):
         state, log = _MemoryState(), _MemoryLog()
         judge = _Flag(promise=True)
-        ev = _FakeEvidence(open_refs=[OpenReference("plane", "PROJ-102", "Unrelated item")], waiting_cards=[card])
+        ev = _FakeEvidence(open_refs=[OpenReference("plane", "PROJ-102", "Unrelated item")])
         out = self._run_uc("From now on empty promises get caught; see PROJ-102.", judge=judge, evidence=ev, state=state, log=log)
         self.assertEqual(out.exit_code, 2)
         self.assertEqual(log.actions[-1]["detail"], "writer-review (creations=0 refs=1 open=1 cards=0)")
@@ -278,7 +272,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
         out2 = self._run_uc(
             'A decision card is waiting on you.',
             judge=judge2,
-            evidence=_FakeEvidence(waiting_cards=[card]),
+            evidence=_FakeEvidence(),
             state=state,
             log=log,
             stop_hook_active=True,
@@ -334,7 +328,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
             dodge = self._run_uc(dodge_text, judge=_Flag(), evidence=ev, state=state, log=log, stop_hook_active=True)
             self.assertEqual(dodge.exit_code, 2)
             self.assertEqual(dodge.outcome, "dodged-retry")
-            self.assertIn("exact open board key", dodge.message)
+            self.assertIn("matching open board key", dodge.message)
             second = self._run_uc(dodge_text, judge=_Flag(), evidence=ev, state=state, log=log, stop_hook_active=True)
             self.assertEqual(second.exit_code, 0)
             self.assertEqual(second.outcome, "dodged-retry-exhausted")
@@ -463,7 +457,7 @@ print(json.dumps(prs[(repo, num)]))
         conn.commit()
         conn.close()
         receipt = self.root / "plane.jsonl"
-        receipt.write_text(json.dumps(dict(ts="2026-12-26T14:00:00Z", command="add", item="PROJ-999", outcome="added")))
+        receipt.write_text(json.dumps(dict(ts="2026-12-26T14:00:00Z", command="add", board="PROJ", item="PROJ-999", outcome="added")))
         self.env = {
             **os.environ,
             "PLANE_ITEM_LOG": str(receipt),
@@ -734,6 +728,38 @@ for line in sys.stdin:
             result = commit(other, "notify.py")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self._log_rows()[-1]["outcome"], "followed-through")
+
+    def test_appending_to_an_old_item_is_not_creation(self):
+        payload = {"session_id": "append", "completed_tools": [], "last_assistant_message": "From now on I will batch notifications."}
+        def check():
+            return self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra={"AGENT_CHECK_HARNESS": "pi"})
+        self.assertEqual(check().returncode, 2)
+        receipt = Path(self.env["PLANE_ITEM_LOG"])
+        receipt.write_text(json.dumps(dict(json.loads(receipt.read_text()), board="PROJ-999")))
+        payload.update(stop_hook_active=True, completed_tools=[
+            dict(name="bash", input={}, output="PROJ-999 added", startedAt="2026-12-26T13:00:00Z")])
+        self.assertEqual(check().returncode, 2)
+        self.assertIn("creations=0", self._log_rows()[-1]["detail"])
+
+    def test_private_choice_rechecks_unshown_board_and_pull_request_details(self):
+        for key, choice, script in [("PROJ-101", "PROJ-101", "plane-stub"), ("PROJ-101", "1", "plane-stub"),
+                                    ("owner/repo#2878", "1", "gh-stub")]:
+            with self.subTest(key=key, choice=choice):
+                def update(detail):
+                    data = dict(group="started", state="OPEN", title="Review", text=detail, body=detail,
+                                comments=[dict(text="Status" + chr(10) + detail)])
+                    self._write_script(script, f"#!/usr/bin/env python3\nprint({json.dumps(data)!r})\n")
+                payload = dict(session_id=key + choice, last_assistant_message=f"From now on, batch alerts. See {key}.")
+                update("Batch alerts")
+                first = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
+                self.assertNotIn("Batch alerts", first.stderr)
+                request = first.stderr.split("agent-check confirm ")[1].split()[0]
+                self.assertEqual(self._run_cli("confirm", request, choice).returncode, 0)
+                update("Cancelled")
+                payload["stop_hook_active"] = True
+                retry = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
+                self.assertEqual(retry.returncode, 2)
+                self.assertEqual(self._log_rows()[-1]["outcome"], "dodged-retry")
 
     def test_changed_board_comment_is_not_a_second_creation(self):
         payload = {"session_id": "changed", "last_assistant_message": "From now on I will batch notifications.",
@@ -1061,7 +1087,7 @@ for line in sys.stdin:
 
     def test_writer_resolves_restart_schedule_and_next_experiment_on_first_retry(self):
         for session, reply, choice in [
-            ("restart", "When capacity returns I restart the queued tests first, then tagging.", "one-job"),
+            ("restart", "When capacity returns I restart the queued tests first, then tagging.", "PROJ-101"),
             ("experiment", "The next experiment starts when there is room. Approval is pending.", "PROJ-105"),
             ("closed", "From now on I will batch alerts.", "PROJ-103"),
         ]:
@@ -1072,7 +1098,11 @@ for line in sys.stdin:
                 self.assertLess(len(first.stderr.encode()), 1024)
                 self.assertNotIn("Batch routine wakes", first.stderr)
                 request = first.stderr.split("agent-check confirm ")[1].split()[0]
-                self.assertEqual(self._run_cli("confirm", request, choice).returncode, 0)
+                self.assertIn("mentioning it in your reply is not enough", first.stderr)
+                self.assertNotEqual(self._run_cli("confirm", request, "one-job").returncode, 0)
+                self.assertEqual(self._run_cli("confirm", request, choice).returncode, 2 if session == "closed" else 0)
+                if session == "experiment":
+                    payload["last_assistant_message"] = " ".join(f"repo#{n}" for n in range(1, 17))
                 payload["stop_hook_active"] = True
                 result = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
                 self.assertEqual(result.returncode, 2 if session == "closed" else 0, result.stderr)

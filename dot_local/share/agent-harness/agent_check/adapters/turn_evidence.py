@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -295,6 +296,11 @@ def _events_from_antigravity_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEv
     return events, session_cwd
 
 
+def _versioned_summary(summary: str, content: object) -> str:
+    version = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+    return " ".join(summary.split()) + "\n" + version
+
+
 class LiveTurnEvidenceAdapter:
     def __init__(
         self,
@@ -388,7 +394,8 @@ class LiveTurnEvidenceAdapter:
             for line in reversed(_read_tail_lines(path)):
                 try:
                     row = json.loads(line)
-                    if row.get("item") == key and row.get("command") == "add" and row.get("outcome") == "added":
+                    if (row.get("item") == key and row.get("command") == "add" and row.get("outcome") == "added"
+                            and row.get("board") == key.rsplit("-", 1)[0]):
                         return datetime.fromisoformat(row["ts"]).timestamp() >= since
                 except (KeyError, ValueError, TypeError, AttributeError):
                     continue
@@ -680,13 +687,15 @@ class LiveTurnEvidenceAdapter:
         comments = [c for c in data.get("comments") or () if isinstance(c, dict) and isinstance(c.get("text"), str)]
         status = next((line.strip() for c in reversed(comments) for line in c["text"].splitlines()
                        if line.strip() and not line.startswith("Given to:")), "")
-        return OpenReference("plane", key, f"{title} — {status}" if status else title), None
+        summary = f"{title} — {status}" if status else title
+        content = [title, data.get("text"), data.get("description"), data.get("state"), data.get("group"), comments]
+        return OpenReference("plane", key, _versioned_summary(summary, content)), None
 
     def _run_gh_pr(self, num: str, repo_part: Optional[str], ref: str, timeout: float, is_bare: bool) -> Tuple[Optional[OpenReference], Optional[str]]:
         cmd = [self.gh_bin, "pr", "view", num]
         if repo_part:
             cmd.extend(["-R", repo_part])
-        cmd.extend(["--json", "state,title"])
+        cmd.extend(["--json", "state,title,body"])
         run_cwd = self._session_cwd if (not repo_part and self._session_cwd and Path(self._session_cwd).is_dir()) else None
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=run_cwd)
@@ -706,7 +715,7 @@ class LiveTurnEvidenceAdapter:
         if not isinstance(data, dict) or str(data.get("state") or "").upper() != "OPEN":
             return None, None
         title = str(data.get("title") or "").strip()
-        return (OpenReference("pr", ref, title), None) if title else (None, None)
+        return (OpenReference("pr", ref, _versioned_summary(title, data)), None) if title else (None, None)
 
     def _lookup_pr(self, ref: str, timeout: float, candidate_repos: Sequence[str] = ()) -> Tuple[Optional[OpenReference], Optional[str]]:
         is_bare = ref.startswith("#")
