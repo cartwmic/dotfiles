@@ -111,6 +111,15 @@ jobs:
           node --version
           SHX_EXPECT_NATIVE=1 python3 -IB tests/shx/test_waiting.py -v
 
+      - name: Compare the packaged exporter on synthetic sessions
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          tar xzf "$RUNNER_TEMP"/dist/qmd-export-*.tar.gz -C "$scratch"
+          export HOME="$scratch" QMD_EXPORT_BIN="$scratch/qmd-export" COLUMNS=80
+          python3 -IB tests/blood/export_cases.py -v
+
       - name: Upload platform artifacts
         uses: actions/upload-artifact@v4
         with:
