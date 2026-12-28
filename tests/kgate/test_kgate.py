@@ -1833,11 +1833,13 @@ class Black(unittest.TestCase):
             done = self.kgate(*command, env={**nodes, "FAKE_LARGE": node})
             self.assertNotEqual(done.returncode, 0, done.stdout)
             self.assertIn("no large worker", done.stdout)
+        self.profile(cpu=1, extra='cpu_limit = 4\nfiles_in_memory = "16Gi"')
         for flags in ((), ("--cpu", "4"), ("--profile", "kgate.toml"), ("--node", "pin")):
             done = self.kgate(*flags, *command, env={**nodes, "FAKE_LARGE": "wide"})
             self.assertEqual(done.returncode, 0, done.stdout)
             spec = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]
             job = spec["containers"][0]
+            self.assertEqual(self.records()[-1]["files_in_memory"], "16Gi")
             if flags:
                 self.assertEqual(job["resources"]["limits"]["cpu"], "4")
                 continue
