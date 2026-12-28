@@ -498,7 +498,7 @@ Two ways, both Michael's call:
 ## The session corpus: `qmd-export`
 
 QMD indexes markdown files, so the Pi, Claude Code, Codex, Cursor and Antigravity sessions and the session-recap records are exported to markdown first (`qmd-refresh` does
-this as the first step of its job; `qmd-export` also runs alone). On personal desktops the launcher uses the verified Blood binary when its source stamp matches. Otherwise it uses the Python 3.9+ fallback in `scripts/qmd-export`. The work profile and containers keep the Python command. Both implementations run offline.
+this as the first step of its job; `qmd-export` also runs alone). On personal desktops the launcher uses the verified Blood binary when its source stamp matches. Otherwise it uses the Python 3.9+ fallback in `scripts/qmd-export`. The work profile and containers keep the Python command. The personal requests collection reads board status through the board client.
 
 | Reads | Writes |
 |---|---|
@@ -569,6 +569,7 @@ sessions and recaps; nothing is copied between machines).
   the T3 facts it was rendered with (the thread's title, project, parent, last update and user messages), so a T3 change re-renders
   that session without touching its source; the T3 db is read once per run, not once per file.
   Measured here: first run 48 s, 203 MB RSS, 8,359 sessions and 8,777 recaps -> 135 MB; second run 2.3 s.
+- Keep personal notes outside the generated collection folders. Each export removes unneeded Markdown files there, including files added by hand.
 - **One year:** sources last modified more than `--days` (default 365) days ago are not exported and their outputs are deleted,
   as are outputs whose source is gone. This bounds the index (the default was 90 days until 2026-10-27). It is by modification time, so a session you resume comes back.
 - **Safe to run:** one exporter at a time (a lock in the output directory; a second one exits 3, so `qmd-refresh` fails clearly if a
