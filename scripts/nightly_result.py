@@ -1,0 +1,65 @@
+"""Record unittest outcomes before the pool can discard a worker's output."""
+import json
+import os
+import re
+import subprocess
+import sys
+import traceback
+import unittest
+
+
+def recording(base):
+    path = os.environ.pop("CI_NIGHTLY_EVENTS", None)
+    if not path:
+        return base
+
+    class Result(base):
+        def record(self, test, step):
+            with open(path, "a", encoding="utf8") as stream:
+                stream.write(json.dumps([os.getpid(), test.id(), step]) + "\n")
+
+        def startTest(self, test):
+            self.record(test, "running " + test.id().split(".")[-1])
+            super().startTest(test)
+
+        def stopTest(self, test):
+            self.record(test, None)
+            super().stopTest(test)
+
+        def failed(self, test, err):
+            if isinstance(err[1], subprocess.TimeoutExpired):
+                cmd = err[1].cmd
+                if isinstance(cmd, str) and re.fullmatch(r"land: [\w .:/-]{1,150}", cmd):
+                    self.record(test, cmd)
+                    return
+                if isinstance(cmd, (tuple, list)) and cmd and isinstance(cmd[0], str):
+                    self.record(test, "waiting for " + os.path.basename(cmd[0]))
+                    return
+            frames = traceback.extract_tb(err[2])
+            frame = next((f for f in reversed(frames) if "/unittest/" not in f.filename), None)
+            self.record(test, f"{frame.name} ({os.path.basename(frame.filename)}:{frame.lineno})" if frame else err[0].__name__)
+
+        def addError(self, test, err):
+            self.failed(test, err)
+            super().addError(test, err)
+
+        def addFailure(self, test, err):
+            self.failed(test, err)
+            super().addFailure(test, err)
+
+        def addSubTest(self, test, subtest, err):
+            if err:
+                self.failed(test, err)
+            super().addSubTest(test, subtest, err)
+
+        def addUnexpectedSuccess(self, test):
+            self.record(test, "unexpected success")
+            super().addUnexpectedSuccess(test)
+
+    return Result
+
+
+if __name__ == "__main__":
+    sys.path[0] = os.getcwd()
+    unittest.TextTestRunner.resultclass = recording(unittest.TextTestResult)
+    unittest.main(module=None)

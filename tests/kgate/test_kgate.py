@@ -7736,20 +7736,46 @@ esac
             root = Path(tmp)
             (root / "test_wait.py").write_text(
                 "import signal, unittest\nclass T(unittest.TestCase):\n"
-                "    def test_a(self): pass\n    def test_b(self): signal.pause()\n")
-            folder = root / "ci-linux-logs.test"
-            folder.mkdir()
-            (folder / "kgate-timing.case.log").write_text("test_timer (timing.T.test_timer) ... ")
-            (root / "ci-nightly-stage-one").write_text("tests/pi-trim/runtime.test.mjs")
+                "    def test_a(self): pass\n    def test_b(self): signal.pause()\n"
+                "    def test_failure(self): self.fail('lost')\n")
+            (root / "timing.py").write_text(
+                "import signal, unittest\nclass T(unittest.TestCase):\n    def test_timer(self): signal.pause()\n")
             runner = ROOT / "scripts/ci-par.py"
-            launch = ("import runpy, sys; runpy.run_path(sys.argv[1])['run']("
-                      "[sys.executable, '-m', 'unittest', '-v', 'test_wait'], '.')")
+            launch = """import pathlib, runpy, subprocess, sys
+held = pathlib.Path(sys.argv[1]).with_name("nightly_result.py")
+subprocess.Popen([sys.executable, held, "-v", "timing.T.test_timer"], stderr=subprocess.DEVNULL)
+run = runpy.run_path(sys.argv[1])['run']
+for case in ('test_failure', 'test_a', 'test_b'):
+    run([sys.executable, '-m', 'unittest', '-v', 'test_wait.T.' + case], '.')
+"""
             lines = []
             env = dict(os.environ, TMPDIR=tmp, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 20))
             rc = K.nightly_command([sys.executable, "-c", launch, str(runner)], tmp, env, {}, lines.append)
             self.assertEqual(rc, 124)
-            self.assertEqual(set(lines), {"nightly pending: timing.T.test_timer\n", "nightly pending: test_wait.T.test_b\n",
-                                         "nightly pending: tests/pi-trim/runtime.test.mjs\n", "nightly deadline reached\n"})
+            self.assertIn("nightly deadline reached\n", lines)
+            records = [json.loads(line.removeprefix("nightly case: ")) for line in lines if line.startswith("nightly case: ")]
+            self.assertEqual(sorted(records), [["test_wait.T.test_b", "running test_b"],
+                                               ["test_wait.T.test_failure", "test_failure (test_wait.py:5)"],
+                                               ["timing.T.test_timer", "running test_timer"]])
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("node"), "Linux Node runner")
+    def test_nightly_keeps_the_failed_callback_and_the_blocked_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cases.test.mjs").write_text(
+                'import { test } from "node:test";\n'
+                'test("first failure", () => { throw Error("expected"); });\n'
+                'test("finished", () => {});\n'
+                'import { channel } from "node:diagnostics_channel";\n'
+                'test("still waiting", t => { channel("ci.test.step").publish({ t, name: "load the profile" });\n'
+                'return new Promise(() => setInterval(() => {}, 1000)); });\n')
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 20))
+            lines = []
+            cmd = ["node", "--import", str(ROOT / "scripts/nightly-node.mjs"), "--test", "cases.test.mjs"]
+            self.assertEqual(K.nightly_command(cmd, tmp, env, {"stdout": subprocess.DEVNULL}, lines.append), 124)
+            records = dict(json.loads(line.removeprefix("nightly case: ")) for line in lines if line.startswith("nightly case: "))
+            self.assertEqual(set(records), {"Node first failure", "Node still waiting"})
+            self.assertEqual(records["Node still waiting"], "running load the profile")
 
     def room(self, fan="20", backup="inactive", pods=(), pid=None, schedules=b"failover-check "):
         cluster = mock.Mock()

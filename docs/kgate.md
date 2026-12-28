@@ -730,8 +730,10 @@ Read `journalctl --user -u nightly-full-check.service` for starts and skips.
 Private logs in `~/.local/state/nightly-full-check/` are kept for about two
 weeks. Failures add a board entry per test and later occurrences add comments.
 If no test name reached the log, the entry identifies the suite or the Linux
-check. At the deadline the worker stops the test group before reading unfinished
-Python cases. For the JavaScript runners it records the active command group.
+check. Python, Node and Bun workers record individual tests as they run. At
+the deadline the worker stops the group and reads those records, including
+failures that never reached the console. A test interrupted before it reports
+another step shows the callback it entered last.
 No agent starts. If the board is unavailable, the service fails and the log
 remains available for replay with `plane-item nightly AGENT --log FILE --revision COMMIT`.
 

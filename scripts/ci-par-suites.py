@@ -32,6 +32,14 @@ import time
 import unittest   # with unittest.main and the loader and runner: what `-m unittest` imports before it runs, paid here once
 
 
+def result_type(base):
+    if not os.environ.get("CI_NIGHTLY_EVENTS"):
+        return base
+    import runpy
+    recording = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nightly_result.py"))["recording"]
+    return recording(base)
+
+
 def _preimport_stdlib():
     """Pre-import common stdlib modules before forking on multi-suite CI runs, skipped for tiny test runs."""
     import argparse  # noqa: F401
@@ -169,7 +177,7 @@ def run_listed(spec, out_path):
             super().addUnexpectedSuccess(test)
             self._record(test, "unexpected-success")
 
-    result = unittest.TextTestRunner(verbosity=2, resultclass=EventResult).run(unittest.TestLoader().loadTestsFromNames(names))
+    result = unittest.TextTestRunner(verbosity=2, resultclass=result_type(EventResult)).run(unittest.TestLoader().loadTestsFromNames(names))
     events.close()
     return 0 if result.wasSuccessful() else 1
 
@@ -209,7 +217,7 @@ def run_suite(spec, out_path, resultclass=None):
                             f.writelines(tid + "\n" for tid in test_ids(test))
                         return super().run(test)
 
-                Runner.resultclass = resultclass or Runner.resultclass
+                Runner.resultclass = result_type(resultclass or Runner.resultclass)
                 unittest.main(module=None, argv=sys.argv, testRunner=Runner)  # preserve unittest exit 5 for empty discovery
     except SystemExit as e:   # unittest's own exit: its code, as the new process would exit
         rc = e.code if isinstance(e.code, int) else 1

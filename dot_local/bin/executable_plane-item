@@ -970,18 +970,22 @@ def nightly_failures(lines):
     suite = "Linux check"
     current = None
     for line in lines:
-        snapshot = re.fullmatch(r"nightly pending: ([\w./-]+)", line.strip())
-        if snapshot:
-            pending[snapshot[1]] = "interrupted at the overnight deadline"
+        if line.startswith("nightly case: "):
+            try:
+                name, step = json.loads(line.split(": ", 1)[1])
+                if isinstance(name, str) and isinstance(step, str):
+                    pending[name] = step
+            except (ValueError, TypeError):
+                pass
+            continue
         if line.startswith("FAIL ") and len(line.split()) > 1:
             suite = line.split()[1].rstrip(":")
             current = None
             suites[suite] = "suite failed"
-        last = re.search(r"last started: ([\w.]+)", line)
         case = re.match(r"(?:FAIL|ERROR|UNEXPECTED SUCCESS): (\w+) \(([\w.]+)\)", line.strip())
-        if last or case:
-            current = last[1] if last else case[2]
-            failures[current] = "last test started" if last else "test assertion or exception"
+        if case:
+            current = case[2]
+            failures[current] = "test assertion or exception"
             suites.pop(suite, None)
         if current:
             frame = re.search(r'File "[^"]*/([\w.-]+\.py)", line (\d+), in (\w+)', line)
@@ -991,7 +995,11 @@ def nightly_failures(lines):
             step = re.search(r"Command '([\w .:/-]{1,160})' timed out", line)
             if step:
                 failures[current] = step[1]
-    return {**suites, **pending, **failures} or {suite: "no further test output recorded"}
+    if any(name.startswith(("Node ", "Bun ")) for name in pending):
+        suites.pop("node-and-bun-tests", None)
+    if any(name.startswith("Terminal ") for name in pending):
+        suites.pop("pi-terminal", None)
+    return {**suites, **failures, **pending} or {suite: "no further test output recorded"}
 
 
 def report_nightly(plane, project, log, revision):

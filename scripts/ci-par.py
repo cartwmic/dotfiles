@@ -316,13 +316,8 @@ def run(cmd, cwd):
     leaves a background process behind holds the pass open with no CPU in use. When the pipe outlives the job by over 2 s, name the
     holders in HELD, so the stall is visible instead of silent."""
     start = time.monotonic()
-    if os.environ.get("CI_NIGHTLY_DEADLINE") and cmd[1:3] == ["-m", "unittest"]:
-        # Leave the live shard log alongside the forked workers until the
-        # child exits. The overnight deadline may interrupt a blocked read.
-        with tempfile.NamedTemporaryFile(prefix="ci-nightly-shard-") as log:
-            rc = subprocess.call(cmd, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
-            log.seek(0)
-            return rc, log.read().decode(errors="replace"), time.monotonic() - start
+    if os.environ.get("CI_NIGHTLY_EVENTS") and cmd[1:3] == ["-m", "unittest"]:
+        cmd = [cmd[0], os.path.join(os.path.dirname(os.path.abspath(__file__)), "nightly_result.py"), *cmd[3:]]
     p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     inode = os.fstat(p.stdout.fileno()).st_ino
     chunks = []

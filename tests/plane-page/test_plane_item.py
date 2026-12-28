@@ -205,9 +205,9 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_nightly_timeout_without_a_summary_names_the_unfinished_test(self):
         parse = runpy.run_path(str(SCRIPT))["nightly_failures"]
-        lines = ["nightly pending: test_a.T.test_busy\n", "kgate: interrupted (SIGTERM)\n"]
+        lines = ['nightly case: ["test_a.T.test_busy", "running test_busy"]\n', "kgate: interrupted (SIGTERM)\n"]
         self.assertEqual(list(parse(lines)), ["test_a.T.test_busy"])
-        self.assertEqual(list(parse(lines + ["FAIL tests/b (exit 1, 4s)", "FAIL: test_bad (test_b.T.test_bad)"])),
+        self.assertCountEqual(list(parse(lines + ["FAIL tests/b (exit 1, 4s)", "FAIL: test_bad (test_b.T.test_bad)"])),
                          ["test_a.T.test_busy", "test_b.T.test_bad"])
 
     def test_nightly_failure_repeats_on_the_same_item(self):
