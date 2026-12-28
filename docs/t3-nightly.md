@@ -49,3 +49,11 @@ The off file and the log are the same as here. What the job prints is in `~/Libr
 - `~/.local/state/agent-ops/t3-nightly.jsonl`: one line per machine and night (`run` is the same for one night): `done`, `skipped`, `left out` or `failed` with the reason, the versions before and after, the minutes away, the launcher's new version and how long its restart took when it was renewed, and each program (`done`, `left` for the next night, or `failed`).
 - `journalctl --user -u t3-nightly`. When this computer's own T3 is down, the message waits in `~/.local/state/agent-ops/t3-nightly.unsent`, and the journal says once why it was not sent. The job tries every minute until T3 takes it, for 23 hours at most, and then counts as failed. What is still in the file is tried again when the next night begins and after it. A waiting message never holds up an update. Each one names its night.
 - `~/.local/state/agent-ops/t3-nightly.lock` is held during a run. A job that touches the same machines takes the same lock. The nightly job waits a few minutes for it, then leaves the night out.
+
+## Blood releases
+
+On personal Linux the same approved run checks stable compiler releases against the checkout’s compiler pins.
+For each newer version it looks for a board item titled “Check and integrate Blood vX.Y.Z” in any state.
+It opens missing items using the original request whose title starts with “Our Blood is current:”.
+Keep these titles intact for repeat checks. It never installs a compiler or starts a model.
+The nightly log records new items and failures. A failed lookup leaves the usual updates running and retries the next night.

@@ -285,6 +285,47 @@ def borrow(script, name):
     return getattr(importlib.import_module(path.stem), name)
 
 
+def blood_releases(pins):
+    """Open upgrade work only. The normal reviewed release still supplies every binary."""
+    def checked(*args):
+        result = run(*args)
+        if result.returncode:
+            raise Failed(f"{args[0]} {args[1]} failed ({result.returncode})")
+        return result.stdout.strip()
+
+    versions = {parts[1] for line in pins.read_text().splitlines()
+                if (parts := line.split()) and parts[0] == "blood"}
+    if len(versions) != 1 or not re.fullmatch(r"v\d+\.\d+\.\d+", pinned := versions.pop()):
+        raise Failed("missing or inconsistent Blood compiler pins")
+    tags = checked("gh", "api", "--paginate", "repos/anomalyco/blood/releases?per_page=100",
+                   "--jq", ".[] | select(.draft == false and .prerelease == false) | .tag_name")
+    stable = {tag for tag in tags.splitlines() if re.fullmatch(r"v\d+\.\d+\.\d+", tag)}
+    if not stable:
+        raise Failed("no stable Blood releases found")
+    newer = sorted((tag for tag in stable if number(tag) > number(pinned)), key=number)
+    if not newer:
+        return []
+    rows = json.loads(checked("plane-item", "list", "AGENT", "--json"))
+    jobs = []
+    for tag in newer:
+        title = f"Check and integrate Blood {tag}"
+        if any(row["title"] == title for row in rows):
+            continue
+        # Reuse the original request without publishing a private message link in this repository.
+        parents = [row["key"] for row in rows if row["title"].startswith("Our Blood is current:")]
+        if len(parents) != 1:
+            raise Failed("cannot identify the original Blood upgrade request")
+        request = json.loads(checked("plane-item", "show", parents[0], "--no-comments"))
+        source = request["messages"][0]
+        jobs.append(checked("plane-item", "add", "AGENT", "--title", title,
+                            "--said", "t3:{thread_id}/{message_id}".format(**source),
+                            "--finished-when", f"Review https://github.com/anomalyco/blood/releases/tag/{tag} and intervening changes, "
+                            "check for compiler faults, migrate and rebuild the commands and game experiment, rerun the same tests, "
+                            "compare alternating timings, size and coverage, and verify the personal installs after review.",
+                            "--who", "Blood lead"))
+    return jobs
+
+
 def number(version):
     return [int(n) for n in re.findall(r"\d+", version)]
 
@@ -533,7 +574,18 @@ def main(argv, world=None):
                 if not left:
                     return log(entry(world, "all", result="skipped", why="another job holds t3-nightly.lock"))
                 world.sleep(60)
+        release_error = None
+        if not argv:
+            try:
+                jobs = blood_releases(HOME / ".local/share/chezmoi/scripts/ci-tool-pins.txt")
+                for job in jobs:
+                    log(entry(world, "blood", result="opened", item=job))
+            except Exception as error:
+                release_error = f"Blood release check failed ({error}). It will retry next night."
+                log(entry(world, "blood", result="failed", why=release_error))
         told = night(world, world.machines(config))
+        if release_error:
+            told = "\n".join(filter(None, [told, release_error]))
         if told:
             with open(LOGS / "t3-nightly.unsent", "a") as unsent:   # behind what still waits there
                 unsent.write(told + "\n\n")

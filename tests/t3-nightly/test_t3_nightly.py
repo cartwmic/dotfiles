@@ -73,6 +73,42 @@ class Case(unittest.TestCase):
         os.environ.update(HOME=str(self.home), PATH="%s:%s" % (self.home / "bin", before["PATH"]))
 
 
+class BloodReleases(Case):
+    def test_release_jobs_follow_stable_versions_once(self):
+        pins = self.home / "pins"
+        pins.write_text("blood v0.0.9 linux-amd64\nblood v0.0.9 darwin-arm64\n")
+        rows = [{"title": "Our Blood is current: original request", "key": "AGENT-1"}]
+        calls = []
+
+        def run(*args):
+            calls.append(args)
+            if args[0] == "gh":
+                out = "v0.0.11\nv0.0.10\nv0.0.10\nv0.0.9\nv0.0.8\nv0.0.12-rc1\nother"
+            elif args[1] == "list":
+                out = json.dumps(rows)
+            elif args[1] == "show":
+                self.assertEqual(args[2], "AGENT-1")
+                out = json.dumps({"messages": [{"thread_id": "thread", "message_id": "request"}]})
+            else:
+                self.assertEqual(args[1], "add")
+                self.assertIn("t3:thread/request", args)
+                rows.append({"title": args[args.index("--title") + 1]})
+                out = f"AGENT-{len(rows)} added"
+            return subprocess.CompletedProcess(args, 0, out)
+
+        self.job.run = run
+        self.assertEqual(self.job.blood_releases(pins), ["AGENT-2 added", "AGENT-3 added"])
+        self.assertEqual([row["title"] for row in rows[1:]], ["Check and integrate Blood v0.0.10", "Check and integrate Blood v0.0.11"])
+        self.assertEqual(self.job.blood_releases(pins), [])
+        pins.write_text("blood v0.0.11 linux-amd64\n")
+        calls.clear()
+        self.assertEqual(self.job.blood_releases(pins), [])
+        self.assertEqual([cmd[0] for cmd in calls], ["gh"])
+        self.job.run = lambda *args: subprocess.CompletedProcess(args, 1, "")
+        with self.assertRaises(self.job.Failed):
+            self.job.blood_releases(pins)
+
+
 class Nights(Case):
     """`after` says what an update does on a machine: good, never comes back, goes back, refused, or what T3 says when it refuses."""
 
@@ -126,9 +162,19 @@ class Nights(Case):
                     record["status"] = "rolled-back" if how == "goes back" else "committed"
                     case.versions[name] = OLD if how == "goes back" else NEW
                 return {"answers": None if record["status"] == "pending" else case.versions[name], "launcher": under, **record}
-        self.job.main([], World())
+        from unittest.mock import patch
+        with patch.object(self.job, "blood_releases", return_value=[], side_effect=getattr(self, "release_check", None)):
+            self.job.main([], World())
         log = self.home / ".local/state/agent-ops/t3-nightly.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def test_release_lookup_failure_leaves_updates_running(self):
+        self.release_check = self.job.Failed("no response")
+        lines = self.night()
+        self.assertEqual(lines[0]["machine"], "blood")
+        self.assertEqual(lines[0]["result"], "failed")
+        self.assertEqual(self.asked, [(name, NEW) for name in ALL])
+        self.assertIn("Blood release check failed", str(self.told))
 
     def test_a_new_build_reaches_every_machine_in_order_the_same_night(self):
         lines = self.night()
