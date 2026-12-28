@@ -1290,7 +1290,7 @@ class RequestTest(unittest.TestCase):
         for profile in ("axon-work-computer", "personal"):
             index = renderer.render_template(REPO / "dot_config/qmd/index.yml.tmpl", profile, self.home)
             (config / "index.yml").write_text(index)
-            subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, check=True)
+            subprocess.run(COMMAND, env=env, capture_output=True, check=True)
             if profile == "axon-work-computer":
                 self.assertFalse(folder.exists())
                 self.assertFalse(fixture.state["requests"])
@@ -1309,11 +1309,11 @@ class RequestTest(unittest.TestCase):
             self.assertEqual(hits[0]["file"], "qmd://requests/one.md")
             self.assertIn(body.strip(), re.sub(r"(?m)^\d+: ", "", command("get", hits[0]["file"])))
             self.assertEqual(json.loads(command("search", "orion handbook", "--json")), [])
-        stale = subprocess.run([sys.executable, str(SCRIPT)], env=dict(env, QMD_EXPORT_T3_DB=str(self.home / "gone")),
+        stale = subprocess.run(COMMAND, env=dict(env, QMD_EXPORT_T3_DB=str(self.home / "gone")),
                                capture_output=True, text=True, check=True)
         self.assertIn("stale", stale.stderr)
         self.assertEqual((folder / "one.md").read_text(), body)
-        subprocess.run([sys.executable, str(SCRIPT), "--days", "1"], env=env, capture_output=True, check=True)
+        subprocess.run([*COMMAND, "--days", "1"], env=env, capture_output=True, check=True)
         self.assertFalse((folder / "one.md").exists())
 
     def test_matched_answer_board_and_pruning(self):

@@ -2,7 +2,9 @@ import json
 import os
 import shutil
 import sqlite3
+import statistics
 import subprocess
+import time
 import sys
 import unittest
 from pathlib import Path
@@ -24,8 +26,8 @@ class ExportParity(unittest.TestCase):
         f = self.f
         command = [self.binary] if binary else [sys.executable, self.python]
         env = dict(os.environ, HOME=str(f.root), QMD_CONFIG_DIR=str(f.qmd_cfg),
-                   QMD_EXPORT_T3_DB=str(f.t3db), COLUMNS="80")
-        return subprocess.run([*command, "--out", f.out, *args], env=env, text=True,
+                   XDG_STATE_HOME=str(f.root / "state"), QMD_EXPORT_T3_DB=str(f.t3db), COLUMNS="80")
+        return subprocess.run([*command, "--out", f.out, *args], env=env,
                               capture_output=True, timeout=30)
 
     @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
@@ -50,13 +52,23 @@ class ExportParity(unittest.TestCase):
             wrapper.write_text(rendered)
             wrapper.chmod(0o755)
             expected = self.call(False, "--help")
+            native = self.f.root / ".local/share/blood/bin/.native"
+            native.mkdir(parents=True)
+            (native / "qmd-export").symlink_to(self.binary)
+            (native.parent.parent / "expected.txt").write_text("current qmd-export\n")
             for installed in (False, True):
+                (native / ".qmd-export.stamp").write_text("current\n" if installed else "old\n")
                 env = dict(os.environ, HOME=str(self.f.root), COLUMNS="80",
                            BLOOD_EXEC=str(repo / "dot_local/bin/executable_blood-exec"),
-                           BLOOD_INSTALL_BIN=str(self.binary.parent if installed else self.f.root / "absent"),
+                           BLOOD_INSTALL_NATIVE=str(native), XDG_STATE_HOME=str(self.f.root / "state"),
                            CHEZMOI_SOURCE_DIR=str(self.f.root / "absent" if installed else repo))
-                result = subprocess.run([wrapper, "--help"], env=env, text=True, capture_output=True, timeout=30)
+                result = subprocess.run([wrapper, "--help"], env=env, capture_output=True, timeout=30)
                 self.assertEqual((result.returncode, result.stdout), (0, expected.stdout), result.stderr)
+                record = self.f.root / "state/qmd-export/log.jsonl"
+                self.assertEqual(record.exists(), installed)
+                if installed:
+                    row = json.loads(record.read_text())
+                    self.assertEqual((row["engine"], row["operation"], row["exit"]), ("native", "help", 0))
 
     def test_read_only_wal_and_large_message_across_batches(self):
         f = self.f
@@ -90,6 +102,77 @@ class ExportParity(unittest.TestCase):
             else:
                 reference = results
                 f.out.rename(f.root / "reference")
+
+    def test_replace_and_prune_preserve_unrelated_files(self):
+        f = self.f
+        source = f.sess("first")
+        args = ["--sessions-root", f.sessions]
+        results = []
+        for binary in (False, True):
+            f.sess("first")
+            self.assertEqual(self.call(binary, *args).returncode, 0)
+            dest = f.out / "sessions/2026-10-20/first.md"
+            other = f.out / "notes.md"
+            other.write_bytes(b"mine")
+            note = dest.with_suffix(".txt")
+            note.write_bytes(b"also mine")
+            dest.unlink()
+            dest.symlink_to(other)
+            os.utime(other, (1, 1))
+            replaced = self.call(binary, *args)
+            self.assertFalse(dest.is_symlink())
+            self.assertIn(b"hello world", dest.read_bytes())
+            source.unlink()
+            removed = self.call(binary, *args)
+            self.assertFalse(dest.exists())
+            self.assertEqual((other.read_bytes(), note.read_bytes()), (b"mine", b"also mine"))
+            self.assertEqual((replaced.returncode, removed.returncode), (0, 0))
+            self.assertIn(b"1 pruned", removed.stdout)
+            results.append((replaced.stdout, removed.stdout, self.snapshot()))
+            f.out.rename(f.root / f"done-{binary}")
+        self.assertEqual(*results)
+
+    def test_failed_replacement_cleans_up_and_logs_failure(self):
+        f = self.f
+        f.sess("first")
+        args = ["--sessions-root", f.sessions]
+        self.assertEqual(self.call(True, *args).returncode, 0)
+        dest = f.out / "sessions/2026-10-20/first.md"
+        dest.unlink()
+        dest.mkdir()
+        (dest / "kept").write_bytes(b"mine")
+        os.utime(dest, (1, 1))
+        failed = self.call(True, *args)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertEqual((dest / "kept").read_bytes(), b"mine")
+        self.assertEqual(list(dest.parent.iterdir()), [dest])
+        log = f.root / "state/qmd-export/log.jsonl"
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([(r["engine"], r["exit"]) for r in rows], [("native", 0), ("native", 1)])
+        self.assertEqual(rows[-1]["outcome"], "failed")
+        self.assertNotEqual(rows[0]["action_id"], rows[1]["action_id"])
+
+    def test_alternating_isolated_exports(self):
+        f = self.f
+        for n in range(100):
+            f.sess(str(n), msgs=(("user", "synthetic " * 100), ("assistant", "answer " * 100)))
+        timings = {False: [], True: []}
+        for pair in range(6):
+            for binary in ([True, False] if pair % 2 else [False, True]):
+                start = time.perf_counter()
+                result = self.call(binary, "--sessions-root", f.sessions)
+                timings[binary].append(round((time.perf_counter() - start) * 1000, 2))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(f.files()), 100)
+                actual = (result.stdout, result.stderr, self.snapshot())
+                if not pair and not binary:
+                    expected = actual
+                self.assertEqual(expected, actual)
+                f.out.rename(f.root / f"sample-{pair}-{binary}")
+        for binary, times in timings.items():
+            path = self.binary if binary else self.python
+            print(path.name, "native" if binary else "python", path.stat().st_size, "bytes",
+                  "ms", times, "median", statistics.median(times), "range", min(times), max(times))
 
     def test_options(self):
         for args, code in [(("--help",), 0), (("-h",), 0), (("--days", "0"), 2),
@@ -140,7 +223,7 @@ class ExportParity(unittest.TestCase):
         for binary in (True, False):
             result = self.call(binary, *args)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("claude-sessions: 0 written, 1 unchanged", result.stdout)
+            self.assertIn(b"claude-sessions: 0 written, 1 unchanged", result.stdout)
             self.assertEqual(before, self.snapshot())
         baseline = f.root / "baseline"
         f.out.rename(baseline)
@@ -149,7 +232,7 @@ class ExportParity(unittest.TestCase):
             shutil.copytree(baseline, f.out)
             result = self.call(binary, *args)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("claude-sessions: 1 written", result.stdout)
+            self.assertIn(b"claude-sessions: 1 written", result.stdout)
             current = self.snapshot()
             body = current["claude-sessions/2026-10-20/cc1.md"]
             self.assertIn(b"## ownerturn ", body)
@@ -202,7 +285,7 @@ class ExportParity(unittest.TestCase):
             repeat = self.call(False, *args)
             again = self.call(True, *args)
             self.assertEqual((again.returncode, again.stdout, again.stderr), (0, repeat.stdout, repeat.stderr))
-            self.assertNotIn("1 written", again.stdout)
+            self.assertNotIn(b"1 written", again.stdout)
             f.out.rename(f.root / f"candidate-{database}")
 
 

@@ -55,17 +55,12 @@ priv fn prune(dir: str, wanted: Map<str, str>, dry: bool) -> u64 needs { std.sys
 
 priv fn write_atomic(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(parent(path))?
-    let (pid, nonce) = std.sys.Fs.temp_seed(path)
-    let tmp = "${path}.tmp-${pid}-${nonce}"
-    let fd = std.sys.Fs.open(tmp, .CreateNew)?
-    try { std.sys.Fs.write_all(fd, body)? } catch {
-        std.sys.IoError { kind, path: failed } => {
-            std.sys.Fs.close_quiet(move fd)
-            fail std.sys.IoError { kind, path: failed }
-        }
-    }
-    std.sys.Fs.close(move fd)?
-    std.sys.Fs.rename(tmp, path)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(body).view_of())?
+}
+
+priv fn linked(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return false
+    st.kind == std.sys.FileKind.Symlink
 }
 
 priv fn read_session(path: str, kind: str, header: bool, ns: i64) -> Session needs { std.sys.Fs } fails { std.sys.IoError } {

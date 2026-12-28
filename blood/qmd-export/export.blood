@@ -45,7 +45,7 @@ priv fn keep(mut b: Book, dest: str, src: str, sig: str) {
 priv fn reusable(old: [str], name: str, sig: str, mtime: i64, signatures: Map<str, str>) -> bool needs { std.sys.Fs } {
     if old.is_empty() { return false }
     for dest in old {
-        if !named_output(dest, name) || (signatures.get(dest) ?? "") != sig { return false }
+        if linked(dest) || !named_output(dest, name) || (signatures.get(dest) ?? "") != sig { return false }
         let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dest)) ?? return false
         if st.modified.ns < mtime { return false }
     }
@@ -99,6 +99,7 @@ priv fn convert(src: str, c: Collection, cfg: Config, index: Map<str, Thread>, m
     for page in pages {
         if !safe_component(name) || !safe_component(page.day) { fail std.Malformed { at: 0 } }
         let dest = "${cfg.out}/${kind}/${page.day}/${name}${page.suffix}.md"
+        if linked(parent(dest)) { fail std.Malformed { at: 0 } }
         if !cfg.dry { write_atomic(dest, page.body)? }
         batch.push(move dest)
     }
@@ -132,6 +133,7 @@ priv fn load_kind(state: Map<str, str>, section: str, kind: str) -> Map<str, str
 priv fn export_kind(c: Collection, cfg: Config, index: Map<str, Thread>, mut state: Map<str, str>) -> Counts needs { std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } fails { std.sys.IoError } {
     let kind = c.kind
     let dir = "${cfg.out}/${kind}"
+    if linked(dir) { log("${kind}: refusing linked collection directory"); return Counts { errors: 1 } }
     if !cfg.dry { std.sys.Fs.make_dir_all(dir)? }
     let missing: Vec<str> = []
     let files: Vec<str> = []
