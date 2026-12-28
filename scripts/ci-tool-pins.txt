@@ -25,6 +25,9 @@ lead-next blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles lead-next-2c666f
 repo-facts blood-bins-ea06f3d30137 darwin-arm64 cartwmic/dotfiles repo-facts-a5f5d4f7d1ad-darwin-arm64.tar.gz 2a1b01b90f2eb3232e727920bba06fbdcb02228e6df2d11aee59c3972f6f2c3a libexec/repo-facts
 repo-facts blood-bins-ea06f3d30137 linux-amd64 cartwmic/dotfiles repo-facts-a5f5d4f7d1ad-linux-amd64.tar.gz f871be1bbfc4a7cf7c3ae52bba8aadbfc78251eaf0d8a3dccbe15708b7edf285 libexec/repo-facts
 repo-facts blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles repo-facts-a5f5d4f7d1ad-linux-arm64.tar.gz 0cdf7470e60ed16852204340cdf71c1e1f13d95fb6671366f686cee45f3f161c libexec/repo-facts
+shx-share blood-bins-6856dbc9365a darwin-arm64 cartwmic/dotfiles shx-share-bce40bb4900b-darwin-arm64.tar.gz c1e7b560f52dff1649838a37eef07fc8f8e384a346ed3d926f8db082e7297288 shx-share
+shx-share blood-bins-6856dbc9365a linux-amd64 cartwmic/dotfiles shx-share-bce40bb4900b-linux-amd64.tar.gz 7e6407c49919e386912175978d31e2b9b339504d4c5a29b69f6050784de21391 shx-share
+shx-share blood-bins-6856dbc9365a linux-arm64 cartwmic/dotfiles shx-share-bce40bb4900b-linux-arm64.tar.gz af45a47ec79b3e954aef96a588a4eb640d3edf0fbd942eed54f931e1f3c98f88 shx-share
 shx-waiting blood-bins-ea06f3d30137 darwin-arm64 cartwmic/dotfiles shx-waiting-8dc343785f30-darwin-arm64.tar.gz ee3ab4b7657216adfa4f9f34eba71d13ffccd056d73bf62dc66243a282740c89 shx-waiting
 shx-waiting blood-bins-ea06f3d30137 linux-amd64 cartwmic/dotfiles shx-waiting-8dc343785f30-linux-amd64.tar.gz ecb41226ddf7abed4d1e90c290f92b214b2f73d0868e536ba27c80c073a2bec7 shx-waiting
 shx-waiting blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles shx-waiting-8dc343785f30-linux-arm64.tar.gz a1bf8637453874dc10fe482d713c670cea00230869e00d6c43a02fa3bd911043 shx-waiting
