@@ -53,7 +53,7 @@ The off file and the log are the same as here. What the job prints is in `~/Libr
 ## Blood releases
 
 On personal Linux the same approved run checks stable compiler releases against the checkout’s compiler pins.
-After the updates, it copies the original “Our Blood is current:” request into Todo for each newer stable release.
-Keep that request’s title prefix intact. Each release tag identifies one job even if the job is renamed or archived.
-Take the newest release and close older open jobs as continuing there. This check never installs a compiler or starts a model.
+After the updates, it opens one Todo item per newer release with the original request and a finish line for that version.
+The original board item has external source `blood-release` and external ID `request`. Release items use the same source and their tag as ID.
+Renaming the request or closing an item does not create duplicates. The check never closes jobs, installs a compiler or starts a model.
 The nightly log records new items and failures. A failed lookup retries the next night.

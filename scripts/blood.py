@@ -869,7 +869,6 @@ def cmd_package(out_dir: Path, tag: str, source_dir: Path = REPO) -> int:
         if plat == "linux-amd64":
             # The release runner may support instructions absent on older workers.
             build_env["BLOOD_CPU"] = "x86-64-v2"
-            build_env["BLOOD_NO_LTO"] = "1"
         if platform.system() == "Linux":
             # Blood can invoke the linker directly, bypassing a clang wrapper.
             build_env["BLOOD_NO_RELR"] = "1"

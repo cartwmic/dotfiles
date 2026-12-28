@@ -19,14 +19,18 @@ def newer_blood_versions(pin_text, tags):
 
 
 def blood_release_item(tag, todo, description, to_html):
-    if not description or "Said:" not in description or "Finished when:" not in description:
+    request, marker, _ = description.partition("\nFinished when:")
+    if not marker or "\nSaid:" not in request:
         raise ValueError("incomplete Blood upgrade request")
     return {
         "name": f"Check and integrate Blood {tag}", "state": todo,
         "external_source": "blood-release", "external_id": tag,
-        "description_html": description + to_html(
-            f"Release: https://github.com/anomalyco/blood/releases/tag/{tag}\n"
-            "Take the newest release. Close older open release jobs as going on in the newest one."),
+        "description_html": to_html(
+            f"{request.rstrip()}\nFinished when: Check Blood {tag} for breaking changes, update the commands "
+            "and game experiment, and compare speed, size and test coverage with the previous version. "
+            "Verify the published downloads and personal installations.\n"
+            "Who does it: the Blood lead, started by the Coordinator\n"
+            f"Release: https://github.com/anomalyco/blood/releases/tag/{tag}"),
     }
 
 
@@ -45,17 +49,15 @@ def open_jobs(pins, run, home):
                            os.environ.get("PLANE_WORKSPACE_SLUG", "personal"), board["api_key"]())
     project = plane.project("AGENT")
     todo = plane.state(plane.states(project), "Todo")["id"]
-    originals = [row for row in plane.pages(project, "issues", fields="name,sequence_id")
-                 if row["name"].startswith("Our Blood is current:")]
-    if len(originals) != 1:
-        raise ValueError("cannot identify the original Blood upgrade request")
-    _, request = plane.lookup(f"AGENT-{originals[0]['sequence_id']}")
     path = f"/api/v1/workspaces/{board['quote'](plane.workspace)}/projects/{project}/issues/"
+    request = plane.call("GET", f"{path}?external_source=blood-release&external_id=request")
+    if (request.get("external_source"), request.get("external_id")) != ("blood-release", "request"):
+        raise ValueError("unexpected Blood request lookup response")
+    description = board["plain_text"](request["description_html"])
     jobs = []
     for tag in newer:
-        fields = blood_release_item(tag, todo, request["description_html"], board["comment_to_html"])
+        fields = blood_release_item(tag, todo, description, board["comment_to_html"])
         source = fields["external_source"]
-        # Plane finds archived items by external ID even when the title has changed.
         try:
             found = plane.call("GET", f"{path}?external_source={source}&external_id={tag}")
         except board["Failure"] as error:
