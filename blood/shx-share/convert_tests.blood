@@ -1,0 +1,188 @@
+namespace share
+
+test "parse_page_ref extracts ids, versions, and subfiles and refuses conflicts" {
+    let r1 = parse_page_ref("https://example.test/view/0123456789abcdef01234567?version=2#sec")?
+    assert match r1 { .Id { id, url_base: .Some(b), version: .Some(v), subfile: .None } => id == "0123456789abcdef01234567" && b == "https://example.test" && v == 2, _ => false }
+
+    let r2 = parse_page_ref("https://example.test/preview/0123456789abcdef01234567/3/")?
+    assert match r2 { .Id { id, url_base: .Some(b), version: .Some(v), subfile: .None } => id == "0123456789abcdef01234567" && b == "https://example.test" && v == 3, _ => false }
+
+    let r3 = parse_page_ref("https://example.test/preview/0123456789abcdef01234567/4/exports/fedcba9876543210fedcba98")?
+    assert match r3 { .Id { id, version: .Some(v), subfile: .Some(sf), .. } => id == "0123456789abcdef01234567" && v == 4 && sf == "exports/fedcba9876543210fedcba98", _ => false }
+
+    let r4 = parse_page_ref("0123456789abcdef01234567")?
+    assert match r4 { .Id { id, url_base: .None, version: .None, subfile: .None } => id == "0123456789abcdef01234567", _ => false }
+
+    let r5 = parse_page_ref("My Document Title")?
+    assert match r5 { .Title { query } => query == "My Document Title", _ => false }
+
+    let bad_zero = try {
+        let _ = parse_page_ref("https://example.test/view/0123456789abcdef01234567?version=0")?
+        false
+    } catch { Problem { code, .. } => code == 2 }
+    assert bad_zero
+
+    let bad_conflict = try {
+        let _ = parse_page_ref("https://example.test/view/0123456789abcdef01234567?version=1&version=2")?
+        false
+    } catch { Problem { code, .. } => code == 2 }
+    assert bad_conflict
+}
+
+test "resolve_title prefers exact match and refuses ambiguous titles" {
+    let items: Vec<PageSummary> = [
+        PageSummary { id: "aaaaaaaaaaaaaaaaaaaaaaaa", title: "[UNVOUCHED] Server Plan", kind: "html" },
+        PageSummary { id: "bbbbbbbbbbbbbbbbbbbbbbbb", title: "Server Plan Details", kind: "markdown" },
+    ]
+    let m1 = resolve_title("server plan", items.view_of())
+    assert match m1 { .Found { page } => page.id == "aaaaaaaaaaaaaaaaaaaaaaaa", _ => false }
+
+    let m2 = resolve_title("plan", items.view_of())
+    assert match m2 { .Ambiguous { matches } => matches.len() == 2, _ => false }
+
+    let m3 = resolve_title("missing", items.view_of())
+    assert match m3 { .NotFound => true, _ => false }
+}
+
+test "html_to_markdown handles details, tables, implicit head/body, nested tables, literal <, data links and script priority" {
+    let html = """
+    <!doctype html><html><head><title>Ignored</title><style>body { color: red; }</style><script>initHead()</script>
+      <h1>Swap Plan</h1>
+      <p>Cost < 5 today &mdash; see <a href="https://example.test/list">shopping list</a>, <a href="#costs">See costs</a>, and <a href="data:image/png;base64,LINKPAYLOAD999">full image</a>.</p>
+      <table><tr><th>Part<th>Price<tr><td>SSD<td><table><tr><td>A<td>B</table></table>
+      <details><summary>Visit 1</summary><ol><li>Label servers.</li><li>Insert drive.</li></ol></details>
+      <div hidden><p>Secret tab text</p></div>
+      <img src="data:image/png;base64,AAAAABBBBBCCCCC" alt="Rack photo">
+      <svg><title>Load chart</title><rect width="10" height="10"/></svg>
+      <canvas aria-label="Memory graph"></canvas>
+      <script>window.x = 1;</script>
+    </html>
+    """
+    let ex = html_to_markdown(html)
+    assert ex.markdown.contains("# Swap Plan")
+    assert ex.markdown.contains("Cost < 5 today")
+    assert ex.markdown.contains("[shopping list](https://example.test/list)")
+    assert ex.markdown.contains("[See costs](#costs)")
+    assert ex.markdown.contains("[full image](data:image/png)")
+    assert !ex.markdown.contains("LINKPAYLOAD999")
+    assert ex.markdown.contains("| Part | Price |")
+    assert ex.markdown.contains("| --- | --- |")
+    assert ex.markdown.contains("| SSD | A / B |")
+    assert ex.markdown.contains("### Visit 1")
+    assert ex.markdown.contains("1. Label servers.")
+    assert ex.markdown.contains("2. Insert drive.")
+    assert ex.markdown.contains("[Hidden section]")
+    assert ex.markdown.contains("Secret tab text")
+    assert !ex.markdown.contains("color: red")
+    assert !ex.markdown.contains("window.x")
+    assert !ex.markdown.contains("initHead")
+    assert !ex.markdown.contains("AAAAABBBBB")
+    assert ex.markdown.contains("[image omitted: Rack photo (data:image/png)]")
+    assert ex.markdown.contains("[svg omitted: Load chart]")
+    assert ex.markdown.contains("[canvas omitted: Memory graph]")
+    assert ex.omission_kinds.contains("image")
+    assert ex.omission_kinds.contains("script")
+    assert format_omissions(ex.omissions.view_of()).contains("2 script blocks omitted")
+
+    let many_imgs = std.bytes.Bytes.new()
+    many_imgs.push_str("<html><body>")
+    for idx in 0u64..22 {
+        many_imgs.push_str("<img src='/media/p$idx.png' alt='Pic $idx'>")
+    }
+    many_imgs.push_str("<script>fill()</script></body></html>")
+    let many_ex = html_to_markdown(many_imgs.to_str() ?? "")
+    let many_fmt = format_omissions(many_ex.omissions.view_of())
+    assert many_fmt.contains("1 script block omitted")
+    assert many_fmt.contains("+2 more; see inline notes")
+}
+
+test "html_to_markdown handles multibyte UTF-8 immediately after short tags without trapping" {
+    let html = "<p>5½ hours — don’t pull</p><b>→</b><!-- comment --><i>—</i>"
+    let ex = html_to_markdown(html)
+    assert ex.markdown.contains("5½ hours — don’t pull")
+    assert ex.markdown.contains("**→**")
+    assert ex.markdown.contains("*—*")
+    assert !ex.markdown.contains("comment")
+}
+
+test "html_to_markdown separates adjacent links cleanly" {
+    let html = "<p>Private screening<a href=\"/view/a\">Look A</a><a href=\"/view/b\">Look B</a></p>"
+    let ex = html_to_markdown(html)
+    assert ex.markdown.contains("Private screening [Look A](/view/a) [Look B](/view/b)")
+}
+
+test "extract_document preserves indentation, strips markdown data URLs outside code, and handles binary and companion files" {
+    let md_src = "    ![Indented](data:image/png;base64,KEEPIND)\n\n``![DoubleTick](data:image/png;base64,KEEPDBL)`` and \\`![AfterEsc](data:image/png;base64,STRIPESC)\n\n![Diagram](<data:image/png;base64,ZZZZ> \"Cap\") and [![Plot](/thumb.png)](data:image/png;base64,YYYY) and ![RefPlot][chart]\n\n[chart]: data:image/png;base64,STRIPREF \"Chart Title\"\n\n````md\n```\n![KeepFence](data:image/png;base64,KEEPME)\n```\n````\n"
+    let md = extract_document("markdown", md_src, [], .None, .None)
+    assert md.markdown.starts_with("    ![Indented](data:image/png;base64,KEEPIND)\n")
+    assert md.markdown.contains("``![DoubleTick](data:image/png;base64,KEEPDBL)``")
+    assert md.markdown.contains("![AfterEsc](data:image/png)")
+    assert md.markdown.contains("![Diagram](data:image/png \"Cap\")")
+    assert md.markdown.contains("[![Plot](/thumb.png)](data:image/png)")
+    assert md.markdown.contains("[chart]: data:image/png \"Chart Title\"")
+    assert md.markdown.contains("![KeepFence](data:image/png;base64,KEEPME)")
+    assert !md.markdown.contains("ZZZZ")
+    assert !md.markdown.contains("YYYY")
+    assert !md.markdown.contains("STRIPESC")
+    assert !md.markdown.contains("STRIPREF")
+    assert md.omission_kinds.contains("image")
+
+    let fm = FileMeta { url: "/media/a.bin", name: "archive.pdf", size: 4096, mime_type: "application/pdf" }
+    let bin = extract_document("file", "", [], .Some(fm), .None)
+    assert bin.markdown.contains("[binary file omitted: archive.pdf (application/pdf, 4096 bytes)]")
+    assert bin.omission_kinds.contains("binary")
+
+    let fm_txt = FileMeta { url: "/media/a.md", name: "notes.md", size: 12, mime_type: "text/markdown" }
+    let txt = extract_document("file", "", [ExtraFile { name: "extra.txt", content: "  bonus\n" }], .Some(fm_txt), .Some("  hello world\n"))
+    assert txt.markdown.starts_with("  hello world\n")
+    assert txt.markdown.contains("## File: extra.txt\n\n```\n  bonus\n```")
+
+    let sub_json = extract_document("text", "{\"url\":\"http://127.0.0.1:1/bad\",\"ok\":true}", [], .None, .None)
+    assert sub_json.markdown == "{\"url\":\"http://127.0.0.1:1/bad\",\"ok\":true}"
+}
+
+test "build_chat_messages uses UTF-16 unit limit, omits guessed items, and splits cleanly" {
+    let meta = ArtifactMeta {
+        id: "0123456789abcdef01234567",
+        title: "Long Plan (UTF-8)",
+        kind: "markdown",
+        version: 3,
+        writer_thread: .Some("thread-writer-1"),
+    }
+    let ex = Extracted { markdown: "Section one.\n\nSection two.", omissions: [], omission_kinds: [] }
+    let msgs = build_chat_messages(meta, ex, 120000)
+    assert msgs.len() == 1
+    assert msgs[0].contains("Writing chat: thread-writer-1")
+    assert !msgs[0].contains("Items:")
+    assert msgs[0].contains("Do not summarize the page.")
+    assert msgs[0].ends_with("End of page: Long Plan (UTF-8) (0123456789abcdef01234567, version 3).")
+
+    let printed = format_print_output(meta, "https://example.test", ex)
+    assert printed.contains("URL: https://example.test/view/0123456789abcdef01234567?version=3\n")
+
+    let sub_meta = ArtifactMeta {
+        id: "0123456789abcdef01234567",
+        title: "Long Plan (UTF-8)",
+        kind: "html",
+        version: 3,
+        writer_thread: .None,
+        subfile: .Some("appendix.html"),
+    }
+    let printed_sub = format_print_output(sub_meta, "https://example.test", ex)
+    assert printed_sub.contains("URL: https://example.test/preview/0123456789abcdef01234567/3/appendix.html\n")
+
+    assert utf16_len("abc") == 3
+    assert utf16_len("漢漢") == 2
+
+    let big = std.bytes.Bytes.new()
+    for _ in 0u64..80 { big.push_str("Paragraph line with words for testing split behavior.\n\n") }
+    let big_str = big.to_str() ?? ""
+    let split = split_body(big_str, 500)
+    assert split.len() > 2
+    let rejoined = std.bytes.Bytes.new()
+    for p in split {
+        assert utf16_len(p) <= 500
+        rejoined.push_str(p)
+    }
+    assert (rejoined.to_str() ?? "") == big_str
+}
