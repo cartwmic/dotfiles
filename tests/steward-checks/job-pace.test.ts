@@ -523,6 +523,22 @@ it("refuses an unsustainable reviewer family when another sustainable pair fits 
   ];
   assert.equal(reviewPlan(ratioMeters, "any-two", "")?.budgets.find(b => b.key === "codex")?.sustainable, false);
   assert.deepEqual(reviewPlan(ratioMeters, "any-two", "")?.accounts, ["antigravity", "claudeAgent"]);
+  // Saved balance check: if saved history still shows 100% used while a fresh unpersisted refill arrived,
+  // pace-check still holds the plan, so reviewPlan skips codex when two healthy alternatives fit.
+  const savedExhausted = [
+    { at: new Date(now - 3 * hour).toISOString(), account: "k", usedPercent: 100, resetsAt: tenHours },
+  ];
+  const freshRefill = [
+    ...savedExhausted,
+    { at: new Date(now).toISOString(), account: "k", usedPercent: 0, resetsAt: new Date(now + 168 * hour).toISOString() },
+  ];
+  const refillMeters = [
+    forecast({ ...row, driver: "codex", left: 100, resetsAt: new Date(now + 168 * hour).toISOString(), perHour: 0 }, [], freshRefill, now, savedExhausted),
+    forecast({ ...row, driver: "antigravity", left: 20, resetsAt: tenHours, perHour: 0.5 }, [], history, now, history),
+    forecast({ ...row, driver: "claudeAgent", left: 20, resetsAt: tenHours, perHour: 0.4 }, [], history, now, history),
+  ];
+  assert.equal(reviewPlan(refillMeters, "any-two", "")?.budgets.find(b => b.key === "codex")?.sustainable, false);
+  assert.deepEqual(reviewPlan(refillMeters, "any-two", "")?.accounts, ["antigravity", "claudeAgent"]);
 });
 
 it("keeps Codex through a planned burn and budgets standing work through renewal", async () => {

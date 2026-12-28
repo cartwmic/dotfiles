@@ -218,10 +218,17 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
         .filter((h) => h.account === a.key && h.usedPercent != null && Date.parse(h.at) <= at)
         .sort((x, y) => Date.parse(x.at) - Date.parse(y.at))
     : undefined;
-  const paceCheckRate2h = Math.max(
-    computePaceCheckRate2h(samples),
-    savedSamples ? computePaceCheckRate2h(savedSamples) : 0,
-  );
+  const savedRate2h = savedSamples ? computePaceCheckRate2h(savedSamples) : 0;
+  let savedOverPace = false;
+  if (savedSamples && savedSamples.length) {
+    const savedLatest = savedSamples[savedSamples.length - 1]!;
+    const savedLeft = Math.max(0, 100 - (savedLatest.usedPercent ?? 0));
+    const savedReset = Date.parse(savedLatest.resetsAt ?? "");
+    const savedHours = Number.isFinite(savedReset) ? Math.max(1 / 60, (savedReset - now) / HOUR) : Math.max(1 / 60, hours);
+    const savedAllowed = (savedLeft * REVIEW_RESERVE_FACTOR) / savedHours;
+    savedOverPace = savedLeft <= 0 || savedRate2h > savedAllowed;
+  }
+  const paceCheckRate2h = Math.max(computePaceCheckRate2h(samples), savedRate2h);
   const currentSamples = samples.filter((s) => sameReset(s.resetsAt, a.resetsAt) && s.usedPercent != null);
   let baseSample: (typeof currentSamples)[number] | undefined;
   let lastSample: (typeof currentSamples)[number] | undefined;
@@ -266,8 +273,9 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     turns,
     at,
     rate,
-    // Align with pace-check's 2-hour short window and 24-hour points/agent-hour ratio.
+    // Align with pace-check's 2-hour short window and 3-day reflected-interval ratio.
     measuredRate: Math.max(a.perHour ?? a.range?.perHour ?? 0, (turns.reduce((sum, t) => sum + overlap(t, now - 2 * HOUR, now), 0) * price) / 2, historyRate2h, paceCheckRate2h),
+    savedOverPace,
     get recent() {
       return recentRate();
     },
@@ -394,8 +402,8 @@ export function reviewBudgets(meters: Forecast[], writer: string, options: Revie
     const demand = (options.changesPerHour ?? 0) * cost;
     const recent = meter.measuredRate;
     const required = Math.max(recent, budget.standing + demand);
-    // Align sustainability with pace-check's 10% review reserve so an account already over the turn pace is skipped when another allowed pair fits.
-    return [{ key, cost, ...budget, recent, demand, required, fits: budget.spare >= 0, sustainable: (budget.margin + budget.standing) * REVIEW_RESERVE_FACTOR >= required }];
+    // Align sustainability with pace-check's 10% review reserve and saved-history state so an account the hook would hold is skipped when another allowed pair fits.
+    return [{ key, cost, ...budget, recent, demand, required, fits: budget.spare >= 0, sustainable: !meter.savedOverPace && (budget.margin + budget.standing) * REVIEW_RESERVE_FACTOR >= required }];
   });
 }
 

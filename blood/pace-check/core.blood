@@ -48,6 +48,10 @@ pub struct ReleaseToken {
     pub nonce: str
     pub plan: str = ""
     pub created_ms: i64 = 0
+    pub harness: str = ""
+    pub held_since: str = ""
+    pub held_since_ms: i64 = 0
+    pub messages: Vec<QueuedMessage> = []
 }
 
 @derive(std.Json)
