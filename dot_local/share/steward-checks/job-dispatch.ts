@@ -241,8 +241,12 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
         ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost }) : undefined]));
       const ready = available.filter(a => choose([a], kind, plans));
-      // Keep estimate and required review-family funding checks; remove only the start-only over-pace and spacing blocks.
-      const launchable = usable.filter(a => a.estimates[kind] != null && (kind !== "lead" || plans.get(a) !== null));
+      // Keep estimate, remaining-balance affordability, and required review-family funding checks;
+      // remove only the start-only over-pace and spacing blocks.
+      const launchable = usable.filter(a => {
+        const quote = a.estimates[kind];
+        return quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
+      });
       for (const row of weekly) {
         const a = accounts.find(f => f.key === account(row));
         Object.assign(row, { jobReady: !!a && launchable.includes(a), overPace: !!a && a.recent > a.rate });
@@ -262,9 +266,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             throw Error("Unknown option: " + rest[i]);
           }
         }
-        if (top && rank == null) throw Error("--top requires --rank N");
+        if (rank == null) throw Error("Supply --rank N when starting a lead or player");
         const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
-        if (rank != null && !existsSync(paceBin)) throw Error("pace-check binary missing at " + paceBin);
+        if (!existsSync(paceBin)) throw Error("pace-check binary missing at " + paceBin);
         const brief = readFileSync(path!, "utf8").trim();
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
@@ -279,6 +283,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             const quote = a.estimates[kind];
             if (!quote) return name + "no comparable jobs yet";
             if (plans.get(a) === null) return name + (rule === "three" ? "three" : "two") + " review families cannot fit this job";
+            if (a.reviewBudget(quote.cost).spare < 0) return name + "after allowing for current work, the weekly or five-hour budget cannot cover " + quote.cost.toFixed(2) + " more points";
             return name + (modelStatus(r, statuses)?.reason ?? "not eligible for this job");
           });
           log("wait", { item, kind, reasons });
@@ -315,8 +320,14 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           (s) => s.item === item && s.kind === kind && (!s.id ||
             (!ended.get(s.id) && ![...groups.values()].some((ts) => ts.some((t) => t.id === s.id && t.finished)))),
         );
-        if (prior)
-          return prior.id ? "Already started. Check " + prior.id : "Unconfirmed start. Check T3 for " + item + " before clearing its empty-id entry in " + file;
+        if (prior) {
+          if (prior.id) {
+            const repair = await runCommandResult(paceBin, ["mark", prior.id, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
+            if (repair.code) throw Error(`Already started ${prior.id} but failed to record rank: pace-check mark failed (exit ${repair.code}): ${repair.stderr.trim()}`);
+            return "Already started. Check " + prior.id;
+          }
+          return "Unconfirmed start. Check T3 for " + item + " before clearing its empty-id entry in " + file;
+        }
         const caller = process.env.T3CODE_THREAD_ID;
         if (!caller) throw Error("Start from the requesting T3 thread");
         const context = await runCommandResult(t3Bin(), ["thread", "show", caller, "--messages", "0", "--json"], { timeout: 30000 });
@@ -388,13 +399,14 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         let rankWarning: string | undefined;
-        if (rank != null) {
-          const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : [])];
-          const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
-          if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
+        const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : [])];
+        const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
+        if (marked.code) {
+          rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
+          await runCommandResult(t3Bin(), ["thread", "interrupt", start.id], { timeout: 10000 }).catch(() => {});
         }
-        log("started", { id: start.id, item, kind, account: pick.key, points: start.cost, reviewPlan: plans.get(chosen), ...(rank != null ? { rank, top } : {}), ...(rankWarning ? { rankWarning } : {}) });
-        if (rankWarning) throw Error(`Started ${start.id} but failed to record rank: ${rankWarning}`);
+        log("started", { id: start.id, item, kind, account: pick.key, points: start.cost, reviewPlan: plans.get(chosen), rank, top, ...(rankWarning ? { rankWarning } : {}) });
+        if (rankWarning) throw Error(`Started ${start.id} (interrupt requested) but failed to record rank: ${rankWarning}`);
         return "Started " + start.id;
       }
       return "Recorded job costs";

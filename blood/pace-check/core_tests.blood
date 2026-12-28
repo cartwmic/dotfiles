@@ -198,12 +198,24 @@ test "pick next release never lets lower rank jump ahead of young higher rank" {
             HeldChat { thread: "r2", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 1_900_000, messages: [] },
         ],
     }
-    let paces2: Vec<PlanPace> = [ok_pace]
+    let paces2: Vec<PlanPace> = [ok_pace.clone()]
     let rel = pick_next_release(q_ready, ranks.view_of(), paces2.view_of(), now)
     assert rel.len() == 1u64 && rel[0] == "r2"
+
+    // While a higher-ranked release token is still pending on this plan, do not release the lower-ranked chat yet.
+    let q_pending = HoldQueue {
+        held: [
+            HeldChat { thread: "r5", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 2_000_000, messages: [] },
+        ],
+        releases: [
+            ReleaseToken { thread: "r2", nonce: "1-123", plan: "codex" },
+        ],
+    }
+    let paces3: Vec<PlanPace> = [ok_pace]
+    assert pick_next_release(q_pending, ranks.view_of(), paces3.view_of(), now).is_empty()
 }
 
-test "format resume coalesces messages with release nonce for claude codex and references trajectory for antigravity" {
+test "format resume coalesces messages with release nonce for all harnesses including antigravity" {
     let msgs: Vec<QueuedMessage> = [
         QueuedMessage { seq: 1, ts: "2026-12-28T01:00:00Z", sender: "Coordinator", prompt: "First order" },
         QueuedMessage { seq: 2, ts: "2026-12-28T01:10:00Z", sender: "agent", prompt: "Job finished" },
@@ -217,10 +229,10 @@ test "format resume coalesces messages with release nonce for claude codex and r
     assert txt.contains("Go ahead")
 
     let ag_chat = HeldChat { thread: "a1", plan: "antigravity", harness: "antigravity", held_since: "2026-12-28T01:00:00Z", held_since_ms: 0, messages: msgs }
-    let ag_txt = format_resume_message(ag_chat, .None, .None)
-    assert !ag_txt.contains("[pace-check-release:")
-    assert ag_txt.contains("2 held message(s) already in your conversation above")
-    assert !ag_txt.contains("First order")
+    let ag_txt = format_resume_message(ag_chat, .None, .Some("10-456"))
+    assert ag_txt.starts_with("[pace-check-release:10-456]\n")
+    assert ag_txt.contains("[1] From Coordinator at 2026-12-28T01:00:00Z:\nFirst order")
+    assert ag_txt.contains("[2] From agent at 2026-12-28T01:10:00Z:\nJob finished")
 }
 
 test "format hook output matches provider schemas" {

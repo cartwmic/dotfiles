@@ -340,7 +340,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     if raw_args.contains("--start") || raw_args.contains("--player") {
         // The same allowance check as the watchdog owns the lock through the T3 start.
         if raw_args.len() < 3 || (raw_args[0] != "--start" && raw_args[0] != "--player") {
-            std.sys.Stdio.eprintln("usage: lead-next --start|--player ITEM BRIEF_FILE [--rank N] [--top]")
+            std.sys.Stdio.eprintln("usage: lead-next --start|--player ITEM BRIEF_FILE --rank N [--top]")
             return 2
         }
         let script = std.path.join(home, ".local/share/steward-checks/allowance-check.ts")
@@ -364,7 +364,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
     }
     if cli.show_help {
-        return try { std.sys.Stdio.write_out("usage: lead-next [--json] [--project AGENT] [--state Todo] | lead-next --start|--player ITEM BRIEF_FILE [--rank N] [--top]\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+        return try { std.sys.Stdio.write_out("usage: lead-next [--json] [--project AGENT] [--state Todo] | lead-next --start|--player ITEM BRIEF_FILE --rank N [--top]\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
     }
     let fmt = if cli.as_json { "json" } else { "text" }
     let res: Result<PickReport, RunError> = try { .Ok(execute(cli, now_ts)?) } catch { e => .Err(e) }

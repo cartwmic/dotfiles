@@ -272,10 +272,16 @@ class PaceCheckCli(unittest.TestCase):
         rel_mid = self.run_cli("hook", "codex", now="2026-12-28T08:30:02Z", stdin=json.dumps({"prompt": body_mid}), extra_env={"T3CODE_THREAD_ID": "t-mid"})
         self.assertEqual(rel_mid.stdout, "")
 
-        # Next tick releases t-low (rank 5) once t-mid's newer follow-up hasn't reached 30m (or release t-low after t-mid is cleared).
+        # Next tick releases t-mid's follow-up; while t-mid's release token is still unconsumed, t-low MUST NOT release yet.
         t3 = self.run_cli("tick", "--json", now="2026-12-28T09:05:00Z")
         rep3 = json.loads(t3.stdout)
         self.assertEqual(rep3["released"], ["t-mid"])
+        t3_wait = self.run_cli("tick", "--json", now="2026-12-28T09:08:00Z")
+        self.assertEqual(json.loads(t3_wait.stdout)["released"], [])
+        sends_mid2 = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines() if json.loads(line)["thread"] == "t-mid"]
+        rel_mid2 = self.run_cli("hook", "codex", now="2026-12-28T09:09:00Z", stdin=json.dumps({"prompt": sends_mid2[-1]["body"]}), extra_env={"T3CODE_THREAD_ID": "t-mid"})
+        self.assertEqual(rel_mid2.stdout, "")
+        # Once t-mid has started its resumed turn, t-low (rank 5) releases on the next tick.
         t4 = self.run_cli("tick", "--json", now="2026-12-28T09:10:00Z")
         rep4 = json.loads(t4.stdout)
         self.assertEqual(rep4["released"], ["t-low"])
@@ -360,6 +366,17 @@ class PaceCheckCli(unittest.TestCase):
             status="running",
             payload_json=json.dumps({"startedAt": "2026-12-28T06:01:03Z", "userMessageId": "scheduled-task-message:scheduled-task:abc:1:scheduled"}),
         )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="r-ordinary-queued",
+            thread_id="t-claude",
+            provider_instance_id="claudeAgent",
+            requested_at="2026-12-28T06:01:04Z",
+            completed_at=None,
+            status="queued",
+            payload_json=json.dumps({"userMessageId": "m-ordinary-followup"}),
+        )
         sched = self.run_cli(
             "hook", "claude",
             now="2026-12-28T06:01:05Z",
@@ -407,13 +424,17 @@ class PaceCheckCli(unittest.TestCase):
         q_after_fail = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
         self.assertEqual([c["thread"] for c in q_after_fail["held"]], ["t-agy"])
 
-        # Once t3 recovers, watchdog `tick` retries and flushes even while off, inserting zero release tokens.
+        # Once t3 recovers, watchdog `tick` retries and flushes even while off, inserting zero release tokens
+        # and preserving the full held prompt text even for Antigravity chats.
         self.fail_flag.unlink()
         tick_retry = self.run_cli("tick", "--json", now="2026-12-28T06:10:00Z")
         rep = json.loads(tick_retry.stdout)
         self.assertTrue(rep["off"])
         self.assertEqual(rep["released"], ["t-agy"])
         self.assertEqual(rep["held"], [])
+        sends_off = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(sends_off), 1)
+        self.assertIn("work", sends_off[0]["body"])
         q_after_flush = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
         self.assertEqual(q_after_flush["releases"], [])
 
@@ -421,6 +442,27 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(self.run_cli("on", now="2026-12-28T06:11:00Z").returncode, 0)
         h_again = self.run_cli("hook", "antigravity", now="2026-12-28T06:12:00Z", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "work again"}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
         self.assertEqual(json.loads(h_again.stdout)["terminationBehavior"], "terminate")
+
+        # Simulate a crash after T3 accepted the release message but before queue pruning saved:
+        # retry must see the accepted marker in T3 and prune without sending a duplicate.
+        q_crash = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        q_crash["held"][0]["in_flight_until_ms"] = 0
+        q_crash["held"][0]["in_flight_nonce"] = "99-accepted"
+        (self.state_dir / "queue.json").write_text(json.dumps(q_crash), encoding="utf-8")
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_messages",
+            message_id="m-already-accepted",
+            thread_id="t-agy",
+            role="user",
+            created_at="2026-12-28T06:12:30Z",
+            payload_json=json.dumps({"text": "[pace-check-release:99-accepted]\nPace check: resumed"}),
+        )
+        off_dedup = self.run_cli("off", now="2026-12-28T06:13:00Z")
+        self.assertEqual(off_dedup.returncode, 0, off_dedup.stderr)
+        sends_after_dedup = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(sends_after_dedup), 1)
+        self.assertEqual(json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))["held"], [])
 
     def test_corrupt_queue_fails_open_without_overwriting_and_wal_codex_lookup_works(self) -> None:
         self._add_thread("t-wal", "codex", "gpt-6.3-astra", "WAL lead")

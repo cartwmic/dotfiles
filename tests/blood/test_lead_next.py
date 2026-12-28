@@ -337,12 +337,17 @@ esac""")
             self.assertEqual(hook.returncode, 2, hook.stderr)
             self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stderr)
         def start(flag="--start", *extra):
+            if "--rank" not in extra:
+                extra = (*extra, "--rank", "5")
             return self.run_cli(flag,"JOB-1",str(brief),*extra,now=at(0),extra_env=env)
-        # Over-pace usable accounts now launch (pace-check governs turns) and record --rank/--top via pace-check mark.
+        # Missing --rank is rejected on --start and --player.
         env["XDG_CONFIG_HOME"] = str(self.dir / ".config")
         marks_log = self.dir / "pace-marks.jsonl"
         fake_pace = _write_fake_bin(self.dir / "fake-pace-check", f'python3 -c \'import json,sys; open({json.dumps(str(marks_log))},"a").write(json.dumps(sys.argv[1:])+"\\n")\' "$@"')
         env["PACE_CHECK_BIN"] = str(fake_pace)
+        self.assertNotEqual(self.run_cli("--start", "JOB-1", str(brief), now=at(0), extra_env=env).returncode, 0)
+        self.assertNotEqual(self.run_cli("--player", "JOB-1", str(brief), now=at(0), extra_env=env).returncode, 0)
+        # Over-pace usable accounts now launch (pace-check governs turns) and record --rank/--top via pace-check mark.
         over_codex = json.loads(json.dumps(accounts[0]))
         over_codex["limits"]["windows"][0]["usedPercent"] = 70
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[1], over_codex])))
@@ -353,7 +358,7 @@ esac""")
         self.assertEqual(marks[-1], ["mark", "new", "--rank", "4", "--top"])
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
-        # An exhausted (100% used) account still waits at start.
+        # An exhausted (100% used) account or one that cannot cover the job's estimated cost still waits at start.
         exhausted = json.loads(json.dumps(accounts[1]))
         exhausted["limits"]["windows"][0]["usedPercent"] = 100
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[exhausted])))
@@ -361,6 +366,10 @@ esac""")
             held = start(flag)
             self.assertIn("Wait", held.stdout, held.stderr)
             self.assertIn("neon: weekly reading failed", held.stdout)
+        low_balance = json.loads(json.dumps(accounts[1]))
+        low_balance["limits"]["windows"][0]["usedPercent"] = 99
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[low_balance])))
+        self.assertIn("cannot cover", start("--player").stdout)
         (self.dir / "limits").write_text("invalid")
         self.assertIn("weekly allowance reading failed", start().stdout)
         self.assertFalse((self.dir / "received").exists())
@@ -469,7 +478,7 @@ cat "{self.plane_file}"
         jobs[-2]["handoff"] = "Waits for: Google and Cursor gaps, until 2020-01-01"
         self.plane_file.write_text(json.dumps(waiting + jobs))
         for options in (env, dict(env, LEAD_NEXT_MOVE="JOB-9:neon")):
-            replacement = self.run_cli("--start", "JOB-9", str(brief), now=at(0), extra_env=options)
+            replacement = self.run_cli("--start", "JOB-9", str(brief), "--rank", "5", now=at(0), extra_env=options)
             self.assertFalse((self.dir / "received").exists(), replacement.stdout)
             self.assertIn("Resume JOB-9", replacement.stdout)
         (meters / "dispatch.json").unlink()
@@ -498,7 +507,7 @@ cat "{self.plane_file}"
         (meters / "dispatch.json").write_text(json.dumps(dict(since=at(-120), starts=[
             dict(key="claudeAgent", at=at(-1), cost=5, id="earlier", kind="lead", item="JOB-3")
         ])))
-        blocked = self.run_cli("--start", "JOB-2", str(brief), now=at(0), extra_env=env)
+        blocked = self.run_cli("--start", "JOB-2", str(brief), "--rank", "5", now=at(0), extra_env=env)
         self.assertIn("JOB-1", blocked.stdout)
         self.assertFalse((self.dir / "received").exists())
         launched = start()

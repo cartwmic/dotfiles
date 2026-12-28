@@ -169,6 +169,29 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   const shortRoom = short ? a.sessionLeft! * (weekPoints ? weekPoints / sessionPoints : initial) : Infinity;
   const observed = (at - Date.parse(samples[0]?.at ?? "")) / HOUR;
   const standing = observed > 0 ? entries.reduce((n, j) => n + (j.turn.standing ? j.points : 0), 0) / observed : 0;
+  // Match pace-check's 2-hour short window from actual meter history so an older slow job
+  // cannot dilute a recent 2-hour burst when checking reviewer sustainability.
+  let historyRate2h = 0;
+  const winStart = now - 2 * HOUR;
+  const currentSamples = samples.filter((s) => sameReset(s.resetsAt, a.resetsAt) && s.usedPercent != null);
+  let baseSample: (typeof currentSamples)[number] | undefined;
+  let lastSample: (typeof currentSamples)[number] | undefined;
+  for (const s of currentSamples) {
+    const t = Date.parse(s.at);
+    if (t > now) continue;
+    lastSample = s;
+    if (t <= winStart) baseSample = s;
+  }
+  if (!baseSample && currentSamples.length) {
+    baseSample = currentSamples.find((s) => Date.parse(s.at) >= winStart && Date.parse(s.at) <= now);
+  }
+  if (baseSample && lastSample && lastSample !== baseSample) {
+    const delta = (lastSample.usedPercent ?? 0) - (baseSample.usedPercent ?? 0);
+    if (delta > 0) {
+      const spanHours = Math.min(2, Math.max((Date.parse(lastSample.at) - Math.max(Date.parse(baseSample.at), winStart)) / HOUR, 0.25));
+      historyRate2h = delta / spanHours;
+    }
+  }
   let reviewHold = 0;
   function reviewBudget(cost: number) {
     const weekly = remaining - pendingCost(hours, true) - reviewHold;
@@ -195,7 +218,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     at,
     rate,
     // Align with pace-check's 2-hour short window so a burst in the first half hour of a 2h window marks the plan unsustainable even after 90m idle.
-    measuredRate: Math.max(a.perHour ?? a.range?.perHour ?? 0, (turns.reduce((sum, t) => sum + overlap(t, now - 2 * HOUR, now), 0) * price) / 2),
+    measuredRate: Math.max(a.perHour ?? a.range?.perHour ?? 0, (turns.reduce((sum, t) => sum + overlap(t, now - 2 * HOUR, now), 0) * price) / 2, historyRate2h),
     get recent() {
       return recentRate();
     },

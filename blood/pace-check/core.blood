@@ -37,6 +37,7 @@ pub struct HeldChat {
     pub held_since: str
     pub held_since_ms: i64
     pub in_flight_until_ms: i64 = 0
+    pub in_flight_nonce: str = ""
     pub messages: Vec<QueuedMessage> = []
 }
 
@@ -44,6 +45,7 @@ pub struct HeldChat {
 pub struct ReleaseToken {
     pub thread: str
     pub nonce: str
+    pub plan: str = ""
 }
 
 @derive(std.Json)
@@ -429,6 +431,15 @@ pub fn pick_next_release(
     let to_release: Vec<str> = []
     for p in paces {
         if p.over_pace { continue }
+        // Do not release a lower-ranked chat while an earlier release on this plan has not started yet.
+        let plan_has_pending_release = false
+        for tok in queue.releases {
+            if tok.plan == p.plan {
+                plan_has_pending_release = true
+                break
+            }
+        }
+        if plan_has_pending_release { continue }
         // Pick the highest-ranked held chat on this plan first; if it has not yet reached
         // MIN_HOLD_MS, wait rather than letting a lower-ranked background job jump ahead.
         let best_thread = ""
@@ -463,19 +474,11 @@ pub fn format_resume_message(chat: HeldChat, release_note: Option<str>, nonce: O
         out.push("${release_marker(n)}\n")
     }
     out.push("Pace check: this chat was held since ${chat.held_since} while ${chat.plan} was over pace; room is open now.\n")
-    if chat.harness == "antigravity" {
-        let count = chat.messages.len()
-        let senders: Vec<str> = []
-        for m in chat.messages { senders.push("${m.sender} (${m.ts})") }
-        let sender_list = std.text.join(senders, ", ")
-        out.push("Act in order on the $count held message(s) already in your conversation above: $sender_list.")
-    } else {
-        out.push("Messages received while held (in arrival order):\n")
-        let idx: u64 = 1
-        for m in chat.messages {
-            out.push("\n[$idx] From ${m.sender} at ${m.ts}:\n${m.prompt}\n")
-            idx += 1
-        }
+    out.push("Messages received while held (in arrival order):\n")
+    let idx: u64 = 1
+    for m in chat.messages {
+        out.push("\n[$idx] From ${m.sender} at ${m.ts}:\n${m.prompt}\n")
+        idx += 1
     }
     if release_note is .Some(note) && !note.trim().is_empty() {
         out.push("\nRelease note from Coordinator:\n${note.trim()}")
