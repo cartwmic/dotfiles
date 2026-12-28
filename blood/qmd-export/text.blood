@@ -1,0 +1,159 @@
+namespace corpus
+
+priv fn norm(s: str) -> str {
+    std.text.join(std.text.split_whitespace(s), " ")
+}
+
+priv fn chars(s: str) -> u64 {
+    let n = 0u64
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn prefix(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let i = 0u64
+    let k = 0u64
+    while i < s.len() {
+        if s.is_char_boundary(i) {
+            if k == n { break }
+            k += 1
+        }
+        i += 1
+    }
+    s[0..i].clone()
+}
+
+priv fn escape_headings(s: str) -> str {
+    let out = ""
+    let first = true
+    for line in s.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        let n = 0u64
+        while n < line.len() && line.byte(n) == 35 { n += 1 }
+        if n > 0 && n <= 6 && n < line.len() && line.byte(n) == 32 { out.push("\\") }
+        out.push(line)
+    }
+    out
+}
+
+priv fn injected(s: str) -> bool {
+    let x = s.trim()
+    if x.starts_with("# AGENTS.md instructions") { return true }
+    if !x.starts_with("<") { return false }
+    let end = x.find(">") ?? return false
+    let name = std.text.split_whitespace(x[1..end])
+    if name.is_empty() { return false }
+    let tag = name[0]
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 { continue }
+        if i == 0 || (b != 45 && (b < 48 || b > 57)) { return false }
+    }
+    x.ends_with("</${tag}>")
+}
+
+priv fn inside(s: str, tag: str) -> Option<str> {
+    let open = "<${tag}>"
+    let start = (s.find(open) ?? return .None) + open.len()
+    let end = s.find_from("</${tag}>", start) ?? return .None
+    .Some(s[start..end].trim())
+}
+
+priv fn unwrap_user(raw: str) -> str {
+    let x = raw.trim()
+    let wrapped = false
+    if x.starts_with("<USER_REQUEST>") {
+        let end = x.find("</USER_REQUEST>") ?? return ""
+        let tail = x[(end + 15)..x.len()].trim()
+        if tail.is_empty() || tail.starts_with("<ADDITIONAL_METADATA>") || tail.starts_with("<USER_SETTINGS_CHANGE>") {
+            x = x[14..end].trim()
+            wrapped = true
+        }
+    }
+    if inside(x, "user_query") is .Some(q) {
+        x = q
+        wrapped = true
+    } else if x.starts_with("<timestamp>") {
+        let end = x.find("</timestamp>") ?? return x
+        x = x[(end + 12)..x.len()].trim()
+    }
+    let setup = x.contains("<t3_code_instructions>") || x.contains("<t3_code_orchestration_instructions>")
+    if wrapped || setup || x.contains("<runtime_info>") {
+        if inside(x, "user_request") is .Some(q) { return q }
+        if setup { return "" }
+        let tags: Vec<str> = ["runtime_info", "workspace_folders", "pull_request_linking", "ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"]
+        for tag in tags {
+            let close = "</${tag}>"
+            while true {
+                let start = x.find("<${tag}>") ?? break
+                let end = (x.find_from(close, start) ?? break) + close.len()
+                x = "${x[0..start].trim()}${x[end..x.len()].trim()}"
+            }
+        }
+    }
+    x.trim()
+}
+
+priv fn cwd_from(raw: str) -> str {
+    if raw.contains("<workspace_folders>") {
+        for line in raw.lines() {
+            if !line.starts_with("-") { continue }
+            let rest = line[1..line.len()].trim()
+            if working_directory(rest) is .Some(p) { return p.trim() }
+        }
+    }
+    ""
+}
+
+priv fn working_directory(line: str) -> Option<str> {
+    .Some(std.text.strip_prefix(line, "Your working directory:") ?? return .None)
+}
+
+priv fn padded(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+priv fn cursor_time(raw: str) -> str {
+    let stamp = inside(raw, "timestamp") ?? return ""
+    let words = std.text.split_whitespace(stamp)
+    if words.is_empty() { return "" }
+    let i = if words[0].ends_with(",") { 1u64 } else { 0u64 }
+    if words.len() < i + 5 || words.len() > i + 6 { return "" }
+    let months: Vec<str> = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"]
+    let month = 0i64
+    for j in 0..months.len() {
+        if std.text.ascii_lower_str(words[i]) == months[j] { month = j.to_i64() + 1 }
+    }
+    let day = std.num.parse_i64(std.text.strip_suffix(words[i+1], ",") ?? return "") ?? return ""
+    let year = std.text.strip_suffix(words[i+2], ",") ?? return ""
+    let clock = words[i+3].split(":")
+    if clock.len() != 2 { return "" }
+    let h = std.num.parse_i64(clock[0]) ?? return ""
+    if h < 1 || h > 12 { return "" }
+    let hour = h % 12 + (if words[i+4] == "PM" { 12i64 } else if words[i+4] == "AM" { 0i64 } else { return "" })
+    let zone = "Z"
+    if words.len() == i + 6 && words[i+5] != "(UTC)" {
+        let off = std.text.strip_suffix(std.text.strip_prefix(words[i+5], "(UTC") ?? return "", ")") ?? return ""
+        if !off.starts_with("+") && !off.starts_with("-") { return "" }
+        let hm = off[1..off.len()].clone().split(":")
+        let hours = std.num.parse_i64(hm[0]) ?? return ""
+        let minutes = if hm.len() == 2 { hm[1].clone() } else { "00" }
+        zone = "${off[0..1]}${padded(hours)}:${minutes}"
+    }
+    let utc = common.utc_time("${year}-${padded(month)}-${padded(day)}T${padded(hour)}:${clock[1]}:00${zone}") ?? return ""
+    "${utc}Z"
+}
+
+test "unwrap only harness envelopes and preserve the real turn" {
+    assert unwrap_user("<USER_REQUEST> <user_request>hello</user_request></USER_REQUEST>") == "hello"
+    assert unwrap_user("<USER_REQUEST>cut off") == ""
+    assert unwrap_user("<user_query><t3_code_instructions>only setup</user_query>") == ""
+    assert cwd_from("<workspace_folders>\n- Your working directory: /w\n</workspace_folders>") == "/w"
+    assert injected("<environment_context>x</environment_context>")
+    assert !injected("<x>one</y>")
+    assert cursor_time("<timestamp>Tuesday, Dec 22, 2026, 2:30 PM (UTC-8)</timestamp>") == "2026-12-22T22:30:00Z"
+    assert cursor_time("<timestamp>Dec 7, 2026, 9:05 AM (UTC+5:30)</timestamp>") == "2026-12-07T03:35:00Z"
+    assert escape_headings(prefix("é\n# abc", 5)) == "é\n\\# a"
+}

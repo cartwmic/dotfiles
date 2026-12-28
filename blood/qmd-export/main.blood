@@ -1,0 +1,113 @@
+namespace corpus
+
+priv const HELP: str = "usage: qmd-export [-h] [--days DAYS] [--out OUT]\n                  [--sessions-root SESSIONS_ROOT] [--claude-root CLAUDE_ROOT]\n                  [--codex-root CODEX_ROOT] [--cursor-root CURSOR_ROOT]\n                  [--antigravity-root ANTIGRAVITY_ROOT]\n                  [--recaps-root RECAPS_ROOT] [--dry-run] [-q]\n\nExport Pi, Claude Code, Codex, Cursor and Antigravity sessions and recaps as\nmarkdown for QMD.\n\noptions:\n  -h, --help            show this help message and exit\n  --days DAYS           export sources modified in the last N days (default\n                        365)\n  --out OUT\n  --sessions-root SESSIONS_ROOT\n  --claude-root CLAUDE_ROOT\n  --codex-root CODEX_ROOT\n  --cursor-root CURSOR_ROOT\n                        Cursor projects root (default ~/.cursor/projects when\n                        configured)\n  --antigravity-root ANTIGRAVITY_ROOT\n                        Antigravity brain or T3 ACP provider root (repeatable)\n  --recaps-root RECAPS_ROOT\n  --dry-run             say what would change, change nothing\n  -q, --quiet\n"
+
+priv fn env(key: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(key) ?? ""
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+priv fn collect(cfg: Config, sources: [Collection], now: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } fails { std.sys.IoError } {
+    let path = "${cfg.out}/.qmd-export-state.json"
+    let state = object(std.sys.Fs.read_text(path) ?? "{}")
+    let index = index_threads(cfg.db, mut state, now) ?? Map.new<str, Thread>()
+    let status = 0u8
+    let output = ""
+    for c in sources {
+        let r = export_kind(c, cfg, index, mut state)?
+        if r.errors > 0 { status = 1 }
+        let errors = if r.errors == 0 { "" } else { ", ${r.errors} ERRORS" }
+        output.push("qmd-export: ${c.kind}: ${r.written} written, ${r.unchanged} unchanged, ${r.skipped} older than ${cfg.days} days, ${r.pruned} pruned${errors}\n")
+    }
+    if !cfg.dry { write_atomic(path, encode_object(state))? }
+    if !cfg.quiet { std.sys.Stdio.write_out(output)? }
+    status
+}
+
+priv fn run(cfg: Config, sources: [Collection], now: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } fails { std.sys.IoError } {
+    let marker = "${cfg.out}/.qmd-corpus"
+    let made = std.sys.Fs.exists(marker)?
+    if !made && is_dir(cfg.out) && !std.sys.Fs.list(cfg.out)?.is_empty() {
+        log("${cfg.out} is not empty and was not made by qmd-export (no .qmd-corpus): refusing to touch it")
+        return 2
+    }
+    if cfg.dry { return collect(cfg, sources, now)? }
+    std.sys.Fs.make_dir_all(cfg.out)?
+    if !made {
+        std.sys.write_text(marker, "made by qmd-export; its sessions/, claude-sessions/, codex-sessions/, cursor-sessions/, antigravity-sessions/ and recaps/ are rewritten and pruned on every run\n")?
+    }
+    let path = "${cfg.out}/.qmd-export.lock"
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { .. } => { log("another qmd-export is running (${path})"); return 3 }
+    }
+    collect(cfg, sources, now)?
+}
+
+priv fn usage(flag: str) -> u8 needs { std.sys.Stdio } {
+    log("invalid argument: ${flag}")
+    2
+}
+
+priv fn cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, sqlite.SqlShim } fails { std.sys.IoError } {
+    let flags: Vec<str> = ["--days", "--out", "--sessions-root", "--claude-root", "--codex-root", "--cursor-root", "--antigravity-root", "--recaps-root", "--dry-run", "--quiet", "--help"]
+    let options = Map.new<str, str>()
+    let ag: Vec<str> = []
+    let dry = false
+    let quiet = false
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        let flag = if arg == "-q" { "--quiet" } else if arg == "-h" { "--help" } else { common.long_option(arg, flags.view_of()) ?? return usage(arg) }
+        if flag == "--help" || flag == "--quiet" || flag == "--dry-run" {
+            if arg.contains("=") { return usage(arg) }
+            if flag == "--help" { return if common.write_help(HELP) { 0 } else { 1 } }
+            if flag == "--quiet" { quiet = true } else { dry = true }
+            i += 1
+            continue
+        }
+        let name = std.text.splitn(arg, "=", 2)[0].clone()
+        let mode = if flag == "--days" { common.ValueMode.Number } else { common.ValueMode.Text }
+        let .Val(value) = common.take_opt(args, mut i, name, mode) else { return usage(flag) }
+        if flag == "--antigravity-root" { ag.push(move value) }
+        else { options.insert(move flag, move value) }
+    }
+    let days = std.num.parse_i64(options.get("--days") ?? "365") ?? return usage("--days")
+    if days < 1 { return usage("--days") }
+    let home = env("HOME", "")
+    let conf = env("QMD_CONFIG_DIR", "${env("XDG_CONFIG_HOME", "${home}/.config")}/qmd")
+    let yaml = std.sys.Fs.read_text("${conf}/index.yml") ?? ""
+    let head = std.text.splitn(yaml, "\nmodels:", 2)[0].clone()
+    let lines = head.lines()
+    let cursor = lines.contains("  cursor-sessions:")
+    let gravity = lines.contains("  antigravity-sessions:")
+    let sources: Vec<Collection> = [
+        Collection { kind: PI, roots: [options.get("--sessions-root") ?? "${home}/.pi/agent/sessions"] },
+        Collection { kind: CLAUDE, driver: "claudeAgent", roots: [options.get("--claude-root") ?? "${home}/.claude/projects"] },
+        Collection { kind: CODEX, driver: if cursor || gravity { "codex" } else { "" }, roots: [options.get("--codex-root") ?? "${home}/.codex/sessions"] },
+    ]
+    if cursor || options.contains("--cursor-root") {
+        sources.push(Collection { kind: CURSOR, driver: "cursor", roots: [options.get("--cursor-root") ?? "${home}/.cursor/projects"] })
+    }
+    if gravity || !ag.is_empty() {
+        if ag.is_empty() { ag = ["${home}/.gemini/antigravity-cli/brain", "${home}/.t3/userdata/providers/antigravity"] }
+        sources.push(Collection { kind: AG, driver: "antigravity", roots: move ag })
+    }
+    sources.push(Collection { kind: RECAP, roots: [options.get("--recaps-root") ?? "${home}/.local/share/session-recap/records"] })
+    let db = env("QMD_EXPORT_T3_DB", "${home}/.t3/userdata/statev2.sqlite")
+    let raw = options.get("--out") ?? "${home}/.local/share/qmd-corpus"
+    let out = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize("${std.sys.Fs.resolve(".")?}/${raw}") }
+    let now = std.sys.Clock.wall().ns.to_f64() / 1000000000.0
+    let cfg = Config { db, out, dry, quiet, days, cutoff: now - days.to_f64() * 86400.0 }
+    run(cfg, sources.view_of(), now)?
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { sqlite.SqlShim } {
+        let args = std.os.args()
+        try { cli(args.view_of())? } catch {
+            std.sys.IoError { path, .. } => { log("I/O error: ${path}"); 1 }
+        }
+    }
+}

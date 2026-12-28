@@ -1,0 +1,128 @@
+namespace corpus
+
+priv fn parent(path: str) -> str { std.path.parent(path) ?? "" }
+priv fn leaf(path: str) -> str { std.path.file_name(path) ?? "" }
+priv fn brain(path: str) -> str { parent(parent(parent(parent(path)))) }
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    st.kind == std.sys.FileKind.Dir
+}
+
+priv fn walk(dir: str, suffix: str, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let dirs: Vec<str> = []
+    let matches: Vec<str> = []
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if e.kind == std.sys.FileKind.Dir { dirs.push(move path) }
+        else if !e.name.starts_with(".") && e.name.ends_with(suffix) && !is_dir(path) { matches.push(move path) }
+    }
+    matches.sort()
+    for path in matches { files.push(path.clone()) }
+    dirs.sort()
+    for path in dirs { walk(path, suffix, mut files)? }
+}
+
+priv fn logs(root: str, providers: bool, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(root)?
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let dir = "${root}/${e.name}"
+        let base = "${dir}/.system_generated/logs/transcript"
+        if common.is_regular_file("${base}_full.jsonl") { files.push("${base}_full.jsonl") }
+        else if common.is_regular_file("${base}.jsonl") { files.push("${base}.jsonl") }
+        let account = "${dir}/antigravity-acp/brain"
+        if providers && is_dir(account) { logs(account, false, mut files)? }
+    }
+}
+
+priv fn prune(dir: str, wanted: Map<str, str>, dry: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = 0u64
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let path = "${dir}/${e.name}"
+        if e.kind == std.sys.FileKind.Dir {
+            count += prune(path, wanted, dry)?
+            if !dry { std.sys.Fs.remove(path) ?? continue }
+        } else if (e.name.ends_with(".md") && !wanted.contains(path)) || e.name.contains(".md.tmp-") {
+            if !dry { std.sys.Fs.remove(path)? }
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn write_atomic(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent(path))?
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let tmp = "${path}.tmp-${pid}-${nonce}"
+    let fd = std.sys.Fs.open(tmp, .CreateNew)?
+    try { std.sys.Fs.write_all(fd, body)? } catch {
+        std.sys.IoError { kind, path: failed } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.IoError { kind, path: failed }
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+priv fn read_session(path: str, kind: str, header: bool, ns: i64) -> Session needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Session { turns: [] }
+    let key = if kind == AG { leaf(parent(parent(parent(path)))) } else { std.text.strip_suffix(leaf(path), ".jsonl") ?? "" }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let block = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    let lines = 0u64
+    let done = false
+    while !done {
+        block.clear()
+        let n = std.sys.Fs.read_some(fd, mut block)?
+        let start = 0u64
+        let bytes = block.view_of()
+        for i in 0..n {
+            if bytes[i] != 10 { continue }
+            pending.push_bytes(bytes[start..i])
+            parse_line(mut s, kind, key, std.text.from_utf8_lossy(pending.view_of()))
+            pending.clear()
+            start = i + 1
+            lines += 1
+            if header && (kind == PI || kind == CODEX || (kind == CLAUDE && lines >= 200) || (!s.sid.is_empty() && !s.started.is_empty())) {
+                done = true
+                break
+            }
+        }
+        if n == 0 {
+            if !pending.is_empty() { parse_line(mut s, kind, key, std.text.from_utf8_lossy(pending.view_of())) }
+            break
+        }
+        if !done { pending.push_bytes(bytes[start..n]) }
+    }
+    if kind == CURSOR && s.started.is_empty() { s.started = "${common.format_utc_secs(ns / 1000000000)}Z" }
+    if kind == CLAUDE && s.cwd.is_empty() { s.cwd = "None" }
+    s
+}
+
+priv fn safe_component(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/")
+}
+
+priv fn named_output(path: str, name: str) -> bool {
+    let stem = std.text.strip_suffix(leaf(path), ".md") ?? return false
+    if stem == name { return true }
+    let digits = std.text.strip_prefix(stem, "${name}-p") ?? return false
+    if digits.len() < 2 { return false }
+    for i in 0..digits.len() {
+        if digits.byte(i) < 48 || digits.byte(i) > 57 { return false }
+    }
+    true
+}
+
+test "output names stay in their collection and accept only complete part suffixes" {
+    assert !safe_component("../other")
+    assert named_output("/a/s-p01.md", "s")
+    assert !named_output("/a/s-p1.md", "s")
+    assert !named_output("/a/s-copy.md", "s")
+}

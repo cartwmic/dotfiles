@@ -1,0 +1,143 @@
+namespace corpus
+
+priv struct Thread {
+    pub id: str = "",
+    pub title: str = "",
+    pub extra: str = "",
+    pub signature: str = "",
+}
+
+priv struct Page {
+    pub day: str,
+    pub suffix: str,
+    pub body: str,
+}
+
+priv struct Mark {
+    pub text: str,
+    pub at: i64,
+    pub role: str,
+}
+
+priv fn millis(stamp: str) -> i64 {
+    if stamp.len() < 19 { return -1 }
+    let raw = if stamp.ends_with("Z") || stamp.contains("+") || stamp[19..stamp.len()].contains("-") { stamp.clone() } else { "${stamp}Z" }
+    let t = std.time.parse_rfc3339(raw) ?? return -1
+    (t.ns.to_f64() / 1000000.0).round_ties_even().to_i64()
+}
+
+priv fn distance(a: i64, b: i64) -> i64 {
+    if a < 0 || b < 0 { return std.i64.MAX }
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn choose(turn: Turn, marks: [Mark], used: Set<u64>, prompts: Set<str>) -> u64 {
+    let text = norm(turn.text)
+    let at = millis(turn.stamp)
+    let best = marks.len()
+    let rank = 0u64
+    let size = 0u64
+    let diff = std.i64.MAX
+    for i in 0..marks.len() {
+        if used.contains(i) { continue }
+        let m = marks[i]
+        let delta = distance(at, m.at)
+        let score = if !text.is_empty() && m.text == text { 3u64 }
+            else if delta <= 5000 && !m.text.is_empty() && text.contains(m.text) { 2u64 }
+            else if delta <= 3000 && !prompts.contains(m.text) { 1u64 }
+            else { continue }
+        let len = if score == 2 { chars(m.text) } else { 0u64 }
+        if score > rank || (score == rank && (if score == 2 { len > size } else { diff != std.i64.MAX && delta < diff })) {
+            best = i
+            rank = score
+            size = len
+            diff = delta
+        }
+    }
+    best
+}
+
+priv fn markdown(s: Session, info: Thread, start: str, title: str, parts: Vec<str>) -> Page {
+    let heading = if title.is_empty() { s.sid.clone() } else { title.clone() }
+    let safe = heading.replace("\"", "'").replace("\n", " ")
+    let day = if start.is_empty() || start == "None" { "0000-00-00" } else { prefix(start, 10) }
+    let body = "---\nsession: ${s.sid}\ncwd: \"${s.cwd}\"\nstarted: \"${start}\"\n${info.extra}---\n# ${safe}\n\n${std.text.join(parts, "\n")}"
+    Page { day, suffix: "", body }
+}
+
+priv fn render(s: Session, info: Thread, marks: [Mark], split_days: bool) -> Vec<Page> {
+    let pages: Vec<Page> = []
+    if s.turns.is_empty() { return pages }
+    let prompts = Set.new<str>()
+    for t in s.turns {
+        if t.role == "user" { let _ = prompts.insert(norm(t.text)) }
+    }
+    let used = Set.new<u64>()
+    let parts: Vec<str> = []
+    let days = Map.new<str, Vec<u64>>()
+    for i in 0..s.turns.len() {
+        let t = s.turns[i]
+        let role = t.role.clone()
+        if role == "user" && !marks.is_empty() {
+            let hit = choose(t, marks, used, prompts)
+            if hit < marks.len() {
+                let _ = used.insert(hit)
+                role = marks[hit].role.clone()
+            }
+        }
+        let limit = if role == "compaction" { 8000u64 } else { 4000u64 }
+        parts.push("## ${role} ${t.stamp}\n\n${escape_headings(prefix(t.text, limit))}\n")
+        if split_days {
+            let day = if t.stamp.len() >= 10 { prefix(t.stamp, 10) } else { prefix(s.started, 10) }
+            let indices = days.remove(day) ?? []
+            indices.push(i)
+            days.insert(move day, move indices)
+        }
+    }
+    if !split_days {
+        let title = if !info.title.is_empty() { info.title.clone() } else if !s.title.is_empty() { s.title.clone() } else { s.first.clone() }
+        pages.push(markdown(s, info, s.started, title, parts))
+        return pages
+    }
+    for day in days.keys_view() {
+        let indices = days.get(day) ?? continue
+        let cuts: Vec<u64> = [0]
+        let size = 0u64
+        for j in 0..indices.len() {
+            let i = indices[j]
+            if size >= 4000 && s.turns[i].role == "user" { cuts.push(j); size = 0 }
+            size += chars(parts[i])
+        }
+        cuts.push(indices.len())
+        for n in 1..cuts.len() {
+            let chunk: Vec<str> = []
+            let start = ""
+            let snippet = ""
+            for j in cuts[n-1]..cuts[n] {
+                let i = indices[j]
+                let t = s.turns[i]
+                if start.is_empty() { start = t.stamp.clone() }
+                if snippet.is_empty() && t.role == "user" { snippet = prefix(norm(t.text), 60) }
+                chunk.push(parts[i].clone())
+            }
+            if start.is_empty() { start = s.started.clone() }
+            let title = info.title.clone()
+            if title.is_empty() { title = if snippet.is_empty() { s.first.clone() } else { snippet.clone() } }
+            else if cuts.len() > 2 && !snippet.is_empty() { title.push(" — ${snippet}") }
+            let page = markdown(s, info, start, title, chunk)
+            if cuts.len() > 2 { page.suffix = "-p${padded(n.to_i64())}" }
+            pages.push(move page)
+        }
+    }
+    pages
+}
+
+test "author attribution prefers exact matches and never reuses a message" {
+    let s = Session { sid: "id", turns: [] }
+    add(mut s, "user", "2026-01-01T00:00:00Z", "wrapper hello")
+    add(mut s, "user", "2026-01-01T00:00:01Z", "hello")
+    let marks: Vec<Mark> = [Mark { text: "hello", at: millis("2026-01-01T00:00:01Z"), role: "ownerturn" }]
+    let pages = render(s, Thread {}, marks.view_of(), true)
+    assert pages[0].body.contains("## ownerturn 2026-01-01T00:00:00Z")
+    assert pages[0].body.contains("## user 2026-01-01T00:00:01Z")
+}
