@@ -27,7 +27,6 @@ import json
 import os
 import platform
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -871,24 +870,8 @@ def cmd_package(out_dir: Path, tag: str, source_dir: Path = REPO) -> int:
             # The release runner may support instructions absent on older workers.
             build_env["BLOOD_CPU"] = "x86-64-v2"
         if platform.system() == "Linux":
-            cc_real = os.environ.get("BLOOD_CC") or shutil.which("clang")
-            if not cc_real:
-                print("[blood] ERROR: clang not found for BLOOD_CC wrapper", file=sys.stderr)
-                return 1
-            cc_wrap = scratch_dir / "clang-norelr.sh"
-            quoted_cc = shlex.quote(cc_real)
-            cc_wrap.write_text(
-                "#!/bin/sh\n"
-                'for a in "$@"; do\n'
-                '  case "$a" in\n'
-                f'    -c|-S|-E|--version|-v) exec {quoted_cc} "$@" ;;\n'
-                "  esac\n"
-                "done\n"
-                f'exec {quoted_cc} "$@" -Wl,-z,nopack-relative-relocs\n',
-                encoding="utf-8",
-            )
-            cc_wrap.chmod(0o755)
-            build_env["BLOOD_CC"] = str(cc_wrap)
+            # Blood can invoke the linker directly, bypassing a clang wrapper.
+            build_env["BLOOD_NO_RELR"] = "1"
         for idx, pkg in enumerate(pkgs):
             name = pkg.name
             src12 = expected[name][:12]

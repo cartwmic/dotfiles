@@ -434,6 +434,7 @@ if [ "$1" = "--db" ]; then db="$2"; shift 2; fi
 case "$1" in
   check|test) exit 0 ;;
   build)
+    if [ -n "${EXPECT_NO_RELR:-}" ] && [ "${BLOOD_NO_RELR:-}" != "$EXPECT_NO_RELR" ]; then exit 1; fi
     if [ -n "${EXPECT_CPU:-}" ] && [ "${BLOOD_CPU:-}" != "$EXPECT_CPU" ]; then echo "wrong target" >&2; exit 1; fi
     if [ -f fail.flag ]; then echo "forced build failure" >&2; exit 1; fi
     shift; out=""
@@ -1155,6 +1156,8 @@ printf "LN=%s\\n" "$ln_out"
 
         out_dir = self.tmp / "dist"
         pkg_env = {**self.env(cc=self.fake_clang), "BLOOD_READELF": str(ok_readelf)}
+        if mod.host_platform().startswith("linux-"):
+            pkg_env["EXPECT_NO_RELR"] = "1"
         pkg_env["BLOOD_CPU"] = "native"
         pkg_env["EXPECT_CPU"] = "x86-64-v2" if mod.host_platform() == "linux-amd64" else "native"
         r_bad_tag = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "package", str(self.tmp / "dist-badtag"), "blood-bins-nothex", str(self.src)], env=pkg_env, capture_output=True, text=True, timeout=60)
