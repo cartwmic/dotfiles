@@ -66,7 +66,7 @@ class NightlyTimerTests(unittest.TestCase):
 *) exec /usr/bin/date "$@";;
 esac""")
             exe(root / "kgate", '''echo "$TODAY $SLOT" >>"$HOME/calls"
-if [ "$OUTCOME" = busy ]; then echo busy; echo backup >&2; exit 75; fi
+if [ "$OUTCOME" = busy ]; then echo backup >&2; exit 75; fi
 exit "$OUTCOME"''')
             exe(root / "plane-item", 'echo reported >>"$HOME/calls"')
             exe(root / "systemctl", 'echo "$@" >>"$HOME/calls"')
@@ -75,26 +75,23 @@ exit "$OUTCOME"''')
                 result = subprocess.run([binary], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 return result.stderr
-            run("2026-12-30")
-            run("2026-12-31", "00:15")
-            run("2026-12-31", "00:35")
+            run("2027-01-03", "00:45")
             self.assertFalse((root / "calls").exists())
-            self.assertIn("not run", run("2026-12-31"))
-            self.assertIn("not run: backup", run("2026-12-31", "00:35"))
-            run("2027-01-01", outcome="0")
-            run("2027-01-01", "00:35")
-            run("2027-01-02", outcome="1", expected=1)
-            run("2027-01-02", "00:35")
+            for slot in ("00:15", "00:25", "00:35"):
+                run("2027-01-03", slot, "0")
+            self.assertIn("not run: backup", run("2027-01-04", "00:15"))
+            run("2027-01-04", "00:25", "1", expected=1)
+            run("2027-01-04", "00:35", "0")
             state = root / ".local/state/nightly-full-check"
-            self.assertEqual((state / "until").read_text(), "2027-01-14")
+            self.assertEqual((state / "until").read_text(), "2027-01-17")
             (state / "confirmed").write_text("early catch: AGENT-N")
-            run("2027-01-14")
+            run("2027-01-17")
             self.assertEqual((root / "calls").read_text().splitlines(),
-                             ["2026-12-31 00:25", "2026-12-31 00:35", "2027-01-01 00:25",
-                              "2027-01-02 00:25", "reported", "--user disable --now nightly-full-check.timer"])
+                             ["2027-01-03 00:15", "2027-01-03 00:25", "2027-01-03 00:35",
+                              "2027-01-04 00:15", "2027-01-04 00:25", "reported", "2027-01-04 00:35", "--user disable --now nightly-full-check.timer"])
             (state / "confirmed").write_text("early catch: AGENT-123")
-            run("2027-01-14")
-            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-14 00:25")
+            run("2027-01-17")
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-17 00:25")
 
 
 class PinAndChangedTests(unittest.TestCase):

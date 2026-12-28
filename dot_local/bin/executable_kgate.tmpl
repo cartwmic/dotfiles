@@ -5647,8 +5647,6 @@ def idle_run(node, sensor, deadline, log):
                 return idle_result(child.returncode, log)
             remaining = int(deadline - time.time())
             if reason or remaining <= 5:
-                if child is None and reason in ("backup", "another client", "another pod", "maintenance or backup"):
-                    print("busy")
                 print("idle check stopped:", reason or "time limit", file=sys.stderr)
                 return 75 if reason or child is None else 124
             if child is None:

@@ -209,9 +209,18 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(list(parse(lines)), ["test_a.T.test_busy"])
         self.assertEqual(parse(["FAIL setup (exit 1, 4s)"]), {"setup": "suite failed"})
 
+    def test_nightly_keeps_unrelated_failures_alongside_named_cases(self):
+        parse = runpy.run_path(str(SCRIPT))["nightly_failures"]
+        lines = ["FAIL tests/retired (exit 1, 1.0s)", "FAIL vouch-pass-string (exit 1, 1.0s)",
+                 "FAIL node-and-bun-tests (exit 1, 1.0s)", "FAIL pi-terminal (exit 1, 1.0s)",
+                 "FAIL tests/other (exit 1, 1.0s)"]
+        cases = ["tests/retired / test_retired.T.test_stop", "Node first", "Terminal second"]
+        lines.extend("nightly case: " + json.dumps([case, "last step"]) for case in cases)
+        self.assertCountEqual(parse(lines), [*cases, "vouch-pass-string", "tests/other"])
+
     def test_nightly_failure_repeats_on_the_same_item(self):
         log = Path(self.tmp.name) / "run.log"
-        prefix = "workflows / test_land.Land.test_stop_" + "x" * 184
+        prefix = "tests/workflows / test_land.Land.test_stop_" + "x" * 184
         names = [prefix + suffix for suffix in ("a", "b")]
         log.write_text("FAIL tests/workflows (exit 1, 20s)\nERROR: test_stop (test_land.Land.test_stop)\n" +
                        "".join("nightly case: " + json.dumps([name, "land: waiting for full-ci"]) + "\n" for name in names))

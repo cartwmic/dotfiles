@@ -977,7 +977,15 @@ def nightly_failures(lines):
                 continue
         elif line.startswith("FAIL ") and len(line.split()) > 1:
             suites[line.split()[1].rstrip(":")] = "suite failed"
-    return cases or suites or {"Linux check": "no further test output recorded"}
+    covered = {name.partition(" / ")[0] for name in cases if " / " in name}
+    if any(name.startswith(("Node ", "Bun ")) for name in cases):
+        covered.add("node-and-bun-tests")
+    if any(name.startswith("Terminal ") for name in cases):
+        covered.add("pi-terminal")
+    for suite, step in suites.items():
+        if suite.partition(":")[0] not in covered:
+            cases.setdefault(suite, step)
+    return cases or {"Linux check": "no further test output recorded"}
 
 
 def report_nightly(plane, project, log, revision):

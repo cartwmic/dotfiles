@@ -711,11 +711,10 @@ The `kgate` binary lands on both desktop profiles. The homelab host file (`~/.co
 
 ## Overnight Linux checks
 
-Starting December 31, 2026, the personal Linux desktop tries once at 00:25
-Pacific, Monday through Saturday. Only a backup, maintenance or another job
-blocking the start allows a second attempt at 00:35. A failure, interruption
-or missing fan reading never triggers a retry. The service journal records
-a skipped attempt as `not run` with the reason. Each run makes a clean local copy of the installed
+On the personal Linux desktop, `nightly-full-check.timer` tries at 00:15,
+00:25 and 00:35 Pacific every night, including Sundays. The service journal
+records a skipped slot as `not run` with the reason. A missed slot stays missed. A run still in progress
+occupies the next slot. Each run makes a clean local copy of the installed
 main branch and checks its commit against the local origin/main history.
 It never downloads a pull request. A previous hosted pass cannot answer
 whether this repeat hangs.
