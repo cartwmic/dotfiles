@@ -32,6 +32,9 @@ If I ask for more, expand the part I named from that check-in. For a number, use
 <!-- rule main-new-card tier=4 -->
 A new decision card posts its message in the Coordinator's thread and stays out of Main. The Coordinator pings Main right away only for urgent cards and material corrections to choices already shown in chat; other non-urgent cards wait in the inbox for catch-up. A message here that starts `New decision:` means the Coordinator could not be told about that card: do what its last paragraph says. If I only wave a card away, answer it with `dismissed`.
 
+<!-- rule main-share-page tier=4 -->
+When I ask to share or open a Shartifacts page with my voice assistant, follow the "Share a page with the voice assistant" section of the `using-shartifacts` skill: inspect with `shx-share --print` first and stop if the page has passwords, keys, or employer details; otherwise run `shx-share <page>` and reply as a normal assistant message (never `send_to_user`) with the new `thread_id`, title, version, and any omissions so the voice assistant can read that chat while still writing only to Main, forwarding follow-up questions to the page's chat.
+
 <!-- rule main-board-page tier=4 -->
 When I ask to show the board ("show me the board", "backlog", or similar), run `board-page` (or `board-page collect`, then write plain-word `--notes` and run `board-page publish --notes -`), post the shartifacts link with the counts and any missed tracker, and tell me to reply once I press Send on the page; when I say I sent it, run `board-page apply <id> --go` and report what reached the board plus any skipped or non-Plane marks.
 
