@@ -851,6 +851,7 @@ if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separ
                 node["metadata"]["labels"]["homelab.cartwmic.com/kgate"] = labels[n]
             if n in os.environ.get("FAKE_LARGE", "").split():
                 node["metadata"]["labels"]["homelab.cartwmic.com/kgate-large"] = "true"
+                node["status"]["capacity"] = {"cpu": "8"}
             if n in os.environ.get("FAKE_AVX2", "").split():
                 node["metadata"]["labels"]["homelab.cartwmic.com/kgate-avx2"] = "true"
             if n in cordoned:
@@ -2877,6 +2878,47 @@ class Black(unittest.TestCase):
             if "]: running" in line:
                 return proc
         self.fail("the job never reached running")
+
+    def test_cancel_shared_run_by_parent_id_stops_both_workers(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        (self.repo / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/ci-par.py", self.repo / "scripts")
+        shutil.copy(SCRIPT, self.bin / "kgate")
+        shutil.copy(ROOT / "dot_local/bin/executable_kgate-split", self.bin / "kgate-split")
+        run = "20261104T000000Z-abcdef"
+        env = {**os.environ, **self.op_env(), "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
+               "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state), "KGATE_SSH": "fake",
+               "KGATE_SSH_KEY": "/dev/null", "RUN_AND_WAKE_JOB": run, "KGATE_SPLIT_HOST": "127.0.0.1",
+               "KGATE_SPLIT_PORTS": "0", "FAKE_NODES": "left right", "FAKE_LARGE": "left right",
+               "FAKE_LABELS": "left=yes right=yes", "FAKE_POD": "pulling"}
+        self.second_client = True
+        proc = subprocess.Popen([str(self.bin / "kgate"), "--", "python3", "scripts/ci-par.py",
+                                 "--folder", "tests/t3-workflows"], cwd=self.repo, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            # safety-deadline: the two clients must create their pods before cancellation.
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and proc.poll() is None:
+                if sum("manifest" in c for c in self.calls()) == 2:
+                    break
+                time.sleep(0.05)
+            else:
+                proc.terminate()
+                self.fail(proc.communicate(timeout=15)[0])
+            entries = [json.loads(p.read_text()) for p in self.active().glob("*.json")]
+            self.assertEqual(len(entries), 3)
+            self.assertEqual([e["pid"] for e in entries if e["job"] == run], [proc.pid])
+            done = self.kgate("cancel", run)
+            self.assertEqual(done.returncode, 0, done.stdout)
+            out, _ = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 143, out)
+            self.assertEqual(list(self.active().iterdir()), [])
+            self.assertCountEqual([cmd[1] for cmd in self.deletes() if cmd[1].startswith("pod/")],
+                                  ["pod/" + e["id"] for e in entries if e["pid"] != proc.pid])
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.communicate(timeout=15)
 
     @pruned
     def test_cancel_stops_a_real_client_through_the_whole_path(self):
