@@ -1,7 +1,7 @@
 namespace taskcost
 
 test "share splits each kind by tokens and adds up to the row" {
-    let costs = [CostRow { day: "d", provider: "codex", model: "m", kinds: [3.0, 1.0, 0.0, 2.0], tokens: [3u64, 5u64, 0u64, 2u64], outside: 0.0 }]
+    let costs = [CostRow { day: "d", provider: "codex", model: "m", kinds: [3.0, 1.0, 0.0, 2.0], tokens: [3u64, 5u64, 0u64, 2u64], t3_cap: 6.0, outside: 0.0 }]
     let turns = [
         Turn { thread: "a", day: "d", provider: "codex", model: "m", tokens: [1u64, 0u64, 0u64, 1u64] },
         Turn { thread: "b", day: "d", provider: "codex", model: "m", tokens: [2u64, 0u64, 0u64, 1u64] },
@@ -19,7 +19,7 @@ test "share splits each kind by tokens and adds up to the row" {
 }
 
 test "cost with no matching tokens is not placed" {
-    let costs = [CostRow { day: "d", provider: "claude", model: "opus", kinds: [1.0, 0.0, 0.0, 0.0], tokens: [5u64, 0u64, 0u64, 0u64], outside: 0.0 }]
+    let costs = [CostRow { day: "d", provider: "claude", model: "opus", kinds: [1.0, 0.0, 0.0, 0.0], tokens: [5u64, 0u64, 0u64, 0u64], t3_cap: 1.0, outside: 0.0 }]
     let turns = [Turn { thread: "a", day: "d", provider: "claude", model: "sonnet", tokens: [5u64, 0u64, 0u64, 0u64] }]
     let out = share(costs, turns)
     assert(out.len() == 1u64)
@@ -28,7 +28,7 @@ test "cost with no matching tokens is not placed" {
 
 test "a chat pays only for its own part of the tokens T3 counted" {
     // One chat's turns explain 10 of 40 tokens, over two source folders.
-    let row = CostRow { day: "d", provider: "antigravity", model: "opus", kinds: [2.0, 0.0, 0.0, 0.0], tokens: [20u64, 0u64, 0u64, 0u64], outside: 0.0 }
+    let row = CostRow { day: "d", provider: "antigravity", model: "opus", kinds: [2.0, 0.0, 0.0, 0.0], tokens: [20u64, 0u64, 0u64, 0u64], t3_cap: 2.0, outside: 0.0 }
     let costs = merged([row.clone(), row])
     assert(costs.len() == 1u64)
     let out = share(costs.view_of(), [Turn { thread: "a", day: "d", provider: "antigravity", model: "opus", tokens: [10u64, 0u64, 0u64, 0u64] }])
@@ -39,25 +39,36 @@ test "a chat pays only for its own part of the tokens T3 counted" {
     assert(rest > 2.999 && rest < 3.001)
 }
 
-test "outside cost stays unplaced even when recorded turns exceed priced tokens" {
-    let costs = [CostRow { day: "d", provider: "codex", model: "astra", kinds: [8.0, 0.0, 0.0, 0.0], tokens: [80u64, 0u64, 0u64, 0u64], outside: 2.0 }]
-    let out = share(costs, [Turn { thread: "a", day: "d", provider: "codex", model: "astra", tokens: [120u64, 0u64, 0u64, 0u64] }])
+test "outside cost stays unplaced when turns exceed priced tokens, and exact per-kind rates hold under the cap" {
+    // Excess turns: bucket is $10 with $8 T3 cap; turns exceed priced tokens, so chats get capped at $8 and $2 stays unplaced.
+    let over = [CostRow { day: "d", provider: "codex", model: "astra", kinds: [10.0, 0.0, 0.0, 0.0], tokens: [100u64, 0u64, 0u64, 0u64], t3_cap: 8.0, outside: 0.0 }]
+    let out = share(over, [Turn { thread: "a", day: "d", provider: "codex", model: "astra", tokens: [120u64, 0u64, 0u64, 0u64] }])
     let a = 0.0
     let rest = 0.0
     for s in out.view_of() { if s.thread == "a" { a = a + s.dollars } else { rest = rest + s.dollars } }
     assert(a > 7.999 && a < 8.001)
     assert(rest > 1.999 && rest < 2.001)
+
+    // Mixed multi-kind bucket under cap: $10 input (100 tok) + $100 cache read (1000 tok), t3_cap = $105 ($5 outside in input).
+    // T3 turns have 50 input + 990 cache read -> exact bucket rates give $5 + $99 = $104 (<= $105), NOT distorted by 105/110.
+    let mixed = [CostRow { day: "d", provider: "claude", model: "opus", kinds: [10.0, 100.0, 0.0, 0.0], tokens: [100u64, 1000u64, 0u64, 0u64], t3_cap: 105.0, outside: 0.0 }]
+    let out2 = share(mixed, [Turn { thread: "b", day: "d", provider: "claude", model: "opus", tokens: [50u64, 990u64, 0u64, 0u64] }])
+    let b = 0.0
+    let rest2 = 0.0
+    for s in out2.view_of() { if s.thread == "b" { b = b + s.dollars } else { rest2 = rest2 + s.dollars } }
+    assert(b > 103.999 && b < 104.001)
+    assert(rest2 > 5.999 && rest2 < 6.001)
 }
 
 test "a turn with no model is not placed when its provider had two models that day" {
-    let one = CostRow { day: "d", provider: "codex", model: "x", kinds: [1.0, 0.0, 0.0, 0.0], tokens: [5u64, 0u64, 0u64, 0u64], outside: 0.0 }
-    let two = CostRow { day: "d", provider: "codex", model: "y", kinds: [1.0, 0.0, 0.0, 0.0], tokens: [5u64, 0u64, 0u64, 0u64], outside: 0.0 }
+    let one = CostRow { day: "d", provider: "codex", model: "x", kinds: [1.0, 0.0, 0.0, 0.0], tokens: [5u64, 0u64, 0u64, 0u64], t3_cap: 1.0, outside: 0.0 }
+    let two = CostRow { day: "d", provider: "codex", model: "y", kinds: [1.0, 0.0, 0.0, 0.0], tokens: [5u64, 0u64, 0u64, 0u64], t3_cap: 1.0, outside: 0.0 }
     let out = share([one, two], [Turn { thread: "a", day: "d", provider: "codex", model: "", tokens: [5u64, 0u64, 0u64, 0u64] }])
     for s in out.view_of() { assert(s.thread.is_empty()) }
 }
 
 test "effort suffix and nameless turns match the cost row" {
-    let costs = [CostRow { day: "d", provider: "antigravity", model: "gemini-4-neon", kinds: [2.0, 0.0, 0.0, 0.0], tokens: [2u64, 0u64, 0u64, 0u64], outside: 0.0 }]
+    let costs = [CostRow { day: "d", provider: "antigravity", model: "gemini-4-neon", kinds: [2.0, 0.0, 0.0, 0.0], tokens: [2u64, 0u64, 0u64, 0u64], t3_cap: 2.0, outside: 0.0 }]
     let turns = [
         Turn { thread: "a", day: "d", provider: "antigravity", model: "gemini-4-neon-medium", tokens: [1u64, 0u64, 0u64, 0u64] },
         Turn { thread: "b", day: "d", provider: "antigravity", model: "", tokens: [1u64, 0u64, 0u64, 0u64] },

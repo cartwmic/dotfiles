@@ -97,7 +97,7 @@ class TaskCostCli(unittest.TestCase):
         (native_dir / ".task-cost.stamp").write_text(f"{stamp}\n", encoding="utf-8")
         (self.dir / ".local/share/blood/expected.txt").write_text(f"{stamp} task-cost\n", encoding="utf-8")
 
-        # Day 1 claude/opus: $10 total, $8 T3 ($2 outside T3), 100 priced tokens, while recorded turns sum to 160 tokens.
+        # Day 1 claude/opus: $10 total, $8 T3 ($2 outside T3), 100 priced tokens, while recorded turns sum to 200 tokens.
         # Even though turns exceed priced tokens, the $2 outside T3 must stay on "no turn".
         self.costs = [
             bucket("2026-01-01", "claude", OPUS, 10.0, 100, t3_dollars=8.0),
@@ -113,11 +113,11 @@ class TaskCostCli(unittest.TestCase):
         ]
 
         self.chat("lead", "Build it (AGENT-1)")
-        self.turn("lead", "2026-01-01T10", 80)  # 80/160 of $8 = $4
+        self.turn("lead", "2026-01-01T10", 100)  # 100/200 of $8 = $4
         self.chat("helper", "Read files", parent="lead")
-        self.turn("helper", "2026-01-01T11", 40)  # 40/160 of $8 = $2
+        self.turn("helper", "2026-01-01T11", 50)  # 50/200 of $8 = $2
         self.chat("main", "Main")
-        self.turn("main", "2026-01-01T12", 40)  # 40/160 of $8 = $2
+        self.turn("main", "2026-01-01T12", 25)  # 25/200 of $8 = $1
 
         self.chat("review", "Review o/r#7 neon")
         self.turn("review", "2026-01-02T12", 30, "antigravity", NEON + "-medium")  # $3 -> AGENT-1
@@ -127,10 +127,14 @@ class TaskCostCli(unittest.TestCase):
         self.chat("multi_helper", "Helper brief", parent="lead")
         self.message("multi_helper", "2026-01-02T08", "Item: AGENT-7/8\nDo both")
         self.turn("multi_helper", "2026-01-02T09", 10)  # $1 -> several tasks
-        # Earlier mention of AGENT-485 before the dated board comment must not pull the 2026-01-01T11 turn onto AGENT-485.
+        # Neutral first message, then a mention of AGENT-485 before the dated board comment:
+        # Turn 1 (11:00, before the 14:00 board comment) must stay "several tasks" (before the first known time);
+        # Turn 2 (day 2, after the 14:00 board comment) can ONLY go to AGENT-485 via the dated board comment.
         self.chat("late", "Late chat")
+        self.message("late", "2026-01-01T08", "Start looking at the logs")
         self.message("late", "2026-01-01T09", "Do not widen AGENT-485")
-        self.turn("late", "2026-01-02T10", 20)  # $2 -> AGENT-485 (after 2026-01-01T14 Given to comment)
+        self.turn("late", "2026-01-01T11", 25)  # 25/200 of $8 = $1 -> several tasks (before 14:00 board comment)
+        self.turn("late", "2026-01-02T10", 20)  # $2 -> AGENT-485 (after 14:00 Given to comment)
         # Older parent updated before 2026-01-02 so single-day --since 2026-01-02 must still load its history.
         self.chat("old_parent", "Old lead", updated_at="2025-12-30T10:00:00.000Z", created_at="2025-12-30T09:00:00.000Z")
         self.message("old_parent", "2025-12-30T10", "AGENT-9: old parent task")
@@ -236,16 +240,16 @@ class TaskCostCli(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         text = " ".join(done.stdout.split())
         # Total: $23.00. On one task: AGENT-1 ($9) + AGENT-2 ($2) + AGENT-485 ($2) + AGENT-9 ($1) = $14.
-        # Shared: main ($2) + landing ($1) = $3. Cannot be told: several tasks ($4) + no turn ($2) = $6.
+        # Shared: main ($1) + landing ($1) = $2. Cannot be told: several tasks ($5) + no turn ($2) = $7.
         for part in (
             "T3's total $23.00",
             "Sum of the lines $23.00",
             "On one task $14.00",
-            "Shared $3.00",
-            "Cannot be told $6.00",
-            "all tasks $2.00",
+            "Shared $2.00",
+            "Cannot be told $7.00",
+            "all tasks $1.00",
             "checks $1.00",
-            "several tasks $4.00",
+            "several tasks $5.00",
             "no turn $2.00",
             "Tasks with cost: 4",
         ):
@@ -256,6 +260,16 @@ class TaskCostCli(unittest.TestCase):
         self.assertIn(f"AGENT-9 $1.00 claude/{OPUS}", text)
         self.assertNotIn("AGENT-7 ", text)
         self.assertEqual(json.loads(self.plane_args_file.read_text(encoding="utf-8")), ["list", "AGENT", "--comments-since", "2020-01-01"])
+        # Confirm placement on both sides of the dated board comment in --rows output.
+        rows = self.rows("--since", "2026-01-01", "--until", "2026-01-02")
+        late_day1 = [r for r in rows if r[0] == "2026-01-01" and r[5] == "late"]
+        late_day2 = [r for r in rows if r[0] == "2026-01-02" and r[5] == "late"]
+        self.assertEqual(len(late_day1), 1)
+        self.assertEqual(late_day1[0][1], "several tasks")
+        self.assertIn("before the first known time: AGENT-485", late_day1[0][2])
+        self.assertEqual(len(late_day2), 1)
+        self.assertEqual(late_day2[0][1], "AGENT-485")
+        self.assertEqual(late_day2[0][2], "given to")
 
     def test_all_tasks_are_listed(self) -> None:
         self.costs.append(bucket("2026-01-01", "codex", "m", 40.0, 40, t3_dollars=40.0))

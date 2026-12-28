@@ -1,13 +1,14 @@
 /// Pure part of task-cost: share T3's daily cost over chats by tokens, and place each chat on a task by its links.
 namespace taskcost
 
-/// One row of `t3 usage cost`: a day, provider and model with T3 dollars and tokens per kind, plus dollars outside T3.
+/// One row of `t3 usage cost`: a day, provider and model with bucket dollars and tokens per kind, T3's dollar cap, and purely outside dollars.
 pub struct CostRow {
     pub day: str,
     pub provider: str,
     pub model: str,
     pub kinds: Vec<f64>,
     pub tokens: Vec<u64>,
+    pub t3_cap: f64,
     pub outside: f64,
 }
 
@@ -87,6 +88,7 @@ pub fn merged(costs: [CostRow]) -> Vec<CostRow> {
             out[i].kinds[k] = out[i].kinds[k] + c.kinds[k]
             out[i].tokens[k] = out[i].tokens[k] + c.tokens[k]
         }
+        out[i].t3_cap = out[i].t3_cap + c.t3_cap
         out[i].outside = out[i].outside + c.outside
     }
     out
@@ -126,18 +128,15 @@ pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
             weights.insert(t.thread.clone(), w)
         }
         let per: Map<str, f64> = Map.new()
-        let unplaced = c.outside
+        let row_total = c.outside
         for k in 0u64..KINDS {
             let cost = c.kinds[k]
             if cost == 0.0 { continue }
+            row_total = row_total + cost
             let known = 0u64
             weights.for_each { _th, w => known = known + w[k] }
             let all = std.num.max(known, c.tokens[k])
-            if all == 0u64 {
-                unplaced = unplaced + cost
-                continue
-            }
-            unplaced = unplaced + cost * (all - known).to_f64() / all.to_f64()
+            if all == 0u64 { continue }
             weights.for_each { th, w =>
                 if w[k] > 0u64 {
                     let before = per.lookup(th) ?? 0.0
@@ -145,9 +144,18 @@ pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
                 }
             }
         }
+        let placed_total = 0.0
+        per.for_each { _th, d => placed_total = placed_total + d }
+        let scale = if placed_total > c.t3_cap && placed_total > 0.0 { c.t3_cap / placed_total } else { 1.0 }
+        let kept = 0.0
         per.for_each { th, d =>
-            out.push(Share { day: c.day.clone(), thread: th.clone(), provider: c.provider.clone(), model: c.model.clone(), dollars: d })
+            let sd = d * scale
+            if sd > 0.0 {
+                kept = kept + sd
+                out.push(Share { day: c.day.clone(), thread: th.clone(), provider: c.provider.clone(), model: c.model.clone(), dollars: sd })
+            }
         }
+        let unplaced = row_total - kept
         if unplaced > 0.0 {
             out.push(Share { day: c.day.clone(), thread: "", provider: c.provider.clone(), model: c.model.clone(), dollars: unplaced })
         }
