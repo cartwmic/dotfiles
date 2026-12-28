@@ -1123,6 +1123,24 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         rc, out = self._run_ci_par(["tests/aliases"], {"CI_PAR_JOBS": "2", "KGATE_WIDE_POOL": ""})
         self.assertEqual(rc, 0, out)
 
+    def test_workflow_comparisons_reject_aliases_at_every_requested_width(self):
+        self._write_suite(self.mod.SHARD_DIR, self.mod.LAND_FILE, """
+            import unittest
+            class Land(unittest.TestCase):
+                def test_once(self): pass
+            Alias = Land
+        """)
+        for args in (["--folder", self.mod.SHARD_DIR], [self.mod.SHARD_DIR]):
+            for width in (4, 8, 16):
+                with self.subTest(args=args, width=width):
+                    rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": str(width), "KGATE_WIDE_POOL": ""})
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertIn("duplicate test id test_land_workflow.Land.test_once", out)
+        # The ordinary multi-suite backup keeps its existing result rules.
+        rc, out = self._run_ci_par(["tests/release-skills", self.mod.SHARD_DIR],
+                                   {"CI_PAR_JOBS": "4", "KGATE_WIDE_POOL": ""})
+        self.assertEqual(rc, 0, out)
+
     def test_wide_workflow_pool_with_other_suites_uses_all_workers(self):
         self._write_suite("tests/other", "test_other.py", "import unittest\nclass Other(unittest.TestCase):\n    def test_other(self): pass\n")
         for args in (["--folder", self.mod.SHARD_DIR], ["tests/other", self.mod.SHARD_DIR]):

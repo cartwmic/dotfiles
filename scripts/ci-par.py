@@ -843,6 +843,8 @@ def _run_pool(args, change):
     start = time.monotonic()
     wide = os.environ.pop("KGATE_WIDE_POOL", "") == "1"
     unpack = args.folder or (wide and not change)
+    # Comparing the standalone workflow suite at fixed widths must count the same names once.
+    check_unique = wide or (not change and args.suites == [SHARD_DIR] and not (args.per_test or args.split or args.shards))
     n_suites = len(args.suites)   # the suites named on the command line: a measured suite counts once, however many files it runs
     change_expect, change_idfiles, change_idir, change_spec_ids = {}, {}, None, {}
     if change:
@@ -1080,7 +1082,7 @@ def _run_pool(args, change):
     discovered = set()
     for name, _, _, _, group in results:
         # unittest discovers aliases too. The same id can even reach two different workers.
-        for tid in planned.get(name, ()) if wide else ():
+        for tid in planned.get(name, ()) if check_unique else ():
             key = ((group, name) in per_test_jobs, group.partition(":")[0], tid)
             if key in discovered:
                 failures.append((name, 0.0, f"duplicate test id {tid}"))
