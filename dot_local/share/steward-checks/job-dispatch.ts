@@ -324,6 +324,35 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("wait", { item, kind, reason: "not next on board" });
           return "Wait in Todo. " + report.summary;
         }
+        if (kind === "player") {
+          const itemUpper = item!.toUpperCase();
+          const ownerWaits = report.ownerWaits ?? report.owner_waits;
+          const hasOwnerWait = Array.isArray(ownerWaits) && ownerWaits.some((w: unknown) => {
+            const s = String(w).trim().toUpperCase();
+            return s === itemUpper || s.startsWith(itemUpper + " ");
+          });
+          let hasOpenCard = false;
+          if (!hasOwnerWait) {
+            const openItemsBin = process.env.LEAD_NEXT_OPEN_ITEMS_BIN || join(home, ".local/bin/open-items");
+            const oi = await runCommandResult(openItemsBin, ["--json"], { timeout: 30000 });
+            if (oi.code) throw Error(`Cannot check open cards for ${item}: open-items failed (exit ${oi.code})`);
+            const oiRows: Array<{ kind?: string; item?: string; folded_cards?: Array<{ item?: string }> }> = JSON.parse(oi.stdout || "[]");
+            const matchesItem = (raw: unknown) => {
+              const text = String(raw ?? "").trim().toUpperCase();
+              if (!text) return false;
+              const m = text.match(/\b[A-Z][A-Z0-9]*-[0-9]+\b/);
+              return (m ? m[0] : text) === itemUpper;
+            };
+            hasOpenCard = oiRows.some((r) =>
+              (r.kind === "card" && matchesItem(r.item)) ||
+              (Array.isArray(r.folded_cards) && r.folded_cards.some((fc) => matchesItem(fc.item))),
+            );
+          }
+          if (hasOwnerWait || hasOpenCard) {
+            log("wait", { item, kind, reason: "waiting for owner answer" });
+            return `Wait: ${item} is waiting for an owner answer.`;
+          }
+        }
         const allowed = eligibleModels(roster, report.models);
         const readyCandidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
         const launchCandidates = launchable.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
@@ -421,8 +450,21 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : []), "--clear-item", item!];
         const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
         if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
-        log("started", { id: start.id, item, kind, account: pick.key, points: start.cost, reviewPlan: plans.get(chosen), rank, top, ...(rankWarning ? { rankWarning } : {}) });
-        if (rankWarning) throw Error(`Started ${start.id} (pre-launch rank saved for ${item}) but failed to bind thread rank: ${rankWarning}`);
+        let planeWarning: string | undefined;
+        if (kind === "lead") {
+          const planeBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
+          const moved = await runCommandResult(planeBin, ["transition", item!, "--state", "In Progress", "--group", "started"], { timeout: 30000 });
+          const noted = await runCommandResult(planeBin, ["comment", item!, "--text", `Given to: ${start.id}`], { timeout: 30000 });
+          const planeErrors: string[] = [];
+          if (moved.code) planeErrors.push(`transition failed (exit ${moved.code}): ${(moved.stderr || moved.stdout).trim()}`);
+          if (noted.code) planeErrors.push(`comment failed (exit ${noted.code}): ${(noted.stderr || noted.stdout).trim()}`);
+          if (planeErrors.length) planeWarning = planeErrors.join("; ");
+        }
+        log("started", { id: start.id, item, kind, account: pick.key, points: start.cost, reviewPlan: plans.get(chosen), rank, top, ...(rankWarning ? { rankWarning } : {}), ...(planeWarning ? { planeWarning } : {}) });
+        if (rankWarning || planeWarning) {
+          const details = [rankWarning && `rank: ${rankWarning}`, planeWarning && `plane: ${planeWarning}`].filter(Boolean).join("; ");
+          throw Error(`Started ${start.id} (pre-launch rank saved for ${item}) but follow-up failed: ${details}`);
+        }
         return "Started " + start.id;
       }
       return "Recorded job costs";
