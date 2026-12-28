@@ -71,7 +71,12 @@ describe("allowance-check.ts as a process", () => {
     const got = await check(prints(a), undefined, Date.parse(checkedAt));
     assert.deepEqual(got.allowances[0]!.expected, { resetsAt: saved.resetsAt, keep: 10 });
     const validCodex = { resetsAt: "2026-12-01T13:00:00Z", keep: 5 };
-    writeFileSync(join(dir, "expected.json"), JSON.stringify({ codex: validCodex, claudeAgent: { resetsAt: "2026-11-31T13:00:00Z", keep: 1 } }));
+    writeFileSync(join(dir, "expected.json"), JSON.stringify({
+      codex: validCodex,
+      claudeAgent: { resetsAt: "2026-11-31T13:00:00Z", keep: 1 },
+      antigravity: { resetsAt: "11/31/2026 4:00 PM", keep: 1 },
+      cursor: { resetsAt: "November 31, 2026", keep: 1 },
+    }));
     const mixed = await check(prints(a), undefined, Date.parse(checkedAt));
     assert.deepEqual(mixed.allowances[0]!.expected, validCodex);
     assert.equal(mixed.expectedResets, "not understood");

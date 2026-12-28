@@ -208,18 +208,20 @@ pub fn compute_plan_pace(
     now_ms: i64,
 ) -> Option<PlanPace> {
     if samples.len() == 0 { return .None }
-    let cutoff_ms = now_ms - 3 * DAY_MS
-    let sorted: Vec<AllowanceSample> = []
-    for s in samples {
-        if s.at_ms >= cutoff_ms { sorted.push(s.clone()) }
-    }
-    if sorted.is_empty() {
-        for s in samples { sorted.push(s.clone()) }
-    }
-    sorted.sort_by { a, b =>
+    let all_sorted: Vec<AllowanceSample> = []
+    for s in samples { all_sorted.push(s.clone()) }
+    all_sorted.sort_by { a, b =>
         if a.at_ms < b.at_ms { std.Ordering.Less }
         else if a.at_ms > b.at_ms { std.Ordering.Greater }
         else { std.Ordering.Equal }
+    }
+    let cutoff_ms = now_ms - 3 * DAY_MS
+    let sorted: Vec<AllowanceSample> = []
+    for s in all_sorted {
+        if s.at_ms >= cutoff_ms { sorted.push(s.clone()) }
+    }
+    if sorted.is_empty() {
+        for s in all_sorted { sorted.push(s.clone()) }
     }
     let plan_turns: Vec<TurnSpan> = []
     for t in turns {
@@ -230,7 +232,7 @@ pub fn compute_plan_pace(
     let resets_at_ms = latest.resets_at_ms
     let effective_left = raw_left
     for exp in expected {
-        if expected_applies(exp, sorted.view_of(), resets_at_ms) {
+        if expected_applies(exp, all_sorted.view_of(), resets_at_ms) {
             effective_left = std.num.max(0.0, raw_left - exp.keep)
             if exp.resets_at_ms > now_ms { resets_at_ms = exp.resets_at_ms }
             break

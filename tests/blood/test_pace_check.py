@@ -705,6 +705,18 @@ class PaceCheckCli(unittest.TestCase):
             "codex": {"resetsAt": "2026-12-20T16:00:00Z", "keep": 15},
         }))
         self.assertAlmostEqual(codex()["hours_to_reset"], 4)
+        # A same-week manual entry that refilled 4 days ago (outside the 3-day pace window) falls back to announced.
+        self._write_history([
+            {"at": "2026-12-23T12:00:00Z", "account": "acc-codex", "usedPercent": 60, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-24T12:00:00Z", "account": "acc-codex", "usedPercent": 10, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-codex", "usedPercent": 30, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+        exp_file = self.allow_dir / "expected.json"
+        exp_file.write_text(json.dumps({
+            "codex": {"resetsAt": "2026-12-24T10:00:00Z", "keep": 15},
+        }))
+        os.utime(exp_file, (1798027200, 1798027200))  # 2026-12-23T12:00:00Z
+        self.assertAlmostEqual(codex()["hours_to_reset"], 4)
 
     def test_top_mark_releases_immediately_and_queue_held_release_and_install_slot_work(self) -> None:
         # Replays the 2026-12-28 17:49-18:24 UTC faults:

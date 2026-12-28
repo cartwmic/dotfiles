@@ -126,6 +126,22 @@ test "expected early reset adjusts horizon and cushion" {
     }
     assert p2.hours_to_reset < 13.0
     assert !p2.over_pace
+
+    // A same-week manual entry that refilled 4 days ago (outside the 3-day pace window) falls through to announced.
+    let week_samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: base - 5 * DAY_MS, account: "acc1", used_pct: 60.0, resets_at_ms: official_reset },
+        AllowanceSample { at_ms: base - 4 * DAY_MS, account: "acc1", used_pct: 10.0, resets_at_ms: official_reset },
+        AllowanceSample { at_ms: base - 2 * HOUR_MS, account: "acc1", used_pct: 50.0, resets_at_ms: official_reset },
+        AllowanceSample { at_ms: base, account: "acc1", used_pct: 54.0, resets_at_ms: official_reset },
+    ]
+    let refilled_manual = ExpectedReset { resets_at_ms: base - 4 * DAY_MS, keep: 15.0, since_ms: base - 5 * DAY_MS }
+    let refill_exps: Vec<ExpectedReset> = [refilled_manual, exp]
+    let .Some(p3) = compute_plan_pace("codex", week_samples.view_of(), refill_exps.view_of(), turns.view_of(), base) else {
+        assert false
+        return
+    }
+    assert p3.hours_to_reset < 13.0
+    assert !p3.over_pace
 }
 
 test "decide turn holds lowest ranked first and excludes settled threads from active check" {

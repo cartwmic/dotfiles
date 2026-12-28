@@ -48,9 +48,17 @@ function readExpected(file: string): { expected: Expected; expectedSince?: numbe
       const e = entry as { resetsAt?: unknown; keep?: unknown } | null;
       const resetsAt = e?.resetsAt;
       const keep = e?.keep;
-      const valid = typeof resetsAt === "string" && Number.isFinite(Date.parse(resetsAt)) &&
-        typeof keep === "number" && Number.isFinite(keep) && keep >= 0 && keep < 100 &&
-        new Date(resetsAt.slice(0, 10) + "T00:00:00Z").toISOString().slice(0, 10) === resetsAt.slice(0, 10);
+      let valid = false;
+      try {
+        if (typeof resetsAt === "string" && /^\d{4}-\d{2}-\d{2}T/.test(resetsAt) && Number.isFinite(Date.parse(resetsAt)) &&
+            typeof keep === "number" && Number.isFinite(keep) && keep >= 0 && keep < 100) {
+          const day = resetsAt.slice(0, 10);
+          const d = new Date(day + "T00:00:00Z");
+          valid = Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === day;
+        }
+      } catch {
+        valid = false;
+      }
       if (valid) expected[provider] = { resetsAt: resetsAt as string, keep: keep as number };
       else bad = true;
     }
