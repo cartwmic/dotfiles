@@ -456,6 +456,7 @@ def gather_view(data, now, compact=False, results_since=None):
         "Working": threads["working"],
         "Active jobs": [run_name(run) for run in jobs],
         "Failed or interrupted helpers": [flat(f) for f in db.get("failures", [])],
+        "Uncertain": [flat(f) for f in db.get("uncertain", [])],
         "Failed or incomplete jobs": failures,
         "Closed threads": threads["closed"],
         "Waiting on purpose": threads["held"],
@@ -1249,7 +1250,7 @@ def _unread_sync_age_seconds(state_file, now):
 
 DEFAULT_RUNNING_GROUPS = frozenset({
     "Working", "Active jobs",
-    "Failed or interrupted helpers", "Failed or incomplete jobs",
+    "Failed or interrupted helpers", "Uncertain", "Failed or incomplete jobs",
     "Questions for agents and paused jobs",
     "Questions sent in chat",
     "Refused merges", "Notes from the Coordinator",

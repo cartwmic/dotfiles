@@ -433,22 +433,24 @@ def _latest_run_status(con, thread_id):
     return str(row[0]) if row and row[0] else "completed"
 
 
-def _omit_interruption(con, child, result, at=None, task=None):
-    """Report a shared stop once, on the lead. Match the task before considering run order."""
+def _interruption_kind(con, child, result, at=None, task=None):
+    """Classify an interrupted helper: 'deliberate' (omit), 'uncertain' (no text and no interrupt record), or 'failure'."""
     text = str(result or "").strip()
-    if not text or text.startswith(("Stopped with its parent.", "Stopped with its parent:")):
-        return True
-    if not child:
-        return False
-    return con.execute("""
-        SELECT 1 FROM orchestration_v2_projection_turn_items
-        WHERE thread_id = :child AND type = 'run_interrupt_request' AND status = 'completed'
-          AND run_id = (SELECT run_id FROM orchestration_v2_projection_runs
-                        WHERE thread_id = :child AND (:at IS NULL OR requested_at <= :at)
-                          AND (:task IS NULL OR COALESCE(json_extract(payload_json, '$.delegatedTaskId'), :task) = :task)
-                        ORDER BY json_extract(payload_json, '$.delegatedTaskId') = :task DESC, ordinal DESC LIMIT 1)
-        LIMIT 1
-    """, {"child": child, "at": at, "task": task}).fetchone() is not None
+    if text.startswith(("Stopped with its parent.", "Stopped with its parent:")):
+        return "deliberate"
+    if child:
+        has_req = con.execute("""
+            SELECT 1 FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = :child AND type = 'run_interrupt_request' AND status = 'completed'
+              AND run_id = (SELECT run_id FROM orchestration_v2_projection_runs
+                            WHERE thread_id = :child AND (:at IS NULL OR requested_at <= :at)
+                              AND (:task IS NULL OR COALESCE(json_extract(payload_json, '$.delegatedTaskId'), :task) = :task)
+                            ORDER BY json_extract(payload_json, '$.delegatedTaskId') = :task DESC, ordinal DESC LIMIT 1)
+            LIMIT 1
+        """, {"child": child, "at": at, "task": task}).fetchone() is not None
+        if has_req:
+            return "deliberate"
+    return "uncertain" if not text else "failure"
 
 
 def _environment_id(db_path):
@@ -545,6 +547,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
 
         parents = {t["threadId"]: t["title"] for t in threads + closed_leads}
         failures = []
+        uncertain = []
         recorded = set()
         parent_ids = list(parents)
         for i in range(0, len(parent_ids), 200):
@@ -558,16 +561,20 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             ):
                 recorded.add(child)
                 helper = json_object(raw)
-                if status == "interrupted" and _omit_interruption(con, child, helper.get("result"), updated, helper.get("id")):
+                kind = _interruption_kind(con, child, helper.get("result"), updated, helper.get("id")) if status == "interrupted" else "failure"
+                if kind == "deliberate":
                     continue
                 title = helper.get("title") or "helper"
-                failures.append("%s / %s: %s at %s" % (parents[parent], title, status, updated))
+                entry = "%s / %s: %s at %s" % (parents[parent], title, status, updated)
+                (uncertain if kind == "uncertain" else failures).append(entry)
         for parent, tid, title in helpers:
             if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted"):
                 message = _last_message_text(con, tid)
-                if status == "interrupted" and _omit_interruption(con, tid, message):
+                kind = _interruption_kind(con, tid, message) if status == "interrupted" else "failure"
+                if kind == "deliberate":
                     continue
-                failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, message))
+                entry = ("%s / %s: %s %s" % (parents[parent], title or tid, status, message)).strip()
+                (uncertain if kind == "uncertain" else failures).append(entry)
         active_runs, failed_runs, later = [], [], set()
         wfr_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_runs)")}
         has_wfr_updated = "updated_at" in wfr_cols
@@ -771,6 +778,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             "running_subagents": running_subagents,
             "unsettled_thread_meta": unsettled_thread_meta,
             "failures": failures,
+            "uncertain": uncertain,
             "failed_runs": failed_runs,
             "decisions_ended": decisions_ended,
             "last_messages": last_messages,
