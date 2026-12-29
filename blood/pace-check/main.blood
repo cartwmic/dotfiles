@@ -1094,6 +1094,20 @@ priv fn is_pending_resume(chat: HeldChat, prompt: str) -> bool {
     !chat.pending_nonce.is_empty() && strip_t3_wrapper(prompt).starts_with(release_marker(chat.pending_nonce))
 }
 
+test "only the pending release at the start of an unwrapped message resumes the chat" {
+    let chat = HeldChat { thread: "lead", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, pending_nonce: "1-123", messages: [] }
+    let resume = format_resume_message(chat.clone(), .None, .Some("1-123"))
+    let wrapper = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
+    assert is_pending_resume(chat, resume)
+    assert is_pending_resume(chat, "$wrapper\n\n$resume")
+    assert is_pending_resume(chat, "[T3 Code: the agent in T3 thread abc sent this message, not the user.]\n$resume")
+    assert !is_pending_resume(chat, "Please explain [pace-check-release:1-123]")
+    assert !is_pending_resume(chat, "$wrapper\nQuoted message: $resume")
+    assert !is_pending_resume(chat, "[pace-check-release:1-122]\nContinue")
+    chat.pending_nonce = ""
+    assert !is_pending_resume(chat, resume)
+}
+
 priv fn save_held_message(paths: Paths, mut queue: HoldQueue, thread_id: str, harness: str, plan: str, utc: str, now_ms: i64, prompt: str, latest_msg: LatestMessage, coord_id: str, ag_step_id: str) -> Option<str> needs { std.sys.Fs } {
     let base_clean = strip_t3_wrapper(prompt)
     let base_key = base_clean.trim()
