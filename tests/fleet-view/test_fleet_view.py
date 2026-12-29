@@ -1649,7 +1649,7 @@ class InFlightCLI(FleetCase):
                     "id": "m-903", "status": "unread", "updated_at": "2026-12-08T19:25:00Z",
                     "subject": "Card notice",
                     "title": "Storage repair card notice", "request": "",
-                    "result": "The first repair has its card: ae598838deadbeef.", "board_keys": [], "links": [],
+                    "result": "The first repair has its card: f01ded9988776655.", "board_keys": [], "links": [],
                 },
                 {
                     "id": "m-904", "status": "unread", "updated_at": "2026-12-08T19:20:00Z",
@@ -1659,7 +1659,12 @@ class InFlightCLI(FleetCase):
                 },
             ],
         }), encoding="utf-8")
-        self.oi["json"]["stdout"] = json.dumps([card_entry("ae598838deadbeef", "AGENT-768: Approve rollout?")])
+        folded_gate = dict(
+            card_entry("ae598838deadbeef", "AGENT-768: Approve rollout?"),
+            kind="gate", mover="owner",
+            folded_cards=[{"runId": "f01ded9988776655", "question": "Approve rollout?"}],
+        )
+        self.oi["json"]["stdout"] = json.dumps([folded_gate])
         env = dict(
             HOME=str(self.dir / "home"),
             FLEET_VIEW_PACE_CHECK_BIN=str(pc),
@@ -1712,7 +1717,7 @@ class InFlightCLI(FleetCase):
         # without touching plane-context-cache.json, SQLite, or unread-results.json -> MUST invalidate cached subject!
         self.oi["json"]["stdout"] = json.dumps([
             card_entry("11111111deadbeef", "AGENT-999: Earlier unrelated card?"),
-            card_entry("ae598838deadbeef", "AGENT-768: Approve rollout?"),
+            folded_gate,
         ])
         renumbered = self.view(**env)
         re_end = _subject_endings(renumbered)
