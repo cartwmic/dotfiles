@@ -683,7 +683,10 @@ def add(plane, args, extra):
 
 def approved_jobs(plane, run, data, extra):
     """A replay can lose the answer journal after Plane already accepted part of the list."""
-    answer_day = datetime.fromisoformat(data["answeredAt"].replace("Z", "+00:00")).astimezone().date().isoformat()
+    answered = datetime.fromisoformat(data["answeredAt"].replace("Z", "+00:00"))
+    if answered.tzinfo is None:
+        raise Failure("Include the original answer time and time zone")
+    answer_day = answered.astimezone().date().isoformat()
     project = plane.project("AGENT")
     lock = log_path().with_name("plane-item.lock")
     lock.parent.mkdir(parents=True, exist_ok=True)

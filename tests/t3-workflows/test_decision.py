@@ -663,25 +663,39 @@ class Decision(unittest.TestCase):
         board.state.update(identifier="AGENT", default_state="s-backlog", fail_once_at=6)
         config = {k: v for k, v in board.env().items() if k.startswith("PLANE_")}
         config["DECISION_PLANE_ITEM_BIN"] = str(REPO / "dot_local/bin/executable_plane-item")
-        return board, "Object.assign(process.env, " + json.dumps(config) + ");"
+        return board, "Object.assign(process.env, " + json.dumps(config) + ");" + r"""
+fs.copyFileSync(path.join(repoRoot, 'dot_local/share/agent-harness/workflow_clients/land-evidence.py'), path.join(clients, 'land-evidence.py'));
+const home = path.join(scratchHome, '.t3');
+for (const folder of ['userdata','workflows']) fs.mkdirSync(path.join(home, folder), {recursive:true});
+fs.copyFileSync(path.join(repoRoot,'dot_t3/workflows/decision.ts'),path.join(home,'workflows/decision.ts'));
+execFileSync('sqlite3', [path.join(home,'userdata/statev2.sqlite')], {input:`
+CREATE TABLE auth_sessions(session_id, revoked_at, client_device_type);
+INSERT INTO auth_sessions VALUES ('app-session',NULL,'desktop'),('invalid',NULL,'unknown');
+CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json);
+INSERT INTO orchestration_v2_projection_messages VALUES ('original','${MAIN}','user','2026-01-01T12:00:00Z','{"text":"yes","createdBy":"user","creationSource":"web"}');
+`});
+"""
 
     def test_approved_jobs_manual_recovery(self):
         board, setup = self.approval_board()
         board.state["fail_from"] = 6
         scenario("approved-manual", setup + r"""
 const card = {choices:[{value:"yes", jobs:[{title:"Run Mac tests"}, {title:"Run nightly checks"}]}, "no"]};
-const reply = await answerWith('{"choice":"yes"}', card, "Main");
+const reply = await answerWith('{"choice":"yes","ownerMessage":"original"}', card, "Main");
 same(reply.lines.length,1,"only the usual reply");
 same(reply.lines[0].includes("Board entries unconfirmed"),true,"a lasting outage is visible");
+const [,run,choice,answeredAt] = /Coordinator for recording: (.*), (.*), (.*)\.\n/.exec(reply.lines[0]);
+same(run,reply.runId,"the reply identifies the saved request");
+const jobs = recs.find(r=>r.id===run).payload.choices.find(c=>c.value===choice).jobs;
+fs.writeFileSync(process.env.PLANE_ITEM_LOG+".handoff",JSON.stringify({run,jobs,answeredAt}));
 """)
         self.assertEqual(len(board.state["items"]), 6)
         del board.state["fail_from"]
-        failed = board.rows()[-1]
-        self.assertEqual(failed["outcome"], "failed")
-        # Reuse the original run and choice after the board is back.
-        data = {"answeredAt":"2026-12-28T21:08:59Z", "jobs":[{"title":"Run Mac tests"}, {"title":"Run nightly checks"}]}
+        self.assertEqual(board.rows()[-1]["outcome"], "failed")
+        data = json.loads(Path(str(board.log)+".handoff").read_text())
+        run = data.pop("run")
         for _ in range(2):
-            result = subprocess.run([str(REPO / "dot_local/bin/executable_plane-item"), "approved", failed["item"]],
+            result = subprocess.run([str(REPO / "dot_local/bin/executable_plane-item"), "approved", run],
                                     input=json.dumps(data), text=True, env=board.env(), capture_output=True, check=True)
             self.assertEqual(json.loads(result.stdout), {"1":"AGENT-6","2":"AGENT-7"})
         self.assertEqual(len(board.state["items"]), 7)
@@ -700,19 +714,30 @@ if (q.key === question(request).key) throw Error("Adding a job reused a previous
 console.log(JSON.stringify(q));
 """], text=True)
         scenario("approved-generated", setup + "const generated = " + generated + r""";
-await answerWith('{"choice":"approve"}', generated, "Main");
+for (const [answer,title] of [[{choice:"approve"},"Main"], [{choice:"approve",ownerMessage:"missing"},"Main"],
+    [{choice:"approve",answeredBySession:"invalid"},"T3 Code client"]]) {
+  const unverified = await answerWith(JSON.stringify(answer), generated, title);
+  same(unverified.rows.some(r=>r.outcome==="jobs-recorded"),false,"no jobs without owner evidence");
+}
+await answerWith('{"choice":"approve","ownerMessage":"original"}', generated, "Main");
 fresh();
 script.store.set("decision-inbox", "off");
 const card = base({choices:[{value:"yes",jobs:[{title:"Run nightly checks"}]},"no"]});
 const off = await sim.start("k1",card);
 same(off.ended,true,"chat only");
+const prompt = toThread(MAIN)[0].stdin;
+const forwarded = prompt.replace("<choice>","yes").replace("<original answer timestamp with time zone>","2026-12-29T07:59:59Z");
+const [,choice,run,answeredAt] = /Decision k1: (\w+)\. .*\nJobs on (.*): (.*)\n\(answered by Main\)/.exec(forwarded);
+same(run,off.runId,"chat identifies the saved request");
+process.env.TZ = "America/Los_Angeles";
 const lastBoardRun = () => JSON.parse(fs.readFileSync(process.env.PLANE_ITEM_LOG,"utf8").trim().split("\n").at(-1)).item;
 if (lastBoardRun() === off.runId) fail("the chat question recorded work before an answer");
-const jobs = recs[0].payload.choices.find(c=>c.value==="yes").jobs;
-for (let n=0;n<2;n++) require("node:child_process").execFileSync(process.env.DECISION_PLANE_ITEM_BIN, ["approved",off.runId],
- {input:JSON.stringify({jobs,answeredAt:"2026-12-28T12:00:00Z"})});
+const jobs = recs.find(r=>r.id===run).payload.choices.find(c=>c.value===choice).jobs;
+for (let n=0;n<2;n++) require("node:child_process").execFileSync(process.env.DECISION_PLANE_ITEM_BIN, ["approved",run],
+ {input:JSON.stringify({jobs,answeredAt})});
 """)
         self.assertEqual([j["name"] for j in board.state["items"][5:]], ["Run Mac tests", "Run nightly checks"])
+        self.assertEqual(board.state["items"][6]["start_date"], "2026-12-28")
 
     def test_approved_jobs_survive_answer_replay(self):
         board, setup = self.approval_board()
@@ -725,7 +750,7 @@ fresh();
 script.threadTitles['signalling-thread']='Main';
 const run = await sim.start('k1', base(card));
 same(JSON.stringify(sim.questions("decision")).includes("nightly"),false,"metadata stays off the card");
-const answer = '{"choice":"current"}';
+const answer = '{"choice":"current","ownerMessage":"original"}';
 await sim.signal(run.runId, "decision", "one", answer);
 const first = JSON.parse(fs.readFileSync(process.env.PLANE_ITEM_LOG, 'utf8').trim().split('\n').at(-1));
 const queue = JSON.parse(require("node:child_process").execFileSync(process.env.DECISION_PLANE_ITEM_BIN,
