@@ -1046,10 +1046,10 @@ sys.exit(0)
         self.add_thread("delib-quiet", "Deliberate quiet", parent="lead", run_status="interrupted")
         self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
             "thread_id": "delib-quiet", "run_id": "run-delib-quiet", "type": "run_interrupt_request", "status": "completed"}),))
-        # Resumed child whose older run said "Stopped with its parent." must NOT hide a later silent interruption.
-        self.add_thread("resumed", "Resumed child", "Stopped with its parent.", parent="lead", run_status="interrupted", created_at=hours_ago(3), updated_at=hours_ago(3))
+        # Resumed child whose older run posted "Stopped with its parent." AFTER run 2 was queued (overlapping runs) must NOT hide run 2's silent interruption.
+        self.add_thread("resumed", "Resumed child", "Stopped with its parent.", parent="lead", run_status="interrupted", created_at=hours_ago(3), updated_at=hours_ago(1))
         self.con.execute("INSERT INTO fixture_rows VALUES ('run', ?)", (json.dumps({
-            "thread_id": "resumed", "run_id": "run-resumed-2", "ordinal": 2, "status": "interrupted", "requested_at": hours_ago(1)}),))
+            "thread_id": "resumed", "run_id": "run-resumed-2", "ordinal": 2, "status": "interrupted", "requested_at": hours_ago(2)}),))
         for title, status, result in (("Silent helper", "interrupted", None), ("Empty helper", "interrupted", " "),
                                       ("Broken helper", "failed", None)):
             self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
