@@ -110,11 +110,6 @@ class PaceCheckCli(unittest.TestCase):
             "        w.update(usedPercent=42,resetsAt='2027-01-01T00:00:00Z' if first else '2027-01-08T00:00:00Z')\n"
             "    print(json.dumps({'accounts':[{'driver':'codex','limits':{'windows':[w]}}]}))\n"
             "    sys.exit(0)\n"
-            "question = os.path.join(os.environ['HOME'], 'question')\n"
-            "if args == ['thread','show','coord-thread-1','--json','--messages','0']:\n"
-            "    pending = os.path.exists(question)\n"
-            "    print(json.dumps({'thread':{'pendingRequestCount':int(pending),'status':'waiting' if pending else 'completed'}}))\n"
-            "    sys.exit(0)\n"
             "wait = args[-1:] == ['--wait']\n"
             "if wait: args.pop()\n"
             "if len(args) != 4 or args[0] != 'thread' or args[1] != 'send' or args[3] != '-':\n"
@@ -125,9 +120,14 @@ class PaceCheckCli(unittest.TestCase):
             "    with open(os.path.join(os.environ['PACE_CHECK_STATE_DIR'], 'queue.json')) as queue:\n"
             "        assert json.load(queue)['stopped_plans'][0]['plan'] == 'codex'\n"
             "    assert wait and args[2] == 'coord-thread-1'\n"
-            "    assert not os.path.exists(question), 'stop consumed as an answer'\n"
             "    if os.environ.get('COORD_STOP'):\n"
             "        import subprocess\n"
+            "        if os.environ.get('BUSY_TURN'):\n"
+            "            for _ in range(3):\n"
+            "                snapshot = subprocess.check_output([os.environ['COORD_STOP'], 'list', '--json'])\n"
+            "                assert any(h['plan'] == 'codex' for h in json.loads(snapshot)['stopped_plans'])\n"
+            "                assert json.load(open(os.environ['BUSY_TURN']))['local_threads']\n"
+            "                assert 'stop-unconfirmed' not in open(os.path.join(os.environ['PACE_CHECK_STATE_DIR'], 'log.jsonl')).read()\n"
             "        assert '`pace-check stop codex`' in body\n"
             "        subprocess.run([os.environ['COORD_STOP'], 'stop', 'codex'], check=True)\n"
             "if os.path.exists(fail_flag):\n"
@@ -852,7 +852,7 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(json.loads(h_low.stdout)["decision"], "block")
 
     def test_refill_requires_completed_stop(self) -> None:
-        _write_fake_bin(self.dir / "sleep", 'test "$1" = 120 && touch "$HOME/waited"')
+        _write_fake_bin(self.dir / "sleep", 'if test "$1" = 120; then touch "$HOME/waited"; else test "$1" = 300; fi')
         env = {"PATH": str(self.dir) + os.pathsep + os.environ["PATH"]}
         result = self.run_cli("push-watch", "codex", extra_env=env)
         self.assertNotEqual(result.returncode, 0, "accepted message alone is not a stop")
@@ -861,7 +861,8 @@ class PaceCheckCli(unittest.TestCase):
 
         holds = json.loads((self.state_dir / "queue.json").read_text())["stopped_plans"]
         self.assertEqual([h["plan"] for h in holds], ["codex"])
-        send = json.loads(self.sends_log.read_text())
+        send, reminder = map(json.loads, self.sends_log.read_text().splitlines())
+        self.assertEqual(send, reminder)
         self.assertEqual(send["thread"], "coord-thread-1")
         self.assertIn("URGENT: STOP codex", send["body"])
         self._add_thread("watch-lead", "codex", "gpt-6.3-astra", "Held lead")
@@ -1120,10 +1121,8 @@ class PaceCheckCli(unittest.TestCase):
         sends_final = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([s["thread"] for s in sends_final], ["t-ag-hi", "t-cx-new"])
 
-        _write_fake_bin(fake_bin_dir / "sleep", 'if test "$1" = 120; then touch "$HOME/waited"; else mv "$HOME/question" "$HOME/answered"; fi')
+        _write_fake_bin(fake_bin_dir / "sleep", 'test "$1" = 120 && touch "$HOME/waited"')
         for signal in ("", "reset"):
-            if signal:
-                (self.dir / "question").touch()
             with self.subTest(signal=signal):
                 Path(str(self.sends_log) + ".sample").unlink(missing_ok=True)
                 (self.dir / "waited").unlink(missing_ok=True)
@@ -1134,10 +1133,11 @@ class PaceCheckCli(unittest.TestCase):
                 watch = self.run_cli("push-watch", "codex", now="2026-12-28T06:10:00Z", extra_env={
                     "T3_ACP_MCP_NODE": str(fake_mcp), "T3_ACP_MCP_ENTRYPOINT": "",
                     "PATH": f"{fake_bin_dir}:{os.environ['PATH']}", "XDG_STATE_HOME": str(xdg_state),
-                    "COORD_STOP": str(self._binary), "RESET_ONLY": signal,
+                    "COORD_STOP": str(self._binary), "RESET_ONLY": signal, "BUSY_TURN": str(mcp_state) if signal else "",
                 })
                 self.assertEqual(watch.returncode, 0, watch.stderr)
                 self.assertTrue((self.dir / "waited").exists())
+                self.assertEqual(len(self.sends_log.read_text().splitlines()), 3 if not signal else 4)
                 state = json.loads(mcp_state.read_text())
                 self.assertEqual(state["local_threads"], [])
                 self.assertEqual(state["queues"]["t-cx-hi"], [])

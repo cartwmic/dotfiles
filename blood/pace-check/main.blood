@@ -1991,16 +1991,6 @@ priv struct UsageLimitsResp {
     pub accounts: Vec<UsageAccount> = []
 }
 
-priv fn t3_read(paths: Paths, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command(paths.t3_bin)
-    for arg in args { std.sys.arg(mut cmd, arg) }
-    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
-    let res = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return .None, std.sys.Nonzero { .. } => return .None }
-    if res.timed_out { return .None }
-    match res.status { .Code { code } if code == 0 => (), _ => return .None }
-    .Some(res.stdout)
-}
-
 priv fn wait_seconds(seconds: str) -> bool needs { std.sys.Process } {
     let wait = std.sys.command("sleep")
     std.sys.arg(mut wait, seconds)
@@ -2008,26 +1998,14 @@ priv fn wait_seconds(seconds: str) -> bool needs { std.sys.Process } {
     match result.status { .Code { code } => code == 0, _ => false }
 }
 
-priv fn send_refill_order(paths: Paths, coord: str, plan: str, held_at: str, saved: bool, body: str) -> (bool, str) needs { std.sys.Process, std.sys.Fs } {
-    if coord.is_empty() { return (false, "Missing Coordinator thread") }
-    loop {
-        if saved && read_queue_strict(paths) is .Ok(q) {
-            if !(is_plan_stopped(q, plan) is .Some(hold) && hold.stopped_at == held_at) { return (false, "Hold released or replaced") }
-        }
-        let raw = t3_read(paths, ["thread", "show", coord.clone(), "--json", "--messages", "0"]) ?? ""
-        let state: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
-        if state is .Some(v) && v.get_view("thread") is .Some(thread)
-            && thread.get_view("pendingRequestCount") is .Some(count) && count.as_i64() == .Some(0)
-            && thread.get_view("status") is .Some(status) && status.as_str() != .Some("waiting") {
-            return send_t3_message(paths, coord, body, true)
-        }
-        if !wait_seconds("5") { return (false, "Failed waiting for Coordinator") }
-    }
-}
-
 priv fn weekly_usage(paths: Paths, plan: str) -> Option<(f64, i64)> needs { std.sys.Process } {
-    let .Some(raw) = t3_read(paths, ["usage", "limits"]) else { return .None }
-    let resp = try { std.json.decode<UsageLimitsResp>(raw)? } catch { std.json.Bad { .. } => return .None }
+    let cmd = std.sys.command(paths.t3_bin)
+    for arg in ["usage", "limits"] { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    let res = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return .None, std.sys.Nonzero { .. } => return .None }
+    if res.timed_out { return .None }
+    match res.status { .Code { code } if code == 0 => (), _ => return .None }
+    let resp = try { std.json.decode<UsageLimitsResp>(res.stdout)? } catch { std.json.Bad { .. } => return .None }
     for account in resp.accounts {
         for w in account.limits.windows {
             let name = if account.driver == "antigravity" && w.id == "3p-weekly" { "antigravity/Claude and GPT" } else { normalize_plan(account.driver, "") }
@@ -2064,8 +2042,18 @@ priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 nee
                 let coord = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
                 row.outcome = if saved { "awaiting-stop" } else { "hold-failed" }
                 append_log(paths, row)
-                let (sent, err) = send_refill_order(paths, coord, plan, row.utc, saved,
-                    "URGENT: STOP $plan. Weekly allowance refilled ($previous% to $used%). Local hold saved=$saved. Run `pace-check stop $plan` now.")
+                let body = "URGENT: STOP $plan. Weekly allowance refilled ($previous% to $used%). Local hold saved=$saved. Run `pace-check stop $plan` now."
+                let (sent, err) = if coord.is_empty() { (false, "Missing Coordinator thread") } else { send_t3_message(paths, coord, body, true) }
+                if sent && !completed_stop(paths, plan, ts_ms(now)) {
+                    let elapsed = timer.elapsed_ms() - row.duration_ms
+                    if elapsed < 300_000u64 && !wait_seconds("${(300_999u64 - elapsed) / 1000u64}") { return 1 }
+                    if !completed_stop(paths, plan, ts_ms(now)) && read_queue_strict(paths) is .Ok(q)
+                        && is_plan_stopped(q, plan) is .Some(hold) && hold.stopped_at == row.utc {
+                        let (ok, why) = send_t3_message(paths, coord, body, true)
+                        sent = ok
+                        err = why
+                    }
+                }
                 row.duration_ms = timer.elapsed_ms()
                 row.utc = std.time.format_rfc3339(now_timestamp())
                 let stopped = sent && completed_stop(paths, plan, ts_ms(now))
@@ -2077,9 +2065,10 @@ priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 nee
                 return 1
             }
             if used > previous { previous = used }
-            if next_reset > 0 { reset = next_reset }
+            if reset == 0 && next_reset > 0 { reset = next_reset }
         } else {
             row.outcome = "meter-unavailable"
+            row.detail = .Some("watch=$started")
         }
         append_log(paths, row)
         if !wait_seconds("120") { return 1 }
