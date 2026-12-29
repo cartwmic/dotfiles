@@ -229,7 +229,7 @@ class Mini(World):
     def setUp(self):
         super().setUp()
         self.switch = self.here / ".config/agent-harness/mini-follow"
-        self.switch.write_text("on\n")
+        shutil.copyfile(ROOT / "dot_config/private_agent-harness/create_mini-follow", self.switch)
         (self.here / ".config/agent-harness/agent-host-follow").write_text("off\n")
 
     def install(self):

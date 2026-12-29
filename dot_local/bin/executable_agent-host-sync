@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """agent-host-sync: keep the agent host (the T3 server in the cluster) the same as this computer. docs/agent-host-sync.md.
 
-    agent-host-sync follow          make the agent host take the commit this computer installed last. `dotfiles-apply` starts it; nothing waits for it.
+    agent-host-sync follow          update the agent host and the personal Mac mini from the last successful install. `dotfiles-apply` starts it; nothing waits for it.
     agent-host-sync compare         read both and print one JSON line. Exit 0 equal, 1 different, 2 could not read. Changes nothing.
     agent-host-sync compare --tell  the same, and on 1 or 2 one message to the Coordinator thread. main-audit.service runs it once a night.
 
 Both send this file to the agent host and run it there (`there-apply`, `there-look`), so nothing has to be installed there first. Each run is one JSON line in
-~/.local/state/agent-ops/agent-host-sync.jsonl. The one switch is `agentHostSync.follow` in .chezmoidata.toml, rendered to ~/.config/agent-harness/agent-host-follow.
+~/.local/state/agent-ops/agent-host-sync.jsonl. The agent host switch is `agentHostSync.follow` in .chezmoidata.toml, rendered to ~/.config/agent-harness/agent-host-follow.
 """
 from concurrent.futures import ThreadPoolExecutor
 import datetime
@@ -264,6 +264,9 @@ def follow_mini():
     began = time.time()
     row = {"outcome": "failed"}
     try:
+        switch = Path(HOME, ".config/agent-harness/mini-follow")
+        if not switch.exists() or switch.read_text().strip() != "on":
+            return 0
         commit = installed_commit()
         row["commit"] = commit
         command = shlex.join(["python3", "-I", "-", "mini-apply", commit])
@@ -385,9 +388,6 @@ def compare(telling):
 
 def main(argv):
     if argv[:1] == ["follow"]:   # the dotfiles-apply that installs this version still adds the commit
-        switch = Path(HOME, ".config/agent-harness/mini-follow")
-        if not switch.exists() or switch.read_text().strip() != "on":
-            return follow()
         with ThreadPoolExecutor(max_workers=1) as pool:
             mini = pool.submit(follow_mini)
             return follow() | mini.result()
