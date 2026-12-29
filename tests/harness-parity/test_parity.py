@@ -251,7 +251,7 @@ else:
         # Post-definition loop mutation, aliasing LACKS, or duplicate LACKS assignment must all fail closed.
         for label, extra in (
             ("loop-mutation", 'for h in ("claude",):\n    LACKS[h] = {"brand-new-check@t3": Gap(reason="loop", item="AGENT-999")}\n'),
-            ("alias-mutation", 'claude_gaps = LACKS["claude"]\nclaude_gaps["brand-new-check@t3"] = Gap(reason="alias", item="AGENT-999")\n'),
+            ("alias-mutation", 'nh_gaps = LACKS["newharness"]\nnh_gaps["brand-new-check@standalone"] = Gap(reason="alias", item="AGENT-999")\n'),
             ("duplicate-assign", 'LACKS = {"claude": {}}\n'),
         ):
             with self.subTest(label=label):
@@ -1751,6 +1751,28 @@ else:
             rows = [json.loads(line) for line in gate_log.read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertTrue(any(r["outcome"] == "refused" and r["board_items"].get("AGENT-902") == "closed" for r in rows))
             self.assertTrue(any(r["outcome"] == "ok" and r["board_items"].get("AGENT-901") == "open" for r in rows))
+
+            # Verify the CLI passes proposed TOOLS/CHECK_MODES to validation and carries parser refusals to exit 1.
+            new_table = (
+                'MODES = ("t3", "standalone")\n'
+                'TOOLS = {"claude": {}, "newharness": {}}\n'
+                'CHECK_MODES = {"brand-new-check": MODES}\n'
+                'LACKS = {"newharness": {"brand-new-check@t3": Gap(reason="open", item="AGENT-901")}}\n'
+            )
+            (repo / table_rel).write_text(new_table, encoding="utf-8")
+            git("add", str(table_rel))
+            git("commit", "-qm", "new-harness-and-check")
+            new_sha = git("rev-parse", "HEAD")
+            ok_new = subprocess.run([sys.executable, "-IB", str(table_script), "--check-board-items", "--git-dir", str(repo), "--ref", new_sha], env=env, capture_output=True, text=True)
+            self.assertEqual(ok_new.returncode, 0, ok_new.stderr)
+
+            (repo / table_rel).write_text(new_table + 'nh_gaps = LACKS["newharness"]\n', encoding="utf-8")
+            git("add", str(table_rel))
+            git("commit", "-qm", "aliased-lacks")
+            alias_sha = git("rev-parse", "HEAD")
+            bad_alias = subprocess.run([sys.executable, "-IB", str(table_script), "--check-board-items", "--git-dir", str(repo), "--ref", alias_sha], env=env, capture_output=True, text=True)
+            self.assertEqual(bad_alias.returncode, 1)
+            self.assertIn("gap-policy", bad_alias.stderr)
 
 
 if __name__ == "__main__":
