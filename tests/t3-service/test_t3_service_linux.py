@@ -174,12 +174,12 @@ class DropInShell(unittest.TestCase):
 
 
 class AgentFence(unittest.TestCase):
-    """dot_config/systemd/user/app-t3code.slice.d/40-agent-fence.conf: the default limits for the agents' parent slice. This file may only throttle; systemd-oomd can still end a session."""
+    """dot_config/systemd/user/app-t3code.slice.d/40-agent-fence.conf: the default limits for the agents' parent slice: three that slow the agents, and the ceiling at which the kernel ends one of their processes."""
     DROPIN = ROOT / "dot_config/systemd/user/app-t3code.slice.d/40-agent-fence.conf"
 
     def test_it_sets_exactly_the_default_memory_and_core_limits_and_a_low_cpu_weight(self):
-        # Nothing here ends a process: MemoryMax, MemorySwapMax, TasksMax and an OOM policy can. T3 owns its own MemoryMax on the child slice and this file must not add to it.
-        self.assertCountEqual(parse(self.DROPIN), [("Slice", "MemoryHigh", "12G"), ("Slice", "CPUQuota", "400%"), ("Slice", "CPUWeight", "10")])
+        # The ceiling needs both: with MemoryMax alone the agents' memory goes to swap, which is compressed RAM here, and nothing is ended (seen 2026-12-08).
+        self.assertCountEqual(parse(self.DROPIN), [("Slice", "MemoryHigh", "12G"), ("Slice", "CPUQuota", "400%"), ("Slice", "CPUWeight", "10"), ("Slice", "MemoryMax", "14G"), ("Slice", "MemorySwapMax", "4G")])
 
     def test_its_name_sorts_before_the_values_a_person_saves(self):
         self.assertLess(self.DROPIN.name, "50-MemoryHigh.conf")   # `agent-limits` saves with set-property, which writes 50-*.conf; the later name wins at each reload
@@ -247,6 +247,20 @@ class AgentCeiling(unittest.TestCase):
         self.assertEqual({p.name for p in units.glob("t3code-*.scope.d")}, {"t3code-claude-.scope.d", "t3code-acp-.scope.d", "t3code-codex-.scope.d"})
 
 
+class MemoryGuarantee(unittest.TestCase):
+    """T3's server keeps its memory when the computer runs short. The group above it must promise as much, or the promise is void."""
+    UNITS = ROOT / "dot_config/systemd/user"
+    FILES = {"t3": ("Service", UNITS / "t3code.service.d/30-memory-guarantee.conf"), "app": ("Slice", UNITS / "app.slice.d/30-memory-guarantee.conf")}
+
+    def test_the_server_and_the_group_above_it_have_the_same_number(self):
+        self.assertEqual({label: parse(f) for label, (_, f) in self.FILES.items()}, {label: [(section, "MemoryLow", "2560M")] for label, (section, _) in self.FILES.items()})
+
+    def test_the_service_script_reloads_when_either_changes(self):
+        for label, (_, f) in self.FILES.items():
+            with self.subTest(label=label):
+                self.assertEqual(TEMPLATE.read_text().splitlines().count("# guarantee-" + label + ': {{ include "' + f.relative_to(ROOT).as_posix() + '" | sha256sum }}'), 1)
+
+
 class MemoryMark(unittest.TestCase):
     """The mark that asks systemd-oomd to end another group first: on T3's server and the shared Codex scope, and nothing else."""
     UNITS = ROOT / "dot_config/systemd/user"
@@ -273,7 +287,7 @@ class MemoryMark(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required")
     def test_only_personal_linux_gets_the_files(self):
-        wanted = {".config/systemd/user/" + f.relative_to(self.UNITS).as_posix() for _, f in self.FILES.values()}
+        wanted = {".config/systemd/user/" + f.relative_to(self.UNITS).as_posix() for _, f in (*self.FILES.values(), *MemoryGuarantee.FILES.values())}
         for profile in ("personal", "axon-work-computer"):
             chezmoi = source_tree.ScratchChezmoi(profile)
             for system in ("linux", "darwin"):
