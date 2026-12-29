@@ -153,8 +153,8 @@ export function stewardState(spec: K8sStewardSpec, json: unknown, now: number): 
       if (c.state?.waiting?.reason === "CrashLoopBackOff" || (!healthyRun && Number(c.restartCount ?? 0) >= K8S_STORM_RESTARTS && now - last < K8S_STORM_WINDOW_MS)) storm ||= `${p.metadata?.name}/${c.name} restarted ${c.restartCount} times (last ${Number.isFinite(last) ? Math.round((now - last) / 60_000) + " min ago" : "unknown"})`;
     }
   }
-  // One pod that changes does not excuse another that is down, and a workload that is whole again has recovered: its next outage is a new one.
-  const rolling = notReady.length === 0 && pods.some(changing) && !(ready >= desired && pods.every((p) => readyOf(p)?.status === "True"));
+  // One pod that changes does not excuse another that is down or was never made, and a workload that is whole again has recovered: its next outage is a new one.
+  const rolling = notReady.length === 0 && pods.length >= desired && pods.some(changing) && !(ready >= desired && pods.every((p) => readyOf(p)?.status === "True"));
   if (wantedEntries.length === 0) {
     faults.set(`${spec.name}|bad-selector`, `${spec.name}: ${spec.kind} ${spec.workload} has no selector.matchLabels`);
   } else if (desired > 0 && ready > 0 && pods.length === 0) {

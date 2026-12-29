@@ -2765,12 +2765,24 @@ const k8sFault = async (what, i, opts, expectDetail, n = 1) => {
   await stillQuiet('old restarts, a rollout in progress and two restarts are all healthy');
   if (!newestScan().stewards.includes('homelab-steward=0/1 rolling-out')) fail(`the rollout is not shown: ${newestScan().stewards}`);
   // the nightly restart ends the container inside an old pod: quiet for five minutes, then an alarm; a crash loop at once, also when the pod is Ready for a moment
+  let sentBefore = sends().length;
+  const messages = (what, ...texts) => {   // each to the Coordinator, one a look, with its lines
+    const got = sends().slice(sentBefore);
+    same(got.length, texts.length, `${what}: messages ${JSON.stringify(got)}`);
+    got.forEach((m, i) => { if (!m.args.includes('coord-thread') || !m.stdin.includes(texts[i])) fail(`${what}: message ${i} is not ${JSON.stringify(texts[i])} to the Coordinator: ${JSON.stringify(m)}`); });
+    sentBefore = sends().length;
+  };
   fresh12();
   setK8s(1, { ready: 0, podReady: false, readySinceMin: 1, restarts: 1, lastTerminatedMinAgo: 1 });
   await stillQuiet('a restart inside an old pod');
+  messages('a restart inside an old pod');
   await k8sFault('an old pod that is not Ready for longer than a restart takes', 1, { ready: 0, podReady: false, readySinceMin: 6 }, 'homelab-steward: homelab-steward-0 is Running, not Ready', 2);
+  messages('an old pod that is not Ready for longer', 'homelab-steward: homelab-steward-0 is Running, not Ready');
+  await k8sFault('a replica that was never made, beside a pod that has just changed', 1, { desired: 2, readySinceMin: 1 }, 'homelab-steward: 1 of 2 replicas ready');
+  messages('a replica that was never made', 'homelab-steward: 1 of 2 replicas ready');
   await k8sFault('a crash loop that is Ready for a moment', 1, { readySinceMin: 0.5, restarts: 3, lastTerminatedMinAgo: 1 }, 'homelab-steward: restart storm');
   await k8sFault('a crash loop that is Ready for a moment, while the workload still counts 0', 1, { ready: 0, readySinceMin: 0.5, restarts: 3, lastTerminatedMinAgo: 1 }, 'homelab-steward: restart storm');
+  messages('crash loops', 'homelab-steward: restart storm, homelab-steward-0/main restarted 3 times', 'homelab-steward: restart storm, homelab-steward-0/main restarted 3 times');
   // an outage, a recovery two minutes before the look, and a second outage: the second one is told too
   fresh12();
   setK8s(1, { ready: 0, podReady: false, readySinceMin: 8 });
@@ -2780,6 +2792,7 @@ const k8sFault = async (what, i, opts, expectDetail, n = 1) => {
   same(alertedNow().stewards, {}, 'a steward that is Ready again is forgotten at once');
   setK8s(1, { ready: 0, podReady: false, readySinceMin: 6 });
   alerted12('the second outage', await runAsync(WD, {}));
+  messages('two outages', 'homelab-steward: 0 of 1 replicas ready', 'homelab-steward: 0 of 1 replicas ready');
   // a fault clears and alerts again; a fault in two stewards is two alerts
   fresh12();
   setK8s(0, { ready: 0, podReady: false }); setK8s(2, { desired: 2, ready: 1 });
