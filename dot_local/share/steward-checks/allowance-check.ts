@@ -120,7 +120,7 @@ const env = process.env;
 const home = env.HOME || homedir();
 const starting = ["--start","--player","--review"].includes(process.argv[2] ?? "");
 const input = (starting ? { now: Date.now(), marks: {} } : JSON.parse(readFileSync(0,"utf8"))) as
-  { now: number; marks: Marks; test?: boolean; balance?: boolean };
+  { now: number; marks: Marks; test?: boolean; balance?: boolean; automatic?: import("../agent-harness/workflow_clients/watchdog-scan.ts").Candidates["automatic"] };
 const reply = await readT3(starting ? join(home, ".local/bin/t3") : process.argv[process.argv.indexOf("--t3") + 1]!);
 const t3 = reply.why === "" ? fromT3(reply.text) : undefined;
 const hub = needsHub(t3, input.now) ? await readHub(env, home, input.now) : undefined;
@@ -137,7 +137,7 @@ let balance: string | undefined;
 if (starting || (input.balance && !input.test && existsSync(join(home, ".t3/userdata/statev2.sqlite")))) {
   try {
     const {dispatch} = await import("./job-dispatch.ts");
-    balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting ? process.argv.slice(2) : [], input.now);
+    balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting ? process.argv.slice(2) : [], input.now, input.automatic);
   } catch (err) {
     if (starting) throw err;
     balance = "Balance unavailable: " + (err as Error).message.slice(0,160);

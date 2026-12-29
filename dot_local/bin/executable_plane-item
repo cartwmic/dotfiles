@@ -87,7 +87,7 @@ PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
 NO_REQUEST = "Request: none"
-HANDOFF_READER = 4
+HANDOFF_READER = 5
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
@@ -798,7 +798,13 @@ def handoff_fields(description, comments):
     words = str(request_evidence(text) + decisions)
     lead = next((line.split()[2].removesuffix(".") for field in reversed(written) for line in reversed(field.splitlines())
                  if line.strip().startswith("Given to: ") and len(line.split()) >= 3), "")
-    return {"request": request, "handoff": last_handoff(written), "card": card, "words": words, "lead": lead, "wake_id": wake_id}
+    controls = [line.strip() for field in written for line in field.splitlines()]
+    paused = next((line.startswith("Paused") for line in reversed(controls)
+                   if re.match(r"^(Paused|Resumed) by Michael\b", line)), False)
+    order = next((line.split(":")[0] for line in reversed(controls) if BOARD_CHOICE.match(line)), "")
+    prepared = bool(re.search(r"(?im)^Said: t3:\S+", text) and re.search(r"(?m)^Finished when(?:, also)?: \S", text))
+    return {"prepared": prepared, "paused": paused, "ordered": order == "Now", "later": order == "Later",
+            "request": request, "handoff": last_handoff(written), "card": card, "words": words, "lead": lead, "wake_id": wake_id}
 
 
 def read_handoffs(plane, project_id, rows, prior, entries=None):
@@ -871,7 +877,8 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
         labels_f = pool.submit(plane.labels, project_id) if prior is None else None
         entries = list(plane.pages(project_id, "issues", **fields))
         states, labels = states_f.result(), labels_f.result() if labels_f else []
-    wanted_state = plane.state(states, state_name)["id"] if state_name else None
+    automatic = json.loads(os.environ["LEAD_NEXT_AUTOMATIC"]) if leads and "LEAD_NEXT_AUTOMATIC" in os.environ else None
+    wanted_state = plane.state(states, state_name)["id"] if state_name and automatic is None else None
     state_by_id = {s.get("id"): s for s in states if isinstance(s, dict)}
     label_by_id = {lb.get("id"): str(lb.get("name") or "") for lb in labels if isinstance(lb, dict) and lb.get("id")}
     rows = []
@@ -909,10 +916,11 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
             cached = json.loads((root / "agent-ops/watchdog-alerted.json").read_text()).get("handoffs", {})
         except (OSError, ValueError):
             cached = {}
-        active = [r for r in rows if r["group"] not in ("completed", "cancelled")]
+        active = [r for r in rows if r["group"] not in ("completed", "cancelled")
+                  and (automatic is None or r["key"] in automatic)]
         by_key = {f"{project.upper()}-{e['sequence_id']}": e for e in entries}
         external = {}
-        for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key), strict=True):
+        for row, info in zip(active, read_handoffs(plane, project_id, active, {} if automatic is not None else cached, by_key), strict=True):
             row["handoff"] = info["handoff"]
             row["lead"] = info.get("lead", "")
             row["wake_id"] = info.get("wake_id") or row["updated_at"]
@@ -921,6 +929,24 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
                 if dependency not in external:
                     external[dependency] = plane.group(*plane.lookup(dependency)) == "completed"
                 row["dependency_done"] = external[dependency]
+            if info["paused"] or info["later"]:
+                row["waits_for_owner"] = True
+            if automatic is not None:
+                candidate = automatic.get(row["key"])
+                if not candidate or candidate["updated_at"] != row["updated_at"] or candidate["lead"] != row["lead"]:
+                    continue
+                if row["group"] == "backlog" and not (info["ordered"] or any(re.match(r"^[1-9]\d* · ", name) for name in row["labels"])):
+                    continue
+                if not info["prepared"] and not candidate.get("brief"):
+                    continue
+                if row["group"] == "started" and not row["lead"]:
+                    continue
+                if row["group"] in ("unstarted", "started", "backlog") and not row["waits_for_owner"]:
+                    row["group"] = "ready"
+        if automatic is not None:
+            return [row for row in rows if row["group"] in ("completed", "ready")]
+        if os.environ.get("LEAD_NEXT_JOB_KIND") == "lead":
+            return [row for row in rows if row["group"] != "started" and not row.get("lead")]
     if snapshot:
         return snapshot_items(rows, entries)
     if comments_since:

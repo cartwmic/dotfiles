@@ -5,7 +5,7 @@ import { existsSync, writeSync, unlinkSync, readFileSync, writeFileSync, renameS
 import { join } from "node:path";
 import type { SeatModels, LeadRotationEntry } from "../agent-harness/seats/load-seat-models.ts";
 import { loadSeatModels, reviewRule } from "../agent-harness/seats/load-seat-models.ts";
-import { appendWorkflowRow, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, readThreadId, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
 import { runCommandResult } from "../agent-harness/workflow_clients/scheduled-runtime.ts";
 import { reviewBudgets, reviewPlan, reserveReviews, type Commitment, account, choose, forecast, pool, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
 import { recentTurns } from "./job-records.ts";
@@ -20,7 +20,10 @@ type Start = Commitment & {
   item: string;
   id: string;
 };
+type Automatic = NonNullable<import("../agent-harness/workflow_clients/watchdog-scan.ts").Candidates["automatic"]>;
 interface State {
+  wakes?: Record<string, string>;
+  lastAuto?: string;
   starts: Start[];
   panels?: Record<string, string[]>;
   since: string;
@@ -76,7 +79,7 @@ export function refused({ code, timedOut, stderr }: { code: number; timedOut: bo
   );
 }
 
-export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
+export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number, automatic?: Automatic) {
   const dbFile = join(home, ".t3/userdata/statev2.sqlite");
   const lock = join(dir, "dispatch.lock");
   const file = join(dir, "dispatch.json");
@@ -120,12 +123,17 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
       // Query pace-check once so the reviewer picker and turn-start hook share the exact same pace function.
       const paceBinForRead = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
+      const paced = new Set<string>();
+      const held = new Set<string>();
       const overPacePlans = new Set<string>();
       if (existsSync(paceBinForRead)) {
         const listed = await runCommandResult(paceBinForRead, ["list", "--json"], { timeout: 10000 }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
         if (!listed.code && listed.stdout.trim()) {
           try {
-            const parsed = JSON.parse(listed.stdout) as { off?: boolean; paces?: { plan?: string; over_pace?: boolean }[] };
+            const parsed = JSON.parse(listed.stdout) as { off?: boolean; stopped_plans?: { plan: string }[]; held?: { thread: string }[]; paces?: { plan?: string; over_pace?: boolean }[] };
+            for (const stop of parsed.stopped_plans ?? []) overPacePlans.add(stop.plan);
+            for (const h of parsed.held ?? []) held.add(h.thread);
+            for (const p of parsed.paces ?? []) if (p.plan && typeof p.over_pace === "boolean") paced.add(p.plan);
             if (!parsed.off) {
               for (const p of parsed.paces ?? []) if (p.over_pace && p.plan) overPacePlans.add(p.plan);
             }
@@ -276,8 +284,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const a = accounts.find(f => f.key === account(row));
         Object.assign(row, { jobReady: !!a && launchable.includes(a), overPace: overPacePlans.has(account(row)) || (!!a && a.recent > a.rate) });
       }
-      if (args.length) {
-        const [, item, path, ...rest] = args;
+      if (args.length || automatic) {
+        let item = args[1];
+        const [, , path, ...rest] = args;
         let rank: number | null = null;
         let top = false;
         for (let i = 0; i < rest.length; i++) {
@@ -291,11 +300,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             throw Error("Unknown option: " + rest[i]);
           }
         }
-        if (rank == null) throw Error("Supply --rank N when starting a lead or player");
+        if (!automatic && rank == null) throw Error("Supply --rank N when starting a lead or player");
         const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
         if (!existsSync(paceBin)) throw Error("pace-check binary missing at " + paceBin);
-        const brief = readFileSync(path!, "utf8").trim();
-        if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief) throw Error("Supply an item and a nonempty brief");
+        let brief = automatic ? "" : readFileSync(path!, "utf8").trim();
+        if (!automatic && (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief)) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
         function wait(statuses: Status[] = []) {
           const reasons = roster.map((r) => {
@@ -315,17 +324,52 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("wait", { item, kind, reasons });
           return "Wait in Todo. " + reasons.join(". ");
         }
-        if (!launchable.length) return wait();
-        const allowances = rows.filter(row => launchable.some(a => a.key === account(row)));
+        const candidates = automatic ? ready.filter(a => paced.has(a.key)) : launchable;
+        if (automatic && !paced.size) return idle("Cannot read current pace");
+        if (!candidates.length) return wait();
+        function idle(reason: string) {
+          log("wait", { item, kind, reason });
+          return reason;
+        }
+        const resumes = new Map<string, string>();
+        if (automatic) {
+          if (state.lastAuto && Date.parse(state.lastAuto) >= now) return idle("Scan already handled");
+          const thread = db.prepare(`SELECT json_extract(payload_json,'$.modelSelection.instanceId') AS driver,
+            json_extract(payload_json,'$.modelSelection.model') AS model FROM orchestration_v2_projection_threads
+            WHERE thread_id=? AND archived_at IS NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.settledAt') IS NULL`);
+          for (const [key, job] of Object.entries(automatic)) {
+            if (!job.lead) continue;
+            const row = thread.get(job.lead);
+            const plan = row && pool(String(row.driver), String(row.model));
+            if (!plan || held.has(job.lead) || state.wakes?.[job.lead] === job.wake || !candidates.some(a => a.key === plan)) delete automatic[key];
+            else resumes.set(key, plan);
+          }
+          if (!Object.keys(automatic).length) return idle("No prepared job with room");
+        }
+        const allowances = rows.filter(row => candidates.some(a => a.key === account(row)));
         const snapshot = join(dir, "dispatch-reading.jsonl");
         writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
-        const board = await runCommandResult(picker, ["--json", "--project", item!.split("-")[0]!], {
+        const board = await runCommandResult(picker, ["--json", "--project", automatic ? "AGENT" : item!.split("-")[0]!], {
           timeout: 90000,
-          env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot, LEAD_NEXT_JOB_KIND: kind },
+          env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot, LEAD_NEXT_JOB_KIND: kind, ...(automatic ? { LEAD_NEXT_AUTOMATIC: JSON.stringify(automatic) } : {}) },
         }).finally(() => unlinkSync(snapshot));
         if (board.code) throw Error("lead-next could not read the board");
         const report = JSON.parse(board.stdout);
-        const next = report.pick?.item;
+        const eligible = eligibleModels(roster, report.models);
+        // A chat stays on its own account. Skip it if the picker saw a newer start or a low short window.
+        const next = automatic && report.pick ? report.waiting.find(({ key }: { key: string }) =>
+          automatic[key] && (!resumes.has(key) || eligible.some(r => pool(r.instanceId, r.model) === resumes.get(key)))) : report.pick?.item;
+        if (automatic) {
+          if (!next) return idle(report.pick ? "No eligible account for waiting leads" : report.summary || "No eligible job");
+          const job = automatic[next.key];
+          if (!job || !/^AGENT-\d+$/.test(next.key)) return idle("Board changed");
+          item = next.key;
+          rank = job.rank;
+          log("selected", { item, kind, resume: !!job.lead, waitingSince: next.waitingSince, boardUpdatedAt: job.updated_at });
+          brief = job.brief ? readFileSync(job.brief, "utf8").trim() :
+            "Read the board item and its comments with plane-item show " + item + ". Follow the owner's words and finish line there and the lead playbook in ~/.local/share/agent-harness/seats/lead.md. Check the repository bar before work.";
+          if (!brief) return idle("Empty brief");
+        }
         if (kind === "lead" && report.wake) {
           log("wait", { item, kind, resume: report.wake, running: report.running, paused: report.paused, finished: report.finished });
           return report.summary;
@@ -364,13 +408,36 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             return `Wait: ${item} is waiting for an owner answer.`;
           }
         }
-        const allowed = eligibleModels(roster, report.models);
+        const resume = automatic?.[item!]?.lead;
+        const allowed = eligible.filter(r => !resume || pool(r.instanceId, r.model) === resumes.get(item!));
         const readyCandidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
         const launchCandidates = launchable.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
-        const fallback = [...launchCandidates].sort((a, b) => (b.rate - b.recent) - (a.rate - a.recent))[0];
+        const fallback = automatic ? undefined : [...launchCandidates].sort((a, b) => (b.rate - b.recent) - (a.rate - a.recent))[0];
         const pick = choose(readyCandidates, kind, plans) ?? (fallback ? { key: fallback.key, quote: fallback.estimates[kind]!, spare: fallback.rate - fallback.recent } : undefined);
         if (!pick) return wait(report.models);
         const selected = allowed.find((r) => pool(r.instanceId, r.model) === pick.key)!;
+        if (resume && automatic) {
+          const { WILL_WAKE_SQL, LEAD_WAIT_MS } = await import("../agent-harness/workflow_clients/watchdog-scan.ts");
+          const check = db.prepare(`SELECT 1 FROM orchestration_v2_projection_threads t WHERE t.thread_id=?
+            AND t.archived_at IS NULL AND t.deleted_at IS NULL AND json_extract(t.payload_json,'$.settledAt') IS NULL
+            AND NOT ${WILL_WAKE_SQL(new Date().toISOString(), new Date(Date.now() - LEAD_WAIT_MS).toISOString())}`);
+          if (Date.now() >= readyCandidates.find(a => a.key === pick.key)!.expires) return idle("Renewal during lookup");
+          if (!check.get(resume)) return idle("Lead active or already has a wake");
+          const wakes = state.wakes ??= {};
+          wakes[resume] = automatic[item!]!.wake;
+          state.lastAuto = utc;
+          save();
+          const reply = await runCommandResult(t3Bin(), ["thread", "send", resume, "-"], {
+            input: "Room is available for " + item + ". Read the latest board item and continue unfinished work in this chat. Respect any newer pause or wait.",
+            timeout: 30000,
+          });
+          if (reply.code !== 0) {
+            if (refused(reply)) { delete wakes[resume]; save(); }
+            return idle("Wake unconfirmed for " + item);
+          }
+          log("resumed", { item, id: resume, account: pick.key });
+          return "Resumed " + item;
+        }
         const prior = state.starts.find(
           (s) => s.item === item && s.kind === kind && (!s.id ||
             (!ended.get(s.id) && ![...groups.values()].some((ts) => ts.some((t) => t.id === s.id && t.finished)))),
@@ -383,7 +450,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           }
           return "Unconfirmed start. Check T3 for " + item + " before clearing its empty-id entry in " + file;
         }
-        const caller = process.env.T3CODE_THREAD_ID;
+        const caller = automatic ? readThreadId().threadId : process.env.T3CODE_THREAD_ID;
         if (!caller) throw Error("Start from the requesting T3 thread");
         const context = await runCommandResult(t3Bin(), ["thread", "show", caller, "--messages", "0", "--json"], { timeout: 30000 });
         if (context.code) throw Error("Cannot read the requesting thread");
@@ -405,7 +472,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           reviews: reviewAccounts,
           id: "",
         };
-        announce(start, selected.label, pick.quote.count, log);
+        if (automatic) log("estimate", { ...start, samples: pick.quote.count });
+        else announce(start, selected.label, pick.quote.count, log);
         const modelArgs = [
           "--provider",
           selected.instanceId,
@@ -430,6 +498,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (preMark.code) throw Error(`Failed to record pre-launch rank for ${item}: pace-check mark failed (exit ${preMark.code}): ${preMark.stderr.trim()}`);
         // Save before sending. A lost reply must not cause a duplicate start.
         const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
+        if (automatic) state.lastAuto = utc;
         state.starts.push(start);
         save();
         const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--json"], { timeout: 30000, input: text });
