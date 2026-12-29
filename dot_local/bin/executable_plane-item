@@ -862,14 +862,65 @@ def with_comments(plane, project_id, rows, entries, since):
     return [row for _, _, row in done]
 
 
+def ready_dir():
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "steward-checks/allowances/ready"
+
+
+def mark_brief(plane, args):
+    root = ready_dir()
+    coordinator = root.parents[2] / "agent-ops/coordinator-thread-id"
+    if not coordinator.exists() or not os.getenv("T3CODE_THREAD_ID") or coordinator.read_text().strip() != os.getenv("T3CODE_THREAD_ID"):
+        raise Usage("Only the Coordinator can mark or pause a brief")
+    key = args.item.upper()
+    if not re.fullmatch("AGENT-[1-9][0-9]*", key):
+        raise Usage("Automatic starts are only available on the AGENT board")
+    path = root / key
+    if args.command == "pause":
+        path.unlink(missing_ok=True)
+        project, item = plane.lookup(key)
+        plane.add_comment(project, item["id"], comment_to_html("Automatic start paused."))
+        return "paused"
+    brief = Path(args.brief).read_text().strip()
+    if not brief or args.rank < 1:
+        raise Usage("Supply a written brief and positive rank")
+    project, item = plane.lookup(key)
+    group = plane.group(project, item)
+    info = handoff_fields(item.get("description_html"), plane.comments(project, item["id"]))
+    if not matches_recipient(group, info["lead"], args.resume):
+        raise Usage("Mark unassigned work or use --resume with its assigned lead")
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.unlink(missing_ok=True)
+    note = "Ready for one automatic " + ("resume of " + args.resume if args.resume else "start") + "."
+    receipt = plane.add_comment(project, item["id"], comment_to_html(note))
+    mark = dict(id=receipt["id"], brief=brief, rank=args.rank, resume=args.resume, handoff=info["wake_id"], item=item["id"])
+    tmp = root / ("." + uuid.uuid4().hex)
+    tmp.write_text(json.dumps(mark))
+    tmp.replace(path)
+    return "ready"
+
+
+def matches_recipient(group, lead, resume):
+    return (group == "started" and lead == resume) if resume else (group in ("backlog", "unstarted") and not lead)
+
+
 def list_items(plane, project, state_name=None, prior=None, *, leads=False, snapshot=False, comments_since=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
+    marked = leads and os.getenv("LEAD_NEXT_MARKED") == "1"
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
         states_f = pool.submit(plane.states, project_id)
         fields = {"fields": "sequence_id,state,updated_at,created_at"} if (prior is not None and not snapshot) else {}
         labels_f = pool.submit(plane.labels, project_id) if prior is None else None
-        entries = list(plane.pages(project_id, "issues", **fields))
+        if marked:
+            entries = []
+            for path in ready_dir().glob(project.upper() + "-*"):
+                if ITEM.fullmatch(path.name):
+                    try:
+                        entries.append(plane.lookup(path.name)[1])
+                    except NotFound:
+                        continue
+        else:
+            entries = list(plane.pages(project_id, "issues", **fields))
         states, labels = states_f.result(), labels_f.result() if labels_f else []
     wanted_state = plane.state(states, state_name)["id"] if state_name else None
     state_by_id = {s.get("id"): s for s in states if isinstance(s, dict)}
@@ -877,7 +928,23 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
     rows = []
     for entry in sorted(entries, key=lambda e: (e.get("sequence_id") is None, e.get("sequence_id") or 0)):
         state = state_by_id.get(entry.get("state"), {})
-        if wanted_state is not None and entry.get("state") != wanted_state and not (leads and state.get("group") in ("started", "completed")):
+        if marked:
+            path = ready_dir() / f"{project.upper()}-{entry['sequence_id']}"
+            if not path.is_file():
+                continue
+            mark = json.loads(path.read_text())
+            if entry["id"] != mark["item"]:
+                continue
+            comments = plane.comments(project_id, entry["id"])
+            info = handoff_fields(entry.get("description_html"), comments)
+            if not any(c["id"] == mark["id"] for c in comments) or info["wake_id"] != mark["handoff"]:
+                continue
+            if not matches_recipient(state.get("group"), info["lead"], mark["resume"]):
+                continue
+            # The picker ranks a marked resume alongside new work. Keep the
+            # actual state on the board and do not infer a wake from old notes.
+            state = {**state, "group": "unstarted"}
+        elif wanted_state is not None and entry.get("state") != wanted_state and not (leads and state.get("group") in ("started", "completed")):
             continue
         if leads and state.get("group") == "completed":
             rows.append({"key": "%s-%s" % (project.upper(), entry["sequence_id"]), "group": "completed"})
@@ -903,7 +970,7 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
             "created_at": str(entry.get("created_at") or ""),
             "updated_at": str(entry.get("updated_at") or ""),
         })
-    if leads:
+    if leads and not marked:
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         try:
             cached = json.loads((root / "agent-ops/watchdog-alerted.json").read_text()).get("handoffs", {})
@@ -1118,6 +1185,13 @@ def parser():
     p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
     p.add_argument("--snapshot", action="store_true", help="return open items with descriptions and no comments as JSON in one pass")
     p.add_argument("--comments-since", metavar="DAY", help="return the items changed since YYYY-MM-DD with their text and comments as JSON in one pass")
+    p = sub.add_parser("ready", help="save one brief for the next eligible automatic start or resume")
+    p.add_argument("item")
+    p.add_argument("brief")
+    p.add_argument("--rank", required=True, type=int)
+    p.add_argument("--resume", default="", metavar="THREAD")
+    p = sub.add_parser("pause", help="cancel an automatic start or resume")
+    p.add_argument("item")
     p = sub.add_parser("comment", help="add one comment to the item")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     source = p.add_mutually_exclusive_group(required=True)
@@ -1187,6 +1261,9 @@ def main(argv=None):
             else:
                 for row in rows:
                     print("%s [%s] %s" % (row["key"], row.get("state") or row.get("group") or "?", row.get("title", "")))
+        elif args.command in ("ready", "pause"):
+            outcome = mark_brief(plane, args)
+            print(args.item, outcome)
         elif args.command == "comment":
             text = read_text(args)
             if not text.strip():

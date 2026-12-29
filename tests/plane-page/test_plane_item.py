@@ -58,7 +58,7 @@ class FakePlane(BaseHTTPRequestHandler):
         state["requests"].append((method, parsed.path))
         if self.headers.get("X-API-Key") != KEY:
             return self.reply(403, {"detail": "Given API token is not valid"})
-        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/WORK-") and not state.get("legacy"):
+        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/" + state.get("identifier", "WORK") + "-") and not state.get("legacy"):
             seq = int(parsed.path.rstrip("/").split("-")[-1])
             for item in state["items"]:
                 if item["sequence_id"] == seq:
@@ -1074,6 +1074,49 @@ class PlaneItemTests(unittest.TestCase):
         prior = read()
         item["description_html"] += "<p>Fix both</p><p>Said: off-t3: meeting</p>"
         self.assertNotEqual(read()["words"], prior["words"])
+
+    def test_ready_recipient(self):
+        matches = runpy.run_path(str(SCRIPT))["matches_recipient"]
+        for state in ("backlog", "unstarted"):
+            self.assertTrue(matches(state, "", ""))
+            self.assertFalse(matches(state, "assigned", ""))
+        self.assertTrue(matches("started", "assigned", "assigned"))
+        self.assertFalse(matches("started", "assigned", "another"))
+        self.assertFalse(matches("completed", "assigned", "assigned"))
+        self.assertFalse(matches("cancelled", "", ""))
+
+    def test_ready_requires_coordinator_brief_and_current_assignment(self):
+        self.state["identifier"] = "AGENT"
+        home = Path(self.tmp.name)
+        (home / ".local/state/agent-ops").mkdir(parents=True)
+        (home / ".local/state/agent-ops/coordinator-thread-id").write_text("coord")
+        self.state["items"][0].update(state="s-todo", description_html="<p>Finished when: delivered</p>")
+        brief = home / "brief"
+        brief.write_text("Do this job")
+        args = ("ready", "AGENT-1", str(brief), "--rank", "2")
+        def queue():
+            result = self.run_script("list", "AGENT", "--state", "Todo", "--json", "--leads", LEAD_NEXT_MARKED="1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        self.assertEqual(queue(), [])
+        self.assertNotEqual(self.run_script(*args, T3CODE_THREAD_ID="other").returncode, 0)
+        result = self.run_script(*args, T3CODE_THREAD_ID="coord")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        brief.write_text("Changed")
+        marks = home / ".local/state/steward-checks/allowances/ready"
+        self.assertEqual(json.loads((marks / "AGENT-1").read_text())["brief"], "Do this job")
+        self.assertEqual([row["key"] for row in queue()], ["AGENT-1"])
+        self.assertEqual(self.run_script("pause", "AGENT-1", T3CODE_THREAD_ID="coord").returncode, 0)
+        self.assertEqual(queue(), [])
+        self.state["items"][0]["state"] = "s-prog"
+        notes = self.state["comments"]["item-1"]
+        notes.append(dict(id="given", created_at="2026-12-06T10:02:00Z", comment_html="Given to: lead"))
+        self.assertNotEqual(self.run_script(*args, T3CODE_THREAD_ID="coord").returncode, 0)
+        result = self.run_script(*args, "--resume", "lead", T3CODE_THREAD_ID="coord")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(queue()), 1)
+        notes.append(dict(id="new", created_at="2026-12-06T10:05:00Z", comment_html="Given to: other"))
+        self.assertEqual(queue(), [])
 
     def test_lead_queue_includes_board_position_and_started_handoffs(self):
         self.state["items"][0].update(state="s-prog", sort_order=2.5)

@@ -1,5 +1,5 @@
 // Reads the weekly and monthly allowances T3 shows and says which need a warning: `node --experimental-strip-types allowance-check.ts --t3 <t3 command>`.
-// The watchdog runs it every ten minutes (workflow_clients/allowance-warning.ts). It sends nothing and remembers no message: it gets the marks on stdin (`{now, marks, test?}`) and prints
+// The watchdog runs it every ten minutes (workflow_clients/allowance-warning.ts). A separate --automatic pass delivers a marked brief. The ordinary check gets the marks on stdin (`{now, marks, test?}`) and prints
 // `{t3, hub, allowances, notices, marks, paceChanges, ended}` as one JSON line. The rules are in allowances.ts.
 // The readings are kept in $XDG_STATE_HOME/steward-checks/allowances/history.jsonl (default ~/.local/state), without account names. Beside it, expected.json may name a reset that comes earlier than the account shows (docs/allowance-warning.md).
 import { execFile } from "node:child_process";
@@ -118,7 +118,8 @@ async function readAnnouncement(dir: string, now: number, refresh: boolean) {
 
 const env = process.env;
 const home = env.HOME || homedir();
-const starting = ["--start","--player","--review"].includes(process.argv[2] ?? "");
+const automatic = process.argv[2] === "--automatic";
+const starting = automatic || ["--start","--player","--review"].includes(process.argv[2] ?? "");
 const input = (starting ? { now: Date.now(), marks: {} } : JSON.parse(readFileSync(0,"utf8"))) as
   { now: number; marks: Marks; test?: boolean; balance?: boolean };
 const reply = await readT3(starting ? join(home, ".local/bin/t3") : process.argv[process.argv.indexOf("--t3") + 1]!);
@@ -137,7 +138,7 @@ let balance: string | undefined;
 if (starting || (input.balance && !input.test && existsSync(join(home, ".t3/userdata/statev2.sqlite")))) {
   try {
     const {dispatch} = await import("./job-dispatch.ts");
-    balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting ? process.argv.slice(2) : [], input.now);
+    balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting && !automatic ? process.argv.slice(2) : [], input.now, automatic);
   } catch (err) {
     if (starting) throw err;
     balance = "Balance unavailable: " + (err as Error).message.slice(0,160);

@@ -6,7 +6,7 @@ import { appendWorkflowRow, phoneNoticeBin, readThreadId } from "../../.local/sh
 import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, appendWorkflowLog, checkPath, lastLineOf, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import type { DecisionRow, MergeFacts, MergeGap } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, tellCirclesLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, runText, warnAllowances, wakeOnSlotOpen, tickPaceCheck, processOpenItems } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, tellCirclesLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, runText, warnAllowances, tickPaceCheck, processOpenItems } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 
 const { workflow, step, every } = T3;
 const SCAN_DETAIL_MAX = 4000;
@@ -239,7 +239,6 @@ workflow(
           candidateCount,
         }, SCAN_DETAIL_MAX);
         yield* Effect.promise(() => warnAllowances(watchdogNow()));
-        yield* Effect.promise(() => wakeOnSlotOpen(watchdogNow()));
         yield* Effect.promise(() => tickPaceCheck(watchdogNow()));
         return {
           enabled: true,

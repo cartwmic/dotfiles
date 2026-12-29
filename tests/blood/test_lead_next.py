@@ -293,10 +293,15 @@ t3_store.add(home / '.t3', 'orchestration_v2_projection_messages',
         t3 = _write_fake_bin(self.dir / ".local/bin/t3", """
 case "$1 $2" in
   "usage limits") cat "$HOME/limits" ;;
-  "thread show") echo '{"thread":{"projectId":"example","providerInstanceId":"claudeAgent","model":"example"}}' ;;
+  "thread send") test "$3" = resting || exit 5; cat > "$HOME/received"; echo '{"threadId":"resting"}' ;;
+  "thread show") if test "$3" = resting; then
+    echo '{"thread":{"threadId":"resting","status":"idle","pendingRequestCount":0,"providerInstanceId":"codex","model":"gpt-6.3-astra","projectId":"example"}}'
+    exit 0
+    fi
+    echo '{"thread":{"projectId":"example","providerInstanceId":"claudeAgent","model":"example"}}' ;;
   "thread start")
     test "$3" = example && test "$4" = - && test "$6/$8" = "${EXPECTED_MODEL:-codex/gpt-6.3-astra}" || exit 7
-    grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
+    test -n "$AGENT_COORDINATOR_THREAD_ID" || grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
     tail -1 "$HOME/agent-ops/workflows.jsonl" | grep -q '"outcome":"estimate"' || exit 8
     cat > "$HOME/received"
     if test -f "$HOME/accepted"; then python3 "$HOME/accept.py" || exit 13; exit 130; fi
@@ -374,6 +379,60 @@ esac""")
         self.assertFalse((self.dir / "received").exists())
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
         env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
+        # A scheduled pass uses the real picker and dispatch lock, with only
+        # the board, meters and T3 replaced. A finish line cannot start work.
+        ready = meters / "ready"
+        ready.mkdir()
+        original_queue = self.plane_file.read_text()
+        self.plane_file.write_text(original_queue.replace("JOB-", "AGENT-"))
+        mark = ready / "AGENT-1"
+        def automatic_scan():
+            with (self.dir / "caller-output").open("w") as out:
+                r = subprocess.run(["node", "--experimental-strip-types", str(share / "steward-checks/allowance-check.ts"),
+                                    "--automatic"], env={**os.environ, **env, "AGENT_COORDINATOR_THREAD_ID": "parent",
+                                    "LEAD_NEXT_PLANE_BIN": str(self.plane_bin), "LEAD_NEXT_OPEN_ITEMS_BIN": str(self.open_items_bin),
+                                    "LEAD_NEXT_T3_DB": str(self.t3_db), "LEAD_NEXT_NOW": at(0)},
+                                   stdout=out, stderr=subprocess.PIPE, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return (self.dir / "caller-output").read_text()[-500:]
+        saved_history = (meters / "history.jsonl").read_text()
+        automatic_scan()
+        self.assertFalse((self.dir / "received").exists())
+        self._add_thread("resting", "codex", at(-240))
+        t3_store.add(self.t3_home, "scheduled_tasks", thread_id="resting", enabled=1)
+        # A pause during rank recording cancels this send even with a stale picker.
+        mark.write_text(json.dumps(dict(id="cancel", brief="Do not deliver", rank=1, resume="")))
+        saved_pace = fake_pace.read_text()
+        fake_pace.write_text(saved_pace + f'if [ "$1" = mark ]; then rm -f "{mark}"; fi\n')
+        automatic_scan()
+        self.assertFalse(mark.exists())
+        self.assertFalse((self.dir / "received").exists())
+        fake_pace.write_text(saved_pace)
+        for recipient in ("", "resting"):
+            mark.write_text(json.dumps(dict(id="mark"+recipient, brief="Saved brief", rank=2, resume=recipient)))
+            self.open_items_file.write_text('[{"kind":"card","item":"AGENT-1"}]')
+            automatic_scan()
+            self.assertFalse((self.dir / "received").exists())
+            self.open_items_file.write_text("[]")
+            if recipient:
+                import sqlite3
+                automatic_scan()
+                self.assertFalse((self.dir / "received").exists())
+                with sqlite3.connect(self.t3_db) as store:
+                    store.execute("UPDATE scheduled_tasks SET enabled=0")
+            result = automatic_scan()
+            self.assertTrue((self.dir / "received").exists(), result)
+            self.assertIn("Saved brief", (self.dir / "received").read_text())
+            (self.dir / "received").unlink()
+            self.assertFalse(mark.exists())
+            deliveries = [r for r in map(json.loads, self.workflows_log.read_text().splitlines())
+                          if r.get("mark") == "mark"+recipient and r["outcome"] in ("started", "resumed")]
+            self.assertEqual([r["id"] for r in deliveries], [recipient or "new"])
+            automatic_scan()
+            self.assertFalse((self.dir / "received").exists())
+            (meters / "dispatch.json").unlink()
+            (meters / "history.jsonl").write_text(saved_history)
+        self.plane_file.write_text(original_queue)
         self.assertIn("Started new", start().stdout)
         saved = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
         self.assertEqual(sorted(saved["reviews"]), ["claudeAgent", "codex"])
@@ -459,9 +518,9 @@ fi
         self.assertEqual(report["wake"], "JOB-9")
         self.assertEqual(self._log_rows()[-1]["running_count"], 6)
         held = start()
-        self.assertIn("Resume JOB-9", held.stdout, held.stderr)
-        self.assertNotIn("JOB-10", held.stdout)
-        self.assertFalse((self.dir / "received").exists())
+        self.assertIn("Started new", held.stdout, held.stderr)
+        (meters / "dispatch.json").unlink()
+        (self.dir / "received").unlink()
         env["EXPECTED_MODEL"] = "claudeAgent/claude-sonnet-5-5"
         self.assertIn("Started new", start("--player").stdout)
         report = json.loads(self.run_cli("--json", now=at(0), extra_env=env).stdout)
@@ -635,7 +694,7 @@ fi
         costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
         self.assertEqual(costs, {"codex": 2, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
-        self.assertEqual(outcomes.count("started"),11)
+        self.assertEqual(outcomes.count("started"),12)
         self.assertEqual(outcomes.count("refused"),1)
 
     def test_shared_titles_previous_lead_and_utc(self):

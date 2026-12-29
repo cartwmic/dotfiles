@@ -482,13 +482,11 @@ interface Alerted {
   untold: Untold;
   // The allowance warning: when it last read, in ms, and the warnings already sent. Optional, so a state file from before it still loads.
   allowances?: AllowanceState;
-  // The slot-open wake: newest settled lead timestamp, last allowance scan ms, per-model weekly room polarity from `lead-next`, and last woke pick key.
-  slotWake?: SlotWakeState;
+  // The marked starts: newest settled lead timestamp, last allowance scan ms, per-model weekly room polarity from `lead-next`, and last woke pick key.
   // AGENT-506: app-t3code.slice cgroup memory.events `high` counter state across 10-minute scans.
   memoryLimit?: MemoryLimitState;
 }
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
-export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastModelRoom: Record<string, boolean>; lastPickKey: string; pendingTrigger: string }
 export interface MemoryLimitState { lastHigh: number | null; streak: number; lastEnded?: number | null; boot?: string; guaranteeOff?: boolean }
 
 function readAlerted(file: string): Alerted {
@@ -513,7 +511,7 @@ function readAlerted(file: string): Alerted {
           guaranteeOff: raw.memoryLimit.guaranteeOff === true,
         }
       : undefined;
-    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), handoffs: raw.handoffs, requests: map(raw.requests), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), circles: map(raw.circles), leads: leadMarks(raw.leads)};
+    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), handoffs: raw.handoffs, requests: map(raw.requests), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), circles: map(raw.circles), leads: leadMarks(raw.leads)};
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -539,24 +537,6 @@ export function readAllowanceState(): AllowanceState {
 export function saveAllowanceState(state: AllowanceState): void {
   updateAlerted((saved) => { saved.allowances = state; });
 }
-export function readSlotWakeState(): SlotWakeState {
-  const raw = readAlerted(commonPaths().alertedPath).slotWake;
-  const room: Record<string, boolean> = {};
-  if (raw?.lastModelRoom && typeof raw.lastModelRoom === "object" && !Array.isArray(raw.lastModelRoom)) {
-    for (const [k, v] of Object.entries(raw.lastModelRoom)) if (typeof v === "boolean") room[k] = v;
-  }
-  return {
-    lastSettledAt: typeof raw?.lastSettledAt === "string" ? raw.lastSettledAt : "",
-    lastAllowanceAt: Number(raw?.lastAllowanceAt) || 0,
-    lastModelRoom: room,
-    lastPickKey: typeof raw?.lastPickKey === "string" ? raw.lastPickKey : "",
-    pendingTrigger: typeof raw?.pendingTrigger === "string" ? raw.pendingTrigger : "",
-  };
-}
-export function saveSlotWakeState(state: SlotWakeState): void {
-  updateAlerted((saved) => { saved.slotWake = state; });
-}
-
 // Reads the state file, changes it and writes it back.
 function updateAlerted(change: (saved: Alerted) => void): void {
   const file = commonPaths().alertedPath;
@@ -1940,10 +1920,8 @@ function candidateCountOf(c: Candidates): number {
     + c.linksExpiring + c.missedWakes + c.mistakesPageStale + c.churnAlerts + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + c.memoryLimitAlerts + (c.carriedOver ?? 0) + (c.requestAlerts ?? 0);
 }
 
-// ---- Watchdog allowances, slot-open wake, and pace-check tick (consolidated into watchdog-hourly) ----
-const ALLOWANCE_HOUR_MS = 3_600_000;
+// ---- Watchdog allowances, marked starts, and pace-check tick (consolidated into watchdog-hourly) ----
 const ALLOWANCE_CHECK_TIMEOUT_MS = 120_000;
-const SLOT_WAKE_LOOKBACK_MS = 12 * 60_000;
 
 // `test` sends one message marked as a test, whatever the numbers. It remembers nothing, so it hides no real warning.
 async function warnAllowances(now: number, test = false): Promise<string> {
@@ -1998,114 +1976,16 @@ async function warnAllowances(now: number, test = false): Promise<string> {
         saveAllowanceState({ ...latest, marks: { ...latest.marks, [notice.key]: markFor() } });
       }
     }
+    // Deliver allowance warnings first. A slow launch must not lose them.
+    const ready = path.join(path.dirname(LOG_PATH), "../steward-checks/allowances/ready");
+    if (!test && !watchdogCheckOff("STEWARD_WATCHDOG_SLOT_WAKE") && fs.existsSync(ready) &&
+        fs.readdirSync(ready).some(name => /^AGENT-[0-9]+$/.test(name))) {
+      const attempt = await runStewardCheck(script, ["--automatic"], { timeout: ALLOWANCE_CHECK_TIMEOUT_MS, input: "" });
+      appendWorkflowLog("watchdog-hourly", attempt.code ? "unavailable" : "checked",
+        attempt.code ? "Automatic start failed. Check the launch log." : lastLineOf(attempt.stdout), { action: "ready-brief" });
+    }
     const outcome = unsent > 0 ? "not-sent" : notices.length > 0 ? "warned" : reading.allowances.some((a: { state: string }) => a.state !== "not known") ? "ok" : "unavailable";
     return row(outcome, "", { ...reading, checkedAt: new Date(now).toISOString(), warnings: notices.map((n: { text: string }) => n.text) });
-  } catch (err) {
-    return row("unavailable", String((err as Error).message ?? err).split("\n")[0]);
-  }
-}
-
-const NEWEST_SETTLED_SQL = `SELECT json_extract(t.payload_json, '$.settledAt') AS settled_at
-FROM orchestration_v2_projection_threads t
-WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json)
-  AND json_extract(t.payload_json, '$.createdBy') = 'agent'
-  AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
-  AND json_extract(t.payload_json, '$.settledAt') IS NOT NULL
-  AND (SELECT json_extract(m.payload_json, '$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%'
-ORDER BY julianday(json_extract(t.payload_json, '$.settledAt')) DESC LIMIT 1;`;
-
-// Ten-minute slot-open wake (AGENT-647): detects a settled lead thread (`Seat: Lead%`) or a model's weekly headroom flipping non-positive -> positive on an hourly look (using `lead-next --json`'s own `models` list; zero room math here).
-async function wakeOnSlotOpen(now: number): Promise<string> {
-  const bin = process.env.WATCHDOG_LEAD_NEXT_BIN || path.join(os.homedir(), ".local/share/blood/bin/lead-next");
-  if (stewardHostname() !== "omarchy" || !fs.existsSync(bin)) return "not here";
-  const row = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => {
-    appendWorkflowLog("watchdog-hourly", outcome, detail, { action: "slot-open", ...(settleQueryErr ? { settle_query_error: settleQueryErr } : {}), ...extra });
-    return outcome;
-  };
-  let settleQueryErr = "";
-  try {
-    if (watchdogCheckOff("STEWARD_WATCHDOG_SLOT_WAKE")) return row("off", "STEWARD_WATCHDOG_SLOT_WAKE=0");
-    const state = readSlotWakeState();
-    const { t3Db, sqliteBin } = watchdogPaths("");
-    let newestSettled = "";
-    if (fs.existsSync(t3Db)) {
-      try {
-        const rows = JSON.parse((await runText(sqliteBin, ["-readonly", "-json", t3Db, NEWEST_SETTLED_SQL], { timeout: 10_000 })).trim() || "[]");
-        if (Array.isArray(rows) && typeof rows[0]?.settled_at === "string" && Number.isFinite(Date.parse(rows[0].settled_at))) newestSettled = rows[0].settled_at;
-      } catch (err) {
-        settleQueryErr = lastLineOf(String((err as Error).message ?? err));
-      }
-    }
-    const settledTrigger = newestSettled !== "" && Date.parse(newestSettled) > Date.parse(state.lastSettledAt || new Date(now - SLOT_WAKE_LOOKBACK_MS).toISOString());
-    const allowanceAt = readAllowanceState().checkedAt;
-    // The headroom is looked at once an hour, though it is read every ten minutes: near zero it can change sign with every reading.
-    const scanTrigger = state.lastAllowanceAt ? allowanceAt - state.lastAllowanceAt >= ALLOWANCE_HOUR_MS : allowanceAt > now - SLOT_WAKE_LOOKBACK_MS;
-    const nextSettled = newestSettled || state.lastSettledAt;
-    const nextAllowanceAt = scanTrigger ? allowanceAt : state.lastAllowanceAt;
-    if (!settledTrigger && !scanTrigger && !state.pendingTrigger) {
-      if (nextSettled !== state.lastSettledAt || nextAllowanceAt !== state.lastAllowanceAt) saveSlotWakeState({ ...state, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt });
-      return settleQueryErr ? row("unavailable", `settled-lead query failed: ${settleQueryErr}`) : "quiet";
-    }
-    const started = Date.now();
-    const runActionId = crypto.randomUUID();
-    const res = await runCommandResult(bin, ["--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath(), LEAD_NEXT_ACTION_ID: runActionId } });
-    const leadNextMs = Date.now() - started;
-    if (res.code !== 0) return row("unavailable", res.timedOut ? "lead-next timed out" : `lead-next exited ${res.code}: ${lastLineOf(res.stderr)}`, { lead_next_ms: leadNextMs, lead_next_action_id: runActionId });
-    const parsed = JSON.parse(res.stdout.trim()) ?? {};
-    const actionId = typeof parsed.actionId === "string" && parsed.actionId ? parsed.actionId : runActionId;
-    const nextRoom: Record<string, boolean> = { ...state.lastModelRoom };
-    const byProvider = new Map<string, boolean>();
-    if (Array.isArray(parsed.models)) {
-      for (const m of parsed.models) {
-        const provider = typeof m?.instanceId === "string" && m.instanceId ? (m.instanceId === "antigravity" && /^(claude|gpt)-/.test(m.model) ? m.instanceId + "/Claude and GPT" : m.instanceId) : "";
-        if (!provider || typeof m?.headroomPerHour !== "number" || !Number.isFinite(m.headroomPerHour)) continue;
-        byProvider.set(provider, (byProvider.get(provider) ?? false) || m.headroomPerHour > 0);
-      }
-    }
-    const gained: string[] = [];
-    for (const [provider, positive] of byProvider) {
-      if (positive && state.lastModelRoom[provider] === false) gained.push(provider);
-      nextRoom[provider] = positive;
-    }
-    gained.sort();
-    const roomTrigger = gained.length > 0;
-    const freshTrigger = [settledTrigger ? "lead-settled" : "", roomTrigger ? `room-returned:${gained.join(",")}` : ""].filter(Boolean).join("+");
-    const resume = typeof parsed.wake === "string" ? parsed.wake : "";
-    const trigger = freshTrigger || state.pendingTrigger || (resume ? "resume-ready" : "");
-    if (!trigger) {
-      const lastPickKey = state.lastPickKey.startsWith("resume|") ? "" : state.lastPickKey;
-      saveSlotWakeState({ ...state, lastPickKey, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom });
-      return row("quiet", "scan checked, no model gained weekly room", { lead_next_ms: leadNextMs, lead_next_action_id: actionId });
-    }
-    const pick = resume ? { item: { key: resume }, model: { name: parsed.wake_model || "resume" } } : parsed.pick;
-    if (!pick?.item?.key || !pick?.model?.name) {
-      const waitingCount = Array.isArray(parsed.waiting) ? parsed.waiting.length : 0;
-      const keepPending = waitingCount > 0 || parsed.paused?.length ? trigger : "";
-      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: "", pendingTrigger: keepPending });
-      return row("quiet", keepPending ? "edge fired, no ready pick (kept pending)" : "edge fired, no waiting items", { trigger, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
-    }
-    const wakeCause = settledTrigger ? `settled:${nextSettled}` : roomTrigger ? `room:${nextAllowanceAt}:${gained.join(",")}` : `pending:${nextAllowanceAt}:${state.pendingTrigger}`;
-    const pickKey = resume ? `resume|${resume}|${parsed.wake_id || pick.model.name}` : `${pick.item.key}|${pick.model.name}|${wakeCause}`;
-    if (state.lastPickKey === pickKey) {
-      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" });
-      return row("quiet", "already woke for this pick", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
-    }
-    const coord = readThreadId().threadId;
-    const message = resume
-      ? `Resume ${resume} before starting new work.${parsed.wake_model ? " Room on " + parsed.wake_model + "." : ""} ${parsed.wake_model ? "Check the latest allowance before resuming." : "Check the lead and choose the account manually."}`
-      : `Slot open (${trigger}): next ready item is ${pick.item.key} (${pick.item.title}) on ${pick.model.label} (${pick.model.name}). Run \`lead-next\` to review and launch.`;
-    const saveSlot = () => {
-      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" });
-    };
-    if (collectNotices() && await collectUpdate(runCommandResult, "coordinator", message, "slot-open")) {
-      saveSlot();
-      return row("told", "queued", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
-    }
-    const sent = await deliverNotice("slot-open", coord, message, {
-      items: [pick.item.key, `lead-next:${actionId}`],
-      told: (saved) => { saved.slotWake = { lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" }; },
-    });
-    return row(sent.ok ? "told" : "not-sent", sent.ok ? "" : sent.detail, { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
   } catch (err) {
     return row("unavailable", String((err as Error).message ?? err).split("\n")[0]);
   }
@@ -2817,4 +2697,4 @@ function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResult> {
   })();
 }
 
-export { scanWorkflowFailures, candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, ORPHAN_SUBAGENTS_SQL, LEADS_SQL, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, wakeOnSlotOpen, tickPaceCheck, processOpenItems };
+export { threadsWithJobs, scanWorkflowFailures, candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, ORPHAN_SUBAGENTS_SQL, LEADS_SQL, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, tickPaceCheck, processOpenItems };
