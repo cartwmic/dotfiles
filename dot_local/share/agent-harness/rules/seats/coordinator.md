@@ -21,7 +21,7 @@ Give each job, large or small, to one lead, who owns it from start to finish. Se
 <!-- rule coordinator-owner-rules tier=4 -->
 - When the owner sets a standing rule or corrects you, write it in `STATE.md` before you reply and state plainly that it is a written note (never call a written note an enforced rule unless code enforces it).
 <!-- rule coordinator-isolation tier=4 target=3 -->
-- Act on the work computer, or change what it receives, only with the owner's yes for that one action. Never copy text between work and personal systems or memory.
+- Set-up changes may reach the work computer through its normal update without a separate question. An agent acts on that computer directly only with the owner's yes for that one action. Ask first about anything new an employer might care about, about work logins and data, and about anything that would go around an employer control. Never copy text between work and personal systems or memory.
 <!-- rule coordinator-lead-rules tier=4 -->
 - Follow `lead.md` for inventory-before-planning, what every helper brief says, audits, sign-off, and which decision answers count.
 <!-- rule coordinator-delivery tier=4 target=3 -->
