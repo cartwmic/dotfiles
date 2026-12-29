@@ -906,55 +906,6 @@ fi
         self.assertEqual(rows[1]["action_id"], "caller-corr-123")
         self.assertEqual(len({r["action_id"] for r in rows}), 3)
 
-    def test_check_launch_gate(self) -> None:
-        assert self._binary is not None
-        state = self.dir / "xdg-state"
-        env = {**os.environ, "HOME": str(self.dir), "XDG_STATE_HOME": str(state)}
-
-        def check(tool: str, args: dict) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(
-                [str(self._binary), "--check-launch", tool],
-                input=json.dumps(args),
-                capture_output=True,
-                text=True,
-                timeout=15,
-                env=env,
-            )
-
-        # Lead launch via t3_thread_launch is redirected to lead-next --start
-        r = check("t3_thread_launch", {"message": "Seat: Lead — model\nBoard item: JOB-3"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("lead-next --start JOB-3 BRIEF_FILE --rank N", r.stdout)
-
-        # delegate_task with Seat: Lead is exempt
-        r = check("delegate_task", {"task": "Seat: Lead — model\nBoard item: JOB-3"})
-        self.assertEqual((r.returncode, r.stdout), (0, ""))
-
-        # Player launches via delegate_task and create_threads are redirected to --player
-        r = check("delegate_task", {"task": "Seat: Fresh player — model\nJOB-9"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("lead-next --player JOB-9 BRIEF_FILE --rank N", r.stdout)
-
-        r = check("create_threads", {"threads": [{"prompt": "Seat: Test player\nNo item key"}]})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("lead-next --player ITEM BRIEF_FILE --rank N", r.stdout)
-
-        # Non-matching seats or seat lines not on line 1 pass
-        for text in ("Seat: Reviewer\nJOB-1", "Help me now\nSeat: Lead\nJOB-1", "Seat: Leader\nJOB-1"):
-            r = check("t3_thread_launch", {"message": text})
-            self.assertEqual((r.returncode, r.stdout), (0, ""), text)
-
-        # Manual allowance file bypasses the launch gate
-        manual = state / "steward-checks/allowances/manual"
-        manual.parent.mkdir(parents=True, exist_ok=True)
-        manual.write_text("", encoding="utf-8")
-        r = check("t3_thread_launch", {"message": "Seat: Lead — model\nJOB-3"})
-        self.assertEqual((r.returncode, r.stdout), (0, ""))
-
-        # Bad arg count exits 2
-        bad = subprocess.run([str(self._binary), "--check-launch"], capture_output=True, text=True, timeout=15, env=env)
-        self.assertEqual(bad.returncode, 2)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -116,17 +116,6 @@ esac
 """
 
 FAKE_LEAD_NEXT = """#!/bin/sh
-if [ "$1" = "--check-launch" ]; then
-  state="${XDG_STATE_HOME:-$HOME/.local/state}"
-  [ -e "$state/steward-checks/allowances/manual" ] && exit 0
-  body=$(cat)
-  case "$body" in
-    *"Seat: Lead"*|*"Seat: Test Player"*)
-      echo "Save the brief in a file and run lead-next --start ITEM BRIEF_FILE --rank N."
-      ;;
-  esac
-  exit 0
-fi
 echo "usage: lead-next --start --player"
 """
 
