@@ -480,10 +480,16 @@ def run(action):
 
 
 def main():
-    if "--breakdown" not in sys.argv:
+    # Collect selections before validation so a bad cutoff cannot hide a valid chat or day.
+    selection = argparse.ArgumentParser(add_help=False)
+    selection.add_argument("--breakdown", action="store_true")
+    for option in ("--since", "--until", "--thread", "--through", "--after"):
+        selection.add_argument(option, nargs="?")
+    chosen, _ = selection.parse_known_args()
+    if not chosen.breakdown:
         return run({})
     start = time.monotonic()
-    action = dict(action="breakdown", action_id=uuid.uuid4().hex,
+    action = dict(action="breakdown", action_id=uuid.uuid4().hex, thread=chosen.thread, since=chosen.since, until=chosen.until,
                   utc=datetime.datetime.now(datetime.timezone.utc).isoformat(), exit=1)
     try:
         action["exit"] = run(action)

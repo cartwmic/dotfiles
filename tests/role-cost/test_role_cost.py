@@ -172,7 +172,7 @@ for line in {lines!r}:
         rows = json.loads(self.run_it(*args).stdout)["rows"]
         self.assertEqual([(r["job"], r["cents"]) for r in rows], [("JOB-1", 800), ("outside T3", 200)])
         self.assertEqual(json.loads(self.run_it(*args, "--thread", "t2").stdout)["totalCents"], 800)
-        self.assertEqual(self.run_it(*args, "--through", "bad").returncode, 2)
+        self.assertEqual(self.run_it("--through", "bad", *args, "--thread=t4").returncode, 2)
         self.answer({"fail": 17})
         self.assertEqual(self.run_it(*args, "--thread", "t3").returncode, 1)
         history = self.userdata.parent / ".local/state/agent-ops/role-cost.jsonl"
@@ -180,8 +180,18 @@ for line in {lines!r}:
         self.assertEqual([e["exit"] for e in events], [0, 0, 2, 1])
         self.assertEqual([events[i]["thread"] for i in (1, 3)], ["t2", "t3"])
         self.assertIn("--through", events[2]["error"])
+        self.assertEqual((events[2]["since"], events[2]["until"], events[2]["thread"]), (DAY, DAY, "t4"))
         self.assertIn("exit 17", events[3]["error"])
         self.assertEqual(events[0]["report"]["rows"], rows)
+
+    def test_abbreviated_breakdown_records_success_and_refusal(self):
+        self.tasks()
+        self.cost()
+        args = ("--since", DAY, "--until", DAY, "--break")
+        self.assertEqual(self.run_it(*args).returncode, 0)
+        self.assertEqual(self.run_it(*args, "--through", "bad").returncode, 2)
+        history = self.userdata.parent / ".local/state/agent-ops/role-cost.jsonl"
+        self.assertEqual([json.loads(line)["exit"] for line in history.read_text().splitlines()], [0, 2])
 
     def test_outside_only_day_needs_no_turn(self):
         self.tasks()
