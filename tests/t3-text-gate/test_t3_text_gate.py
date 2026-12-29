@@ -344,6 +344,10 @@ class Refusals(Gate):
                 ({"clientRequestId":"routine-123"}, False),
                 ({"clientRequestId":"correction-123"}, True),
                 ({"message":"URGENT: help"}, True),
+                ({"message":"READY FOR REVIEW: first draft"}, True),
+                ({"message":"ready for review: #1372"}, True),
+                ({"message":"Ready for review later"}, False),
+                ({"message":"Status: ready for review: first draft"}, False),
                 ({"message":"BLOCKED: waiting on decision"}, True),
                 ({"message":"FOR MICHAEL: result ready"}, True),
                 ({"message":"ANSWER: yes, it can wait"}, True),
@@ -364,7 +368,11 @@ class Refusals(Gate):
                         self.assertIn("do not resend, unless it is urgent", refusal)
                         self.assertIn("URGENT:", refusal)
         queued = json.loads((state/"waiting-coordinator.json").read_text())
-        self.assertGreaterEqual(len(queued), 2)
+        messages = {entry["text"] for entry in queued}
+        self.assertIn("Ready for review later", messages)
+        self.assertIn("Status: ready for review: first draft", messages)
+        self.assertNotIn("READY FOR REVIEW: first draft", messages)
+        self.assertNotIn("ready for review: #1372", messages)
         self.assertNotIn("private", (state/"workflows.jsonl").read_text())
 
 

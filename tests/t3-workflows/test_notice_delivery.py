@@ -13,11 +13,17 @@ HOOK = Path(__file__).resolve().parents[2]/"dot_local/share/agent-harness/workfl
 
 
 sys.path.insert(0, str(HOOK.parent))
-from notice_delivery import due
+from notice_delivery import IMMEDIATE_RE, due
 from notice_usage import rates, usage
 
 
 class Policy(unittest.TestCase):
+    def test_only_a_leading_review_heading_with_a_colon_is_immediate(self):
+        for text in ("ready for review: #1372", "Ready for review: first draft", "READY FOR REVIEW: first draft"):
+            self.assertIsNotNone(IMMEDIATE_RE.match(text), text)
+        for text in ("Status: ready for review: first draft", "Ready for review later", "Ready for review"):
+            self.assertIsNone(IMMEDIATE_RE.match(text), text)
+
     def test_windows_and_price(self):
         self.assertFalse(due(1, 600, 20))
         self.assertTrue(due(1, 600, 10))
@@ -266,14 +272,6 @@ sys.exit(int(first))
         )
         res = subprocess.run([sys.executable, '-IB', '-c', code], env=env, text=True, capture_output=True, check=True)
         return json.loads(res.stdout)
-
-    def test_review_heading_reaches_coordinator_without_waiting(self):
-        for text in ('ready for review: #1372', 'Ready for review: first draft'):
-            self.assertIsNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': text}))
-        status = 'Status: ready for review: first draft'
-        self.assertIsNotNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': status}))
-        queued = json.loads((self.state/'waiting-coordinator.json').read_text())
-        self.assertEqual([entry['text'] for entry in queued], [status])
 
     def test_coordinator_route_bundles_routine_and_passes_alarms_main_and_answers(self):
         # 1. Ordinary unprefixed lead send lands directly in waiting-coordinator.json with plain notice naming ANSWER:.
