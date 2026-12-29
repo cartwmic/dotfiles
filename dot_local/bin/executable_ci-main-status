@@ -1634,8 +1634,8 @@ def issue_rule(spec):
     """The one sentence that says what an issue must be for a `Handles:` line to count, and the command to file it (for a repo with `handles_labels`)."""
     labels = spec["handles_labels"]
     return (f"A `Handles:` line counts when the same message also names an issue (`#N`) whose body holds the red's full sha and that carries the "
-            + " or the ".join(f"`{label}` label" for label in labels) + f"; file one with `gh issue create --repo {spec['github']} --label \"{labels[0]}\" "
-            f"--title \"<what failed>\" --body \"<run URL> <full sha>\"` (`--label {labels[-1]}` for a failure that is not intermittent)")
+            + " or the ".join(f"`{label}` label" for label in labels) + f"; put the run URL and full sha in a file and use `issue-open --repo {spec['github']} --label \"{labels[0]}\" "
+            f"--title \"<what failed>\" --body-file FILE` (`--label {labels[-1]}` for a failure that is not intermittent)")
 
 
 def named_reds(spec, pull):

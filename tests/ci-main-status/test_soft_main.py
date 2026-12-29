@@ -145,7 +145,7 @@ class DotfilesRedMain(Soft):
         rc, out = self.status("--merge-gate", "dotfiles", "--pr", "7")
         self.assertEqual(rc, 0, out)
         self.assertIn("1 unhandled red(s) on main", out)   # the red is still named
-        for advice in ("Handles:", "gh issue create", "to clear it", "short sha", "Quicker", "rerun:", "Merged-over"):
+        for advice in ("Handles:", "gh issue create", "issue-open", "to clear it", "short sha", "Quicker", "rerun:", "Merged-over"):
             self.assertNotIn(advice, out)
         self.assertEqual(out.count("note: --pr 7"), 1, out)   # one line for the call, not one per rule tried
 

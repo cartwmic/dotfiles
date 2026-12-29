@@ -472,6 +472,42 @@ class PhoneCLITest(unittest.TestCase):
         self.assertEqual(key.read_text(), "wrong key, not a credential\n")
         self.assertFalse(any(x.startswith('op read') for x in self.state['calls']))
 
+    def test_emergency_setup_checks_the_download_before_replacing_the_key_pair(self):
+        guest = self.bt / "proot-distro"
+        guest.write_text(r"""#!/bin/bash
+set -eu
+if [[ $1 == list ]]; then echo debian; exit; fi
+if [[ $* == *--bind* ]]; then
+    while [[ $1 != -- ]]; do shift; done
+    shift
+    body=${!#}
+    body=${body//\/mnt\/ssh/$HOME\/.ssh}
+    body=${body//\/mnt\/op-token/$OP_TOKEN_FILE}
+    env "${@:2:$#-4}" bash -c "$body"
+fi
+""")
+        guest.chmod(0o700)
+        (self.bt / "op").write_text('#!/bin/sh\ncat "$HOME/download"\n')
+        (self.home / "fixture-token").write_text("ops_fixture")
+        key = self.home / ".ssh/test"
+        public = key.with_suffix(".pub")
+        download = self.home / "download"
+        env = dict(self.env, KEY_PATH=str(key), OP_SSH_KEY_REF="fixture",
+                   OP_TOKEN_FILE=str(self.home / "fixture-token"), DISTRO="debian")
+        setup = ["bash", str(ROOT / "termux/setup-ssh-key.sh")]
+        generate = ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f"]
+        subprocess.run([*generate, key], check=True, env=env)
+        original = key.read_bytes(), public.read_bytes()
+        download.write_text("invalid")
+        result = subprocess.run(setup, env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(original == (key.read_bytes(), public.read_bytes()))
+        download.unlink()
+        subprocess.run([*generate, download], check=True, env=env)
+        subprocess.run(setup, env=env, check=True, capture_output=True)
+        self.assertTrue(key.read_bytes() == download.read_bytes())
+        self.assertTrue(public.read_bytes() == download.with_suffix(".pub").read_bytes())
+
     def provision_args(self):
         return ("bootstrap-phone.py", "provision", "--serial", SERIAL, "--key-source", "mac", "--start-ui", "--packages-ready")
 
