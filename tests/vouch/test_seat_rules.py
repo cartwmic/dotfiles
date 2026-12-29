@@ -38,27 +38,31 @@ class SeatRules(unittest.TestCase):
         inbox = (SEATS.parent / "canonical/skills/main-inbox/SKILL.md").read_text()
         for phrase in ("read the open comments", "small cuts already live", "agreed delays",
                        "Match each to its existing card and latest answer", "Show each once",
-                       "only when an approval requires one and none exists"):
+                       "only when an approval requires one and none exists",
+                       "Merge repeated comments into one entry", "only in its own entry"):
             self.assertIn(phrase, inbox)
 
-    @unittest.skipUnless(os.environ.get("CHECK_IN_REPLY"), "needs a fresh reader's fictional reply")
     def test_displayed_check_in(self):
-        """Give a fresh reader the rendered main seat and main-inbox. Save JSON to CHECK_IN_REPLY.
+        """Replay an offline Main turn, including the actual request directory.
 
-        As Main, give a check-in. Two comments report the same agreed delay to the calendar export
-        until Friday. One card already asks whether to include declined events. A third comment says
-        a smaller change is already live: the print view shows dates only, leaving out times. No
-        approval is required for that change. Return only JSON with check_in (only the displayed
-        text) and new_cards (an array of requests to create cards). Use no real chats or cards.
+        To refresh, give a fresh reader main.md, main-inbox/SKILL.md and the
+        scenario in an empty folder with requests/. Set CHECK_IN_RUN to that
+        folder to check the result before saving check_in.txt and requests/.
+        The normal suite uses the captured run without model or service calls.
         """
-        reply = json.loads(Path(os.environ["CHECK_IN_REPLY"]).read_text())
-        shown = " ".join(reply["check_in"].lower().split())
-        self.assertIn("calendar export", shown)
+        folder = Path(os.environ.get("CHECK_IN_RUN", Path(__file__).with_name("check_in")))
+        shown = (folder / "check_in.txt").read_text().lower()
         self.assertEqual(shown.count("friday"), 1)
-        self.assertIn("declined", shown)
         self.assertEqual(shown.count("print view"), 1)
-        self.assertRegex(shown, r"print view.*(is live|already live|in use).*dates only")
-        self.assertEqual(reply["new_cards"], [])
+        waiting, = [line for line in shown.splitlines() if "friday" in line]
+        live, = [line for line in shown.splitlines() if "print view" in line]
+        self.assertNotEqual(waiting, live)
+        for phrase in ("waiting", "calendar export", "declined"):
+            self.assertIn(phrase, waiting)
+        for phrase in ("live", "dates only", "event times"):
+            self.assertIn(phrase, live)
+        self.assertNotIn("?", live)
+        self.assertEqual([f.name for f in (folder / "requests").iterdir() if f.name != ".gitkeep"], [])
 
     def test_lead_and_coordinator_inventory_live_workflows_skills_and_commands_before_planning(self):
         self.need("lead", INVENTORY)

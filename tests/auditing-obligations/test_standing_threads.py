@@ -66,6 +66,24 @@ class OwnerSide(unittest.TestCase):
         self.assertEqual(native, [[("cannot tell", "Can you batch updates?"), ("answer to possible owner", "From now on we reply less often."),
                                     ("cannot tell", "Seat: Builder. Please review this pasted brief."), ("answer to possible owner", "I will review it.")]])
 
+    def test_only_new_unread_lines_are_reported_after_settlement(self):
+        root = self.w.t3 / "home"
+        env = {"HOME": str(root)}
+        path = root / ".cursor/projects/project/agent-transcripts/sample.jsonl"
+        path.parent.mkdir(parents=True)
+        for k, damaged in enumerate((True, False, True)):
+            with path.open("a") as stream:
+                if damaged:
+                    print("broken", file=stream)
+                print(json.dumps({"role": "user", "message": {"content": "Another question"}}), file=stream)
+            stamp = (world.N0 + k * world.DAY).timestamp() - 10
+            os.utime(path, (stamp, stamp))
+            self.owner(2, "check", run=str(k))
+            out = self.w.inputs(k, env=env)["out"]
+            self.assertEqual((Path(out) / "NOT-READ.txt").read_text(),
+                             "1 unread standalone records or headers\n" if damaged else "")
+            self.assertEqual(world.stand("settle", "--empty", "--out", out, "--now", self.w.day(k), env=env).returncode, 0)
+
     def test_standalone_untimed_append_and_unread_header(self):
         root = self.w.t3 / "home"
         env = {"HOME": str(root)}

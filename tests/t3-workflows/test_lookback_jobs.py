@@ -373,13 +373,25 @@ process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-daily', `'${plainBin}'
 same(await page(ready), 0, 'it works again, and nothing else changed');
 
 
+const beforeMissing = process.env.STEWARD_MISTAKES_REPORT_BIN;
+const normalSampler = process.env.STEWARD_AGENT_CHECK_BIN;
+day(1);
+process.env.STEWARD_MISTAKES_REPORT_BIN = path.join(tmpRoot, "missing-report");
+process.env.STEWARD_AGENT_CHECK_BIN = fakeBin("failed-week", "echo week-failed >&2; exit 1");
+const noReport = await report(true);
+if (noReport.outcome !== "flagged" || !sends().at(-1).stdin.includes("week-failed")) fail("missing report skipped weekly check");
+process.env.STEWARD_MISTAKES_REPORT_BIN = beforeMissing;
+process.env.STEWARD_AGENT_CHECK_BIN = normalSampler;
 const nextNews = { ...ready, 'W-3': 'started' };
 script.fails = (name) => (name.startsWith('run-steward') ? 'turn timed out' : null);
 fs.writeFileSync(said, `todo: repair W-3\nstate: ${JSON.stringify(nextNews)}\n`);
 const savedSampler = process.env.STEWARD_AGENT_CHECK_BIN;
 day(1);
 process.env.STEWARD_AGENT_CHECK_BIN = fakeBin("sampler-failure", "echo sampling-failed >&2; exit 2");
+answer({ 'read-agent-host': (o) => computerRead(o, {}, [{what: "remote failure", count: 3, where: "build", fix: "restore build"}]) });
 const failedRun = await report(true);
+if (!sends().at(-1).stdin.includes("remote failure") || !sends().at(-1).stdin.includes("restore build")) fail("timed-out summary lost remote repair");
+answer({});
 if (!sends().at(-1).stdin.includes("sampling-failed")) fail("failed model lost weekly check failure");
 process.env.STEWARD_AGENT_CHECK_BIN = savedSampler;
 day(3);
@@ -394,7 +406,10 @@ same(await page(nextNews), 0, 'once delivered as flagged, the same news is not s
 const incompleteNews = { ...nextNews, 'W-4': 'live' };
 script.reply = () => ({ status: 'could-not-finish', text: 'local logs locked' });
 fs.writeFileSync(said, `todo: repair W-4\nstate: ${JSON.stringify(incompleteNews)}\n`);
+answer({ "read-agent-host": (o) => computerRead(o, {}, [{what: "remote failure", count: 3, where: "build", fix: "restore build"}]) });
 const partialRun = await report(true);
+if (!sends().at(-1).stdin.includes("restore build")) fail("incomplete summary lost remote repair");
+answer({});
 same([partialRun.outcome, partialRun.messages, partialRun.summary.includes('repair W-4'), partialRun.summary.includes('local logs locked')], ['flagged', 1, true, true], 'could-not-finish preserves its explanation alongside pending news');
 script.reply = () => allClear();
 console.log(JSON.stringify({ ok: true }));

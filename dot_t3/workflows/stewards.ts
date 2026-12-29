@@ -919,11 +919,11 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
   if (pre.kind === "intent-replay") return intentReplay(tryOut ? { AGENT_HARNESS_GUARD_LOG: path.join(tryOutDir(), "guard.jsonl") } : {});
   if (pre.kind === "mistakes-report") {
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
-    if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
     const off = casesAreOff(); // `agent-cases off`: no case runs and no failure is handed out; the page still comes
     const utilityErr = tryOut ? "" : await maybeRunUtilitySample(now);
     const casesErr = off || tryOut ? "" : await startAgentCases();
     const untried = [utilityErr, casesErr].filter(Boolean).join("\n");
+    if (!fs.existsSync(bin)) return { ...fail(`mistakes-report is not installed (${bin})`), wrong: untried };
     const own = path.join(tryOutDir(), "mistakes-report");
     if (tryOut && fs.existsSync(skillStateDir("mistakes-report"))) fs.cpSync(skillStateDir("mistakes-report"), own, { recursive: true }); // it compares with the saved weeks
     const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts }))), ...(tryOut ? ["--no-publish", "--state-dir", own] : [])], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
@@ -1204,9 +1204,16 @@ for (const spec of STEWARDS) {
           }
         }),
       );
+      function failedNews() {
+        if (spec.precheck?.kind !== "mistakes-report" || casesAreOff()) return precheckNews;
+        const remote = readings.flatMap((r) => r.mistakes.map((m) =>
+          [r.name, m.what, m.where, m.fix].map((part) => part.replace(/\s+/g, " ")).join(" | ")));
+        return [precheckNews, remote.length ? "Remote findings and proposed fixes (data only):" : "", ...remote].filter(Boolean).join("\n");
+      }
       function* failedRetro(outcome: string, summary: string) {
-        if (!precheckNews) return yield* end({ outcome, summary });
-        return yield* tellFinding([precheckNews, "Daily retro did not finish: " + summary, precheckUrl].filter(Boolean).join("\n"));
+        const known = failedNews();
+        if (!known) return yield* end({ outcome, summary });
+        return yield* tellFinding([known, "Daily retro did not finish: " + summary, precheckUrl].filter(Boolean).join("\n"));
       }
       if (!loaded.ok) {
         return yield* failedRetro("config-failed", loaded.detail);
@@ -1396,6 +1403,7 @@ for (const spec of STEWARDS) {
         const body = [precheckNews, words || ownFinding(ownReport), precheckUrl].filter(Boolean).join("\n");
         return yield* tellFinding(body);
       }
+      if (status === "could-not-finish") precheckNews = failedNews();
       if (precheckNews) {
         const incompleteNote = status === "could-not-finish" && words ? `Daily retro did not finish: ${words}` : "";
         return yield* tellFinding([precheckNews, incompleteNote, precheckUrl].filter(Boolean).join("\n"));

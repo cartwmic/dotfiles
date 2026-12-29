@@ -55,6 +55,24 @@ def make_reg_row(rid, words, target, time_str="2030-05-01T09:10:00Z", rtype="ask
 
 
 class PureNarrowCoreTest(unittest.TestCase):
+    def test_transcript_identity_and_order(self):
+        tid = "standalone-cursor-123"
+        row = make_reg_row("P", "send it", "send", rtype="promise")
+        row["ref"] = "line 2 (file time)"
+        self.assertNotEqual(sn.row_key(row, tid), sn.row_key(row, "standalone-cursor-456"))
+        self.assertNotEqual(sn.row_key(row, tid), sn.row_key(dict(row, ref="line 3"), tid))
+        self.assertEqual(sn.source_line(tid, row["ref"]), 2)
+        self.assertEqual(sn.source_line(tid, f"correction {tid}-4 promise {tid}-2"), 2)
+        for bad in ("line 0", "line 2x", "correction other-4 promise other-2"):
+            self.assertIsNone(sn.source_line(tid, bad))
+        self.assertIsNone(sn.source_line("t-main", row["ref"]))
+        replies = [dict(line=n, time=row["time"], thread_id=tid, text="sent") for n in (1, 2, 3)]
+        self.assertEqual(sn.later_replies(replies, tid, row["time"], row["ref"]), replies[2:])
+        self.assertEqual(sn.later_replies(replies, tid, row["time"]), [])
+        self.assertNotEqual(sn.reply_digest(replies[:1]), sn.reply_digest(replies[1:2]))
+        self.assertFalse(sn.is_later({"time": row["time"]}, row["time"], 1))
+        self.assertFalse(sn.is_later(replies[-1], "unknown", 1))
+
     def test_finish_line_ignores_comments_and_board_file_never_emits_comments(self):
         text = (
             "Owner words here\n"
@@ -707,6 +725,15 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertNotIn(finding["id"], (STATE / "standing/open.tsv").read_text())
 
     def test_same_batch_uses_line_order_for_lookup_evidence_and_delivery(self):
+        self.check_batch()
+
+    def test_same_batch_multipart(self):
+        self.check_batch(multipart=True)
+
+    def test_same_batch_during_append(self):
+        self.check_batch(append=True)
+
+    def check_batch(self, multipart=False, append=False):
         self.add_msg("2030-05-01T09:01:00Z", "another conversation")
         home = self.t3 / "home"
         env = {"HOME": str(home), "STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
@@ -715,8 +742,9 @@ class RealCallerJourneyTest(unittest.TestCase):
         turns = ["Send exports", "Old exports", "I will send exports", "Exports sent", "Correction: exports failed"]
         with path.open("w") as stream:
             for i, text in enumerate(turns):
+                parts = text.split(" ", 1) if multipart else [text]
                 print(json.dumps({"role": "assistant" if i else "user",
-                                  "message": {"content": [{"type": "text", "text": text}]}}), file=stream)
+                                  "message": {"content": [{"type": "text", "text": part} for part in parts]}}), file=stream)
         stamp = datetime.datetime.fromisoformat("2030-05-01T09:10:00+00:00").timestamp()
         os.utime(path, (stamp, stamp))
 
@@ -729,10 +757,14 @@ class RealCallerJourneyTest(unittest.TestCase):
         out = Path(json.loads(run("inputs", "--now", end, "--run-id", "602", "--t3-home", str(self.t3)))["out"])
         source, = (out / "threads").glob("standalone-*.json")
         messages = json.loads(source.read_text())["messages"]
+        if append:
+            with path.open("a") as stream:
+                print(json.dumps({"role": "assistant", "message": {"content": "Outside window"}}), file=stream)
+            os.utime(path, (stamp + 3600, stamp + 3600))
         when = messages[2]["time"]
         self.assertEqual({m["time"] for m in messages}, {when})
         found = json.loads(run("earlier", "--out", str(out), str(source), "5", "will send", "--t3-home", str(self.t3)))
-        self.assertEqual(found["earlier"]["text"], turns[2])
+        self.assertEqual(" ".join(found["earlier"]["text"].split()), turns[2])
         row = make_reg_row("P", turns[2], "send exports", when, "promise", str(source))
         rows = [dict(row, id=rid, ref=ref) for rid, ref in (
             ("P", messages[2]["ref"]), ("U", "unknown"),
@@ -742,8 +774,8 @@ class RealCallerJourneyTest(unittest.TestCase):
         run("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3))
         for rid in ("P", "C"):
             replies = [json.loads(line) for line in run("replies", "--out", str(out), rid, "--all").splitlines()]
-            self.assertEqual([(a["line"], a["text"]) for a in replies], [(4, turns[3]), (5, turns[4])])
-            self.assertIn(turns[4], (out / ("narrow/requests/" + rid + ".md")).read_text())
+            self.assertEqual([(a["line"], " ".join(a["text"].split())) for a in replies], [(4, turns[3]), (5, turns[4])])
+            self.assertIn(turns[4], " ".join((out / ("narrow/requests/" + rid + ".md")).read_text().split()))
         self.assertEqual(run("replies", "--out", str(out), "U", "--all"), "")
         plan = json.loads((out / "narrow-plan.json").read_text())
         for line in (None, 2, 3, 4):

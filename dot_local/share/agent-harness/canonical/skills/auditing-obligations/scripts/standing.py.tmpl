@@ -219,7 +219,16 @@ PROJECT_REPLY = f"""json_extract(t.payload_json, '$.createdBy') = 'user'
                   AND {OWNER.format(a='prior')})"""
 
 
-def standalone_sessions(start, stats):
+def note_unread(positions, path, line, stats):
+    # Keep only the last refused line, not the path or its contents. A run
+    # that did not settle cannot suppress the next run's warning.
+    key = "unread-" + hashlib.sha256(str(path).encode()).hexdigest()
+    if line > positions.get(key, 0):
+        stats["unread_entries"] += 1
+        positions[key] = line
+
+
+def standalone_sessions(start, stats, positions):
     home = Path.home()
     patterns = {
         "claude": [".claude/projects/*/*.jsonl"],
@@ -249,7 +258,7 @@ def standalone_sessions(start, stats):
                             header = None
                     meta = header.get("payload") if kind == "codex" and isinstance(header, dict) else header
                     if not isinstance(meta, dict) or not isinstance(meta.get("id"), str):
-                        stats["unread_entries"] += 1
+                        note_unread(positions, path, 1, stats)
                         continue
                     origin = meta.get("source")
                     if isinstance(origin, dict) and "subagent" in origin:
@@ -271,7 +280,7 @@ def standalone_exchanges(db, window, stats, positions, wanted=None):
             "FROM orchestration_v2_projection_provider_threads WHERE json_valid(payload_json)"))
     sessions = {}
     stats.update(standalone=0, unread_entries=0, untimed_entries=0)
-    for kind, native, path in standalone_sessions(start, stats):
+    for kind, native, path in standalone_sessions(start, stats, positions):
         if native in linked:
             continue
         tid = "standalone-" + kind + "-" + hashlib.sha256(native.encode()).hexdigest()[:32]
@@ -288,7 +297,7 @@ def standalone_exchanges(db, window, stats, positions, wanted=None):
         personal = False
         for entry in readers.by_kind(kind).read(path):
             if entry.kind == "refused":
-                stats["unread_entries"] += 1
+                note_unread(positions, path, entry.line, stats)
             if entry.kind not in ("user", "agent"):
                 continue
             if entry.kind == "user":
@@ -307,6 +316,11 @@ def standalone_exchanges(db, window, stats, positions, wanted=None):
                 if start <= when < end:
                     last_line = entry.line
             if start <= when < end:
+                # One transcript row is one message even when the reader
+                # emits several text blocks separated by tool calls.
+                if messages and messages[-1]["line"] == entry.line:
+                    messages[-1]["text"] += "\n" + entry.text
+                    continue
                 messages.append({"line": entry.line, "message_id": f"{tid}-{entry.line}", "ref": f"line {entry.line}" + (" (file time)" if entry.time is None else ""),
                                  "time": fmt(when), "author": "cannot tell" if entry.kind == "user" else "answer to possible owner",
                                  "text": entry.text})
@@ -969,7 +983,7 @@ def load_waiting_cards(t3_home, end_iso):
     return cards
 
 
-def load_direct_answers(t3_home, threads, min_time, end_iso, term=None):
+def load_direct_answers(t3_home, threads, min_time, end_iso, term=None, out=None):
     valid_threads = sorted({t for t in threads if t and t != "-"})
     if not valid_threads:
         return []
@@ -994,7 +1008,8 @@ def load_direct_answers(t3_home, threads, min_time, end_iso, term=None):
         native = {tid for tid in valid_threads if tid.startswith("standalone-")}
         if native:
             bounds = {"start": since_iso or "1970-01-01T00:00:00Z", "end": end_iso}
-            exchanges = standalone_exchanges(db, bounds, {}, untimed_positions(read_ledger()[0]), wanted=native)
+            positions = read_json_dict(os.path.join(out, "untimed.json")) if out else untimed_positions(read_ledger()[0])
+            exchanges = standalone_exchanges(db, bounds, {}, positions, wanted=native)
             for (tid, _), messages in exchanges.items():
                 for m in messages:
                     if m["author"] == "answer to possible owner" and (term is None or term.casefold() in m["text"].casefold()):
@@ -1035,7 +1050,7 @@ def cmd_earlier(a, stats):
     if not correction:
         raise Refused("choose the message number of an answer to the owner")
     end = read_window(a.out)["end"] if native else correction["time"]
-    earlier = load_direct_answers(a.t3_home, [tid], None, end, a.term)
+    earlier = load_direct_answers(a.t3_home, [tid], None, end, a.term, out=a.out)
     if native:
         earlier = [m for m in earlier if standing_narrow.is_later(correction, m["time"], m["line"])]
     if a.before:
@@ -1091,7 +1106,7 @@ def earliest_request_time(reg, end_iso):
     return fmt(min(valid).replace(microsecond=0)) if valid else fmt(parse(end_iso) - datetime.timedelta(days=30))
 
 
-def plan_sources(t3_home, rows, thread_map, prev_cache, end):
+def plan_sources(t3_home, rows, thread_map, prev_cache, end, out=None):
     sources = [(thread_map.get(r["id"]), r) for r in rows]
     sources.extend((e.get("thread"), e.get("row") or {}) for k, e in prev_cache.items()
                    if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE")
@@ -1104,7 +1119,7 @@ def plan_sources(t3_home, rows, thread_map, prev_cache, end):
     native = [tid for tid in requests if tid.startswith("standalone-")]
     if native:
         entries = [r for tid in native for r in requests.pop(tid)]
-        answers.extend(load_direct_answers(t3_home, native, earliest_request_time(entries, end), end))
+        answers.extend(load_direct_answers(t3_home, native, earliest_request_time(entries, end), end, out=out))
     for tid, entries in requests.items():
         answers.extend(load_direct_answers(t3_home, [tid], earliest_request_time(entries, end), end))
     return answers, internal
@@ -1140,7 +1155,7 @@ def cmd_prepare(a, stats):
     open_cards = load_waiting_cards(a.t3_home, end)
     thread_map = resolve_row_threads(a.out, reg)
     prev_cache = read_json_dict(verdict_cache_path())
-    answers, internal = plan_sources(a.t3_home, reg, thread_map, prev_cache, end)
+    answers, internal = plan_sources(a.t3_home, reg, thread_map, prev_cache, end, out=a.out)
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
     plan = standing_narrow.build_narrow_plan(
         reg,
