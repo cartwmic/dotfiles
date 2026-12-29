@@ -314,6 +314,17 @@ class TaskCostCli(unittest.TestCase):
             t3_store.update(self.t3_home, "orchestration_v2_projection_threads", "thread_id", chat, title=title)
         self.assertEqual(self.rows("--since", "2026-01-01", "--until", "2026-01-02"), before)
 
+    def test_two_jobs_in_original_title_need_a_dated_handoff(self) -> None:
+        self.chat("split", "Work on AGENT-7/8")
+        self.message("split", "2026-01-01T11", "Item: AGENT-7")
+        self.turn("split", "2026-01-01T12", 5)
+        self.board_items[0]["comments"].append(
+            {"created_at": "2026-01-01T13:00:00Z", "text": "Given to: split"}
+        )
+        self.turn("split", "2026-01-01T14", 5)
+        rows = self.rows("--since", "2026-01-01", "--until", "2026-01-01")
+        self.assertEqual(sorted(r[1] for r in rows if r[5] == "split"), ["AGENT-485", "several tasks"])
+
     def test_absent_creation_record_does_not_use_a_later_title(self) -> None:
         t3_store.update(self.t3_home, "orchestration_events", "stream_id", "lead", event_type="thread.updated")
         rows = self.rows("--since", "2026-01-01")

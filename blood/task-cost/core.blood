@@ -347,6 +347,9 @@ pub fn place(thread: str, start: str, book: Book) -> Placed {
         if several {
             bucket = "several tasks"
             how = "one message for several"
+        } else if !board && titles.len() > 1u64 {
+            bucket = "several tasks"
+            how = "multiple tasks in original title"
         } else if !board && titles.len() == 1u64 {
             bucket = titles[0u64].clone()
             how = "title"
