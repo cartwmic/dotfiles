@@ -17,24 +17,38 @@ def recording(base):
 
     def case_name(test):
         module = type(test).__module__
-        fixture = re.fullmatch(r"(?:setUp|tearDown)(Class|Module) [(](.+)[)]", test.id())
+        name = test if isinstance(test, str) else test.id()
+        fixture = re.fullmatch(r"(?:setUp|tearDown)(Class|Module) [(](.+)[)]", name)
         if fixture:
             module = fixture[2].rpartition(".")[0] if fixture[1] == "Class" else fixture[2]
         source = getattr(sys.modules.get(module), "__file__", None)
         if not source:
-            return test.id()
+            return name
         suite = os.path.relpath(os.path.dirname(os.path.realpath(source)), root)
-        return test.id() if suite == "." or suite.startswith("../") else f"{suite} / {test.id()}"
+        return name if suite == "." or suite.startswith("../") else f"{suite} / {name}"
 
     class Suite(unittest.TestSuite):
+        def _handleModuleFixture(self, test, result):
+            module = type(test).__module__
+            if self._get_previous_module(result) == module:
+                return
+            name = f"setUpModule ({module})"
+            result.record(name, "running setUpModule")
+            try:
+                return super()._handleModuleFixture(test, result)
+            finally:
+                result.record(name, None)
+
         def _handleClassSetUp(self, test, result):
-            if result._previousTestClass is type(test):
-                return super()._handleClassSetUp(test, result)
-            result.record(test, "running setUpClass")
+            cls = type(test)
+            if result._previousTestClass is cls:
+                return
+            name = f"setUpClass ({unittest.util.strclass(cls)})"
+            result.record(name, "running setUpClass")
             try:
                 return super()._handleClassSetUp(test, result)
             finally:
-                result.record(test, None)
+                result.record(name, None)
 
     unittest.TestLoader.suiteClass = Suite
 

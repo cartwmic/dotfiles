@@ -1946,13 +1946,15 @@ def nightly_command(argv, cwd, env, as_user, emit):
                 except (ValueError, TypeError):
                     continue
 
-        expired = False
+        stop = os.path.join(env["KGATE_OUT"], "nightly-stop") if env.get("KGATE_OUT") else None
+        yielded = expired = False
         deadline = int(env["CI_NIGHTLY_DEADLINE"]) - 15
         with subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, **as_user) as proc:
             while proc.poll() is None:
                 remaining = deadline - time.time()
-                if remaining <= 0:
-                    expired = True
+                yielded = stop is not None and os.path.exists(stop)
+                if remaining <= 0 or yielded:
+                    expired = not yielded
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
                     break
@@ -1961,9 +1963,13 @@ def nightly_command(argv, cwd, env, as_user, emit):
                 except subprocess.TimeoutExpired:
                     drain()
         drain()
+        if yielded:
+            return 1 if failed else 75
         cases = {name: step for (_, name), step in active.items() if name not in failed}
         if any(name.startswith(("Node ", "Bun ")) for name in cases):
             cases.pop("node-and-bun-tests", None)
+        if any(name.startswith("Terminal ") for name in cases):
+            cases.pop("pi-terminal", None)
         for name, step in cases.items():
             report(name, step)
         if expired:
@@ -5660,7 +5666,7 @@ def idle_result(code, log):
 
 
 def idle_run(node, sensor, deadline, log):
-    """Run a disposable check. Only its own client receives TERM, so normal pod cleanup still runs."""
+    """Ask the worker to drain its journal before closing the stream."""
     cluster = Cluster(HOSTS, KEY)
     child = None
     try:
@@ -5688,8 +5694,18 @@ def idle_run(node, sensor, deadline, log):
         print("idle check unavailable:", type(exc).__name__, file=sys.stderr)
     finally:
         if child and child.poll() is None:
-            child.terminate()
-            child.wait()
+            try:
+                pod = next((e["id"] for e in active_entries(state_dir()) if e["pid"] == child.pid), None)
+                if pod and time.time() < deadline:
+                    request = cluster.run(["exec", pod, "--", "touch", "/out/nightly-stop"], timeout=5)
+                    if request.returncode == 0:
+                        child.wait(timeout=min(END_GRACE_S, max(0, deadline - time.time())))
+            except (OSError, subprocess.SubprocessError, Unavailable) as exc:
+                print("idle stop unavailable:", type(exc).__name__, file=sys.stderr)
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    child.wait()
         cluster.close()
     return idle_interruption_result(log)
 

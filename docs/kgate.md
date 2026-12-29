@@ -721,7 +721,11 @@ whether this repeat hangs.
 
 The runner skips a slot during the desktop backup, active cluster backups,
 the weekly failover check or another running or waiting test. It checks again during the run and stops its own worker if a
-regular job arrives. The worker uses Linux idle scheduling and keeps its
+regular job arrives. Before disconnecting, the desktop asks the worker to
+stop the tests and send any remaining failures. Interrupted tests do not
+count as hangs when the worker yields. A lost connection can prevent the
+last failures from reaching the desktop.
+The worker uses Linux idle scheduling and keeps its
 working files in memory. The fan controller must be in manual mode with a
 fresh reading and a target between 1 and 40 percent. This is the controller's
 command, not a measurement of fan speed. The check never changes the fans.
@@ -731,6 +735,8 @@ Read `journalctl --user -u nightly-full-check.service` for starts and skips.
 Private logs in `~/.local/state/nightly-full-check/` are kept for about two
 weeks. Python workers include the suite directory in the test name. The board
 uses the full recorded name for each entry. Later occurrences add comments.
+A stalled module or class setup uses the same name as a failure in that
+setup. A stalled tool installation names the tool.
 If no test name reached the log, the entry identifies the suite or the Linux
 check. Python, Node and Bun workers record individual tests as they run. At
 the deadline the worker stops the group and reads those records, including

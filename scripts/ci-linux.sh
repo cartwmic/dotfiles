@@ -149,7 +149,19 @@ ci_linux_pwsh_version_ok() {
 
 # The Windows-bridge tests (tests/agent-desktop) run PowerShell 7.7 or newer: they compile and load a .NET client, which the 7.4.6 in the kgate image failed to load in a pod. A pwsh that is
 # already on PATH and is 7.7.0 or newer is used as it is (GitHub's runner); otherwise the pinned 7.7.0 goes into a folder this script removes when it ends.
+nightly_stage() {
+  [ -n "${CI_NIGHTLY_EVENTS:-}" ] || return 0
+  if [ -n "${nightly_active:-}" ]; then
+    printf '[0,"%s",null]\n' "$nightly_active" >> "$CI_NIGHTLY_EVENTS"
+  fi
+  nightly_active=${1:-}
+  if [ -n "$nightly_active" ]; then
+    printf '[0,"%s","running %s"]\n' "$nightly_active" "$nightly_active" >> "$CI_NIGHTLY_EVENTS"
+  fi
+}
+
 ci_linux_ensure_pwsh() {
+  nightly_stage "prepare PowerShell"
   _ci_pwsh_start=$(date +%s)
   if ! _ci_pwsh_out=$(pwsh --version 2>/dev/null); then
     _ci_pwsh_have=
@@ -158,6 +170,7 @@ ci_linux_ensure_pwsh() {
   fi
   if ! ci_linux_pwsh_version_ok "$_ci_pwsh_have"; then
     pwsh_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-pwsh.XXXXXX")
+    nightly_stage "install PowerShell"
     if ! scripts/ci-install-tool.sh pwsh "$pwsh_dir"; then
       echo "[ci-linux] ERROR: failed to install pwsh" >&2
       exit 1
@@ -185,8 +198,10 @@ ci_linux_ensure_pwsh() {
 
 # 47 tests in MISE_SUITES (scripts/ci-par.py) run the real mise and skip without it, so a run without it must stop here, not pass with them skipped.
 ci_linux_ensure_mise() {
+  nightly_stage "prepare mise"
   if ! command -v mise >/dev/null 2>&1; then
     mise_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-mise.XXXXXX")
+    nightly_stage "install mise"
     scripts/ci-install-tool.sh mise "$mise_dir" || { echo "[ci-linux] ERROR: failed to install mise" >&2; exit 1; }
     PATH="$mise_dir:$PATH"
     export PATH
@@ -223,6 +238,7 @@ ci_linux_finish_tools() {
   if ! ci_linux_needs_chromium "$_ci_pool"; then
     return 0
   fi
+  nightly_stage "warm Chromium"
   _ci_warm_wait_start=$(date +%s)
   if [ -n "${warm_pid:-}" ]; then
     if ! wait "$warm_pid"; then
@@ -269,6 +285,7 @@ ci_owned_source_dir=
 warm_pid=
 warm_started=
 ci_linux_register_traps
+nightly_stage "prepare Linux tools"
 
 # Leg 7 runs every suite that calls a system package (PACKAGE_LEG in scripts/ci-par.py). A missing one stops it here, so none of those tests skips.
 case "$ci_pool_shard" in
@@ -319,12 +336,14 @@ case "$ci_pool_shard" in ""|7/*) ci_linux_ensure_mise ;; esac   # the leg of MIS
 
 # Pull requests run the base branch's checker in pr-checks.
 if [ "$is_secondary_pool" -eq 0 ] && [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then
+  nightly_stage "run preflight"
   python3 -IB dot_local/share/agent-harness/workflow_clients/tier0-preflight.py --base "${TIER0_PUSH_BASE:-}"
 fi
 
 # bun is kept in the same cache folder as the Pi SDK, in a folder named for its pinned version and the machine, and reused: a run with the cache skips the 99 MB
 # download, the checksum and the unzip (about 2 CPU seconds). bun_cache is empty when there is no cache folder or bun is already on PATH.
 if [ "$is_secondary_pool" -eq 0 ]; then
+  nightly_stage "prepare Node and Bun"
   bun_cache=
   if ! command -v bun >/dev/null 2>&1; then
     bun_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-bun.XXXXXX")   # filled by node_tests below, in the background
@@ -503,12 +522,14 @@ if [ "$is_secondary_pool" -eq 0 ]; then
 fi
 ci_linux_finish_tools "$ci_pool_shard"
 if [ "$is_secondary_pool" -eq 0 ] && [ -z "${KGATE_SCRIPT:-}" ]; then
+  nightly_stage "render kgate"
   wait "$kgate_render_pid"
   KGATE_SCRIPT=$(cat "$kgate_render")
   rm -f "$kgate_render"
   export KGATE_SCRIPT
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
 fi
+nightly_stage
 . scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
 echo "[ci-linux] per-suite logs: $logs"
@@ -714,6 +735,7 @@ cat "$node_log"
 rm -f "$node_log"
 # The terminal must display typed input within 35 seconds. Competing with the
 # split Python suites exhausted that deadline on a two-core runner.
+nightly_stage pi-terminal
 pi_started=$(date +%s)
 if [ -d "$node_compile_cache" ]; then NODE_COMPILE_CACHE=$node_compile_cache; export NODE_COMPILE_CACHE; fi
 node ${nightly_import:+"$nightly_import"} --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/pi-trim/runtime.test.mjs &
@@ -721,7 +743,9 @@ pi_pid=$!
 ci_wait pi-terminal "$pi_pid" "$pi_started"
 # The pass-text check: no code outside vouch compares the pass text (the sign-off answer is verify --json's sign_off). Under ci_wait, so a failure prints the FAIL line the gate reads.
 vps_started=$(date +%s)
+nightly_stage vouch-pass-string
 sh scripts/check-vouch-pass-string.sh &
 ci_wait vouch-pass-string $! "$vps_started"
+nightly_stage
 cat "$logs/kgate.log"
 exit "$status"
