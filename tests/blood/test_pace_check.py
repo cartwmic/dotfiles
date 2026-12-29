@@ -207,20 +207,26 @@ class PaceCheckCli(unittest.TestCase):
         }
         if extra_env:
             env.update(extra_env)
-        return subprocess.run([str(self._binary), *args], input=stdin, capture_output=True, text=True, timeout=30, env=env)
+        return subprocess.run([str(self._binary), *args], input=stdin, capture_output=True, text=True, timeout=15 if args[0] == "hook" else 30, env=env)
 
     def test_stop_during_history_read_keeps_the_message(self) -> None:
+        self._add_thread("racing", "codex", "gpt-6.3-astra", "Racing")
+        self.stop_during_read("racing", "keep me", {})
+        queue = json.loads((self.state_dir / "queue.json").read_text())
+        self.assertEqual(queue["held"][0]["messages"][0]["prompt"], "keep me")
+
+    def stop_during_read(self, thread, prompt, state):
         import errno
         import fcntl
         import time
         from concurrent.futures import ThreadPoolExecutor
 
-        self._add_thread("racing", "codex", "gpt-6.3-astra", "Racing")
         history = self.allow_dir / "history.jsonl"
+        history.unlink(missing_ok=True)
         os.mkfifo(history)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            hook = pool.submit(self.run_cli, "hook", "codex", stdin=json.dumps({"prompt": "keep me"}),
-                               extra_env={"T3CODE_THREAD_ID": "racing"})
+            hook = pool.submit(self.run_cli, "hook", "codex", stdin=json.dumps({"prompt": prompt}),
+                               extra_env={"T3CODE_THREAD_ID": thread})
             while not hook.done():
                 try:
                     writer = os.open(history, os.O_WRONLY | os.O_NONBLOCK)
@@ -234,9 +240,9 @@ class PaceCheckCli(unittest.TestCase):
             queue = self.state_dir / "queue.json"
             with os.fdopen(writer, "w"), (self.state_dir / "queue.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                queue.write_text(json.dumps({"stopped_plans": [{"plan": "codex", "stopped_at": "2026-12-28T06:00:00Z"}]}))
+                queue.write_text(json.dumps(dict(state, stopped_plans=[{"plan": "codex", "stopped_at": "2026-12-28T06:00:00Z"}])))
             self.assertEqual(json.loads(hook.result().stdout)["decision"], "block")
-            self.assertEqual(json.loads(queue.read_text())["held"][0]["messages"][0]["prompt"], "keep me")
+        history.unlink()
 
     def test_concurrent_starts(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
@@ -410,6 +416,16 @@ class PaceCheckCli(unittest.TestCase):
         body_low = low_send["body"]
         self.assertIn("held since 2026-12-28T06:00:00Z", body_low)
         self.assertLess(body_low.index("step A"), body_low.index("step B"))
+
+        queue = self.state_dir / "queue.json"
+        pending = json.loads(queue.read_text())
+        self.stop_during_read("t-low", body_low, pending)
+        self.assertEqual(json.loads(queue.read_text())["held"], pending["held"])
+        blocked = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": body_low}),
+                               extra_env={"T3CODE_THREAD_ID": "t-low"})
+        self.assertEqual(json.loads(blocked.stdout)["decision"], "block")
+        self.assertEqual(json.loads(queue.read_text())["held"], pending["held"])
+        queue.write_text(json.dumps(pending))
 
         # Exact released message passes and consumes its nonce token.
         h_rel = self.run_cli("hook", "codex", now="2026-12-28T08:40:05Z", stdin=json.dumps({"prompt": body_low}), extra_env={"T3CODE_THREAD_ID": "t-low"})

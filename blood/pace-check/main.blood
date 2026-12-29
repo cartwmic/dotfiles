@@ -4,6 +4,10 @@ priv const CMD_TIMEOUT_NS: u64 = 30_000_000_000
 priv const WORKFLOWS_TAIL_BYTES: u64 = 2_097_152
 priv const LOCK_TIMEOUT_MS: i64 = 5_000
 
+test "queue lock wait stays at five seconds" {
+    assert LOCK_TIMEOUT_MS == 5_000
+}
+
 @derive(std.Json)
 priv struct WorkflowsAllowanceItem {
     pub key: str = ""
@@ -1086,6 +1090,10 @@ priv fn release_one_chat(
     (ok, send_err)
 }
 
+priv fn is_pending_resume(chat: HeldChat, prompt: str) -> bool {
+    !chat.pending_nonce.is_empty() && strip_t3_wrapper(prompt).starts_with(release_marker(chat.pending_nonce))
+}
+
 priv fn save_held_message(paths: Paths, mut queue: HoldQueue, thread_id: str, harness: str, plan: str, utc: str, now_ms: i64, prompt: str, latest_msg: LatestMessage, coord_id: str, ag_step_id: str) -> Option<str> needs { std.sys.Fs } {
     let base_clean = strip_t3_wrapper(prompt)
     let base_key = base_clean.trim()
@@ -1095,19 +1103,15 @@ priv fn save_held_message(paths: Paths, mut queue: HoldQueue, thread_id: str, ha
     let clean = if att_note.is_empty() { base_clean.clone() } else if base_key.is_empty() { att_note } else { "$base_clean\n\n$att_note" }
     let sender = sender_label(latest_msg.sender_thread, latest_msg.created_by, coord_id)
     let source_id = if !ag_step_id.is_empty() { ag_step_id.clone() } else if msg_matches_sql { "msg:${latest_msg.message_id}" } else { "" }
-    let already_saved = if source_id.is_empty() {
-        false
-    } else {
-        for h in queue.held {
-            if h.thread == thread_id {
-                let dup = for m in h.messages {
-                    if m.source_id == source_id { break true }
-                } else { false }
-                if dup { break true }
+    for h in queue.held {
+        if h.thread != thread_id { continue }
+        if is_pending_resume(h, prompt) { return .Some("pending release") }
+        if !source_id.is_empty() {
+            for m in h.messages {
+                if m.source_id == source_id { return .Some("duplicate") }
             }
-        } else { false }
+        }
     }
-    if already_saved { return .Some("duplicate") }
     let seq = queue.next_seq
     queue.next_seq += 1u64
     let msg = QueuedMessage { seq, ts: utc.clone(), sender, prompt: clean, source_id }
@@ -1324,10 +1328,10 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         let stop_msg = if save_ok {
             "$plan is stopped. Nothing was started. To resume with one job: pace-check release-next $plan"
         } else {
-            "$plan is stopped (queue save failed; message not saved)."
+            "$plan is stopped (queue save failed; message not saved). To resume with one job: pace-check release-next $plan"
         }
         append_log(paths, LogRow {
-            utc, action: "hook", outcome: "hold-stopped", harness: .Some(harness.clone()),
+            utc, action: "hook", outcome: if save_ok { "hold-stopped" } else { "hold-stopped-write-failed" }, harness: .Some(harness.clone()),
             thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: .None, rate_2h: .None, allowed_rate: .None,
             detail: .Some("plan stopped (raced)"), error: if save_ok { .None } else { .Some("failed to save held message") }, duration_ms: timer.elapsed_ms(),
         })
@@ -1341,7 +1345,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         return 0
     }
     if find_held(queue.held.view_of(), thread_id) is .Some(h_chat) {
-        if !h_chat.pending_nonce.is_empty() && prompt.contains(release_marker(h_chat.pending_nonce)) {
+        if is_pending_resume(h_chat, prompt) {
             let matched_nonce = h_chat.pending_nonce.clone()
             queue.held = prune_sent_messages(queue.held, thread_id, h_chat.pending_max_seq)
             let rel_out = if find_held(queue.held.view_of(), thread_id).is_some() {
