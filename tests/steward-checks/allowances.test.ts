@@ -380,6 +380,24 @@ describe("the pace against its good range", () => {
     assert.match(heard[0]!.text, /^Claude's weekly allowance is used too slowly: 0\.\d\d? points an hour over the last \d+(\.\d)? hours, may use 0\.\d\d?\. There is room for about 0\.\d\d points an hour more\. At this pace \d\d% is left over; it resets on /);
   });
 
+  it("clears slow use on the second separate point of recovery, without repeating the warning", () => {
+    const { changes, heard } = live("claudeAgent", { hours: 36, start: 0, resetHour: 168, rate: h => h < 8 ? 0.3 : 0.57 });
+    assert.deepEqual(changes.map(c => [Math.round(c.h * 60), c.to]), [[400, "too slow"], [650, "in"]]);
+    assert.deepEqual(heard.map(m => m.to), ["coordinator", "coordinator"]);
+    assert.match(heard[1]!.text, /back in its range/);
+  });
+
+  it("a single two-point burst does not clear a slow warning", () => {
+    const { changes } = live("claudeAgent", { hours: 14, start: 0, resetHour: 168, rate: h => h < 8 ? 0.3 : h === 8 ? 12 : 0 });
+    assert.deepEqual(changes.map(c => c.to), ["too slow"]);
+  });
+
+  it("warns again on fresh slow use after recovery", () => {
+    const { changes } = live("claudeAgent", { hours: 30, start: 0, resetHour: 168, rate: h => h < 8 ? 0.3 : h < 11 ? 0.57 : 0 });
+    assert.deepEqual(changes.map(c => c.to), ["too slow", "in", "too slow"]);
+    assert.ok(changes[2]!.h > 11);
+  });
+
   it("too slow clears when projected leftover drops below half the entry threshold, even just below the allowed pace", () => {
     // Slow early (0.25/h), then recovers to 0.68/h: always below mayUse (~0.70–0.91/h), so only the <5% leftover check clears it.
     const { heard } = live("claudeAgent", { hours: 160, start: 0, resetHour: 168, rate: (h) => (h < 40 ? 0.25 : 0.68) });

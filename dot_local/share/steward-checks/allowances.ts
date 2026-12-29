@@ -60,6 +60,7 @@ export interface Mark {
 export type Side = "in" | "too fast" | "too slow";
 /** What was last told about the pace of one allowance; its key is the allowance's with `:pace` behind it. */
 export interface PaceMark {
+  earlyClear?: boolean;
   side: Side;
   resetsAt: string;
   usedPercent: number;
@@ -190,13 +191,16 @@ const JUMP = { points: 5, hours: 0.6 };
 /** Not "too slow" while less than this would be left over at the reset. */
 const LEAST_LEFT_OVER = 10;
 
-export interface Range { side: Side; perHour: number | null; hours: number | null; mayUse: number }
+const RECOVERY_HOURS = 2;
+
+export interface Range { earlyClear?: boolean; side: Side; perHour: number | null; hours: number | null; mayUse: number }
 
 /**
  * On which side of its range the pace is. The readings are whole points, so a change of N points can be anything from N-1 to N+1: outside counts only when that whole span is outside.
  * A window is therefore as long as the allowed pace takes for some points. A heavy burst still shows at once, because its points add up within the window.
  */
-function rangeOf({ a, history, end, keep, was }: { a: Allowance; history: readonly HistoryLine[]; end: number; keep: number; was: Side }): Range {
+function rangeOf({ a, history, end, keep, told }: { a: Allowance; history: readonly HistoryLine[]; end: number; keep: number; told?: PaceMark }): Range {
+  const was = told?.side ?? "in";
   // A week starts at nothing used, seven days before its reset: so the first hours are not blind.
   if (a.kind === "weekly") history = [...history, { at: new Date(Date.parse(a.resetsAt!) - 7 * 24 * HOUR_MS).toISOString(), account: a.key, usedPercent: 0, resetsAt: a.resetsAt }];
   const pace = (hours: Pick<Parameters<typeof burnRate>[0], "lookBackHours" | "recentTargetHours" | "leastHistoryHours">) =>
@@ -220,7 +224,29 @@ function rangeOf({ a, history, end, keep, was }: { a: Allowance; history: readon
   const jump = pace({ lookBackHours: JUMP.hours, leastHistoryHours: 0.05 });
   if (jump && jump.points >= JUMP.points && tooFast(jump)) return as("too fast", jump);
   if (!short) return { side: was, perHour: null, hours: null, mayUse };
-  if (was !== "too fast" && tooSlow) return as("too slow", long);
+  if (was === "too slow" && window >= RECOVERY_HOURS && jump?.points === 1) {
+    const recent = pace({ lookBackHours: RECOVERY_HOURS + JUMP.hours, recentTargetHours: RECOVERY_HOURS, leastHistoryHours: RECOVERY_HOURS });
+    if (recent?.points === 2) {
+      // The interval between observed steps measures the new pace without the pause before it.
+      let first = a.at;
+      let second = a.at;
+      for (const h of history) {
+        if (h.account !== a.key || !sameReset(h.resetsAt, a.resetsAt)) continue;
+        const at = Date.parse(h.at);
+        if (!(at >= a.at - RECOVERY_HOURS * HOUR_MS && at < a.at)) continue;
+        if (h.usedPercent === a.usedPercent - 1) first = Math.min(first, at);
+        if (h.usedPercent === a.usedPercent) second = Math.min(second, at);
+      }
+      const hours = (second - first) / HOUR_MS;
+      if (hours > 0 && 1 / hours >= mayUse * SLOW.factor && 1 / hours <= mayUse * FAST.factor) {
+        return { ...as("in", { points: 1, hours }), earlyClear: true };
+      }
+    }
+  }
+  if (was !== "too fast" && tooSlow) {
+    if (told?.earlyClear && (short.points + 1) / short.hours >= mayUse * SLOW.factor) return as("in", short);
+    return as("too slow", long);
+  }
   // Back only at the allowed pace itself (or, for "too slow", once the long window's projected leftover drops below half the entry threshold), not at the edge of the range, where whole points would send it to and fro.
   const isBack = was === "too fast" ? short.perHour <= mayUse : was === "too slow" ? short.perHour >= mayUse || (long !== null && rest - long.perHour * hoursToEnd < LEAST_LEFT_OVER / 2) : true;
   return as(isBack ? "in" : was, short);
@@ -443,7 +469,7 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
     const told = saved && "side" in saved && a.resetsAt !== null && sameReset(a.resetsAt, saved.resetsAt) && a.usedPercent >= saved.usedPercent - RESET_FALL ? saved : undefined;
     const over = saved && "side" in saved && saved.side !== "in" && !told && a.resetsAt !== null ? saved : undefined; // it was outside when its period ended
     const paced = end !== null && end > a.at && rest > 0;
-    const range = paced ? rangeOf({ a, history, end, keep: held, was: told?.side ?? "in" }) : undefined;
+    const range = paced ? rangeOf({ a, history, end, keep: held, told }) : undefined;
     const belowTen = resetMs !== null && rest > 0 && rest < LOW_PERCENT && resetMs - now > 24 * HOUR_MS;
     // With no reset time there is no "until its reset", so there is nothing to say.
     const stage: WarningStage | undefined = a.resetsAt === null ? undefined : rest === 0 ? "used up" : belowTen ? "below-10" : undefined;
@@ -538,6 +564,8 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
     if (range.side !== was) {
       paceChanges.push({ name: j.log.name, from: was, to: range.side, minutes: Math.round((now - (range.side === "in" ? mark.since : a.at - range.hours! * HOUR_MS)) / 60_000) });
       targets = ["coordinator"];
+      if (range.earlyClear) mark.earlyClear = true;
+      else delete mark.earlyClear;
       mark.side = range.side;
       mark.since = now;
     } else if (pending?.length) {
@@ -546,7 +574,7 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
     }
     if (targets) paceNotices.push({ key: paceKey, name: j.log.name, mark, targets, text: paceText(j, mark) });
     if (targets) keptPace[paceKey] = { ...mark, pending: targets };
-    else if (mark.side !== "in") keptPace[paceKey] = mark;
+    else if (mark.side !== "in" || (mark.earlyClear && a.at - mark.since < SLOW.most * HOUR_MS)) keptPace[paceKey] = mark;
   }
   const notices = [...stageNotices, ...retryNotices, ...paceNotices];
 
