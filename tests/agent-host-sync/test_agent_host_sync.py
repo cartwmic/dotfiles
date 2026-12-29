@@ -261,14 +261,26 @@ class Mini(World):
         self.install()
         self.assertEqual(self.rules_there(), "two\n")
 
+    def test_busy_mini_keeps_the_workers_lock_and_retries_next_install(self):
+        lock = self.there / ".mini-worker-lock"
+        lock.mkdir(mode=0o700)
+        change = self.source({"dot_rules": "two\n"})
+        self.assertEqual(self.install()[-1]["outcome"], "busy")
+        self.assertFalse((self.there / "gate-asked").exists())
+        self.assertIn("busy", (self.w / "messages").read_text())
+        lock.rmdir()
+        self.assertEqual(self.install()[-1]["installed"], change)
+        self.assertFalse(lock.exists())
+
     def test_a_build_cannot_enter_while_the_mini_is_installing(self):
         (self.there / "at-gate").write_text('echo > "$WORLD/asked"\nread -r _ < "$WORLD/go"\n')
         self.assertEqual(self.apply().returncode, 0)
         self.wait_for("asked")
         try:
-            with (self.there / ".local/state/agent-ops/mini-work.lock").open("a") as lock:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock = self.there / ".mini-worker-lock"
+            with self.assertRaises(FileExistsError):
+                lock.mkdir(mode=0o700)
+            self.assertEqual(lock.stat().st_mode & 0o777, 0o700)
         finally:
             subprocess.run(["sh", "-c", 'echo > "$1"', "sh", str(self.w / "go")], check=True, timeout=60)
             self.wait_for("ended")
@@ -279,6 +291,7 @@ class Mini(World):
         self.source({"dot_rules": "two\n", "run_onchange_after_10_mark.sh": "#!/bin/sh\ntouch ran-again\n"})
         self.assertEqual(self.install()[-1]["outcome"], "held")
         self.assertEqual(self.rules_there(), "my edit\n")
+        self.assertFalse((self.there / ".mini-worker-lock").exists())
         self.assertIn(".rules", (self.w / "messages").read_text())
         self.assertFalse((self.there / "ran-again").exists())
 

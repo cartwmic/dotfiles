@@ -69,10 +69,11 @@ After a successful install, the same background job also asks the personal Mac m
 own gate and can take a newer tested commit. It receives no seat list, settings file or
 pinned checkout. Local edits stay in place and hold back setup scripts.
 
-The mini takes an exclusive `flock` on `~/.local/state/agent-ops/mini-work.lock` before
-the installer starts and holds it through completion. Mac builds and tests must hold that
-same lock for their whole run. A busy mini waits. An offline mini retries on the next
-successful install here. No timer is involved.
+The installer, builds and Mac tests each create `~/.mini-worker-lock` on the mini
+with `mkdir -m 700` and remove it only after their own foreground job ends. An existing
+directory blocks the install, even after a crash. Check the worker before clearing a
+stale lock. A busy or offline mini is reported and retries on the next successful
+install here. No timer is involved.
 
 Read the `mini` rows in `~/.local/state/agent-ops/agent-host-sync.jsonl` here for the
 requested and installed revisions or the reason for failure. Failures and held edits go
