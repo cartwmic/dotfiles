@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Read-only, model-free audit of main, with three commands.
+"""Read-only, model-free audit of main, with four commands.
 
 `collect` takes a raw snapshot of first-parent updates on main: GitHub GETs, git reads, gate reads and byte
 copies of the journal and waiver source. `check` judges that snapshot offline. It contacts nothing.
 `live-hash` compares the live files in the home folder with what chezmoi would write from origin/main. It
 fetches origin/main (unless --no-fetch) and reads files; it contacts nothing else and makes no model calls.
+`repo-settings` reads a GitHub repository's live settings through `gh` and compares them with expected.toml.
 Design: docs/main-audit.md.
 
 Exit: 0 clean and complete; 1 any discrepancy; 2 incomplete or unverified; 3 usage error, or a snapshot
@@ -1786,6 +1787,233 @@ def subprocess_rev():
     return out.decode().strip() if code == 0 else "unknown"
 
 
+# ---------------------------------------------------------------- repo-settings
+
+RS_MERGE_FIELDS = (
+    "allow_squash_merge", "allow_merge_commit", "allow_rebase_merge", "delete_branch_on_merge",
+    "squash_merge_commit_title", "squash_merge_commit_message",
+)
+RS_SCANNING_FIELDS = ("secret_scanning", "secret_scanning_push_protection", "dependabot_security_updates")
+RS_OTHER_FIELDS = (
+    "private_vulnerability_reporting", "vulnerability_alerts", "security_policy",
+    "main_required_checks", "main_allow_force_pushes", "main_allow_deletions", "labels", "forbidden_actions",
+)
+RS_ORDER = RS_MERGE_FIELDS + RS_SCANNING_FIELDS + RS_OTHER_FIELDS
+RS_POLICY_QUERY = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){isSecurityPolicyEnabled}}"
+
+
+class RepoSettingsUnreadable(Exception):
+    pass
+
+
+def _rs_gh(args):
+    try:
+        result = subprocess.run(["gh", *args], capture_output=True, text=True, env={**os.environ, "GH_CALLER": "main-audit-repo-settings"})
+    except OSError as error:
+        raise RepoSettingsUnreadable("gh could not start (%s)" % error.strerror)
+    if result.returncode:
+        raise RepoSettingsUnreadable((result.stderr or result.stdout).strip() or "gh exited %d" % result.returncode)
+    return result.stdout
+
+
+def _rs_gh_json(args):
+    try:
+        return json.loads(_rs_gh(args))
+    except ValueError:
+        raise RepoSettingsUnreadable("gh printed no JSON")
+
+
+def _rs_field(data, *path):
+    """data[path[0]][path[1]]...; RepoSettingsUnreadable when a step is missing: GitHub leaves out what the token may not see."""
+    for step in path:
+        if not isinstance(data, dict) or step not in data:
+            raise RepoSettingsUnreadable("GitHub's answer has no %s" % ".".join(path))
+        data = data[step]
+    return data
+
+
+def _rs_alerts_enabled(repo):
+    """Dependabot alerts: GitHub answers 204 when on and 404 when off; any other failure is a value that could not be read."""
+    try:
+        _rs_gh(["api", "repos/%s/vulnerability-alerts" % repo])
+        return True
+    except RepoSettingsUnreadable as error:
+        if "HTTP 404" in str(error):
+            return False
+        raise
+
+
+def _rs_workflow_uses(repo, forbidden):
+    try:
+        listing = _rs_gh_json(["api", "repos/%s/contents/.github/workflows" % repo])
+    except RepoSettingsUnreadable as error:
+        if "HTTP 404" in str(error):
+            return []
+        raise
+    found = []
+    for entry in listing:
+        if not entry["name"].endswith((".yml", ".yaml")):
+            continue
+        text = _rs_gh(["api", "-H", "Accept: application/vnd.github.raw", "repos/%s/contents/%s" % (repo, entry["path"])])
+        for action in forbidden:
+            if re.search(r"uses:\s*[\"']?%s(@|/|[\"'\s]|$)" % re.escape(action), text, re.M):
+                found.append("%s in %s" % (action, entry["path"]))
+    return sorted(found)
+
+
+def _rs_readers(repo, forbidden):
+    owner, name = repo.split("/")
+    memo = {}
+
+    def once(key, read):
+        if key not in memo:
+            try:
+                memo[key] = (read(), None)
+            except RepoSettingsUnreadable as error:
+                memo[key] = (None, error)
+        value, error = memo[key]
+        if error:
+            raise error
+        return value
+
+    settings = lambda: once("repo", lambda: _rs_gh_json(["api", "repos/" + repo]))
+    protection = lambda: once("protection", lambda: _rs_gh_json(["api", "repos/%s/branches/main/protection" % repo]))
+    reads = {key: (lambda key=key: _rs_field(settings(), key)) for key in RS_MERGE_FIELDS}
+    reads.update({key: (lambda key=key: _rs_field(settings(), "security_and_analysis", key, "status")) for key in RS_SCANNING_FIELDS})
+    reads["private_vulnerability_reporting"] = lambda: _rs_field(_rs_gh_json(["api", "repos/%s/private-vulnerability-reporting" % repo]), "enabled")
+    reads["vulnerability_alerts"] = lambda: _rs_alerts_enabled(repo)
+    reads["security_policy"] = lambda: _rs_field(
+        _rs_gh_json(["api", "graphql", "-f", "query=" + RS_POLICY_QUERY, "-F", "owner=" + owner, "-F", "name=" + name]),
+        "data", "repository", "isSecurityPolicyEnabled",
+    )
+    reads["main_required_checks"] = lambda: sorted(_rs_field(protection(), "required_status_checks", "contexts"))
+    reads["main_allow_force_pushes"] = lambda: _rs_field(protection(), "allow_force_pushes", "enabled")
+    reads["main_allow_deletions"] = lambda: _rs_field(protection(), "allow_deletions", "enabled")
+    reads["labels"] = lambda: sorted(label["name"] for label in _rs_gh_json(["label", "list", "--repo", repo, "--limit", "200", "--json", "name"]))
+    reads["forbidden_actions"] = lambda: _rs_workflow_uses(repo, forbidden)
+    return reads
+
+
+def _rs_show(value):
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def _rs_compare(repo, entry):
+    reads = _rs_readers(repo, entry.get("forbidden_actions", []))
+    lines = []
+    for key in (k for k in RS_ORDER if k in entry):
+        expected = sorted(entry[key]) if key in ("main_required_checks", "labels") else entry[key]
+        if key == "forbidden_actions":
+            expected_show, expected = "none of %s" % ", ".join(entry[key]), []
+        else:
+            expected_show = _rs_show(expected)
+        try:
+            read = reads[key]()
+        except RepoSettingsUnreadable as error:
+            lines.append(("unread", "could not read: %s: %s" % (key, error)))
+            continue
+        if read == expected:
+            lines.append(("ok", "ok: %s = %s" % (key, expected_show)))
+        else:
+            lines.append(("differs", "differs: %s: expected %s, read %s" % (key, expected_show, _rs_show(read))))
+    return lines
+
+
+def _rs_write_log(log_root, record):
+    path = os.path.join(log_root, "repo-settings.jsonl")
+    try:
+        os.makedirs(log_root, mode=0o700, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+    except OSError as error:
+        print("repo-settings: could not write %s: %s" % (path, error), file=sys.stderr)
+
+
+def repo_settings(a):
+    import tomllib
+    expected_path = os.path.abspath(os.path.expanduser(a.expected or os.path.join("~", ".local", "share", "repo-settings-check", "expected.toml")))
+    log_root = os.path.abspath(os.path.expanduser(
+        a.log_root or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "main-audit")
+    ))
+
+    def new_record(repo_name=None):
+        return {
+            "action": "repo-settings",
+            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "repo": repo_name, "differences": 0, "unreadable": 0, "detail": [], "error": None,
+        }
+
+    started = time.time()
+    if a.repo is not None and not re.fullmatch(r"[\w.-]+/[\w.-]+", a.repo):
+        err = "the repository is OWNER/REPO, not %r" % a.repo
+        rec = new_record(a.repo)
+        rec.update(error=err, exit=2, duration_ms=round((time.time() - started) * 1000))
+        _rs_write_log(log_root, rec)
+        print("repo-settings: %s\nusage: main-audit.py repo-settings [--expected FILE] [--log-root DIR] [OWNER/REPO]" % err, file=sys.stderr)
+        return 2
+    try:
+        with open(expected_path, "rb") as handle:
+            expected = tomllib.load(handle)
+    except (OSError, ValueError) as error:
+        err = "cannot read the expected file %s: %s" % (expected_path, error)
+        rec = new_record(a.repo)
+        rec.update(error=err, exit=2, duration_ms=round((time.time() - started) * 1000))
+        _rs_write_log(log_root, rec)
+        print("repo-settings: %s\nusage: main-audit.py repo-settings [--expected FILE] [--log-root DIR] [OWNER/REPO]" % err, file=sys.stderr)
+        return 2
+
+    if a.repo is not None:
+        if a.repo not in expected:
+            err = "%s has no table in %s" % (a.repo, expected_path)
+            rec = new_record(a.repo)
+            rec.update(error=err, exit=2, duration_ms=round((time.time() - started) * 1000))
+            _rs_write_log(log_root, rec)
+            print("repo-settings: %s\nusage: main-audit.py repo-settings [--expected FILE] [--log-root DIR] [OWNER/REPO]" % err, file=sys.stderr)
+            return 2
+        targets = [a.repo]
+    else:
+        targets = list(expected.keys())
+        if not targets:
+            err = "%s has no repository tables" % expected_path
+            rec = new_record(None)
+            rec.update(error=err, exit=2, duration_ms=round((time.time() - started) * 1000))
+            _rs_write_log(log_root, rec)
+            print("repo-settings: %s" % err, file=sys.stderr)
+            return 2
+
+    overall = 0
+    for target in targets:
+        t0 = time.time()
+        rec = new_record(target)
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", target):
+            err = "the repository is OWNER/REPO, not %r" % target
+            rec.update(error=err, exit=2, duration_ms=round((time.time() - t0) * 1000))
+            _rs_write_log(log_root, rec)
+            print("repo-settings: %s" % err, file=sys.stderr)
+            overall = 2
+            continue
+        unknown = sorted(set(expected[target]) - set(RS_ORDER))
+        if unknown:
+            err = "%s: unknown setting(s) %s" % (expected_path, ", ".join(unknown))
+            rec.update(error=err, exit=2, duration_ms=round((time.time() - t0) * 1000))
+            _rs_write_log(log_root, rec)
+            print("repo-settings: %s" % err, file=sys.stderr)
+            overall = 2
+            continue
+        lines = _rs_compare(target, expected[target])
+        if lines:
+            print("\n".join(text for _, text in lines))
+        rec["differences"] = sum(kind == "differs" for kind, _ in lines)
+        rec["unreadable"] = sum(kind == "unread" for kind, _ in lines)
+        rec["detail"] = [text for kind, text in lines if kind != "ok"]
+        code = 1 if rec["differences"] or rec["unreadable"] else 0
+        rec.update(exit=code, duration_ms=round((time.time() - t0) * 1000))
+        _rs_write_log(log_root, rec)
+        if code and overall == 0:
+            overall = code
+    return overall
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="main-audit.py", description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1805,6 +2033,10 @@ def main(argv=None):
     lh.add_argument("--config")
     lh.add_argument("--no-fetch", action="store_true")
     lh.add_argument("--log-root")
+    rs = sub.add_parser("repo-settings", help="compare live GitHub repository settings against expected.toml (read only)")
+    rs.add_argument("repo", nargs="?", metavar="OWNER/REPO")
+    rs.add_argument("--expected", help="the expected-values TOML file (default ~/.local/share/repo-settings-check/expected.toml)")
+    rs.add_argument("--log-root")
     try:
         a = p.parse_args(argv)
     except SystemExit as e:
@@ -1814,6 +2046,8 @@ def main(argv=None):
             return collect(a)
         if a.cmd == "live-hash":
             return live_hash(a)
+        if a.cmd == "repo-settings":
+            return repo_settings(a)
         return check(a)
     except Usage as e:
         print(f"usage: {e}", file=sys.stderr)

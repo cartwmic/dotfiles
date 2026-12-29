@@ -1,10 +1,11 @@
 # Main audit
 
-`scripts/main-audit.py` has three commands. `collect` and `check` check every first-parent update on
+`scripts/main-audit.py` has four commands. `collect` and `check` check every first-parent update on
 `main` against the merge gate's records. `live-hash` reports when the files on this host drift from
-`origin/main`, and a systemd user timer runs `live-hash` once a day (see [live-hash](#live-hash)). All three
-are read-only and make no model calls. They write only private local evidence (and `live-hash`
-fetches the remote-tracking ref). Nothing else runs this script.
+`origin/main`, and `repo-settings` compares live GitHub repository settings against `expected.toml`;
+a systemd user timer runs `live-hash` and `repo-settings` once a day (see [live-hash](#live-hash) and
+[repo-settings](#repo-settings)). All four are read-only and make no model calls. They write only
+private local evidence (and `live-hash` fetches the remote-tracking ref). Nothing else runs this script.
 
 ## Commands
 
@@ -12,6 +13,7 @@ fetches the remote-tracking ref). Nothing else runs this script.
 python3 scripts/main-audit.py collect --repo OWNER/NAME --base <sha> --tip <sha> --out <snapdir>
 python3 scripts/main-audit.py check --snapshot <snapdir> --producer-id <github-user-id> [--log-root <dir>]
 python3 scripts/main-audit.py live-hash [--ref origin/main] [--repo ~/.local/share/chezmoi] [--home ~] [--config FILE] [--no-fetch] [--log-root DIR]
+python3 scripts/main-audit.py repo-settings [--expected FILE] [--log-root DIR] [OWNER/REPO]
 ```
 
 - `collect` is the only part that reads the GitHub API. It takes a bare clone, GitHub GETs,
@@ -157,6 +159,17 @@ entry not in the expected table above.
 dump-entry and exit rules on fixed tables with no mocks. `tests/main-audit/test_live_hash_journey.py` runs
 the real command on a scratch git repo and a scratch home. It skips, and says so, where chezmoi is not
 installed.
+
+## repo-settings
+
+`python3 scripts/main-audit.py repo-settings [--expected FILE] [--log-root DIR] [OWNER/REPO]` reads a
+GitHub repository's live settings through `gh` and compares them with the expected values in
+`~/.local/share/repo-settings-check/expected.toml` (or `--expected`). When `OWNER/REPO` is omitted, it
+checks every repository table in the expected file. Each run appends one JSON line per repository to
+`<log-root>/repo-settings.jsonl` (default `${XDG_STATE_HOME:-~/.local/state}/main-audit/repo-settings.jsonl`).
+Exit 0: every value agrees. Exit 1: a value differs or could not be read. Exit 2: wrong usage, unreadable
+expected file, missing table, or unknown setting key. `main-audit.service` runs it daily after `live-hash`.
+Tests: `tests/main-audit/test_repo_settings.py`.
 
 ## Exit codes
 

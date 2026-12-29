@@ -16,7 +16,7 @@
               inspected.
   gh surface  The merge, pr-body and issue-body rules do not read gh arguments. Each asks `gh_surface.surface()` (gh_surface.py, one allow table) what a gh command does to a pull
               request or an issue, and acts on the verdict: ALLOW, PR_BODY, ISSUE_OPEN, MERGE_GATE or REFUSE. Anything the table does not list is refused, and the refusal names the table.
-              A command that writes a commit status is status_write_rule's, on the table's STATUS effect alone.
+              A command that writes a commit status is refused by merge_rule, on the table's STATUS effect alone.
   raw_merge   (personal)  Use land or land --override <card-id> where main requires land/reviewed. LAND_RAW_MERGE=1 forces it on, 0 restores the checks below.
   merge       (work and personal outside raw_merge)  `gh pr merge` unless BOTH gates, in their real form, are joined to it by `&&` earlier in the same and-list
               (any order; a check counts only when the command runs on its success: not after `!`, not on either side of `||`, not before a
@@ -1392,30 +1392,6 @@ def _merge_repo(gh, cmd, ctx):
     return _repo_of((ctx.origin_of or origin_of)(cmd.cwd or ctx.cwd))
 
 
-def raw_merge_rule(walk, ctx):
-    """Personal follows main protection unless explicitly forced on or off. Work always uses merge_rule."""
-    switch = (ctx.env or {}).get("LAND_RAW_MERGE")
-    if ctx.profile != "personal" or switch == "0":
-        return None
-    for cmd in walk.cmds:
-        gh, found = _gh_surface(cmd)
-        if not found or gs.MERGE not in found.effects:
-            continue
-        if found.verdict == gs.MERGE_GATE and (gs.flag_enabled(gh.argv, "help") or gs.flag_enabled(gh.argv, "disable-auto")):
-            continue
-        if switch != "1":
-            repo = _merge_repo(gh, cmd, ctx)
-            if not repo or not ctx.requires_land_review:
-                continue
-            required = ctx.requires_land_review(repo)
-            if required is None:
-                return _merge_timed_out()
-            if not required:
-                continue
-        return _merge_refusal("Raw merges are refused in agent sessions. Use land, which merges every change that is ready, or land --override <card-id>.", "raw merge outside land")
-    return None
-
-
 def _merge_timed_out():
     """GitHub did not say in time whether this repository takes merges only through `land`, so the merge is refused, not passed on unchecked."""
     refusal = _merge_refusal("refused in agent sessions: the merge check did not finish: GitHub did not say in %d seconds whether this repository allows only reviewed merges. The merge did not run. "
@@ -1425,9 +1401,28 @@ def _merge_timed_out():
 
 
 def merge_rule(walk, ctx):
-    """A merge by any route and a gh command the table cannot read, from gh_surface's verdict. `gh pr merge` passes only behind both gates (the MERGE_GATE verdict, checked below).
-    A REST or graphql merge (REFUSE with MERGE) and every command the table does not list (an unknown flag or verb, a flag before the subcommand, a query from a file) are
-    refused here with the table's reason. A status write is status_write_rule's."""
+    """A merge by any route, a commit status write, and a gh command the table cannot read, from gh_surface's verdict.
+    On personal, raw merges on protected targets are refused first (LAND_RAW_MERGE=1 forces on, 0 restores the gate checks).
+    `gh pr merge` passes only behind both gates (the MERGE_GATE verdict, checked below). A REST or graphql merge (REFUSE with MERGE)
+    and every command the table does not list are refused here with the table's reason. A commit-status write (STATUS effect) is also refused here."""
+    switch = (ctx.env or {}).get("LAND_RAW_MERGE")
+    if ctx.profile == "personal" and switch != "0":
+        for cmd in walk.cmds:
+            gh, found = _gh_surface(cmd)
+            if not found or gs.MERGE not in found.effects:
+                continue
+            if found.verdict == gs.MERGE_GATE and (gs.flag_enabled(gh.argv, "help") or gs.flag_enabled(gh.argv, "disable-auto")):
+                continue
+            if switch != "1":
+                repo = _merge_repo(gh, cmd, ctx)
+                if not repo or not ctx.requires_land_review:
+                    continue
+                required = ctx.requires_land_review(repo)
+                if required is None:
+                    return _merge_timed_out()
+                if not required:
+                    continue
+            return _merge_refusal("Raw merges are refused in agent sessions. Use land, which merges every change that is ready, or land --override <card-id>.", "raw merge outside land")
     if ctx.profile not in GATE_PROFILES:
         return None
     for cmd in walk.cmds:
@@ -1455,6 +1450,12 @@ def merge_rule(walk, ctx):
             return _merge_refusal(MERGE_OTHER_GATE % (" and ".join(sorted(gated_prs, key=int)), merged) + _merge_bare(ctx), "the gate names another pull request")
         if repo and COORDINATOR.search(repo) and not _coordinator_off(ctx):  # {{ if eq .profile "personal" }}no personal machine has a coordinator merge script{{ else }}the personal desktop has no coordinator merge script (the pod still runs the coordinator){{ end }}
             return _merge_refusal(MERGE_COORDINATOR.replace(MERGE_PR, _merge_pr(ctx)), "coordinator merge goes through its merge script")
+    for cmd in walk.cmds:
+        _, found = _gh_surface(cmd)
+        if found is not None and gs.STATUS in found.effects:
+            message = Matched(found.reason, found.route)
+            message.log = {"reason": "a commit status written by an agent"}
+            return message
     return None
 
 
@@ -1495,7 +1496,7 @@ def _body_file_problem(body_file, verb, number, mktemps):
 def pr_body_rule(walk, ctx):
     """Text of a pull request or an issue, from gh_surface's verdict. PR_BODY (`gh pr create`, `gh pr edit` with a title, body, body file or attachment) passes only through the
     checked-body form below. Every other REFUSE the table gives (a REST or graphql write of a title or body, `gh issue edit` text, `gh pr revert`, `gh issue delete`) is refused with
-    the table's own reason. merge_rule has already taken the merges and the commands the table cannot read; a status write is status_write_rule's."""
+    the table's own reason. merge_rule has already taken the merges, status writes, and commands the table cannot read."""
     if ctx.profile not in GATE_PROFILES:
         return None
     for cmd in walk.cmds:
@@ -1530,6 +1531,16 @@ def pr_body_rule(walk, ctx):
         if problems:
             message = " ".join(problems)
             return _title_refusal(verb, title, message) if title_unchecked else message
+{{- if ne .profile "personal" }}
+    if not _issue_open_armed(ctx):
+        return None
+{{- end }}
+    for cmd in walk.cmds:
+        _, found = _gh_surface(cmd)
+        if found is not None and found.verdict == gs.ISSUE_OPEN and gs.STATUS not in found.effects:
+            message = Matched(ISSUE_BODY, found.route)
+            message.log = {"reason": "issue created without issue-open", "effects": " ".join(sorted(found.effects))}
+            return message
     return None
 
 
@@ -1553,38 +1564,6 @@ def _issue_open_armed(ctx):
     repo = ctx.coordinator_repo or os.path.join(home, LIVE_CHECKOUT)
     return os.path.isfile(os.path.join(repo, ISSUE_OPEN_CLI))
 {{- end }}
-
-
-def issue_body_rule(walk, ctx):
-{{- if eq .profile "personal" }}
-    """ISSUE_OPEN, from gh_surface's verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`, which
-    checks the title and the body for private details."""
-{{- else }}
-    """ISSUE_OPEN, from gh_surface's verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`. It waits until
-    the coordinator checkout holds the claims command; the refusals of the table (an issue's text, `gh issue delete`) do not wait, since they name no tool to install."""
-{{- end }}
-    if ctx.profile not in GATE_PROFILES{{ if ne .profile "personal" }} or not _issue_open_armed(ctx){{ end }}:
-        return None
-    for cmd in walk.cmds:
-        _, found = _gh_surface(cmd)
-        if found is not None and found.verdict == gs.ISSUE_OPEN and gs.STATUS not in found.effects:
-            message = Matched(ISSUE_BODY, found.route)
-            message.log = {"reason": "issue created without issue-open", "effects": " ".join(sorted(found.effects))}
-            return message
-    return None
-
-
-def status_write_rule(walk, ctx):
-    """A `gh api` call that writes a commit status. gh_surface reads the command; this rule acts on its STATUS effect alone, never on another verdict of the table."""
-    if ctx.profile not in GATE_PROFILES:
-        return None
-    for cmd in walk.cmds:
-        _, found = _gh_surface(cmd)
-        if found is not None and gs.STATUS in found.effects:
-            message = Matched(found.reason, found.route)
-            message.log = {"reason": "a commit status written by an agent"}
-            return message
-    return None
 
 
 def _title_refusal(verb, title, message=None):
@@ -1783,20 +1762,6 @@ def _docker_spelling(words):
     return None, (unknown[0] if unknown else None)
 
 
-def docker_rule(walk, ctx):
-    if ctx.profile != "personal" or not (ctx.platform or sys.platform).startswith("linux"):
-        return None
-    for cmd in walk.cmds:
-        spelling, unknown = _docker_spelling(cmd.words)
-        if spelling:
-            return DOCKER % spelling
-        if unknown:  # the subcommand is not seen past a flag the table does not list
-            refused = Matched(UNKNOWN_FLAG % ("docker", unknown, _base(cmd.words[0])), "docker")
-            refused.log = {"reason": "flag not in FLAG_ROWS", "flag": unknown}
-            return refused
-    return None
-
-
 JS_RUNNERS = {"npm", "pnpm", "yarn", "bun"}
 HEAVY_SCRIPT = re.compile(r"(?:^|[:_-])(?:tests?|vitest|journeys?|stress)(?:$|[:_-])")  # a package script that runs tests, journeys or stress
 LIGHT_SCRIPT = re.compile(r"^(?:typecheck|lint)(?:$|[:_-])")  # typecheck:test and lint:test check files; they are not test runs
@@ -1959,8 +1924,18 @@ class Matched(str):
 
 def heavy_rule(walk, ctx):
     in_pod = bool(ctx.container)
-    if not in_pod and (ctx.profile != "personal" or not (ctx.platform or sys.platform).startswith("linux")):
+    personal_linux = ctx.profile == "personal" and (ctx.platform or sys.platform).startswith("linux")
+    if not in_pod and not personal_linux:
         return None
+    if personal_linux:
+        for cmd in walk.cmds:
+            spelling, unknown = _docker_spelling(cmd.words)
+            if spelling:
+                return DOCKER % spelling
+            if unknown:  # the subcommand is not seen past a flag the table does not list
+                refused = Matched(UNKNOWN_FLAG % ("docker", unknown, _base(cmd.words[0])), "docker")
+                refused.log = {"reason": "flag not in FLAG_ROWS", "flag": unknown}
+                return refused
     for cmd in walk.cmds:
         if _plain_help_or_version(walk, cmd):
             continue
@@ -2665,7 +2640,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, {{ if ne .profile "personal" }}public_comment_rule, {{ end }}docker_rule, heavy_rule, stash_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule{{ if ne .profile "personal" }}, door_rule{{ end }})
+RULES = (heredoc_rule, kube_rule, rollout_rule, merge_rule, pr_body_rule, {{ if ne .profile "personal" }}public_comment_rule, {{ end }}heavy_rule, stash_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule{{ if ne .profile "personal" }}, door_rule{{ end }})
 
 
 def refusal(text, ctx):

@@ -87,11 +87,9 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/cost-reports-retired/` | The retired `session-cost` command, timer and Monday token audit: a real apply takes their files off the desktop and the agent host and leaves the collected data, and a script stops the timer before its units go. |
 | `tests/council/` | The council skill’s front matter and work-profile content guard. |
 | `tests/cursor/` | Cursor as a harness: `apply_harness_config.sh cursor` (MCP file, except `cursor-exclude.txt`, and skills, on both profiles), parity with the canonical files, the Shell guard, the artifact adapter hooks, the agent-check relay and `cursor-mcp-login`. |
-| `tests/decisions-scan/` | Black-box test for dot_local/bin/executable_decisions-scan with a scripted judge (DECISIONS_SCAN_JUDGE), so no model runs. |
 | `tests/deriving-readable-docs/` | The deriving-readable-docs skill's scripts (`assemble.py`, `slice.py`, `lint_main.py`, `check_citations.py`, `score.py`, `surfaces.py` and the rest), its SKILL.md and the logs they leave. |
 | `tests/design-principles/` | Nothing outside design-principles.md may hard-code how many principles there are. |
 | `tests/designing-the-smallest-version/` | design_matrix.py checks, classifies and renders an Axiomatic Design matrix, run through its real CLI. |
-| `tests/disposition-check/` | Black-box test for dot_local/share/agent-harness/bin/executable_disposition-check. |
 | `tests/distilling-requirements/` | The distilling-requirements skill's scripts (`check_truth.py`, `check_shape.py`, `surface_coverage.py`, `history_signals.py`), its output-shape rules, the owner rows and the run log. |
 | `tests/dotfiles-apply/` | `dotfiles-apply`: puts dotfiles on a machine only from a commit the CI gate has approved. |
 | `tests/dotfiles-update/` | `dotfiles-update`: updates a machine from the source with no TTY and a stated policy for local edits. |
@@ -160,7 +158,6 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/recap-proof/` | Drive proof.py's public scenario against a scripted external chezmoi. |
 | `tests/refusal-log/` | Black-box test for dot_local/bin/executable_agent-refuse, the one way a dotfiles shell command refuses. |
 | `tests/release-skills/` | Black-box tests for dot_local/user_scripts/executable_import_release_skills.py. |
-| `tests/repo-settings-check/` | repo-settings-check, run as a person runs it, against a scripted `gh` that answers like GitHub does for a repository whose settings are all as expected. |
 | `tests/review-intent/` | Black-box test for dot_local/bin/executable_review-intent against a scripted ledger. |
 | `tests/reviewing-prs/` | The reviewing-prs skill. |
 | `tests/run-and-wake/` | Black-box tests for dot_local/bin/executable_run-and-wake.tmpl (rendered for the personal profile). |
@@ -188,7 +185,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/t3-settings-mode/` | `~/.t3/userdata/settings.json` stays mode 600: the T3 settings modify script is named `modify_private_settings.json.tmpl`, and chezmoi leaves a 600 file at 600. |
 | `tests/t3-service/` | The Linux T3 service unit script, the default limits for the agents' group, the mark for systemd-oomd, and `agent-limits`. |
 | `tests/t3-text-gate/` | The check of public text in T3's own pull request and issue tools: each harness's payload through its installed hook command, broken and missing parts, the off switch and the log. |
-| `tests/t3-workflows/` | The T3 workflows (`dot_t3/workflows`): askOwner, vouch, stewards, the look-back jobs and the counting program they send to linked computers, coordinator-clear, agent-cases, decision (and the `scripts/decision-measures.py` numbers). |
+| `tests/t3-workflows/` | The T3 workflows (`dot_t3/workflows`): askOwner, vouch, stewards, the look-back jobs and the counting program they send to linked computers, coordinator-clear, agent-cases, decision. |
 | `tests/terminal-review-recording/` | Outside-in CLI proof (`proof.py`) of `terminal-review-record`. |
 | `tests/tmp-on-disk/` | The Linux step that masks `tmp.mount` once, and not again. |
 | `tests/triaging-automated-review/` | The triaging-automated-review skill. |

@@ -13,9 +13,6 @@ pwsh    v7.7.0 linux-amd64  PowerShell/PowerShell powershell-7.7.0-linux-x64.tar
 blood   v0.0.25 linux-amd64 anomalyco/blood blood-0.0.25-linux-x86_64.tar.gz 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 +blood
 blood   v0.0.25 linux-arm64 anomalyco/blood blood-0.0.25-linux-arm64.tar.gz  68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 +blood
 blood   v0.0.25 darwin-arm64 anomalyco/blood blood-0.0.25-macos-arm64.tar.gz d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 +blood
-decision-measures blood-bins-ea06f3d30137 darwin-arm64 cartwmic/dotfiles decision-measures-d91539c9a4e9-darwin-arm64.tar.gz 1532a73ca232f48f8c2b9462af44f50f36792b465e975bfd09ecd3f3f0396dce decision-measures
-decision-measures blood-bins-ea06f3d30137 linux-amd64 cartwmic/dotfiles decision-measures-d91539c9a4e9-linux-amd64.tar.gz 001ff75661d557643d33553c5d625c944faa47361972677d8686396de96c8901 decision-measures
-decision-measures blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles decision-measures-d91539c9a4e9-linux-arm64.tar.gz 219171a80be821745c8134beb154a8a8f4c2fd03b53b978449a93a88728add88 decision-measures
 design-matrix blood-bins-ea06f3d30137 darwin-arm64 cartwmic/dotfiles design-matrix-2ac64b4b3716-darwin-arm64.tar.gz 50527867de66e33f23a849b3e473f1273bb875fd76c86fff72b63d131572f691 design-matrix
 design-matrix blood-bins-ea06f3d30137 linux-amd64 cartwmic/dotfiles design-matrix-2ac64b4b3716-linux-amd64.tar.gz fbaad76f6a89240e482c8d162184a74b72adb961325641d92bca96c6444d9d52 design-matrix
 design-matrix blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles design-matrix-2ac64b4b3716-linux-arm64.tar.gz 695c4f8a9692030b5dc51cf6eadff396ae2be82cae3c39428fb1da69aafefaf6 design-matrix
