@@ -211,16 +211,24 @@ def retry_warning(rows, current):
     if not request:
         return ""
     sender = current["caller"].partition(":")[0]
+    restored_only = False
     for row in reversed(rows):
         if row.get("item") != current["item"] or row.get("request_sha256") != request:
             continue
         if str(row.get("caller", "")).partition(":")[0] != sender:
             continue
+        # A clean repair ends the warning for edits. Restoring a previously
+        # refused draft still needs its own most recent result.
+        same_draft = row.get("text_sha256") == current["text_sha256"]
+        if restored_only and not same_draft:
+            continue
         # The checker finishes before the sender tries to open the card.
         if row.get("outcome") in ("refused", "sent_with_missing"):
             return "The earlier check found a gap. We couldn’t check this retry."
         if row.get("outcome") == "clean":
-            break
+            if same_draft:
+                break
+            restored_only = True
     return ""
 
 

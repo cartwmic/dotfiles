@@ -268,6 +268,17 @@ def render_to_file(path, template, profile):
     return path
 
 
+class ReviewerProfile(unittest.TestCase):
+    def test_personal_cut_instructions_stay_off_work(self):
+        template = "dot_local/share/agent-harness/reviewer-brief.md.tmpl"
+        with tempfile.TemporaryDirectory() as home:
+            personal = render(template, "personal", home)
+            work = render(template, "work", home)
+        for phrase in ("owner-calls.md", "Report every unexplained cut", "weaker safety or agreed proof"):
+            self.assertIn(phrase, personal)
+            self.assertFalse(phrase in work, phrase)
+
+
 class HookInstallers(unittest.TestCase):
     """The coordinator's hooks (T3 hook entries in Claude and Cursor, the lead turn-end Stop hook, the door, the two Pi extension configs) are off on every personal machine, the agent
     host pod and a machine whose local data still names a checkout included, and on for the work profile. A stub hook.ts that writes a marker when node runs it stands where the checkout

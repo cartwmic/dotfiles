@@ -88,6 +88,20 @@ class PureWordsCheckTests(unittest.TestCase):
         self.assertTrue(formatted.endswith("..."))
         self.assertNotIn("\n", formatted)
 
+    def test_retry_warning_tracks_the_question_and_restored_draft(self):
+        gap = dict(item="WORK-1", caller="change-intent:a", request_sha256="q", text_sha256="original", outcome="refused")
+        current = dict(gap, caller="change-intent:b")
+        clean = dict(gap, text_sha256="repair", outcome="clean")
+        warning = "The earlier check found a gap. We couldn’t check this retry."
+        check = words_check.retry_warning
+        self.assertEqual(check([gap, clean], current), warning)
+        self.assertEqual(check([gap, clean], clean), "")
+        self.assertEqual(check([gap, clean], dict(current, text_sha256="third")), "")
+        self.assertEqual(check([gap, clean, dict(gap, outcome="sent_with_missing")], current), warning)
+        self.assertEqual(check([gap, dict(gap, outcome="clean")], current), "")
+        self.assertEqual(check([gap], dict(current, request_sha256="other")), "")
+        self.assertEqual(check([gap], dict(current, request_sha256=None)), "")
+
     def test_has_prior_refusal_requires_real_loss_refusal_for_same_item_digest_and_pointers(self):
         rows = [
             {"outcome": "refused-unseen", "loss": None, "item": "WORK-1", "text_sha256": "aaa", "pointers_sha256": "p1"},

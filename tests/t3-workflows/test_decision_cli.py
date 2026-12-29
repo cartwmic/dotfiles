@@ -590,6 +590,20 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(sent["recommendation"], self.PLAN["recommendation"])
         self.assertEqual(sent["missing"], "Drops the off switch.")
 
+    def test_failed_clean_start_then_retry_of_original_gap(self):
+        card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
+        self.assertEqual(self.open(card, real=True).returncode, 64)
+        self.env["FAKE_START_EXIT"] = "1"
+        repaired = {**card, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-ok"}]}
+        self.assertNotEqual(self.open(repaired, real=True).returncode, 0)
+        self.assertEqual(self.checks()[-1]["outcome"], "clean")
+        self.calls.unlink()
+        del self.env["FAKE_START_EXIT"]
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        retry = self.open(card, args=["--send-with-missing"], real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+
     def test_a_failed_card_start_does_not_resolve_the_gap(self):
         card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
         self.assertEqual(self.open(card, real=True).returncode, 64)
