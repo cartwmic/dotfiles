@@ -4,6 +4,10 @@ One script, run every day by the job `steward-retro-mistakes-report` (docs/t3-li
 
 Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work Mac.
 
+## Checks against your answers
+
+The page includes the 29 December 2026 inventory of judgment checks and agent test lists, even when no activity logs are available. The evaluation lead owns the comparison with answers held out of development. The inventory describes that release. It does not inspect local overrides or infer a score from a benchmark, a refusal or an agent grade. Update the inventory and its coverage test when a check, test list or scoring status changes. No examples, private settings or answers are read for this section.
+
 ## What it reads and writes
 
 | | Path | Notes |
