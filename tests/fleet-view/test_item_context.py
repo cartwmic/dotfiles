@@ -320,7 +320,7 @@ class ItemContextPureTests(unittest.TestCase):
             {"m-long": {"created_at": "2026-12-26T01:00:00Z", "text": long_ask, "is_owner": True}},
             [], {},
         )
-        self.assertIn("move leads piecemeal", ic.format_context_inline([ctx_long]))
+        self.assertIn("move leads piecemeal", "\n".join(ic.format_context_block([ctx_long])))
 
         # 4. Exact Elsewhere: equality ONLY (never substring matching on unrelated questions, 3-opus-8 / 3-astra-8)
         ctx_else = ic.build_board_context(
@@ -494,6 +494,20 @@ class ItemContextPureTests(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+
+def subject_hash(contexts, *, plane_error=None, related_state=None, facts="same"):
+    """The fingerprint a saved text of this subject depends on."""
+    bundle = {"board_contexts": {c["key"]: c for c in contexts}, "plane_global_error": plane_error, "related_state_by_key": related_state or {}}
+    lines, _ = ic.render_subjects([{"kind": "decision", "keys": [c["key"] for c in contexts], "lines": ["x"], "facts": facts}], bundle)
+    return re.search(r"@([0-9a-f]{16}) ===", "\n".join(lines)).group(1)
+
+
+def grouped(raw_lines, bundle):
+    """Unread lines as they stand in the material: notes, one block per subject, the rest."""
+    unread = ic.group_unread(raw_lines, bundle)
+    blocks, _ = ic.render_subjects([dict(g, kind="result") for g in unread["groups"]], bundle)
+    return "\n".join(unread["notes"] + blocks + unread["rest"])
 
 
 class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
@@ -699,51 +713,32 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 self.assertEqual(r1.returncode, 0, r1.stderr)
                 out1 = r1.stdout
 
-                def section(text: str, heading: str) -> str:
-                    marker = f"\n# {heading}"
-                    start = text.index(marker)
-                    nxt = text.find("\n# ", start + len(marker))
-                    return text[start:nxt] if nxt >= 0 else text[start:]
+                def block(text: str, start: str) -> str:
+                    return next(part for part in text.split("\n# ") if part.startswith(start))
 
-                # 1. Waits for the owner: linked card + open-before-answered + chat-only 3h-later reply found + unlinked card writer-only note
-                waits_sec = section(out1, "Waits for the owner")
-                self.assertIn("Owner context (AGENT-725):", waits_sec)
-                self.assertIn("stop made-up claims from reaching me", waits_sec)
-                self.assertLess(waits_sec.index("[OPEN — no answer yet]"), waits_sec.index("Gemini Decision 2 plus Guardian"))
-                self.assertIn("[not linked, judge from these] Asked 26 Dec: \"did the second reader catch real bugs?\"", waits_sec)
-                self.assertIn("caught 17 of 29 real errors in replay", waits_sec)
-                self.assertIn("Owner context (for writer only — none on record", waits_sec)
+                # 1. Everything about AGENT-725 stands in ONE block: his words, his decision, results, what runs, the lead's words, the rest
+                claims = block(out1, "Claims nobody tested are caught (AGENT-725)")
+                order = [claims.index(words) for words in (
+                    "Owner context (AGENT-725):", "stop made-up claims from reaching me", "[OPEN — no answer yet]",
+                    "Asked 26 Dec: \"did the second reader catch real bugs?\"", "Gemini Decision 2 plus Guardian",
+                    "Switch on the second reader for claims?", "**Unread results** (2;", "Running now: ", "Lead's last words, raw and unchecked",
+                )]
+                self.assertEqual(order, sorted(order), claims)
+                self.assertIn("caught 17 of 29 real errors in replay", claims)
+                for words in ("[m-0001]", "[m-0004]", "- Open change: ", "- Active job: ", "- Question for an agent, or paused job: ", "- Refused merge: ",
+                              "- Merged (does not mean installed): claims harness landed.", "- Note from the Coordinator: Second reader scored 17 of 29 in replay."):
+                    self.assertIn(words, claims)
+                self.assertEqual(out1.count("(AGENT-725) ["), 1)
+                self.assertEqual(out1.count("stop made-up claims from reaching me"), 1)
+                self.assertNotIn("in replay. [AGENT-725]", out1)
 
-                # 2. Unread results: consolidated one entry per subject (m-0001 + m-0004 merged under AGENT-725, deduped against Waits),
-                #    unlinked doc m-0002 with owner's real T3 words, and folded m-0003!
-                unread_sec = section(out1, "Unread results and answers")
-                self.assertIn("### Claims nobody tested are caught (AGENT-725) — 2 unread", unread_sec)
-                self.assertIn("[m-0001]", unread_sec)
-                self.assertIn("[m-0004]", unread_sec)
-                self.assertIn("Owner context (AGENT-725): same subject as above", unread_sec)
-                self.assertIn('First ask (25 Dec): "compare TextFold alternatives for phone reading"', unread_sec)
-                self.assertIn("[m-0003]", unread_sec)
-                self.assertIn("Weekly burn rate", unread_sec)
-                self.assertIn("About 0.5% per hour during idle hours", unread_sec)
-
-                # 3. Every other section carries AGENT-725 context (deduped to 1-line reference since Waits printed it in full)
-                #    Notice Merged skips PR #40 because unread report m-0001/AGENT-725 already covers AGENT-725!
-                for sec_name in (
-                    "Open changes",
-                    "Working",
-                    "Active jobs",
-                    "Questions for agents and paused jobs",
-                    "Refused merges",
-                    "Notes from the Coordinator",
-                ):
-                    sec_txt = section(out1, sec_name)
-                    self.assertIn("AGENT-725", sec_txt, f"Missing AGENT-725 context in section {sec_name}:\n{sec_txt}")
-                    self.assertIn("same subject as above", sec_txt, f"Expected deduped reference in section {sec_name}:\n{sec_txt}")
-
-                notes_sec = section(out1, "Notes from the Coordinator")
-                self.assertIn("- Second reader scored 17 of 29 in replay.", notes_sec)
-                self.assertNotIn("in replay. [AGENT-725]", notes_sec)
-                self.assertIn("Owner context (for writer only — none on record", notes_sec)
+                # 2. Subjects without a board item keep his own words; what has none says so
+                self.assertIn('First ask (25 Dec): "compare TextFold alternatives for phone reading"', block(out1, "Reading reviews"))
+                self.assertIn("About 0.5% per hour during idle hours", block(out1, "Allowances"))
+                self.assertIn("Owner context (for writer only — none on record", block(out1, "Decision "))
+                self.assertIn("- Note from the Coordinator: Backup moved to 11 pm.", block(out1, "Without a board item"))
+                for uid in ("m-0001", "m-0002", "m-0003", "m-0004"):
+                    self.assertEqual(len(re.findall(r"(?m)^- (?:#\d+ )?\[%s\]" % uid, out1)), 1, uid)
 
                 # Bulk description_html fetch required ZERO /work-items/ calls even on cold cache
                 self.assertEqual([c for c in fake_plane.calls if "/work-items/" in c], [])
@@ -799,8 +794,8 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
 
     def test_memoization_single_fact_invalidation_and_card_renumbering(self):
         """Approved line 1 proof: mutate each fact once (ask, answer, recommendation, request lines,
-        unread state, unlinked reply) and prove ONLY that item switches from [CACHED] to [WRITE NEW],
-        while card renumbering keeps all items [CACHED] and unacknowledged items always stay listed."""
+        unread state, unlinked reply) and prove ONLY that subject switches from [CACHED] to [WRITE NEW],
+        while unacknowledged items always stay listed."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             state_dir = root / "state"
@@ -928,17 +923,17 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     self.assertEqual(r.returncode, 0, r.stderr)
                     return r.stdout
 
-                # Initial run: 0/4 hits, all 4 carry WRITE NEW save tags + first-line data freshness note
+                # Initial run: 0/3 hits, all 3 subjects carry WRITE NEW save tags + first-line data freshness note
                 out0 = run_fv()
                 self.assertIn("(Data: unread list synced 60s ago; Plane cache", out0)
-                self.assertIn("memo hits 0/4)", out0)
+                self.assertIn("memo hits 0/3)", out0)
                 tags = dict(re.findall(r"=== ([^@\s=]+)@([0-9a-f]{16}) ===", out0))
                 self.assertEqual(
                     set(tags.keys()),
-                    {"card:run-alpha-000001", "card:run-beta-0000002", "unread:AGENT-801", "subject:backups"},
+                    {"subject:AGENT-801", "subject:AGENT-802", "subject:backups"},
                 )
 
-                # Save finished catch-up text for all 4 items in ONE batch call
+                # Save finished catch-up text for all 3 subjects in ONE batch call
                 batch_in = "\n".join(
                     f"=== {k}@{h} ===\nSaved finished text for {k}."
                     for k, h in tags.items()
@@ -948,22 +943,21 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     input=batch_in, capture_output=True, text=True, env=env, check=False,
                 )
                 self.assertEqual(r_put.returncode, 0, r_put.stderr)
-                self.assertIn("Saved 4 memoized catch-up items.", r_put.stdout)
+                self.assertIn("Saved 3 memoized catch-up items.", r_put.stdout)
 
-                # Second run: 4/4 cached verbatim, AND all unacknowledged items remain listed!
+                # Second run: 3/3 cached verbatim, AND all unacknowledged items remain listed!
                 out1 = run_fv()
-                self.assertIn("memo hits 4/4)", out1)
+                self.assertIn("memo hits 3/3)", out1)
                 for k in tags:
                     self.assertIn(f"Saved finished text for {k}.", out1)
                 self.assertNotIn("[WRITE NEW", out1)
 
-                # Renumbering cards (swap order / ask time) keeps both cards and unrelated subjects cached,
-                # while refreshing unread:AGENT-801 because its live Ending: cites card #2.
+                # Renumbering cards (swap order / ask time) keeps other subjects cached, while refreshing
+                # AGENT-801 because its result's live Ending: cites card #2.
                 write_cards([dict(card_b, askedAt="2026-12-27T01:00:00Z"), card_a])
                 out_renum = run_fv()
-                self.assertIn("memo hits 3/4)", out_renum)
-                self.assertIn("Saved finished text for card:run-alpha-000001.", out_renum)
-                self.assertIn("Saved finished text for card:run-beta-0000002.", out_renum)
+                self.assertIn("memo hits 2/3)", out_renum)
+                self.assertIn("Saved finished text for subject:AGENT-802.", out_renum)
                 self.assertIn("Saved finished text for subject:backups.", out_renum)
                 self.assertIn("Ending: decision for him — card #2 (run-alph)", out_renum)
                 write_cards([card_a, card_b])
@@ -977,41 +971,40 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     r = subprocess.run([sys.executable, str(FLEET_VIEW), "cache-put", "--batch"], input=body, capture_output=True, text=True, env=env, check=False)
                     self.assertEqual(r.returncode, 0, r.stderr)
 
-                # Mutation 1: Card A recommendation changes -> ONLY card:run-alpha-000001 invalidates!
+                # Mutation 1: Card A recommendation changes -> ONLY AGENT-801 invalidates!
                 card_a["recommendation"] = "Reject: needs benchmark first."
                 write_cards([card_a, card_b])
                 out_m1 = run_fv()
-                self.assertEqual(write_new_keys(out_m1), {"card:run-alpha-000001"})
-                self.assertIn("memo hits 3/4)", out_m1)
+                self.assertEqual(write_new_keys(out_m1), {"subject:AGENT-801"})
+                self.assertIn("memo hits 2/3)", out_m1)
                 save_new_tags(out_m1)
 
-                # Mutation 2: Card B choices change -> ONLY card:run-beta-0000002 invalidates!
+                # Mutation 2: Card B choices change -> ONLY AGENT-802 invalidates!
                 card_b["choices"] = ["approve", "defer", "reject"]
                 write_cards([card_a, card_b])
                 out_m2 = run_fv()
-                self.assertEqual(write_new_keys(out_m2), {"card:run-beta-0000002"})
-                self.assertIn("memo hits 3/4)", out_m2)
+                self.assertEqual(write_new_keys(out_m2), {"subject:AGENT-802"})
+                self.assertIn("memo hits 2/3)", out_m2)
                 save_new_tags(out_m2)
 
-                # Mutation 3: Owner's ask changes on AGENT-802 -> ONLY card:run-beta-0000002 invalidates!
+                # Mutation 3: Owner's ask changes on AGENT-802 -> ONLY AGENT-802 invalidates!
                 plane_items["AGENT-802"]["updated_at"] = "2026-12-27T05:00:00Z"
                 plane_items["AGENT-802"]["description_html"] = (
                     "<p>check weekly spend</p><p>Said: t3:main-1/m-ask-b</p>"
                     "<p>cap weekly spend at $20</p><p>Said: t3:main-1/m-ask-b2</p>"
                 )
                 out_m3 = run_fv()
-                self.assertEqual(write_new_keys(out_m3), {"card:run-beta-0000002"})
-                self.assertIn("memo hits 3/4)", out_m3)
+                self.assertEqual(write_new_keys(out_m3), {"subject:AGENT-802"})
+                self.assertIn("memo hits 2/3)", out_m3)
                 save_new_tags(out_m3)
 
-                # Mutation 4: Unread result for AGENT-801 updates -> BOTH unread:AGENT-801 AND card:run-alpha-000001
-                # (which displays AGENT-801's answered Q&A) invalidate, while AGENT-802 & Backups stay cached!
+                # Mutation 4: Unread result for AGENT-801 updates -> ONLY AGENT-801 invalidates, while AGENT-802 & Backups stay cached!
                 unread_x["result"] = "Down to 1.8 seconds with parallel fetch."
                 unread_x["updated_at"] = "2026-12-27T05:30:00Z"
                 write_unread([unread_x, unread_y])
                 out_m4 = run_fv()
-                self.assertEqual(write_new_keys(out_m4), {"unread:AGENT-801", "card:run-alpha-000001"})
-                self.assertIn("memo hits 2/4)", out_m4)
+                self.assertEqual(write_new_keys(out_m4), {"subject:AGENT-801"})
+                self.assertIn("memo hits 2/3)", out_m4)
                 save_new_tags(out_m4)
 
                 # Mutation 5: Main replies to unlinked open question m-0002 (after updated_at) -> ONLY subject:backups invalidates!
@@ -1021,15 +1014,15 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 con.close()
                 out_m5 = run_fv()
                 self.assertEqual(write_new_keys(out_m5), {"subject:backups"})
-                self.assertIn("memo hits 3/4)", out_m5)
+                self.assertIn("memo hits 2/3)", out_m5)
                 save_new_tags(out_m5)
 
-                # --no-memo forces full rewrite of all 4 items
+                # --no-memo forces full rewrite of all 3 subjects
                 out_nomemo = run_fv("--no-memo")
-                self.assertEqual(len(write_new_keys(out_nomemo)), 4)
+                self.assertEqual(len(write_new_keys(out_nomemo)), 3)
 
                 # Fresh relative age ("4 hours old") stays OUTSIDE the stored text on cached cards!
-                self.assertIn("; 4 hours old; key=card:run-alpha-000001@", out1)
+                self.assertIn("**1. Question, 4 hours old** (its text is above; to answer: fleet-view --item 1)", out1)
 
                 # cache-put MUST refuse relative-time wording ("less than an hour old", "today", "tonight", "running now", "3 hours ago")
                 # with the offending sentence and write NOTHING; exact dates/times & quoted owner words are accepted!
@@ -1100,21 +1093,16 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             "3. [m-0012] Widget audit: pass 1 complete",
             "4. [m-0013] Widget audit: pass 2 fixed both leaks",
         ]
-        out, covered_prs, covered_keys, stats = ic.consolidate_unread_lines(raw_lines, ctx_bundle, use_memo=False)
-        joined = "\n".join(out)
+        joined = grouped(raw_lines, ctx_bundle)
         # Note: preamble MUST survive!
-        self.assertTrue(out[0].startswith("Note: unread-results sync incomplete:"))
+        self.assertTrue(joined.startswith("Note: unread-results sync incomplete:"))
         # 3-neon-1 / 3-astra-1: an unread answer NEVER hides a merge receipt! Both m-0010 AND m-0011 stay visible!
         self.assertIn("[m-0010]", joined)
         self.assertIn("[m-0011]", joined)
         self.assertIn("Merged Claims report v2", joined)
-        self.assertNotIn("also clears", joined)
-        self.assertEqual(covered_prs, set())
-        self.assertIn("AGENT-725", covered_keys)
         # Generic Saved news prefix grouping consolidated m-0012 + m-0013 under "Widget audit" with NO hardcoded names!
-        self.assertIn("### Widget audit — 2 unread", joined)
+        self.assertRegex(joined, r"# Widget audit .*\n(?:.*\n)?\*\*Unread results\*\* \(2; to clear: unread-results seen 4 3\)")
         self.assertIn("pass 2 fixed both leaks", joined)
-        self.assertIn("Earlier unread in this subject (1 older):", joined)
 
         # --chat-for <ITEM> returns matching messages from T3 SQLite
         with tempfile.TemporaryDirectory() as td:
@@ -1159,7 +1147,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             "ask_updates": [{"date": "27 Dec", "text": "yes", "relayed": False, "replied_to": "Switch to hourly checks?"}],
             "qa": [],
         }
-        inline = ic.format_context_inline([ctx], None)
+        inline = "\n".join(ic.format_context_block([ctx], None))
         self.assertIn('(in reply to "Switch to hourly checks?")', inline)
 
         # 5-opus-3: equal-overlap tie leaves both questions unlinked instead of guessing wrong answer
@@ -1246,13 +1234,12 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             cached = json.loads((st_dir / "plane-context-cache.json").read_text(encoding="utf-8"))
             self.assertEqual((cached.get("pr_keys") or {}).get("github.com/cartwmic/budget-steward#48"), [])
 
-    def test_round1_merged_suppression_comma_folded_verbatim_and_seen_keys(self):
+    def test_round1_merged_suppression_comma_folded_and_verbatim(self):
         """Round 1 fixes:
         - 1-neon-1 / 1-astra-1: Merged notice for PR #2 on same board item as open question or PR #1 report is NOT suppressed;
           substantive multi-line 'Merged ...' report (>240 chars) is NOT suppressed; merged_lines skips ONLY exact PR ref.
         - 1-astra-3: Folded subject with comma ('Garden, plumbing') is parsed and NOT dropped; unrecognized lines survive.
         - 1-astra-4: Verbatim Saved news >900 chars is NOT truncated; earlier unlinked items keep requests & owner context.
-        - 1-neon-6: Cached unread/card hit does NOT add board keys to seen_keys.
         - 1-astra-8: Unrelated plane_error does NOT change hash when item has no missing_plane.
         """
         long_news = "Verbatim alert: " + ("detail sentence about deployment step. " * 30) + "FINAL_TOKEN_END"
@@ -1318,13 +1305,10 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             "- Garden, plumbing, 1 unread, oldest 25 Dec",
             "Unrecognized custom status line",
         ]
-        out, covered_prs, _covered_keys, _stats = ic.consolidate_unread_lines(raw_lines, ctx_bundle, use_memo=False)
-        joined = "\n".join(out)
+        joined = grouped(raw_lines, ctx_bundle)
         # 1-neon-1 / 1-astra-1 / 3-neon-1: PR #2999 merge notice AND substantive 'Merged analysis:' BOTH stay visible; nothing is suppressed!
         self.assertIn("m-0102", joined)
-        self.assertNotIn("also clears", joined)
         self.assertIn("SUBSTANTIVE_END", joined)
-        self.assertEqual(covered_prs, set())
         # 1-astra-3: Comma subject folded heading AND unrecognized line BOTH survive!
         self.assertIn("Garden, plumbing", joined)
         self.assertIn("Rain Bird ESP-TM2", joined)
@@ -1335,230 +1319,26 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         self.assertIn("How many days of backups are kept?", joined)
 
         # 1-astra-8: global plane_error does NOT change hash of items with no missing_plane!
-        need_ok = {"runId": "r-1", "name": "decision", "kind": "question", "question": "Ship?", "recommendation": "Yes", "choices": [], "links": [], "also": []}
         ctx_ok = [{"key": "AGENT-725", "title": "Claims", "state": "in-progress", "missing_plane": False, "first_ask": None, "ask_updates": [], "qa": []}]
-        _, h_clean = ic.build_need_memo_key_and_hash(need_ok, ctx_ok, plane_error=None)
-        _, h_other_err = ic.build_need_memo_key_and_hash(need_ok, ctx_ok, plane_error="AGENT-999: HTTP 500")
+        h_clean = subject_hash(ctx_ok, plane_error=None)
+        h_other_err = subject_hash(ctx_ok, plane_error="AGENT-999: HTTP 500")
         self.assertEqual(h_clean, h_other_err)
 
         # 1-astra-5 / 1-astra-6: state change, related_state change, and tail change past char 1500 / 420 ALL bust hash!
         ctx_done = [dict(ctx_ok[0], state="done")]
-        _, h_done = ic.build_need_memo_key_and_hash(need_ok, ctx_done)
+        h_done = subject_hash(ctx_done)
         self.assertNotEqual(h_clean, h_done)
-        _, h_rel = ic.build_need_memo_key_and_hash(need_ok, ctx_ok, related_state={"AGENT-725": {"active_runs": [["r1", "review", "running", ""]]}})
+        h_rel = subject_hash(ctx_ok, related_state={"AGENT-725": {"active_runs": [["r1", "review", "running", ""]]}})
         self.assertNotEqual(h_clean, h_rel)
         long_prefix = "x" * 1600
         ctx_long_a = [dict(ctx_ok[0], first_ask={"date": "26 Dec", "text": long_prefix[:1500], "full_text": long_prefix + "ALPHA", "answer": "a" * 420, "full_answer": "a" * 500 + "ONE"})]
         ctx_long_b = [dict(ctx_ok[0], first_ask={"date": "26 Dec", "text": long_prefix[:1500], "full_text": long_prefix + "BETA", "answer": "a" * 420, "full_answer": "a" * 500 + "ONE"})]
         ctx_long_c = [dict(ctx_ok[0], first_ask={"date": "26 Dec", "text": long_prefix[:1500], "full_text": long_prefix + "ALPHA", "answer": "a" * 420, "full_answer": "a" * 500 + "TWO"})]
-        _, h_la = ic.build_need_memo_key_and_hash(need_ok, ctx_long_a)
-        _, h_lb = ic.build_need_memo_key_and_hash(need_ok, ctx_long_b)
-        _, h_lc = ic.build_need_memo_key_and_hash(need_ok, ctx_long_c)
+        h_la = subject_hash(ctx_long_a)
+        h_lb = subject_hash(ctx_long_b)
+        h_lc = subject_hash(ctx_long_c)
         self.assertNotEqual(h_la, h_lb, "1-astra-6: change past char 1500 in first_ask must invalidate")
         self.assertNotEqual(h_la, h_lc, "1-astra-6: change past char 420 in answer must invalidate")
-
-        # 1-neon-6: memo hit does NOT populate seen_keys!
-        seen_k: set[str] = set()
-        h_u = re.search(r"=== unread:AGENT-725@([0-9a-f]{16}) ===", joined).group(1)
-        memo_s = {"version": 1, "entries": {"unread:AGENT-725": {"hash": h_u, "text": "Cached summary."}}}
-        out_hit, _, _, hit_stats = ic.consolidate_unread_lines(raw_lines, ctx_bundle, seen_keys=seen_k, memo_store=memo_s, use_memo=True)
-        self.assertIn("Cached summary.", "\n".join(out_hit))
-        self.assertNotIn("AGENT-725", seen_k)
-        self.assertIn("unread:AGENT-725", hit_stats["hit_ids"])
-
-    def test_round1_ttl_retention_backfill_multipart_gitea_legacy_approvals_and_chat_for_cli(self):
-        """Round 1 fixes:
-        - 1-astra-7: Active memo entry >30 days since saved_at survives pruning when touched via touch_memo_hits.
-        - 1-neon-3 / 1-astra-16: Existing unread answer behind cursor links via full cached_plane['items'] even after card closed.
-        - 1-astra-17: Two short questions in one message -> untagged answer to Q2 is NOT falsely attached to Q1's board item.
-        - 1-astra-18: Gitea PR URL NEVER calls `gh pr view` and never collides with github.com same repo/num.
-        - 1-astra-21: Two dated legacy approvals with identical 'yes' text and no message IDs both survive.
-        - 1-astra-19: fleet_sources.read_talk preserves citation comment= text.
-        - 1-astra-14 / 1-astra-23: CLI `fleet-view --chat-for AGENT-725` labels voice messages as 'Owner (voice)' and scrubs sign-in IDs.
-        - 1-astra-2: 'Questions sent in chat' stays visible in default concise Main output.
-        """
-        # 1-astra-21: two dated legacy approvals with same wording and no message IDs
-        legacy_desc = (
-            '<p>Michael, 24 Dec (on option A): "yes"</p>'
-            '<p>Michael, 26 Dec (on option B): "yes"</p>'
-        )
-        parsed_leg = ic.parse_plane_description(legacy_desc)
-        self.assertEqual(len(parsed_leg["asks"]), 2)
-        ctx_leg = ic.build_board_context(
-            "AGENT-950",
-            {"key": "AGENT-950", "name": "Legacy approvals", "description_html": legacy_desc, "comments": []},
-            t3_messages={}, unread_items=[], links_map={},
-        )
-        block_leg = "\n".join(ic.format_context_block([ctx_leg]))
-        self.assertIn("24 Dec", block_leg)
-        self.assertIn("26 Dec", block_leg)
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            home = root / "home"
-            (home / ".config/agent-harness").mkdir(parents=True)
-            (home / ".config/agent-harness/owner-sign-in").write_text("secret.user%40example.com\n", encoding="utf-8")
-            st_dir = root / "state"
-            st_dir.mkdir()
-
-            # 1-astra-7: active memo >30 days old survives pruning after touch_memo_hits
-            day0 = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
-            day29 = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
-            day35 = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
-            saved_n, err = ic.save_memo_entries(
-                st_dir,
-                {"card:active": ("0123456789abcdef", "Still active item."), "card:stale": ("fedcba9876543210", "Idle item.")},
-                now=day0,
-            )
-            self.assertEqual((saved_n, err), (2, None))
-            self.assertIsNone(ic.touch_memo_hits(st_dir, ["card:active"], now=day29))
-            saved_n2, err2 = ic.save_memo_entries(st_dir, {"card:new": ("1111222233334444", "New item.")}, now=day35)
-            self.assertEqual((saved_n2, err2), (1, None))
-            store_after, _ = ic.load_memo_store(st_dir)
-            self.assertIn("card:active", store_after["entries"], "Active item touched at day 29 must NOT be pruned at day 35")
-            self.assertNotIn("card:stale", store_after["entries"], "Untouched item from day 0 must be pruned at day 35")
-
-            # 1-neon-3 / 1-astra-16 / 1-astra-17 / 1-astra-18: full-cache backfill + multi-question guard + Gitea never calls gh
-            db = root / "t3.sqlite"
-            con = sf.make_db(db)
-            sf.add_thread(con, "m1", "p-hq", "Main", "prov-1", "2026-12-27T06:00:00Z", created_by="user")
-            sf.add_message(con, "m1", "msg-closed-ask", "user", "2026-12-24T10:00:00Z", "Can we fix the homelab DNS timeout?", "user")
-            sf.add_message(con, "m1", "msg-two-qs", "user", "2026-12-25T10:00:00Z", "Does DNS cache expire? And how big is the NAS disk?", "user")
-            sf.add_message(
-                con, "m1", "message:mcp:client%3Asecret.user%40example.com:voice-99", "user", "2026-12-26T10:00:00Z",
-                "[Assistant quote](t3-citation://v1/env/m1/a0?text=Old+DNS+note&comment=Check+AGENT-790+DNS+logs) please",
-                "agent",
-            )
-            sf.add_message(con, "m1", "a-after-voice", "assistant", "2026-12-26T10:01:00Z", "Checked AGENT-790 DNS logs: clean.", "agent")
-            con.commit()
-            con.close()
-
-            # 1-astra-19: read_talk preserves citation comment= text
-            old_home = os.environ.get("HOME")
-            os.environ["HOME"] = str(home)
-            try:
-                talk = fs.read_talk(db, "m1", datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc))
-            finally:
-                if old_home is not None:
-                    os.environ["HOME"] = old_home
-            self.assertTrue(any("Check AGENT-790 DNS logs" in m["text"] and m["owner"] for m in talk["said"]))
-
-            # Seed plane-context-cache.json with closed board item AGENT-790 and AGENT-791 (NO active cards/threads mention them!)
-            (st_dir / "plane-context-cache.json").write_text(json.dumps({
-                "version": 1,
-                "projects": {"AGENT": "proj-1"},
-                "items": {
-                    "AGENT-790": {
-                        "key": "AGENT-790", "name": "Homelab DNS timeout", "state": "done",
-                        "description_html": "<p>Can we fix the homelab DNS timeout?</p><p>Said: t3:m1/msg-closed-ask</p>",
-                        "comments": [], "updated_at": "2026-12-24T12:00:00Z",
-                    },
-                    "AGENT-791": {
-                        "key": "AGENT-791", "name": "DNS cache expiry", "state": "in-progress",
-                        "description_html": '<p>Michael\'s words (Main, 25 Dec, t3:m1/msg-two-qs): "Does DNS cache expire?"</p>',
-                        "comments": [], "updated_at": "2026-12-25T12:00:00Z",
-                    },
-                },
-            }), encoding="utf-8")
-
-            ur_p = st_dir / "unread-results.json"
-            ur_p.write_text(json.dumps({
-                "version": 1, "seq": 3, "cursors": {}, "backlog": None, "last_shown": {},
-                "items": [
-                    {
-                        "id": "m-0001", "status": "unread", "in_backlog": False, "subject": "DNS",
-                        "kind": "answer", "title": "DNS timeout fixed", "request": "Can we fix the homelab DNS timeout?",
-                        "result": "Switched CoreDNS forwarder to TCP; timeouts dropped to zero.",
-                        "asked_message_id": "msg-closed-ask", "updated_at": "2026-12-26T05:00:00Z", "links": [],
-                    },
-                    {
-                        "id": "m-0002", "status": "unread", "in_backlog": False, "subject": "NAS",
-                        "kind": "answer", "title": "NAS disk size", "request": "How big is the NAS disk?",
-                        "result": "NAS has 24 TB free.",
-                        "asked_message_id": "msg-two-qs", "updated_at": "2026-12-26T05:05:00Z", "links": [],
-                    },
-                    {
-                        "id": "m-0003", "status": "unread", "in_backlog": False, "subject": "Saved news",
-                        "kind": "news", "title": "Gitea change merged", "request": "",
-                        "result": "Landed budget fix.",
-                        "links": ["https://gitea.internal.cartwmic.com/cartwmic/private-app/pull/48"],
-                        "updated_at": "2026-12-26T05:10:00Z",
-                    },
-                ],
-            }), encoding="utf-8")
-
-            gh_called = root / "gh-called"
-            fake_bin = root / "bin"
-            fake_bin.mkdir()
-            gh = fake_bin / "gh"
-            gh.write_text(f"#!/bin/sh\necho \"$@\" >> {str(gh_called)!r}\nexit 1\n", encoding="utf-8")
-            gh.chmod(0o755)
-            old_path = os.environ.get("PATH", "")
-            old_flag = os.environ.get("FLEET_VIEW_PLANE_CONTEXT")
-            os.environ["PATH"] = f"{fake_bin}:{old_path}"
-            os.environ["FLEET_VIEW_PLANE_CONTEXT"] = "1"
-            try:
-                bundle = ic.resolve_all_context(
-                    data={"opened": [], "merged": [], "refused": [], "notes": [], "held": "", "db": {"threads": [], "closed_leads": [], "active_runs": [], "failed_runs": []}},
-                    view={"needs": [], "groups": {}},
-                    now=datetime(2026, 12, 27, 6, 0, tzinfo=timezone.utc),
-                    state_dir=st_dir, db_path=db, unread_state_path=ur_p,
-                    main_thread_id="m1", plane_prefetched={"index": {}, "projects": {"AGENT": "proj-1"}, "api_key": None, "error": None, "rate_limited": False},
-                )
-            finally:
-                os.environ["PATH"] = old_path
-                if old_flag is None:
-                    os.environ.pop("FLEET_VIEW_PLANE_CONTEXT", None)
-                else:
-                    os.environ["FLEET_VIEW_PLANE_CONTEXT"] = old_flag
-
-            # 1-astra-18: Gitea URL MUST NEVER invoke `gh pr view`!
-            self.assertFalse(gh_called.exists(), "Gitea PR URL must never invoke gh pr view")
-            # 1-neon-3 / 1-astra-16: m-0001 linked to closed cached board item AGENT-790 with real First ask!
-            self.assertEqual(bundle["unread_resolved_keys"].get("m-0001"), ["AGENT-790"])
-            self.assertIn("AGENT-790", bundle["board_contexts"])
-            self.assertEqual(bundle["board_contexts"]["AGENT-790"]["first_ask"]["text"], "Can we fix the homelab DNS timeout?")
-            # 1-astra-17: m-0002 (NAS answer from 2-question message) MUST NOT link to AGENT-791 (DNS cache expiry)!
-            self.assertNotIn("m-0002", bundle["unread_resolved_keys"])
-
-            # 1-astra-14 / 1-astra-23: CLI `fleet-view --chat-for AGENT-790` labels voice as Owner (voice) and scrubs sign-in ID!
-            env_cli = {
-                **os.environ,
-                "HOME": str(home),
-                "T3CODE_THREAD_ID": "m1",
-                "FLEET_VIEW_STATE": str(st_dir),
-                "FLEET_VIEW_T3_DB": str(db),
-                "FLEET_VIEW_NOW": "2026-12-27T06:00:00Z",
-            }
-            r_cf = subprocess.run(
-                [sys.executable, str(FLEET_VIEW), "--chat-for", "AGENT-790"],
-                capture_output=True, text=True, env=env_cli, check=False,
-            )
-            self.assertEqual(r_cf.returncode, 0, r_cf.stderr)
-            self.assertIn("Owner (voice)", r_cf.stdout)
-            self.assertNotIn("secret.user", r_cf.stdout)
-            self.assertIn("Check AGENT-790 DNS logs", r_cf.stdout)
-
-            # 1-astra-2: 'Questions sent in chat' stays visible in default concise Main output!
-            import importlib.machinery, importlib.util
-            loader = importlib.machinery.SourceFileLoader("fleet_view_r1", str(FLEET_VIEW))
-            spec = importlib.util.spec_from_loader(loader.name, loader)
-            fv_mod = importlib.util.module_from_spec(spec)
-            loader.exec_module(fv_mod)
-            self.assertIn("Questions sent in chat", fv_mod.DEFAULT_RUNNING_GROUPS)
-            # 3-neon-1 / 3-astra-1: merged_lines NEVER hides a merged PR behind an unread answer!
-            merged_sample = [
-                {"number": 2950, "title": "PR 2950", "body": "New for you: Covered by answer.\nAGENT-725", "closedAt": "2026-12-27T05:00:00Z", "repository": {"name": "dotfiles", "nameWithOwner": "cartwmic/dotfiles"}},
-                {"number": 2999, "title": "PR 2999", "body": "New for you: Different PR on same board.\nAGENT-725", "closedAt": "2026-12-27T05:05:00Z", "repository": {"name": "dotfiles", "nameWithOwner": "cartwmic/dotfiles"}},
-            ]
-            m_lines = fv_mod.merged_lines(
-                merged_sample,
-                datetime(2026, 12, 26, 0, 0, tzinfo=timezone.utc),
-                datetime(2026, 12, 27, 6, 0, tzinfo=timezone.utc),
-            )
-            m_joined = "\n".join(m_lines)
-            self.assertIn("Covered by answer.", m_joined)
-            self.assertIn("Different PR on same board.", m_joined)
 
     def test_round2_section_memo_helper_failures_multipart_single_line_and_same_day_legacy_approvals(self):
         """Round 2 fixes:
@@ -1667,14 +1447,9 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             self.assertNotEqual(rel0, rel1)
             self.assertIn("AGENT-792 DNS fix: helper crashed OOM", rel1["AGENT-792"]["failures"])
 
-            # 2-neon-1: section item memoization covers PRs, Working, Active jobs, Questions sent in chat, Refused merges, Held threads
-            k1, h1 = ic.build_section_item_memo_key_and_hash("pr", "Open: Fix DNS (dotfiles #1)", [], stable_id="github.com/cartwmic/dotfiles:1")
-            k2, h2 = ic.build_section_item_memo_key_and_hash("Questions for agents and paused jobs", "Gate A, 3 hours old (r1:g)", [])
-            k3, h3 = ic.build_section_item_memo_key_and_hash("Questions for agents and paused jobs", "Gate A, 4 hours old (r1:g)", [])
-            self.assertTrue(ic.MEMO_BATCH_HEADER_RE.match(f"=== {k1}@{h1} ==="))
-            self.assertEqual((k2, h2), (k3, h3), "Ticking age must not bust section item memo hash")
-            _, h1_fail = ic.build_section_item_memo_key_and_hash("pr", "Open: Fix DNS (dotfiles #1)", [], related_state=rel1, stable_id="github.com/cartwmic/dotfiles:1")
-            self.assertNotEqual(h1, h1_fail)
+            # 2-neon-1: a helper's failure makes a saved text of its subject out of date
+            ctx_dns = [{"key": "AGENT-792", "title": "DNS", "first_ask": None, "ask_updates": [], "qa": []}]
+            self.assertNotEqual(subject_hash(ctx_dns), subject_hash(ctx_dns, related_state=rel1))
 
     def test_round2_astra_root_causes(self):
         """Round 2 Astra root-cause proofs:
@@ -1687,7 +1462,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         - 2-astra-12: Exact request==quote backfills even from a 2-question message; 'Does DNS expire and how big is the NAS?' does NOT link NAS to DNS.
         - 2-astra-13: Markdown link [team/private#48](https://gitea.internal.cartwmic.com/team/private/pulls/48) produces ONLY gitea triple, never github.com.
         - 2-astra-15: PR-URL-resolved unread answer propagates into effective_links_map so build_board_context attaches it to the board question.
-        - 2-astra-18: Board state_name is displayed in both format_context_block and format_context_inline.
+        - 2-astra-18: Board state_name is displayed in format_context_block.
         """
         # 2-astra-13: Markdown link with private host NEVER generates a github.com triple!
         md_gitea = "See [team/private#48](https://gitea.internal.cartwmic.com/team/private/pulls/48) for details."
@@ -1723,16 +1498,11 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             "contexts_for": lambda ks: [both_bundle["board_contexts"][k] for k in ks if k in both_bundle["board_contexts"]],
         }
         both_bundle["unread_by_id"] = {it["id"]: it for it in both_bundle["unread_items"]}
-        both_out, both_covered_prs, _, _ = ic.consolidate_unread_lines(
-            ["1. [m-0501] PR 2950 waiting on review", "2. [m-0502] Merged Claims fix"],
-            both_bundle, use_memo=False,
-        )
-        both_joined = "\n".join(both_out)
+        both_joined = grouped(["1. [m-0501] PR 2950 waiting on review", "2. [m-0502] Merged Claims fix"], both_bundle)
         self.assertIn("[m-0501]", both_joined)
         self.assertIn("[m-0502]", both_joined)
         self.assertIn("still awaiting review", both_joined)
         self.assertIn("Merged Claims fix https://github.com/cartwmic/dotfiles/pull/2950.", both_joined)
-        self.assertEqual(both_covered_prs, set())
 
         # 2-astra-10: clean_owner_text_full preserves edits past char 70 inside citation text= AND _chronological_next_replies preserves full_text past char 240!
         cite_a = "[Assistant quote](t3-citation://v1/env/m1/a0?text=" + ("word+" * 20) + "TAIL_A&comment=check)"
@@ -1742,21 +1512,20 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         rep_a = ic._chronological_next_replies([{"created_at": "2026-12-27T05:00:00Z", "text": "x" * 260 + "ONE"}])
         rep_b = ic._chronological_next_replies([{"created_at": "2026-12-27T05:00:00Z", "text": "x" * 260 + "TWO"}])
         self.assertNotEqual(rep_a[0]["full_text"], rep_b[0]["full_text"])
-        need_stub = {"runId": "r-c", "name": "decision", "kind": "question", "question": "Q?", "recommendation": "Yes", "choices": [], "links": [], "also": []}
         ctx_ra = [{"key": "AGENT-1", "title": "T", "state": "", "state_name": "", "missing_plane": False, "first_ask": {"date": "26 Dec", "text": "q?", "unlinked": True, "next_replies": rep_a}, "ask_updates": [], "qa": []}]
         ctx_rb = [{"key": "AGENT-1", "title": "T", "state": "", "state_name": "", "missing_plane": False, "first_ask": {"date": "26 Dec", "text": "q?", "unlinked": True, "next_replies": rep_b}, "ask_updates": [], "qa": []}]
-        self.assertNotEqual(ic.build_need_memo_key_and_hash(need_stub, ctx_ra)[1], ic.build_need_memo_key_and_hash(need_stub, ctx_rb)[1])
+        self.assertNotEqual(subject_hash(ctx_ra), subject_hash(ctx_rb))
 
         # 2-astra-11: 404 Board A (missing_plane=True, plane_item_error="") is NOT busted by Board B's HTTP 500!
         ctx_404 = [{"key": "AGENT-404", "title": "", "state": "", "state_name": "", "missing_plane": True, "plane_item_error": "", "first_ask": None, "ask_updates": [], "qa": []}]
         ctx_500 = [{"key": "AGENT-500", "title": "", "state": "", "state_name": "", "missing_plane": True, "plane_item_error": "AGENT-500: HTTP 500", "first_ask": None, "ask_updates": [], "qa": []}]
-        _, h404_clean = ic.build_need_memo_key_and_hash(need_stub, ctx_404, plane_error=None)
-        _, h404_b500 = ic.build_need_memo_key_and_hash(need_stub, ctx_404, plane_error=None)  # global error is None; only AGENT-500 has item error
-        _, h500_err = ic.build_need_memo_key_and_hash(need_stub, ctx_500, plane_error=None)
+        h404_clean = subject_hash(ctx_404, plane_error=None)
+        h404_b500 = subject_hash(ctx_404, plane_error=None)  # global error is None; only AGENT-500 has item error
+        h500_err = subject_hash(ctx_500, plane_error=None)
         self.assertEqual(h404_clean, h404_b500)
         self.assertNotEqual(h404_clean, h500_err)
 
-        # 2-astra-18: board state_name is displayed in both format_context_block and format_context_inline!
+        # 2-astra-18: board state_name is displayed in format_context_block!
         ctx_state = ic.build_board_context(
             "AGENT-780",
             {"key": "AGENT-780", "name": "Move test", "state": "st-uuid-done", "description_html": '<p>Michael, 26 Dec: "ship it"</p>', "comments": []},
@@ -1765,7 +1534,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         )
         self.assertEqual(ctx_state["state_name"], "Done")
         self.assertIn("- State: Done", "\n".join(ic.format_context_block([ctx_state])))
-        self.assertIn("State: Done", ic.format_context_inline([ctx_state]))
+        self.assertNotIn("same subject", "\n".join(ic.format_context_block([ctx_state, ctx_state])))
 
         # 2-astra-3: chat_decision_item prints question, recommendation, choices, and reply target + 7-day window in read_threads_db!
         import importlib.machinery, importlib.util

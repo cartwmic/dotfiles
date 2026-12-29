@@ -1324,22 +1324,14 @@ def _is_duplicate_of_first(first: dict | None, upd: dict) -> bool:
 def format_context_block(
     contexts: list[dict],
     plane_error: str | None = None,
-    *,
-    seen_keys: set[str] | None = None,
 ) -> list[str]:
-    """Multi-line context block for Waits for the owner (cards & gates) — prints each subject in full once."""
+    """His own words on a subject: first ask, later asks, questions and their answers."""
     if not contexts:
         return ["Owner context (for writer only — none on record; explain in one sentence why he hears of this)"]
     lines: list[str] = []
     for ctx in contexts:
         key = ctx.get("key") or ""
         label = f"Owner context ({key}):" if key else "Owner context:"
-        if seen_keys is not None and key:
-            if key in seen_keys:
-                t_bit = f' ("{clip(ctx.get("title") or "", 80)}")' if ctx.get("title") else ""
-                lines.append(f"{label} same subject as above{t_bit}.")
-                continue
-            seen_keys.add(key)
         if ctx.get("missing_plane"):
             eff_err = ctx.get("plane_item_error") or plane_error
             reason = f"Plane unreachable: {eff_err}" if eff_err else "board item not found in Plane"
@@ -1394,85 +1386,6 @@ def format_context_block(
             d = f" {q['date']}" if q.get("date") else ""
             lines.append(f'- Asked{d}: "{q["question"]}" -> {q["answer"]}')
     return lines
-
-
-def format_context_inline(
-    contexts: list[dict],
-    plane_error: str | None = None,
-    *,
-    seen_keys: set[str] | None = None,
-) -> str:
-    """One indented line for bullet items (PRs, threads, jobs, notes, unread items) — prints each subject in full once."""
-    if not contexts:
-        return "  Owner context (for writer only — none on record; explain in one sentence why he hears of this)"
-    parts: list[str] = []
-    for ctx in contexts:
-        key = ctx.get("key") or ""
-        tag = f"({key})" if key else ""
-        if seen_keys is not None and key:
-            if key in seen_keys:
-                t_bit = f' ("{clip(ctx.get("title") or "", 80)}")' if ctx.get("title") else ""
-                parts.append(f"{tag} same subject as above{t_bit}.".strip())
-                continue
-            seen_keys.add(key)
-        if ctx.get("missing_plane"):
-            eff_err = ctx.get("plane_item_error") or plane_error
-            reason = "Plane unreachable" if eff_err else "not found in Plane"
-            parts.append(f"{tag} none on record ({reason}; writer: explain why he hears of this)".strip())
-            continue
-        state_name = flat(ctx.get("state_name") or "")
-        first = ctx.get("first_ask")
-        updates = ctx.get("ask_updates") or []
-        qa = ctx.get("qa") or []
-        if not first and not qa:
-            st_bit = f"State: {state_name}; " if state_name else ""
-            if ctx.get("agent_filed_note"):
-                parts.append(f"{tag} {st_bit}none of his words on record (filed by agent: {ctx['agent_filed_note']}; writer: explain why he hears of this)".strip())
-            else:
-                parts.append(f"{tag} {st_bit}none on record (no Said: pointer; writer: explain why he hears of this)".strip())
-            continue
-        segs: list[str] = []
-        if state_name:
-            segs.append(f"State: {state_name}")
-        if first:
-            d = f" ({first['date']})" if first.get("date") else ""
-            rt = f' (in reply to "{clip(first["replied_to"], 140)}")' if first.get("replied_to") else ""
-            st_s = _first_ask_status_suffix(first, inline=True)
-            if first.get("relayed"):
-                segs.append(f'Relayed ask{d}: {first["text"]}{st_s}')
-            else:
-                segs.append(f'First ask{d}{rt}: "{first["text"]}"{st_s}')
-        for upd in updates:
-            if _is_duplicate_of_first(first, upd):
-                continue
-            d = f" ({upd['date']})" if upd.get("date") else ""
-            rt_u = f' (in reply to "{clip(upd["replied_to"], 140)}")' if upd.get("replied_to") else ""
-            segs.append(f'Updated{d}{rt_u}: "{upd["text"]}"')
-        if qa:
-            open_qs = [q for q in qa if q.get("open") and not q.get("answer")]
-            unlinked_qs = [q for q in qa if q.get("unlinked") and not q.get("answer")]
-            ans_qs = [q for q in qa if q.get("answer")]
-            qa_bits = []
-            for q in open_qs + unlinked_qs + ans_qs:
-                d = f"{q['date']} " if q.get("date") else ""
-                if q.get("open") and not q.get("answer"):
-                    qa_bits.append(f'[OPEN {d}"{q["question"]}"]')
-                elif q.get("unlinked") and not q.get("answer"):
-                    replies = q.get("next_replies") or []
-                    if replies:
-                        r_bits = "; ".join(
-                            f'({r["time"]}) "{clip(r.get("snippet", ""), 200)}"'
-                            for r in replies
-                        )
-                        qa_bits.append(f'[not linked, judge from these: {d}"{q["question"]}" -> {r_bits}]')
-                    else:
-                        qa_bits.append(f'[not linked, judge from these — no message ID looked up: {d}"{q["question"]}"]')
-                else:
-                    qa_bits.append(f'[{d}"{q["question"]}" -> {clip(q["answer"], 300)}]')
-            segs.append("Q&A: " + "; ".join(qa_bits))
-        prefix = f"{tag} " if tag else ""
-        parts.append(prefix + " | ".join(segs))
-    return "  Owner context: " + " || ".join(parts)
 
 
 # ---- thin I/O adapters (Plane bulk cache + paced REST, read-only SQLite) ----
@@ -3259,97 +3172,7 @@ def related_state_for_keys(ctx_bundle: dict | None, keys: list[str]) -> dict:
     return {k: rel_map[k] for k in sorted(set(str(x) for x in keys if x)) if k in rel_map}
 
 
-def build_need_memo_key_and_hash(
-    need: dict,
-    contexts: list[dict],
-    *,
-    plane_error: str | None = None,
-    related_state: dict | None = None,
-) -> tuple[str, str]:
-    """Stable memo ID + canonical fingerprint for one open card/gate (excludes transient list number `n` and ticking age)."""
-    run_id = str(need.get("runId") or "")
-    board_ks = sorted(str(k) for k in (need.get("board_keys") or []) if k)
-    memo_id = f"card:{run_id[:16]}" if run_id else (f"card:{board_ks[0]}" if board_ks else f"card:{compute_subject_fingerprint(need.get('question') or '')}")
-    req = need.get("request")
-    req_canon = {
-        "lines": list(req.get("lines") or []),
-        "exclusions": list(req.get("exclusions") or []),
-        "examples": list(req.get("examples") or []),
-        "repo": str(req.get("repo") or ""),
-        "exceptions": list(req.get("exceptions") or []),
-    } if isinstance(req, dict) else None
-    scoped_plane_err = _scoped_plane_error(contexts, plane_error)
-    payload = {
-        "kind": "need",
-        "runId": run_id,
-        "name": str(need.get("name") or ""),
-        "type": str(need.get("kind") or ""),
-        "question": str(need.get("question") or ""),
-        "request": req_canon,
-        "recommendation": str(need.get("recommendation") or need.get("rec") or ""),
-        "missing": str(need.get("missing") or ""),
-        "also": list(need.get("also") or []),
-        "choices": need.get("choices") or [],
-        "links": list(need.get("links") or []),
-        "mover": str(need.get("mover") or ""),
-        "plane_error": scoped_plane_err,
-        "related_state": related_state or {},
-        "contexts": _canonical_context_facts(contexts),
-    }
-    return memo_id, compute_subject_fingerprint(payload)
-
-
 TICKING_AGE_RE = re.compile(r",\s+(?:less than an hour|\d+\s+(?:hours?|days?))\s+old\b", re.I)
-
-
-def build_section_item_memo_key_and_hash(
-    section: str,
-    item_text: str,
-    contexts: list[dict],
-    *,
-    plane_error: str | None = None,
-    related_state: dict | None = None,
-    stable_id: str = "",
-) -> tuple[str, str]:
-    """Stable memo ID + canonical fingerprint for any bullet/section item (PRs, jobs, threads, chat questions, refused merges, held threads)."""
-    clean_text = TICKING_AGE_RE.sub("", flat(item_text))
-    sec_slug = _slugify_subject(section)
-    if stable_id:
-        safe_id = re.sub(r"[^A-Za-z0-9._:/-]+", "-", str(stable_id)).strip("-")[:64]
-        memo_id = f"{sec_slug}:{safe_id}" if safe_id else f"{sec_slug}:{compute_subject_fingerprint(clean_text)}"
-    else:
-        memo_id = f"{sec_slug}:{compute_subject_fingerprint(clean_text)}"
-    scoped_plane_err = _scoped_plane_error(contexts, plane_error)
-    payload = {
-        "kind": "section_item",
-        "section": section,
-        "text": clean_text,
-        "plane_error": scoped_plane_err,
-        "related_state": related_state or {},
-        "contexts": _canonical_context_facts(contexts),
-    }
-    return memo_id, compute_subject_fingerprint(payload)
-
-
-def build_note_memo_key_and_hash(
-    note_text: str,
-    contexts: list[dict],
-    *,
-    plane_error: str | None = None,
-    related_state: dict | None = None,
-) -> tuple[str, str]:
-    """Stable memo ID + canonical fingerprint for one Coordinator FYI note."""
-    clean_note = flat(note_text)
-    memo_id = f"note:{compute_subject_fingerprint(clean_note)}"
-    scoped_plane_err = _scoped_plane_error(contexts, plane_error)
-    payload = {
-        "kind": "note",
-        "text": clean_note,
-        "plane_error": scoped_plane_err,
-        "related_state": related_state or {},
-        "contexts": _canonical_context_facts(contexts),
-    }
-    return memo_id, compute_subject_fingerprint(payload)
 
 
 def _slugify_subject(text: str) -> str:
@@ -3425,22 +3248,14 @@ def _is_verbatim_news(it: dict) -> bool:
     )
 
 
-def consolidate_unread_lines(
-    unread_lines: list[str],
-    ctx_bundle: dict,
-    *,
-    seen_keys: set[str] | None = None,
-    memo_store: dict | None = None,
-    use_memo: bool = True,
-    ending_for=None,
-) -> tuple[list[str], set[tuple[str, str, int]], set[str], dict]:
-    """Consolidate `# Unread results and answers` into one entry per subject with newest state, links, Q&A,
-    and item-level memoization. Never drops or hides any unacknowledged item or merge receipt!
+def group_unread(unread_lines: list[str], ctx_bundle: dict, *, ending_for=None) -> dict:
+    """Unread results sorted into subjects: `groups` (id, title, keys, lines, fresh, facts, newest), plus the `notes` before and the `rest` after them.
 
-    Returns `(out_lines, covered_pr_refs, covered_board_keys, memo_stats)`.
+    `lines` is the full text, `fresh` what stands beside a saved text (current endings and how to clear), `facts` what a saved text depends on.
+    Every unacknowledged item is in exactly one group.
     """
     if not unread_lines or not ctx_bundle:
-        return unread_lines, set(), set(), {"hits": 0, "misses": 0, "hit_ids": []}
+        return {"notes": [], "groups": [], "rest": list(unread_lines)}
 
     unread_items = ctx_bundle.get("unread_items") or []
     unread_by_id = ctx_bundle.get("unread_by_id") or {}
@@ -3451,9 +3266,6 @@ def consolidate_unread_lines(
     looked_up_mids = ctx_bundle.get("looked_up_mids")
     pr_keys = ctx_bundle.get("pr_keys") or {}
     allowed_projects = ctx_bundle.get("allowed_projects")
-    contexts_for = ctx_bundle.get("contexts_for")
-    plane_err = ctx_bundle.get("plane_error")
-    memo_entries = (memo_store or {}).get("entries") if isinstance(memo_store, dict) else {}
 
     def _keys_for_unread(it: dict) -> list[str]:
         uid = str(it.get("id") or "")
@@ -3537,13 +3349,11 @@ def consolidate_unread_lines(
 
     active_items = [unread_by_id[uid] for uid in ordered_active_ids if uid in unread_by_id]
     if not active_items:
-        return unread_lines, set(), set(), {"hits": 0, "misses": 0, "hit_ids": []}
+        return {"notes": [], "groups": [], "rest": list(unread_lines)}
 
     # 2. Group active unread items into one entry per subject (primary board key first, else Saved news prefix / subject)
     groups: dict[str, dict] = {}
     group_order: list[str] = []
-    covered_pr_refs: set[tuple[str, str, int]] = set()
-    covered_board_keys: set[str] = set()
     unlinked_news_items = [it for it in active_items if not _keys_for_unread(it)]
     news_shared_prefixes = _saved_news_shared_prefixes(unlinked_news_items)
 
@@ -3552,7 +3362,6 @@ def consolidate_unread_lines(
         ks = _keys_for_unread(it)
         if ks:
             primary_k = ks[0]
-            covered_board_keys.update(ks)
             gkey = f"board:{primary_k}"
             b_ctx = (ctx_bundle.get("board_contexts") or {}).get(primary_k)
             gtitle = (b_ctx.get("title") if b_ctx else "") or flat(it.get("subject") or primary_k)
@@ -3587,179 +3396,178 @@ def consolidate_unread_lines(
 
     group_order.sort(key=lambda gk: max((_item_ts(x) for x in groups[gk]["items"]), default=""), reverse=True)
 
-    # 3. Render one consolidated entry per subject (keeping every unread answer AND every merge receipt; nothing is suppressed!)
-    out: list[str] = list(preamble_lines)
-    memo_stats: dict = {"hits": 0, "misses": 0, "hit_ids": []}
-
+    # 3. One entry per subject, newest result first
+    out: list[dict] = []
     for gk in group_order:
         grp = groups[gk]
         gitems = sorted(grp["items"], key=_item_ts, reverse=True)
-        g_board_keys = grp["board_keys"]
-        kept_items = list(gitems)
-
-        newest = kept_items[0]
-        newest_ts = _item_ts(newest)
-        newest_date = fmt_date(newest_ts)
-        ctxs = contexts_for(g_board_keys) if (g_board_keys and contexts_for) else []
-
-        # Collect ALL distinct links across every item in this subject (never drop a shartifacts/PR/doc link!)
-        all_links: list[str] = []
-        seen_links: set[str] = set()
-        for it in kept_items:
-            for u in (it.get("links") or []):
-                nu = norm_url(u)
-                if nu and nu not in seen_links:
-                    seen_links.add(nu)
-                    all_links.append(str(u))
-
-        # Build clear-command hint covering EVERY item in this subject
-        all_group_ids = [str(it.get("id") or "") for it in gitems if it.get("id")]
-        numbered_tokens = [str(num_by_id[uid]) for uid in all_group_ids if uid in num_by_id]
-        unnumbered_ids = [uid for uid in all_group_ids if uid not in num_by_id]
-        clear_parts = []
-        if numbered_tokens:
-            clear_parts.append(f"unread-results seen {' '.join(numbered_tokens)}")
-        if unnumbered_ids:
-            clear_parts.append(f"unread-results seen --id {','.join(unnumbered_ids)}")
-        clear_hint = " ; ".join(clear_parts)
-
-        # Compute deterministic fingerprint over EVERY unclipped fact in this subject entry
-        newest_open_flag = _is_open_item(newest)
-        unlinked_ctx_text = "" if ctxs else _format_unlinked_unread_context(
-            newest, t3_messages, newest_open_flag, next_asst_by_msg=next_asst_by_msg, looked_up_mids=looked_up_mids
+        keyed = bool(grp["board_keys"])
+        newest_am = str(gitems[0].get("asked_message_id") or "")
+        all_ids = [str(it.get("id") or "") for it in gitems if it.get("id")]
+        numbers = [str(num_by_id[uid]) for uid in all_ids if uid in num_by_id]
+        unnumbered = [uid for uid in all_ids if uid not in num_by_id]
+        clear = " ; ".join(
+            ([f"unread-results seen {' '.join(numbers)}"] if numbers else [])
+            + ([f"unread-results seen --id {','.join(unnumbered)}"] if unnumbered else [])
         )
-        memo_id = f"unread:{g_board_keys[0]}" if g_board_keys else gk
-        scoped_plane_err = _scoped_plane_error(ctxs, ctx_bundle.get("plane_global_error"))
-        rel_state = related_state_for_keys(ctx_bundle, g_board_keys)
-        fp_items = []
-        item_endings: dict[str, tuple[str, str]] = {}
-        for it in kept_items:
-            uid_i = str(it.get("id") or "")
-            it_ks = _keys_for_unread(it)
-            it_text = f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}"
-            it_end_disp, it_end_fp = ending_for(it_ks, it_text) if callable(ending_for) else ("", "")
-            item_endings[uid_i] = (it_end_disp, it_end_fp)
+        lines: list[str] = []
+        fresh: list[str] = []
+        facts: list[dict] = []
+        seen_links: set[str] = set()
+        for pos, it in enumerate(gitems):
+            uid = str(it.get("id") or "")
             am = str(it.get("asked_message_id") or "")
-            owner_txt_i, owner_date_i = _owner_ask_from_t3(it, t3_messages, full=True)
-            it_open = _is_open_item(it)
-            unlinked_replies_full = []
-            if it_open:
-                c_o, _c_u, nxt_r = _classify_unanswered(
+            is_open = _is_open_item(it)
+            title, request, result = flat(it.get("title")), flat(it.get("request")), flat(it.get("result"))
+            ending, ending_fact = ending_for(_keys_for_unread(it), f"{title} {request} {result}") if callable(ending_for) else ("", "")
+            replies: list[dict] = []
+            if is_open:
+                still_open, _u, next_replies = _classify_unanswered(
                     am, next_asst_by_msg, looked_up_mids, after_ts=str(it.get("updated_at") or "") or None
                 )
-                unlinked_replies_full = [
-                    {"open": c_o, "time": r.get("time") or "", "text": r.get("full_text") or r.get("snippet") or ""}
-                    for r in nxt_r
-                ] if nxt_r else [{"open": c_o}]
-            fp_items.append({
-                "id": uid_i,
-                "updated_at": _item_ts(it),
-                "kind": str(it.get("kind") or ""),
-                "title": flat(it.get("title")),
-                "request": flat(it.get("request")),
-                "result": flat(it.get("result")),
-                "links": list(it.get("links") or []),
-                "owner_message_id": am,
-                "owner_message_date": owner_date_i,
-                "owner_message_text": owner_txt_i,
-                "open": it_open,
-                "unlinked_replies": unlinked_replies_full,
-                "ending": it_end_fp,
+                replies = [
+                    {"open": still_open, "time": r.get("time") or "", "text": r.get("full_text") or r.get("snippet") or ""} for r in next_replies
+                ] if next_replies else [{"open": still_open}]
+            owner_text, owner_date = _owner_ask_from_t3(it, t3_messages, full=True)
+            facts.append({
+                "id": uid, "updated_at": _item_ts(it), "kind": str(it.get("kind") or ""), "title": title, "request": request,
+                "result": result, "links": list(it.get("links") or []), "owner_message_id": am, "owner_message_date": owner_date,
+                "owner_message_text": owner_text, "open": is_open, "unlinked_replies": replies, "ending": ending_fact,
             })
-        newest_ending_display = item_endings.get(str(newest.get("id") or ""), ("", ""))[0]
-        fp_payload = {
-            "kind": "unread_subject",
-            "id": memo_id,
-            "title": grp["title"],
-            "plane_error": scoped_plane_err,
-            "related_state": rel_state,
-            "contexts": _canonical_context_facts(ctxs),
-            "unlinked_context": unlinked_ctx_text,
-            "items": fp_items,
-        }
-        fp_hash = compute_subject_fingerprint(fp_payload)
+            number = f"#{num_by_id[uid]} " if uid in num_by_id else ""
+            asked = ""
+            if request and not request.lower().startswith("saved update from ") and request.lower() != title.lower():
+                asked = f' [Asked: "{request}"]'
+            body = result if _is_verbatim_news(it) else clip(result, 600 if pos else 1200)
+            said = f"{body}{asked}" if body.startswith(title) else f"{title}{asked}: {body}"
+            tag = _format_open_status_tag(it, next_asst_by_msg, looked_up_mids, prefix=" ") if is_open else ""
+            links = [str(u) for u in (it.get("links") or []) if norm_url(u) and norm_url(u) not in seen_links and str(u) not in said]
+            seen_links.update(norm_url(u) for u in links)
+            link_s = f" ({', '.join(links)})" if links else ""
+            end_s = f" — Ending: {ending}" if ending else ""
+            lines.append(f"- {number}[{uid}] ({fmt_date(_item_ts(it)) or 'recent'}) {said}{link_s}{tag}{end_s}")
+            if ending:
+                fresh.append(f"- {number}[{uid}] — Ending: {ending}")
+            if not keyed and (pos == 0 or (am and am != newest_am)):
+                context = _format_unlinked_unread_context(
+                    it, t3_messages, is_open, next_asst_by_msg=next_asst_by_msg, looked_up_mids=looked_up_mids
+                )
+                if pos == 0 or "none on record" not in context:
+                    lines.append(f"  {context}")
+        out.append({
+            "id": gk, "title": grp["title"], "keys": list(grp["board_keys"]), "newest": _item_ts(gitems[0]), "facts": facts,
+            "lines": [f"**Unread results** ({len(gitems)}; to clear: {clear})", *lines],
+            "fresh": [f"**Unread results** ({len(gitems)}; to clear: {clear})", *fresh],
+        })
+    return {"notes": preamble_lines, "groups": out, "rest": unrecognized_lines + footer_lines}
 
-        cached = memo_entries.get(memo_id) if (use_memo and isinstance(memo_entries, dict)) else None
-        key_label = f" ({', '.join(g_board_keys)})" if g_board_keys else ""
-        if isinstance(cached, dict) and str(cached.get("hash") or "") == fp_hash and str(cached.get("text") or "").strip():
-            memo_stats["hits"] += 1
-            memo_stats["hit_ids"].append(memo_id)
-            d_s = f"; newest {newest_date}" if newest_date else ""
-            out.append(f"### {grp['title']}{key_label} — [CACHED — unchanged, paste verbatim{d_s}; key={memo_id}@{fp_hash}]")
-            out.append(str(cached["text"]).strip())
-            if newest_ending_display:
-                out.append(f"Ending: {newest_ending_display}")
-            for old_it in kept_items[1:]:
-                oid = str(old_it.get("id") or "")
-                old_end = item_endings.get(oid, ("", ""))[0]
-                if old_end:
-                    onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
-                    out.append(f"Ending ({onum}[{oid}]): {old_end}")
-            out.append(f"To clear ({len(gitems)} unread): {clear_hint}")
-            out.append("")
+
+# What stands in a subject's block, in this order, after his own words
+BLOCK_ORDER = ("decision", "result", "running", "progress", "other", "next")
+
+
+def render_subjects(pieces: list[dict], ctx_bundle: dict | None, *, memo_entries: dict | None = None) -> tuple[list[str], dict]:
+    """One block per subject from every piece of the material.
+
+    A piece has `kind` (one of BLOCK_ORDER), `keys` (board items, its subject first) and `lines`; and, when it needs them, `id` and `title` (a subject
+    without a board item), `contexts`, `fresh` (what stands beside a saved text), `facts` (what a saved text depends on; else its lines), `n` (decision
+    number), `newest`, `line_only` (alone it is one line at the end) and `optional` (left out unless its subject has a block; counted in `left_out`).
+    """
+    bundle = ctx_bundle or {}
+    boards = bundle.get("board_contexts") or {}
+    subjects: dict[str, dict] = {}
+    loose: list[dict] = []
+    for piece in pieces:
+        key = piece["keys"][0] if piece.get("keys") else ""
+        sid = f"subject:{key}" if key else str(piece.get("id") or "")
+        if not sid:
+            loose.append(piece)
             continue
+        subject = subjects.setdefault(sid, {"id": sid, "key": key, "pieces": []})
+        if not any(p["kind"] == piece["kind"] and p["lines"] == piece["lines"] for p in subject["pieces"]):
+            subject["pieces"].append(piece)
 
-        memo_stats["misses"] += 1
-        d_s = f", newest {newest_date}" if newest_date else ""
-        out.append(f"### {grp['title']}{key_label} — {len(kept_items)} unread{d_s} [WRITE NEW — save as === {memo_id}@{fp_hash} ===]")
-        if ctxs:
-            out.extend(format_context_block(ctxs, plane_err, seen_keys=seen_keys))
+    left_out: dict[str, int] = {}
+    blocks, waiting = [], []
+    for subject in subjects.values():
+        parts = subject["pieces"]
+        if all(p.get("optional") for p in parts):
+            for p in parts:
+                left_out[p["optional"]] = left_out.get(p["optional"], 0) + 1
+        elif all(p.get("optional") or p.get("line_only") for p in parts):
+            waiting.append(subject)
         else:
-            out.append(unlinked_ctx_text)
+            blocks.append(subject)
+    for p in loose:
+        if p.get("optional"):
+            left_out[p["optional"]] = left_out.get(p["optional"], 0) + 1
+    loose = [p for p in loose if not p.get("optional")]
 
-        newest_id = str(newest.get("id") or "")
-        newest_num = f"#{num_by_id[newest_id]} " if newest_id in num_by_id else ""
-        newest_title = flat(newest.get("title"))
-        newest_res = flat(newest.get("result")) if _is_verbatim_news(newest) else clip(flat(newest.get("result")), 1200)
-        newest_req = flat(newest.get("request"))
-        newest_tag = _format_open_status_tag(newest, next_asst_by_msg, looked_up_mids, prefix=" ") if newest_open_flag else ""
-        req_bit = (
-            f' [Asked: "{newest_req}"]'
-            if newest_req and not newest_req.lower().startswith("saved update from ") and newest_req.lower() != newest_title.lower()
-            else ""
-        )
-        out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {newest_title}{req_bit} — {newest_res}{newest_tag}")
-        if newest_ending_display:
-            out.append(f"Ending: {newest_ending_display}")
-        if all_links:
-            out.append("Links: " + " | ".join(all_links))
+    def rank(subject: dict) -> tuple:
+        parts = subject["pieces"]
+        numbers = [p["n"] for p in parts if p.get("n")]
+        kinds = {p["kind"] for p in parts}
+        return (min(numbers) if numbers else 10**6, "result" not in kinds, "running" not in kinds)
 
-        if len(kept_items) > 1:
-            newest_am = str(newest.get("asked_message_id") or "")
-            out.append(f"Earlier unread in this subject ({len(kept_items) - 1} older):")
-            for old_it in kept_items[1:]:
-                oid = str(old_it.get("id") or "")
-                onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
-                odate = fmt_date(_item_ts(old_it))
-                otitle = flat(old_it.get("title"))
-                ores = flat(old_it.get("result")) if _is_verbatim_news(old_it) else clip(flat(old_it.get("result")), 600)
-                oreq = flat(old_it.get("request"))
-                oopen = _is_open_item(old_it)
-                otag = _format_open_status_tag(old_it, next_asst_by_msg, looked_up_mids, prefix=" ") if oopen else ""
-                olinks = f" ({', '.join(old_it.get('links') or [])})" if old_it.get("links") else ""
-                oreq_bit = ""
-                if oreq and not oreq.lower().startswith("saved update from ") and oreq.lower() != otitle.lower():
-                    oreq_bit = f' [Asked: "{oreq}"]'
-                old_end_disp = item_endings.get(oid, ("", ""))[0]
-                end_bit = f" — Ending: {old_end_disp}" if old_end_disp else ""
-                out.append(f"- {onum}[{oid}] ({odate}) {otitle}{oreq_bit}: {ores}{olinks}{otag}{end_bit}")
-                if not ctxs:
-                    old_am = str(old_it.get("asked_message_id") or "")
-                    if old_am and old_am != newest_am:
-                        o_ctx = _format_unlinked_unread_context(
-                            old_it, t3_messages, oopen, next_asst_by_msg=next_asst_by_msg, looked_up_mids=looked_up_mids
-                        )
-                        if "none on record" not in o_ctx:
-                            out.append(f"  {o_ctx}")
+    blocks.sort(key=lambda s: max((p.get("newest") or "" for p in s["pieces"]), default=""), reverse=True)
+    blocks.sort(key=rank)
 
-        out.append(f"To clear: {clear_hint}")
+    def title_of(subject: dict) -> str:
+        board = boards.get(subject["key"]) or {}
+        return flat(board.get("title") or next((p["title"] for p in subject["pieces"] if p.get("title")), "") or subject["key"])
+
+    own = {s["key"] for s in blocks if s["key"]}
+    told: set[str] = set()
+    out: list[str] = []
+    stats: dict = {"hits": 0, "misses": 0, "hit_ids": [], "left_out": left_out}
+    for subject in blocks:
+        parts = sorted(subject["pieces"], key=lambda p: BLOCK_ORDER.index(p["kind"]))
+        keys = list(dict.fromkeys(k for p in parts for k in p.get("keys") or ()))
+        contexts = [boards[k] for k in keys if k in boards] or [c for p in parts for c in p.get("contexts") or ()]
+        fingerprint = compute_subject_fingerprint({
+            "id": subject["id"],
+            "plane_error": _scoped_plane_error(contexts, bundle.get("plane_global_error")),
+            "related_state": related_state_for_keys(bundle, keys),
+            "contexts": _canonical_context_facts(contexts),
+            "pieces": [p.get("facts") or p["lines"] for p in parts],
+        })
+        tag = f"{subject['id']}@{fingerprint}"
+        head = f"# {title_of(subject)}" + (f" ({subject['key']})" if subject["key"] else "")
+        saved = (memo_entries or {}).get(subject["id"])
         out.append("")
+        if isinstance(saved, dict) and str(saved.get("hash") or "") == fingerprint and str(saved.get("text") or "").strip():
+            stats["hits"] += 1
+            stats["hit_ids"].append(subject["id"])
+            out += [f"{head} [CACHED — unchanged, paste verbatim; key={tag}]", str(saved["text"]).strip()]
+            for p in parts:
+                out += p.get("fresh") or ()
+            continue
+        stats["misses"] += 1
+        out.append(f"{head} [WRITE NEW — save as === {tag} ===]")
+        here = [k for k in keys if k == subject["key"] or (k not in own and k not in told)]
+        told.update(here)
+        if subject["key"] or contexts or parts[0]["kind"] == "decision":
+            mine = [boards[k] for k in here if k in boards] if subject["key"] else contexts
+            out += format_context_block(mine, bundle.get("plane_error"))
+        elsewhere = [k for k in keys if k not in here]
+        if elsewhere:
+            out.append("Touches other subjects: " + ", ".join(elsewhere))
+        for p in parts:
+            out += p["lines"]
 
-    if unrecognized_lines:
-        out.extend(unrecognized_lines)
-    if footer_lines:
-        out.extend(footer_lines)
-    return out, covered_pr_refs, covered_board_keys, memo_stats
+    if waiting:
+        out += ["", f"# Only waiting, nothing new ({len(waiting)})"]
+        for subject in waiting:
+            texts = "; ".join(line for p in subject["pieces"] if p.get("line_only") for line in p["lines"])
+            out.append(f"- {title_of(subject)} ({subject['key']}): {texts}")
+    if loose:
+        out += ["", "# Without a board item (none of his words are on record: say in one sentence why he hears of it, or leave out internal noise)"]
+        for p in loose:
+            title = f"{p['title']}: " if p.get("title") else ""
+            out += [f"- {title}{p['lines'][0].removeprefix('- ')}", *p["lines"][1:]]
+            if p.get("contexts"):
+                out += format_context_block(p["contexts"], bundle.get("plane_error"))
+    return out, stats
 
 
 def fmt_time(iso_str: str | None) -> str:

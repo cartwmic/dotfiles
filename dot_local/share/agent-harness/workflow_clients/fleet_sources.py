@@ -1456,56 +1456,26 @@ def build_in_flight(
     }
 
 
-def format_in_flight_lines(in_flight, now):
-    """Render `# In flight` as four factual subsections with plain titles."""
-    out = ["", "# In flight"]
-    running = in_flight.get("running") or []
-    out.append("## Running now (%d)" % len(running))
-    if not running:
-        out.append("- None.")
-    else:
-        for item in running:
-            bks = ", ".join(item["boardKeys"])
-            bk_s = (" (%s)" % bks) if bks else ""
-            actors = ", ".join(item["actors"]) if item["actors"] else "agent"
-            ago_s = _fmt_ago_short(now, item.get("lastActivityAt"))
-            act_s = (", last activity %s" % ago_s) if ago_s else ""
-            out.append("- %s%s: %s running%s" % (item["title"], bk_s, actors, act_s))
+def in_flight_pieces(in_flight, now):
+    """One fact per job in flight, for its subject's block: `keys`, `title`, `text`, and `fact` (the text without its ticking age)."""
+    out = []
 
-    waiting = in_flight.get("waiting") or []
-    out.append("## Waiting on build, review, or merge (%d)" % len(waiting))
-    if not waiting:
-        out.append("- None.")
-    else:
-        for item in waiting:
-            bks = ", ".join(item["boardKeys"])
-            bk_s = (" (%s)" % bks) if bks else ""
-            out.append("- %s%s: %s" % (item["title"], bk_s, "; ".join(item["reasons"])))
+    def add(bucket, item, fact, age=""):
+        keys = item.get("boardKeys") or ([item["boardKey"]] if item.get("boardKey") else [])
+        out.append({"bucket": bucket, "keys": list(keys), "title": item["title"], "fact": fact, "text": fact + age})
 
-    held = in_flight.get("held") or []
-    out.append("## Held by allowance check (%d)" % len(held))
-    if not held:
-        out.append("- None.")
-    else:
-        for item in held:
-            bks = ", ".join(item["boardKeys"])
-            bk_s = (" (%s)" % bks) if bks else ""
-            since_s = _fmt_ago_short(now, item.get("heldSince"))
-            held_for = ("held since %s; " % since_s) if since_s else ""
-            q_s = ("%d queued; " % item["queuedCount"]) if item.get("queuedCount") else ""
-            also_s = "next turn held while current turn finishes; " if item.get("alsoRunning") else ""
-            out.append("- %s%s: %s%s%s%s" % (item["title"], bk_s, also_s, held_for, q_s, item["frees"]))
-
-    resting = in_flight.get("resting") or []
-    backlog_cnt = int(in_flight.get("backlog_resting_count") or 0)
-    out.append("## Resting (%d)" % len(resting))
-    if not resting:
-        out.append("- None.")
-    else:
-        for item in resting:
-            out.append("- %s (%s): waits for %s" % (item["title"], item["boardKey"], item["waitsFor"]))
-    if backlog_cnt > 0:
-        out.append("  (+%d deferred Backlog items with board wait dates omitted)" % backlog_cnt)
+    for item in in_flight.get("running") or []:
+        ago_s = _fmt_ago_short(now, item.get("lastActivityAt"))
+        add("running", item, "Running now: %s" % (", ".join(item["actors"]) or "agent"), ", last activity %s" % ago_s if ago_s else "")
+    for item in in_flight.get("waiting") or []:
+        add("waiting", item, "Next step: %s" % "; ".join(item["reasons"]))
+    for item in in_flight.get("held") or []:
+        since_s = _fmt_ago_short(now, item.get("heldSince"))
+        queued = "; %d queued" % item["queuedCount"] if item.get("queuedCount") else ""
+        also = "; next turn held while current turn finishes" if item.get("alsoRunning") else ""
+        add("held", item, "Held by the allowance check: %s%s%s" % (item["frees"], queued, also), "; held since %s" % since_s if since_s else "")
+    for item in in_flight.get("resting") or []:
+        add("resting", item, "Next step: waits for %s" % item["waitsFor"])
     return out
 
 

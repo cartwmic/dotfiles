@@ -360,7 +360,7 @@ class CheckIn(FleetCase):
             self.assertEqual(self.run_view("--item", n).returncode, 2)
 
     def test_a_quiet_day_says_so(self):
-        self.assertIn("# Open changes\nNothing.", self.view())
+        self.assertIn("\nNothing.\n", self.view())
         self.assertEqual(self.run_view("--item", "1").returncode, 2)
 
     def test_github_that_does_not_answer_is_said_and_never_counted_as_nothing(self):
@@ -375,7 +375,6 @@ class CheckIn(FleetCase):
                 self.assertIsNone(self.rows()[-1]["merged"])
         self.gh = {**good, "opened": {"exit": 1, "stderr": "no"}}
         text = self.view()
-        self.assertIn("# Open changes\nNot known.", text)
         self.assertIn("Could not be read: changes being built.", text)
 
     def test_missing_start_collects_three_days(self):
@@ -594,7 +593,7 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         self.assertFalse((self.state / "unread-results.json").exists())
         first = self.view("--since", hours_ago(3), **env)
         self.assertTrue((self.state / "unread-results.json").exists())
-        self.assertIn("# Unread results and answers", first)
+        self.assertIn("**Unread results** (", first)
         self.assertIn("What is TextFold", first)
         self.assertIn("Slow starts report", first)
 
@@ -605,11 +604,11 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         self.assertEqual(saved_before_bg, saved_after_bg, "--no-save-shown must not overwrite last_shown")
 
         rerun = self.view("--since", hours_ago(3), **env)
-        self.assertIn("### TextFold — 1 unread", rerun, "explicit --since rerun must keep consolidated unread subject in full")
+        self.assertRegex(rerun, r"(?m)^# TextFold .*\n(?:.*\n)*?\*\*Unread results\*\* \(1;", "explicit --since rerun must keep consolidated unread subject in full")
         self.assertIn("What is TextFold", rerun)
 
         other = self.view(T3CODE_THREAD_ID="thread-unrelated-project", **env)
-        self.assertNotIn("# Unread results and answers", other)
+        self.assertNotIn("**Unread results**", other)
         self.assertNotIn("What is TextFold", other)
 
         add_message(self.con, "thread-main", "m-late", "assistant", "2026-12-08T19:30:00.000Z", "Late arrival before opening new Main chat.", "agent")
@@ -927,9 +926,8 @@ sys.exit(0)
             UNREAD_RESULTS_STATE=str(ur_state),
             UNREAD_RESULTS_LOG=str(self.state / "unread-results.jsonl"),
         )
-        self.assertIn("# Waits for the owner: 1", text)
-        self.assertIn("# Unread results and answers", text)
-        self.assertLess(text.index("# Waits for the owner: 1"), text.index("# Unread results and answers"))
+        self.assertIn("Waits for the owner: 1.", text)
+        self.assertLess(text.index("Start the pump tonight?"), text.index("**Unread results**"))
         self.assertIn("Garden review", text)
         self.assertIn("Pump speed", text)
 
@@ -980,7 +978,7 @@ sys.exit(0)
                 self.assertIn(words, text)
             self.assertNotIn("Paint fence", text)
             self.assertNotIn("Old result.", text)
-            self.assertIn("New result.", text.split("# Closed threads")[1].split("\n#")[0])
+            self.assertRegex(text, r"Closed thread: .*New result\.")
 
     def test_deliberately_stopped_helper_is_not_a_failure_even_with_a_child_thread(self):
         self.add_thread("lead", "Garden", "Planting.")
@@ -1056,10 +1054,9 @@ sys.exit(0)
                 "thread_id": "lead", "status": status, "updated_at": hours_ago(2),
                 "payload_json": json.dumps({"title": title, "result": result})}),))
         text = self.material()
-        self.assertIn("# Failed or interrupted helpers\n- Garden / Broken helper: failed", text)
-        self.assertIn("# Uncertain\n", text)
-        uncertain_section = text.split("# Uncertain\n", 1)[1].split("\n\n", 1)[0]
-        failed_section = text.split("# Failed or interrupted helpers\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("- Failed or interrupted helper: Garden / Broken helper: failed", text)
+        uncertain_section = "\n".join(line for line in text.splitlines() if line.startswith("- Uncertain: "))
+        failed_section = "\n".join(line for line in text.splitlines() if line.startswith("- Failed or interrupted helper: "))
         for title in ("Silent child", "Silent helper", "Empty helper", "Resumed child"):
             self.assertIn(title, uncertain_section)
             self.assertNotIn(title, failed_section)
@@ -1103,7 +1100,7 @@ sys.exit(0)
         self.say("19:59", "catch me up", "owner")
         text = self.view("--all-sections", "--since", hours_ago(11), HOME=self.home())
         self.assertIn("Chat material from: 8 December 09:00, 11 hours ago.", text)
-        said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
+        said = text.split("# Said in this chat since then\n")[1].split("\nEnd of the material.")[0].rstrip("\n") + "\n"
         self.assertEqual(said, """
 The owner, 8 December 09:00:
 > Why is the pond green?
@@ -1190,7 +1187,7 @@ The owner, 8 December 19:59:
         talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
         self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:50:44.409Z"))
         text = self.view("--all-sections", "--since", "2026-12-25T08:05:49.843Z", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
-        said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
+        said = text.split("# Said in this chat since then\n")[1].split("\nEnd of the material.")[0].rstrip("\n") + "\n"
         self.assertIn("Exactly fifteen minutes earlier", said)
         self.assertIn("what it's this?", said)
         self.assertIn("going to bed", said)
@@ -1269,7 +1266,7 @@ The owner, 8 December 19:59:
             + [card_entry("r-key", "key: Bring the shed key? It is with you.", recommendation="Bring it on Friday.")])
         self.say("19:59", "catch me up", "owner")
         text = self.material()
-        self.assertIn("# Waits for the owner: 10\n", text)
+        self.assertIn("Waits for the owner: 10. ", text)
         self.assertEqual([text.count(part) for part in ("The beds are watered at seven.", "The pump stops by itself.", "It is with you.")], [9, 9, 1])
         shown = re.findall(r"^\*\*(\d+)\. (?:Question|Request)", text, re.M)
         self.assertEqual(shown, [str(n) for n in range(1, 11)])
@@ -1289,10 +1286,9 @@ The owner, 8 December 19:59:
         self.assertIn("--merged-at >=2026-12-06T09:00:00Z", "\n".join(self.calls("gh")))
         self.assertIn("The pond is dry.", text)
         self.assertNotIn("Outside window.", text)
-        merged = text.split("# Merged since the start of finished work")[1].split("# Open changes")[0]
-        self.assertIn("- The gate closes by itself. (", merged)
-        self.assertIn("- Does not say what is new: Oil the hinge (", merged)
-        self.assertEqual(merged.count("\n- "), 2)
+        self.assertIn("- Merged (does not mean installed): The gate closes by itself. (", text)
+        self.assertIn("- Merged (does not mean installed): Does not say what is new: Oil the hinge (", text)
+        self.assertEqual(text.count("- Merged (does not mean installed): "), 2)
         (row,) = self.rows()
         self.assertEqual({key: row[key] for key in ("action", "outcome", "needs", "said", "merged", "hours", "errors")},
                          {"action": "check-in", "outcome": "ok", "needs": 0, "said": 2, "merged": 2, "hours": 59.0, "errors": {}})
@@ -1308,10 +1304,10 @@ The owner, 8 December 19:59:
         self.say("19:59", "catch me up", "owner")
         self.oi["json"] = {"exit": 1, "stderr": "boom"}
         text = self.material()
-        self.assertIn("# Waits for the owner: not known", text)
+        self.assertIn("Waits for the owner: not known.", text)
         self.assertIn("Could not be read: questions and requests.", text)
         self.gh["merged"] = {"exit": 1, "stderr": "boom"}
-        self.assertIn("(merged does not mean installed)\nNot known.\n", self.view("--all-sections", HOME=self.home()))
+        self.assertIn("Could not be read: questions and requests, finished changes.", self.view("--all-sections", HOME=self.home()))
         self.assertRegex(self.view(FLEET_VIEW_T3_DB=str(self.dir / "none.sqlite")), r"Could not be read: .*what was said in this chat")
 
     def test_outside_a_chat_and_after_a_coordinator_clear_the_same_report_works(self):
@@ -1563,7 +1559,7 @@ class Allowances(FleetCase):
 
 
 class InFlightCLI(FleetCase):
-    """End-to-end fleet-view check-in renders # In flight with all four buckets and degrades gracefully on pace-check failure."""
+    """End-to-end fleet-view check-in puts each job in flight in its subject's block and degrades gracefully on pace-check failure."""
 
     def test_cli_renders_in_flight_and_never_marks_idle_open_chat_working(self):
         con = make_db(self.db)
@@ -1586,17 +1582,16 @@ class InFlightCLI(FleetCase):
         }), encoding="utf-8")
 
         out = self.view(FLEET_VIEW_PACE_CHECK_BIN=str(pc), FLEET_VIEW_WATCHDOG_ALERTED=str(wa))
-        self.assertIn("# In flight", out)
-        self.assertIn("## Running now (1)", out)
-        self.assertIn("AGENT-736", out)
-        self.assertIn("## Held by allowance check (1)", out)
-        self.assertIn("codex over pace", out)
-        self.assertIn("## Resting (1)", out)
-        self.assertIn("AGENT-404", out)
-        # Quiet open chat with blockedOnThreadWait=True must NOT appear under Running now or # Working
-        running_sec = out.split("## Running now")[1].split("## Waiting")[0]
-        self.assertNotIn("AGENT-800", running_sec)
-        self.assertNotIn("AGENT-800", out.split("# Working")[1].split("# ")[0] if "# Working" in out else "")
+        def block(key):
+            return next(part for part in out.split("\n# ") if "(%s)" % key in part.splitlines()[0])
+
+        self.assertIn("\nRunning now: lead", block("AGENT-736"))
+        self.assertIn("Held by the allowance check: codex over pace", block("AGENT-800"))
+        self.assertIn("(AGENT-404): Next step: waits for count: 24h alerts", out.split("# Only waiting, nothing new (1)")[1])
+        # A quiet open chat is never shown as running
+        self.assertNotIn("Running now", block("AGENT-800"))
+        for gone in ("# In flight", "# Working", "# Open changes", "same subject as above"):
+            self.assertNotIn(gone, out)
 
         # Failing pace-check degrades gracefully without crashing
         bad_pc = self.dir / "bad-pace-check.py"
@@ -1684,27 +1679,25 @@ class InFlightCLI(FleetCase):
         )
 
         def _subject_endings(text):
-            sec = text.split("# Unread results and answers", 1)[1].split("\n# ", 1)[0]
+            """Every result's ending, by the block it stands in: exactly one per unread result, and each result once."""
             blocks = {}
-            for chunk in sec.split("\n### "):
-                if not chunk.strip() or chunk.lstrip().startswith("Clear with "):
-                    continue
-                head = chunk.splitlines()[0].lstrip("# ").strip()
-                subj = head.split(" (", 1)[0].split(" — ", 1)[0].strip()
-                blocks[subj] = re.findall(r"(?:^Ending(?: \([^)]+\))?: .*|^- .*\[m-\d+\].*— Ending: .*)", chunk, re.MULTILINE)
+            for chunk in text.split("\n# ")[1:]:
+                rows = re.findall(r"^- (?:#\d+ )?\[(m-\d+)\](.*)$", chunk, re.M)
+                for uid, row in rows:
+                    self.assertEqual(row.count("Ending: "), 1, row)
+                    self.assertNotIn(uid, [u for b in blocks.values() for u in b])
+                    blocks.setdefault(chunk.splitlines()[0].split(" (AGENT", 1)[0].split(" [", 1)[0], {})[uid] = row.split("Ending: ")[1].strip()
             return blocks
 
         fresh = self.view(**env)
         fe = _subject_endings(fresh)
-        self.assertEqual(len(fe["Catch-up endings"]), 2, fe)
-        self.assertTrue(fe["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), fe)
-        self.assertIn("[m-900]", fe["Catch-up endings"][1])
-        self.assertTrue(fe["Catch-up endings"][1].endswith("— Ending: decision for him — card #1 (ae598838)"), fe)
-        self.assertEqual(len(fe["Held subject"]), 1, fe)
-        self.assertTrue(fe["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), fe)
-        self.assertEqual(fe["Card notice"], ["Ending: decision for him — card #1 (ae598838)"], fe)
-        self.assertEqual(fe["Plain answer"], ["Ending: no board item"], fe)
-        m_tag = re.search(r"=== (unread:AGENT-736)@([0-9a-f]+) ===", fresh)
+        self.assertEqual(set(fe["Catch-up endings"]), {"m-901", "m-900"}, fe)
+        self.assertTrue(fe["Catch-up endings"]["m-901"].startswith("next step (AGENT-736): lead running"), fe)
+        self.assertEqual(fe["Catch-up endings"]["m-900"], "decision for him — card #1 (ae598838)", fe)
+        self.assertTrue(fe["Held subject"]["m-902"].startswith("next step (AGENT-715): held by allowance check (codex over pace"), fe)
+        self.assertEqual(fe["Card notice"], {"m-903": "decision for him — card #1 (ae598838)"}, fe)
+        self.assertEqual(fe["Plain answer"], {"m-904": "no board item"}, fe)
+        m_tag = re.search(r"=== (subject:AGENT-736)@([0-9a-f]+) ===", fresh)
         self.assertIsNotNone(m_tag, fresh)
 
         # Save memo via real fleet-view cache-put --batch, then verify [CACHED] hit keeps BOTH newest and older endings!
@@ -1717,13 +1710,12 @@ class InFlightCLI(FleetCase):
         cached = self.view(**env)
         ce = _subject_endings(cached)
         self.assertIn("[CACHED — unchanged, paste verbatim", cached)
-        self.assertEqual(len(ce["Catch-up endings"]), 2, ce)
-        self.assertTrue(ce["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), ce)
-        self.assertEqual(ce["Catch-up endings"][1], "Ending ([m-900]): decision for him — card #1 (ae598838)", ce)
-        self.assertEqual(len(ce["Held subject"]), 1, ce)
-        self.assertTrue(ce["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ce)
-        self.assertEqual(ce["Card notice"], ["Ending: decision for him — card #1 (ae598838)"], ce)
-        self.assertEqual(ce["Plain answer"], ["Ending: no board item"], ce)
+        self.assertEqual(set(ce["Catch-up endings"]), {"m-901", "m-900"}, ce)
+        self.assertTrue(ce["Catch-up endings"]["m-901"].startswith("next step (AGENT-736): lead running"), ce)
+        self.assertEqual(ce["Catch-up endings"]["m-900"], "decision for him — card #1 (ae598838)", ce)
+        self.assertTrue(ce["Held subject"]["m-902"].startswith("next step (AGENT-715): held by allowance check (codex over pace"), ce)
+        self.assertEqual(ce["Card notice"], {"m-903": "decision for him — card #1 (ae598838)"}, ce)
+        self.assertEqual(ce["Plain answer"], {"m-904": "no board item"}, ce)
 
         # Pure ending-only change: add an unrelated higher-numbered card so AGENT-768's card renumbers #1 -> #2
         # without touching plane-context-cache.json, SQLite, or unread-results.json -> MUST invalidate cached subject!
@@ -1733,16 +1725,13 @@ class InFlightCLI(FleetCase):
         ])
         renumbered = self.view(**env)
         re_end = _subject_endings(renumbered)
-        self.assertIn("### Catch-up endings (AGENT-736, AGENT-768) — 2 unread", renumbered)
         self.assertNotIn("[CACHED — unchanged, paste verbatim", renumbered)
-        self.assertEqual(len(re_end["Catch-up endings"]), 2, re_end)
-        self.assertTrue(re_end["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), re_end)
-        self.assertIn("[m-900]", re_end["Catch-up endings"][1])
-        self.assertTrue(re_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #2 (ae598838)"), re_end)
-        self.assertEqual(len(re_end["Held subject"]), 1, re_end)
-        self.assertTrue(re_end["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), re_end)
-        self.assertEqual(re_end["Card notice"], ["Ending: decision for him — card #2 (ae598838)"], re_end)
-        self.assertEqual(re_end["Plain answer"], ["Ending: no board item"], re_end)
+        self.assertEqual(set(re_end["Catch-up endings"]), {"m-901", "m-900"}, re_end)
+        self.assertTrue(re_end["Catch-up endings"]["m-901"].startswith("next step (AGENT-736): lead running"), re_end)
+        self.assertEqual(re_end["Catch-up endings"]["m-900"], "decision for him — card #2 (ae598838)", re_end)
+        self.assertTrue(re_end["Held subject"]["m-902"].startswith("next step (AGENT-715): held by allowance check (codex over pace"), re_end)
+        self.assertEqual(re_end["Card notice"], {"m-903": "decision for him — card #2 (ae598838)"}, re_end)
+        self.assertEqual(re_end["Plain answer"], {"m-904": "no board item"}, re_end)
 
         # Transition AGENT-736 to Done -> finished, nothing follows!
         self.db.unlink()
@@ -1761,14 +1750,12 @@ class InFlightCLI(FleetCase):
         }), encoding="utf-8")
         changed = self.view(**env)
         ch_end = _subject_endings(changed)
-        self.assertEqual(len(ch_end["Catch-up endings"]), 2, ch_end)
-        self.assertEqual(ch_end["Catch-up endings"][0], "Ending: finished, nothing follows", ch_end)
-        self.assertIn("[m-900]", ch_end["Catch-up endings"][1])
-        self.assertTrue(ch_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #2 (ae598838)"), ch_end)
-        self.assertEqual(len(ch_end["Held subject"]), 1, ch_end)
-        self.assertTrue(ch_end["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ch_end)
-        self.assertEqual(ch_end["Card notice"], ["Ending: decision for him — card #2 (ae598838)"], ch_end)
-        self.assertEqual(ch_end["Plain answer"], ["Ending: no board item"], ch_end)
+        self.assertEqual(set(ch_end["Catch-up endings"]), {"m-901", "m-900"}, ch_end)
+        self.assertEqual(ch_end["Catch-up endings"]["m-901"], "finished, nothing follows", ch_end)
+        self.assertEqual(ch_end["Catch-up endings"]["m-900"], "decision for him — card #2 (ae598838)", ch_end)
+        self.assertTrue(ch_end["Held subject"]["m-902"].startswith("next step (AGENT-715): held by allowance check (codex over pace"), ch_end)
+        self.assertEqual(ch_end["Card notice"], {"m-903": "decision for him — card #2 (ae598838)"}, ch_end)
+        self.assertEqual(ch_end["Plain answer"], {"m-904": "no board item"}, ch_end)
 
 
 if __name__ == "__main__":

@@ -763,14 +763,12 @@ class InFlight(unittest.TestCase):
             self.assertEqual([r["boardKey"] for r in inf["resting"]], ["AGENT-95", "AGENT-404"])
             self.assertEqual(inf["backlog_resting_count"], 1)
 
-            rendered = "\n".join(fs.format_in_flight_lines(inf, now))
-            self.assertIn("## Running now (5)", rendered)
+            jobs = fs.in_flight_pieces(inf, now)
+            rendered = "\n".join("%s %s" % (job["keys"], job["text"]) for job in jobs)
+            self.assertEqual([[job["bucket"] for job in jobs].count(b) for b in ("running", "waiting", "held", "resting")], [5, 4, 3, 2])
+            self.assertNotIn(" ago", " ".join(job["fact"] for job in jobs))
             self.assertIn("last activity 2s ago (17:41Z)", rendered)
-            self.assertIn("## Waiting on build, review, or merge (4)", rendered)
-            self.assertIn("## Held by allowance check (3)", rendered)
-            self.assertIn("## Resting (2)", rendered)
             self.assertIn("waits for count: 24 hours of alerts, until 2026-12-29", rendered)
-            self.assertIn("(+1 deferred Backlog items with board wait dates omitted)", rendered)
             self.assertNotIn("watchdog", rendered.lower())
             self.assertNotIn("AGENT-800", rendered)
             self.assertNotIn("AGENT-801", rendered)
@@ -860,7 +858,7 @@ class InFlight(unittest.TestCase):
         self.assertNotEqual(r_fp, resolve_done(["AGENT-337"])[1])
         self.assertEqual(resolve_done(["AGENT-337"])[0], "finished, nothing follows")
 
-        # 1-astra-1 & 1-neon-1: consolidate_unread_lines prints per-item Ending: for newest AND older unread results
+        # 1-astra-1 & 1-neon-1: group_unread and render_subjects print per-item Ending: for newest AND older unread results
         # (no cross-item leakage), prints Ending: on [CACHED] hits, and invalidates memo when ONLY the ending changes!
         import item_context as ic
         u_items = [
@@ -887,7 +885,11 @@ class InFlight(unittest.TestCase):
             "1. [m-901] CI newer update (AGENT-337)",
             "2. [m-900] CI older audit (AGENT-337, AGENT-768)",
         ]
-        out1, _, _, st1 = ic.consolidate_unread_lines(raw_lines, bundle, memo_store={"version": 1, "entries": {}}, use_memo=True, ending_for=resolve)
+        def render(ending_for, entries=None):
+            groups = ic.group_unread(raw_lines, bundle, ending_for=ending_for)["groups"]
+            return ic.render_subjects([dict(g, kind="result") for g in groups], bundle, memo_entries=entries)
+
+        out1, st1 = render(resolve)
         txt1 = "\n".join(out1)
         # Newest item (m-901, AGENT-337 only) gets running ending — NOT AGENT-768's decision card!
         self.assertIn("Ending: next step (AGENT-337): lead running, last activity 10s ago (00:59Z)", txt1)
@@ -896,18 +898,18 @@ class InFlight(unittest.TestCase):
         self.assertEqual(st1["misses"], 1)
 
         # Extract memo tag and verify [CACHED] hit prints Ending:, then changing ONLY the ending busts the cache!
-        m_tag = re.search(r"=== (unread:AGENT-337)@([0-9a-f]+) ===", txt1)
+        m_tag = re.search(r"=== (subject:AGENT-337)@([0-9a-f]+) ===", txt1)
         self.assertIsNotNone(m_tag)
-        memo_store = {"version": 1, "entries": {m_tag.group(1): {"hash": m_tag.group(2), "text": "Saved CI summary on 29 Dec."}}}
-        out_hit, _, _, st_hit = ic.consolidate_unread_lines(raw_lines, bundle, memo_store=memo_store, use_memo=True, ending_for=resolve)
+        entries = {m_tag.group(1): {"hash": m_tag.group(2), "text": "Saved CI summary on 29 Dec."}}
+        out_hit, st_hit = render(resolve, entries)
         txt_hit = "\n".join(out_hit)
         self.assertEqual(st_hit["hits"], 1)
         self.assertIn("[CACHED — unchanged, paste verbatim", txt_hit)
         self.assertIn("Ending: next step (AGENT-337): lead running", txt_hit)
-        self.assertIn("Ending (#2 [m-900]): decision for him — card #5 (ae598838)", txt_hit)
+        self.assertIn("- #2 [m-900] — Ending: decision for him — card #5 (ae598838)", txt_hit)
 
         # Change ONLY the ending (AGENT-337 moves from running -> Done, nothing else in bundle changes) -> cache miss!
-        out_bust, _, _, st_bust = ic.consolidate_unread_lines(raw_lines, bundle, memo_store=memo_store, use_memo=True, ending_for=resolve_done)
+        out_bust, st_bust = render(resolve_done, entries)
         self.assertEqual((st_bust["hits"], st_bust["misses"]), (0, 1))
         self.assertIn("Ending: finished, nothing follows", "\n".join(out_bust))
 
