@@ -605,6 +605,21 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(self.sent()["recommendation"], self.PLAN["recommendation"])
         self.assertEqual(self.last()["words_check"], "reader_error")
 
+    def test_warning_follows_the_card_key_when_pages_change_or_are_shared(self):
+        links = [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]
+        card = {**self.PLAN, "links": links}
+        refused = self.open(card, real=True)
+        self.assertEqual(refused.returncode, 64, refused.stderr)
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        other = self.open(card, key="other-question", real=True)
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        links.append({"label": "Mockup", "url": f"{self.api_base}/view/mockup"})
+        retry = self.open(card, real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+
     def test_multi_shartifact_card_checks_pages_together_and_supports_send_with_missing(self):
         ok_card = {**self.PLAN, "links": [
             {"label": "Plan", "url": f"{self.api_base}/view/plan-ok"},

@@ -57,7 +57,7 @@ items skip the reader. If the reader fails or takes over 60 seconds, the card
 still opens and the log records `outcome: "reader-error"`. The first failure
 adds nothing. A refused request keeps a random `retryRef` in its file until it opens.
 Preserve it when editing the request. Start a different request with a new
-file, even when reusing a filename. Linked pages use their page identifiers.
+file, even when reusing a filename. Cards with linked pages use their unique card key even when the links change.
 Only a digest of the reference goes in the log. If a reference is missing,
 a prior refusal for the same command, item and messages still counts.
 A failed retry after a refusal (including a proposed repair) shows

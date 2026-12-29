@@ -289,7 +289,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
         def page(name, runner=None):
             env = {"WORDS_CHECK_RUNNER": runner} if runner else {}
             return self.run_check("--item", "WORK-1", "--caller", "decision-open:" + name,
-                                  "--shartifact-url", f"{self.base_url}/view/{name}", **env)
+                                  "--shartifact-url", f"{self.base_url}/view/{name}", WORDS_CHECK_REQUEST=name, **env)
 
         self.assertEqual(page("plan-bad").returncode, 1)
         self.assertEqual(json.loads(page("plan-good", "/bin/false").stdout)["missing"], "")
