@@ -280,7 +280,7 @@ workflow(
         "remind-leads",
         { returns: Schema.Struct({ sent: Schema.Number }) },
         Effect.gen(function* () {
-          return { sent: yield* Effect.promise(() => remindLeads(watchdogNow(), leads)) };
+          return { sent: yield* Effect.promise(() => remindLeads(watchdogNow(), leads, watchdogPaths())) };
         }),
       );
     }

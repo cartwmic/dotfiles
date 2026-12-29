@@ -18,7 +18,7 @@ const LEAD = 'Seat: Lead (model x). Do the work.';
 let chats = {}, more = {}, lost = false;
 const lead = (over = {}) => ({turns: [LEAD], ...over});
 const store = () => {
-  const rows = {threads: [], runs: [], messages: [], ...more};
+  const rows = {threads: [], runs: [], ...more, messages: [...(more.messages ?? [])]};
   for (const [id, {turns, payload, sender, ago}] of Object.entries(chats)) {
     rows.threads.push({id, title: `Title ${id}`, payload, ago});
     turns.map((turn) => [turn].flat()).forEach(([text, status = 'completed'], i) => {
@@ -408,6 +408,28 @@ same(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).filter((k) => k.star
 
 
 class Alarms(unittest.TestCase):
+    def test_paused_or_held_leads_get_no_reminder(self):
+        scenario("paused-replay", r"""
+await begin();
+const note = path.join(scratchHome, '.local/share/coordinator-workspace/STATE.md');
+fs.mkdirSync(path.dirname(note), {recursive:true});
+fs.writeFileSync(note, '- Held: `held`\n');
+const pr = {number:17,repository:'org/project',host:'github.com',snapshot:{state:'open',checksState:'passing'},watch:{startedAt:at(-60),headSha:'a',checksPending:false,passedChecks:['build']}};
+chats = Object.fromEntries(['timed','paused','held','active','ordinary'].map(id=>[id,lead({payload:{pullRequests:[pr]}})]));
+more = {messages: ['The pause remains in effect until 10:50 UTC.', 'Work remains paused.'].map((text,i)=>({id:'answer'+i,thread:['timed','paused'][i],role:'assistant',at:T0-2*MIN,text})),
+ watchEvents: Object.keys(chats).filter(thread=>thread !== 'ordinary').map(thread=>({thread,time:at(2),link:{...pr,watch:{...pr.watch,checksPending:true}}}))};
+more.messages.push({id:'ordinary-answer',thread:'ordinary',role:'assistant',at:T0-2*MIN,text:'Work remains paused.'});
+const first = await who(10);
+const {remindLeads, watchdogPaths} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const stale = ['timed','paused','held'].map(threadId=>({threadId,stop:at(-5),minutes:10,repeat:17}));
+same(await remindLeads(T0+10*MIN,stale,watchdogPaths(note)),0,'replaying an older scan respects current holds');
+const later = await who(1500);
+same([first,later],[['active'],[]],'no reminder on a pause or hold, including after a day');
+fs.writeFileSync(note, '');
+more.messages.push({id:'resumed',thread:'paused',role:'assistant',at:T0-MIN,text:'Work resumed.'});
+same((await who(1510)).sort(), ['held','paused'], 'only an explicit release or a new reply ends these holds');
+""")
+
     def test_repeated_pass_wakes_once_despite_an_unrelated_card(self):
         scenario("repeat-pass", r"""
 await begin();

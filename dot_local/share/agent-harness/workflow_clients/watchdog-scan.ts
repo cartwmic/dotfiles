@@ -1188,7 +1188,7 @@ const LEAD_LINE = /^lead (\S+) ".*" has been idle for (\d+) min with an open cha
 const leadLine = ({ threadId, minutes }: LeadStop, title = ""): string => `lead ${threadId} "${title}" has been idle for ${minutes} min with an open chat, and set no alarm after a reminder`;
 interface LeadMark { stop: string; remindedAt: number; told: boolean }
 interface LeadStop { threadId: string; stop: string; minutes: number; repeat?: number }
-interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; excused: number; repeat?: number }
+interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; paused?: number; excused: number; repeat?: number }
 
 function leadMarks(v: unknown): Record<string, LeadMark> {
   const out: Record<string, LeadMark> = {};
@@ -1241,16 +1241,24 @@ const finishedRepeatSql = (nowIso: string) => `SELECT json_extract(pr.value,'$.n
         AND json_array_length(e.payload_json,'$.watch.passedChecks') > 0)
   LIMIT 1`;
 
-const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>) => `SELECT t.thread_id, t.title AS title,
+const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>, only?: string) => `SELECT t.thread_id, t.title AS title,
   (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
   (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
   json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL AS pinned,
   json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT NULL AS child,
+  (SELECT text LIKE '%work remains paused%' OR text LIKE '%pause remains in effect%'
+       OR text LIKE '%after the pause lifts%' OR text LIKE '%work is paused%'
+       OR text LIKE 'paused%' OR text LIKE 'idle: paused%'
+     FROM (SELECT trim(json_extract(m.payload_json,'$.text')) AS text
+           FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id
+             AND m.role = 'assistant' AND m.streaming = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL
+           ORDER BY m.created_at DESC LIMIT 1)) AS paused,
   (${finishedRepeatSql(nowIso)}) AS repeat,
   ${WILL_WAKE_SQL(nowIso, helperSince)} AS excused
 FROM orchestration_v2_projection_threads t
 WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%'
   AND (CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.settledAt') END) IS NULL
+  ${only ? `AND t.thread_id = ${sqlQuote(only)}` : ""}
   AND (t.thread_id IN (${[...assigned].map(sqlQuote).join(",") || "NULL"})
     OR ((CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.lineage.relationshipToParent') END) IS NULL
       AND (SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%'))
@@ -1444,7 +1452,7 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
   const rows = candidates.filter(r => !excluded.has(bareId(r.thread_id)));
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
   const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || r.child || held.has(r.thread_id) || (!r.repeat && live(r)) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || r.child || r.paused || held.has(r.thread_id) || (!r.repeat && live(r)) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
@@ -1533,11 +1541,19 @@ async function tellCirclesLeads(alerts: readonly CircleAlert[]): Promise<number>
 const LEAD_REMINDER = "Watchdog: you stopped with an open chat, and nothing will wake you: no pending checks, open card, running helper, timer, install alarm or running job. If you wait for something, look whether it is already done and set an alarm for it if not (`watch_pull_request`, `dotfiles-apply --wake-when-installed`, or a one-off `schedule_task`); if you owe nothing, settle this thread.";
 
 // One reminder for each. The marker is the same for the same stop, so one that T3 took without saying so is found in T3's record at the next scan, and is not sent twice.
-async function remindLeads(now: number, leads: readonly LeadStop[]): Promise<number> {
+async function remindLeads(now: number, leads: readonly LeadStop[], paths: ReturnType<typeof watchdogPaths>): Promise<number> {
   let sent = 0;
   for (const { threadId, stop, minutes, repeat } of leads) {
+    // A journaled scan may be replayed after a pause or a new turn.
+    const sql = LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString(), new Set([threadId]), threadId);
+    const [current] = await sqliteRows(paths.sqliteBin, paths.t3Db, sql);
+    if (!current || current.stop !== stop || current.paused || current.pinned || current.child ||
+        (repeat ? current.repeat !== repeat : current.excused)) continue;
+    const state = fs.existsSync(paths.stateFile) ? fs.readFileSync(paths.stateFile, "utf8") : "";
+    const holds = holdSnapshot(state, now, readAlerted(paths.alertedPath).holdAnchor);
+    if (holds.heldLeads.has(threadId) || holds.threads.has(threadId)) continue;
     const marker = LEAD_MARKER + Date.parse(stop).toString(36);
-    const message = repeat ? `Watchdog: the repeated checks on #${repeat} passed. Check the result and continue the job.` : LEAD_REMINDER;
+    const message = repeat ? `Watchdog: the repeated checks on #${repeat} passed. Check the result. Keep any pause or hold in effect.` : LEAD_REMINDER;
     const { ok } = await deliverNotice("no-alarm", threadId, message, { marker, told: (saved) => { saved.leads[threadId] = { stop, remindedAt: now, told: false }; } });
     if (!ok) continue; // its `watchdog-delivery` row says why, and the next scan tries again
     sent += 1;
@@ -1555,6 +1571,9 @@ const HOLD_CAP_MS = 24 * 3_600_000;
 export function holdSnapshot(state: string | undefined, now: number, prior: Record<string, string>, ownerHolds: Record<string, unknown>[] = []) {
   const threads = new Set<string>();
   const anchors: Record<string, string> = {};
+  // A listed Held thread must not be restarted by a reminder, even when the
+  // separate escalation cap allows reporting a stalled thread to the Coordinator.
+  const heldLeads = new Set<string>();
   const parked = new Map<string, boolean>();
   const stateOwner = new Set<string>();
   for (const hold of ownerHolds) {
@@ -1581,6 +1600,7 @@ export function holdSnapshot(state: string | undefined, now: number, prior: Reco
     if (!heading) continue;
     for (const [, ref] of line.matchAll(/`([^`]+)`/g)) {
       const id = stripT3Prefix(ref);
+      if (THREAD_ID_RE.test(id) && /^held$/i.test(heading[0])) heldLeads.add(id);
       if (THREAD_ID_RE.test(id)) parked.set(id, parked.get(id) || heading[1]?.toLowerCase() === "owner");
     }
   }
@@ -1596,7 +1616,7 @@ export function holdSnapshot(state: string | undefined, now: number, prior: Reco
     if (key.startsWith("released:state:")) anchors[key] ??= value;
     if (state !== undefined && key.startsWith("state:") && !(key in anchors)) anchors["released:" + key] = String(now);
   }
-  return { threads, anchors };
+  return { threads, anchors, heldLeads };
 }
 
 // One path for every watchdog notice (Trust 2.2a): sent whole with a unique marker, and each send is logged.
@@ -1835,7 +1855,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
     });
     const assigned = snapshot === null ? undefined : new Set(snapshot?.board.flatMap(row => row.lead ? [row.lead] : []) ?? []);
     try {
-      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, allHeld, installWaiters, assigned);
+      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, new Set([...allHeld, ...holds.heldLeads]), installWaiters, assigned);
       if (snapshot) {
         try {
           scanRequests(now, leads, alerted, found, snapshot.board, snapshot.started, cards);
