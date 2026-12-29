@@ -231,6 +231,16 @@ print('{"structuredContent":{"delivery":"steered"}}')
         self.assertEqual(self.deliveries(), ['main-chat', 'Revised to four', 'Correction (original not given).',
                                             'main-chat', 'Revised to five', 'Correction. Original: Revised to four'])
 
+    def test_failed_send_warns_once_against_duplicate_delivery(self):
+        self.send('direct')
+        (self.home/'fail').touch()
+        for purpose in ('routine', 'now', 'correction'):
+            with self.subTest(purpose=purpose):
+                result = self.send('main', purpose, text='update', ok=False)
+                self.assertIn('t3 exit 1', result.stderr)
+                self.assertEqual(result.stderr.count('do not send again'), 1)
+                self.assertNotIn('retry', result.stderr)
+
     def test_explicit_retry_during_lock(self):
         db = self.history()
         (self.home/'fail').touch()

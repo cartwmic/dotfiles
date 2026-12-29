@@ -218,7 +218,7 @@ def send(chat, purpose, entries):
             print('If receipt is confirmed, pipe the same input to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py main save-correction.', file=sys.stderr)
     elif error:
         outcome = 'retry' if purpose == 'bundle' else 'failed'
-        print(error, file=sys.stderr)
+        print(f'{error}. Check the destination and do not send again. If missing, report the failed delivery.', file=sys.stderr)
     elif urgent and mode in ('queued', 'cli-queue'):
         outcome = 'queued'
         print('queued, not read yet', file=sys.stderr)
