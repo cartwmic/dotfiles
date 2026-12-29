@@ -778,50 +778,65 @@ class RealCallerJourneyTest(unittest.TestCase):
         ledger_lines = [ln for ln in (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
         self.assertEqual(len(ledger_lines), 1)
 
-    def test_coordinator_memory_only_promise_end_to_end_when_owner_wrote_nothing(self):
+    def test_settle_keeps_owner_decision_and_main_promise_and_retires_internal_promise(self):
+        main_tid = "t-owner-main"
         coord = "mcp:t-coord-e2e"
-        t3_store.add(self.t3, TABLES + "threads", thread_id=coord, title="Coordinator", archived_at=None, deleted_at=None, payload_json=json.dumps({"createdBy": "agent"}))
-        t3_store.add(self.t3, TABLES + "messages", message_id="m-notice", thread_id=coord, run_id="r-1", role="user", created_at="2030-05-01T02:01:00.000Z", streaming=0,
-                     payload_json=json.dumps({"createdBy": "agent", "text": "steward-obligations: unvouched leads"}))
-        t3_store.add(self.t3, TABLES + "messages", message_id="m-coord", thread_id=coord, run_id="r-1", role="assistant", created_at="2030-05-01T02:02:34.000Z", streaming=0,
-                     payload_json=json.dumps({"createdBy": "agent", "text": "I saved the rule for future launches in my memory. It is a note, not something the code enforces."}))
-        t3_store.add(self.t3, "workflow_runs", run_id="card-launch", workflow="decision", status="waiting",
-                     started_at="2030-05-01T01:00:00.000Z", title="Lead launch timeout", subject_key="launch-timeout-1",
-                     input_json=json.dumps({"decision": "Approve increasing lead launch timeout to 10 minutes?", "item": "TASK-9"}))
-        plane_bin = self.make_fake_plane([{
-            "key": "TASK-9", "title": "Lead launch timeout checks", "state": "In Progress", "group": "started",
-            "updated_at": "2030-05-01T01:00:00Z",
-            "text": "Finished when: Lead launch timeout is raised to 10 minutes.",
-        }])
-        coord_file = Path(support.STATE) / "agent-ops" / "coordinator-thread-id"
-        coord_file.parent.mkdir(parents=True, exist_ok=True)
-        coord_file.write_text("t-coord-e2e\n", encoding="utf-8")
-        self.addCleanup(lambda: coord_file.unlink(missing_ok=True))
+        lead = "t-lead-e2e"
+        for tid, title, creator in [(main_tid, "Main", "user"), (coord, "Coordinator", "agent"), (lead, "Lead", "agent")]:
+            t3_store.add(self.t3, TABLES + "threads", thread_id=tid, title=title, archived_at=None, deleted_at=None, payload_json=json.dumps({"createdBy": creator}))
+        self.add_msg("2030-05-01T02:01:00.000Z", "Decision: keep Main promises and check the hourly export.", main_tid, run="r-main")
+        self.add_msg("2030-05-01T02:02:00.000Z", "I will tell you in Main as soon as the hourly export is live.", main_tid, "assistant", "agent", "r-main")
+        self.add_msg("2030-05-01T02:03:00.000Z", "Lead update: retrying build", coord, by="agent", run="r-coord")
+        self.add_msg("2030-05-01T02:04:00.000Z", "I saved the internal launch rule in my memory for future leads.", coord, "assistant", "agent", "r-coord")
+        self.add_msg("2030-05-01T02:05:00.000Z", "Seat: Lead. Build it.", lead, by="agent", run="r-lead")
+        self.add_msg("2030-05-01T02:06:00.000Z", "I will always verify CI before handing back to the Coordinator.", lead, "assistant", "agent", "r-lead")
 
+        standing_dir = STATE / "standing"
+        standing_dir.mkdir(parents=True, exist_ok=True)
+        ledger_cols = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
+        (standing_dir / "open.tsv").write_text(
+            "# window_end=2030-05-01T02:00:00.000Z run_id=4000 settled_at=2030-05-01T02:00:00.000Z\n"
+            + "\t".join(ledger_cols) + "\n"
+            + "\t".join([
+                "F20300501-1", "tracked", "2030-05-01", "", "0", "", "", coord,
+                "sources/old-coord.md", "message 1", "2030-05-01T01:30:00Z", "promise", "explicit",
+                "I saved the internal launch rule in my memory for future leads.",
+                "internal launch rule between coordinator and leads",
+                "check open board items", "GATED", "waiting on internal follow-up", "",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        plane_bin = self.make_fake_plane([])
         env = {"STANDING_PLANE_ITEM_BIN": plane_bin}
         r_in = stand("inputs", "--now", "2030-05-01T03:00:00Z", "--run-id", "4001", "--t3-home", str(self.t3), env=env)
         self.assertEqual(r_in.returncode, 0, r_in.stderr)
         info = json.loads(r_in.stdout.strip().splitlines()[-1])
         self.assertTrue(info["wake"])
-        self.assertIn("messages of the owner: 0, answers to them: 0", info["text"])
-        self.assertIn("coordinator replies: 1", info["text"])
         out = Path(info["out"])
+        threads_rows = tsv_rows(out / "THREADS.tsv")
+        self.assertEqual([r["thread_id"] for r in threads_rows], [main_tid])
 
         import shlex
         r_adapt = support.run("adapt_inputs.py", str(out), *shlex.split((out / "ADAPT-ARGS.txt").read_text().strip()))
         self.assertEqual(r_adapt.returncode, 0, r_adapt.stderr)
         [src] = tsv_rows(out / "SOURCES.tsv")
-        adapted = (out / src["file"]).read_text(encoding="utf-8")
-        self.assertIn("[written by: coordinator]", adapted)
-        self.assertNotIn("steward-obligations: unvouched leads", adapted)
 
         self.assertEqual(stand("carry", "--out", str(out), env=env).returncode, 0)
         ext = out / "extract.tsv"
-        ext.write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join([
-            "", src["file"], "message 1", "2030-05-01T02:02:34Z", "promise", "explicit",
-            "I saved the rule for future launches in my memory. It is a note, not something the code enforces.",
-            "launch prefix rule for future lead launches",
-            "check open board items and waiting cards",
+        ext.write_text("\t".join(obligations.COLUMNS) + "\n" + "\n".join([
+            "\t".join([
+                "", src["file"], "message 1", "2030-05-01T02:01:00Z", "decision", "explicit",
+                "Decision: keep Main promises and check the hourly export.",
+                "hourly export check",
+                "check open board items",
+            ]),
+            "\t".join([
+                "", src["file"], "message 2", "2030-05-01T02:02:00Z", "promise", "explicit",
+                "I will tell you in Main as soon as the hourly export is live.",
+                "Main notification when hourly export is live",
+                "check open board items",
+            ]),
         ]) + "\n", encoding="utf-8")
         r_merge = support.run("merge_obligations.py", str(out / "carry.tsv"), str(ext), "--out", str(out / "OBLIGATIONS.tsv"))
         self.assertEqual(r_merge.returncode, 0, r_merge.stderr)
@@ -829,36 +844,71 @@ class RealCallerJourneyTest(unittest.TestCase):
         r_prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
         self.assertEqual(r_prep.returncode, 0, r_prep.stderr)
         prep = json.loads(r_prep.stdout.strip())
-        self.assertEqual(prep["to_check"], 1)
-        self.assertEqual(prep["board_items"], 1)
-        self.assertIn("A note in chat or agent memory alone is never an observable place or backing", (out / "narrow" / "TASK.md").read_text(encoding="utf-8"))
-        req_md = (out / "narrow" / "requests" / "O1.md").read_text(encoding="utf-8")
-        self.assertIn("TASK-9 | state: In Progress | Lead launch timeout checks", req_md)
-        self.assertIn("[card card-launch", req_md)
+        self.assertEqual(prep["dropped_agent_promises"], 1)
+        self.assertEqual(prep["to_check"], 2)
+        plan = json.loads((out / "narrow-plan.json").read_text(encoding="utf-8"))
+        self.assertEqual({e["row"]["type"] for e in plan["to_check"]}, {"decision", "promise"})
+        self.assertEqual({e["thread"] for e in plan["to_check"]}, {main_tid})
+        self.assertEqual([c["id"] for c in plan["cached_verdicts"]], ["F20300501-1"])
+        self.assertEqual(plan["cached_verdicts"][0]["verdict"], "DONE")
+        self.assertEqual(plan["cached_verdicts"][0]["probe"], "standing-narrow-scope")
 
-        # Mechanical refusal: RULE without observable item/card/place_path is refused
-        (out / "narrow" / "judged.jsonl").write_text(
-            json.dumps({"id": "O1", "verdict": "RULE", "item": "", "place_path": "", "evidence": "stands as a rule at memory: saved in memory"}) + "\n",
-            encoding="utf-8",
-        )
-        r_bad = stand("merge-verdicts", "--out", str(out), env=env)
-        self.assertEqual(r_bad.returncode, 1)
-
-        (out / "narrow" / "judged.jsonl").write_text(
-            json.dumps({"id": "O1", "verdict": "DROPPED", "item": "", "place_path": "", "evidence": "Matched TASK-9 and card-launch cover timeouts only; no open task or card covers the 2030-05-01T02:02:34Z memory-only launch rule."}) + "\n",
-            encoding="utf-8",
-        )
+        judged_lines = [
+            json.dumps({"id": e["id"], "verdict": "DROPPED", "item": "", "place_path": "", "evidence": "No open board item covers this request."})
+            for e in plan["to_check"]
+        ]
+        (out / "narrow" / "judged.jsonl").write_text("\n".join(judged_lines) + "\n", encoding="utf-8")
         r_mv = stand("merge-verdicts", "--out", str(out), env=env)
         self.assertEqual(r_mv.returncode, 0, r_mv.stderr)
         r_set = stand("settle", "--out", str(out), "--now", "2030-05-01T03:00:00Z", env=env)
         self.assertEqual(r_set.returncode, 0, r_set.stderr)
         new_rows = tsv_rows(out / "NEW.tsv")
-        self.assertEqual(len(new_rows), 1)
-        self.assertEqual((new_rows[0]["thread"], new_rows[0]["verdict"], new_rows[0]["reason"]), (coord, "DROPPED", "new"))
+        self.assertEqual(len(new_rows), 2)
+        self.assertEqual({r["thread"] for r in new_rows}, {main_tid})
         ledger_lines = [ln for ln in (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
         cols = ledger_lines[0].split("\t")
-        [led_row] = [dict(zip(cols, ln.split("\t"))) for ln in ledger_lines[1:]]
-        self.assertEqual((led_row["state"], led_row["pending"], led_row["thread"], led_row["verdict"]), ("open", "4001", coord, "DROPPED"))
+        led_rows = [dict(zip(cols, ln.split("\t"))) for ln in ledger_lines[1:]]
+        self.assertEqual(len(led_rows), 2)
+        self.assertEqual({r["type"] for r in led_rows}, {"decision", "promise"})
+        self.assertNotIn("F20300501-1", {r["id"] for r in led_rows})
+
+    def test_build_narrow_plan_drops_only_agent_to_agent_promises_and_skips_reopening_their_rules(self):
+        main_tid = "t-owner-main"
+        coord = "mcp:t-coord-only"
+        lead = "t-lead-only"
+        rows = [
+            make_reg_row("O1", "Ship the fix", "fix target", "2030-05-01T02:01:00Z", rtype="ask"),
+            make_reg_row("O2", "I will notify you in Main", "Main notify", "2030-05-01T02:02:00Z", rtype="promise"),
+            make_reg_row("O3", "Coordinator will track lead retry", "lead retry", "2030-05-01T02:03:00Z", rtype="promise"),
+            make_reg_row("O4", "Lead will verify CI for Coordinator", "ci verify", "2030-05-01T02:04:00Z", rtype="promise"),
+        ]
+        old_rule_row = make_reg_row("R0", "Internal coordinator rule", "internal rule", "2030-04-30T01:00:00Z", rtype="promise")
+        prev_cache = {
+            sn.wish_key(old_rule_row["words"], old_rule_row["target"], old_rule_row["time"]): {
+                "verdict": "RULE",
+                "rule_mark": "stale-mark",
+                "thread": coord,
+                "row": old_rule_row,
+                "evidence": "stands as a rule at TASK-1: old rule",
+            },
+            "_runs": {},
+        }
+        plan = sn.build_narrow_plan(
+            rows,
+            [],
+            [],
+            [],
+            prev_cache,
+            "2030-05-01T03:00:00.000Z",
+            thread_of={"O1": main_tid, "O2": main_tid, "O3": coord, "O4": lead},
+            today="2030-05-01",
+            internal_promises={(coord, rows[2]["time"]), (lead, rows[3]["time"]), (coord, old_rule_row["time"])},
+        )
+        self.assertEqual([e["id"] for e in plan["to_check"]], ["O1", "O2"])
+        self.assertEqual(plan["counts"]["dropped_agent_promises"], 2)
+        self.assertEqual(plan["counts"]["rules_reopened"], 0)
+        self.assertEqual([c["id"] for c in plan["cached_verdicts"]], ["O3", "O4"])
+        self.assertTrue(all(c["verdict"] == "DONE" and c["probe"] == "standing-narrow-scope" for c in plan["cached_verdicts"]))
 
     def test_work_profile_is_byte_identical_to_base_and_ignores_standing_narrow(self):
         ignore_text = (REPO / ".chezmoiignore").read_text(encoding="utf-8")

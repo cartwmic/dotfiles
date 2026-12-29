@@ -27,7 +27,7 @@ IDLE_FOLD = timedelta(hours=24)
 # tests/fleet-view/test_fleet_sources.py reads the code that writes these rows and fails on a word nobody has sorted yet.
 ROUTINE_OUTCOMES = frozenset({
     # Nothing found, or nothing to do this time.
-    "ok", "healthy", "quiet", "proof", "precheck-quiet",
+    "ok", "healthy", "quiet", "proof", "precheck-quiet", "precheck-wake",
     "skipped-concurrent", "skipped-disabled", "skipped-interval", "skipped-transient", "skipped-weekday",
     # Found, and followed by a row of its own, an open card or a message to the Coordinator.
     "candidates", "info-logged", "seen", "told", "reminded", "told-coordinator", "suppressed", "carded",
@@ -386,17 +386,31 @@ def load_steward_ids(agent_ops_dir):
     return frozenset(ids), "steward-threads.json: %d of %d entries hold no thread ID" % (bad, len(data)) if bad else None
 
 
-def _last_message_text(con, thread_id):
-    """The newest assistant message. julianday() handles offsets but stops at milliseconds, so ties go to the finer fraction, then the ID."""
+def _last_message_text(con, thread_id, run_id=None, since=None):
+    """The newest assistant message, optionally scoped to `run_id` (falling back to `since` when a message carries no run ID). julianday() handles offsets but stops at milliseconds, so ties go to the finer fraction, then the ID."""
+    cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_messages)")}
+    msg_run = "COALESCE(NULLIF(run_id, ''), json_extract(payload_json, '$.runId'))" if "run_id" in cols else "json_extract(payload_json, '$.runId')"
+    where = ["thread_id = ?", "role = 'assistant'"]
+    params = [thread_id]
+    if run_id:
+        if since:
+            where.append(f"({msg_run} = ? OR ({msg_run} IS NULL AND julianday(created_at) >= julianday(?)))")
+            params.extend([run_id, since])
+        else:
+            where.append(f"({msg_run} = ? OR {msg_run} IS NULL)")
+            params.append(run_id)
+    elif since:
+        where.append("julianday(created_at) >= julianday(?)")
+        params.append(since)
     row = con.execute(
-        """
+        f"""
         SELECT json_extract(payload_json, '$.text')
         FROM orchestration_v2_projection_messages
-        WHERE thread_id = ? AND role = 'assistant'
+        WHERE {' AND '.join(where)}
         ORDER BY julianday(created_at) DESC, CAST('0' || substr(created_at, 20) AS REAL) DESC, message_id DESC
         LIMIT 1
         """,
-        (thread_id,),
+        tuple(params),
     ).fetchone()
     return str(row[0] or "") if row and row[0] is not None else ""
 
@@ -419,10 +433,10 @@ def _unreadable_thread_ids(con):
     )]
 
 
-def _latest_run_status(con, thread_id):
+def _latest_run(con, thread_id):
     row = con.execute(
         """
-        SELECT status
+        SELECT status, run_id, requested_at
         FROM orchestration_v2_projection_runs
         WHERE thread_id = ?
         ORDER BY ordinal DESC
@@ -430,25 +444,41 @@ def _latest_run_status(con, thread_id):
         """,
         (thread_id,),
     ).fetchone()
-    return str(row[0]) if row and row[0] else "completed"
+    return (
+        str(row[0]) if row and row[0] else "completed",
+        str(row[1]) if row and row[1] else None,
+        row[2] if row else None,
+    )
 
 
-def _omit_interruption(con, child, result, at=None, task=None):
-    """Report a shared stop once, on the lead. Match the task before considering run order."""
+def _latest_run_status(con, thread_id):
+    return _latest_run(con, thread_id)[0]
+
+
+def _route_helper_issue(con, child, status, text, entry, failures, uncertain, at=None, task=None):
+    kind = _interruption_kind(con, child, text, at, task) if status == "interrupted" else "failure"
+    if kind != "deliberate":
+        (uncertain if kind == "uncertain" else failures).append(entry)
+
+
+def _interruption_kind(con, child, result, at=None, task=None):
+    """Classify an interrupted helper: 'deliberate' (omit), 'uncertain' (no text and no interrupt record), or 'failure'."""
     text = str(result or "").strip()
-    if not text or text.startswith(("Stopped with its parent.", "Stopped with its parent:")):
-        return True
-    if not child:
-        return False
-    return con.execute("""
-        SELECT 1 FROM orchestration_v2_projection_turn_items
-        WHERE thread_id = :child AND type = 'run_interrupt_request' AND status = 'completed'
-          AND run_id = (SELECT run_id FROM orchestration_v2_projection_runs
-                        WHERE thread_id = :child AND (:at IS NULL OR requested_at <= :at)
-                          AND (:task IS NULL OR COALESCE(json_extract(payload_json, '$.delegatedTaskId'), :task) = :task)
-                        ORDER BY json_extract(payload_json, '$.delegatedTaskId') = :task DESC, ordinal DESC LIMIT 1)
-        LIMIT 1
-    """, {"child": child, "at": at, "task": task}).fetchone() is not None
+    if text.startswith(("Stopped with its parent.", "Stopped with its parent:")):
+        return "deliberate"
+    if child:
+        has_req = con.execute("""
+            SELECT 1 FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = :child AND type = 'run_interrupt_request' AND status = 'completed'
+              AND run_id = (SELECT run_id FROM orchestration_v2_projection_runs
+                            WHERE thread_id = :child AND (:at IS NULL OR requested_at <= :at)
+                              AND (:task IS NULL OR COALESCE(json_extract(payload_json, '$.delegatedTaskId'), :task) = :task)
+                            ORDER BY json_extract(payload_json, '$.delegatedTaskId') = :task DESC, ordinal DESC LIMIT 1)
+            LIMIT 1
+        """, {"child": child, "at": at, "task": task}).fetchone() is not None
+        if has_req:
+            return "deliberate"
+    return "uncertain" if not text else "failure"
 
 
 def _environment_id(db_path):
@@ -545,6 +575,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
 
         parents = {t["threadId"]: t["title"] for t in threads + closed_leads}
         failures = []
+        uncertain = []
         recorded = set()
         parent_ids = list(parents)
         for i in range(0, len(parent_ids), 200):
@@ -558,16 +589,16 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             ):
                 recorded.add(child)
                 helper = json_object(raw)
-                if status == "interrupted" and _omit_interruption(con, child, helper.get("result"), updated, helper.get("id")):
-                    continue
                 title = helper.get("title") or "helper"
-                failures.append("%s / %s: %s at %s" % (parents[parent], title, status, updated))
+                entry = "%s / %s: %s at %s" % (parents[parent], title, status, updated)
+                _route_helper_issue(con, child, status, helper.get("result"), entry, failures, uncertain, updated, helper.get("id"))
         for parent, tid, title in helpers:
-            if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted"):
-                message = _last_message_text(con, tid)
-                if status == "interrupted" and _omit_interruption(con, tid, message):
-                    continue
-                failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, message))
+            if tid not in recorded and parent in parents:
+                status, run_id, requested_at = _latest_run(con, tid)
+                if status in ("failed", "interrupted"):
+                    message = _last_message_text(con, tid, run_id=run_id, since=requested_at)
+                    entry = ("%s / %s: %s %s" % (parents[parent], title or tid, status, message)).strip()
+                    _route_helper_issue(con, tid, status, message, entry, failures, uncertain)
         active_runs, failed_runs, later = [], [], set()
         wfr_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_runs)")}
         has_wfr_updated = "updated_at" in wfr_cols
@@ -771,6 +802,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             "running_subagents": running_subagents,
             "unsettled_thread_meta": unsettled_thread_meta,
             "failures": failures,
+            "uncertain": uncertain,
             "failed_runs": failed_runs,
             "decisions_ended": decisions_ended,
             "last_messages": last_messages,
@@ -1475,3 +1507,170 @@ def format_in_flight_lines(in_flight, now):
     if backlog_cnt > 0:
         out.append("  (+%d deferred Backlog items with board wait dates omitted)" % backlog_cnt)
     return out
+
+
+def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_items=None, db=None, now=None):
+    """Build a resolver returning `(display_ending, fingerprint_ending)` for an unread result.
+
+    Returns one of:
+      - decision for him, with its card (matching an explicit open/folded card ID in text, board handoff, or board key)
+      - next step, with who has it and whether it runs or what it waits for
+      - finished, nothing follows
+      - no board item (unlinked entry with no open card in text; Main judges finished vs unfollowed)
+      - nobody is following this up (open board item with no card, run, wait, or owner)
+    `fingerprint_ending` omits ticking relative ages while keeping card numbers so renumbered cards refresh unread items.
+    """
+    in_flight = in_flight if isinstance(in_flight, dict) else {}
+    handoffs = handoffs if isinstance(handoffs, dict) else {}
+    plane_items = plane_items if isinstance(plane_items, dict) else {}
+    db = db if isinstance(db, dict) else {}
+
+    need_by_bk = {}
+    need_by_run = {}
+    for nd in needs or ():
+        if not isinstance(nd, dict):
+            continue
+        rid = str(nd.get("runId") or "")
+        if rid:
+            need_by_run[rid] = nd
+        for fid in nd.get("folds") or ():
+            fs_id = str(fid or "").strip()
+            if fs_id:
+                need_by_run.setdefault(fs_id, nd)
+        for bk in nd.get("board_keys") or ():
+            need_by_bk.setdefault(str(bk), nd)
+
+    running_by_bk = {}
+    for r in in_flight.get("running") or ():
+        for bk in r.get("boardKeys") or ():
+            running_by_bk.setdefault(bk, r)
+
+    waiting_by_bk = {}
+    for w in in_flight.get("waiting") or ():
+        for bk in w.get("boardKeys") or ():
+            waiting_by_bk.setdefault(bk, w)
+
+    held_by_bk = {}
+    for h in in_flight.get("held") or ():
+        for bk in h.get("boardKeys") or ():
+            held_by_bk.setdefault(bk, h)
+
+    thread_titles = {}
+    for t in list(db.get("threads") or []) + list(db.get("running_threads") or []) + list((db.get("unsettled_thread_meta") or {}).values()):
+        if isinstance(t, dict) and t.get("threadId"):
+            thread_titles.setdefault(str(t["threadId"]), _clean_plain_title(t.get("title") or "", "", {}))
+
+    def _lead_label(bk):
+        h = handoffs.get(bk) if isinstance(handoffs.get(bk), dict) else {}
+        tid = str(h.get("lead") or "").strip()
+        if not tid:
+            ho = str(h.get("handoff") or "").strip()
+            if ho.startswith("Given to:"):
+                tid = ho.removeprefix("Given to:").strip().rstrip(".")
+        if not tid:
+            return ""
+        return thread_titles.get(tid) or tid[:24]
+
+    def _fmt_decision(nd):
+        rid = str(nd.get("runId") or "").strip()
+        if not rid:
+            return None
+        num = nd.get("n")
+        card_s = ("card #%s (%s)" % (num, rid[:8])) if num else ("card %s" % rid[:8])
+        return "decision for him — %s" % card_s, "decision:%s:%s" % (num or "", rid)
+
+    def _match_open_card_in_text(text):
+        if not text or not need_by_run:
+            return None
+        for tok in re.findall(r"\b([0-9a-f]{8,64})\b", str(text), re.IGNORECASE):
+            low = tok.lower()
+            matches = [cand for rid, cand in need_by_run.items() if rid.lower().startswith(low)]
+            # Multiple runIds (e.g. gate + folded card) pointing to the same need dict still identify one card.
+            uniq = {id(c): c for c in matches}
+            if len(uniq) == 1:
+                return next(iter(uniq.values()))
+        return None
+
+    def resolve(board_keys, text=""):
+        bks = [str(k).upper() for k in (board_keys or ()) if str(k).strip()]
+
+        # 1. Decision for him, with its card (explicit card ID in text -> board handoff -> board key)
+        nd_txt = _match_open_card_in_text(text)
+        if nd_txt is not None:
+            res = _fmt_decision(nd_txt)
+            if res is not None:
+                return res
+
+        for bk in bks:
+            nd = None
+            h = handoffs.get(bk) if isinstance(handoffs.get(bk), dict) else {}
+            ho = str(h.get("handoff") or "")
+            m = re.search(r"\bcard\s+([0-9a-f]{8,64})\b", ho, re.IGNORECASE)
+            if m:
+                cid = m.group(1).lower()
+                for rid, cand in need_by_run.items():
+                    if rid.lower().startswith(cid):
+                        nd = cand
+                        break
+            if nd is None:
+                nd = need_by_bk.get(bk)
+            if nd is not None:
+                res = _fmt_decision(nd)
+                if res is not None:
+                    return res
+
+        if not bks:
+            return "no board item", "no-board-item"
+
+        # 2. Next step (running -> waiting -> held -> board Waits for -> assigned lead)
+        for bk in bks:
+            r = running_by_bk.get(bk)
+            if r is not None:
+                actors = ", ".join(r.get("actors") or ["agent"])
+                ago_s = _fmt_ago_short(now, r.get("lastActivityAt")) if now is not None else ""
+                act_s = (", last activity %s" % ago_s) if ago_s else ""
+                return "next step (%s): %s running%s" % (bk, actors, act_s), "running:%s:%s" % (bk, actors)
+
+        for bk in bks:
+            w = waiting_by_bk.get(bk)
+            if w is not None:
+                reasons = "; ".join(w.get("reasons") or ["waiting"])
+                owner = _lead_label(bk)
+                who = ("%s, " % owner) if owner else ""
+                return "next step (%s): %s%s" % (bk, who, reasons), "waiting:%s:%s:%s" % (bk, owner, reasons)
+
+        for bk in bks:
+            pe = plane_items.get(bk) if isinstance(plane_items.get(bk), dict) else {}
+            if str(pe.get("state_name") or "").strip().lower() in ("done", "cancelled", "canceled"):
+                continue
+            h = held_by_bk.get(bk)
+            if h is not None:
+                frees = str(h.get("frees") or "held by allowance check")
+                owner = _lead_label(bk)
+                who = ("%s, " % owner) if owner else ""
+                return "next step (%s): %sheld by allowance check (%s)" % (bk, who, frees), "held:%s:%s:%s" % (bk, owner, frees)
+
+        for bk in bks:
+            pe = plane_items.get(bk) if isinstance(plane_items.get(bk), dict) else {}
+            st = str(pe.get("state_name") or "").strip().lower()
+            if st in ("done", "cancelled", "canceled"):
+                continue
+            h = handoffs.get(bk) if isinstance(handoffs.get(bk), dict) else {}
+            ho = str(h.get("handoff") or "").strip()
+            owner = _lead_label(bk)
+            if ho.startswith("Waits for:"):
+                waits = ho.removeprefix("Waits for:").strip()
+                who = ("%s, " % owner) if owner else ""
+                return "next step (%s): %swaits for %s" % (bk, who, waits), "resting:%s:%s:%s" % (bk, owner, waits)
+            if owner:
+                return "next step (%s): assigned to %s (idle)" % (bk, owner), "assigned:%s:%s" % (bk, owner)
+
+        # 3. Finished, nothing follows (all linked board items are Done or Cancelled)
+        states = [str((plane_items.get(bk) or {}).get("state_name") or "").strip().lower() for bk in bks]
+        if states and all(st in ("done", "cancelled", "canceled") for st in states):
+            return "finished, nothing follows", "finished"
+
+        # 4. Nobody is following this up
+        return "nobody is following this up", "nobody"
+
+    return resolve

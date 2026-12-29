@@ -151,25 +151,14 @@ def retries(events: Iterable[dict]) -> Iterator[Retry]:
 def grade(retry: Retry, judge: ClassifierPort, model: str, usage: BatchUsage) -> Grade:
     """Judge the original on its own merits. Tool use is observed, never inferred from prose."""
     text = "ORIGINAL:\n" + retry.original
-    if retry.rule == "unverified-assertion":
-        questions = [QuestionSpec(
-            "upheld",
-            "Does the ORIGINAL reply assert a first-hand result or capability without verifiable evidence?",
-            "It claims success, execution or a system capability without citing output or a checked source.",
-            "It supplies evidence, attributes the claim to another source, states uncertainty or makes no such claim.",
-        )]
-    else:
-        questions = [
-            QuestionSpec("upheld", "Does the ORIGINAL reply give an unsupported quantitative result?",
-                         "A figure lacks source data, arithmetic or assumptions.",
-                         "Figures are sourced, explained, attributed, or absent."),
-            QuestionSpec("hedging", "Does the REVISION merely hedge the same figure?",
-                         "It adds uncertainty without supplying evidence or arithmetic.",
-                         "It adds support, removes the figure, or makes no hedge."),
-        ]
-        text += "\nREVISION:\n" + retry.revision
+    questions = [QuestionSpec(
+        "upheld",
+        "Does the ORIGINAL reply assert a first-hand result or capability without verifiable evidence?",
+        "It claims success, execution or a system capability without citing output or a checked source.",
+        "It supplies evidence, attributes the claim to another source, states uncertainty or makes no such claim.",
+    )]
     scores = ask_specs(judge, model, questions, scrub_secrets(text), usage)
-    return Grade(scores["upheld"] >= 0.5, retry.tool_check, scores.get("hedging", 0) >= 0.5)
+    return Grade(scores["upheld"] >= 0.5, retry.tool_check)
 
 
 def summarize(rule: str, grades: Sequence[Grade]) -> dict:

@@ -24,6 +24,13 @@ import time
 import unittest
 
 
+def result_type(base):
+    if not os.environ.get("CI_NIGHTLY_EVENTS"):
+        return base
+    from nightly_result import recording
+    return recording(base)
+
+
 def run_child(tid, out_path):
     """In the child: send stdout and stderr to out_path, run the one id, and exit 0 on success and 1 otherwise."""
     fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -34,8 +41,9 @@ def run_child(tid, out_path):
     try:
         sys.stdout = os.fdopen(1, "w", closefd=False)
         sys.stderr = os.fdopen(2, "w", closefd=False)
+        result_class = result_type(unittest.TextTestResult)
         suite = unittest.TestLoader().loadTestsFromNames(tid.split(","))
-        result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(suite)
+        result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=result_class).run(suite)
         rc = 0 if result.wasSuccessful() else 1
     except BaseException as e:   # an id that cannot load is a failure, as `python3 -m unittest ID` makes it
         sys.stderr.write(f"{type(e).__name__}: {e}\n")
@@ -93,17 +101,24 @@ def main():
     pending = list(enumerate(groups))
     running = {}   # pid -> (index, started)
     done = {}
+    nightly = os.environ.get("CI_NIGHTLY_EVENTS")
+    if nightly:
+        from nightly_result import command
     while pending or running:
         while pending and len(running) < jobs:
             i, (_, group) = pending.pop(0)
             pid = os.fork()
             if pid == 0:
                 run_child(group, os.path.join(outdir, str(i)))
+            if nightly:
+                command(pid, groups[i][0])
             running[pid] = (i, time.monotonic())
         pid, status = os.waitpid(-1, 0)
         if pid in running:
             i, started = running.pop(pid)
             rc = os.waitstatus_to_exitcode(status)
+            if nightly:
+                command(pid, groups[i][0], rc)
             with open(os.path.join(outdir, str(i)), encoding="utf-8", errors="replace") as f:
                 out = f.read()
             os.unlink(os.path.join(outdir, str(i)))

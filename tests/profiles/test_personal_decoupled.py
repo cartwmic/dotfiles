@@ -46,6 +46,11 @@ ALLOWLIST = {
     "dot_local/bin/executable_heavy-gate": "a comment only",
     "dot_local/share/agent-harness/hooks/caller_limits.py": "the reminder after a shortened history names the Coordinator's hand-over (STATE.md); runs no coordinator code",
     "dot_t3/workflows/watchdog.ts": "the personal watchdog reads the Coordinator hand-over (STATE.md) to suppress parked threads",
+    "dot_local/share/agent-harness/rules/seats/lead.md": "personal lead instructions consult the local answer record without copying it",
+    "dot_local/share/agent-harness/seats/lead.md": "rendered personal lead instructions consult the local answer record",
+    "dot_local/share/agent-harness/rules/seats/main.md": "personal main instructions keep sitting answers on the coordinator computer",
+    "dot_local/share/agent-harness/seats/main.md": "rendered personal main instructions keep sitting answers local",
+    "dot_t3/workflows/review.ts": "review prompt names the local answer record when available and forbids exporting it",
     "dot_local/share/agent-harness/rules/seats/coordinator.md": "source of the personal playbook that names its own hand-over note",
     "dot_local/share/agent-harness/seats/coordinator.md": "the Coordinator's own seat playbook; it names the Coordinator's hand-over note in its workspace (S5), which is personal by design and off the work profile",
     "dot_t3/workflows/coordinator-clear.ts": "the personal Coordinator's scheduled context clear (S5); it runs on omarchy only and is kept off the work profile",
@@ -225,14 +230,6 @@ class Tripwire(unittest.TestCase):
         self.assertNotIn("ledger", why.lower())
         self.assertEqual(self.tripped(), "")
 
-    def test_decisions_scan_personal_hint_names_no_ledger(self):
-        module = load_script("decisions_scan", REPO / "dot_local/bin/executable_decisions-scan")
-        with mock.patch.dict(os.environ, {"HOME": str(self.home), "AGENT_HARNESS_PROFILE": PERSONAL}):
-            self.assertTrue(module.is_personal())
-        with mock.patch.dict(os.environ, {"HOME": str(self.home), "AGENT_HARNESS_PROFILE": "axon-work-computer"}):
-            self.assertFalse(module.is_personal())
-        self.assertEqual(self.tripped(), "")
-
     def test_the_personal_kgate_render_has_no_brake_folder_and_never_reads_the_coordinators(self):
         (self.home / ".local/share/coordinator/brake").mkdir(parents=True)
         (self.home / ".local/share/coordinator/brake/lag").write_text("held\n")
@@ -269,6 +266,17 @@ def render(template, profile, home, extra_data="", env=None):
 def render_to_file(path, template, profile):
     path.write_text(render(template, profile, path.parent / "render-home"))
     return path
+
+
+class ReviewerProfile(unittest.TestCase):
+    def test_personal_cut_instructions_stay_off_work(self):
+        template = "dot_local/share/agent-harness/reviewer-brief.md.tmpl"
+        with tempfile.TemporaryDirectory() as home:
+            personal = render(template, "personal", home)
+            work = render(template, "work", home)
+        for phrase in ("owner-calls.md", "Report every unexplained cut", "weaker safety or agreed proof"):
+            self.assertIn(phrase, personal)
+            self.assertFalse(phrase in work, phrase)
 
 
 class HookInstallers(unittest.TestCase):

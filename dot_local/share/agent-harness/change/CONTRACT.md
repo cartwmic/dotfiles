@@ -54,13 +54,20 @@ the request (`lines`, `exclusions`, `examples`, `exceptions`) against them.
 contains one or more shartifacts page URLs. The reader's model comes from
 `seat-models get lead --json` (never hardcoded in code); explicit `off-t3:`
 items skip the reader. If the reader fails or takes over 60 seconds, the card
-still opens as before with nothing extra added, and the log records
-`outcome: "reader-error"`.
+still opens and the log records `outcome: "reader-error"`. The first failure
+adds nothing. A refused request keeps a random `retryRef` in its file until it opens.
+Preserve it when editing the request. Cards with linked pages use their unique
+card key. A matching reference survives changes to text, links and messages.
+Treat a rewritten request without its reference as a new question, even if
+the file, source and text match. An older log without a reference cannot
+identify a retry. Log only the reference digest and whether a warning was returned.
+A failed retry after a refusal (including a proposed repair) shows
+“Missing: The earlier check found a gap. We couldn’t check this retry.”
 
 What the reader finds goes to the author first (no card opens) so the author
 can repair the text and run again. If the author intentionally leaves something
 out and re-runs with `--send-with-missing` after seeing a refusal for that
-exact text and message set (`(item, text_sha256, pointers_sha256)`), the reader
+same item, text, messages and reference (when both known), the reader
 runs again and, if something is still missing, the card carries one short
 `Missing:` line (at most 120 characters) without changing `recommendation`
 (and folded gate cards preserve it in `open-items`/`fleet-view`, and
@@ -363,8 +370,10 @@ A serious risk the lead finds itself, which no reviewer reported, also
 reaches the owner before the merge: fix it, or send it up before `land` is
 run. No code checks that.
 
-Also add `--owner` to any declined or follow-up finding that changes
-something the owner approved. It opens an owner card, and `land` waits for
+Add `--owner` for an unsettled cut that removes something the owner would
+notice, weakens safety or proof, or costs money. Smaller cuts still go into
+the next sitting and may land if no existing gate holds them. Serious risks
+keep the rule above. The flag opens an owner card, and `land` waits for
 its approval. An open question or an answer keeps that finding serious.
 Declining it or leaving it for a follow-up then needs `--owner`.
 Marking it `fixed` does not, because a fix is rechecked.

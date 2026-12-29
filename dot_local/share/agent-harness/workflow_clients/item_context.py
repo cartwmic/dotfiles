@@ -3432,6 +3432,7 @@ def consolidate_unread_lines(
     seen_keys: set[str] | None = None,
     memo_store: dict | None = None,
     use_memo: bool = True,
+    ending_for=None,
 ) -> tuple[list[str], set[tuple[str, str, int]], set[str], dict]:
     """Consolidate `# Unread results and answers` into one entry per subject with newest state, links, Q&A,
     and item-level memoization. Never drops or hides any unacknowledged item or merge receipt!
@@ -3631,7 +3632,13 @@ def consolidate_unread_lines(
         scoped_plane_err = _scoped_plane_error(ctxs, ctx_bundle.get("plane_global_error"))
         rel_state = related_state_for_keys(ctx_bundle, g_board_keys)
         fp_items = []
+        item_endings: dict[str, tuple[str, str]] = {}
         for it in kept_items:
+            uid_i = str(it.get("id") or "")
+            it_ks = _keys_for_unread(it)
+            it_text = f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}"
+            it_end_disp, it_end_fp = ending_for(it_ks, it_text) if callable(ending_for) else ("", "")
+            item_endings[uid_i] = (it_end_disp, it_end_fp)
             am = str(it.get("asked_message_id") or "")
             owner_txt_i, owner_date_i = _owner_ask_from_t3(it, t3_messages, full=True)
             it_open = _is_open_item(it)
@@ -3645,7 +3652,7 @@ def consolidate_unread_lines(
                     for r in nxt_r
                 ] if nxt_r else [{"open": c_o}]
             fp_items.append({
-                "id": str(it.get("id") or ""),
+                "id": uid_i,
                 "updated_at": _item_ts(it),
                 "kind": str(it.get("kind") or ""),
                 "title": flat(it.get("title")),
@@ -3657,7 +3664,9 @@ def consolidate_unread_lines(
                 "owner_message_text": owner_txt_i,
                 "open": it_open,
                 "unlinked_replies": unlinked_replies_full,
+                "ending": it_end_fp,
             })
+        newest_ending_display = item_endings.get(str(newest.get("id") or ""), ("", ""))[0]
         fp_payload = {
             "kind": "unread_subject",
             "id": memo_id,
@@ -3678,6 +3687,14 @@ def consolidate_unread_lines(
             d_s = f"; newest {newest_date}" if newest_date else ""
             out.append(f"### {grp['title']}{key_label} — [CACHED — unchanged, paste verbatim{d_s}; key={memo_id}@{fp_hash}]")
             out.append(str(cached["text"]).strip())
+            if newest_ending_display:
+                out.append(f"Ending: {newest_ending_display}")
+            for old_it in kept_items[1:]:
+                oid = str(old_it.get("id") or "")
+                old_end = item_endings.get(oid, ("", ""))[0]
+                if old_end:
+                    onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
+                    out.append(f"Ending ({onum}[{oid}]): {old_end}")
             out.append(f"To clear ({len(gitems)} unread): {clear_hint}")
             out.append("")
             continue
@@ -3702,6 +3719,8 @@ def consolidate_unread_lines(
             else ""
         )
         out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {newest_title}{req_bit} — {newest_res}{newest_tag}")
+        if newest_ending_display:
+            out.append(f"Ending: {newest_ending_display}")
         if all_links:
             out.append("Links: " + " | ".join(all_links))
 
@@ -3721,7 +3740,9 @@ def consolidate_unread_lines(
                 oreq_bit = ""
                 if oreq and not oreq.lower().startswith("saved update from ") and oreq.lower() != otitle.lower():
                     oreq_bit = f' [Asked: "{oreq}"]'
-                out.append(f"- {onum}[{oid}] ({odate}) {otitle}{oreq_bit}: {ores}{olinks}{otag}")
+                old_end_disp = item_endings.get(oid, ("", ""))[0]
+                end_bit = f" — Ending: {old_end_disp}" if old_end_disp else ""
+                out.append(f"- {onum}[{oid}] ({odate}) {otitle}{oreq_bit}: {ores}{olinks}{otag}{end_bit}")
                 if not ctxs:
                     old_am = str(old_it.get("asked_message_id") or "")
                     if old_am and old_am != newest_am:

@@ -319,13 +319,17 @@ def need_of(row):
             folded_missing = list(dict.fromkeys(flat(card.get("missing")) for card in folded if isinstance(card.get("missing"), str) and card.get("missing").strip()))
             if folded_missing:
                 missing = "; ".join(folded_missing)
+    folded_ids = list(dict.fromkeys(
+        [str(fid) for fid in (row.get("folds") or []) if str(fid).strip()]
+        + [str(c.get("runId") or "") for c in (row.get("folded_cards") or []) if isinstance(c, dict) and str(c.get("runId") or "").strip()]
+    ))
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
         "choices": [c if isinstance(c, dict) else {"value": c} for c in row.get("choices") or []],
-        "runId": row["runId"], "name": row.get("name") or "decision", "askedAt": row.get("askedAt"),
+        "runId": row["runId"], "folds": folded_ids, "name": row.get("name") or "decision", "askedAt": row.get("askedAt"),
         "reply_to": row.get("reply_to"),
     }
 
@@ -456,6 +460,7 @@ def gather_view(data, now, compact=False, results_since=None):
         "Working": threads["working"],
         "Active jobs": [run_name(run) for run in jobs],
         "Failed or interrupted helpers": [flat(f) for f in db.get("failures", [])],
+        "Uncertain": [flat(f) for f in db.get("uncertain", [])],
         "Failed or incomplete jobs": failures,
         "Closed threads": threads["closed"],
         "Waiting on purpose": threads["held"],
@@ -1058,11 +1063,10 @@ def log_row(row):
         pass
 
 
-# The B1, B2 and B5 outcomes that gate tracking, gate-park, decision-open and decision-close write to workflows.jsonl (none ends in -failed, so the watchdog
-# does not count them). open-cleared and open-carded are left out: paused runs write them too, so a count would not be about gates.
-WORKFLOW_OUTCOMES = ("gate-recommended", "gate-park-refused", "gate-park-error", "gate-park-usage", "dup-refused", "dup-check-error",
-                     "card-closed", "card-close-none", "card-close-error", "card-close-usage",
-                     "gate-track-miss", "gates-untracked", "gates-table-missing", "gate-duplicate", "owner-lookup-error")
+# The outcomes that decision-open and decision-close write to workflows.jsonl (none ends in -failed, so the watchdog
+# does not count them).
+WORKFLOW_OUTCOMES = ("dup-refused", "dup-check-error",
+                     "card-closed", "card-close-none", "card-close-error", "card-close-usage")
 
 
 def workflow_rows_24h(now):
@@ -1249,7 +1253,7 @@ def _unread_sync_age_seconds(state_file, now):
 
 DEFAULT_RUNNING_GROUPS = frozenset({
     "Working", "Active jobs",
-    "Failed or interrupted helpers", "Failed or incomplete jobs",
+    "Failed or interrupted helpers", "Uncertain", "Failed or incomplete jobs",
     "Questions for agents and paused jobs",
     "Questions sent in chat",
     "Refused merges", "Notes from the Coordinator",
@@ -1366,15 +1370,50 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             else:
                 need["context_lines"] = ic.format_context_block(n_ctxs, plane_err, seen_keys=seen_keys)
                 memo_stats["misses"] += 1
-        if unread_lines:
-            unread_lines, covered_pr_refs, _covered_board_keys, u_stats = ic.consolidate_unread_lines(
-                unread_lines, ctx_bundle, seen_keys=seen_keys, memo_store=memo_store, use_memo=use_memo,
-            )
-            memo_stats["hits"] += u_stats["hits"]
-            memo_stats["misses"] += u_stats["misses"]
-            memo_hit_ids.extend(u_stats.get("hit_ids") or [])
     elif pre_context_error:
         errors["owner_context"] = pre_context_error
+    coordinator_id, _ = fs.coordinator_thread_id(state_dir())
+    steward_ids, _ = fs.load_steward_ids(state_dir())
+    plane_items_map = {}
+    if isinstance(data.get("plane_prefetched"), dict) and isinstance(data["plane_prefetched"].get("index"), dict):
+        for k, v in data["plane_prefetched"]["index"].items():
+            if isinstance(v, dict):
+                plane_items_map[k] = v
+    try:
+        cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
+        for k, v in (cached_plane.get("items") or {}).items():
+            if k not in plane_items_map and isinstance(v, dict):
+                plane_items_map[k] = v
+    except (OSError, ValueError):
+        pass
+    in_flight = fs.build_in_flight(
+        db=data["db"],
+        now=now,
+        opened_prs=data["opened"],
+        pace_data=data.get("pace_check"),
+        handoffs=data.get("handoffs"),
+        plane_items=plane_items_map,
+        pr_keys_map=(ctx_bundle or {}).get("pr_keys") or {},
+        main_thread_id=thread if main else None,
+        coordinator_id=coordinator_id or None,
+        steward_ids=steward_ids,
+    )
+    if ctx_bundle is not None and ic is not None and unread_lines:
+        ending_for = fs.build_ending_resolver(
+            needs=needs,
+            in_flight=in_flight,
+            handoffs=data.get("handoffs"),
+            plane_items=plane_items_map,
+            db=data["db"],
+            now=now,
+        )
+        unread_lines, covered_pr_refs, _covered_board_keys, u_stats = ic.consolidate_unread_lines(
+            unread_lines, ctx_bundle, seen_keys=seen_keys, memo_store=memo_store, use_memo=use_memo,
+            ending_for=ending_for,
+        )
+        memo_stats["hits"] += u_stats["hits"]
+        memo_stats["misses"] += u_stats["misses"]
+        memo_hit_ids.extend(u_stats.get("hit_ids") or [])
 
     # Render `# Open changes`, every visible group (including Coordinator notes IN DISPLAY ORDER, 2-astra-17), and `# Held threads` with memo keys!
     def _render_memo_bullet(section_name, bullet_text, ctxs, board_ks, *, stable_id="", require_context_line=False):
@@ -1519,35 +1558,6 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         fresh_bits.append("memo hits %d/%d" % (memo_stats["hits"], memo_stats["hits"] + memo_stats["misses"]))
     freshness_note = "Data: " + "; ".join(fresh_bits) if fresh_bits else ""
 
-    coordinator_id, _ = fs.coordinator_thread_id(state_dir())
-    steward_ids, _ = fs.load_steward_ids(state_dir())
-    plane_items_map = {}
-    if ctx_bundle is not None and isinstance(ctx_bundle.get("plane_items"), dict):
-        plane_items_map.update(ctx_bundle["plane_items"])
-    if isinstance(data.get("plane_prefetched"), dict) and isinstance(data["plane_prefetched"].get("index"), dict):
-        for k, v in data["plane_prefetched"]["index"].items():
-            if k not in plane_items_map and isinstance(v, dict):
-                plane_items_map[k] = v
-    # Fall back to cached plane-context-cache.json items when live Plane API was rate-limited/disabled.
-    try:
-        cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
-        for k, v in (cached_plane.get("items") or {}).items():
-            if k not in plane_items_map and isinstance(v, dict):
-                plane_items_map[k] = v
-    except (OSError, ValueError):
-        pass
-    in_flight = fs.build_in_flight(
-        db=data["db"],
-        now=now,
-        opened_prs=data["opened"],
-        pace_data=data.get("pace_check"),
-        handoffs=data.get("handoffs"),
-        plane_items=plane_items_map,
-        pr_keys_map=(ctx_bundle or {}).get("pr_keys") or {},
-        main_thread_id=thread if main else None,
-        coordinator_id=coordinator_id or None,
-        steward_ids=steward_ids,
-    )
     in_flight_lines = fs.format_in_flight_lines(in_flight, now)
 
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))

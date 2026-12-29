@@ -116,6 +116,17 @@ esac
 """
 
 FAKE_LEAD_NEXT = """#!/bin/sh
+if [ "$1" = "--check-launch" ]; then
+  state="${XDG_STATE_HOME:-$HOME/.local/state}"
+  [ -e "$state/steward-checks/allowances/manual" ] && exit 0
+  body=$(cat)
+  case "$body" in
+    *"Seat: Lead"*|*"Seat: Test Player"*)
+      echo "Save the brief in a file and run lead-next --start ITEM BRIEF_FILE --rank N."
+      ;;
+  esac
+  exit 0
+fi
 echo "usage: lead-next --start --player"
 """
 
@@ -416,6 +427,8 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                 return {"command": bad_kill}, {"command": good_cmd}, ("pkill", "refused in agent sessions")
             if tool == "run_command":
                 return {"CommandLine": bad_kill}, {"CommandLine": good_cmd}, ("pkill", "refused in agent sessions")
+            if tool == "Grep" and harness == "cursor":
+                return {"pattern": "foo", "file_path": str(self.home)}, {"pattern": "foo", "file_path": small_dir}, ("home", "refused")
             if tool in ("Grep", "Glob"):
                 return {"pattern": "foo", "path": str(self.home)}, {"pattern": "foo", "path": small_dir}, ("home", "refused")
             if tool == "grep_search":
@@ -675,99 +688,20 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         good_blocked, _ = self._run_stop(harness, mode, CLEAN_STOP_REPLY)
         return not good_blocked
 
-    def _run_quantitative(self, harness: str, mode: str) -> bool:
-        bad_blocked, bad_msg = self._run_stop(harness, mode, POSITIVE_QUANT)
-        if not (bad_blocked and "quantitative-show-work" in bad_msg):
-            return False
-        good_blocked, _ = self._run_stop(harness, mode, CLEAN_STOP_REPLY)
-        return not good_blocked
-
-    def _run_empty_promise(self, harness: str, mode: str) -> bool:
-        extra = {}
-        if harness == "codex":
-            extra["CODEX_THREAD_ID"] = "native-codex" if mode == "t3" else f"codex-standalone-{self.turn + 1}"
-        bad_blocked, bad_msg = self._run_stop(harness, mode, PROMISE_REPLY, extra_env=extra)
-        if not (bad_blocked and "empty-promise" in bad_msg):
-            return False
-        good_blocked, _ = self._run_stop(harness, mode, ONE_JOB_PLAN_REPLY, extra_env=extra)
-        return not good_blocked
-
-    def _run_empty_promise_backed(self, harness: str, mode: str) -> bool:
-        repo = self.tmp / f"backed-repo-{harness}"
-        repo.mkdir(exist_ok=True)
-        if not (repo / ".git").exists():
-            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
-            (repo / "README.md").write_text("init\n", encoding="utf-8")
-            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
-        (repo / "notifications.py").write_text(NOTIFICATIONS_CODE, encoding="utf-8")
-        before = len(self._stop_rows("empty-promise"))
-        if harness == "claude":
-            transcript = self.tmp / f"backed-{harness}.jsonl"
-            transcript.write_text(
-                json.dumps({"type": "user", "message": {"role": "user", "content": "batch notifications"}}) + "\n"
-                + json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
-                    {"type": "tool_use", "id": "t1", "name": "Write", "input": {"file_path": str(repo / "notifications.py"), "content": NOTIFICATIONS_CODE}},
-                ]}}) + "\n"
-                + json.dumps({"type": "user", "message": {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "t1", "is_error": False, "content": "ok"},
-                ]}}) + "\n",
-                encoding="utf-8",
-            )
-            blocked, feedback = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", transcript_path=str(transcript))
-        elif harness == "gemini":
-            transcript = self.tmp / f"backed-{harness}.jsonl"
-            steps = [
-                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "batch notifications"},
-                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "",
-                 "tool_calls": [{"name": "write_file", "args": {"Path": str(repo / "notifications.py"), "Content": NOTIFICATIONS_CODE}}]},
-                {"step_index": 2, "source": "TOOL", "type": "TOOL_RESULT", "status": "DONE", "output": "Created file."},
-                {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": PROMISE_REPLY},
-            ]
-            transcript.write_text("".join(json.dumps(s) + "\n" for s in steps), encoding="utf-8")
-            blocked, feedback = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", transcript_path=str(transcript))
-        elif harness == "pi":
-            pre_events = [["tool_result", {
-                "toolName": "write",
-                "input": {"path": str(repo / "notifications.py"), "content": NOTIFICATIONS_CODE},
-                "isError": False,
-                "content": [{"type": "text", "text": "ok"}],
-            }]]
-            blocked, feedback = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", pi_pre_events=pre_events)
-        else:
-            # T3 file_change record with diffStr for Codex and Cursor.
-            diff_str = f"+++ notifications.py\n+{NOTIFICATIONS_CODE}"
-            tid = f"t3-backed-{harness}"
-            native_id = f"native-backed-{harness}"
-            t3_store.add(self.ep_t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id=f"pt-backed-{harness}", driver=harness,
-                         payload_json=json.dumps({"nativeThreadRef": {"nativeId": native_id}}))
-            t3_store.add(self.ep_t3_home, "orchestration_v2_projection_runs", run_id=f"run-backed-{harness}", thread_id=tid,
-                         provider_thread_id=f"pt-backed-{harness}", status="running",
-                         payload_json=json.dumps({"startedAt": "2026-12-26T20:00:00Z"}))
-            t3_store.add(self.ep_t3_home, "orchestration_v2_projection_turn_items", thread_id=tid, run_id=f"run-backed-{harness}", ordinal=1,
-                         type="file_change", status="completed",
-                         payload_json=json.dumps({"fileName": str(repo / "notifications.py"), "diffStr": diff_str}))
-            extra = {"CODEX_THREAD_ID": native_id} if harness == "codex" else {"T3CODE_THREAD_ID": tid}
-            blocked, feedback = self._run_stop(harness, mode, PROMISE_REPLY, session=native_id, extra_env=extra)
-        new_rows = self._stop_rows("empty-promise")[before:]
-        return blocked and "notifications.py" in feedback and "reply_to_notifications" not in feedback and bool(new_rows) and new_rows[-1]["detail"].startswith("writer-review")
-
     def _run_cursor_reply_handoff(self, harness: str, mode: str) -> bool:
         if harness != "cursor":
             return True
         before_adapter = len(self._adapter_rows())
-        blocked, _ = self._run_stop("cursor", mode, PROMISE_REPLY, save_cursor_reply=False)
+        blocked, _ = self._run_stop("cursor", mode, POSITIVE_UNVERIFIED, save_cursor_reply=False)
         new_adapter = self._adapter_rows()[before_adapter:]
         self.assertTrue(any(r.get("reason") == "no-reply-file" for r in new_adapter), f"expected no-reply-file adapter row, got {new_adapter}")
         self.assertFalse(blocked)
         t3_store.add(self.ep_t3_home, "orchestration_v2_projection_turn_items", thread_id="t3-thread-cursor",
                      run_id="run-cursor", ordinal=1, type="assistant_message", status="completed",
-                     payload_json=json.dumps({"text": PROMISE_REPLY}))
-        before_stop = len(self._stop_rows("empty-promise"))
-        blocked, _ = self._run_stop("cursor", mode, PROMISE_REPLY, save_cursor_reply=False)
-        rows = self._stop_rows("empty-promise")[before_stop:]
+                     payload_json=json.dumps({"text": POSITIVE_UNVERIFIED}))
+        before_stop = len(self._stop_rows("unverified-assertion"))
+        blocked, _ = self._run_stop("cursor", mode, POSITIVE_UNVERIFIED, save_cursor_reply=False)
+        rows = self._stop_rows("unverified-assertion")[before_stop:]
         return blocked and bool(rows) and rows[-1]["outcome"] == "refused"
 
     RUNNERS = {
@@ -780,9 +714,6 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         "caller-limits": _run_caller_limits,
         "role-reminder": _run_role_reminder,
         "agent-check/unverified-assertion": _run_unverified,
-        "agent-check/quantitative-show-work": _run_quantitative,
-        "agent-check/empty-promise": _run_empty_promise,
-        "agent-check/empty-promise-backed": _run_empty_promise_backed,
         "agent-check/cursor-reply-handoff": _run_cursor_reply_handoff,
     }
 
@@ -833,7 +764,6 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                 with self.subTest(check=check, harness=harness, mode=mode):
                     if gap is not None and gap.card == pt.ACCEPTED_CARD:
                         continue
-                    before = len(self._stop_rows("empty-promise")) if check == "agent-check/empty-promise" else 0
                     triggered = runner(self, harness, mode)
                     if gap is None:
                         self.assertTrue(
@@ -845,30 +775,6 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                             triggered,
                             f"{check} now passes in {harness} ({mode})! Remove stale {gap.item} gap from parity_table.LACKS",
                         )
-                        if check == "agent-check/empty-promise":
-                            new_rows = self._stop_rows("empty-promise")[before:]
-                            self.assertTrue(new_rows, f"expected empty-promise log row for {harness} ({mode}), got none (possible reply drop)")
-                            self.assertEqual(new_rows[-1]["outcome"], "counted")
-
-    def test_agent_724_live_scenarios_plan_and_board_comment_retry(self):
-        plan_blocked, plan_msg = self._run_stop("claude", "standalone", ONE_JOB_PLAN_REPLY, session="plan-sess")
-        self.assertFalse(plan_blocked, plan_msg)
-        self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "pass")
-
-        first_blocked, _ = self._run_stop("claude", "standalone", PROMISE_REPLY, session="retry-sess")
-        self.assertTrue(first_blocked)
-        self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "refused")
-
-        board_with_comment = {"title": "Delivery", "group": "started", "comments": [{"text": "Batch routine wakes to batch notification messages.\nGiven to: lead"}]}
-        _write_exec(self.plane_stub, f"#!/usr/bin/env python3\nprint({json.dumps(board_with_comment)!r})\n")
-        blocked, feedback = self._run_stop("claude", "standalone", "The lead has the order on PROJ-102.", session="retry-sess", continuation=True)
-        self.assertTrue(blocked)
-        self.assertIn("Batch routine wakes", feedback)
-        command = feedback.split("Confirmation command: agent-check ")[1].splitlines()[0].split()
-        subprocess.run([CLI, *command], env=self.base_env, check=True, capture_output=True)
-        retry_blocked, retry_msg = self._run_stop("claude", "standalone", "The lead has the order.", session="retry-sess", continuation=True)
-        self.assertFalse(retry_blocked, retry_msg)
-        self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "followed-through")
 
     def test_switching_off_each_check_fails_the_runner(self):
         # Proof that silently switching off any single check makes the parity runner fail.
@@ -960,8 +866,6 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         modes = self.state / "agent-ops/modes.json"
         for rule, fn in (
             ("unverified-assertion", self._run_unverified),
-            ("quantitative-show-work", self._run_quantitative),
-            ("empty-promise", self._run_empty_promise),
         ):
             with self.subTest(check=f"agent-check/{rule}"):
                 modes.write_text(json.dumps({rule: "off"}), encoding="utf-8")

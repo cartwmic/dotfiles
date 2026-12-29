@@ -33,6 +33,101 @@ same([asks.length, sends().length - before], [0, 0], 'no cards and no Coordinato
 same(wdRows().filter(r => r.action === 'watchdog-delivery').length, 0, 'no attempted delivery');
 """ + WATCHDOG_END)
 
+    def test_late_errors_split_lines_and_rotated_traces(self):
+        run_harness("watchdog-stream", WATCHDOG_SETUP + r"""
+reset();
+const wide = '🦊'.repeat(20000);
+writeJsonl(acLog, [{utc: iso(1000), action: wide, outcome: 'error'}, {utc: iso(3 * HOUR), outcome: 'error'}]);
+fs.appendFileSync(acLog, JSON.stringify({utc: iso(2000), outcome: 'error-let-through'}).replace('error', '\\u0065rror'));
+const defect = span(defectFailure, 1000, {attributes: {wide}}).replace('Failure', '\\u0046ailure');
+fs.writeFileSync(tracePath, span(okExit, 1000) + defect.slice(0, -4));
+await runAsync(WD, {});
+same([scans().at(-1).agentCheckErrors, scans().at(-1).traceErrors], [2, 0], 'late error, incomplete trace');
+fs.appendFileSync(tracePath, defect.slice(-4));
+fs.renameSync(tracePath, tracePath + '.1');
+fs.writeFileSync(tracePath, span(okExit, 1000));
+await runAsync(WD, {});
+same(scans().at(-1).traceErrors, 1, 'completed rotated defect');
+await runAsync(WD, {});
+same(scans().at(-1).traceErrors, 0, 'one notice');
+""" + WATCHDOG_END)
+
+    def test_failed_log_stream_keeps_failure_for_retry(self):
+        run_harness("watchdog-read-retry", r"""
+runScenario(async () => {
+  const {scanWorkflowFailures} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+  const alerted = {rows:{}, failures:{}};
+  const utc = new Date().toISOString();
+  async function* notices(interrupted) {
+    yield {workflow:'change',stage:'ask-owner',outcome:'notify-failed',run:'missing',utc};
+    if (interrupted) throw Error('late read error');
+  }
+  const reports = [];
+  for (const interrupted of [true, false, false]) {
+    const found = {workflowFailures:0, notifyFailures:0, stuck:[], details:[]};
+    try {
+      await scanWorkflowFailures(notices(interrupted), 0, alerted, found);
+      if (interrupted) fail('lost read error');
+    } catch (err) {
+      if (!interrupted || err.message !== 'late read error') throw err;
+    }
+    reports.push([found.workflowFailures, found.notifyFailures, found.stuck.length, found.details.length]);
+  }
+  same(reports, [[0,0,0,0], [1,1,1,1], [0,0,0,0]], 'only the first complete scan reports the lost notice');
+  console.log(JSON.stringify({ok:true}));
+});
+""")
+
+    def test_inactive_history_does_not_cost_a_full_table_read(self):
+        run_harness("watchdog-pages", WATCHDOG_SETUP + r"""
+const {ORPHAN_SUBAGENTS_SQL, LEADS_SQL, dueLeads} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const file = path.join(tmpRoot, 'reminder-history.sqlite');
+const sql = (text) => execFileSync('sqlite3', ['-readonly', '-bail', file], {input:text, encoding:'utf8'});
+const helpers = 'orchestration_v2_projection_subagents', threads = 'orchestration_v2_projection_threads';
+const active = {
+  threads: [{id:'due'}, {id:'assigned'}],
+  runs: ['due','assigned'].map(thread => ({id:'run-'+thread, thread, done:true, status:'completed'})),
+  messages: [{id:'brief',thread:'due',role:'user',text:'Seat: Lead',at:Date.now()-2*HOUR}],
+  subagents: [{id:'orphan',thread:'absent',status:'running',ago:120}],
+};
+makeT3Db(file, active);
+const queries = [ORPHAN_SUBAGENTS_SQL(30), LEADS_SQL(iso(0), iso(60000), new Set(['assigned']))];
+const reminders = () => {
+  const [helpers, leads] = queries.map(q => JSON.parse(sql('.mode json\n' + q) || '[]'));
+  return [helpers.filter(h => h.child_open).map(h => h.subagent_id),
+    dueLeads(leads, {}, Date.now()+HOUR).remind.map(r => r.threadId).sort()];
+};
+const expected = [['orphan'], ['assigned','due']];
+same(reminders(), expected, 'active reminders');
+const history = Array.from({length:80}, (_,i) => 'done-'+i);
+const wide = 'x'.repeat(5000);
+makeT3Db(file, {
+  ...active,
+  threads: active.threads.concat(history.map(id => ({id, payload:{settledAt:iso(0), output:wide}}))),
+  subagents: active.subagents.concat(history.map(id => ({id, thread:id, status:'completed', origin:wide}))),
+});
+// Give the harness database the indexes T3 uses, including the columns absent from its minimal schema.
+const indexes = execFileSync('sqlite3', ['-readonly', t3MadeDb(),
+  "SELECT sql || ';' FROM sqlite_schema WHERE name IN ('orchestration_v2_projection_subagents_settled_idx','orchestration_v2_projection_threads_project_settled_idx','orchestration_v2_projection_threads_active_shell_idx')"], {encoding:'utf8'});
+execFileSync('sqlite3', ['-bail', file], {input:`
+ALTER TABLE ${helpers} ADD COLUMN completion_delivery_state TEXT;
+ALTER TABLE ${helpers} ADD COLUMN run_id TEXT;
+ALTER TABLE ${threads} ADD COLUMN project_id TEXT;
+${indexes}`});
+const misses = query => {
+  const result = sql('.stats on\n' + query);
+  const match = /Page cache misses:\s+(\d+)/.exec(result);
+  if (!match) fail(result);
+  return Number(match[1]);
+};
+same(reminders(), expected, 'same reminders among inactive records');
+for (const [i,table] of [helpers, threads].entries()) {
+  const scan = misses('SELECT sum(length(updated_at)) FROM ' + table + ' NOT INDEXED;');
+  const actual = misses(queries[i]);
+  if (actual >= scan) fail(table + ' read ' + actual + ' pages vs ' + scan + ' for the whole table');
+}
+""" + WATCHDOG_END)
+
     def test_raise_faults_reports_only_new_or_rearmed_keys(self):
         run_harness("watchdog-raise-faults", r"""
 const {raiseFaults} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
@@ -54,7 +149,8 @@ runScenario(async () => {
   setSendMode('ok');
   process.env.COORDINATOR_STATE_FILE = path.join(tmpRoot, 'STATE.md');
   const paths = watchdogPaths('');
-  fs.mkdirSync(path.dirname(paths.openItemsPath), {recursive:true});
+  const ownerHoldsPath = path.join(path.dirname(paths.alertedPath), 'owner-holds.jsonl');
+  fs.mkdirSync(path.dirname(ownerHoldsPath), {recursive:true});
   const scan = async (ongoing, why, ...sources) => {
     const found = await scanAndTell(Date.now());
     const told = found.details.filter(d => d.startsWith('source-error ')).length;
@@ -63,15 +159,17 @@ runScenario(async () => {
     same(lines, sources, why+': what the Coordinator is told');
   };
   await scan(0, 'missing files are no error');
-  fs.writeFileSync(paths.openItemsPath, '{');
-  await scan(1, 'unreadable gates', 'open-gates');
+  fs.mkdirSync(ownerHoldsPath);
+  await scan(1, 'unreadable owner holds', 'owner');
   await scan(1, 'the same error again');
   fs.mkdirSync(paths.stateFile);
   await scan(2, 'a second source is new, and does not clear the first', 'coordinator');
-  fs.writeFileSync(paths.openItemsPath, '{"items":{}}');
+  fs.rmSync(ownerHoldsPath, {recursive:true});
+  fs.writeFileSync(ownerHoldsPath, '');
   await scan(1, 'a good read clears only its own source');
-  fs.writeFileSync(paths.openItemsPath, '{');
-  await scan(2, 'and the next failure is told again', 'open-gates');
+  fs.rmSync(ownerHoldsPath);
+  fs.mkdirSync(ownerHoldsPath);
+  await scan(2, 'and the next failure is told again', 'owner');
   console.log(JSON.stringify({ok:true}));
 });
 """)
@@ -321,7 +419,7 @@ if (/ledger|liveness/.test(JSON.stringify(scans().pop()))) fail('the scan row st
 reset();
 const now = Date.now();
 fs.writeFileSync(process.env.COORDINATOR_STATE_FILE = path.join(tmpRoot, 'STATE.md'), '- **Parked:** `mcp:lead`');
-execFileSync('python3', [path.resolve(wfDir, '../../dot_local/bin/executable_gate-park'), '--owner', 'mcp:lead', '--parked-at', iso(45*24*HOUR)]);
+writeJsonl(path.join(opsDir, 'owner-holds.jsonl'), [{name: 'mcp:lead', owner_hold: true, parked_at: iso(45*24*HOUR)}]);
 const {holdSnapshot, readJsonlRows} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const marks = readJsonlRows(path.join(opsDir, 'owner-holds.jsonl'));
 const prior = {'state:mcp:lead':String(now-45*24*HOUR)}, note = fs.readFileSync(process.env.COORDINATOR_STATE_FILE, 'utf8');
@@ -454,6 +552,34 @@ const longNonZero = stewardState(k8sSpec, k8sPod({ restartCount: 3, lastState: {
 same([...longNonZero.faults.keys()], ['budget-steward|restarts'], 'long run ending non-zero still raises storm');
 const loopBackoff = stewardState(k8sSpec, k8sPod({ restartCount: 1, state: { waiting: { reason: 'CrashLoopBackOff' } } }), k8sNow);
 same([...loopBackoff.faults.keys()], ['budget-steward|restarts'], 'CrashLoopBackOff stays an alarm');
+// 29 December 2026: the nightly update ended the container of a pod 37 hours old, and the scan during the restart woke the Coordinator.
+const k8sAt = (readySince, now, container = {}, ready = 'False') => {
+  const doc = k8sPod({ restartCount: 1, ready: ready === 'True', lastState: { terminated: { exitCode: 0, startedAt: '2026-12-27T22:10:00Z', finishedAt: '2026-12-29T11:18:55Z' } }, ...container });
+  doc.items[0].status.readyReplicas = 0;
+  doc.items[1].status.conditions = [{ type: 'Ready', status: ready, lastTransitionTime: readySince }];
+  return stewardState(k8sSpec, doc, Date.parse(now));
+};
+const restarting = k8sAt('2026-12-29T11:18:56Z', '2026-12-29T11:19:30Z');
+same([...restarting.faults.keys()], [], 'a normal restart inside an old pod is no alarm');
+same(restarting.rolling, true, 'and an earlier alarm is neither cleared nor raised by it');
+same([...k8sAt('2026-12-29T11:18:56Z', '2026-12-29T11:19:30Z', { lastState: { terminated: { exitCode: 137, startedAt: '2026-12-27T22:10:00Z', finishedAt: '2026-12-29T11:18:55Z' } } }).faults.keys()], [], 'whatever ended it');
+same([...k8sAt('2026-12-29T11:21:01Z', '2026-12-29T11:21:02Z', {}, 'True').faults.keys()], [], 'ready again, while the workload still counts 0');
+same([...k8sAt('2026-12-29T11:18:56Z', '2026-12-29T11:24:00Z').faults.keys()], ['budget-steward|zero-ready', 'budget-steward|pod'], 'not ready for longer than a restart takes is an alarm');
+const two = k8sPod({ restartCount: 0 });
+two.items[0].spec.replicas = 2;
+two.items[0].status.readyReplicas = 0;
+two.items.push(JSON.parse(JSON.stringify(two.items[1])));
+[['2026-12-29T11:16:00Z', 0], ['2026-12-29T11:23:00Z', 1]].forEach(([since, i]) => { two.items[i + 1].metadata.name = `budget-steward-${i}`; two.items[i + 1].status.conditions = [{ type: 'Ready', status: 'False', lastTransitionTime: since }]; });
+const pair = stewardState(k8sSpec, two, Date.parse('2026-12-29T11:24:00Z'));
+same([[...pair.faults.keys()], pair.faults.get('budget-steward|pod')], [['budget-steward|zero-ready', 'budget-steward|pod'], 'budget-steward: budget-steward-0 is Running, not Ready'], 'a pod that went down a minute ago does not excuse the one that has been down for eight');
+const single = JSON.parse(JSON.stringify(two));
+single.items.pop();
+single.items[0].status.readyReplicas = 1;
+single.items[1].status.conditions = [{ type: 'Ready', status: 'True', lastTransitionTime: '2026-12-29T11:23:00Z' }];
+same([...stewardState(k8sSpec, single, Date.parse('2026-12-29T11:24:00Z')).faults.keys()], ['budget-steward|short'], 'a pod that has just changed does not excuse a replica that was never made');
+const crash = { restartCount: 3, lastState: { terminated: { exitCode: 1, startedAt: '2026-12-29T11:17:00Z', finishedAt: '2026-12-29T11:18:55Z' } } };
+same([...k8sAt('2026-12-29T11:18:56Z', '2026-12-29T11:19:30Z', crash).faults.keys()], ['budget-steward|restarts'], 'a program that keeps crashing is an alarm at once');
+same([...k8sAt('2026-12-29T11:19:20Z', '2026-12-29T11:19:30Z', crash, 'True').faults.keys()], ['budget-steward|restarts'], 'also when it is Ready for a moment in between');
 same(missingReceipts(['A','B','C','D'], [
   {action:'land',outcome:'merged',merge_sha:'A'},
   {action:'owner-override',outcome:'approved',merge_sha:'B'},
@@ -529,6 +655,61 @@ same(audits().pop().checked, 3, 'ISO from watchdog.env');
         self.assertEqual([k for k, _ in keys[: len(old)]], old, "the required keys are ones that every older saved run has")
         for name, value in keys[len(old) :]:
             self.assertTrue(value.startswith("Schema.optionalKey("), f"{name} must be Schema.optionalKey(...) so an older saved run still decodes")
+
+    def test_paused_run_without_open_question_notifies_and_records_first_seen_while_open_gates_stay_removed(self):
+        run_harness("watchdog-paused-runs", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+const stalledPath = path.resolve(wfDir, '../.local/share/agent-harness/workflow_clients/stalled-items.ts');
+same(fs.existsSync(stalledPath), false, 'stalled-items.ts stays deleted');
+const scanMod = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+same('trackGatesNow' in scanMod, false, 'open-gate tracking stays removed from watchdog-scan.ts');
+same(typeof scanMod.processOpenItems, 'function', 'paused-run notifier is restored in watchdog-scan.ts');
+
+const showDir = path.join(tmpRoot, 'paused-show');
+fs.mkdirSync(showDir, { recursive: true });
+const pausedFile = path.join(tmpRoot, 'paused-list.json');
+const questionsFile = path.join(tmpRoot, 'questions-list.json');
+fs.writeFileSync(questionsFile, '[]');
+process.env.WATCHDOG_T3_PAUSED_LIST_FILE = pausedFile;
+process.env.WATCHDOG_T3_QUESTIONS_FILE = questionsFile;
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-paused', [
+  'case "$1 $2" in',
+  `  "workflow show") f='${showDir}'/"$3".json; if [ -f "$f" ]; then cat "$f"; else echo "Workflow run $3 was not found." >&2; exit 1; fi ;;`,
+  `  "thread show") echo '{"thread":{"settled":false,"archived":false}}' ;;`,
+  `  "workflow list") echo '[]' ;;`,
+  '  *) exit 9 ;;',
+  'esac',
+].join('\n'));
+
+const now = Date.now();
+process.env.WATCHDOG_NOW = String(now);
+writeJsonl(wfLog, [{ utc: new Date(now - 1000).toISOString(), workflow: 'change', run: 'ask-run', stage: 'ask-owner', outcome: 'ask-notified', ask: 'approve-plan', notified: true }]);
+fs.writeFileSync(path.join(showDir, 'run-no-q.json'), JSON.stringify({
+  run: { id: 'run-no-q', workflow: 'change', status: 'paused', endedAt: null },
+  steps: [{ name: 'agent implement', status: 'paused', attempts: 2, detail: 'Timeout contacting model' }],
+}));
+fs.writeFileSync(path.join(showDir, 'run-open-q.json'), JSON.stringify({
+  run: { id: 'run-open-q', workflow: 'change', status: 'paused', endedAt: null },
+  steps: [{ name: 'approve-plan', status: 'paused', attempts: 1, detail: 'approve-plan' }],
+}));
+fs.writeFileSync(pausedFile, JSON.stringify([
+  { runId: 'run-no-q', workflow: 'change', status: 'paused', pauses: 1, detail: 'agent implement' },
+  { runId: 'run-open-q', workflow: 'change', status: 'paused', pauses: 1, detail: 'approve-plan' },
+]));
+
+const before = sends().length;
+const { result } = await runAsync(WD, {});
+same([result.outcome, scans().pop().crashedRuns], ['healthy', 0], 'paused runs are not counted as crashedRuns');
+const items = JSON.parse(fs.readFileSync(path.join(opsDir, 'open-items.json'), 'utf8')).items;
+same(Object.keys(items), ['run-no-q:agent-implement'], 'only paused run without an open question is tracked (and no open-gate entries)');
+same(items['run-no-q:agent-implement'].kind, 'paused-run', 'tracked entry is paused-run');
+same(items['run-no-q:agent-implement'].firstSeen, new Date(now).toISOString(), 'firstSeen timestamp is recorded');
+const coordNotices = sends().slice(before).filter(s => s.args[2] === 'coord-thread' && s.stdin.includes('Run: change run-no-q'));
+same(coordNotices.length, 1, 'paused workflow run without an open question notifies Coordinator');
+same(sends().slice(before).filter(s => s.stdin.includes('run-open-q')).length, 0, 'paused run waiting on an unanswered question is not notified');
+""" + WATCHDOG_END)
 
 
 def tearDownModule():

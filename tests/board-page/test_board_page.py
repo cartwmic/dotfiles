@@ -801,18 +801,39 @@ class JourneyTests(unittest.TestCase):
         self.assertIn("gh-pr:owner/repo#42 now", res.stdout)
         self.assertEqual([uid for _, uid, _ in self.srv.plane_patches], ["uuid-a1"])
 
+    def test_now_corrects_later_without_restarting_work(self):
+        issue = self.srv.plane_issues["p-agent"][0]
+        issue.update(state="st-a-prog", priority="medium")
+        pub = self.run_cmd("publish")
+        self.assertEqual(pub.returncode, 0, pub.stderr)
+        aid, _, storage_key = pub.stdout.strip().splitlines()
+        for minute, choice, priority in [(5, "later", "low"), (6, "now", "medium")]:
+            self.srv.storage[(aid, storage_key)] = json.dumps({
+                "schema": 2, "picks": {"AGENT-1": choice},
+                "sentAt": f"2026-12-25T04:{minute:02d}:00Z",
+            })
+            result = self.run_cmd("apply", aid, "--go")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(issue["state"], "st-a-prog")
+            self.assertEqual(issue["priority"], priority, result.stdout)
+        self.assertEqual(len(self.srv.plane_comments), 2)
+        self.assertIn("Now:", self.srv.plane_comments[-1][2])
+        self.assertIn("25 December 2026", self.srv.plane_comments[-1][2])
+
     def test_apply_recovers_missing_comment_after_partial_failure(self):
         pub = self.run_cmd("publish")
         self.assertEqual(pub.returncode, 0, pub.stderr)
         aid, _, storage_key = pub.stdout.strip().splitlines()
         self.srv.storage[(aid, storage_key)] = json.dumps({
             "schema": 2,
-            "picks": {"AGENT-1": "drop", "AGENT-2": "drop"},
+            "picks": {"AGENT-1": "drop", "AGENT-2": "drop", "gh-pr:owner/repo#42": "now"},
             "sentAt": "2026-12-25T04:05:00Z",
         })
         self.srv.fail_comment_once = True
         first = self.run_cmd("apply", aid, "--go")
         self.assertEqual(first.returncode, 1)
+        self.assertIn("gh-pr:owner/repo#42 now", first.stdout)
+        self.assertEqual(self.srv.upstream_writes, [])
         rows = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(rows[-1]["outcome"], "failed")
         self.assertEqual(rows[-1]["applied"], 1)

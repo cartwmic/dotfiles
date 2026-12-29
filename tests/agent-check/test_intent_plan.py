@@ -20,7 +20,7 @@ from agent_check.domain.models import (  # noqa: E402
     requirement_question,
     split_requirements,
 )
-from agent_check.usecases.engine import name_refused_requirement, run_bench, run_intent_check  # noqa: E402
+from agent_check.usecases.engine import name_refused_requirement, run_intent_check  # noqa: E402
 
 
 class FakeMany:
@@ -150,10 +150,6 @@ class EngineKindArgumentTests(unittest.TestCase):
         common = dict(model="liquid/d1.3-ultra-20261130", classifier=None, state=None, log=None, now_utc=lambda: "", now_ms=lambda: 0, new_id=lambda: "x")
         with self.assertRaises(ValueError):
             run_intent_check(owner_messages="o", asks_text="a", diff_stat="d", session=None, turn_key="k", kind="draft", **common)
-        with self.assertRaises(ValueError):
-            run_bench(rule="intent-preservation", samples=[], promote=False, session=None, kind="draft", **common)
-        with self.assertRaises(ValueError):
-            run_bench(rule="claim-check", samples=[], promote=False, session=None, kind="plan", **common)
 
 
 if __name__ == "__main__":

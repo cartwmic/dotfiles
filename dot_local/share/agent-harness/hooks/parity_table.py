@@ -35,9 +35,6 @@ CHECK_MODES = {
     "caller-limits": ("t3",),
     "role-reminder": ("t3",),
     "agent-check/unverified-assertion": MODES,
-    "agent-check/quantitative-show-work": MODES,
-    "agent-check/empty-promise": MODES,
-    "agent-check/empty-promise-backed": ("t3",),
     "agent-check/cursor-reply-handoff": ("t3",),
 }
 
@@ -45,7 +42,7 @@ BEHAVIORAL_CHECKS = tuple(CHECK_MODES)
 STOP_RULES = tuple(
     key.removeprefix("agent-check/")
     for key in CHECK_MODES
-    if key.startswith("agent-check/") and key not in ("agent-check/empty-promise-backed", "agent-check/cursor-reply-handoff")
+    if key.startswith("agent-check/") and key != "agent-check/cursor-reply-handoff"
 )
 T3_TEXT_CHECKS = tuple(
     key.removeprefix("t3-text-gate/")
@@ -104,7 +101,6 @@ PI_TOOLS = {name for names in TOOLS["pi"].values() for name in names}
 NO_TOOL = {"cursor": {"Edit"}}
 
 NO_JOBS = "Read-only jobs never start here: the job starter takes only Claude Code and Antigravity for them."
-SEARCH = "Open, small. Its own search tool is not shown to the check, so a search over the whole home folder can slow the computer."
 
 ACCEPTED_GAPS = frozenset({
     ("codex", "caller-limits"),
@@ -115,34 +111,18 @@ ACCEPTED_GAPS = frozenset({
 })
 
 LACKS = {
-    "claude": {
-        "shartifact-vouch/Monitor": Gap(
-            reason="Open, small. The Monitor tool also runs commands, and the page check is shown only the Bash tool. Its script skips Monitor too, so both need the change.",
-            item="AGENT-566",
-        ),
-    },
+    "claude": {},
     "codex": {
-        "shartifact-vouch/apply_patch": Gap(
-            reason="Open. Its edit tool can make the file that switches the page check off.",
-            item="AGENT-566",
-        ),
         "caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD),
     },
     "cursor": {
-        "refuse-pattern-kill/Grep": Gap(reason=SEARCH, item="AGENT-566"),
         "caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD),
         "role-reminder": Gap(
             reason="Cursor's hook for a shortened history shows the user a message; its text never reaches the agent.",
             card=ACCEPTED_CARD,
         ),
-        "agent-check/empty-promise@standalone": Gap(
-            reason="Standalone Cursor only counts empty promises until same-turn edits can be verified.",
-            item="AGENT-724",
-        ),
     },
     "gemini": {
-        "refuse-pattern-kill/grep_search": Gap(reason=SEARCH, item="AGENT-566"),
-        "refuse-pattern-kill/find_by_name": Gap(reason=SEARCH, item="AGENT-566"),
         "role-reminder": Gap(
             reason="Antigravity documents no hook that says a history was shortened.",
             card=ACCEPTED_CARD,

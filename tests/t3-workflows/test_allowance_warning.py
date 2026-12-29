@@ -15,6 +15,8 @@ setSendMode('ok');
 process.env.STEWARD_HOSTNAME = 'omarchy';
 process.env.STEWARD_CHECKS_DIR = path.join(repoRoot, 'dot_local/share/steward-checks');
 process.env.WATCHDOG_PACE_CHECK_BIN = path.join(tmpRoot, 'missing-pace-check');
+process.env.RESET_BEACON_URL = '';
+process.env.CODEX_RESETS_URL = '';
 // Only the watchdog is approved, so days of made-up time bring no "missed wake" of another schedule.
 const approvals = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
 fs.writeFileSync(approvals, 'version: 1\nschedules:\n' + /^  watchdog-hourly:\n(?:    .*\n)+/m.exec(fs.readFileSync(approvals, 'utf8'))[0]);
@@ -458,6 +460,90 @@ const ok = await scan();
 same([ok.texts.length, paceRows().at(-1).outcome, acks().length], [0, 'told', 1], 'Main stays silent, Coordinator receives notices, and ack-notices runs once');
 same(acks()[0], { unranked: ['t-unranked'], top_only_plans: ['codex'], room_offer_plans: ['codex->antigravity'] }, 'ack-notices carries exact delivered keys');
 if (!ok.coord.some((m) => m.includes('pace-check mark t-unranked --rank N'))) fail('unranked notice must include pace-check mark command');
+""")
+
+    def test_routine_program_notices_collect_while_urgent_stay_direct(self):
+        run("routine-programs", r"""
+const sender = path.join(clients, 'notice_delivery.py');
+fs.copyFileSync(path.join(repoRoot, 'dot_local/share/agent-harness/workflow_clients/notice_delivery.py'), sender);
+fs.copyFileSync(path.join(repoRoot, 'dot_local/share/agent-harness/workflow_clients/notice_usage.py'), path.join(clients, 'notice_usage.py'));
+const state = path.join(tmpState, 'agent-ops');
+fs.mkdirSync(state, { recursive: true });
+fs.writeFileSync(path.join(state, 'notice-minutes'), '20');
+const waitingCoord = path.join(state, 'waiting-coordinator.json');
+const readWaiting = () => (fs.existsSync(waitingCoord) ? JSON.parse(fs.readFileSync(waitingCoord, 'utf8')) : []);
+
+const tickFile = path.join(tmpRoot, 'pace-tick.json');
+const ackFile = path.join(tmpRoot, 'pace-ack.jsonl');
+const paceBin = fakeBin('pace-check', `
+if [ "$1 $2" = "tick --json" ]; then
+  cat '${tickFile}'
+  exit 0
+fi
+if [ "$1" = "ack-notices" ]; then
+  cat >> '${ackFile}'
+  printf '\\n' >> '${ackFile}'
+  exit 0
+fi
+exit 2
+`);
+process.env.WATCHDOG_PACE_CHECK_BIN = paceBin;
+
+// 1. Multiple room_offers combine into one queued routine entry; unranked queues; top_only_alerts stays direct.
+show({ driver: 'antigravity', used: 20, reset: 100 });
+fs.writeFileSync(tickFile, JSON.stringify({
+  released: [],
+  held: ['t-1', 't-2'],
+  top_only_alerts: ['Pace check: claudeAgent is over pace with only top-ranked work running; nothing was held.'],
+  top_only_plans: ['claudeAgent'],
+  room_offers: [
+    'Pace check: 1 chat(s) held on codex; antigravity has room if you want to move a lead.',
+    'Pace check: 2 chat(s) held on claudeAgent; antigravity has room if you want to move a lead.',
+  ],
+  room_offer_plans: ['codex->antigravity', 'claudeAgent->antigravity'],
+  unranked: [{ thread: 't-unranked', title: 'Unranked task', plan: 'codex' }],
+  flush_errors: 0,
+}));
+const r1 = await scan();
+if (!r1.coord.some((m) => m.includes('only top-ranked work running'))) fail('top_only_alerts must still go direct');
+if (r1.coord.some((m) => m.includes('has room if you want to move'))) fail('room_offers must queue, not go direct');
+if (r1.coord.some((m) => m.includes('Unranked lead(s)'))) fail('unranked must queue, not go direct');
+const q1 = readWaiting();
+const roomEntries = q1.filter((e) => e.text.includes('has room if you want to move'));
+same(roomEntries.length, 1, 'multiple room_offers combine into one queued entry');
+same(roomEntries[0].text.split('\n').length, 1, 'combined room_offers fit on one line');
+if (!roomEntries[0].text.includes('codex') || !roomEntries[0].text.includes('claudeAgent')) fail('combined room_offers must carry both lines');
+if (!q1.some((e) => e.text.includes('Unranked lead(s)'))) fail('unranked must be queued in waiting-coordinator.json');
+
+// 2. Non-outage watchdog reminders queue, while broken main stays direct.
+const scanMod = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+await scanMod.tellCoordinator([], ['Check for a lead or a named wait, oldest first: AGENT-757.']);
+const q2 = readWaiting();
+if (!q2.some((e) => e.text.includes('Check for a lead or a named wait'))) fail('non-outage reminder must queue');
+const beforeDirect = sends().length;
+await scanMod.tellCoordinator(['dotfiles: RED on abc123'], []);
+same(sends().length, beforeDirect + 1, 'broken main must stay direct');
+
+// 3. 'used too slowly' (side === 'too slow') queues into waiting-coordinator.json instead of going direct.
+for (hour of [1, 2, 3, 4, 5, 6, 7]) {
+  show({ driver: 'cursor', used: 2 + 0.05 * hour, reset: 100 });
+  const slowRes = await scan();
+  if (slowRes.coord.some((m) => m.includes('used too slowly'))) fail('used too slowly must queue, not go direct');
+}
+if (!readWaiting().some((e) => e.text.includes('used too slowly'))) fail('used too slowly must be saved in waiting-coordinator.json');
+
+// 4. Slot-open ('a place is free') queues via --replace slot-open so only the newest state is kept.
+const pickFile = path.join(tmpRoot, 'slot-pick.json');
+process.env.WATCHDOG_LEAD_NEXT_BIN = fakeBin('lead-next', `cat '${pickFile}'`);
+fs.writeFileSync(pickFile, JSON.stringify({ actionId: 's1', pick: null, wake_id: 'w1', wake: 'AGENT-684', wake_model: 'lead', paused: ['AGENT-684'], models: [{ name: 'opus', instanceId: 'claudeAgent', eligible: true, headroomPerHour: 0.5 }] }));
+hour = 8;
+await scan();
+fs.writeFileSync(pickFile, JSON.stringify({ actionId: 's2', pick: null, wake_id: 'w2', wake: 'AGENT-684', wake_model: 'google-opus', paused: ['AGENT-684'], models: [{ name: 'opus', instanceId: 'claudeAgent', eligible: true, headroomPerHour: 0.5 }] }));
+hour = 9;
+await scan();
+const slotQueued = readWaiting().filter((e) => e.replace_key === 'slot-open');
+same(slotQueued.length, 1, 'only the newest slot-open entry is kept in waiting-coordinator.json');
+if (!slotQueued[0].text.includes('Room on google-opus')) fail(`expected newest slot-open text, got: ${slotQueued[0].text}`);
 """)
 
 

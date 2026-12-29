@@ -54,6 +54,53 @@ class ZshenvOpToken(unittest.TestCase):
         self.assertEqual(self.token_in_shell(inherited="ops_inherited"), "ops_inherited")
 
 
+@unittest.skipUnless(ZSH and Path("/proc/self/oom_score_adj").exists(), "needs zsh and Linux")
+class AgentCommandsEndFirst(unittest.TestCase):
+    """When memory runs out the kernel ends the highest kill score: an agent's command before the chat that runs it."""
+
+    def score(self, **env):
+        home = Path(tempfile.mkdtemp(prefix="zshenv-score-"))
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        (home / ".zshenv").write_text(zsh_startup.render("zshenv"))
+        done = subprocess.run([ZSH, "-c", "cat /proc/self/oom_score_adj"], env={"HOME": str(home), "PATH": "/usr/bin:/bin", **env}, capture_output=True, text=True, check=True, timeout=30)
+        self.assertEqual(done.stderr, "")
+        return int(done.stdout)
+
+    def shell(self, command, **env):
+        """COMMAND in an agent's shell whose own group is a scratch folder; $EVENTS is that group's memory.events, 2 ended before."""
+        home = Path(tempfile.mkdtemp(prefix="zshenv-memory-"))
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        (home / ".zshenv").write_text(zsh_startup.render("zshenv"))
+        group = home / "cgroup" / Path("/proc/self/cgroup").read_text().strip().rsplit("::", 1)[1].lstrip("/")
+        group.mkdir(parents=True, exist_ok=True)
+        events = group / "memory.events"
+        events.write_text("low 0\nhigh 7\nmax 3\noom 2\noom_kill 2\noom_group_kill 0\n")
+        return subprocess.run([ZSH, "-c", command], env={"HOME": str(home), "PATH": "/usr/bin:/bin", "AGENT_CGROUP_ROOT": str(home / "cgroup"), "EVENTS": str(events), **env},
+                              capture_output=True, text=True, timeout=30)
+
+    def test_an_agents_shell_says_when_a_process_was_ended_for_memory_and_keeps_the_result(self):
+        more = 'print "oom 5\noom_kill 5\noom_group_kill 0" > $EVENTS; '
+        for command, code, told in ((more + "print out; (exit 3)", 3, True), (more + "exit 4", 4, True), (more + "print out", 0, True), ("print out; (exit 3)", 3, False), ("true", 0, False),
+                                    ("rm $EVENTS; (exit 3)", 3, False)):
+            with self.subTest(command=command):
+                done = self.shell(command, T3CODE_THREAD_ID="x")
+                self.assertEqual(done.returncode, code, done.stderr)
+                self.assertEqual("Linux ended 3 process(es)" in done.stderr, told, done.stderr)
+                self.assertNotIn("memory", done.stdout)
+        inner = self.shell("%s -c '%s'; true" % (ZSH, more.replace("'", "")), T3CODE_THREAD_ID="x")
+        self.assertEqual(inner.stderr.count("Linux ended"), 1, "only the outermost shell speaks")
+        self.assertEqual(self.shell(more + "true").stderr, "", "a person's shell says nothing")
+
+    def test_an_agents_command_gets_1000_and_a_persons_keeps_its_own(self):
+        own = int(Path("/proc/self/oom_score_adj").read_text())
+        if own >= 1000:
+            self.skipTest("this process already has %d, as a cluster pod does: the line has nothing to raise" % own)
+        for marker in ("T3CODE_THREAD_ID", "CLAUDECODE", "CODEX_THREAD_ID"):
+            with self.subTest(marker=marker):
+                self.assertEqual(self.score(**{marker: "x"}), 1000)
+        self.assertEqual(self.score(), own)
+
+
 @unittest.skipUnless(ZSH, "zsh is not installed")
 class ZshenvOpShim(unittest.TestCase):
     """A fresh non-interactive zsh finds the op shim before any other op, even Homebrew's.

@@ -154,7 +154,7 @@ workflow("vouch", {
         try {
           const seats = path.join(dir, "seats.json");
           fs.writeFileSync(seats, JSON.stringify({ reviewers }));
-          return await runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seats } });
+          return await runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seats, VOUCH_WORKFLOW_INTERNAL: "1" } });
         } finally {
           fs.rmSync(dir, { recursive: true, force: true });
         }
@@ -239,7 +239,7 @@ workflow("vouch", {
           try {
             const seatsPath = path.join(dir, "seats.json");
             fs.writeFileSync(seatsPath, JSON.stringify({ reviewers: finalSeats }));
-            const res = yield* Effect.promise(() => runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seatsPath } }));
+            const res = yield* Effect.promise(() => runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seatsPath, VOUCH_WORKFLOW_INTERNAL: "1" } }));
             if (res.code !== 0 || !res.stdout.trim()) return "";
             const r2: Receipt = JSON.parse(res.stdout);
             const sameSources = JSON.stringify(r2.sources ?? {}) === JSON.stringify(receipt.sources ?? {});
@@ -266,7 +266,7 @@ workflow("vouch", {
           : { failed: t.reason ?? "", refused: !cutShort(t) && !!t.thread }),
       })) }]));
       const saved = yield* Effect.promise(() => runCommand(bin, ["judge", file, "--submission", finalSubmission],
-        { timeout: 60_000, input: JSON.stringify(replies) }));
+        { timeout: 60_000, input: JSON.stringify(replies), env: { ...process.env, VOUCH_WORKFLOW_INTERNAL: "1" } }));
       if (saved.code !== 0) return { code: -1, judged: saved.stdout, signed: false, error: saved.stderr || "Cannot record the reviews" };
       const v = yield* Effect.promise(() => vouchVerify(runCommand, bin, file));
       const ok = v.code === 0 && v.json?.file === file && v.json.sha256 === receipt.sha256 && v.json.sign_off === true;

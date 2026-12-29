@@ -11,22 +11,50 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-STATE = Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')/'agent-ops'
+def state_dir():
+    return Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')/'agent-ops'
+
+
+STATE = state_dir()
 INTERVAL = STATE/'notice-minutes'
 CHATS = ('main', 'coordinator')
+IMMEDIATE_RE = re.compile(
+    r'^(urgent|blocked|for michael|stop|correction|answer)\b|\[alert-steward\]|\[automatic,',
+    re.IGNORECASE,
+)
+
+
+def _bare(thread_id):
+    return (thread_id or '').strip().removeprefix('mcp:')
+
+
+def enqueue(chat, text, purpose='routine'):
+    os.umask(0o077)
+    st = state_dir()
+    st.mkdir(parents=True, exist_ok=True)
+    entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text,
+                 sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent', routine=True)
+    with (st/'notice.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        queue = st/('waiting-'+chat+'.json')
+        pending = json.loads(queue.read_text()) if queue.exists() else []
+        pending.append(entry)
+        save(queue, json.dumps(pending))
+        log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
+    return entry
 
 
 def destination(chat):
     if chat == 'coordinator':
-        return (os.environ.get('AGENT_COORDINATOR_THREAD_ID') or (STATE/'coordinator-thread-id').read_text()).strip()
+        return (os.environ.get('AGENT_COORDINATOR_THREAD_ID') or (state_dir()/'coordinator-thread-id').read_text()).strip()
     source = (Path.home()/'.t3/workflows/decision.ts').read_text()
     thread, = re.findall(r'^const MAIN_THREAD_ID\s*=\s*"([a-zA-Z0-9._:-]+)"', source, re.MULTILINE)
     return thread
 
 
-def setting(path=INTERVAL):
+def setting(path=None):
     try:
-        return path.read_text().strip()
+        return (path or (state_dir()/'notice-minutes')).read_text().strip()
     except (OSError, ValueError):
         return ''
 
@@ -36,16 +64,44 @@ def interval():
 
 
 def route(args):
-    if not interval():
+    minutes = interval()
+    if not minutes:
         return None
     for chat in CHATS:
         try:
             target = destination(chat)
         except (OSError, ValueError):
             continue
+        purpose = str(args.get("clientRequestId", "")).partition("-")[0]
+        if chat == "coordinator":
+            if _bare(args.get("threadId")) != _bare(target):
+                continue
+            msg = str(args.get("message", "")).strip()
+            if not msg:
+                return None
+            try:
+                main_thread = _bare(destination("main"))
+            except (OSError, ValueError):
+                main_thread = ""
+            sender = _bare(os.environ.get("T3CODE_THREAD_ID"))
+            if (
+                args.get("freshContext") is True
+                or args.get("mode") == "steer"
+                or purpose in ("now", "urgent", "correction")
+                or bool(IMMEDIATE_RE.match(msg))
+                or (main_thread and sender == main_thread)
+            ):
+                log("notice-route", "immediate", chat=chat)
+                return None
+            enqueue("coordinator", msg, purpose=purpose or "routine")
+            log("notice-route", "queued", chat=chat, purpose=purpose or "default")
+            return (
+                f"Saved and delivered together every {minutes} minutes (do not resend, unless it is urgent: "
+                "then send it again starting with URGENT:, BLOCKED:, CORRECTION:, FOR MICHAEL:, STOP:, or ANSWER:, "
+                "or pipe it to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py coordinator now)."
+            )
         if args["threadId"] != target:
             continue
-        purpose = str(args.get("clientRequestId", "")).partition("-")[0]
         if args.get("freshContext") is True or purpose != "routine" or str(args["message"]).startswith("URGENT:"):
             log("notice-route", "immediate", chat=chat)
             return None
@@ -56,7 +112,9 @@ def route(args):
 
 
 def log(action, outcome, **fields):
-    with (STATE/'workflows.jsonl').open('a') as stream:
+    st = state_dir()
+    st.mkdir(parents=True, exist_ok=True)
+    with (st/'workflows.jsonl').open('a') as stream:
         print(json.dumps(dict(utc=datetime.now(timezone.utc).isoformat(), workflow='chat-notices',
                               action=action, outcome=outcome, **fields), separators=(',', ':')), file=stream)
 
@@ -110,9 +168,13 @@ def send_steer(target, text):
     env = dict(os.environ, ELECTRON_RUN_AS_NODE='1')
     try:
         result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=15)
-        if result.returncode == 0:
+        if result.returncode:
+            return False, f'acp-mcp-call exit {result.returncode}'
+        reply = json.loads(result.stdout)
+        content = reply.get('structuredContent') if isinstance(reply, dict) else None
+        if isinstance(content, dict) and not reply.get('isError') and content.get('delivery') in ('steered', 'started'):
             return True, ''
-        return False, f'acp-mcp-call exit {result.returncode}'
+        return False, 'steer unconfirmed'
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return False, type(exc).__name__
 
@@ -126,19 +188,9 @@ def send(chat, purpose, entries):
     )
     delivery_mode = 'cli-queue'
     error = ''
-    if urgent:
-        steered, steer_err = send_steer(target, text)
-        if steered:
-            delivery_mode = 'steer'
-        else:
-            try:
-                result = subprocess.run(['t3','thread','send',target,'-'], input=text+'\n',
-                                        text=True, capture_output=True, timeout=15)
-                error = '' if result.returncode == 0 else f't3 exit {result.returncode}'
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                error = type(exc).__name__
-            if error and steer_err:
-                error = f'{steer_err}; {error}'
+    steered, steer_err = send_steer(target, text) if urgent else (False, '')
+    if steered:
+        delivery_mode = 'steer'
     else:
         try:
             result = subprocess.run(['t3','thread','send',target,'-'], input=text+'\n',
@@ -146,6 +198,8 @@ def send(chat, purpose, entries):
             error = '' if result.returncode == 0 else f't3 exit {result.returncode}'
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             error = type(exc).__name__
+        if error and steer_err:
+            error = f'{steer_err}; {error}'
     ok = not error
     if error:
         print(error, file=sys.stderr)
@@ -169,8 +223,12 @@ def due(previous, now, minutes):
 
 def deliver(args):
     command = args[0]
+    replace_key = ''
     if command in CHATS:
-        purpose, = args[1:]
+        if len(args) == 4 and args[2] == '--replace' and args[3].strip():
+            purpose, replace_key = args[1], args[3].strip()
+        else:
+            purpose, = args[1:]
         text = sys.stdin.read().strip()
         if not text:
             raise ValueError('Empty message')
@@ -212,6 +270,11 @@ def deliver(args):
                 if purpose == 'correction' and not unsent:
                     return True
                 entry['routine'] = True
+                if replace_key:
+                    entry['replace_key'] = replace_key
+                    last_att = max((i for i, item in enumerate(pending) if 'attempted' in item), default=-1)
+                    pending = [item for i, item in enumerate(pending)
+                               if i <= last_att or item.get('chat_delivered') or item.get('replace_key') != replace_key]
                 pending.append(entry)
                 save(queue, json.dumps(pending))
                 log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
@@ -230,6 +293,13 @@ def deliver(args):
                 else:
                     queue.unlink(missing_ok=True)
                 continue
+            # After history confirms an earlier attempt was not delivered, keep only the newest entry per replace_key before retrying.
+            last_for_key = {item['replace_key']: i for i, item in enumerate(pending)
+                            if not item.get('chat_delivered') and item.get('replace_key')}
+            if last_for_key:
+                pending = [item for i, item in enumerate(pending)
+                           if item.get('chat_delivered') or not item.get('replace_key') or last_for_key[item['replace_key']] == i]
+                to_send = [item for item in pending if not item.get('chat_delivered')]
             to_send[-1].setdefault('attempted', datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z'))
             save(queue, json.dumps(pending))
             if send(chat, 'bundle', to_send):

@@ -8,7 +8,9 @@ Main and the Coordinator both get one message per reset period when an allowance
 
 ### Announced earlier resets
 
-Write an announced reset and the share to keep until then into `~/.local/state/steward-checks/allowances/expected.json` (keys `codex`, `claudeAgent`, `antigravity`). If the date passes without a measured renewal, the reserve stays until the provider's own reset. A measured refill cancels the entry.
+The ten-minute check reads [Reset Beacon](https://resetbeacon.com/api/history) and [Codex Resets](https://codex-resets.com) in parallel. The newest clear scheduled reset for everyone wins. A promise to reset “tomorrow” without an hour means the end of the next Pacific day. A hand entry takes priority. It reads the Pacific time from the full post, including a deadline in the next sentence. It ignores hints, unclear times, and expired posts, and keeps the last valid date in `~/.local/state/steward-checks/allowances/announced.json` through outages. Both `allowance-check` and `pace-check` read `announced.json` with a 10% reserve until a measured refill cancels it.
+
+A manual entry takes priority. Write it, and the share to keep until then, into `~/.local/state/steward-checks/allowances/expected.json` (keys `codex`, `claudeAgent`, `antigravity`). If the date passes without a measured renewal, the reserve stays until the provider's own reset. A measured refill cancels the entry.
 
 ```sh
 echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/steward-checks/allowances/expected.json
@@ -30,7 +32,7 @@ At each turn start, `pace-check` compares the plan's short-window (2-hour) agent
 - On the 10-minute watchdog scan, `pace-check tick` releases held chats in reverse order (highest rank first) once held at least 30 minutes and under pace, coalescing held messages with sender and `held_since` over `t3 thread send <thread> -` stdin.
 - Not covered: standalone hook-less Claude runs (`agent-cases` and `cluster-builder`, ~0.5 agent-hours/day).
 - Fail-open: any error or missing file logs a row to `~/.local/state/pace-check/log.jsonl` and lets the turn pass.
-- One-command off switch and rollback: run `pace-check off` first (creates `~/.config/agent-harness/pace-check.off`, flushes all held chats, exits non-zero if any send failed; the 10-minute watchdog tick retries any remaining unflushed chats until empty). Once `pace-check off` exits 0, `git revert` + `dotfiles-apply` cleanly removes the change. `pace-check on` re-enables holding without touching saved messages.
+- One-command off switch and rollback: run `pace-check off` first (creates `~/.config/agent-harness/pace-check.off` and releases at most one highest-ranked held chat per unstopped plan instead of flushing every held chat at once; the 10-minute watchdog tick continues releasing one at a time while off). `pace-check on` re-enables holding without touching saved messages. To stop a plan and hold new starts on this host, run `pace-check stop <plan>`; to resume with one chat, run `pace-check release-next <plan>`.
 
 ## Reviewer picker
 

@@ -14,6 +14,7 @@
  *       `bash-default-timeout`, `t3-text-gate`, `shartifact-vouch`, `agent-check`, `role-reminder`).
  */
 import assert from "node:assert/strict";
+import { channel } from "node:diagnostics_channel";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -174,7 +175,9 @@ function runPiRpcProbe(env, cwd, session) {
 	});
 }
 
-test("rendered personal Pi starts in RPC mode, loads kept extensions without retired extras, and kept memory/search/safety hooks act", async () => {
+test("rendered personal Pi starts in RPC mode, loads kept extensions without retired extras, and kept memory/search/safety hooks act", async (t) => {
+	const step = name => channel("ci.test.step").publish({ t, name });
+	step("prepare the personal profile");
 	const tmp = mkdtempSync(path.join(tmpdir(), "pi-trim-runtime-"));
 	const home = path.join(tmp, "home");
 	const agentDir = path.join(home, ".pi/agent");
@@ -297,7 +300,7 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 		assert.doesNotMatch(guide, /\/(so off|auto-name|fast)\b|openrouter-gate|inspect-prompt\//);
 		assert.ok(appendSystem.includes("## Bash tool usage"), "APPEND_SYSTEM.md on personal should keep bash guidance");
 
-		// 1. Start the real Pi CLI in RPC mode (the same mode T3 uses) and verify startup + registered commands.
+		step("start Pi and check RPC commands");
 		const rpc = await runPiRpcProbe(childEnv, home, session);
 		assert.equal(rpc.history.data.messages[0].content[0].text, "saved with Cursor");
 		assert.equal(rpc.state.success, true, `Pi RPC get_state failed: ${JSON.stringify(rpc.state)}`);
@@ -308,7 +311,7 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 			assert.ok(!cmdNames.includes(retiredCmd), `Retired command should not be registered in Pi RPC: /${retiredCmd}`);
 		}
 
-		// 2. Load the trimmed personal agent directory with Pi's real DefaultResourceLoader and check the exact set of extensions.
+		step("load the personal extensions");
 		const sm = SettingsManager.create(home, agentDir);
 		const loader = new DefaultResourceLoader({ cwd: home, agentDir, settingsManager: sm, offline: true });
 		await loader.reload();
@@ -333,7 +336,7 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 
 		const findExt = (name) => exts.extensions.find((e) => e.path.includes(`/extensions/${name}/`));
 
-		// 3. refuse-pattern-kill blocks pkill on a real tool_call event.
+		step("check pattern kill refusal");
 		const rpk = findExt("refuse-pattern-kill");
 		let rpkBlock = null;
 		for (const h of rpk.handlers.get("tool_call") ?? []) {
@@ -342,7 +345,7 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 		}
 		assert.ok(rpkBlock && rpkBlock.includes("kill-mine"), `refuse-pattern-kill did not block pkill: ${rpkBlock}`);
 
-		// 4. bash-default-timeout attaches a default timeout to bash calls without one.
+		step("check shell timeout");
 		const bdt = findExt("bash-default-timeout");
 		const bashInput = { command: "echo hi" };
 		for (const h of bdt.handlers.get("tool_call") ?? []) {
@@ -350,13 +353,13 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 		}
 		assert.equal(bashInput.timeout, 600);
 
-		// 6. web-search registers an executable web_search tool.
+		step("check search registration");
 		const ws = findExt("web-search");
 		const webSearchTool = ws.tools.get("web_search");
 		const webSearchExec = webSearchTool?.execute ?? webSearchTool?.definition?.execute;
 		assert.ok(typeof webSearchExec === "function", "web-search did not register executable web_search tool");
 
-		// 7. hindsight memory performs real recall (before_agent_start) and retain (agent_end + session_shutdown) against loopback HTTP.
+		step("exercise memory recall and storage");
 		const hs = findExt("hindsight");
 		const fakeSessionManager = {
 			getBranch: () => [],
@@ -396,7 +399,7 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 			`hindsight did not retain session transcript: ${JSON.stringify(hindsightServer.requests)}`,
 		);
 
-		// 8. shartifact-vouch blocks an unvouched shartifacts publish through the deployed vouch_adapter.py.
+		step("check publication refusal");
 		const sv = findExt("shartifact-vouch");
 		let svBlock = null;
 		for (const h of sv.handlers.get("tool_call") ?? []) {
@@ -408,7 +411,7 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 		}
 		assert.ok(svBlock, "shartifact-vouch did not block an unvouched shartifacts publish");
 
-		// 9. Other required safety/role checks register their hooks.
+		step("check safety and role hooks");
 		assert.ok((findExt("agent-check").handlers.get("agent_end") ?? []).length > 0);
 		assert.ok((findExt("t3-text-gate").handlers.get("tool_call") ?? []).length > 0);
 		assert.ok((findExt("role-reminder").handlers.get("session_compact") ?? []).length > 0);

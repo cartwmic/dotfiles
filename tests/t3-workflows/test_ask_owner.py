@@ -104,9 +104,8 @@ same(sends().length, 1, 'one notice');
 const sent = sends()[0];
 same(sent.args, ['thread', 'send', 'coord-thread', '-'], 't3 arguments (the message goes on stdin)');
 for (const want of ['probe', 'r1', 'approve-x', 'Approve X?', 'https://example.test/pr/1', 'merge', 'hold']) if (!sent.stdin.includes(want)) fail(`the notice lacks ${want}: ${sent.stdin}`);
-// 'approve-x' has no row in the mover table, so it counts as an owner gate: the notice is one line that also names gate-park (B2 fold).
+// 'approve-x' has no row in the mover table, so it counts as an owner gate: the notice is one line.
 if (sent.stdin.trim().includes('\n')) fail(`an owner gate's notice is not one line: ${sent.stdin}`);
-if (!sent.stdin.includes("gate-park 'approve-x'")) fail(`an owner gate's notice lacks the gate-park hint: ${sent.stdin}`);
 same(asks.length, 1, 'one ask');
 same(asks[0].opts.title, 'Approve X?', 'a delivered notice leaves the card title alone');
 same(answer._tag, 'Some', 'the answer is what T3.ask returned');
@@ -132,7 +131,7 @@ const full = { title: 'T', links: [{ label: 'PR', url: 'https://example.test/pr/
 for (const mover of ['owner', null, 'unknown']) {
   const one = aoMod.askNoticeText('probe', 'r1', 'approve-plan', { ...full, mover });
   if (one.includes('\n')) fail(`mover ${mover}: the notice is not one line: ${one}`);
-  for (const want of ['probe', 'r1', 'approve-plan', "gate-park 'approve-plan' --by <you> --recommend"]) if (!one.includes(want)) fail(`mover ${mover}: the notice lacks ${want}: ${one}`);
+  for (const want of ['probe', 'r1', 'approve-plan']) if (!one.includes(want)) fail(`mover ${mover}: the notice lacks ${want}: ${one}`);
 }
 for (const mover of ['agent', 'card']) {
   const kept = aoMod.askNoticeText('probe', 'r1', 'x', { ...full, mover });
@@ -351,6 +350,7 @@ same(aoMod.readThreadId(undefined), { threadId: 'file-thread', source: 'file' },
 process.env.AGENT_COORDINATOR_THREAD_ID = 'env-thread';
 same(aoMod.readThreadId(undefined), { threadId: 'env-thread', source: 'env' }, 'env beats file');
 same(aoMod.readThreadId(' payload-thread '), { threadId: 'payload-thread', source: 'payload' }, 'payload beats env');
+same(aoMod.readThreadId('thread:delegated-task:command%3Amcp%3Aab-12').source, 'payload', 'the chat of a delegated task has % in its id');
 same(aoMod.readThreadId('has space'), { threadId: 'env-thread', source: 'env' }, 'a payload id with a space is not an id');
 const step = await probe(function* () { return yield* ao.resolveThread(undefined); });
 same(step, { ok: true, threadId: 'env-thread', source: 'env' }, 'the journaled step');
@@ -401,7 +401,14 @@ await withT3({}, async (calls) => {
   const lines = c[0].stdin.split('\n');
   same(lines[0], `RELAY-TO-COORDINATOR env=${ENV} thread=coord-thread`, 'first line');
   if (!/^NONCE: \S+$/.test(lines[1])) fail(`nonce line: ${lines[1]}`);
-  if (!lines[2].startsWith('INSTRUCTION: ') || !lines[2].includes('t3_thread_send') || !lines[2].includes('threadId=coord-thread') || !lines[2].includes(`environmentId=${ENV}`)) fail(`instruction: ${lines[2]}`);
+  if (!lines[2].startsWith('INSTRUCTION: ') || !lines[2].includes('t3_thread_send') || !lines[2].includes('threadId=coord-thread') || !lines[2].includes(`environmentId=${ENV}`) || !lines[2].includes('clientRequestId="now-relay-')) fail(`instruction: ${lines[2]}`);
+  // Two sends of the same body get the same deterministic clientRequestId so T3 deduplicates retries.
+  const r2 = await aoMod.sendToThread(runCommand, 'coord-thread', body);
+  same(r2.ok, true, 'second relay ok');
+  const c2 = calls().at(-1).stdin.split('\n');
+  const id1 = /clientRequestId="([^"]+)"/.exec(lines[2])?.[1];
+  const id2 = /clientRequestId="([^"]+)"/.exec(c2[2])?.[1];
+  same(id1, id2, 'identical body gets identical clientRequestId');
   same(lines[3], '----- BODY -----', 'delimiter');
   same(lines.slice(4).join('\n'), body, 'the body is byte for byte, even when it holds the delimiter');
   const parsed = JSON.parse(fs.readFileSync(schema, 'utf8'));

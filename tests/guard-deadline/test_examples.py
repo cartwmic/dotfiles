@@ -96,7 +96,7 @@ class SlowChecks(unittest.TestCase):
                 self.assertFalse(merged)
                 self.assertIn("the merge check did not finish", refused[1])
                 self.assertIn("The merge did not run", refused[1])
-                self.assertEqual([line["rule"] for line in machine.refusals()], ["raw_merge"])
+                self.assertEqual([line["rule"] for line in machine.refusals()], ["merge"])
                 self.assertEqual((control, control_merged), ((True, ""), True))
 
     def test_a_normal_command_still_runs_when_a_check_takes_five_seconds(self):

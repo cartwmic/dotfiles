@@ -29,7 +29,6 @@ from agent_check.domain.models import (  # noqa: E402
     APPROVED_MODELS,
     DEFAULT_MODEL,
     QuestionSpec,
-    evaluate_bench,
     validate_model,
 )
 from agent_check.domain.routing import (  # noqa: E402
@@ -203,37 +202,32 @@ class PureRoutingAndBenchTests(unittest.TestCase):
         mutate(lambda d: d["roles"]["stop"].update({"t_low": 0.7, "t_high": 0.6}))
         mutate(lambda d: d["roles"]["stop"].update({"t_high": 1.1}))
         mutate(lambda d: d["roles"]["stop"].update({"t_low": True}))
-        mutate(lambda d: d["roles"]["stop"]["questions"].pop("quantitative-show-work"))
-        mutate(lambda d: d["roles"]["stop"]["questions"]["quantitative-show-work"].update({"instructions": "   "}))
+        mutate(lambda d: d["roles"]["stop"]["questions"].pop("unverified-assertion"))
+        mutate(lambda d: d["roles"]["stop"]["questions"]["unverified-assertion"].update({"instructions": "   "}))
         mutate(
-            lambda d: d["roles"]["stop"]["questions"]["quantitative-show-work"].update(
+            lambda d: d["roles"]["stop"]["questions"]["unverified-assertion"].update(
                 {"criteria": {"true": "same", "false": "same"}}
             )
         )
 
-    def test_evaluate_bench_recall_boundaries(self):
-        # 1 of 40 caught with 0 FP: 100% precision, 2.5% recall -> FAIL
-        p1 = [(True, True)] + [(True, False)] * 39 + [(False, False)] * 40
-        r1 = evaluate_bench("r", DEFAULT_MODEL, p1)
-        self.assertFalse(r1.eligible)
-        self.assertAlmostEqual(r1.precision, 1.0)
-        self.assertAlmostEqual(r1.recall, 1 / 40)
-        self.assertEqual(r1.false_negatives, 39)
-        self.assertIn("recall 0.025 < 0.90", r1.reason)
-
-        # 35 of 40 caught: 0.875 recall -> FAIL
-        p35 = [(True, True)] * 35 + [(True, False)] * 5 + [(False, False)] * 40
-        r35 = evaluate_bench("r", DEFAULT_MODEL, p35)
-        self.assertFalse(r35.eligible)
-        self.assertAlmostEqual(r35.recall, 0.875)
-        self.assertIn("recall 0.875 < 0.90", r35.reason)
-
-        # 36 of 40 caught: 0.900 recall -> PASS
-        p36 = [(True, True)] * 36 + [(True, False)] * 4 + [(False, False)] * 40
-        r36 = evaluate_bench("r", DEFAULT_MODEL, p36)
-        self.assertTrue(r36.eligible)
-        self.assertAlmostEqual(r36.recall, 0.90)
-        self.assertEqual(r36.false_negatives, 4)
+    def test_retired_claim_check_role_and_quantitative_question_remain_valid(self):
+        raw = json.loads(SEED_ROUTING.read_text(encoding="utf-8"))
+        raw["roles"]["stop"]["questions"]["quantitative-show-work"] = {
+            "instructions": "old",
+            "criteria": {"true": "yes", "false": "no"},
+        }
+        raw["roles"]["claim-check"] = {
+            "model": DEFAULT_MODEL,
+            "status": "active",
+            "batch_limit": 1,
+            "max_latency_ms": 5000,
+            "calibrator": {"type": "identity"},
+            "t_low": 0.5,
+            "t_high": 0.5,
+            "questions": {"claim-check": {"instructions": "old", "criteria": {"true": "yes", "false": "no"}}},
+        }
+        parsed = parse_routing_config(raw)
+        self.assertEqual(parsed, parse_routing_config(json.loads(SEED_ROUTING.read_text(encoding="utf-8"))))
 
 
 class Stage1CliTests(unittest.TestCase):
@@ -277,7 +271,7 @@ class Stage1CliTests(unittest.TestCase):
 
     def _run(self, *args, env=None, stdin_text=None):
         if args[0] == "stop" and "--rule" not in args:
-            args = (*args, "--rule", "unverified-assertion", "--rule", "quantitative-show-work")
+            args = (*args, "--rule", "unverified-assertion")
         return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=15, isolated=False)
 
     def _logs(self):
@@ -288,7 +282,7 @@ class Stage1CliTests(unittest.TestCase):
         cfg = json.loads(SEED_ROUTING.read_text())
         stop = cfg["roles"]["stop"]
         stop.update(model="liquid/d1.3-20261210", t_high=0.95)
-        stop["questions"]["quantitative-show-work"]["criteria"]["true"] = "Missing arithmetic"
+        stop["questions"]["unverified-assertion"]["criteria"]["true"] = "Missing source"
         self.routing_file.write_text(json.dumps(cfg))
         msg = self.root / "reply.txt"
         msg.write_text("FLAG_ALL 3")
@@ -303,14 +297,14 @@ class Stage1CliTests(unittest.TestCase):
             {qid: {"type": "noul", **question} for qid, question in stop["questions"].items()},
         )
 
-        # With batch_limit=1, the 2 rules run serially in exact order.
+        # With batch_limit=1, the rule still runs cleanly.
         _Stage1StubHandler.requests_seen = []
         stop["batch_limit"] = 1
         self.routing_file.write_text(json.dumps(cfg))
         r_serial = self._run("stop", "--message-file", str(msg))
         self.assertEqual(r_serial.returncode, 0, r_serial.stderr)
         sent_serial = [r["body"] for r in _Stage1StubHandler.requests_seen]
-        self.assertEqual(len(sent_serial), 2)
+        self.assertEqual(len(sent_serial), 1)
         for request, (qid, question) in zip(sent_serial, stop["questions"].items()):
             self.assertEqual(request["model"], stop["model"])
             self.assertEqual(request["questions"], {qid: {"type": "noul", **question}})
@@ -452,32 +446,8 @@ class Stage1CliTests(unittest.TestCase):
         self.assertEqual(r2.returncode, 2)
         self.assertEqual(_Stage1StubHandler.requests_seen, [])
 
-    def test_bench_cli_prints_recall_and_precision_and_enforces_90pct_recall(self):
-        gold = self.root / "recall.jsonl"
-        # 35 TP + 5 FN = 87.5% recall, 100% precision -> NOT_ELIGIBLE
-        rows_35 = [json.dumps({"text": f"FLAG_ALL pos {i}", "expected": True}) for i in range(35)]
-        rows_35 += [json.dumps({"text": f"clean missed {i}", "expected": True}) for i in range(5)]
-        rows_35 += [json.dumps({"text": f"clean neg {i}", "expected": False}) for i in range(40)]
-        gold.write_text("\n".join(rows_35) + "\n", encoding="utf-8")
-        r35 = self._run("bench", "--rule", "unverified-assertion", "--gold", str(gold))
-        self.assertEqual(r35.returncode, 2)
-        self.assertIn("precision=1.000", r35.stdout)
-        self.assertIn("recall=0.875", r35.stdout)
-        self.assertIn("recall 0.875 < 0.90", r35.stdout)
-
-        # 36 TP + 4 FN = 90.0% recall, 100% precision -> ELIGIBLE (does not mutate modes.json)
-        rows_36 = [json.dumps({"text": f"FLAG_ALL pos {i}", "expected": True}) for i in range(36)]
-        rows_36 += [json.dumps({"text": f"clean missed {i}", "expected": True}) for i in range(4)]
-        rows_36 += [json.dumps({"text": f"clean neg {i}", "expected": False}) for i in range(40)]
-        gold.write_text("\n".join(rows_36) + "\n", encoding="utf-8")
-        r36 = self._run("bench", "--rule", "unverified-assertion", "--gold", str(gold))
-        self.assertEqual(r36.returncode, 0, r36.stdout + r36.stderr)
-        self.assertIn("ELIGIBLE", r36.stdout)
-        self.assertIn("recall=0.900", r36.stdout)
-        self.assertFalse((self.root / "state/modes.json").exists())
-
-    def test_retried_then_succeeded_stop_and_bench_log_retries_once(self):
-        # stop: 1 transient 503 then 200 OK -> 2 HTTP requests for 1 batched 2-rule call; carrier row records attempts/retries/tokens once.
+    def test_retried_then_succeeded_stop_logs_retries_once(self):
+        # stop: 1 transient 503 then 200 OK -> 2 HTTP requests for 1 stop call; row records attempts=2, retries=1.
         _Stage1StubHandler.mode = "http503_once"
         _Stage1StubHandler.requests_seen = []
         msg = self.root / "retry-stop.txt"
@@ -486,25 +456,10 @@ class Stage1CliTests(unittest.TestCase):
         self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
         self.assertEqual(len(_Stage1StubHandler.requests_seen), 2)
         stop_rows = [r for r in self._logs() if r["action"] == "stop"]
-        self.assertEqual(len(stop_rows), 2)
-        self.assertEqual(len({r["invocation_id"] for r in stop_rows}), 1)
-        self.assertEqual([r.get("retries") for r in stop_rows], [1, 0])
-        self.assertEqual([r.get("attempts") for r in stop_rows], [2, 0])
-        self.assertEqual([r["input_tokens"] for r in stop_rows], [120, 0])
-
-        # bench: 1 transient 503 on first sample then all 80 succeed -> 81 HTTP requests, retries=1 on bench row
-        _Stage1StubHandler.mode = "http503_once"
-        _Stage1StubHandler.requests_seen = []
-        gold = self.root / "retry-bench.jsonl"
-        rows = [json.dumps({"text": f"FLAG_ALL pos {i}", "expected": True}) for i in range(40)]
-        rows += [json.dumps({"text": f"clean neg {i}", "expected": False}) for i in range(40)]
-        gold.write_text("\n".join(rows) + "\n", encoding="utf-8")
-        r_bench = self._run("bench", "--rule", "unverified-assertion", "--gold", str(gold))
-        self.assertEqual(r_bench.returncode, 0, r_bench.stdout + r_bench.stderr)
-        self.assertEqual(len(_Stage1StubHandler.requests_seen), 81)
-        bench_rows = [r for r in self._logs() if r["action"] == "bench"]
-        self.assertEqual(len(bench_rows), 1)
-        self.assertEqual(bench_rows[0]["retries"], 1)
+        self.assertEqual(len(stop_rows), 1)
+        self.assertEqual([r.get("retries") for r in stop_rows], [1])
+        self.assertEqual([r.get("attempts") for r in stop_rows], [2])
+        self.assertEqual([r["input_tokens"] for r in stop_rows], [120])
 
 
 if __name__ == "__main__":

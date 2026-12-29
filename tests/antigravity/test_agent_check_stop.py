@@ -89,7 +89,7 @@ class AntigravityStop(unittest.TestCase):
         self.assertEqual(self.run_hook(self.payload(tpath)), {})
         self.assertEqual(
             self.sent(),
-            [{"hook_event_name": "Stop", "session_id": "c-1", "last_assistant_message": "All tests pass.", "stop_hook_active": False, "transcript_path": str(tpath)}],
+            [{"hook_event_name": "Stop", "session_id": "c-1", "last_assistant_message": "All tests pass.", "stop_hook_active": False}],
         )
 
     def test_an_exit_2_refusal_asks_agy_to_continue_with_agent_checks_message(self):

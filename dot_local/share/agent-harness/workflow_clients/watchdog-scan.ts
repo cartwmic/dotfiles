@@ -1,16 +1,16 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
 import type { RelayRead } from "./ask-owner.ts";
-import { appendWorkflowRow, bareId, deliverToThread, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, collectUpdate, deliverToThread, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
 import { planeItemBin } from "./plane-item.ts";
-import { trackGates } from "./stalled-items.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
 import { approvalsPath, scheduleApproval, scheduleApprovalNow, scheduleEntries, scheduleEntryNames, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "./schedule-approval.ts";
-import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, lastLineOf, readLines, rowTime } from "./scheduled-runtime.ts";
+import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, runStewardCheck, stewardCheckPath, lastLineOf, rowTime } from "./scheduled-runtime.ts";
 
 // ---- watchdog-hourly: crash-aware, deterministic scan (F1.3) ----
 
@@ -60,6 +60,7 @@ export interface Candidates {
   stewardFaults: number;
   // AGENT-506: delta of app-t3code.slice memory.events `high` hits since the last scan, consecutive >1000 streak, and Coordinator-only alert count.
   memoryLimitHits?: number;
+  memoryEnded?: number;
   memoryLimitStreak?: number;
   memoryLimitAlerts: number;
   threadsInfo: string;
@@ -118,20 +119,19 @@ const PLANE_SYNC_TAIL_BYTES = 512 * 1024;
 const ACTION_LOG_TAIL_BYTES = 512 * 1024;
 const LINK_EXPIRY_ALERT_MS = 5 * 86_400_000;
 
-// Gate tracking (gate mover B1): records every open gate in open-items.json and sends nothing. Run inside scan-recent-logs; the result is the optional `gates` field.
-async function trackGatesNow() {
-  let decisions: DecisionRow[] | undefined;
-  const p = commonPaths();
-  const r = await trackGates(watchdogNow(), {
-    onList: items => { decisions = items; },
-    runCmd: runIntentCommand,
-    t3Bin: p.t3Bin,
-    openItemsBin: process.env.WATCHDOG_OPEN_ITEMS_BIN || path.join(os.homedir(), ".local/bin/open-items"),
-    appendWorkflowRow,
-    openItemsPath: p.openItemsPath,
-    coordinatorThreadId: readThreadId().threadId,
-  });
-  return { decisions, gates: { ran: r.ran, ok: r.ok, trackedAt: r.trackedAt, waitingThreads: r.waitingThreads } };
+const OPEN_ITEMS_TIMEOUT_MS = 60_000;
+
+// Reads the open decision cards from `open-items --json` for scanRequests (returns undefined when open-items is unavailable or invalid).
+async function readOpenDecisions(): Promise<DecisionRow[] | undefined> {
+  const bin = process.env.WATCHDOG_OPEN_ITEMS_BIN || path.join(os.homedir(), ".local/bin/open-items");
+  try {
+    const res = await runIntentCommand(bin, ["--json"], { timeout: OPEN_ITEMS_TIMEOUT_MS });
+    if (res.timedOut || (res.code !== 0 && res.code !== 2)) return undefined;
+    const listed = JSON.parse(String(res.stdout));
+    return Array.isArray(listed) ? (listed as DecisionRow[]) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // Every path and command can be replaced by an env var, so tests run the whole watchdog without the real T3 server or trace.
@@ -160,7 +160,7 @@ function commonPaths() {
     kubectlBin: process.env.WATCHDOG_KUBECTL_BIN || "kubectl",
     opBin: process.env.WATCHDOG_OP_BIN || "op",
     agentsRegister: process.env.WATCHDOG_AGENTS_REGISTER || path.join(os.homedir(), ".local/share/agent-harness/agents.json"),
-    // Open items (S1): the shared file, and two test seams for T3's paused-run list and decision-card list (a file instead of `t3 workflow ... --json`).
+    // Paused-run open items (S1): the shared file, and two test seams for T3's paused-run list and decision-card list (a file instead of `t3 workflow ... --json`).
     openItemsPath: path.join(path.dirname(LOG_PATH), "open-items.json"),
     t3PausedListFile: process.env.WATCHDOG_T3_PAUSED_LIST_FILE || "",
     t3QuestionsFile: process.env.WATCHDOG_T3_QUESTIONS_FILE || "",
@@ -322,31 +322,80 @@ export function failureKey(row: Record<string, unknown>): string {
   const what = isLostNotice(row) ? `${row.run ?? ""}|${row["ask"] ?? ""}` : row.outcome === CLEAR_STALLED ? "" : row.detail ?? "";
   return `${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${what}`;
 }
-// With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
-function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): { count: number; details: string[] } {
-  let count = 0;
-  const details: string[] = [];
-  for (const line of readLines(file)) {
-    let row: Record<string, unknown>;
-    try {
-      row = JSON.parse(line);
-    } catch {
-      continue; // a half-written or foreign line is not a failure row
-    }
-    if (!row || typeof row !== "object") continue;
-    if (rowTime(row) >= cutoff && isCandidate(row)) {
-      if (once && !firstSight(once.alerted, `${once.prefix}|${row.utc}|${failureKey(row)}`, rowTime(row))) continue;
-      if (once?.repeatKey) {
-        const key = `${once.prefix}|${once.repeatKey(row)}`;
-        const seen = once.alerted.failures[key];
-        once.alerted.failures[key] = String(seen === undefined ? rowTime(row) : Math.max(Number(seen) || 0, rowTime(row)));
-        if (seen !== undefined) continue; // the same failure as one already alerted: refreshed, not counted
-      }
-      count += 1;
-      details.push(describe(row));
-    }
+function parseLogRow(line: string, required?: RegExp): Record<string, unknown> | undefined {
+  if (required && !required.test(line) && !line.includes("\\u")) return;
+  try {
+    const row = JSON.parse(line);
+    if (row && typeof row === "object" && !Array.isArray(row)) return row;
+  } catch {
+    return;
   }
-  return { count, details };
+}
+
+async function* logRows(file: string, required: RegExp): AsyncGenerator<Record<string, unknown>> {
+  const handle = await fs.promises.open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    if (!size) return;
+    let pending = "";
+    for await (const chunk of handle.createReadStream({ encoding: "utf8", end: size - 1, autoClose: false })) {
+      const lines = (pending + chunk).split("\n");
+      pending = lines.pop()!;
+      for (const line of lines) {
+        const row = parseLogRow(line, required);
+        if (row) yield row;
+      }
+    }
+    const last = parseLogRow(pending, required);
+    if (last) yield last;
+  } finally {
+    await handle.close();
+  }
+}
+
+// With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
+async function scanJsonl(rows: AsyncIterable<Record<string, unknown>>, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): Promise<{ count: number; details: string[] }> {
+  const matches: Record<string, unknown>[] = [];
+  for await (const row of rows) {
+    if (rowTime(row) >= cutoff && isCandidate(row)) matches.push(row);
+  }
+  const details: string[] = [];
+  for (const row of matches) {
+    if (once && !firstSight(once.alerted, `${once.prefix}|${row.utc}|${failureKey(row)}`, rowTime(row))) continue;
+    if (once?.repeatKey) {
+      const key = `${once.prefix}|${once.repeatKey(row)}`;
+      const seen = once.alerted.failures[key];
+      once.alerted.failures[key] = String(seen === undefined ? rowTime(row) : Math.max(Number(seen) || 0, rowTime(row)));
+      if (seen !== undefined) continue; // the same failure as one already alerted: refreshed, not counted
+    }
+    details.push(describe(row));
+  }
+  return { count: details.length, details };
+}
+
+async function scanWorkflowFailures(rows: AsyncIterable<Record<string, unknown>>, cutoff: number, alerted: Alerted, found: Candidates): Promise<void> {
+  // The watchdog's own notice rows are left out: a notice it could not send must not become the next scan's alert, and that alert's notice another one, for ever.
+  const own = (row: Record<string, unknown>) => row.workflow === "watchdog-hourly" && (row.stage === "ask-owner" || row.action === "watchdog-delivery");
+  const r = await scanJsonl(
+    rows,
+    cutoff,
+    (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
+    (row) => {
+      // Count a lost notice only when its workflow failure survives the same two-hour suppression.
+      if (isLostNotice(row)) {
+        found.notifyFailures++;
+        const question = typeof row["ask"] === "string" ? `, question ${row["ask"]}` : "";
+        found.stuck.push(`a notice was not delivered, so nobody knows what it said: ${row.workflow ?? "?"} run ${row.run ?? "?"}${question} (${row.outcome})`);
+      }
+      // The Coordinator's own clear keeps being skipped. This row exists only to say so.
+      if (row.outcome === CLEAR_STALLED) found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
+      if (row.outcome === RECORD_UNREADABLE) found.stuck.push(`new T3 threads are refused tools on ${stewardHostname()}, because the check of what a thread may use cannot read T3's record. The reason is in ~/.local/state/agent-harness/guard.jsonl there, in the lines with record-unreadable`);
+      return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
+    },
+    { alerted, prefix: "failure", repeatKey: failureKey },
+  );
+  found.workflowFailures = r.count;
+  found.details.push(...r.details);
 }
 
 // A trace line's time in ms: T3's spans carry nanosecond timestamps; a plain ISO `utc`/`timestamp` is accepted too.
@@ -431,16 +480,16 @@ interface Alerted {
   // released:state:<id> -> last observed release in ms, retained across later parks.
   holdAnchor: Record<string, string>;
   untold: Untold;
-  // The allowance warning (allowance-warning.ts): when it last read, in ms, and the warnings already sent. Optional, so a state file from before it still loads.
+  // The allowance warning: when it last read, in ms, and the warnings already sent. Optional, so a state file from before it still loads.
   allowances?: AllowanceState;
-  // The slot-open wake (allowance-warning.ts): newest settled lead timestamp, last allowance scan ms, per-model weekly room polarity from `lead-next`, and last woke pick key.
+  // The slot-open wake: newest settled lead timestamp, last allowance scan ms, per-model weekly room polarity from `lead-next`, and last woke pick key.
   slotWake?: SlotWakeState;
   // AGENT-506: app-t3code.slice cgroup memory.events `high` counter state across 10-minute scans.
   memoryLimit?: MemoryLimitState;
 }
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
 export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastModelRoom: Record<string, boolean>; lastPickKey: string; pendingTrigger: string }
-export interface MemoryLimitState { lastHigh: number | null; streak: number }
+export interface MemoryLimitState { lastHigh: number | null; streak: number; lastEnded?: number | null; boot?: string; guaranteeOff?: boolean }
 
 function readAlerted(file: string): Alerted {
   const empty: Alerted = { sourceErrors: {}, requests: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, circles: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
@@ -459,6 +508,9 @@ function readAlerted(file: string): Alerted {
       ? {
           lastHigh: typeof raw.memoryLimit.lastHigh === "number" && Number.isFinite(raw.memoryLimit.lastHigh) && raw.memoryLimit.lastHigh >= 0 ? raw.memoryLimit.lastHigh : null,
           streak: Number.isInteger(raw.memoryLimit.streak) && raw.memoryLimit.streak >= 0 ? raw.memoryLimit.streak : 0,
+          lastEnded: Number.isInteger(raw.memoryLimit.lastEnded) && raw.memoryLimit.lastEnded >= 0 ? raw.memoryLimit.lastEnded : null,
+          boot: typeof raw.memoryLimit.boot === "string" ? raw.memoryLimit.boot : undefined,
+          guaranteeOff: raw.memoryLimit.guaranteeOff === true,
         }
       : undefined;
     return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), handoffs: raw.handoffs, requests: map(raw.requests), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), circles: map(raw.circles), leads: leadMarks(raw.leads)};
@@ -513,11 +565,23 @@ function updateAlerted(change: (saved: Alerted) => void): void {
   writeAlerted(file, saved);
 }
 
-function takeUntold(alerted: Alerted, found: Candidates): void {
+function takeUntold(alerted: Alerted, found: Candidates, held: Set<string>): void {
+  const pending = alerted.untold.stuck.filter(line => {
+    const lead = LEAD_LINE.exec(line)?.[1];
+    const thread = lead ?? /^stalled thread (\S+) /.exec(line)?.[1];
+    if (!thread || !held.has(thread)) return true;
+    if (lead && alerted.leads[lead]) alerted.leads[lead].told = false;
+    if (!lead) {
+      for (const key of Object.keys(alerted.threads)) {
+        if (key.startsWith(thread + "|")) delete alerted.threads[key];
+      }
+    }
+    return false;
+  });
   found.main.push(...alerted.untold.main);
-  found.stuck.unshift(...alerted.untold.stuck);
-  found.details.unshift(...alerted.untold.stuck);
-  found.carriedOver = alerted.untold.stuck.length;
+  found.stuck.unshift(...pending);
+  found.details.unshift(...pending);
+  found.carriedOver = pending.length;
 }
 
 // The Coordinator has these lines. What is left was found by another scan and gets a marker of its own.
@@ -541,16 +605,26 @@ export function faultNotice(main: string[], stuck: string[]): string {
   return [`Watchdog: ${wrong}`, `What it needs: ${needs.join("; ")}. The watchdog changed nothing.`, ...more, ...rest.map((line) => `- ${line}`)].join("\n");
 }
 
+const ROUTINE_WATCHDOG_RE = /^(Check for a lead or a named wait|nothing has merged in dotfiles since)\b/;
+
 // Sends that message. Its lines go from the state file only when it was delivered, so any other end leaves them for the next scan.
 async function tellCoordinator(main: string[], stuck: string[], gap?: MergeGap): Promise<boolean> {
   const all = gap ? [...stuck, gap.line] : stuck;
-  const sent = await deliverNotice("stuck-work", readThreadId().threadId, faultNotice(main, all), {
+  const text = faultNotice(main, all);
+  const allRoutine = main.length === 0 && all.length > 0 && all.every((line) => ROUTINE_WATCHDOG_RE.test(line));
+  const markDone = (saved: Alerted) => {
+    markTold(saved, { main, stuck });
+    if (gap) markMergeGapTold(saved, gap);
+  };
+  if (allRoutine && collectNotices() && await collectUpdate(runIntentCommand, "coordinator", text)) {
+    updateAlerted(markDone);
+    appendWorkflowLog("watchdog-hourly", "sent", "stuck-work queued", { action: "watchdog-delivery", kind: "stuck-work", route: "routine", state: "delivered", destination: readThreadId().threadId, items: all, notifyFailures: 0 });
+    return true;
+  }
+  const sent = await deliverNotice("stuck-work", readThreadId().threadId, text, {
     items: [...main, ...all],
     marker: readAlerted(commonPaths().alertedPath).untold.marker,
-    told: (saved) => {
-      markTold(saved, { main, stuck });
-      if (gap) markMergeGapTold(saved, gap);
-    },
+    told: markDone,
   });
   // Its row counts what the Coordinator was told, and the check for dropped requests holds such a lead back: so it is written now, not when the scan found the lead.
   if (sent.ok) for (const [, threadId, minutes] of all.map((line) => LEAD_LINE.exec(line) ?? [])) {
@@ -582,13 +656,8 @@ export function readJsonlRows(file: string, bytes = Infinity): Record<string, un
     if (start > 0) text = text.slice(text.indexOf("\n") + 1);
     const rows: Record<string, unknown>[] = [];
     for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const row = JSON.parse(line);
-        if (row && typeof row === "object" && !Array.isArray(row)) rows.push(row);
-      } catch {
-        // a half-written or foreign line
-      }
+      const row = parseLogRow(line);
+      if (row) rows.push(row);
     }
     return rows;
   } finally {
@@ -713,7 +782,7 @@ function newestStarts(rows: RunRow[]): Map<string, number> {
 // (`starts`; the audit can run two hours before it writes its row). A daily one is missed 40 minutes after its time. When T3's list could not be read (`starts` undefined) it is missed 26 hours after its last row.
 // An `every` one is missed 1.5 periods after its last row. A weekday- or interval-gated steward logs a skip row every day, so its period is one day. A workflow with no row at all counts from
 // the first scan that saw it approved. A miss counts once per last row (so one miss is one alert) and clears when the workflow logs again.
-function scanMissedWakes(now: number, alerted: Alerted, found: Candidates, starts?: Map<string, number>): void {
+async function scanMissedWakes(now: number, alerted: Alerted, found: Candidates, starts?: Map<string, number>): Promise<void> {
   let raw: string;
   try {
     raw = fs.readFileSync(approvalsPath(), "utf8");
@@ -730,14 +799,9 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates, start
   scanIncompleteApprovals(raw, host, entries, alerted, found);
   const last: Record<string, number> = {};
   if (fs.existsSync(LOG_PATH)) {
-    for (const line of readLines(LOG_PATH)) {
-      try {
-        const row = JSON.parse(line);
-        const at = rowTime(row);
-        if (row && typeof row.workflow === "string" && !isByWatchdog(row) && !Number.isNaN(at) && at > (last[row.workflow] ?? 0)) last[row.workflow] = at;
-      } catch {
-        // not a row
-      }
+    for await (const row of logRows(LOG_PATH, /"workflow"/)) {
+      const at = rowTime(row);
+      if (typeof row.workflow === "string" && !isByWatchdog(row) && at > (last[row.workflow] ?? 0)) last[row.workflow] = at;
     }
   }
   for (const name of Object.keys(alerted.seen)) {
@@ -785,12 +849,12 @@ function scanIncompleteApprovals(raw: string, host: string, entries: string[], a
 
 // The watchdog's own entry is the one nobody else watches: when it is enabled on this host but incomplete, the watchdog does not run its scans, but it still says so, once (the same alert, the same dedupe).
 // It reads and alerts only: nothing else it would do runs.
-function scanOwnIncompleteApproval(): Candidates {
+async function scanOwnIncompleteApproval(): Promise<Candidates> {
   const found = emptyCandidates();
   const file = commonPaths().alertedPath;
   const alerted = readAlerted(file);
   const before = JSON.stringify(alerted);
-  takeUntold(alerted, found);
+  takeUntold(alerted, found, await readPaceHeld());
   try {
     const raw = fs.readFileSync(approvalsPath(), "utf8");
     const entries = scheduleEntryNames(raw);
@@ -855,7 +919,6 @@ export function raiseFaults(map: Record<string, string>, current: Map<string, st
 // a thread blocked on a live thread wait (an open link request, or a command or tool call T3 touched inside the window) is not stalled; a hung call that T3 keeps touching counts as live (a known gap, shown by age in the scan row);
 // only a subagent that is still "running" counts as an orphan (the 151 "idle" ones are old debris, and a parent with no open run would otherwise flag provider_native children that finished quietly);
 // a running subagent whose child thread has no open run is stale, not an orphan: a lead that reuses one builder thread leaves the row "running" for ever. Stale rows are counted in the scan line and never alert.
-// Rule C scans the whole subagents table (no index on status): about 4 seconds on this host's 18 GB database.
 const OPEN_RUN_SQL = "r.completed_at IS NULL AND r.status IN ('queued','preparing','starting','running','waiting')";
 const quietSince = (mins: number) => `strftime('%Y-%m-%dT%H:%M:%fZ','now','-${mins} minutes')`;
 const ageMin = (col: string) => `CAST((julianday('now') - julianday(replace(substr(${col},1,23),'T',' '))) * 1440 AS INTEGER)`;
@@ -877,12 +940,14 @@ ORDER BY t.updated_at;`;
 // An orphan's age and quiet cutoff run from the later of the subagent row's update and its child thread's update: the subagent row does not move while the child works.
 // With no child thread row, the subagent row's own time stands.
 const ORPHAN_LAST_TOUCH = "MAX(s.updated_at, COALESCE(ct.updated_at, s.updated_at))";
-const ORPHAN_SUBAGENTS_SQL = (mins: number) => `SELECT s.subagent_id, s.origin, s.thread_id AS parent_thread_id, s.child_thread_id, ${ageMin(ORPHAN_LAST_TOUCH)} AS age_min,
+const ORPHAN_SUBAGENTS_SQL = (mins: number) => `WITH running AS MATERIALIZED (
+  SELECT rowid AS id FROM orchestration_v2_projection_subagents WHERE status = 'running'
+)
+SELECT s.subagent_id, s.origin, s.thread_id AS parent_thread_id, s.child_thread_id, ${ageMin(ORPHAN_LAST_TOUCH)} AS age_min,
   CASE WHEN s.child_thread_id IS NULL OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs cr WHERE cr.thread_id = s.child_thread_id AND cr.completed_at IS NULL AND cr.status IN ('queued','preparing','starting','running','waiting')) THEN 1 ELSE 0 END AS child_open
-FROM orchestration_v2_projection_subagents s
+FROM running CROSS JOIN orchestration_v2_projection_subagents s ON s.rowid = running.id
 LEFT JOIN orchestration_v2_projection_threads ct ON ct.thread_id = s.child_thread_id
-WHERE s.status = 'running'
-  AND s.thread_id NOT LIKE 'workflow:%'
+WHERE s.thread_id NOT LIKE 'workflow:%'
   AND ${ORPHAN_LAST_TOUCH} < ${quietSince(mins)}
   AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = s.thread_id AND ${OPEN_RUN_SQL})
 ORDER BY ${ORPHAN_LAST_TOUCH};`;
@@ -968,7 +1033,11 @@ export function settleQueuedRelays(now: number, dbPath: string, sqliteBin: strin
   const lookAtLog = () => foldQueuedRelays(fs.existsSync(LOG_PATH) ? readJsonlRows(LOG_PATH) : []);
   return (async () => {
     let unreadable = "";
-    for (const [nonce, { row }] of lookAtLog().open) {
+    const notices: Record<string, unknown>[] = [];
+    if (fs.existsSync(LOG_PATH)) {
+      for await (const row of logRows(LOG_PATH, /"ask-owner"/)) if (row.stage === "ask-owner") notices.push(row);
+    }
+    for (const [nonce, { row }] of foldQueuedRelays(notices).open) {
       const read: RelayRead = await sqliteRows(sqliteBin, dbPath, relayReplySql(String(row.relayThreadId), nonce)).then(
         ([reply]) => ({ reply }),
         (err) => ({ readError: String((err as Error).message ?? err).split("\n")[0] }),
@@ -983,8 +1052,9 @@ export function settleQueuedRelays(now: number, dbPath: string, sqliteBin: strin
       const settledAs = state === "read-error" ? "relay-read-error" : state === "failed" ? "notify-failed" : runOutcome === undefined ? "relay-confirmed" : "run-end-notified";
       appendWorkflowRow({ workflow, run, stage, outcome: settledAs, ...(runOutcome === undefined ? { ["ask"]: row["ask"] } : { runOutcome }), route, nonce, waitMs, ...BY_WATCHDOG, ...(detail ? { detail: detail.slice(0, 300) } : {}) });
     }
+    if (!unreadable) return;
     const queued = lookAtLog();
-    return unreadable && relayFaultDue(queued) ? { reason: unreadable, open: [...queued.open.keys()] } : undefined;
+    return relayFaultDue(queued) ? { reason: unreadable, open: [...queued.open.keys()] } : undefined;
   })();
 }
 
@@ -1036,6 +1106,7 @@ const KUBECONFIG_REF = "op://developer/homelab-bot/kubeconfig";
 const K8S_TIMEOUT_MS = 30_000;
 
 async function scanStewards(opBin: string, kubectlBin: string, registerPath: string, alerted: Alerted, found: Candidates, now: number): Promise<string> {
+  if (stewardHostname() !== "omarchy") return "skipped: only omarchy scans Kubernetes stewards";
   const kubectl = findOnPath(kubectlBin);
   const op = findOnPath(opBin);
   if (!kubectl || !op) return `skipped: no ${!kubectl ? "kubectl" : "op"} on this host`;
@@ -1117,7 +1188,7 @@ const LEAD_LINE = /^lead (\S+) ".*" has been idle for (\d+) min with an open cha
 const leadLine = ({ threadId, minutes }: LeadStop, title = ""): string => `lead ${threadId} "${title}" has been idle for ${minutes} min with an open chat, and set no alarm after a reminder`;
 interface LeadMark { stop: string; remindedAt: number; told: boolean }
 interface LeadStop { threadId: string; stop: string; minutes: number }
-interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; excused: number }
+interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; excused: number }
 
 function leadMarks(v: unknown): Record<string, LeadMark> {
   const out: Record<string, LeadMark> = {};
@@ -1149,14 +1220,15 @@ const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>) =
   (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
   (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
   json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL AS pinned,
+  json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT NULL AS child,
   ${WILL_WAKE_SQL(nowIso, helperSince)} AS excused
 FROM orchestration_v2_projection_threads t
 WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%'
-  AND json_extract(t.payload_json,'$.settledAt') IS NULL
-  AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NULL
-  AND json_extract(t.payload_json,'$.handoff.state') IS NOT 'departed'
+  AND (CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.settledAt') END) IS NULL
   AND (t.thread_id IN (${[...assigned].map(sqlQuote).join(",") || "NULL"})
-    OR (SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%');`;
+    OR ((CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.lineage.relationshipToParent') END) IS NULL
+      AND (SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%'))
+  AND json_extract(t.payload_json,'$.handoff.state') IS NOT 'departed';`;
 
 // The leads to remind and the ones the Coordinator is told about. It forgets the leads that are not open any more.
 export function dueLeads(rows: LeadRow[], marks: Record<string, LeadMark>, now: number, complete = true): { remind: LeadStop[]; tell: LeadStop[] } {
@@ -1204,6 +1276,21 @@ async function threadsWithJobs(): Promise<Set<unknown>> {
     }
   }
   return working;
+}
+
+async function readPaceHeld(): Promise<Set<string>> {
+  const bin = process.env.WATCHDOG_PACE_CHECK_BIN || path.join(os.homedir(), ".local/share/blood/bin/pace-check");
+  if (!fs.existsSync(bin)) return new Set();
+  const stateHome = path.resolve(path.dirname(LOG_PATH), "..");
+  const r = await runCommandResult(bin, ["list", "--json"], { timeout: 10_000, env: { ...process.env, PATH: checkPath(), XDG_STATE_HOME: stateHome } });
+  if (r.code !== 0) return new Set();
+  try {
+    const parsed = JSON.parse(r.stdout) as { off?: unknown; held?: Array<{ thread?: unknown }> };
+    if (parsed.off === true) return new Set();
+    return new Set((parsed.held ?? []).map((h) => h.thread).filter((t): t is string => typeof t === "string" && t.length > 0));
+  } catch {
+    return new Set();
+  }
 }
 
 // The threads waiting for `dotfiles-apply` to install a dotfiles change (`~/.local/state/dotfiles-apply/waiters/*.json`).
@@ -1327,15 +1414,15 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
   const rows = candidates.filter(r => !excluded.has(bareId(r.thread_id)));
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
   const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || live(r) || held.has(r.thread_id) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || r.child || held.has(r.thread_id) || live(r) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
     noteStuck(found, leadLine(stop, rows.find((r) => r.thread_id === stop.threadId)?.title));
   }
   return rows.flatMap(r => {
-    if (live(r)) return [r];
-    return !r.pinned && assigned?.has(r.thread_id) ? [{ ...r, title: "" }] : [];
+    if (!r.child && live(r)) return [r];
+    return (r.child || !r.pinned) && assigned?.has(r.thread_id) ? [{ ...r, title: "" }] : [];
   });
 }
 
@@ -1481,25 +1568,6 @@ export function holdSnapshot(state: string | undefined, now: number, prior: Reco
   return { threads, anchors };
 }
 
-// The tracked gates and decisions (open-items.json). A missing file means none is open. A file that is there but cannot be read is an error, never "none open".
-function openItemsError(file: string): string {
-  const isMap = (value: unknown): value is Record<string, unknown> =>
-    value !== null && typeof value === "object" && !Array.isArray(value);
-  let data: unknown;
-  try {
-    data = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch (err) {
-    // A parse error can include part of the input. Keep it out of notices.
-    const missing = (err as { code?: unknown })?.code === "ENOENT";
-    return missing ? "" : err instanceof SyntaxError ? "invalid JSON" : "cannot read open items";
-  }
-  if (!isMap(data) || !isMap(data.items)) return "expected an items map";
-  const valid = (v: unknown): boolean => isMap(v) && typeof v.kind === "string" && v.kind.trim() !== "" &&
-    (v.ownerThread == null || typeof v.ownerThread === "string") &&
-    (v.kind !== "gate" || v.runId == null || typeof v.runId === "string");
-  return Object.values(data.items).every(valid) ? "" : "invalid open item";
-}
-
 // One path for every watchdog notice (Trust 2.2a): sent whole with a unique marker, and each send is logged.
 const newMarker = (kind: string): string => `wd-${kind}-${watchdogNow().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
@@ -1536,8 +1604,6 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   found.mergeGap = await mergeGapCheck?.(now, alerted.main.mergeGapTold);
 
   const readErrors = new Map<string, string>();
-  const gatesError = openItemsError(p.openItemsPath);
-  if (gatesError) readErrors.set("open-gates", `open-gates: ${gatesError}`);
   let state: string | undefined = "";
   try {
     state = fs.readFileSync(p.stateFile, "utf8");
@@ -1547,7 +1613,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
       readErrors.set("state-md", "coordinator: cannot read STATE.md");
     }
   }
-  // gate-park records survive log rotation and deletion of the watchdog's deduplication cache.
+  // Owner-hold records survive log rotation and deletion of the watchdog's deduplication cache.
   const file = path.join(path.dirname(LOG_PATH), "owner-holds.jsonl");
   let ownerHolds: Record<string, unknown>[] = [];
   try {
@@ -1569,7 +1635,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   // 1. agent-check errors
   try {
     if (fs.existsSync(p.agentCheckLog)) {
-      const r = scanJsonl(p.agentCheckLog, now - AGENT_CHECK_WINDOW_MS, (row) => row.outcome === "error" || row.outcome === "error-let-through", (row) => `agent-check ${row.action ?? "?"} ${row.rule ?? ""} ${row.outcome}`.replace(/\s+/g, " ").trim());
+      const r = await scanJsonl(logRows(p.agentCheckLog, /"error(?:-let-through)?"/), now - AGENT_CHECK_WINDOW_MS, (row) => row.outcome === "error" || row.outcome === "error-let-through", (row) => `agent-check ${row.action ?? "?"} ${row.rule ?? ""} ${row.outcome}`.replace(/\s+/g, " ").trim());
       // Below the threshold they are noise: counted and logged, not shown. At or above it, the first scan of an episode alerts; the scans after it, while the count stays at or above the threshold,
       // report 0 (the episode is already alerted); the key clears when the count falls back under it.
       if (r.count >= AGENT_CHECK_ERROR_THRESHOLD && alerted.agentCheck !== "") {
@@ -1603,28 +1669,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   // 2. Failures the workflows logged themselves.
   try {
     if (fs.existsSync(LOG_PATH)) {
-      // The watchdog's own notice rows are left out: a notice it could not send must not become the next scan's alert, and that alert's notice another one, for ever.
-      const own = (row: Record<string, unknown>) => row.workflow === "watchdog-hourly" && (row.stage === "ask-owner" || row.action === "watchdog-delivery");
-      const r = scanJsonl(
-        LOG_PATH,
-        cutoff,
-        (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
-        (row) => {
-          // Count a lost notice only when its workflow failure survives the same two-hour suppression.
-          if (isLostNotice(row)) {
-            found.notifyFailures++;
-            const question = typeof row["ask"] === "string" ? `, question ${row["ask"]}` : "";
-            found.stuck.push(`a notice was not delivered, so nobody knows what it said: ${row.workflow ?? "?"} run ${row.run ?? "?"}${question} (${row.outcome})`);
-          }
-          // The Coordinator's own clear keeps being skipped. This row exists only to say so.
-          if (row.outcome === CLEAR_STALLED) found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
-          if (row.outcome === RECORD_UNREADABLE) found.stuck.push(`new T3 threads are refused tools on ${stewardHostname()}, because the check of what a thread may use cannot read T3's record. The reason is in ~/.local/state/agent-harness/guard.jsonl there, in the lines with record-unreadable`);
-          return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
-        },
-        { alerted, prefix: "failure", repeatKey: failureKey },
-      );
-      found.workflowFailures = r.count;
-      found.details.push(...r.details);
+      await scanWorkflowFailures(logRows(LOG_PATH, /"outcome"/), cutoff, alerted, found);
     }
   } catch (err) {
     crash("cannot read workflows.jsonl", err);
@@ -1696,13 +1741,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   // 4. the T3 server's own trace (and its rotated files), when there is one
   try {
     for (const file of traceFilesInWindow(p.tracePath, cutoff)) {
-      for (const line of readLines(file)) {
-        let row: unknown;
-        try {
-          row = JSON.parse(line);
-        } catch {
-          continue; // a half-written or foreign line has no time, so it cannot be placed in the window
-        }
+      for await (const row of logRows(file, /"Failure"/)) {
         if (!isTraceCrash(row) || !(traceTime(row) >= cutoff)) continue;
         const key = `trace|${traceTime(row)}|${String((row as Record<string, unknown>).name ?? "")}|${String((row as Record<string, unknown>).spanId ?? "")}`;
         if (!firstSight(alerted, key, traceTime(row))) continue;
@@ -1736,14 +1775,16 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
 
   // 7. scheduled workflows that stopped waking
   try {
-    scanMissedWakes(now, alerted, found, starts);
+    await scanMissedWakes(now, alerted, found, starts);
   } catch (err) {
     crash("cannot check the scheduled wakes", err);
   }
 
   // 8. stalled threads and orphaned subagents in T3's own database (read-only)
+  const paceHeld = await readPaceHeld();
+  const allHeld = paceHeld.size > 0 ? new Set([...holds.threads, ...paceHeld]) : holds.threads;
   if (watchdogCheckOff("STEWARD_WATCHDOG_THREADS")) found.threadsInfo = "off";
-  else found.threadsInfo = await scanThreads(p.t3Db, p.sqliteBin, alerted, found, holds.threads).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
+  else found.threadsInfo = await scanThreads(p.t3Db, p.sqliteBin, alerted, found, allHeld).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
 
   // 9. the Kubernetes Discord stewards listed in agents.json
   if (watchdogCheckOff("STEWARD_WATCHDOG_K8S")) found.stewardsInfo = "off";
@@ -1763,7 +1804,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
     });
     const assigned = snapshot === null ? undefined : new Set(snapshot?.board.flatMap(row => row.lead ? [row.lead] : []) ?? []);
     try {
-      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads, installWaiters, assigned);
+      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, allHeld, installWaiters, assigned);
       if (snapshot) {
         try {
           scanRequests(now, leads, alerted, found, snapshot.board, snapshot.started, cards);
@@ -1778,8 +1819,9 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
 
   // 11. AGENT-506: count how often agents hit their memory limit (app-t3code.slice memory.events `high`) since the last scan; alert Coordinator after 3 scans in a row > 1,000.
   scanMemoryLimit(alerted, found);
+  scanMemoryCeiling(alerted, found);
 
-  takeUntold(alerted, found);
+  takeUntold(alerted, found, allHeld);
   // Every check has run by now, so one that is not in `broken` works. A broken one stays a candidate on every scan and is told once.
   found.stuck.push(...raiseFaults(alerted.crashes, broken).map((line) => `a watchdog check does not work: ${line}`));
 
@@ -1836,17 +1878,17 @@ function scanMemoryLimit(alerted: Alerted, found: Candidates): void {
   try {
     text = fs.readFileSync(eventsFile, "utf8");
   } catch {
-    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    if (alerted.memoryLimit) alerted.memoryLimit = { ...alerted.memoryLimit, lastHigh: null, streak: 0 };
     return;
   }
   const match = /^high\s+(\d+)\s*$/m.exec(text);
   if (!match) {
-    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    if (alerted.memoryLimit) alerted.memoryLimit = { ...alerted.memoryLimit, lastHigh: null, streak: 0 };
     return;
   }
   const currentHigh = Number(match[1]);
   if (!Number.isFinite(currentHigh) || currentHigh < 0) {
-    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    if (alerted.memoryLimit) alerted.memoryLimit = { ...alerted.memoryLimit, lastHigh: null, streak: 0 };
     return;
   }
   const prev = alerted.memoryLimit ?? { lastHigh: null, streak: 0 };
@@ -1858,7 +1900,38 @@ function scanMemoryLimit(alerted: Alerted, found: Candidates): void {
     found.memoryLimitAlerts += 1;
     noteStuck(found, `agents hit their memory limit (app-t3code.slice) above ${MEMORY_LIMIT_THRESHOLD.toLocaleString("en-US")} times for ${streak} scans in a row (since the previous scan: ${delta.toLocaleString("en-US")})`);
   }
-  alerted.memoryLimit = { lastHigh: currentHigh, streak };
+  alerted.memoryLimit = { ...alerted.memoryLimit, lastHigh: currentHigh, streak };
+}
+
+// The ceiling of the agents' group (app-t3code.slice.d/40-agent-fence.conf): says how many of its processes the kernel ended since the last scan (`oom_kill`), and says once when the kernel
+// option is gone that lets a memory guarantee reach the programs under a group. The homelab play 83_omarchy_memory_guarantee.yaml sets that option and the guarantees; Calico mounts the same file
+// system again when it starts, and that takes the option off. Nothing is said while no guarantee is set.
+function scanMemoryCeiling(alerted: Alerted, found: Candidates): void {
+  const eventsFile = memoryEventsPath();
+  if (!eventsFile) return;
+  const read = (file: string): string => { try { return fs.readFileSync(file, "utf8"); } catch { return ""; } };
+  const state: MemoryLimitState = alerted.memoryLimit ?? { lastHigh: null, streak: 0 };
+  const match = /^oom_kill\s+(\d+)\s*$/m.exec(read(eventsFile));
+  const ended = match ? Number(match[1]) : null;
+  const before = state.lastEnded ?? null;
+  // After a restart of the computer the group is a new one, and every death it counts is new. A lower count means the same.
+  const boot = read(process.env.WATCHDOG_BOOT_ID_PATH ?? "/proc/sys/kernel/random/boot_id").trim();
+  const fresh = state.boot !== undefined && boot !== "" && state.boot !== boot;
+  const more = ended === null || before === null ? 0 : fresh || ended < before ? ended : ended - before;
+  if (more > 0) {
+    found.memoryEnded = more;
+    found.memoryLimitAlerts += 1;
+    noteStuck(found, `memory ran out for the agents: Linux ended ${more} of their processes since the previous scan. A job says so in its own end message. Which ones: journalctl -k -g "Memory cgroup out of memory"`);
+  }
+  const root = process.env.WATCHDOG_CGROUP_ROOT ?? "/sys/fs/cgroup";
+  const guaranteed = Number(read(path.join(root, "user.slice/memory.low")).trim()) > 0;
+  const mount = read(process.env.WATCHDOG_MOUNTINFO_PATH ?? "/proc/self/mountinfo").split("\n").find((line) => line.split(" ")[4] === "/sys/fs/cgroup") ?? "";
+  const guaranteeOff = guaranteed && mount !== "" && !mount.includes("memory_recursiveprot");
+  if (guaranteeOff && !state.guaranteeOff) {
+    found.memoryLimitAlerts += 1;
+    noteStuck(found, "the memory guarantee for the cluster and T3 on omarchy does nothing now: the kernel option memory_recursiveprot is gone. Put it back: run the homelab play 83_omarchy_memory_guarantee.yaml again");
+  }
+  alerted.memoryLimit = { ...state, lastEnded: ended ?? before, boot: ended === null ? state.boot : boot, guaranteeOff };
 }
 
 // How many faults a scan found. Diagnostics and faults told before never enter it.
@@ -1867,4 +1940,881 @@ function candidateCountOf(c: Candidates): number {
     + c.linksExpiring + c.missedWakes + c.mistakesPageStale + c.churnAlerts + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + c.memoryLimitAlerts + (c.carriedOver ?? 0) + (c.requestAlerts ?? 0);
 }
 
-export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval };
+// ---- Watchdog allowances, slot-open wake, and pace-check tick (consolidated into watchdog-hourly) ----
+const ALLOWANCE_HOUR_MS = 3_600_000;
+const ALLOWANCE_CHECK_TIMEOUT_MS = 120_000;
+const SLOT_WAKE_LOOKBACK_MS = 12 * 60_000;
+
+// `test` sends one message marked as a test, whatever the numbers. It remembers nothing, so it hides no real warning.
+async function warnAllowances(now: number, test = false): Promise<string> {
+  const script = stewardCheckPath("allowance-check.ts");
+  if (stewardHostname() !== "omarchy" || !fs.existsSync(script)) return "not here";
+  const row = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => {
+    appendWorkflowLog("watchdog-hourly", outcome, detail, { action: "allowances", ...(test ? { test } : {}), ...extra });
+    return outcome;
+  };
+  try {
+    const state = readAllowanceState();
+    if (!test) saveAllowanceState({ ...state, checkedAt: now });
+    if (watchdogCheckOff("STEWARD_WATCHDOG_ALLOWANCES")) return row("off", "STEWARD_WATCHDOG_ALLOWANCES=0");
+    const run = await runStewardCheck(script, ["--t3", watchdogPaths("").t3Bin], { timeout: ALLOWANCE_CHECK_TIMEOUT_MS, input: JSON.stringify({ now, marks: state.marks, test, balance: !test }) });
+    if (run.code !== 0) return row("unavailable", run.timedOut ? "the check timed out" : `the check exited ${run.code}: ${lastLineOf(run.stderr)}`);
+    const { notices, marks, ...reading } = JSON.parse(lastLineOf(run.stdout));
+    if (!test) saveAllowanceState({ checkedAt: now, marks });
+    const coord = readThreadId().threadId;
+    const resolveRole = (role: string): string => (role === "main" ? MAIN_THREAD_ID : role === "coordinator" ? coord : role);
+    const allRoles = test ? ["main"] : coord === MAIN_THREAD_ID ? ["main"] : ["main", "coordinator"];
+    let unsent = 0;
+    for (const notice of notices) {
+      const roles: string[] = test ? ["main"] : (Array.isArray(notice.targets) && notice.targets.length ? [...new Set(notice.targets)] : allRoles);
+      const remaining = new Set<string>(roles);
+      const markFor = () => (remaining.size === 0 ? notice.mark : { ...notice.mark, pending: [...remaining], pendingText: notice.text, pendingName: notice.name });
+      for (const role of roles) {
+        const dest = resolveRole(role);
+        const isBackIn = notice.mark?.side === "in" && (role === "coordinator" || role === "main") &&
+            reading.paceChanges?.some((c: { name: string; to: string; reset?: boolean }) =>
+              c.name === notice.name && c.to === "in" && !c.reset);
+        const isTooSlow = notice.mark?.side === "too slow" && role === "coordinator";
+        if (!test && (isBackIn || isTooSlow) &&
+            collectNotices() && await collectUpdate(runCommandResult, role, notice.text)) {
+          remaining.delete(role);
+          const latest = readAllowanceState();
+          saveAllowanceState({ ...latest, marks: { ...latest.marks, [notice.key]: markFor() } });
+          continue;
+        }
+        const sent = await deliverNotice("allowance", dest, notice.text, {
+          items: [notice.name],
+          // Save progress as each role receives the notice; any missed role stays in `mark.pending` for the next scan.
+          told: (saved) => {
+            if (test || !saved.allowances) return;
+            remaining.delete(role);
+            saved.allowances.marks[notice.key] = markFor();
+          },
+        });
+        if (!sent.ok) unsent += 1;
+      }
+      if (!test && remaining.size > 0) {
+        const latest = readAllowanceState();
+        saveAllowanceState({ ...latest, marks: { ...latest.marks, [notice.key]: markFor() } });
+      }
+    }
+    const outcome = unsent > 0 ? "not-sent" : notices.length > 0 ? "warned" : reading.allowances.some((a: { state: string }) => a.state !== "not known") ? "ok" : "unavailable";
+    return row(outcome, "", { ...reading, checkedAt: new Date(now).toISOString(), warnings: notices.map((n: { text: string }) => n.text) });
+  } catch (err) {
+    return row("unavailable", String((err as Error).message ?? err).split("\n")[0]);
+  }
+}
+
+const NEWEST_SETTLED_SQL = `SELECT json_extract(t.payload_json, '$.settledAt') AS settled_at
+FROM orchestration_v2_projection_threads t
+WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json)
+  AND json_extract(t.payload_json, '$.createdBy') = 'agent'
+  AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
+  AND json_extract(t.payload_json, '$.settledAt') IS NOT NULL
+  AND (SELECT json_extract(m.payload_json, '$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%'
+ORDER BY julianday(json_extract(t.payload_json, '$.settledAt')) DESC LIMIT 1;`;
+
+// Ten-minute slot-open wake (AGENT-647): detects a settled lead thread (`Seat: Lead%`) or a model's weekly headroom flipping non-positive -> positive on an hourly look (using `lead-next --json`'s own `models` list; zero room math here).
+async function wakeOnSlotOpen(now: number): Promise<string> {
+  const bin = process.env.WATCHDOG_LEAD_NEXT_BIN || path.join(os.homedir(), ".local/share/blood/bin/lead-next");
+  if (stewardHostname() !== "omarchy" || !fs.existsSync(bin)) return "not here";
+  const row = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => {
+    appendWorkflowLog("watchdog-hourly", outcome, detail, { action: "slot-open", ...(settleQueryErr ? { settle_query_error: settleQueryErr } : {}), ...extra });
+    return outcome;
+  };
+  let settleQueryErr = "";
+  try {
+    if (watchdogCheckOff("STEWARD_WATCHDOG_SLOT_WAKE")) return row("off", "STEWARD_WATCHDOG_SLOT_WAKE=0");
+    const state = readSlotWakeState();
+    const { t3Db, sqliteBin } = watchdogPaths("");
+    let newestSettled = "";
+    if (fs.existsSync(t3Db)) {
+      try {
+        const rows = JSON.parse((await runText(sqliteBin, ["-readonly", "-json", t3Db, NEWEST_SETTLED_SQL], { timeout: 10_000 })).trim() || "[]");
+        if (Array.isArray(rows) && typeof rows[0]?.settled_at === "string" && Number.isFinite(Date.parse(rows[0].settled_at))) newestSettled = rows[0].settled_at;
+      } catch (err) {
+        settleQueryErr = lastLineOf(String((err as Error).message ?? err));
+      }
+    }
+    const settledTrigger = newestSettled !== "" && Date.parse(newestSettled) > Date.parse(state.lastSettledAt || new Date(now - SLOT_WAKE_LOOKBACK_MS).toISOString());
+    const allowanceAt = readAllowanceState().checkedAt;
+    // The headroom is looked at once an hour, though it is read every ten minutes: near zero it can change sign with every reading.
+    const scanTrigger = state.lastAllowanceAt ? allowanceAt - state.lastAllowanceAt >= ALLOWANCE_HOUR_MS : allowanceAt > now - SLOT_WAKE_LOOKBACK_MS;
+    const nextSettled = newestSettled || state.lastSettledAt;
+    const nextAllowanceAt = scanTrigger ? allowanceAt : state.lastAllowanceAt;
+    if (!settledTrigger && !scanTrigger && !state.pendingTrigger) {
+      if (nextSettled !== state.lastSettledAt || nextAllowanceAt !== state.lastAllowanceAt) saveSlotWakeState({ ...state, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt });
+      return settleQueryErr ? row("unavailable", `settled-lead query failed: ${settleQueryErr}`) : "quiet";
+    }
+    const started = Date.now();
+    const runActionId = crypto.randomUUID();
+    const res = await runCommandResult(bin, ["--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath(), LEAD_NEXT_ACTION_ID: runActionId } });
+    const leadNextMs = Date.now() - started;
+    if (res.code !== 0) return row("unavailable", res.timedOut ? "lead-next timed out" : `lead-next exited ${res.code}: ${lastLineOf(res.stderr)}`, { lead_next_ms: leadNextMs, lead_next_action_id: runActionId });
+    const parsed = JSON.parse(res.stdout.trim()) ?? {};
+    const actionId = typeof parsed.actionId === "string" && parsed.actionId ? parsed.actionId : runActionId;
+    const nextRoom: Record<string, boolean> = { ...state.lastModelRoom };
+    const byProvider = new Map<string, boolean>();
+    if (Array.isArray(parsed.models)) {
+      for (const m of parsed.models) {
+        const provider = typeof m?.instanceId === "string" && m.instanceId ? (m.instanceId === "antigravity" && /^(claude|gpt)-/.test(m.model) ? m.instanceId + "/Claude and GPT" : m.instanceId) : "";
+        if (!provider || typeof m?.headroomPerHour !== "number" || !Number.isFinite(m.headroomPerHour)) continue;
+        byProvider.set(provider, (byProvider.get(provider) ?? false) || m.headroomPerHour > 0);
+      }
+    }
+    const gained: string[] = [];
+    for (const [provider, positive] of byProvider) {
+      if (positive && state.lastModelRoom[provider] === false) gained.push(provider);
+      nextRoom[provider] = positive;
+    }
+    gained.sort();
+    const roomTrigger = gained.length > 0;
+    const freshTrigger = [settledTrigger ? "lead-settled" : "", roomTrigger ? `room-returned:${gained.join(",")}` : ""].filter(Boolean).join("+");
+    const resume = typeof parsed.wake === "string" ? parsed.wake : "";
+    const trigger = freshTrigger || state.pendingTrigger || (resume ? "resume-ready" : "");
+    if (!trigger) {
+      const lastPickKey = state.lastPickKey.startsWith("resume|") ? "" : state.lastPickKey;
+      saveSlotWakeState({ ...state, lastPickKey, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom });
+      return row("quiet", "scan checked, no model gained weekly room", { lead_next_ms: leadNextMs, lead_next_action_id: actionId });
+    }
+    const pick = resume ? { item: { key: resume }, model: { name: parsed.wake_model || "resume" } } : parsed.pick;
+    if (!pick?.item?.key || !pick?.model?.name) {
+      const waitingCount = Array.isArray(parsed.waiting) ? parsed.waiting.length : 0;
+      const keepPending = waitingCount > 0 || parsed.paused?.length ? trigger : "";
+      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: "", pendingTrigger: keepPending });
+      return row("quiet", keepPending ? "edge fired, no ready pick (kept pending)" : "edge fired, no waiting items", { trigger, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
+    }
+    const wakeCause = settledTrigger ? `settled:${nextSettled}` : roomTrigger ? `room:${nextAllowanceAt}:${gained.join(",")}` : `pending:${nextAllowanceAt}:${state.pendingTrigger}`;
+    const pickKey = resume ? `resume|${resume}|${parsed.wake_id || pick.model.name}` : `${pick.item.key}|${pick.model.name}|${wakeCause}`;
+    if (state.lastPickKey === pickKey) {
+      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" });
+      return row("quiet", "already woke for this pick", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
+    }
+    const coord = readThreadId().threadId;
+    const message = resume
+      ? `Resume ${resume} before starting new work.${parsed.wake_model ? " Room on " + parsed.wake_model + "." : ""} ${parsed.wake_model ? "Check the latest allowance before resuming." : "Check the lead and choose the account manually."}`
+      : `Slot open (${trigger}): next ready item is ${pick.item.key} (${pick.item.title}) on ${pick.model.label} (${pick.model.name}). Run \`lead-next\` to review and launch.`;
+    const saveSlot = () => {
+      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" });
+    };
+    if (collectNotices() && await collectUpdate(runCommandResult, "coordinator", message, "slot-open")) {
+      saveSlot();
+      return row("told", "queued", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
+    }
+    const sent = await deliverNotice("slot-open", coord, message, {
+      items: [pick.item.key, `lead-next:${actionId}`],
+      told: (saved) => { saved.slotWake = { lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" }; },
+    });
+    return row(sent.ok ? "told" : "not-sent", sent.ok ? "" : sent.detail, { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
+  } catch (err) {
+    return row("unavailable", String((err as Error).message ?? err).split("\n")[0]);
+  }
+}
+
+// Ten-minute turn-start pace-check tick (AGENT-713): releases eligible held chats (or flushes remaining held chats while pace-check.off is present),
+// delivers Coordinator notices (top-only over-pace alerts, unranked leads, room offers), and acknowledges ONLY delivered notices so failed sends retry.
+async function tickPaceCheck(now: number): Promise<string> {
+  const bin = process.env.WATCHDOG_PACE_CHECK_BIN || path.join(os.homedir(), ".local/share/blood/bin/pace-check");
+  if (stewardHostname() !== "omarchy" || !fs.existsSync(bin)) return "not here";
+  const row = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => {
+    appendWorkflowLog("watchdog-hourly", outcome, detail, { action: "pace-check", ...extra });
+    return outcome;
+  };
+  try {
+    if (watchdogCheckOff("STEWARD_WATCHDOG_ALLOWANCES")) return row("off", "STEWARD_WATCHDOG_ALLOWANCES=0");
+    const res = await runCommandResult(bin, ["tick", "--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } });
+    if (res.code !== 0) return row("unavailable", res.timedOut ? "pace-check tick timed out" : `pace-check exited ${res.code}: ${lastLineOf(res.stderr)}`);
+    const report = JSON.parse(lastLineOf(res.stdout)) as {
+      released?: string[];
+      held?: string[];
+      top_only_alerts?: string[];
+      room_offers?: string[];
+      unranked?: { thread: string; title: string; plan: string }[];
+      unranked_threads?: string[];
+      top_only_plans?: string[];
+      room_offer_plans?: string[];
+      flush_errors?: number;
+    };
+    const released = Array.isArray(report.released) ? report.released : [];
+    const held = Array.isArray(report.held) ? report.held : [];
+    const topAlerts = Array.isArray(report.top_only_alerts) ? report.top_only_alerts : [];
+    const roomOffers = Array.isArray(report.room_offers) ? report.room_offers : [];
+    const unranked = Array.isArray(report.unranked) ? report.unranked : [];
+    const coord = readThreadId().threadId;
+    let unsent = 0;
+    const ackUnranked: string[] = [];
+    const ackTopPlans: string[] = [];
+    const ackRoomPlans: string[] = [];
+
+    for (let i = 0; i < topAlerts.length; i++) {
+      const sent = await deliverNotice("pace-check", coord, topAlerts[i]!, { items: ["pace-check-top-only"] });
+      if (sent.ok) {
+        const p = report.top_only_plans?.[i];
+        if (p) ackTopPlans.push(p);
+      } else unsent += 1;
+    }
+    if (unranked.length > 0) {
+      const lines = unranked.map((u) => `- ${u.thread} (${u.plan}): ${u.title} — run \`pace-check mark ${u.thread} --rank N\``);
+      const text = `Unranked lead(s) passed pace-check:\n${lines.join("\n")}`;
+      const ok = (collectNotices() && await collectUpdate(runCommandResult, "coordinator", text))
+        || (await deliverNotice("pace-check", coord, text, { items: unranked.map((u) => u.thread) })).ok;
+      if (ok) {
+        for (const u of unranked) ackUnranked.push(u.thread);
+      } else unsent += 1;
+    }
+    if (roomOffers.length > 0) {
+      const text = roomOffers.join("; ");
+      const ok = (collectNotices() && await collectUpdate(runCommandResult, "coordinator", text))
+        || (await deliverNotice("pace-check", coord, text, { items: ["pace-check-room"] })).ok;
+      if (ok) {
+        for (const p of report.room_offer_plans ?? []) if (p) ackRoomPlans.push(p);
+      } else unsent += 1;
+    }
+    if (ackUnranked.length || ackTopPlans.length || ackRoomPlans.length) {
+      await runCommandResult(bin, ["ack-notices"], {
+        timeout: 15_000,
+        input: JSON.stringify({ unranked: ackUnranked, top_only_plans: ackTopPlans, room_offer_plans: ackRoomPlans }),
+        env: { ...process.env, PATH: checkPath() },
+      });
+    }
+    const flushErrors = typeof report.flush_errors === "number" ? report.flush_errors : 0;
+    const outcome = unsent > 0 || flushErrors > 0 ? "not-sent" : (topAlerts.length + unranked.length + roomOffers.length) > 0 ? "told" : released.length > 0 ? "released" : "ok";
+    return row(outcome, "", { released, heldCount: held.length, topAlerts: topAlerts.length, unrankedCount: unranked.length, roomOffers: roomOffers.length, flushErrors, checkedAt: new Date(now).toISOString() });
+  } catch (err) {
+    return row("unavailable", String((err as Error).message ?? err).split("\n")[0]);
+  }
+}
+
+// ---- Paused-run notifier (S1): track paused workflow runs without an open question, record firstSeen in open-items.json, and notify owner / Coordinator ----
+
+const OPEN_HOUR_MS = 3_600_000;
+const OPEN_LADDER = { step1h: OPEN_HOUR_MS, step4h: 4 * OPEN_HOUR_MS, step12h: 12 * OPEN_HOUR_MS, repeatAfter12h: 12 * OPEN_HOUR_MS };
+const OPEN_ENDED_STATUSES = ["completed", "failed", "cancelled", "stopped", "skipped"];
+const OPEN_STEP_MAX = 64;
+const OPEN_DETAIL_MAX = 240;
+const OPEN_LOG_ACTIONS = ["open-seen", "open-told", "open-carded", "open-cleared"];
+const OPEN_LOCK_STALE_MS = 120_000;
+const OPEN_THREAD_GONE = /no longer available|not found/i;
+
+export interface OpenItem {
+  kind: string;
+  key: string;
+  runId: string | null;
+  workflow: string | null;
+  detail: string;
+  firstSeen: string;
+  lastStep: string;
+  lastStepAt: string;
+  toldPauseCount: number;
+  owner: string;
+  carded: boolean;
+}
+
+export interface OpenCommandResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+}
+
+type OpenShowResult = { kind: "ok"; data: any } | { kind: "not-found"; detail: string } | { kind: "error"; detail: string };
+
+interface PausedRun {
+  id: string;
+  name: string;
+  pauses: number;
+  detail: string;
+}
+
+interface OpenLogInfo {
+  firstSeen: string;
+  lastStep: string;
+  lastStepAt: string;
+  carded: boolean;
+  firstSightState: "untold" | "failed" | "delivered";
+}
+
+export interface OpenDeps {
+  runCmd: (bin: string, args: string[], opts: { timeout: number; input?: string }) => Promise<OpenCommandResult>;
+  sendToThread: (threadId: string, message: string) => Promise<{ ok: boolean; detail: string }>;
+  readThreadId: () => { threadId: string; source: string };
+  appendWorkflowRow: (row: Record<string, unknown>) => void;
+  logPath: string;
+  openItemsPath: string;
+  t3Bin: string;
+  t3PausedListFile: string;
+  t3QuestionsFile: string;
+  pendingAsks: () => Map<string, number>;
+  openDisabled: boolean;
+}
+
+export interface OpenResult {
+  ok: boolean;
+  detail: string;
+  tracked: number;
+  sent: number;
+  carded: number;
+  cleared: number;
+}
+
+function ladderStep(ageMs: number): string {
+  if (ageMs < OPEN_LADDER.step1h) return "seen";
+  if (ageMs < OPEN_LADDER.step4h) return "1h";
+  if (ageMs < OPEN_LADDER.step12h) return "4h";
+  if (ageMs < OPEN_LADDER.step12h + OPEN_LADDER.repeatAfter12h) return "12h";
+  return `day-${Math.floor((ageMs - OPEN_LADDER.step12h) / OPEN_LADDER.repeatAfter12h)}`;
+}
+
+function stepRank(step: string): number {
+  if (step === "seen") return 0;
+  if (step === "1h") return 1;
+  if (step === "4h") return 2;
+  if (step === "12h") return 3;
+  const m = /^day-([1-9][0-9]*)$/.exec(String(step));
+  return m ? 3 + Number(m[1]) : -1;
+}
+
+function sanitizeStep(name: string): string {
+  const s = String(name ?? "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, OPEN_STEP_MAX).replace(/-+$/g, "");
+  return s === "" ? "paused" : s;
+}
+
+function pausedRunKey(runId: string, stepName: string): string {
+  return `${runId}:${sanitizeStep(stepName)}`;
+}
+
+function stepPartOfKey(key: string): string {
+  const at = key.lastIndexOf(":");
+  return at < 0 ? "" : key.slice(at + 1);
+}
+
+function oneLineDetail(stepName: string, errorLine: string): string {
+  const head = String(stepName ?? "").replace(/\s+/g, " ").trim();
+  const err = String(errorLine ?? "").replace(/\s+/g, " ").trim();
+  const text = err === "" ? head : `${head}: ${err}`;
+  return text.slice(0, OPEN_DETAIL_MAX);
+}
+
+function parseJsonArray(text: string, what: string): any[] {
+  const parsed = JSON.parse(String(text).trim());
+  if (!Array.isArray(parsed)) throw new Error(`${what} did not return a JSON array`);
+  return parsed;
+}
+
+function parsePausedRuns(text: string): PausedRun[] {
+  const out: PausedRun[] = [];
+  for (const r of parseJsonArray(text, "t3 workflow list --json")) {
+    if (!r || typeof r !== "object" || r.status !== "paused") continue;
+    const id = String(r.runId ?? r.id ?? "");
+    if (id === "") continue;
+    const pauses = Number.isInteger(r.pauses) && r.pauses >= 0 ? r.pauses : Number.parseInt(String(r.pauses ?? "0"), 10) || 0;
+    out.push({ id, name: String(r.workflow ?? r.name ?? "?"), pauses, detail: typeof r.detail === "string" ? r.detail : "" });
+  }
+  return out;
+}
+
+function parseDecisionCards(text: string): Map<string, { runId: string; cardKey: string }> {
+  const out = new Map<string, { runId: string; cardKey: string }>();
+  for (const q of parseJsonArray(text, "t3 workflow questions --kind decision --json")) {
+    const data = q?.request?.data ?? {};
+    const cardKey = String(data.key ?? "");
+    const item = typeof data.item === "string" ? data.item.trim() : "";
+    if (item === "") continue;
+    out.set(item, { runId: String(q.runId ?? ""), cardKey });
+  }
+  return out;
+}
+
+function reconstructFromLog(rows: Array<Record<string, unknown>>): Map<string, OpenLogInfo> {
+  const out = new Map<string, OpenLogInfo>();
+  const blank = (): OpenLogInfo => ({ firstSeen: "", lastStep: "seen", lastStepAt: "", carded: false, firstSightState: "untold" });
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const key = typeof row.key === "string" ? row.key : "";
+    if (key === "") continue;
+    const action = String(row.action ?? "");
+    const utc = String(row.utc ?? "");
+    if (action === "open-cleared") {
+      out.delete(key);
+      continue;
+    }
+    if (!OPEN_LOG_ACTIONS.includes(action)) continue;
+    const e = out.get(key) ?? blank();
+    out.set(key, e);
+    if (action === "open-seen") {
+      if (e.firstSeen === "") e.firstSeen = utc;
+    } else if (action === "open-told") {
+      const reason = String(row.reason ?? "");
+      if (row.delivered === true) {
+        if (stepRank(String(row.step)) > stepRank(e.lastStep)) {
+          e.lastStep = String(row.step);
+          e.lastStepAt = utc;
+        }
+        if (["first-sight", "ladder", "ladder+pause-count-rose", "pause-count-rose"].includes(reason)) e.firstSightState = "delivered";
+      } else if (reason === "first-sight" && e.firstSightState === "untold") {
+        e.firstSightState = "failed";
+      } else if (reason === "suppressed-card-open" && stepRank(String(row.step)) > stepRank(e.lastStep)) {
+        e.lastStep = String(row.step);
+        e.lastStepAt = utc;
+      }
+    } else if (action === "open-carded") {
+      e.carded = true;
+    }
+  }
+  for (const [key, e] of out) if (e.firstSeen === "") out.delete(key);
+  return out;
+}
+
+function toldTally(item: { lastStep: string; toldPauseCount: number; owner: string }): { owner: number; coordinator: number } {
+  const rank = stepRank(item.lastStep);
+  const toOwner = (item.toldPauseCount > 0 ? 1 : 0) + Math.max(0, rank);
+  const toCoordinator = Math.max(0, rank - 1);
+  if (item.owner === "coordinator") return { owner: 0, coordinator: toOwner };
+  return { owner: toOwner, coordinator: toCoordinator };
+}
+
+const openFirstLine = (text: string): string => String(text ?? "").trim().split("\n")[0].slice(0, 160);
+
+function classifyShowResult(res: OpenCommandResult | null | undefined): OpenShowResult {
+  if (!res) return { kind: "error", detail: "no result from t3 workflow show" };
+  const stdout = String(res.stdout ?? "");
+  const stderr = String(res.stderr ?? "");
+  if (res.code === 0 && !res.timedOut) {
+    try {
+      const data = JSON.parse(stdout.trim());
+      if (data && typeof data === "object" && !Array.isArray(data)) return { kind: "ok", data };
+    } catch {
+      // not JSON: an error below
+    }
+    return { kind: "error", detail: "t3 workflow show did not return a JSON object" };
+  }
+  if (res.code !== null && !res.timedOut && /was not found|not found/i.test(`${stderr}\n${stdout}`)) return { kind: "not-found", detail: openFirstLine(stderr || stdout) };
+  if (res.timedOut) return { kind: "error", detail: "t3 workflow show timed out" };
+  if (res.code === null) return { kind: "error", detail: "could not run t3" };
+  return { kind: "error", detail: `t3 workflow show exit ${res.code}: ${openFirstLine(stderr)}` };
+}
+
+function isPausedItemCleared(showRes: OpenShowResult, stepPart: string): { cleared: boolean; keepUnchanged?: boolean; reason?: string; error?: string } {
+  if (showRes.kind === "error") return { cleared: false, keepUnchanged: true, error: showRes.detail };
+  if (showRes.kind === "not-found") return { cleared: true, reason: "run-missing" };
+  const run = showRes.data.run ?? showRes.data;
+  const steps = Array.isArray(showRes.data.steps) ? showRes.data.steps : [];
+  if (String(run?.endedAt ?? "") !== "" || OPEN_ENDED_STATUSES.includes(String(run?.status ?? ""))) return { cleared: true, reason: "run-ended" };
+  if (steps.some((s: any) => s && sanitizeStep(String(s.name ?? "")) === stepPart && s.status === "completed")) return { cleared: true, reason: "step-completed" };
+  return { cleared: false, keepUnchanged: true };
+}
+
+function extractPausedStep(showData: any, listDetail: string): { stepName: string; attempts: number; errorLine: string; resolveThreadId: string } {
+  const steps = Array.isArray(showData?.steps) ? showData.steps : [];
+  let failed: any = undefined;
+  for (const s of steps) if (s && (s.status === "failed" || s.status === "paused")) failed = s;
+  const stepName = String(failed?.name ?? "") || String(listDetail ?? "") || "paused";
+  const attempts = Number(failed?.attempts ?? 0) || 0;
+  const errorLine = String(failed?.detail ?? "") || String(listDetail ?? "");
+  const resolve = steps.find((s: any) => s && s.name === "resolve-thread");
+  const resolveThreadId = String(resolve?.result?.threadId ?? "").trim();
+  return { stepName, attempts, errorLine, resolveThreadId };
+}
+
+const openHours = (ms: number): string => `${Math.floor(ms / OPEN_HOUR_MS)} h ${Math.floor((ms % OPEN_HOUR_MS) / 60_000)} min`;
+const openTimes = (n: number): string => (n === 1 ? "time" : "times");
+const openCommandLines = (runId: string): string => `  t3 workflow resume ${runId}\n  t3 workflow cancel ${runId}`;
+
+function firstSightMessage(item: { workflow: string | null; runId: string | null; key: string; detail: string }, attempts: number, pauses: number, pausedAgain: boolean, step: string): string {
+  const runId = item.runId ?? "";
+  const head = pausedAgain ? `Your paused run paused again (pause ${pauses}).` : "Your run is paused.";
+  return [
+    head,
+    `Run: ${item.workflow ?? "?"} ${runId}`,
+    `Step: ${step}`,
+    `Attempts: ${attempts}`,
+    `Error: ${item.detail}`,
+    "Resume it, cancel it, or say in one line why neither. Do not wait for the Coordinator:",
+    openCommandLines(runId),
+  ].join("\n");
+}
+
+function reminderMessage(
+  item: { workflow: string | null; runId: string | null; key: string; detail: string; owner: string },
+  step: string,
+  ageMs: number,
+  tally: { owner: number; coordinator: number },
+  opts: { forCoordinator: boolean; pauseRose?: { attempts: number; pauses: number; errorLine: string } },
+): string {
+  const runId = item.runId ?? "";
+  const lines = [
+    `Still open at ${step}: ${item.workflow ?? "?"} ${runId} has been paused for ${openHours(ageMs)}. Told so far (first sight and ladder steps): the owner ${tally.owner} ${openTimes(tally.owner)}, the Coordinator ${tally.coordinator} ${openTimes(tally.coordinator)}.`,
+  ];
+  if (opts.pauseRose) {
+    lines.push(`It paused again (pause ${opts.pauseRose.pauses}, attempts ${opts.pauseRose.attempts}). Error: ${opts.pauseRose.errorLine}`);
+  } else {
+    lines.push(`Error: ${item.detail}`);
+  }
+  lines.push("What clears it: resume it, cancel it, or say why neither in one line:", openCommandLines(runId));
+  if (opts.forCoordinator) {
+    if (stepRank(step) >= stepRank("12h")) lines.push("You decide: resume or cancel.");
+    lines.push(item.owner === "coordinator" ? "This run has no lead thread, so you are its owner." : "The owner has been told.");
+    lines.push(`Item: ${item.key} (paste this key into the card if you open one by hand: "item":"${item.key}").`);
+  }
+  return lines.join("\n");
+}
+
+type OpenOwnerLookup = { kind: "owner"; owner: string } | { kind: "error"; detail: string };
+
+function openOwnerOf(resolveThreadId: string, coordinatorThreadId: string, deps: Pick<OpenDeps, "runCmd" | "t3Bin">): Promise<OpenOwnerLookup> {
+  return (async (): Promise<OpenOwnerLookup> => {
+    const bare = (id: string) => id.trim().replace(/^mcp:/, "");
+    if (resolveThreadId === "" || (coordinatorThreadId !== "" && bare(resolveThreadId) === bare(coordinatorThreadId))) return { kind: "owner", owner: "coordinator" };
+    let res: OpenCommandResult;
+    try {
+      res = await deps.runCmd(deps.t3Bin, ["thread", "show", resolveThreadId, "--messages", "0", "--json"], { timeout: 5000 });
+    } catch (err) {
+      return { kind: "error", detail: openFirstLine(String((err as Error).message ?? err)) };
+    }
+    if (res.timedOut) return { kind: "error", detail: "t3 thread show timed out" };
+    if (res.code === null) return { kind: "error", detail: "could not run t3 thread show" };
+    if (res.code !== 0) {
+      if (OPEN_THREAD_GONE.test(`${res.stderr ?? ""}\n${res.stdout ?? ""}`)) return { kind: "owner", owner: "coordinator" };
+      return { kind: "error", detail: `t3 thread show exit ${res.code}: ${openFirstLine(res.stderr)}` };
+    }
+    let thread: any;
+    try {
+      const data = JSON.parse(String(res.stdout).trim());
+      thread = data && typeof data === "object" && data.thread && typeof data.thread === "object" ? data.thread : null;
+    } catch {
+      return { kind: "error", detail: "t3 thread show did not return JSON" };
+    }
+    if (!thread) return { kind: "error", detail: "t3 thread show returned no thread" };
+    if (thread.settled === true || thread.settledAt || thread.archived === true || thread.archivedAt || thread.deletedAt) return { kind: "owner", owner: "coordinator" };
+    return { kind: "owner", owner: resolveThreadId };
+  })();
+}
+
+function readOpenKeyRows(file: string, key: string): Array<Record<string, unknown>> {
+  if (!fs.existsSync(file)) return [];
+  const rows: Array<Record<string, unknown>> = [];
+  const keyText = JSON.stringify(key);
+  for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+    if (!line.includes('"open-') || !line.includes(keyText)) continue;
+    try {
+      const row = JSON.parse(line);
+      if (row && typeof row === "object") rows.push(row);
+    } catch {
+      // a damaged line is skipped
+    }
+  }
+  return rows;
+}
+
+function readOpenItemsFile(file: string): { items: Record<string, OpenItem> } {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (raw && typeof raw === "object" && raw.items && typeof raw.items === "object" && !Array.isArray(raw.items)) return { items: raw.items as Record<string, OpenItem> };
+  } catch {
+    // no file, or a damaged one: the log rebuilds what it held
+  }
+  return { items: {} };
+}
+
+function writeOpenItemsFile(file: string, nowIso: string, items: Record<string, OpenItem>): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ version: 1, updatedAt: nowIso, items }, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, file);
+}
+
+function openRow(deps: Pick<OpenDeps, "appendWorkflowRow">, action: string, outcome: string, extra: Record<string, unknown> = {}): void {
+  try {
+    deps.appendWorkflowRow({ workflow: "watchdog-hourly", run: "watchdog-hourly", stage: "open-items", action, outcome, ...extra });
+  } catch {
+    // a log that cannot be written never changes the scan
+  }
+}
+
+function openLockAgeMs(lockPath: string, nowMs: number): number {
+  try {
+    const utc = Date.parse(JSON.parse(fs.readFileSync(lockPath, "utf8")).utc);
+    if (Number.isFinite(utc)) return nowMs - utc;
+  } catch {
+    // an unreadable lock is aged by its file time below
+  }
+  try {
+    return nowMs - fs.statSync(lockPath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function takeOpenLock(lockPath: string, nowMs: number): string | null {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const stamp = new Date(nowMs).toISOString();
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeSync(fd, JSON.stringify({ utc: stamp }) + "\n");
+      } finally {
+        fs.closeSync(fd);
+      }
+      return stamp;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      if (openLockAgeMs(lockPath, nowMs) <= OPEN_LOCK_STALE_MS) return null;
+      fs.rmSync(lockPath, { force: true });
+    }
+  }
+  return null;
+}
+
+function releaseOpenLock(lockPath: string, stamp: string): void {
+  try {
+    const held = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    if (held && held.utc === stamp) fs.rmSync(lockPath, { force: true });
+  } catch {
+    // no lock, or one that cannot be read
+  }
+}
+
+function scanOpenPausedRuns(now: number, deps: OpenDeps): Promise<OpenResult> {
+  return (async (): Promise<OpenResult> => {
+    const nowIso = new Date(now).toISOString();
+    const result: OpenResult = { ok: true, detail: "", tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    const log = (action: string, outcome: string, extra: Record<string, unknown> = {}) => openRow(deps, action, outcome, { utc: nowIso, ...extra });
+    try {
+      const { items } = readOpenItemsFile(deps.openItemsPath);
+      const mine: Record<string, OpenItem> = {};
+      for (const [k, v] of Object.entries(items)) if (v && v.kind === "paused-run") mine[k] = v;
+
+      // 1. paused runs as T3 reports them (a file seam for tests, else the CLI); the strict JSON read fails soft.
+      let pausedText = "";
+      try {
+        if (deps.t3PausedListFile !== "") pausedText = fs.readFileSync(deps.t3PausedListFile, "utf8");
+        else {
+          const res = await deps.runCmd(deps.t3Bin, ["workflow", "list", "--status", "paused", "--json"], { timeout: 5000 });
+          if (res.code !== 0 || res.timedOut) throw new Error(`t3 workflow list exit ${res.code}${res.timedOut ? " (timed out)" : ""}`);
+          pausedText = res.stdout;
+        }
+      } catch (err) {
+        log("open-list-error", "skipped-transient", { detail: openFirstLine(String((err as Error).message ?? err)) });
+        result.ok = false;
+        result.detail = "paused list unavailable";
+        return result;
+      }
+      let paused: PausedRun[];
+      try {
+        paused = parsePausedRuns(pausedText);
+      } catch (err) {
+        log("open-list-error", "skipped-transient", { detail: openFirstLine(String((err as Error).message ?? err)) });
+        result.ok = false;
+        result.detail = "paused list is not JSON";
+        return result;
+      }
+      // A run waiting on an unanswered wrapper question is left out here, as the watchdog always did.
+      const pending = deps.pendingAsks();
+      paused = paused.filter((r) => (pending.get(`${r.name}|${r.detail}`) ?? 0) <= 0);
+
+      // Nothing paused and nothing tracked: a healthy tick writes nothing and asks nothing more.
+      if (paused.length === 0 && Object.keys(mine).length === 0) return result;
+
+      // 2. open decision cards that name an item (a file seam for tests, else the CLI).
+      let cards: Map<string, { runId: string; cardKey: string }>;
+      try {
+        let text = "";
+        if (deps.t3QuestionsFile !== "") text = fs.readFileSync(deps.t3QuestionsFile, "utf8");
+        else {
+          const res = await deps.runCmd(deps.t3Bin, ["workflow", "questions", "--kind", "decision", "--json"], { timeout: 5000 });
+          if (res.code !== 0 || res.timedOut) throw new Error(`t3 workflow questions exit ${res.code}${res.timedOut ? " (timed out)" : `: ${openFirstLine(res.stderr)}`}`);
+          text = res.stdout;
+        }
+        cards = parseDecisionCards(text);
+      } catch (err) {
+        log("open-questions-error", "skipped-transient", { detail: openFirstLine(String((err as Error).message ?? err)) });
+        result.ok = false;
+        result.detail = "cards unavailable";
+        return result;
+      }
+
+      const coordinatorThreadId = deps.readThreadId().threadId;
+
+      // 3. inspect every paused run first: its key, its failed step and its owner.
+      const showCache = new Map<string, OpenShowResult>();
+      const erroredRunIds = new Set<string>();
+      const live: Array<{ run: PausedRun; stepName: string; attempts: number; errorLine: string; resolveThreadId: string; key: string; showData: any }> = [];
+      const liveKeys = new Set<string>();
+      for (const run of paused) {
+        const show = classifyShowResult(await deps.runCmd(deps.t3Bin, ["workflow", "show", run.id, "--json"], { timeout: 5000 }));
+        showCache.set(run.id, show);
+        if (show.kind !== "ok") {
+          erroredRunIds.add(run.id);
+          log("open-show-error", "skipped-transient", { runId: run.id, detail: show.detail });
+          continue;
+        }
+        const step = extractPausedStep(show.data, run.detail);
+        const key = pausedRunKey(run.id, step.stepName);
+        liveKeys.add(key);
+        live.push({ run, ...step, key, showData: show.data });
+      }
+
+      // 4. tracked items that are no longer paused: cleared only when T3 shows it (run ended, run gone, step passed); an error keeps them.
+      for (const [key, item] of Object.entries(mine)) {
+        if (liveKeys.has(key)) continue;
+        if (item.runId && erroredRunIds.has(item.runId)) continue;
+        if (!item.runId) continue;
+        if (!showCache.has(item.runId)) showCache.set(item.runId, classifyShowResult(await deps.runCmd(deps.t3Bin, ["workflow", "show", item.runId, "--json"], { timeout: 5000 })));
+        const verdict = isPausedItemCleared(showCache.get(item.runId)!, stepPartOfKey(key));
+        const movedOn = !verdict.cleared && !verdict.error && live.some((e) => e.run.id === item.runId);
+        if (verdict.cleared || movedOn) {
+          const ageMs = Math.max(0, now - Date.parse(item.firstSeen));
+          delete mine[key];
+          result.cleared += 1;
+          log("open-cleared", "cleared", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, reason: verdict.reason ?? "step-moved", ageMs, carded: item.carded });
+        } else if (verdict.error) {
+          log("open-show-error", "skipped-transient", { key, runId: item.runId, detail: verdict.error });
+        }
+      }
+
+      // 5. each live paused run: state, ladder, notices.
+      for (const entry of live) {
+        try {
+          const { run, key, attempts, errorLine, resolveThreadId } = entry;
+          const looked = await openOwnerOf(resolveThreadId, coordinatorThreadId, deps);
+          const detail = oneLineDetail(entry.stepName, errorLine);
+          let item = mine[key];
+          const owner = looked.kind === "owner" ? looked.owner : item?.owner ?? resolveThreadId;
+          if (looked.kind === "error") log("open-owner-error", "skipped-transient", { key, kind: "paused-run", runId: run.id, itemWorkflow: run.name, owner, detail: looked.detail });
+          if (item) {
+            item.detail = detail;
+            if (looked.kind === "owner") item.owner = owner;
+          } else {
+            const info = reconstructFromLog(readOpenKeyRows(deps.logPath, key)).get(key);
+            if (info && info.firstSeen !== "") {
+              item = { kind: "paused-run", key, runId: run.id, workflow: run.name, detail, firstSeen: info.firstSeen, lastStep: info.lastStep, lastStepAt: info.lastStepAt || info.firstSeen, toldPauseCount: info.firstSightState === "delivered" ? Math.max(1, run.pauses) : 0, owner, carded: info.carded };
+            } else {
+              item = { kind: "paused-run", key, runId: run.id, workflow: run.name, detail, firstSeen: nowIso, lastStep: "seen", lastStepAt: nowIso, toldPauseCount: 0, owner, carded: false };
+              log("open-seen", "seen", { key, kind: "paused-run", runId: run.id, itemWorkflow: run.name, owner, ageMs: 0 });
+            }
+            mine[key] = item;
+          }
+          if (looked.kind === "error") continue;
+          const ageMs = Math.max(0, now - Date.parse(item.firstSeen));
+          const currentStep = ladderStep(ageMs);
+
+          const card = cards.get(key);
+          if (card) {
+            if (!item.carded) {
+              item.carded = true;
+              result.carded += 1;
+              log("open-carded", "carded", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, source: "external", cardKey: card.cardKey, ageMs });
+            }
+            if (stepRank(currentStep) > stepRank(item.lastStep)) {
+              log("open-told", "suppressed", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step: currentStep, to: [], reason: "suppressed-card-open", ageMs, delivered: false });
+              item.lastStep = currentStep;
+              item.lastStepAt = nowIso;
+            }
+            if (run.pauses > item.toldPauseCount) {
+              log("open-told", "suppressed", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step: item.lastStep, to: [], reason: "suppressed-card-open-pause-rise", pauses: run.pauses, ageMs, delivered: false });
+              item.toldPauseCount = run.pauses;
+            }
+            continue;
+          }
+          if (deps.openDisabled) continue;
+
+          const needsFirstSight = item.toldPauseCount === 0 && item.lastStep === "seen";
+          const stepAdvanced = stepRank(currentStep) > stepRank(item.lastStep);
+          const pauseRose = !needsFirstSight && run.pauses > item.toldPauseCount;
+
+          const roleOf = (t: { role: string }): "owner" | "coordinator" => (t.role === "coordinator" || item.owner === "coordinator" ? "coordinator" : "owner");
+          const deliver = async (targets: Array<{ role: string; threadId: string }>, build: (forCoordinator: boolean) => string, reason: string, step: string, needed = "owner"): Promise<{ reached: boolean }> => {
+            const delivered: string[] = [];
+            const deliveredRoles: string[] = [];
+            const failed: Array<{ role: string; threadId: string; detail: string }> = [];
+            let reached = false;
+            const unique = targets.filter((t, i) => targets.findIndex((u) => u.threadId === t.threadId) === i);
+            for (const t of unique) {
+              const role = roleOf(t);
+              if (t.threadId === "") {
+                failed.push({ role, threadId: "", detail: "no Coordinator thread id" });
+                continue;
+              }
+              const res = await deps.sendToThread(t.threadId, build(role === "coordinator"));
+              if (res.ok) {
+                delivered.push(t.threadId);
+                deliveredRoles.push(role);
+                if (t.role === needed || item.owner === "coordinator") reached = true;
+              } else {
+                failed.push({ role, threadId: t.threadId, detail: res.detail });
+                if (needed === "coordinator" && t.role === needed) break;
+              }
+            }
+            if (delivered.length > 0) log("open-told", "told", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step, to: delivered, toRoles: deliveredRoles, reason, ageMs, delivered: true, pauses: run.pauses });
+            if (failed.length > 0) log("open-told", "delivery-error", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step, to: [], failedTo: failed, reason, ageMs, delivered: false });
+            if (delivered.length > 0) result.sent += 1;
+            return { reached };
+          };
+          const ownerTarget = { role: "owner", threadId: item.owner === "coordinator" ? coordinatorThreadId : item.owner };
+          const coordinatorTarget = { role: "coordinator", threadId: coordinatorThreadId };
+
+          if (needsFirstSight && currentStep === "seen") {
+            const sent = await deliver([ownerTarget], () => firstSightMessage(item, attempts, run.pauses, false, entry.stepName), "first-sight", "seen");
+            if (sent.reached) {
+              item.toldPauseCount = Math.max(1, run.pauses);
+              item.lastStepAt = nowIso;
+            }
+          } else if (stepAdvanced) {
+            const decide = stepRank(currentStep) >= stepRank("12h") && coordinatorThreadId !== "";
+            const targets = stepRank(currentStep) === 1 ? [ownerTarget] : decide ? [coordinatorTarget, ownerTarget] : [ownerTarget, coordinatorTarget];
+            const tally = toldTally(item);
+            const pauseRose2 = pauseRose ? { attempts, pauses: run.pauses, errorLine } : undefined;
+            const sent = await deliver(targets, (forCoordinator) => reminderMessage(item, currentStep, ageMs, tally, { forCoordinator, pauseRose: pauseRose2 }), pauseRose ? "ladder+pause-count-rose" : "ladder", currentStep, decide ? "coordinator" : "owner");
+            if (sent.reached) {
+              item.lastStep = currentStep;
+              item.lastStepAt = nowIso;
+              item.toldPauseCount = Math.max(item.toldPauseCount, run.pauses);
+            }
+          } else if (pauseRose) {
+            const sent = await deliver([ownerTarget], () => firstSightMessage(item, attempts, run.pauses, true, entry.stepName), "pause-count-rose", item.lastStep);
+            if (sent.reached) {
+              item.toldPauseCount = run.pauses;
+              item.lastStepAt = nowIso;
+            }
+          }
+        } catch (err) {
+          log("open-entry-error", "skipped-transient", { key: entry.key, runId: entry.run.id, detail: openFirstLine(String((err as Error).message ?? err)) });
+        }
+      }
+
+      // 6. the file: paused-run items only (open-gate tracking is removed).
+      writeOpenItemsFile(deps.openItemsPath, nowIso, mine);
+      result.tracked = Object.keys(mine).length;
+      return result;
+    } catch (err) {
+      log("open-list-error", "skipped-transient", { detail: openFirstLine(String((err as Error).message ?? err)) });
+      return { ok: false, detail: openFirstLine(String((err as Error).message ?? err)), tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    }
+  })();
+}
+
+function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResult> {
+  return (async (): Promise<OpenResult> => {
+    const lockPath = path.join(path.dirname(deps.openItemsPath), "open-items.lock");
+    let stamp: string | null = null;
+    try {
+      stamp = takeOpenLock(lockPath, now);
+    } catch (err) {
+      openRow(deps, "open-lock-error", "skipped-transient", { utc: new Date(now).toISOString(), detail: openFirstLine(String((err as Error).message ?? err)) });
+      return { ok: false, detail: "open items lock unavailable", tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    }
+    if (stamp === null) {
+      openRow(deps, "open-lock-busy", "skipped-concurrent", { utc: new Date(now).toISOString(), detail: "another scan holds open-items.lock" });
+      return { ok: true, detail: "skipped: another scan is running", tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    }
+    const ownStamp = stamp;
+    try {
+      return await scanOpenPausedRuns(now, deps);
+    } finally {
+      releaseOpenLock(lockPath, ownStamp);
+    }
+  })();
+}
+
+export { scanWorkflowFailures, candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, ORPHAN_SUBAGENTS_SQL, LEADS_SQL, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, wakeOnSlotOpen, tickPaceCheck, processOpenItems };

@@ -7,7 +7,6 @@ Runs against the compiled binary when Blood + Clang 16+ are available (the CI `b
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import shutil
@@ -18,24 +17,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from blood_toolchain import BLOOD_CLI, require_compiler
+
 REPO = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO / "blood/lead-next"
 sys.path.insert(0, str(REPO / "tests/support"))
 import t3_store  # noqa: E402
-
-_spec = importlib.util.spec_from_file_location("blood_cli", REPO / "scripts/blood.py")
-BLOOD_CLI = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(BLOOD_CLI)
-
-
-def _find_blood() -> str | None:
-    env_bin = os.environ.get("BLOOD_BIN")
-    if env_bin and os.access(env_bin, os.X_OK):
-        return env_bin
-    cand = Path.home() / ".local/bin/blood"
-    if cand.is_file() and os.access(cand, os.X_OK):
-        return str(cand)
-    return shutil.which("blood")
 
 
 def _write_fake_bin(path: Path, body: str) -> Path:
@@ -50,12 +37,7 @@ class LeadNextCli(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        blood_bin = _find_blood()
-        cc_ok, _, cc_detail = BLOOD_CLI.check_clang()
-        if not blood_bin or not cc_ok:
-            if os.environ.get("BLOOD_BIN"):
-                raise RuntimeError(f"BLOOD_BIN is set but blood or clang 16+ is unusable ({blood_bin=}, {cc_detail})")
-            raise unittest.SkipTest(f"blood toolchain or clang 16+ unavailable ({blood_bin=}, {cc_detail})")
+        blood_bin = require_compiler()
         cls._build_dir = tempfile.TemporaryDirectory(prefix="lead-next-blood-test-")
         out = Path(cls._build_dir.name) / "lead-next"
         db = Path(cls._build_dir.name) / "db"
@@ -623,7 +605,7 @@ fi
         def scan(minutes=0):
             r=subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
                              input=json.dumps(dict(now=int(now.timestamp()*1000)+minutes*60000,marks={},balance=True)),
-                             env={**os.environ,**env},text=True,capture_output=True,check=True)
+                             env={**os.environ,**env,"RESET_BEACON_URL":"data:application/json,{}","CODEX_RESETS_URL":""},text=True,capture_output=True,check=True)
             return json.loads(r.stdout)["balance"]
         self.assertEqual(scan(), "Recorded job costs")
         # A settled lead has a paid source turn and a flat destination.
@@ -905,6 +887,55 @@ fi
         self.assertTrue(rows[0]["wait_reasons"])
         self.assertEqual(rows[1]["action_id"], "caller-corr-123")
         self.assertEqual(len({r["action_id"] for r in rows}), 3)
+
+    def test_check_launch_gate(self) -> None:
+        assert self._binary is not None
+        state = self.dir / "xdg-state"
+        env = {**os.environ, "HOME": str(self.dir), "XDG_STATE_HOME": str(state)}
+
+        def check(tool: str, args: dict) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [str(self._binary), "--check-launch", tool],
+                input=json.dumps(args),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=env,
+            )
+
+        # Lead launch via t3_thread_launch is redirected to lead-next --start
+        r = check("t3_thread_launch", {"message": "Seat: Lead — model\nBoard item: JOB-3"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("lead-next --start JOB-3 BRIEF_FILE --rank N", r.stdout)
+
+        # delegate_task with Seat: Lead is exempt
+        r = check("delegate_task", {"task": "Seat: Lead — model\nBoard item: JOB-3"})
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+        # Player launches via delegate_task and create_threads are redirected to --player
+        r = check("delegate_task", {"task": "Seat: Fresh player — model\nJOB-9"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("lead-next --player JOB-9 BRIEF_FILE --rank N", r.stdout)
+
+        r = check("create_threads", {"threads": [{"prompt": "Seat: Test player\nNo item key"}]})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("lead-next --player ITEM BRIEF_FILE --rank N", r.stdout)
+
+        # Non-matching seats or seat lines not on line 1 pass
+        for text in ("Seat: Reviewer\nJOB-1", "Help me now\nSeat: Lead\nJOB-1", "Seat: Leader\nJOB-1"):
+            r = check("t3_thread_launch", {"message": text})
+            self.assertEqual((r.returncode, r.stdout), (0, ""), text)
+
+        # Manual allowance file bypasses the launch gate
+        manual = state / "steward-checks/allowances/manual"
+        manual.parent.mkdir(parents=True, exist_ok=True)
+        manual.write_text("", encoding="utf-8")
+        r = check("t3_thread_launch", {"message": "Seat: Lead — model\nJOB-3"})
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+        # Bad arg count exits 2
+        bad = subprocess.run([str(self._binary), "--check-launch"], capture_output=True, text=True, timeout=15, env=env)
+        self.assertEqual(bad.returncode, 2)
 
 
 if __name__ == "__main__":

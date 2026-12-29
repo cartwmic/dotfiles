@@ -256,6 +256,24 @@ class KillSwitch(Base):
         r = self.gate("NotebookEdit", {"notebook_path": str(self.home / ".config/agent-harness/disable-shartifact-vouch"), "new_source": ""})
         self.assertEqual(r.returncode, 2, "NotebookEdit names its file notebook_path")
 
+    def test_an_agent_cannot_write_the_switch_with_codex_apply_patch(self):
+        switch = str(self.home / ".config/agent-harness/disable-shartifact-vouch")
+        for patch in (
+            f"*** Begin Patch\n*** Add File: {switch}\n+\n*** End Patch\n",
+            f"*** Begin Patch\n*** Update File: {switch}\n@@\n+x\n*** End Patch\n",
+            f"*** Begin Patch\n*** Update File: {self.home / 'notes.md'}\n*** Move to: {switch}\n@@\n+x\n*** End Patch\n",
+        ):
+            r = self.gate("apply_patch", {"command": patch})
+            self.assertEqual(r.returncode, 2, patch)
+            self.assertIn("kill switch", r.stderr)
+        rows = [row for row in self.guard_rows() if row["tool"] == "apply_patch"]
+        self.assertEqual([(row["action"], row["matched"]) for row in rows], [("deny", "kill-switch write")] * 3)
+        for ok_patch in (
+            f"*** Begin Patch\n*** Add File: {self.home / 'notes.md'}\n+ok\n*** End Patch\n",
+            f"*** Begin Patch\n*** Delete File: {switch}\n*** End Patch\n",
+        ):
+            self.assertEqual(self.gate("apply_patch", {"command": ok_patch}).returncode, 0, ok_patch)
+
 
 class PlanePageBan(Base):
     def test_reads_pass_and_everything_else_is_denied(self):
@@ -317,8 +335,17 @@ class RawCurl(Base):
             self.assertEqual(self.bash(command).returncode, 0, command)
 
     def test_a_crash_on_an_unrelated_bash_command_passes(self):
-        r = self.gate("Bash", {"command": ["not", "text"]})
-        self.assertEqual(r.returncode, 0)
+        for tool in ("Bash", "Monitor"):
+            r = self.gate(tool, {"command": ["not", "text"]})
+            self.assertEqual(r.returncode, 0, tool)
+
+    def test_monitor_curl_write_is_refused_and_clean_monitor_command_passes(self):
+        r = self.gate("Monitor", {"command": "curl -X POST https://shartifacts.internal.cartwmic.com/api/artifacts -d '{}'"})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("shartifact-publish", r.stderr)
+        rows = [row for row in self.guard_rows() if row["tool"] == "Monitor"]
+        self.assertEqual([(row["action"], row["matched"]) for row in rows], [("deny", "curl write")])
+        self.assertEqual(self.gate("Monitor", {"command": "echo watching"}).returncode, 0)
 
     def test_relative_guard_log_filename_records_refusal(self):
         env = self.env(AGENT_HARNESS_GUARD_LOG="guard.jsonl")
@@ -377,11 +404,12 @@ class Publisher(Base):
         seats = self.home / ".config/agent-harness/seat-models.json"
         seats.parent.mkdir(parents=True, exist_ok=True)
         seats.write_text(json.dumps(dict(reviewers=reviewers)))
-        receipt = json.loads(subprocess.check_output([binary, "check", self.doc, "--json", "--by", "author"], env=self.env()))
+        internal_env = {**self.env(), "VOUCH_WORKFLOW_INTERNAL": "1"}
+        receipt = json.loads(subprocess.check_output([binary, "check", self.doc, "--json", "--by", "author"], env=internal_env))
         answers = {r["name"]: dict(model=r["model"], tries=[dict(reader=r["name"], reply=dict(
             file_sha256=receipt["sha256"], unread=[], findings=[]))]) for r in reviewers}
         subprocess.run([binary, "judge", self.doc, "--submission", receipt["submission"]],
-                       text=True, input=json.dumps(answers), env=self.env(), check=True)
+                       text=True, input=json.dumps(answers), env=internal_env, check=True)
         published = self.run_publish("--title", "Notes", "--sign-off", str(self.doc))
         self.assertEqual(published.returncode, 0, published.stderr)
         self.assertEqual(self.gate(CREATE, self.server.posts[0]).returncode, 0)
@@ -408,6 +436,17 @@ class Publisher(Base):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual(self.server.posts, [])
         self.assertIn("sign_off", r.stderr)  # Test-edit: the refusal now names sign_off from vouch verify --json, not the pass text
+
+    def test_sign_off_refuses_unsigned_file_even_when_hook_kill_switch_is_set(self):
+        switch = self.home / ".config/agent-harness/disable-shartifact-vouch"
+        switch.parent.mkdir(parents=True, exist_ok=True)
+        switch.write_text("")
+        other = self.dir / "unvouched.md"
+        other.write_text("# not vouched\n")
+        r = self.run_publish("--title", "Phase 4 Closeout", "--sign-off", str(other))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.server.posts, [])
+        self.assertIn("sign_off", r.stderr)
 
     def test_an_exit_0_without_sign_off_publishes_nothing(self):
         other = self.dir / "other.md"

@@ -708,3 +708,60 @@ The `kgate` binary lands on both desktop profiles. The homelab host file (`~/.co
 ## Gates in this repo
 
 `kgate.toml` is the profile of the dotfiles heavy suites (`tests/heavy-gate`, `tests/workstream-rank`); the command is in `AGENTS.md`. Parity at 141c0d04 on the Mac and on agent-1: 115 + 35 tests, OK on both (tests only: Mac 550.7 s, kgate 466.6 s; 2 tests skip on kgate because the image has no chezmoi, CI runs them). At 26726636 the counts are 138 + 35 on agent-1 and on the G14 (2 skip on both), OK on both (agent-1 495.9 s, G14 477.7 s for heavy-gate). The first runs on the G14 failed on process-table and clock tests while its clock stepped (before homelab#101); the G14 is back in the pool since 2026-11-06 with the same counts.
+
+## Overnight Linux checks
+
+On the personal Linux desktop, `nightly-full-check.timer` tries at 02:25,
+02:35 and 02:45 Pacific every night, including Sundays. The service journal
+records a skipped slot as `not run` with the reason. A missed slot stays missed. A run still in progress
+occupies the next slot. Each run makes a clean local copy of the installed
+main branch and checks its commit against the local origin/main history.
+It never downloads a pull request. A previous hosted pass cannot answer
+whether this repeat hangs.
+
+The runner skips a slot during the desktop backup, active cluster backups,
+the weekly failover check or another running or waiting test. It checks again during the run and stops its own worker if a
+regular job arrives. Before disconnecting, the desktop asks the worker to
+stop the tests and send any remaining failures. Interrupted tests do not
+count as hangs when the worker yields. A lost connection can prevent the
+last failures from reaching the desktop.
+The worker uses Linux idle scheduling and keeps its
+working files in memory. The fan controller must be in manual mode with a
+fresh reading and a target between 1 and 40 percent. This is the controller's
+command, not a measurement of fan speed. The check never changes the fans.
+The worker has a separate deadline before 03:00 in case the desktop goes away.
+
+Read `journalctl --user -u nightly-full-check.service` for starts and skips.
+Private logs in `~/.local/state/nightly-full-check/` are kept for about two
+weeks. Python workers include the suite directory in the test name. The board
+uses the full recorded name for each entry. Later occurrences add comments.
+A stalled module or class setup uses the same name as a failure in that
+setup. Between test files, the board names the previous module and its
+cleanup step. No individual test is running at that point. A stalled tool
+installation names the tool.
+If no test name reached the log, the entry identifies the suite or the Linux
+check. Python, Node and Bun workers record individual tests as they run. At
+the deadline the worker stops the group and reads those records, including
+failures that never reached the console. A test interrupted before it reports
+another step shows the callback it entered last.
+No agent starts. If the board is unavailable, the service fails and the log
+remains available for replay with `plane-item nightly AGENT --log FILE --revision COMMIT`.
+
+| How the overnight run ends | What reaches the board |
+| --- | --- |
+| All checks pass | Nothing. |
+| A test fails | Its name and last recorded step. A repeat adds a comment. |
+| The deadline expires | Unfinished tests or setup and cleanup steps, plus earlier failures. |
+| A worker exits abnormally | Its unfinished test and runner exit status, or the job name if no test started. This includes Python tests held until after the pool, both Node runs, Bun, the terminal and the final shell check. |
+| A started command disappears without an exit record | The entry says “not finished” and names the last active test or the command. Each isolated Node file runs in its own process. |
+| The worker yields to ordinary work, maintenance or a fan check | Failures already recorded, including crashed workers. Interrupted tests stay off the board. |
+| Someone stops it by hand | Disabling the timer stops future starts. Cancelling the client alone reports available failures or a generic check failure. Stopping the service itself can prevent reporting. |
+| The connection drops | Unavailability before launch skips the slot. A lost worker after launch reports the names received or a generic check failure. Records still in transit can be lost. |
+
+The first scheduled attempt records the date fourteen days later in `until`.
+On that date the timer disables itself unless a person has confirmed an
+intermittent failure caught before it delayed a change. Record the evidence
+on its board item and write `early catch: AGENT-N` with the actual item number
+to `confirmed` in the same directory. A failure alone never extends the schedule.
+
+Stop future attempts with `systemctl --user disable --now nightly-full-check.timer`.

@@ -335,10 +335,6 @@ class Open(Base):
         dup = next(row for row in rows if row["outcome"] == "dup-refused")
         self.assertEqual({k: dup[k] for k in ("workflow", "run", "stage", "item", "gate", "rule")},
                          {"workflow": "decision-open", "run": "run-g", "stage": "decision-open", "item": None, "gate": "run-g:approve-plan", "rule": "item"})
-        recommended = next(row for row in rows if row["outcome"] == "gate-recommended")
-        self.assertEqual({k: recommended[k] for k in ("workflow", "run", "stage", "gate", "text", "by", "source")},
-                         {"workflow": "gate-park", "run": "run-g", "stage": "gate-park", "gate": "run-g:approve-plan",
-                          "text": "merge", "by": "reply-thread", "source": "decision-refused"})
         self.assertTrue(all(row["utc"] and row["workflow"] and row["stage"] for row in rows))
 
     def test_a_card_whose_link_is_an_open_gate_link_is_refused_and_open_items_gets_the_links(self):
@@ -437,9 +433,17 @@ class Open(Base):
         self.assertEqual(len(self.t3_calls()), 1, "a refused card never reaches t3")
 
     def test_a_reply_thread_that_is_not_a_thread_id_is_refused_because_the_answer_would_be_lost(self):
-        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId="bad id")))
-        self.assertEqual((r.returncode, self.t3_calls()), (64, []))
-        self.assertIn("the answer would be lost", r.stderr)
+        for bad in ("bad id", "%", "thread:delegated-task:command%3", "x" * 201):
+            with self.subTest(bad=bad[:40]):
+                r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId=bad)))
+                self.assertEqual((r.returncode, self.t3_calls()), (64, []))
+                self.assertIn("the answer would be lost", r.stderr)
+
+    def test_the_chat_of_a_delegated_task_can_get_the_answer(self):
+        chat = "thread:delegated-task:command%3Amcp%3Aab-12%3Adelegate-task%3Acd-34"
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId=chat)), env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7])["replyThreadId"], chat)
 
     def test_the_log_line_has_the_key_and_status_but_no_card_text(self):
         self.open(env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))
@@ -594,6 +598,60 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(sent["recommendation"], self.PLAN["recommendation"])
         self.assertEqual(sent["missing"], "Drops the off switch.")
 
+    def test_failed_clean_start_then_retry_of_original_gap(self):
+        card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
+        self.assertEqual(self.open(card, real=True).returncode, 64)
+        self.env["FAKE_START_EXIT"] = "1"
+        repaired = {**card, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-ok"}]}
+        self.assertNotEqual(self.open(repaired, real=True).returncode, 0)
+        self.assertEqual(self.checks()[-1]["outcome"], "clean")
+        self.calls.unlink()
+        del self.env["FAKE_START_EXIT"]
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        retry = self.open(card, args=["--send-with-missing"], real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+
+    def test_a_failed_card_start_does_not_resolve_the_gap(self):
+        card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
+        self.assertEqual(self.open(card, real=True).returncode, 64)
+        self.env["FAKE_START_EXIT"] = "1"
+        failed = self.open(card, args=["--send-with-missing"], real=True)
+        self.assertNotEqual(failed.returncode, 0, failed.stderr)
+        self.assertEqual(self.checks()[-1]["outcome"], "sent_with_missing")
+        self.calls.unlink()
+        del self.env["FAKE_START_EXIT"]
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        retry = self.open(card, args=["--send-with-missing"], real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+
+    def test_previously_refused_card_warns_if_the_reader_fails_on_retry(self):
+        card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
+        refused = self.open(card, real=True)
+        self.assertEqual((refused.returncode, self.t3_calls()), (64, []), refused.stderr)
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        retry = self.open(card, args=["--send-with-missing"], real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+        self.assertEqual(self.sent()["recommendation"], self.PLAN["recommendation"])
+        self.assertEqual(self.last()["words_check"], "reader_error")
+
+    def test_warning_follows_the_card_key_when_pages_change_or_are_shared(self):
+        links = [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]
+        card = {**self.PLAN, "links": links}
+        refused = self.open(card, real=True)
+        self.assertEqual(refused.returncode, 64, refused.stderr)
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        other = self.open(card, key="other-question", real=True)
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        links.append({"label": "Mockup", "url": f"{self.api_base}/view/mockup"})
+        retry = self.open(card, real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+
     def test_multi_shartifact_card_checks_pages_together_and_supports_send_with_missing(self):
         ok_card = {**self.PLAN, "links": [
             {"label": "Plan", "url": f"{self.api_base}/view/plan-ok"},
@@ -704,10 +762,10 @@ class WordsCheckOnTheCard(Base):
         r = self.open(card)
         self.assertEqual((r.returncode, self.t3_calls(), self.checks()), (3, [], []), r.stderr)
 
-    def request(self, design="design: skipped A revert undoes it.", cards=(), ask=True, send_with_missing=False, **fields):
+    def request(self, design="design: skipped A revert undoes it.", cards=(), ask=True, send_with_missing=False, filename="intent.json", **fields):
         """Run `change intent --ask` (or without --ask) on a request in its own folder, while `cards` are open."""
         self.fake_t3(DISPATCH)
-        path = self.tmp / "request" / "intent.json"
+        path = self.tmp / "request" / filename
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps({
             "repo": "octo/shop", "source": "message-1",
@@ -764,9 +822,10 @@ class WordsCheckOnTheCard(Base):
         # Loss refuses on first run, opens no card, prints finding, keeps owner words out of actions.jsonl.
         self.calls.unlink()
         loss_lines = ["1. Keep it small."]
-        r1, _, before = self.request(lines=loss_lines, examples=["You open the shop page."])
+        r1, refused_file, before = self.request(lines=loss_lines, examples=["You open the shop page."])
         self.assertEqual((r1.returncode, self.starts()), (1, []), r1.stdout)
         self.assertIn("Drops the off switch.", r1.stderr)
+        retry_ref = json.loads(refused_file.read_text())["retryRef"]
         self.assertNotIn("add an off switch", (Path(self.env["XDG_STATE_HOME"]) / "coordinator/actions.jsonl").read_text(encoding="utf-8"))
 
         # Author repairs the refused file and re-runs without --send-with-missing -> opens 1 clean card with no missing field.
@@ -779,11 +838,31 @@ class WordsCheckOnTheCard(Base):
 
         # Re-run with --send-with-missing after prior refusal opens card with one short Missing line.
         self.calls.unlink()
-        r2, _, _ = self.request(lines=loss_lines, examples=["You open the shop page."], send_with_missing=True)
+        r2, _, _ = self.request(lines=loss_lines, examples=["You open the shop page."], retryRef=retry_ref, send_with_missing=True)
         self.assertEqual(r2.returncode, 0, r2.stderr)
         sent2 = self.sent()
         self.assertEqual(sent2["recommendation"], self.ADVICE)
         self.assertEqual(sent2["missing"], "Drops the off switch.")
+
+    def test_same_item_separate_requests_keep_independent_retry_warnings(self):
+        refused, path, _ = self.request(lines=["1. Keep it small."], examples=["You open the shop page."])
+        retry_ref = json.loads(path.read_text())["retryRef"]
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        other, _, _ = self.request(filename="other.json")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        self.request(filename="intent.json", source="new-source")
+        self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        rewritten, _, _ = self.request(lines=["1. Restore the off switch."])
+        self.assertEqual(rewritten.returncode, 0, rewritten.stderr)
+        self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        retry, _, _ = self.request(lines=["1. Restore the off switch."], retryRef=retry_ref)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
 
     def test_change_intent_ask_skips_reader_for_off_t3_board_item(self):
         r, _, _ = self.request(plane="Plane: SHOP-8", lines=["1. External fix."], examples=["External fix works."])

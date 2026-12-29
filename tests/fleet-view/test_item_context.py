@@ -957,11 +957,15 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     self.assertIn(f"Saved finished text for {k}.", out1)
                 self.assertNotIn("[WRITE NEW", out1)
 
-                # Renumbering cards (swap order / ask time) MUST NOT bust cache!
+                # Renumbering cards (swap order / ask time) keeps both cards and unrelated subjects cached,
+                # while refreshing unread:AGENT-801 because its live Ending: cites card #2.
                 write_cards([dict(card_b, askedAt="2026-12-27T01:00:00Z"), card_a])
                 out_renum = run_fv()
-                self.assertIn("memo hits 4/4)", out_renum)
-                self.assertNotIn("[WRITE NEW", out_renum)
+                self.assertIn("memo hits 3/4)", out_renum)
+                self.assertIn("Saved finished text for card:run-alpha-000001.", out_renum)
+                self.assertIn("Saved finished text for card:run-beta-0000002.", out_renum)
+                self.assertIn("Saved finished text for subject:backups.", out_renum)
+                self.assertIn("Ending: decision for him — card #2 (run-alph)", out_renum)
                 write_cards([card_a, card_b])
 
                 def write_new_keys(text: str) -> set[str]:

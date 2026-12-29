@@ -65,9 +65,8 @@ class Stage1bPureTests(unittest.TestCase):
         raw["roles"]["stop"]["model"] = "liquid/d1.3-20261210"
         raw["roles"]["stop"]["max_latency_ms"] = 9100
         raw["roles"]["stop"]["t_high"] = 0.72
-        raw["roles"]["stop"]["questions"]["quantitative-show-work"]["criteria"]["true"] = "Custom true"
+        raw["roles"]["stop"]["questions"]["unverified-assertion"]["criteria"]["true"] = "Custom true"
         raw["roles"]["intent"]["batch_limit"] = 12
-        raw["roles"]["claim-check"]["batch_limit"] = 2
 
         edited = parse_routing_config(raw)
         rolled = with_serial_rollback_limits(edited)
@@ -77,11 +76,10 @@ class Stage1bPureTests(unittest.TestCase):
         for role_name in SERIAL_ROLLBACK_ROLES:
             self.assertEqual(rolled.role(role_name).batch_limit, 1)
         self.assertEqual(rolled.role("intent").batch_limit, 12)
-        self.assertEqual(rolled.role("claim-check").batch_limit, 2)
         self.assertEqual(rolled.role("stop").model, "liquid/d1.3-20261210")
         self.assertEqual(rolled.role("stop").max_latency_ms, 9100)
         self.assertEqual(rolled.role("stop").t_high, 0.72)
-        self.assertEqual(rolled.role("stop").question("quantitative-show-work").criteria.true, "Custom true")
+        self.assertEqual(rolled.role("stop").question("unverified-assertion").criteria.true, "Custom true")
 
     def test_group_stop_slots_honors_batch_limit_and_duplicates(self):
         self.assertEqual(group_stop_slots(["a", "b", "c", "d"], [0, 1, 2, 3], 4), [[0, 1, 2, 3]])
@@ -250,7 +248,7 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
 
     def _run(self, *args, env=None, stdin_text=None):
         if args[0] == "stop" and "--rule" not in args:
-            args = (*args, "--rule", "unverified-assertion", "--rule", "quantitative-show-work")
+            args = (*args, "--rule", "unverified-assertion")
         return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=15, isolated=False)
 
     def _logs(self, action=None):
@@ -264,7 +262,7 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             cfg["roles"][role_name]["batch_limit"] = lim
         self.routing_file.write_text(json.dumps(cfg), encoding="utf-8")
 
-    def test_the_two_stop_questions_go_in_one_request(self):
+    def test_the_stop_question_goes_in_one_request(self):
         seed = json.loads(SEED_ROUTING.read_text(encoding="utf-8"))
 
         msg = self.root / "msg.txt"
@@ -273,14 +271,13 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
         stop_req = _Stage1bStubHandler.requests_seen[0]
-        self.assertEqual(list(stop_req["questions"]), ["unverified-assertion", "quantitative-show-work"])
+        self.assertEqual(list(stop_req["questions"]), ["unverified-assertion"])
         for qid, qbody in stop_req["questions"].items():
             self.assertEqual(qbody["criteria"], seed["roles"]["stop"]["questions"][qid]["criteria"])
         stop_rows = self._logs("stop")
-        self.assertEqual(len(stop_rows), 2)
-        self.assertEqual(len({r["invocation_id"] for r in stop_rows}), 1)
-        self.assertEqual([r["attempts"] for r in stop_rows], [1, 0])
-        self.assertEqual([r["input_tokens"] for r in stop_rows], [120, 0])
+        self.assertEqual(len(stop_rows), 1)
+        self.assertEqual([r["attempts"] for r in stop_rows], [1])
+        self.assertEqual([r["input_tokens"] for r in stop_rows], [120])
 
     def test_zero_send_paths_never_call_endpoint(self):
         msg = self.root / "m.txt"
@@ -292,25 +289,24 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual(self._run("stop", "--message-file", str(msg)).returncode, 0)
         self.assertEqual(_Stage1bStubHandler.requests_seen, [])
         rows = self._logs("stop")
-        self.assertEqual([r["outcome"] for r in rows], ["skipped-off"] * 2)
-        self.assertEqual([r["attempts"] for r in rows], [0, 0])
-        self.assertEqual([r["duration_ms"] for r in rows], [0, 0])
-        self.assertEqual(len({r["invocation_id"] for r in rows}), 1)
+        self.assertEqual([r["outcome"] for r in rows], ["skipped-off"])
+        self.assertEqual([r["attempts"] for r in rows], [0])
+        self.assertEqual([r["duration_ms"] for r in rows], [0])
 
-        # Numberless reply on delegated or workflow session -> 0 requests
+        # Pure relay -> 0 requests
         self.assertEqual(self._run("mode", "all", "default").returncode, 0)
-        for sess in ("workflow:w1", "thread:delegated-task:d1"):
-            _Stage1bStubHandler.requests_seen = []
-            r = self._run("stop", "--message-file", str(msg), "--rule", "quantitative-show-work", env={**self.env, "T3CODE_THREAD_ID": sess})
-            self.assertEqual(r.returncode, 0)
-            self.assertEqual(_Stage1bStubHandler.requests_seen, [])
-            self.assertEqual(self._logs("stop")[-1]["outcome"], "skipped-no-numbers")
+        relay = self.root / "relay.txt"
+        relay.write_text("The reviewer reports 6 passes.")
+        _Stage1bStubHandler.requests_seen = []
+        r = self._run("stop", "--message-file", str(relay))
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(_Stage1bStubHandler.requests_seen, [])
+        self.assertEqual(self._logs("stop")[-1]["outcome"], "skipped-relay")
 
-    def test_delegated_session_matching_precedence_mixed_skips_and_rule_order(self):
-        # Both checks still run on delegated sessions in 1 request.
+    def test_delegated_session_matching_precedence_and_rule_order(self):
+        # Stop check still runs on delegated sessions in 1 request.
         _Stage1bStubHandler.score_map = {
             "unverified-assertion": 0.91,
-            "quantitative-show-work": 0.1,
         }
         payload = json.dumps({"session_id": "ordinary-stdin", "last_assistant_message": "Delegated reply 23"})
         r_del = self._run("stop", env={**self.env, "T3CODE_THREAD_ID": "thread:delegated-task:abc"}, stdin_text=payload)
@@ -318,32 +314,20 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
         self.assertEqual(
             list(_Stage1bStubHandler.requests_seen[0]["questions"]),
-            ["unverified-assertion", "quantitative-show-work"],
+            ["unverified-assertion"],
         )
         del_rows = [r for r in self._logs("stop") if r["session"] == "thread:delegated-task:abc"]
-        self.assertEqual([r["rule"] for r in del_rows], ["unverified-assertion", "quantitative-show-work"])
-        self.assertEqual([r["outcome"] for r in del_rows], ["refused", "pass"])
-        self.assertEqual([r["attempts"] for r in del_rows], [1, 0])
-        self.assertEqual([r["input_tokens"] for r in del_rows], [120, 0])
+        self.assertEqual([r["rule"] for r in del_rows], ["unverified-assertion"])
+        self.assertEqual([r["outcome"] for r in del_rows], ["refused"])
+        self.assertEqual([r["attempts"] for r in del_rows], [1])
+        self.assertEqual([r["input_tokens"] for r in del_rows], [120])
 
-        # Mixed active + off keeps exact rule order in log rows.
-        self.assertEqual(self._run("mode", "quantitative-show-work", "off").returncode, 0)
-        _Stage1bStubHandler.requests_seen = []
-        r_mix = self._run("stop", env={**self.env, "T3CODE_THREAD_ID": "thread:delegated-task:mix"}, stdin_text=json.dumps({"last_assistant_message": "Mix"}))
-        self.assertEqual(r_mix.returncode, 2)
-        mix_rows = [r for r in self._logs("stop") if r["session"] == "thread:delegated-task:mix"]
-        self.assertEqual([r["outcome"] for r in mix_rows], ["refused", "skipped-off"])
-        self.assertEqual([r["attempts"] for r in mix_rows], [1, 0])
-        self.assertEqual(self._run("mode", "quantitative-show-work", "default").returncode, 0)
-
-        # Outage in Group 1 with batch_limit=2 must not emit skipped or active slots after the failing slot.
-        self._write_limits(stop=2)
+        # Outage fails open cleanly.
         _Stage1bStubHandler.requests_seen = []
         _Stage1bStubHandler.mode = "http500"
         r_abort = self._run(
             "stop",
             "--rule", "unverified-assertion",
-            "--rule", "quantitative-show-work",
             env={**self.env, "T3CODE_THREAD_ID": "thread:delegated-task:abort"},
             stdin_text=json.dumps({"last_assistant_message": "Aborted"}),
         )
@@ -351,25 +335,8 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         abort_rows = [r for r in self._logs("stop") if r["session"] == "thread:delegated-task:abort"]
         self.assertEqual([(r["rule"], r["outcome"]) for r in abort_rows], [("unverified-assertion", "error-let-through")])
 
-        # Trailing skipped slot after active group preserves exact rule order and emits zero-usage skip row.
-        self._write_limits(stop=4)
-        _Stage1bStubHandler.mode = "ok"
-        _Stage1bStubHandler.requests_seen = []
-        r_trail = self._run(
-            "stop",
-            "--rule", "unverified-assertion",
-            "--rule", "quantitative-show-work",
-            env={**self.env, "T3CODE_THREAD_ID": "thread:delegated-task:trail"},
-            stdin_text=json.dumps({"last_assistant_message": "Trailing skip"}),
-        )
-        self.assertEqual(r_trail.returncode, 2)
-        trail_rows = [r for r in self._logs("stop") if r["session"] == "thread:delegated-task:trail"]
-        self.assertEqual([(r["rule"], r["outcome"], r["attempts"]) for r in trail_rows], [
-            ("unverified-assertion", "refused", 1),
-            ("quantitative-show-work", "skipped-no-numbers", 0),
-        ])
-
         # Reply body mentioning prefixes does NOT skip in an ordinary session; CODEX_THREAD_ID overrides stdin session_id.
+        _Stage1bStubHandler.mode = "ok"
         _Stage1bStubHandler.requests_seen = []
         env_codex = {k: v for k, v in self.env.items() if k != "T3CODE_THREAD_ID"}
         env_codex["CODEX_THREAD_ID"] = "thread-ordinary-codex"
@@ -381,10 +348,11 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         ord_rows = [r for r in self._logs("stop") if r["session"] == "thread-ordinary-codex"]
         self.assertEqual(ord_rows[0]["outcome"], "refused")
 
-    def test_duplicate_rule_selections_and_reordered_answer_ids(self):
+    def test_duplicate_rule_selections_and_answer_ids(self):
         msg = self.root / "dup.txt"
         msg.write_text("Claim without source 14.")
         _Stage1bStubHandler.score_map = {"unverified-assertion": 0.91}
+        self._write_limits(stop=2)
         r = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--rule", "unverified-assertion", "--turn-key", "dup-tk")
         self.assertEqual(r.returncode, 2)
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
@@ -395,36 +363,13 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual([x["attempts"] for x in rows], [1, 0])
         self.assertEqual([x["input_tokens"] for x in rows], [120, 0])
 
-        # Reordered answer IDs match strictly by ID and match serial decisions.
-        _Stage1bStubHandler.reverse_answers = True
-        _Stage1bStubHandler.score_map = {
-            "unverified-assertion": 0.12,
-            "quantitative-show-work": 0.88,
-        }
-        r_batch = self._run("stop", "--message-file", str(msg), "--turn-key", "reord-b")
-        self.assertEqual(r_batch.returncode, 2)
-        batch_rows = [x for x in self._logs("stop")[-2:]]
-        self.assertEqual([(x["rule"], x["outcome"], x["confidence"]) for x in batch_rows], [
-            ("unverified-assertion", "pass", 0.12),
-            ("quantitative-show-work", "refused", 0.88),
-        ])
-
-        self._write_limits(stop=1)
-        r_ser = self._run("stop", "--message-file", str(msg), "--turn-key", "reord-s")
-        self.assertEqual(r_ser.returncode, 2)
-        ser_rows = [x for x in self._logs("stop")[-2:]]
-        self.assertEqual([(x["rule"], x["outcome"], x["confidence"]) for x in ser_rows], [
-            (x["rule"], x["outcome"], x["confidence"]) for x in batch_rows
-        ])
-
     def test_invalid_extra_score_and_malformed_replies_discard_whole_batch_never_split(self):
         msg = self.root / "bad-stop.txt"
         msg.write_text("Claim 7")
 
-        # 1) Wrong model identity on multi-question Stop batch (missing, mismatched, unsafe with returned_model_omitted).
+        # 1) Wrong model identity on Stop (missing, mismatched, unsafe with returned_model_omitted).
         high_scores = {
             "unverified-assertion": 0.95,
-            "quantitative-show-work": 0.1,
         }
         self._reset_stub(mode="ok", score_map=high_scores, override_model="__OMIT__")
         r_missing_model = self._run("stop", "--message-file", str(msg), "--turn-key", "bad-missing-model")
@@ -468,12 +413,10 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertNotIn("evil.example", json.dumps(row_redir))
         self.assertEqual((row_redir["attempts"], row_redir["retries"]), (1, 0))
 
-        # 3) Missing and extra answer keys via override_answers discard the whole batch (even with 0.95 on slot 0).
+        # 3) Missing and extra answer keys via override_answers discard the whole batch.
         self._reset_stub(
             mode="ok",
-            override_answers={
-                "unverified-assertion": {"type": "noul", "noul": 0.95},
-            },
+            override_answers={},
         )
         r_missing_key = self._run("stop", "--message-file", str(msg), "--turn-key", "bad-missing-key")
         self.assertEqual(r_missing_key.returncode, 0)
@@ -484,7 +427,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             mode="ok",
             override_answers={
                 "unverified-assertion": {"type": "noul", "noul": 0.95},
-                "quantitative-show-work": {"type": "noul", "noul": 0.1},
                 "private-extra": {"type": "noul", "noul": 0.2},
             },
         )
@@ -495,12 +437,11 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual(row_extra["outcome"], "error-let-through")
         self.assertNotIn("private-extra", json.dumps(row_extra))
 
-        # 4) Duplicate JSON keys and NaN/negative out-of-range scores on 2-question Stop batches discard whole batch.
+        # 4) Duplicate JSON keys and NaN/negative out-of-range scores discard whole batch.
         dup_raw = (
             '{"model":"' + DEFAULT_MODEL + '","answers":{'
             '"unverified-assertion":{"type":"noul","noul":0.95},'
-            '"unverified-assertion":{"type":"noul","noul":0.10},'
-            '"quantitative-show-work":{"type":"noul","noul":0.10}'
+            '"unverified-assertion":{"type":"noul","noul":0.10}'
             '},"usage":{"input_tokens":90,"output_tokens":4}}'
         ).encode("utf-8")
         self._reset_stub(mode="raw_body", raw_body=dup_raw)
@@ -517,8 +458,7 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
                 raw_body=json.dumps({
                     "model": DEFAULT_MODEL,
                     "answers": {
-                        "unverified-assertion": {"type": "noul", "noul": 0.95},
-                        "quantitative-show-work": {"type": "noul", "noul": bad_score},
+                        "unverified-assertion": {"type": "noul", "noul": bad_score},
                     },
                     "usage": {"input_tokens": 90, "output_tokens": 4},
                 }).encode("utf-8"),
@@ -539,12 +479,11 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         r = self._run("stop", "--message-file", str(msg), "--deadline", "5", "--turn-key", "http503-once-ok")
         self.assertEqual(r.returncode, 0)
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
-        rows = self._logs("stop")[-2:]
-        self.assertEqual([x["outcome"] for x in rows], ["pass"] * 2)
-        self.assertEqual([x["retries"] for x in rows], [1, 0])
-        self.assertEqual([x["attempts"] for x in rows], [2, 0])
-        self.assertEqual([x["input_tokens"] for x in rows], [120, 0])
-        self.assertEqual(len({x["invocation_id"] for x in rows}), 1)
+        rows = self._logs("stop")[-1:]
+        self.assertEqual([x["outcome"] for x in rows], ["pass"])
+        self.assertEqual([x["retries"] for x in rows], [1])
+        self.assertEqual([x["attempts"] for x in rows], [2])
+        self.assertEqual([x["input_tokens"] for x in rows], [120])
 
         # 2) Second consecutive transient failure (HTTP 503 twice) fails open once.
         self._reset_stub(mode="http503")
@@ -562,11 +501,11 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         r_to_once = self._run("stop", "--message-file", str(msg), "--timeout", "0.15", "--deadline", "4", "--turn-key", "timeout-once-ok")
         self.assertEqual(r_to_once.returncode, 0)
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
-        rows_to_once = self._logs("stop")[-2:]
-        self.assertEqual([x["outcome"] for x in rows_to_once], ["pass"] * 2)
-        self.assertEqual([x["retries"] for x in rows_to_once], [1, 0])
-        self.assertEqual([x["attempts"] for x in rows_to_once], [2, 0])
-        self.assertEqual([x["input_tokens"] for x in rows_to_once], [120, 0])
+        rows_to_once = self._logs("stop")[-1:]
+        self.assertEqual([x["outcome"] for x in rows_to_once], ["pass"])
+        self.assertEqual([x["retries"] for x in rows_to_once], [1])
+        self.assertEqual([x["attempts"] for x in rows_to_once], [2])
+        self.assertEqual([x["input_tokens"] for x in rows_to_once], [120])
 
         # 4) Timeout twice -> 2nd transient failure fails open once.
         self._reset_stub(mode="timeout")
@@ -615,39 +554,22 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual((row_no_key["outcome"], row_no_key["attempts"], row_no_key["retries"]), ("error-let-through", 0, 0))
         self.assertIn("missing OPENROUTER_API_KEY", row_no_key["error"])
 
-        # 7) With batch_limit=1, Group 1 refuses, Group 2 fails HTTP 500 across retry (nth >= 2) ->
-        # Group 1 outcomes and refusal state are kept; Group 2 logs ONE error-let-through on slot 1.
+        # 7) Follow-up with same turn-key remembers refusal in once mode.
         self._write_limits(stop=1)
-        self._reset_stub(
-            mode="http500_from_nth",
-            fail_on_nth=2,
-            score_map={"unverified-assertion": 0.91, "quantitative-show-work": 0.1},
-        )
+        self._reset_stub(mode="ok", score_map={"unverified-assertion": 0.91})
         r2 = self._run("stop", "--message-file", str(msg), "--turn-key", "partial-g1")
         self.assertEqual(r2.returncode, 2)
-        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 3)
-        rows2 = self._logs("stop")[-2:]
-        self.assertEqual([(x["rule"], x["outcome"], x["attempts"], x["retries"]) for x in rows2], [
-            ("unverified-assertion", "refused", 1, 0),
-            ("quantitative-show-work", "error-let-through", 2, 1),
-        ])
-        self.assertEqual(len({x["invocation_id"] for x in rows2}), 1)
-
-        # Follow-up with same turn-key remembers Group 1's refusal even though Group 2 failed earlier.
-        self._reset_stub(
-            mode="ok",
-            score_map={"unverified-assertion": 0.91, "quantitative-show-work": 0.1},
-        )
+        self.assertEqual(self._logs("stop")[-1]["outcome"], "refused")
         r3 = self._run("stop", "--message-file", str(msg), "--turn-key", "partial-g1")
         self.assertEqual(r3.returncode, 0)
-        self.assertEqual(self._logs("stop")[-2]["outcome"], "let-through")
+        self.assertEqual(self._logs("stop")[-1]["outcome"], "let-through")
 
     def test_the_checks_run_and_both_versions_read_the_file_with_or_without_the_unused_roles(self):
         """The version before `agent-check quiet` went refuses a file without that role or `triage`, and then every check stops. So the file this version ships keeps them, and so does the copy it writes of a file that has them."""
         def previous_version_reads(path):
             roles = json.loads(Path(path).read_text(encoding="utf-8"))["roles"]
             churn_ok = "churn" not in roles or {"repeat", "oscillate"} <= set(roles["churn"]["questions"])
-            return (set(roles) | {"churn"} == {"stop", "churn", "quiet", "triage", "intent", "claim-check"}
+            return (set(roles) | {"churn"} == {"stop", "churn", "quiet", "triage", "intent"}
                     and churn_ok
                     and set(roles["quiet"]["questions"]) == {"done", "wait", "handoff"}
                     and set(roles["triage"]["questions"]) == {"critical", "real", "model", "checks"})
@@ -670,27 +592,26 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             r = self._run("prepare-rollback", env=env)
             self.assertEqual((r.returncode, previous_version_reads(r.stdout.strip())), (0, expect_prev), what)
 
-    def test_serial_rollback_runs_both_checks_on_delegated_turns(self):
+    def test_serial_rollback_runs_stop_check_on_delegated_turns(self):
         result = self._run("prepare-rollback")
         self.assertEqual(result.returncode, 0, result.stderr)
         prepared = Path(result.stdout.strip())
         self.assertEqual(load_routing_config(prepared), with_serial_rollback_limits(load_routing_config(self.routing_file)))
         prepared.replace(self.routing_file)
         result = self._run(
-            "stop", "--rule", "unverified-assertion", "--rule", "quantitative-show-work",
+            "stop", "--rule", "unverified-assertion",
             env={**self.env, "T3CODE_THREAD_ID": "thread:delegated-task:serial"},
             stdin_text=json.dumps({"last_assistant_message": "Serial reply 2"}),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([list(req["questions"]) for req in _Stage1bStubHandler.requests_seen],
-                         [["unverified-assertion"], ["quantitative-show-work"]])
+                         [["unverified-assertion"]])
         self.assertEqual([(r["rule"], r["outcome"], r["attempts"]) for r in self._logs("stop")], [
             ("unverified-assertion", "pass", 1),
-            ("quantitative-show-work", "pass", 1),
         ])
 
     def test_prepare_rollback_default_custom_and_failure_safety(self):
-        # 1) Default path exact rollback command preserves local edits and changes only the 4 limits.
+        # 1) Default path exact rollback command preserves local edits and changes only the serial rollback limits.
         home = self.root / "home-default"
         cfg_dir = home / ".config/agent-harness"
         cfg_dir.mkdir(parents=True)
@@ -699,7 +620,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         edited["roles"]["stop"]["model"] = "liquid/d1.3-20261210"
         edited["roles"]["stop"]["max_latency_ms"] = 7777
         edited["roles"]["intent"]["batch_limit"] = 10
-        edited["roles"]["claim-check"]["batch_limit"] = 3
         live.write_text(json.dumps(edited, indent=2) + "\n", encoding="utf-8")
         live.chmod(0o600)
 
@@ -717,18 +637,17 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         for role_name in SERIAL_ROLLBACK_ROLES:
             self.assertEqual(rolled["roles"][role_name]["batch_limit"], 1)
         self.assertEqual(rolled["roles"]["intent"]["batch_limit"], 10)
-        self.assertEqual(rolled["roles"]["claim-check"]["batch_limit"], 3)
         self.assertEqual(rolled["roles"]["stop"]["model"], "liquid/d1.3-20261210")
         self.assertEqual(rolled["roles"]["stop"]["max_latency_ms"], 7777)
         self.assertEqual(self._logs("prepare-rollback")[-1]["outcome"], "prepared")
 
-        # Verify rolled-back default file runs stop serially (2 requests for 2 clean rules).
+        # Verify rolled-back default file runs stop cleanly (1 request for 1 rule).
         _Stage1bStubHandler.requests_seen = []
         msg = self.root / "serial.txt"
         msg.write_text("Clean 1.")
         r_ser = self._run("stop", "--message-file", str(msg), env={**env_home, "OPENROUTER_API_KEY": self.env["OPENROUTER_API_KEY"]})
         self.assertEqual(r_ser.returncode, 0, r_ser.stderr)
-        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
+        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
 
         # 2) Fresh HOME with absent ~/.config/agent-harness writes default rollback without creating live file.
         fresh_home = self.root / "home-fresh"
