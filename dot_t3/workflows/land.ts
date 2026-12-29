@@ -84,7 +84,7 @@ function clients(p: Payload) {
       if (before.head !== after.head || before.body !== after.body || before.title !== after.title) throw Error("PR changed. Restart land " + before.pr);
     }));
   };
-  const merge = async (target: Pin, combined: Combined, pins: Pin[], override: Override, personal: boolean, hold: (sending: object) => Promise<void>) => {
+  const merge = async (target: Pin, combined: Combined, pins: Pin[], override: Override, personal: boolean, hold: (sending: object, beforeSend?: () => Promise<void>) => Promise<void>) => {
     if (override && (p.repo !== override.repo || target.pr !== override.pr || target.head !== override.head)) {
       throw Error("Override does not authorize this merge target");
     }
@@ -92,8 +92,10 @@ function clients(p: Payload) {
     for (const { pr } of new Set([...pins, target])) await about(pr, comments(pr));
     if (override) overrideTarget(await evidence("card", override.card), override.card);
     if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
-    if (override) for (const item of pins) await checkLaterNo(item.pr, personal ? "personal" : "shared", override);
-    await hold({ ...combined, pr: target.pr, pins: pins.map(item => noteOf(p.repo, item)), override });
+    await hold(
+      { ...combined, pr: target.pr, pins: pins.map(item => noteOf(p.repo, item)), override },
+      override ? async () => { for (const item of pins) await checkLaterNo(item.pr, personal ? "personal" : "shared", override); } : undefined,
+    );
     let failed: Error | undefined;
     await gh("pr", "merge", String(target.pr), "--match-head-commit", target.head,
       pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : [])).catch(error => { failed = error; });
@@ -275,8 +277,9 @@ workflow("land", {
   const cleanup = (head?: string) => logged(log, "cleanup", "cleanup", () => io.cleanup(run.id, head));
   const approvedOverride = async () => p.override ? overrideTarget(await io.evidence("card", p.override), p.override) : null;
   // land takes every PR in `load` and has it until T3 says this run ended. No other run can add an answer or a mark meanwhile.
-  const hold = async (sending: object) => {
+  const hold = async (sending: object, beforeSend?: () => Promise<void>) => {
     await io.mustHave(prs, run.id);
+    if (beforeSend) await beforeSend();
     // Last, so after this row only the merge itself can fail.
     log("merge", "sending", Date.now(), sending);
   };
