@@ -1140,7 +1140,7 @@ The owner, 8 December 19:59:
         self.assertIn("8 December 09:00", text)
         self.assertIn("> The well is dry.", text)
 
-    def test_asking_twice_within_minutes_is_one_question(self):
+    def test_a_question_repeated_within_minutes_hides_nothing(self):
         self.say("09:00", "Water the beds.", "owner")
         self.say("10:00", "The well is dry.")
         self.say("19:50", "catch me up", "owner")
@@ -1174,55 +1174,17 @@ The owner, 8 December 19:59:
         self.say("19:59", "catch me up", "owner")
         self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.view("--with-chat", "--since", hours_ago(11), HOME=self.home()))
 
-    def test_consecutive_owner_messages_within_fifteen_minutes_stay_together_in_since(self):
-        add_message(self.con, "thread-main", "m-0740", "user", "2026-12-25T07:35:43.000Z", "Earlier unrelated note", "user")
-        add_message(self.con, "thread-main", "m-0750", "user", "2026-12-25T07:50:44.409Z", "Exactly fifteen minutes earlier", "user")
-        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z",
-                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=10.+TextFold%2C+which+folds+long+texts.&start=0&end=39&prefix=a&suffix=b) what it's this?", "user")
-        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
-        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z",
-                    "TextFold is a free tool from your reading list. Advice: skip it.", "agent")
-        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+    def test_two_check_ins_within_fifteen_minutes_are_two(self):
+        for at, text, who in (("08:00", "catch me up", "owner"), ("08:01", "The well is dry.", "main"), ("08:09", "catch me up", "owner"), ("08:10", "The pump is back.", "main"),
+                              ("19:00", "catch me up", "owner")):
+            self.say(at, text, who)
         self.con.commit()
-        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
-        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:50:44.409Z"))
-        text = self.view("--all-sections", "--since", "2026-12-25T08:05:49.843Z", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
-        said = text.split("# Said in this chat since then\n")[1].split("\nEnd of the material.")[0].rstrip("\n") + "\n"
-        self.assertIn("Exactly fifteen minutes earlier", said)
-        self.assertIn("what it's this?", said)
-        self.assertIn("going to bed", said)
-        self.assertIn("TextFold is a free tool from your reading list.", said)
-        self.assertNotIn("Earlier unrelated note", said)
-
-    def test_quick_followup_burst_stays_together_before_reply_and_within_fifteen_minutes(self):
-        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
-        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
-        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
-        self.con.commit()
-        no_reply = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
-        self.assertEqual(no_reply["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
-        self.assertIn("what is TextFold?", [m["text"] for m in no_reply["said"]])
-
-        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
-        add_message(self.con, "thread-main", "m-081500", "user", "2026-12-25T08:15:00.000Z", "catch me up", "user")
-        self.con.commit()
-        soon = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T08:15:10Z"), since=fs.parse_time("2026-12-25T08:05:44Z"))
-        self.assertEqual(soon["since"], fs.parse_time("2026-12-25T02:15:10Z"))
-        self.assertIn("what is TextFold?", [m["text"] for m in soon["said"]])
-
-    def test_short_assistant_progress_line_does_not_split_fifteen_minute_burst(self):
-        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
-        add_message(self.con, "thread-main", "m-080546", "assistant", "2026-12-25T08:05:46.000Z", "Checking what TextFold is.", "agent")
-        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
-        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
-        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
-        self.con.commit()
-        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
-        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
-        texts = [m["text"] for m in talk["said"]]
-        self.assertIn("what is TextFold?", texts)
-        self.assertIn("Checking what TextFold is.", texts)
-        self.assertIn("TextFold folds papers.", texts)
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-08T19:00:10Z"), since=fs.parse_time("2026-12-08T08:09:00Z"))
+        self.assertEqual(talk["since"], fs.parse_time("2026-12-08T08:09:00Z"))
+        self.assertEqual([m["text"] for m in talk["said"]], ["catch me up", "The pump is back.", "catch me up"])
+        # Asked again minutes later, the last six hours stay whole: nothing before the second question counts as told
+        soon = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-08T08:09:10Z"), since=fs.parse_time("2026-12-08T08:00:00Z"))
+        self.assertEqual([m["text"] for m in soon["said"]], ["catch me up", "The well is dry.", "catch me up"])
 
     def test_a_supplied_start_keeps_at_least_six_hours(self):
         add_message(self.con, "thread-main", "m-072650", "user", "2026-12-25T07:26:50.000Z", "catch me up", "user")

@@ -816,7 +816,6 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
         con.close()
 
 
-SAME_MOMENT = timedelta(minutes=15)
 CATCH_UP_STRETCH = timedelta(hours=6)
 QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s?]+\?([^)\s]*)\)")
 
@@ -849,10 +848,10 @@ def _message_text(payload):
 
 
 def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):
-    """Keep six hours or more, including the owner’s whole burst across the start."""
+    """What was said since `since`, and never less than the last six hours. Each check-in stands alone, however soon it follows another."""
     start = min(since or now, now - CATCH_UP_STRETCH)
     prefix = owner_message_prefix()
-    said, last_owner = [], None
+    said = []
     con = connect(db_path)
     try:
         for message_id, role, created_at, raw in con.execute(
@@ -863,19 +862,16 @@ def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):
             at = parse_time(created_at)
             if at is None or at > now:
                 continue
-            if at < start and (not last_owner or last_owner - at > SAME_MOMENT):
+            if at < start:
                 break
             payload = json_object(raw)
             owner = _is_owner(message_id, role, payload, prefix)
-            if owner:
-                last_owner = at
-                start = min(start, at)
             if owner or role == "assistant":
                 if text := _message_text(payload):
                     said.append({"at": at, "owner": owner, "text": text})
     finally:
         con.close()
-    return {"since": start, "said": [m for m in reversed(said) if m["at"] >= start]}
+    return {"since": start, "said": said[::-1]}
 
 
 def read_actions(actions_path, cutoff=None, *, until=None):
