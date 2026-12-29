@@ -62,8 +62,12 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         if (override) await laterNo(prefix, override);
         else {
           const request = markQuestion(record, id, mark);
-          const previous = await evidence("duplicate", mark.card, prefix, request.key);
-          await approved(previous?.id ?? mark.card, { key: previous?.key ?? request.key, decision: request.decision });
+          const { answer, pending, withdrawn } = await evidence("history", prefix);
+          const duplicate = !mark.cut && withdrawn[mark.card]?.key === request.key;
+          if (pending || !answer || (!duplicate && answer.id !== mark.card && answer.choice === "approve"))
+            throw Error("Await owner decision " + mark.card + ", then retry land");
+          answered(answer, duplicate ? answer.id : mark.card, duplicate ? answer.key : request.key, "approve");
+          if (answer.decision !== request.decision) throw Error("Owner decision does not match this request");
         }
       } catch (error) {
         reasons.push(id + ": " + (error as Error).message);
