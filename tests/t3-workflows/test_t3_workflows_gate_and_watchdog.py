@@ -81,34 +81,39 @@ runScenario(async () => {
     def test_inactive_history_does_not_cost_a_full_table_read(self):
         run_harness("watchdog-pages", WATCHDOG_SETUP + r"""
 const {ORPHAN_SUBAGENTS_SQL, LEADS_SQL, dueLeads} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-const file = t3MadeDb();
-const sql = (text) => execFileSync('sqlite3', ['-bail', file], {input:text, encoding:'utf8'});
+const file = path.join(tmpRoot, 'reminder-history.sqlite');
+const sql = (text) => execFileSync('sqlite3', ['-readonly', '-bail', file], {input:text, encoding:'utf8'});
 const helpers = 'orchestration_v2_projection_subagents', threads = 'orchestration_v2_projection_threads';
-const ended = iso(2 * HOUR);
-sql(`
-INSERT INTO ${helpers}(subagent_id,thread_id,parent_node_id,provider,origin,status,updated_at,payload_json)
-VALUES ('orphan','absent','p','provider','app_owned','running','${ended}','{}');
-INSERT INTO ${threads}(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
-VALUES ('due','p','lead','provider','default','default','${ended}','${ended}','{}'),
-       ('assigned','p','assigned','provider','default','default','${ended}','${ended}','{}');
-INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,role,streaming,created_at,updated_at,payload_json)
-VALUES ('brief','due','user',0,'${ended}','${ended}',json_object('text','Seat: Lead'));
-INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
-SELECT 'run-'||thread_id,thread_id,1,'provider','completed','${ended}','${ended}','{}' FROM ${threads} WHERE thread_id IN ('due','assigned');`);
+const active = {
+  threads: [{id:'due'}, {id:'assigned'}],
+  runs: ['due','assigned'].map(thread => ({id:'run-'+thread, thread, done:true, status:'completed'})),
+  messages: [{id:'brief',thread:'due',role:'user',text:'Seat: Lead',at:Date.now()-2*HOUR}],
+  subagents: [{id:'orphan',thread:'absent',status:'running',ago:120}],
+};
+makeT3Db(file, active);
 const queries = [ORPHAN_SUBAGENTS_SQL(30), LEADS_SQL(iso(0), iso(60000), new Set(['assigned']))];
 const reminders = () => {
   const [helpers, leads] = queries.map(q => JSON.parse(sql('.mode json\n' + q) || '[]'));
   return [helpers.filter(h => h.child_open).map(h => h.subagent_id),
-    dueLeads(leads, {}, Date.now()).remind.map(r => r.threadId).sort()];
+    dueLeads(leads, {}, Date.now()+HOUR).remind.map(r => r.threadId).sort()];
 };
 const expected = [['orphan'], ['assigned','due']];
 same(reminders(), expected, 'active reminders');
-sql(`
-WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<80)
-INSERT INTO ${helpers}(subagent_id,thread_id,parent_node_id,provider,origin,status,updated_at,payload_json)
-SELECT 'done-'||n,'old-'||n,'p','provider','app_owned','completed','then',json_object('output',hex(zeroblob(2500))) FROM ids;
-INSERT INTO ${threads}(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
-SELECT subagent_id,'p','old','provider','default','default','then','then',json_object('settledAt','then','output',hex(zeroblob(2500))) FROM ${helpers} WHERE subagent_id LIKE 'done-%';`);
+const history = Array.from({length:80}, (_,i) => 'done-'+i);
+const wide = 'x'.repeat(5000);
+makeT3Db(file, {
+  ...active,
+  threads: active.threads.concat(history.map(id => ({id, payload:{settledAt:iso(0), output:wide}}))),
+  subagents: active.subagents.concat(history.map(id => ({id, thread:id, status:'completed', origin:wide}))),
+});
+// Give the harness database the indexes T3 uses, including the columns absent from its minimal schema.
+const indexes = execFileSync('sqlite3', ['-readonly', t3MadeDb(),
+  "SELECT sql || ';' FROM sqlite_schema WHERE name IN ('orchestration_v2_projection_subagents_settled_idx','orchestration_v2_projection_threads_project_settled_idx','orchestration_v2_projection_threads_active_shell_idx')"], {encoding:'utf8'});
+execFileSync('sqlite3', ['-bail', file], {input:`
+ALTER TABLE ${helpers} ADD COLUMN completion_delivery_state TEXT;
+ALTER TABLE ${helpers} ADD COLUMN run_id TEXT;
+ALTER TABLE ${threads} ADD COLUMN project_id TEXT;
+${indexes}`});
 const misses = query => {
   const result = sql('.stats on\n' + query);
   const match = /Page cache misses:\s+(\d+)/.exec(result);
@@ -117,7 +122,7 @@ const misses = query => {
 };
 same(reminders(), expected, 'same reminders among inactive records');
 for (const [i,table] of [helpers, threads].entries()) {
-  const scan = misses('SELECT sum(length(payload_json)) FROM ' + table + ' NOT INDEXED;');
+  const scan = misses('SELECT sum(length(updated_at)) FROM ' + table + ' NOT INDEXED;');
   const actual = misses(queries[i]);
   if (actual >= scan) fail(table + ' read ' + actual + ' pages vs ' + scan + ' for the whole table');
 }
