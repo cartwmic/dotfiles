@@ -33,6 +33,101 @@ same([asks.length, sends().length - before], [0, 0], 'no cards and no Coordinato
 same(wdRows().filter(r => r.action === 'watchdog-delivery').length, 0, 'no attempted delivery');
 """ + WATCHDOG_END)
 
+    def test_late_errors_split_lines_and_rotated_traces(self):
+        run_harness("watchdog-stream", WATCHDOG_SETUP + r"""
+reset();
+const wide = '🦊'.repeat(20000);
+writeJsonl(acLog, [{utc: iso(1000), action: wide, outcome: 'error'}, {utc: iso(3 * HOUR), outcome: 'error'}]);
+fs.appendFileSync(acLog, JSON.stringify({utc: iso(2000), outcome: 'error-let-through'}).replace('error', '\\u0065rror'));
+const defect = span(defectFailure, 1000, {attributes: {wide}}).replace('Failure', '\\u0046ailure');
+fs.writeFileSync(tracePath, span(okExit, 1000) + defect.slice(0, -4));
+await runAsync(WD, {});
+same([scans().at(-1).agentCheckErrors, scans().at(-1).traceErrors], [2, 0], 'late error, incomplete trace');
+fs.appendFileSync(tracePath, defect.slice(-4));
+fs.renameSync(tracePath, tracePath + '.1');
+fs.writeFileSync(tracePath, span(okExit, 1000));
+await runAsync(WD, {});
+same(scans().at(-1).traceErrors, 1, 'completed rotated defect');
+await runAsync(WD, {});
+same(scans().at(-1).traceErrors, 0, 'one notice');
+""" + WATCHDOG_END)
+
+    def test_failed_log_stream_keeps_failure_for_retry(self):
+        run_harness("watchdog-read-retry", r"""
+runScenario(async () => {
+  const {scanWorkflowFailures} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+  const alerted = {rows:{}, failures:{}};
+  const utc = new Date().toISOString();
+  async function* notices(interrupted) {
+    yield {workflow:'change',stage:'ask-owner',outcome:'notify-failed',run:'missing',utc};
+    if (interrupted) throw Error('late read error');
+  }
+  const reports = [];
+  for (const interrupted of [true, false, false]) {
+    const found = {workflowFailures:0, notifyFailures:0, stuck:[], details:[]};
+    try {
+      await scanWorkflowFailures(notices(interrupted), 0, alerted, found);
+      if (interrupted) fail('lost read error');
+    } catch (err) {
+      if (!interrupted || err.message !== 'late read error') throw err;
+    }
+    reports.push([found.workflowFailures, found.notifyFailures, found.stuck.length, found.details.length]);
+  }
+  same(reports, [[0,0,0,0], [1,1,1,1], [0,0,0,0]], 'only the first complete scan reports the lost notice');
+  console.log(JSON.stringify({ok:true}));
+});
+""")
+
+    def test_inactive_history_does_not_cost_a_full_table_read(self):
+        run_harness("watchdog-pages", WATCHDOG_SETUP + r"""
+const {ORPHAN_SUBAGENTS_SQL, LEADS_SQL, dueLeads} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const file = path.join(tmpRoot, 'reminder-history.sqlite');
+const sql = (text) => execFileSync('sqlite3', ['-readonly', '-bail', file], {input:text, encoding:'utf8'});
+const helpers = 'orchestration_v2_projection_subagents', threads = 'orchestration_v2_projection_threads';
+const active = {
+  threads: [{id:'due'}, {id:'assigned'}],
+  runs: ['due','assigned'].map(thread => ({id:'run-'+thread, thread, done:true, status:'completed'})),
+  messages: [{id:'brief',thread:'due',role:'user',text:'Seat: Lead',at:Date.now()-2*HOUR}],
+  subagents: [{id:'orphan',thread:'absent',status:'running',ago:120}],
+};
+makeT3Db(file, active);
+const queries = [ORPHAN_SUBAGENTS_SQL(30), LEADS_SQL(iso(0), iso(60000), new Set(['assigned']))];
+const reminders = () => {
+  const [helpers, leads] = queries.map(q => JSON.parse(sql('.mode json\n' + q) || '[]'));
+  return [helpers.filter(h => h.child_open).map(h => h.subagent_id),
+    dueLeads(leads, {}, Date.now()+HOUR).remind.map(r => r.threadId).sort()];
+};
+const expected = [['orphan'], ['assigned','due']];
+same(reminders(), expected, 'active reminders');
+const history = Array.from({length:80}, (_,i) => 'done-'+i);
+const wide = 'x'.repeat(5000);
+makeT3Db(file, {
+  ...active,
+  threads: active.threads.concat(history.map(id => ({id, payload:{settledAt:iso(0), output:wide}}))),
+  subagents: active.subagents.concat(history.map(id => ({id, thread:id, status:'completed', origin:wide}))),
+});
+// Give the harness database the indexes T3 uses, including the columns absent from its minimal schema.
+const indexes = execFileSync('sqlite3', ['-readonly', t3MadeDb(),
+  "SELECT sql || ';' FROM sqlite_schema WHERE name IN ('orchestration_v2_projection_subagents_settled_idx','orchestration_v2_projection_threads_project_settled_idx','orchestration_v2_projection_threads_active_shell_idx')"], {encoding:'utf8'});
+execFileSync('sqlite3', ['-bail', file], {input:`
+ALTER TABLE ${helpers} ADD COLUMN completion_delivery_state TEXT;
+ALTER TABLE ${helpers} ADD COLUMN run_id TEXT;
+ALTER TABLE ${threads} ADD COLUMN project_id TEXT;
+${indexes}`});
+const misses = query => {
+  const result = sql('.stats on\n' + query);
+  const match = /Page cache misses:\s+(\d+)/.exec(result);
+  if (!match) fail(result);
+  return Number(match[1]);
+};
+same(reminders(), expected, 'same reminders among inactive records');
+for (const [i,table] of [helpers, threads].entries()) {
+  const scan = misses('SELECT sum(length(updated_at)) FROM ' + table + ' NOT INDEXED;');
+  const actual = misses(queries[i]);
+  if (actual >= scan) fail(table + ' read ' + actual + ' pages vs ' + scan + ' for the whole table');
+}
+""" + WATCHDOG_END)
+
     def test_raise_faults_reports_only_new_or_rearmed_keys(self):
         run_harness("watchdog-raise-faults", r"""
 const {raiseFaults} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
