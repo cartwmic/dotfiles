@@ -74,13 +74,13 @@ Before building a component, check for existing libraries, packages and projects
 When uncertainty could determine the architecture, resolve it with the smallest experiment through the real interface before building dependent machinery. Use existing evidence when sufficient; avoid speculative scaffolding.
 
 ## 12. Verified from the outside
-Prove a change by driving the same path a user or caller drives, to a completed outcome: black-box journeys for apps (actually opening and using them), contract-level tests for components. Where that path calls an external system, use a dummy or scripted backend unless the test is about that system. Fail closed if the outer path cannot finish. The proof has two lanes. **The base** is wide and instant: logic that does no I/O gets a pure test that runs in-process with no mocks, and new pure logic must have one. **There is no mocked middle:** mocks, patches and hand-written stand-ins of I/O ports are not proof, because they pass while the real thing is broken. **The top** is thin, parallel and capped: wiring and effects are proven by real-caller journeys that run the real entry point end to end. A scripted outside backend stays allowed.
+Use the app as a user would or test the component through its contract. Show the action and its result. A screenshot can show the saved value, a recording the interaction, or command output the resulting state. If the evidence would look the same after failure, proof is missing. If the path cannot finish, fail closed. The proof has two lanes. **The base** is wide and instant: logic that does no I/O gets a pure test that runs in-process with no mocks, and new pure logic must have one. **There is no mocked middle:** mocks, patches and hand-written stand-ins of I/O ports are not proof, because they pass while the real thing is broken. **The top** is thin, parallel and capped: wiring and effects are proven by real-caller journeys that run the real entry point end to end. A scripted external service is fine unless it is what you are testing.
 
 Every test you keep must pass two imagined edits. Break the behaviour it covers (a wrong value, a skipped or doubled effect) and the test fails. Change only the internals and keep every observable result, and the test still passes. A test that survives the first edit proves nothing; one that fails the second is pinned to the implementation.
 
 The code and its tests are the requirements. Maintain no `REQUIREMENTS.md` beside them, in any repository.
 
-A claim of done or passing that comes from an earlier session, another agent or a summary is not proof. Re-prove it on the real path before anything relies on it.
+Recheck inherited claims on the real path before relying on them.
 
 Nothing may stop work unless it can happen in normal use and the owner would lose something they notice; one named lead decides. A blocking review finding must identify the violated obligation, supporting evidence and concrete consequence. Reviewers should also identify machinery that can be removed while preserving required behavior. Preferences remain suggestions. Revalidate affected work and preserve applicable evidence.
 
@@ -121,6 +121,6 @@ The Gate lines in §2, §3 and §7 and items 1 and 2 below apply to new componen
 2. Scaffold: new components start with the core/adapter split, the clean-architecture layers, a contract file, an empty conformance suite and the boundary checks configured.
 3. Design review: designs are reviewed against this document before code is written (§1, §3, §4, §8, §9, §10, §11, §12, §13, §14, §16).
 
-**Shift left on enforcement.** Start at the top of the inverted pyramid. Design out the mistake and make the right path the easiest. Move down only when you can show why the higher layer falls short. When a fault surfaces late, move its fix up the pyramid instead of adding another check at the end. See `correcting-repeated-mistakes`.
+**Shift left on enforcement.** Design out the mistake. Make the right path easiest. Move down the inverted pyramid only for a demonstrated gap. After runtime checks and before prose, a decision model can flag missing evidence (§12). A flag proves nothing and cannot block on its own. Move late fixes up the pyramid. See `correcting-repeated-mistakes`.
 
 **Two-Halves Rule.** Where a check is needed, pair a hard gate (Tier 2 or 3 in the canonical instructions' pyramid) that refuses the wrong path with a paved road (Tier 1) that takes fewer steps or lines than improvising. Every refusal must print the exact command, helper or pattern to use instead. Only a pure ban, such as force-pushing `main`, has no alternative. In that case, say exactly what to stop doing.

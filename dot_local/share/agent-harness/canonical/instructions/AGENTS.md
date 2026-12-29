@@ -41,7 +41,8 @@ Shift left when enforcing a rule or preventing a repeat mistake. Start at the to
 
 1. Codebase: API design, architecture, refactoring.
 2. Static analysis: lints, types, compilers, tests, CI.
-3. Verification: runtime, formal.
+3. Verification: runtime and formal checks. Show the real action and result (§12).
+   **Next tier, decision-model flags.** A model may flag missing proof for review. A flag alone cannot stop work.
 4. Prose: rules, skills, AGENTS.md.
 5. Human review.
 
