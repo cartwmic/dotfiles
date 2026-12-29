@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
+import uuid
 
 MODES = ("t3", "standalone")
 ACCEPTED_CARD = "4c28954e"
@@ -283,56 +285,116 @@ def _parse_gap_node(node, env):
     return Gap(reason=kwargs["reason"], item=kwargs.get("item"), card=kwargs.get("card")), None
 
 
+def _eval_string_tuple(node, env):
+    if isinstance(node, ast.Name) and node.id in env and isinstance(env[node.id], tuple):
+        return env[node.id]
+    if isinstance(node, (ast.Tuple, ast.List)):
+        items = []
+        for elt in node.elts:
+            val = _eval_string_node(elt, env)
+            if val is None:
+                return None
+            items.append(val)
+        return tuple(items)
+    return None
+
+
+def _references_name(node, target_name):
+    return any(isinstance(sub, ast.Name) and sub.id == target_name for sub in ast.walk(node))
+
+
 def _parse_lacks_from_source(source_text):
-    """Parse LACKS from parity_table.py using AST only (never executes candidate code)."""
+    """Parse LACKS (plus TOOLS keys and CHECK_MODES when present) using AST only (never executes candidate code)."""
     try:
         tree = ast.parse(source_text, filename="parity_table.py")
     except SyntaxError as exc:
-        return None, [dict(kind="gap-policy", harness="*", item="parity_table.py", detail=f"syntax error in parity_table.py: {exc}")]
-    str_env = {}
+        return None, None, None, [dict(kind="gap-policy", harness="*", item="parity_table.py", detail=f"syntax error in parity_table.py: {exc}")]
+    env = {}
     lacks_node = None
-    for stmt in tree.body:
-        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
-            continue
-        name = stmt.targets[0].id
-        if name == "LACKS":
-            lacks_node = stmt.value
-        else:
-            val = _eval_string_node(stmt.value, str_env)
-            if val is not None:
-                str_env[name] = val
-    if not isinstance(lacks_node, ast.Dict):
-        return None, [dict(kind="gap-policy", harness="*", item="LACKS", detail="parity_table.py does not define a literal LACKS dict")]
-    candidate_lacks = {}
+    tools_node = None
+    check_modes_node = None
     problems = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            name = stmt.targets[0].id
+            if name == "LACKS":
+                if lacks_node is not None:
+                    problems.append(dict(kind="gap-policy", harness="*", item="LACKS", detail="LACKS must be assigned once as a literal dict"))
+                lacks_node = stmt.value
+                continue
+            if name == "TOOLS":
+                tools_node = stmt.value
+                continue
+            if name == "CHECK_MODES":
+                check_modes_node = stmt.value
+                continue
+            val = _eval_string_node(stmt.value, env)
+            if val is None:
+                val = _eval_string_tuple(stmt.value, env)
+            if val is not None:
+                env[name] = val
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        elif _references_name(stmt, "LACKS"):
+            problems.append(dict(kind="gap-policy", harness="*", item="LACKS", detail="LACKS must not be mutated or dynamically modified after its literal definition"))
+    if not isinstance(lacks_node, ast.Dict):
+        return None, None, None, problems + [dict(kind="gap-policy", harness="*", item="LACKS", detail="parity_table.py does not define a literal LACKS dict")]
+    candidate_lacks = {}
     for h_key, h_val in zip(lacks_node.keys, lacks_node.values):
-        harness = _eval_string_node(h_key, str_env)
+        harness = _eval_string_node(h_key, env)
         if harness is None or not isinstance(h_val, ast.Dict):
             problems.append(dict(kind="gap-policy", harness="*", item="LACKS", detail="each LACKS harness entry must be a literal string key mapped to a dict"))
             continue
         entries = {}
         for g_key, g_val in zip(h_val.keys, h_val.values):
-            key = _eval_string_node(g_key, str_env)
+            key = _eval_string_node(g_key, env)
             if key is None:
                 problems.append(dict(kind="gap-policy", harness=harness, item="*", detail="gap key in LACKS must be a string literal"))
                 continue
-            gap, err = _parse_gap_node(g_val, str_env)
+            gap, err = _parse_gap_node(g_val, env)
             if err:
                 problems.append(dict(kind="gap-policy", harness=harness, item=key, detail=err))
                 continue
             entries[key] = gap
         candidate_lacks[harness] = entries
-    return candidate_lacks, problems
+
+    candidate_tools = None
+    if isinstance(tools_node, ast.Dict):
+        parsed_tools = {}
+        for k in tools_node.keys:
+            name = _eval_string_node(k, env)
+            if name is not None:
+                parsed_tools[name] = {}
+        if parsed_tools:
+            candidate_tools = parsed_tools
+
+    candidate_check_modes = None
+    if isinstance(check_modes_node, ast.Dict):
+        parsed_modes = {}
+        for k, v in zip(check_modes_node.keys, check_modes_node.values):
+            check_name = _eval_string_node(k, env)
+            modes = _eval_string_tuple(v, env)
+            if check_name is not None and modes is not None:
+                parsed_modes[check_name] = modes
+        if parsed_modes:
+            candidate_check_modes = parsed_modes
+
+    return candidate_lacks, candidate_tools, candidate_check_modes, problems
 
 
 def check_table_source_board_items(source_text, *, plane_bin=None, timeout_s=90):
     """Parse a parity_table.py source string without executing it and verify gap board items in Plane."""
-    candidate_lacks, parse_problems = _parse_lacks_from_source(source_text)
+    candidate_lacks, candidate_tools, candidate_check_modes, parse_problems = _parse_lacks_from_source(source_text)
     if candidate_lacks is None:
         return {}, parse_problems
     keys = board_items(candidate_lacks)
     item_states = check_board_items(keys, plane_bin=plane_bin, timeout_s=timeout_s) if keys else {}
-    problems = parse_problems + validate_gaps(candidate_lacks, item_states=item_states)
+    problems = parse_problems + validate_gaps(
+        candidate_lacks,
+        item_states=item_states,
+        tools=candidate_tools if candidate_tools is not None else TOOLS,
+        check_modes=candidate_check_modes if candidate_check_modes is not None else CHECK_MODES,
+    )
     return item_states, problems
 
 
@@ -349,7 +411,7 @@ def _read_git_table(git_dir, ref):
     return shown.stdout, None
 
 
-def _log_gate_row(ref, outcome, item_states, problems):
+def _log_gate_row(ref, outcome, item_states, problems, duration_ms):
     log_env = os.environ.get("PARITY_BOARD_GATE_LOG")
     if log_env:
         log_path = Path(log_env)
@@ -358,8 +420,10 @@ def _log_gate_row(ref, outcome, item_states, problems):
         log_path = state_home / "agent-harness/parity-board-gate.jsonl"
     row = {
         "ts": datetime.now(timezone.utc).isoformat(),
+        "id": uuid.uuid4().hex,
         "ref": ref,
         "outcome": outcome,
+        "duration_ms": duration_ms,
         "board_items": item_states,
         "problems": [{"kind": p["kind"], "harness": p["harness"], "item": p["item"], "detail": p["detail"]} for p in problems],
     }
@@ -377,18 +441,19 @@ def main(argv=None):
     parser.add_argument("--git-dir", type=Path, required=True)
     parser.add_argument("--ref", required=True)
     args = parser.parse_args(argv)
+    started = time.monotonic()
 
     source_text, err = _read_git_table(args.git_dir, args.ref)
     if err:
         problem = dict(kind="git-read", harness="*", item=PARITY_TABLE_REPO_PATH, detail=err)
-        _log_gate_row(args.ref, "refused", {}, [problem])
+        _log_gate_row(args.ref, "refused", {}, [problem], int((time.monotonic() - started) * 1000))
         print(f"parity_table.py: {err}", file=sys.stderr)
         return 1
     if source_text is None:
         return 0
 
     item_states, problems = check_table_source_board_items(source_text)
-    _log_gate_row(args.ref, "refused" if problems else "ok", item_states, problems)
+    _log_gate_row(args.ref, "refused" if problems else "ok", item_states, problems, int((time.monotonic() - started) * 1000))
     for problem in problems:
         print(f"parity_table.py: {problem['harness']}/{problem['item']} ({problem['kind']}): {problem['detail']}", file=sys.stderr)
     return 1 if problems else 0

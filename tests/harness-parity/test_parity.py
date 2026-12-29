@@ -231,6 +231,32 @@ else:
             missing_bin = hp.check_board_items({"AGENT-1"}, plane_bin=str(Path(tmp) / "no-such-bin"))
             self.assertEqual(missing_bin, {"AGENT-1": "not known"})
 
+    def test_ast_parser_matches_real_parity_table_and_handles_new_checks_and_mutations(self):
+        real_source = (REPO / pt.PARITY_TABLE_REPO_PATH).read_text(encoding="utf-8")
+        lacks, tools, check_modes, problems = pt._parse_lacks_from_source(real_source)
+        self.assertEqual(problems, [])
+        self.assertEqual(lacks, pt.LACKS)
+        self.assertEqual(set(tools), set(pt.TOOLS))
+        self.assertEqual(check_modes, pt.CHECK_MODES)
+
+        # A PR adding a new harness and a new check@mode with an open board item must pass.
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = write_program(Path(tmp) / "plane-item", '#!/usr/bin/env python3\nimport json; print(json.dumps({"group": "started"}))\n')
+            new_table = (
+                'MODES = ("t3", "standalone")\n'
+                'TOOLS = {"claude": {}, "newharness": {}}\n'
+                'CHECK_MODES = {"brand-new-check": MODES}\n'
+                'LACKS = {"newharness": {"brand-new-check@t3": Gap(reason="open", item="AGENT-999")}}\n'
+            )
+            states, probs = pt.check_table_source_board_items(new_table, plane_bin=str(stub))
+            self.assertEqual(states, {"AGENT-999": "open"})
+            self.assertEqual(probs, [])
+
+            # Mutating LACKS after its literal definition must fail closed.
+            mutated = new_table + 'for h in ("claude",):\n    LACKS[h] = {"brand-new-check@t3": Gap(reason="loop", item="AGENT-999")}\n'
+            _, mut_probs = pt.check_table_source_board_items(mutated, plane_bin=str(stub))
+            self.assertTrue(any(p["kind"] == "gap-policy" and "mutated" in p["detail"] for p in mut_probs), mut_probs)
+
     def test_a_hook_that_no_list_names_is_reported(self):
         def names(harness, event, matcher, command):
             return {name for name, _ in hp.unnamed(harness, event, {"matcher": matcher, "hooks": [{"command": command}]})}
