@@ -92,13 +92,12 @@ class RoleCost(unittest.TestCase):
         env = {"PATH": str(self.bin), "HOME": str(self.userdata.parent), "T3CODE_HOME": str(self.userdata.parent)}
         return subprocess.run([sys.executable, str(COMMAND), *(args or ("--since", DAY, "--until", DAY))], env=env, capture_output=True, text=True, timeout=30)
 
-    def tasks(self, *rows):
+    def tasks(self, *rows, since=DAY, until=DAY):
         program = self.bin / "task-cost"
         lines = ["\t".join((turn, job)) for turn, job in rows]
         program.write_text(f"""#!{sys.executable}
 import sys
-_, since, start, until, end, mode = sys.argv
-assert (since, until, mode) == ("--since", "--until", "--turns")
+assert sys.argv[1:] == ["--since", {since!r}, "--until", {until!r}, "--turns"], sys.argv
 for line in {lines!r}:
     print(line)
 """)
@@ -106,7 +105,7 @@ for line in {lines!r}:
 
     def test_allowance_snapshot_uses_individual_turns(self):
         first, second = "2026-12-26", "2026-12-27"
-        self.tasks(("u2", "JOB-12"), ("u3", "JOB-12"), ("u4", "JOB-13"))
+        self.tasks(("u2", "JOB-12"), ("u3", "JOB-12"), ("u4", "JOB-13"), since=first, until=second)
         self.turn("Seat: Lead", "codex", "codex", usage(0, 248_972_805, 0, 0, "a"), at=first + "T23:53:58Z")
         for n, time, count in [(3, "02:36:02", 37_676_807), (4, "02:44:21", 7_753_465)]:
             t3_store.add(self.userdata.parent, TABLES + "provider_turns", provider_turn_id=f"u{n}", thread_id="t2",
@@ -309,7 +308,7 @@ for line in {lines!r}:
 
     def test_breakdown_rounds_each_utc_day_separately(self):
         tomorrow = "2026-12-23"
-        self.tasks()
+        self.tasks(until=tomorrow)
         for day in (DAY, tomorrow):
             self.turn("Seat: Lead", "codex", "codex", usage(1, 0, 0, 0, "a"), at=day + "T12:00:00Z")
         self.cost(*(bucket("codex", "a", .016, 0, 0, 0, day) for day in (DAY, tomorrow)))
