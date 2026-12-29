@@ -7816,7 +7816,12 @@ for case in ('test_failure', 'test_a', 'test_b'):
             (module / "test_skill.py").write_text(
                 "import signal, unittest\ndef setUpModule(): signal.pause()\n"
                 "class SkillTest(unittest.TestCase):\n    def test_skill(self): pass\n")
-            cmd = [sys.executable, str(ROOT / "scripts/ci-par-suites.py"), "6", "first", "second", "left", "right", "waiting", "module"]
+            cleanup = Path(tmp) / "cleanup"
+            cleanup.mkdir()
+            case = "import unittest, signal\nclass T(unittest.TestCase):\n    def test_case(self): pass\n"
+            (cleanup / "test_a.py").write_text(case + "def tearDownModule(): signal.pause()\n")
+            (cleanup / "test_b.py").write_text(case + "def setUpModule(): raise RuntimeError()\n")
+            cmd = [sys.executable, str(ROOT / "scripts/ci-par-suites.py"), "7", "first", "second", "left", "right", "waiting", "module", "cleanup"]
             self.assertEqual(K.nightly_command(cmd, tmp, env, {"stdout": subprocess.DEVNULL}, lines.append), 124)
             cases = dict(json.loads(line.removeprefix("nightly case: ")) for line in lines if line.startswith("nightly case: "))
             self.assertEqual(cases, {"first / test_retired.T.test_stop": "test_stop (test_retired.py:3)",
@@ -7824,6 +7829,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
                                      "left / setUpClass (test_skill.SkillTest)": "setUpClass (test_skill.py:4)",
                                      "right / setUpClass (test_skill.SkillTest)": "setUpClass (test_skill.py:4)",
                                      "waiting / setUpClass (test_skill.SkillTest)": "running setUpClass",
+                                     "cleanup / tearDownModule (test_a)": "running module cleanup",
                                      "module / setUpModule (test_skill)": "running setUpModule"})
 
     @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")

@@ -736,7 +736,9 @@ Private logs in `~/.local/state/nightly-full-check/` are kept for about two
 weeks. Python workers include the suite directory in the test name. The board
 uses the full recorded name for each entry. Later occurrences add comments.
 A stalled module or class setup uses the same name as a failure in that
-setup. A stalled tool installation names the tool.
+setup. Between test files, the board names the previous module and its
+cleanup step. No individual test is running at that point. A stalled tool
+installation names the tool.
 If no test name reached the log, the entry identifies the suite or the Linux
 check. Python, Node and Bun workers record individual tests as they run. At
 the deadline the worker stops the group and reads those records, including

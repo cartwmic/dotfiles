@@ -28,16 +28,35 @@ def recording(base):
         return name if suite == "." or suite.startswith("../") else f"{suite} / {name}"
 
     class Suite(unittest.TestSuite):
+        entering = setup = None
+
         def _handleModuleFixture(self, test, result):
             module = type(test).__module__
             if self._get_previous_module(result) == module:
                 return
-            name = f"setUpModule ({module})"
-            result.record(name, "running setUpModule")
+            self.entering = module
             try:
-                return super()._handleModuleFixture(test, result)
+                super()._handleModuleFixture(test, result)
             finally:
-                result.record(name, None)
+                self.entering = None
+                if self.setup:
+                    result.record(self.setup, None)
+                    self.setup = None
+
+        def _handleModuleTearDown(self, result):
+            previous = self._get_previous_module(result)
+            cleanup = previous and not result._moduleSetUpFailed
+            name = f"tearDownModule ({previous})"
+            if cleanup:
+                result.record(name, "running module cleanup")
+            try:
+                super()._handleModuleTearDown(result)
+            finally:
+                if cleanup:
+                    result.record(name, None)
+            if self.entering and getattr(sys.modules.get(self.entering), "setUpModule", None) is not None:
+                self.setup = f"setUpModule ({self.entering})"
+                result.record(self.setup, "running setUpModule")
 
         def _handleClassSetUp(self, test, result):
             cls = type(test)
