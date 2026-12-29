@@ -195,7 +195,22 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         if (!check || check.status !== "completed") pending.push(name);
         else if (check.conclusion !== "success") throw failed("Require successful GitHub Actions " + name + " on " + target.head);
       }
-      if (!pending.length) return;
+      if (!pending.length) {
+        if (required && p.repo === "cartwmic/dotfiles") {
+          const items = new Map([...pins, target].map(pin => [pin.pr, pin]));
+          await Promise.all([...items.values()].map(async item => {
+            const pull = await api("pulls/" + item.pr);
+            if (pull.head.sha !== item.head) throw Error("Pull request changed. Restart land");
+            if (!pull.merge_commit_sha) return;
+            const merge = sha(pull.merge_commit_sha);
+            const pages = await api("commits/" + merge + "/statuses?per_page=100", "--paginate", "--slurp");
+            if (pages.flat().some((row: any) => row.context.toLowerCase().startsWith("mini/mise-tests/") &&
+                row.state === "failure" && row.creator.id === pull.base.repo.owner.id))
+              throw failed("Mini failed on " + merge + ". Investigate before landing");
+          }));
+        }
+        return;
+      }
       if (Date.now() >= deadline) throw Error((wait ? "Timed out waiting for " : "Not finished yet: ") + pending.join(", ") + " on " + target.head);
       await timers.setTimeout(poll);
     }
@@ -294,9 +309,12 @@ async function miniTest(pr: number) {
   };
   const unassigned = (job: any) => job.runner_id === 0 && job.runner_name === "" &&
     job.runner_group_id === 0 && job.runner_group_name === "" && Array.isArray(job.steps) && !job.steps.length;
+  const workerEnv = { HOME: gate.home, PATH: process.env.PATH };
+  if (spawnSync("mini-worker", ["check-origin"], { env: workerEnv, stdio: ["ignore", "inherit", "inherit"] }).status !== 0)
+    throw Error("Check mini-worker and the trusted dotfiles checkout before starting");
   const reviewed = await admit();
   const { merge, head, branch, base, owner } = reviewed;
-  const latest = async (requireOpen = false) => {
+  const latest = async () => {
     const page = await api("actions/workflows/ci.yml/runs?event=pull_request&head_sha=" + head + "&per_page=100");
     const runs = page.workflow_runs;
     if (!runs.length || page.total_count !== runs.length) throw Error("Cannot identify the latest CI run");
@@ -312,25 +330,18 @@ async function miniTest(pr: number) {
     if (jobs.total_count !== jobs.jobs.length || !job || extra || job.run_id !== run.id || job.run_attempt !== run.run_attempt ||
         job.head_sha !== head || job.labels.length !== 1 || job.labels[0] !== "macos-15-intel" ||
         ![run.id, run.run_attempt, job.id].every(n => Number.isSafeInteger(n) && n > 0)) throw Error("Ambiguous Mac job");
-    if (requireOpen) {
-      const [gate, duplicateGate] = jobs.jobs.filter((j: any) => j.name === "ci-ok");
-      if (!["queued", "in_progress"].includes(run.status) || duplicateGate ||
-          (gate && (gate.run_id !== run.id || gate.run_attempt !== run.run_attempt || gate.head_sha !== head ||
-            gate.conclusion !== null || !["queued", "waiting", "pending", "in_progress"].includes(gate.status))))
-        throw Error("Cannot confirm ci-ok is still open. Start a new GitHub CI attempt");
-    }
-    return job;
+    const [gate, duplicateGate] = jobs.jobs.filter((j: any) => j.name === "ci-ok");
+    const open = ["queued", "in_progress"].includes(run.status) && !duplicateGate &&
+      (!gate || (gate.run_id === run.id && gate.run_attempt === run.run_attempt && gate.head_sha === head &&
+        gate.conclusion === null && ["queued", "waiting", "pending", "in_progress"].includes(gate.status)));
+    return { job, open };
   };
-  const first = await latest(true);
+  const closed = "Cannot confirm ci-ok is still open. Start a new GitHub CI attempt";
+  const { job: first, open } = await latest();
+  if (!open) throw Error(closed);
   const context = "mini/mise-tests/" + first.run_id + "/" + first.run_attempt;
   const description = "reviewed " + merge + " job " + first.id;
   Object.assign(details, { context, merge, job: first.id });
-  const currentJob = async (requireOpen = false) => {
-    const job = await latest(requireOpen);
-    if (job.id !== first.id || job.run_id !== first.run_id || job.run_attempt !== first.run_attempt)
-      throw Error("Mac job changed. Check the new attempt");
-    return job;
-  };
   const stalled = async (job: any) => job.status === "completed" && job.conclusion === "cancelled" && unassigned(job) &&
     Date.parse(job.completed_at) - Date.parse(job.created_at) >= 900_000 &&
     (await api("check-runs/" + job.id + "/annotations")).some((n: any) =>
@@ -352,7 +363,7 @@ async function miniTest(pr: number) {
   const pending = await post("pending");
   log("started");
   const worker = spawnSync("mini-worker", ["test", merge, base], {
-    env: { HOME: gate.home, PATH: process.env.PATH, MINI_CONTEXT: context, MINI_PENDING_ID: String(pending) }, stdio: ["ignore", "inherit", "inherit"],
+    env: { ...workerEnv, MINI_CONTEXT: context, MINI_PENDING_ID: String(pending) }, stdio: ["ignore", "inherit", "inherit"],
   });
   if (worker.status !== 0 && worker.status !== 1) {
     await post("error");
@@ -360,6 +371,17 @@ async function miniTest(pr: number) {
   }
   const state = worker.status === 0 ? "success" : "failure";
   details.mini = state;
+  const currentJob = async () => {
+    const { job, open } = await latest();
+    if (job.id !== first.id || job.run_id !== first.run_id || job.run_attempt !== first.run_attempt)
+      throw Error("Mac job changed. Check the new attempt");
+    if (["success", "failure"].includes(job.conclusion) && job.conclusion !== state) {
+      details.hosted = job.conclusion;
+      log("disagreement");
+      throw Error("DISAGREEMENT: Mini " + state + ", GitHub Mac " + job.conclusion + ". Stop landing and investigate " + merge);
+    }
+    return { job, open };
+  };
   try {
     const again = await admit();
     if (again.owner !== owner || again.merge !== merge || again.base !== base || again.head !== head || again.branch !== branch)
@@ -367,11 +389,8 @@ async function miniTest(pr: number) {
     const rows = await verdicts();
     if (rows.length !== 1 || rows[0].id !== pending || rows[0].state !== "pending" || rows[0].creator.id !== owner)
       throw Error("Mini verdict changed");
-    const before = await currentJob(state === "success");
-    if (before.conclusion === "failure" && state === "success") {
-      log("disagreement");
-      throw Error("DISAGREEMENT: Mini success, GitHub Mac failure. Stop landing and investigate " + merge);
-    }
+    const { open } = await currentJob();
+    if (!open && state === "success") throw Error(closed);
   } catch (error) {
     await post(state === "success" ? "error" : "failure");
     throw error;
@@ -380,13 +399,9 @@ async function miniTest(pr: number) {
   log("submitted");
   console.log("Mini " + state + ". Following https://github.com/" + repo + "/actions/runs/" + first.run_id + "/job/" + first.id);
   for (;;) {
-    const job = await currentJob();
+    const { job } = await currentJob();
     if (job.status === "completed") {
       details.hosted = job.conclusion;
-      if (["success", "failure"].includes(job.conclusion) && job.conclusion !== state) {
-        log("disagreement");
-        throw Error("DISAGREEMENT: Mini " + state + ", GitHub Mac " + job.conclusion + ". Stop landing and investigate " + merge);
-      }
       const cancelled = await stalled(job);
       log("finished");
       if (state !== "success" || !(job.conclusion === "success" || cancelled))

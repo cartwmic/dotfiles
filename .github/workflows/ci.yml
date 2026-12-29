@@ -454,7 +454,7 @@ jobs:
                       if any(not owned(row["creator"]) or row["description"] != description for row in rows):
                           raise SystemExit("Unknown Mini result")
                       states = [row["state"] for row in rows]
-                      if hosted == "success" and states == ["error", "pending"]:
+                      if hosted == "success" and states in (["pending"], ["error", "pending"]):
                           return
                       if states in (["success"], ["success", "pending"]):
                           return

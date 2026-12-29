@@ -421,7 +421,7 @@ const worker=path.join(bin,'mini-worker');
 const invoke=(exit=0,extra='')=>{
  flush();
  for(const name of ['ran','sent','pending'])fs.rmSync(file(name),{force:true});
- fs.writeFileSync(worker,'#!/bin/sh\nset -eu\ntest -z "${GH_TOKEN:-}${OPENROUTER_API_KEY:-}" || exit 9\necho "$@" > ran\n'+extra+'\nexit '+exit+'\n',{mode:0o755});
+ fs.writeFileSync(worker,'#!/bin/sh\nset -eu\ntest -z "${GH_TOKEN:-}${OPENROUTER_API_KEY:-}" || exit 9\nif test "$1" = check-origin; then test ! -f bad-origin; exit; fi\necho "$@" > ran\n'+extra+'\nexit '+exit+'\n',{mode:0o755});
  return require('node:child_process').spawnSync(process.execPath,['--experimental-strip-types',path.join(clients,'land-ready.ts'),'mini-test','7'],
  {cwd:projectPath,encoding:'utf8',env:{...process.env,GH_TOKEN:'fixture'}});
 };
@@ -431,6 +431,17 @@ const refused=(match)=>{
 };
 refused(/no review/);
 reviewed(7);
+fs.writeFileSync(file('bad-origin'),'');
+refused(/trusted dotfiles/);
+assert(!fs.existsSync(file('pending')));
+fs.unlinkSync(file('bad-origin'));
+const landing=require(path.join(clients,'land-ready.ts')).landReady({repo, projectPath});
+const checkMac=()=>landing.ci({pr:7,head},{names:['ci-ok'],strict:true},[{pr:7,head}],0);
+const status={context:'mini/mise-tests/33/2',creator:owner,state:'pending'};
+data.mini.statuses=[status]; flush(); await checkMac();
+data.mini.statuses=[{...status,state:'failure'},status]; flush();
+await assert.rejects(checkMac,/Mini failed/);
+data.mini.statuses=[];
 data.mini.account=1; refused(/owner/); data.mini.account=owner.id;
 data.mini.repository={...source,full_name:'other/dotfiles'}; refused(/owner/);
 for (const id of [null,0,-1,1.5,'8123',8124]) {
@@ -456,6 +467,10 @@ assert.equal(sentState(),'error');
 function sentState(){return JSON.parse(fs.readFileSync(file('sent'))).state;}
 Object.assign(job,{status:'queued',conclusion:null});
 data.mini.aggregate=[];
+const lateFailure=invoke(0,"sed 's/\"in_progress\"/\"completed\"/g;s/\"queued\"/\"completed\"/g;s/\"conclusion\":null/\"conclusion\":\"failure\"/g' snapshot > closed && mv closed snapshot");
+assert.match(lateFailure.stderr,/DISAGREEMENT/);
+assert.equal(log().at(-1).outcome,'disagreement');
+assert.equal(sentState(),'error');
 const ok=invoke();
 assert.equal(ok.status,0,ok.stderr);
 assert.equal(fs.readFileSync(file('ran'),'utf8').trim(),'test '+merge+' '+base);

@@ -5,12 +5,24 @@ pub fn remote(host: str, command: str) -> str needs { std.sys.Process } fails { 
 }
 
 pub fn trusted_origin(url: str) -> bool {
-    url == "https://github.com/cartwmic/dotfiles.git" || url == "https://github.com/cartwmic/dotfiles" ||
-        url == "git@github.com:cartwmic/dotfiles.git"
+    for root in ["https://github.com/", "git@github.com:", "ssh://git@github.com/"] {
+        if url == "${root}cartwmic/dotfiles" || url == "${root}cartwmic/dotfiles.git" { return true }
+    }
+    false
+}
+
+pub fn check_origin() needs { std.sys.Process } fails { Problem } {
+    if !trusted_origin(run(["git", "remote", "get-url", "origin"])?) {
+        fail Problem { what: "use the trusted dotfiles checkout over SSH or HTTPS" }
+    }
 }
 
 test "private checkout origins" {
     assert trusted_origin("git@github.com:cartwmic/dotfiles.git")
+    assert trusted_origin("git@github.com:cartwmic/dotfiles")
+    assert trusted_origin("ssh://git@github.com/cartwmic/dotfiles.git")
+    assert trusted_origin("ssh://git@github.com/cartwmic/dotfiles")
+    assert !trusted_origin("ssh://git@github.com/other/dotfiles.git")
     assert trusted_origin("https://github.com/cartwmic/dotfiles")
     assert trusted_origin("https://github.com/cartwmic/dotfiles.git")
     assert !trusted_origin("https://github.com/other/dotfiles.git")
@@ -40,7 +52,7 @@ pub fn dispatch(kind: str, commit: str, base: str, output: str) -> u8 needs { st
     let home = std.os.env("HOME") ?? fail Problem { what: "missing home" }
     let source = "$home/.local/share/chezmoi/scripts/mini-worker"
     let host = "mac-mini"
-    if !trusted_origin(run(["git", "remote", "get-url", "origin"])?) { fail Problem { what: "unexpected repository" } }
+    check_origin()?
     let pending = number(std.os.env("MINI_PENDING_ID") ?? fail Problem { what: "missing pending status" })?
     if public_read("/git/ref/heads/main", ".object.sha", "")? != base { fail Problem { what: "main changed" } }
     if kind == "test" {

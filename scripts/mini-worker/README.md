@@ -11,7 +11,9 @@ previous_path=$PATH
 export PATH="$worker_dir:$PATH"
 ```
 
-For a reviewed pull request to main, run the following privately after the Mac has waited 15 minutes. The required check can wait for the result within its existing five-minute job timeout. A timeout gives no pass.
+Both commands check the checkout before reserving an attempt. Use the GitHub HTTPS, `git@github.com:` or `ssh://git@github.com/` address for this repository, with or without `.git`.
+
+For a reviewed pull request to main, run the following privately after the Mac has waited 15 minutes. The required check can wait for the result within its existing five-minute job timeout. A timeout gives no pass. A successful hosted Mac does not wait for a pending Mini. Landing checks for late Mini failures on each current pull request merge. Keep the private command running to report disagreements even after GitHub finishes.
 
 ```sh
 node "$HOME/.local/share/agent-harness/workflow_clients/land-ready.ts" mini-test PR_NUMBER

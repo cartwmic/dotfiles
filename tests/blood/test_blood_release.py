@@ -175,6 +175,7 @@ exports.landReady=()=>({
                 path.chmod(0o755)
             exe("public-text-check", 'echo "public-text-check: OK checked"')
             exe("mini-worker", """
+if test "$1" = check-origin; then test ! -f "$HOME/bad-origin"; exit; fi
 test "$1 $2 $3" = "build BUILD HEAD"
 test -z "${RELEASE_SENTINEL-}"
 test "$MINI_PENDING_ID" = 55
@@ -254,11 +255,14 @@ esac
             self.assertFalse((home / "calls").exists())
             save("user", owner)
             worker = home / "bin/mini-worker"
+            (home / "bad-origin").touch()
+            self.assertNotEqual(prepare().returncode, 0)
+            self.assertFalse((home / "started").exists())
+            (home / "bad-origin").unlink()
             worker.rename(home / "missing")
             self.assertNotEqual(prepare().returncode, 0)
-            self.assertTrue((home / "unavailable").exists())
+            self.assertFalse((home / "started").exists())
             (home / "missing").rename(worker)
-            (home / "unavailable").unlink()
             original = mac.read_bytes()
             mac.write_bytes(b"broken archive")
             self.assertNotEqual(prepare().returncode, 0)

@@ -265,11 +265,8 @@ def reviewed_main(root, build, pr, owner):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
 
-    if git("remote", "get-url", "origin") not in (
-        "https://github.com/cartwmic/dotfiles.git", "git@github.com:cartwmic/dotfiles.git",
-        "https://github.com/cartwmic/dotfiles"
-    ):
-        raise SystemExit("Use the trusted dotfiles checkout")
+    subprocess.run(["mini-worker", "check-origin"], cwd=root, check=True, stdin=subprocess.DEVNULL,
+                   env={"HOME": str(Path.home()), "PATH": os.environ["PATH"]})
     base = api("git/ref/heads/main")["object"]["sha"]
     if not re.fullmatch("[0-9a-f]{40}", base):
         raise SystemExit("Invalid main revision")

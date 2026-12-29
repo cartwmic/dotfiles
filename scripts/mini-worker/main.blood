@@ -93,6 +93,10 @@ pub fn guarded(cmd: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Cloc
 
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
+    if args.len() == 1 && args[0] == "check-origin" {
+        check_origin() catch { Problem { what } => { std.sys.Stdio.eprintln(what); return 75 } }
+        return 0
+    }
     let worker = args.len() == 4 && args[0] == "worker"
     let i = if worker { 1u64 } else { 0u64 }
     if args.len() < 3 || !sha(args[i+1]) || !sha(args[i+2]) { return 64 }

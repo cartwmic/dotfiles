@@ -312,6 +312,7 @@ class Workflow(unittest.TestCase):
             if event == "pull_request" and blood_changed is not None:
                 needs["pr-checks"]["outputs"] = {"blood_changed": blood_changed}
             done = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True,
+                                  timeout=5 if statuses and statuses[0]["state"] == "pending" else None,
                                   env={**env, "NEEDS": json.dumps(needs), "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref})
             self.assertEqual(done.returncode, expected, (event, results, run, blood_changed, done.stdout, done.stderr))
             self.assertEqual(json.loads(done.stdout), {"event_name": event, "ref": ref, "plan.outputs.run": run, **results})
@@ -383,6 +384,7 @@ class Workflow(unittest.TestCase):
         verdict(1, hosted="success", statuses=[failed])
         unavailable = [dict(passed, state="error"), dict(passed, state="pending")]
         verdict(0, hosted="success", statuses=unavailable)
+        verdict(0, hosted="success", statuses=unavailable[1:])
         verdict(1, statuses=unavailable)
         verdict(0, hosted="success", statuses=[])
 
