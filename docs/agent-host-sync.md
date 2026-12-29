@@ -69,6 +69,10 @@ After a successful install, the same background job also asks the personal Mac m
 own gate and can take a newer tested commit. It receives no seat list, settings file or
 pinned checkout. Local edits stay in place and hold back setup scripts.
 
+When another install finishes here during a transfer, the active sender checks the
+latest successful local install again after releasing its lock. If the revision changed,
+it sends the new revision too. The overlapping request logs `coalesced`.
+
 The installer, builds and Mac tests each create `~/.mini-worker-lock` on the mini
 with `mkdir -m 700` and remove it only after their own foreground job ends. An existing
 directory blocks the install, even after a crash. Check the worker before clearing a
@@ -76,8 +80,8 @@ stale lock. A busy or offline mini is reported and retries on the next successfu
 install here. No timer is involved.
 
 Read the `mini` rows in `~/.local/state/agent-ops/agent-host-sync.jsonl` here for the
-requested and installed revisions or the reason for failure. Failures and held edits go
-to the Coordinator. Check `not_told` if delivery failed. The installer records details
+requested and installed revisions, a disabled switch or the reason for failure. Failures and held edits go
+to the Coordinator. Check `not_told` if delivery failed. The `receipt_line` field points to the matching line
 in `~/.local/state/dotfiles-apply/log.jsonl` on the mini.
 
 Return to manual updates here with `echo off > ~/.config/agent-harness/mini-follow`.

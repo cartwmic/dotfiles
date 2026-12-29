@@ -251,36 +251,55 @@ def mini_apply(commit):
     except FileExistsError:
         return {"outcome": "busy", "reason": "the mini worker lock is busy"}
     try:
+        before = len(rows(APPLY_LOG))
         done = run("dotfiles-apply", "--contains", commit)
-        receipt = rows(APPLY_LOG)[0]
-        if receipt["asked"] != commit or receipt["exit"] != done.returncode:
-            raise RuntimeError("missing install receipt")
+        receipts = rows(APPLY_LOG)
+        if len(receipts) != before + 1 or receipts[0]["exit"] != done.returncode:
+            return {"outcome": "failed", "reason": "missing or ambiguous install receipt"}
+        receipt = receipts[0]
+        if receipt["asked"] != commit and not (done.returncode and receipt["asked"] is None):
+            return {"outcome": "failed", "reason": "unexpected install receipt"}
         if done.returncode == 0:
-            return {"outcome": "applied", "installed": receipt["commit"]}
+            return {"outcome": "applied", "installed": receipt["commit"], "receipt_line": len(receipts)}
         if receipt["outcome"] == "held":
             update = rows(os.path.join(HOME, ".local/state/dotfiles-update/log.jsonl"))[0]
-            return {"outcome": "held", "paths": [entry["path"] for entry in update["held"]]}
-        return {"outcome": "failed", "reason": receipt["outcome"]}
+            return {"outcome": "held", "receipt_line": len(receipts), "paths": [entry["path"] for entry in update["held"]]}
+        return {"outcome": "failed", "receipt_line": len(receipts), "reason": receipt["outcome"]}
     finally:
         lock.rmdir()
 
 
 def follow_mini():
+    while True:
+        result = send_mini_update()
+        if not result.get("commit") or installed_commit() == result["commit"]:
+            return int(result["outcome"] in ("failed", "held", "busy"))
+
+
+def send_mini_update():
     began = time.time()
     row = {"outcome": "failed"}
     try:
         switch = Path(HOME, ".config/agent-harness/mini-follow")
-        if not switch.exists() or switch.read_text().strip() != "on":
-            return 0
-        commit = installed_commit()
-        row["commit"] = commit
-        command = shlex.join(["python3", "-I", "-", "mini-apply", commit])
-        done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", "mac-mini", command],
-                              input=Path(__file__).read_text(), capture_output=True, text=True, errors="replace")
-        if done.returncode:
-            row["reason"] = "connection or installer failed"
-        else:
-            row.update(json.loads(done.stdout.splitlines()[-1]))
+        if not switch.exists():
+            return {"outcome": "disabled"}
+        os.makedirs(STATE, exist_ok=True)
+        with open(os.path.join(STATE, "mini-follow.lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return log(began, "mini", outcome="coalesced")
+            if switch.read_text().strip() != "on":
+                return log(began, "mini", outcome="disabled")
+            commit = installed_commit()
+            row["commit"] = commit
+            command = shlex.join(["python3", "-I", "-", "mini-apply", commit])
+            done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=30", "mac-mini", command],
+                                  input=Path(__file__).read_text(), capture_output=True, text=True, errors="replace")
+            if done.returncode:
+                row["reason"] = "connection failed" if done.returncode == 255 else "remote command failed"
+            else:
+                row.update(json.loads(done.stdout.splitlines()[-1]))
     except Exception as error:
         row["reason"] = type(error).__name__
     if row["outcome"] != "applied":
@@ -289,8 +308,7 @@ def follow_mini():
             row["not_told"] = notify("The Mac mini settings update did not finish (%s). The next install will try again." % why)
         except Exception as error:
             row["not_told"] = type(error).__name__
-    log(began, "mini", **row)
-    return int(row["outcome"] != "applied")
+    return log(began, "mini", **row)
 
 
 def to_send():
