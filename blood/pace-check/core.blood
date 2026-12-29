@@ -163,7 +163,7 @@ pub fn is_explicit_stop_order(prompt: str) -> bool {
 }
 
 pub fn weekly_refilled(previous: f64, current: f64, old_reset: i64, new_reset: i64) -> bool {
-    previous > current + 1.0 || (old_reset > 0 && new_reset > old_reset)
+    previous > current + 1.0 || (old_reset > 0 && new_reset > old_reset && !same_reset(old_reset, new_reset))
 }
 
 pub fn is_owner_card_answer(prompt: str) -> bool {

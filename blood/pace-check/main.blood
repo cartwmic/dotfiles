@@ -923,12 +923,12 @@ priv fn find_held(xs: [HeldChat], thread_id: str) -> Option<HeldChat> {
     .None
 }
 
-priv fn send_t3_message(paths: Paths, thread_id: str, body: str) -> (bool, str) needs { std.sys.Process } {
+priv fn send_t3_message(paths: Paths, thread_id: str, body: str, wait_for_turn: bool) -> (bool, str) needs { std.sys.Process } {
     let cmd = std.sys.command(paths.t3_bin)
     for a in ["thread", "send", thread_id.clone(), "-"] {
         std.sys.arg(mut cmd, a)
     }
-    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    if wait_for_turn { std.sys.arg(mut cmd, "--wait") } else { std.sys.timeout(mut cmd, CMD_TIMEOUT_NS) }
     let child_opt: Option<std.sys.PipeChild> = try { .Some(std.sys.spawn_stdin(cmd)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(child) = child_opt else { return (false, "could not start t3 thread send") }
     let write_ok = try {
@@ -1057,7 +1057,7 @@ priv fn release_one_chat(
         .Some(chat) => format_resume_message(chat, .None, .Some(nonce.clone()))
         .None => "${release_marker(nonce)}\nPace check: released by Coordinator; continue."
     }
-    let (ok, send_err) = send_t3_message(paths, thread_id, body)
+    let (ok, send_err) = send_t3_message(paths, thread_id, body, false)
     if !ok {
         // Send failed or timed out: clear pending_sent_ms while keeping pending_nonce so the next
         // tick prunes if T3 actually started it, or clears and retries if T3 never queued it.
@@ -2010,9 +2010,17 @@ priv fn weekly_usage(paths: Paths, plan: str) -> Option<(f64, i64)> needs { std.
     .None
 }
 
+priv fn completed_stop(paths: Paths, plan: str, since: i64) -> bool needs { std.sys.Fs } {
+    let tail = read_tail(std.path.join(paths.state_dir, "log.jsonl"), WORKFLOWS_TAIL_BYTES) ?? ""
+    for line in tail.lines() {
+        let row = try { std.json.decode<LogRow>(line)? } catch { std.json.Bad { .. } => continue }
+        if row.action == "stop" && (row.plan ?? "") == plan && row.outcome == "ok" && (parse_iso_ms(row.utc) ?? 0) >= since { return true }
+    }
+    false
+}
+
 priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let coord = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
-    if coord.is_empty() { std.sys.Stdio.eprintln("Missing Coordinator thread"); return 1 }
+    let started = now_timestamp().ns
     let previous = -1.0
     let reset: i64 = 0
     loop {
@@ -2021,14 +2029,20 @@ priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 nee
         let row = simple_log(std.time.format_rfc3339(now), "push-watch", "sample", timer.elapsed_ms())
         row.plan = .Some(plan.clone())
         if sample is .Some((used, next_reset)) {
-            row.detail = .Some("used=$used reset=$next_reset")
+            row.detail = .Some("watch=$started used=$used reset=$next_reset")
             if weekly_refilled(previous, used, reset, next_reset) {
                 let saved = save_stop(paths, plan, "allowance refilled", now, timer) == 0
-                let (sent, err) = send_t3_message(paths, coord, "URGENT: STOP $plan. Weekly allowance refilled ($previous% to $used%). Local hold saved=$saved. Run `pace-check stop $plan` now.")
-                row.outcome = if !saved { "hold-failed" } else if !sent { "wake-failed" } else { "refill" }
+                let coord = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
+                let (sent, err) = if coord.is_empty() { (false, "Missing Coordinator thread") } else {
+                    send_t3_message(paths, coord, "URGENT: STOP $plan. Weekly allowance refilled ($previous% to $used%). Local hold saved=$saved. Run `pace-check stop $plan` now.", true)
+                }
+                let stopped = sent && completed_stop(paths, plan, ts_ms(now))
+                row.outcome = if !saved { "hold-failed" } else if !sent { "wake-failed" } else if !stopped { "stop-unconfirmed" } else { "refill" }
                 if !sent { row.error = .Some(err) }
                 append_log(paths, row)
-                return if saved && sent { 0 } else { 1 }
+                if saved && stopped { return 0 }
+                std.sys.Stdio.eprintln("Refill: local hold saved=$saved, stop confirmed=$stopped. Check the Coordinator and pace-check log.")
+                return 1
             }
             if used > previous { previous = used }
             if next_reset > 0 { reset = next_reset }
@@ -2529,7 +2543,14 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             }
             return cmd_hook(paths, args[1], now, timer)
         }
-        if cmd == "push-watch" && args.len() == 2u64 { return cmd_push_watch(paths, canonical_plan_arg(args[1]), timer) }
+        if cmd == "push-watch" {
+            let help = args.len() == 2u64 && (args[1] == "-h" || args[1] == "--help")
+            if args.len() != 2u64 || help {
+                std.sys.Stdio.eprintln("usage: pace-check push-watch <plan>")
+                return if help { 0 } else { 2 }
+            }
+            return cmd_push_watch(paths, canonical_plan_arg(args[1]), timer)
+        }
         if cmd == "stop" { return cmd_stop(paths, args, now, timer) }
         if cmd == "release-next" { return cmd_release_next(paths, args, now, timer) }
         if cmd == "mark" { return cmd_mark(paths, args, now, timer) }
