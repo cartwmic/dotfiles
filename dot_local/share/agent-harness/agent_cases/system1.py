@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -257,6 +258,7 @@ def run_grade(
     new_id: Callable[[], str],
     route: Optional[RoleRoute] = None,
     mode: Optional[CheckMode] = None,
+    state: Optional[StatePort] = None,
 ) -> Tuple[int, str, str]:
     """Grade whether EVIDENCE supports CLAIM. Returns (exit_code, outcome, message)."""
     validate_model(model)
@@ -301,7 +303,7 @@ def run_grade(
             rule=CLAIM_CHECK_RULE.name,
             playbook_id=CLAIM_CHECK_RULE.playbook_id,
             model=model,
-            mode=CheckMode.ALWAYS.value,
+            mode=effective_mode.value,
             outcome="over-limit",
             confidence=None,
             duration_ms=now_ms() - t0,
@@ -325,7 +327,7 @@ def run_grade(
             rule=CLAIM_CHECK_RULE.name,
             playbook_id=CLAIM_CHECK_RULE.playbook_id,
             model=model,
-            mode=CheckMode.ALWAYS.value,
+            mode=effective_mode.value,
             outcome="error-let-through",
             confidence=None,
             duration_ms=now_ms() - t0,
@@ -347,7 +349,7 @@ def run_grade(
             rule=CLAIM_CHECK_RULE.name,
             playbook_id=CLAIM_CHECK_RULE.playbook_id,
             model=verdict.model,
-            mode=CheckMode.ALWAYS.value,
+            mode=effective_mode.value,
             outcome="pass",
             confidence=verdict.confidence,
             duration_ms=dur,
@@ -355,6 +357,45 @@ def run_grade(
             **ev.log_kwargs(),
         )
         return 0, "pass", ""
+
+    if effective_mode == CheckMode.COUNT:
+        log.record_action(
+            action_id=action_id,
+            utc=utc,
+            action="claim-check",
+            rule=CLAIM_CHECK_RULE.name,
+            playbook_id=CLAIM_CHECK_RULE.playbook_id,
+            model=verdict.model,
+            mode=effective_mode.value,
+            outcome="counted",
+            confidence=verdict.confidence,
+            duration_ms=dur,
+            session=session,
+            **ev.log_kwargs(),
+        )
+        return 0, "counted", ""
+
+    turn_key = hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16]
+    refusal_key = f"{session or 'default'}:{CLAIM_CHECK_RULE.name}:{turn_key}"
+    if effective_mode == CheckMode.ONCE and state is not None and state.has_seen_refusal(refusal_key):
+        log.record_action(
+            action_id=action_id,
+            utc=utc,
+            action="claim-check",
+            rule=CLAIM_CHECK_RULE.name,
+            playbook_id=CLAIM_CHECK_RULE.playbook_id,
+            model=verdict.model,
+            mode=effective_mode.value,
+            outcome="let-through",
+            confidence=verdict.confidence,
+            duration_ms=dur,
+            session=session,
+            **ev.log_kwargs(),
+        )
+        return 0, "let-through", ""
+
+    if effective_mode == CheckMode.ONCE and state is not None:
+        state.mark_refusal_seen(refusal_key)
 
     reason = (
         f"agent-check [{CLAIM_CHECK_RULE.name} / playbook:{CLAIM_CHECK_RULE.playbook_id}]: "
@@ -367,7 +408,7 @@ def run_grade(
         rule=CLAIM_CHECK_RULE.name,
         playbook_id=CLAIM_CHECK_RULE.playbook_id,
         model=verdict.model,
-        mode=CheckMode.ALWAYS.value,
+        mode=effective_mode.value,
         outcome="refused",
         confidence=verdict.confidence,
         duration_ms=dur,
@@ -579,6 +620,7 @@ def main(
                 new_id=_new_id,
                 route=route,
                 mode=saved_mode,
+                state=state,
             )
             if exit_code != 0:
                 print(message, file=sys.stderr)

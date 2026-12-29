@@ -248,6 +248,33 @@ class System1CLITests(unittest.TestCase):
         modes = json.loads(modes_path.read_text(encoding="utf-8"))
         self.assertEqual(modes["claim-check"], "once")
 
+        # Once mode: first unsupported claim in a session refuses, identical repeat lets through
+        sess_env = {**self.env, "AGENT_CHECK_SESSION": "sess-once-1"}
+        r1 = subprocess.run(
+            [sys.executable, "-I", str(SYSTEM1_SCRIPT), "grade", "--claim-file", str(claim), "--evidence-file", str(ev)],
+            env=sess_env, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(r1.returncode, 2, r1.stdout + r1.stderr)
+        r2 = subprocess.run(
+            [sys.executable, "-I", str(SYSTEM1_SCRIPT), "grade", "--claim-file", str(claim), "--evidence-file", str(ev)],
+            env=sess_env, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("claim-check: let-through", r2.stdout)
+
+        # Count mode: logs counted with mode=count and does not refuse
+        modes_path.write_text(json.dumps({"claim-check": "count"}), encoding="utf-8")
+        rc = subprocess.run(
+            [sys.executable, "-I", str(SYSTEM1_SCRIPT), "grade", "--claim-file", str(claim), "--evidence-file", str(ev)],
+            env=sess_env, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(rc.returncode, 0, rc.stdout + rc.stderr)
+        self.assertIn("claim-check: counted", rc.stdout)
+        log_rows = [json.loads(l) for l in (self.root / "state/agent-ops/agent-check.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        grade_rows = [r for r in log_rows if r.get("action") == "claim-check"]
+        self.assertEqual([r["mode"] for r in grade_rows[-3:]], ["once", "once", "count"])
+        self.assertEqual([r["outcome"] for r in grade_rows[-3:]], ["refused", "let-through", "counted"])
+
     def test_shipped_unverified_assertion_gold_set_is_valid_40y_40n(self):
         lines = [json.loads(l) for l in GOLD_ASSERTION.read_text(encoding="utf-8").splitlines() if l.strip()]
         self.assertGreaterEqual(sum(1 for r in lines if r["expected"]), 40)
