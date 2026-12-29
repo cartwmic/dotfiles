@@ -1022,6 +1022,11 @@ if a[0] == "exec" and "-i" in a:
     cache_root = os.environ.get("KGATE_CACHE_ROOT") or os.path.join(fake, "nodecache")
     jobfile = "%s/tmp/%s/job.json" % (jobroot, job)
     spec = json.load(open(jobfile))
+    if os.environ.get("FAKE_USE_SENT_TREE"):
+        subprocess.run(["tar", "-xf", "-", "--no-same-owner", "-C", jobroot, root.lstrip("/")], input=data, check=True)
+        spec["root"] = jobroot + root
+        spec["cwd"] = jobroot + spec["cwd"]
+        json.dump(spec, open(jobfile, "w"))
     if spec.get("cache"):
         spec["cache"]["root"] = os.path.join(fake, "no-node-cache")
         json.dump(spec, open(jobfile, "w"))
@@ -6289,17 +6294,21 @@ class BrakeHomelab(OnThreads, unittest.TestCase):
         payload = self.repo / "payload"
         with payload.open("wb") as f:
             f.truncate(64 * 1024 * 1024)
-        sent = self.tmp / "sent.tar"
-        proc = self.start("--", "true", env={**self.env(), "FAKE_KEEP_SENT": str(sent)})
+        suite = self.repo / "tests"
+        suite.mkdir()
+        case = suite / "test_snapshot.py"
+        case.write_text("import unittest\nclass Snapshot(unittest.TestCase):\n    def test_original(self): print('submitted version')\n")
+        proc = self.start("test", "tests", env={**self.env(), "FAKE_USE_SENT_TREE": "1"})
         self.read_until(proc, "paused: ")
         status = Path(f"/proc/{proc.pid}/status").read_text()
         resident_kib = int(re.search(r"^VmRSS:\s+(\d+)", status, re.M)[1])
         self.assertLess(resident_kib * 1024, payload.stat().st_size)
-        (self.repo / "tracked.txt").write_text("edited after submission\n")
+        case.write_text("raise AssertionError('edited after submission')\n")
         (folder / "lag").unlink()
-        proc.communicate(timeout=60)
-        with tarfile.open(sent) as tar:
-            self.assertEqual(tar.extractfile(str(self.repo / "tracked.txt").lstrip("/")).read(), b"tracked and changed\n")
+        out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("submitted version", out)
+        self.assertEqual(out.splitlines()[-1], "ran on the cluster, exit 0, 0 skipped")
 
     def brake(self, **reasons):
         folder = self.tmp / "coordinator" / "brake"

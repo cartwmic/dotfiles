@@ -3790,6 +3790,9 @@ class Job:
             with proc.stdin:
                 snapshot.seek(0)
                 shutil.copyfileobj(snapshot, proc.stdin)
+        except ValueError:
+            if not snapshot.closed:
+                raise
         except OSError:
             pass
 
