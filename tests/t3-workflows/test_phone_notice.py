@@ -398,8 +398,7 @@ runScenario(async () => {{
   process.env.PHONE_NOTICE_NOW_MS = {json.dumps(str(t0 + 15 * 60_000))};
   const zero = Object.fromEntries(['errorsLastHour','workflowFailures','crashedRuns','notifyFailures','traceErrors','planeSyncFailures','planeSyncStale','linksExpiring','missedWakes','incompleteApprovals','stalledThreads','sourceErrors','readbackFailures','cardReadbackFailures','cardNoticeFailures'].map(k => [k, 0]));
   script.replayJournal = {{
-    'scan-recent-logs': {{...zero, enabled:true, mainAlerts:0, candidateCount:0, details:'ok', failureIds:[], stuck:[], quietItems:[], gates:{{ran:true, ok:true, trackedAt:'2026-12-25T00:00:00Z', waitingThreads:[]}}}},
-    'process-open-items': {{ok:true, detail:'', tracked:0, sent:0, carded:0, cleared:0}},
+    'scan-recent-logs': {{...zero, enabled:true, mainAlerts:0, candidateCount:0, details:'ok', failureIds:[], stuck:[], quietItems:[], completeScan:true}},
   }};
   await runAsync('watchdog-hourly', {{}});
   console.log(JSON.stringify({{ ok: true }}));

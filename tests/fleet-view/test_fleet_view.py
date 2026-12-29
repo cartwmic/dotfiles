@@ -1409,7 +1409,7 @@ class GateMeasures(FleetCase):
     def test_gate_measures_counts_the_b2_and_b5_outcomes_of_the_last_24_hours_from_workflows_jsonl(self):
         rows = [{"utc": "2026-12-08T19:00:00.000000Z", "outcome": "dup-refused"},
                 {"utc": "2026-12-08T19:30:00Z", "outcome": "card-closed"},
-                {"utc": "2026-12-08T19:31:00Z", "outcome": "gate-park-refused"},
+                {"utc": "2026-12-08T19:31:00Z", "outcome": "dup-check-error"},
                 {"utc": "bad", "outcome": "dup-refused"},
                 {"utc": "2026-12-06T19:00:00Z", "outcome": "dup-refused"},
                 {"utc": "2026-12-08T19:32:00Z", "outcome": "watchdog-something-failed"},
@@ -1418,11 +1418,11 @@ class GateMeasures(FleetCase):
         done = self.run_view("--gate-measures")
         self.assertEqual(done.returncode, 0, done.stderr)
         counts = self.rows()[0]["workflow_rows_24h"]
-        self.assertEqual((counts["dup-refused"], counts["card-closed"], counts["gate-park-refused"]), (1, 1, 1))
+        self.assertEqual((counts["dup-refused"], counts["card-closed"], counts["dup-check-error"]), (1, 1, 1))
         self.assertNotIn("card-superseded", counts)
         self.assertNotIn("supersede-error", counts)
         self.assertNotIn("watchdog-something-failed", counts)
-        self.assertIn("last 24 h: gate-park-refused 1, dup-refused 1, card-closed 1", done.stdout)
+        self.assertIn("last 24 h: dup-refused 1, dup-check-error 1, card-closed 1", done.stdout)
 
     def test_gate_measures_counts_gates_cleared_from_open_items_in_24_hours_with_the_median_age(self):
         rows = [{"utc": "2026-12-08T19:00:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 3600000},
@@ -1657,9 +1657,26 @@ class InFlightCLI(FleetCase):
                     "title": "Held work (AGENT-715)", "request": "Status on AGENT-715",
                     "result": "Paused by allowance check.", "board_keys": ["AGENT-715"], "links": [],
                 },
+                {
+                    "id": "m-903", "status": "unread", "updated_at": "2026-12-08T19:25:00Z",
+                    "subject": "Card notice",
+                    "title": "Storage repair card notice", "request": "",
+                    "result": "The first repair has its card: f01ded9988776655.", "board_keys": [], "links": [],
+                },
+                {
+                    "id": "m-904", "status": "unread", "updated_at": "2026-12-08T19:20:00Z",
+                    "subject": "Plain answer",
+                    "title": "Why no phone alert", "request": "Why was there no alert?",
+                    "result": "That chat is muted on your phone.", "board_keys": [], "links": [],
+                },
             ],
         }), encoding="utf-8")
-        self.oi["json"]["stdout"] = json.dumps([card_entry("ae598838deadbeef", "AGENT-768: Approve rollout?")])
+        folded_gate = dict(
+            card_entry("ae598838deadbeef", "AGENT-768: Approve rollout?"),
+            kind="gate", mover="owner",
+            folded_cards=[{"runId": "f01ded9988776655", "question": "Approve rollout?"}],
+        )
+        self.oi["json"]["stdout"] = json.dumps([folded_gate])
         env = dict(
             HOME=str(self.dir / "home"),
             FLEET_VIEW_PACE_CHECK_BIN=str(pc),
@@ -1673,17 +1690,20 @@ class InFlightCLI(FleetCase):
                 if not chunk.strip() or chunk.lstrip().startswith("Clear with "):
                     continue
                 head = chunk.splitlines()[0].lstrip("# ").strip()
-                subj = head.split(" (", 1)[0].strip()
-                blocks[subj] = re.findall(r"(?:^Ending(?: \([^)]+\))?: .*|— Ending: .*)", chunk, re.MULTILINE)
+                subj = head.split(" (", 1)[0].split(" — ", 1)[0].strip()
+                blocks[subj] = re.findall(r"(?:^Ending(?: \([^)]+\))?: .*|^- .*\[m-\d+\].*— Ending: .*)", chunk, re.MULTILINE)
             return blocks
 
         fresh = self.view(**env)
         fe = _subject_endings(fresh)
         self.assertEqual(len(fe["Catch-up endings"]), 2, fe)
         self.assertTrue(fe["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), fe)
-        self.assertEqual(fe["Catch-up endings"][1], "— Ending: decision for him — card #1 (ae598838)", fe)
+        self.assertIn("[m-900]", fe["Catch-up endings"][1])
+        self.assertTrue(fe["Catch-up endings"][1].endswith("— Ending: decision for him — card #1 (ae598838)"), fe)
         self.assertEqual(len(fe["Held subject"]), 1, fe)
         self.assertTrue(fe["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), fe)
+        self.assertEqual(fe["Card notice"], ["Ending: decision for him — card #1 (ae598838)"], fe)
+        self.assertEqual(fe["Plain answer"], ["Ending: no board item"], fe)
         m_tag = re.search(r"=== (unread:AGENT-736)@([0-9a-f]+) ===", fresh)
         self.assertIsNotNone(m_tag, fresh)
 
@@ -1702,12 +1722,14 @@ class InFlightCLI(FleetCase):
         self.assertEqual(ce["Catch-up endings"][1], "Ending ([m-900]): decision for him — card #1 (ae598838)", ce)
         self.assertEqual(len(ce["Held subject"]), 1, ce)
         self.assertTrue(ce["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ce)
+        self.assertEqual(ce["Card notice"], ["Ending: decision for him — card #1 (ae598838)"], ce)
+        self.assertEqual(ce["Plain answer"], ["Ending: no board item"], ce)
 
         # Pure ending-only change: add an unrelated higher-numbered card so AGENT-768's card renumbers #1 -> #2
         # without touching plane-context-cache.json, SQLite, or unread-results.json -> MUST invalidate cached subject!
         self.oi["json"]["stdout"] = json.dumps([
             card_entry("11111111deadbeef", "AGENT-999: Earlier unrelated card?"),
-            card_entry("ae598838deadbeef", "AGENT-768: Approve rollout?"),
+            folded_gate,
         ])
         renumbered = self.view(**env)
         re_end = _subject_endings(renumbered)
@@ -1715,9 +1737,12 @@ class InFlightCLI(FleetCase):
         self.assertNotIn("[CACHED — unchanged, paste verbatim", renumbered)
         self.assertEqual(len(re_end["Catch-up endings"]), 2, re_end)
         self.assertTrue(re_end["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), re_end)
-        self.assertEqual(re_end["Catch-up endings"][1], "— Ending: decision for him — card #2 (ae598838)", re_end)
+        self.assertIn("[m-900]", re_end["Catch-up endings"][1])
+        self.assertTrue(re_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #2 (ae598838)"), re_end)
         self.assertEqual(len(re_end["Held subject"]), 1, re_end)
         self.assertTrue(re_end["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), re_end)
+        self.assertEqual(re_end["Card notice"], ["Ending: decision for him — card #2 (ae598838)"], re_end)
+        self.assertEqual(re_end["Plain answer"], ["Ending: no board item"], re_end)
 
         # Transition AGENT-736 to Done -> finished, nothing follows!
         self.db.unlink()
@@ -1738,9 +1763,12 @@ class InFlightCLI(FleetCase):
         ch_end = _subject_endings(changed)
         self.assertEqual(len(ch_end["Catch-up endings"]), 2, ch_end)
         self.assertEqual(ch_end["Catch-up endings"][0], "Ending: finished, nothing follows", ch_end)
-        self.assertEqual(ch_end["Catch-up endings"][1], "— Ending: decision for him — card #2 (ae598838)", ch_end)
+        self.assertIn("[m-900]", ch_end["Catch-up endings"][1])
+        self.assertTrue(ch_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #2 (ae598838)"), ch_end)
         self.assertEqual(len(ch_end["Held subject"]), 1, ch_end)
         self.assertTrue(ch_end["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ch_end)
+        self.assertEqual(ch_end["Card notice"], ["Ending: decision for him — card #2 (ae598838)"], ch_end)
+        self.assertEqual(ch_end["Plain answer"], ["Ending: no board item"], ch_end)
 
 
 if __name__ == "__main__":

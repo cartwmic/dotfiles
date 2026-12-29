@@ -206,7 +206,7 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     const { opts } = stewardCall(r);
     const brief = opts.brief;
     reads.push({ st, opts, thread: script.agentOutcomes['run-steward'].thread.threadId, at: registered.find((w) => w.name === st).opts.triggers[0].t });
-    const secondLine = st === 'steward-retro' ? 'a suggested fix' : 'what it needs from the Coordinator';
+    const secondLine = 'what it needs from the Coordinator';
     if (!brief.includes(`line 1 of your reply says in one plain sentence what you found, and line 2 ${secondLine}`)) fail(`${st} must be told how a finding starts: ${brief}`);
     // The Monday intent replay publishes exactly one shartifacts page (legacy retro lead parity); every other steward is read-only.
     if (st === 'steward-retro-intent-replay') {
@@ -229,7 +229,7 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
   }
 }
 // T3 waits for a result that a later turn submits only when it is asked for one (`returns`) and told how long to wait (`quiet`), and never past the time limit.
-if (reads.length < 6) fail(`too few stewards were read: ${reads.map((r) => r.st)}`);
+if (reads.length < 5) fail(`too few stewards were read: ${reads.map((r) => r.st)}`);
 for (const { st, opts } of reads) checkResultOptions(st, opts);
 // The same on a thread that has earlier turns, where the brief also says to report only what changed. The log goes first, or the every-third-day read would be skipped.
 for (const { st } of reads) {
@@ -248,17 +248,10 @@ const minutesOf = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
 const pairs = reads.flatMap((a) => reads.filter((b) => a.at && b.at && a.thread === b.thread && a.at < b.at).map((b) => [a, b]));
 if (!pairs.some(([a, b]) => a.st === 'steward-board-grooming' && b.st === 'steward-board-gaps')) fail(`the board stewards share a thread: ${JSON.stringify(pairs.map(([a, b]) => [a.st, b.st]))}`);
 for (const [a, b] of pairs) if (minutesOf(a.at) + spanMs(a.opts.timeout) / 60_000 >= minutesOf(b.at)) fail(`${a.st} (${a.at}, ${a.opts.timeout}) may still run when ${b.st} starts on the same thread at ${b.at}`);
-// the Monday retro: deterministically exercise both Monday (getDay=1) and non-Monday (getDay=2)
-const origGetDay = Date.prototype.getDay;
-try {
-  Date.prototype.getDay = () => 1;
-  const monBrief = (await runHome('steward-retro')).calls.find((c) => c.name === 'run-steward').opts.brief;
-  if (!/weekly retro/i.test(monBrief)) fail(`steward-retro must include weekly retro on Mondays: ${monBrief}`);
-  Date.prototype.getDay = () => 2;
-  const tueBrief = (await runHome('steward-retro')).calls.find((c) => c.name === 'run-steward').opts.brief;
-  if (/weekly retro/i.test(tueBrief)) fail(`steward-retro must omit weekly retro on non-Mondays: ${tueBrief}`);
-} finally {
-  Date.prototype.getDay = origGetDay;
+// steward-retro-mistakes-report carries the folded daily + Monday retro synthesis text (stewards.ts)
+{
+  const src = fs.readFileSync(path.join(repoRoot, 'dot_t3/workflows/stewards.ts'), 'utf8');
+  if (!/weekly retro/i.test(src) || !/closeout/.test(src)) fail('steward-retro-mistakes-report must include the folded daily/Monday retro synthesis');
 }
 
 // no usable seat file: this steward ends with its own outcome and starts no agent; watchdog-hourly is not touched
@@ -860,7 +853,7 @@ const effRows = outcomesOf('steward-token-efficiency');
 if (!effRows.includes('precheck-unavailable')) fail(`unavailable reading not logged: ${JSON.stringify(effRows)}`);
 if (effRows.some((o) => o.endsWith('-failed'))) fail('an unavailable optional reading must not look like a failed run to the watchdog');
 
-// 4. steward-retro-mistakes-report: every day; it runs the report and logs the page URL; it wakes no model here (its helpers on linked computers: test_lookback_jobs.py)
+// 4. steward-retro-mistakes-report: every day; it runs the report, logs the page URL, and wakes the model every day (its helpers on linked computers: test_lookback_jobs.py)
 const here = (run) => run.calls.filter((c) => !c.opts.environment).length;
 const utilityLogFile = path.join(tmpState, 'agent-ops', 'agent-check-utility.jsonl');
 fs.mkdirSync(path.dirname(utilityLogFile), { recursive: true });
@@ -870,35 +863,38 @@ fs.writeFileSync(fakeAgentCheck, `#!/bin/sh\necho "$*" >> ${JSON.stringify(utili
 const prevAgentCheckBin = process.env.STEWARD_AGENT_CHECK_BIN;
 process.env.STEWARD_AGENT_CHECK_BIN = fakeAgentCheck;
 clearLog();
-// Tuesday with a fresh utility sample (<7d): utility-sample is skipped
+// Tuesday with a fresh utility sample (<7d): utility-sample is skipped, daily retro still wakes
 fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', ts: new Date().toISOString() }) + '\n');
 day(2);
 r = await runHome('steward-retro-mistakes-report');
-same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Tuesday');
+same([r.result.outcome, here(r)], ['healthy', 1], 'daily retro wakes on a Tuesday even with no page news');
 same(fs.existsSync(utilityCalls), false, 'utility-sample skipped on Tuesday when last sample is fresh');
-// Tuesday with a stale utility sample (>7d): utility-sample runs
+// Tuesday with a stale utility sample (>7d): utility-sample runs and daily retro wakes
 fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', ts: new Date(Date.now() - 8 * 86400_000).toISOString() }) + '\n');
 r = await runHome('steward-retro-mistakes-report');
-same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Tuesday with stale sample');
+same([r.result.outcome, here(r)], ['healthy', 1], 'daily retro wakes on a Tuesday with stale sample');
 same(fs.readFileSync(utilityCalls, 'utf8').trim().split('\n'), ['utility-sample'], 'utility-sample runs on Tuesday when last sample >7d old');
-// Monday with a fresh utility sample: utility-sample still runs
+// Monday with a fresh utility sample: utility-sample still runs AND Monday weekly retro wakes the model
 fs.rmSync(utilityCalls, { force: true });
 day(1);
 r = await runHome('steward-retro-mistakes-report');
-same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Monday');
+same([r.result.outcome, here(r)], ['healthy', 1], 'Monday wakes the weekly retro model');
 same(fs.readFileSync(utilityCalls, 'utf8').trim().split('\n'), ['utility-sample'], 'utility-sample runs on Monday');
+const mondayBrief = r.calls.find((c) => !c.opts.environment).opts.brief;
+if (!mondayBrief.includes('Page of repeated failures: https://shartifacts.example/a/mistakes-1') || !/weekly retro/i.test(mondayBrief)) fail(`Monday brief must carry page URL and weekly retro task: ${mondayBrief}`);
 // Missing agent-check executable when due reports a clear note instead of silent success
 process.env.STEWARD_AGENT_CHECK_BIN = '/nonexistent/agent-check';
 r = await runHome('steward-retro-mistakes-report');
-same([r.result.outcome, here(r)], ['flagged', 0], 'missing agent-check binary is reported when utility-sample is due');
+same([r.result.outcome, here(r)], ['flagged', 1], 'missing agent-check binary is reported when utility-sample is due');
 if (!r.result.summary.includes('Weekly stop-hook utility sample skipped: agent-check is not installed')) fail(`missing agent-check note expected: ${r.result.summary}`);
 process.env.STEWARD_AGENT_CHECK_BIN = prevAgentCheckBin;
-if (!rowsOf('steward-retro-mistakes-report').some((x) => x.outcome === 'precheck-quiet' && x.detail === 'https://shartifacts.example/a/mistakes-1')) fail(`the page URL must be logged: ${JSON.stringify(rowsOf('steward-retro-mistakes-report'))}`);
+if (!rowsOf('steward-retro-mistakes-report').some((x) => x.outcome === 'precheck-wake' && x.detail === 'https://shartifacts.example/a/mistakes-1')) fail(`the page URL must be logged on wake day: ${JSON.stringify(rowsOf('steward-retro-mistakes-report'))}`);
 for (const [mode, what] of [['nourl', 'prints no page URL'], ['fail', 'exits non-zero']]) {
   setMistakes(mode);
   clearLog();
   r = await runHome('steward-retro-mistakes-report');
-  same([r.result.outcome, here(r)], ['precheck-failed', 0], `mistakes report ${what}`);
+  same([r.result.outcome, here(r)], ['healthy', 1], `mistakes report ${what}: still wakes daily retro`);
+  if (!r.calls.find((c) => !c.opts.environment).opts.brief.includes('Page of repeated failures failed:')) fail(`mistakes report ${what}: failure note missing from brief`);
   if (!outcomesOf('steward-retro-mistakes-report').includes('precheck-failed')) fail(`mistakes report ${what}: not logged`);
 }
 setMistakes('url');
@@ -906,7 +902,8 @@ const realBin = process.env.STEWARD_MISTAKES_REPORT_BIN;
 process.env.STEWARD_MISTAKES_REPORT_BIN = '/nonexistent/mistakes-report';
 clearLog();
 r = await runHome('steward-retro-mistakes-report');
-same(r.result.outcome, 'precheck-failed', 'mistakes-report not installed');
+same([r.result.outcome, here(r)], ['healthy', 1], 'mistakes-report not installed still wakes daily retro');
+if (!outcomesOf('steward-retro-mistakes-report').includes('precheck-failed')) fail('mistakes-report not installed: precheck-failed not logged');
 process.env.STEWARD_MISTAKES_REPORT_BIN = realBin;
 Date.prototype.getDay = realGetDay;
 
@@ -964,11 +961,10 @@ clearLog();
 fs.rmSync(threadsFile, { force: true });
 setCheck(BURN, { wake: true, text: 'BURN-TEXT-SENTINEL', result: {} });
 day(1);
-await runHome('steward-retro');
 await runHome('steward-retro-intent-replay');
 Date.prototype.getDay = realGetDay;
 const t = saved();
-same(Object.keys(t).sort(), ['steward-retro', 'steward-retro-lead'], 'daily retro (Scout) and Monday retro (Lead) keep separate threads by seat');
+same(Object.keys(t).sort(), ['steward-retro-lead'], 'Monday retro (Lead) keeps its own thread');
 day(1);
 const second = await runHome('steward-retro-intent-replay');
 Date.prototype.getDay = realGetDay;
@@ -978,7 +974,7 @@ await runAsync('steward-board-gaps', {}); // shares the thread of steward-board-
 await runAsync('steward-token-burn-rate', {});
 await runAsync('steward-token-efficiency', {});
 const keys = Object.keys(saved()).sort();
-same(keys, ['steward-board-grooming', 'steward-retro', 'steward-retro-lead', 'steward-token-burn-rate', 'steward-token-efficiency'].sort(), 'one thread per family/seat, one per standalone steward');
+same(keys, ['steward-board-grooming', 'steward-retro-lead', 'steward-token-burn-rate', 'steward-token-efficiency'].sort(), 'one thread per family/seat, one per standalone steward');
 const ids = Object.values(saved());
 same(new Set(ids).size, ids.length, 'no two families share a thread');
 
@@ -1285,7 +1281,7 @@ const cases = {
       await runAsync(K, {});
       script.reply = () => 'HEALTHY';
       failFirst(true);
-      await runHome('steward-retro');
+      await runAsync('steward-token-efficiency', {});
       heal();
     } finally {
       fs.appendFileSync = real;
@@ -1665,12 +1661,12 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertRegex(text, r"  %s:\n    kind: systemd-user-timer\n" % name)
         for name in EXPECTED_SYSTEM_TIMERS:
             self.assertRegex(text, r"  %s:\n    kind: systemd-timer\n" % name)
-        # three original schedules (retro, board-grooming, the watchdog) were approved on 2026-12-02 and token-efficiency a day later;
-        # the other five rows came with the Phase 4 Intent (the cutover of the shared stewards to the pod, the link renewal)
-        self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 2)
+        # original schedules (board-grooming, the watchdog) were approved on 2026-12-02 and token-efficiency a day later;
+        # the other rows came with the Phase 4 Intent (the cutover of the shared stewards to the pod, the link renewal)
+        self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 1)
         # the watchdog was approved hourly on 2026-12-02 and Michael changed it to every 10 minutes on 2026-12-06
         self.assertIn('    schedule: "every 10 minutes"\n    enabled: true\n    hosts: [omarchy, agent-host]\n    approved_by: michael\n    approved_at: "2026-12-06"\n', re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
-        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 4 - 1 - 1)   # minus 1 each: steward-obligations was approved on its own (every 8 hours since 2026-12-24), and coordinator-clear came with ask 1515, not the Phase 4 Intent
+        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 3 - 1 - 1)   # minus 1 each: steward-obligations was approved on its own (every 8 hours since 2026-12-24), and coordinator-clear came with ask 1515, not the Phase 4 Intent
         # coordinator-clear (S5): every 12 hours, omarchy only, approved by Michael on ask 1515 (2026-12-09); on when the PR is applied
         clear = re.search(r"^  coordinator-clear:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertTrue(clear.startswith('    kind: t3-workflow\n    schedule: "every 12 hours (daily 03:00, 15:00 America/Los_Angeles)"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: "michael (ask 1515, reliability design)"\n    approved_at: "2026-12-09"\n'), clear)

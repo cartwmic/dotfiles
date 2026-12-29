@@ -179,20 +179,18 @@ class FleetSourcesPure(unittest.TestCase):
         # Somebody has to look, or an answer was given.
         "flagged", "unmatched",
         # A notice or a card did not reach anybody, or nobody can tell.
-        "notify-failed", "notify-skipped", "not-sent", "notice-unsent", "notice-retry", "delivery-error",
-        # A check or a steward could not do its job, or a gate is not watched as it should be.
+        "notify-failed", "notify-skipped", "not-sent", "notice-unsent", "notice-retry",
+        # A check or a steward could not do its job.
         "unavailable", "precheck-failed", "precheck-unavailable", "config-failed", "turn-failed", "thread-reuse-failed", "thread-model-not-set",
-        "incomplete", "report-failed", "deliver-failed", "ack-failed", "threads-file-corrupt", "gate-movers-missing", "gates-untracked",
-        "gates-table-missing", "gate-duplicate", "gate-track-miss",
+        "incomplete", "report-failed", "deliver-failed", "ack-failed", "threads-file-corrupt", "gate-movers-missing",
     }
 
     def test_every_outcome_a_watchdog_or_steward_writes_is_shown_or_known_as_routine(self):
         flows, clients = REPO / "dot_t3/workflows", WC
         # Where each file names its outcome: the call, and which argument it is. ask-owner.ts writes rows for whichever workflow uses it.
         writers = {flows / "watchdog.ts": {"appendWorkflowLog": 1}, flows / "stewards.ts": {"appendWorkflowLog": 1},
-                   clients / "watchdog-scan.ts": {"appendWorkflowLog": 1},
-                   clients / "stalled-items.ts": {"openRow": 2, "log": 1, "row": 0}, clients / "ask-owner.ts": {"row": 0},
-                   clients / "allowance-warning.ts": {"row": 0}}
+                   clients / "watchdog-scan.ts": {"appendWorkflowLog": 1, "row": 0},
+                   clients / "ask-owner.ts": {"row": 0}}
         # These write under a workflow name of their own, or only define the writer.
         others = {flows / name for name in ("agent-cases.ts", "coordinator-clear.ts", "decision.ts", "land.ts", "review.ts", "vouch.ts")} | {clients / "agent-cases.ts", clients / "scheduled-runtime.ts"}
         calls = re.compile(r"\b(?:appendWorkflowLog|appendWorkflowRow|safeWorkflowRow|makeAskOwner)\(")
@@ -213,8 +211,7 @@ class FleetSourcesPure(unittest.TestCase):
                     if not words:
                         unread.add((path.name, outcome))
         # These are the wrappers' own calls, read above where they are used.
-        self.assertEqual(unread, {("stalled-items.ts", "action: string"),
-                                  ("stalled-items.ts", "outcome"), ("stalled-items.ts", "action"), ("ask-owner.ts", "outcome")})
+        self.assertEqual(unread, {("ask-owner.ts", "outcome"), ("watchdog-scan.ts", "outcome")})
         # The later check of a relay notice writes its row under the workflow that sent the notice, which can be a watchdog or a steward.
         settled = re.search(r"const settledAs = (.+);", (clients / "watchdog-scan.ts").read_text(encoding="utf-8"))[1]
         written |= outcome_words("", 0, settled)
@@ -223,7 +220,7 @@ class FleetSourcesPure(unittest.TestCase):
         written |= set(re.findall(r'\["([^"]+)", \{', lost))
 
         self.assertEqual(written - fs.ROUTINE_OUTCOMES, self.SHOWN_OUTCOMES, "sort each new outcome: routine in fleet_sources.py, or shown here")
-        self.assertEqual(fs.ROUTINE_OUTCOMES - written, {"confirmed", "superseded", "judged", "left", "skipped"}, "a routine outcome that nobody writes")
+        self.assertEqual(set(fs.ROUTINE_OUTCOMES - written), {"confirmed", "superseded", "judged", "left", "skipped", "seen", "suppressed", "carded", "open-carded", "cleared", "open-cleared", "owner-lookup-error", "skipped-transient"}, "a routine outcome that nobody writes")
 
     def test_a_late_notice_is_shown_only_when_it_was_lost(self):
         for settled, shown in (("run-end-notified", []), ("relay-confirmed", []), ("notify-failed", ["notify-failed"])):
@@ -784,6 +781,7 @@ class InFlight(unittest.TestCase):
         }
         needs = [
             {"n": 5, "runId": "ae59883863bc6dea", "board_keys": ["AGENT-768"]},
+            {"n": 6, "runId": "bb11223344556677", "board_keys": ["AGENT-768"], "folds": ["cc22334455667788"]},
             {"n": 17, "runId": "d972bde54ea6e04e", "board_keys": []},
         ]
         handoffs = {
@@ -835,8 +833,22 @@ class InFlight(unittest.TestCase):
         fin_disp, fin_fp = resolve(["AGENT-555"])
         self.assertEqual((fin_disp, fin_fp), ("finished, nothing follows", "finished"))
 
-        # 4. Nobody is following this up (unlinked result OR open item with no owner/wait/card)
-        self.assertEqual(resolve([]), ("nobody is following this up", "nobody"))
+        # 4. Open/folded card named in text beats board-key fallback and works with no board key;
+        #    no board item + no open card -> "no board item"; open board item with no owner/wait/card -> "nobody is following this up"
+        self.assertEqual(
+            resolve([], text="The first repair has its card: ae59883863bc6dea."),
+            ("decision for him — card #5 (ae598838)", "decision:5:ae59883863bc6dea"),
+        )
+        self.assertEqual(
+            resolve(["AGENT-768"], text="AGENT-768 notice for second card bb11223344556677."),
+            ("decision for him — card #6 (bb112233)", "decision:6:bb11223344556677"),
+        )
+        self.assertEqual(
+            resolve([], text="Notice for folded card cc22334455667788."),
+            ("decision for him — card #6 (bb112233)", "decision:6:bb11223344556677"),
+        )
+        self.assertEqual(resolve([], text="The closed card is 0000000011111111."), ("no board item", "no-board-item"))
+        self.assertEqual(resolve([]), ("no board item", "no-board-item"))
         self.assertEqual(resolve(["AGENT-771"]), ("nobody is following this up", "nobody"))
 
         # Verify memo fingerprint changes when ending changes (e.g. AGENT-337 moves from running -> Done)

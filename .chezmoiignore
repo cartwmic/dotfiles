@@ -240,8 +240,6 @@ bin/**
 .local/bin/open-items
 # phone-notice: ntfy phone notice when owner questions wait in Main (personal only; reads open-items).
 .local/bin/phone-notice
-# gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
-.local/bin/gate-park
 # cluster-builder: hands a task to a helper in a throwaway container on the cluster (personal only: the work computer has no such cluster; docs/cluster-builder.md).
 .local/bin/cluster-builder
 # agent-cases: tries an agent's instructions on situations it once got wrong (personal only, like the T3 workflows and seat models it uses; docs/agent-cases.md).

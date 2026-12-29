@@ -1,5 +1,8 @@
 """The command line: arguments, what is printed, and one JSON log line per run (design principle 14).
 
+Synchronous entrypoints: `verify --json` (used by shartifact_vouch_gate.py and vouch-sign-off.ts) and `waive`.
+Internal workflow helpers: `check` and `judge` (driven by dot_t3/workflows/vouch.ts).
+
 Exit codes: 0 pass or recorded; 1 not passed or refused; 2 typed wrong. A refusal prints the reason and a `Next:` line on stderr.
 The log is `${XDG_STATE_HOME:-~/.local/state}/agent-ops/vouch.jsonl` (`VOUCH_LOG` moves it). A line holds the action, the outcome, the
 exit code, the duration, the file's name and a 12-character fingerprint. It never holds a file's text.
@@ -31,10 +34,8 @@ def file_word(path: str) -> str:
     return shell_word("./" + path if path.startswith("-") else path)
 
 
-CHECK_AGAIN = "check {file} --json\nThen resubmit to the vouch workflow."
+INTERNAL_COMMANDS = ("check", "judge")
 NEXT = {
-    "check": CHECK_AGAIN,
-    "judge": CHECK_AGAIN,
     "verify": "verify {file}",
     "waive": "waive {file} --by owner --decision ASK_ID --reason TEXT",
 }
@@ -42,6 +43,22 @@ NEXT = {
 
 def next_line(program: str, name: str, positionals: Sequence[str]) -> str:
     """What to type next, with the file that was typed. The first line is the whole command; what is not to be typed goes on a line below it."""
+    if name in INTERNAL_COMMANDS:
+        target = os.path.abspath(positionals[0]) if positionals else "/abs/path/to/FILE"
+        payload = {
+            "name": "NAME",
+            "file": target,
+            "writer": "WRITER_THREAD_ID",
+            "project": "mcp:PROJECT_ID",
+            "bar": "shared",
+            "scope": "SCOPE",
+            "sources": ["/abs/path/to/SOURCE"],
+            "instructions": "REVIEW_INSTRUCTIONS",
+        }
+        return (
+            f"t3 workflow start vouch --key NAME-v1 --input {shell_word(json.dumps(payload))}\n"
+            f"  (replace mcp:PROJECT_ID with the id from t3_project_list, sources with your evidence paths, and bump --key on each edit)"
+        )
     return f"{program} {NEXT[name].format(file=file_word(positionals[0]) if positionals else 'FILE')}"
 
 
@@ -53,11 +70,10 @@ OPTIONS = {
     "verify": ("json",),
     "waive": ("by", "decision", "reason"),
 }
-ALL_OPTIONS = ("by", "reason", "decision")
+ALL_OPTIONS = ("by", "reason", "decision", "sources", "scope", "root", "submission")
 BOOLEANS = ("json",)  # a flag that takes no value: `--json` is on, and the word after it is not its value
 USAGE = {
-    "check": "FILE [--sources FILE ...] [--root DIR] [--scope TEXT] [--json] [--by WRITER]   mechanical checks. --by starts a sign-off submission that every reviewer in the seat table must read",
-    "judge": "FILE --submission ID   record every reviewer's structured reply from stdin; print the review round, the findings and the reviewers that did not finish",
+    "check": "FILE [--sources PATH...] [--scope TEXT] [--json]   run mechanical evidence checks only (read-only); for sign-off run the vouch workflow",
     "verify": "FILE [--json]   is the file signed off, for exactly these bytes? --json prints one JSON object (state, sign_off, failed, lacking, waive)",
     "waive": "FILE --by owner --decision ASK_ID --reason TEXT   the owner accepts the failed checks of a file; the ask must hold his own answer naming the file's SHA-256",
 }
@@ -396,10 +412,10 @@ def _run(args: List[str], program: str, stats: Dict[str, Any]) -> int:
     word = args[0] if args else ""
     rest = args[1:]
     known = word in COMMANDS
-    everything = scan(args, ALL_OPTIONS, strict=False)
-    named = everything.positionals[0] if everything.positionals else None
-    if "help" in everything.flags and (named is None or named in COMMANDS):
-        out("usage:\n" + usage_text(program, named))
+    before_dash = args[:args.index("--")] if "--" in args else args
+    if "--help" in before_dash or "-h" in before_dash:
+        named = next((a for a in before_dash if not a.startswith("-")), None)
+        out("usage:\n" + usage_text(program, named if named in USAGE else None))
         stats.update(action="help", outcome="help")
         return 0
     lenient = scan(rest if known else [], ALL_OPTIONS, strict=False)
@@ -411,9 +427,13 @@ def _run(args: List[str], program: str, stats: Dict[str, Any]) -> int:
 
     try:
         if not known:
-            names = ", ".join(COMMANDS)
+            names = ", ".join(USAGE)
             raise Usage(f"no command given (commands: {names})" if word == "" else f'unknown command "{word}" (commands: {names})')
         parsed = scan(rest, OPTIONS[word], strict=True)
+        is_internal = word == "judge" or (word == "check" and "by" in parsed.values)
+        if is_internal and os.environ.get("VOUCH_WORKFLOW_INTERNAL") != "1":
+            names = ", ".join(USAGE)
+            raise Usage(f'"{word}" submission/judgment is internal to the vouch workflow; run `t3 workflow start vouch ...` instead (public commands: {names})')
         call = Call(program, parsed, out, err, stop, stats)
         stats["action"] = word
         return COMMANDS[word](call)

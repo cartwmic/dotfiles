@@ -335,10 +335,6 @@ class Open(Base):
         dup = next(row for row in rows if row["outcome"] == "dup-refused")
         self.assertEqual({k: dup[k] for k in ("workflow", "run", "stage", "item", "gate", "rule")},
                          {"workflow": "decision-open", "run": "run-g", "stage": "decision-open", "item": None, "gate": "run-g:approve-plan", "rule": "item"})
-        recommended = next(row for row in rows if row["outcome"] == "gate-recommended")
-        self.assertEqual({k: recommended[k] for k in ("workflow", "run", "stage", "gate", "text", "by", "source")},
-                         {"workflow": "gate-park", "run": "run-g", "stage": "gate-park", "gate": "run-g:approve-plan",
-                          "text": "merge", "by": "reply-thread", "source": "decision-refused"})
         self.assertTrue(all(row["utc"] and row["workflow"] and row["stage"] for row in rows))
 
     def test_a_card_whose_link_is_an_open_gate_link_is_refused_and_open_items_gets_the_links(self):
