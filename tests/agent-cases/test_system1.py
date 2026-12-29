@@ -286,6 +286,25 @@ class System1CLITests(unittest.TestCase):
         self.assertEqual([r["mode"] for r in grade_rows[-3:]], ["once", "once", "count"])
         self.assertEqual([r["outcome"] for r in grade_rows[-3:]], ["refused", "let-through", "counted"])
 
+        # `agent-check mode all default` clears saved claim-check and legacy vouch off switches so grading resumes
+        agent_check_cli = REPO / "dot_local/bin/executable_agent-check"
+        for key in ("claim-check", "vouch"):
+            with self.subTest(reset_key=key):
+                modes_path.write_text(json.dumps({key: "off"}), encoding="utf-8")
+                reset = subprocess.run(
+                    [str(agent_check_cli), "mode", "all", "default"],
+                    env=self.env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(reset.returncode, 0, reset.stdout + reset.stderr)
+                after = json.loads(modes_path.read_text(encoding="utf-8"))
+                self.assertNotIn("claim-check", after)
+                self.assertNotIn("vouch", after)
+                resumed = subprocess.run(
+                    [sys.executable, "-I", str(SYSTEM1_SCRIPT), "grade", "--claim-file", str(claim), "--evidence-file", str(ev)],
+                    env=sess_env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(resumed.returncode, 2, resumed.stdout + resumed.stderr)
+
     def test_shipped_unverified_assertion_gold_set_is_valid_40y_40n(self):
         lines = [json.loads(l) for l in GOLD_ASSERTION.read_text(encoding="utf-8").splitlines() if l.strip()]
         self.assertGreaterEqual(sum(1 for r in lines if r["expected"]), 40)

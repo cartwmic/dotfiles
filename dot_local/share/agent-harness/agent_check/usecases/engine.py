@@ -15,6 +15,7 @@ from agent_check.domain.models import (
     INTENT_SPOTTER_CRITERIA_FALSE,
     INTENT_SPOTTER_CRITERIA_TRUE,
     INTENT_SPOTTER_QUESTION,
+    LEGACY_MODE_KEYS,
     ManyVerdict,
     OverLimitError,
     QuestionSpec,
@@ -957,4 +958,8 @@ def run_mode_reset(
             duration_ms=0,
             session=session,
         )
+    if target == "all":
+        for legacy_rule in LEGACY_MODE_KEYS:
+            if legacy_rule not in ALL_RULES:
+                state.clear_mode(legacy_rule)
     return names
