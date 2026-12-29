@@ -333,3 +333,129 @@ test "old queue entry never holds top, unranked, or highest-ranked under-pace ch
     let rel = pick_next_release(q_top, ranks.view_of(), paces_over.view_of(), 1000)
     assert rel.len() == 1u64 && rel[0] == "t_top"
 }
+
+test "stopped plan blocks pick_next_release and pick_one_per_plan_release" {
+    let ok_pace = PlanPace {
+        plan: "codex", left_pct: 95.0, hours_to_reset: 160.0,
+        allowed_pts_per_h: 0.5, pts_per_agent_h: 1.0, allowed_agent_h_per_h: 0.5,
+        short_agent_h_per_h: 0.0, rolling_24h_hours: 1.0, rolling_24h_pts: 1.0,
+        over_pace: false,
+    }
+    let ranks: Vec<RankEntry> = [
+        RankEntry { thread: "t1", rank: 1, top: true, since: "" },
+        RankEntry { thread: "t2", rank: 2, top: false, since: "" },
+        RankEntry { thread: "g1", rank: 1, top: false, since: "" },
+        RankEntry { thread: "g2", rank: 3, top: false, since: "" },
+    ]
+    let q = HoldQueue {
+        stopped_plans: [StoppedPlan { plan: "codex", stopped_at: "2026-12-28T23:55:00Z", reason: "test" }],
+        held: [
+            HeldChat { thread: "t1", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, messages: [] },
+            HeldChat { thread: "t2", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, messages: [] },
+            HeldChat { thread: "g2", plan: "antigravity", harness: "antigravity", held_since: "t", held_since_ms: 0, messages: [] },
+            HeldChat { thread: "g1", plan: "antigravity", harness: "antigravity", held_since: "t", held_since_ms: 0, messages: [] },
+        ],
+    }
+    assert is_plan_stopped(q.clone(), "codex").is_some()
+    assert is_plan_stopped(q.clone(), "antigravity").is_none()
+    let paces: Vec<PlanPace> = [ok_pace]
+    // Even top-ranked chat on a stopped plan MUST NOT auto-release.
+    let auto_rel = pick_next_release(q.clone(), ranks.view_of(), paces.view_of(), 10_000_000)
+    assert !auto_rel.contains("t1") && !auto_rel.contains("t2")
+    // pick_one_per_plan_release skips stopped codex and picks ONLY the highest-ranked antigravity chat (g1).
+    let one_rel = pick_one_per_plan_release(q.clone(), ranks.view_of())
+    assert one_rel.len() == 1u64 && one_rel[0] == "g1"
+    // pick_highest_ranked_held returns ONLY t1 for codex.
+    let best_codex = pick_highest_ranked_held(q, ranks.view_of(), "codex")
+    assert best_codex == .Some("t1")
+}
+
+test "coordinator and stop orders always pass a hold" {
+    assert is_explicit_stop_order("Stop everything now")
+    assert is_explicit_stop_order("stop codex")
+    assert is_explicit_stop_order("Stop!")
+    assert is_explicit_stop_order("URGENT: stop codex now")
+    assert is_explicit_stop_order("Please stop now")
+    assert is_explicit_stop_order("[T3 Code: the agent in T3 thread \"coord-1\" sent this message, not the user.]\n\nPlease stop codex immediately")
+    assert !is_explicit_stop_order("URGENT: start a new build")
+    assert !is_explicit_stop_order("Yes\n(answered by Main)")
+    assert !is_explicit_stop_order("Continue the routine build")
+    // Unknown plan (no pace sample) still picks highest-ranked held chat, not first saved.
+    let q_unk = HoldQueue {
+        held: [
+            HeldChat { thread: "t-low", plan: "codex", harness: "codex", held_since: "2026-12-28T05:00:00Z", held_since_ms: 1000 },
+            HeldChat { thread: "t-hi", plan: "codex", harness: "codex", held_since: "2026-12-28T05:01:00Z", held_since_ms: 2000 },
+        ],
+    }
+    let r_unk: Vec<RankEntry> = [
+        RankEntry { thread: "t-low", rank: 5 },
+        RankEntry { thread: "t-hi", rank: 1 },
+    ]
+    let empty_paces: Vec<PlanPace> = []
+    let unk_picked = pick_next_release(q_unk, r_unk.view_of(), empty_paces.view_of(), 999_999)
+    assert unk_picked.len() == 1u64 && unk_picked[0] == "t-hi"
+    assert canonical_plan_arg("gemini") == "antigravity"
+    assert canonical_plan_arg("claude") == "claudeAgent"
+    assert canonical_plan_arg("codex") == "codex"
+}
+
+test "pending release blocks additional releases on same plan including unranked" {
+    let ranks: Vec<RankEntry> = [
+        RankEntry { thread: "t1", rank: 1, top: false, since: "" },
+    ]
+    let q = HoldQueue {
+        held: [
+            HeldChat { thread: "t1", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, pending_nonce: "n1", pending_max_seq: 1, pending_sent_ms: 100, messages: [] },
+            HeldChat { thread: "u1", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, messages: [] },
+            HeldChat { thread: "u2", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, messages: [] },
+        ],
+    }
+    assert pick_highest_ranked_held(q.clone(), ranks.view_of(), "codex").is_none()
+    assert pick_one_per_plan_release(q.clone(), ranks.view_of()).is_empty()
+    let paces: Vec<PlanPace> = []
+    assert pick_next_release(q, ranks.view_of(), paces.view_of(), 10_000_000).is_empty()
+}
+
+test "post-reset 2h window clamps to actual reset time and keeps work before delayed sample" {
+    let t0: i64 = 10_000_000_000
+    let reset_at = t0 + 3_600_000
+    let sample_at = reset_at + 600_000
+    let now_ms = sample_at + 60_000
+    let samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: t0, account: "codex", used_pct: 40.0, resets_at_ms: reset_at },
+        AllowanceSample { at_ms: t0 + 1_800_000, account: "codex", used_pct: 50.0, resets_at_ms: reset_at },
+        AllowanceSample { at_ms: sample_at, account: "codex", used_pct: 1.0, resets_at_ms: reset_at + 7 * DAY_MS },
+    ]
+    // Pre-reset burst is excluded, while post-reset work (between reset_at and delayed sample_at) IS counted.
+    let turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "old", plan: "codex", start_ms: t0, end_ms: reset_at - 60_000, running: false, thread_active: true },
+        TurnSpan { thread: "new", plan: "codex", start_ms: reset_at, end_ms: reset_at + 300_000, running: false, thread_active: true },
+    ]
+    let empty_exp: Vec<ExpectedReset> = []
+    let p = compute_plan_pace("codex", samples.view_of(), empty_exp.view_of(), turns.view_of(), now_ms)
+    let .Some(pace) = p else { assert false; return }
+    assert pace.short_agent_h_per_h > 0.0
+    assert pace.short_agent_h_per_h < 0.6
+}
+
+test "past expected reset date and reserve are completely ignored" {
+    let t0: i64 = 10_000_000_000
+    let now_ms = t0 + 4 * HOUR_MS
+    let api_reset = now_ms + 6 * DAY_MS
+    let past_expected = now_ms - HOUR_MS
+    let samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: t0, account: "codex", used_pct: 10.0, resets_at_ms: api_reset },
+        AllowanceSample { at_ms: now_ms, account: "codex", used_pct: 20.0, resets_at_ms: api_reset },
+    ]
+    let turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "a", plan: "codex", start_ms: t0, end_ms: now_ms, running: false, thread_active: true },
+    ]
+    let exp_list: Vec<ExpectedReset> = [ExpectedReset { resets_at_ms: past_expected, keep: 50.0, since_ms: t0 }]
+    let empty_exp: Vec<ExpectedReset> = []
+    let p_with = compute_plan_pace("codex", samples.view_of(), exp_list.view_of(), turns.view_of(), now_ms)
+    let p_none = compute_plan_pace("codex", samples.view_of(), empty_exp.view_of(), turns.view_of(), now_ms)
+    let .Some(a) = p_with else { assert false; return }
+    let .Some(b) = p_none else { assert false; return }
+    assert a.allowed_pts_per_h == b.allowed_pts_per_h
+    assert a.hours_to_reset == b.hours_to_reset
+}

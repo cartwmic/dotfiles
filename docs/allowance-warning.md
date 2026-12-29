@@ -32,7 +32,7 @@ At each turn start, `pace-check` compares the plan's short-window (2-hour) agent
 - On the 10-minute watchdog scan, `pace-check tick` releases held chats in reverse order (highest rank first) once held at least 30 minutes and under pace, coalescing held messages with sender and `held_since` over `t3 thread send <thread> -` stdin.
 - Not covered: standalone hook-less Claude runs (`agent-cases` and `cluster-builder`, ~0.5 agent-hours/day).
 - Fail-open: any error or missing file logs a row to `~/.local/state/pace-check/log.jsonl` and lets the turn pass.
-- One-command off switch and rollback: run `pace-check off` first (creates `~/.config/agent-harness/pace-check.off`, flushes all held chats, exits non-zero if any send failed; the 10-minute watchdog tick retries any remaining unflushed chats until empty). Once `pace-check off` exits 0, `git revert` + `dotfiles-apply` cleanly removes the change. `pace-check on` re-enables holding without touching saved messages.
+- One-command off switch and rollback: run `pace-check off` first (creates `~/.config/agent-harness/pace-check.off` and releases at most one highest-ranked held chat per unstopped plan instead of flushing every held chat at once; the 10-minute watchdog tick continues releasing one at a time while off). `pace-check on` re-enables holding without touching saved messages. To stop a plan and hold new starts on this host, run `pace-check stop <plan>`; to resume with one chat, run `pace-check release-next <plan>`.
 
 ## Reviewer picker
 
