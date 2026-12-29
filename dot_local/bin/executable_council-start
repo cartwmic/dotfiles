@@ -4,13 +4,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { checkCouncilReadiness, selectCouncilSeats } from "../share/agent-harness/workflow_clients/council.ts";
+import { safeWorkflowRow } from "../share/agent-harness/workflow_clients/ask-owner.ts";
 import { loadSeatModels } from "../share/agent-harness/seats/load-seat-models.ts";
 
 const argv = process.argv.slice(2), opts = {};
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--dry-run" || argv[i] === "--help" || argv[i] === "-h") opts[argv[i]] = true;
   else if (argv[i].startsWith("--") && i + 1 < argv.length) opts[argv[i]] = argv[++i];
-  else { console.error("Usage: council-start --title TITLE (--brief-file FILE | --brief TEXT) [--project NAME] [--notify-thread ID] [--only c1,c2 --quote WORDS --message-id ID] [--dry-run]"); process.exit(2); }
+  else { console.error("Usage: council-start --title TITLE (--brief-file FILE | --brief TEXT) [--project NAME] [--only c1,c2 --quote WORDS --message-id ID] [--dry-run]"); process.exit(2); }
 }
 const title = String(opts["--title"] ?? "").trim();
 const brief = opts["--brief-file"] ? fs.readFileSync(String(opts["--brief-file"]), "utf8") : String(opts["--brief"] ?? "");
@@ -18,20 +19,29 @@ if (opts["--help"] || opts["-h"] || !title || !brief.trim()) { console.error("Mi
 
 const only = opts["--only"] ? String(opts["--only"]).split(",").map((s) => s.trim()).filter(Boolean) : undefined;
 const sel = selectCouncilSeats(loadSeatModels().reviewers, { only, quote: opts["--quote"], messageId: opts["--message-id"] });
-if (!sel.ok) { console.error(sel.reason); process.exit(1); }
+if (!sel.ok) { safeWorkflowRow({ workflow: "council-start", title, outcome: "refused", reason: sel.reason }); console.error(sel.reason); process.exit(1); }
 
 const home = process.env.HOME || os.homedir();
-const readJson = (bin, args) => { try { return JSON.parse(execFileSync(bin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })); } catch { return null; } };
+const readOut = (bin, args) => { try { return execFileSync(bin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return null; } };
 const t3Bin = process.env.COUNCIL_T3_BIN || path.join(home, ".local/bin/t3");
-const paceBin = process.env.COUNCIL_PACE_CHECK_BIN || path.join(home, ".local/bin/pace-check");
+const paceBin = process.env.COUNCIL_PACE_CHECK_BIN || path.join(home, ".local/share/blood/bin/pace-check");
 const queuePath = process.env.COUNCIL_QUEUE_PATH || path.join(home, ".local/state/pace-check/queue.json");
 let stopped = [];
 try { const q = JSON.parse(fs.readFileSync(queuePath, "utf8")); if (Array.isArray(q?.stopped_plans)) stopped = q.stopped_plans.map((s) => (typeof s === "string" ? s : s?.plan ?? "")).filter(Boolean); } catch {}
 
-const ready = checkCouncilReadiness(sel.seats, readJson(t3Bin, ["usage", "limits", "--json"]), readJson(paceBin, ["list", "--json"]), stopped);
-if (!ready.ok) { console.error(`Refused: cannot start council (${ready.blockers.join("; ")}). Started no seats; tell the Coordinator.`); process.exit(1); }
+const paceText = readOut(paceBin, ["list", "--json"]);
+const pace = paceText ? (() => { try { return JSON.parse(paceText); } catch { return null; } })() : null;
+const ready = checkCouncilReadiness(sel.seats, readOut(t3Bin, ["usage", "limits"]), pace, stopped);
+if (!ready.ok) {
+  const reason = `Refused: cannot start council (${ready.blockers.join("; ")}). Started no seats; tell the Coordinator.`;
+  safeWorkflowRow({ workflow: "council-start", title, outcome: "refused", reason, blockers: ready.blockers });
+  console.error(reason);
+  process.exit(1);
+}
 if (ready.overPace.length) console.error(`Note: over pace (starting anyway for owner-ordered council): ${ready.overPace.join(", ")}`);
 
-const payload = { title, brief, ...(opts["--project"] ? { project: opts["--project"] } : {}), ...(only ? { only } : {}), ...(opts["--quote"] ? { quote: opts["--quote"] } : {}), ...(opts["--message-id"] ? { messageId: opts["--message-id"] } : {}), ...(opts["--notify-thread"] ? { notifyThreadId: opts["--notify-thread"] } : {}) };
+const payload = { title, brief, ...(opts["--project"] ? { project: opts["--project"] } : {}), ...(only ? { only } : {}), ...(opts["--quote"] ? { quote: opts["--quote"] } : {}), ...(opts["--message-id"] ? { messageId: opts["--message-id"] } : {}) };
 if (opts["--dry-run"]) { console.log(JSON.stringify({ ok: true, seats: sel.seats.map((s) => ({ name: s.name, company: s.company, model: s.model })), overPace: ready.overPace }, null, 2)); process.exit(0); }
-console.log(execFileSync(t3Bin, ["workflow", "start", "council", "--key", `council-${Date.now()}-${process.pid}`, "--input", JSON.stringify(payload), "--json"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim());
+const out = execFileSync(t3Bin, ["workflow", "start", "council", "--key", `council-${Date.now()}-${process.pid}`, "--input", JSON.stringify(payload), "--json"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+safeWorkflowRow({ workflow: "council-start", title, outcome: "started", seats: sel.seats.map((s) => s.company), overPace: ready.overPace });
+console.log(out);

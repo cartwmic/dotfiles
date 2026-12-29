@@ -43,7 +43,7 @@ class SkillTest(unittest.TestCase):
                 self.assertNotRegex(text, pattern, what)
 
     def test_personal_requires_all_three_companies_and_leaves_work_unchanged(self):
-        first_lines = "\n".join(self.personal.splitlines()[:18])
+        first_lines = " ".join(self.personal.splitlines()[:18])
         for phrase in (
             "council-start",
             "Claude, Codex and Gemini",

@@ -48,9 +48,12 @@ class CouncilStartTests(unittest.TestCase):
         self.pace_bin = self.dir / "pace-check"
         self.usage_json = {
             "accounts": [
-                {"driver": "claudeAgent", "limits": {"windows": [{"kind": "weekly", "usedPercent": 40}]}},
-                {"driver": "codex", "limits": {"windows": [{"kind": "weekly", "usedPercent": 30}]}},
-                {"driver": "antigravity", "limits": {"windows": [{"kind": "weekly", "usedPercent": 10}]}},
+                {"id": "a1", "driver": "claudeAgent", "email": "c@example.test", "plan": "Max", "limits": {"checkedAt": "2026-12-28T23:00:00Z", "windows": [{"kind": "weekly", "label": "Weekly", "usedPercent": 40, "resetsAt": "2027-01-01T00:00:00Z"}, {"kind": "session", "label": "Session", "usedPercent": 20, "resetsAt": "2026-12-29T04:00:00Z"}]}},
+                {"id": "a2", "driver": "codex", "email": "x@example.test", "plan": "Pro", "limits": {"checkedAt": "2026-12-28T23:00:00Z", "windows": [{"kind": "weekly", "label": "Weekly", "usedPercent": 30, "resetsAt": "2027-01-01T00:00:00Z"}]}},
+                {"id": "a3", "driver": "antigravity", "email": "g@example.test", "plan": "Pro", "limits": {"checkedAt": "2026-12-28T23:00:00Z", "windows": [
+                    {"kind": "weekly", "label": "Gemini Weekly", "usedPercent": 10, "resetsAt": "2027-01-01T00:00:00Z"},
+                    {"kind": "weekly", "label": "Claude and GPT Weekly", "usedPercent": 100, "resetsAt": "2027-01-01T00:00:00Z"},
+                ]}},
             ]
         }
         self.pace_json = {
@@ -73,7 +76,8 @@ class CouncilStartTests(unittest.TestCase):
         pace_file.write_text(json.dumps(self.pace_json))
         make_fake_bin(
             self.t3_bin,
-            f"""if [ "$1" = "usage" ]; then cat "{usage_file}"; exit 0; fi
+            f"""if [ "$1" = "usage" ] && [ "$2" = "limits" ] && [ "$#" -eq 2 ]; then cat "{usage_file}"; exit 0; fi
+if [ "$1" = "usage" ]; then echo "Unrecognized flag" >&2; exit 2; fi
 echo "$@" >> "{self.starts_log}"
 echo '{{"runId":"council-run-1"}}'""",
         )
@@ -105,6 +109,7 @@ echo '{{"runId":"council-run-1"}}'""",
         make_seat_models(self.seats_file, ALL_THREE)
         res = self._run("--title", "Design", "--brief", "Compare options", "--only", "claude,gemini")
         self.assertNotEqual(res.returncode, 0)
+        self.assertIn("codex", res.stderr.lower())
         self.assertIn("--quote", res.stderr)
         self.assertIn("--message-id", res.stderr)
         self.assertFalse(self.starts_log.exists())
@@ -117,10 +122,28 @@ echo '{{"runId":"council-run-1"}}'""",
         res = self._run("--title", "Design", "--brief", "Compare options")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("council-run-1", res.stdout)
-        self.assertIn("over pace", res.stderr.lower())
+        over_lines = [l for l in res.stderr.splitlines() if "over pace" in l.lower()]
+        self.assertEqual(len(over_lines), 1, res.stderr)
         for plan in ("claudeAgent", "codex", "antigravity"):
-            self.assertIn(plan, res.stderr)
+            self.assertIn(plan, over_lines[0])
         self.assertTrue(self.starts_log.exists())
+
+    def test_refuses_when_limits_unreadable_or_session_exhausted(self):
+        make_seat_models(self.seats_file, ALL_THREE)
+        # Session exhausted on Claude refuses even if weekly is 40%.
+        self.usage_json["accounts"][0]["limits"]["windows"][1]["usedPercent"] = 100
+        self._write_bins()
+        res = self._run("--title", "Design", "--brief", "Compare options")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("claude", res.stderr.lower())
+        self.assertFalse(self.starts_log.exists())
+
+        # Unreadable usage limits fails closed.
+        make_fake_bin(self.t3_bin, 'echo "boom" >&2; exit 1')
+        res2 = self._run("--title", "Design", "--brief", "Compare options")
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("usage limits", res2.stderr.lower())
+        self.assertFalse(self.starts_log.exists())
 
     def test_refuses_when_any_required_company_is_stopped_or_exhausted(self):
         make_seat_models(self.seats_file, ALL_THREE)
@@ -164,6 +187,29 @@ echo '{{"runId":"council-run-1"}}'""",
 
     def test_council_start_excluded_from_work_profile(self):
         self.assertIn(".local/bin/council-start", CHEZMOIIGNORE.read_text())
+
+    def test_pure_selection_and_workflow_execution(self):
+        # Pure zero-mock unit test of selectCouncilSeats and checkCouncilReadiness, plus workflow registration & execution.
+        script = f"""
+import assert from "node:assert/strict";
+import {{ selectCouncilSeats, checkCouncilReadiness }} from {json.dumps(str(ROOT / "dot_local/share/agent-harness/workflow_clients/council.ts"))};
+const seats = {json.dumps(ALL_THREE)};
+const s1 = selectCouncilSeats(seats);
+assert.equal(s1.ok, true);
+assert.deepEqual(s1.seats.map(s => s.company), ["claude", "codex", "gemini"]);
+const s2 = selectCouncilSeats(seats, {{ only: ["claude", "gemini"] }});
+assert.equal(s2.ok, false);
+assert.match(s2.reason, /codex/i);
+const rFail = checkCouncilReadiness(s1.seats, null, null);
+assert.equal(rFail.ok, false);
+const rOk = checkCouncilReadiness(s1.seats, {json.dumps(json.dumps(self.usage_json))}, {{ off: false, paces: [{{ plan: "codex", over_pace: true }}] }});
+assert.equal(rOk.ok, true);
+assert.deepEqual(rOk.overPace, ["codex"]);
+console.log("PURE_OK");
+"""
+        res = subprocess.run(["node", "--experimental-strip-types", "--input-type=module", "-e", script], text=True, capture_output=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("PURE_OK", res.stdout)
 
 
 if __name__ == "__main__":

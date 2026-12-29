@@ -1,13 +1,12 @@
 import type { Reviewer } from "../seats/load-seat-models.ts";
 import { harnessOfInstance } from "../seats/load-seat-models.ts";
+import { fromT3 } from "../../steward-checks/allowances.ts";
 
-export const COUNCIL_COMPANIES = ["claude", "codex", "gemini"] as const;
+const COUNCIL_COMPANIES = ["claude", "codex", "gemini"] as const;
+export { COUNCIL_COMPANIES };
 export type CouncilCompany = (typeof COUNCIL_COMPANIES)[number];
 export type CouncilSeat = Reviewer & { company: CouncilCompany };
 
-export interface UsageSnap {
-  accounts?: Array<{ driver?: string; error?: string; limits?: { windows?: Array<{ kind?: string; usedPercent?: number }> } }>;
-}
 export interface PaceSnap {
   off?: boolean;
   stopped_plans?: Array<string | { plan?: string }>;
@@ -30,10 +29,11 @@ export function selectCouncilSeats(
       if (!COUNCIL_COMPANIES.includes(c)) return { ok: false, reason: `Refused: unknown company "${raw}".` };
       if (!normalized.includes(c)) normalized.push(c);
     }
-    if (normalized.length < COUNCIL_COMPANIES.length) {
+    const omitted = COUNCIL_COMPANIES.filter((c) => !normalized.includes(c));
+    if (omitted.length) {
       const quote = (input.quote ?? "").trim(), messageId = (input.messageId ?? "").trim();
       if (!quote || !messageId) {
-        return { ok: false, reason: "Refused: fewer than all three companies requires --quote and --message-id." };
+        return { ok: false, reason: `Refused: missing ${omitted.join(", ")} — fewer than all three companies requires --quote and --message-id.` };
       }
       waiver = { quote, messageId };
     }
@@ -54,7 +54,7 @@ export function selectCouncilSeats(
 
 export function checkCouncilReadiness(
   seats: CouncilSeat[],
-  usage: UsageSnap | null,
+  usageText: string | null,
   pace: PaceSnap | null,
   stoppedPlans: string[] = [],
 ): { ok: boolean; blockers: string[]; overPace: string[] } {
@@ -65,16 +65,26 @@ export function checkCouncilReadiness(
     ...(pace?.stopped_plans ?? []).map((s) => (typeof s === "string" ? s : s.plan ?? "")).filter(Boolean),
   ]);
 
+  const parsed = usageText ? fromT3(usageText) : undefined;
+  if (!parsed) {
+    return { ok: false, blockers: ["cannot read t3 usage limits"], overPace };
+  }
+
   for (const seat of seats) {
     if (stopped.has(seat.instanceId)) {
       blockers.push(`${seat.company} (${seat.name}): plan ${seat.instanceId} is stopped`);
     }
-    if (usage) {
-      const accts = (usage.accounts ?? []).filter((a) => a.driver === seat.instanceId);
-      if (!accts.length) blockers.push(`${seat.company} (${seat.name}): not signed in`);
-      else if (!accts.some((a) => !a.error && !((a.limits?.windows ?? []).some((w) => w.kind === "weekly" && (w.usedPercent ?? 0) >= 100)))) {
-        blockers.push(`${seat.company} (${seat.name}): allowance at zero or account error`);
-      }
+    const matching = parsed.allowances.filter((a) => {
+      if (a.driver !== seat.instanceId) return false;
+      if (a.scope === "Fable") return false;
+      if (seat.instanceId === "antigravity" && a.scope === "Claude and GPT") return false;
+      return true;
+    });
+    if (!matching.length) {
+      blockers.push(`${seat.company} (${seat.name}): not signed in or limits unreadable`);
+    } else {
+      const hasRoom = matching.some((a) => a.usedPercent < 100 && (a.sessionLeft === null || a.sessionLeft === undefined || a.sessionLeft > 0));
+      if (!hasRoom) blockers.push(`${seat.company} (${seat.name}): allowance at zero`);
     }
     if (pace && !pace.off && (pace.paces ?? []).some((p) => p.plan === seat.instanceId && p.over_pace)) {
       overPace.push(seat.instanceId);
