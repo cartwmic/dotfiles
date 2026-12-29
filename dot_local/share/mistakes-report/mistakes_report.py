@@ -519,11 +519,8 @@ def http(base, method, path, body=None, *, writer=None):
         return json.loads(resp.read())
 
 
-def publish(base, state_dir, html, *, writer, todo=()):
+def publish(base, state_dir, html, *, writer):
     """Create the page once, then update it in place. -> (page id, version before or None, version after, was_created)."""
-    # The caller still needs the repairs if publishing fails.
-    for line in todo:
-        print("todo: " + line, flush=True)
     idfile = Path(state_dir) / "page-id"
     aid = idfile.read_text().strip() if idfile.exists() else ""
     if not aid:
@@ -661,8 +658,7 @@ def make(a, model_fn, now, paid):
     writer = None
     if not a.no_publish:
         writer = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
-        aid, before, after, created = publish(a.shartifacts, a.state_dir, html, writer=writer,
-                                               todo=(failures_record.get("failures") or {}).get("todo") or ())
+        aid, before, after, created = publish(a.shartifacts, a.state_dir, html, writer=writer)
         result.update(page_id=aid, url="%s/view/%s" % (a.shartifacts, aid), version_before=before, version_after=after, created=created)
     snapshot = {"start": stamp(wins["this"][0]), "end": stamp(now), "classes_hash": chash, "findings": {c: v["this"] for c, v in findings.items()},
                 "escapes": {c: v["this"] for c, v in escapes.items()}, "tool_errors": [[t, e, n] for (t, e), n in sorted(this_rows.items())],
@@ -711,6 +707,8 @@ def main(argv=None):
     if r.get("url"):
         print("%s page %s version %s -> %s" % ("created" if r["created"] else "updated", r["page_id"], r["version_before"], r["version_after"]))
         failures = rec.get("failures") or {}
+        for line in failures.get("todo") or []:
+            print("todo: " + line)                # stewards.ts tells the Coordinator, when `state` is another than in its last message
         if failures.get("state"):
             print("state: " + json.dumps(failures["state"]))
         print(r["url"])
