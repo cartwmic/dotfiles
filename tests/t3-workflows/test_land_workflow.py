@@ -894,6 +894,7 @@ await reject('race',/Fix-forward/);
 const fixCard=JSON.parse(fs.readFileSync(file('decision')));
 const snap7=JSON.parse(fs.readFileSync(file('snapshot')))[7];
 assert.equal(fixCard.key,'land-fix-'+snap7.merge_commit_sha);
+assert.match(fixCard.background,/^\d{4}-\d\d-\d\d .*merge check.*not verified/);
 assert.equal(fixCard.decision,'Fix forward '+repo+'? The merged commit did not match what was tested.');
 const failed=await reject('race',/Fix forward/,[7,8]);
 const tested=failed.trace.find(r=>r.outcome==='tested');
@@ -1227,7 +1228,8 @@ data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
 process.env.AGENT_COORDINATOR_THREAD_ID='coordinator-thread';
 for(const notifyThreadId of ['lead-thread','mcp:launch:lead']){
  await reject('',/Await owner decision/,[7],'',{notifyThreadId});
- assert.match(asked().decision,/spend/); assert.equal(asked().replyThreadId,notifyThreadId);
+ assert.match(asked().decision,/spend/);
+assert.match(asked().background,/^\d{4}-\d\d-\d\d .*change 7.*separate approval/); assert.equal(asked().replyThreadId,notifyThreadId);
 }
 for(const extra of [{},{notifyThreadId:'not a thread'}]){
  await reject('',/Await owner decision/,[7],'',extra);
@@ -1237,6 +1239,7 @@ reviewed(7,withFinding({serious:true}));
 const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner'],{cwd:projectPath,env:{...process.env,...env}});
 settle({T3CODE_THREAD_ID:'lead-thread'});
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
+assert.match(asked().background,/^\d{4}-\d\d-\d\d .*change 7.*unresolved/);
 settle({});
 assert.match(asked().key,/^land-finding-/); assert(!('replyThreadId' in asked()));
 const request=(source,env)=>{ fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source,examples:['You type a price and its spaces stay.']}));
@@ -1720,6 +1723,7 @@ data.base=commit('main-moved',base,{unrelated:'from main\n'});
 git('switch','-q','price'); git('merge','-q','--no-edit',data.base); push();
 assert.equal((await review()).agents.length,0);
 await merges(); assert.equal(asked().key,ask.key);
+assert.match(asked().background,/^\d{4}-\d\d-\d\d .*change 7.*reviewers/);
 settle('fixed',doubt(first));
 change("print('a  b')\n");
 says=name=>name===second.name?unfit('It adds two pages.'):{};

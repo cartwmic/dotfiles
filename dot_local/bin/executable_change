@@ -377,7 +377,9 @@ async function settle() {
       }
       if (owner) {
         if (given.card === "asking") {
-          given.card = askCard(markQuestion(record, id, given));
+          const background = given.at.slice(0, 10) + " The review of change " + record.pr + " in " + record.repo +
+            " left one issue unresolved. The lead needs your decision before the change can go ahead.";
+          given.card = askCard({ ...markQuestion(record, id, given), background });
           console.log("Asked the owner: card " + given.card);
           if (given.cut) record = await io.addUnlessHeld(record.pr, checked);
         }

@@ -11,7 +11,7 @@ import type { Loaded, Pin } from "./land-io.ts";
 
 export type Protection = { names: string[]; strict: boolean } | null;
 export type Combined = { base: string; head: string; tree: string };
-export type Question = { key: string; decision: string };
+export type Question = { key: string; decision: string; background?: string };
 export type Override = ReturnType<typeof overrideTarget> | null;
 /** A PR that `land` leaves out, and why. */
 export type Left = { pr: number; reason: string };
@@ -25,8 +25,11 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
   const io = landIo(p);
   const { home, run, git, api, evidence, current } = io;
   // The card with this question. Without a way to open one, only a card that has its answer counts.
-  const asked = async (pr: number, request: Question): Promise<string> => {
-    const id = openCard ? await openCard(request) : (await evidence("answer", request.key))?.id;
+  const asked = async (item: Loaded, request: Question, reason: string): Promise<string> => {
+    const { pr } = item;
+    const background = new Date().toISOString().slice(0, 10) + " The release check for change " + pr + " (“" +
+      item.title.replace(/\s+/g, " ") + "”) needs your decision because " + reason;
+    const id = openCard ? await openCard({ ...request, background }) : (await evidence("answer", request.key))?.id;
     if (!id) throw Error("Await owner decision: only `land " + pr + "` asks for it");
     return id;
   };
@@ -81,7 +84,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     // The lead settles the doubt of one reviewer, and every doubt on personal work.
     const request = item.bar === "shared" && fitsQuestion(record);
     if (request && reasons.every(unanswered)) {
-      await (override ? laterNo(fitsKey(record), override) : asked(item.pr, request).then(id => approved(id, request, shownDoubts(record).map(item => item.breaks.replace(/\s+/g, " "))))).catch(error => reasons.push("reviewers said it does not fit what the owner approved. " + error.message));
+      await (override ? laterNo(fitsKey(record), override) : asked(item, request, "reviewers questioned whether it delivers what you approved. That is still disputed.").then(id => approved(id, request, shownDoubts(record).map(item => item.breaks.replace(/\s+/g, " "))))).catch(error => reasons.push("reviewers said it does not fit what the owner approved. " + error.message));
     }
     return reasons;
   };
@@ -93,7 +96,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     // A card without an answer does not stop the try, so that it opens every card. A "no" does.
     const waiting: string[] = [];
     const request = reservedQuestion(loaded.intent, pr, head);
-    if (request) await asked(pr, request).then(id => approved(id, request, undefined, legacyReservedDecision(loaded.intent, pr, head))).catch(error => {
+    if (request) await asked(loaded, request, "the approved request lists an action that needs separate approval. That permission is still outstanding.").then(id => approved(id, request, undefined, legacyReservedDecision(loaded.intent, pr, head))).catch(error => {
       if (!unanswered(error.message)) throw error;
       waiting.push("#" + pr + ": " + error.message + ".");
     });

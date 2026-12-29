@@ -121,7 +121,9 @@ function clients(p: Payload) {
           " and tree " + combined.tree + ", read back " + commit.parents?.[0]?.sha + " and " + commit.commit?.tree?.sha;
         if (p.ready) throw Error("Merge readback mismatch. Fix forward " + detail);
         const decision = "Fix forward " + p.repo + "? The merged commit did not match what was tested.";
-        await openCard({ key, decision, recommendation: "Inspect the mismatch and fix forward immediately.", choices: ["fix-forward", "hold"], urgent: true } as Question);
+        const background = new Date().toISOString().slice(0, 10) + " The merge check for change " + target.pr +
+          " found a mismatch after the change went in. The match between the merged code and the tested version is not verified.";
+        await openCard({ key, decision, background, recommendation: "Inspect the mismatch and fix forward immediately.", choices: ["fix-forward", "hold"], urgent: true } as Question);
         throw Error("Merge readback mismatch (" + detail + "). Fix-forward card " + key);
       }
       const remaining = deadline - Date.now();
