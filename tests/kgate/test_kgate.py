@@ -6286,7 +6286,20 @@ class BrakeHomelab(OnThreads, unittest.TestCase):
     folder is empty or missing. It does not know what a reason is: the tests use made-up names."""
     for _name in ("kgate_popen", "launcher", "records", "calls", "op_env", "profile"):
         locals()[_name] = getattr(Black, _name)
-    REAL = {"test_a_stop_while_paused_ends_the_job_with_no_pod", "test_waiting_keeps_the_submitted_tree_without_holding_it_in_ram"}
+    REAL = {"test_a_stop_while_paused_ends_the_job_with_no_pod", "test_waiting_keeps_the_submitted_tree_without_holding_it_in_ram",
+            "test_killed_client_leaves_no_submitted_files"}
+
+    def test_killed_client_leaves_no_submitted_files(self):
+        self.brake(lag="held")
+        payload = os.urandom(4096)
+        (self.repo / "payload").write_bytes(payload)
+        proc = self.start("--", "true", env=self.env())
+        self.read_until(proc, "paused: ")
+        proc.kill()
+        self.assertEqual(proc.wait(timeout=60), -signal.SIGKILL)
+        for path in self.state.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(payload, path.read_bytes(), path)
 
     @unittest.skipUnless(Path("/proc/self/status").exists(), "Linux resident memory accounting")
     def test_waiting_keeps_the_submitted_tree_without_holding_it_in_ram(self):
