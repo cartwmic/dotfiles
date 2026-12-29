@@ -158,7 +158,7 @@ def unconfirmed(chat, pending):
 def send_steer(target, text):
     node = os.environ.get('T3_ACP_MCP_NODE', '').strip()
     if not node:
-        return False, ''
+        return '', ''
     entry = os.environ.get('T3_ACP_MCP_ENTRYPOINT', '').strip()
     cmd = [node] + ([entry] if entry else []) + [
         'acp-mcp-call',
@@ -169,28 +169,26 @@ def send_steer(target, text):
     try:
         result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=15)
         if result.returncode:
-            return False, f'acp-mcp-call exit {result.returncode}'
+            return '', f'acp-mcp-call exit {result.returncode}'
         reply = json.loads(result.stdout)
         content = reply.get('structuredContent') if isinstance(reply, dict) else None
-        if isinstance(content, dict) and not reply.get('isError') and content.get('delivery') in ('steered', 'started'):
-            return True, ''
-        return False, 'steer unconfirmed'
+        if isinstance(content, dict) and not reply.get('isError') and content.get('delivery') in ('steered', 'started', 'queued'):
+            return content['delivery'], ''
+        return '', 'steer unconfirmed'
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        return False, type(exc).__name__
+        return '', type(exc).__name__
 
 
 def send(chat, purpose, entries):
     started = time.time()
     text = body(entries)
     target = destination(chat)
-    urgent = purpose in ('now', 'correction') or any(
-        str(entry.get('text', '')).lstrip().startswith(('URGENT:', 'Stop ')) for entry in entries
-    )
+    urgent = purpose in ('now', 'correction')
     delivery_mode = 'cli-queue'
     error = ''
-    steered, steer_err = send_steer(target, text) if urgent else (False, '')
-    if steered:
-        delivery_mode = 'steer'
+    delivery, steer_err = send_steer(target, text) if urgent else ('', '')
+    if delivery:
+        delivery_mode = delivery
     else:
         try:
             result = subprocess.run(['t3','thread','send',target,'-'], input=text+'\n',
@@ -232,6 +230,8 @@ def deliver(args):
         text = sys.stdin.read().strip()
         if not text:
             raise ValueError('Empty message')
+        if purpose == 'routine' and re.match(r'^(?:urgent:|stop\b|correction:)', text, re.I):
+            purpose = 'now'
         if purpose == 'correction':
             revised, _, original = text.partition('\nOriginal:')
             quote = 'Correction. Original: ' + original.strip() if original.strip() else 'Correction (original not given).'

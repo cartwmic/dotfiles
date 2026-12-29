@@ -264,7 +264,7 @@ sys.exit(int(first))
         fake_node.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
-            "if os.path.exists(os.path.join(os.environ['HOME'], 'steer-fail')): sys.exit(1)\n"
+            "if os.path.exists(os.path.join(os.environ['HOME'], 'steer-fail')): print(json.dumps({'isError': True})); sys.exit(0)\n"
             "with open(os.path.join(os.environ['HOME'], 'steer.jsonl'), 'a') as f:\n"
             "    f.write(json.dumps({'argv': sys.argv[1:], 'node_flag': os.environ.get('ELECTRON_RUN_AS_NODE')}) + '\\n')\n"
             "print(json.dumps({'structuredContent': {'delivery': 'steered'}}))\n"
@@ -281,6 +281,10 @@ sys.exit(int(first))
         self.assertEqual(payload['mode'], 'steer')
         self.assertIn('Stop codex now', payload['message'])
         self.assertEqual(self.calls.read_text(), '')
+        self.send('coordinator', 'routine', text='URGENT: stop', extra_env={'T3_ACP_MCP_NODE': str(fake_node)})
+        self.send('coordinator', 'correction', text='Corrected', extra_env={'T3_ACP_MCP_NODE': str(fake_node)})
+        self.assertEqual(len(steer_log.read_text().splitlines()), 3)
+        self.assertFalse((self.state/'waiting-coordinator.json').exists())
         (self.home/'steer-fail').touch()
         self.send('coordinator', 'now', text='Fallback urgent', extra_env={'T3_ACP_MCP_NODE': str(fake_node)})
         self.assertEqual(self.deliveries(), ['coord', 'Fallback urgent'])
