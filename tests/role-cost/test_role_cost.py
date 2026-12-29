@@ -47,6 +47,7 @@ def usage(fresh, cached, written, output, *models, status="complete"):
 def bucket(provider, model, fresh, cached, written, output, day=DAY):
     """One T3 cost row, from the dollars of its four kinds of token."""
     return {"day": day, "provider": provider, "model": model, "costUsd": fresh + cached + written + output,
+            "t3CostUsd": fresh + cached + written + output,
             "categoryCostUsd": {"input": fresh, "cacheRead": cached, "cacheWrite": written, "output": output}}
 
 
@@ -91,23 +92,21 @@ class RoleCost(unittest.TestCase):
         env = {"PATH": str(self.bin), "HOME": str(self.userdata.parent), "T3CODE_HOME": str(self.userdata.parent)}
         return subprocess.run([sys.executable, str(COMMAND), *(args or ("--since", DAY, "--until", DAY))], env=env, capture_output=True, text=True, timeout=30)
 
-    def tasks(self, *rows, how="title"):
+    def tasks(self, *rows):
         program = self.bin / "task-cost"
-        lines = ["\t".join((day, job, how, "codex/a", "1", thread)) for day, job, thread in rows]
+        lines = ["\t".join((turn, job)) for turn, job in rows]
         program.write_text(f"""#!{sys.executable}
 import sys
 _, since, start, until, end, mode = sys.argv
-assert (since, until, mode) == ("--since", "--until", "--rows")
+assert (since, until, mode) == ("--since", "--until", "--turns")
 for line in {lines!r}:
-    if start <= line.split("\t")[0] <= end:
-        print(line)
+    print(line)
 """)
         program.chmod(0o755)
 
-    def test_allowance_snapshot_keeps_timed_assignments_unknown(self):
+    def test_allowance_snapshot_uses_individual_turns(self):
         first, second = "2026-12-26", "2026-12-27"
-        self.tasks((first, "JOB-12", "t2"), (second, "JOB-12", "t2"), (second, "JOB-13", "t2"),
-                   how="by time, message (since 12)")
+        self.tasks(("u2", "JOB-12"), ("u3", "JOB-12"), ("u4", "JOB-13"))
         self.turn("Seat: Lead", "codex", "codex", usage(0, 248_972_805, 0, 0, "a"), at=first + "T23:53:58Z")
         for n, time, count in [(3, "02:36:02", 37_676_807), (4, "02:44:21", 7_753_465)]:
             t3_store.add(self.userdata.parent, TABLES + "provider_turns", provider_turn_id=f"u{n}", thread_id="t2",
@@ -121,41 +120,26 @@ for line in {lines!r}:
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["rows"], [
-            dict(day=first, job="job unknown", role="lead", kind="cacheRead", tokens=248_972_805, cents=9959),
-            dict(day=second, job="job unknown", role="lead", kind="cacheRead", tokens=37_676_807, cents=1507)])
+            dict(day=first, job="JOB-12", role="lead", kind="cacheRead", tokens=248_972_805, cents=9959),
+            dict(day=second, job="JOB-12", role="lead", kind="cacheRead", tokens=37_676_807, cents=1507)])
         self.assertEqual((report["totalTokens"], report["totalCents"], report["turns"]), (286_649_612, 11466, 2))
 
     def test_two_priced_models_count_the_turn_once(self):
-        self.tasks((DAY, "JOB-1", "t2"))
+        self.tasks(("u2", "JOB-1"))
         self.turn("Seat: Lead", "codex", "codex", usage(0, 15, 0, 0, "a", "b"))
         self.cost(bucket("codex", "a", 0, 1, 0, 0), bucket("codex", "b", 0, 2, 0, 0))
         result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["rows"], [
-            dict(day=DAY, job="job unknown", role="lead", kind="cacheRead", tokens=15, cents=300)])
-
-    def test_turn_eligibility_without_commands(self):
-        certain = runpy.run_path(str(COMMAND))["certain_turn"]
-        key = DAY, "codex", "a"
-        priced = usage(1, 0, 0, 0, "a")
-
-        def eligible(record, *, cap=1, unpriced=0, price=1):
-            return certain(DAY, "codex", record, {key: {"input": price}}, {key: dict(cap=cap, unpriced=unpriced)})
-
-        self.assertTrue(eligible(priced))
-        for bad in (None, dict(priced, usageStatus="unavailable"), dict(priced, otherUsage={"inputTokens": 1}),
-                    dict(priced, models=["a", "b"]), dict(priced, models=[]), dict(priced, models=["b"]),
-                    dict(priced, inputTokens=0)):
-            self.assertFalse(eligible(bad), bad)
-        self.assertFalse(eligible(priced, cap=0))
-        self.assertFalse(eligible(priced, unpriced=1))
-        self.assertFalse(eligible(priced, price=0))
+            dict(day=DAY, job="JOB-1", role="lead", kind="cacheRead", tokens=15, cents=300)])
 
     def test_rules_without_commands(self):
         rules = runpy.run_path(str(COMMAND))
-        labels = rules["parse_jobs"]("day\tJOB-1\tby time, message (since 12)\tx\t1\tt1\n"
-                                     "day\tJOB-2\ttitle\tx\t1\tt2\n")
-        self.assertEqual(labels, {("day", "t1"): "job unknown", ("day", "t2"): "JOB-2"})
+        labels = rules["parse_jobs"]("u1\tJOB-1\nu2\tJOB-2\n")
+        self.assertEqual(labels, {"u1": "JOB-1", "u2": "JOB-2"})
+        for bad in ("u1\tJOB-1\nu1\tJOB-2", "u1", "\tJOB-1"):
+            with self.assertRaises(rules["Stop"]):
+                rules["parse_jobs"](bad)
         group = (DAY, "JOB-2", "lead")
         key = (DAY, "codex", "a")
         amounts = rules["share"]({key: {"input": 10}}, {key[:2]: {"a": {group: {"input": 10}}}},
@@ -191,12 +175,12 @@ for line in {lines!r}:
                 self.assertEqual(event["report"], json.loads(result.stdout))
 
     def test_outside_spending_and_action_history(self):
-        self.tasks((DAY, "JOB-1", "t2"))
+        self.tasks(("u2", "JOB-1"))
         self.turn("Seat: Lead", "codex", "codex", usage(10, 0, 0, 0, "a"))
         self.cost(dict(bucket("codex", "a", 10, 0, 0, 0), t3CostUsd=8, totals={"uncachedInputTokens": 8}))
         args = ("--since", DAY, "--until", DAY, "--breakdown")
         rows = json.loads(self.run_it(*args).stdout)["rows"]
-        self.assertEqual([(r["job"], r["cents"]) for r in rows], [("JOB-1", 800), ("outside T3", 200)])
+        self.assertEqual([(r["job"], r["cents"]) for r in rows], [("JOB-1", 800), ("unassigned", 200)])
         self.assertEqual(json.loads(self.run_it(*args, "--thread", "t2").stdout)["totalCents"], 800)
         self.assertEqual(self.run_it("--through", "bad", *args, "--thread=t4").returncode, 2)
         self.answer({"fail": 17})
@@ -228,16 +212,28 @@ for line in {lines!r}:
         for event, flag in zip(events, ("--break", "--si", "--thr")):
             self.assertIn("unrecognized arguments: " + flag, event["error"])
 
+    def test_missing_t3_amount_stays_outside_even_with_same_model(self):
+        self.tasks(("u2", "JOB-1"))
+        self.turn("Seat: Lead", "codex", "codex", usage(10, 0, 0, 0, "a"))
+        outside = bucket("codex", "a", 0, 4, 0, 0)
+        del outside["t3CostUsd"]
+        self.cost(bucket("codex", "a", 5, 0, 0, 0), outside)
+        result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)["rows"]
+        self.assertEqual([(r["job"], r["kind"], r["cents"]) for r in rows],
+                         [("JOB-1", "input", 500), ("unassigned", "cacheRead", 400)])
+
     def test_outside_only_day_needs_no_turn(self):
         self.tasks()
         self.cost(dict(bucket("codex", "a", 1, 0, 0, 0), t3CostUsd=0))
         result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["rows"], [
-            dict(day=DAY, job="outside T3", role="not placed", kind="input", tokens=0, cents=100)])
+            dict(day=DAY, job="unassigned", role="not placed", kind="input", tokens=0, cents=100)])
 
     def test_breakdown(self):
-        self.tasks((DAY, "JOB-12", "t2"), (DAY, "JOB-13", "t3"), (DAY, "JOB-14", "t3"))
+        self.tasks(("u2", "JOB-12"), ("u3", "several tasks"), ("u4", "no link"))
         root = self.userdata.parent / ".local/state/agent-ops"
         root.mkdir(parents=True)
         (root / "agent-check-utility.jsonl").write_text(json.dumps(
@@ -258,34 +254,37 @@ for line in {lines!r}:
         self.assertEqual(report["loggedCheckUSD"], {DAY: {"live": .08, "tests": .025}})
         rows = {(r["job"], r["role"], r["kind"]): (r["tokens"], r["cents"]) for r in report["rows"]}
         self.assertEqual(len(rows), len(report["rows"]))
-        self.assertEqual(rows["job unknown", "lead", "cacheRead"], (4, 400))
-        self.assertEqual(rows["no turn", "not placed", "input"], (0, 100))
-        self.assertEqual(rows["job unknown", "lead", "input"], (4, 800))
-        self.assertEqual(rows["job unknown", "reviewer", "cacheWrite"], (1, 300))
-        self.assertEqual(rows["job unknown", "lead", "output"], (2, 100))
-        self.assertEqual(report["unpricedHelpers"], [dict(day=DAY, job="job unknown", role="lead", inputTokens=40, outputTokens=2)])
+        self.assertEqual(rows["JOB-12", "lead", "cacheRead"], (1, 100))
+        self.assertEqual(rows["unassigned", "lead", "cacheRead"], (3, 300))
+        self.assertEqual(rows["unassigned", "not placed", "input"], (0, 100))
+        self.assertEqual(rows["JOB-12", "lead", "input"], (3, 600))
+        self.assertEqual(rows["unassigned", "lead", "input"], (1, 200))
+        self.assertEqual(rows["unassigned", "reviewer", "cacheWrite"], (1, 300))
+        self.assertEqual(rows["unassigned", "lead", "output"], (2, 100))
+        self.assertEqual(report["unpricedHelpers"], [dict(day=DAY, job="JOB-12", role="lead", inputTokens=40, outputTokens=2)])
         self.assertEqual(report["totalTokens"], 11)
         self.assertEqual(report["totalCents"], 1700)
         self.assertEqual(report["turnsWithoutTokens"], 1)
         self.assertEqual(sum(v for _, v in rows.values()), 1700)
         self.assertEqual(sum(n for n, _ in rows.values()), 11)
 
-    def test_unpriced_turn_between_paid_turns_invalidates_the_whole_chat_day(self):
-        self.tasks((DAY, "JOB-1", "t2"))
+    def test_unpriced_turn_does_not_erase_adjacent_assignments(self):
+        self.tasks(("u2", "JOB-1"), ("u4", "JOB-2"))
         self.turn("Seat: Lead", "codex", "codex", usage(2, 0, 0, 0, "a"))
         for n, model in [(3, "unpriced"), (4, "a")]:
             t3_store.add(self.userdata.parent, TABLES + "provider_turns", provider_turn_id=f"u{n}", thread_id="t2",
                          provider_thread_id="p2", completed_at=DAY + f"T1{n}:00:00Z",
                          payload_json=json.dumps({"turnTokenUsage": usage(1, 0, 0, 0, model)}))
         self.cost(bucket("codex", "a", 3, 0, 0, 0))
-        for extra, count, cost in [((), 4, 300), (("--through", DAY + "T12:30:00Z"), 2, 200)]:
+        for extra in ((), ("--through", DAY + "T12:30:00Z")):
             result = self.run_it("--since", DAY, "--until", DAY, "--breakdown", *extra)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout)["rows"], [
-                dict(day=DAY, job="job unknown", role="lead", kind="input", tokens=count, cents=cost)])
+            rows = {r["job"]: (r["tokens"], r["cents"]) for r in json.loads(result.stdout)["rows"]}
+            self.assertEqual(rows, {"JOB-1": (2, 200)} if extra else
+                             {"JOB-1": (2, 200), "unassigned": (1, 0), "JOB-2": (1, 100)})
 
     def test_breakdown_mixed_thread_keeps_its_share_and_does_not_guess(self):
-        self.tasks((DAY, "JOB-1", "t2"), (DAY, "JOB-2", "t2"))
+        self.tasks(("u2", "several tasks"), ("u3", "JOB-2"))
         for count in (3, 7):
             self.turn("Seat: Lead", "codex", "codex", usage(0, count, 0, 0, "a"))
         self.cost(bucket("codex", "a", 0, 1, 0, 0))
@@ -293,7 +292,7 @@ for line in {lines!r}:
         result = self.run_it(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
-        self.assertEqual(report["rows"], [dict(day=DAY, job="job unknown", role="lead", kind="cacheRead", tokens=3, cents=30)])
+        self.assertEqual(report["rows"], [dict(day=DAY, job="unassigned", role="lead", kind="cacheRead", tokens=3, cents=30)])
         self.assertEqual(report["loggedCheckUSD"][DAY], {"tests": None, "live": None})
         # The full report reconciles to the bill even if turn counts exceed
         # billed counts. A snapshot uses the known rate of the named model.
@@ -495,7 +494,7 @@ for line in {lines!r}:
             with self.subTest(field):
                 self.cost(row, **{field: None})
                 self.stops(field)
-        for field in row:
+        for field in row.keys() - {"t3CostUsd"}:  # Only present for spending inside T3.
             with self.subTest(field):
                 self.cost({k: v for k, v in row.items() if k != field}, costUsd=4)
                 self.stops(field)

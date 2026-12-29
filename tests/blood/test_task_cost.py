@@ -165,6 +165,7 @@ class TaskCostCli(unittest.TestCase):
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_provider_turns",
+            provider_turn_id=ref,
             provider_thread_id=ref,
             thread_id=chat,
             started_at=f"{hour}:10:00.000Z",
@@ -255,6 +256,23 @@ class TaskCostCli(unittest.TestCase):
         self.assertEqual(len(late_day2), 1)
         self.assertEqual(late_day2[0][1], "AGENT-485")
         self.assertEqual(late_day2[0][2], "given to")
+
+    def test_turn_export_uses_same_dated_assignment_across_models(self) -> None:
+        self.chat("switch", "Task AGENT-1")
+        self.message("switch", "2026-01-02T00", "AGENT-1: begin")
+        self.turn("switch", "2026-01-02T01", 2)
+        self.board_items[0]["comments"].append({"created_at": "2026-01-02T02:00:00Z", "text": "Given to: switch"})
+        self.turn("switch", "2026-01-02T03", 3)
+        t3_store.update(self.t3_home, "orchestration_v2_projection_provider_turns", "provider_turn_id",
+                        "switch-2026-01-02T03-3", payload_json=json.dumps({"turnTokenUsage": {
+                            "models": [OPUS, "other"], "outputTokens": 3, "usageStatus": "complete"}}))
+        # Assignment lookup must not ask for prices a second time.
+        self.costs = [{"unavailable": True}]
+        result = self.run_it("--since", "2026-01-02", "--turns")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(line for line in result.stdout.splitlines() if line.startswith("switch-")),
+                         ["switch-2026-01-02T01-2\tAGENT-1", "switch-2026-01-02T03-3\tAGENT-485"])
+        self.assertEqual(self.run_it("--since", "2026-01-02", "--turns", "--rows").returncode, 2)
 
     def test_all_tasks_are_listed(self) -> None:
         self.costs.append(bucket("2026-01-01", "codex", "m", 40.0, 40, t3_dollars=40.0))
