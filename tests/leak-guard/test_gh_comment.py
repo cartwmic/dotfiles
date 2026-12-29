@@ -485,7 +485,10 @@ class FlagBeforeApi(Comments):
              ["--hostname=github.com", "api", "graphql", "-f", "query=query Read { viewer { login } } mutation Write($i: AddCommentInput!) { addComment(input: $i) { clientMutationId } }", "-f", "operationName=Read"])
 
     def test_a_clear_read_passes_as_it_was_typed_and_is_not_logged_as_a_comment(self):
-        for args in self.READS:
+        op_file = self.body("Read")
+        for args in (*self.READS,
+                     ["--hostname=github.com", "api", "graphql", "-f", "query=query Read { viewer { login } }", "-F", "operationName=@" + op_file],
+                     ["--hostname=github.com", "api", "graphql", "-f", "query=query Read { viewer { login } } mutation Write($i: AddCommentInput!) { addComment(input: $i) { clientMutationId } }", "-F", "operationName=@" + op_file]):
             with self.subTest(args):
                 self.passed(self.run_gh(*args), args)
         self.assertEqual(self.policy_log(), [])

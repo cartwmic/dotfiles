@@ -645,7 +645,7 @@ def is_mutation(query):
     return re.search(rb"\bmutation\b", re.sub(rb"#[^\n]*", b"", query)) is not None
 
 
-def _is_graphql_read_only(query_text, op_name=None):
+def _is_graphql_read_only(query_text, op_raw=None):
     if not query_text or not query_text.strip():
         return False
     try:
@@ -659,9 +659,9 @@ def _is_graphql_read_only(query_text, op_name=None):
         try:
             import gh_comment_check
         except Exception:
-            return False
+            return re.search(rb"\bmutation\b", query_text.encode()) is None
     except Exception:
-        return False
+        return re.search(rb"\bmutation\b", query_text.encode()) is None
     try:
         reader = gh_comment_check.Reader(query_text)
         reader.mutation_fields()
@@ -669,7 +669,10 @@ def _is_graphql_read_only(query_text, op_name=None):
             return False
         if all(kind == "query" for kind, _ in reader.ops):
             return True
-        return bool(op_name) and gh_comment_check._selected_query_only({"operationName": op_name}, reader)
+        if op_raw is None:
+            return False
+        op_val = gh_comment_check.FileValue(op_raw[1][1:]) if op_raw[0] and op_raw[1].startswith("@") else op_raw[1]
+        return gh_comment_check._selected_query_only({"operationName": op_val}, reader)
     except Exception:
         return False
 
@@ -768,11 +771,9 @@ def clear_read(args, *, allow_fields_and_graphql=False):
             return False
         queries = [(typed, kv.partition("=")[2]) for typed, kv in fields if kv.partition("=")[0] == "query"]
         ops = [(typed, kv.partition("=")[2]) for typed, kv in fields if kv.partition("=")[0] == "operationName"]
-        if any(typed and val.startswith("@") for typed, val in ops) or len(ops) > 1:
-            return False
-        op_name = ops[0][1] if ops else None
+        op_raw = ops[0] if len(ops) == 1 else None
         return (bool(queries) and not any(typed and val.startswith("@") for typed, val in queries)
-                and all(_is_graphql_read_only(val, op_name) for _, val in queries))
+                and all(_is_graphql_read_only(val, op_raw) for _, val in queries))
     eff_method = (method or ("POST" if fields else "GET")).upper()
     return eff_method in ("GET", "HEAD")
 
