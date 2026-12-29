@@ -850,19 +850,90 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(self.run_cli("mark", "t-ag-hi", "--rank", "2").returncode, 0)
         self.assertEqual(self.run_cli("mark", "t-ag-lo", "--rank", "5").returncode, 0)
 
-        # 2) `stop codex` without T3_ACP_MCP_NODE fails closed (exit 1) while STILL persisting stopped_plans
-        #    AND still killing local detached processes carrying T3CODE_THREAD_ID for the stopped plan.
+        # 2) `stop codex` from a plain shell (T3_ACP_MCP_NODE unset):
+        #    (a) when `t3 auth session issue` fails, fails closed (exit 1, ws:auth-failed) while STILL persisting
+        #        stopped_plans AND killing local detached processes carrying T3CODE_THREAD_ID for the stopped plan;
+        #    (b) when `t3 auth session issue` succeeds, cancels queued runs and interrupts active runs over WS!
         ext_nomcp_env = os.environ.copy()
         ext_nomcp_env["T3CODE_THREAD_ID"] = "t-cx-lo"
         ext_nomcp = subprocess.Popen([sys.executable, "-c", "import select; select.select([], [], [])"], env=ext_nomcp_env)
         self.addCleanup(lambda: (ext_nomcp.kill(), ext_nomcp.wait()) if ext_nomcp.poll() is None else None)
         stop_no_mcp = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": ""})
         self.assertEqual(stop_no_mcp.returncode, 1)
-        self.assertIn("mcp:T3_ACP_MCP_NODE-unset", stop_no_mcp.stderr)
+        self.assertIn("ws:auth-failed", stop_no_mcp.stderr)
         q_stopped = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
         self.assertEqual([sp["plan"] for sp in q_stopped["stopped_plans"]], ["codex"])
         if sys.platform.startswith("linux"):
             self.assertNotEqual(ext_nomcp.wait(timeout=5), None)
+
+        # (b) Plain-shell WS stop with active + queued runs in statev2.sqlite.
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="r-ws-active",
+            thread_id="t-cx-hi",
+            provider_instance_id="codex",
+            requested_at="2026-12-28T06:00:00Z",
+            completed_at=None,
+            status="running",
+            payload_json=json.dumps({"modelSelection": {"model": "gpt-6.3-astra"}}),
+        )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="r-ws-queued",
+            thread_id="t-cx-hi",
+            provider_instance_id="codex",
+            requested_at="2026-12-28T06:00:05Z",
+            completed_at=None,
+            status="queued",
+            payload_json=json.dumps({"modelSelection": {"model": "gpt-6.3-astra"}}),
+        )
+        (self.t3_home / "userdata/server-runtime.json").write_text(json.dumps({"port": 4777}), encoding="utf-8")
+        ws_log = self.dir / "ws-cmds.jsonl"
+        fake_node_py = self.dir / "fake_node.py"
+        fake_node_py.write_text(
+            "import json, sys\n"
+            f"log_path = {json.dumps(str(ws_log))}\n"
+            "data = json.loads(sys.stdin.read())\n"
+            "open(log_path, 'a').write(json.dumps(data) + '\\n')\n"
+            "print(json.dumps({'results': [{'ok': True, 'err': ''} for _ in data['commands']]}))\n",
+            encoding="utf-8",
+        )
+        fake_node = _write_fake_bin(self.dir / "fake-node", f'exec "{sys.executable}" "{fake_node_py}" "$@"')
+        fake_t3_ws_py = self.dir / "fake_t3_ws.py"
+        fake_t3_ws_py.write_text(
+            "import json, sys\n"
+            f"log_path = {json.dumps(str(self.sends_log))}\n"
+            "args = sys.argv[1:]\n"
+            "if args[:3] == ['auth', 'session', 'issue']:\n"
+            "    print('dummy-session-token')\n"
+            "    sys.exit(0)\n"
+            "if len(args) == 4 and args[0] == 'thread' and args[1] == 'send' and args[3] == '-':\n"
+            "    open(log_path, 'a').write(json.dumps({'thread': args[2], 'body': sys.stdin.read()}) + '\\n')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        fake_t3_ws = _write_fake_bin(self.dir / "fake-t3-ws", f'exec "{sys.executable}" "{fake_t3_ws_py}" "$@"')
+        stop_plain_ok = self.run_cli(
+            "stop", "codex", "--reason", "plain shell stop",
+            extra_env={
+                "T3_ACP_MCP_NODE": "",
+                "PACE_CHECK_T3_BIN": str(fake_t3_ws),
+                "PACE_CHECK_NODE_BIN": str(fake_node),
+            },
+        )
+        self.assertEqual(stop_plain_ok.returncode, 0, stop_plain_ok.stderr)
+        self.assertIn("threads=1 queues=1", stop_plain_ok.stdout)
+        ws_calls = [json.loads(l) for l in ws_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(ws_calls[0]["port"], 4777)
+        self.assertEqual([c["type"] for c in ws_calls[0]["commands"]], ["queued-run.cancel", "run.interrupt"])
+        self.assertEqual(ws_calls[0]["commands"][0]["runId"], "r-ws-queued")
+        self.assertEqual(ws_calls[0]["commands"][1]["runId"], "r-ws-active")
+        self.assertTrue(ws_calls[0]["commands"][1]["holdQueue"])
+        t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "r-ws-active", completed_at="2026-12-28T06:00:10Z", status="cancelled")
+        t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "r-ws-queued", completed_at="2026-12-28T06:00:10Z", status="cancelled")
 
         # 3) Stateful fake T3_ACP_MCP_NODE covering:
         #    - offset-sliced pagination with mutation on cancel/interrupt (discovery-before-mutation)
@@ -1060,10 +1131,41 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual([s["thread"] for s in sends_after_off], ["t-ag-hi"])
         self.assertEqual(self.run_cli("on").returncode, 0)
 
-        # 7) `release-next codex` clears stopped_plans and releases ONLY t-cx-new (promoted rank 1), leaving t-cx-hi/t-cx-lo queued.
-        rel_next = self.run_cli("release-next", "codex", now="2026-12-28T06:06:00Z")
+        # 7) `release-next codex` cancels stale queued stop orders on t-cx-new BEFORE sending the release,
+        #    clears stopped_plans, and releases ONLY t-cx-new (promoted rank 1), leaving t-cx-hi/t-cx-lo queued.
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_messages",
+            message_id="m-stale-stop",
+            thread_id="t-cx-new",
+            role="user",
+            created_at="2026-12-28T06:04:00Z",
+            payload_json=json.dumps({"text": "Stop codex now"}),
+        )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="r-stale-stop",
+            thread_id="t-cx-new",
+            provider_instance_id="codex",
+            requested_at="2026-12-28T06:04:01Z",
+            completed_at=None,
+            status="queued",
+            payload_json=json.dumps({"userMessageId": "m-stale-stop"}),
+        )
+        rel_next = self.run_cli(
+            "release-next", "codex", now="2026-12-28T06:06:00Z",
+            extra_env={
+                "T3_ACP_MCP_NODE": "",
+                "PACE_CHECK_T3_BIN": str(fake_t3_ws),
+                "PACE_CHECK_NODE_BIN": str(fake_node),
+            },
+        )
         self.assertEqual(rel_next.returncode, 0, rel_next.stderr)
         self.assertIn("t-cx-new", rel_next.stdout)
+        ws_calls_after = [json.loads(l) for l in ws_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(ws_calls_after[-1]["commands"][0]["type"], "queued-run.cancel")
+        self.assertEqual(ws_calls_after[-1]["commands"][0]["runId"], "r-stale-stop")
         q_final = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
         self.assertEqual(q_final["stopped_plans"], [])
         sends_final = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
