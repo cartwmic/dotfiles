@@ -668,12 +668,10 @@ fs.copyFileSync(path.join(repoRoot, 'dot_local/share/agent-harness/workflow_clie
 const home = path.join(scratchHome, '.t3');
 for (const folder of ['userdata','workflows']) fs.mkdirSync(path.join(home, folder), {recursive:true});
 fs.copyFileSync(path.join(repoRoot,'dot_t3/workflows/decision.ts'),path.join(home,'workflows/decision.ts'));
-execFileSync('sqlite3', [path.join(home,'userdata/statev2.sqlite')], {input:`
-CREATE TABLE auth_sessions(session_id, revoked_at, client_device_type);
-INSERT INTO auth_sessions VALUES ('app-session',NULL,'desktop'),('invalid',NULL,'unknown');
-CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json);
-INSERT INTO orchestration_v2_projection_messages VALUES ('original','${MAIN}','user','2026-01-01T12:00:00Z','{"text":"yes","createdBy":"user","creationSource":"web"}');
-`});
+const db = path.join(home,'userdata/statev2.sqlite');
+makeT3Db(db, {messages:[{id:"original",thread:MAIN,role:"user",at:Date.parse("2026-01-01T12:00:00Z"),
+  createdBy:"user",text:"yes",extra:{creationSource:"web"}}]});
+execFileSync('sqlite3', [db, "CREATE VIEW auth_sessions AS SELECT 'app-session' session_id, 'desktop' client_device_type, NULL revoked_at"]);
 """
 
     def test_approved_jobs_manual_recovery(self):
