@@ -1,6 +1,6 @@
 """agent-host-sync: the agent host follows this computer, and the comparison names what differs (docs/agent-host-sync.md).
 
-The real commands on both sides (dotfiles-apply, dotfiles-update, agent-host-sync, chezmoi, git, flock), with two scratch homes: `here` and `there`. Stand-ins only for what is
+The real commands on both sides (dotfiles-apply, dotfiles-update, agent-host-sync, chezmoi, git, flock), with separate homes for the sender, agent host and mini. Stand-ins only for what is
 outside: `ssh` runs the command it was given with the other home instead of on the cluster, `systemd-run` starts a detached process, and the gate, `gh` and T3's files are canned.
 
     python3 -m unittest discover -s tests/agent-host-sync -v
@@ -26,12 +26,12 @@ BIN = ROOT / "dot_local/bin"
 SYNC = Path(os.environ.get("AGENT_HOST_SYNC_SCRIPT") or BIN / "executable_agent-host-sync")   # a red control runs these tests against another copy
 APPLY = Path(os.environ.get("DOTFILES_APPLY_SCRIPT") or BIN / "executable_dotfiles-apply")
 SECRET = "cpa_not-a-real-key"
-FILES = {".local/bin/agent-host-sync", ".config/agent-harness/agent-host-follow"}
+FILES = {".config/agent-harness/mini-follow", ".local/bin/agent-host-sync", ".config/agent-harness/agent-host-follow"}
 GIT = {"GIT_AUTHOR_NAME": "agent-host-sync tests", "GIT_AUTHOR_EMAIL": "agent-host-sync-tests@localhost", "GIT_COMMITTER_NAME": "agent-host-sync tests",
        "GIT_COMMITTER_EMAIL": "agent-host-sync-tests@localhost", "GIT_CONFIG_NOSYSTEM": "1"}
 
 STUBS = {
-    "ci-main-status": '#!/bin/sh\necho asked >> "$HOME/gate-asked"\n[ -e "$HOME/at-gate" ] && sh "$HOME/at-gate"\necho "dotfiles: GREEN  run 777 passed on x, which contains x; commit $(git -C "$WORLD/remote.git" rev-parse main)"\n',
+    "ci-main-status": '#!/bin/sh\necho asked >> "$HOME/gate-asked"\nselected=$(git -C "$WORLD/remote.git" rev-parse main)\n[ -e "$HOME/at-gate" ] && sh "$HOME/at-gate"\necho "dotfiles: GREEN  run 777 passed on x, which contains x; commit $selected"\n',
     "dotfiles-apply": '#!/bin/sh\nexec python3 "%s" "$@"\n' % APPLY,
     "dotfiles-update": '#!/bin/sh\nexec python3 "%s" "$@"\n' % (BIN / "executable_dotfiles-update"),
     "gh": '#!/bin/sh\n[ -e "$HOME/no-gh" ] && exit 1\necho %s\n' % SECRET,
@@ -40,7 +40,14 @@ STUBS = {
     "systemd-run": '#!/bin/sh\n[ -e "$HOME/no-systemd" ] && exit 1\nwhile [ "${1#--}" != "$1" ]; do shift; done\necho x >> "$WORLD/starts"\nsetsid sh -c \'"$@"; echo > "$WORLD/ended"\' sh "$@" &\n',
     # MODE (a file): "down" = no answer, "broken" = the connection ends after the start, "late" = the time limit there, "wait" before one of these or alone = say `asked`, then hold until `go` (`asked`, `go` and `ended` are pipes)
     "ssh": '''#!/bin/sh
-for last in "$@"; do :; done
+while [ "$#" -gt 2 ]; do shift; done
+case "$1" in
+  user@control-plane) HOME="$WORLD/there" ;;
+  mac-mini) HOME="$WORLD/mini" ;;
+  *) exit 255 ;;
+esac
+export HOME
+last=$2
 echo "$last" >> "$WORLD/ssh.log"
 mode=$(cat "$WORLD/mode" 2>/dev/null)
 case "$mode" in wait*) echo > "$WORLD/asked"; read -r _ < "$WORLD/go" ;; esac
@@ -49,7 +56,6 @@ case "${mode#wait}" in
   broken) echo started; exit 255 ;;
   late) echo started; exit 124 ;;
 esac
-HOME="$WORLD/there"; export HOME
 cd "$HOME" || exit 1
 eval "exec ${last##* -- }"
 ''',
@@ -75,6 +81,9 @@ def dump(path, value):
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("git"), "chezmoi and git needed")
 class World(unittest.TestCase):
+    extra_sources = {}
+    homes = ("here", "there")
+
     @classmethod
     def setUpClass(cls):
         cls.root = Path(tempfile.mkdtemp(prefix="agent-host-sync-"))
@@ -89,9 +98,9 @@ class World(unittest.TestCase):
             (cls.w / "bin" / name).chmod(0o755)
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(cls.w / "remote.git")], check=True)
         subprocess.run(["git", "clone", "-q", str(cls.w / "remote.git"), str(cls.w / "author")], check=True, capture_output=True)
-        cls.source({"dot_rules": "one\n", ".chezmoiignore": '{{ dig "without" "" . }}\n', "dot_config/agent-harness/create_seat-models.json": "{}\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("500000", "off"),
+        cls.source({**cls.extra_sources, "dot_rules": "one\n", ".chezmoiignore": '{{ dig "without" "" . }}\n', "dot_config/agent-harness/create_seat-models.json": "{}\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("500000", "off"),
                     "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# one\n'})
-        for name in ("here", "there"):
+        for name in cls.homes:
             cls.make_home(cls.w / name)
         here = cls.w / "here"
         (here / ".local/bin").mkdir(parents=True)
@@ -223,6 +232,129 @@ class World(unittest.TestCase):
     def ssh_calls(self):
         path = self.w / "ssh.log"
         return path.read_text().splitlines() if path.exists() else []
+
+
+class Mini(World):
+    homes = (*World.homes, "mini")
+    switch_source = ROOT / "dot_config/private_agent-harness/create_mini-follow"
+    extra_sources = {"dot_config/agent-harness/" + switch_source.name: switch_source.read_text()}
+
+    def setUp(self):
+        super().setUp()
+        self.switch = self.here / ".config/agent-harness/mini-follow"
+        self.mini = self.w / "mini"
+        (self.here / ".config/agent-harness/agent-host-follow").write_text("off\n")
+
+    def install(self):
+        done = self.apply()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.wait_for("ended")
+        return [r for r in self.log() if r["action"] == "mini"]
+
+    def test_one_install_updates_both_destinations_independently(self):
+        (self.here / ".config/agent-harness/agent-host-follow").write_text("on\n")
+        change = self.source({"dot_rules": "both\n"})
+        self.assertEqual(self.install()[-1].get("installed"), change, self.log())
+        receipts = (self.mini / ".local/state/dotfiles-apply/log.jsonl").read_text().splitlines()
+        self.assertEqual(self.install()[-1]["receipt_line"], len(receipts) + 1)
+        self.assertEqual(self.rules_there(), "both\n")
+        self.assertEqual(self.kept(), change + "\n")
+        self.assertEqual((self.mini / ".rules").read_text(), "both\n")
+        self.assertTrue((self.mini / "gate-asked").exists())
+        self.assertFalse((self.mini / ".local/state/agent-host/dotfiles-commit").exists())
+
+    def test_install_asks_its_own_gate_and_can_take_a_newer_commit(self):
+        change = self.source({"dot_rules": "two\n"})
+        latest = self.source({"dot_rules": "three\n"})
+        self.installed_here(change)
+        self.follow()
+        self.assertEqual((self.mini / ".rules").read_text(), "three\n")
+        self.assertTrue((self.mini / "gate-asked").exists())
+        self.assertFalse((self.mini / ".local/state/agent-host/dotfiles-commit").exists())
+        self.assertIn(change, self.ssh_calls()[0])
+        self.assertEqual(next(r["installed"] for r in self.log() if r["action"] == "mini"), latest)
+
+    def test_offline_then_next_install_then_manual(self):
+        change = self.source({"dot_rules": "two\n"})
+        (self.w / "mode").write_text("down")
+        offline = self.install()[-1]
+        self.assertEqual((offline["outcome"], offline["reason"]), ("failed", "connection failed"))
+        self.assertIn("mini", (self.w / "messages").read_text())
+        (self.w / "mode").unlink()
+        self.assertEqual(self.install()[-1].get("installed"), change, self.log())
+        calls = self.ssh_calls()
+        (self.w / "mode").write_text("down")
+        self.switch.write_text("off\n")
+        self.source({"dot_rules": "three\n"})
+        self.assertEqual(self.install()[-1]["outcome"], "disabled")
+        self.assertEqual(self.switch.read_text(), "off\n")
+        self.assertEqual(self.ssh_calls(), calls)
+        self.assertEqual((self.mini / ".rules").read_text(), "two\n")
+
+    def test_busy_mini_keeps_the_workers_lock_and_retries_next_install(self):
+        lock = self.mini / ".mini-worker-lock"
+        lock.mkdir(mode=0o700)
+        change = self.source({"dot_rules": "two\n"})
+        self.assertEqual(self.install()[-1]["outcome"], "busy")
+        self.assertFalse((self.mini / "gate-asked").exists())
+        self.assertIn("busy", (self.w / "messages").read_text())
+        lock.rmdir()
+        self.assertEqual(self.install()[-1].get("installed"), change, self.log())
+        self.assertFalse(lock.exists())
+
+    def test_same_revision_installed_again_while_offline_still_retries(self):
+        change = self.source({"dot_rules": "two\n"})
+        (self.w / "mode").write_text("waitdown")
+        self.assertEqual(self.apply().returncode, 0)
+        self.wait_for("asked")
+        (self.w / "mode").unlink()
+        try:
+            self.install()
+        finally:
+            subprocess.run(["sh", "-c", 'echo > "$1"', "sh", str(self.w / "go")], check=True, timeout=60)
+            self.wait_for("ended")
+        self.assertEqual((self.mini / ".rules").read_text(), "two\n")
+        self.assertEqual([r["commit"] for r in self.log() if r["action"] == "mini" and r.get("commit")], [change, change])
+
+    def test_second_install_during_first_reaches_the_mini_without_a_third(self):
+        self.source({"dot_rules": "two\n"})
+        gate = self.mini / "at-gate"
+        gate.write_text('echo > "$WORLD/asked"\nread -r _ < "$WORLD/go"\n')
+        self.assertEqual(self.apply().returncode, 0)
+        self.wait_for("asked")
+        gate.unlink()
+        try:
+            latest = self.source({"dot_rules": "three\n"})
+            self.install()
+        finally:
+            subprocess.run(["sh", "-c", 'echo > "$1"', "sh", str(self.w / "go")], check=True, timeout=60)
+            self.wait_for("ended")
+        self.assertFalse((self.w / "messages").exists(), self.log())
+        self.assertEqual((self.mini / ".rules").read_text(), "three\n")
+        self.assertIn(latest, self.ssh_calls()[-1])
+
+    def test_a_build_cannot_enter_while_the_mini_is_installing(self):
+        (self.mini / "at-gate").write_text('echo > "$WORLD/asked"\nread -r _ < "$WORLD/go"\n')
+        self.assertEqual(self.apply().returncode, 0)
+        self.wait_for("asked")
+        try:
+            lock = self.mini / ".mini-worker-lock"
+            with self.assertRaises(FileExistsError):
+                lock.mkdir(mode=0o700)
+            self.assertEqual(lock.stat().st_mode & 0o777, 0o700)
+        finally:
+            subprocess.run(["sh", "-c", 'echo > "$1"', "sh", str(self.w / "go")], check=True, timeout=60)
+            self.wait_for("ended")
+        self.assertEqual(next(r["outcome"] for r in self.log() if r["action"] == "mini"), "applied")
+
+    def test_edit_stops_scripts_and_is_reported(self):
+        (self.mini / ".rules").write_text("my edit\n")
+        self.source({"dot_rules": "two\n", "run_onchange_after_10_mark.sh": "#!/bin/sh\ntouch ran-again\n"})
+        self.assertEqual(self.install()[-1]["outcome"], "held")
+        self.assertEqual((self.mini / ".rules").read_text(), "my edit\n")
+        self.assertFalse((self.mini / ".mini-worker-lock").exists())
+        self.assertIn(".rules", (self.w / "messages").read_text())
+        self.assertFalse((self.mini / "ran-again").exists())
 
 
 class Following(World):
