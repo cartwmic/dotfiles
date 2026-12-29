@@ -10,11 +10,13 @@ Always start a council with `council-start`, which launches one own blind seat
 each for Claude, Codex and Gemini (all three companies) from `seat-models` with
 the same inputs. Fewer companies are allowed only when Michael's own words
 explicitly ask for fewer, passed with `--only`, `--quote`, and `--message-id`.
-If any required company cannot run (missing seat, sign-in, exhausted allowance,
-or pace hold), `council-start` refuses and starts none: tell the Coordinator
-instead. Code reviews are separate and keep their own two-or-more company rule.
-Note: `council-start` enforces this when used, but a lead who starts seats by
-hand with ordinary delegates still gets around it.
+Over-pace plans do not block a council Michael ordered (they are printed as a
+note and started). If any required company truly cannot run (missing seat, not
+signed in, allowance at zero, or stopped by a plan stop order), `council-start`
+refuses and starts none: tell the Coordinator instead. Code reviews are separate
+and keep their own two-or-more company rule. Note: `council-start` enforces this
+when used, but a lead who starts seats by hand with ordinary delegates still
+gets around it.
 {{- end }}
 
 Run `seat-models show` to find the configured seats and models.

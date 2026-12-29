@@ -109,14 +109,36 @@ echo '{{"runId":"council-run-1"}}'""",
         self.assertIn("--message-id", res.stderr)
         self.assertFalse(self.starts_log.exists())
 
-    def test_refuses_when_any_required_company_is_over_pace_or_exhausted(self):
+    def test_all_three_over_pace_still_starts_and_prints_notice(self):
         make_seat_models(self.seats_file, ALL_THREE)
-        self.pace_json["paces"][1]["over_pace"] = True  # codex held
+        for row in self.pace_json["paces"]:
+            row["over_pace"] = True
+        self._write_bins()
+        res = self._run("--title", "Design", "--brief", "Compare options")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("council-run-1", res.stdout)
+        self.assertIn("over pace", res.stderr.lower())
+        for plan in ("claudeAgent", "codex", "antigravity"):
+            self.assertIn(plan, res.stderr)
+        self.assertTrue(self.starts_log.exists())
+
+    def test_refuses_when_any_required_company_is_stopped_or_exhausted(self):
+        make_seat_models(self.seats_file, ALL_THREE)
+        self.pace_json["stopped_plans"] = ["codex"]
         self._write_bins()
         res = self._run("--title", "Design", "--brief", "Compare options")
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("codex", res.stderr.lower())
-        self.assertIn("over pace", res.stderr.lower())
+        self.assertIn("stopped", res.stderr.lower())
+        self.assertFalse(self.starts_log.exists())
+
+        self.pace_json["stopped_plans"] = []
+        self.usage_json["accounts"][0]["limits"]["windows"][0]["usedPercent"] = 100
+        self._write_bins()
+        res2 = self._run("--title", "Design", "--brief", "Compare options")
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("claude", res2.stderr.lower())
+        self.assertIn("zero", res2.stderr.lower())
         self.assertFalse(self.starts_log.exists())
 
     def test_starts_all_three_when_ready_and_allows_waiver_with_quote_and_message_id(self):
@@ -126,8 +148,8 @@ echo '{{"runId":"council-run-1"}}'""",
         self.assertIn("council-run-1", res.stdout)
         self.assertTrue(self.starts_log.exists())
 
-        # With explicit owner waiver, two companies are allowed even if codex is over pace.
-        self.pace_json["paces"][1]["over_pace"] = True
+        # With explicit owner waiver, two companies are allowed even if codex is stopped.
+        self.pace_json["stopped_plans"] = ["codex"]
         self._write_bins()
         res2 = self._run(
             "--title", "Design", "--brief", "Compare options",

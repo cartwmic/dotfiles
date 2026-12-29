@@ -36,6 +36,7 @@ EXPECTED_FILES = (
     "review.ts",
     "agent-cases.ts",
     "coordinator-clear.ts",
+    "council.ts",
 )
 
 # name -> the trigger it registers (daily(time, options) as the stand-in prints it)
