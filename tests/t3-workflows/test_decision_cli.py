@@ -219,8 +219,35 @@ class Answer(Base):
         self.assertEqual(json.loads(self.t3_calls()[0]["argv"][8]), {"choice": "pick"})
         self.assertFalse(self.last()["has_reason"])
 
+    def owner_message(self, mid, by="user", thread="main"):
+        self.env["HOME"] = str(self.tmp)
+        workflows = self.tmp / ".t3/workflows"
+        workflows.mkdir(parents=True, exist_ok=True)
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "main"')
+        t3_store.add(self.tmp / ".t3", "orchestration_v2_projection_messages", message_id=mid, thread_id=thread,
+                     role="user", created_at="2026-01-01T00:00:00Z",
+                     payload_json=json.dumps({"createdBy": by, "creationSource": "web", "text": "Yes"}))
+
+    def test_bad_owner_message_never_signals_and_corrected_id_works(self):
+        self.owner_message("m1")
+        self.owner_message("m2", thread="elsewhere")
+        for mid in ("m1 | 2026-12-26T03:07:53.707Z", "missing", "m2"):
+            r = self.send("--owner-message", mid, env=self.replies("Delivered."), real=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--owner-message", r.stderr)
+            self.assertFalse(self.calls.exists())
+            self.assertEqual(self.last()["outcome"], "input-refused")
+            self.assertIn("--owner-message", self.last()["error"])
+        self.assertEqual(self.send("--owner-message", "m1", env=self.replies("Delivered."), real=True).returncode, 0)
+        self.assertEqual(len(self.t3_calls()), 1)
+
     def test_the_log_names_the_owners_assistant_and_t3_gets_the_full_message_id(self):
         spoken, typed = "message:mcp:client%3Amade-up-sign-in:thread-send:m1", "0f0f0f0f-0000-4000-8000-000000000001"
+        self.owner_message(spoken, "agent")
+        self.owner_message(typed)
+        config = self.tmp / ".config/agent-harness"
+        config.mkdir(parents=True)
+        (config / "owner-sign-in").write_text("made-up-sign-in")
         for sent, logged in ((spoken, "message:mcp:client%3Aowner's assistant:thread-send:m1"), (typed, typed)):
             self.assertEqual(self.send("--owner-message", sent, env=self.replies("Delivered.")).returncode, 0)
             self.assertEqual(self.last()["owner_message"], logged)

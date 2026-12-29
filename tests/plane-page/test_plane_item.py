@@ -861,7 +861,7 @@ class PlaneItemTests(unittest.TestCase):
             parts[n].update(parent="item-1", state=state)
         self.refused("Done", *HAS, says=["WORK-2", "secret item title 2", "In Progress"])
         self.refused("Finished", "--group", "completed", *HAS, says=["WORK-2"])
-        self.store(("user", "Drop it"))
+        self.store(("user", "Drop WORK-1."))
         self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Cancelled", "--signed-off", "drop it t3:t/m0").returncode, 0, "the owner may stop it with a part open")
         parts[1]["state"] = "s-gone"
         self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode, 0)
@@ -923,13 +923,46 @@ class PlaneItemTests(unittest.TestCase):
     def cancel(self, item, *more):
         return self.run_script("transition", item, "--state", "Cancelled", *more)
 
+    def test_supplying_words_cannot_turn_an_assistant_reply_into_a_request(self):
+        self.store(("user", "Compare"), ("agent", "Will do"))
+        for said in ("t3:t/m1", "t3:t/m0 t3:t/m1"):
+            r = self.new("--said", said, "--words", "Will do", **self.reader())
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("--said", r.stderr)
+        self.assertEqual(len(self.state["items"]), 5)
+
+    def test_stop_must_name_this_item_and_come_from_the_owner(self):
+        cases = ("Original request", "Cancel WORK-4.", "Cancel WORK-30.", "Do not cancel WORK-3.",
+                 "Cancel WORK-3?", "Continue WORK-3.", "Cancel WORK-3.")
+        self.store(*[(None if i == 6 else "user", text) for i, text in enumerate(cases)])
+        for i, text in enumerate(cases):
+            self.state["items"][2]["state"] = "s-todo"
+            with self.subTest(message=text):
+                self.assertEqual(self.cancel("WORK-3", "--signed-off", f"Cancel WORK-3. t3:t/m{i}").returncode, 1)
+        self.assertEqual((self.state["patches"], self.state["comments"].get("item-3", [])), ([], []))
+
+    def test_explicit_stop_is_a_complete_command(self):
+        stop = runpy.run_path(str(SCRIPT))["explicit_stop"]
+        for text in ("Cancel WORK-3.", "Please stop work-3!", " Drop WORK-3 "):
+            self.assertTrue(stop(text, "WORK-3"))
+        for text in ("Cancel WORK-3?", "Do not cancel WORK-3.", "Cancel WORK-30.", "21 yes.", "Cancel WORK-3. Actually wait."):
+            self.assertFalse(stop(text, "WORK-3"))
+
+    def test_reopened_item_needs_a_fresh_stop(self):
+        self.store(("user", "Cancel WORK-3."), ("user", "Stop work-3!"))
+        self.assertEqual(self.cancel("WORK-3", "--signed-off", "Cancel WORK-3. (t3:t/m0)").returncode, 0)
+        self.assertEqual(self.run_script("transition", "WORK-3", "--state", "In Progress").returncode, 0)
+        self.assertEqual(self.cancel("WORK-3", "--signed-off", "Cancel WORK-3. t3:t/m0.").returncode, 1)
+        self.assertEqual(len(self.state["comments"]["item-3"]), 1)
+        self.assertEqual(self.cancel("WORK-3", "--signed-off", "Stop work-3! t3:t/m1").returncode, 0)
+
     def test_an_item_is_cancelled_only_with_a_place_or_the_owners_stop(self):
         r = self.cancel("WORK-1")
         self.assertEqual((r.returncode, "--goes-on" in r.stderr, "--signed-off" in r.stderr), (1, True, True), r.stderr)
         self.assertEqual(self.cancel("WORK-1", "--goes-on", "WORK-1").returncode, 1, "the same item")
         for unnamed in ("dropped by the owner", "dropped by the owner, off-t3: in chat"):
             self.assertEqual(self.cancel("WORK-1", "--signed-off", unnamed).returncode, 1, "no message is named")
-        self.store(("user", "Drop it"), ("agent", "Dropped"))
+        self.store(("user", "Drop WORK-3."), ("agent", "Dropped"))
         for wrong in ("t3:t/m1", "t3:t/m9"):
             r = self.cancel("WORK-1", "--signed-off", "drop it " + wrong)
             self.assertEqual((r.returncode, "could not be confirmed" in r.stderr), (1, True), "an agent's message, or none: " + r.stderr)

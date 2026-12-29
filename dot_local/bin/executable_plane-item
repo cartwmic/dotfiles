@@ -418,7 +418,11 @@ def check_finished(item_ref, parts, owner_has):
         raise Failure("%s is not done until you say what the owner now has. Read their words in the item, check them against what is there, and add --owner-has TEXT" % item_ref, "no --owner-has")
 
 
-def given_up(plane, item_ref, item, goes_on, signed_off):
+def explicit_stop(text, item_ref):
+    return re.fullmatch(r"(?:please\s+)?(?:cancel|stop|drop)\s+" + re.escape(item_ref) + r"[.!]*", text.strip(), re.I) is not None
+
+
+def given_up(plane, project_id, item_ref, item, goes_on, signed_off):
     """The comment that a cancelled item gets: where it goes on, or the owner's stop. Refuses when neither is there."""
     if goes_on:
         project_id, other = plane.lookup(goes_on)
@@ -434,9 +438,15 @@ def given_up(plane, item_ref, item, goes_on, signed_off):
         raise Failure("%s is not cancelled: --signed-off needs the pointer of the owner's message, t3:<thread_id>/<message_id>. A stop given elsewhere the owner taps on the board" % item_ref, "--signed-off names no message")
     check = words_check()
     try:
-        check.read_t3_messages(pointers)
+        messages, _ = check.read_t3_messages(pointers)
     except (check.CheckError, OSError, ValueError) as exc:
         raise Failure("%s is not cancelled: the owner's message could not be confirmed (%s)" % (item_ref, exc), "the owner's message was not confirmed")
+    if len(messages) != 1 or messages[0]["who"] != check.authors.OWNER or not explicit_stop(messages[0]["text"], item_ref):
+        raise Failure(f'{item_ref} stays open. Use --signed-off "Cancel {item_ref}. t3:<thread_id>/<message_id>" with one owner message saying that, or cancel on the board.', "no explicit stop for this item")
+    for comment in plane.comments(project_id, item["id"]):
+        text = plain_text(comment.get("comment_html"))
+        if text.startswith(SIGNED) and pointers[0] in parse_message_pointers(text):
+            raise Failure(f"{item_ref} stays open. That stop was already used. Supply a fresh --signed-off message or cancel on the board.", "stop already used")
     return SIGNED + " " + signed_off.strip()
 
 
@@ -479,7 +489,7 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_o
         check_quote(plane, item_ref, item, report, {} if extra is None else extra, finishing=True)
         said = plane.add_comment(project_id, item["id"], comment_to_html(report))
     if gone:
-        said = plane.add_comment(project_id, item["id"], comment_to_html(given_up(plane, item_ref, item, goes_on, signed_off)))
+        said = plane.add_comment(project_id, item["id"], comment_to_html(given_up(plane, project_id, item_ref, item, goes_on, signed_off)))
     try:
         plane.set_state(project_id, item["id"], state["id"])
     except Failure:
@@ -535,14 +545,17 @@ def owner_words(args):
         if given is None:
             raise Usage("supply --words for requests outside T3")
         return given, "", "supplied"
-    if given is not None and switched_off():
-        return given, "", "unverified"
     try:
         messages, _ = check.read_t3_messages(pointers)
-    except (check.CheckError, OSError, ValueError):
+    except (check.CheckError, OSError, ValueError) as exc:
+        if isinstance(exc, check.CheckError) and exc.code in ("message-wrong-role", "agent-authored-message", "system-authored-message"):
+            raise Usage("--said must point to the owner's message, not a reply. Use --said t3:<thread_id>/<owner_message_id>")
         if given is None:
             raise Usage("cannot read the linked request; check --said or supply the owner's words with --words")
-        print("plane-item: source unavailable, using the supplied words", file=sys.stderr)
+        if not switched_off():
+            print("plane-item: source unavailable, using the supplied words", file=sys.stderr)
+        return given, "", "unverified"
+    if given is not None and switched_off():
         return given, "", "unverified"
     whole = "\n\n".join(check.readable_quotes(m["text"]) for m in messages).strip()
     before = check.readable_quotes("\n\n".join(m["context"]["text"] for m in messages if (m.get("context") or {}).get("who") == check.authors.AGENT))
