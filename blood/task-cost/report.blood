@@ -203,9 +203,9 @@ pub fn take_given(mut c: Chats, mut events: Map<str, Vec<Event>>, given: [str]) 
 /// Reads rows of MESSAGES and puts all events in order of time, so it comes after `take_given`.
 pub fn take_messages(mut events: Map<str, Vec<Event>>, mflat: [str]) {
     let g = 0u64
-    while g + 4u64 <= mflat.len() {
-        if subject(mflat[g + 2u64], mflat[g + 3u64] == "1") is .Some(e) { add_event(mut events, mflat[g], mflat[g + 1u64], e.item, e.how) }
-        g = g + 4u64
+    while g + 3u64 <= mflat.len() {
+        if subject(mflat[g + 2u64]) is .Some(e) { add_event(mut events, mflat[g], mflat[g + 1u64], e.item, e.how) }
+        g = g + 3u64
     }
     for th in events.keys() {
         let v: Vec<Event> = (events.lookup(th) ?? []).clone()

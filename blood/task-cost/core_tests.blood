@@ -94,7 +94,7 @@ test "item keys stand alone" {
 }
 
 test "given to reads chat ids" {
-    let ids = given_to("x\nGiven to: mcp:launch:abc\nGiven to: thread:d1, more")
+    let ids = given_to("x\nGiven to: mcp:launch:abc.\nGiven to: thread:d1, more")
     assert(ids.len() == 2u64)
     assert(ids[0u64] == "mcp:launch:abc")
     assert(ids[1u64] == "thread:d1")
@@ -162,35 +162,39 @@ test "a helper stays with the task its parent had when the helper was made" {
     assert(p.how == "parent chat (by time, given to (since 2026-12-27T02))")
 }
 
-priv fn told(text: str, first: bool) -> str {
-    let e = subject(text, first) ?? Event { at: "", item: "nothing", how: "" }
+priv fn told(text: str) -> str {
+    let e = subject(text) ?? Event { at: "", item: "nothing", how: "" }
     "${e.how} ${e.item}"
 }
 
-test "a message gives a task when it addresses it, and otherwise only names it" {
-    assert(told("Seat: Lead\nItem: AGENT-7 (see AGENT-7)\nafter AGENT-9", false) == "message AGENT-7")
-    assert(told("AGENT-7, order of your next pieces, after AGENT-9", false) == "message AGENT-7")
-    assert(told("From the Coordinator, AGENT-7: good", false) == "message AGENT-7")
-    assert(told("One small job more for you, AGENT-7, because you know it", false) == "message AGENT-7")
-    assert(told("AGENT-7/8: accepted", false) == "message several tasks")
-    assert(told("Item: AGENT-7/8", false) == "message several tasks")
-    assert(told("Board item: AGENT-7/8", false) == "message several tasks")
-    assert(told("${std.text.repeat("word ", 30u64)}AGENT-9", false) == " nothing")
+test "a message gives a task when it addresses it, and ignores passing mentions" {
+    assert(told("Seat: Lead\nItem: AGENT-7 (see AGENT-7)\nafter AGENT-9") == "message AGENT-7")
+    assert(told("AGENT-7, order of your next pieces, after AGENT-9") == "message AGENT-7")
+    assert(told("From the Coordinator, AGENT-7: good") == "message AGENT-7")
+    assert(told("One small job more for you, AGENT-7, because you know it") == "message AGENT-7")
+    assert(told("AGENT-7/8: accepted") == "message several tasks")
+    assert(told("Item: AGENT-7/8") == "message several tasks")
+    assert(told("Board item: AGENT-7/8") == "message several tasks")
+    assert(told("${std.text.repeat("word ", 30u64)}AGENT-9") == " nothing")
+    assert(told("Waiting on AGENT-7/8: no action") == " nothing")
+    assert(told("AGENT-7/8 were closed") == " nothing")
     // Real openings of 27 December that were taken for a new task and were none.
-    assert(told("Close AGENT-709 when Michael has read it. Now the main job, AGENT-654: 8 of 13", false) == "named AGENT-709")
-    assert(told("Do not widen AGENT-485: its approved text lists its files", false) == "named AGENT-485")
-    assert(told("The council on the browser check is AGENT-672.", false) == "named AGENT-672")
-    assert(told("One small addition: AGENT-547 (setup errors) is proven", false) == "named AGENT-547")
-    assert(told("Lead. CI speed (AGENT-95) goal", true) == "message AGENT-95")
+    assert(told("Close AGENT-709 when Michael has read it. Now the main job, AGENT-654: 8 of 13") == " nothing")
+    assert(told("Do not widen AGENT-485: its approved text lists its files") == " nothing")
+    assert(told("The council on the browser check is AGENT-672.") == " nothing")
+    assert(told("One small addition: AGENT-547 (setup errors) is proven") == " nothing")
+    assert(told("Lead. CI speed (AGENT-95) goal") == " nothing")
 }
 
 test "a passing mention does not change the assignment and a board assignment never expires" {
     let b = book()
     b.events.insert("both", [
         Event { at: "2026-12-27T02", item: "AGENT-1", how: "given to" },
-        Event { at: "2026-12-27T03", item: "AGENT-1", how: "named" },
-        Event { at: "2026-12-27T05", item: "AGENT-2", how: "named" },
         Event { at: "2026-12-27T07", item: "AGENT-2", how: "given to" },
+    ])
+    take_messages(mut b.events, [
+        "both", "2026-12-27T03", "Waiting on AGENT-1",
+        "both", "2026-12-27T05", "Do not widen AGENT-2",
     ])
     assert(place("both", "2026-12-27T04", b).bucket == "AGENT-1")
     assert(place("both", "2026-12-27T06", b).bucket == "AGENT-1")
@@ -207,8 +211,8 @@ test "explicit messages can give several tasks but mentions cannot" {
     ])
     b.events.insert("other", [
         Event { at: "2026-12-27T02", item: "AGENT-7", how: "message" },
-        Event { at: "2026-12-27T04", item: "AGENT-9", how: "named" },
     ])
+    take_messages(mut b.events, ["other", "2026-12-27T04", "Waiting on AGENT-9"])
     b.events.insert("open", [Event { at: "2026-12-27T02", item: "several tasks", how: "message" }])
     b.parents.insert("open", "lead")
     assert(place("mix", "2026-12-27T03", b).bucket == "AGENT-7")
@@ -221,9 +225,9 @@ test "explicit messages can give several tasks but mentions cannot" {
 test "an earlier mention does not move a chat's first assignment earlier" {
     let b = book()
     b.events.insert("late", [
-        Event { at: "2026-12-27T01", item: "AGENT-485", how: "named" },
         Event { at: "2026-12-27T05", item: "AGENT-485", how: "given to" },
     ])
+    take_messages(mut b.events, ["late", "2026-12-27T01", "Do not widen AGENT-485"])
     b.parents.insert("early_helper", "late")
     b.created.insert("early_helper", "2026-12-27T03")
     assert(place("late", "2026-12-27T02", b).how == "before the first known time: AGENT-485")

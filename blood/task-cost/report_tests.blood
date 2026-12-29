@@ -66,8 +66,8 @@ priv fn made(since: str, until: str, rows: bool, more: bool) -> Written fails { 
     take_pulls(mut c, "o/r", ["7", "Closes #1\nPlane: AGENT-1"])
     let events: Map<str, Vec<Event>> = Map.new()
     take_messages(mut events, [
-        "long", "2026-01-01T20", "AGENT-2: do this", "1",
-        "long", "2026-01-02T11", "AGENT-3/4: do both", "0",
+        "long", "2026-01-01T20", "AGENT-2: do this",
+        "long", "2026-01-02T11", "AGENT-3/4: do both",
     ])
     let costs = cost_rows(flat, total)?
     written(since, until, rows, total, "0", costs, move turn_rows(t), move c, move events)

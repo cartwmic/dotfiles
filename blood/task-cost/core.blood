@@ -230,8 +230,9 @@ pub fn given_to(text: str) -> Vec<str> {
         while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i = i + 1u64 }
         let s = i
         while i < text.len() && !(text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\r' || text.byte(i) == '\t' || text.byte(i) == ',' || text.byte(i) == '"') { i = i + 1u64 }
-        if i > s {
-            let id = text[s..i].clone()
+        let end = if i > s && text.byte(i - 1u64) == '.' { i - 1u64 } else { i }
+        if end > s {
+            let id = text[s..end].clone()
             if !ids.contains(id) { ids.push(id) }
         }
         from = i
@@ -239,11 +240,8 @@ pub fn given_to(text: str) -> Vec<str> {
     ids
 }
 
-/// What a message says about the chat's task: the key, and whether it gives the task or only names it.
-/// A task is given by an "Item:" or "Board item:" line, by a key the message addresses ("AGENT-7: ...", "one job more, AGENT-7,
-/// ..."), or by the only key in the opening of a chat's first message. Any other key in the first 120 bytes is only named
-/// ("close AGENT-7 when he has read it"). An address or item line with several keys gives "several tasks".
-pub fn subject(text: str, first: bool) -> Option<Event> {
+/// Only an item line or a direct address assigns work. Status updates can mention several keys.
+pub fn subject(text: str) -> Option<Event> {
     for line in text.lines() {
         let l = line.trim()
         if !l.starts_with("Item:") && !l.starts_with("Board item:") { continue }
@@ -258,17 +256,19 @@ pub fn subject(text: str, first: bool) -> Option<Event> {
     if keys.is_empty() { return .None }
     let key = keys[0u64].clone()
     let at = head.find(key) catch { _ => return .None }
-    let after = at + key.len()
-    // "AGENT-7/8: ..." is about both.
-    if after + 1u64 < head.len() && head.byte(after) == '/' && is_digit(head.byte(after + 1u64)) {
-        return .Some(Event { at: "", item: "several tasks", how: "message" })
-    }
     let before = at
     while before > 0u64 && head.byte(before - 1u64) == ' ' { before = before - 1u64 }
     let opens = before == 0u64 || head.byte(before - 1u64) == ',' || head.byte(before - 1u64) == ':' || head.byte(before - 1u64) == '.' || head.byte(before - 1u64) == ']'
-    let closes = after < head.len() && (head.byte(after) == ',' || head.byte(after) == ':')
-    let given = (opens && closes) || (keys.len() == 1u64 && (before == 0u64 || first))
-    .Some(Event { at: "", item: key, how: if given { "message" } else { "named" } })
+    if !opens { return .None }
+    let after = at + key.len()
+    let several = false
+    while after + 1u64 < head.len() && head.byte(after) == '/' && is_digit(head.byte(after + 1u64)) {
+        several = true
+        after = after + 1u64
+        while after < head.len() && is_digit(head.byte(after)) { after = after + 1u64 }
+    }
+    if after >= head.len() || (head.byte(after) != ',' && head.byte(after) != ':') { return .None }
+    .Some(Event { at: "", item: if several { "several tasks" } else { key }, how: "message" })
 }
 
 /// What is known about the chats.
@@ -332,12 +332,14 @@ pub fn place(thread: str, start: str, book: Book) -> Placed {
         let mixed = false
         let several = false
         for e in events.view_of() {
-            if e.how == "named" { continue }
             if e.item == "several tasks" { mixed = true }
             else if !items.contains(e.item) { items.push(e.item.clone()) }
             if e.at > from { continue }
+            if board && e.how != "given to" {
+                if e.item == "several tasks" { several = true }
+                continue
+            }
             several = e.item == "several tasks"
-            if board && e.how != "given to" { continue }
             board = e.how == "given to"
             bucket = e.item.clone()
             how = "by time, ${e.how} (since ${e.at})"

@@ -50,6 +50,33 @@ def bucket(day: str, provider: str, model: str, dollars: float, output_tokens: i
     return row
 
 
+# The real board and usage history stay local. Set TASK_COST_REPLAY to the
+# absolute path of the built command to check the two approved examples.
+if os.environ.get("TASK_COST_REPLAY"):
+    class RecordedDays(unittest.TestCase):
+        def test_two_days_of_recorded_spending(self) -> None:
+            result = subprocess.run(
+                [os.environ["TASK_COST_REPLAY"], "--since", "2026-12-27", "--until", "2026-12-28", "--rows"],
+                check=True, stdout=subprocess.PIPE, text=True,
+            )
+            buckets = ("no turn (T3 unavailable)", "outside T3", "several tasks", "no link")
+            for day, total, unknown, parts in [
+                ("2026-12-27", 2609, 230, (129, 63, 35, 4)),
+                ("2026-12-28", 2052, 311, (171, 139, 0, 2)),
+            ]:
+                amounts = dict.fromkeys(buckets, 0)
+                billed = 0
+                for line in result.stdout.splitlines():
+                    date, task, _, _, micros, _ = line.split("\t")
+                    if date == day:
+                        billed += int(micros)
+                        if task in amounts:
+                            amounts[task] += int(micros)
+                self.assertEqual(round(billed / 1_000_000), total, day)
+                self.assertEqual(round(sum(amounts.values()) / 1_000_000), unknown, day)
+                self.assertEqual(tuple(round(n / 1_000_000) for n in amounts.values()), parts, day)
+
+
 class TaskCostCli(unittest.TestCase):
     _build_dir: tempfile.TemporaryDirectory | None = None
     _binary: Path | None = None
@@ -292,6 +319,30 @@ class TaskCostCli(unittest.TestCase):
             ("no turn (T3 unavailable)", 2000000, ""),
             ("outside T3", 2000000, ""),
         ])
+
+    def test_assignment_boundaries_and_passing_mentions(self) -> None:
+        self.costs.append(bucket("2026-01-02", "codex", "m", 6, 6, t3_dollars=6))
+        for chat in ("sentence", "status", "manual", "mixed"):
+            self.chat(chat, "Neutral")
+        for chat in ("sentence", "status", "mixed"):
+            self.board_items[0]["comments"].append(
+                {"created_at": "2026-01-02T01:00:00Z", "text": "Given to: " + chat + ("." if chat == "sentence" else "")}
+            )
+        self.message("status", "2026-01-02T02", "Waiting on AGENT-7/8: no action needed")
+        self.message("manual", "2026-01-02T02", "Do not widen AGENT-7")
+        self.message("mixed", "2026-01-02T02", "Item: AGENT-7/8")
+        self.message("mixed", "2026-01-02T03", "AGENT-7: update")
+        for chat in ("sentence", "status", "manual", "mixed"):
+            self.turn(chat, "2026-01-02T04", 1, "codex", "m")
+        t3_store.add(self.t3_home, "workflow_runs", run_id="clear", workflow="coordinator-clear")
+        t3_store.add(self.t3_home, "workflow_steps", run_id="clear", thread_id="clear")
+        self.chat("clear", "Untitled", workflow=True)
+        self.turn("clear", "2026-01-02T04", 2, "codex", "m")
+        rows = self.rows("--since", "2026-01-02")
+        self.assertEqual({r[5]: r[1] for r in rows if r[3] == "codex/m"}, {
+            "sentence": "AGENT-485", "status": "AGENT-485", "manual": "no link",
+            "mixed": "several tasks", "clear": "checks",
+        })
 
     def test_all_tasks_are_listed(self) -> None:
         self.costs.append(bucket("2026-01-01", "codex", "m", 40.0, 40, t3_dollars=40.0))
