@@ -1791,7 +1791,8 @@ def pace_table(entry, now):
         if target and recent.get("aboveTarget") and used != "—":
             lasts = f"Above {number(order.get('keep'))}% at {when(target)}"
         if now - read >= timedelta(hours=1):
-            used, budget, lasts = "—", "—", "Reading at least an hour old"
+            lasts = "Reading at least an hour old" + (f", {lasts}" if used == "—" else "")
+            used, budget = "—", "—"
         if target and target <= now:
             goal, budget = "Target ended", "—"
             if used != "—":

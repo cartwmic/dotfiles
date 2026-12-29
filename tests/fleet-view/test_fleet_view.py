@@ -509,6 +509,17 @@ class CatchUp(FleetCase):
         self.assertIn("Dec 8 10:54 am", table)
         self.assertIn("Target ended | — | — | too few readings to say", table)
 
+    def test_catch_up_pace_old_reading_without_history(self):
+        now = fleet_view.fs.parse_time("2026-12-26T03:35:00Z")
+        row = dict(driver="claudeAgent", kind="weekly", readingAt="2026-12-26T02:29:00Z", left=97)
+        for target in (None, dict(keep=4, resetsAt="2026-12-26T03:00:00Z")):
+            table = fleet_view.pace_table({"allowances": [dict(row, expected=target)]}, now)
+            claude = next(line for line in table if line.startswith("| Claude |"))
+            self.assertIn("97%", claude)
+            self.assertIn("Dec 25 6:29 pm", claude)
+            self.assertIn("Reading at least an hour old", claude)
+            self.assertIn("too few readings to say", claude)
+
     def test_catch_up_pace_records_source_and_keeps_missing_plans(self):
         path = self.state / "workflows.jsonl"
         for outcome in ("missing", "unavailable", "unreadable"):
