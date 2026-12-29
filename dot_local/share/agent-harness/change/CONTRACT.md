@@ -55,7 +55,7 @@ contains one or more shartifacts page URLs. The reader's model comes from
 `seat-models get lead --json` (never hardcoded in code); explicit `off-t3:`
 items skip the reader. If the reader fails or takes over 60 seconds, the card
 still opens and the log records `outcome: "reader-error"`. The first failure
-adds nothing. A failed `--send-with-missing` retry after a refusal shows
+adds nothing. If the last completed check from the same card command for the same item and source messages refused it, a failed retry (including a proposed repair) shows
 “Missing: The earlier check found a gap. We couldn’t check this retry.”
 
 What the reader finds goes to the author first (no card opens) so the author

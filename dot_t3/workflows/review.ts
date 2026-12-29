@@ -42,7 +42,7 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
   const wrong = "Each finding has: key (" + (job.kind === "fixes" ? "the ID of a listed finding that is not really fixed, otherwise " : "") +
     "the line it breaks, or \"none\"), where (file:line, and every other place where the same cause does harm), breaks (one plain sentence a user would understand), " +
     "happens (what somebody does in normal use so that it occurs), " +
-    "serious (true only if it can lose data, leak something private, cost money or stop the main use, if you cannot tell, or if the fault was there " +
+    "serious (true only if it can lose data, leak something private, cost money, weaken safety or agreed proof, remove an outcome the owner would notice or stop the main use, if you cannot tell, or if the fault was there " +
     "before this change and either the owner would notice it in normal use or an approved line promises to repair it), " +
     "already (true if the version before this change does just the same: check with " + git + " show " + item.fork + ":<path>. Such a finding is still reported, " +
     "but does not hold this change up. False if an approved line promises to repair it, or if you did not check). " +

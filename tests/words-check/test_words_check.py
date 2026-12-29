@@ -323,6 +323,15 @@ class WordsCheckJourneyTests(unittest.TestCase):
         })
         self.assertEqual(self.log_rows()[-1]["error"], "reader-timeout")
 
+        for candidate in (text, "1. Restore the one-command off switch."):
+            plain = self.run_check(*args, stdin_text=candidate, WORDS_CHECK_RUNNER="/bin/false")
+            self.assertEqual(plain.returncode, 0, plain.stderr)
+            self.assertEqual(json.loads(plain.stdout), json.loads(retry.stdout))
+        repaired = self.run_check(*args, stdin_text="1. Keep the one-command off switch and log cost.")
+        self.assertEqual(json.loads(repaired.stdout)["status"], "clean")
+        later = self.run_check(*args, stdin_text="Another request", WORDS_CHECK_RUNNER="/bin/false")
+        self.assertEqual(json.loads(later.stdout)["missing"], "")
+
         # off-t3 board item skips shartifact fetch too (even when a linked page is script-only or absent).
         off_shart = self.run_check("--item", "WORK-2", "--caller", "test-off-shart", "--shartifact-url", f"{self.base_url}/view/script-only")
         self.assertEqual((off_shart.returncode, json.loads(off_shart.stdout)), (0, {"status": "off_t3", "missing": ""}), off_shart.stderr)
