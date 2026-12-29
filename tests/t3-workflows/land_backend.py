@@ -168,6 +168,33 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                         emit(data.get("comments", []))
                     emit([])
                 route = args[1].split("/", 3)[-1]
+                if "mini" in data:
+                    mini = data["mini"]
+                    if args[1] == "repos/cartwmic/dotfiles":
+                        emit(mini["repository"])
+                    if route == "user":
+                        emit({"id": mini["account"]})
+                    if route == "actions/workflows/ci.yml/runs?event=pull_request&head_sha=" + data["7"]["head"]["sha"] + "&per_page=100":
+                        emit({"total_count": 1, "workflow_runs": [mini["run"]]})
+                    if route == "actions/runs/33/attempts/2/jobs?per_page=100":
+                        job = mini["job"]
+                        if (cwd / "sent").exists():
+                            job.update(status="completed", conclusion=mini["late"])
+                        emit({"total_count": 1, "jobs": [job]})
+                    if route == "commits/" + data["7"]["merge_commit_sha"] + "/statuses?per_page=100":
+                        pending = cwd / "pending"
+                        emit([[json.loads(pending.read_text())] if pending.exists() else mini.get("statuses", [])])
+                    if route == "check-runs/44/annotations":
+                        emit([{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}])
+                    if route == "statuses/" + data["7"]["merge_commit_sha"]:
+                        row = dict(arg.split("=", 1) for arg in args if "=" in arg)
+                        row["creator"] = {"id": mini["account"]}
+                        if row["state"] == "pending":
+                            row["id"] = 45
+                            (cwd / "pending").write_text(json.dumps(row))
+                        else:
+                            (cwd / "sent").write_text(json.dumps(row))
+                        emit(row)
                 if route == "commits/main":
                     if data["fault"] == "move":
                         original = data["base"]

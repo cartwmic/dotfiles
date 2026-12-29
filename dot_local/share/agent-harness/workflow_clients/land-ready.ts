@@ -1,5 +1,8 @@
 // What `land` asks of a PR before it merges, and the look that finds every PR that is ready.
 // Nothing here merges, and no question for the owner opens unless the caller gives a way to open one.
+import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
+import { appendAction } from "../change/actionlog.ts";
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
 import { answered, legacyReservedDecision, reservedQuestion } from "../change/intent.ts";
@@ -252,4 +255,141 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     return { pins, left };
   };
   return { ...io, comments, admit, checkLaterNo, protection, ci, compose, look };
+}
+
+async function miniTest(pr: number) {
+  const repo = "cartwmic/dotfiles";
+  const gate = landReady({ repo, projectPath: process.cwd() });
+  const { api, git } = gate;
+  const started = Date.now();
+  const details: Record<string, unknown> = { pr };
+  const log = (outcome: string) => appendAction({
+    action: "mini-test", outcome, change_id: repo + "#" + pr, ts: new Date().toISOString(),
+    duration_ms: Date.now() - started, ...details,
+  });
+  const admit = async () => {
+    const repository = JSON.parse(await gate.run("gh", ["api", "repos/" + repo]));
+    const owner = repository.owner?.id;
+    if (repository.full_name !== repo || !Number.isSafeInteger(owner) || owner <= 0)
+      throw Error("Cannot verify the repository owner");
+    const account = JSON.parse(await gate.run("gh", ["api", "user"]));
+    if (account.id !== owner) throw Error("Sign in as the repository owner");
+    const info = await api("pulls/" + pr);
+    const pin = gate.toPin(info);
+    if (pin.pr !== pr || !pin.branch || info.user.id !== owner || info.head.repo.owner.id !== owner ||
+        info.base.repo.full_name !== repo || info.base.repo.owner.id !== owner) throw Error("Expected the owner's branch");
+    const base = await gate.fetchAll([pin]);
+    await gate.admit(pin, base);
+    const merge = sha(info.merge_commit_sha);
+    await git("fetch", "--no-tags", "origin", "refs/pull/" + pr + "/merge");
+    if (info.base.sha !== base || await git("--no-replace-objects", "show", "-s", "--format=%P", merge) !== base + " " + pin.head ||
+        await git("rev-parse", "FETCH_HEAD") !== merge) throw Error("Expected the current merge of main and the reviewed head");
+    return { merge, base, head: pin.head, branch: pin.branch, owner };
+  };
+  const unassigned = (job: any) => job.runner_id === 0 && job.runner_name === "" &&
+    job.runner_group_id === 0 && job.runner_group_name === "" && Array.isArray(job.steps) && !job.steps.length;
+  const reviewed = await admit();
+  const { merge, head, branch, base, owner } = reviewed;
+  const latest = async () => {
+    const page = await api("actions/workflows/ci.yml/runs?event=pull_request&head_sha=" + head + "&per_page=100");
+    const runs = page.workflow_runs;
+    if (!runs.length || page.total_count !== runs.length) throw Error("Cannot identify the latest CI run");
+    const newest = Math.max(...runs.map((r: any) => r.run_number));
+    const [run, duplicate] = runs.filter((r: any) => r.run_number === newest);
+    const [link, other] = run.pull_requests;
+    if (duplicate || other || link?.number !== pr || link.head.sha !== head || link.base.sha !== base ||
+        run.event !== "pull_request" || run.path !== ".github/workflows/ci.yml" || run.head_sha !== head ||
+        run.head_branch !== branch || run.head_repository.full_name !== repo || run.head_repository.owner.id !== owner ||
+        run.actor.id !== owner || run.triggering_actor.id !== owner) throw Error("CI does not match the reviewed pull request");
+    const jobs = await api("actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100");
+    const [job, extra] = jobs.jobs.filter((j: any) => j.name === "mise-tests");
+    if (jobs.total_count !== jobs.jobs.length || !job || extra || job.run_id !== run.id || job.run_attempt !== run.run_attempt ||
+        job.head_sha !== head || job.labels.length !== 1 || job.labels[0] !== "macos-15-intel" ||
+        ![run.id, run.run_attempt, job.id].every(n => Number.isSafeInteger(n) && n > 0)) throw Error("Ambiguous Mac job");
+    return job;
+  };
+  const first = await latest();
+  const context = "mini/mise-tests/" + first.run_id + "/" + first.run_attempt;
+  const description = "reviewed " + merge + " job " + first.id;
+  Object.assign(details, { context, merge, job: first.id });
+  const currentJob = async () => {
+    const job = await latest();
+    if (job.id !== first.id || job.run_id !== first.run_id || job.run_attempt !== first.run_attempt)
+      throw Error("Mac job changed. Check the new attempt");
+    return job;
+  };
+  const stalled = async (job: any) => job.status === "completed" && job.conclusion === "cancelled" && unassigned(job) &&
+    Date.parse(job.completed_at) - Date.parse(job.created_at) >= 900_000 &&
+    (await api("check-runs/" + job.id + "/annotations")).some((n: any) =>
+      n.message === "The job was not acquired by Runner of type hosted even after multiple attempts");
+  const verdicts = async () => {
+    const statuses = await api("commits/" + merge + "/statuses?per_page=100", "--paginate", "--slurp");
+    return statuses.flat().filter((s: any) => s.context.toLowerCase() === context);
+  };
+  const post = async (state: string) => {
+    const sent = await api("statuses/" + merge, "-f", "context=" + context, "-f", "description=" + description, "-f", "state=" + state);
+    if (sent.creator.id !== owner || sent.context !== context || sent.description !== description || sent.state !== state)
+      throw Error("Cannot confirm the Mini verdict on GitHub");
+    return sent.id;
+  };
+  const queued = first.status === "queued" && first.conclusion === null && unassigned(first) &&
+    Date.now() - Date.parse(first.created_at) >= 900_000;
+  if (!queued && !await stalled(first)) throw Error("Only start after 15 minutes queued without a Mac");
+  if ((await verdicts()).length) throw Error("Mini verdict already submitted");
+  const pending = await post("pending");
+  log("started");
+  const worker = spawnSync("mini-worker", ["test", merge, base], {
+    env: { HOME: gate.home, PATH: process.env.PATH }, stdio: ["ignore", "inherit", "inherit"],
+  });
+  if (worker.status !== 0 && worker.status !== 1) throw Error("Mini unavailable. No verdict submitted");
+  const state = worker.status === 0 ? "success" : "failure";
+  details.mini = state;
+  const again = await admit();
+  if (again.owner !== owner || again.merge !== merge || again.base !== base || again.head !== head || again.branch !== branch)
+    throw Error("Reviewed change moved. No verdict submitted");
+  const rows = await verdicts();
+  if (rows.length !== 1 || rows[0].id !== pending || rows[0].state !== "pending" || rows[0].creator.id !== owner)
+    throw Error("Mini verdict changed");
+  const before = await currentJob();
+  if (before.conclusion === "failure" && state === "success") {
+    log("disagreement");
+    throw Error("DISAGREEMENT: Mini success, GitHub Mac failure. Stop landing and investigate " + merge);
+  }
+  await post(state);
+  log("submitted");
+  console.log("Mini " + state + ". Following https://github.com/" + repo + "/actions/runs/" + first.run_id + "/job/" + first.id);
+  for (;;) {
+    const job = await currentJob();
+    if (job.status === "completed") {
+      details.hosted = job.conclusion;
+      if (["success", "failure"].includes(job.conclusion) && job.conclusion !== state) {
+        log("disagreement");
+        throw Error("DISAGREEMENT: Mini " + state + ", GitHub Mac " + job.conclusion + ". Stop landing and investigate " + merge);
+      }
+      const cancelled = await stalled(job);
+      log("finished");
+      if (state !== "success" || !(job.conclusion === "success" || cancelled))
+        throw Error("Mini " + state + ", GitHub Mac " + job.conclusion + ". Check ci-ok before landing");
+      console.log("GitHub Mac " + job.conclusion + ". Check ci-ok for the required verdict.");
+      return;
+    }
+    if (!["queued", "in_progress", "waiting", "pending"].includes(job.status)) throw Error("Unknown hosted Mac job state");
+    await timers.setTimeout(15_000);
+  }
+}
+
+if (process.argv[1] === path.join(homedir(), ".local/share/agent-harness/workflow_clients/land-ready.ts")) {
+  const [, , command, number] = process.argv;
+  if (command !== "mini-test" || process.argv.length !== 4 || !/^[1-9]\d*$/.test(number) || !Number.isSafeInteger(Number(number)))
+    throw Error("Use land-ready.ts mini-test PR_NUMBER");
+  const started = Date.now();
+  miniTest(Number(number)).catch(error => {
+    if (!error.message.startsWith("DISAGREEMENT:")) appendAction({
+      action: "mini-test", outcome: "refused", change_id: "cartwmic/dotfiles#" + number,
+      ts: new Date().toISOString(), duration_ms: Date.now() - started,
+      reason: error instanceof SyntaxError ? "Invalid JSON" : error.message,
+    });
+    console.error(error.message);
+    process.exitCode = 1;
+  });
 }

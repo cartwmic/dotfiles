@@ -1,0 +1,61 @@
+namespace mini
+
+pub fn remote(host: str, command: str) -> str needs { std.sys.Process } fails { Problem } {
+    run(["ssh", "-oBatchMode=yes", "-oForwardAgent=no", host.clone(), command.clone()])?
+}
+
+pub fn dispatch(kind: str, commit: str, base: str, output: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let home = std.os.env("HOME") ?? fail Problem { what: "missing home" }
+    let source = "$home/.local/share/chezmoi/scripts/mini-worker"
+    let host = "mac-mini"
+    if run(["git", "remote", "get-url", "origin"])? != "https://github.com/cartwmic/dotfiles.git" { fail Problem { what: "unexpected repository" } }
+    if run(["git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])? != base { fail Problem { what: "refresh the trusted main branch" } }
+    if kind == "test" {
+        if run(["git", "rev-parse", "$commit^1"])? != base { fail Problem { what: "wrong merge base" } }
+        let _ = run(["git", "rev-parse", "--verify", "$commit^2"])?
+    } else {
+        let _ = run(["git", "merge-base", "--is-ancestor", commit.clone(), base.clone()])?
+        if !run(["ls", "-A", "--", output.clone()])?.is_empty() { fail Problem { what: "need an empty output directory" } }
+    }
+    let repo = "repos/cartwmic/dotfiles"
+    let owner = number(run(["gh", "api", repo.clone(), "--jq", ".owner.id"])?)?
+    let prefix = if kind == "test" { "mini/mise-tests/" } else { "mini/blood-release/" }
+    let filter = "[.[] | select(.context | startswith(\"$prefix\"))] | group_by(.context) | map(max_by(.id)) | map(select(.creator.id == $owner and .state == \"pending\" and (.description | startswith(\"reviewed $commit job \")))) | length"
+    if owner == 0 || run(["gh", "api", "$repo/commits/$commit/statuses?per_page=100", "--jq", filter])? != "1" {
+        fail Problem { what: "start through mini-test or prepare-mini with an owner-reviewed job" }
+    }
+    let anchor = remote(host, "git -C ~/.local/share/chezmoi rev-parse refs/heads/main")?
+    if !sha(anchor) { fail Problem { what: "unknown Mini revision" } }
+    let common = run(["git", "merge-base", anchor, commit.clone()])?
+    let tmp = run(["mktemp", "-d"])?
+    defer { let _ = run(["rm", "-rf", "--", tmp.clone()]) ?? "" }
+    let _ = run(["git", "clone", "--quiet", "--bare", "--shared", "--no-tags", ".", "$tmp/git"])?
+    for pair in ["checked:$commit", "baseline:$base"] {
+        let fields = pair.split(":")
+        let _ = run(["git", "-C", "$tmp/git", "update-ref", "refs/heads/${fields[0]}", fields[1].clone()])?
+    }
+    let _ = run(["git", "-C", "$tmp/git", "bundle", "create", "$tmp/input.bundle", "refs/heads/checked", "refs/heads/baseline", "^$common~1"])?
+    let dest = remote(host, "mktemp -d /private/tmp/mini.XXXXXXXX")?
+    if !dest.starts_with("/private/tmp/mini.") || !valid(dest[18..]) { fail Problem { what: "unknown temporary directory" } }
+    defer { let _ = remote(host, "rm -rf -- $dest") ?? "" }
+    let _ = run(["scp", "-q", "-oBatchMode=yes", "-oForwardAgent=no", "$tmp/input.bundle", "$source/main.blood", "$source/job.blood", "$source/transfer.blood", "$source/package.blood", "$host:$dest/"])?
+    let call = "cd $dest && mkdir -m 700 ~/.mini-worker-lock || exit 75; trap 'rmdir ~/.mini-worker-lock' EXIT; PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/nice -n 15 ~/.local/bin/blood --db $dest/db run -- worker $kind $commit $base"
+    let cmd = std.sys.argv_command(["ssh", "-oBatchMode=yes", "-oForwardAgent=no", host.clone(), call])
+    cmd.stdout = .Capture
+    cmd.stderr = .Inherit
+    std.sys.timeout(mut cmd, 1_800_000_000_000)
+    let out = std.sys.Process.run_status(cmd)?
+    std.sys.Stdio.eprintln(out.stdout)
+    if out.timed_out { return 75 }
+    let failed = out.stdout.trim().ends_with("mini failure $commit")
+    match out.status {
+        .Code { code } if code == 0 => {}
+        .Code { code } if code == 1 && failed => return 1
+        _ => return 75
+    }
+    if !out.stdout.trim().ends_with("mini complete $commit") { return 75 }
+    if kind == "build" {
+        let _ = run(["scp", "-q", "-oBatchMode=yes", "-oForwardAgent=no", "$host:$dest/tmp/dist/*-darwin-arm64.tar.gz", output.clone()])?
+    }
+    0
+}

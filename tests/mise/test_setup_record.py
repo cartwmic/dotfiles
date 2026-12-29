@@ -6,7 +6,9 @@ to MISE_LOG_FILE. Run: python3 -m unittest discover -s tests/mise
 """
 import json
 import os
+import platform
 import pty
+import re
 import select
 import shutil
 import subprocess
@@ -38,6 +40,14 @@ case "$*" in
   run\ *) task "$2" "echo $2" ;;
 esac
 """
+
+
+def spotify_steps(profile):
+    """The personal Mac mini runs one more task after bootstrap."""
+    host = re.search(r'\.chezmoi\.hostname "([^"]+)"', SCRIPT.read_text())
+    if profile == "personal" and platform.system() == "Darwin" and host and platform.node().split(".")[0] == host[1]:
+        return ["install-spotify"]
+    return []
 
 
 def link_tools(folder):
@@ -80,10 +90,10 @@ class SetupRecordTest(unittest.TestCase):
                 r, records = self.run_script(profile)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual([(s["step"], s["result"]) for s in records],
-                                 [(n, "ok") for n in ("setup-ubuntu-essentials", "mise install", "install-uv", "install-rust", "bootstrap")])
+                                 [(n, "ok") for n in ("setup-ubuntu-essentials", "mise install", "install-uv", "install-rust", "bootstrap", *spotify_steps(profile))])
                 self.assertEqual(len({s["run"] for s in records}), 1)
                 self.assertNotIn("last_lines", self.text)
-                self.assertEqual(r.stdout.splitlines(), ["setup-ubuntu-essentials", "uv ready", "cleaned", "rust ready", "all done"])
+                self.assertEqual(r.stdout.splitlines(), ["setup-ubuntu-essentials", "uv ready", "cleaned", "rust ready", "all done", *spotify_steps(profile)])
                 self.assertEqual([l for l in r.stderr.splitlines() if " INFO: " not in l], [])
 
     def test_a_setup_that_stops_at_rust_names_the_step_and_the_reason(self):

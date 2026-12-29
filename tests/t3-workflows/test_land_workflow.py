@@ -389,6 +389,63 @@ const run=()=>{ const {prs,heads,ready}=started(); return land('',prs,'',{change
     def journey(self, code, repo="cartwmic/dotfiles", *, prove_intent=False):
         self.assertTrue(run_harness(self._testMethodName, f"const landRepo='{repo}', proveIntent={str(prove_intent).lower()};\n" + SETUP + code + END)["ok"])
 
+    def test_private_mac_verdict(self):
+        self.journey(r"""
+const owner={id:8123}, source={full_name:repo,owner};
+const merge=git('commit-tree',git('rev-parse',head+'^{tree}'),'-p',base,'-p',head,'-m','merge');
+git('push','-q','origin',merge+':refs/pull/7/merge');
+Object.assign(data[7],{number:7,user:owner,merge_commit_sha:merge,base:{ref:'main',repo:source,sha:base},
+ head:{ref:'price',repo:source,sha:head}});
+const run={id:33,run_number:91,run_attempt:2,path:'.github/workflows/ci.yml',event:'pull_request',head_sha:head,
+ head_branch:'price',head_repository:source,actor:owner,triggering_actor:owner,status:'in_progress',
+ pull_requests:[{number:7,base:{sha:base},head:{sha:head}}]};
+const job={id:44,name:'mise-tests',run_id:33,run_attempt:2,head_sha:head,status:'queued',conclusion:null,
+ labels:['macos-15-intel'],runner_id:0,runner_name:'',runner_group_id:0,runner_group_name:'',steps:[],
+ created_at:'2020-12-28T18:59:07Z',completed_at:'2020-12-28T19:14:09Z'};
+data.mini={repository:source,account:owner.id,run,job,late:'success'};
+const worker=path.join(bin,'mini-worker');
+const invoke=(exit=0,extra='')=>{
+ flush();
+ for(const name of ['ran','sent','pending'])fs.rmSync(file(name),{force:true});
+ fs.writeFileSync(worker,'#!/bin/sh\nset -eu\ntest -z "${GH_TOKEN:-}${OPENROUTER_API_KEY:-}" || exit 9\necho "$@" > ran\n'+extra+'\nexit '+exit+'\n',{mode:0o755});
+ return require('node:child_process').spawnSync(process.execPath,['--experimental-strip-types',path.join(clients,'land-ready.ts'),'mini-test','7'],
+ {cwd:projectPath,encoding:'utf8',env:{...process.env,GH_TOKEN:'fixture'}});
+};
+const refused=(match)=>{
+ const r=invoke(); assert.notEqual(r.status,0,r.stdout); assert.match(r.stderr,match);
+ assert(!fs.existsSync(file('ran')) && !fs.existsSync(file('sent')));
+};
+refused(/no review/);
+reviewed(7);
+data.mini.account=1; refused(/owner/); data.mini.account=owner.id;
+data.mini.repository={...source,full_name:'other/dotfiles'}; refused(/owner/);
+for (const id of [null,0,-1,1.5,'8123',8124]) {
+ data.mini.repository={...source,owner:{id}}; refused(/owner/);
+}
+data.mini.repository=source;
+data[7].head.repo={full_name:'fork/dotfiles',owner}; refused(/same-repo/); data[7].head.repo=source;
+data[7].merge_commit_sha=member; refused(/merge/i); data[7].merge_commit_sha=merge;
+job.run_attempt=1; refused(/job/i); job.run_attempt=2;
+job.runner_id=12; refused(/queued/); job.runner_id=0;
+const created=job.created_at; job.created_at=new Date().toISOString(); refused(/15 minutes/); job.created_at=created;
+data.mini.statuses=[{context:'mini/mise-tests/33/2'}]; refused(/already/); data.mini.statuses=[];
+const ok=invoke();
+assert.equal(ok.status,0,ok.stderr);
+assert.equal(fs.readFileSync(file('ran'),'utf8').trim(),'test '+merge+' '+base);
+const sent=()=>JSON.parse(fs.readFileSync(file('sent')));
+assert.deepEqual(sent(),{creator:owner,state:'success',context:'mini/mise-tests/33/2',description:'reviewed '+merge+' job 44'});
+assert.match(invoke(1).stderr,/DISAGREEMENT/); assert.equal(sent().state,'failure');
+data.mini.late='failure';
+assert.match(invoke().stderr,/DISAGREEMENT/); assert.equal(log().at(-1).outcome,'disagreement');
+data.mini.late='cancelled';
+assert.equal(invoke().status,0);
+job.completed_at='2020-12-28T19:13:59Z';
+assert.notEqual(invoke().status,0);
+assert.notEqual(invoke(2).status,0); assert(!fs.existsSync(file('sent')));
+const moved=invoke(0,"sed 's/\"run_attempt\":2/\"run_attempt\":3/g' snapshot > moved && mv moved snapshot");
+assert.notEqual(moved.status,0); assert(!fs.existsSync(file('sent')));
+""")
+
     def test_stop_observes_a_marker_already_written_before_watch(self):
         self.journey(r"""
 const {promise,resolve}=Promise.withResolvers();

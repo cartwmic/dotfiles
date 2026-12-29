@@ -1464,7 +1464,7 @@ class SeatFilesRefreshTest(unittest.TestCase):
             git = lambda *a, cwd=None: subprocess.run(["git", "-c", "user.email=playbook-fixture@playbook.test", "-c", "user.name=Playbook fixture", *a], cwd=cwd, check=True, capture_output=True, text=True)
             upstream, bare = tmp / "upstream", tmp / "playbook.git"
             upstream.mkdir()
-            git("init", "-q", cwd=upstream)
+            git("init", "-q", "-b", "master", cwd=upstream)
             add_skill = lambda name: ((upstream / "skills" / name).mkdir(parents=True, exist_ok=True), (upstream / "skills" / name / "SKILL.md").write_text("---\nname: %s\n---\n" % name),
                                       git("add", "-A", cwd=upstream), git("commit", "-qm", name, cwd=upstream))
             add_skill("playbook-one")

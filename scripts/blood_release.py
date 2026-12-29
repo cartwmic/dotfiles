@@ -1,14 +1,20 @@
 """Screen and publish the reviewed Blood release on the publishing computer."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+from typing import NamedTuple
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
@@ -74,6 +80,15 @@ check().catch(error => { console.error(error.message); process.exitCode = 1; });
                    cwd=root, check=True)
 
 
+def reviewed_packages(root, head, tag, stamps):
+    pins = subprocess.check_output(["git", "show", f"{head}:scripts/ci-tool-pins.txt"], cwd=root, text=True)
+    selected = {parts[0] for line in pins.splitlines()
+                if len(parts := line.split()) >= 2 and parts[1] == tag and parts[0] in stamps}
+    if not selected:
+        raise SystemExit("No reviewed download rows for this build")
+    return selected
+
+
 def verify_downloads(root, build, head, stamps, downloads):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root, text=True)
@@ -91,10 +106,7 @@ def verify_downloads(root, build, head, stamps, downloads):
         raise SystemExit("Regenerate expected.txt with python3 scripts/blood.py stamps")
 
     tag = "blood-bins-" + build[:12]
-    selected = {parts[0] for line in git("show", f"{head}:{pins}").splitlines()
-                if len(parts := line.split()) >= 2 and parts[1] == tag and parts[0] in stamps}
-    if not selected:
-        raise SystemExit("No reviewed download rows for this build")
+    selected = reviewed_packages(root, head, tag, stamps)
 
     def split_rows(commit):
         other, programs = [], []
@@ -117,44 +129,358 @@ def verify_downloads(root, build, head, stamps, downloads):
     return downloads
 
 
-def publish_release(root: Path, run: str, pr: str) -> int:
+class MiniBuild(NamedTuple):
+    build: str
+    attempt: int
+    job: int
+    directory: Path
+
+
+MAC = "darwin-arm64"
+LINUX = ("linux-amd64", "linux-arm64")
+PERSONAL = {"decision-measures", "design-matrix", "lead-next", "pace-check", "shx-share",
+            "test-changed", "unread-results", "task-cost", "review-gaps"}
+NO_RUNNER = "The job was not acquired by Runner of type hosted even after multiple attempts"
+
+
+def require_stalled(run, mini, info, page, annotations, now):
+    tag = "blood-bins-" + mini.build[:12]
+    if (not re.fullmatch("[0-9a-f]{40}", mini.build) or mini.attempt < 1 or mini.job < 1
+            or info["id"] != int(run) or info["run_attempt"] != mini.attempt
+            or info["head_sha"] != mini.build or info["head_branch"] != tag
+            or info["path"] != ".github/workflows/blood-release.yml"
+            or info["event"] != "push" or info["name"] != "Blood Release"
+            or info["repository"]["full_name"] != "cartwmic/dotfiles"
+            or info["head_repository"]["full_name"] != "cartwmic/dotfiles"):
+        raise SystemExit("Expected the current Blood Release tag attempt")
+    jobs = {j["name"]: j for j in page["jobs"]}
+    if (page["total_count"] != 3 or len(page["jobs"]) != 3
+            or set(jobs) != {f"Build ({p})" for p in (*LINUX, MAC)}
+            or any(j["run_id"] != int(run) or j["run_attempt"] != mini.attempt
+                   or j["head_sha"] != mini.build for j in jobs.values())):
+        raise SystemExit("Expected all jobs from this release attempt")
+    mac = jobs[f"Build ({MAC})"]
+    for plat in LINUX:
+        job = jobs[f"Build ({plat})"]
+        if job["status"] != "completed" or job["conclusion"] != "success":
+            raise SystemExit("Expected successful hosted Linux builds")
+    if (mac["id"] != mini.job or mac["runner_id"] != 0 or mac["runner_name"] != "" or mac["steps"] != []
+            or mac["runner_group_id"] != 0 or mac["runner_group_name"] != "" or mac["labels"] != ["macos-15"]):
+        raise SystemExit("Expected an unassigned Mac without steps")
+    end = now
+    if (mac["status"], mac["conclusion"]) == ("completed", "cancelled"):
+        if (info["status"] != "completed" or info["conclusion"] not in ("failure", "cancelled")
+                or not any(a["message"] == NO_RUNNER for a in annotations)):
+            raise SystemExit("Expected GitHub confirmation that no runner acquired the job")
+        end = datetime.fromisoformat(mac["completed_at"].replace("Z", "+00:00"))
+    elif (mac["status"] != "queued" or mac["conclusion"] is not None
+          or info["status"] != "in_progress" or info["conclusion"] is not None):
+        raise SystemExit("Expected a queued Mac build")
+    if (end - datetime.fromisoformat(mac["created_at"].replace("Z", "+00:00"))).total_seconds() < 900:
+        raise SystemExit("Mac must wait at least 15 minutes")
+
+
+def account_id(account):
+    value = account.get("id") if isinstance(account, dict) else None
+    if type(value) is not int or value <= 0:
+        raise SystemExit("Expected a positive GitHub account ID")
+    return value
+
+
+def repository_owner(repo):
+    owner = repo.get("owner")
+    if (repo.get("full_name") != "cartwmic/dotfiles" or repo.get("fork") is not False
+            or not isinstance(owner, dict) or owner.get("login") != "cartwmic"):
+        raise SystemExit("Expected the original cartwmic/dotfiles repository")
+    return account_id(owner)
+
+
+def require_owner_status(owner, statuses, context, digest):
+    rows = [s for s in statuses if s["context"].casefold() == context]
+    if ([s["state"] for s in rows] not in (["success"], ["success", "pending"])
+            or any(account_id(s["creator"]) != owner for s in rows) or rows[0]["description"] != digest):
+        raise SystemExit("Missing owner pass for the exact Mac archives and job")
+
+
+def api(path="", *fields):
+    endpoint = "repos/cartwmic/dotfiles" + ("/" + path if path else "")
+    return json.loads(subprocess.check_output(["gh", "api", endpoint, *fields]))
+
+
+def statuses(commit):
+    pages = api(f"commits/{commit}/statuses?per_page=100", "--paginate", "--slurp")
+    return [status for page in pages for status in page]
+
+
+def require_no_failure(run, build, owner):
+    seen = set()
+    for status in statuses(build):
+        key = status["context"].casefold()
+        if not key.startswith(f"mini/blood-release/{run}/") or account_id(status["creator"]) != owner:
+            continue
+        if status["state"] == "failure" or (key not in seen and status["state"] == "pending"):
+            raise SystemExit("Mini build failed or is unfinished. Repair before release")
+        seen.add(key)
+
+
+def context(run, mini):
+    return f"mini/blood-release/{run}/{mini.attempt}/{mini.job}"
+
+
+def manifest_digest(archives):
+    manifest = "".join(f"{sha256_file(a)}  {a.name}\n" for a in sorted(archives))
+    return hashlib.sha256(manifest.encode()).hexdigest()
+
+
+def stalled_build(run, directory):
+    if not re.fullmatch("[1-9][0-9]*", run):
+        raise SystemExit("Expected the Blood Release workflow run number")
+    path = f"actions/runs/{run}"
+    info = api(path)
+    attempt = info["run_attempt"]
+    jobs = api(f"{path}/attempts/{attempt}/jobs")
+    mac = next((j for j in jobs["jobs"] if j["name"] == f"Build ({MAC})"), None)
+    if not mac:
+        raise SystemExit("Missing Mac build")
+    mini = MiniBuild(info["head_sha"], attempt, mac["id"], directory)
+    annotations = api(f"check-runs/{mini.job}/annotations") if mac["conclusion"] == "cancelled" else []
+    require_stalled(run, mini, info, jobs, annotations, datetime.now(timezone.utc))
+    ref = api("git/ref/tags/blood-bins-" + mini.build[:12])["object"]
+    if ref["type"] != "commit" or ref["sha"] != mini.build:
+        raise SystemExit("Release tag does not point to the build commit")
+    return mini
+
+
+def require_mini_pass(run, mini, archives):
+    owner = repository_owner(api())
+    require_no_failure(run, mini.build, owner)
+    require_owner_status(owner, statuses(mini.build), context(run, mini), manifest_digest(archives))
+    if stalled_build(run, mini.directory) != mini:
+        raise SystemExit("Release attempt changed")
+
+
+def reviewed_main(root, build, pr, owner):
+    if not re.fullmatch("[1-9][0-9]*", pr):
+        raise SystemExit("Expected the merged pull request number")
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+    if git("remote", "get-url", "origin") not in (
+        "https://github.com/cartwmic/dotfiles.git", "git@github.com:cartwmic/dotfiles.git",
+        "https://github.com/cartwmic/dotfiles"
+    ):
+        raise SystemExit("Use the trusted dotfiles checkout")
+    base = api("git/ref/heads/main")["object"]["sha"]
+    pull = api(f"pulls/{pr}")
+    head, merged = pull["head"]["sha"], pull["merge_commit_sha"]
+    if (pull["merged"] is not True or pull["base"]["ref"] != "main" or account_id(pull["user"]) != owner
+            or any(pull[key]["repo"]["full_name"] != "cartwmic/dotfiles" for key in ("head", "base"))
+            or git("merge-base", merged, base) != merged
+            or git("merge-base", build, merged) != build
+            or (build != merged and git("merge-base", build, head) != build)):
+        raise SystemExit("Expected a reviewed release from trusted main")
+    if build != head:
+        paths = ["scripts/blood.py", "scripts/ci-install-tool.sh", ".github/workflows/blood-release.yml",
+                 "blood/package.lock", "blood/common", "blood/components", "blood/sqlite"]
+        paths.extend(f"blood/{name}" for name in sorted(PERSONAL)
+                     if git("ls-tree", build, f"blood/{name}"))
+        if git("diff", "--name-only", build, head, "--", *paths):
+            raise SystemExit("Build inputs differ from the reviewed head")
+
+        def tools(commit):
+            return [line for line in git("show", f"{commit}:scripts/ci-tool-pins.txt").splitlines()
+                    if line.split()[:1] == ["blood"]]
+        if tools(build) != tools(head):
+            raise SystemExit("Compiler differs from the reviewed head")
+    review = next((s for s in statuses(head) if s["context"] == "land/reviewed"), None)
+    if not review or account_id(review["creator"]) != owner or review["state"] != "success":
+        raise SystemExit("Missing owner's review of the merged pull request")
+    return base
+
+
+def post_result(run, mini, state, description):
+    api(f"statuses/{mini.build}", "-f", f"state={state}", "-f", f"context={context(run, mini)}",
+        "-f", f"description={description}")
+
+
+def check_personal_archive(name, file):
+    if not file.is_file() or file.is_symlink():
+        raise SystemExit(f"Missing Mini archive: {file.name}")
+    with tarfile.open(file, "r:gz") as bundle:
+        if bundle.getnames() != [name]:
+            raise SystemExit("Expected only the selected personal executable")
+        member = bundle.getmember(name)
+        if not member.isfile() or not member.size or not member.mode & 0o111:
+            raise SystemExit("Invalid personal executable")
+
+
+def monitor(run, mini, passed):
+    while True:
+        job = api(f"actions/jobs/{mini.job}")
+        if (job["id"], job["run_id"], job["run_attempt"], job["head_sha"]) != (
+                mini.job, int(run), mini.attempt, mini.build):
+            raise SystemExit("Lost the original Mac job")
+        if job["status"] == "completed":
+            if job["conclusion"] == "cancelled":
+                if stalled_build(run, mini.directory) != mini:
+                    raise SystemExit("Release attempt changed")
+            elif job["conclusion"] != ("success" if passed else "failure"):
+                raise SystemExit("Mac results disagree or are incomplete. Repair before release")
+            return job["conclusion"]
+        time.sleep(15)
+
+
+def prepare_mini(root, run, pr, directory, names):
+    if not names or not names <= PERSONAL:
+        raise SystemExit("Use hosted builds for work or unknown packages")
+    mini = stalled_build(run, directory)
+    owner = repository_owner(api())
+    base = reviewed_main(root, mini.build, pr, owner)
+    require_no_failure(run, mini.build, owner)
+    if any(s["context"].casefold() == context(run, mini) for s in statuses(mini.build)):
+        raise SystemExit("Mini result already recorded for this job")
+    if directory.exists():
+        raise SystemExit("Choose a new output directory")
+    if account_id(json.loads(subprocess.check_output(["gh", "api", "user"]))) != owner:
+        raise SystemExit("Use the owner's GitHub account")
+    with tempfile.TemporaryDirectory(prefix="blood-mini-") as tmp:
+        post_result(run, mini, "pending", f"reviewed {mini.build} job {mini.job}")
+        result = subprocess.run(["mini-worker", "build", mini.build, base, tmp], cwd=root,
+                                env={"HOME": str(Path.home()), "PATH": os.environ["PATH"]},
+                                stdin=subprocess.DEVNULL)
+        if result.returncode == 1:
+            post_result(run, mini, "failure", "Mini build failed")
+            monitor(run, mini, False)
+            raise SystemExit("Mini build failed")
+        if result.returncode:
+            post_result(run, mini, "error", "Mini unavailable")
+            raise SystemExit("Mini unavailable")
+        inputs = subprocess.check_output(["git", "archive", mini.build, "blood", "scripts/ci-tool-pins.txt"],
+                                         cwd=root)
+        with tempfile.TemporaryDirectory() as source:
+            with tarfile.open(fileobj=io.BytesIO(inputs)) as bundle:
+                bundle.extractall(source, filter="data")
+            stamps = expected_source_hashes(Path(source))
+        expected = {f"{name}-{stamp[:12]}-{MAC}.tar.gz" for name, stamp in stamps.items() if name in PERSONAL}
+        if not names <= stamps.keys() or {f.name for f in Path(tmp).iterdir()} != expected:
+            raise SystemExit("Expected the complete personal archive set")
+        archives = []
+        for name in sorted(names):
+            file = Path(tmp) / f"{name}-{stamps[name][:12]}-{MAC}.tar.gz"
+            check_personal_archive(name, file)
+            archives.append(file)
+        check_release_text(archives)
+        submitted = False
+        try:
+            if stalled_build(run, directory) != mini:
+                raise SystemExit("Release attempt changed")
+            directory.mkdir(mode=0o700)
+            for file in archives:
+                shutil.copyfile(file, directory / file.name)
+                print(f"{sha256_file(file)}  {file.name}", flush=True)
+            post_result(run, mini, "success", manifest_digest(archives))
+            submitted = True
+            require_mini_pass(run, mini, archives)
+        finally:
+            if monitor(run, mini, True) == "success" and not submitted:
+                post_result(run, mini, "error", "Hosted Mac finished. Use its artifacts")
+    return 0
+
+
+def publish_release(root: Path, run: str, pr: str, *, mini: MiniBuild | None = None) -> int:
     """Publish only the checked files from the tag build verified against this reviewed checkout."""
     if not run.isdecimal():
         raise SystemExit("Expected the Blood Release workflow run number")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     subprocess.run(["git", "diff", "--exit-code", "--quiet", head], cwd=root, check=True)
     gh = ["gh", "--repo", "cartwmic/dotfiles"]
-    info = json.loads(subprocess.check_output(gh + ["run", "view", run, "--json",
-                      "headSha,headBranch,conclusion,workflowName,event"]))
-    build = info["headSha"]
+    if mini is None:
+        info = json.loads(subprocess.check_output(gh + ["run", "view", run, "--json",
+                          "headSha,headBranch,conclusion,workflowName,event"]))
+        build = info["headSha"]
+    else:
+        build = mini.build
     if not re.fullmatch("[0-9a-f]{40}", build):
         raise SystemExit("Invalid build commit")
     tag = "blood-bins-" + build[:12]
-    if info != dict(headSha=build, headBranch=tag, conclusion="success", workflowName="Blood Release", event="push"):
+    if mini is None and info != dict(headSha=build, headBranch=tag, conclusion="success",
+                                     workflowName="Blood Release", event="push"):
         raise SystemExit("Expected a successful Blood Release tag build")
     with tempfile.TemporaryDirectory(prefix="blood-publish-") as tmp:
-        subprocess.run(gh + ["run", "download", run, "--dir", tmp], check=True)
+        command = gh + ["run", "download", run, "--dir", tmp]
+        if mini is not None:
+            for plat in LINUX:
+                command.extend(["--name", f"blood-bins-{plat}"])
+        subprocess.run(command, check=True)
         downloads = []
         stamps = expected_source_hashes(root)
-        for plat in ("linux-amd64", "linux-arm64", "darwin-arm64"):
+        selected = reviewed_packages(root, head, tag, stamps) if mini is not None else set(stamps)
+        if mini is not None and not selected <= PERSONAL:
+            raise SystemExit("Use hosted builds for work or unknown packages")
+        for plat in (*LINUX, MAC):
             folder = Path(tmp) / f"blood-bins-{plat}"
+            if mini is not None and plat == MAC:
+                folder.mkdir()
             for name, stamp in stamps.items():
+                if name not in selected:
+                    continue
                 file = folder / f"{name}-{stamp[:12]}-{plat}.tar.gz"
+                if mini is not None and plat == MAC:
+                    source = mini.directory / file.name
+                    if not source.is_file() or source.is_symlink():
+                        raise SystemExit(f"Missing Mini archive: {file.name}")
+                    shutil.copyfile(source, file)
                 if not file.is_file() or file.is_symlink():
                     raise SystemExit(f"Missing release archive: {file.name}")
                 downloads.append((name, plat, file))
-        if build != head:
+        if build != head or mini is not None:
             downloads = verify_downloads(root, build, head, stamps, downloads)
         archives = [file for _, _, file in downloads]
+        if mini is not None:
+            for name, plat, file in downloads:
+                if plat == MAC:
+                    check_personal_archive(name, file)
         check_release_text(archives)
         require_reviewed_build(root, pr, head)
+        if mini is not None:
+            require_mini_pass(run, mini, [file for _, plat, file in downloads if plat == MAC])
+        else:
+            require_no_failure(run, build, repository_owner(api()))
         subprocess.run(gh + ["release", "create", tag, "--verify-tag", "--title", tag,
                         "--notes", "Prebuilt commands for Linux and macOS. Extract the full archive before running. The repository report needs Git and Python 3. Use Python 3.11 or later for Cargo manifests.",
                         *archives], check=True)
     return 0
 
 
+def private_release(action, run, pr, directory, *packages):
+    started = datetime.now(timezone.utc)
+    log = Path.home() / ".local/state/blood/mini-release.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    record = dict(action=action, run=run, pr=pr, started=started.isoformat(), outcome="interrupted")
+    try:
+        if action == "prepare-mini":
+            result = prepare_mini(REPO, run, pr, Path(directory), set(packages))
+        else:
+            mini = stalled_build(run, Path(directory))
+            result = publish_release(REPO, run, pr, mini=mini)
+        record["outcome"] = "success"
+        return result
+    except SystemExit as error:
+        record["outcome"] = str(error)
+        raise
+    except Exception as error:
+        record["outcome"] = type(error).__name__
+        raise
+    finally:
+        record["seconds"] = (datetime.now(timezone.utc) - started).total_seconds()
+        with log.open("a") as stream:
+            print(json.dumps(record), file=stream)
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "publish":
         sys.exit(publish_release(REPO, sys.argv[2], sys.argv[3]))
-    sys.exit("usage: blood_release.py publish RUN PR")
+    if ((len(sys.argv) >= 6 and sys.argv[1] == "prepare-mini")
+            or (len(sys.argv) == 5 and sys.argv[1] == "publish-mini")):
+        sys.exit(private_release(*sys.argv[1:]))
+    sys.exit("usage: blood_release.py publish RUN PR | prepare-mini RUN MERGED_PR DIR PACKAGE... | publish-mini RUN PR DIR")

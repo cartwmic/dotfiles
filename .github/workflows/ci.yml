@@ -344,6 +344,8 @@ jobs:
     if: ${{ always() }}
     permissions:
       actions: read
+      statuses: read
+      checks: read
     needs: [plan, pr-checks, tests, mise-tests, blood]
     steps:
       - name: Report elapsed time including runner queues
@@ -390,9 +392,93 @@ jobs:
         shell: python
         env:
           NEEDS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          import datetime
           import json
           import os
+          import subprocess
+          import sys
+          import time
+
+          def api(path, *options):
+              return json.loads(subprocess.check_output(["gh", "api", f"repos/cartwmic/dotfiles/{path}", *options]))
+
+          def check_mac(hosted):
+              if hosted not in ("success", "cancelled"):
+                  raise SystemExit("Mac tests must pass")
+              with open(os.environ["GITHUB_EVENT_PATH"]) as payload:
+                  event_data = json.load(payload)
+              pr = event_data["pull_request"]
+              repository = event_data["repository"]
+              owner = repository["owner"]["id"]
+              if repository["full_name"] != os.environ["GITHUB_REPOSITORY"] or type(owner) is not int or owner <= 0:
+                  raise SystemExit("Cannot verify the repository owner")
+              head = pr["head"]
+              repos = (head["repo"], pr["base"]["repo"])
+              if (os.environ["GITHUB_REPOSITORY"] != "cartwmic/dotfiles" or
+                  any(repo["full_name"] != "cartwmic/dotfiles" for repo in repos)):
+                  if hosted != "success":
+                      raise SystemExit("Forks require hosted Mac tests")
+                  return
+
+              def owned(account):
+                  return type(account["id"]) is int and account["id"] == owner
+
+              if not all(owned(repo["owner"]) for repo in repos):
+                  raise SystemExit("Pull request owner mismatch")
+              merge = os.environ["GITHUB_SHA"]
+              run_id = int(os.environ["GITHUB_RUN_ID"])
+              attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+              context = f"mini/mise-tests/{run_id}/{attempt}"
+              def verdicts():
+                  pages = api(f"commits/{merge}/statuses?per_page=100", "--paginate", "--slurp")
+                  return [row for page in pages for row in page if row["context"].casefold() == context]
+
+              rows = verdicts()
+              if not rows and hosted == "success":
+                  return
+              data = api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+              jobs = [job for job in data["jobs"] if job["name"] == "mise-tests"]
+              if len(data["jobs"]) != data["total_count"] or len(jobs) != 1:
+                  raise SystemExit("Cannot identify a unique Mac job")
+              job = jobs[0]
+              if (job["run_id"] != run_id or job["run_attempt"] != attempt or job["head_sha"] != head["sha"]
+                  or job["status"] != "completed" or job["conclusion"] != hosted
+                  or job["labels"] != ["macos-15-intel"]):
+                  raise SystemExit("Mini verdict does not match this Mac job")
+
+              def require_pass(rows):
+                  description = f"reviewed {merge} job {job['id']}"
+                  while True:
+                      if any(not owned(row["creator"]) or row["description"] != description for row in rows):
+                          raise SystemExit("Unknown Mini result")
+                      states = [row["state"] for row in rows]
+                      if states in (["success"], ["success", "pending"]):
+                          return
+                      if states not in ([], ["pending"]):
+                          raise SystemExit("Expected one owner-verified Mini pass for this attempt")
+                      time.sleep(5)
+                      rows = verdicts()
+
+              if hosted == "success":
+                  return require_pass(rows)
+              if (ref != f"refs/pull/{pr['number']}/merge" or pr["base"]["ref"] != "main"
+                  or merge == head["sha"] or merge != pr["merge_commit_sha"]):
+                  raise SystemExit("Mini pass requires the reviewed pull request merge")
+              at = datetime.datetime.fromisoformat
+              waited = (at(job["completed_at"]) - at(job["created_at"])).total_seconds()
+              if (waited < 900 or job["steps"] != []
+                  or job["runner_id"] != 0 or job["runner_name"] != ""
+                  or job["runner_group_id"] != 0 or job["runner_group_name"] != ""):
+                  raise SystemExit("Mac job must wait 15 minutes without assignment or steps")
+              notices = api(f"check-runs/{job['id']}/annotations")
+              if not any(n["message"] == "The job was not acquired by Runner of type hosted even after multiple attempts"
+                         for n in notices):
+                  raise SystemExit("GitHub did not confirm the queue cancellation")
+              require_pass(rows)
+              print(json.dumps({"context": context, "merge": merge, "job": job["id"],
+                                "wait_seconds": waited, "result": "verified Mini pass"}), file=sys.stderr)
 
           event = os.environ["GITHUB_EVENT_NAME"]
           ref = os.environ.get("GITHUB_REF", "")
@@ -417,7 +503,9 @@ jobs:
           if run and not reuse:
               raise SystemExit("Only a successful push plan can reuse a verified run ID")
           for job in ("tests", "mise-tests"):
-              if results[job] != ("skipped" if reuse else "success"):
+              if job == "mise-tests" and event == "pull_request":
+                  check_mac(results[job])
+              elif results[job] != ("skipped" if reuse else "success"):
                   raise SystemExit(f"{job} has the wrong result")
           if event == "pull_request":
               blood_changed = (needs["pr-checks"].get("outputs") or {}).get("blood_changed", "")

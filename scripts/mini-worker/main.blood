@@ -1,0 +1,127 @@
+namespace mini
+
+pub struct Problem { pub what: str }
+
+pub fn valid(value: str) -> bool {
+    if value.is_empty() { return false }
+    for b in std.bytes.of_str(value) {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90)) { return false }
+    }
+    true
+}
+
+pub fn sha(value: str) -> bool {
+    if value.len() != 40 { return false }
+    for b in std.bytes.of_str(value) {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+pub fn run(args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.argv_command(args)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 180_000_000_000)
+    let out = std.sys.Process.run_status(cmd) ?? fail Problem { what: "cannot start ${args[0]}" }
+    match out.status {
+        .Code { code } if code == 0 && !out.timed_out => out.stdout.trim(),
+        _ => fail Problem { what: "${args[0]} failed: ${out.stderr.trim()}" }
+    }
+}
+
+pub fn quiet(clock: str) -> bool {
+    (clock >= "19:30" && clock < "21:00") || (clock >= "00:10" && clock < "00:25")
+}
+
+pub fn number(text: str) -> u64 fails { Problem } {
+    std.num.parse_u64(text) ?? fail Problem { what: "missing machine reading" }
+}
+
+pub fn pressure() -> u64 needs { std.sys.Process } fails { Problem } {
+    number(run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"])?)?
+}
+
+pub fn swap() -> f64 needs { std.sys.Process } fails { Problem } {
+    let raw = run(["sysctl", "-n", "vm.swapusage"])?
+    let parts = raw.split("used = ")
+    if parts.len() != 2 { fail Problem { what: "missing swap reading" } }
+    let used = parts[1].trim().split(" ")[0]
+    if !used.ends_with("M") { fail Problem { what: "unknown swap units" } }
+    std.num.parse_f64(used[..used.len()-1]) ?? fail Problem { what: "invalid swap reading" }
+}
+
+pub fn room(base: f64) -> bool needs { std.sys.Process } fails { Problem } {
+    let clock = run(["env", "TZ=America/Los_Angeles", "date", "+%H:%M"])?
+    let rows = run(["df", "-k", "."])?.split("\n")
+    if rows.len() != 2 { return false }
+    let fields = std.text.split_whitespace(rows[1])
+    if fields.len() < 4 { return false }
+    let free = fields[3]
+    !quiet(clock) && number(free)? >= 19531250 && swap()? <= base + 2861.02294921875
+}
+
+pub fn monitor(mut child: std.sys.IoChild, base: f64) -> u8 needs { std.sys.Process, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let since = 0u64
+    loop {
+        if child.wait_within(1_000_000_000)? is .Some(status) {
+            return match status { .Code { code } => code, _ => 75 }
+        }
+        let now = std.sys.Clock.now()
+        let level = pressure()?
+        if level == 4 {
+            if since == 0 { since = now }
+            if now - since >= 30_000_000_000 { fail Problem { what: "critical memory pressure" } }
+        } else { since = 0 }
+        if !room(base)? { fail Problem { what: "quiet hours, disk or swap stop" } }
+    }
+}
+
+pub fn guarded(cmd: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let base = swap()?
+    if !room(base)? || pressure()? == 4 { fail Problem { what: "Mini unavailable" } }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options)?
+    let code = try { monitor(mut child, base)? } catch {
+        Problem { what } => { child.abort(); fail Problem { what: what } }
+        _ => { child.abort(); fail Problem { what: "cannot monitor job" } }
+    }
+    let _ = child.close_exit()?
+    if !room(base)? { fail Problem { what: "resource stop at exit" } }
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let worker = args.len() == 4 && args[0] == "worker"
+    let i = if worker { 1u64 } else { 0u64 }
+    if args.len() < 3 || !sha(args[i+1]) || !sha(args[i+2]) { return 64 }
+    let kind = args[i]
+    if kind != "test" && kind != "build" { return 64 }
+    let commit = args[i+1]
+    let base = args[i+2]
+    try {
+        if worker {
+            let code = on_mac(kind, commit, base)?
+            if code == 0 { std.sys.Stdio.write_out("mini complete $commit\n")? }
+            if code == 1 { std.sys.Stdio.write_out("mini failure $commit\n")? }
+            return code
+        }
+        if args.len() == 3 && kind == "test" { return dispatch(kind, commit, base, "")? }
+        if args.len() == 4 && kind == "build" { return dispatch(kind, commit, base, args[3])? }
+        64
+    } catch {
+        Problem { what } => { std.sys.Stdio.eprintln(what); 75 }
+        _ => { std.sys.Stdio.eprintln("Mini unavailable"); 75 }
+    }
+}
+
+test "quiet boundaries" {
+    assert !quiet("19:29") && quiet("19:30") && quiet("20:59") && !quiet("21:00")
+    assert quiet("00:10") && !quiet("00:25")
+}
+
+test "revision arguments are full lowercase Git object names" {
+    assert sha("1234567890abcdef1234567890abcdef12345678")
+    assert !sha("1234567890ab") && !sha("1234567890abcdef1234567890abcdef1234567Z")
+}

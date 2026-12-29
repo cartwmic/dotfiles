@@ -1,0 +1,98 @@
+namespace mini
+
+pub fn steps(workflow: str, build: bool) -> str fails { Problem } {
+    let selected = ""
+    let marker = if build { "  build:" } else { "  mise-tests:" }
+    let job = workflow.split("\n$marker\n")
+    if job.len() != 2 { fail Problem { what: "expected one Mac job" } }
+    let blocks = 0u64
+    let active = false
+    for line in job[1].lines() {
+        if !line.trim().is_empty() && !line.starts_with("    ") && !line.trim().starts_with("#") { break }
+        if active && (line.starts_with("          ") || line.trim().is_empty()) {
+            if line.len() >= 10 { selected.push(line[10..]) }
+            selected.push("\n")
+            continue
+        }
+        if active { selected.push(")\n"); active = false }
+        if build && line == "      - name: Run the unpacked report without installed skills" { break }
+        if !line.starts_with("        run: ") { continue }
+        let value = line[13..]
+        if !build && value.starts_with("git fetch ") { continue }
+        blocks += 1
+        if value == "|" {
+            active = true
+            selected.push("(set -euo pipefail\n")
+        } else { selected.push("$value\n") }
+    }
+    if active { selected.push(")\n") }
+    if build {
+        selected = selected.replace("$${{ matrix.plat }}", "darwin-arm64")
+        let package = "python3 scripts/blood.py package \"$$RUNNER_TEMP/dist\" \"$$GITHUB_REF_NAME\""
+        if blocks != 4 || selected.split(package).len() != 2 {
+            fail Problem { what: "unexpected release workflow" }
+        }
+        let prepare = "mkdir ../personal\n"
+        prepare.push("git archive HEAD scripts/ci-tool-pins.txt blood ':!blood/repo-facts' ':!blood/shx-waiting' | tar -xf - -C ../personal\n")
+        prepare.push("sed 's/\"repo-facts\", //;s/\"shx-waiting\", //' blood/workspace.blood > ../personal/blood/workspace.blood\n")
+        prepare.push("for dir in ../personal/blood/*/; do case $$(basename \"$$dir\") in common|components|sqlite|decision-measures|design-matrix|lead-next|pace-check|review-gaps|shx-share|task-cost|test-changed|unread-results) ;; *) exit 1 ;; esac; done\n")
+        prepare.push("$package ../personal")
+        selected = selected.replace(package, prepare)
+    } else {
+        if blocks != 5 || !selected.contains("scripts/mise-tests-cover.py") || !selected.contains("scripts/mise-tests-par.py <<") || !selected.contains("scripts/golden-effects.py check") {
+            fail Problem { what: "unexpected test workflow" }
+        }
+        selected = selected.replace("python3 scripts/mise-tests-cover.py", "set -a; source \"$$GITHUB_ENV\"; set +a\nexport PATH=\"$$PWD/scripts/ci-offline:$$PATH\"\npython3 scripts/mise-tests-cover.py")
+        selected = selected.replace("scripts/mise-tests-par.py <<'EOF'", "scripts/mise-tests-par.py <<'EOF' | tee ../pool.log")
+        selected.push("grep -F \"... skipped '\" ../pool.log | LC_ALL=C sort | shasum -a 256 | grep -q '^5ab0a89e4dddec485d56cfb3e3ce582db5c219d786727f41032e7678a3bff251 '\n")
+    }
+    selected
+}
+
+pub fn on_mac(kind: str, commit: str, base: str) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed } {
+    let home = std.os.env("HOME") ?? fail Problem { what: "missing home" }
+    let work = run(["pwd", "-P"])?
+    if !work.starts_with("/private/tmp/mini.") || !valid(work[18..]) { fail Problem { what: "unexpected job directory" } }
+    if run(["uname", "-sm"])? != "Darwin arm64" { fail Problem { what: "requires Apple silicon" } }
+    if !room(swap()?)? || pressure()? == 4 { fail Problem { what: "Mini unavailable before checkout" } }
+    let _ = run(["mkdir", "home", "tmp"])?
+    let _ = run(["git", "clone", "-q", "--no-checkout", "--no-hardlinks", "--single-branch", "--branch", "main", "$home/.local/share/chezmoi", "repo"])?
+    let _ = run(["git", "-C", "repo", "fetch", "-q", "--no-tags", "$work/input.bundle", "+refs/heads/checked:refs/heads/checked", "+refs/heads/baseline:refs/remotes/origin/main"])?
+    let _ = run(["git", "-C", "repo", "checkout", "-q", "--detach", "checked"])?
+    if run(["git", "-C", "repo", "rev-parse", "HEAD"])? != commit || run(["git", "-C", "repo", "rev-parse", "origin/main"])? != base {
+        fail Problem { what: "checkout differs from submitted commit" }
+    }
+    let build = kind == "build"
+    let name = if build { "blood-release" } else { "ci" }
+    if build && run(["git", "-C", "repo", "hash-object", ".github/workflows/blood-release.yml"])? != "4e15b402c4f17079052066572a7c3b2eef8bb9bf" {
+        fail Problem { what: "review the changed release steps before running them" }
+    }
+    let body = steps(std.sys.Fs.read_text("repo/.github/workflows/$name.yml")?, build)?
+    let tools = "$home/.local/share/mise/installs"
+    let scratch = "$work/home"
+    let path = "$scratch/.local/bin:$tools/node/24/bin:$tools/python/3.14/bin:$tools/jq/1:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    let cmd = std.sys.argv_command(["/usr/bin/env", "-i", "HOME=$scratch", "TMPDIR=$work/tmp", "RUNNER_TEMP=$work/tmp", "PATH=$path",
+        "CI=true", "GITHUB_ACTIONS=true", "LANG=en_US.UTF-8", "USER=${std.os.env("USER") ?? "worker"}",
+        "GITHUB_ENV=$work/env", "GITHUB_PATH=$work/path", "GITHUB_REF_NAME=blood-bins-${commit[..12]}",
+        "BLOOD_BIN=$work/tmp/blood-bin/blood", "MISE_TESTS_JOBS=4", "GOLDEN_EFFECTS_DIR=$work/tmp/golden-effects",
+        "/bin/bash", "-euo", "pipefail", "-c", body])
+    std.sys.in_dir(mut cmd, "$work/repo")
+    let code = guarded(cmd)?
+    if code != 0 { return 1 }
+    if run(["git", "-C", "repo", "rev-parse", "HEAD"])? != commit { fail Problem { what: "checkout changed" } }
+    std.sys.Stdio.eprintln("verified $kind $commit")
+    0
+}
+
+test "incomplete Mac workflows cannot pass" {
+    assert (steps("  build:", true) ?? "").is_empty()
+    assert (steps("jobs:\n  mise-tests:\n        run: true\n", false) ?? "").is_empty()
+}
+
+test "personal release excludes hosted work checks" {
+    let workflow = "jobs:\n  build:\n        run: tag\n        run: clang\n        run: compiler\n        run: python3 scripts/blood.py package \"$$RUNNER_TEMP/dist\" \"$$GITHUB_REF_NAME\"\n      - name: Run the unpacked report without installed skills\n        run: hosted\n"
+    let result = steps(workflow, true) ?? ""
+    assert result.contains("':!blood/repo-facts' ':!blood/shx-waiting'")
+    assert result.contains("\"$$GITHUB_REF_NAME\" ../personal")
+    assert !result.contains("run: hosted") && !result.contains("hosted\n")
+}

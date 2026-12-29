@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_setup_record import link_tools
+from test_setup_record import link_tools, spotify_steps
 
 REPO = Path(__file__).resolve().parents[2]
 CHEZMOI = shutil.which("chezmoi")
@@ -135,7 +135,7 @@ class SetupScriptsRecordTest(unittest.TestCase):
         self.stand_in("mise", FAKE_MISE)
         code, _, stderr = self.apply()
         self.assertEqual(code, 0, stderr)
-        self.assertEqual([s["step"] for s in self.records()], ["setup-ubuntu-essentials", "mise install", "bootstrap"])
+        self.assertEqual([s["step"] for s in self.records()], ["setup-ubuntu-essentials", "mise install", "bootstrap", *spotify_steps("personal")])
 
 
 if __name__ == "__main__":
