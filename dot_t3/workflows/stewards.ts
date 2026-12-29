@@ -71,10 +71,11 @@ function settledThisRun(skill: string, runId: string): boolean {
 }
 // How long a run waits for that row once the audit submitted its result, and how often it looks. STEWARD_SETTLE_WAIT_MS and STEWARD_SETTLE_POLL_MS replace them (the tests).
 const settleWaitMs = () => Number(process.env.STEWARD_SETTLE_WAIT_MS || 120 * 60_000);
-async function waitForSettle(skill: string, runId: string, until: number): Promise<boolean> {
+async function waitForSettle(skill: string, runId: string, until: number, finished?: Promise<void>): Promise<boolean> {
   while (!settledThisRun(skill, runId)) {
     if (!runId || Date.now() >= until) return false;
-    await timers.setTimeout(Number(process.env.STEWARD_SETTLE_POLL_MS || 30_000));
+    const delay = timers.setTimeout(Number(process.env.STEWARD_SETTLE_POLL_MS || 30_000), true, { ref: !finished });
+    if (!await (finished ? Promise.race([delay, finished]) : delay)) return false;
   }
   return true;
 }
@@ -769,14 +770,15 @@ const STEWARDS: StewardSpec[] = [
     },
     task:
       "Audit, every hour, of what the owner asked and was promised, with the auditing-obligations skill (its scripts are in ~/.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/; read its SKILL.md, step list and `Standing audits` section first). " +
-      "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests, one file per thread, with ADAPT-ARGS.txt, THREADS.tsv and NOT-READ.txt, into OUT. Read no other thread and no session record as a source. " +
+      "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests, one file per thread, with ADAPT-ARGS.txt, THREADS.tsv and NOT-READ.txt, into OUT. For the register read no other thread and no session record as a source. Step 6 alone uses earlier Main history. " +
       "1. Save, as JSON per references/inputs.md into OUT/extra/, the owner's shartifacts comments that changed in the window (the `comments` key alone, not the page). Pull requests and Plane items are no source. Name anything you could not fetch in OUT/NOT-READ.txt. " +
       "2. Run `python3 -I <skill>/scripts/standing.py carry --out OUT`. " +
-      "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/. Keep wish-finding small and replaceable (shared message tags will replace it later): extract owner asks and agent promises from OUT/sources/ with one read-only small-model helper per file (or do it yourself when there is one short file), giving every helper `What is a request` in `Standing audits`, word for word. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing). Join, drop or reword no row yourself, by hand or with a script. When there is nothing to extract, merge carry.tsv alone; when both are empty, continue to step 4 with `--allow-empty` so changed standing rules are still checked. " +
-      "4. Run `python3 -I <skill>/scripts/standing.py prepare --out OUT` (add `--allow-empty` if nothing was extracted or carried). Plain code takes one copy of open board items (descriptions only, no comments), reuses saved answers for unchanged requests and standing rules, and flags requests with no matching open board item, card, or owner-thread answer directly. If `total` is 0, run `standing.py settle --out OUT --empty` and stop. If `to_check` is 0, skip straight to `merge-verdicts`. Otherwise read OUT/narrow/TASK.md, each separate request file in OUT/narrow/requests/, and only its matched board descriptions in OUT/narrow/board/, judge each request alone against what its matched board item promises (Finished when lines, ignoring comments) and direct answers in the same thread with no shard probe helpers, no decision model, and no item-by-item Plane loops, write one JSON line per ID to OUT/narrow/judged.jsonl, and run `python3 -I <skill>/scripts/standing.py merge-verdicts --out OUT`. " +
+      "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/ when there are inputs. Keep wish-finding small and replaceable (shared message tags will replace it later): extract owner asks and agent promises from OUT/sources/ with one read-only small-model helper per file (or do it yourself when there is one short file), giving every helper `What is a request` in `Standing audits`, word for word. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing). Join, drop or reword no row yourself, by hand or with a script. When there is nothing to extract, merge carry.tsv alone; when both are empty, continue to step 4 with `--allow-empty` so changed standing rules are still checked. " +
+      "4. Run `python3 -I <skill>/scripts/standing.py prepare --out OUT` (add `--allow-empty` if nothing was extracted or carried). Plain code takes one copy of open board items (descriptions only, no comments), reuses saved answers for unchanged requests and standing rules, and flags requests with no matching open board item, card, or owner-thread answer directly. If `total` is 0, run `standing.py settle --out OUT --empty` and go directly to step 6. If `to_check` is 0, skip straight to `merge-verdicts`. Otherwise read OUT/narrow/TASK.md, each separate request file in OUT/narrow/requests/, and only its matched board descriptions in OUT/narrow/board/, judge each request alone against what its matched board item promises (Finished when lines, ignoring comments) and direct answers in the same thread with no shard probe helpers, no decision model, and no item-by-item Plane loops, write one JSON line per ID to OUT/narrow/judged.jsonl, and run `python3 -I <skill>/scripts/standing.py merge-verdicts --out OUT`. " +
       "5. Run `python3 -I <skill>/scripts/standing.py settle --out OUT`. On a refusal, fix the cause it names and run it again; never edit the ledger by hand. " +
-      "Do not end your turn, and do not reply, until every helper has returned and `standing.py settle` has succeeded: run helpers in the foreground, or wait for every background task; never reply with a progress note. Then the status is `healthy` and the text SETTLED: the findings are sent from settle's own output, not from your reply. " +
-      "Do not vouch or publish a report. Read-only except OUT and the ledger files the script keeps: change no repo, thread or Plane item.",
+      "6. Only after settle succeeds, if the check includes standing.py capture, follow Main corrections in the skill yourself, even without new sources. Never start another reader. Return the correction answers as JSON lines in the result text. The workflow saves them after handling reminders. If listing fails or the list is empty, return SETTLED. " +
+      "Do not end your turn, and do not reply, until every helper has returned and `standing.py settle` has succeeded: run helpers in the foreground, or wait for every background task; never reply with a progress note. Then the status is `healthy` and the text contains only correction answers or SETTLED: the findings are sent from settle's own output, not from your reply. " +
+      "Do not vouch or publish a report. Read-only except OUT and the ledger and correction files the script keeps: change no repo, thread or Plane item.",
   },
   {
     name: "steward-board-grooming",
@@ -1251,10 +1253,44 @@ for (const spec of STEWARDS) {
         }
       }
       let freshRes: { outcome: string; reason?: unknown; thread?: { threadId?: string } } | undefined;
+      let earlyReport: { ok: boolean; text: string } | undefined;
+      let earlyDelivery: { outcome: string; summary: string } | undefined;
       if (!res) {
-        const started = yield* agent.try(loaded.threadId ? "run-steward-new-thread" : "run-steward", fresh);
-        freshRes = started;
-        if (started.outcome === "done") res = started;
+        const startReader = () => agent.try(loaded.threadId ? "run-steward-new-thread" : "run-steward", fresh);
+        const skill = spec.ack?.skill;
+        if (skill && checkText.includes("standing.py capture")) {
+          let finish!: () => void;
+          const finished = new Promise<void>(resolve => { finish = resolve; });
+          const [started, ready] = yield* Effect.all([
+            Effect.gen(function* () {
+              const result = yield* startReader();
+              finish();
+              return result;
+            }),
+            Effect.gen(function* () {
+              const settled = yield* step(
+                "settled-during-reader",
+                { returns: Schema.Struct({ ok: Schema.Boolean }) },
+                Effect.gen(function* () {
+                  const ok = yield* Effect.promise(() => waitForSettle(skill, String(runExtra.run_id), Date.now() + settleWaitMs(), finished));
+                  return { ok };
+                }),
+              );
+              if (!settled.ok) return undefined;
+              const report = yield* readSettledReport(skill);
+              const delivery = report.ok && report.text !== ALL_CLEAR ? yield* tellFinding(report.text) : undefined;
+              return { report, delivery };
+            }),
+          ], { concurrency: "unbounded" });
+          freshRes = started;
+          if (started.outcome === "done") res = started;
+          earlyReport = ready?.report;
+          earlyDelivery = ready?.delivery;
+        } else {
+          const started = yield* startReader();
+          freshRes = started;
+          if (started.outcome === "done") res = started;
+        }
       }
 
       const threadId = String((res ?? freshRes)?.thread?.threadId ?? "");
@@ -1278,7 +1314,7 @@ for (const spec of STEWARDS) {
             return { ok: true };
           }),
         );
-        if (!threadId || !(yield* settledAnyway())) {
+        if (!earlyReport && (!threadId || !(yield* settledAnyway()))) {
           yield* logCost(threadId);
           return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
         }
@@ -1293,40 +1329,44 @@ for (const spec of STEWARDS) {
       // The deadline has its own journaled step, so a restart during the wait does not start it again.
       if (spec.ack) {
         const ack = spec.ack;
-        const settleRunId = String(runExtra.run_id ?? "");
-        const deadline = yield* step(
-          "settle-deadline",
-          { returns: Schema.Struct({ until: Schema.Number }) },
-          Effect.gen(function* () {
-            return { until: Date.now() + settleWaitMs() };
-          }),
-        );
-        const settled = yield* step(
-          "check-settled",
-          { returns: Schema.Struct({ ok: Schema.Boolean }) },
-          Effect.gen(function* () {
-            const ok = yield* Effect.promise(() => waitForSettle(ack.skill, settleRunId, deadline.until));
-            if (!ok) appendWorkflowLog(spec.name, "incomplete", "standing.py settle did not complete for this run; nothing was sent", { ...runExtra, threadId });
-            return { ok };
-          }),
-        );
         yield* logCost(threadId);
-        if (!settled.ok) return yield* end({ outcome: "incomplete", summary: "the audit did not finish (no standing.py settle for this run); no findings were sent" });
-        const report = yield* step(
-          "read-report",
-          { returns: Schema.Struct({ ok: Schema.Boolean, text: Schema.String }) },
-          Effect.gen(function* () {
-            const got = yield* Effect.promise(() => settledReport(ack.skill, settleRunId).then(
-              (text) => ({ ok: true, text }),
-              (err) => ({ ok: false, text: `the audit settled but its findings could not be read: ${String((err as Error).message ?? err)}`.slice(0, 240) }),
-            ));
-            if (!got.ok) appendWorkflowLog(spec.name, "report-failed", got.text, { ...runExtra, threadId });
-            return got;
-          }),
-        );
-        if (!report.ok) return yield* end({ outcome: "report-failed", summary: report.text });
-        reply = report.text;
-        status = reply === ALL_CLEAR ? "healthy" : "finding";
+        let report = earlyReport;
+        if (!report) {
+          const settleRunId = String(runExtra.run_id ?? "");
+          const deadline = yield* step(
+            "settle-deadline",
+            { returns: Schema.Struct({ until: Schema.Number }) },
+            Effect.gen(function* () {
+              return { until: Date.now() + settleWaitMs() };
+            }),
+          );
+          const settled = yield* step(
+            "check-settled",
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              const ok = yield* Effect.promise(() => waitForSettle(ack.skill, settleRunId, deadline.until));
+              if (!ok) appendWorkflowLog(spec.name, "incomplete", "standing.py settle did not complete for this run; nothing was sent", { ...runExtra, threadId });
+              return { ok };
+            }),
+          );
+          if (!settled.ok) return yield* end({ outcome: "incomplete", summary: "the audit did not finish (no standing.py settle for this run); no findings were sent" });
+          report = yield* readSettledReport(ack.skill);
+        }
+        let delivery = earlyDelivery;
+        if (!report.ok) {
+          const summary = report.text;
+          yield* step("log-report-failed", { returns: Schema.Boolean }, Effect.gen(function* () {
+            appendWorkflowLog(spec.name, "report-failed", summary, { ...runExtra, threadId });
+            return true;
+          }));
+          delivery = yield* end({ outcome: "report-failed", summary });
+        } else if (!delivery && report.text !== ALL_CLEAR) {
+          delivery = yield* tellFinding(report.text);
+        }
+        yield* saveCorrections();
+        if (delivery) return delivery;
+        reply = ALL_CLEAR;
+        status = "healthy";
       }
       if (ownReport?.replay) ({ report: ownReport, reply } = withVerdicts(ownReport, reply));
       // The status decides, and this file's own finding stands when the model found nothing. A PR without a verdict is a finding whatever the model says of its work.
@@ -1362,6 +1402,37 @@ for (const spec of STEWARDS) {
         }),
       );
       return { outcome: "healthy", summary: summaryOf(reply) };
+
+      function* readSettledReport(skill: string) {
+        return yield* step(
+          "read-report",
+          { returns: Schema.Struct({ ok: Schema.Boolean, text: Schema.String }) },
+          Effect.gen(function* () {
+            const got = yield* Effect.promise(() => settledReport(skill, String(runExtra.run_id)).then(
+              (text) => ({ ok: true, text }),
+              (err) => ({ ok: false, text: `the audit settled but its findings could not be read: ${String((err as Error).message ?? err)}`.slice(0, 240) }),
+            ));
+            return got;
+          }),
+        );
+      }
+
+      function* saveCorrections() {
+        if (!spec.ack || !checkText.includes("standing.py capture")) return;
+        const script = path.join(stewardSkillsDir(), spec.ack.skill, "scripts", spec.ack.script);
+        yield* step(
+          "capture-corrections",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const saved = yield* Effect.promise(() => runCommandResult(pythonBin(),
+              ["-I", script, "capture", "--run-id", String(runExtra.run_id)],
+              { input: res?.value.text.trim() || "SETTLED", timeout: 120_000, env: { ...process.env, PATH: checkPath() } })
+              .then(result => result.code === 0, () => false));
+            if (!saved) appendWorkflowLog(spec.name, "capture-incomplete", "Check standing-capture for this run. Unanswered messages wait for the next ordinary audit.", runExtra);
+            return { ok: saved };
+          }),
+        );
+      }
 
       // A turn that ended without a submitted result is logged as `turn-failed`. Then one look, no wait, whether an audit settled its list in this run all the same: if so, the run is reported from that list.
       function* settledAnyway() {
