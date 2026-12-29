@@ -293,9 +293,9 @@ t3_store.add(home / '.t3', 'orchestration_v2_projection_messages',
         t3 = _write_fake_bin(self.dir / ".local/bin/t3", """
 case "$1 $2" in
   "usage limits") cat "$HOME/limits" ;;
-  "thread send") test "$3" = resting || exit 5; cat > "$HOME/received"; echo '{"threadId":"resting"}' ;;
+  "thread send") test "$3" = resting || exit 5; echo "$3" >> "$HOME/deliveries"; cat > "$HOME/received"; echo '{"threadId":"resting"}' ;;
   "thread show") if test "$3" = resting; then
-    echo '{"thread":{"threadId":"resting","status":"idle","pendingRequestCount":0,"providerInstanceId":"codex","model":"gpt-6.3-astra","projectId":"example"}}'
+    echo '{"thread":{"threadId":"resting","status":"completed","pendingRequestCount":0,"providerInstanceId":"codex","model":"gpt-6.3-astra","projectId":"example"}}'
     exit 0
     fi
     echo '{"thread":{"projectId":"example","providerInstanceId":"claudeAgent","model":"example"}}' ;;
@@ -303,6 +303,7 @@ case "$1 $2" in
     test "$3" = example && test "$4" = - && test "$6/$8" = "${EXPECTED_MODEL:-codex/gpt-6.3-astra}" || exit 7
     test -n "$AGENT_COORDINATOR_THREAD_ID" || grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
     tail -1 "$HOME/agent-ops/workflows.jsonl" | grep -q '"outcome":"estimate"' || exit 8
+    echo new >> "$HOME/deliveries"
     cat > "$HOME/received"
     if test -f "$HOME/accepted"; then python3 "$HOME/accept.py" || exit 13; exit 130; fi
     if test -f "$HOME/interrupted"; then exit 130; fi
@@ -335,6 +336,8 @@ esac""")
         env["XDG_CONFIG_HOME"] = str(self.dir / ".config")
         marks_log = self.dir / "pace-marks.jsonl"
         fake_pace = _write_fake_bin(self.dir / "fake-pace-check", f'python3 -c \'import json,sys; open({json.dumps(str(marks_log))},"a").write(json.dumps(sys.argv[1:])+"\\n")\' "$@"')
+        fake_pace.write_text(fake_pace.read_text() + """if [ "$1" = list ]; then echo '{"ranks":[],"paces":[]}'; fi
+""")
         env["PACE_CHECK_BIN"] = str(fake_pace)
         self.assertNotEqual(self.run_cli("--start", "JOB-1", str(brief), now=at(0), extra_env=env).returncode, 0)
         self.assertNotEqual(self.run_cli("--player", "JOB-1", str(brief), now=at(0), extra_env=env).returncode, 0)
@@ -379,19 +382,17 @@ esac""")
         self.assertFalse((self.dir / "received").exists())
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
         env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
-        # A scheduled pass uses the real picker and dispatch lock, with only
-        # the board, meters and T3 replaced. A finish line cannot start work.
         ready = meters / "ready"
         ready.mkdir()
         original_queue = self.plane_file.read_text()
         self.plane_file.write_text(original_queue.replace("JOB-", "AGENT-"))
         mark = ready / "AGENT-1"
-        def automatic_scan():
+        def automatic_scan(**extra):
             with (self.dir / "caller-output").open("w") as out:
                 r = subprocess.run(["node", "--experimental-strip-types", str(share / "steward-checks/allowance-check.ts"),
                                     "--automatic"], env={**os.environ, **env, "AGENT_COORDINATOR_THREAD_ID": "parent",
                                     "LEAD_NEXT_PLANE_BIN": str(self.plane_bin), "LEAD_NEXT_OPEN_ITEMS_BIN": str(self.open_items_bin),
-                                    "LEAD_NEXT_T3_DB": str(self.t3_db), "LEAD_NEXT_NOW": at(0)},
+                                    "LEAD_NEXT_T3_DB": str(self.t3_db), "LEAD_NEXT_NOW": at(0), **extra},
                                    stdout=out, stderr=subprocess.PIPE, text=True, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
             return (self.dir / "caller-output").read_text()[-500:]
@@ -400,38 +401,121 @@ esac""")
         self.assertFalse((self.dir / "received").exists())
         self._add_thread("resting", "codex", at(-240))
         t3_store.add(self.t3_home, "scheduled_tasks", thread_id="resting", enabled=1)
-        # A pause during rank recording cancels this send even with a stale picker.
+        t3_store.add_column(self.t3_home, "orchestration_v2_projection_messages", "run_id")
+        t3_store.add_column(self.t3_home, "orchestration_v2_projection_runs", "ordinal")
+        t3_store.add_column(self.t3_home, "workflow_runs", "ended_at")
+        t3_store.add(self.t3_home, "orchestration_v2_projection_subagents", thread_id="resting",
+                     child_thread_id=None, status="completed", updated_at=at(0))
+        t3_store.add(self.t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id="provider", payload_json="{}")
         mark.write_text(json.dumps(dict(id="cancel", brief="Do not deliver", rank=1, resume="")))
         saved_pace = fake_pace.read_text()
+        original_limits = (self.dir / "limits").read_text()
+        spent = json.loads(original_limits)
+        spent["accounts"][1]["limits"]["windows"][0]["usedPercent"] = 100
+        (self.dir / "spent").write_text(json.dumps(spent))
+        fake_pace.write_text(saved_pace + 'if [ "$1" = mark ]; then cp "$HOME/spent" "$HOME/limits"; fi\n')
+        with self.subTest(case="balance changes during lookup"):
+            automatic_scan()
+            self.assertFalse((self.dir / "received").exists())
+        (self.dir / "limits").write_text(original_limits)
+        (self.dir / "received").unlink(missing_ok=True)
+        (meters / "dispatch.json").unlink(missing_ok=True)
+        mark.write_text(json.dumps(dict(id="cancel", brief="Do not deliver", rank=1, resume="")))
+        marks_log.write_text("")
         fake_pace.write_text(saved_pace + f'if [ "$1" = mark ]; then rm -f "{mark}"; fi\n')
         automatic_scan()
+        with self.subTest(case="cancel reverts pending rank"):
+            self.assertIn(["unmark", "item:AGENT-1"], list(map(json.loads, marks_log.read_text().splitlines())))
         self.assertFalse(mark.exists())
         self.assertFalse((self.dir / "received").exists())
         fake_pace.write_text(saved_pace)
-        for recipient in ("", "resting"):
-            mark.write_text(json.dumps(dict(id="mark"+recipient, brief="Saved brief", rank=2, resume=recipient)))
-            self.open_items_file.write_text('[{"kind":"card","item":"AGENT-1"}]')
-            automatic_scan()
-            self.assertFalse((self.dir / "received").exists())
-            self.open_items_file.write_text("[]")
-            if recipient:
-                import sqlite3
-                automatic_scan()
-                self.assertFalse((self.dir / "received").exists())
-                with sqlite3.connect(self.t3_db) as store:
-                    store.execute("UPDATE scheduled_tasks SET enabled=0")
-            result = automatic_scan()
-            self.assertTrue((self.dir / "received").exists(), result)
-            self.assertIn("Saved brief", (self.dir / "received").read_text())
-            (self.dir / "received").unlink()
-            self.assertFalse(mark.exists())
-            deliveries = [r for r in map(json.loads, self.workflows_log.read_text().splitlines())
-                          if r.get("mark") == "mark"+recipient and r["outcome"] in ("started", "resumed")]
-            self.assertEqual([r["id"] for r in deliveries], [recipient or "new"])
-            automatic_scan()
-            self.assertFalse((self.dir / "received").exists())
-            (meters / "dispatch.json").unlink()
-            (meters / "history.jsonl").write_text(saved_history)
+        sys.path.insert(0, str(REPO / "tests/plane-page"))
+        from test_plane_item import PlaneItemTests, SCRIPT
+        board = PlaneItemTests()
+        board.setUp()
+        self.addCleanup(board.doCleanups)
+        board.state["identifier"] = "AGENT"
+        board.state["items"][0].update(priority="urgent", description_html="<p>Finished when: not yet marked</p>")
+        board.state["items"][1].update(priority="high", created_at=at(-160))
+        (self.state_dir / "coordinator-thread-id").write_text("parent")
+        launch_env = board.env(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), T3CODE_THREAD_ID="parent",
+                               LEAD_NEXT_PLANE_BIN=str(SCRIPT), PATH=env["PATH"])
+        saved = self.dir / "saved"
+        saved.write_text("Saved brief")
+        sent = self.dir / "deliveries"
+        sent.write_text("")
+        result = board.run_script("ready", "AGENT-2", str(saved), "--rank", "2", **launch_env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        real_mark = ready / "AGENT-2"
+        receipt = json.loads(real_mark.read_text())["id"]
+        self.assertEqual(receipt, board.rows()[-1]["receipt"])
+        for until in ("2099-01-01", "card " + "a"*32):
+            board.state["items"][1]["description_html"] = f"<p>Waits for: delivery, until {until}</p>"
+            self.open_items_file.write_text(json.dumps([dict(kind="card", runId="a"*32)]))
+            automatic_scan(**launch_env)
+            self.assertEqual(sent.read_text(), "", until)
+            self.assertTrue(real_mark.exists())
+        board.state["items"][1]["description_html"] = ""
+        self.open_items_file.write_text("[]")
+        automatic_scan(**launch_env)
+        self.assertFalse(real_mark.exists())
+        self.assertIn("Board item: AGENT-2", (self.dir / "received").read_text())
+        self.assertEqual(board.state["items"][0]["state"], "s-todo")
+        self.assertEqual(board.state["items"][1]["state"], "s-prog")
+        self.assertEqual(sent.read_text().splitlines(), ["new"])
+        (self.dir / "received").unlink()
+        prior = json.loads((meters / "dispatch.json").read_text())
+        prior["starts"][0].update(id="resting", item="AGENT-1", at=at(-150), totals={"codex":{"through":1,"partial":False,"points":2}})
+        (meters / "dispatch.json").write_text(json.dumps(prior))
+        recipient = "resting"
+        board.state["items"][0].update(state="s-prog", created_at=at(-160))
+        board.state["comments"]["item-1"] = [dict(id="given", created_at=at(-140), comment_html="Given to: resting")]
+        result = board.run_script("ready", "AGENT-1", str(saved), "--rank", "2", "--resume", recipient, **launch_env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(mark.read_text())["id"]
+        self.open_items_file.write_text('[{"kind":"card","item":"AGENT-1"}]')
+        automatic_scan(**launch_env)
+        self.assertFalse((self.dir / "received").exists())
+        self.open_items_file.write_text("[]")
+        import sqlite3
+        from contextlib import closing
+        automatic_scan(**launch_env)
+        self.assertFalse((self.dir / "received").exists())
+        with closing(sqlite3.connect(self.t3_db)) as store, store:
+            store.execute("UPDATE scheduled_tasks SET enabled=0")
+            store.execute("UPDATE workflow_runs SET input_json=?", (json.dumps({"replyThreadId":"resting"}),))
+        automatic_scan(**launch_env)
+        self.assertFalse((self.dir / "received").exists())
+        with closing(sqlite3.connect(self.t3_db)) as store, store:
+            store.execute("UPDATE workflow_runs SET input_json=?", (json.dumps({"repo":"test","pr":1,"notifyThreadId":"new"}),))
+        skips = [r for r in map(json.loads, self.workflows_log.read_text().splitlines())
+                 if r.get("mark") == receipt and r.get("reason") == "assigned lead is not resting"]
+        self.assertEqual([r["item"] for r in skips], ["AGENT-1", "AGENT-1"])
+        saved_mark = mark.read_bytes()
+        marks_log.write_text("")
+        fake_pace.write_text(saved_pace.replace('"ranks":[]', '"ranks":[{"thread":"resting","rank":1,"top":true}]')
+                             + f'if [ "$1" = mark ] && [ "$4" = 2 ]; then rm -f "{mark}"; fi\n')
+        automatic_scan(**launch_env)
+        self.assertEqual(sent.read_text().splitlines(), ["new"])
+        self.assertEqual(json.loads(marks_log.read_text().splitlines()[-1]), ["mark", "resting", "--rank", "1", "--top"])
+        mark.write_bytes(saved_mark)
+        fake_pace.write_text(saved_pace)
+        result = automatic_scan(**launch_env)
+        self.assertTrue((self.dir / "received").exists(), result)
+        self.assertIn("Saved brief", (self.dir / "received").read_text())
+        (self.dir / "received").unlink()
+        self.assertFalse(mark.exists())
+        deliveries = [r for r in map(json.loads, self.workflows_log.read_text().splitlines())
+                      if r.get("mark") == receipt and r["outcome"] in ("started", "resumed")]
+        self.assertEqual([r["id"] for r in deliveries], [recipient])
+        self.assertEqual(sent.read_text().splitlines(), ["new", "resting"])
+        starts = json.loads((meters / "dispatch.json").read_text())["starts"]
+        self.assertEqual([s["id"] for s in starts], ["resting"])
+        self.assertEqual(starts[0]["totals"]["codex"]["points"], 2)
+        automatic_scan(**launch_env)
+        self.assertFalse((self.dir / "received").exists())
+        (meters / "dispatch.json").unlink()
+        (meters / "history.jsonl").write_text(saved_history)
         self.plane_file.write_text(original_queue)
         self.assertIn("Started new", start().stdout)
         saved = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
@@ -518,9 +602,9 @@ fi
         self.assertEqual(report["wake"], "JOB-9")
         self.assertEqual(self._log_rows()[-1]["running_count"], 6)
         held = start()
-        self.assertIn("Started new", held.stdout, held.stderr)
-        (meters / "dispatch.json").unlink()
-        (self.dir / "received").unlink()
+        self.assertIn("Resume JOB-9", held.stdout, held.stderr)
+        self.assertNotIn("JOB-10", held.stdout)
+        self.assertFalse((self.dir / "received").exists())
         env["EXPECTED_MODEL"] = "claudeAgent/claude-sonnet-5-5"
         self.assertIn("Started new", start("--player").stdout)
         report = json.loads(self.run_cli("--json", now=at(0), extra_env=env).stdout)
@@ -594,6 +678,9 @@ fi
         interrupted.touch()
         self.assertNotEqual(start().returncode, 0)
         interrupted.unlink()
+        lost = json.loads(self.workflows_log.read_text().splitlines()[-1])
+        self.assertEqual(lost["outcome"], "unconfirmed")
+        self.assertEqual(lost["run"], json.loads((meters / "dispatch.json").read_text())["starts"][-1]["run"])
         self.assertIn("Unconfirmed start", start().stdout)
         (meters / "dispatch.json").unlink()
         (self.dir / "accepted").touch()
@@ -694,7 +781,7 @@ fi
         costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
         self.assertEqual(costs, {"codex": 2, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
-        self.assertEqual(outcomes.count("started"),12)
+        self.assertEqual(outcomes.count("started"),11)
         self.assertEqual(outcomes.count("refused"),1)
 
     def test_shared_titles_previous_lead_and_utc(self):

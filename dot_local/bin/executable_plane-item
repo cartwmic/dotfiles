@@ -866,7 +866,7 @@ def ready_dir():
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "steward-checks/allowances/ready"
 
 
-def mark_brief(plane, args):
+def mark_brief(plane, args, extra):
     root = ready_dir()
     coordinator = root.parents[2] / "agent-ops/coordinator-thread-id"
     if not coordinator.exists() or not os.getenv("T3CODE_THREAD_ID") or coordinator.read_text().strip() != os.getenv("T3CODE_THREAD_ID"):
@@ -893,6 +893,7 @@ def mark_brief(plane, args):
     note = "Ready for one automatic " + ("resume of " + args.resume if args.resume else "start") + "."
     receipt = plane.add_comment(project, item["id"], comment_to_html(note))
     mark = dict(id=receipt["id"], brief=brief, rank=args.rank, resume=args.resume, handoff=info["wake_id"], item=item["id"])
+    extra["receipt"] = receipt["id"]
     tmp = root / ("." + uuid.uuid4().hex)
     tmp.write_text(json.dumps(mark))
     tmp.replace(path)
@@ -941,8 +942,6 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
                 continue
             if not matches_recipient(state.get("group"), info["lead"], mark["resume"]):
                 continue
-            # The picker ranks a marked resume alongside new work. Keep the
-            # actual state on the board and do not infer a wake from old notes.
             state = {**state, "group": "unstarted"}
         elif wanted_state is not None and entry.get("state") != wanted_state and not (leads and state.get("group") in ("started", "completed")):
             continue
@@ -970,6 +969,12 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
             "created_at": str(entry.get("created_at") or ""),
             "updated_at": str(entry.get("updated_at") or ""),
         })
+        if marked:
+            row = rows[-1]
+            row["handoff"] = info["handoff"]
+            if wait_kind(info["handoff"]) == "item":
+                dependency = info["handoff"].rpartition(", until ")[2]
+                row["dependency_done"] = plane.group(*plane.lookup(dependency)) == "completed"
     if leads and not marked:
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         try:
@@ -1262,7 +1267,8 @@ def main(argv=None):
                 for row in rows:
                     print("%s [%s] %s" % (row["key"], row.get("state") or row.get("group") or "?", row.get("title", "")))
         elif args.command in ("ready", "pause"):
-            outcome = mark_brief(plane, args)
+            extra = {}
+            outcome = mark_brief(plane, args, extra)
             print(args.item, outcome)
         elif args.command == "comment":
             text = read_text(args)
@@ -1284,6 +1290,8 @@ def main(argv=None):
         error, code = str(exc), 2
     except NotFound as exc:
         error, code = str(exc), 3 if args.command == "show" else 1
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        error, code = str(exc), 1
     except Failure as exc:
         error, code = str(exc), 1
         logged = exc.logged

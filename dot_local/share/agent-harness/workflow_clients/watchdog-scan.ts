@@ -482,7 +482,6 @@ interface Alerted {
   untold: Untold;
   // The allowance warning: when it last read, in ms, and the warnings already sent. Optional, so a state file from before it still loads.
   allowances?: AllowanceState;
-  // The marked starts: newest settled lead timestamp, last allowance scan ms, per-model weekly room polarity from `lead-next`, and last woke pick key.
   // AGENT-506: app-t3code.slice cgroup memory.events `high` counter state across 10-minute scans.
   memoryLimit?: MemoryLimitState;
 }
@@ -1982,7 +1981,7 @@ async function warnAllowances(now: number, test = false): Promise<string> {
         fs.readdirSync(ready).some(name => /^AGENT-[0-9]+$/.test(name))) {
       const attempt = await runStewardCheck(script, ["--automatic"], { timeout: ALLOWANCE_CHECK_TIMEOUT_MS, input: "" });
       appendWorkflowLog("watchdog-hourly", attempt.code ? "unavailable" : "ok",
-        attempt.code ? "Automatic start failed. Check the launch log." : lastLineOf(attempt.stdout), { action: "ready-brief" });
+        lastLineOf(attempt.code ? attempt.stderr : attempt.stdout), { action: "ready-brief" });
     }
     const outcome = unsent > 0 ? "not-sent" : notices.length > 0 ? "warned" : reading.allowances.some((a: { state: string }) => a.state !== "not known") ? "ok" : "unavailable";
     return row(outcome, "", { ...reading, checkedAt: new Date(now).toISOString(), warnings: notices.map((n: { text: string }) => n.text) });
@@ -2697,4 +2696,4 @@ function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResult> {
   })();
 }
 
-export { threadsWithJobs, scanWorkflowFailures, candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, ORPHAN_SUBAGENTS_SQL, LEADS_SQL, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, tickPaceCheck, processOpenItems };
+export { LEAD_WAIT_MS, threadsWithJobs, scanWorkflowFailures, candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, ORPHAN_SUBAGENTS_SQL, LEADS_SQL, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, tickPaceCheck, processOpenItems };

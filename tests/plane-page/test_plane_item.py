@@ -1099,6 +1099,10 @@ class PlaneItemTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
         self.assertEqual(queue(), [])
+        missing = self.run_script("ready", "AGENT-1", str(home / "missing"), "--rank", "2", T3CODE_THREAD_ID="coord")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(self.rows()[-1]["outcome"], "failed")
+        self.assertIn("missing", self.rows()[-1]["error"])
         self.assertNotEqual(self.run_script(*args, T3CODE_THREAD_ID="other").returncode, 0)
         result = self.run_script(*args, T3CODE_THREAD_ID="coord")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1106,6 +1110,12 @@ class PlaneItemTests(unittest.TestCase):
         marks = home / ".local/state/steward-checks/allowances/ready"
         self.assertEqual(json.loads((marks / "AGENT-1").read_text())["brief"], "Do this job")
         self.assertEqual([row["key"] for row in queue()], ["AGENT-1"])
+        self.state["items"][0]["description_html"] = "<p>Waits for: dependency, until AGENT-2</p>"
+        self.state["items"][1]["state"] = "s-done"
+        self.assertTrue(queue()[0]["dependency_done"])
+        self.state["items"][1]["state"] = "s-todo"
+        self.assertFalse(queue()[0]["dependency_done"])
+        self.assertEqual(queue()[0]["handoff"], "Waits for: dependency, until AGENT-2")
         self.assertEqual(self.run_script("pause", "AGENT-1", T3CODE_THREAD_ID="coord").returncode, 0)
         self.assertEqual(queue(), [])
         self.state["items"][0]["state"] = "s-prog"

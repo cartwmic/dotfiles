@@ -138,8 +138,20 @@ let balance: string | undefined;
 if (starting || (input.balance && !input.test && existsSync(join(home, ".t3/userdata/statev2.sqlite")))) {
   try {
     const {dispatch} = await import("./job-dispatch.ts");
-    balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting && !automatic ? process.argv.slice(2) : [], input.now, automatic);
+    async function refresh() {
+      const latest = await readT3(join(home, ".local/bin/t3"));
+      const now = Date.now();
+      const t3 = latest.why === "" ? fromT3(latest.text) : undefined;
+      const hub = needsHub(t3, now) ? await readHub(env, home, now) : undefined;
+      return judge({ now, t3, hub: hub?.allowances, history: readHistory(file), marks: {},
+        ...readExpected(join(dir, "expected.json")), announcement: announcement.saved }).allowances;
+    }
+    balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting && !automatic ? process.argv.slice(2) : [], input.now, automatic ? refresh : undefined);
   } catch (err) {
+    if (automatic) {
+      console.error((err as Error).message);
+      process.exit(1);
+    }
     if (starting) throw err;
     balance = "Balance unavailable: " + (err as Error).message.slice(0,160);
   }

@@ -78,7 +78,8 @@ export function refused({ code, timedOut, stderr }: { code: number; timedOut: bo
   );
 }
 
-export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number, automatic = false) {
+export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number, refresh?: () => Promise<Judged[]>) {
+  const automatic = !!refresh;
   const dbFile = join(home, ".t3/userdata/statev2.sqlite");
   const lock = join(dir, "dispatch.lock");
   const file = join(dir, "dispatch.json");
@@ -120,20 +121,21 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
       const measured = weekly
         .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
-      // Query pace-check once so the reviewer picker and turn-start hook share the exact same pace function.
-      const paceBinForRead = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
-      const overPacePlans = new Set<string>();
-      if (existsSync(paceBinForRead)) {
-        const listed = await runCommandResult(paceBinForRead, ["list", "--json"], { timeout: 10000 }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-        if (!listed.code && listed.stdout.trim()) {
-          try {
-            const parsed = JSON.parse(listed.stdout) as { off?: boolean; paces?: { plan?: string; over_pace?: boolean }[] };
-            if (!parsed.off) {
-              for (const p of parsed.paces ?? []) if (p.over_pace && p.plan) overPacePlans.add(p.plan);
-            }
-          } catch {}
-        }
+      const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
+      type Rank = { thread: string; rank: number; top: boolean };
+      async function readPace() {
+        const listed = await runCommandResult(paceBin, ["list", "--json"], { timeout: 10000 });
+        if (listed.code) throw Error("Could not read current ranks and pace");
+        const parsed = JSON.parse(listed.stdout) as { ranks: Rank[]; off?: boolean; paces?: { plan: string; over_pace: boolean }[] };
+        if (automatic && !Array.isArray(parsed.ranks)) throw Error("Could not read current ranks");
+        const over = new Set((parsed.off ? [] : parsed.paces ?? []).filter(p => p.over_pace).map(p => p.plan));
+        return { ranks: parsed.ranks ?? [], over };
       }
+      const pace = existsSync(paceBin) ? await readPace().catch(error => {
+        if (automatic) throw error;
+        return undefined;
+      }) : undefined;
+      const overPacePlans = pace?.over ?? new Set<string>();
       fillEstimates(measured);
       const accounts = measured.filter((a) => groups.has(a.key) && roster.some((r) => pool(r.instanceId, r.model) === a.key));
       const activity = [...groups].map(([key, turns]) => ({ key, turns }));
@@ -302,7 +304,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           }
         }
         if (!automatic && rank == null) throw Error("Supply --rank N when starting a lead or player");
-        const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
         if (!existsSync(paceBin)) throw Error("pace-check binary missing at " + paceBin);
         let brief = automatic ? "" : readFileSync(path!, "utf8").trim();
         if (!automatic && (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief)) throw Error("Supply an item and a nonempty brief");
@@ -322,7 +323,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             if (a.reviewBudget(quote.cost).spare < 0) return name + "after allowing for current work, the weekly or five-hour budget cannot cover " + quote.cost.toFixed(2) + " more points";
             return name + (modelStatus(r, statuses)?.reason ?? "not eligible for this job");
           });
-          log("wait", { item, kind, reasons });
+          log("wait", { item, kind, reasons, ...(automatic ? { items: keys } : {}) });
           return "Wait in Todo. " + reasons.join(". ");
         }
         if (!launchable.length) return wait();
@@ -346,32 +347,41 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           const result = await runCommandResult(t3Bin(), ["thread", "show", id, "--messages", "0", "--json"], { timeout: 15000 });
           if (result.code) return;
           const t = JSON.parse(result.stdout).thread;
-          if (t.threadId !== id || t.status !== "idle" || t.pendingRequestCount !== 0 || t.activeRunId ||
-              t.archived || t.settled || t.snoozed || t.parentThreadId || t.pendingBackgroundTasks?.length) return;
-          const { threadsWithJobs } = await import("../agent-harness/workflow_clients/watchdog-scan.ts");
+          if (t.threadId !== id || !["completed", "idle"].includes(t.status) || t.pendingRequestCount !== 0 || t.activeRunId ||
+              t.archived || t.settled || t.snoozed || t.parentThreadId || t.pendingBackgroundTasks?.length || t.blockedOnThreadWait || t.pendingQuestionRequestIds?.length) return;
+          const { threadsWithJobs, WILL_WAKE_SQL, LEAD_WAIT_MS } = await import("../agent-harness/workflow_clients/watchdog-scan.ts");
           if ((await threadsWithJobs()).has(id)) return;
           const free = db.prepare(`SELECT 1 FROM orchestration_v2_projection_threads t
             WHERE t.thread_id=? AND t.archived_at IS NULL AND t.deleted_at IS NULL
               AND (SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
                    WHERE thread_id=t.thread_id AND role='user' ORDER BY created_at LIMIT 1) LIKE 'Seat: Lead%'
-              AND NOT EXISTS (SELECT 1 FROM scheduled_tasks WHERE thread_id=t.thread_id AND enabled=1)
-              AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id AND completed_at IS NULL
-                              AND status IN ('queued','preparing','starting','running','waiting'))`).get(id);
+              AND NOT ${WILL_WAKE_SQL(new Date().toISOString(), new Date(Date.now() - LEAD_WAIT_MS).toISOString())}`).get(id);
           if (free) return pool(t.providerInstanceId, t.model);
         }
-        let next = report.pick?.item ?? (report.wake ? report.waiting?.[0] : undefined);
+        let next = report.pick?.item;
         let resume = "";
         let target = "";
         if (automatic) {
+          const skip = (item: string, reason: string) => log("wait", { item, mark: marks.get(item)?.id, reason });
+          for (const key of keys) if (!report.waiting?.some((c: { key: string }) => c.key === key)) skip(key, "not eligible on board");
           for (const candidate of report.waiting ?? []) {
             const key = candidate.key;
             const mark = marks.get(key);
-            if (!mark || !current(key) || state.starts.some(s => s.mark === mark.id)) continue;
+            if (!mark || !current(key) || state.starts.some(s => s.mark === mark.id)) {
+              skip(key, "missing, replaced or already attempted brief");
+              continue;
+            }
             const active = activeStart(key);
-            if (active && (!active.id || active.id !== mark.resume)) continue;
+            if (active && (!active.id || active.id !== mark.resume)) {
+              skip(key, active.id ? "already started" : "unconfirmed delivery: check T3 before retrying");
+              continue;
+            }
             if (mark.resume) {
               const account = await resting(mark.resume);
-              if (!account || !launchable.some(a => a.key === account) || !allowed.some(r => pool(r.instanceId, r.model) === account)) continue;
+              if (!account || !launchable.some(a => a.key === account) || !allowed.some(r => pool(r.instanceId, r.model) === account)) {
+                skip(key, account ? "no room for assigned lead" : "assigned lead is not resting");
+                continue;
+              }
               target = account;
             }
             item = key;
@@ -381,7 +391,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           }
           if (!item || !brief || !rank) return wait(report.models);
         }
-        if (kind === "lead" && report.wake === item) {
+        if (kind === "lead" && report.wake) {
           log("wait", { item, kind, resume: report.wake, running: report.running, paused: report.paused, finished: report.finished });
           return report.summary;
         }
@@ -445,7 +455,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("wait", { kind, item, reason: "renewal during lookup" });
           return "Wait for a fresh reading after renewal";
         }
+        const previous = resume ? state.starts.find(s => s.id === resume) : undefined;
         const start = {
+          totals: previous?.totals,
           run,
           mark: marks.get(item!)?.id,
           key: pick.key,
@@ -478,24 +490,53 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           body;
         // Save pending item rank BEFORE starting the thread so turn 1 is already ranked and
         // a rank-save failure stops before launching any worker (nothing running is ever cut).
-        const preMark = await runCommandResult(paceBin, ["mark", resume || `item:${item}`, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
+        const fresh = automatic ? await inspectBoard() : undefined;
+        const rankKey = resume || `item:${item}`;
+        const oldRank = automatic ? (await readPace()).ranks.find(r => r.thread === rankKey) : undefined;
+        async function undoRank() {
+          const args = oldRank ? ["mark", rankKey, "--rank", String(oldRank.rank), ...(oldRank.top ? ["--top"] : [])] : ["unmark", rankKey];
+          const restored = await runCommandResult(paceBin, args, { timeout: 15000 });
+          if (restored.code) throw Error("Could not restore rank for " + item);
+        }
+        const preMark = await runCommandResult(paceBin, ["mark", rankKey, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
         if (preMark.code) throw Error(`Failed to record pre-launch rank for ${item}: pace-check mark failed (exit ${preMark.code}): ${preMark.stderr.trim()}`);
-        if (automatic) {
-          const fresh = await inspectBoard();
-          if (JSON.stringify(fresh.waiting) !== JSON.stringify(report.waiting) ||
-              !modelStatus(selected, fresh.models)?.eligible || (resume && await resting(resume) !== target) ||
-              !current(item!) || existsSync(join(dir, "manual")) || Date.now() >= chosen.expires ||
-              measured.some(m => reviewAccounts?.includes(m.key) && Date.now() >= m.expires)) {
-            log("wait", { item, reason: "ready brief or eligibility changed" });
-            return "Wait for the next scan";
+        if (refresh) {
+          let confirmed = false;
+          try {
+            const recipientChanged = resume && await resting(resume) !== target;
+            const latest = await refresh();
+            const currentPace = await readPace();
+            const changed = weekly.some(a => {
+              if (account(a) !== pick.key && !reviewAccounts?.includes(account(a))) return false;
+              const b = latest.find(b => b.key === a.key);
+              return !b || b.state === "not known" || b.left !== a.left || b.resetsAt !== a.resetsAt ||
+                b.sessionLeft !== a.sessionLeft || b.sessionResetsAt !== a.sessionResetsAt ||
+                b.perHour !== a.perHour || b.mayUsePerHour !== a.mayUsePerHour;
+            });
+            if (changed || currentPace.over.has(pick.key) || reviewAccounts?.some(key => currentPace.over.has(key)) ||
+                JSON.stringify(fresh.waiting) !== JSON.stringify(report.waiting) ||
+                !modelStatus(selected, fresh.models)?.eligible || recipientChanged ||
+                !current(item!) || existsSync(join(dir, "manual")) || Date.now() >= chosen.expires ||
+                measured.some(m => reviewAccounts?.includes(m.key) && Date.now() >= m.expires)) {
+              log("wait", { item, mark: start.mark, reason: "ready brief or eligibility changed" });
+              return "Wait for the next scan";
+            }
+            confirmed = true;
+          } finally {
+            if (!confirmed) await undoRank();
           }
         }
         // Save before sending. A lost reply must not cause a duplicate start.
         const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
+        if (previous) state.starts.splice(state.starts.indexOf(previous), 1);
         state.starts.push(start);
         save();
+        function unconfirmed(): never {
+          log("unconfirmed", { item, mark: start.mark, resume, reason: "check T3 before retrying" });
+          throw Error(`${item}: Start unconfirmed. Check T3 before retrying.`);
+        }
         const command = resume ? ["thread", "send", resume, "-", "--json"] : ["thread", "start", project, "-", ...modelArgs, "--json"];
-        const result = await runCommandResult(t3Bin(), command, { timeout: 30000, input: text });
+        const result = await runCommandResult(t3Bin(), command, { timeout: 30000, input: text }).catch(unconfirmed);
         if (result.code) {
           // An accepted start can outlive the CLI. Check what T3 recorded
           // during this request before releasing any reservation.
@@ -508,18 +549,22 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           if (accepted) start.id = String(accepted.thread_id);
           else if (refused(result)) {
             state.starts.pop();
+            if (previous) state.starts.push(previous);
             save();
+            if (automatic) await undoRank();
             log("refused", { item, kind, account: pick.key });
             throw Error("T3 refused the start. The reservation was released.");
-          } else throw Error("Start unconfirmed. Check T3 before retrying.");
+          } else unconfirmed();
         } else {
-          const reply = JSON.parse(result.stdout);
-          start.id = resume || (reply.threadId ?? reply.thread?.threadId ?? reply.id ?? "");
+          try {
+            const reply = JSON.parse(result.stdout);
+            start.id = resume || (reply.threadId ?? reply.thread?.threadId ?? reply.id ?? "");
+          } catch { unconfirmed(); }
         }
         // The launch itself can cross renewal. Space jobs from confirmation.
         start.at = new Date().toISOString();
         save();
-        if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
+        if (!start.id) unconfirmed();
         if (automatic && current(item!)) unlinkSync(join(folder, item!));
         let rankWarning: string | undefined;
         const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : []), "--clear-item", item!];
@@ -546,6 +591,13 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
     } finally {
       db.close();
     }
+  } catch (error) {
+    if (automatic) {
+      const reason = (error as Error).message.split("\n")[0]!.slice(0, 220);
+      log("failed", { reason });
+      throw Error(`${run}: ${reason}`);
+    }
+    throw error;
   } finally {
     mutex.close();
   }
