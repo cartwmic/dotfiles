@@ -131,13 +131,15 @@ class CommandWords(Units):
                 self.assertTrue(W.clear_read(args))
                 self.assertEqual(W.layer_command(args), ("", None))
         for args in (["-X", "GET", "api", COMMENTS, "-f", "per_page=10"], ["--hostname", "github.com", "api", "graphql", "-f", "query={ viewer { login } }"],
-                     ["--hostname=github.com", "api", "graphql", "-f", "query=# a mutation\nquery { viewer { login } }"]):
+                     ["--hostname=github.com", "api", "graphql", "-f", "query=# a mutation\nquery { viewer { login } }"],
+                     ["--hostname=github.com", "api", "graphql", "-f", "query=query mutation { viewer { login } }"]):
             with self.subTest(args):
                 self.assertFalse(W.clear_read(args))
                 self.assertTrue(W.clear_read(args, allow_fields_and_graphql=True))
                 self.assertEqual(W.layer_command(args), ("", None))
         for args in (["-X", "POST", "api", COMMENTS], ["--hostname", "github.com", "api", COMMENTS, "-f", "body=x"], ["-X", "GET", "api", COMMENTS, "--input", "f"], ["-X", "GET", "api", "graphql"],
                      ["--hostname=github.com", "api", "graphql", "-f", 'query=query Read { search(query:"#123", type:ISSUE) { issueCount } } mutation Write { addComment(input:{}) { clientMutationId } }'],
+                     ["--hostname=github.com", "api", "graphql", "-f", "query=# post\rmutation Write { addComment(input:{}) { clientMutationId } }"],
                      ["--hostname", "github.com", "api", "graphql?query=mutation", "-f", "query={ viewer { login } }"],
                      ["--hostname", "github.com", "api", "graphql", "-f", "query=   "],
                      ["-X", "GET", "api", "/graphql?query=x"], *(["-X", "GET", "api", spelled] for spelled in ("graphql/", "./graphql", "%67raphql", "%47raphql", "GraphQL#x", "HTTPS://api.github.com//graphql", "a/../api/graphql")),

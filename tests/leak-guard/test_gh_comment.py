@@ -480,7 +480,8 @@ class FlagBeforeApi(Comments):
     READS = (["-X", "GET", "api", "user"], ["--hostname", "github.com", "api", "user"], ["-XGET", "--hostname=github.com", "api", "user"], ["--method", "head", "api", "user"],
              ["--jq", ".login", "api", "-X", "GET", "user"], ["-X", "POST", "api", "user", "-X", "GET"], ["--paginate=true", "api", ISSUE_COMMENTS], ["--cache", "1h", "api", "user"],
              ["-X", "GET", "api", ISSUE_COMMENTS, "-f", "per_page=10"], ["--hostname", "github.com", "api", "graphql", "-f", "query={ viewer { login } }"],
-             ["--hostname=github.com", "api", "graphql", "-f", "query=# a mutation\nquery { viewer { login } }"])
+             ["--hostname=github.com", "api", "graphql", "-f", "query=# a mutation\nquery { viewer { login } }"],
+             ["--hostname=github.com", "api", "graphql", "-f", "query=query mutation { viewer { login } }"])
 
     def test_a_clear_read_passes_as_it_was_typed_and_is_not_logged_as_a_comment(self):
         for args in self.READS:
@@ -516,6 +517,7 @@ class FlagBeforeApi(Comments):
                      ["--frobnicate=x", "api", "user"], ["-X", "GET", "--frobnicate", "x", "api", "user"], ["-X", "api", "api", "user"], ["-X", "GET", "api"],
                      ["--hostname", "github.com", "api", "graphql", "-f", "query=" + mutation("addComment")],
                      ["--hostname=github.com", "api", "graphql", "-f", 'query=query Read { search(query:"#123", type:ISSUE) { issueCount } } mutation Write($i:AddCommentInput!) { addComment(input:$i) { clientMutationId } }', "-f", "operationName=Write", "-f", "input[body]=" + BARE],
+                     ["--hostname=github.com", "api", "graphql", "-f", "query=# post\rmutation Write($i:AddCommentInput!) { addComment(input:$i) { clientMutationId } }", "-f", "input[body]=" + BARE],
                      ["--hostname", "github.com", "api", "graphql?query=mutation", "-f", "query={ viewer { login } }"],
                      ["--hostname", "github.com", "api", "graphql", "-f", "query=   "],
                      ["-X", "GET", "api", "/GraphQL?query=x"]):

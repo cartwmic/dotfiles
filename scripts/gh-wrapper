@@ -641,11 +641,31 @@ def gather_api(fields, inputs, texts, graphql):
     return query
 
 
-_GQL_SKIP = re.compile(rb'"""(?:\\"""|(?!""").)*"""|"(?:[^"\\\n]|\\.)*"|#[^\n]*', re.S)
-
-
 def is_mutation(query):
-    return re.search(rb"\bmutation\b", _GQL_SKIP.sub(b" ", query)) is not None
+    return re.search(rb"\bmutation\b", re.sub(rb"#[^\n]*", b"", query)) is not None
+
+
+def _is_graphql_read_only(query_text):
+    if not query_text or not query_text.strip():
+        return False
+    try:
+        import gh_comment_check
+    except ModuleNotFoundError:
+        here = os.path.dirname(os.path.realpath(__file__))
+        for rel in ("../lib", "gh-wrapper-lib"):
+            p = os.path.join(here, rel)
+            if os.path.isdir(p) and p not in sys.path:
+                sys.path.insert(0, p)
+        try:
+            import gh_comment_check
+        except Exception:
+            return False
+    try:
+        reader = gh_comment_check.Reader(query_text)
+        reader.mutation_fields()
+        return bool(reader.ops) and all(kind == "query" for kind, _ in reader.ops)
+    except Exception:
+        return False
 
 
 def endpoint_path(endpoint):
@@ -742,7 +762,7 @@ def clear_read(args, *, allow_fields_and_graphql=False):
             return False
         queries = [(typed, kv.partition("=")[2]) for typed, kv in fields if kv.partition("=")[0] == "query"]
         return (bool(queries) and not any(typed and val.startswith("@") for typed, val in queries)
-                and all(val.strip() for _, val in queries) and not any(is_mutation(val.encode()) for _, val in queries))
+                and all(_is_graphql_read_only(val) for _, val in queries))
     eff_method = (method or ("POST" if fields else "GET")).upper()
     return eff_method in ("GET", "HEAD")
 
