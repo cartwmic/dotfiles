@@ -22,6 +22,12 @@ agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME
     puts finished building jobs into the same log, each set-up as building-SET-UP
 agent-cases bench --rule RULE --gold FILE [--model M] [--promote] [--timeout S] [--kind delivered|plan] [--deadline S]
     evaluates a System One rule against a >=40y/40n gold set (>=90% precision and >=90% recall)
+agent-cases capture --message-id ID [--thread ID] [--db PATH] [--sign-in PATH] [--candidates PATH]
+    saves one pointer-only private candidate row for an authenticated owner correction (deduped by message_id)
+agent-cases candidates [--candidates PATH]
+    lists stored pointer-only correction candidates (IDs and timestamps only, no private text)
+agent-cases candidate-lookup --message-id ID [--db PATH] [--candidates PATH]
+    looks up a stored candidate's live exchange from T3 SQLite with earlier replies strictly before the correction
 agent-cases off | on
     nothing starts a case any more, by hand or each morning | they start again; logs, lists and results stay
 --checkout PATH   take the commits from this checkout, when they are not on GitHub
@@ -41,6 +47,12 @@ async function main() {
     const res = spawnSync(py, ["-I", path.join(root, "agent_cases/system1.py"), "bench", ...process.argv.slice(3)], { stdio: "inherit" });
     process.exitCode = res.status ?? 2;
     return { outcome: res.status === 0 ? "benched" : "bench-failed" };
+  }
+  if (["capture", "candidates", "candidate-lookup"].includes(process.argv[2])) {
+    const py = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
+    const res = spawnSync(py, ["-I", path.join(root, "workflow_clients/correction_candidates.py"), ...process.argv.slice(2)], { stdio: "inherit" });
+    process.exitCode = res.status ?? 2;
+    return { outcome: res.status === 0 ? process.argv[2] : process.argv[2] + "-failed" };
   }
   const text = { type: "string" }, flag = { type: "boolean" };
   const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, daily: flag, faults: text, version: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });

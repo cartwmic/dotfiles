@@ -28,6 +28,10 @@ try:
     import item_context as _ic
 except ImportError:
     _ic = None
+try:
+    import correction_candidates as _cc
+except ImportError:
+    _cc = None
 
 DEFAULT_DB = Path.home() / ".t3/userdata/statev2.sqlite"
 DEFAULT_SIGN_IN = Path.home() / ".config/agent-harness/owner-sign-in"
@@ -118,7 +122,8 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
       "board_items": ["optional board item key(s) from <board_items> if clearly about that item"],
       "open_question": false
     }
-  ]
+  ],
+  "corrections": ["optional exact message_id of any OWNER/OWNER_VOICE message correcting, disputing, or challenging a claim, fact, or promise made by MAIN; leave [] if none"]
 }
 
 Rules:
@@ -129,6 +134,7 @@ Rules:
 5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs.
 6. Messages labeled COORDINATOR carry results sent to Main by agents. Check every part of each COORDINATOR message independently — even if it ends with "No action needed" and even if MAIN's reply omitted or ignored part of it.
 7. If <board_items> is present, set "board_items" to matching key(s) ONLY when the question, quote, decision number, or result clearly belongs to that item; leave [] when unsure (never guess). Never invent an answer: when an owner question has no answer in <messages>, write "Waiting — no answer yet." and set "open_question": true.
+8. For "corrections", include ONLY exact message_id(s) of OWNER or OWNER_VOICE messages that correct, dispute, or challenge a claim, fact, or promise made by MAIN (yes/no by listing the id; never copy passages and never include MAIN or COORDINATOR messages).
 """
 
 
@@ -2219,6 +2225,7 @@ def run_sync(
             "added_ids": list(det_added_ids), "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
             "cost_usd": 0.0, "model": model, "chunks": 0, "remaining_chunks": 0,
             "pending_from_utc": None, "pending_to_utc": None,
+            "corrections_captured": 0, "corrections_existing": 0, "corrections_rejected": 0,
         }
 
         board_block = load_board_items_for_prompt(state_path, prefix, extra_terms)
@@ -2312,6 +2319,17 @@ def run_sync(
                             bl_updates[iid] = rec
                     if bl_updates:
                         merge_board_links(state_path, bl_updates)
+                    if _cc is not None and norm_ops.get("corrections"):
+                        cap_res = _cc.capture_batch(
+                            list(norm_ops["corrections"]),
+                            db_path=db_path,
+                            sign_in_path=sign_in_path,
+                            candidates_path=_cc.resolve_candidates_path(state_path=state_path),
+                            source="auto",
+                        )
+                        totals["corrections_captured"] = int(totals["corrections_captured"]) + int(cap_res["captured"])
+                        totals["corrections_existing"] = int(totals["corrections_existing"]) + int(cap_res["existing"])
+                        totals["corrections_rejected"] = int(totals["corrections_rejected"]) + int(cap_res["rejected"])
 
                     cursors_map = store.setdefault("cursors", {})
                     touched_bf_threads: set[str] = set()
@@ -2414,7 +2432,16 @@ def normalize_chunk_ops(raw_ops: dict, by_sid: dict[str, dict], id_map: dict[str
             "source_message_id": id_map.get(sid, sid),
             "updated_at": sm["at"] if sm else ch[-1]["at"],
         })
-    return {"adds": adds, "updates": updates}
+    corrections = []
+    seen_corr: set[str] = set()
+    for cid in raw_ops.get("corrections") or []:
+        if not isinstance(cid, str) or not cid.strip():
+            continue
+        raw_cid = id_map.get(cid.strip(), cid.strip())
+        if raw_cid not in seen_corr:
+            seen_corr.add(raw_cid)
+            corrections.append(raw_cid)
+    return {"adds": adds, "updates": updates, "corrections": corrections}
 
 
 def main(argv: list[str] | None = None) -> int:
