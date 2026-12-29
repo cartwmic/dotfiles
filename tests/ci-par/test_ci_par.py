@@ -435,6 +435,7 @@ class LinuxPoolsTest(unittest.TestCase):
         self.assertEqual(pools[1], [])
         self.assertEqual(pools[3], ["tests/shx"])
         self.assertIn("tests/agent-desktop", pools[7])
+        self.assertIn("tests/t3-nightly", pools[mod.PACKAGE_LEG])
         self.assertIn("tests/ci-par", pools[6])
         self.assertIn("tests/running-a-design-trial", pools[8])
         self.assertEqual(pools[9], [*mod.DEDICATED[9], "a", "d"])
@@ -562,6 +563,7 @@ class LinuxPoolsTest(unittest.TestCase):
         self.assertTrue(all(pools[n] for n in pools if n != 1))
         self.assertIn("tests/shx", pools[3])
         self.assertIn("tests/agent-desktop", pools[7])
+        self.assertIn("tests/t3-nightly", pools[mod.PACKAGE_LEG])
         # A test that looks for mise skips without it, and only the leg of MISE_SUITES has it.
         # These three need more than mise itself: a gh or a Claude Code that mise installed.
         elsewhere = [s for n, group in pools.items() if n != mod.PACKAGE_LEG for s in group] + flagged

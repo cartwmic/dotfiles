@@ -995,6 +995,25 @@ exit %d
             line = self.files()[-1]
             self.assertEqual((line["result"], line["why"], self.left("told").count("The nightly update of our set-up failed: dotfiles-update: the pull failed.")), ("failed", "dotfiles-update: the pull failed", nights))
 
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi applies the files")
+    def test_a_broken_remote_is_reported_on_both_nights(self):
+        self.real_update()
+        (self.home / "upstream").rename(self.home / "offline")
+        for night in (1, 2):
+            self.night()
+            self.assertEqual(self.files()[-1]["result"], "failed")
+            self.assertEqual(self.left("told").count("The nightly update of our set-up failed: pull failed."), night)
+
+    def test_the_hold_is_remembered_only_after_the_message_is_queued(self):
+        self.update_of_our_files("~/a", code=3)
+        queue = self.job.LOGS / "t3-nightly.unsent"
+        queue.mkdir()
+        with self.assertRaises(IsADirectoryError):
+            self.night()
+        queue.rmdir()
+        self.night()
+        self.assertEqual(self.left("told").count("left them as they are: ~/a."), 1)
+
     def test_a_failed_refresh_still_names_held_files_and_a_failed_script_is_named(self):
         self.update_of_our_files("~/a", code=1, more={"error": "external refresh failed"})
         self.night()
@@ -1032,17 +1051,18 @@ exit %d
                 self.job.main(words)
             self.assertIn("t3-nightly: off", said.getvalue())
 
-    def real_update(self):
+    def real_update(self, **initial):
         """The real dotfiles-update and chezmoi, with a small set-up of our own in a repository."""
         upstream, source = self.home / "upstream", self.home / "source"
         git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
         def commit(**files):
             for name, text in files.items():
+                (upstream / name).parent.mkdir(parents=True, exist_ok=True)
                 (upstream / name).write_text(text)
             subprocess.run([*git, "-C", str(upstream), "add", "-A"], check=True)
             subprocess.run([*git, "-C", str(upstream), "commit", "-qm", "x"], check=True)
         subprocess.run(["git", "init", "-q", "-b", "main", str(upstream)], check=True)
-        commit(dot_a="one\n", dot_b="one\n")
+        commit(dot_a="one\n", dot_b="one\n", **initial)
         subprocess.run(["git", "clone", "-q", str(upstream), str(source)], check=True)
         (self.home / "bin/zsh").unlink()
         os.environ["ZDOTDIR"] = str(self.home)
@@ -1071,28 +1091,34 @@ exit %d
     @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi applies the files")
     def test_an_update_that_replaces_this_job_finishes_and_leaves_it_loaded(self):
         """The real update and the real loader. launchctl is a stand-in that does what launchd does: it ends the job with its whole process group."""
-        commit = self.real_update()
         (self.home / "t3.is.up").touch()
         self.put(self.home / ".local/share/launchd-reload/launchd_reload.sh", (ROOT / "dot_local/share/launchd-reload/launchd_reload.sh").read_text())
         self.put(self.home / "bin/launchctl", """#!/bin/sh
 echo "$1" >> "$HOME/calls"
 case "$1" in
-  bootout) rm "$HOME/loaded"; kill -9 "-$(cat "$HOME/job")" ;;
+  bootout) rm -f "$HOME/loaded"; if [ -f "$HOME/job" ]; then kill -9 "-$(cat "$HOME/job")"; fi ;;
   print) [ -e "$HOME/loaded" ] ;;
-  bootstrap) touch "$HOME/loaded" ;;
+  bootstrap) cp "$3" "$HOME/loaded" ;;
 esac
 """)
-        (self.home / "loaded").touch()
-        loader = WorkComputerFiles.chezmoi(self, "execute-template", text=(ROOT / "run_onchange_after_98_t3_nightly_launchd.sh.tmpl").read_text())
-        self.put(self.home / "chezmoi.yaml", "")
-        commit(dot_a="two\n", **{"run_onchange_after_98_t3_nightly_launchd.sh": loader})
+        plist = "Library/LaunchAgents/local.t3-nightly.plist.tmpl"
+        loader = "run_onchange_after_98_t3_nightly_launchd.sh.tmpl"
+        current = (ROOT / plist).read_text()
+        previous = current.replace("<integer>3</integer>", "<integer>2</integer>")
+        commit = self.real_update(**{plist: previous, loader: (ROOT / loader).read_text()})
+        self.assertEqual(plistlib.loads((self.home / "loaded").read_bytes())["StartCalendarInterval"]["Hour"], 2)
+        (self.home / "calls").unlink()
+        commit(**{plist: current})
         utc = time.gmtime()
         four_am = "UTC%d:%02d" % ((utc.tm_hour - 4) % 24, utc.tm_min)
         start = ['sh', '-c', 'echo $$ > "$HOME/job"; exec "$@"', 'launch', sys.executable, "-I", self.job.__file__, "mac"]
         job = subprocess.Popen(start, env=dict(os.environ, TZ=four_am), stdout=subprocess.PIPE, start_new_session=True)
         job.communicate(timeout=60)
         self.assertEqual((job.returncode, self.left("calls").split(), (self.home / "loaded").exists()), (-signal.SIGKILL, ["bootout", "print", "bootstrap"], True))
-        self.assertEqual((self.files()[-1]["result"], self.files()[-1]["scripts"], self.left(".a")), ("done", ["98_t3_nightly_launchd.sh"], "two\n"))
+        self.assertEqual((self.files()[-1]["result"], self.files()[-1]["scripts"]), ("done", ["98_t3_nightly_launchd.sh"]))
+        loaded = (self.home / "loaded").read_bytes()
+        self.assertEqual(loaded, (self.home / plist.removesuffix(".tmpl")).read_bytes())
+        self.assertEqual(plistlib.loads(loaded)["StartCalendarInterval"], {"Hour": 3, "Minute": 0})
 
     def test_our_files_wait_for_the_next_night_in_the_working_day_and_have_an_off_file_of_their_own(self):
         self.night(hour=9)

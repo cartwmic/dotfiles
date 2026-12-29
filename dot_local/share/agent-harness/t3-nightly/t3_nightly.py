@@ -510,7 +510,11 @@ def keep(world, told):
 
 def held_before():
     """Return the last reported hold list, ignoring incomplete log entries."""
-    for text in reversed((LOGS / "t3-nightly.jsonl").read_text(errors="replace").splitlines() if (LOGS / "t3-nightly.jsonl").exists() else []):
+    try:
+        lines = (LOGS / "t3-nightly.jsonl").read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+    for text in reversed(lines):
         with contextlib.suppress(ValueError, TypeError, KeyError):
             return json.loads(text)["held"]
     return []
@@ -550,9 +554,9 @@ def files(world, config):
         line.update(result="failed", why=str(error) if isinstance(error, Failed) else "%s: %s" % (type(error).__name__, error))
         told.append("The nightly update of our set-up failed: %s. It is tried again the next night. Whole output: ~/Library/Logs/t3-nightly.log" % line["why"])
     line["minutes"] = round((world.now() - began) / 60, 1)
-    log(line)
     if told:
         keep(world, "\n".join([*told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]))
+    log(line)
 
 
 def deliver(world):
