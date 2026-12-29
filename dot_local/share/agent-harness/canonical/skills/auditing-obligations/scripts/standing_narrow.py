@@ -884,6 +884,8 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
         p_digest = place_digests.get(place_path, "") if place_path else ""
 
         cited_all = ITEM_KEY_RE.findall(judged["evidence"])
+        if judged["item"] in closed_by_key:
+            cited_all.append(judged["item"])
         cited = [k for k in cited_all if k in open_by_key]
         cited_closed = [k for k in cited_all if k in closed_by_key]
         all_explicit = ITEM_KEY_RE.findall(f"{entry['row']['words']} {entry['row']['target']}")

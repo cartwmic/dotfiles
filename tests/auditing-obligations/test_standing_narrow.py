@@ -404,11 +404,13 @@ class PureNarrowCoreTest(unittest.TestCase):
         answers = [{"thread_id": "main", "time": "2030-05-01T09:12:00Z", "text": "Report sent"}]
         plan = sn.build_narrow_plan([row], board, [], answers, {}, end, thread_of={"P": "main"})
         self.assertEqual(sn.promise_replies(plan["to_check"][0], answers, True), [])
-        given = {"id": "P", "verdict": "DONE", "evidence": "TASK-9 completed"}
-        rows, _, _, errors = sn.merge_narrow_verdicts(plan, [given], board, {}, "1", end)
-        self.assertEqual(errors, [])
-        self.assertEqual(rows[0]["verdict"], "UNVERIFIED")
-        self.assertIn("board coverage only", rows[0]["evidence"])
+        for citation in ({"evidence": "TASK-9 completed"}, {"item": "TASK-9", "evidence": "Task completed"}):
+            given = {"id": "P", "verdict": "DONE", **citation}
+            rows, cache, _, errors = sn.merge_narrow_verdicts(plan, [given], board, {}, "1", end)
+            self.assertEqual(errors, [])
+            self.assertEqual(rows[0]["verdict"], "UNVERIFIED")
+            self.assertIn("board coverage only", rows[0]["evidence"])
+            self.assertEqual(cache[plan["to_check"][0]["wish_key"]]["tracked_closed"], ["TASK-9"])
 
     def test_standing_promise_reopens_on_new_reply_with_or_without_register(self):
         end = "2030-05-01T10:00:00.000Z"
@@ -631,9 +633,10 @@ class RealCallerJourneyTest(unittest.TestCase):
         def reply(minute, text, thread="t-main"):
             self.add_msg(f"2030-05-01T09:{minute}:00.000Z", text, thread, "assistant", "agent")
         reply("10", "I will check export readiness.")
-        reply("11", "Export " + "details " * 150 + "correction: still blocked")
-        reply("12", "Export readiness plan for a different project")
-        reply("13", "Export readiness schedule")
+        reply("11", "Export is ready.")
+        reply("12", "Export " + "details " * 150 + "correction: still blocked")
+        reply("13", "Export readiness plan for a different project")
+        reply("14", "Export readiness schedule")
         reply("14", "Export delivered elsewhere", "t-other")
         reply("15", "Sunny outside")
         result = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "1000", "--t3-home", str(self.t3), env=env)
@@ -649,6 +652,7 @@ class RealCallerJourneyTest(unittest.TestCase):
         found = stand("replies", "--out", str(out), "O1", env=env)
         self.assertEqual(found.returncode, 0, found.stderr)
         self.assertIn("correction: still blocked", found.stdout)
+        self.assertIn("Export is ready.", found.stdout)
         for excluded in ("elsewhere", "Sunny", "I will"):
             self.assertNotIn(excluded, found.stdout)
         self.assertIn("Sunny", stand("replies", "--out", str(out), "O1", "--all", env=env).stdout)
@@ -662,10 +666,10 @@ class RealCallerJourneyTest(unittest.TestCase):
         messages = [json.loads(line) for line in found.stdout.splitlines()]
         self.assertEqual((read["replies"], read["characters"]), (len(messages), sum(len(r["text"]) for r in messages)))
         judged = out / "narrow/judged.jsonl"
-        judged.write_text(json.dumps({"id": "O1", "verdict": "DONE", "evidence": "Corrected the report to blocked", "reply_at": messages[0]["time"]}) + "\n")
+        judged.write_text(json.dumps({"id": "O1", "verdict": "DONE", "evidence": "Corrected the report to blocked", "reply_at": next(m["time"] for m in messages if "correction:" in m["text"])}) + "\n")
         merged = stand("merge-verdicts", "--out", str(out), env=env)
         self.assertEqual(merged.returncode, 0, merged.stderr)
-        self.assertIn("2030-05-01T09:11:00.000Z", (out / "VERDICTS.tsv").read_text())
+        self.assertIn("2030-05-01T09:12:00.000Z", (out / "VERDICTS.tsv").read_text())
         settled = stand("settle", "--out", str(out), "--now", "2030-05-01T10:00:00Z", env=env)
         self.assertEqual(settled.returncode, 0, settled.stderr)
         self.assertEqual(tsv_rows(out / "NEW.tsv"), [])
@@ -685,7 +689,7 @@ class RealCallerJourneyTest(unittest.TestCase):
         prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
         self.assertEqual(prep.returncode, 0, prep.stderr)
         self.assertIn("another account", stand("replies", "--out", str(out), "O1", env=env).stdout)
-        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "evidence": "TASK-9 completed"}) + "\n")
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-9", "evidence": "Task completed"}) + "\n")
         merged = stand("merge-verdicts", "--out", str(out), env=env)
         self.assertEqual(merged.returncode, 0, merged.stderr)
         settled = stand("settle", "--out", str(out), "--now", "2030-05-01T10:00:00Z", env=env)
