@@ -44,7 +44,9 @@ describe("when a message is due", () => {
       history: [...earlier(reading, 2, 60, 7).slice(0, 1), { account: reading!.allowances[0]!.key, at: at(-minutes / 60), usedPercent, resetsAt }],
     }).allowances[0]!.recent;
     assert.deepEqual(recent(45), { perHour: 8, minutes: 45, lastsUntil: at(2) });
-    assert.deepEqual(recent(30, 80), { perHour: 0, minutes: 30, lastsUntil: at(4) });
+    assert.deepEqual(recent(30, 80), { perHour: 0, minutes: 30, lastsUntil: at(4), aboveTarget: true });
+    assert.deepEqual(recent(30, 78), { perHour: 4, minutes: 30, lastsUntil: at(4) });
+    assert.deepEqual(recent(30, 79), { perHour: 2, minutes: 30, lastsUntil: at(4), aboveTarget: true });
     assert.equal(recent(29), undefined);
     assert.equal(recent(61), undefined);
     assert.equal(recent(45, 74, at(1)), undefined);

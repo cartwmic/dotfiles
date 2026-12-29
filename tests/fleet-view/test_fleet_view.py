@@ -500,9 +500,11 @@ class CatchUp(FleetCase):
 
     def test_catch_up_pace_repeated_reading_and_expired_target(self):
         old = dict(driver="codex", kind="weekly", readingAt=hours_ago(1.1), left=25, mayUsePerHour=1,
+                   resetsAt="2026-12-10T20:00:00Z",
                    recent=dict(perHour=9, minutes=40, lastsUntil="2026-12-08T22:00:00Z"))
         claude = dict(driver="claudeAgent", kind="weekly", readingAt=NOW, left=40, expected=dict(keep=4, resetsAt=NOW))
         table = "\n".join(fleet_view.pace_table(dict(utc=NOW, allowances=[old, claude]), THEN))
+        self.assertIn("| Codex | 25% | Dec 10 12:00 pm | Renewal | — | — | Reading at least an hour old", table)
         self.assertNotIn("9 (40 min)", table)
         self.assertIn("Dec 8 10:54 am", table)
         self.assertIn("Target ended | — | — | too few readings to say", table)

@@ -93,7 +93,7 @@ export interface Judged {
   headroomPerHour?: number | null;
   /** Hours spanned by the two readings behind `perHour`; null when `perHour` is null. */
   basisHours?: number | null;
-  recent?: { perHour: number; minutes: number; lastsUntil: string | null };
+  recent?: { perHour: number; minutes: number; lastsUntil: string | null; aboveTarget?: boolean };
   /** Five-hour session share left for the same account (matching weekly scope); null when absent. */
   sessionLeft?: number | null;
   sessionResetsAt?: string | null;
@@ -471,6 +471,7 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
       const usable = Math.max(0, rest - held);
       const until = usable === 0 ? a.at : recent.rate > 0 ? a.at + usable / recent.rate * HOUR_MS : Infinity;
       log.recent = {
+        ...(early && end !== null && until > end ? { aboveTarget: true } : {}),
         perHour: recent.rate, minutes: Math.round(recent.basis.hours * 60),
         lastsUntil: end === null ? null : new Date(Math.min(end, until)).toISOString(),
       };

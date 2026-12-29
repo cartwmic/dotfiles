@@ -121,7 +121,7 @@ await scan();
 hour = 8;
 show({driver:'codex', used:80, reset:160}, {driver:'claudeAgent', used:60, reset:160});
 await scan();
-const report = execFileSync('python3', ['-c', `
+const catchUp = () => execFileSync('python3', ['-c', `
 import shutil, sys
 sys.path.insert(0, "tests/fleet-view")
 from test_fleet_view import CatchUp
@@ -133,10 +133,16 @@ try:
 finally:
     case.doCleanups()
 `, path.join(tmpState, 'agent-ops', 'workflows.jsonl'), at(hour)], {cwd:repoRoot, encoding:'utf8'});
+const report = catchUp();
 same(report.split('\n').some(line=>line.startsWith('| Codex | 20% |') &&
   line.includes('4% by Dec 20 4:00 pm | 8 (45 min) | 4 | Dec 20 2:00 pm |')),true,report);
 same(report.split('\n').some(line=>line.startsWith('| Claude | 40% |') &&
   line.includes('too few readings to say')),true,report);
+hour = 9;
+show({driver:'codex', used:80, reset:160});
+await scan();
+const steady = catchUp();
+same(steady.includes('Above 4% at Dec 20 4:00 pm'), true, steady);
 """)
 
     def test_an_expected_reset_and_the_part_to_keep_change_the_allowed_pace(self):

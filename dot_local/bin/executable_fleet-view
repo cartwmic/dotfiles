@@ -1774,7 +1774,7 @@ def pace_table(entry, now):
         reset = fs.parse_time(a.get("resetsAt"))
         left = number(a.get("left"))
         if (a.get("state") == "not known" or left == "—" or not read
-                or not timedelta() <= now - read < timedelta(hours=1) or (reset and reset <= now)):
+                or not timedelta() <= now - read <= timedelta(hours=2) or (reset and reset <= now)):
             lines.append(f"| {name} | — | — | — | — | — | too few readings to say | {when(read)} |")
             continue
         order = a["expected"] if isinstance(a.get("expected"), dict) else {}
@@ -1788,6 +1788,10 @@ def pace_table(entry, now):
         minutes = recent.get("minutes")
         used = f"{rate} ({minutes} min)" if rate != "—" and type(minutes) is int and 30 <= minutes <= 60 else "—"
         lasts = when(fs.parse_time(recent.get("lastsUntil"))) if used != "—" else "too few readings to say"
+        if target and recent.get("aboveTarget") and used != "—":
+            lasts = f"Above {number(order.get('keep'))}% at {when(target)}"
+        if now - read >= timedelta(hours=1):
+            used, budget, lasts = "—", "—", "Reading at least an hour old"
         if target and target <= now:
             goal, budget = "Target ended", "—"
             if used != "—":
