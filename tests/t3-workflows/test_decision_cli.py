@@ -123,6 +123,30 @@ class Base(unittest.TestCase):
 
 
 class Answer(Base):
+    def setUp(self):
+        super().setUp()
+        self.env.update(HOME=str(self.tmp), T3CODE_THREAD_ID="main-thread")
+        self.store = self.tmp / ".t3"
+        t3_store.add(self.store, "workflow_runs", run_id="run-1", workflow="decision", input_json='{"choices":["pick"]}')
+
+    def test_job_card_stays_open_until_main_has_the_original_message(self):
+        (self.store / "workflows").mkdir()
+        (self.store / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "main-thread";')
+        t3_store.update(self.store, "workflow_runs", "run_id", "run-1",
+                        input_json=json.dumps({"choices":[{"value":"pick","jobs":[{"title":"Test"}]},"no"]}))
+        t3_store.add(self.store, "orchestration_v2_projection_messages", message_id="original",
+                     thread_id="main-thread", role="user", created_at="2026-01-01T00:00:00Z",
+                     payload_json=json.dumps(dict(text="yes", createdBy="user", creationSource="web")))
+        for args in ([], ["--owner-message", "missing"]):
+            result = self.send(*args, env=self.replies("Delivered."), real=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("still open", result.stderr)
+            self.assertEqual(self.t3_calls(), [])
+        result = self.send("--owner-message", "original", env=self.replies("Delivered."), real=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.t3_calls()), 1)
+        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][-1])["ownerMessage"], "original")
+
     def send(self, *extra, stdin="", env=None, real=False):
         return self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1", "--choice", "pick", *extra],
                             stdin=stdin, env=env, real=real)
@@ -405,6 +429,16 @@ class Open(Base):
                 self.assertEqual(self.last()["outcome"], "usage-error")
         self.assertEqual(self.t3_calls(), [])
 
+    def test_choice_jobs(self):
+        def check(jobs):
+            return OPEN_MODULE.fix_choices({"choices": [{"value": "yes", "jobs": jobs}]})
+        job = {"title": "Run checks"}
+        self.assertIsNotNone(OPEN_MODULE.fix_choices({"choices": ["Yes!", {"value": "yes", "jobs": [job]}]}))
+        self.assertIsNotNone(OPEN_MODULE.fix_choices({"choices": ["!", {"value": "choice-1", "jobs": [job]}]}))
+        self.assertIsNone(check([job, {"title": "Build", "owner": "Lead", "day": "2027-01-02"}]))
+        for bad in (job, [job, job], [{}], [dict(job, day="2027-02-30")], [dict(job, owner=" ")]):
+            self.assertIsNotNone(check(bad))
+
     def test_fix_choices(self):
         for given, want in (
             ({"label": "approve", "description": "go"}, {"value": "approve", "description": "go"}),
@@ -424,9 +458,10 @@ class Open(Base):
 
     def test_the_command_starts_the_card_with_fixed_choices_and_refuses_one_with_no_value(self):
         ok = self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}}))
-        r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=[{"label": "approve"}, "no"])), env=ok)
+        jobs = [{"title": "Run checks"}]
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=[{"label": "approve", "jobs": jobs}, "no"])), env=ok)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7])["choices"], [{"value": "approve"}, "no"])
+        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7])["choices"], [{"value": "approve", "jobs": jobs}, "no"])
         r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=["yes", {"description": "go"}])), env=ok)
         self.assertEqual(r.returncode, 64)
         self.assertIn("choice 2 has no value", r.stderr)

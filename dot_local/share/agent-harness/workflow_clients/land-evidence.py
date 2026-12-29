@@ -60,6 +60,19 @@ def is_open_thread(db, thread_id):
 
 
 def evidence(db, kind, args):
+    if kind == "before-choice":
+        run, thread = args
+        row = db.execute("SELECT workflow, input_json FROM workflow_runs WHERE run_id=?", (run,)).fetchone()
+        if not row:
+            return False
+        if row[0] != "decision":
+            return True
+        choices = json.loads(row[1]).get("choices") or []
+        if not any(isinstance(c, dict) and c.get("jobs") for c in choices):
+            return True
+        return thread.removeprefix("mcp:") == main_thread_id() and bool(answer_evidence(db, json.load(sys.stdin))["answeredBy"])
+    if kind == "job-owner":
+        return bool(answer_evidence(db, json.load(sys.stdin))["answeredBy"])
     if kind == "main":
         return main_thread_id()
     if kind == "review-lead":
@@ -197,6 +210,12 @@ def _build_card(db, card, question, answer):
     data = dict(id=card, key=question['key'], decision=question['decision'], choices=choices,
                 choice=answer['choice'], reason=answer.get('reason'), answeredBy='',
                 answeredAt=answer.get('answeredAt'))
+    data.update(answer_evidence(db, answer))
+    return data
+
+
+def answer_evidence(db, answer):
+    data = {"answeredBy": ""}
     if answer.get('answeredBy') and answer.get('answeredBySession') and db.execute("""
             SELECT 1 FROM auth_sessions WHERE session_id=? AND revoked_at IS NULL
               AND client_device_type IN ('desktop', 'mobile')""", (answer['answeredBySession'],)).fetchone():

@@ -2,10 +2,10 @@
 // One decision for the owner is one T3 question card of kind `decision`. There is no model step: a run is code, one ask and a reply.
 // Started with `t3 workflow start decision --key <short-name> --json --input '{...}'`; the same key is the same run, so a double start opens no second card.
 //
-// Payload: `key` (the same string as `--key`), `decision` (question and context), `recommendation`, `choices` (strings or { value, description?, requireReason? }), `links`, `replyThreadId` (where the answer goes,
+// Payload: `key` (the same string as `--key`), `decision` (question and context), `recommendation`, `choices` (strings or { value, description?, requireReason?, jobs?: [{ title, owner?, day? }] }), `links`, `replyThreadId` (where the answer goes,
 // default the Coordinator thread), `urgent`, `mainThreadId` (default Main; gets the new-card message when the Coordinator cannot be told, or the question itself when the switch is off), `notifyThreadId` (the Coordinator thread, which gets the new-card message; when it is empty the thread is looked up), `timeout` (none by default).
 // The card title is `<decision> Recommendation: <recommendation>`; `request.data` carries key, decision, recommendation, replyThreadId, urgent, choices and optional intent, so Main can list the card from `t3 workflow questions --kind decision --json`.
-// Two doors answer one card: T3's Workflows page, and Main's chat turn (`t3 workflow signal --run <id> --wait decision --id <id> '{"choice":...,"reason":...}'`).
+// T3's Workflows page answers directly. Main uses decision-answer send, which checks the original message before signalling a card with jobs.
 //
 // When T3 does not confirm that message, or no Coordinator is known, the message goes to Main instead. The card stays the record, and the answer goes through it.
 // That post lives INSIDE `log-opened`, not in a step of its own, on purpose: T3 replays a waiting run on the current code, so a new step before the ask would run when an already waiting card is answered.
@@ -20,6 +20,7 @@
 // Links: T3 pauses the run, with no card, on any link that is not `{label, url}` with a non-blank label and an http or https url. So a link that fails that test is dropped before the card opens, and the `opened` row says
 // `droppedLinks: n`. Thread ids (`replyThreadId`, `mainThreadId`) must match `THREAD_ID_SHAPE` (ask-owner.ts): a bad `replyThreadId` is treated as no reply thread (row `reply-undelivered`, "bad reply thread id"), a bad `mainThreadId` falls back to Main.
 //
+// Only verified answers record the chosen jobs. The decision row reports jobs-recorded or jobs-unconfirmed with count and confirmed parts.
 // The way back: `t3 workflow store set decision-inbox '"off"'`. With it set the run sends the question to Main as a chat message (never to the reply thread) and ends: outcome `off`.
 // Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent, postedIn (`coordinator`, `main` when the Coordinator could not be told, or `nowhere`), and when that is not `coordinator` postDetail (why not)}; `answered` {choice, choiceValid, reasonMissing, hasReason, waitMs, answeredBy, rawChoice when invalid};
 // `withdrawn` {waitMs} (withdrawn when no `timeout` is set); `timeout` {waitMs} (when `timeout` is set and no answer came); `off` {delivered, detail}; `off-notice-undelivered` {detail}; `reply-undelivered` {thread, detail, told} (T3's record does not show the answer in the waiting thread, or there is no thread: `thread` is then "") and `reply-unconfirmed` {thread, detail, told} (the record cannot be read, so it may be there), where `told` lists each thread that was warned and whether that arrived. One row has the stage `reply`: `asking` {thread}, written before a thread is asked to pass the answer on, so that a restart knows it. No outcome ends in `-failed` except `card-answer-forward-failed` (the forward-gate step: the forward did not reach the Coordinator, or it is not known which gate the card stood for): off, withdrawn, timeout and answered are normal ends.
@@ -76,7 +77,7 @@ export function safeChoiceId(text: string, n: number): string {
 }
 
 /** The one choice list used for the card, `data` and answer checks: caller choices as safe ids, no duplicates, then `dismissed` and `other` (requireReason), which no caller can set. */
-export function normaliseChoices(raw: unknown): DecisionChoice[] {
+export function normaliseChoices(raw: unknown, jobs?: Map<string, unknown[]>): DecisionChoice[] {
   const out: DecisionChoice[] = [];
   const seen = new Set<string>(["dismissed", "other"]);
   const list = Array.isArray(raw) ? raw : [];
@@ -85,6 +86,7 @@ export function normaliseChoices(raw: unknown): DecisionChoice[] {
     const id = safeChoiceId(text, i + 1);
     if (seen.has(id)) return;
     seen.add(id);
+    if (Array.isArray(c?.jobs) && c.jobs.length) jobs?.set(id, c.jobs);
     const own = typeof c === "object" && c !== null && typeof c.description === "string" ? c.description.trim() : "";
     const description = id !== text ? (own ? `${text} — ${own}` : text) : own;
     const choice: DecisionChoice = { value: id };
@@ -223,7 +225,7 @@ export function newCardText(p: { key: string; runId: string; decision: string; r
 }
 
 /** The question as one chat message for Main (the off switch), with the command that forwards Main's answer to the reply thread. */
-export function offNoticeText(p: { key: string; decision: string; recommendation: string; missing?: string; replyThreadId: string; links: Array<{ label: string; url: string }>; choices: DecisionChoice[] }): string {
+export function offNoticeText(p: { jobRun?: string; key: string; decision: string; recommendation: string; missing?: string; replyThreadId: string; links: Array<{ label: string; url: string }>; choices: DecisionChoice[] }): string {
   const missing = String(p.missing ?? "").replace(/\s+/g, " ").trim();
   const lines = [
     `Decision needed [${p.key}] (reply thread: ${p.replyThreadId || "none"}): ${p.decision} Recommendation: ${p.recommendation}`,
@@ -235,6 +237,7 @@ export function offNoticeText(p: { key: string; decision: string; recommendation
     lines.push(
       `Answer here in chat. Then forward your answer to the reply thread with: t3 thread send ${p.replyThreadId} - <<'DECISION_MSG_END'`,
       `Decision ${p.key}: <choice>. <reason>`,
+      ...(p.jobRun ? [`Jobs on ${p.jobRun}: <original answer timestamp with time zone>`] : []),
       "(answered by Main)",
       "DECISION_MSG_END",
     );
@@ -299,7 +302,8 @@ workflow(
     const missing = String(payload.missing ?? "").replace(/\s+/g, " ").trim();
     const noAnswerOutcome = payload.timeout ? "timeout" : "withdrawn";
     const { links, dropped: droppedLinks } = usableLinks(payload.links);
-    const normChoices = normaliseChoices(payload.choices);
+    const jobsByChoice = new Map<string, unknown[]>();
+    const normChoices = normaliseChoices(payload.choices, jobsByChoice);
     const wantMain = String(payload.mainThreadId ?? "").trim();
     const mainThreadId = wantMain !== "" && THREAD_ID_SHAPE.test(wantMain) ? wantMain : MAIN_THREAD_ID;
     const row = (extra: Record<string, unknown>) => appendWorkflowRow({ workflow: "decision", run: runId, stage: "decision", key, ...extra });
@@ -326,7 +330,7 @@ workflow(
         "off-notice",
         { returns: Schema.Struct({ delivered: Schema.Boolean, detail: Schema.String }) },
         Effect.gen(function* () {
-          const text = offNoticeText({ key, decision, recommendation: payload.recommendation, ...(missing !== "" ? { missing } : {}), replyThreadId, links, choices: normChoices });
+          const text = offNoticeText({ jobRun: jobsByChoice.size ? runId : undefined, key, decision, recommendation: payload.recommendation, ...(missing !== "" ? { missing } : {}), replyThreadId, links, choices: normChoices });
           const res = yield* Effect.promise(() => deliverToThread(runCommand, mainThreadId, text));
           const delivered = res.state === "delivered";
           row({ outcome: "off", delivered, detail: res.detail });
@@ -397,6 +401,22 @@ workflow(
         const raw: any = answer.value;
         const j = judgeAnswer(raw, normChoices);
         const answeredBy = typeof raw === "object" && raw !== null && typeof raw.answeredBy === "string" ? raw.answeredBy : "";
+        const jobs = jobsByChoice.get(j.choice);
+        let text = replyText(key, j, answeredBy);
+        if (j.choiceValid && !j.reasonMissing && jobs) {
+          const proof = yield* Effect.promise(() => runCommand("python3",
+            [process.env.HOME + "/.local/share/agent-harness/workflow_clients/land-evidence.py", "job-owner"],
+            { timeout: 10_000, input: JSON.stringify(raw) }));
+          if (proof.code !== 0 || proof.stdout.trim() !== "true") {
+            row({ outcome: "jobs-unconfirmed", count: jobs.length, detail: "unverified answer" });
+            text = `Unverified answer for ${runId}. Do not start or record jobs.\n` + text;
+          } else {
+            const result = yield* Effect.promise(() => runCommand(process.env.DECISION_PLANE_ITEM_BIN || process.env.HOME + "/.local/bin/plane-item",
+              ["approved", runId], { timeout: 0, input: JSON.stringify({ jobs, answeredAt: raw.answeredAt }) }));
+            row({ outcome: result.code === 0 ? "jobs-recorded" : "jobs-unconfirmed", parts: result.stdout.trim(), count: jobs.length });
+            if (result.code !== 0) text = `Board entries unconfirmed. Pass this to the Coordinator for recording: ${runId}, ${j.choice}, ${raw.answeredAt}.\n` + text;
+          }
+        }
         row({
           outcome: "answered",
           choice: j.choice,
@@ -407,7 +427,7 @@ workflow(
           answeredBy,
           ...(j.choiceValid ? {} : { rawChoice: j.rawChoice }),
         });
-        return { answered: true, choice: j.choice, text: replyText(key, j, answeredBy) };
+        return { answered: true, choice: j.choice, text };
       }),
     );
     if (!given.answered) return done(noAnswerOutcome, "");

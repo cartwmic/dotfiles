@@ -17,6 +17,7 @@ agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the rea
 (message:mcp:client%3A<sign-in>:...) it says "owner's assistant" in place of the sign-in; T3 gets the full id.
 """
 import argparse
+from pathlib import Path
 import datetime
 import json
 import os
@@ -261,6 +262,15 @@ def do_send(call, args):
     reason = read_reason() if args.reason_stdin else None
     call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id, choice=args.choice, has_reason=reason is not None,
                     owner_message=args.owner_message and re.sub(r"^(message:mcp:client%3A)[^:]+", r"\1owner's assistant", args.owner_message))
+    if args.wait == "decision":
+        check = Path(__file__).resolve().parents[1] / "share/agent-harness/workflow_clients/land-evidence.py"
+        proof = dict(answeredBy="Main", ownerMessage=args.owner_message,
+                     answeredAt=datetime.datetime.now(datetime.timezone.utc).isoformat())
+        result = subprocess.run([sys.executable, "-IB", str(check), "before-choice", args.run,
+                                 os.environ.get("T3CODE_THREAD_ID", "")],
+                                input=json.dumps(proof), text=True, capture_output=True)
+        if result.returncode or result.stdout.strip() != "true":
+            return fail(call, "Could not verify the card or original message. The card is still open. Check the message in Main before sending.")
     code, out, err = run_t3(["workflow", "signal", "--run", args.run, "--wait", args.wait, "--id", args.id,
                              signal_value(args.choice, reason, args.owner_message)])
     call.rec["t3_exit"] = code
