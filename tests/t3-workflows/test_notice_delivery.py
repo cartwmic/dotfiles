@@ -302,6 +302,34 @@ sys.exit(int(first))
             ['Card opened, resting for decisions.', 'Status update: PR is green.'],
         )
 
+    def test_replace_key_keeps_only_newest_unsent_entry(self):
+        self.send('coordinator', 'routine', text='keep unrelated update')
+        self.send('coordinator', 'routine', '--replace', 'slot-open', text='Resume AGENT-684. Room on lead.')
+        self.send('coordinator', 'routine', '--replace', 'slot-open', text='Resume AGENT-684. Room on google-opus.')
+        self.send('coordinator', 'routine', '--replace', 'slot-open', text='Resume AGENT-684. Check manually.')
+        pending = json.loads((self.state/'waiting-coordinator.json').read_text())
+        self.assertEqual([item['text'] for item in pending], ['keep unrelated update', 'Resume AGENT-684. Check manually.'])
+        self.send('flush')
+        delivered = self.deliveries()
+        self.assertIn('keep unrelated update', delivered)
+        self.assertIn('Resume AGENT-684. Check manually.', delivered)
+        self.assertNotIn('Resume AGENT-684. Room on lead.', delivered)
+        self.assertNotIn('Resume AGENT-684. Room on google-opus.', delivered)
+
+        # An entry belonging to an attempted (unconfirmed) bundle is preserved until history lookup, then deduplicated on retry.
+        self.history()
+        self.send('coordinator', 'routine', '--replace', 'slot-open', text='Resume AGENT-700 (in-flight).')
+        (self.home/'fail').touch()
+        self.send('flush', ok=False)
+        (self.home/'fail').unlink()
+        self.send('coordinator', 'routine', '--replace', 'slot-open', text='Resume AGENT-700 (newer).')
+        pending2 = json.loads((self.state/'waiting-coordinator.json').read_text())
+        self.assertEqual([item['text'] for item in pending2], ['Resume AGENT-700 (in-flight).', 'Resume AGENT-700 (newer).'])
+        self.send('flush')
+        delivered2 = self.deliveries()
+        self.assertIn('Resume AGENT-700 (newer).', delivered2)
+        self.assertNotIn('Resume AGENT-700 (in-flight).', delivered2)
+
 
 if __name__ == "__main__":
     unittest.main()
