@@ -69,6 +69,16 @@ class SeatRules(unittest.TestCase):
         for seat in ("main", "lead", "coordinator"):
             self.need(seat, ('- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Until then, tell other agents "not tested", name other explanations and order only the test. Report only checked results to the owner.\n',))
 
+    def test_small_delay_stays_in_the_next_sitting_after_delivery(self):
+        self.need("lead", ("Record what went live", "Keep a small delay open until the owner answers"))
+        self.need("coordinator", ("Pass every open case to Main, including small cuts already live",))
+        self.need("main", ("read the open comments", "include every open case, even small cuts already live", "Keep unanswered cases for next time"))
+
+    def test_less_proof_waits_even_if_the_reviewer_calls_it_minor(self):
+        self.need("lead", ("Review those findings together against the original request", "weakens safety or proof", "even when the reviewer called it minor",
+                           "Do not land until the owner agrees or the original proof is supplied"))
+        self.need("coordinator", ("Check proposed cuts against the original request",))
+
     def test_a_lead_compares_its_brief_with_the_board(self):
         # Word for word: this exact text was tried with and without the rule.
         self.need("lead", ("- Compare your brief first with what the owner agreed on the board item and in its comments. Their newest word counts; an agent's note or plan is no agreement. When the brief leaves out or forbids an agreed part, name the difference to the Coordinator and wait for the answer before you design or build. When it does not, start.\n",))
