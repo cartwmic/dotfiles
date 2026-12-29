@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """agent-host-sync: keep the agent host (the T3 server in the cluster) the same as this computer. docs/agent-host-sync.md.
 
-    agent-host-sync follow          make the agent host take the commit this computer installed last. `dotfiles-apply` starts it; nothing waits for it.
+    agent-host-sync follow          update the agent host and the personal Mac mini from the last successful install. `dotfiles-apply` starts it; nothing waits for it.
     agent-host-sync compare         read both and print one JSON line. Exit 0 equal, 1 different, 2 could not read. Changes nothing.
     agent-host-sync compare --tell  the same, and on 1 or 2 one message to the Coordinator thread. main-audit.service runs it once a night.
 
 Both send this file to the agent host and run it there (`there-apply`, `there-look`), so nothing has to be installed there first. Each run is one JSON line in
-~/.local/state/agent-ops/agent-host-sync.jsonl. The one switch is `agentHostSync.follow` in .chezmoidata.toml, rendered to ~/.config/agent-harness/agent-host-follow.
+~/.local/state/agent-ops/agent-host-sync.jsonl. The agent host switch is `agentHostSync.follow` in .chezmoidata.toml, rendered to ~/.config/agent-harness/agent-host-follow.
 """
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import fcntl
 import hashlib
@@ -239,9 +240,82 @@ def seat_list():
         return None
 
 
+def latest_install():
+    receipts = rows(APPLY_LOG)
+    return next((len(receipts) - index, row["commit"]) for index, row in enumerate(receipts)
+                if row.get("exit") == 0 and not row.get("dry_run"))
+
+
+def mini_apply(commit):
+    lock = Path(HOME, ".mini-worker-lock")
+    try:
+        lock.mkdir(mode=0o700)
+    except FileExistsError:
+        return {"outcome": "busy", "reason": "the mini worker lock is busy"}
+    try:
+        before = len(rows(APPLY_LOG))
+        done = run("dotfiles-apply", "--contains", commit)
+        receipts = rows(APPLY_LOG)
+        if len(receipts) != before + 1 or receipts[0]["exit"] != done.returncode:
+            return {"outcome": "failed", "reason": "missing or ambiguous install receipt"}
+        receipt = receipts[0]
+        if receipt["asked"] != commit and not (done.returncode and receipt["asked"] is None):
+            return {"outcome": "failed", "reason": "unexpected install receipt"}
+        if done.returncode == 0:
+            return {"outcome": "applied", "installed": receipt["commit"], "receipt_line": len(receipts)}
+        if receipt["outcome"] == "held":
+            update = rows(os.path.join(HOME, ".local/state/dotfiles-update/log.jsonl"))[0]
+            return {"outcome": "held", "receipt_line": len(receipts), "paths": [entry["path"] for entry in update["held"]]}
+        return {"outcome": "failed", "receipt_line": len(receipts), "reason": receipt["outcome"]}
+    finally:
+        lock.rmdir()
+
+
+def follow_mini():
+    while True:
+        result = send_mini_update()
+        if "source_line" not in result or latest_install()[0] == result["source_line"]:
+            return int(result["outcome"] in ("failed", "held", "busy"))
+
+
+def send_mini_update():
+    began = time.time()
+    row = {"outcome": "failed"}
+    try:
+        switch = Path(HOME, ".config/agent-harness/mini-follow")
+        if not switch.exists():
+            return {"outcome": "disabled"}
+        os.makedirs(STATE, exist_ok=True)
+        with open(os.path.join(STATE, "mini-follow.lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return log(began, "mini", outcome="coalesced")
+            if switch.read_text().strip() != "on":
+                return log(began, "mini", outcome="disabled")
+            row["source_line"], commit = latest_install()
+            row["commit"] = commit
+            command = shlex.join(["python3", "-I", "-", "mini-apply", commit])
+            done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", "mac-mini", command],
+                                  input=Path(__file__).read_text(), capture_output=True, text=True, errors="replace")
+            if done.returncode:
+                row["reason"] = "connection failed" if done.returncode == 255 else "remote command failed"
+            else:
+                row.update(json.loads(done.stdout.splitlines()[-1]))
+    except Exception as error:
+        row["reason"] = type(error).__name__
+    if row["outcome"] != "applied":
+        why = "local edits held back setup scripts: " + ", ".join(row["paths"]) if row["outcome"] == "held" else row["reason"]
+        try:
+            row["not_told"] = notify("The Mac mini settings update did not finish (%s). The next install will try again." % why)
+        except Exception as error:
+            row["not_told"] = type(error).__name__
+    return log(began, "mini", **row)
+
+
 def to_send():
     """What a run makes the agent host equal to: the commit this computer installed last (its checkout can be ahead of that), whether to go on following, the chosen settings and the seat list."""
-    commit = next(row["commit"] for row in rows(APPLY_LOG) if row.get("exit") == 0 and not row.get("dry_run"))
+    _, commit = latest_install()
     with open(os.path.join(HOME, ".config/agent-harness/agent-host-follow"), encoding="utf-8") as handle:
         following = handle.read().strip() == "on"
     return [commit, following, {key: value for key, value in load(SETTINGS).items() if key in CHOSEN_HERE}, seat_list()]
@@ -298,13 +372,17 @@ def differences(here, there):
     return found
 
 
-def tell(row):
+def notify(message):
     """One message to the Coordinator thread. Returns why it could not be sent, or None."""
     spec = importlib.util.spec_from_file_location("tell_coordinator", os.path.join(HOME, ".local/share/agent-harness/tell_coordinator.py"))
     teller = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(teller)
+    return teller.send(Path(HOME), message)
+
+
+def tell(row):
     what = "could not compare them: %s" % row["error"] if row["equal"] is None else "these differ: %s" % ", ".join(row["different"])
-    return teller.send(Path(HOME), "The nightly comparison of %s and the agent host: %s. Look again with `agent-host-sync compare` (docs/agent-host-sync.md in the dotfiles)." % (os.uname().nodename, what))
+    return notify("The nightly comparison of %s and the agent host: %s. Look again with `agent-host-sync compare` (docs/agent-host-sync.md in the dotfiles)." % (os.uname().nodename, what))
 
 
 def compare(telling):
@@ -335,7 +413,12 @@ def compare(telling):
 
 def main(argv):
     if argv[:1] == ["follow"]:   # the dotfiles-apply that installs this version still adds the commit
-        return follow()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            mini = pool.submit(follow_mini)
+            return follow() | mini.result()
+    if len(argv) == 2 and argv[0] == "mini-apply" and re.fullmatch("[0-9a-f]{40}", argv[1]):
+        print(json.dumps(mini_apply(argv[1])))
+        return 0
     if argv in (["compare"], ["compare", "--tell"]):
         return compare("--tell" in argv)
     if argv and argv[0] in ("there-apply", "there-look"):
