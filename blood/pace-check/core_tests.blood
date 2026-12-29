@@ -371,3 +371,24 @@ test "post-reset 2h window clamps to latest reset" {
     assert pace.short_agent_h_per_h == 0.0
     assert !pace.over_pace
 }
+
+test "past expected reset date and reserve are completely ignored" {
+    let t0: i64 = 10_000_000_000
+    let now_ms = t0 + 4 * HOUR_MS
+    let api_reset = now_ms + 6 * DAY_MS
+    let past_expected = now_ms - HOUR_MS
+    let samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: t0, account: "codex", used_pct: 10.0, resets_at_ms: api_reset },
+        AllowanceSample { at_ms: now_ms, account: "codex", used_pct: 20.0, resets_at_ms: api_reset },
+    ]
+    let turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "a", plan: "codex", start_ms: t0, end_ms: now_ms, running: false, thread_active: true },
+    ]
+    let exp = ExpectedReset { resets_at_ms: past_expected, keep: 50.0, since_ms: t0 }
+    let p_with = compute_plan_pace("codex", samples.view_of(), .Some(exp), turns.view_of(), now_ms)
+    let p_none = compute_plan_pace("codex", samples.view_of(), .None, turns.view_of(), now_ms)
+    let .Some(a) = p_with else { assert false; return }
+    let .Some(b) = p_none else { assert false; return }
+    assert a.allowed_pts_per_h == b.allowed_pts_per_h
+    assert a.hours_to_reset == b.hours_to_reset
+}

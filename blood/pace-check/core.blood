@@ -245,7 +245,7 @@ pub fn compute_plan_pace(
     let resets_at_ms = latest.resets_at_ms
     let effective_left = raw_left
     if expected is .Some(exp) {
-        let in_week = exp.resets_at_ms < resets_at_ms && exp.resets_at_ms > resets_at_ms - 7 * DAY_MS
+        let in_week = exp.resets_at_ms > now_ms && exp.resets_at_ms < resets_at_ms && exp.resets_at_ms > resets_at_ms - 7 * DAY_MS
         if in_week {
             let since = if exp.since_ms > 0 { exp.since_ms } else { exp.resets_at_ms }
             let peak: f64 = 0.0
