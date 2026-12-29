@@ -1,4 +1,4 @@
-# The settings each repository should have, read by repo-settings-check (see its --help for the keys and the exit codes).
+# The settings each repository should have, read by `scripts/main-audit.py repo-settings` (see its --help for the keys and the exit codes).
 # One table per repository. A key left out is not checked.
 
 ["cartwmic/loop-engine"]

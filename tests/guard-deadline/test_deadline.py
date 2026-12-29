@@ -366,7 +366,7 @@ class MergeLookup(LogCase):
         context = bash_rules.Context(profile="personal", env={"HOME": "/nowhere"}, cwd="/work", read_file=lambda path: None, origin_of=lambda folder: None,
                                      container=False, coordinator_repo=None, visibility=None, requires_land_review=lambda repo: asked.append(repo))
         rule, message, matched = bash_rules.refusal("gh pr merge 7 -R o/r", context)
-        self.assertEqual((rule, asked), ("raw_merge", ["o/r"]))
+        self.assertEqual((rule, asked), ("merge", ["o/r"]))
         self.assertIn("the merge check did not finish: GitHub did not say in 5 seconds", message)
         self.assertIn("If it is refused again, stop and tell your lead", message)
         self.assertEqual(bash_rules.refusal("gh pr view 7 -R o/r", context), None)

@@ -1,4 +1,4 @@
-"""repo-settings-check, run as a person runs it, against a scripted `gh` that answers like GitHub does for a repository whose settings are all as expected.
+"""main-audit.py repo-settings, run as a person runs it, against a scripted `gh` that answers like GitHub does for a repository whose settings are all as expected.
 
 Each test changes the scripted answers (never GitHub) and reads the command's lines, exit code and log line.
 """
@@ -14,8 +14,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
-import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process as `python script` (tests/support/inproc.py)
-SCRIPT = ROOT / "dot_local/bin/executable_repo-settings-check"
+import inproc  # noqa: E402
+SCRIPT = ROOT / "scripts/main-audit.py"
 SHIPPED = ROOT / "dot_local/share/repo-settings-check/expected.toml"
 REPO = "cartwmic/loop-engine"
 
@@ -98,7 +98,6 @@ def scanning(key, value):
     return lambda live: live["repo"]["security_and_analysis"][key].__setitem__("status", value)
 
 
-# One changed value each: the key the command must name, and the edit to the scripted answers that changes only it.
 ONE_DIFFERENCE = {
     "allow_squash_merge": merge("allow_squash_merge", False),
     "allow_merge_commit": merge("allow_merge_commit", True),
@@ -119,7 +118,6 @@ ONE_DIFFERENCE = {
     "forbidden_actions": lambda live: live["workflows"].__setitem__(".github/workflows/stale.yml", "steps:\n  - uses: actions/stale@v9\n"),
 }
 
-# Reads that fail or come back without what GitHub hides from a weaker token: the keys that must say "could not read".
 MERGE = ["allow_squash_merge", "allow_merge_commit", "allow_rebase_merge", "delete_branch_on_merge", "squash_merge_commit_title", "squash_merge_commit_message"]
 SCANNING = ["secret_scanning", "secret_scanning_push_protection", "dependabot_security_updates"]
 UNREADABLE = {
@@ -130,7 +128,7 @@ UNREADABLE = {
 }
 
 
-class RepoSettingsCheck(unittest.TestCase):
+class RepoSettingsSubcommand(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
@@ -148,20 +146,28 @@ class RepoSettingsCheck(unittest.TestCase):
 
     def run_check(self, live, *args, repo=REPO):
         self.live.write_text(json.dumps(live))
-        result = inproc.run(SCRIPT, *(args or ["--expected", str(self.expected)]), repo, env=self.env, timeout=60, isolated=False)
+        cmd = ["repo-settings", *(args or ["--expected", str(self.expected)])]
+        if repo is not None:
+            cmd.append(repo)
+        result = inproc.run(SCRIPT, *cmd, env=self.env, timeout=60, isolated=False)
         return result.returncode, result.stdout.splitlines(), result.stderr
 
     def log(self):
-        return [json.loads(line) for line in (self.state / "repo-settings-check/log.jsonl").read_text().splitlines()]
+        return [json.loads(line) for line in (self.state / "main-audit/repo-settings.jsonl").read_text().splitlines()]
 
     def test_every_value_as_expected_prints_one_ok_line_each_exits_0_and_logs_the_run(self):
         code, lines, err = self.run_check(AS_EXPECTED)
         self.assertEqual((code, len(lines), [l for l in lines if not l.startswith("ok: ")]), (0, len(ONE_DIFFERENCE), []), err)
         (record,) = self.log()
         self.assertEqual({k: record[k] for k in ("action", "repo", "differences", "unreadable", "exit")},
-                         {"action": "repo-settings-check", "repo": REPO, "differences": 0, "unreadable": 0, "exit": 0})
+                         {"action": "repo-settings", "repo": REPO, "differences": 0, "unreadable": 0, "exit": 0})
         self.assertRegex(record["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertIn("duration_ms", record)
+
+    def test_omitting_repo_checks_every_table_in_expected_toml(self):
+        code, lines, err = self.run_check(AS_EXPECTED, repo=None)
+        self.assertEqual((code, len(lines), [l for l in lines if not l.startswith("ok: ")]), (0, len(ONE_DIFFERENCE), []), err)
+        self.assertEqual(self.log()[-1]["repo"], REPO)
 
     def test_one_changed_value_exits_1_and_names_that_value_with_what_was_expected_and_read(self):
         for key, edit in ONE_DIFFERENCE.items():
@@ -196,9 +202,9 @@ class RepoSettingsCheck(unittest.TestCase):
                 self.assertEqual((self.log()[-1]["exit"], why in self.log()[-1]["error"]), (2, True))
 
     def test_help_exits_0_prints_the_help_and_reads_nothing(self):
-        helped = subprocess.run([sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True, env=self.env)
+        helped = subprocess.run([sys.executable, str(SCRIPT), "repo-settings", "--help"], capture_output=True, text=True, env=self.env)
         self.assertEqual((helped.returncode, bool(helped.stdout.strip()), helped.stderr), (0, True, ""))
-        self.assertFalse((self.state / "repo-settings-check/log.jsonl").exists())
+        self.assertFalse((self.state / "main-audit/repo-settings.jsonl").exists())
 
     def test_the_shipped_expected_file_has_a_table_for_loop_engine_with_only_known_keys(self):
         self.expected.write_bytes(SHIPPED.read_bytes())
