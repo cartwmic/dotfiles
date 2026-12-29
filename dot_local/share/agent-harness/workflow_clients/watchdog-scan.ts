@@ -355,8 +355,6 @@ async function* logRows(file: string, required: RegExp): AsyncGenerator<Record<s
 
 // With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
 async function scanJsonl(rows: AsyncIterable<Record<string, unknown>>, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): Promise<{ count: number; details: string[] }> {
-  // A later read error discards this scan. Don't suppress a retry or describe a
-  // lost notice until the whole snapshot (including close) has succeeded.
   const matches: Record<string, unknown>[] = [];
   for await (const row of rows) {
     if (rowTime(row) >= cutoff && isCandidate(row)) matches.push(row);
@@ -373,6 +371,31 @@ async function scanJsonl(rows: AsyncIterable<Record<string, unknown>>, cutoff: n
     details.push(describe(row));
   }
   return { count: details.length, details };
+}
+
+async function scanWorkflowFailures(rows: AsyncIterable<Record<string, unknown>>, cutoff: number, alerted: Alerted, found: Candidates): Promise<void> {
+  // The watchdog's own notice rows are left out: a notice it could not send must not become the next scan's alert, and that alert's notice another one, for ever.
+  const own = (row: Record<string, unknown>) => row.workflow === "watchdog-hourly" && (row.stage === "ask-owner" || row.action === "watchdog-delivery");
+  const r = await scanJsonl(
+    rows,
+    cutoff,
+    (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
+    (row) => {
+      // Count a lost notice only when its workflow failure survives the same two-hour suppression.
+      if (isLostNotice(row)) {
+        found.notifyFailures++;
+        const question = typeof row["ask"] === "string" ? `, question ${row["ask"]}` : "";
+        found.stuck.push(`a notice was not delivered, so nobody knows what it said: ${row.workflow ?? "?"} run ${row.run ?? "?"}${question} (${row.outcome})`);
+      }
+      // The Coordinator's own clear keeps being skipped. This row exists only to say so.
+      if (row.outcome === CLEAR_STALLED) found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
+      if (row.outcome === RECORD_UNREADABLE) found.stuck.push(`new T3 threads are refused tools on ${stewardHostname()}, because the check of what a thread may use cannot read T3's record. The reason is in ~/.local/state/agent-harness/guard.jsonl there, in the lines with record-unreadable`);
+      return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
+    },
+    { alerted, prefix: "failure", repeatKey: failureKey },
+  );
+  found.workflowFailures = r.count;
+  found.details.push(...r.details);
 }
 
 // A trace line's time in ms: T3's spans carry nanosecond timestamps; a plain ISO `utc`/`timestamp` is accepted too.
@@ -1646,28 +1669,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   // 2. Failures the workflows logged themselves.
   try {
     if (fs.existsSync(LOG_PATH)) {
-      // The watchdog's own notice rows are left out: a notice it could not send must not become the next scan's alert, and that alert's notice another one, for ever.
-      const own = (row: Record<string, unknown>) => row.workflow === "watchdog-hourly" && (row.stage === "ask-owner" || row.action === "watchdog-delivery");
-      const r = await scanJsonl(
-        logRows(LOG_PATH, /"outcome"/),
-        cutoff,
-        (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
-        (row) => {
-          // Count a lost notice only when its workflow failure survives the same two-hour suppression.
-          if (isLostNotice(row)) {
-            found.notifyFailures++;
-            const question = typeof row["ask"] === "string" ? `, question ${row["ask"]}` : "";
-            found.stuck.push(`a notice was not delivered, so nobody knows what it said: ${row.workflow ?? "?"} run ${row.run ?? "?"}${question} (${row.outcome})`);
-          }
-          // The Coordinator's own clear keeps being skipped. This row exists only to say so.
-          if (row.outcome === CLEAR_STALLED) found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
-          if (row.outcome === RECORD_UNREADABLE) found.stuck.push(`new T3 threads are refused tools on ${stewardHostname()}, because the check of what a thread may use cannot read T3's record. The reason is in ~/.local/state/agent-harness/guard.jsonl there, in the lines with record-unreadable`);
-          return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
-        },
-        { alerted, prefix: "failure", repeatKey: failureKey },
-      );
-      found.workflowFailures = r.count;
-      found.details.push(...r.details);
+      await scanWorkflowFailures(logRows(LOG_PATH, /"outcome"/), cutoff, alerted, found);
     }
   } catch (err) {
     crash("cannot read workflows.jsonl", err);
@@ -2815,4 +2817,4 @@ function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResult> {
   })();
 }
 
-export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, ORPHAN_SUBAGENTS_SQL, LEADS_SQL, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, wakeOnSlotOpen, tickPaceCheck, processOpenItems };
+export { scanWorkflowFailures, candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, ORPHAN_SUBAGENTS_SQL, LEADS_SQL, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, wakeOnSlotOpen, tickPaceCheck, processOpenItems };

@@ -53,28 +53,30 @@ same(scans().at(-1).traceErrors, 0, 'one notice');
 """ + WATCHDOG_END)
 
     def test_failed_log_stream_keeps_failure_for_retry(self):
-        run_harness("watchdog-read-retry", WATCHDOG_SETUP + r"""
-reset();
-writeJsonl(wfLog, [{workflow:'change',stage:'end',outcome:'turn-failed',utc:iso(1000)}]);
-const open = fs.promises.open;
-try {
-  fs.promises.open = async (file, ...args) => {
-    const handle = await open(file, ...args);
-    if (file === wfLog) handle.createReadStream = async function* () {
-      yield fs.readFileSync(file, 'utf8');
-      throw Error('late read error');
-    };
-    return handle;
-  };
-  const partial = await watchdogMod.scanCandidates(Date.now());
-  same(partial.workflowFailures, 0, 'partial result discarded');
-  if (!partial.details.includes('cannot read workflows.jsonl: late read error')) fail(JSON.stringify(partial));
-} finally {
-  fs.promises.open = open;
-}
-same((await watchdogMod.scanCandidates(Date.now())).workflowFailures, 1, 'retry reports failure');
-same((await watchdogMod.scanCandidates(Date.now())).workflowFailures, 0, 'only once');
-""" + WATCHDOG_END)
+        run_harness("watchdog-read-retry", r"""
+runScenario(async () => {
+  const {scanWorkflowFailures} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+  const alerted = {rows:{}, failures:{}};
+  const utc = new Date().toISOString();
+  async function* notices(interrupted) {
+    yield {workflow:'change',stage:'ask-owner',outcome:'notify-failed',run:'missing',utc};
+    if (interrupted) throw Error('late read error');
+  }
+  const reports = [];
+  for (const interrupted of [true, false, false]) {
+    const found = {workflowFailures:0, notifyFailures:0, stuck:[], details:[]};
+    try {
+      await scanWorkflowFailures(notices(interrupted), 0, alerted, found);
+      if (interrupted) fail('lost read error');
+    } catch (err) {
+      if (!interrupted || err.message !== 'late read error') throw err;
+    }
+    reports.push([found.workflowFailures, found.notifyFailures, found.stuck.length, found.details.length]);
+  }
+  same(reports, [[0,0,0,0], [1,1,1,1], [0,0,0,0]], 'only the first complete scan reports the lost notice');
+  console.log(JSON.stringify({ok:true}));
+});
+""")
 
     def test_inactive_history_does_not_cost_a_full_table_read(self):
         run_harness("watchdog-pages", WATCHDOG_SETUP + r"""
