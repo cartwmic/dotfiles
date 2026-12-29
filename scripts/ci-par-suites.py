@@ -257,6 +257,9 @@ def main():
     done = {}
     admission = Admission(jobs)
     can_watch = hasattr(os, "pidfd_open")
+    nightly = os.environ.get("CI_NIGHTLY_EVENTS")
+    if nightly:
+        from nightly_result import command
     while pending or running:
         admission.read()
         while pending and (admission.may_start(len(running)) if can_watch else len(running) < jobs):
@@ -275,6 +278,8 @@ def main():
                 for fd in pidfds.values():   # the other children's descriptors are not this suite's
                     os.close(fd)
                 run_suite(spec, out_file(i))
+            if nightly:
+                command(pid, specs[i])
             running[pid] = (i, time.monotonic())
             if can_watch:
                 pidfds[pid] = os.pidfd_open(pid)
@@ -297,9 +302,8 @@ def main():
                     os.close(pidfds.pop(pid))
                 i, started = running.pop(pid)
                 rc = os.waitstatus_to_exitcode(status)
-                if rc and specs[i] and (journal := os.environ.get("CI_NIGHTLY_EVENTS")):
-                    with open(journal, "a", encoding="utf8") as stream:
-                        stream.write(json.dumps([pid, specs[i], {"exit": rc}]) + "\n")
+                if nightly:
+                    command(pid, specs[i], rc)
                 with open(out_file(i), encoding="utf-8", errors="replace") as f:
                     out = f.read()
                 os.unlink(out_file(i))

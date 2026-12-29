@@ -753,6 +753,7 @@ remains available for replay with `plane-item nightly AGENT --log FILE --revisio
 | A test fails | Its name and last recorded step. A repeat adds a comment. |
 | The deadline expires | Unfinished tests or setup and cleanup steps, plus earlier failures. |
 | A worker exits abnormally | Its unfinished test and runner exit status, or the job name if no test started. This includes Python tests held until after the pool, both Node runs, Bun, the terminal and the final shell check. |
+| A started command disappears without an exit record | The entry says “not finished” and names the last active test or the command. Each isolated Node file runs in its own process. |
 | The worker yields to ordinary work, maintenance or a fan check | Failures already recorded, including crashed workers. Interrupted tests stay off the board. |
 | Someone stops it by hand | Disabling the timer stops future starts. Cancelling the client alone reports available failures or a generic check failure. Stopping the service itself can prevent reporting. |
 | The connection drops | Unavailability before launch skips the slot. A lost worker after launch reports the names received or a generic check failure. Records still in transit can be lost. |

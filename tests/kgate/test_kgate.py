@@ -7771,7 +7771,59 @@ esac
             rc = K.nightly_command(["sh", "-c", shell], tmp, env, {"stdout": subprocess.DEVNULL}, lines.append)
             self.assertEqual(rc, 1)
             self.assertEqual(parse(lines), {"tests/kgate / test_hold.T.test_case": "running test_case (worker exited 9)",
-                                            "Terminal crashed": "running Node test crashed (worker exited 1)"})
+                                            "Terminal crashed": "running Node test crashed (worker exited 9)"})
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("node"), "Linux overnight runner")
+    def test_a_dead_node_file_is_reported_while_its_sibling_is_live(self):
+        import runpy
+        parse = runpy.run_path(str(ROOT / "dot_local/bin/executable_plane-item"))["nightly_failures"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lost.test.mjs").write_text(
+                'import {test} from "node:test"; import fs from "node:fs";\n'
+                'test("lost", () => { fs.writeFileSync("pid", String(process.pid)); process.exit(9); });')
+            (root / "live.test.mjs").write_text("""
+import {test} from "node:test";
+import fs from "node:fs";
+test("live", () => new Promise(() => {
+    function check() {
+        const pid = fs.existsSync("pid") && Number(fs.readFileSync("pid"));
+        if (pid) {
+            try { process.kill(pid, 0); }
+            catch (e) {
+                if (e.code !== "ESRCH") throw e;
+                fs.writeFileSync("nightly-stop", "");
+                return;
+            }
+        }
+        setImmediate(check);
+    }
+    check();
+    process.stdin.resume();
+}));
+""")
+            lines = []
+            cmd = [sys.executable, str(ROOT / "scripts/ci-par.py"), "--nightly-run", "node-and-bun-tests",
+                   "node", "--import=" + str(ROOT / "scripts/nightly-node.mjs"), "--test", "lost.test.mjs", "live.test.mjs"]
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 35), KGATE_OUT=tmp)
+            rc = K.nightly_command(cmd, tmp, env, {"stdin": subprocess.PIPE, "stdout": subprocess.DEVNULL}, lines.append)
+            self.assertEqual(rc, 1)
+            self.assertEqual(parse(lines), {"Node lost": "running Node test lost (worker exited 9)"})
+
+    def test_a_command_without_an_end_record_cannot_pass_or_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cmd = [sys.executable, "-c", """import os, json
+with open(os.environ["CI_NIGHTLY_EVENTS"], "a") as journal:
+    print(json.dumps([os.getpid(), "lost", {"start": True}]), file=journal)
+"""]
+            for stop in (False, True):
+                lines = []
+                env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 35), KGATE_OUT=tmp)
+                shell = 'touch "$KGATE_OUT/nightly-stop"; exec tail -f /dev/null' if stop else 'exit 0'
+                rc = K.nightly_command(["sh", "-c", '"$@"; ' + shell, "test", *cmd], tmp, env, {}, lines.append)
+                self.assertEqual(rc, 1)
+                self.assertIn('nightly case: ["lost", "not finished: lost"]\n', lines)
 
     def test_a_stalled_tool_install_names_the_tool(self):
         with tempfile.TemporaryDirectory() as tmp:

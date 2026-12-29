@@ -48,6 +48,11 @@ import time
 
 TEST_PROCESSES = 16
 
+nightly = os.environ.get("CI_NIGHTLY_EVENTS")
+if nightly:
+    import runpy
+    command = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nightly_result.py"))["command"]
+
 
 def read(path):
     with open(path) as f:
@@ -319,15 +324,16 @@ def run(cmd, cwd, job=None):
     if os.environ.get("CI_NIGHTLY_EVENTS") and cmd[1:3] == ["-m", "unittest"]:
         cmd = [cmd[0], os.path.join(os.path.dirname(os.path.abspath(__file__)), "nightly_result.py"), *cmd[3:]]
     p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if nightly:
+        command(p.pid, job)
     inode = os.fstat(p.stdout.fileno()).st_ino
     chunks = []
     reader = threading.Thread(target=lambda: chunks.append(p.stdout.read()), daemon=True)
     reader.start()
     p.wait()
     exited = time.monotonic()
-    if p.returncode and job and (journal := os.environ.get("CI_NIGHTLY_EVENTS")):
-        with open(journal, "a", encoding="utf8") as stream:
-            stream.write(json.dumps([p.pid, job, {"exit": p.returncode}]) + "\n")
+    if nightly:
+        command(p.pid, job, p.returncode)
     reader.join(2)
     if reader.is_alive():
         holders = pipe_holders(inode)
@@ -784,6 +790,9 @@ def flagged_suites(args):
 def nightly_run(job, args):
     if job == "tests/kgate":
         commands = [([sys.executable, "-m", "unittest", "-v", tid], job) for tid in args]
+    elif args[0] == "node" and "--test" in args and "--test-isolation=none" not in args:
+        first = args.index("--test") + 1
+        commands = [(args[:first - 1] + ["--test-isolation=none", "--test", path], os.getcwd()) for path in args[first:]]
     else:
         commands = [(args, os.getcwd())]
     with cf.ThreadPoolExecutor() as pool:

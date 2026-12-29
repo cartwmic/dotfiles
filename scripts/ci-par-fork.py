@@ -101,20 +101,24 @@ def main():
     pending = list(enumerate(groups))
     running = {}   # pid -> (index, started)
     done = {}
+    nightly = os.environ.get("CI_NIGHTLY_EVENTS")
+    if nightly:
+        from nightly_result import command
     while pending or running:
         while pending and len(running) < jobs:
             i, (_, group) = pending.pop(0)
             pid = os.fork()
             if pid == 0:
                 run_child(group, os.path.join(outdir, str(i)))
+            if nightly:
+                command(pid, groups[i][0])
             running[pid] = (i, time.monotonic())
         pid, status = os.waitpid(-1, 0)
         if pid in running:
             i, started = running.pop(pid)
             rc = os.waitstatus_to_exitcode(status)
-            if rc and groups[i][0] and (journal := os.environ.get("CI_NIGHTLY_EVENTS")):
-                with open(journal, "a", encoding="utf8") as stream:
-                    stream.write(json.dumps([pid, groups[i][0], {"exit": rc}]) + "\n")
+            if nightly:
+                command(pid, groups[i][0], rc)
             with open(os.path.join(outdir, str(i)), encoding="utf-8", errors="replace") as f:
                 out = f.read()
             os.unlink(os.path.join(outdir, str(i)))

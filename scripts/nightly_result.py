@@ -8,6 +8,12 @@ import traceback
 import unittest
 
 
+def command(pid, job, code=None):
+    if job and (path := os.environ.get("CI_NIGHTLY_EVENTS")):
+        with open(path, "a", encoding="utf8") as stream:
+            stream.write(json.dumps([pid, job, {"start": True} if code is None else {"exit": code}]) + "\n")
+
+
 def recording(base):
     path = os.environ.pop("CI_NIGHTLY_EVENTS", None)
     if not path:

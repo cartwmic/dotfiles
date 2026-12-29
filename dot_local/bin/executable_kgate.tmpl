@@ -1914,6 +1914,8 @@ def nightly_command(argv, cwd, env, as_user, emit):
             os.fchown(journal.fileno(), as_user["user"], as_user["group"])
         env = dict(env, CI_NIGHTLY_EVENTS=journal.name, CI_NIGHTLY_ROOT=os.path.realpath(cwd))
         active, failed, errors = {}, {}, set()
+        commands = {}
+        interrupted = set()
         def report(name, step):
             emit("\n")
             emit("nightly case: " + json.dumps([name, step]) + "\n")
@@ -1930,7 +1932,13 @@ def nightly_command(argv, cwd, env, as_user, emit):
                     pid, name, step = json.loads(line)
                     if not isinstance(pid, int) or not isinstance(name, str):
                         continue
-                    if isinstance(step, dict) and isinstance(step.get("exit"), int):
+                    if isinstance(step, dict) and step.get("start") is True:
+                        commands[pid] = name
+                    elif isinstance(step, dict) and isinstance(step.get("exit"), int):
+                        commands.pop(pid, None)
+                        if not step["exit"]:
+                            errors.discard(pid)
+                            continue
                         emit("\n")
                         emit("nightly job: " + json.dumps(name) + "\n")
                         unfinished = [key for key in active if key[0] == pid]
@@ -1961,14 +1969,27 @@ def nightly_command(argv, cwd, env, as_user, emit):
                 yielded = stop is not None and os.path.exists(stop)
                 if remaining <= 0 or yielded:
                     expired = not yielded
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait()
+                    os.killpg(proc.pid, signal.SIGSTOP)
+                    try:
+                        drain()
+                        interrupted = {pid for pid in commands if proc_identity(pid) is not None}
+                    finally:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait()
                     break
                 try:
                     proc.wait(timeout=min(1, remaining))
                 except subprocess.TimeoutExpired:
                     drain()
         drain()
+        for pid, job in commands.items():
+            if pid in interrupted:
+                continue
+            pending = [key for key in active if key[0] == pid]
+            if not pending:
+                report(job, f"not finished: {job}")
+            for key in pending:
+                report(key[1], f"not finished: {active.pop(key)}")
         if yielded:
             return 1 if failed else 75
         cases = {name: step for (_, name), step in active.items() if name not in failed}
