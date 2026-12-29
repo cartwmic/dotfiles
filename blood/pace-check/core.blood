@@ -144,12 +144,19 @@ pub fn is_plan_stopped(queue: HoldQueue, plan: str) -> Option<StoppedPlan> {
 
 pub fn is_explicit_stop_order(prompt: str) -> bool {
     let lower = strip_t3_wrapper(prompt).trim().lower()
-    let body = if lower.starts_with("urgent:") {
+    let after_urgent = if lower.starts_with("urgent:") {
         lower[7u64..lower.len()].trim()
     } else if lower.starts_with("urgent ") {
         lower[7u64..lower.len()].trim()
     } else {
         lower
+    }
+    let body = if after_urgent.starts_with("immediately ") {
+        after_urgent[12u64..after_urgent.len()].trim()
+    } else if after_urgent.starts_with("now ") {
+        after_urgent[4u64..after_urgent.len()].trim()
+    } else {
+        after_urgent
     }
     if body == "stop" || body.starts_with("stop ") || body.starts_with("stop\n") || body.starts_with("stop.")
         || body.starts_with("stop!") || body.starts_with("stop,") || body.starts_with("stop:") {

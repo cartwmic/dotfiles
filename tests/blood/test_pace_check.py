@@ -866,7 +866,91 @@ class PaceCheckCli(unittest.TestCase):
         if sys.platform.startswith("linux"):
             self.assertNotEqual(ext_nomcp.wait(timeout=5), None)
 
-        # (b) Plain-shell WS stop with active + queued runs in statev2.sqlite.
+        # (b) Plain-shell WS stop with active + waiting + queued runs in statev2.sqlite,
+        #     running the REAL inline `node -e` WebSocket client against a local HTTP+WS server!
+        import base64, hashlib, socket, struct, threading
+        ws_received: list[dict] = []
+
+        def _ws_read_frame(conn: socket.socket) -> bytes | None:
+            hdr = conn.recv(2)
+            if len(hdr) < 2:
+                return None
+            op = hdr[0] & 0x0F
+            if op == 8:
+                return None
+            masked = (hdr[1] & 0x80) != 0
+            length = hdr[1] & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", conn.recv(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", conn.recv(8))[0]
+            mask = conn.recv(4) if masked else b""
+            data = bytearray()
+            while len(data) < length:
+                chunk = conn.recv(length - len(data))
+                if not chunk:
+                    return None
+                data.extend(chunk)
+            if masked:
+                for i in range(length):
+                    data[i] ^= mask[i % 4]
+            return bytes(data)
+
+        def _ws_send_text(conn: socket.socket, text: str) -> None:
+            raw = text.encode("utf-8")
+            if len(raw) < 126:
+                conn.sendall(bytes([0x81, len(raw)]) + raw)
+            else:
+                conn.sendall(bytes([0x81, 126]) + struct.pack("!H", len(raw)) + raw)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        ws_port = srv.getsockname()[1]
+        stop_srv = threading.Event()
+
+        def _serve_ws() -> None:
+            srv.settimeout(0.2)
+            while not stop_srv.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    req = conn.recv(4096).decode("utf-8", "replace")
+                    first = req.splitlines()[0] if req else ""
+                    if first.startswith("POST /api/auth/websocket-ticket"):
+                        if "Bearer dummy-session-token" not in req:
+                            conn.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                        else:
+                            body = b'{"ticket":"tk-1"}'
+                            conn.sendall(
+                                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+                            )
+                    elif first.startswith("GET /ws?"):
+                        key = ""
+                        for line in req.splitlines():
+                            if line.lower().startswith("sec-websocket-key:"):
+                                key = line.split(":", 1)[1].strip()
+                        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                        conn.sendall(
+                            f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode()
+                        )
+                        while True:
+                            frame = _ws_read_frame(conn)
+                            if frame is None:
+                                break
+                            msg = json.loads(frame.decode("utf-8"))
+                            ws_received.append(msg)
+                            _ws_send_text(conn, json.dumps({"_tag": "Exit", "id": msg["id"], "exit": {"_tag": "Success", "value": {}}}))
+
+        srv_thread = threading.Thread(target=_serve_ws, daemon=True)
+        srv_thread.start()
+        self.addCleanup(lambda: (stop_srv.set(), srv.close(), srv_thread.join(timeout=2)))
+
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_runs",
@@ -881,6 +965,17 @@ class PaceCheckCli(unittest.TestCase):
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_runs",
+            run_id="r-ws-waiting",
+            thread_id="t-cx-lo",
+            provider_instance_id="codex",
+            requested_at="2026-12-28T06:00:02Z",
+            completed_at=None,
+            status="waiting",
+            payload_json=json.dumps({"modelSelection": {"model": "gpt-6.3-astra"}}),
+        )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
             run_id="r-ws-queued",
             thread_id="t-cx-hi",
             provider_instance_id="codex",
@@ -889,25 +984,20 @@ class PaceCheckCli(unittest.TestCase):
             status="queued",
             payload_json=json.dumps({"modelSelection": {"model": "gpt-6.3-astra"}}),
         )
-        (self.t3_home / "userdata/server-runtime.json").write_text(json.dumps({"port": 4777}), encoding="utf-8")
-        ws_log = self.dir / "ws-cmds.jsonl"
-        fake_node_py = self.dir / "fake_node.py"
-        fake_node_py.write_text(
-            "import json, sys\n"
-            f"log_path = {json.dumps(str(ws_log))}\n"
-            "data = json.loads(sys.stdin.read())\n"
-            "open(log_path, 'a').write(json.dumps(data) + '\\n')\n"
-            "print(json.dumps({'results': [{'ok': True, 'err': ''} for _ in data['commands']]}))\n",
-            encoding="utf-8",
-        )
-        fake_node = _write_fake_bin(self.dir / "fake-node", f'exec "{sys.executable}" "{fake_node_py}" "$@"')
+        (self.t3_home / "userdata/server-runtime.json").write_text(json.dumps({"port": ws_port}), encoding="utf-8")
+        cli_links_file = self.dir / "cli-links.json"
+        cli_links_file.write_text("[]", encoding="utf-8")
         fake_t3_ws_py = self.dir / "fake_t3_ws.py"
         fake_t3_ws_py.write_text(
             "import json, sys\n"
             f"log_path = {json.dumps(str(self.sends_log))}\n"
+            f"links_path = {json.dumps(str(cli_links_file))}\n"
             "args = sys.argv[1:]\n"
             "if args[:3] == ['auth', 'session', 'issue']:\n"
             "    print('dummy-session-token')\n"
+            "    sys.exit(0)\n"
+            "if args[:3] == ['environment', 'list', '--json']:\n"
+            "    print(open(links_path).read())\n"
             "    sys.exit(0)\n"
             "if len(args) == 4 and args[0] == 'thread' and args[1] == 'send' and args[3] == '-':\n"
             "    open(log_path, 'a').write(json.dumps({'thread': args[2], 'body': sys.stdin.read()}) + '\\n')\n"
@@ -921,18 +1011,23 @@ class PaceCheckCli(unittest.TestCase):
             extra_env={
                 "T3_ACP_MCP_NODE": "",
                 "PACE_CHECK_T3_BIN": str(fake_t3_ws),
-                "PACE_CHECK_NODE_BIN": str(fake_node),
             },
         )
         self.assertEqual(stop_plain_ok.returncode, 0, stop_plain_ok.stderr)
-        self.assertIn("threads=1 queues=1", stop_plain_ok.stdout)
-        ws_calls = [json.loads(l) for l in ws_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(ws_calls[0]["port"], 4777)
-        self.assertEqual([c["type"] for c in ws_calls[0]["commands"]], ["queued-run.cancel", "run.interrupt"])
-        self.assertEqual(ws_calls[0]["commands"][0]["runId"], "r-ws-queued")
-        self.assertEqual(ws_calls[0]["commands"][1]["runId"], "r-ws-active")
-        self.assertTrue(ws_calls[0]["commands"][1]["holdQueue"])
+        self.assertIn("threads=2 queues=1", stop_plain_ok.stdout)
+        ws_payloads = [m["payload"] for m in ws_received]
+        self.assertEqual([c["type"] for c in ws_payloads], ["queued-run.cancel", "run.interrupt", "run.interrupt"])
+        self.assertEqual(ws_payloads[0]["runId"], "r-ws-queued")
+        self.assertEqual({ws_payloads[1]["runId"], ws_payloads[2]["runId"]}, {"r-ws-active", "r-ws-waiting"})
+        self.assertTrue(ws_payloads[1]["holdQueue"] and ws_payloads[2]["holdQueue"])
+        # Plain-shell stop with a reachable non-excluded linked host must fail closed (exit 1).
+        cli_links_file.write_text(json.dumps([{"environmentId": "env-rem", "label": "remote-box", "status": "reachable"}]), encoding="utf-8")
+        stop_plain_linked = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": "", "PACE_CHECK_T3_BIN": str(fake_t3_ws)})
+        self.assertEqual(stop_plain_linked.returncode, 1)
+        self.assertIn("linked-host:remote-box", stop_plain_linked.stderr)
+        cli_links_file.write_text("[]", encoding="utf-8")
         t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "r-ws-active", completed_at="2026-12-28T06:00:10Z", status="cancelled")
+        t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "r-ws-waiting", completed_at="2026-12-28T06:00:10Z", status="cancelled")
         t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "r-ws-queued", completed_at="2026-12-28T06:00:10Z", status="cancelled")
 
         # 3) Stateful fake T3_ACP_MCP_NODE covering:
@@ -1131,15 +1226,16 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual([s["thread"] for s in sends_after_off], ["t-ag-hi"])
         self.assertEqual(self.run_cli("on").returncode, 0)
 
-        # 7) `release-next codex` cancels stale queued stop orders on t-cx-new BEFORE sending the release,
-        #    clears stopped_plans, and releases ONLY t-cx-new (promoted rank 1), leaving t-cx-hi/t-cx-lo queued.
+        # 7) `release-next codex` cancels ONLY older queued stop orders (requested_at <= stopped_at) on t-cx-new
+        #    while preserving any newer stop order (requested_at > stopped_at), clears stopped_plans,
+        #    and releases ONLY t-cx-new (promoted rank 1), leaving t-cx-hi/t-cx-lo queued.
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_messages",
             message_id="m-stale-stop",
             thread_id="t-cx-new",
             role="user",
-            created_at="2026-12-28T06:04:00Z",
+            created_at="2026-12-28T05:59:00Z",
             payload_json=json.dumps({"text": "Stop codex now"}),
         )
         t3_store.add(
@@ -1148,24 +1244,43 @@ class PaceCheckCli(unittest.TestCase):
             run_id="r-stale-stop",
             thread_id="t-cx-new",
             provider_instance_id="codex",
-            requested_at="2026-12-28T06:04:01Z",
+            requested_at="2026-12-28T05:59:01Z",
             completed_at=None,
             status="queued",
             payload_json=json.dumps({"userMessageId": "m-stale-stop"}),
         )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_messages",
+            message_id="m-fresh-stop",
+            thread_id="t-cx-new",
+            role="user",
+            created_at="2026-12-28T06:05:59Z",
+            payload_json=json.dumps({"text": "Stop codex now"}),
+        )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="r-fresh-stop",
+            thread_id="t-cx-new",
+            provider_instance_id="codex",
+            requested_at="2026-12-28T06:05:59Z",
+            completed_at=None,
+            status="queued",
+            payload_json=json.dumps({"userMessageId": "m-fresh-stop"}),
+        )
+        ws_before_rel = len(ws_received)
         rel_next = self.run_cli(
             "release-next", "codex", now="2026-12-28T06:06:00Z",
             extra_env={
                 "T3_ACP_MCP_NODE": "",
                 "PACE_CHECK_T3_BIN": str(fake_t3_ws),
-                "PACE_CHECK_NODE_BIN": str(fake_node),
             },
         )
         self.assertEqual(rel_next.returncode, 0, rel_next.stderr)
         self.assertIn("t-cx-new", rel_next.stdout)
-        ws_calls_after = [json.loads(l) for l in ws_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(ws_calls_after[-1]["commands"][0]["type"], "queued-run.cancel")
-        self.assertEqual(ws_calls_after[-1]["commands"][0]["runId"], "r-stale-stop")
+        rel_cancels = [m["payload"]["runId"] for m in ws_received[ws_before_rel:] if m["payload"]["type"] == "queued-run.cancel"]
+        self.assertEqual(rel_cancels, ["r-stale-stop"])
         q_final = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
         self.assertEqual(q_final["stopped_plans"], [])
         sends_final = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]

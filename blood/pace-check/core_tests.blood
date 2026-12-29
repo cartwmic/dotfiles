@@ -375,6 +375,7 @@ test "coordinator and stop orders always pass a hold" {
     assert is_explicit_stop_order("stop codex")
     assert is_explicit_stop_order("Stop!")
     assert is_explicit_stop_order("URGENT: stop codex now")
+    assert is_explicit_stop_order("URGENT: immediately stop codex")
     assert is_explicit_stop_order("Please stop now")
     assert is_explicit_stop_order("[T3 Code: the agent in T3 thread \"coord-1\" sent this message, not the user.]\n\nPlease stop codex immediately")
     assert !is_explicit_stop_order("URGENT: start a new build")
