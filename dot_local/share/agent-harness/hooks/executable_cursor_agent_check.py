@@ -29,14 +29,16 @@ Kill switches and modes live in agent-check (agent_check/CONTRACT.md); this file
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-RULES = ("unverified-assertion", "quantitative-show-work", "intent-preservation", "empty-promise")
+RULES = ("unverified-assertion", "intent-preservation")
 REFUSAL_RE = re.compile(r"^agent-check \[(?:%s) / playbook:" % "|".join(re.escape(r) for r in RULES), re.MULTILINE)
 DEFAULT_DEADLINE_S = 20.0
 KILL_SLACK_S = 3.0
@@ -170,6 +172,39 @@ def run_check(conversation, generation, text, active):
     return {}
 
 
+def cursor_reply(session):
+    """Read the final completed assistant message for an active Cursor run in T3's store, if available."""
+    if not session:
+        return ""
+    env_db = os.environ.get("AGENT_CHECK_T3_DB")
+    t3_home = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
+    t3_db = Path(env_db) if env_db else t3_home / "userdata/statev2.sqlite"
+    if not t3_db.is_file():
+        return ""
+    try:
+        with closing(sqlite3.connect(t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as conn:
+            run = conn.execute(
+                "SELECT r.run_id, p.driver FROM orchestration_v2_projection_runs r "
+                "JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id) "
+                "WHERE r.status = 'running' "
+                "AND (r.thread_id = ? OR json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?)",
+                (session, session),
+            ).fetchone()
+            if not run or run[1] != "cursor":
+                return ""
+            row = conn.execute(
+                "SELECT type, status, json_extract(payload_json, '$.text') "
+                "FROM orchestration_v2_projection_turn_items WHERE run_id = ? "
+                "ORDER BY ordinal DESC LIMIT 1",
+                (run[0],),
+            ).fetchone()
+            if row and row[:2] == ("assistant_message", "completed") and isinstance(row[2], str):
+                return row[2]
+    except sqlite3.Error:
+        pass
+    return ""
+
+
 def stop(data):
     conversation, generation = data.get("conversation_id"), data.get("generation_id") or NO_GENERATION
     if not conversation:
@@ -187,12 +222,7 @@ def stop(data):
         if others:
             miss("stop", conversation, "generation-mismatch", other_files=len(others))
         else:
-            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-            try:
-                from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter
-            finally:
-                sys.path.pop(0)
-            text = LiveTurnEvidenceAdapter(session=conversation).cursor_reply()
+            text = cursor_reply(conversation)
             if text.strip():
                 return run_check(conversation, generation, text, active)
             miss("stop", conversation, "no-reply-file")

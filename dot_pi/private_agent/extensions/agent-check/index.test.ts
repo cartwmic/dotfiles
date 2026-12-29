@@ -1,8 +1,6 @@
 // Run: node --experimental-strip-types --disable-warning=ExperimentalWarning --test dot_pi/private_agent/extensions/agent-check/index.test.ts
 // Most tests drive the handlers with a fake `run`. Two run the real CLI (dot_local/bin/executable_agent-check) against a stub of the OpenRouter endpoint:
 // that is the proof that the kill switch and a refusal work through the path the extension really takes.
-import { EventEmitter } from "node:events";
-import { AUTO_COMPACT_WILL_RESUME_EVENT } from "../auto-compact/events.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -47,10 +45,8 @@ const fake = (answers: { status: number | null; stderr?: string }[]): { run: Run
 const rig = (env: NodeJS.ProcessEnv, run: Run) => {
 	const handlers = new Map<string, (event: never, ctx: never) => Promise<unknown>>();
 	const sent: { text: string; options: unknown }[] = [];
-	const events = new EventEmitter();
 	register(
 		{
-			events: events as never,
 			on: ((name: string, handler: (event: never, ctx: never) => Promise<unknown>) => void handlers.set(name, handler)) as never,
 			sendUserMessage: ((text: string, options: unknown) => void sent.push({ text, options })) as never,
 		},
@@ -60,8 +56,7 @@ const rig = (env: NodeJS.ProcessEnv, run: Run) => {
 	const ctx = (hasUI: boolean) => ({ hasUI, sessionManager: { getSessionId: () => "sess-1" }, ui: { notify: (message: string, level?: string) => void notices.push({ message, level }) } });
 	const end = (messages: unknown[], hasUI = false) => (handlers.get("agent_end") as (e: unknown, c: unknown) => Promise<unknown>)({ messages }, ctx(hasUI));
 	const input = (event: { streamingBehavior?: "steer" | "followUp"; source?: string; text?: string }) => (handlers.get("input") as (e: unknown) => Promise<unknown>)(event);
-	const result = (event: unknown) => (handlers.get("tool_result") as (e: unknown) => void)(event);
-	return { end, input, sent, notices, result, events };
+	return { end, input, sent, notices };
 };
 
 const adapterLines = (env: NodeJS.ProcessEnv): Record<string, unknown>[] => {
@@ -122,15 +117,6 @@ test("a refusal goes back once per user turn, then the next end is checked as a 
 	await r.input({ source: "interactive", text: "next question" });
 	await r.end([reply("new answer")]);
 	assert.equal(f.calls[3].input.stop_hook_active, false);
-	assert.equal(r.sent.length, 2);
-});
-
-test("a dodged promise gets one correction and cannot loop", async (t) => {
-	const refusal = "agent-check [empty-promise / playbook:9a4c2e17]: follow through";
-	const r = rig({ AGENT_OPS_STATE_DIR: scratch(t) }, fake([{ status: 2, stderr: refusal }]).run);
-	await r.end([reply("From now on I will batch notifications.")]);
-	await r.end([reply("It is only an intention.")]);
-	await r.end([reply("Nothing else.")]);
 	assert.equal(r.sent.length, 2);
 });
 
@@ -204,7 +190,7 @@ test("real CLI: a flagged reply in `always` mode is sent back once; the continua
 	const dir = scratch(t);
 	const env = cliEnv(dir, await stubModel(t, 0.96));
 	mkdirSync(join(dir, "state"));
-	writeFileSync(join(dir, "state", "modes.json"), JSON.stringify({ "unverified-assertion": "always", "quantitative-show-work": "off" }));
+	writeFileSync(join(dir, "state", "modes.json"), JSON.stringify({ "unverified-assertion": "always" }));
 	const r = rig(env, undefined as never);
 	// register() got `run: undefined`, so the real runner is used
 	await r.end([reply("Postgres drops slots on disconnect, no cleanup needed.")]);
@@ -213,7 +199,7 @@ test("real CLI: a flagged reply in `always` mode is sent back once; the continua
 	await r.input({ source: "extension", text: r.sent[0].text });
 	await r.end([reply("Postgres drops slots on disconnect, no cleanup needed.")]);
 	assert.equal(r.sent.length, 1);
-	assert.deepEqual(modeRows(dir).map((row) => row.outcome), ["refused", "skipped-off", "pass", "pass-retry"]);
+	assert.deepEqual(modeRows(dir).map((row) => row.outcome), ["refused", "pass-retry"]);
 });
 
 test("real CLI: `agent-check mode all off` makes every end stand, with a skipped-off row per rule", async (t) => {
@@ -224,105 +210,6 @@ test("real CLI: `agent-check mode all off` makes every end stand, with a skipped
 	const r = rig(env, undefined as never);
 	await r.end([reply("A confident claim about a tool with no source.")]);
 	assert.equal(r.sent.length, 0);
-	assert.deepEqual(modeRows(dir).filter((row) => row.action === "stop").map((row) => [row.rule, row.outcome]), [["unverified-assertion", "skipped-off"], ["quantitative-show-work", "skipped-off"], ["empty-promise", "skipped-off"]]);
+	assert.deepEqual(modeRows(dir).filter((row) => row.action === "stop").map((row) => [row.rule, row.outcome]), [["unverified-assertion", "skipped-off"]]);
 	assert.deepEqual(adapterLines(env), []);
-});
-
-test("only successful nested writes from this run reach the checker", async () => {
-	const f = fake([{ status: 0 }]);
-	const r = rig({}, f.run);
-	const write = { toolName: "write", parentToolCallId: "outer", input: { path: "notify.py", content: "batch(messages)" }, isError: false };
-	r.result({ ...write, isError: true });
-	r.result(write);
-	await r.end([reply("done")]);
-	assert.deepEqual(f.calls[0].input.completed_tools, [{ name: "write", input: write.input }]);
-	r.result(write);
-	await r.end([reply("cancelled", "aborted")]);
-	await r.end([reply("another")]);
-	assert.deepEqual(f.calls[1].input.completed_tools, []);
-});
-
-test("a retryable model error keeps the completed edits until the reply or a new user turn", async () => {
-	const f = fake([{ status: 0 }]);
-	const r = rig({}, f.run);
-	const edit = { toolName: "edit", input: { path: "notify.py", newText: "batch(messages)" }, isError: false };
-	r.result(edit);
-	await r.end([reply("", "error")]);
-	await r.end([reply("done")]);
-	assert.deepEqual(f.calls[0].input.completed_tools, [{ name: "edit", input: edit.input }]);
-	r.result(edit);
-	await r.end([reply("", "error")]);
-	await r.input({ source: "interactive", text: "a new request" });
-	await r.end([reply("done")]);
-	assert.deepEqual(f.calls[1].input.completed_tools, []);
-});
-
-test("standalone Pi relays the real promise refusal and accepts a new edit on retry", async (t) => {
-	const dir = scratch(t);
-	const env = cliEnv(dir, await stubModel(t, 0, 0.96));
-	delete env.T3CODE_THREAD_ID;
-	delete env.CODEX_THREAD_ID;
-	env.AGENT_CHECK_T3_DB = join(dir, "absent");
-	mkdirSync(join(dir, ".git"));
-	const r = rig(env, undefined as never);
-	await r.end([reply("From now on we batch messages.")]);
-	assert.equal(r.sent.length, 1);
-	assert.match(r.sent[0].text, /same turn at the highest layer/);
-	await r.input({ source: "extension", text: r.sent[0].text });
-	r.result({ toolName: "write", isError: false, input: { path: join(dir, "notify.py"), content: "batch(messages)" } });
-	r.result({ toolName: "bash", isError: false, input: { command: "plane-item add EXAMPLE --title 'Batch messages before sending'" }, content: [] });
-	await r.end([reply("From now on we batch messages.")]);
-	assert.equal(r.sent.length, 1);
-	await r.input({ source: "interactive", text: "next request" });
-	r.events.emit(AUTO_COMPACT_WILL_RESUME_EVENT);
-	await r.end([reply("", "aborted")]);
-	await r.input({ source: "interactive", text: "a note queued during compaction" });
-	await r.end([reply("From now on we batch messages.")]);
-	assert.equal(r.sent.length, 1);
-	await r.input({ source: "interactive", text: "another request" });
-	await r.end([reply("From now on we batch messages.")]);
-	assert.equal(r.sent.length, 2);
-	assert.deepEqual(modeRows(dir).filter(row => row.rule === "empty-promise").map(row => row.outcome),
-		["refused", "followed-through", "counted", "refused"]);
-});
-
-for (const interruption of ["steer", "followUp", "compact"] as const) {
-	test(`a completed edit survives ${interruption} within the same turn`, async () => {
-		const f = fake([{ status: 0 }]);
-		const r = rig({}, f.run);
-		const input = { path: "notify.py", newText: "batch(messages)" };
-		r.result({ toolName: "edit", input, isError: false });
-		if (interruption === "compact") {
-			r.events.emit(AUTO_COMPACT_WILL_RESUME_EVENT);
-			await r.end([reply("", "aborted")]);
-			await r.input({ source: "extension", text: "resume" });
-		} else {
-			await r.input({ source: "interactive", text: "also check this", streamingBehavior: interruption });
-		}
-		await r.end([reply("done")]);
-		assert.deepEqual(f.calls[0].input.completed_tools, [{ name: "edit", input }]);
-	});
-}
-
-test("notes queued during compaction keep the edit and pending retry through a dropped continuation", async () => {
-	const f = fake([{ status: 2, stderr: "agent-check [empty-promise / test]" }, { status: 0 }, { status: 0 }]);
-	const r = rig({}, f.run);
-	await r.end([reply("From now on we batch messages.")]);
-	await r.input({ source: "extension", text: r.sent[0].text });
-	const input = { path: "notify.py", newText: "batch(messages)" };
-	r.result({ toolName: "edit", input, isError: false });
-	r.events.emit(AUTO_COMPACT_WILL_RESUME_EVENT);
-	await r.end([reply("", "aborted")]);
-	await r.input({ source: "interactive", text: "first note" });
-	await r.input({ source: "interactive", text: "second note" });
-	await r.input({ source: "extension", text: "resume" });
-	await r.end([reply("done")]);
-	assert.deepEqual(f.calls[1].input.completed_tools, [{ name: "edit", input }]);
-	assert.equal(f.calls[1].input.stop_hook_active, true);
-	assert.equal(f.calls[1].env.AGENT_CHECK_PI_INTERRUPTED, "1");
-	await r.input({ source: "interactive", text: "next job" });
-	await r.end([reply("another reply")]);
-	assert.deepEqual(f.calls[2].input.completed_tools, []);
-	assert.equal(f.calls[2].input.stop_hook_active, false);
-	assert.equal(f.calls[2].env.AGENT_CHECK_PI_INTERRUPTED, undefined);
 });

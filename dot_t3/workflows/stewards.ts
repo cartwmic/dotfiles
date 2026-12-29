@@ -775,7 +775,7 @@ const STEWARDS: StewardSpec[] = [
     },
     task:
       "Audit, every hour, of what the owner asked and was promised, with the auditing-obligations skill (its scripts are in ~/.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/; read its SKILL.md, step list and `Standing audits` section first). " +
-      "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages, the answers to them, and the Coordinator's own replies (read-only), one file per thread, with ADAPT-ARGS.txt, THREADS.tsv and NOT-READ.txt, into OUT. Read no other thread and no session record as a source. " +
+      "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages, the answers to them, the Coordinator's own replies, and active/recent `Seat: Lead` threads' own replies (read-only), one file per thread, with ADAPT-ARGS.txt, THREADS.tsv and NOT-READ.txt, into OUT. Read no other thread and no session record as a source. " +
       "1. Save, as JSON per references/inputs.md into OUT/extra/, the owner's shartifacts comments that changed in the window (the `comments` key alone, not the page). Pull requests and Plane items are no source. Name anything you could not fetch in OUT/NOT-READ.txt. " +
       "2. Run `python3 -I <skill>/scripts/standing.py carry --out OUT`. " +
       "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/. Keep wish-finding small and replaceable (shared message tags will replace it later): extract owner asks and agent promises from OUT/sources/ with one read-only small-model helper per file (or do it yourself when there is one short file), giving every helper `What is a request` in `Standing audits`, word for word. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing). Join, drop or reword no row yourself, by hand or with a script. When there is nothing to extract, merge carry.tsv alone; when both are empty, continue to step 4 with `--allow-empty` so changed standing rules are still checked. " +
@@ -862,6 +862,32 @@ function newsOf(r: PrecheckResult, finding: string, notRead: string[], before: T
   };
 }
 
+// Run `agent-check utility-sample` on Mondays or when the last recorded sample is older than 7 days (or missing).
+export function shouldRunUtilitySample(now: Date, utilityLogPath: string): boolean {
+  if (now.getDay() === 1) return true;
+  if (!fs.existsSync(utilityLogPath)) return true;
+  let latest = -Infinity;
+  for (const line of readLines(utilityLogPath)) {
+    try {
+      const row = JSON.parse(line);
+      const t = Date.parse(String(row?.ts ?? ""));
+      if (Number.isFinite(t) && t > latest) latest = t;
+    } catch {
+      // ignore malformed line
+    }
+  }
+  return !Number.isFinite(latest) || now.getTime() - latest > 7 * DAY_MS;
+}
+
+async function maybeRunUtilitySample(now: Date): Promise<string> {
+  const bin = process.env.STEWARD_AGENT_CHECK_BIN || path.join(os.homedir(), ".local/bin/agent-check");
+  if (!fs.existsSync(bin)) return "";
+  const utilityLog = path.join(path.dirname(LOG_PATH), "agent-check-utility.jsonl");
+  if (!shouldRunUtilitySample(now, utilityLog)) return "";
+  const r = await runCommandResult(bin, ["utility-sample"], { timeout: 10 * 60_000, env: { ...process.env, PATH: checkPath() } });
+  return r.code === 0 ? "" : `Weekly stop-hook utility sample failed: ${lastLineOf(r.stderr) || `agent-check exited ${r.code}`}`;
+}
+
 // `computers`: which computers were read, for a report that says it at its top. `readings`: their numbers, for its tables.
 async function runPrecheck(spec: StewardSpec, computers: string, readings: Reading[], tryOut?: TryOut): Promise<PrecheckResult> {
   const pre = spec.precheck!;
@@ -873,7 +899,9 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
     if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
     const off = casesAreOff(); // `agent-cases off`: no case runs and no failure is handed out; the page still comes
-    const untried = off || tryOut ? "" : await startAgentCases();
+    const utilityErr = tryOut ? "" : await maybeRunUtilitySample(now);
+    const casesErr = off || tryOut ? "" : await startAgentCases();
+    const untried = [utilityErr, casesErr].filter(Boolean).join("\n");
     const own = path.join(tryOutDir(), "mistakes-report");
     if (tryOut && fs.existsSync(skillStateDir("mistakes-report"))) fs.cpSync(skillStateDir("mistakes-report"), own, { recursive: true }); // it compares with the saved weeks
     const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts }))), ...(tryOut ? ["--no-publish", "--state-dir", own] : [])], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });

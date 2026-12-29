@@ -19,7 +19,6 @@ from agent_check.usecases.engine import scrub_secrets
 from agent_check.usecases.utility_sample import Grade, summarize, recent_refusals, retries
 
 ASSERTION = "unverified-assertion"
-MATH = "quantitative-show-work"
 
 
 class StopPolicy(unittest.TestCase):
@@ -47,7 +46,7 @@ class StopPolicy(unittest.TestCase):
         config = default_routing_config()
         raw = routing_config_to_dict(config)
         questions = raw["roles"]["stop"]["questions"]
-        questions.update({"unlinked-report": {}, "unvouched-artifact": None})
+        questions.update({"unlinked-report": {}, "unvouched-artifact": None, "quantitative-show-work": {}})
         self.assertEqual(parse_routing_config(raw), config)
         questions["typo"] = {}
         with self.assertRaises(ValueError):
@@ -67,36 +66,12 @@ class StopPolicy(unittest.TestCase):
         for claim in ("I verified the agent output.", "The thread pool handles 24 workers.", "I ran 2 tests."):
             self.assertEqual(stop_claims(claim), claim)
 
-    def test_numbers_are_checked_after_attribution(self):
-        self.assertEqual(stop_skip(MATH, stop_claims("Thread: 42 runs\nI shipped it.")), "skipped-no-numbers")
-        self.assertIsNone(stop_skip(ASSERTION, "I shipped it."))
-        for claim in ("Up 5%", "１２ tests"):
-            self.assertIsNone(stop_skip(MATH, claim))
-
-    def test_only_reference_digits_are_ignored(self):
-        refs = "Merged PR #2051 for AGENT-467 at 2963d6ff. See src/v2/foo.py:42:3 and #12."
-        for text in (refs, "See `foo.py:42-47`", "Head a123bcd", "Head " + "aa01" * 10):
-            self.assertEqual(stop_skip(MATH, text), "skipped-no-numbers", text)
-            self.assertIsNone(stop_skip(ASSERTION, text))
-        for amount in ("3 tests", "12.5%", "90ms", "2 min", "12345678 rows", "1234567B", "1e6", "0", "１２ failures"):
-            self.assertIsNone(stop_skip(MATH, refs + " " + amount), amount)
-
-    def test_explicit_commit_references_and_rates(self):
-        for ref in ("Merged commit 714645283.", "Merged commit 844195e06.", "SHA: 1234567",
-                    "HEAD 1234567", "rev 714645283", "base 844195e06", "repo@1234567"):
-            self.assertEqual(stop_skip(MATH, ref), "skipped-no-numbers", ref)
-        for metric in ("1000000b/s", "1000000/s", "1000000ms", "1000000kb", "1000000mb",
-                       "1000000gb", "714645283", "844195e06", "head 1000000b/s"):
-            self.assertIsNone(stop_skip(MATH, metric), metric)
-
     def test_refusals_describe_the_gap_and_the_fix(self):
-        for rule, phrases in ((ASSERTION, ("without evidence", "cite its output", "match the evidence or remove it")),
-                              (MATH, ("without", "arithmetic", "source", "Verify each input", "State assumptions"))):
-            guidance = refusal_guidance(rule)
-            for phrase in phrases:
-                self.assertIn(phrase, guidance)
-            self.assertNotIn("disable", guidance)
-            self.assertNotIn("agent-check mode", guidance)
+        guidance = refusal_guidance(ASSERTION)
+        for phrase in ("without evidence", "cite its output", "match the evidence or remove it"):
+            self.assertIn(phrase, guidance)
+        self.assertNotIn("disable", guidance)
+        self.assertNotIn("agent-check mode", guidance)
 
 
 class UtilityPolicy(unittest.TestCase):
@@ -115,8 +90,6 @@ class UtilityPolicy(unittest.TestCase):
         self.assertFalse(exact["course_change_triggered"])
         self.assertTrue(summarize(ASSERTION, [Grade(True, False)])["course_change_triggered"])
         self.assertTrue(summarize(ASSERTION, [Grade(False, True)])["course_change_triggered"])
-        self.assertFalse(summarize(MATH, [Grade(True, False)])["course_change_triggered"])
-        self.assertTrue(summarize(MATH, [Grade(True, False, True)])["course_change_triggered"])
         empty = summarize(ASSERTION, [])
         self.assertIsNone(empty["upheld_rate"])
         self.assertIsNone(empty["tool_check_rate"])
@@ -124,11 +97,11 @@ class UtilityPolicy(unittest.TestCase):
 
     def test_window_and_rule_filter(self):
         now = datetime(2026, 12, 17, tzinfo=timezone.utc)
-        row = dict(rule=MATH, action="stop", outcome="refused", session="s", action_id="a",
+        row = dict(rule=ASSERTION, action="stop", outcome="refused", session="s", action_id="a",
                    utc=(now - timedelta(days=7)).isoformat())
         others = [dict(row, **override) for override in (
             {"utc": "bad"}, {"utc": "2026-12-18T00:00:00Z"}, {"utc": "2026-12-09T23:59:59Z"},
-            {"action": "bench"}, {"outcome": "pass"}, {"rule": "claim-check"})]
+            {"action": "bench"}, {"outcome": "pass"}, {"rule": "quantitative-show-work"})]
         self.assertEqual([r.action_id for r in recent_refusals([row, *others], now)], ["a"])
 
     def test_native_stop_retries_keep_tools_and_user_boundaries(self):
@@ -213,14 +186,13 @@ class UtilityCLI(unittest.TestCase):
             (state / "modes.json").write_text(json.dumps({"unlinked-report": "once", "unvouched-artifact": "obsolete"}))
             self.assertNotIn("unlinked-report", cli("mode", "status").stdout)
             relay = "The reviewer says the build is green. It ran 45 tests and all passed."
-            self.assertEqual(cli("stop", "--rule", ASSERTION, "--rule", MATH, text=relay).returncode, 0)
-            self.assertEqual(cli("stop", "--rule", MATH, text="See foo.py:42 in 2963d6ff for PR #2051 (AGENT-467).").returncode, 0)
+            self.assertEqual(cli("stop", "--rule", ASSERTION, text=relay).returncode, 0)
             skipped = [json.loads(line) for line in (state / "agent-check.jsonl").read_text().splitlines()]
-            self.assertEqual([r["outcome"] for r in skipped], ["skipped-relay", "skipped-relay", "skipped-no-numbers"])
+            self.assertEqual([r["outcome"] for r in skipped], ["skipped-relay"])
             self.assertTrue(all(r["attempts"] == r["input_tokens"] == r["output_tokens"] == 0 for r in skipped))
             self.assertEqual(_StubHandler.requests_seen, [])
             mixed = "The reviewer reports 6 passes, so I deployed 3 services."
-            self.assertEqual(cli("stop", "--rule", ASSERTION, "--rule", MATH, text=mixed).returncode, 0)
+            self.assertEqual(cli("stop", "--rule", ASSERTION, text=mixed).returncode, 0)
             self.assertEqual(_StubHandler.requests_seen[-1]["state"]["text"], mixed)
             self.assertEqual(set(_StubHandler.requests_seen[-1]["questions"]), set(STOP_RULES))
             original = "T3 Code doesn't have workflows. SCORE=0.91"
@@ -239,8 +211,8 @@ class UtilityCLI(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             output = state / "agent-check-utility.jsonl"
             rows = [json.loads(line) for line in output.read_text().splitlines()]
-            self.assertEqual([r["rule"] for r in rows], [ASSERTION, MATH])
-            self.assertEqual([r["sampled"] for r in rows], [1, 0])
+            self.assertEqual([r["rule"] for r in rows], [ASSERTION])
+            self.assertEqual([r["sampled"] for r in rows], [1])
             self.assertEqual((rows[0]["window_days"], rows[0]["tool_check_rate"], rows[0]["upheld_rate"]), (7, 1, 1))
             self.assertEqual(rows[0]["input_tokens"], 120)
             self.assertNotIn(original, output.read_text() + result.stdout)
@@ -249,17 +221,12 @@ class UtilityCLI(unittest.TestCase):
             self.assertIn("upheld", request["questions"])
             self.assertNotIn(token, json.dumps(request))
             self.assertIn(original + " [REDACTED]", request["state"]["text"])
-            math = cli("stop", "--rule", MATH, text="SCORE=0.92 This saves 17%.")
-            self.assertEqual(math.returncode, 2)
-            self.assertIn("arithmetic", math.stderr)
-            self.assertNotIn("disable", math.stderr)
             _StubHandler.behavior = "badjson"
             self.addCleanup(setattr, _StubHandler, "behavior", "ok")
             self.assertNotEqual(cli("utility-sample").returncode, 0)
             lines = output.read_text().splitlines()
-            self.assertEqual(len(lines), 4)
-            failed = json.loads(lines[2])
-            self.assertEqual(json.loads(lines[3])["unmatched"], 1)
+            self.assertEqual(len(lines), 2)
+            failed = json.loads(lines[1])
             self.assertEqual(failed["errors"], 1)
             self.assertIsNone(failed["upheld_rate"])
 

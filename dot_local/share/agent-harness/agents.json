@@ -347,11 +347,6 @@
       "reason": "One-off T3 reminder for Michael on omarchy; a reminder, not a durable agent."
     },
     {
-      "kind": "approval-row",
-      "id": "t3-task-59e2f323-b96c-41ac-b6c7-75932fdf2080",
-      "reason": "Weekly Stop-hook utility check on omarchy (agent-check utility-sample); runs a model call without a durable thread or pod of its own."
-    },
-    {
       "kind": "lead-type",
       "id": "board",
       "reason": "Ran under the coordinator repository's program, retired 2026-12-23."

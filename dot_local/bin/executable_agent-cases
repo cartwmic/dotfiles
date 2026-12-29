@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Try an agent's instructions on real situations it once got wrong. docs/agent-cases.md explains it.
-const { readFileSync } = require("node:fs");
+const { existsSync, readFileSync } = require("node:fs");
+const { spawnSync } = require("node:child_process");
 const path = require("node:path");
 const { parseArgs } = require("node:util");
 const { randomUUID } = require("node:crypto");
@@ -19,6 +20,8 @@ agent-cases compare SET-UP SET-UP
     two imported building set-ups (agent:version:model:effort) on the jobs both were given; with missing or unknown names, prints the building set-ups that have results and stops
 agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME
     puts finished building jobs into the same log, each set-up as building-SET-UP
+agent-cases bench --rule RULE --gold FILE [--model M] [--promote] [--timeout S] [--kind delivered|plan] [--deadline S]
+    evaluates a System One rule against a >=40y/40n gold set (>=90% precision and >=90% recall)
 agent-cases off | on
     nothing starts a case any more, by hand or each morning | they start again; logs, lists and results stay
 --checkout PATH   take the commits from this checkout, when they are not on GitHub
@@ -33,6 +36,12 @@ A new agent, or one that made a mistake, gets its cases in three steps:
 Each morning the newest instructions and model are tried if they need answers. All fields: ~/.local/share/chezmoi/docs/agent-cases.md`;
 
 async function main() {
+  if (process.argv[2] === "bench") {
+    const py = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
+    const res = spawnSync(py, ["-I", path.join(root, "agent_cases/system1.py"), "bench", ...process.argv.slice(3)], { stdio: "inherit" });
+    process.exitCode = res.status ?? 2;
+    return { outcome: res.status === 0 ? "benched" : "bench-failed" };
+  }
   const text = { type: "string" }, flag = { type: "boolean" };
   const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, daily: flag, faults: text, version: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
   if (values.daily && (positionals.join() !== "run" || Object.keys(values).some(key => !["daily", "all-models"].includes(key)))) throw Error("Use agent-cases run --all-models --daily");

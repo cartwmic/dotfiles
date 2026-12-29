@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { current, fill, gradeOf, keyOf, label, missing, parseList, readClaude, seatModel, slotOf } from "../agent_cases/cases.ts";
 import type { Answer, Entry, Held, List, Model, Row } from "../agent_cases/cases.ts";
-import { agentCheckBin, runCommand } from "../agent_check/intent-check.ts";
+import { runCommand } from "../agent_check/intent-check.ts";
 import { effortOptionOf, harnessOfInstance, loadSeatModels } from "../seats/load-seat-models.ts";
 import { appendWorkflowRow, workflowLogPath } from "./ask-owner.ts";
 
@@ -218,7 +218,15 @@ async function gradeAndLog(job: Job, from: { run: string; why: string }, start: 
     fs.writeFileSync(evidence, answer);
     // Its refusals stay out of the real logs: a replayed old mistake is no failure of today, and the page of repeated failures counts those rows.
     const checks = path.join(folder, "checks");
-    const result = await runCommand(agentCheckBin(undefined), ["claim-check", "--claim-file", claim, "--evidence-file", evidence, "--timeout", "20", "--grade"],
+    const graderBin = process.env.AGENT_CASES_GRADER_BIN;
+    const bin = graderBin || (fs.existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3");
+    const installed = path.join(os.homedir(), ".local/share/agent-harness/agent_cases/system1.py");
+    const localScript = typeof __dirname === "string" ? path.resolve(__dirname, "../agent_cases/system1.py") : "";
+    const graderScript = process.env.AGENT_CASES_SYSTEM1_PY || (localScript && fs.existsSync(localScript) ? localScript : installed);
+    const args = graderBin
+      ? ["grade", "--claim-file", claim, "--evidence-file", evidence, "--timeout", "20"]
+      : ["-I", graderScript, "grade", "--claim-file", claim, "--evidence-file", evidence, "--timeout", "20"];
+    const result = await runCommand(bin, args,
       { timeout: MINUTE, env: { ...process.env, AGENT_OPS_LOG: checks, AGENT_HARNESS_GUARD_LOG: path.join(folder, "refusals") } });
     const row = fs.existsSync(checks) ? JSON.parse(fs.readFileSync(checks, "utf8").trim()) : {};
     const tests_key_empty = row.error === "openrouter HTTP 402 openrouter_key_limit" || row.error === "openrouter HTTP 403 openrouter_key_limit";

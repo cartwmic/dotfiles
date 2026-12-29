@@ -4,17 +4,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
-import time
 from contextlib import closing
-from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from agent_check.usecases.utility_sample import recent_refusals, retries, Refusal, Retry
-from agent_check.domain.promise_check import PendingPromise
 from agent_check.domain.models import ALL_RULES, LEGACY_CHURN_OSCILLATE_QUESTION, LEGACY_MODE_KEYS, CheckMode
 from agent_check.domain.routing import (
     RETIRED_ROLES,
@@ -135,7 +133,6 @@ class FileStateAdapter:
         self.state_dir = state_dir or _default_state_dir()
         self.modes_path = self.state_dir / "modes.json"
         self.seen_path = self.state_dir / "seen-refusals.json"
-        self.pending_promises_dir = self.state_dir / "pending-promises"
 
     def _read_json(self, path: Path) -> Dict:
         if not path.exists() and not path.is_symlink():
@@ -211,111 +208,127 @@ class FileStateAdapter:
         data[key] = True
         self._write_json(self.seen_path, data)
 
-    def _pending_path(self, session: str) -> Path:
-        digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:24]
-        return self.pending_promises_dir / f"{digest}.json"
 
-    def _prune_pending_dir(self) -> None:
-        if not self.pending_promises_dir.is_dir():
-            return
-        cutoff = time.time() - 86400.0
-        for item in self.pending_promises_dir.glob("*.json"):
-            try:
-                if item.stat().st_mtime < cutoff:
-                    item.unlink()
-            except OSError:
-                pass
+_SEAT_LINE_RE = re.compile(r"[\s#*_-]*seat\s*:[\s*_]*([a-z][a-z /-]*)", re.I)
+_SEAT_NAME_ENDS_RE = re.compile(r"\s-\s|\s(?:for|to|on|of|at|via|with|from|model|under|by|in|and)\s", re.I)
+_SCOUT_RE = re.compile(r"seat\s*:[\s*_`]*scout", re.I)
+_SEAT_WORDS = {
+    "lead": "lead",
+    "builder": "builder",
+    "build": "builder",
+    "implementation": "builder",
+    "reviewer": "reviewer",
+    "review": "reviewer",
+    "planner": "planner",
+    "plan": "planner",
+    "coordinator": "coordinator",
+}
 
-    def get_pending_promise(self, session: str) -> Optional[PendingPromise]:
-        self._prune_pending_dir()
-        path = self._pending_path(session)
-        raw = self._read_json(path)
-        if not isinstance(raw.get("reply"), str):
-            return None
-        created = float(raw.get("created_epoch") or 0.0)
-        if created < time.time() - 86400.0:
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            return None
-        raw_keys = raw.get("pre_refusal_keys")
-        keys = tuple(str(k) for k in raw_keys if isinstance(k, str)) if isinstance(raw_keys, list) else ()
-        return PendingPromise(
-            session=session,
-            reply=raw["reply"],
-            pre_refusal_keys=keys,
-            retries=int(raw.get("retries") or 0),
-            created_epoch=created,
-            request_id=raw.get("request_id", ""),
-            choices=tuple(raw.get("choices") or ()),
-            selected=raw.get("selected", ""),
-            selected_key=raw.get("selected_key", ""),
-            board_keys=raw.get("board_keys", {}),
-        )
 
-    def set_pending_promise(self, pending: PendingPromise) -> None:
-        self._prune_pending_dir()
-        self.pending_promises_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            os.chmod(self.pending_promises_dir, 0o700)
-        except OSError:
-            pass
-        self._write_json(
-            self._pending_path(pending.session),
-            {
-                "session": pending.session,
-                "reply": pending.reply,
-                "pre_refusal_keys": list(pending.pre_refusal_keys),
-                "retries": pending.retries,
-                "created_epoch": pending.created_epoch or time.time(),
-                "request_id": pending.request_id,
-                "choices": pending.choices,
-                "selected": pending.selected,
-                "selected_key": pending.selected_key,
-                "board_keys": pending.board_keys,
-            },
-            mode=0o600,
-        )
+def _named_seat(brief: str) -> str:
+    lines = [line for line in (brief or "").splitlines() if line.strip()][:3]
+    match = next(filter(None, map(_SEAT_LINE_RE.match, lines)), None)
+    if not match:
+        return ""
+    name = _SEAT_NAME_ENDS_RE.split(match.group(1).strip() + " ")[0].strip().lower()
+    known = [_SEAT_WORDS[word] for word in re.split(r"[ /-]+", name) if word in _SEAT_WORDS]
+    return "lead" if "lead" in known else known[0] if known else name
 
-    def cached_board_open(self, key: str) -> Optional[bool]:
-        items = self._read_json(self.state_dir / "plane-context-cache.json").get("items")
-        item = items.get(key) if isinstance(items, dict) else None
-        if not isinstance(item, dict) or item.get("key", key) != key:
-            return None
-        fetched = item.get("fetched_at")
-        # Match the catch-up reader's refresh interval for an item without a live index.
-        if not isinstance(fetched, (int, float)) or not 0 <= time.time() - fetched <= 120:
-            return None
-        status = str(item.get("state_name")).lower()
-        if status in ("done", "cancelled", "canceled"):
-            return False
-        return True if status in ("backlog", "todo", "in progress") else None
 
-    def confirm_record(self, request: str, choice: str, board_hash: str = "") -> str:
-        for path in self.pending_promises_dir.glob("*.json"):
-            raw = self._read_json(path)
-            if raw.get("request_id") != request:
-                continue
-            pending = self.get_pending_promise(raw["session"])
-            if not pending or not request or pending.request_id != request:
-                continue
-            if board_hash:
-                self.set_pending_promise(replace(pending, selected=board_hash, selected_key=choice))
-            elif choice.isdecimal() and pending.accepts(request, int(choice)):
-                selected = pending.choices[int(choice) - 1]
-                self.set_pending_promise(replace(pending, selected=selected, selected_key=pending.board_keys.get(selected, "")))
-            else:
-                break
-            return pending.session
-        raise ValueError("No such pending record. Use the command from the latest stop feedback.")
+def _caller_cache_kind(thread_id: str) -> Optional[str]:
+    xdg = os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
+    cache = Path(xdg) / "agent-harness/callers" / hashlib.sha256(thread_id.encode("utf-8")).hexdigest()
+    try:
+        kind = cache.read_text(encoding="utf-8").strip()
+        return kind if kind else None
+    except OSError:
+        return None
 
-    def clear_pending_promise(self, session: str) -> None:
-        self._prune_pending_dir()
-        try:
-            self._pending_path(session).unlink()
-        except OSError:
-            pass
+
+def _lead_jobs() -> set[str]:
+    path = Path(__file__).resolve().parents[2] / "seats/seats.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        jobs = data.get("lead_jobs")
+        return {str(j) for j in jobs} if isinstance(jobs, list) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def _scout_model_id() -> Optional[str]:
+    path = Path(os.environ.get("SEAT_MODELS_PATH") or Path.home() / ".config/agent-harness/seat-models.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        scout = data.get("scout")
+        return str(scout.get("model")) if isinstance(scout, dict) and scout.get("model") else None
+    except (OSError, ValueError):
+        return None
+
+
+def _classify_thread_skip(conn: sqlite3.Connection, thread_id: str, seen: set[str]) -> Optional[str]:
+    if thread_id in seen:
+        return None
+    seen.add(thread_id)
+    if _caller_cache_kind(thread_id) == "read-only":
+        return "skipped-readonly"
+    trow = conn.execute(
+        "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+        (thread_id,),
+    ).fetchone()
+    thread = json.loads(trow[0]) if trow and trow[0] else {}
+    if thread_id.startswith("thread:subagent:"):
+        parent = (thread.get("lineage") or {}).get("parentThreadId")
+        if isinstance(parent, str) and parent:
+            return _classify_thread_skip(conn, parent, seen)
+    run = thread.get("workflowRun")
+    if isinstance(run, dict):
+        wf = str(run.get("workflow") or "")
+        step = str(run.get("step") or "")
+        if wf == "review":
+            return "skipped-reviewer"
+        if step.startswith("run-steward"):
+            if wf not in _lead_jobs():
+                return "skipped-readonly"
+            if thread_id.startswith("workflow:"):
+                return None
+    mrow = conn.execute(
+        "SELECT payload_json FROM orchestration_v2_projection_messages "
+        "WHERE thread_id = ? AND role = 'user' ORDER BY created_at, message_id LIMIT 1",
+        (thread_id,),
+    ).fetchone()
+    first = json.loads(mrow[0]) if mrow and mrow[0] else {}
+    brief = first.get("text") or ""
+    seat = _named_seat(brief)
+    if seat == "reviewer":
+        return "skipped-reviewer"
+    if seat == "scout" or _SCOUT_RE.search(brief[:600]) or bool(first.get("scheduledTaskId")):
+        return "skipped-readonly"
+    if seat:
+        return None
+    if thread.get("createdBy") == "user":
+        return None
+    model = (thread.get("modelSelection") or {}).get("model")
+    scout_model = _scout_model_id()
+    if model and scout_model and model == scout_model:
+        return "skipped-readonly"
+    return None
+
+
+def stop_seat_skip(thread_id: Optional[str]) -> Optional[str]:
+    """Return 'skipped-reviewer' or 'skipped-readonly' for T3 reviewers and read-only helpers; None otherwise."""
+    tid = (thread_id or "").strip()
+    if not tid:
+        return None
+    if _caller_cache_kind(tid) == "read-only":
+        return "skipped-readonly"
+    db = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata/statev2.sqlite"
+    if not db.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as conn:
+            return _classify_thread_skip(conn, tid, set())
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
 
 
 class JsonlLogAdapter:

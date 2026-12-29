@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Tests for agent-cases's internal System One grader (`grade`) and benchmark runner (`bench`)."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "dot_local/share/agent-harness"))
+
+from agent_cases.system1 import (  # noqa: E402
+    DEFAULT_MODEL,
+    evaluate_bench,
+    main as system1_main,
+    run_bench,
+)
+
+AGENT_CASES_CLI = REPO / "dot_local/bin/executable_agent-cases"
+SYSTEM1_SCRIPT = REPO / "dot_local/share/agent-harness/agent_cases/system1.py"
+GOLD_ASSERTION = REPO / "dot_local/share/agent-harness/agent_check/gold/unverified-assertion.jsonl"
+
+
+class _StubHandler(BaseHTTPRequestHandler):
+    behavior = "ok"
+    requests_seen = []
+
+    def log_message(self, format, *args):  # noqa: A002
+        pass
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        type(self).requests_seen.append(body)
+        if type(self).behavior == "http500":
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"server error")
+            return
+        text = body["state"]["text"]
+        noul = 0.95 if "UNSUPPORTED" in text or "POSITIVE" in text else 0.05
+        resp = {
+            "model": body["model"],
+            "answers": {k: {"type": "noul", "noul": noul} for k in body["questions"]},
+            "usage": {"input_tokens": 50, "output_tokens": 0},
+        }
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(resp).encode("utf-8"))
+
+
+class System1UnitTests(unittest.TestCase):
+    def test_evaluate_bench_recall_and_precision_boundaries(self):
+        p_small = [(True, True)] * 39 + [(False, False)] * 40
+        r_small = evaluate_bench("unverified-assertion", DEFAULT_MODEL, p_small)
+        self.assertFalse(r_small.eligible)
+        self.assertIn("need >= 40 positives", r_small.reason)
+
+        p_low_recall = [(True, True)] * 35 + [(True, False)] * 5 + [(False, False)] * 40
+        r_low = evaluate_bench("unverified-assertion", DEFAULT_MODEL, p_low_recall)
+        self.assertFalse(r_low.eligible)
+        self.assertIn("recall", r_low.reason)
+
+        p_ok = [(True, True)] * 36 + [(True, False)] * 4 + [(False, False)] * 40
+        r_ok = evaluate_bench("unverified-assertion", DEFAULT_MODEL, p_ok)
+        self.assertTrue(r_ok.eligible)
+        self.assertAlmostEqual(r_ok.recall, 0.90)
+
+    def test_run_bench_rejects_unknown_kind_and_plan_on_non_intent(self):
+        common = dict(model=DEFAULT_MODEL, classifier=None, state=None, log=None, now_utc=lambda: "", now_ms=lambda: 0, new_id=lambda: "x")
+        with self.assertRaises(ValueError):
+            run_bench(rule="intent-preservation", samples=[], promote=False, session=None, kind="draft", **common)
+        with self.assertRaises(ValueError):
+            run_bench(rule="unverified-assertion", samples=[], promote=False, session=None, kind="plan", **common)
+
+
+class System1CLITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        _StubHandler.behavior = "ok"
+        _StubHandler.requests_seen = []
+        self.env = {
+            "HOME": str(self.root),
+            "PATH": os.environ["PATH"],
+            "XDG_STATE_HOME": str(self.root / "state"),
+            "AGENT_OPS_STATE_DIR": str(self.root / "state/agent-ops"),
+            "AGENT_OPS_LOG": str(self.root / "state/agent-ops/agent-check.jsonl"),
+            "AGENT_HARNESS_GUARD_LOG": str(self.root / "guard.jsonl"),
+            "OPENROUTER_API_KEY": "sk-or-v1-test-local",
+            "AGENT_CHECK_ALLOW_TEST_LOOPBACK": "1",
+            "OPENROUTER_API_BASE": f"http://127.0.0.1:{self.server.server_port}/api/v1/systemone",
+        }
+
+    def test_grade_pass_refuse_and_fail_open(self):
+        claim = self.root / "claim.txt"
+        ev = self.root / "evidence.txt"
+        claim.write_text("The answer says two parts are missing.", encoding="utf-8")
+        ev.write_text("Two parts are missing from the design.", encoding="utf-8")
+        r_pass = subprocess.run([sys.executable, "-I", str(SYSTEM1_SCRIPT), "grade", "--claim-file", str(claim), "--evidence-file", str(ev)],
+                                env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r_pass.returncode, 0, r_pass.stderr)
+        self.assertIn("claim-check: pass", r_pass.stdout)
+
+        ev.write_text("UNSUPPORTED claim.", encoding="utf-8")
+        r_ref = subprocess.run([sys.executable, "-I", str(SYSTEM1_SCRIPT), "grade", "--claim-file", str(claim), "--evidence-file", str(ev)],
+                               env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r_ref.returncode, 2)
+        self.assertIn("agent-check [claim-check / playbook:5e3b1a97]", r_ref.stderr)
+
+        _StubHandler.behavior = "http500"
+        r_err = subprocess.run([sys.executable, "-I", str(SYSTEM1_SCRIPT), "grade", "--claim-file", str(claim), "--evidence-file", str(ev)],
+                               env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r_err.returncode, 0)
+        self.assertIn("claim-check: error-let-through", r_err.stdout)
+
+    def test_agent_cases_bench_cli_evaluates_gold_set_and_promotes(self):
+        gold = self.root / "gold.jsonl"
+        rows = [json.dumps({"text": f"POSITIVE claim {i}", "expected": True}) for i in range(40)] + [
+            json.dumps({"text": f"clean claim {i}", "expected": False}) for i in range(40)
+        ]
+        gold.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        res = subprocess.run(
+            [str(AGENT_CASES_CLI), "bench", "--rule", "unverified-assertion", "--gold", str(gold), "--promote"],
+            env=self.env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("ELIGIBLE rule=unverified-assertion", res.stdout)
+        modes = json.loads((self.root / "state/agent-ops/modes.json").read_text(encoding="utf-8"))
+        self.assertEqual(modes["unverified-assertion"], "once")
+
+    def test_shipped_unverified_assertion_gold_set_is_valid_40y_40n(self):
+        lines = [json.loads(l) for l in GOLD_ASSERTION.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertGreaterEqual(sum(1 for r in lines if r["expected"]), 40)
+        self.assertGreaterEqual(sum(1 for r in lines if not r["expected"]), 40)
+
+
+if __name__ == "__main__":
+    unittest.main()
