@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import shutil
@@ -16,24 +15,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from blood_toolchain import require_compiler
+
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
 import t3_store  # noqa: E402
 
-_spec = importlib.util.spec_from_file_location("blood_cli", REPO / "scripts/blood.py")
-BLOOD_CLI = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(BLOOD_CLI)
-
 OPUS, NEON = "claude-opus-5-6", "gemini-4-neon"
 LAUNCHER = REPO / "dot_local/bin/executable_task-cost"
 BLOOD_EXEC = REPO / "dot_local/bin/executable_blood-exec"
-
-
-def find_blood() -> str | None:
-    for candidate in (os.environ.get("BLOOD_BIN"), str(Path.home() / ".local/bin/blood")):
-        if candidate and os.access(candidate, os.X_OK):
-            return candidate
-    return shutil.which("blood")
 
 
 def bucket(day: str, provider: str, model: str, dollars: float, output_tokens: int, t3_dollars: float | None = None) -> dict:
@@ -56,12 +46,7 @@ class TaskCostCli(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        blood = find_blood()
-        cc_ok, _, detail = BLOOD_CLI.check_clang()
-        if not blood or not cc_ok:
-            if os.environ.get("BLOOD_BIN"):
-                raise RuntimeError(f"BLOOD_BIN is set but blood or clang 16+ is unusable ({blood=}, {detail})")
-            raise unittest.SkipTest(f"blood toolchain or clang 16+ unavailable ({blood=}, {detail})")
+        blood = require_compiler()
         cls._build_dir = tempfile.TemporaryDirectory(prefix="task-cost-blood-test-")
         out = Path(cls._build_dir.name) / "task-cost"
         db = Path(cls._build_dir.name) / "db"
