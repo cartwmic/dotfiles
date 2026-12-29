@@ -248,6 +248,7 @@ class Reader:
     def __init__(self, query):
         self.tokens, self.at = tokens(query), 0
         self.reads = False      # whether mutation_fields passed a query
+        self.ops = []           # [(op_type, op_name_or_None)] for every operation in the document
 
     def peek(self):
         return self.tokens[self.at][1] if self.at < len(self.tokens) and self.tokens[self.at][0] in ("mark", "word") else None
@@ -280,6 +281,13 @@ class Reader:
         found = []
         while self.at < len(self.tokens):
             word = self.peek()
+            op_name = None
+            if word in ("query", "mutation", "subscription"):
+                self.take()
+                if self.at < len(self.tokens) and self.tokens[self.at][0] == "word":
+                    op_name = self.take()[1]
+            if word in ("query", "mutation", "subscription", "{"):
+                self.ops.append(("query" if word == "{" else word, op_name))
             while self.peek() != "{":
                 if self.peek() in ("(", "["):
                     self.skip_group()
@@ -376,6 +384,17 @@ def graphql_sent(flags, endpoint):
     return sent
 
 
+def _selected_query_only(doc, reader):
+    """True when `operationName` is a plain string that uniquely selects a named `query` operation in a document where every operation is named."""
+    op_raw = doc.get("operationName")
+    if op_raw is None or not isinstance(op_raw, (str, FileValue)):
+        return False
+    op_name = as_text("api", op_raw).strip()
+    if not op_name or not reader.ops or not all(name for _, name in reader.ops):
+        return False
+    return [kind for kind, name in reader.ops if name == op_name] == ["query"]
+
+
 def graphql_posts(flags, endpoint):
     try:
         sent = graphql_sent(flags, endpoint)
@@ -397,6 +416,8 @@ def graphql_posts(flags, endpoint):
         fields = reader.mutation_fields()
     except ValueError:
         raise no_call("the GraphQL operation cannot be told from its query text. Name each mutation as a plain field, without a fragment, and each argument once")
+    if _selected_query_only(sent[0][0], reader):
+        return []
     found = []
     try:
         for name, arguments in fields:
@@ -961,9 +982,12 @@ def _graphql_groups(call, flags, endpoint, environ, extra_only=False):
         raise no_call("the GraphQL operation cannot be told: the call gives it in more than one place")
     variables = sent[0][1] if isinstance(sent[0][1], dict) else {}
     try:
-        fields = Reader(texts[0]).mutation_fields()
+        reader = Reader(texts[0])
+        fields = reader.mutation_fields()
     except ValueError:
         raise no_call("the GraphQL operation cannot be told from its query text")
+    if _selected_query_only(sent[0][0], reader):
+        return []
     allowed = EXTRA_MUTATIONS if extra_only else (set(MUTATIONS) | EXTRA_MUTATIONS)
     if isinstance(raw_queries[0], PlaceholderValue) and any(name in allowed for name, _ in fields):
         _text_value("api", raw_queries[0])
