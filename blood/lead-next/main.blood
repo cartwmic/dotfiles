@@ -9,6 +9,14 @@ pub struct CliArgs { pub as_json: bool = false, pub project: str = "AGENT", pub 
 pub struct RunError { pub detail: str }
 
 @derive(std.Json)
+priv struct LaunchThreadRow { pub prompt: Option<str> = .None }
+@derive(std.Json)
+priv struct LaunchToolArgs {
+    pub message: Option<str> = .None
+    pub task: Option<str> = .None
+    pub threads: Option<Vec<LaunchThreadRow>> = .None
+}
+@derive(std.Json)
 priv struct SeatModelsFile { pub lead_rotation: Option<Vec<RotationEntry>>, pub lead: Option<RotationEntry>, pub reviewers: Option<Vec<RotationEntry>> }
 @derive(std.Json)
 priv struct FoldedCardRow { @std.Json(rename: "runId") pub run_id: Option<str>, pub item: Option<str> }
@@ -324,6 +332,68 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
     report
 }
 
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn starts_word(s: str, kw: str) -> bool {
+    if !s.starts_with(kw) { return false }
+    let n = kw.len()
+    s.len() == n || !is_word_byte(s.byte(n))
+}
+
+priv fn find_launch_item(brief: str) -> str {
+    let bs = std.bytes.of_str(brief)
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        if bs[i] >= 65u8 && bs[i] <= 90u8 && (i == 0u64 || !is_word_byte(bs[i - 1u64])) {
+            let j = i + 1u64
+            while j < n && ((bs[j] >= 65u8 && bs[j] <= 90u8) || (bs[j] >= 48u8 && bs[j] <= 57u8)) { j += 1u64 }
+            if j < n && bs[j] == 45u8 {
+                let d = j + 1u64
+                if d < n && bs[d] >= 48u8 && bs[d] <= 57u8 {
+                    while d < n && bs[d] >= 48u8 && bs[d] <= 57u8 { d += 1u64 }
+                    if d == n || !is_word_byte(bs[d]) {
+                        return brief[i..d].clone()
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    "ITEM"
+}
+
+pub fn check_launch_reason(tool: str, args_json: str) -> Option<str> {
+    let parsed = try { std.json.decode<LaunchToolArgs>(args_json)? } catch { std.json.Bad { .. } => return .None }
+    let briefs: Vec<str> = []
+    if tool == "create_threads" {
+        if parsed.threads is .Some(rows) {
+            for row in rows {
+                if row.prompt is .Some(p) { briefs.push(p.clone()) }
+            }
+        }
+    } else if tool == "delegate_task" {
+        if parsed.task is .Some(t) { briefs.push(t.clone()) }
+    } else {
+        if parsed.message is .Some(m) { briefs.push(m.clone()) }
+    }
+    for brief in briefs {
+        let lower = std.text.ascii_lower_str(brief)
+        if !lower.starts_with("seat: ") { continue }
+        let after = lower[6..lower.len()]
+        let is_lead = starts_word(after, "lead")
+        let is_player = !is_lead && (starts_word(after, "player") || starts_word(after, "fresh player") || starts_word(after, "test player"))
+        if !is_lead && !is_player { continue }
+        if tool == "delegate_task" && is_lead { continue }
+        let flag = if is_lead { "--start" } else { "--player" }
+        let item = find_launch_item(brief)
+        return .Some("Save the brief in a file and run lead-next $flag $item BRIEF_FILE --rank N (add --top for active owner requests). For an immediate request, use the ordinary direct call without the automatic job seat line.")
+    }
+    .None
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let timer = std.time.Timer.start()
     let now_ts = match std.sys.Env.var("LEAD_NEXT_NOW") {
@@ -337,6 +407,23 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     let (pid, nonce) = std.sys.Fs.temp_seed("lead-next")
     let action_id = env_or("LEAD_NEXT_ACTION_ID", "${now_ts.ns}-${pid}-${nonce}")
     let raw_args = std.os.args()
+    if raw_args.len() >= 1 && raw_args[0] == "--check-launch" {
+        if raw_args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: lead-next --check-launch TOOL")
+            return 2
+        }
+        let state = env_or("XDG_STATE_HOME", std.path.join(home, ".local/state"))
+        let manual = std.path.join(state, "steward-checks/allowances/manual")
+        let is_manual = try { std.sys.Fs.exists(manual)? } catch { std.sys.IoError { .. } => false }
+        if is_manual { return 0 }
+        let raw_in: Option<str> = try { .Some(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+        if raw_in is .Some(body) {
+            if check_launch_reason(raw_args[1], body) is .Some(msg) {
+                return try { std.sys.Stdio.write_out("$msg\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+            }
+        }
+        return 0
+    }
     if raw_args.contains("--start") || raw_args.contains("--player") {
         // The same allowance check as the watchdog owns the lock through the T3 start.
         if raw_args.len() < 3 || (raw_args[0] != "--start" && raw_args[0] != "--player") {
@@ -364,7 +451,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
     }
     if cli.show_help {
-        return try { std.sys.Stdio.write_out("usage: lead-next [--json] [--project AGENT] [--state Todo] | lead-next --start|--player ITEM BRIEF_FILE --rank N [--top]\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+        return try { std.sys.Stdio.write_out("usage: lead-next [--json] [--project AGENT] [--state Todo] | lead-next --start|--player ITEM BRIEF_FILE --rank N [--top] | lead-next --check-launch TOOL\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
     }
     let fmt = if cli.as_json { "json" } else { "text" }
     let res: Result<PickReport, RunError> = try { .Ok(execute(cli, now_ts)?) } catch { e => .Err(e) }

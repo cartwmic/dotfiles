@@ -46,7 +46,7 @@ const run = async (host) => {
   return out;
 };
 script.reply = (_name, opts) => verdicts(opts, allClear());
-const RAN = { 'steward-retro': ['healthy', 1], 'steward-retro-mistakes-report': ['precheck-quiet', 0], 'steward-retro-intent-replay': ['healthy', 1] };
+const RAN = { 'steward-retro-mistakes-report': ['healthy', 1], 'steward-retro-intent-replay': ['healthy', 1] };
 const SKIPPED = Object.fromEntries(moved.map((n) => [n, ['skipped-disabled', 0]]));
 same([await run('omarchy'), await run('agent-host')], [RAN, SKIPPED], 'each job runs on the desktop and is skipped on the cluster host');
 
@@ -238,124 +238,17 @@ console.log(JSON.stringify({ ok: true }));
 COMPUTERS = r"""
 runScenario(async () => {
 process.env.STEWARD_HOSTNAME = 'omarchy';
-const NAME = 'steward-retro';
 const cfg = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
 const shipped = fs.readFileSync(cfg, 'utf8');
 const setList = (text) => fs.writeFileSync(cfg, shipped.replace(/look_back_computers:\n(  - .*\n)+/, text));
 const day = (n) => { Date.prototype.getDay = () => n; };
-day(2);
-const run = async (reply = allClear()) => {
-  for (const f of [path.join(tmpState, 'agent-ops', 'workflows.jsonl'), t3SendLog]) fs.rmSync(f, { force: true });
-  asks.length = 0;
-  script.reply = () => reply;
-  const { result, calls } = await runAsync(NAME, {});
-  const rows = logRows().filter((x) => x.workflow === NAME && x.action === 'scheduled-run' && x.outcome !== 'thread-saved');
-  const helpers = calls.filter((c) => c.name !== 'run-steward');
-  same(asks.length, 0, 'no card');
-  return { ...result, helpers, turns: calls.length - helpers.length, brief: calls.find((c) => c.name === 'run-steward')?.opts.brief, rows, messages: sends().map((m) => m.stdin) };
-};
 const NEEDS = 'It needs you to find out why, and to get the missing part checked or accept the gap.';
-const top = (r) => r.summary.split('\n').find((line) => line.startsWith('Read: '));
 const answer = (answers) => { script.computer = (name, opts) => (answers[name] ?? computerRead)(opts); };
 const THREE = ['agent-host', 'budget-steward', 'homelab-steward'];
 const ALL_READ = 'Read: omarchy (this computer), agent-host, budget-steward, homelab-steward. Not read: none.';
-
-// everything read, nothing found
-let r = await run();
-same([r.outcome, r.summary, r.messages.length, r.turns], ['healthy', `${ALL_READ}\nNothing new.`, 0, 1], 'all four read');
-same(r.rows.map((x) => [x.outcome, x.detail, x.read, x.not_read]), [['healthy', r.summary, ['omarchy', ...THREE], []]], 'one row names the computers');
-same(r.helpers.map((c) => [c.name, c.opts.environment]), lookBack.linkedComputers(shipped).map((c) => [`read-${c.name}`, c.id]), 'one helper on each computer of the list and nowhere else');
-same([...new Set(r.helpers.map((c) => c.opts.timeout))], ['10 minutes'], 'the time limit is T3\'s');
-same(allCalls.pop(), { n: 3, concurrency: 'unbounded' }, 'side by side');
-const scout = modelOf(seatModels.scout);
-same(r.helpers.map((c) => c.opts.model), [scout, { instanceId: 'pi', model: 'steward-hub/claude-sonnet-5-5' }, scout], 'the model for scheduled reads, and the one of the row that names its own');
-for (const { opts } of r.helpers) if (!/^Seat: Scout — \S/.test(opts.brief) || !opts.brief.includes('count_days.py 1`') || !opts.brief.includes('last 24 hours') || !opts.brief.includes('at most 6') || !opts.brief.includes('`skipped-` is normal')) fail(`the brief of a helper: ${opts.brief.slice(0, 900)}`);
-day(1);
-if (!(await run()).helpers.every((c) => c.opts.brief.includes('count_days.py 7`'))) fail('on Mondays the last 7 days');
-day(2);
-
-// many failed runs on one computer: the number and the computer are in the report, whatever the model says, and the model has the counts and the findings
 const mistakes = Array.from({ length: 8 }, (_, i) => ({ what: `pattern ${i + 1}`, count: 9 - i, where: 'guard.jsonl', fix: 'do\nthis' }));
-answer({ 'read-homelab-steward': (o) => computerRead(o, { t3_runs: { 'seat-lead': { completed: 100, failed: 70 }, pi: { completed: 2, failed: 1 } } }, mistakes) });
-r = await run('homelab-steward: 71 failed runs.\nLook at its lead seat.\nMost are timeouts.');
-same([r.outcome, r.summary], ['flagged', `homelab-steward: 71 failed runs.\nLook at its lead seat.\n${ALL_READ}\nMost are timeouts.\nFailed T3 runs on the other computers: homelab-steward 71 of 173.`], 'failed runs');
-for (const rule of ['check the current state', 'when it ran', 'Never address the owner', 'may be on purpose', 'suggested fix'])
-  if (!r.brief.includes(rule)) fail(`missing daily report rule: ${rule}`);
-if (r.brief.includes('what it needs from the Coordinator')) fail('the daily report must not solicit action');
-if (!r.brief.includes('"failed":70') || !r.brief.includes('- pattern 6 (4 times; guard.jsonl) Fix: do this') || r.brief.includes('pattern 7')) fail(`the look-back gets the counts and six findings: ${r.brief}`);
 
-// a log that is not there is named, and is no finding; one that is there and cannot be read is
-answer({ 'read-budget-steward': (o) => computerRead(o, { missing: ['refused actions', 'landings'], logs: { 'scheduled runs': { rows: 5, last: '', skipped: 2 }, x: { rows: 1, last: '', skipped: 0 } } }) });
-r = await run();
-same([r.outcome, r.summary], ['healthy', `${ALL_READ}\nNothing new.\nLog rows that could not be read: budget-steward (2 in scheduled runs).\nNot on that computer: budget-steward (refused actions, landings).`], 'a missing log');
-answer({ 'read-agent-host': (o) => computerRead(o, { failed: { 'T3 runs': 'DatabaseError' } }) });
-r = await run();
-same([r.outcome, r.summary], ['flagged', `This look back is not complete: logs on agent-host could not be read.\n${NEEDS}\n${ALL_READ}\nNothing new.\nThere, but could not be read: agent-host (T3 runs: DatabaseError).`], 'a log that cannot be read');
-
-// one computer is not read, in every way that can happen: named with the reason, no all clear, a message; the others still count
-const changed = (change) => (o) => { const v = computerRead(o); return { ...v, ...change(v) }; };
-const recount = (change) => changed((v) => { const json = JSON.stringify({ ...JSON.parse(v.json), ...change }); return { json, check: sha16(json) }; });
-const wrong = {
-  'its numbers do not match their check code': changed((v) => ({ json: v.json.replace('"days":1', '"days":2') })),
-  'its numbers are not JSON': changed(() => ({ json: 'x', check: sha16('x') })),
-  'its numbers come from another program or another time': recount({ days: 7 }),
-  'its numbers come from another program or another time ': recount({ program: 'another' }),
-  'its helper could not read it: there is no python': changed(() => ({ status: 'not-read', why: 'there is no python.' })),
-};
-const notRead = async (why) => {
-  r = await run(allClear('HEALTHY'));
-  same([r.outcome, r.summary, r.messages.length], ['flagged', `This look back is not complete: homelab-steward could not be read.\n${NEEDS}\nRead: omarchy (this computer), agent-host, budget-steward. Not read: homelab-steward (${why}).`, 1], `not read: ${why}`);
-  same([r.rows[0].read, r.rows[0].not_read], [['omarchy', ...THREE.slice(0, 2)], ['homelab-steward']], 'the row');
-  if (!r.messages[0].includes(`homelab-steward (${why})`) || !r.brief.includes(`### homelab-steward\nNot read: ${why}.`)) fail(`the message and the brief say it: ${r.messages[0]}`);
-};
-for (const [why, reply] of Object.entries(wrong)) { answer({ 'read-homelab-steward': reply }); await notRead(why.trim()); }
-// a text that is only an all-clear word is left out of a finding, and nothing else is
-answer({ 'read-homelab-steward': changed(() => ({ status: 'not-read', why: 'x' })) });
-for (const [text, kept] of [['HEALTHY', false], ['**None.**', false], ['Nothing to report.', false], ['', false], ['None of the failures repeat.', true], ['Healthy, and the queue is empty again.', true]]) {
-  for (const status of ['healthy', 'finding']) {
-    r = await run({ status, text });
-    // the model's own finding stands first, any other text below this file's
-    const [first, ...below] = r.summary.split('\n').filter((line) => !line.startsWith('Read: ') && line !== NEEDS);
-    same([first, below], kept && status === 'finding' ? [text, []] : ['This look back is not complete: homelab-steward could not be read.', kept ? [text] : []], `${status}: ${text}`);
-  }
-}
-answer({});
-same((await run(allClear('NONE'))).summary, `${ALL_READ}\nNONE`, 'an all-clear keeps its word');
-script.fails = (name) => (name === 'read-homelab-steward' ? 'the agent could not be started: it does not answer' : null);
-await notRead('the agent could not be started: it does not answer');
-same(top(await run('a pattern')), top(r), 'and is still said under a finding of the model');
-if (!(await run('a pattern')).summary.startsWith('a pattern\n')) fail('and is told first');
-script.fails = () => null;
-
-// the model could not do its work: no all-clear; the row and the notice still say which computers were read
-answer({ 'read-agent-host': (o) => computerRead(o, { failed: { 'T3 runs': 'DatabaseError' } }) });
-r = await run({ status: 'could-not-finish', text: 'The session records are gone.' });
-same([r.outcome, r.summary, r.messages.length, r.rows.map((x) => [x.outcome, x.detail])], ['incomplete', `${ALL_READ}\nThe session records are gone.\nThere, but could not be read: agent-host (T3 runs: DatabaseError).`, 1, [['incomplete', r.summary]]], 'could not finish');
-if (!r.messages[0].includes('ended: incomplete') || !r.messages[0].includes(ALL_READ)) fail(`the coordinator is told: ${r.messages[0]}`);
-
-// the turn ends while its script still runs: the report of the later turn is the message, with the lines of this workflow
-answer({});
-const minute = (n) => n * 60_000;
-script.turns = () => [{ startedAt: 0, endedAt: minute(3), said: 'Still running.' }, { startedAt: minute(13), endedAt: minute(15), said: 'done', submitted: { status: 'finding', text: 'a pattern\nrepair it' } }];
-r = await run();
-same([r.outcome, r.summary, r.messages.length, r.messages[0].startsWith('a pattern\nrepair it\n[')], ['flagged', `a pattern\nrepair it\n${ALL_READ}`, 1, true], 'the later report');
-script.turns = null;
-
-// the list decides
-setList('look_back_computers:\n  - {"id": "one", "name": "only-one", "folder": "/f"}\n');
-r = await run();
-same([r.helpers.map((c) => c.opts.environment), top(r)], [['one'], 'Read: omarchy (this computer), only-one. Not read: none.'], 'a list of one');
-for (const none of ['', 'look_back_computers: []\n']) {
-  setList(none);
-  r = await run();
-  same([r.outcome, r.helpers.length, r.turns, top(r), r.brief.includes('Other computers.')], ['healthy', 0, 1, 'Read: omarchy (this computer). No other computer is on the list.', false], 'no other computer');
-}
-setList('look_back_computers:\n  - agent-host\n');
-r = await run();
-same([r.outcome, r.helpers.length, r.turns, r.rows.map((x) => x.outcome)], ['config-failed', 0, 0, ['config-failed']], 'a broken list stops the run');
-if (!/look_back_computers, line \d+: /.test(r.summary) || !sends().some((m) => m.stdin.includes('config-failed'))) fail(`and is told: ${r.summary}`);
-
-// the page of repeated failures: the same helpers, for the counts only. It gets the sentence for its top and the numbers for its tables, and its row names the computers
+// the page of repeated failures + daily/Monday retro synthesis: the helpers read 7-day counts AND repeated mistakes; Monday or news/remote-mistakes wakes the model with the page URL, while a quiet non-Monday stays precheck-quiet
 fs.writeFileSync(cfg, shipped);
 day(1);
 const args = path.join(tmpRoot, 'report-args.json');
@@ -364,50 +257,64 @@ process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report', `python3 -c 'import 
 const casesRan = path.join(tmpRoot, 'cases-ran');
 process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases', `echo "$*" >> '${casesRan}'`);
 const REPORT = 'steward-retro-mistakes-report';
+script.reply = () => allClear();
 const report = async (keep) => {
   for (const f of [...(keep ? [] : [path.join(tmpState, 'agent-ops', 'workflows.jsonl')]), t3SendLog]) fs.rmSync(f, { force: true });
   const { result, calls } = await runAsync(REPORT, {});
   const [, computers, , others] = JSON.parse(fs.readFileSync(args, 'utf8'));
-  return { ...result, calls, computers, others: JSON.parse(others), rows: logRows().filter((x) => x.workflow === REPORT && x.action === 'scheduled-run'), messages: sends().length };
+  return { ...result, calls, model: calls.find((c) => !c.opts.environment), computers, others: JSON.parse(others), rows: logRows().filter((x) => x.workflow === REPORT && x.action === 'scheduled-run'), messages: sends().length };
 };
 answer({ 'read-agent-host': (o) => computerRead(o, { refused: { merge: 2 }, missing: ['landings'] }, mistakes) });
-r = await report();
-same([r.outcome, r.summary, r.messages, r.computers], ['precheck-quiet', URL_LINE, 0, ALL_READ], 'the page, all read');
-same(r.calls.map((c) => c.name), THREE.map((n) => `read-${n}`), 'three helpers and no other model');
-for (const { opts } of r.calls) if (!opts.brief.includes('count_days.py 7`') || !opts.brief.includes('Leave `mistakes` empty')) fail(`counts of 7 days and nothing else: ${opts.brief.slice(0, 1500)}`);
+let r = await report();
+same([r.outcome, r.messages, r.computers, Boolean(r.model)], ['healthy', 0, ALL_READ, true], 'Monday wakes the model with the page and remote readings');
+same(r.calls.filter((c) => c.opts.environment).map((c) => c.name), THREE.map((n) => `read-${n}`), 'three linked computer helpers');
+for (const { opts } of r.calls.filter((c) => c.opts.environment)) if (!opts.brief.includes('count_days.py 7`') || !opts.brief.includes('mistakes that repeat') || opts.brief.includes('Leave `mistakes` empty')) fail(`counts of 7 days AND repeated mistakes: ${opts.brief.slice(0, 1500)}`);
+if (!r.model.opts.brief.includes(`Page of repeated failures: ${URL_LINE}`) || !r.model.opts.brief.includes('weekly retro') || !r.model.opts.brief.includes('pattern 1')) fail(`Monday brief must include page URL, weekly retro and remote mistakes: ${r.model.opts.brief}`);
 same([r.others.map((o) => Object.keys(o)), r.others[0].counts.refused], [THREE.map(() => ['name', 'counts']), { merge: 2 }], 'the numbers for the tables, and no words of a helper');
-same(r.rows.map((x) => [x.outcome, x.detail, x.read, x.not_read]), [['precheck-quiet', URL_LINE, ['omarchy', ...THREE], []]], 'its row');
+same(r.rows.filter((x) => x.outcome === 'precheck-wake').map((x) => [x.outcome, x.detail, x.read, x.not_read]), [['precheck-wake', URL_LINE, ['omarchy', ...THREE], []]], 'precheck-wake row logs page URL and computers');
+// Tuesday with no news and no remote mistakes: STILL wakes the daily retro model (local session corrections and closeout notes are never skipped)
+day(2);
+answer({});
+r = await report();
+same([r.outcome, r.messages, Boolean(r.model), r.model.opts.brief.includes(`Page of repeated failures: ${URL_LINE}`), r.model.opts.brief.includes('weekly retro')], ['healthy', 0, true, true, false], 'Tuesday with no news or remote mistakes still wakes daily retro');
+// Tuesday with remote mistakes: wakes the model for daily retro synthesis with remote mistakes in brief
+answer({ 'read-agent-host': (o) => computerRead(o, { refused: { merge: 2 }, missing: ['landings'] }, mistakes) });
+r = await report();
+same([r.outcome, Boolean(r.model), r.model.opts.brief.includes(`Page of repeated failures: ${URL_LINE}`), r.model.opts.brief.includes('weekly retro')], ['healthy', true, true, false], 'Tuesday with remote mistakes wakes daily retro (without Monday weekly task)');
+answer({});
+day(1);
 const plainBin = process.env.STEWARD_MISTAKES_REPORT_BIN;
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-todo', `'${plainBin}' "$@" >/dev/null\necho 'todo: “A” (WORK-1) fell.'\necho 'todo: Next to repair: “B” (WORK-2).'\necho 'state: {"WORK-1": "live", "nobody has": "WORK-2"}'\necho ${URL_LINE}`);
 r = await report();
 const told = 'Failures that repeat: “A” (WORK-1) fell. Next to repair: “B” (WORK-2).\nIt needs you to finish, repeat or start repairs as your playbook says, without asking the owner.';
-same([r.outcome, r.messages, r.calls.length, r.summary.startsWith(told), r.summary.includes(URL_LINE)], ['flagged', 1, 3, true, true], 'what to do with the failures is told, and no other model runs');
+same([r.outcome, r.messages, Boolean(r.model), r.summary.startsWith(told), r.summary.includes(URL_LINE)], ['flagged', 1, true, true, true], 'what to do with the failures is told and the model wakes with the report context');
 if (!sends().at(-1).stdin.startsWith(told)) fail(`the Coordinator reads it first: ${sends().at(-1).stdin}`);
-same(r.rows.map((x) => [x.outcome, x.detail])[0], ['precheck-quiet', URL_LINE], 'the row with the page address stays');
-same(fs.readFileSync(casesRan, 'utf8'), 'run --all-models --daily\n'.repeat(2), 'each morning starts the cases that have no answer yet');
+same(r.rows.map((x) => [x.outcome, x.detail])[0], ['precheck-wake', URL_LINE], 'the row with the page address stays');
+same(fs.readFileSync(casesRan, 'utf8'), 'run --all-models --daily\n'.repeat(4), 'each morning starts the cases that have no answer yet');
 day(2);
 r = await report();
-same([r.outcome, fs.readFileSync(casesRan, 'utf8')], ['flagged', 'run --all-models --daily\n'.repeat(3)], 'on another day the page comes and starts the cases');
+same([r.outcome, Boolean(r.model), fs.readFileSync(casesRan, 'utf8')], ['flagged', true, 'run --all-models --daily\n'.repeat(5)], 'on Tuesday with todo news the page comes, starts cases, and wakes the model');
 day(1);
 const goodCases = process.env.STEWARD_AGENT_CASES_BIN;
 process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases-broken', 'echo "Not tried: lead" >&2; exit 1');
 r = await report();
 same([r.outcome, r.summary.startsWith(told) && r.summary.includes("\nSome agents' cases have no result: Not tried: lead\n"), r.summary.includes(URL_LINE)], ['flagged', true, true], 'a start that fails is told, and the page still comes');
 process.env.STEWARD_AGENT_CASES_BIN = goodCases;
+day(2);
 fs.writeFileSync(path.join(tmpState, 'agent-ops', 'agent-cases-off'), '');
 r = await report();
-same([r.outcome, r.summary, r.messages, fs.readFileSync(casesRan, 'utf8')], ['precheck-quiet', URL_LINE, 0, 'run --all-models --daily\n'.repeat(3)], 'switched off: the page alone');
+same([r.outcome, r.messages, Boolean(r.model), fs.readFileSync(casesRan, 'utf8')], ['healthy', 0, true, 'run --all-models --daily\n'.repeat(5)], 'switched off on a non-Monday: no cases run, daily retro still wakes');
 fs.rmSync(path.join(tmpState, 'agent-ops', 'agent-cases-off'));
 process.env.STEWARD_MISTAKES_REPORT_BIN = plainBin;
 script.fails = (name) => (name === 'read-homelab-steward' ? 'it is off' : null);
 r = await report();
 same([r.outcome, r.summary.split('\n').slice(0, 4), r.messages, r.others[2]], ['flagged', ['This look back is not complete: homelab-steward could not be read.', NEEDS, 'Read: omarchy (this computer), agent-host, budget-steward. Not read: homelab-steward (it is off).', URL_LINE], 1, { name: 'homelab-steward', notRead: 'it is off' }], 'one not read: a finding, with the page');
-same(r.rows.map((x) => [x.outcome, x.not_read]).slice(0, 2), [['precheck-quiet', ['homelab-steward']], ['flagged', ['homelab-steward']]], 'the row with the page address stays');
+same(r.rows.map((x) => [x.outcome, x.not_read]).slice(0, 2), [['precheck-wake', ['homelab-steward']], ['flagged', ['homelab-steward']]], 'the row with the page address stays');
 r = await report(true);
-same([r.outcome, r.messages, r.rows.at(-1).not_read], ['precheck-quiet', 0, ['homelab-steward']], 'the same the next day: its row has it, and nobody is told again');
+same([r.outcome, r.messages, r.rows.at(-1).not_read], ['healthy', 0, ['homelab-steward']], 'the same the next day: its row has it, and nobody is told again');
 script.fails = () => null;
 r = await report(true);
-same([r.outcome, r.messages], ['precheck-quiet', 0], 'all read again');
+same([r.outcome, r.messages], ['healthy', 0], 'all read again');
 script.fails = (name) => (name === 'read-homelab-steward' ? 'it is off' : null);
 same((await report(true)).messages, 1, 'and told anew when it happens again');
 script.fails = () => null;
@@ -445,18 +352,39 @@ same(await page(ready), 1, 'another one is off');
 script.fails = (name) => (name === 'read-homelab-steward' ? 'it is off' : null);
 same(await page(ready), 0, 'and is back');
 script.fails = () => null;
-answer({ 'read-agent-host': (o) => computerRead(o, { refused: {}, missing: ['landings'] }, mistakes) });
+answer({ 'read-agent-host': (o) => computerRead(o, { refused: {}, missing: ['landings'] }, []) });
 same(await page(ready), 0, 'a log that this computer never had is no gap');
-answer({ 'read-agent-host': (o) => computerRead(o, { refused: {}, failed: { landings: 'locked' } }, mistakes) });
+answer({ 'read-agent-host': (o) => computerRead(o, { refused: {}, failed: { landings: 'locked' } }, []) });
 same([await page(ready), await page(ready)], [1, 0], 'a log that is there and cannot be read, with every computer on');
 answer({});
 script.fails = () => null;
 process.env.STEWARD_AGENT_CASES_BIN = goodCases;
 const broken = async (items) => { process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-down', `echo "${items} items got no class (signed out)" >&2; exit 1`); return report(true); };
 const down = [await broken(130), await broken(190)];
-same(down.map((x) => [x.outcome, x.messages]), [['precheck-failed', 0], ['precheck-failed', 0]], 'a day without a page is only logged: the watchdog tells once after two days');
+same(down.map((x) => [x.outcome, x.messages, Boolean(x.model), x.model.opts.brief.includes('Page of repeated failures failed:')]), [['healthy', 0, true, true], ['healthy', 0, true, true]], 'a day without a page logs precheck-failed and still wakes daily retro with the error note');
+if (!down[1].rows.some((x) => x.outcome === 'precheck-failed')) fail('precheck-failed row must still be logged for the watchdog');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-daily', `'${plainBin}' "$@" >/dev/null\ncat '${said}'\necho ${URL_LINE}`);
 same(await page(ready), 0, 'it works again, and nothing else changed');
+
+// 2-astra-2: when the model fails/times out after pending news, lastTold must NOT be committed on the run-failure notice so the news is delivered on the next run
+const nextNews = { ...ready, 'W-3': 'started' };
+script.fails = (name) => (name.startsWith('run-steward') ? 'turn timed out' : null);
+fs.writeFileSync(said, `todo: repair W-3\nstate: ${JSON.stringify(nextNews)}\n`);
+const failedRun = await report(true);
+same([failedRun.outcome, failedRun.messages], ['failed', 1], 'model failure sends only the run-failure notice');
+if (sends().at(-1).stdin.includes('repair W-3')) fail('run-failure notice must not pretend to deliver pending news');
+script.fails = () => null;
+const recoveredRun = await report(true);
+same([recoveredRun.outcome, recoveredRun.messages, recoveredRun.summary.includes('repair W-3')], ['flagged', 1, true], 'next run still delivers the uncommitted pending news');
+same(await page(nextNews), 0, 'once delivered as flagged, the same news is not sent a second time');
+
+// could-not-finish with pending news preserves the model explanation alongside the news
+const incompleteNews = { ...nextNews, 'W-4': 'live' };
+script.reply = () => ({ status: 'could-not-finish', text: 'local logs locked' });
+fs.writeFileSync(said, `todo: repair W-4\nstate: ${JSON.stringify(incompleteNews)}\n`);
+const partialRun = await report(true);
+same([partialRun.outcome, partialRun.messages, partialRun.summary.includes('repair W-4'), partialRun.summary.includes('local logs locked')], ['flagged', 1, true, true], 'could-not-finish preserves its explanation alongside pending news');
+script.reply = () => allClear();
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -465,7 +393,7 @@ console.log(JSON.stringify({ ok: true }));
 TRY_OUT = r"""
 runScenario(async () => {
 process.env.STEWARD_HOSTNAME = 'omarchy';
-const [RETRO, REPORT, REPLAY] = ['steward-retro', 'steward-retro-mistakes-report', 'steward-retro-intent-replay'];
+const [REPORT, REPLAY] = ['steward-retro-mistakes-report', 'steward-retro-intent-replay'];
 const day = (n) => { Date.prototype.getDay = () => n; };
 day(3);
 replayStandIns();
@@ -473,7 +401,7 @@ const realLog = path.join(tmpState, 'agent-ops', 'workflows.jsonl');
 const own = path.join(tmpState, 'look-back-try-out');
 const ownLog = path.join(own, 'runs.jsonl');
 const threads = process.env.STEWARD_THREADS_PATH;
-fs.writeFileSync(threads, '{"steward-retro":"daily","steward-retro-lead":"lead"}');
+fs.writeFileSync(threads, '{"steward-retro-lead":"lead"}');
 const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
 const run = async (name, payload, reply = allClear()) => {
   for (const f of [realLog, ownLog, t3SendLog]) fs.rmSync(f, { force: true });
@@ -485,34 +413,20 @@ const run = async (name, payload, reply = allClear()) => {
 const tryOut = async (name, reply, input = { tryOut: true }) => {
   const r = await run(name, input, reply);
   same([read(realLog), asks.length, sends().length], ['', 0, 0], `${name}: no row in the real log, no card, no message (${r.outcome})`);
-  same(read(threads), '{"steward-retro":"daily","steward-retro-lead":"lead"}', `${name}: the saved threads stay`);
-  if (r.rows.length !== 1 || r.rows[0].outcome !== (r.outcome === 'failed' ? 'turn-failed' : r.outcome) || r.rows[0].workflow !== name) fail(`${name}: one row in its own log: ${JSON.stringify([r.outcome, r.rows])}`);
+  same(read(threads), '{"steward-retro-lead":"lead"}', `${name}: the saved threads stay`);
+  const wantOutcome = r.outcome === 'failed' ? 'turn-failed' : r.outcome;
+  if (!r.rows.length || r.rows.at(-1).outcome !== wantOutcome || r.rows.some((row) => row.workflow !== name)) fail(`${name}: rows in its own log: ${JSON.stringify([r.outcome, r.rows])}`);
   if (r.model && (r.model.thread || !r.model.title.includes('try-out') || !r.model.brief.includes('This is a try-out'))) fail(`${name}: a new thread that knows it: ${JSON.stringify(r.model).slice(0, 400)}`);
   return r;
 };
 const days = (r) => [...new Set(r.calls.filter((c) => c.opts.environment).map((c) => /count_days\.py (\d)`/.exec(c.opts.brief)[1]))].join();
-
-// the daily look-back: the same helpers; a finding and an all-clear; the Monday version only when it is asked for
-let r = await tryOut(RETRO, 'a pattern');
-same([r.outcome, r.rows[0].detail, r.rows[0].read.length, r.calls.length, days(r), r.model.brief.includes('It is Monday'), r.model.brief.includes('a check keeps you read-only')], ['flagged', r.summary, 4, 4, '1', false, true], 'a finding');
-same((await tryOut(RETRO)).outcome, 'healthy', 'an all-clear');
-r = await tryOut(RETRO, allClear(), { tryOut: true, monday: true });
-same([days(r), r.model.brief.includes('It is Monday')], ['7', true], 'the Monday version, on a Wednesday');
-same((await tryOut(RETRO, { status: 'could-not-finish', text: 'no records' })).outcome, 'incomplete', 'a try-out that could not finish');
-day(1);
-same(days(await tryOut(RETRO)), '1', 'on a Monday too, only when it is asked for');
-day(3);
+let r;
 
 // what goes wrong is told to nobody
-script.fails = (name) => (name === 'read-homelab-steward' ? 'it is off' : null);
-same((await tryOut(RETRO)).outcome, 'flagged', 'one computer not read');
-script.fails = (name) => (name.startsWith('run-steward') ? 'it broke' : null);
-same((await tryOut(RETRO)).outcome, 'failed', 'the model fails');
-script.fails = () => null;
 const cfg = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
 const shipped = fs.readFileSync(cfg, 'utf8');
 fs.writeFileSync(cfg, shipped.replace('look_back_computers:', 'look_back_computers:\n  - broken'));
-same((await tryOut(RETRO)).outcome, 'config-failed', 'a broken list');
+same((await tryOut(REPORT)).outcome, 'config-failed', 'a broken list');
 fs.writeFileSync(cfg, shipped);
 
 // the report, on a Wednesday: not published, in a folder of its own that starts with the saved weeks
@@ -523,7 +437,7 @@ const page = path.join(own, 'mistakes-report', 'page.html');
 const args = path.join(tmpRoot, 'report-args');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('try-report', `echo "$*" > '${args}'\nfor last; do :; done\nls "$last/snapshots" >> '${args}'\necho page > "$last/page.html"\necho "page written to $last/page.html"`);
 r = await tryOut(REPORT);
-same([r.outcome, r.rows[0].detail, read(page)], ['precheck-quiet', page, 'page\n'], 'the row names the page file');
+same([r.outcome, r.rows[0].outcome, r.rows[0].detail, read(page)], ['healthy', 'precheck-wake', page, 'page\n'], 'the row names the page file and the try-out wakes the daily retro model');
 if (!read(args).endsWith(` --no-publish --state-dir ${path.dirname(page)}\nweek.json\n`)) fail(`not published, and it has the saved weeks: ${read(args)}`);
 same(fs.readdirSync(realState), ['snapshots'], 'the real folder stays as it is');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('published', 'echo https://shartifacts.example/a/1');
@@ -542,27 +456,24 @@ same([r.outcome, r.calls.length], ['flagged', 0], 'none checked: no model');
 
 // only on the computer of the job, and only while the job is on
 process.env.STEWARD_HOSTNAME = 'agent-host';
-for (const name of [RETRO, REPORT, REPLAY]) same([(r = await tryOut(name)).outcome, r.calls.length], ['skipped-disabled', 0], `${name} on another computer`);
+for (const name of [REPORT, REPLAY]) same([(r = await tryOut(name)).outcome, r.calls.length], ['skipped-disabled', 0], `${name} on another computer`);
 process.env.STEWARD_HOSTNAME = 'omarchy';
 
 // an input that is not exactly a try-out starts nothing: it never becomes a real run
 const other = [{ tryout: true }, { tryOut: false }, { tryOut: 'true' }, { tryOut: true, x: 1 }, { monday: true }, { tryOut: true, monday: false }, { tryOut: true, scheduledAt: 'now' }];
-for (const name of [RETRO, REPORT, REPLAY]) {
-  for (const input of name === RETRO ? other : [...other, { tryOut: true, monday: true }]) {
+for (const name of [REPORT, REPLAY]) {
+  for (const input of name === REPORT ? other : [...other, { tryOut: true, monday: true }]) {
     r = await run(name, input);
     same([r.outcome, r.calls.length, r.rows, read(realLog), asks.length], ['bad-input', 0, [], '', 0], `${name} ${JSON.stringify(input)}`);
   }
 }
-// T3 drops the fields a payload does not name, so a mistyped one would not be seen: these three take every field
-for (const w of registered.filter((x) => x.name.startsWith('steward-'))) same('_rec' in w.opts.payload, [RETRO, REPORT, REPLAY].includes(w.name), `the payload of ${w.name}`);
+// T3 drops the fields a payload does not name, so a mistyped one would not be seen: these two take every field
+for (const w of registered.filter((x) => x.name.startsWith('steward-'))) same('_rec' in w.opts.payload, [REPORT, REPLAY].includes(w.name), `the payload of ${w.name}`);
 
 // the schedule, and a start by hand with no input, are the real run as before: also right after a try-out
-for (const payload of [{ scheduledAt: '2026-12-23T17:30:00Z' }, {}]) {
-  await run(RETRO, { tryOut: true });
-  r = await run(RETRO, payload);
-  same([r.outcome, r.rows, logRows().filter((x) => x.workflow === RETRO).map((x) => x.outcome), r.calls.at(-1).opts.thread.threadId], ['healthy', [], ['healthy'], 'daily'], 'a real run');
-  if (r.model.brief.includes('try-out')) fail('a real run is told nothing of a try-out');
-  same((await run(REPORT, payload)).outcome, 'precheck-quiet', 'and the page comes every day');
+process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('published-real', 'echo https://shartifacts.example/a/real');
+for (const payload of [{ scheduledAt: '2026-12-23T07:30:00Z' }, {}]) {
+  same((await run(REPORT, payload)).outcome, 'healthy', 'and the page + daily retro run every day');
 }
 console.log(JSON.stringify({ ok: true }));
 });
@@ -584,10 +495,11 @@ script.computer = (_name, opts) => {
   return { status: 'read', json, check: check.replace('CHECK ', ''), mistakes: [], why: '' };
 };
 script.reply = (_name, opts) => verdicts(opts, allClear());
-const { result, calls } = await runAsync('steward-retro', {});
-if (result.outcome !== 'healthy' || !result.summary.includes('Not read: none.') || !result.summary.includes('Not on that computer: agent-host (small-model checks, scheduled runs, landings, public-text checks, T3 runs, Claude session files)')) fail(JSON.stringify(result));
-const brief = calls.find((c) => c.name === 'run-steward').opts.brief;
-if (!brief.includes('"refused":{"merge":1}') || brief.includes('PRIVATE')) fail(brief);
+const argsFile = path.join(tmpRoot, 'helper-report-args.json');
+process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-helper', `python3 -c 'import json, sys; json.dump(sys.argv[1:], open("${argsFile}", "w"))' "$@"\necho https://shartifacts.example/a/helper`);
+const { result } = await runAsync('steward-retro-mistakes-report', {});
+const [, computersArg, , othersArg] = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+if (result.outcome !== 'healthy' || !computersArg.includes('Not read: none.') || !othersArg.includes('"refused":{"merge":1}') || othersArg.includes('PRIVATE')) fail(JSON.stringify([result, computersArg, othersArg]));
 console.log(JSON.stringify({ ok: true }));
 });
 """
