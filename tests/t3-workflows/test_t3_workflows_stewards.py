@@ -473,7 +473,7 @@ clearAll();
 setStanding(woke);
 script.reply = () => 'HEALTHY';
 r = await runAsync(NAME, {});
-for (const re of [/Coordinator's own replies, and active\/recent `Seat: Lead` threads' own replies \(read-only\)/, /do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /standing\.py prepare --out OUT/, /standing\.py merge-verdicts --out OUT/, /no shard probe helpers/, /no decision model/, /no item-by-item Plane loops/, /shared message tags/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
+for (const re of [/owner-facing answers to them \(Main and any thread the owner wrote in; never internal Coordinator or Lead agent-to-agent threads\)/, /do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /standing\.py prepare --out OUT/, /standing\.py merge-verdicts --out OUT/, /no shard probe helpers/, /no decision model/, /no item-by-item Plane loops/, /shared message tags/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
 
 // no settle row for this run in time: a progress note is not sent, not acked, and the run ends `incomplete`; the Coordinator is told once
 process.env.STEWARD_SETTLE_WAIT_MS = '200';

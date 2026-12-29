@@ -44,7 +44,6 @@ from logged import logged  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import standing_narrow  # noqa: E402
-import thread_seats  # noqa: E402
 {{ end }}
 COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "merge-verdicts"]{{ end }}
 # `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
@@ -190,72 +189,46 @@ PERSONAL_OWNER_COND = f"(o.run_id IN ({STARTED_BY_SQL}) OR o.message_id IN ({UNN
 MESSAGES_SQL = MESSAGES_SQL.replace("o.run_id = m.run_id AND o.created_at <= m.created_at AND " + OWNER.format(a="o"), PERSONAL_OWNER_COND)
 
 
-def coordinator_thread_id():
-    """The Coordinator's T3 thread id (read-only source for standing promises), or None when unset."""
-    env_id = os.environ.get("AGENT_COORDINATOR_THREAD_ID", "").strip()
-    if env_id:
-        return env_id
-    path = os.path.join(os.path.dirname(os.path.dirname(runlog.log_path())), "agent-ops", "coordinator-thread-id")
-    try:
-        with open(path, encoding="utf-8") as f:
-            return f.read().strip() or None
-    except FileNotFoundError:
-        return None
+MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
 
 
-def coordinator_id_forms(raw):
+def is_main_thread(thread_id):
+    raw = (thread_id or "").strip()
     if not raw:
-        return ()
-    alt = raw[4:] if raw.startswith("mcp:") else f"mcp:{raw}"
-    return (raw, alt) if alt and alt != raw else (raw, raw)
+        return False
+    bare = raw[4:] if raw.startswith("mcp:") else raw
+    return bare == MAIN_THREAD_ID
 
 
-def coordinator_time_expr(db):
-    cols = {r[1] for r in db.execute("PRAGMA table_info(orchestration_v2_projection_messages)").fetchall()}
-    return "COALESCE(NULLIF(m.updated_at, ''), m.created_at)" if "updated_at" in cols else "m.created_at"
+def find_agent_only_threads(t3_home, thread_ids):
+    """Return the subset of `thread_ids` that exist in the T3 store, are not Main, and have zero owner messages.
 
-
-def coordinator_thread_sql(time_expr):
-    return (
-        "SELECT t.thread_id, substr(t.title,1,80) FROM orchestration_v2_projection_threads t "
-        "WHERE t.deleted_at IS NULL AND t.thread_id IN (:coord, :coord_alt) "
-        f"AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id "
-        f"AND {time_expr} >= :start AND {time_expr} < :end AND m.role = 'assistant' AND {REAL.format(a='m')})"
-    )
-
-
-def coordinator_messages_sql(time_expr):
-    return (
-        "SELECT m.created_at AS time, 'coordinator' AS author, json_extract(m.payload_json,'$.text') AS text "
-        "FROM orchestration_v2_projection_messages m "
-        f"WHERE m.thread_id = :thread AND {time_expr} >= :start AND {time_expr} < :end "
-        f"AND m.role = 'assistant' AND {REAL.format(a='m')} ORDER BY time, message_id"
-    )
-
-
-def active_lead_threads(db, time_expr, start, end, exclude):
-    rows = db.execute(
-        "SELECT t.thread_id, substr(t.title,1,80) FROM orchestration_v2_projection_threads t "
-        "WHERE t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%' "
-        "AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NULL "
-        "AND json_type(t.payload_json,'$.delegatedFrom') IS NULL "
-        "AND t.title NOT LIKE 'steward-%' "
-        f"AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id "
-        f"AND {time_expr} >= :start AND {time_expr} < :end AND m.role = 'assistant' AND {REAL.format(a='m')}) "
-        "ORDER BY t.thread_id",
-        {"start": start, "end": end},
-    ).fetchall()
-    seats = thread_seats.Seats(db)
-    return [(tid, title) for tid, title in rows if tid not in exclude and thread_seats.named_seat(seats.thread(tid).brief) == "lead"]
-
-
-def lead_messages_sql(time_expr):
-    return (
-        "SELECT m.created_at AS time, 'lead' AS author, json_extract(m.payload_json,'$.text') AS text "
-        "FROM orchestration_v2_projection_messages m "
-        f"WHERE m.thread_id = :thread AND {time_expr} >= :start AND {time_expr} < :end "
-        f"AND m.role = 'assistant' AND {REAL.format(a='m')} ORDER BY time, message_id"
-    )
+    Internal promises from these threads (e.g. Coordinator-to-lead or lead-to-Coordinator threads) never
+    reached the owner and are dropped by `prepare`. Threads not present in the store (or Main) are kept.
+    """
+    candidates = sorted({t for t in thread_ids if t and t != "-" and not is_main_thread(t)})
+    if not candidates:
+        return set()
+    db = open_store(t3_home)
+    try:
+        sign_in = owner_sign_in()
+        agent_only = set()
+        for tid in candidates:
+            exists = db.execute(
+                "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = :tid LIMIT 1",
+                {"tid": tid},
+            ).fetchone()
+            if not exists:
+                continue
+            has_owner = db.execute(
+                f"SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.thread_id = :tid AND {OWNER.format(a='m')} LIMIT 1",
+                {"tid": tid, "sign_in": sign_in},
+            ).fetchone()
+            if not has_owner:
+                agent_only.add(tid)
+        return agent_only
+    finally:
+        db.close()
 #{{ end }}
 
 def open_store(t3_home):
@@ -336,18 +309,7 @@ def cmd_inputs(a, stats):
     try:
         window = {"start": start, "end": end, "sign_in": owner_sign_in()}
         threads = db.execute(THREADS_SQL, window).fetchall() if start < end else []
-{{ if eq .profile "personal" }}        owner_thread_ids = {tid for tid, _ in threads}
-        coord_forms = coordinator_id_forms(coordinator_thread_id())
-        coord_id_set = set(coord_forms)
-        coord_time = coordinator_time_expr(db) if start < end else "m.created_at"
-        if coord_forms and start < end and not (coord_id_set & owner_thread_ids):
-            coord_row = db.execute(coordinator_thread_sql(coord_time), {"coord": coord_forms[0], "coord_alt": coord_forms[1], "start": start, "end": end}).fetchone()
-            if coord_row:
-                threads.append(coord_row)
-        lead_rows = active_lead_threads(db, coord_time, start, end, coord_id_set) if start < end else []
-        lead_thread_ids = {tid for tid, _ in lead_rows}
-        threads.extend((tid, title) for tid, title in lead_rows if tid not in owner_thread_ids)
-{{ end }}        due = [r["id"] for r in rows if is_due(r, today)]
+        due = [r["id"] for r in rows if is_due(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]
         look = tracked and day_of(parse(start)) < today   # once a day also without a message of the owner: work that has stopped makes none. `start` is when the last run looked, not when it ended, which can be after midnight
@@ -389,38 +351,19 @@ def cmd_inputs(a, stats):
         write_table(os.path.join(out, "OPEN-TARGETS.tsv"), ["id", "target"], rows)
         db.row_factory = sqlite3.Row
         tsv = []
-{{ if eq .profile "personal" }}        coord_msgs = 0
-        lead_msgs = 0
-        coord_msg_sql = coordinator_messages_sql(coord_time)
-        lead_msg_sql = lead_messages_sql(coord_time)
-{{ end }}        for thread_id, title in threads:
-{{ if eq .profile "personal" }}            if thread_id in coord_id_set:
-                owner_only = [dict(m) for m in db.execute(MESSAGES_SQL, {"thread": thread_id, **window}) if m["author"] == "owner"] if thread_id in owner_thread_ids else []
-                coord_only = [dict(m) for m in db.execute(coord_msg_sql, {"thread": thread_id, "start": start, "end": end})]
-                raw_msgs = sorted(owner_only + coord_only, key=lambda m: (m["time"], 0 if m["author"] == "owner" else 1))
-            elif thread_id in lead_thread_ids:
-                owner_only = [dict(m) for m in db.execute(MESSAGES_SQL, {"thread": thread_id, **window}) if m["author"] == "owner"] if thread_id in owner_thread_ids else []
-                lead_only = [dict(m) for m in db.execute(lead_msg_sql, {"thread": thread_id, "start": start, "end": end})]
-                raw_msgs = sorted(owner_only + lead_only, key=lambda m: (m["time"], 0 if m["author"] == "owner" else 1))
-            else:
-                raw_msgs = [dict(m) for m in db.execute(MESSAGES_SQL, {"thread": thread_id, **window})]
-            coord_msgs += sum(m["author"] == "coordinator" for m in raw_msgs)
-            lead_msgs += sum(m["author"] == "lead" for m in raw_msgs)
-            messages = [{"ref": f"message {n}", **m} for n, m in enumerate(raw_msgs, 1)]
-{{ else }}            messages = [{"ref": f"message {n}", **m} for n, m in enumerate(db.execute(MESSAGES_SQL, {"thread": thread_id, **window}), 1)]
-{{ end }}            path = os.path.realpath(os.path.join(out, "threads", safe(thread_id) + ".json"))
+        for thread_id, title in threads:
+            messages = [{"ref": f"message {n}", **m} for n, m in enumerate(db.execute(MESSAGES_SQL, {"thread": thread_id, **window}), 1)]
+            path = os.path.realpath(os.path.join(out, "threads", safe(thread_id) + ".json"))
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({"thread_id": thread_id, "title": title, "messages": messages}, f, ensure_ascii=False, indent=1)
             asked = sum(m["author"] == "owner" for m in messages)
-            tsv.append({"thread_id": thread_id, "title": title, "messages": asked, "answers": {{ if eq .profile "personal" }}sum(m["author"] == "answer to the owner" for m in messages){{ else }}len(messages) - asked{{ end }}, "file": path})
-{{ if eq .profile "personal" }}        stats["coordinator_replies"] = coord_msgs
-        stats["lead_replies"] = lead_msgs
-{{ end }}        write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv)
+            tsv.append({"thread_id": thread_id, "title": title, "messages": asked, "answers": len(messages) - asked, "file": path})
+        write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv)
         with open(os.path.join(out, "ADAPT-ARGS.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
         text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
-                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + {{ if eq .profile "personal" }}(f"coordinator replies: {coord_msgs}; " if coord_msgs else "") + (f"lead replies: {lead_msgs}; " if lead_msgs else "") + {{ end }}(f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
+                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
         print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:
@@ -805,11 +748,13 @@ def quiet_board_check(carried, thread_map, prev_cache, t3_home, end_iso, today):
     try:
         board_items = fetch_board_snapshot("AGENT")
         open_cards = load_waiting_cards(t3_home, end_iso)
+        all_threads = set(thread_map.values()) | {e.get("thread", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE"}
+        agent_only_threads = find_agent_only_threads(t3_home, all_threads)
         answers = load_direct_answers(t3_home, thread_map.values(), earliest_request_time(carried, end_iso), end_iso) if carried else []
     except (Refused, OSError, sqlite3.Error, ValueError):
         return None
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
-    plan = standing_narrow.build_narrow_plan(carried, board_items, open_cards, answers, prev_cache, end_iso, thread_of=thread_map, place_digests=read_place_digests(place_paths), today=today)
+    plan = standing_narrow.build_narrow_plan(carried, board_items, open_cards, answers, prev_cache, end_iso, thread_of=thread_map, place_digests=read_place_digests(place_paths), today=today, agent_only_threads=agent_only_threads)
     return plan["counts"]
 
 
@@ -832,6 +777,7 @@ def cmd_prepare(a, stats):
     thread_map = resolve_row_threads(a.out, reg)
     prev_cache = read_json_dict(verdict_cache_path())
     all_threads = set(thread_map.values()) | {e.get("thread", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE"}
+    agent_only_threads = find_agent_only_threads(a.t3_home, all_threads)
     answers = load_direct_answers(a.t3_home, all_threads, earliest_request_time(reg, end), end)
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
     plan = standing_narrow.build_narrow_plan(
@@ -844,6 +790,7 @@ def cmd_prepare(a, stats):
         thread_of=thread_map,
         place_digests=read_place_digests(place_paths),
         today=today,
+        agent_only_threads=agent_only_threads,
     )
     if plan["reopened_register_rows"]:
         write_table(register_path, obligations.COLUMNS, reg + plan["reopened_register_rows"])

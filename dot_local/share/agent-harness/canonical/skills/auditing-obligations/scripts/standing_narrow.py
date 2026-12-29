@@ -473,24 +473,35 @@ def prune_verdict_cache(cache, ledger_rows):
     return kept
 
 
-def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cache, end_iso, thread_of=None, place_digests=None, today=""):
+def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cache, end_iso, thread_of=None, place_digests=None, today="", agent_only_threads=None):
     open_by_key = open_board_map(board_items)
     closed_by_key = closed_board_map(board_items)
     prev_cache = prev_cache or {}
     cache_runs = prev_cache.get("_runs") if isinstance(prev_cache.get("_runs"), dict) else {}
     thread_of = thread_of or {}
     place_digests = place_digests or {}
+    agent_only = set(agent_only_threads or ())
     day_key = today or (end_iso or "")[:10]
 
     cached_verdicts = []
     to_check = []
     reopened_threads = {}
     seen_keys = set()
-    counts = {"total": 0, "cache_hits": 0, "rule_settled": 0, "rules_reopened": 0, "to_check": 0, "no_evidence": 0}
+    counts = {"total": 0, "cache_hits": 0, "rule_settled": 0, "rules_reopened": 0, "to_check": 0, "no_evidence": 0, "dropped_agent_promises": 0}
 
     def evaluate_row(row, row_thread, reopened_rule=False):
         wkey = wish_key(row["words"], row["target"], row["time"], row.get("tag_id", ""))
         seen_keys.add(wkey)
+        if row.get("type") == "promise" and row_thread in agent_only:
+            counts["dropped_agent_promises"] += 1
+            cached_verdicts.append({
+                "id": row["id"],
+                "verdict": "DONE",
+                "probe": "standing-narrow-scope",
+                "probed_at": end_iso,
+                "evidence": "dropped by scope: internal agent-to-agent promise (not in Main or an owner thread)",
+            })
+            return
         cached = prev_cache.get(wkey) if wkey != "_runs" else None
         if not isinstance(cached, dict):
             cached = None
@@ -612,6 +623,9 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             continue
         saved_row = entry.get("row")
         if not saved_row:
+            continue
+        saved_thread = entry.get("thread", "")
+        if saved_row.get("type") == "promise" and saved_thread in agent_only:
             continue
         saved_tracked = list(entry.get("tracked_items", []))
         saved_cards = list(entry.get("tracked_cards", []))
