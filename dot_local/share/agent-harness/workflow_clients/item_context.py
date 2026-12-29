@@ -3435,10 +3435,12 @@ def _is_verbatim_news(it: dict) -> bool:
 
 def _earlier_sources(it: dict) -> list[str]:
     cur = flat(it.get("result"))
+    cur_low = cur.lower()
+    corr_prefix = f"{cur_low} correction. original:" if cur_low else ""
     out: list[str] = []
     for s in reversed(it.get("sources") or []):
         txt = flat(s.get("text"))
-        if not txt or txt == cur or txt in out:
+        if not txt or txt == cur or (corr_prefix and txt.lower().startswith(corr_prefix)) or txt in out:
             continue
         out.append(txt)
     return out
@@ -3706,13 +3708,17 @@ def consolidate_unread_lines(
             d_s = f"; newest {newest_date}" if newest_date else ""
             out.append(f"### {grp['title']}{key_label} — [CACHED — unchanged, paste verbatim{d_s}; key={memo_id}@{fp_hash}]")
             out.append(str(cached["text"]).strip())
+            for prev in _earlier_sources(newest):
+                out.append(f"Earlier: {prev}")
             if newest_ending_display:
                 out.append(f"Ending: {newest_ending_display}")
             for old_it in kept_items[1:]:
                 oid = str(old_it.get("id") or "")
+                onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
+                for prev in _earlier_sources(old_it):
+                    out.append(f"  Earlier ({onum}[{oid}]): {prev}")
                 old_end = item_endings.get(oid, ("", ""))[0]
                 if old_end:
-                    onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
                     out.append(f"Ending ({onum}[{oid}]): {old_end}")
             out.append(f"To clear ({len(gitems)} unread): {clear_hint}")
             out.append("")

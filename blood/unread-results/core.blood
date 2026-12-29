@@ -395,12 +395,15 @@ fn is_verbatim_notice_item(it: Item) -> bool {
 
 fn earlier_sources(it: Item) -> Vec<str> {
     let cur = flat(it.result)
+    let cur_low = ascii_lower(cur)
+    let corr_prefix = if cur_low.is_empty() { "" } else { "${cur_low} correction. original:" }
     let out: Vec<str> = []
     let i = it.sources.len()
     while i > 0u64 {
         i = i - 1u64
         let txt = flat(it.sources[i].text)
-        if txt.is_empty() || txt == cur { continue }
+        let txt_low = ascii_lower(txt)
+        if txt.is_empty() || txt == cur || (!corr_prefix.is_empty() && txt_low.starts_with(corr_prefix)) { continue }
         let seen = false
         for prev in out {
             if prev == txt { seen = true }

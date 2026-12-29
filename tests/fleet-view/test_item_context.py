@@ -1914,6 +1914,14 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         m1 = _re.search(r"save as === (.+?)@([0-9a-f]+) ===", joined1)
         self.assertIsNotNone(m1, joined1)
         memo_key, h1 = m1.group(1), m1.group(2)
+        lines_hit, _, _, stats_hit = ic.consolidate_unread_lines(
+            unread_lines, ctx_bundle, use_memo=True,
+            memo_store={"version": 1, "entries": {memo_key: {"hash": h1, "text": "cached summary without alert"}}},
+        )
+        self.assertEqual(stats_hit["hits"], 1)
+        joined_hit = "\n".join(lines_hit)
+        self.assertIn("Earlier: Roof audit ready. Backup failed.", joined_hit)
+        self.assertIn("  Earlier (#2 [m-0001]): Cache full. Disk warning.", joined_hit)
         it_new_v2 = dict(it_new, sources=it_new["sources"] + [{"source_id": "notice:q3", "ts": "2026-12-26T07:11:00Z", "sender": "lead-a", "text": "Extra alert.", "links": []}])
         ctx_bundle2 = dict(ctx_bundle, unread_items=[it_new_v2, it_old], unread_by_id={"m-0002": it_new_v2, "m-0001": it_old})
         lines2, _, _, stats2 = ic.consolidate_unread_lines(

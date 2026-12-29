@@ -290,49 +290,23 @@ class PureDomainTests(unittest.TestCase):
                     },
                 ],
             }, db, si)
-            self.assertEqual(len(store["items"]), 3, "two adds sharing message and request must both stay, while updates to a notice entry update it in place and keep prior sources")
-            self.assertEqual(store["items"][0]["result"], "Backup failed. Certificate expired.")
-            self.assertEqual(store["items"][0]["title"], "Backup failed.")
-            self.assertIn("Backup audit ready. Restore failed.", [s["text"] for s in store["items"][0]["sources"]])
-            catchup_lines, _, _ = UR.render_catchup(store, since="2026-12-26T08:00:00Z", thread="t-1")
-            show_lines, _, _ = UR.render_show(store, subject=None, show_all=True, show_seen=False)
-            self.assertIn("   Earlier: Backup audit ready. Restore failed.", catchup_lines)
-            self.assertIn("   Earlier: Backup audit ready. Restore failed.", show_lines)
-            self.assertEqual(
-                UR._find_matching_verbatim_notice(store, "flush-9#block:1", "2026-12-26T07:00:00Z", "lead", "Backup audit ready. Restore failed.")["id"],
-                "m-0001",
-            )
-            UR.apply_ops(store, {
-                "adds": [],
-                "updates": [
-                    {
-                        "id": "m-0001",
-                        "result": "Backup fixed.",
-                        "source_message_id": "agent-msg-3",
-                        "updated_at": "2026-12-26T07:30:00Z",
-                    },
-                ],
-            }, db, si)
-            self.assertEqual(store["items"][0]["result"], "Backup fixed.")
-            c2, _, _ = UR.render_catchup(store, since="2026-12-26T08:00:00Z", thread="t-1")
-            s2, _, _ = UR.render_show(store, subject=None, show_all=True, show_seen=False)
-            self.assertIn("   Earlier: Backup failed. Certificate expired.", c2)
-            self.assertIn("   Earlier: Backup audit ready. Restore failed.", c2)
-            self.assertIn("   Earlier: Backup failed. Certificate expired.", s2)
-            self.assertIn("   Earlier: Backup audit ready. Restore failed.", s2)
-            self.assertEqual(store["items"][1]["result"], "Backup works again.")
+            self.assertEqual(len(store["items"]), 5, "two adds sharing message and request must both stay, and two updates to a verbatim entry must both become new entries")
+            self.assertEqual(store["items"][0]["result"], "Backup audit ready. Restore failed.")
+            self.assertEqual(store["items"][1]["result"], "Backup failed.")
             self.assertEqual(store["items"][2]["result"], "Certificate expired.")
+            self.assertEqual(store["items"][3]["result"], "Backup works again.")
+            self.assertEqual(store["items"][4]["result"], "Certificate expired.")
             UR.apply_ops(store, {
                 "adds": [],
                 "updates": [
                     {
-                        "id": "m-0002",
+                        "id": "m-0004",
                         "result": "Disk still full.",
                         "source_message_id": "agent-msg-1",
                         "updated_at": "2026-12-26T07:10:00Z",
                     },
                     {
-                        "id": "m-0002",
+                        "id": "m-0004",
                         "result": "Backup works again.",
                         "links": ["https://shartifacts.example.invalid/view/aud1"],
                         "source_message_id": "agent-msg-1",
@@ -340,8 +314,8 @@ class PureDomainTests(unittest.TestCase):
                     },
                 ],
             }, db, si)
-            self.assertEqual(store["items"][1]["result"], "Backup works again. Disk still full.", "same-message update already contained in unread item must keep full text while adding links")
-            self.assertEqual(store["items"][1]["links"], ["https://shartifacts.example.invalid/view/aud1"])
+            self.assertEqual(store["items"][3]["result"], "Backup works again. Disk still full.", "same-message update already contained in unread item must keep full text while adding links")
+            self.assertEqual(store["items"][3]["links"], ["https://shartifacts.example.invalid/view/aud1"])
 
     def test_exact_correction_updates_in_place_keeps_source_history_and_dedups_replay(self):
         store = UR.empty_store()
@@ -375,6 +349,7 @@ class PureDomainTests(unittest.TestCase):
         joined = "\n".join(lines)
         self.assertIn("1. [m-0001] Roof audit approved. https://shartifacts.example.invalid/view/r2", joined)
         self.assertIn("   Earlier: " + orig, joined)
+        self.assertNotIn("   Earlier: Roof audit approved. Correction. Original:", joined)
         self.assertIn("Backup failed while archiving https://shartifacts.example.invalid/view/r1.", joined)
 
     def test_substring_correction_applies_and_mixed_notice_stays_separate(self):
