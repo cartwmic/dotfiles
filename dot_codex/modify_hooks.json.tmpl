@@ -57,7 +57,7 @@ if [ -z "${CODEX_HOOKS_GUARD_ONLY:-}" ]; then
   if printf '%s' "$out" | jq -e --argjson stop "$STOP_GROUP" --argjson vouch "$VOUCH_GROUP" --arg vouch_prev "$VOUCH_PREV" --argjson t3text "$T3_TEXT_GROUP" --argjson remind "$REMIND_GROUP" --argjson pace "$PACE_GROUP" '$vouch.hooks[0] as $gate |
        def hascmd($c): [(. // [])[]? | (.hooks // [])[]? | select(.command == $c)] | length > 0;
        def ours: [(.hooks.PreToolUse // [])[]? | (.hooks // [])[]? | select(.command == $gate.command)];
-       (.hooks.Stop | hascmd($stop.hooks[0].command)) and (ours | length > 0 and all(. == $gate)) and ((.hooks.PreToolUse | hascmd($vouch_prev)) | not) and (.hooks.PreToolUse | any(. == $t3text))
+       (.hooks.Stop | hascmd($stop.hooks[0].command)) and (ours | length > 0 and all(. == $gate)) and ((.hooks.PreToolUse // []) | any(. == $vouch)) and ((.hooks.PreToolUse | hascmd($vouch_prev)) | not) and (.hooks.PreToolUse | any(. == $t3text))
        and ((.hooks.SessionStart // []) | any(. == $remind))
        and ((.hooks.UserPromptSubmit // []) | any(. == $pace))
        and ([(.hooks.PreToolUse // [])[]?, (.hooks.UserPromptSubmit // [])[]? | (.hooks // [])[]? | .command as $c | select((($c // "") | contains("hooks/comment_sync_adapter.py")))] | length == 0)' >/dev/null 2>&1; then
