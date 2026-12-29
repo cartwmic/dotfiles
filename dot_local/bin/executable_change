@@ -131,14 +131,15 @@ function intentText(record) {
   ].join("\n");
 }
 /** Compare the request against the board item's T3 owner messages using a fresh reader.
- * Returns "" when nothing is missing (or off-t3, or reader error), or one short line when --send-with-missing is set after a prior refusal.
  * Refuses (throws) when missing content is found for the first time or on unreadable item/pointers; never puts owner words in the action log. */
-function checkWords(record, sendWithMissing) {
+function checkWords(record, sendWithMissing, file) {
   const itemKey = String(record.plane || "").replace(/^Plane:\s*/i, "").trim();
   const script = process.env.WORDS_CHECK_SCRIPT || path.join(root, "workflow_clients/words_check.py");
   const args = ["-IB", script, "--item", itemKey, "--caller", "change-intent:" + change_id, "--text-stdin"];
   if (sendWithMissing) args.push("--send-with-missing");
-  const { status, stdout, stderr, error } = spawnSync("python3", args, { input: intentText(record), encoding: "utf8", timeout: 180_000 });
+  const request = record.retryRef || randomUUID();
+  const env = { ...process.env, WORDS_CHECK_REQUEST: request };
+  const { status, stdout, stderr, error } = spawnSync("python3", args, { env, input: intentText(record), encoding: "utf8", timeout: 180_000 });
   if (status === 0) {
     let parsed;
     try { parsed = JSON.parse(String(stdout || "")); } catch { parsed = null; }
@@ -151,9 +152,10 @@ function checkWords(record, sendWithMissing) {
   const detail = String(stderr || error?.message || "").trim();
   if (detail) console.error(detail);
   if (status === 1) {
+    if (!sendWithMissing && !record.retryRef) write(file, { ...record, retryRef: request });
     throw Error(sendWithMissing && detail.includes("without --send-with-missing")
       ? "Fresh reader requires seeing its finding on this exact text and message set first. Run without --send-with-missing before retrying."
-      : "Fresh reader found missing owner content, so no card opens. Repair the request and run again, or re-run with --send-with-missing.");
+      : "Fresh reader found missing owner content, so no card opens. Keep retryRef when repairing this file. Run again, or re-run with --send-with-missing.");
   }
   throw Error("Fresh reader check failed, so no card opens.");
 }
@@ -164,12 +166,13 @@ function askCard(ask) {
 /** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is.
  * Before opening a new card, a fresh reader compares the request against the board item's T3 owner messages; what it finds goes to the author first to repair,
  * and on the card stands one short Missing line only when something is still missing after --send-with-missing, nothing when nothing is. */
-function askOwner(record, sendWithMissing = false) {
+function askOwner(record, sendWithMissing, file) {
   const ask = question(record);
   const open = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json")).find(card => card.request?.data?.key === ask.key);
   if (open) return open.runId;
   checkAsk(record);
-  const missing = checkWords(record, sendWithMissing);
+  const missing = checkWords(record, sendWithMissing, file);
+  delete record.retryRef;
   const advice = record.recommendation.trim();
   return askCard({ ...ask, urgent: false, recommendation: advice, ...(missing ? { missing } : {}) });
 }
@@ -394,7 +397,7 @@ function main() {
     if (!record.examples && record.sha256 !== sha256) throw Error('Add examples to ' + file + ': a few plain sentences on what the owner will be able to do, each one something a test can check. Sample:\n  "examples": ["You run undo and the last change is gone from every machine.", "You open the page on your phone and see today\'s runs."]');
     if (record.sha256 !== sha256) record.card = "";
     record.sha256 = sha256;
-    if (ask) record.card = askOwner(record, sendWithMissing);
+    if (ask) record.card = askOwner(record, sendWithMissing, file);
     write(file, record);
     if (ask) store(record);
     console.log("Intent: " + sha256 + (record.card ? "\nCard: " + record.card : ""));

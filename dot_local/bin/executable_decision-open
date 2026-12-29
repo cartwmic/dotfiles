@@ -119,10 +119,10 @@ def sibling_bin(command, override):
     return command
 
 
-def run_bin(argv, stdin_text, seconds=None):
+def run_bin(argv, stdin_text, seconds=None, env=None):
     """(exit code, stdout, stderr) of one command that reads stdin_text. The code is None when it cannot be started or runs longer than `seconds`."""
     try:
-        done = subprocess.run(argv, input=stdin_text, capture_output=True, text=True, check=False, timeout=seconds)
+        done = subprocess.run(argv, input=stdin_text, capture_output=True, text=True, check=False, timeout=seconds, env=env)
     except OSError as error:
         return None, "", str(error)
     except subprocess.TimeoutExpired:
@@ -250,7 +250,7 @@ def question_problem(payload):
     return None
 
 
-def check_words(call, item, urls, send_with_missing):
+def check_words(call, item, urls, send_with_missing, key):
     """Run `words_check.py` once across all shartifacts links on a Plane item card.
     Returns (missing_line, exit_code, outcome, err_text). `exit_code` is None when the card may open."""
     script = os.environ.get("WORDS_CHECK_SCRIPT") or str(WORKFLOW_CLIENTS / "words_check.py")
@@ -259,7 +259,7 @@ def check_words(call, item, urls, send_with_missing):
         argv += ["--shartifact-url", url]
     if send_with_missing:
         argv.append("--send-with-missing")
-    code, out, err = run_bin(argv, "", CHECK_SECONDS)
+    code, out, err = run_bin(argv, "", CHECK_SECONDS, env={**os.environ, "WORDS_CHECK_REQUEST": key})
     if code == 0:
         parsed = parse_object(out)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("missing"), str):
@@ -365,7 +365,7 @@ def do_open(call, separate=False, send_with_missing=False):
     plane_item = normalize_plane_item(item)
     urls = shartifact_urls(payload)
     if plane_item and urls:
-        missing, fail_code, fail_outcome, fail_msg = check_words(call, plane_item, urls, send_with_missing)
+        missing, fail_code, fail_outcome, fail_msg = check_words(call, plane_item, urls, send_with_missing, key)
         if fail_code is not None:
             print("%s: %s" % (PROG, fail_msg), file=sys.stderr)
             return call.finish(fail_code, fail_outcome)
