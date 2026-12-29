@@ -55,6 +55,7 @@ class Delivery(unittest.TestCase):
         result = subprocess.run([sys.executable, '-IB', HOOK, *args],
                                 env=env, text=True, input=text, capture_output=True)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
+        return result
 
     def deliveries(self):
         return re.sub(r'Earlier update \(.*?\). Later corrections take precedence. ', '',
@@ -259,35 +260,38 @@ sys.exit(int(first))
         self.assertEqual(self.deliveries(), ['main-chat', 'keep until unread store confirms'])
 
     def test_urgent_steers_via_acp_mcp_and_falls_back_to_cli(self):
-        steer_log = self.home/'steer.jsonl'
-        fake_node = self.home/'fake-t3-node'
-        fake_node.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, os, sys\n"
-            "if os.path.exists(os.path.join(os.environ['HOME'], 'steer-fail')): print(json.dumps({'isError': True})); sys.exit(0)\n"
-            "with open(os.path.join(os.environ['HOME'], 'steer.jsonl'), 'a') as f:\n"
-            "    f.write(json.dumps({'argv': sys.argv[1:], 'node_flag': os.environ.get('ELECTRON_RUN_AS_NODE')}) + '\\n')\n"
-            "print(json.dumps({'structuredContent': {'delivery': 'steered'}}))\n"
-        )
-        fake_node.chmod(0o700)
-        self.send('coordinator', 'now', text='Stop codex now', extra_env={'T3_ACP_MCP_NODE': str(fake_node)})
-        rows = [json.loads(line) for line in steer_log.read_text().splitlines()]
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]['node_flag'], '1')
-        self.assertEqual(rows[0]['argv'][0], 'acp-mcp-call')
-        self.assertEqual(rows[0]['argv'][1], 't3_thread_send')
-        payload = json.loads(rows[0]['argv'][2])
-        self.assertEqual(payload['threadId'], 'coord')
-        self.assertEqual(payload['mode'], 'steer')
-        self.assertIn('Stop codex now', payload['message'])
+        attempts = self.home/'attempts'
+        node = self.home/'bridge'
+        node.write_text("""#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[1:] == ['acp-mcp-call', 't3_thread_send', '-']
+assert os.environ['ELECTRON_RUN_AS_NODE'] == '1'
+payload = json.load(sys.stdin)
+assert payload['mode'] == 'steer' and payload['threadId'] == 'coord'
+with open(os.environ['HOME']+'/attempts', 'a') as f:
+    print(payload['message'].splitlines()[1], file=f)
+print(os.environ['REPLY'])
+""")
+        node.chmod(0o700)
+        env = {'T3_ACP_MCP_NODE': str(node), 'REPLY': '{"structuredContent":{"delivery":"steered"}}'}
+        self.send('coordinator', 'routine', text='Stop completed yesterday', extra_env=env)
+        self.assertFalse(attempts.exists())
+        self.send('coordinator', 'now', text='Stop now', extra_env=env)
+        self.send('coordinator', 'correction', text='Corrected', extra_env=env)
+        env['REPLY'] = '{"structuredContent":{"delivery":"queued"}}'
+        queued = self.send('coordinator', 'now', text='Busy', extra_env=env)
+        self.assertIn('queued, not read yet', queued.stderr)
+        env['REPLY'] = 'truncated'
+        unknown = self.send('coordinator', 'now', text='Lost reply', extra_env=env, ok=False)
+        self.assertIn('unconfirmed', unknown.stderr)
         self.assertEqual(self.calls.read_text(), '')
-        self.send('coordinator', 'routine', text='URGENT: stop', extra_env={'T3_ACP_MCP_NODE': str(fake_node)})
-        self.send('coordinator', 'correction', text='Corrected', extra_env={'T3_ACP_MCP_NODE': str(fake_node)})
-        self.assertEqual(len(steer_log.read_text().splitlines()), 3)
-        self.assertFalse((self.state/'waiting-coordinator.json').exists())
-        (self.home/'steer-fail').touch()
-        self.send('coordinator', 'now', text='Fallback urgent', extra_env={'T3_ACP_MCP_NODE': str(fake_node)})
-        self.assertEqual(self.deliveries(), ['coord', 'Fallback urgent'])
+        env['REPLY'] = '{"isError":true}'
+        fallback = self.send('coordinator', 'now', text='Rejected', extra_env=env)
+        self.assertIn('queued, not read yet', fallback.stderr)
+        self.assertEqual(attempts.read_text().splitlines(), ['Stop now', 'Corrected', 'Busy', 'Lost reply', 'Rejected'])
+        self.assertEqual(self.deliveries(), ['coord', 'Rejected'])
+        self.assertIn('queued, not read yet', self.send('coordinator', 'now', text='No bridge').stderr)
+        self.assertEqual(self.deliveries(), ['coord', 'Rejected', 'coord', 'No bridge'])
 
     def _route_in_subproc(self, args, extra_env=None):
         env = dict(os.environ, HOME=str(self.home), T3CODE_THREAD_ID='mcp:lead-1',

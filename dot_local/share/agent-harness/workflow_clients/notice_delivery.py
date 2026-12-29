@@ -98,7 +98,7 @@ def route(args):
             return (
                 f"Saved and delivered together every {minutes} minutes (do not resend, unless it is urgent: "
                 "then send it again starting with URGENT:, BLOCKED:, CORRECTION:, FOR MICHAEL:, STOP:, or ANSWER:, "
-                "or pipe it to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py coordinator now)."
+                "or send it with mode steer)."
             )
         if args["threadId"] != target:
             continue
@@ -158,54 +158,65 @@ def unconfirmed(chat, pending):
 def send_steer(target, text):
     node = os.environ.get('T3_ACP_MCP_NODE', '').strip()
     if not node:
-        return '', ''
+        return '', 'no bridge'
     entry = os.environ.get('T3_ACP_MCP_ENTRYPOINT', '').strip()
-    cmd = [node] + ([entry] if entry else []) + [
-        'acp-mcp-call',
-        't3_thread_send',
-        json.dumps({'threadId': target, 'message': text, 'mode': 'steer'}),
-    ]
-    env = dict(os.environ, ELECTRON_RUN_AS_NODE='1')
+    cmd = [node] + ([entry] if entry else []) + ['acp-mcp-call', 't3_thread_send', '-']
+    payload = json.dumps({'threadId': target, 'message': text, 'mode': 'steer'})
     try:
-        result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=15)
-        if result.returncode:
-            return '', f'acp-mcp-call exit {result.returncode}'
-        reply = json.loads(result.stdout)
-        content = reply.get('structuredContent') if isinstance(reply, dict) else None
-        if isinstance(content, dict) and not reply.get('isError') and content.get('delivery') in ('steered', 'started', 'queued'):
-            return content['delivery'], ''
-        return '', 'steer unconfirmed'
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        result = subprocess.run(cmd, input=payload, env=dict(os.environ, ELECTRON_RUN_AS_NODE='1'),
+                                text=True, capture_output=True, timeout=15)
+    except OSError as exc:
         return '', type(exc).__name__
+    except (ValueError, subprocess.TimeoutExpired) as exc:
+        return 'unknown', type(exc).__name__
+    try:
+        reply = json.loads(result.stdout)
+    except ValueError:
+        return 'unknown', 'unreadable response'
+    if isinstance(reply, dict):
+        if reply.get('isError') is True:
+            return '', 'steer rejected'
+        content = reply.get('structuredContent')
+        if isinstance(content, dict) and content.get('delivery') in ('steered', 'started', 'queued'):
+            return content['delivery'], ''
+    return 'unknown', 'unconfirmed response'
 
 
 def send(chat, purpose, entries):
     started = time.time()
     text = body(entries)
-    target = destination(chat)
     urgent = purpose in ('now', 'correction')
-    delivery_mode = 'cli-queue'
-    error = ''
-    delivery, steer_err = send_steer(target, text) if urgent else ('', '')
-    if delivery:
-        delivery_mode = delivery
-    else:
-        try:
+    mode = reason = error = ''
+    try:
+        target = destination(chat)
+        if not target:
+            raise ValueError('missing destination')
+        if urgent:
+            mode, reason = send_steer(target, text)
+        if not mode:
+            mode = 'cli-queue'
             result = subprocess.run(['t3','thread','send',target,'-'], input=text+'\n',
                                     text=True, capture_output=True, timeout=15)
-            error = '' if result.returncode == 0 else f't3 exit {result.returncode}'
-        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            error = type(exc).__name__
-        if error and steer_err:
-            error = f'{steer_err}; {error}'
-    ok = not error
-    if error:
+            if result.returncode:
+                error = f't3 exit {result.returncode}'
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        error = type(exc).__name__
+        if urgent and isinstance(exc, subprocess.TimeoutExpired):
+            mode = 'unknown'
+    outcome = 'sent'
+    if mode == 'unknown':
+        outcome = 'unconfirmed'
+        print('Delivery unconfirmed. Check the destination before resending.', file=sys.stderr)
+    elif error:
+        outcome = 'retry' if purpose == 'bundle' else 'failed'
         print(error, file=sys.stderr)
-    outcome = 'retry' if purpose == 'bundle' else 'failed'
-    log('notice', 'sent' if ok else outcome, error=error, chat=chat, purpose=purpose, delivery_mode=delivery_mode,
-        count=len(entries), ids=[entry['id'] for entry in entries], oldest_seconds=round(started-entries[0]['at'], 3),
-        duration_ms=round(1000*(time.time()-started)))
-    return ok
+    elif urgent and mode in ('queued', 'cli-queue'):
+        outcome = 'queued'
+        print('queued, not read yet', file=sys.stderr)
+    log('notice', outcome, error=error, chat=chat, purpose=purpose, delivery_mode=mode,
+        steer_error=reason, count=len(entries), ids=[entry['id'] for entry in entries],
+        oldest_seconds=round(started-entries[0]['at'], 3), duration_ms=round(1000*(time.time()-started)))
+    return outcome in ('sent', 'queued')
 
 
 def save(path, text):
@@ -230,8 +241,6 @@ def deliver(args):
         text = sys.stdin.read().strip()
         if not text:
             raise ValueError('Empty message')
-        if purpose == 'routine' and re.match(r'^(?:urgent:|stop\b|correction:)', text, re.I):
-            purpose = 'now'
         if purpose == 'correction':
             revised, _, original = text.partition('\nOriginal:')
             quote = 'Correction. Original: ' + original.strip() if original.strip() else 'Correction (original not given).'
@@ -352,7 +361,7 @@ def main(args):
     if args == ['tick'] and INTERVAL.exists():
         measure()
     if not ok:
-        print('Delivery failed. Queued notices remain for the next check. Retry direct messages now.', file=sys.stderr)
+        print('Delivery not confirmed. Check the destination before retrying a direct message.', file=sys.stderr)
     return 0 if ok else 1
 
 
