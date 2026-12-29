@@ -380,6 +380,13 @@ describe("the pace against its good range", () => {
     assert.match(heard[0]!.text, /^Claude's weekly allowance is used too slowly: 0\.\d\d? points an hour over the last \d+(\.\d)? hours, may use 0\.\d\d?\. There is room for about 0\.\d\d points an hour more\. At this pace \d\d% is left over; it resets on /);
   });
 
+  it("too slow clears when projected leftover drops below half the entry threshold, even just below the allowed pace", () => {
+    // Slow early (0.25/h), then recovers to 0.68/h: always below mayUse (~0.70–0.91/h), so only the <5% leftover check clears it.
+    const { heard } = live("claudeAgent", { hours: 160, start: 0, resetHour: 168, rate: (h) => (h < 40 ? 0.25 : 0.68) });
+    assert.ok(heard.some((m) => /too slowly/.test(m.text)), JSON.stringify(heard));
+    assert.equal(heard.at(-1)!.text.includes("back in its range"), true, JSON.stringify(heard));
+  });
+
   it("an expected reset leaves the message for less than 10% as it was", () => {
     const text = (expected: JudgeInput["expected"]) => texts(run(t3(account("codex", [{ used: 91, resetsAt: at(100) }])), { expected }));
     assert.equal(text({}).length, 1);
