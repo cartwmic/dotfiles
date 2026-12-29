@@ -831,10 +831,10 @@ def read_handoffs(plane, project_id, rows, prior, entries=None):
     def read(row):
         cached = prior.get(row["key"], {})
         if (row["updated_at"] and cached.get("updated_at") == row["updated_at"]
-                and cached.get("reader") == HANDOFF_READER and cached.get("key") == row["key"]
+                and cached.get("reader") in (4, HANDOFF_READER) and cached.get("key") == row["key"]
                 and isinstance(cached.get("request"), bool) and isinstance(cached.get("handoff"), str)
                 and cached.get("words") and "lead" in cached and "wake_id" in cached):
-            return cached
+            return {**cached, "reader": HANDOFF_READER}
         entry = entries[row["key"]] if entries is not None else plane.lookup(row["key"])[1]
         comments = plane.comments(project_id, entry["id"])
         fields = handoff_fields(entry.get("description_html"), comments)

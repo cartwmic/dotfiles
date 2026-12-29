@@ -410,7 +410,8 @@ pub fn describe_backlog(mut report: PickReport, items: Vec<QueueItem>, eligible:
     let (available, _) = rank_waiting(unassigned, owners, today)
     report.backlog_total = backlog.len()
     report.backlog_available = available.len()
-    report.summary = "Nothing ready in Todo. Backlog: ${backlog.len()} items, ${available.len()} with no recorded block. Review them before starting work."
+    let lead = if report.wake.is_some() { report.summary.clone() } else { "Nothing ready in Todo." }
+    report.summary = "$lead Backlog: ${backlog.len()} items, ${available.len()} with no recorded block. Review them before starting work."
 }
 
 priv fn model_pool(m: ModelStatus) -> str {

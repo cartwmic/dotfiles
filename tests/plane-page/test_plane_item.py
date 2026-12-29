@@ -1167,12 +1167,14 @@ class PlaneItemTests(unittest.TestCase):
         self.state["requests"].clear()
         self.state["items"][4]["updated_at"] = "2026-01-02"
         self.state["comments"]["item-5"].append({"id": "2", "created_at": "2", "comment_html": "<p>Waits for: report, until 2026-01-03</p>"})
+        for row in first.values():
+            row["reader"] = 4  # Existing handoffs are valid before the first upgraded scan.
         second = scan(first)
         self.assertEqual(first["WORK-5"]["words"], second["WORK-5"]["words"])
         self.assertEqual(second["WORK-5"]["handoff"], "Waits for: report, until 2026-01-03")
         self.assertEqual(second["WORK-5"]["lead"], "first")
         self.assertEqual(second["WORK-5"]["wake_id"], "2")
-        self.assertEqual(second["WORK-4"], first["WORK-4"])
+        self.assertEqual(second["WORK-4"], dict(first["WORK-4"], reader=5))
         self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [BASE + PROJECT + "/issues/item-5/comments/"])
         self.assertNotIn("please compare", self.log.read_text())
 

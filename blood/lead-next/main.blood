@@ -334,7 +334,7 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
     let queue = eligible.filter { item => !show_backlog || item.group != "backlog" }
     let report = pick_next(queue, rotation, allowances, owner_waits, net_new, today, now_ts.ns, reading_utc)
     if !player { plan_jobs(mut report, queue, accounts, owner_waits, today) }
-    if show_backlog && report.waiting.is_empty() && report.wake.is_none() {
+    if show_backlog && report.waiting.is_empty() {
         describe_backlog(mut report, items, eligible, owner_waits, today)
     }
     report

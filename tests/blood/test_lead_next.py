@@ -676,6 +676,12 @@ fi
         self.assertIn("Backlog: 5 items, 1 with no recorded block", report["summary"])
         self.assertIn("Backlog: 5 items, 1 with no recorded block", self.run_cli().stdout)
         self.assertEqual(len(json.loads(self.run_cli("--json", "--state", "Backlog").stdout)["waiting"]), 2)
+        items.append(dict(key="JOB-6", group="started", handoff="Waits for: a place, until JOB-5"))
+        self.plane_file.write_text(json.dumps(items))
+        resumed = json.loads(self.run_cli("--json").stdout)
+        self.assertEqual(resumed["wake"], "JOB-6")
+        self.assertIn("Resume JOB-6", resumed["summary"])
+        self.assertIn("Backlog: 5 items, 1 with no recorded block", resumed["summary"])
 
     def test_wait_end_and_lead_replacement(self):
         self._add_thread("old", "codex", "2026-12-23T02:00:00Z", "2026-12-24T02:00:00Z", title="JOB-3")
