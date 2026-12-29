@@ -37,6 +37,16 @@ priv struct ExpectedJsonEntry {
     pub keep: f64 = 0.0
 }
 
+@derive(std.Json)
+priv struct AnnouncedJsonEntry {
+    @std.Json(rename: "announcedAt")
+    pub announced_at: str = ""
+    @std.Json(rename: "sinceMs")
+    pub since_ms: i64 = 0
+    @std.Json(rename: "resetsAt")
+    pub resets_at: str = ""
+}
+
 priv struct HookInput {
     pub session_id: str
     pub prompt: str
@@ -494,23 +504,46 @@ priv fn load_account_plan_map(paths: Paths) -> Map<str, str> needs { std.sys.Fs 
     out
 }
 
-priv fn load_expected_resets(paths: Paths) -> Map<str, ExpectedReset> needs { std.sys.Fs } {
-    let out: Map<str, ExpectedReset> = Map.new()
+priv fn load_expected_resets(paths: Paths, now_ms: i64) -> Map<str, Vec<ExpectedReset>> needs { std.sys.Fs } {
+    let out: Map<str, Vec<ExpectedReset>> = Map.new()
+    // Manual expected.json entries go first so an active hand entry wins; stale/refilled ones fall through to announced.json.
     let exp_path = std.path.join(paths.allowances_dir, "expected.json")
-    let .Some(raw) = read_opt(exp_path) else { return out }
-    let mtime_ms: i64 = try {
-        let st = std.sys.Fs.lstat(exp_path)?
-        st.modified.ns / 1_000_000
-    } catch { std.sys.IoError { .. } => 0 }
-    let _ = try {
-        let m = std.json.decode<Map<str, ExpectedJsonEntry>>(raw)?
-        m.for_each { driver, e =>
-            if parse_iso_ms(e.resets_at) is .Some(rms) {
-                out.insert(driver.clone(), ExpectedReset { resets_at_ms: rms, keep: e.keep, since_ms: mtime_ms })
+    if read_opt(exp_path) is .Some(raw) {
+        let mtime_ms: i64 = try {
+            let st = std.sys.Fs.lstat(exp_path)?
+            st.modified.ns / 1_000_000
+        } catch { std.sys.IoError { .. } => 0 }
+        let _ = try {
+            let m = std.json.decode<Map<str, ExpectedJsonEntry>>(raw)?
+            m.for_each { driver, e =>
+                if parse_iso_ms(e.resets_at) is .Some(rms) {
+                    let list: Vec<ExpectedReset> = [ExpectedReset { resets_at_ms: rms, keep: e.keep, since_ms: mtime_ms }]
+                    out.insert(driver.clone(), list)
+                }
             }
-        }
-        true
-    } catch { std.json.Bad { .. } => false }
+            true
+        } catch { std.json.Bad { .. } => false }
+    }
+    let ann_path = std.path.join(paths.allowances_dir, "announced.json")
+    if read_opt(ann_path) is .Some(ann_raw) {
+        let _ = try {
+            let a = std.json.decode<AnnouncedJsonEntry>(ann_raw)?
+            if parse_iso_ms(a.announced_at) is .Some(ams) && parse_iso_ms(a.resets_at) is .Some(rms) {
+                let two_days_ms = 49 * HOUR_MS
+                if ams <= now_ms && rms > ams && rms <= ams + two_days_ms {
+                    let since = if a.since_ms > ams && a.since_ms < rms { a.since_ms } else { ams }
+                    let ann = ExpectedReset { resets_at_ms: rms, keep: 10.0, since_ms: since }
+                    let list: Vec<ExpectedReset> = []
+                    if out.get_view("codex") is .Some(existing) {
+                        for item in existing { list.push(item.clone()) }
+                    }
+                    list.push(ann)
+                    out.insert("codex", list)
+                }
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+    }
     out
 }
 
@@ -713,14 +746,18 @@ priv fn query_open_leads(paths: Paths, main_id: str, coord_id: str) -> Vec<Unran
 
 priv fn compute_all_paces(paths: Paths, turns: [TurnSpan], now_ms: i64) -> Vec<PlanPace> needs { std.sys.Fs } {
     let acct_map = load_account_plan_map(paths)
-    let expected = load_expected_resets(paths)
+    let expected = load_expected_resets(paths, now_ms)
     let by_plan = load_history_by_plan(paths, acct_map)
     let paces: Vec<PlanPace> = []
     let keys = by_plan.keys_view()
     for plan in keys {
         if by_plan.get_view(plan) is .Some(samples) {
-            let exp = expected.lookup(plan)
-            if compute_plan_pace(plan, samples.view_of(), exp, turns, now_ms) is .Some(p) {
+            let empty_exp: Vec<ExpectedReset> = []
+            let exp_view = match expected.get_view(plan) {
+                .Some(list) => list.view_of()
+                .None => empty_exp.view_of()
+            }
+            if compute_plan_pace(plan, samples.view_of(), exp_view, turns, now_ms) is .Some(p) {
                 paces.push(p)
             }
         }
