@@ -454,26 +454,25 @@ same(asks.length, 0, 'no card is opened');
 same(rowsOf(NAME).filter((x) => ['flagged', 'delivered'].includes(x.outcome)).map((x) => [x.outcome, x.run]), [['flagged', r.runId], ['delivered', r.runId]], 'the finding and its message have the run in common');
 same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'the ack runs once with the run id');
 
-// Coordinator-only wake (owner wrote nothing): delivers one unvouched message to the Coordinator thread only, with no card, and acks it
 clearAll();
-setStanding({ wake: true, text: 'OUT: /tmp/OUT-SENTINEL\nwindow: [2030-05-01T02:00:00.000Z, 2030-05-01T03:00:00.000Z)\nmessages of the owner: 0, answers to them: 0, in 1 threads; coordinator replies: 1; findings due for their line of the day: 0; sent but not acknowledged: 0' });
-const COORD_ROW = { id: 'F20300501-1', first_seen: '2030-05-01', target: 'launch prefix rule for future lead launches', words: 'I saved the rule for future launches in my memory.', verdict: 'DROPPED', evidence: 'no open task or card covers the memory-only launch rule', reason: 'new' };
-setReport([COORD_ROW]);
+setStanding({ wake: true, text: 'OUT: /tmp/OUT-SENTINEL\nwindow: [2030-05-01T02:00:00.000Z, 2030-05-01T03:00:00.000Z)\nmessages of the owner: 0, answers to them: 1, in 1 threads; findings due for their line of the day: 0; sent but not acknowledged: 0' });
+const LATE_REPLY = { id: 'F20300501-1', first_seen: '2030-05-01', target: 'send the finished export', words: 'I will send the finished export.', verdict: 'DROPPED', evidence: 'no open task or card covers the promised delivery', reason: 'new' };
+setReport([LATE_REPLY]);
 script.reply = () => 'SETTLED';
 r = await runAsync(NAME, {});
-same(r.result.outcome, 'flagged', 'a Coordinator-only standing rule finding is flagged');
-same(sends().length, 1, 'exactly one message on Coordinator-only finding');
-same(sends()[0].args, ['thread', 'send', 'coord-thread', '-'], 'Coordinator-only finding goes only to the Coordinator thread');
-if (!sends()[0].stdin.includes('steward-obligations: unvouched leads') || !sends()[0].stdin.includes('launch prefix rule for future lead launches')) fail(`Coordinator-only finding text missing header or target: ${sends()[0].stdin}`);
-same(asks.length, 0, 'Coordinator-only finding opens no owner card');
-same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'Coordinator-only finding acks once');
+same(r.result.outcome, 'flagged', 'a late answer finding is flagged');
+same(sends().length, 1, 'exactly one message on late answer finding');
+same(sends()[0].args, ['thread', 'send', 'coord-thread', '-'], 'late answer finding goes only to the Coordinator thread');
+if (!sends()[0].stdin.includes('steward-obligations: unvouched leads') || !sends()[0].stdin.includes('send the finished export')) fail(`late answer finding text missing header or target: ${sends()[0].stdin}`);
+same(asks.length, 0, 'late answer finding opens no owner card');
+same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'late answer finding acks once');
 
 // the brief tells the steward to wait for its helpers: a progress note is not a finding; to prepare one sequential board copy and judge each uncached request alone with no decision model or shard probe helpers; and to join no rows itself
 clearAll();
 setStanding(woke);
 script.reply = () => 'HEALTHY';
 r = await runAsync(NAME, {});
-for (const re of [/Coordinator's own replies, and active\/recent `Seat: Lead` threads' own replies \(read-only\)/, /do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /standing\.py prepare --out OUT/, /standing\.py merge-verdicts --out OUT/, /no shard probe helpers/, /no decision model/, /no item-by-item Plane loops/, /shared message tags/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
+for (const re of [/the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests/, /do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /standing\.py prepare --out OUT/, /standing\.py merge-verdicts --out OUT/, /no shard probe helpers/, /no decision model/, /no item-by-item Plane loops/, /shared message tags/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
 
 // no settle row for this run in time: a progress note is not sent, not acked, and the run ends `incomplete`; the Coordinator is told once
 process.env.STEWARD_SETTLE_WAIT_MS = '200';

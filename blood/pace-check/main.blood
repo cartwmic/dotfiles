@@ -921,12 +921,12 @@ priv fn find_held(xs: [HeldChat], thread_id: str) -> Option<HeldChat> {
     .None
 }
 
-priv fn send_t3_message(paths: Paths, thread_id: str, body: str) -> (bool, str) needs { std.sys.Process } {
+priv fn send_t3_message(paths: Paths, thread_id: str, body: str, wait_for_turn: bool) -> (bool, str) needs { std.sys.Process } {
     let cmd = std.sys.command(paths.t3_bin)
     for a in ["thread", "send", thread_id.clone(), "-"] {
         std.sys.arg(mut cmd, a)
     }
-    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    if wait_for_turn { std.sys.arg(mut cmd, "--wait") } else { std.sys.timeout(mut cmd, CMD_TIMEOUT_NS) }
     let child_opt: Option<std.sys.PipeChild> = try { .Some(std.sys.spawn_stdin(cmd)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(child) = child_opt else { return (false, "could not start t3 thread send") }
     let write_ok = try {
@@ -1055,7 +1055,7 @@ priv fn release_one_chat(
         .Some(chat) => format_resume_message(chat, .None, .Some(nonce.clone()))
         .None => "${release_marker(nonce)}\nPace check: released by Coordinator; continue."
     }
-    let (ok, send_err) = send_t3_message(paths, thread_id, body)
+    let (ok, send_err) = send_t3_message(paths, thread_id, body, false)
     if !ok {
         // Send failed or timed out: clear pending_sent_ms while keeping pending_nonce so the next
         // tick prunes if T3 actually started it, or clears and retries if T3 never queued it.
@@ -1875,23 +1875,7 @@ priv struct McpQueueListResp {
     pub structuredContent: McpQueueListContent = McpQueueListContent {}
 }
 
-priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
-    if args.len() < 2u64 || args[1] == "-h" || args[1] == "--help" {
-        let _ = try { std.sys.Stdio.write_out("usage: pace-check stop <plan> [--reason TEXT]\n")?; true } catch { std.sys.IoError { .. } => false }
-        return if args.len() >= 2u64 { 0 } else { 2 }
-    }
-    let plan = canonical_plan_arg(args[1])
-    let reason = "stopped by pace-check stop"
-    let i: u64 = 2u64
-    while i < args.len() {
-        if args[i] == "--reason" && i + 1u64 < args.len() {
-            reason = args[i + 1u64].clone()
-            i += 2u64
-        } else {
-            std.sys.Stdio.eprintln("pace-check stop: unknown argument ${args[i]}")
-            return 2
-        }
-    }
+priv fn save_stop(paths: Paths, plan: str, reason: str, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let utc = std.time.format_rfc3339(now)
     // Step 1: persist hard hold FIRST and fail closed if saving fails.
     if acquire_lock(paths) is .Some(lk) {
@@ -1924,6 +1908,135 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
         std.sys.Stdio.eprintln("pace-check stop: could not acquire queue lock")
         return 1
     }
+
+    0
+}
+
+@derive(std.Json)
+priv struct UsageWindow {
+    pub kind: str = ""
+    pub usedPercent: Option<f64> = .None
+    pub resetsAt: Option<str> = .None
+    pub id: str = ""
+}
+
+@derive(std.Json)
+priv struct UsageLimitsBox {
+    pub windows: Vec<UsageWindow> = []
+}
+
+@derive(std.Json)
+priv struct UsageAccount {
+    pub driver: str = ""
+    pub limits: UsageLimitsBox = UsageLimitsBox {}
+}
+
+@derive(std.Json)
+priv struct UsageLimitsResp {
+    pub accounts: Vec<UsageAccount> = []
+}
+
+priv fn wait_seconds(seconds: str) -> bool needs { std.sys.Process } {
+    let wait = std.sys.command("sleep")
+    std.sys.arg(mut wait, seconds)
+    let result = try { std.sys.Process.run(wait)? } catch { std.sys.IoError { .. } => return false, std.sys.Nonzero { .. } => return false }
+    match result.status { .Code { code } => code == 0, _ => false }
+}
+
+priv fn weekly_usage(paths: Paths, plan: str) -> Option<(f64, i64)> needs { std.sys.Process } {
+    let cmd = std.sys.command(paths.t3_bin)
+    for arg in ["usage", "limits"] { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    let res = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return .None, std.sys.Nonzero { .. } => return .None }
+    if res.timed_out { return .None }
+    match res.status { .Code { code } if code == 0 => (), _ => return .None }
+    let resp = try { std.json.decode<UsageLimitsResp>(res.stdout)? } catch { std.json.Bad { .. } => return .None }
+    for account in resp.accounts {
+        for w in account.limits.windows {
+            let name = if account.driver == "antigravity" && w.id == "3p-weekly" { "antigravity/Claude and GPT" } else { normalize_plan(account.driver, "") }
+            if w.kind == "weekly" && name == plan && w.usedPercent is .Some(used) {
+                return .Some((used, parse_iso_ms(w.resetsAt ?? "") ?? 0))
+            }
+        }
+    }
+    .None
+}
+
+priv fn completed_stop(paths: Paths, plan: str, since: i64) -> bool needs { std.sys.Fs } {
+    let tail = read_tail(std.path.join(paths.state_dir, "log.jsonl"), WORKFLOWS_TAIL_BYTES) ?? ""
+    for line in tail.lines() {
+        let row = try { std.json.decode<LogRow>(line)? } catch { std.json.Bad { .. } => continue }
+        if row.action == "stop" && (row.plan ?? "") == plan && row.outcome == "ok" && (parse_iso_ms(row.utc) ?? 0) >= since { return true }
+    }
+    false
+}
+
+priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let started = now_timestamp().ns
+    let previous = -1.0
+    let reset: i64 = 0
+    loop {
+        let sample = weekly_usage(paths, plan)
+        let now = now_timestamp()
+        let row = simple_log(std.time.format_rfc3339(now), "push-watch", "sample", timer.elapsed_ms())
+        row.plan = .Some(plan.clone())
+        if sample is .Some((used, next_reset)) {
+            row.detail = .Some("watch=$started used=$used reset=$next_reset")
+            if weekly_refilled(previous, used, reset, next_reset) {
+                let reason = "refill-$started"
+                let saved = save_stop(paths, plan, reason, now, timer) == 0
+                let coord = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
+                row.outcome = if saved { "awaiting-stop" } else { "hold-failed" }
+                append_log(paths, row)
+                let body = "URGENT: STOP $plan. Weekly allowance refilled ($previous% to $used%). Local hold saved=$saved. Run `pace-check stop $plan --reason $reason` now."
+                let (sent, err) = if coord.is_empty() { (false, "Missing Coordinator thread") } else { send_t3_message(paths, coord, body, true) }
+                let stopped = completed_stop(paths, plan, ts_ms(now))
+                if !stopped && saved && !coord.is_empty() && read_queue_strict(paths) is .Ok(q)
+                    && is_plan_stopped(q, plan) is .Some(hold) && hold.reason == reason {
+                    let (ok, why) = send_t3_message(paths, coord, body, true)
+                    sent = ok
+                    err = why
+                    stopped = completed_stop(paths, plan, ts_ms(now))
+                }
+                row.duration_ms = timer.elapsed_ms()
+                row.utc = std.time.format_rfc3339(now_timestamp())
+                row.outcome = if !saved { "hold-failed" } else if stopped { "refill" } else if !sent { "wake-failed" } else { "stop-unconfirmed" }
+                if !sent { row.error = .Some(err) }
+                append_log(paths, row)
+                if saved && stopped { return 0 }
+                std.sys.Stdio.eprintln("Refill: local hold saved=$saved, stop confirmed=$stopped. Check the Coordinator and pace-check log.")
+                return 1
+            }
+            if used > previous { previous = used }
+            if reset == 0 && next_reset > 0 { reset = next_reset }
+        } else {
+            row.outcome = "meter-unavailable"
+            row.detail = .Some("watch=$started")
+        }
+        append_log(paths, row)
+        if !wait_seconds("120") { return 1 }
+    }
+}
+
+priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+    if args.len() < 2u64 || args[1] == "-h" || args[1] == "--help" {
+        let _ = try { std.sys.Stdio.write_out("usage: pace-check stop <plan> [--reason TEXT]\n")?; true } catch { std.sys.IoError { .. } => false }
+        return if args.len() >= 2u64 { 0 } else { 2 }
+    }
+    let plan = canonical_plan_arg(args[1])
+    let reason = "stopped by pace-check stop"
+    let i: u64 = 2u64
+    while i < args.len() {
+        if args[i] == "--reason" && i + 1u64 < args.len() {
+            reason = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            std.sys.Stdio.eprintln("pace-check stop: unknown argument ${args[i]}")
+            return 2
+        }
+    }
+    let utc = std.time.format_rfc3339(now)
+    if save_stop(paths, plan, reason, now, timer) != 0 { return 1 }
 
     let self_tid = env_or("T3CODE_THREAD_ID", "")
     let main_id = configured_main_thread()
@@ -2369,7 +2482,7 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
 }
 
 priv fn usage_text() -> str {
-    "usage: pace-check <command> [args]\n\ncommands:\n  hook claude|codex|antigravity   run as a turn-start hook (reads stdin JSON)\n  stop <plan> [--reason TEXT]     stop all runs of a plan across hosts and hold locally until released\n  release-next <plan>             unhold a plan and release only its highest-ranked held chat\n  mark <thread> --rank <N> [--top]\n  unmark <thread>\n  release <thread> [--message TEXT]\n  list [--json]\n  tick [--json]\n  ack-notices                     mark delivered notices reported (reads stdin JSON)\n  off                             switch off and release at most 1 highest-ranked chat per plan\n  on                              switch on\n"
+    "usage: pace-check <command> [args]\n\ncommands:\n  hook claude|codex|antigravity   run as a turn-start hook (reads stdin JSON)\n  push-watch <plan>               check weekly use every two minutes and hold on refill\n  stop <plan> [--reason TEXT]     stop all runs of a plan across hosts and hold locally until released\n  release-next <plan>             unhold a plan and release only its highest-ranked held chat\n  mark <thread> --rank <N> [--top]\n  unmark <thread>\n  release <thread> [--message TEXT]\n  list [--json]\n  tick [--json]\n  ack-notices                     mark delivered notices reported (reads stdin JSON)\n  off                             switch off and release at most 1 highest-ranked chat per plan\n  on                              switch on\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -2389,6 +2502,14 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
                 return 2
             }
             return cmd_hook(paths, args[1], now, timer)
+        }
+        if cmd == "push-watch" {
+            let help = args.len() == 2u64 && (args[1] == "-h" || args[1] == "--help")
+            if args.len() != 2u64 || help {
+                std.sys.Stdio.eprintln("usage: pace-check push-watch <plan>")
+                return if help { 0 } else { 2 }
+            }
+            return cmd_push_watch(paths, canonical_plan_arg(args[1]), timer)
         }
         if cmd == "stop" { return cmd_stop(paths, args, now, timer) }
         if cmd == "release-next" { return cmd_release_next(paths, args, now, timer) }
