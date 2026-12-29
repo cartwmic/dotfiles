@@ -84,19 +84,22 @@ def parse_remote_url(raw):
 
 
 def origin_remote(cwd=None):
-    try:
-        done = subprocess.run(
-            ["git", "remote", "get-url", "origin"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if done.returncode != 0:
-        return None
-    return parse_remote_url(done.stdout.strip())
+    for argv in (["git", "config", "--get", "remote.origin.url"], ["git", "remote", "get-url", "origin"]):
+        try:
+            done = subprocess.run(
+                argv,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if done.returncode == 0:
+            parsed = parse_remote_url(done.stdout.strip())
+            if parsed:
+                return parsed
+    return None
 
 
 def resolve_repo(spec=None, cwd=None):

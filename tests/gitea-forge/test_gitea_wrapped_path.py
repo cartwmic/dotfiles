@@ -577,6 +577,27 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         self.assertEqual(self.gitea_state.git("rev-parse", f"{merge_sha}^1"), self.main_sha)
         self.assertEqual(self.gitea_state.git("rev-parse", f"{merge_sha}^{{tree}}"), self.head_tree)
 
+    def test_change_land_look_runs_on_gitea_without_gh(self):
+        self.assertEqual(self.run_cmd(["git", "push", "-q", "origin", "HEAD:refs/heads/docs/coordinator-relay-route"]).returncode, 0)
+        self.assertEqual(self.run_cmd(["git", "config", f"url.{self.origin}.insteadOf", f"http://{self.host}/cartwmic/budget-steward.git"]).returncode, 0)
+        self.gitea_state.git("update-ref", "refs/pull/47/head", self.head_sha)
+        self.gitea_state.pulls[47] = {
+            "number": 47,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "title": "docs: coordinator relay",
+            "body": "Plane: AGENT-139\n",
+            "html_url": f"http://{self.host}/cartwmic/budget-steward/pulls/47",
+            "head": {"ref": "docs/coordinator-relay-route", "sha": self.head_sha, "repo": {"full_name": "cartwmic/budget-steward"}},
+            "base": {"ref": "main", "sha": self.main_sha},
+        }
+        change_bin = ROOT / "dot_local/bin/executable_change"
+        res = self.run_cmd(["node", str(change_bin), "land", "--look"])
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("Left out: #47:", res.stdout)
+        self.assertIn("Nothing is ready to merge.", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
