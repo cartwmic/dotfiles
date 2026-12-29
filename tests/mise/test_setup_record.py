@@ -135,27 +135,48 @@ class SetupRecordTest(unittest.TestCase):
             "gh" + "p_" + "a1B2" * 9: "bad credential gh" + "p_" + "a1B2" * 9,
             "proxyuser:proxypass@10.0.0.1:3128": "curl: (5) Could not resolve proxy: proxyuser:proxypass@10.0.0.1:3128",
             "curlrc pa/ss": "curl: (5) Unsupported proxy syntax in 'someone:curlrc pa/ss@10.0.0.2:3128': Bad password",
-            "dblquote pa/ss": 'curl: (5) Unsupported proxy syntax in "someone:dblquote pa/ss@10.0.0.2:3128": Bad password',
-            "npmrc-secret": "https-proxy = npmuser:npmrc-secret@10.0.0.3:3128",
-            "unquoted bad pass": "npm error Invalid proxy someone:unquoted bad pass@10.0.0.4:3128",
-            "flag-proxy-secret": "curl --proxy-user someone:flag-proxy-secret https://example.com",
             "hunter2hunter2": "DB_PASSWORD=hunter2hunter2",
             "two words": 'password: "two words"',
             "flagvalue99": "curl --token flagvalue99 x",
             "abc.def-ghi": "Authorization: Bearer abc.def-ghi",
             "dXNlcjpwYXNz": "authorization: Basic dXNlcjpwYXNz",
             "urlpass": "fatal: https://someone:urlpass@example.com/x failed",
+            "u@rlpass": "fatal: https://someone:u@rlpass@example.com/y failed",
             "signedpart": "GET https://example.com/f.tgz?X-Sig=signedpart 403",
             "MIIEkeybody": "-----BEGIN RSA PRIVATE" + " KEY-----\nMIIEkeybody\n-----END RSA PRIVATE" + " KEY-----",
         }
         rust = "cat <<'TXT'\nreason before npm:some-tool@1.2.3\n%s\nreason after\nTXT\nexit 1" % "\n".join(secrets.values())
         r, records = self.run_script(rust=rust, https_proxy="proxyuser:proxypass@10.0.0.1:3128")
         (failed,) = [s for s in records if s["step"] == "install-rust"]
-        for secret in secrets:
+        for secret in (*secrets, "rlpass"):
             with self.subTest(secret=secret):
                 self.assertNotIn(secret, self.text)
-                self.assertIn(secret, r.stdout)  # the screen is unchanged
+                if secret in secrets:
+                    self.assertIn(secret, r.stdout)  # the screen is unchanged
         for kept in ("npm:some-tool@1.2.3", "reason before", "reason after", "DB_PASSWORD=[redacted]", "example.com/f.tgz"):
+            self.assertIn(kept, failed["last_lines"])
+
+    def test_malformed_proxy_logins_are_redacted_while_failure_reasons_survive(self):
+        secrets = {
+            "ab'cd@remaining": "curl: (5) Unsupported proxy syntax in 'someone:ab'cd@remaining@127.0.0.1:3128': Bad hostname",
+            "dblquote pa/ss": 'curl: (5) Unsupported proxy syntax in "someone:dblquote pa/ss@10.0.0.2:3128": Bad password',
+            "npmrc-secret": "https-proxy = npmuser:npmrc-secret@10.0.0.3:3128",
+            "unquoted bad pass": "npm error Invalid proxy someone:unquoted bad pass@10.0.0.4:3128",
+            "p@ssfrag": "npm error Invalid proxy someone:p@ssfrag@10.0.0.4:3128",
+            "flag-proxy-secret": "curl --proxy-user someone:flag-proxy-secret https://example.com",
+        }
+        rust = (
+            "cat <<'TXT'\nerror: proxy: connection refused\n"
+            "mise ERROR: proxy failed installing npm:foo@1.2.3\n%s\nTXT\nexit 1" % "\n".join(secrets.values())
+        )
+        r, records = self.run_script(rust=rust)
+        (failed,) = [s for s in records if s["step"] == "install-rust"]
+        for secret in (*secrets, "remaining", "ssfrag"):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, self.text)
+                if secret in secrets:
+                    self.assertIn(secret, r.stdout)
+        for kept in ("error: proxy: connection refused", "mise ERROR: proxy failed installing npm:foo@1.2.3", "Bad hostname", "Bad password"):
             self.assertIn(kept, failed["last_lines"])
 
     def test_a_missing_mise_is_recorded(self):
