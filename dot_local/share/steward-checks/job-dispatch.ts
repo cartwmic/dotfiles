@@ -196,14 +196,15 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?
         AND status NOT IN ('completed','failed','cancelled')`);
       for (const id of Object.keys(panels)) if (!active.get(id)) delete panels[id];
-      const holds = Object.entries(panels).filter(([id]) => id !== args[1]).map(([id, reviews]) => ({ id, reviews }));
+      const holds: { id: string; reviews: string[]; lead?: string }[] = Object.entries(panels).filter(([id]) => id !== args[1]).map(([id, reviews]) => ({ id, reviews }));
       for (const s of state.starts) {
         if (s.reviews && !s.reported && (!s.id || (!ended.get(s.id) && (!request || request.lead !== s.id))))
-          holds.push({ id: "", reviews: s.reviews });
+          holds.push({ id: "", reviews: s.reviews, lead: s.id });
       }
-      reserveReviews(measured, holds, id => db.prepare(`SELECT DISTINCT turn_id FROM workflow_steps
+      const reserve = (resume = "") => reserveReviews(measured, resume ? holds.filter(h => h.lead !== resume) : holds, id => db.prepare(`SELECT DISTINCT turn_id FROM workflow_steps
         WHERE run_id=? AND kind='agent' AND (name LIKE 'review-%' OR name LIKE 'retry-%') AND turn_id IS NOT NULL`)
         .all(id).map(row => String(row.turn_id)));
+      reserve();
       if (!args.length && !automatic) save();
       if (args[0] === "--review") {
         if (!request) throw Error("No review workflow for this request");
@@ -268,14 +269,19 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
       const available = availableAccounts(accounts, state.starts);
       const usable = accounts.filter(a => a.usable);
-      const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
-        ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
       const isTopStart = args.includes("--top");
-      const ready = available.filter(a => (isTopStart || !overPacePlans.has(a.key)) && choose([a], kind, plans));
-      const launchable = usable.filter(a => {
-        const quote = a.estimates[kind];
-        return (isTopStart || !overPacePlans.has(a.key)) && quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
-      });
+      function price(resume?: string) {
+        if (resume !== undefined) reserve(resume);
+        const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
+          ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
+        const ready = available.filter(a => (isTopStart || !overPacePlans.has(a.key)) && choose([a], kind, plans));
+        const launchable = usable.filter(a => {
+          const quote = a.estimates[kind];
+          return (isTopStart || !overPacePlans.has(a.key)) && quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
+        });
+        return { plans, ready, launchable };
+      }
+      let { plans, ready, launchable } = price();
       for (const row of weekly) {
         const a = accounts.find(f => f.key === account(row));
         Object.assign(row, { jobReady: !!a && launchable.includes(a), overPace: overPacePlans.has(account(row)) || (!!a && a.recent > a.rate) });
@@ -326,8 +332,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("wait", { item, kind, reasons, ...(automatic ? { items: keys } : {}) });
           return "Wait in Todo. " + reasons.join(". ");
         }
-        if (!launchable.length) return wait();
-        const allowances = rows.filter(row => launchable.some(a => a.key === account(row)));
+        // The board orders candidates before we know whose reservation can be reused.
+        const candidates = automatic ? usable : launchable;
+        if (!candidates.length) return wait();
+        const allowances = rows.filter(row => candidates.some(a => a.key === account(row)))
+          .map(row => automatic ? { ...row, jobReady: true } : row);
         const snapshot = join(dir, "dispatch-reading.jsonl");
         async function inspectBoard() {
           writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
@@ -367,13 +376,23 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           for (const candidate of report.waiting ?? []) {
             const key = candidate.key;
             const mark = marks.get(key);
+            const pending = state.starts.find(s => !s.id && s.item === key);
+            if (pending) {
+              log("wait", { item: key, mark: pending.mark, attempt: pending.run, reason: "unconfirmed delivery: check T3 before retrying" });
+              continue;
+            }
             if (!mark || !current(key) || state.starts.some(s => s.mark === mark.id)) {
               skip(key, "missing, replaced or already attempted brief");
               continue;
             }
             const active = activeStart(key);
-            if (active && (!active.id || active.id !== mark.resume)) {
-              skip(key, active.id ? "already started" : "unconfirmed delivery: check T3 before retrying");
+            if (active && active.id !== mark.resume) {
+              skip(key, "already started");
+              continue;
+            }
+            ({ plans, ready, launchable } = price(mark.resume));
+            if (!launchable.some(a => allowed.some(r => pool(r.instanceId, r.model) === a.key))) {
+              skip(key, "no room after review reservations");
               continue;
             }
             if (mark.resume) {
@@ -491,15 +510,21 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         // Save pending item rank BEFORE starting the thread so turn 1 is already ranked and
         // a rank-save failure stops before launching any worker (nothing running is ever cut).
         const fresh = automatic ? await inspectBoard() : undefined;
-        const rankKey = resume || `item:${item}`;
-        const oldRank = automatic ? (await readPace()).ranks.find(r => r.thread === rankKey) : undefined;
+        const rankKey = `item:${item}`;
+        const oldRank = pace?.ranks.find(r => r.thread === (resume || rankKey));
+        const sameRank = (ranks: Rank[]) => JSON.stringify(ranks.find(r => r.thread === (resume || rankKey))) === JSON.stringify(oldRank);
         async function undoRank() {
+          if (resume) return;
+          const assigned = (await readPace()).ranks.find(r => r.thread === rankKey);
+          if (assigned && (assigned.rank !== rank || assigned.top !== top)) return;
           const args = oldRank ? ["mark", rankKey, "--rank", String(oldRank.rank), ...(oldRank.top ? ["--top"] : [])] : ["unmark", rankKey];
           const restored = await runCommandResult(paceBin, args, { timeout: 15000 });
           if (restored.code) throw Error("Could not restore rank for " + item);
         }
-        const preMark = await runCommandResult(paceBin, ["mark", rankKey, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
-        if (preMark.code) throw Error(`Failed to record pre-launch rank for ${item}: pace-check mark failed (exit ${preMark.code}): ${preMark.stderr.trim()}`);
+        if (!resume) {
+          const preMark = await runCommandResult(paceBin, ["mark", rankKey, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
+          if (preMark.code) throw Error(`Failed to record pre-launch rank for ${item}: pace-check mark failed (exit ${preMark.code}): ${preMark.stderr.trim()}`);
+        }
         if (refresh) {
           let confirmed = false;
           try {
@@ -513,7 +538,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
                 b.sessionLeft !== a.sessionLeft || b.sessionResetsAt !== a.sessionResetsAt ||
                 b.perHour !== a.perHour || b.mayUsePerHour !== a.mayUsePerHour;
             });
-            if (changed || currentPace.over.has(pick.key) || reviewAccounts?.some(key => currentPace.over.has(key)) ||
+            if (changed || (resume && !sameRank(currentPace.ranks)) || currentPace.over.has(pick.key) || reviewAccounts?.some(key => currentPace.over.has(key)) ||
                 JSON.stringify(fresh.waiting) !== JSON.stringify(report.waiting) ||
                 !modelStatus(selected, fresh.models)?.eligible || recipientChanged ||
                 !current(item!) || existsSync(join(dir, "manual")) || Date.now() >= chosen.expires ||
@@ -568,8 +593,10 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (automatic && current(item!)) unlinkSync(join(folder, item!));
         let rankWarning: string | undefined;
         const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : []), "--clear-item", item!];
-        const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
-        if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
+        if (!resume || sameRank((await readPace()).ranks)) {
+          const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
+          if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
+        }
         let planeWarning: string | undefined;
         if (kind === "lead") {
           const planeBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");

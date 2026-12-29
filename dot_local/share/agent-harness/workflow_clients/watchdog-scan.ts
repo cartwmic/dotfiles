@@ -485,7 +485,7 @@ interface Alerted {
   // AGENT-506: app-t3code.slice cgroup memory.events `high` counter state across 10-minute scans.
   memoryLimit?: MemoryLimitState;
 }
-export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
+export interface AllowanceState { checkedAt: number; marks: Record<string, unknown>; warnedStarts?: string[] }
 export interface MemoryLimitState { lastHigh: number | null; streak: number; lastEnded?: number | null; boot?: string; guaranteeOff?: boolean }
 
 function readAlerted(file: string): Alerted {
@@ -530,8 +530,8 @@ function writeAlerted(file: string, alerted: Alerted): string {
 }
 
 export function readAllowanceState(): AllowanceState {
-  const { checkedAt, marks } = readAlerted(commonPaths().alertedPath).allowances ?? {};
-  return { checkedAt: Number(checkedAt) || 0, marks: marks !== null && typeof marks === "object" ? marks : {} };
+  const { checkedAt, marks, warnedStarts } = readAlerted(commonPaths().alertedPath).allowances ?? {};
+  return { warnedStarts, checkedAt: Number(checkedAt) || 0, marks: marks !== null && typeof marks === "object" ? marks : {} };
 }
 export function saveAllowanceState(state: AllowanceState): void {
   updateAlerted((saved) => { saved.allowances = state; });
@@ -1937,7 +1937,7 @@ async function warnAllowances(now: number, test = false): Promise<string> {
     const run = await runStewardCheck(script, ["--t3", watchdogPaths("").t3Bin], { timeout: ALLOWANCE_CHECK_TIMEOUT_MS, input: JSON.stringify({ now, marks: state.marks, test, balance: !test }) });
     if (run.code !== 0) return row("unavailable", run.timedOut ? "the check timed out" : `the check exited ${run.code}: ${lastLineOf(run.stderr)}`);
     const { notices, marks, ...reading } = JSON.parse(lastLineOf(run.stdout));
-    if (!test) saveAllowanceState({ checkedAt: now, marks });
+    if (!test) saveAllowanceState({ ...state, checkedAt: now, marks });
     const coord = readThreadId().threadId;
     const resolveRole = (role: string): string => (role === "main" ? MAIN_THREAD_ID : role === "coordinator" ? coord : role);
     const allRoles = test ? ["main"] : coord === MAIN_THREAD_ID ? ["main"] : ["main", "coordinator"];
@@ -1982,6 +1982,25 @@ async function warnAllowances(now: number, test = false): Promise<string> {
       const attempt = await runStewardCheck(script, ["--automatic"], { timeout: ALLOWANCE_CHECK_TIMEOUT_MS, input: "" });
       appendWorkflowLog("watchdog-hourly", attempt.code ? "unavailable" : "ok",
         lastLineOf(attempt.code ? attempt.stderr : attempt.stdout), { action: "ready-brief" });
+    }
+    const dispatch = path.join(ready, "../dispatch.json");
+    if (!test && fs.existsSync(dispatch)) {
+      const { starts } = JSON.parse(fs.readFileSync(dispatch, "utf8"));
+      const warnedStarts: string[] = [];
+      for (const { item, mark, id, run } of starts) {
+        if (id || !mark || !run) continue;
+        if (state.warnedStarts?.includes(run)) {
+          warnedStarts.push(run);
+          continue;
+        }
+        const warning = `Delivery of ${item} is unconfirmed. Check the chat before retrying. Receipt ${mark}, attempt ${run}.`;
+        const sent = await deliverNotice("ready-brief", coord, warning, { items: [item] });
+        appendWorkflowLog("watchdog-hourly", sent.ok ? "sent" : "not-sent", warning,
+          { action: "ready-recovery", item, mark, run });
+        if (sent.ok) warnedStarts.push(run);
+        else unsent++;
+      }
+      saveAllowanceState({ ...readAllowanceState(), warnedStarts });
     }
     const outcome = unsent > 0 ? "not-sent" : notices.length > 0 ? "warned" : reading.allowances.some((a: { state: string }) => a.state !== "not known") ? "ok" : "unavailable";
     return row(outcome, "", { ...reading, checkedAt: new Date(now).toISOString(), warnings: notices.map((n: { text: string }) => n.text) });

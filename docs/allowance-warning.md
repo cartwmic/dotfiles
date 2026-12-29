@@ -10,7 +10,7 @@ Main and the Coordinator both get one message per reset period when an allowance
 
 The Coordinator runs `plane-item ready ITEM BRIEF_FILE --rank N` after checking dependencies. For a lead already assigned and at rest, append `--resume THREAD`. This saves a private copy of the brief and posts a receipt on the board. Editing the original file leaves the saved copy unchanged. A finish line or an approval alone leaves the job waiting.
 
-Every ten minutes the personal allowance scan takes the first eligible mark in board order. It checks open decisions, dates, allowance and the assignment again before sending. The launch lock is shared with immediate starts. An unconfirmed delivery keeps its reservation in `dispatch.json`. Check the chat before clearing one. Look for `job-pace` in the workflow log.
+Every ten minutes the personal allowance scan takes the first eligible mark in board order. It checks open decisions, dates, allowance and the assignment again before sending. The launch lock is shared with immediate starts. New leads get a pending rank before launch. A resting lead keeps its existing priority until delivery is confirmed. The dispatcher applies the requested rank only if the priority is unchanged. An unconfirmed delivery keeps its reservation in `dispatch.json`. The watchdog tells the Coordinator the item, receipt and attempt. Check the chat before clearing one. Look for `job-pace` in the workflow log.
 
 Use `plane-item pause ITEM` to cancel a pending mark. A send already in progress can finish. Answers, reviews, alarms and installation notices still arrive. Mark again to authorize another delivery. Set `STEWARD_WATCHDOG_SLOT_WAKE=0` to disable the automatic pass.
 

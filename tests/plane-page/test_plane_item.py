@@ -1115,7 +1115,10 @@ class PlaneItemTests(unittest.TestCase):
         self.assertTrue(queue()[0]["dependency_done"])
         self.state["items"][1]["state"] = "s-todo"
         self.assertFalse(queue()[0]["dependency_done"])
-        self.assertEqual(queue()[0]["handoff"], "Waits for: dependency, until AGENT-2")
+        self.assertEqual(queue()[0]["handoff"], "Waits for: explicit item, until AGENT-2")
+        self.state["items"][0]["description_html"] = "<p>Waits for: room on Codex, until AGENT-999</p>"
+        with self.subTest(case="missing dependency"):
+            self.assertFalse(queue()[0]["dependency_done"])
         self.assertEqual(self.run_script("pause", "AGENT-1", T3CODE_THREAD_ID="coord").returncode, 0)
         self.assertEqual(queue(), [])
         self.state["items"][0]["state"] = "s-prog"

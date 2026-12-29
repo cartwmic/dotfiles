@@ -262,6 +262,11 @@ same(attempts(), 0, "automatic starts off");
 fs.writeFileSync(watchdogEnv, "STEWARD_WATCHDOG_SLOT_WAKE=1\n");
 await scan();
 same(attempts(), 1, "one attempt per scan");
+fs.writeFileSync(path.join(ready, "../dispatch.json"), JSON.stringify({
+  starts:[{item:"AGENT-1",id:"",mark:"receipt",run:"interrupted"}]}));
+const recovery = (await scan()).coord;
+same(recovery.some(s=>["AGENT-1","receipt","interrupted","before retrying"].every(part=>s.includes(part))),true,recovery);
+same((await scan()).coord, [], "do not repeat a delivered recovery warning");
 """)
 
     def test_pace_check_tick_delivers_notices_and_acks_only_succeeded_sends(self):

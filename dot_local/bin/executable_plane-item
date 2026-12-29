@@ -904,6 +904,13 @@ def matches_recipient(group, lead, resume):
     return (group == "started" and lead == resume) if resume else (group in ("backlog", "unstarted") and not lead)
 
 
+def dependency_done(plane, dependency):
+    try:
+        return plane.group(*plane.lookup(dependency)) == "completed"
+    except NotFound:
+        return False
+
+
 def list_items(plane, project, state_name=None, prior=None, *, leads=False, snapshot=False, comments_since=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     marked = leads and os.getenv("LEAD_NEXT_MARKED") == "1"
@@ -972,9 +979,13 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
         if marked:
             row = rows[-1]
             row["handoff"] = info["handoff"]
-            if wait_kind(info["handoff"]) == "item":
+            wait = wait_kind(info["handoff"])
+            if wait:
                 dependency = info["handoff"].rpartition(", until ")[2]
-                row["dependency_done"] = plane.group(*plane.lookup(dependency)) == "completed"
+                # The picker treats free-form room requests as satisfied when a slot opens.
+                row["handoff"] = f"Waits for: explicit {wait}, until {dependency}"
+            if wait == "item":
+                row["dependency_done"] = dependency_done(plane, dependency)
     if leads and not marked:
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         try:
@@ -991,7 +1002,7 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
             dependency = row["handoff"].rpartition(", until ")[2]
             if wait_kind(row["handoff"]) == "item" and not dependency.startswith(project.upper() + "-"):
                 if dependency not in external:
-                    external[dependency] = plane.group(*plane.lookup(dependency)) == "completed"
+                    external[dependency] = dependency_done(plane, dependency)
                 row["dependency_done"] = external[dependency]
     if snapshot:
         return snapshot_items(rows, entries)

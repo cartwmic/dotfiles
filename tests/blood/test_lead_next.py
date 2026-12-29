@@ -449,21 +449,42 @@ esac""")
         real_mark = ready / "AGENT-2"
         receipt = json.loads(real_mark.read_text())["id"]
         self.assertEqual(receipt, board.rows()[-1]["receipt"])
+        self.open_items_file.write_text('[{"kind":"card","item":"AGENT-2"}]')
+        automatic_scan(**launch_env)
+        self.assertEqual(sent.read_text(), "")
+        self.open_items_file.write_text("[]")
         for until in ("2099-01-01", "card " + "a"*32):
             board.state["items"][1]["description_html"] = f"<p>Waits for: delivery, until {until}</p>"
             self.open_items_file.write_text(json.dumps([dict(kind="card", runId="a"*32)]))
             automatic_scan(**launch_env)
             self.assertEqual(sent.read_text(), "", until)
             self.assertTrue(real_mark.exists())
-        board.state["items"][1]["description_html"] = ""
         self.open_items_file.write_text("[]")
+        for wait in ("renewal: weekly allowance, until 2099-01-01", "room on Codex, until AGENT-1"):
+            with self.subTest(wait=wait):
+                board.state["items"][1]["description_html"] = f"<p>Waits for: {wait}</p>"
+                automatic_scan(**launch_env)
+                self.assertEqual(sent.read_text(), "")
+                self.assertTrue(real_mark.exists())
+        board.state["items"][1]["description_html"] = ""
+        board.state["items"][2].update(priority="urgent", created_at=at(-170),
+                                      description_html="<p>Waits for: room on Codex, until AGENT-999</p>")
+        result = board.run_script("ready", "AGENT-3", str(saved), "--rank", "1", **launch_env)
+        self.assertEqual(result.returncode, 0, result.stderr)
         automatic_scan(**launch_env)
+        self.assertTrue((ready / "AGENT-3").exists())
         self.assertFalse(real_mark.exists())
         self.assertIn("Board item: AGENT-2", (self.dir / "received").read_text())
+        self.assertIn("Saved brief", (self.dir / "received").read_text())
+        launched = [r for r in map(json.loads, self.workflows_log.read_text().splitlines())
+                    if r.get("mark") == receipt and r["outcome"] == "started"]
+        self.assertEqual([(r["item"],r["id"]) for r in launched], [("AGENT-2","new")])
+        automatic_scan(**launch_env)
         self.assertEqual(board.state["items"][0]["state"], "s-todo")
         self.assertEqual(board.state["items"][1]["state"], "s-prog")
         self.assertEqual(sent.read_text().splitlines(), ["new"])
         (self.dir / "received").unlink()
+        self.assertEqual(board.run_script("pause", "AGENT-3", **launch_env).returncode, 0)
         prior = json.loads((meters / "dispatch.json").read_text())
         prior["starts"][0].update(id="resting", item="AGENT-1", at=at(-150), totals={"codex":{"through":1,"partial":False,"points":2}})
         (meters / "dispatch.json").write_text(json.dumps(prior))
@@ -493,12 +514,27 @@ esac""")
         self.assertEqual([r["item"] for r in skips], ["AGENT-1", "AGENT-1"])
         saved_mark = mark.read_bytes()
         marks_log.write_text("")
-        fake_pace.write_text(saved_pace.replace('"ranks":[]', '"ranks":[{"thread":"resting","rank":1,"top":true}]')
-                             + f'if [ "$1" = mark ] && [ "$4" = 2 ]; then rm -f "{mark}"; fi\n')
+        fake_pace.write_text(saved_pace.replace('"ranks":[]','"ranks":[{"thread":"resting","rank":1,"top":true}]')
+                             + f'if [ "$1" = list ] && [ "$(wc -l < "{marks_log}")" -ge 2 ]; then rm -f "{mark}"; fi\n')
         automatic_scan(**launch_env)
-        self.assertEqual(sent.read_text().splitlines(), ["new"])
-        self.assertEqual(json.loads(marks_log.read_text().splitlines()[-1]), ["mark", "resting", "--rank", "1", "--top"])
+        with self.subTest(case="cancel does not release held messages"):
+            self.assertFalse(mark.exists())
+            self.assertTrue(all(json.loads(line)[0] == "list" for line in marks_log.read_text().splitlines()))
         mark.write_bytes(saved_mark)
+        marks_log.write_text("")
+        fake_pace.write_text(saved_pace.replace("then echo", """then
+  if [ "$(wc -l < "$HOME/pace-marks.jsonl")" -gt 1 ]; then
+    echo '{"ranks":[{"thread":"resting","rank":1,"top":true}]}'
+    exit 0
+  fi
+  echo"""))
+        automatic_scan(**launch_env)
+        self.assertTrue(mark.exists())
+        self.assertEqual(sent.read_text().splitlines(), ["new"])
+        self.assertTrue(all(json.loads(line)[0] == "list" for line in marks_log.read_text().splitlines()))
+        tight = json.loads(original_limits)
+        tight["accounts"][0]["limits"]["windows"][0]["usedPercent"] = 99.8
+        (self.dir / "limits").write_text(json.dumps(tight))
         fake_pace.write_text(saved_pace)
         result = automatic_scan(**launch_env)
         self.assertTrue((self.dir / "received").exists(), result)
@@ -516,6 +552,7 @@ esac""")
         self.assertFalse((self.dir / "received").exists())
         (meters / "dispatch.json").unlink()
         (meters / "history.jsonl").write_text(saved_history)
+        (self.dir / "limits").write_text(original_limits)
         self.plane_file.write_text(original_queue)
         self.assertIn("Started new", start().stdout)
         saved = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
