@@ -453,7 +453,7 @@ node_tests() {
   # A Pi extension is TypeScript: node 22.6 or newer runs it by stripping the types (CI's setup-node step gives it).
   # The extensions that import bun:test, run by bun.
   nightly_phase "run Bun tests"
-  bun test \
+  ${CI_NIGHTLY_EVENTS:+python3 -B scripts/ci-par.py --nightly-run node-and-bun-tests} bun test \
     dot_pi/private_agent/extensions/auto-compact/index.test.ts \
     dot_pi/private_agent/extensions/goal/helpers.test.ts
   # Two node runners at once. The first gives each test file its own process: the tests that start processes or set
@@ -462,7 +462,7 @@ node_tests() {
   # scripts/node-test-leak-guard.mjs fails the test after one that leaves the environment, a global, a timer or the like changed, in any order of files.
   nightly_phase "run Node tests"
   iso_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node-isolated.XXXXXX")
-  node ${nightly_import:+"$nightly_import"} --experimental-strip-types --disable-warning=ExperimentalWarning --test \
+  ${CI_NIGHTLY_EVENTS:+python3 -B scripts/ci-par.py --nightly-run node-and-bun-tests} node ${nightly_import:+"$nightly_import"} --experimental-strip-types --disable-warning=ExperimentalWarning --test \
     tests/node-no-leak/leak-guard.test.mjs \
     tests/steward-checks/allowances.test.ts \
     tests/steward-checks/job-pace.test.ts \
@@ -473,7 +473,7 @@ node_tests() {
     tests/change-closeout/intent.test.ts >"$iso_log" 2>&1 &
   iso_pid=$!
   node_rc=0
-  node ${nightly_import:+"$nightly_import"} --experimental-strip-types --disable-warning=ExperimentalWarning --test-isolation=none --import ./scripts/node-test-leak-guard.mjs --test \
+  ${CI_NIGHTLY_EVENTS:+python3 -B scripts/ci-par.py --nightly-run node-and-bun-tests} node ${nightly_import:+"$nightly_import"} --experimental-strip-types --disable-warning=ExperimentalWarning --test-isolation=none --import ./scripts/node-test-leak-guard.mjs --test \
     dot_pi/private_agent/extensions/agent-check/index.test.ts \
     dot_pi/private_agent/extensions/axon-playbook/index.test.ts \
     dot_pi/private_agent/extensions/shartifact-vouch/index.test.ts \
@@ -724,9 +724,14 @@ if [ "${is_secondary_pool:-0}" -eq 1 ]; then exit "$status"; fi
 # own and all at once, so nothing loads them. Each streams into its own log file, which stays on disk, so a hang or a cancel still leaves what each one printed.
 kgate_timing_ids=$(cat "$kgate_timing")
 started=$(date +%s)
-(cd tests/kgate && rc=0 && pids= && for id in $kgate_timing_ids; do (if [ -n "${CI_NIGHTLY_EVENTS:-}" ]; then exec python3 ../../scripts/nightly_result.py -v "$id"; else exec python3 -m unittest -v "$id"; fi) >"$logs/kgate-timing.$id.log" 2>&1 & pids="$pids $!"; done \
+if [ -n "${CI_NIGHTLY_EVENTS:-}" ]; then
+  python3 -B scripts/ci-par.py --nightly-run tests/kgate $kgate_timing_ids >"$logs/kgate.log" 2>&1 &
+  kgate_pid=$!
+else
+  (cd tests/kgate && rc=0 && pids= && for id in $kgate_timing_ids; do python3 -m unittest -v "$id" >"$logs/kgate-timing.$id.log" 2>&1 & pids="$pids $!"; done \
   && for p in $pids; do wait "$p" || rc=1; done && for id in $kgate_timing_ids; do cat "$logs/kgate-timing.$id.log"; done && exit $rc) >"$logs/kgate.log" 2>&1 &
-kgate_pid=$!
+  kgate_pid=$!
+fi
 ci_wait tests/kgate "$kgate_pid" "$started"
 # The node and bun tests ended long before (about half a minute in): their FAIL name has no folder, so a red from them is not named
 # to the merge gate as a suite and it refuses to judge it unrelated, as it did when a failure there stopped this script.
@@ -738,13 +743,13 @@ rm -f "$node_log"
 nightly_stage pi-terminal
 pi_started=$(date +%s)
 if [ -d "$node_compile_cache" ]; then NODE_COMPILE_CACHE=$node_compile_cache; export NODE_COMPILE_CACHE; fi
-node ${nightly_import:+"$nightly_import"} --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/pi-trim/runtime.test.mjs &
+${CI_NIGHTLY_EVENTS:+python3 -B scripts/ci-par.py --nightly-run pi-terminal} node ${nightly_import:+"$nightly_import"} --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/pi-trim/runtime.test.mjs &
 pi_pid=$!
 ci_wait pi-terminal "$pi_pid" "$pi_started"
 # The pass-text check: no code outside vouch compares the pass text (the sign-off answer is verify --json's sign_off). Under ci_wait, so a failure prints the FAIL line the gate reads.
 vps_started=$(date +%s)
 nightly_stage vouch-pass-string
-sh scripts/check-vouch-pass-string.sh &
+${CI_NIGHTLY_EVENTS:+python3 -B scripts/ci-par.py --nightly-run vouch-pass-string} sh scripts/check-vouch-pass-string.sh &
 ci_wait vouch-pass-string $! "$vps_started"
 nightly_stage
 cat "$logs/kgate.log"

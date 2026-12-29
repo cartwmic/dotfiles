@@ -4,7 +4,8 @@ import { beforeEach, afterEach } from "node:test";
 
 const journal = process.env.CI_NIGHTLY_EVENTS;
 const prefix = process.argv[1]?.endsWith("/pi-trim/runtime.test.mjs") ? "Terminal " : "Node ";
-const record = (t, step) => appendFileSync(journal, JSON.stringify([process.pid, prefix + (t.fullName ?? t.name), step]) + "\n");
+const worker = process.env.NODE_TEST_CONTEXT === "child-v8" ? process.ppid : process.pid;
+const record = (t, step) => appendFileSync(journal, JSON.stringify([worker, prefix + (t.fullName ?? t.name), step]) + "\n");
 beforeEach(t => record(t, "running Node test " + t.name));
 channel("ci.test.step").subscribe(({ t, name }) => record(t, "running " + name));
 afterEach(t => {

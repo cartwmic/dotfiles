@@ -7746,6 +7746,33 @@ esac
             self.assertEqual(K.nightly_command(cmd, tmp, env, {"stdout": subprocess.DEVNULL}, send), 1)
             self.assertEqual(parse(lines), {"dead / test_case.T.test_case": "running test_case (worker exited 9)"})
 
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("node"), "Linux overnight runner")
+    def test_yield_keeps_exits_after_the_pool_before_the_shell_summary(self):
+        import runpy
+        parse = runpy.run_path(str(ROOT / "dot_local/bin/executable_plane-item"))["nightly_failures"]
+        script = (ROOT / "scripts/ci-linux.sh").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").symlink_to(ROOT / "scripts")
+            (root / "tests/kgate").mkdir(parents=True)
+            (root / "tests/kgate/test_hold.py").write_text(
+                "import unittest, os\nclass T(unittest.TestCase):\n    def test_case(self): os._exit(9)\n")
+            (root / "ids").write_text("test_hold.T.test_case\n")
+            (root / "tests/pi-trim").mkdir()
+            (root / "tests/pi-trim/runtime.test.mjs").write_text(
+                'import {test} from "node:test"; test("crashed", () => process.exit(9));')
+            shell = ("set -eu\n. scripts/ci-wait.sh\nstatus=0 logs=. kgate_timing=ids\n"
+                     "node_compile_cache= nightly_import=--import=./scripts/nightly-node.mjs\n"
+                     + script[script.index("kgate_timing_ids="):script.index("# The node and bun tests ended")]
+                     + script[script.index("pi_started="):script.index("vps_started=")]
+                     + 'touch "$KGATE_OUT/nightly-stop"\nexec tail -f /dev/null')
+            lines = []
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 35), KGATE_OUT=tmp)
+            rc = K.nightly_command(["sh", "-c", shell], tmp, env, {"stdout": subprocess.DEVNULL}, lines.append)
+            self.assertEqual(rc, 1)
+            self.assertEqual(parse(lines), {"tests/kgate / test_hold.T.test_case": "running test_case (worker exited 9)",
+                                            "Terminal crashed": "running Node test crashed (worker exited 1)"})
+
     def test_a_stalled_tool_install_names_the_tool(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -781,7 +781,25 @@ def flagged_suites(args):
     return [*args.per_test, *(spec for _, spec in args.split), *(d for _, d in args.shards)]
 
 
+def nightly_run(job, args):
+    if job == "tests/kgate":
+        commands = [([sys.executable, "-m", "unittest", "-v", tid], job) for tid in args]
+    else:
+        commands = [(args, os.getcwd())]
+    with cf.ThreadPoolExecutor() as pool:
+        results = [pool.submit(run, cmd, cwd, job) for cmd, cwd in commands]
+        status = 0
+        for result in results:
+            code, output, _ = result.result()
+            sys.stdout.write(output)
+            if code:
+                status = code if code > 0 else 128 - code
+        return status
+
+
 def main():
+    if sys.argv[1:2] == ["--nightly-run"] and os.environ.get("CI_NIGHTLY_EVENTS"):
+        return nightly_run(sys.argv[2], sys.argv[3:])
     # Taken before any child starts, so no child (or nested ci-par run) inherits a shard name. Unsharded runs set none, so they pop nothing.
     pool_shard = os.environ.pop("CI_POOL_SHARD", "")
     if any(a.startswith("--change-shard") for a in sys.argv[1:]):   # the two-pod change check: exactly one of two argument lists, and no shard environment
