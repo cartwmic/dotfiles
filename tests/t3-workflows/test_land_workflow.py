@@ -1470,6 +1470,32 @@ fs.rmSync(recordDir(7),{recursive:true});
 assert.equal(await early(again=>again?{findings:[note({serious:true})]}:{rows:[]}),1);
 """)
 
+    def test_review_reads_the_early_report_without_private_asks(self):
+        self.journey(r"""
+cli('brief');
+const form=path.join(dir,'closeouts',record.sha256+'.json');
+const out=JSON.parse(fs.readFileSync(form));
+out.asked[0].words='private question';
+out.seconds=52;
+out.observations.personal={kind:'use',version:head,action:'private question',result:'private answer'};
+out.asked[0].evidence=['personal'];
+out.observations.use={kind:'use',version:head,action:'Opened the saved price',result:'Both spaces remained'};
+out.lines[0].evidence=['use'];
+out.observations.live={kind:'installation',version:base,action:'Check installed price',result:''};
+out.lines[1].evidence=['live'];
+fs.writeFileSync(form,JSON.stringify(out));
+const seen=await review();
+assert.equal(seen.outcome,'reviewed',JSON.stringify(seen));
+assert(seen.agents.length);
+for(const {brief} of seen.agents){
+ assert(brief.includes('Both spaces remained'));
+ assert(brief.includes('Different from this head: '+base));
+ assert(brief.includes('OPEN until installation is observed'));
+ assert(!brief.includes('private question') && !brief.includes('private answer'));
+}
+assert(log().some(row=>row.stage==='evidence'&&row.report_seconds===52&&row.pending===1&&row.other_versions===1));
+""")
+
     def test_the_diff_and_the_principles_come_with_the_brief(self):
         self.journey(r"""
 const start='=== The diff.', left='Generated files in this change, not part of the text at the end. You can still read them: record.jsonl';

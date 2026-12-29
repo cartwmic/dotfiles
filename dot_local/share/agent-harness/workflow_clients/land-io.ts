@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { authorize, question, verifyIntent } from "../change/intent.ts";
+import { authorize, closeoutTemplate, question, verifyIntent } from "../change/intent.ts";
 import type { RecordFile } from "../change/intent.ts";
 import { reviewRule, selectedReviewers } from "../seats/load-seat-models.ts";
 import type { Reviewer } from "../seats/load-seat-models.ts";
@@ -19,6 +19,22 @@ type Tolerated = "protection" | "workflows";
 
 function stateDir(): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "coordinator");
+}
+
+export function openReport(intent: RecordFile) {
+  const dir = path.join(stateDir(), "closeouts");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const original = path.join(dir, intent.sha256 + ".json");
+  const read = (file: string) => JSON.parse(fs.readFileSync(file, "utf8"));
+  const earlier = unlessMissing(() => read(original), null);
+  const file = earlier && !("observations" in earlier) ? original + ".new.json" : original;
+  try {
+    fs.writeFileSync(file, JSON.stringify(closeoutTemplate(intent), null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    return { file, created: true, input: read(file) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    return { file, created: false, input: read(file) };
+  }
 }
 
 // Only a file or folder that is not there is empty. Anything else that stops a read is an error.
