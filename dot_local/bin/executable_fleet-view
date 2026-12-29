@@ -1376,14 +1376,16 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         })
     displayed_sources = set()
     unread_rest = unread_lines
+    jobs = fs.in_flight_pieces(in_flight, now)
+    ending_for = fs.build_ending_resolver(
+        jobs=jobs, needs=needs, in_flight=in_flight, handoffs=data.get("handoffs"), plane_items=plane_items_map, db=data["db"], now=now,
+    )
     if ctx_bundle is not None and unread_lines:
-        unread = ic.group_unread(unread_lines, ctx_bundle, ending_for=fs.build_ending_resolver(
-            needs=needs, in_flight=in_flight, handoffs=data.get("handoffs"), plane_items=plane_items_map, db=data["db"], now=now,
-        ))
+        unread = ic.group_unread(unread_lines, ctx_bundle, ending_for=ending_for)
         pieces += [dict(group, kind="result") for group in unread["groups"]]
         displayed_sources = unread.get("sources", set())
         unread_rest = unread["notes"] + unread["rest"]
-    for job in fs.in_flight_pieces(in_flight, now):
+    for job in jobs:
         pieces.append({"kind": "running" if job["bucket"] == "running" else "next", "keys": job["keys"], "id": job["id"], "title": job["title"], "lines": [job["text"]], "fresh": [job["text"]],
                        "facts": job["fact"], "line_only": job["bucket"] != "running"})
 
@@ -1394,9 +1396,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         if thread and kind == "progress":
             subject = "thread:" + thread[1]
             title = thread_titles.get(thread[1]) or label
-            keys = (ctx_bundle or {}).get("thread_keys", {}).get(thread[1])
-            if not keys and subject in in_flight["linked_changes"]:
-                keys = []
+            keys = (ctx_bundle or {}).get("thread_keys", {}).get(thread[1], [])
         if keys is None and ctx_bundle is not None:
             contexts = ctx_bundle["context_for_text"](text)
             keys = [str(c["key"]) for c in contexts if c.get("key")]
@@ -1441,8 +1441,11 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             text, keys, contexts = entry["text"], [], []
             if ctx_bundle:
                 text, keys, contexts = (ctx_bundle[k][place] for k in ("note_cleaned", "note_keys", "note_contexts"))
-            bullet("Update", notices.body([{**entry, "text": text}]), keys, contexts=contexts,
-                   kind="result", subject="news:other", title="Other news")
+            subject = ic.unboarded_subject({"kind": "news", "result": text, "id": "notice:" + str(entry["id"])}) if ic else ""
+            ending, fact = ending_for(keys, text, subject)
+            body = notices.body([{**entry, "text": text}])
+            bullet("Update", body + " — Ending: " + ending, keys, contexts=contexts, kind="result", subject=subject, title="Update")
+            pieces[-1].update(facts=[body, fact], fresh=["Ending: " + ending])
 
     for line in (data["held"] or "").splitlines():
         if line.strip():

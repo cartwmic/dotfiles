@@ -1104,7 +1104,16 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         self.assertIn("[m-0010]", joined)
         self.assertIn("[m-0011]", joined)
         self.assertIn("Merged Claims report v2", joined)
-        self.assertRegex(joined, r"# Other news .*\n(?:.*\n)?\*\*Unread results\*\* \(2; to clear: unread-results seen 4 3\)")
+        self.assertEqual(joined.count("# Other news"), 1)
+        for n in (3, 4):
+            self.assertIn(f"unread-results seen {n})", joined)
+        tags = re.findall(r"=== (news:[^@]+)@(\w+) ===", joined)
+        self.assertEqual(len(tags), 2)
+        ctx_bundle["unread_by_id"]["m-0012"]["result"] = "Changed audit."
+        groups = ic.group_unread(raw_lines, ctx_bundle)["groups"]
+        _, stats = ic.render_subjects([dict(g, kind="result") for g in groups], ctx_bundle,
+                                      memo_entries={k: {"hash": h, "text": "Saved."} for k, h in tags})
+        self.assertEqual(stats["hits"], 1)
         self.assertNotIn("# Widget audit", joined)
         self.assertIn("pass 2 fixed both leaks", joined)
 

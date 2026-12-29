@@ -1554,7 +1554,10 @@ class InFlightCLI(FleetCase):
         }) + "\n")
         self.add_thread("mcp:pump-lead", "Pump repair", "Fitting impeller. Previous work: https://github.com/someone/garden/pull/41", run_status="running",
                         prs=[pr_obj("someone/garden", 42), pr_obj("someone/garden", 41, state="merged")])
-        self.add_thread("mcp:running-lead", "Check drains", "Inspecting pipes", run_status="running")
+        self.add_thread("mcp:running-lead", "Check drains", "Inspecting pipes after https://github.com/someone/garden/pull/41", run_status="running")
+        (self.state / "waiting-main.json").write_text(json.dumps([
+            dict(id="n-pump", at=1796760000, sender="lead", text="Queued pump news https://github.com/someone/garden/pull/42", routine=True),
+        ]))
         self.state_md.write_text("## Held threads (today)\n- `mcp:running-lead` until tomorrow\n- `mcp:pump-lead` awaiting inspection\n")
         out = self.view(HOME=str(home))
         blocks = out.split("\n# ")
@@ -1569,7 +1572,9 @@ class InFlightCLI(FleetCase):
         self.assertIn("awaiting inspection", change)
         lead = next(b for b in blocks if "Inspecting pipes" in b)
         self.assertIn("Running now: lead", lead)
-        self.assertIn("until tomorrow", lead)
+        for phrase, block in [("until tomorrow", lead), ("Queued pump news", change), ("Ending: next step", change)]:
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, block)
         self.assertEqual(out.count("until tomorrow"), 1)
         tags = [re.search(r"=== (work:[^ ]+) ===", b)[1] for b in (change, lead)]
         saved = inproc.run(SCRIPT, "cache-put", "--batch", input="".join(
@@ -1581,7 +1586,7 @@ class InFlightCLI(FleetCase):
         self.assertEqual(again.count("Drains on hold."), 1)
         self.assertNotIn("Open change: Replace pump", again)
         self.assertNotIn("until tomorrow", again)
-        self.assertIn("[m-912]", again)
+        self.assertRegex(again, r"\[m-912\] — Ending: next step.*review")
         self.assertNotIn("Fitting impeller", again)
         self.assertNotIn("awaiting inspection", again)
         self.gh["opened"]["stdout"] = json.dumps([open_pr(42, "Replace pump", draft=True)])

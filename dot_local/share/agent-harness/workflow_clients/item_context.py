@@ -2157,6 +2157,9 @@ def resolve_all_context(
             continue
         for host, repo, pnum in extract_pr_refs(txt_u):
             _note_pr_ref(host, repo, pnum)
+    for entry in data.get("pending_news", ()):
+        for ref in extract_pr_refs(entry["text"]):
+            _note_pr_ref(*ref)
     for rec in data.get("refused") or []:
         if isinstance(rec, dict) and isinstance(rec.get("repo"), str):
             for pnum in rec.get("prs") or []:
@@ -2261,7 +2264,8 @@ def resolve_all_context(
         if e.get("runId"):
             entries_by_run[str(e["runId"])] = e
 
-    subjects = fs.subject_index(db, data.get("opened") or [], data.get("handoffs") or {}, pr_keys, data.get("coordinator_id"))
+    thread_keys: dict[str, list[str]] = {}
+    subjects = fs.subject_index(db, data.get("opened") or [], data.get("handoffs") or {}, pr_keys, data.get("coordinator_id"), thread_keys=thread_keys)
     _, linked_changes, keys_for_thread, keys_for_pr = subjects
     for pr in data.get("opened") or ():
         repo, num = pr["repository"]["nameWithOwner"], pr["number"]
@@ -2271,7 +2275,6 @@ def resolve_all_context(
     all_threads = list(db.get("threads") or []) + list(db.get("closed_leads") or [])
     held_text = str(data.get("held") or "")
     held_thread_ids = set(THREAD_ID_BACKTICK_RE.findall(held_text))
-    thread_keys: dict[str, list[str]] = {}
     thread_title_keys: dict[str, list[str]] = {}
     threads_needing_first_msg: set[str] = set()
     for t in all_threads:
@@ -2353,8 +2356,10 @@ def resolve_all_context(
     note_keys: list[list[str]] = []
     note_ptrs: list[list[tuple[str, str]]] = []
     notes = (view.get("groups") or {}).get("Notes from the Coordinator") or []
-    for note in [*notes, *(entry["text"] for entry in data.get("pending_news", ()))]:
+    for place, note in enumerate([*notes, *(entry["text"] for entry in data.get("pending_news", ()))]):
         clean_n, ks, ps = strip_note_tags(note, allowed_projects=allowed_projects)
+        if place >= len(notes):
+            ks = unread_keys({"kind": "news", "result": note}, {}, allowed_projects, pr_keys)
         note_cleaned.append(clean_n)
         note_keys.append(ks)
         note_ptrs.append(ps)
@@ -3180,6 +3185,15 @@ def _is_verbatim_news(it: dict) -> bool:
     )
 
 
+def unboarded_subject(it):
+    refs = _item_pr_refs(it)
+    if len(refs) == 1 and refs[0][0] == "github.com":
+        return fs.pr_group(*refs[0][1:])
+    if _is_verbatim_news(it):
+        return "news:" + compute_subject_fingerprint(it.get("source_message_id") or it["id"])
+    return "subject:" + _slugify_subject(flat(it.get("subject") or "General"))
+
+
 def group_unread(unread_lines: list[str], ctx_bundle: dict, *, ending_for=None) -> dict:
     """Unread results sorted into subjects: `groups` (id, title, keys, lines, fresh, facts, newest), plus the `notes` before and the `rest` after them.
 
@@ -3277,15 +3291,8 @@ def group_unread(unread_lines: list[str], ctx_bundle: dict, *, ending_for=None) 
             gtitle = (b_ctx.get("title") if b_ctx else "") or flat(it.get("subject") or primary_k)
             g_board_keys = list(ks)
         else:
-            subj = flat(it.get("subject") or "General")
-            refs = _item_pr_refs(it)
-            if len(refs) == 1 and refs[0][0] == "github.com":
-                gkey, gtitle = fs.pr_group(*refs[0][1:]), subj
-            elif _is_verbatim_news(it):
-                gkey, gtitle = "news:other", "Other news"
-            else:
-                gkey = f"subject:{_slugify_subject(subj)}"
-                gtitle = subj
+            gkey = unboarded_subject(it)
+            gtitle = flat(it.get("subject") or "General")
             g_board_keys = []
 
         if gkey not in groups:
@@ -3328,7 +3335,7 @@ def group_unread(unread_lines: list[str], ctx_bundle: dict, *, ending_for=None) 
             title, request, result = flat(it.get("title")), flat(it.get("request")), flat(it.get("result"))
             if _is_verbatim_news(it):
                 title, result = strip_note_tags(title)[0], strip_note_tags(result)[0]
-            ending, ending_fact = ending_for(_keys_for_unread(it), f"{title} {request} {result}") if callable(ending_for) else ("", "")
+            ending, ending_fact = ending_for(_keys_for_unread(it), f"{title} {request} {result}", gk) if callable(ending_for) else ("", "")
             replies: list[dict] = []
             if is_open:
                 still_open, _u, next_replies = _classify_unanswered(
@@ -3419,7 +3426,7 @@ def render_subjects(pieces: list[dict], ctx_bundle: dict | None, *, memo_entries
         parts = subject["pieces"]
         numbers = [p["n"] for p in parts if p.get("n")]
         kinds = {p["kind"] for p in parts}
-        return (min(numbers) if numbers else 10**6, "result" not in kinds, "running" not in kinds)
+        return (subject["id"].startswith("news:"), min(numbers) if numbers else 10**6, "result" not in kinds, "running" not in kinds)
 
     blocks.sort(key=lambda s: max((p.get("newest") or "" for p in s["pieces"]), default=""), reverse=True)
     blocks.sort(key=rank)
@@ -3432,6 +3439,7 @@ def render_subjects(pieces: list[dict], ctx_bundle: dict | None, *, memo_entries
     told: set[str] = set()
     out: list[str] = []
     stats: dict = {"hits": 0, "misses": 0, "hit_ids": [], "left_out": left_out}
+    news_started = False
     for subject in blocks:
         parts = sorted(subject["pieces"], key=lambda p: BLOCK_ORDER.index(p["kind"]))
         keys = list(dict.fromkeys(k for p in parts for k in p.get("keys") or ()))
@@ -3446,6 +3454,11 @@ def render_subjects(pieces: list[dict], ctx_bundle: dict | None, *, memo_entries
         })
         tag = f"{subject['id']}@{fingerprint}"
         head = f"# {title_of(subject)}" + (f" ({subject['key']})" if subject["key"] else "")
+        if subject["id"].startswith("news:"):
+            if not news_started:
+                out += ["", "# Other news"]
+                news_started = True
+            head = "-"
         saved = (memo_entries or {}).get(subject["id"])
         out.append("")
         if isinstance(saved, dict) and str(saved.get("hash") or "") == fingerprint and str(saved.get("text") or "").strip():

@@ -1044,7 +1044,7 @@ def run_group(run):
     return "wf:" + str(rid) if rid else ""
 
 
-def subject_index(db, opened_prs, handoffs, pr_keys_map, coordinator_id):
+def subject_index(db, opened_prs, handoffs, pr_keys_map, coordinator_id, *, thread_keys=None):
     # Index lead threads, running threads, and unsettled thread metadata (including non-lead helpers)
     threads_by_id = {}
     pr_to_thread_ids = {}
@@ -1093,7 +1093,7 @@ def subject_index(db, opened_prs, handoffs, pr_keys_map, coordinator_id):
         if tid in visited:
             return []
         visited.add(tid)
-        keys = list(thread_to_active_keys.get(tid) or extract_board_keys_from_text(title))
+        keys = list((thread_keys or {}).get(tid) or thread_to_active_keys.get(tid) or extract_board_keys_from_text(title))
         for pr in prs or []:
             repo, num = pr.get("repository"), pr.get("number")
             if repo and num and pr.get("state") == "open":
@@ -1467,7 +1467,7 @@ def in_flight_pieces(in_flight, now):
     return out
 
 
-def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_items=None, db=None, now=None):
+def build_ending_resolver(*, jobs=(), needs=(), in_flight=None, handoffs=None, plane_items=None, db=None, now=None):
     """Build a resolver returning `(display_ending, fingerprint_ending)` for an unread result.
 
     Returns one of:
@@ -1549,7 +1549,13 @@ def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_item
                 return next(iter(uniq.values()))
         return None
 
-    def resolve(board_keys, text=""):
+    work = {}
+    aliases = in_flight.get("linked_changes") or {}
+    for job in jobs:
+        if job["id"] and not job["keys"]:
+            work.setdefault(aliases.get(job["id"], job["id"]), []).append(job["fact"].removeprefix("Next step: "))
+
+    def resolve(board_keys, text="", subject=""):
         bks = [str(k).upper() for k in (board_keys or ()) if str(k).strip()]
 
         # 1. Decision for him, with its card (explicit card ID in text -> board handoff -> board key)
@@ -1577,6 +1583,9 @@ def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_item
                 if res is not None:
                     return res
 
+        if not bks and subject in work:
+            step = "next step — " + "; ".join(work[subject])
+            return step, step
         if not bks:
             return "no board item", "no-board-item"
 
