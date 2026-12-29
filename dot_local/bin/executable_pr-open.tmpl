@@ -178,15 +178,61 @@ if [ -f "$request" ]; then
 fi
 {{- end }}
 
+{{ if eq .profile "personal" -}}
+gitea_helper=${GITEA_FORGE_HELPER:-$HOME/.local/share/agent-harness/workflow_clients/gitea_forge.py}
+forge=github
+forge_host=github.com
+forge_repo=
+resolve_forge() {
+  if [ -f "$gitea_helper" ] && command -v python3 >/dev/null 2>&1; then
+    resolved=$(python3 -IB -c '
+import json, sys, os
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import gitea_forge
+r = gitea_forge.resolve_repo(sys.argv[2] or None)
+print(r["forge"])
+print(r["host"])
+print(r["slug"])
+print(r["repo_arg"])
+' "$gitea_helper" "$repo" 2>&1) || fail 2 "$resolved"
+    forge=$(printf '%s\n' "$resolved" | sed -n '1p')
+    forge_host=$(printf '%s\n' "$resolved" | sed -n '2p')
+    repo=$(printf '%s\n' "$resolved" | sed -n '3p')
+    forge_repo=$(printf '%s\n' "$resolved" | sed -n '4p')
+  else
+    case $repo in
+      *gitea.internal.cartwmic.com*) fail 2 "gitea_forge.py is missing at $gitea_helper (apply dotfiles)" ;;
+    esac
+    if [ -z "$repo" ]; then
+      url=$(git remote get-url origin 2>/dev/null) || fail 2 "no --repo and this directory has no git remote named origin"
+      case $url in *gitea.internal.cartwmic.com*) fail 2 "gitea_forge.py is missing at $gitea_helper (apply dotfiles)" ;; esac
+      repo=$(printf '%s\n' "$url" | sed -e 's/\.git$//' -e 's#/*$##' | awk -F'[/:]' 'NF >= 2 { print $(NF-1) "/" $NF }')
+    fi
+    forge=github
+    forge_host=github.com
+    forge_repo=$repo
+  fi
+}
+had_repo=0
+[ -z "$repo" ] || had_repo=1
+resolve_forge
+if [ "$had_repo" = 0 ]; then
+  printf '[pr-open] repo %s: taken from the origin of this directory (pass --repo OWNER/REPO to use another)\n' "$forge_repo" >&2
+fi
+[ "$forge" = gitea ] || command -v gh >/dev/null 2>&1 || fail 2 "gh is not on PATH"
+{{- else -}}
 command -v gh >/dev/null 2>&1 || fail 2 "gh is not on PATH"
-command -v pr-body-check >/dev/null 2>&1 || fail 2 "pr-body-check is not on PATH (it ships with the dotfiles, on both desktop profiles: apply them)"
-export GH_CALLER=pr-open
-
+forge=github
+forge_host=github.com
 if [ -z "$repo" ]; then
   url=$(git remote get-url origin 2>/dev/null) || fail 2 "no --repo and this directory has no git remote named origin"
   repo=$(printf '%s\n' "$url" | sed -e 's/\.git$//' -e 's#/*$##' | awk -F'[/:]' 'NF >= 2 { print $(NF-1) "/" $NF }')
   printf '[pr-open] repo %s: taken from the origin of this directory (pass --repo OWNER/REPO to use another)\n' "$repo" >&2
 fi
+forge_repo=$repo
+{{- end }}
+command -v pr-body-check >/dev/null 2>&1 || fail 2 "pr-body-check is not on PATH (it ships with the dotfiles, on both desktop profiles: apply them)"
+export GH_CALLER=pr-open
 case $repo in */*) ;; *) fail 2 "cannot read OWNER/REPO from '$repo'" ;; esac
 
 {{ if ne .profile "personal" -}}
@@ -218,14 +264,17 @@ check() {
 # The private-detail check on the text about to become public (public-text-check, docs/public-text-check.md): its own output is the refusal message, with the class and the line, never the text.
 public_check() { # public_check [args for public-text-check]
   command -v public-text-check >/dev/null 2>&1 || fail 2 "public-text-check is not on PATH (it ships with the dotfiles, on both desktop profiles and the agent pod)"
-  if public-text-check --repo "$repo" --caller pr-open "$@"; then return 0; else code=$?; fi
+  if public-text-check --repo "$forge_repo" --caller pr-open "$@"; then return 0; else code=$?; fi
   case $code in 1) refuse 1 "the PR text carries private details (output above); say it in plain words and run pr-open again, nothing was created or changed" ;;
     *) fail 2 "public-text-check could not run (exit $code, output above)" ;; esac
 }
 
-# The state of the PR to edit, read through `gh api`: sets pr_state, pr_merged and pr_head, and refuses a merged or closed PR, so its description is never overwritten.
 state_guard() {
-  pr_info=$(gh api "repos/$repo/pulls/$edit" --jq '.state + " " + (.merged | tostring) + " " + .head.sha') || fail 2 "could not read the state of $repo#$edit. If you meant another repo, pass --repo OWNER/REPO."
+  if [ "$forge" = gitea ]; then
+    pr_info=$(python3 -IB "$gitea_helper" pr-info "$forge_repo" "$edit") || fail 2 "could not read the state of $repo#$edit. If you meant another repo, pass --repo OWNER/REPO."
+  else
+    pr_info=$(gh api "repos/$repo/pulls/$edit" --jq '.state + " " + (.merged | tostring) + " " + .head.sha') || fail 2 "could not read the state of $repo#$edit. If you meant another repo, pass --repo OWNER/REPO."
+  fi
   pr_state=${pr_info%% *}
   pr_rest=${pr_info#* }
   pr_merged=${pr_rest%% *}
@@ -255,7 +304,7 @@ write_src() { # write_src NUMBER: keep the source of the PR just created or edit
 
 if [ -n "$edit" ]; then
 {{- if eq .profile "personal" }}
-  set -- pr-body-check --repo "$repo" --body-file "$copy"
+  set -- pr-body-check --repo "$forge_repo" --body-file "$copy"
   [ -z "$title" ] || set -- "$@" --title "$title"
   check "$@"
   state_guard
@@ -283,9 +332,15 @@ if [ -n "$edit" ]; then
   fi
 {{- end }}
   if [ -n "$title" ]; then public_check --title "$title" --file "body=$post"; else public_check --file "body=$post"; fi
-  set -- api -X PATCH "repos/$repo/pulls/$edit" -F "body=@$post" --jq .html_url
-  [ -z "$title" ] || set -- "$@" -f "title=$title"
-  out=$(gh "$@") || fail 2 "gh api could not update the description of $repo#$edit"
+  if [ "$forge" = gitea ]; then
+    set -- "$gitea_helper" pr-edit "$forge_repo" "$edit" --body-file "$post"
+    [ -z "$title" ] || set -- "$@" --title "$title"
+    out=$(python3 -IB "$@") || fail 2 "gitea could not update the description of $repo#$edit"
+  else
+    set -- api -X PATCH "repos/$repo/pulls/$edit" -F "body=@$post" --jq .html_url
+    [ -z "$title" ] || set -- "$@" -f "title=$title"
+    out=$(gh "$@") || fail 2 "gh api could not update the description of $repo#$edit"
+  fi
   printf '%s\n' "$out"
 {{- if eq .profile "personal" }}
   kept=$(src_path "$edit") || kept=
@@ -302,19 +357,28 @@ origin_url=$(git remote get-url origin 2>/dev/null) || refuse 2 "this directory 
 origin_repo=$(printf '%s\n' "$origin_url" | sed -e 's/\.git$//' -e 's#/*$##' | awk -F'[/:]' 'NF >= 2 { print $(NF-1) "/" $NF }')
 [ "$(printf '%s' "$origin_repo" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')" ] ||
   refuse 2 "this directory's origin is $origin_repo, not $repo: pr-open pushes the branch of the directory it runs in, so nothing was pushed or created. Run it from a checkout of $repo (git -C <checkout> ...), or fix --repo"
+if [ "$forge" = gitea ]; then
+  case $origin_url in *"$forge_host"*) ;; *) refuse 2 "this directory's origin ($origin_url) is not on $forge_host, so nothing was pushed or created" ;; esac
+fi
 [ -n "$head" ] || head=$(git symbolic-ref --short -q HEAD) || fail 2 "HEAD is detached: check out the branch to open, or pass --head"
 if [ -z "$base" ]; then
   base=$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##') || base=
-  [ -n "$base" ] || base=$(gh repo view "$repo" --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null) || base=
+  if [ -z "$base" ]; then
+    if [ "$forge" = gitea ]; then
+      base=$(python3 -IB "$gitea_helper" default-branch "$forge_repo" 2>/dev/null) || base=
+    else
+      base=$(gh repo view "$repo" --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null) || base=
+    fi
+  fi
   [ -n "$base" ] || fail 2 "cannot find the default branch of $repo: pass --base"
 fi
 [ "$head" != "$base" ] || fail 2 "the branch '$head' is the base branch: check out a feature branch first"
 
 {{ if eq .profile "personal" -}}
 if git rev-parse --verify -q "refs/remotes/origin/$base" >/dev/null; then
-  check pr-body-check --repo "$repo" --body-file "$copy" --base "origin/$base" --title "$title"
+  check pr-body-check --repo "$forge_repo" --body-file "$copy" --base "origin/$base" --title "$title"
 else
-  check pr-body-check --repo "$repo" --body-file "$copy" --base "$base" --title "$title"
+  check pr-body-check --repo "$forge_repo" --body-file "$copy" --base "$base" --title "$title"
 fi
 {{- else -}}
 limits_check "nothing was created" --record-pending   # a PR that is not open has no number, so no record yet
@@ -340,16 +404,22 @@ else
   git push -q -u origin "HEAD:refs/heads/$head" || fail 2 "git push -u origin $head failed"
 fi
 
-set -- pr create --repo "$repo" --base "$base" --head "$head" --title "$title" --body-file "${{ if eq .profile "personal" }}copy{{ else }}rendered{{ end }}"
-[ "$draft" = 0 ] || set -- "$@" --draft
-out=$(gh "$@") || fail 2 "gh pr create failed"
-pr_url=$(printf '%s\n' "$out" | grep -E 'https://[^ ]+/pull/[0-9]+' | tail -n 1) || pr_url=
-[ -n "$pr_url" ] || fail 2 "gh pr create gave no PR URL: $out"
+if [ "$forge" = gitea ]; then
+  set -- "$gitea_helper" pr-create "$forge_repo" --base "$base" --head "$head" --title "$title" --body-file "${{ if eq .profile "personal" }}copy{{ else }}rendered{{ end }}"
+  [ "$draft" = 0 ] || set -- "$@" --draft
+  out=$(python3 -IB "$@") || fail 2 "gitea pr create failed"
+else
+  set -- pr create --repo "$repo" --base "$base" --head "$head" --title "$title" --body-file "${{ if eq .profile "personal" }}copy{{ else }}rendered{{ end }}"
+  [ "$draft" = 0 ] || set -- "$@" --draft
+  out=$(gh "$@") || fail 2 "gh pr create failed"
+fi
+pr_url=$(printf '%s\n' "$out" | grep -E 'https?://[^ ]+/pulls?/[0-9]+' | tail -n 1) || pr_url=
+[ -n "$pr_url" ] || fail 2 "PR create gave no PR URL: $out"
 printf '%s\n' "$pr_url"
-number=${pr_url##*/pull/}
+number=${pr_url##*/}
 pr=$number
 write_src "$number"
 if command -v pr-record >/dev/null 2>&1; then
   record=$(pr-record path "$repo#$number" 2>/dev/null) && { printf 'agent record (principles table, Decisions: line, job ids go here): %s\n' "$record"
-    printf 'before you report, run: pr-body-check %s %s --skip-intent-review (the --body-file form pr-open ran does not read the agent record{{ if ne .profile "personal" }}; this run reads it and also judges the Known limits section against it, so a permanent limit needs its Permanent limits: line first{{ end }})\n' "$repo" "$number"; } || true
+    printf 'before you report, run: pr-body-check %s %s --skip-intent-review (the --body-file form pr-open ran does not read the agent record{{ if ne .profile "personal" }}; this run reads it and also judges the Known limits section against it, so a permanent limit needs its Permanent limits: line first{{ end }})\n' "$forge_repo" "$number"; } || true
 fi

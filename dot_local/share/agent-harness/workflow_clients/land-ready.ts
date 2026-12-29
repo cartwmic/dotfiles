@@ -45,7 +45,8 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     if (card && card.choice !== "approve" && !(Date.parse(card.answeredAt) < Date.parse(override.answeredAt!))) answered(card, card.id, card.key, "approve");
   };
   const comments = async (pr: number) => {
-    const target = p.repo + "#" + pr;
+    const f = await io.forge();
+    const target = f.repoArg + "#" + pr;
     const from = p.repo.split("/")[0];
     try { await run(path.join(home, ".local/bin/comment-sync"), ["check", "--pr", target, "--from", from]); }
     catch { throw Error("The owner's comments are open or could not be read. Run comment-sync check --pr " + target + " --from " + from +
@@ -105,6 +106,20 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
   })());
   const protection = async (personal: boolean): Promise<Protection> => {
     if (p.repo.toLowerCase() === "cartwmic/dotfiles") return { names: ["ci-ok"], strict: true };
+    const f = await io.forge();
+    if (f.forge === "gitea") {
+      const bp = await io.giteaApi("branch_protections/main", { tolerate: personal ? "protection" : undefined });
+      if (!bp || !bp.enable_status_check) {
+        if (personal) return null;
+        throw Error("Configure required full CI on main before landing");
+      }
+      const names: string[] = (bp.status_check_contexts || []).filter((name: string) => name !== "land/reviewed");
+      if (!names.length) {
+        if (personal) return null;
+        throw Error("Configure required full CI on main before landing");
+      }
+      return { names, strict: true };
+    }
     const endpoint = "repos/" + p.repo + "/branches/main/protection/required_status_checks";
     const response = await run("gh", ["api", endpoint], "", personal ? "protection" : undefined);
     const required = JSON.parse(response);
@@ -114,10 +129,12 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     return { names, strict: required.strict === true };
   };
   const checkRuns = async (head: string) => {
+    if ((await io.forge()).forge === "gitea") return [];
     const pages = await api("commits/" + head + "/check-runs?filter=latest&per_page=100", "--paginate", "--slurp");
     return pages.flatMap((page: any) => page.check_runs);
   };
   const hasActiveWorkflows = async () => {
+    if ((await io.forge()).forge === "gitea") return false;
     const endpoint = "repos/" + p.repo + "/actions/workflows?per_page=100";
     const pages = JSON.parse(await run("gh", ["api", endpoint, "--paginate", "--slurp"], "", "workflows"));
     return pages !== null && pages.some((page: any) => page.workflows.some((w: any) => w.state === "active"));
@@ -136,7 +153,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     for (const status of pages.flat()) {
       if (seen.has(status.context)) continue;
       seen.add(status.context);
-      results.push({ name: "commit status " + status.context, state: status.state });
+      results.push({ name: "commit status " + status.context, state: status.state || status.status });
     }
     return results;
   };
@@ -172,11 +189,25 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         pending.push(...missing);
         if (integration && !results.length && !expected.size) pending.push("integration CI");
         if (!integration && !results.length) {
+          const f = await io.forge();
+          if (f.forge === "gitea") {
+            await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
+              .catch(() => { throw failed("Gitea merge gate failed for #" + target.pr + " on " + target.head); });
+            return;
+          }
           activeWorkflows ??= await hasActiveWorkflows();
           if (activeWorkflows) pending.push("GitHub Actions checks");
         }
       }
       for (const name of required?.names ?? []) {
+        const f = await io.forge();
+        if (f.forge === "gitea") {
+          const results = await signals(target.head, []);
+          const found = results.find(r => r.name === "commit status " + name);
+          if (!found || found.state === "pending") pending.push(name);
+          else if (found.state !== "success") throw failed("Require successful Gitea status " + name + " on " + target.head);
+          continue;
+        }
         // Closing and reopening a PR tests the same head again. For plain `land` the newest result counts, as on GitHub.
         // `land <pr>` and an override, which can open a card, still refuse two results.
         const [check, older] = runs.filter((c: any) => c.name === name && c.app?.slug === "github-actions").sort((a: any, b: any) => b.id - a.id);

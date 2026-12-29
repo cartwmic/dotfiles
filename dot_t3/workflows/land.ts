@@ -37,8 +37,9 @@ function clients(p: Payload) {
   const io = landReady(p, p.ready ? undefined : openCard);
   const { home, harness, run, git, api, evidence, current, pin, comments, admit, checkLaterNo, protection } = io;
   const gh = (...args: string[]) => run("gh", [...args, "--repo", p.repo]).then(s => s.trim());
-  const remote = "https://github.com/" + p.repo + ".git";
+  const remoteFor = async () => (await io.forge()).forge === "gitea" ? "origin" : "https://github.com/" + p.repo + ".git";
   const cleanup = async (runId: string, tested?: string) => {
+    const remote = await remoteFor();
     const ref = "refs/heads/land/" + runId;
     const head = tested ?? (await git("ls-remote", remote, ref)).split("\t")[0];
     if (!head) return;
@@ -47,6 +48,8 @@ function clients(p: Payload) {
   };
   const integrate = async (combined: Combined, pins: Pin[], runId: string) => {
     if (pins.length === 1 && pins[0].head === combined.head) return pins[0];
+    const remote = await remoteFor();
+    const f = await io.forge();
     // No checkout or update to any builder branch. Only already-published PR
     // commits and main enter this temporary integration ref.
     const branch = "land/" + runId;
@@ -57,21 +60,28 @@ function clients(p: Payload) {
     } finally {
       await git("update-ref", "-d", privateRef, combined.head);
     }
+    const title = pins.length ? "Land " + pins.map(item => "#" + item.pr).join(", ") : "Test main alone";
     const body = pins.length ? pins.map(item => "Integrates #" + item.pr + " at " + item.head).join("\n") +
       "\n\n" + [...new Set(pins.map(item => "Plane: " + field(item.body, "Plane")))].join("\n") : "Runs the tests on main without any change. It is never merged.";
-    const url = await gh("pr", "create", "--base", "main", "--head", branch, "--title",
-      pins.length ? "Land " + pins.map(item => "#" + item.pr).join(", ") : "Test main alone", "--body", body);
-    const number = Number(url.match(/\/pull\/(\d+)$/)?.[1]);
+    let number: number;
+    if (f.forge === "gitea") {
+      const created = await io.giteaApi("pulls", { method: "POST", body: { base: "main", head: branch, title, body } });
+      number = Number(created?.number);
+    } else {
+      const url = await gh("pr", "create", "--base", "main", "--head", branch, "--title", title, "--body", body);
+      number = Number(url.match(/\/pull\/(\d+)$/)?.[1]);
+    }
     if (!number) throw Error("Could not identify integration PR");
     const target = await pin(number);
     if (target.head !== combined.head) throw Error("Integration head changed");
     return target;
   };
   const premerge = async (target: Pin, combined: Combined, pins: Pin[], override: Override, personal: boolean, required: Protection) => {
+    const f = await io.forge();
     const all = [...pins, ...(pins.some(item => item.pr === target.pr) ? [] : [target])];
     for (const { pr } of all) {
-      await about(pr, run(path.join(home, ".local/bin/public-text-check"), ["--repo", p.repo, "--pr", String(pr), "--caller", "land"]));
-      await about(pr, run("python3", ["-IB", path.join(harness, "hooks/pr_plane_key.py"), "gate", p.repo, String(pr)])
+      await about(pr, run(path.join(home, ".local/bin/public-text-check"), ["--repo", f.repoArg, "--pr", String(pr), "--caller", "land"]));
+      await about(pr, run("python3", ["-IB", path.join(harness, "hooks/pr_plane_key.py"), "gate", f.repoArg, String(pr)])
         .catch(() => { throw Error("Plane check failed for #" + pr + ". Check the work item and Plane access."); }));
     }
     const latest = await protection(personal);
@@ -97,29 +107,54 @@ function clients(p: Payload) {
       override ? async () => { for (const item of pins) await checkLaterNo(item.pr, personal ? "personal" : "shared", override); } : undefined,
     );
     let failed: Error | undefined;
-    await gh("pr", "merge", String(target.pr), "--match-head-commit", target.head,
-      pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : [])).catch(error => { failed = error; });
-    // gh can fail after GitHub merged.
+    const f = await io.forge();
+    if (f.forge === "gitea") {
+      await io.giteaApi("pulls/" + target.pr + "/merge", {
+        method: "POST",
+        body: { Do: pins.length > 1 || target.pr !== pins[0].pr ? "merge" : "squash", head_commit_id: target.head, force_merge: Boolean(override) },
+      }).catch(error => { failed = error; });
+    } else {
+      await gh("pr", "merge", String(target.pr), "--match-head-commit", target.head,
+        pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : [])).catch(error => { failed = error; });
+    }
+    // gh or Gitea can fail after merging.
     return confirm(target, combined).catch(error => { throw failed ?? error; });
   };
   const confirm = async (target: { pr: number; head: string }, combined: Combined): Promise<string> => {
-    // GitHub can acknowledge the merge before the PR read model catches up.
+    const f = await io.forge();
+    // GitHub or Gitea can acknowledge the merge before the PR read model catches up.
     // Repeat only the read. Never retry the merge or accept a different head.
     const deadline = Date.now() + (Number(process.env.MERGE_GATE_READBACK_MS) || 25_000);
     const poll = Number(process.env.MERGE_GATE_MERGE_RETRY_MS ?? 1000);
     for (;;) {
       const merged = await api("pulls/" + target.pr).catch(() => null);
       if (merged && merged.head.sha !== target.head) throw Error("Pinned merge could not be verified");
-      const commit = merged?.merged === true && merged.merge_commit_sha && await api("commits/" + sha(merged.merge_commit_sha)).catch(() => null);
-      if (commit) {
-        if (commit.sha === merged.merge_commit_sha && commit.parents?.[0]?.sha === combined.base && commit.commit?.tree?.sha === combined.tree) return commit.sha;
-        const key = "land-fix-" + merged.merge_commit_sha;
-        const detail = p.repo + "@" + merged.merge_commit_sha + " expected parent " + combined.base +
-          " and tree " + combined.tree + ", read back " + commit.parents?.[0]?.sha + " and " + commit.commit?.tree?.sha;
-        if (p.ready) throw Error("Merge readback mismatch. Fix forward " + detail);
-        const decision = "Fix forward " + p.repo + "? The merged commit did not match what was tested.";
-        await openCard({ key, decision, recommendation: "Inspect the mismatch and fix forward immediately.", choices: ["fix-forward", "hold"], urgent: true } as Question);
-        throw Error("Merge readback mismatch (" + detail + "). Fix-forward card " + key);
+      if (merged?.merged === true && merged.merge_commit_sha) {
+        const mergeSha = sha(merged.merge_commit_sha);
+        let parentSha: string | undefined, treeSha: string | undefined;
+        if (f.forge === "gitea") {
+          const fetched = await git("fetch", "--no-tags", "origin", "refs/heads/main").then(() => true).catch(() => false);
+          if (fetched) {
+            parentSha = await git("rev-parse", mergeSha + "^1").catch(() => undefined);
+            treeSha = await git("rev-parse", mergeSha + "^{tree}").catch(() => undefined);
+          }
+        } else {
+          const commit = await api("commits/" + mergeSha).catch(() => null);
+          if (commit && commit.sha === mergeSha) {
+            parentSha = commit.parents?.[0]?.sha;
+            treeSha = commit.commit?.tree?.sha;
+          }
+        }
+        if (parentSha !== undefined && treeSha !== undefined) {
+          if (parentSha === combined.base && treeSha === combined.tree) return mergeSha;
+          const key = "land-fix-" + mergeSha;
+          const detail = p.repo + "@" + mergeSha + " expected parent " + combined.base +
+            " and tree " + combined.tree + ", read back " + parentSha + " and " + treeSha;
+          if (p.ready) throw Error("Merge readback mismatch. Fix forward " + detail);
+          const decision = "Fix forward " + p.repo + "? The merged commit did not match what was tested.";
+          await openCard({ key, decision, recommendation: "Inspect the mismatch and fix forward immediately.", choices: ["fix-forward", "hold"], urgent: true } as Question);
+          throw Error("Merge readback mismatch (" + detail + "). Fix-forward card " + key);
+        }
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw Error("Pinned merge could not be verified before timeout. It is not known whether it merged");
@@ -400,7 +435,8 @@ workflow("land", {
     prs = pins.map(item => item.pr);
     const left = leftOut();
     // The merge stands whatever happens here. Each step logs its own row.
-    const link = (item: { pr: number }) => "https://github.com/" + p.repo + "/pull/" + item.pr;
+    const f = yield* Effect.promise(() => io.forge());
+    const link = (item: { pr: number }) => f.prUrl(item.pr);
     const ownerRun = (bin: string, args: string[], opts: { timeout: number; input?: string }) => runCommand(bin, args, { ...opts, cwd: p.projectPath });
     // The log knows of a step that ended just before T3 stopped and could not save it.
     const once = (name: string, task: () => Promise<unknown>) => attempt(name, "after-merge", async () => {

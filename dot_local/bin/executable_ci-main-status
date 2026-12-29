@@ -2369,10 +2369,32 @@ def gitea_threads(repo, pr):
     return [thread(c.get("path"), None, c.get("body"), c.get("html_url")) for c, resolved in groups.values() if not resolved]
 
 
+def _load_gitea():
+    helper = os.environ.get("GITEA_FORGE_HELPER")
+    folder = Path(helper).resolve().parent if helper else Path.home() / ".local/share/agent-harness/workflow_clients"
+    if not (folder / "gitea_forge.py").is_file():
+        return None
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
+    import gitea_forge
+    return gitea_forge
+
+
 def thread_repo(arg):
-    """(OWNER/REPO, on Gitea?) for a table name, OWNER/REPO, or a bare name taken as cartwmic/NAME."""
+    """(OWNER/REPO, on Gitea?) for a table name, OWNER/REPO, HOST/OWNER/REPO, or a bare name taken as cartwmic/NAME."""
     spec = repos().get(arg)
-    slug = (spec.get("github") or spec["gitea"]) if spec else arg if "/" in arg else "cartwmic/" + arg
+    if spec:
+        return (spec.get("github") or spec["gitea"]), "gitea" in spec
+    gf = _load_gitea()
+    if gf is not None and "/" in arg:
+        try:
+            resolved = gf.resolve_repo(arg)
+            if resolved["forge"] == "gitea":
+                return resolved["slug"], True
+            return resolved["slug"], False
+        except ValueError:
+            pass
+    slug = arg if "/" in arg else "cartwmic/" + arg
     gitea = {v["gitea"].lower() for v in repos().values() if v and "gitea" in v}
     return slug, slug.lower() in gitea
 
@@ -2751,7 +2773,32 @@ def main(argv):
     URGENT = tip_only or merge_gate
     argv = [a for a in argv if a not in ("--tip", "--merge-gate")]
     by_slug = {(v.get("github") or v["gitea"]).lower(): k for k, v in repos().items() if v}
-    argv = [by_slug.get(a.lower(), a) for a in argv]   # every table repo's OWNER/REPO is its table entry: the any-repo path reads only GitHub's required checks, a weaker gate than the table's whole-run read
+    gf = _load_gitea()
+    norm_argv = []
+    ad_hoc_gitea = {}
+    for a in argv:
+        if a.startswith("-"):
+            norm_argv.append(a)
+            continue
+        mapped = by_slug.get(a.lower())
+        if mapped:
+            norm_argv.append(mapped)
+            continue
+        if gf is not None and "/" in a:
+            try:
+                resolved = gf.resolve_repo(a)
+                if resolved["forge"] == "gitea":
+                    table_hit = by_slug.get(resolved["slug"].lower())
+                    if table_hit:
+                        norm_argv.append(table_hit)
+                    else:
+                        ad_hoc_gitea[resolved["slug"]] = {"gitea": resolved["slug"], "kgate": resolved["slug"].split("/", 1)[1]}
+                        norm_argv.append(resolved["slug"])
+                    continue
+            except ValueError:
+                pass
+        norm_argv.append(a)
+    argv = norm_argv
     pr = None
     if "--pr" in argv:
         k = argv.index("--pr")
@@ -2791,6 +2838,14 @@ def main(argv):
     for name in names:
         if name in repos():
             code, lines = describe(name, tip_only, pr, merge_gate and len(names) == 1, merge_gate)
+        elif name in ad_hoc_gitea:
+            spec = ad_hoc_gitea[name]
+            started, rec = time.time(), {}
+            try:
+                code, lines = gitea_check(name, spec, tip_only, pr, merge_gate and len(names) == 1, rec)
+            except Unreadable as e:
+                code, lines = 1, [f"{name}: ERROR  cannot read state: {e}"]
+            log_gitea(name, spec, "merge-gate" if merge_gate else "tip" if tip_only else "status", pr if merge_gate else None, started, code, lines, rec)
         else:
             code, lines = describe_any(name, pr, waiver)
         print("\n".join(lines))

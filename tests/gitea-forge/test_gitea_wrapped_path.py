@@ -1,0 +1,467 @@
+"""Unit and end-to-end scripted-server tests for Gitea-only repo support across the wrapped PR, issue, check, review, and land path."""
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "dot_local/share/agent-harness/workflow_clients"))
+sys.path.insert(0, str(ROOT / "tests/support"))
+import bin_render  # noqa: E402
+import gitea_forge  # noqa: E402
+import public_text_table  # noqa: E402
+
+PR_OPEN = bin_render.script("pr-open", bin_render.PERSONAL)
+ISSUE_OPEN = bin_render.script("issue-open", bin_render.PERSONAL)
+PR_BODY_CHECK = bin_render.script("pr-body-check", bin_render.PERSONAL)
+PR_RECORD = ROOT / "dot_local/bin/executable_pr-record"
+PUBLIC_TEXT_CHECK = ROOT / "dot_local/bin/executable_public-text-check"
+COMMENT_SYNC = ROOT / "dot_local/bin/executable_comment-sync"
+CI_MAIN_STATUS = ROOT / "dot_local/bin/executable_ci-main-status"
+GITEA_HELPER = ROOT / "dot_local/share/agent-harness/workflow_clients/gitea_forge.py"
+PR_PLANE_KEY = ROOT / "dot_local/share/agent-harness/hooks/pr_plane_key.py"
+AGENT_REFUSE = ROOT / "dot_local/bin/executable_agent-refuse"
+
+
+class PureUnitTests(unittest.TestCase):
+    def test_parse_remote_url_variants(self):
+        self.assertEqual(
+            gitea_forge.parse_remote_url("https://gitea.internal.cartwmic.com/cartwmic/budget-steward.git"),
+            ("gitea.internal.cartwmic.com", "cartwmic/budget-steward"),
+        )
+        self.assertEqual(
+            gitea_forge.parse_remote_url("git@gitea.internal.cartwmic.com:cartwmic/budget-steward.git"),
+            ("gitea.internal.cartwmic.com", "cartwmic/budget-steward"),
+        )
+        self.assertEqual(
+            gitea_forge.parse_remote_url("gitea.internal.cartwmic.com/cartwmic/budget-steward"),
+            ("gitea.internal.cartwmic.com", "cartwmic/budget-steward"),
+        )
+        self.assertEqual(
+            gitea_forge.parse_remote_url("127.0.0.1:9999/cartwmic/demo"),
+            ("127.0.0.1:9999", "cartwmic/demo"),
+        )
+        self.assertIsNone(gitea_forge.parse_remote_url("cartwmic/dotfiles"))
+
+    def test_resolve_repo_host_and_known_table(self):
+        old_host = os.environ.pop("GITEA_HOST", None)
+        old_api = os.environ.pop("GITEA_API_URL", None)
+        try:
+            self.assertEqual(
+                gitea_forge.resolve_repo("gitea.internal.cartwmic.com/cartwmic/demo"),
+                {
+                    "forge": "gitea",
+                    "host": "gitea.internal.cartwmic.com",
+                    "slug": "cartwmic/demo",
+                    "repo_arg": "gitea.internal.cartwmic.com/cartwmic/demo",
+                },
+            )
+            self.assertEqual(
+                gitea_forge.resolve_repo("cartwmic/budget-steward", cwd="/tmp")["forge"],
+                "gitea",
+            )
+            self.assertEqual(
+                gitea_forge.resolve_repo("cartwmic/dotfiles", cwd="/tmp")["forge"],
+                "github",
+            )
+            with self.assertRaises(ValueError):
+                gitea_forge.resolve_repo("gitlab.example.com/cartwmic/demo")
+        finally:
+            if old_host is not None:
+                os.environ["GITEA_HOST"] = old_host
+            if old_api is not None:
+                os.environ["GITEA_API_URL"] = old_api
+
+    def test_normalize_ts_and_draft_detection(self):
+        self.assertEqual(gitea_forge.normalize_ts("2026-12-08T11:14:36.123456+00:00"), "2026-12-08T11:14:36Z")
+        self.assertEqual(gitea_forge.normalize_ts("2026-12-08T03:14:36-08:00"), "2026-12-08T11:14:36Z")
+        self.assertEqual(gitea_forge.normalize_ts("0001-01-01T00:00:00Z"), "")
+        self.assertTrue(gitea_forge.is_draft_pr({"draft": True, "title": "Normal"}))
+        self.assertTrue(gitea_forge.is_draft_pr({"draft": False, "title": "WIP: draft PR"}))
+        self.assertFalse(gitea_forge.is_draft_pr({"draft": False, "title": "Ready PR"}))
+
+
+class FakeGiteaState:
+    def __init__(self, host, slug, main_sha, private=True):
+        self.host = host
+        self.slug = slug
+        self.main_sha = main_sha
+        self.private = private
+        self.pulls = {}
+        self.issues = {}
+        self.issue_comments = {}
+        self.reviews = {}
+        self.review_comments = {}
+        self.statuses = {}
+        self.commits = {}
+        self.labels = [{"id": 10, "name": "bug"}, {"id": 11, "name": "docs"}]
+        self.milestones = [{"id": 5, "title": "v1"}]
+        self.merges = []
+        self.next_pr = 47
+        self.next_issue = 1
+
+
+def start_fake_gitea(state):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, code, payload=None):
+            self.send_response(code)
+            if payload is not None:
+                data = json.dumps(payload).encode("utf-8")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def _read_json(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            return json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+            base = f"/api/v1/repos/{state.slug}"
+            if path == base:
+                return self._send(200, {"full_name": state.slug, "private": state.private, "default_branch": "main"})
+            if path == f"{base}/branches/main":
+                return self._send(200, {"name": "main", "commit": {"id": state.main_sha}})
+            if path == f"{base}/branch_protections/main":
+                return self._send(404, {"message": "not found"})
+            if path == f"{base}/labels":
+                return self._send(200, state.labels if qs.get("page", ["1"])[0] == "1" else [])
+            if path == f"{base}/milestones":
+                return self._send(200, state.milestones if qs.get("page", ["1"])[0] == "1" else [])
+            if path == f"{base}/pulls":
+                want = (qs.get("state") or ["open"])[0]
+                items = [p for p in state.pulls.values() if p["state"] == want]
+                return self._send(200, items if qs.get("page", ["1"])[0] == "1" else [])
+            if path.startswith(f"{base}/pulls/"):
+                rest = path[len(f"{base}/pulls/"):].split("/")
+                num = int(rest[0])
+                pull = state.pulls.get(num)
+                if not pull:
+                    return self._send(404, {"message": "no such pull"})
+                if len(rest) == 1:
+                    return self._send(200, pull)
+                if rest[1] == "commits":
+                    return self._send(200, state.commits.get(num, []) if qs.get("page", ["1"])[0] == "1" else [])
+                if rest[1] == "reviews" and len(rest) == 2:
+                    return self._send(200, state.reviews.get(num, []) if qs.get("page", ["1"])[0] == "1" else [])
+                if rest[1] == "reviews" and len(rest) == 4 and rest[3] == "comments":
+                    rid = int(rest[2])
+                    return self._send(200, state.review_comments.get((num, rid), []))
+            if path.startswith(f"{base}/issues/") and path.endswith("/comments"):
+                num = int(path[len(f"{base}/issues/"):].split("/")[0])
+                return self._send(200, state.issue_comments.get(num, []) if qs.get("page", ["1"])[0] == "1" else [])
+            if path.startswith(f"{base}/commits/") and path.endswith("/status"):
+                sha = path[len(f"{base}/commits/"):].split("/")[0]
+                items = state.statuses.get(sha, [])
+                combined = items[0]["status"] if items else ""
+                return self._send(200, {"state": combined, "total_count": len(items), "statuses": items})
+            if path.startswith(f"{base}/commits/") and path.endswith("/statuses"):
+                sha = path[len(f"{base}/commits/"):].split("/")[0]
+                return self._send(200, state.statuses.get(sha, []) if qs.get("page", ["1"])[0] == "1" else [])
+            return self._send(404, {"message": f"unhandled GET {path}"})
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            base = f"/api/v1/repos/{state.slug}"
+            body = self._read_json()
+            if path == f"{base}/pulls":
+                num = state.next_pr
+                state.next_pr += 1
+                head_sha = state.commits.get("branch:" + body["head"], state.main_sha)
+                pull = {
+                    "number": num,
+                    "state": "open",
+                    "merged": False,
+                    "draft": body["title"].startswith("WIP:"),
+                    "title": body["title"],
+                    "body": body["body"],
+                    "html_url": f"http://{state.host}/{state.slug}/pulls/{num}",
+                    "head": {"ref": body["head"], "sha": head_sha, "repo": {"full_name": state.slug}},
+                    "base": {"ref": body["base"], "sha": state.main_sha},
+                    "merge_commit_sha": None,
+                }
+                state.pulls[num] = pull
+                return self._send(201, pull)
+            if path.startswith(f"{base}/pulls/") and path.endswith("/merge"):
+                num = int(path[len(f"{base}/pulls/"):].split("/")[0])
+                pull = state.pulls[num]
+                state.merges.append((num, body))
+                pull["state"] = "closed"
+                pull["merged"] = True
+                pull["merge_commit_sha"] = pull["head"]["sha"]
+                return self._send(200, None)
+            if path == f"{base}/issues":
+                num = state.next_issue
+                state.next_issue += 1
+                issue = {
+                    "number": num,
+                    "title": body["title"],
+                    "body": body["body"],
+                    "labels": body.get("labels", []),
+                    "assignees": body.get("assignees", []),
+                    "milestone": body.get("milestone"),
+                    "html_url": f"http://{state.host}/{state.slug}/issues/{num}",
+                }
+                state.issues[num] = issue
+                return self._send(201, issue)
+            return self._send(404, {"message": f"unhandled POST {path}"})
+
+        def do_PATCH(self):
+            path = urlparse(self.path).path
+            base = f"/api/v1/repos/{state.slug}"
+            body = self._read_json()
+            if path.startswith(f"{base}/pulls/"):
+                num = int(path[len(f"{base}/pulls/"):].split("/")[0])
+                pull = state.pulls[num]
+                if "body" in body:
+                    pull["body"] = body["body"]
+                if "title" in body:
+                    pull["title"] = body["title"]
+                return self._send(200, pull)
+            return self._send(404, {"message": f"unhandled PATCH {path}"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+class ScriptedGiteaJourneyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gitea-journey-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.bin = self.tmp / "bin"
+        self.state_dir = self.tmp / "state"
+        self.bin.mkdir()
+        (self.home / ".local/share/agent-harness/hooks").mkdir(parents=True)
+        (self.home / ".local/share/agent-harness/workflow_clients").mkdir(parents=True)
+        (self.home / ".local/share/agent-harness/hooks/profile").write_text("personal\n")
+        shutil.copy2(PR_PLANE_KEY, self.home / ".local/share/agent-harness/hooks/pr_plane_key.py")
+        shutil.copy2(GITEA_HELPER, self.home / ".local/share/agent-harness/workflow_clients/gitea_forge.py")
+        (self.home / ".local/share/agent-harness/public-text-classes.json").write_text(public_text_table.render("personal"))
+
+        for name, src in (
+            ("pr-open", PR_OPEN),
+            ("issue-open", ISSUE_OPEN),
+            ("pr-body-check", PR_BODY_CHECK),
+            ("pr-record", PR_RECORD),
+            ("public-text-check", PUBLIC_TEXT_CHECK),
+            ("comment-sync", COMMENT_SYNC),
+            ("ci-main-status", CI_MAIN_STATUS),
+            ("agent-refuse", AGENT_REFUSE),
+        ):
+            dest = self.bin / name
+            shutil.copy2(src, dest)
+            dest.chmod(0o755)
+        (self.bin / "plane-item").write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = exists ] && [ \"$2\" = AGENT-139 ]; then exit 0; fi\n"
+            "if [ \"$1\" = show ] && [ \"$2\" = AGENT-139 ]; then echo '{\"group\":\"started\"}'; exit 0; fi\n"
+            "exit 3\n"
+        )
+        (self.bin / "plane-item").chmod(0o755)
+        (self.bin / "gh").write_text("#!/bin/sh\necho 'gh must not be called for Gitea' >&2\nexit 99\n")
+        (self.bin / "gh").chmod(0o755)
+
+        self.origin = self.tmp / "origin.git"
+        self.work = self.tmp / "work"
+        git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
+
+        def g(cwd, *args):
+            return subprocess.run(["git", *args], cwd=cwd, env=git_env, check=True, capture_output=True, text=True).stdout.strip()
+
+        g(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.origin))
+        g(self.tmp, "clone", "-q", str(self.origin), str(self.work))
+        (self.work / "README.md").write_text("budget steward\n")
+        g(self.work, "add", "README.md")
+        g(self.work, "commit", "-q", "-m", "initial")
+        g(self.work, "push", "-q", "origin", "main")
+        self.main_sha = g(self.work, "rev-parse", "HEAD")
+
+        g(self.work, "checkout", "-q", "-b", "docs/coordinator-relay-route")
+        (self.work / "STATE.md").write_text("relay\n")
+        g(self.work, "add", "STATE.md")
+        g(self.work, "commit", "-q", "-m", "docs: route steward escalations")
+        self.head_sha = g(self.work, "rev-parse", "HEAD")
+
+        self.gitea_state = FakeGiteaState("127.0.0.1:0", "cartwmic/budget-steward", self.main_sha, private=True)
+        self.gitea_state.commits["branch:docs/coordinator-relay-route"] = self.head_sha
+        self.server = start_fake_gitea(self.gitea_state)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.host = f"127.0.0.1:{self.server.server_port}"
+        self.gitea_state.host = self.host
+
+        g(self.work, "remote", "set-url", "origin", f"http://{self.host}/cartwmic/budget-steward.git")
+        g(self.work, "config", "remote.origin.pushurl", str(self.origin))
+
+        node_bin = shutil.which("node")
+        extra_path = f":{os.path.dirname(node_bin)}" if node_bin else ""
+        self.env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "XDG_STATE_HOME": str(self.state_dir),
+            "PATH": f"{self.bin}{extra_path}:/usr/bin:/bin",
+            "GITEA_HOST": self.host,
+            "GITEA_API_URL": f"http://{self.host}/api/v1",
+            "CI_MAIN_STATUS_GITEA_API": f"http://{self.host}/api/v1",
+            "GITEA_TOKEN": "test-secret-token",
+            "CI_MAIN_STATUS_GITEA_TOKEN": "test-secret-token",
+            "GITEA_FORGE_HELPER": str(self.home / ".local/share/agent-harness/workflow_clients/gitea_forge.py"),
+        }
+
+    def run_cmd(self, argv, cwd=None):
+        return subprocess.run(argv, cwd=cwd or self.work, env=self.env, capture_output=True, text=True, timeout=60)
+
+    def test_pr_open_create_edit_body_check_and_pr_record_on_gitea(self):
+        body = self.tmp / "body.md"
+        body.write_text("Plane: AGENT-139\n\nRoute budget steward escalations.\n")
+
+        res = self.run_cmd(["pr-open", "--title", "docs: coordinator relay", "--body-file", str(body), "--draft"])
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn(f"http://{self.host}/cartwmic/budget-steward/pulls/47", res.stdout)
+        self.assertEqual(self.gitea_state.pulls[47]["title"], "WIP: docs: coordinator relay")
+        self.assertTrue((self.home / ".local/share/agent-traces/emitted/review/budget-steward#47/body.src.md").is_file())
+
+        edited = self.tmp / "edited.md"
+        edited.write_text("Plane: AGENT-139\n\nUpdated body for #47.\n")
+        res_edit = self.run_cmd(["pr-open", "--edit", "47", "--title", "docs: coordinator relay", "--body-file", str(edited)])
+        self.assertEqual(res_edit.returncode, 0, res_edit.stdout + res_edit.stderr)
+        self.assertEqual(self.gitea_state.pulls[47]["body"], "Plane: AGENT-139\n\nUpdated body for #47.\n")
+        self.assertEqual(self.gitea_state.pulls[47]["title"], "docs: coordinator relay")
+
+        self.gitea_state.statuses[self.head_sha] = [{"context": "unit", "status": "success"}]
+        res_check = self.run_cmd(["pr-body-check", f"{self.host}/cartwmic/budget-steward", "47"])
+        self.assertEqual(res_check.returncode, 0, res_check.stdout + res_check.stderr)
+
+        self.gitea_state.pulls[47]["state"] = "closed"
+        self.gitea_state.pulls[47]["merged"] = True
+        res_closed = self.run_cmd(["pr-open", "--edit", "47", "--body-file", str(edited)])
+        self.assertEqual(res_closed.returncode, 2)
+        self.assertIn("is merged", res_closed.stderr)
+
+        rec = self.run_cmd(["pr-record", "path", "https://gitea.internal.cartwmic.com/cartwmic/budget-steward/pulls/47"])
+        self.assertEqual(rec.returncode, 0, rec.stderr)
+        self.assertTrue(rec.stdout.strip().endswith("/emitted/review/budget-steward#47/pr-record.md"))
+
+    def test_issue_open_dry_run_and_create_on_gitea(self):
+        body = self.tmp / "issue.md"
+        body.write_text("Track Gitea support.\n")
+
+        dry = self.run_cmd(["issue-open", "--title", "Gitea issue", "--body-file", str(body), "--label", "bug", "--dry-run"])
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        self.assertIn("issue-create", dry.stdout)
+        self.assertEqual(self.gitea_state.issues, {})
+
+        created = self.run_cmd(["issue-open", "--title", "Gitea issue", "--body-file", str(body), "--label", "bug", "--milestone", "v1", "--assignee", "cartwmic"])
+        self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
+        self.assertIn(f"http://{self.host}/cartwmic/budget-steward/issues/1", created.stdout)
+        self.assertEqual(self.gitea_state.issues[1]["labels"], [10])
+        self.assertEqual(self.gitea_state.issues[1]["milestone"], 5)
+
+        bad_proj = self.run_cmd(["issue-open", "--title", "Bad", "--body-file", str(body), "--project", "board"])
+        self.assertEqual(bad_proj.returncode, 2)
+
+    def test_public_text_check_and_comment_sync_on_gitea(self):
+        vis = self.run_cmd(["public-text-check", "--repo", f"{self.host}/cartwmic/budget-steward", "--visibility"])
+        self.assertEqual((vis.returncode, vis.stdout.strip()), (0, "private"))
+
+        self.gitea_state.private = False
+        vis_pub = self.run_cmd(["public-text-check", "--repo", f"{self.host}/cartwmic/budget-steward", "--visibility"])
+        self.assertEqual((vis_pub.returncode, vis_pub.stdout.strip()), (0, "public"))
+
+        self.gitea_state.pulls[47] = {
+            "number": 47,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "title": "Plain title",
+            "body": "Plane: AGENT-139\n\nClean body.",
+            "html_url": f"http://{self.host}/cartwmic/budget-steward/pulls/47",
+            "head": {"ref": "docs/coordinator-relay-route", "sha": self.head_sha, "repo": {"full_name": "cartwmic/budget-steward"}},
+            "base": {"ref": "main", "sha": self.main_sha},
+        }
+        self.gitea_state.commits[47] = [{"sha": self.head_sha, "commit": {"message": "docs: clean commit"}}]
+        ptc = self.run_cmd(["public-text-check", "--repo", f"{self.host}/cartwmic/budget-steward", "--pr", "47"])
+        self.assertEqual(ptc.returncode, 0, ptc.stdout + ptc.stderr)
+
+        self.gitea_state.issue_comments[47] = [
+            {"id": 101, "user": {"login": "cartwmic"}, "body": "Please double check this.", "created_at": "2026-12-08T11:00:00.500+00:00", "updated_at": "2026-12-08T11:00:00.500+00:00"}
+        ]
+        self.gitea_state.reviews[47] = [
+            {"id": 201, "state": "COMMENTED", "user": {"login": "cartwmic"}, "body": "", "submitted_at": "2026-12-08T11:01:00+00:00"}
+        ]
+        self.gitea_state.review_comments[(47, 201)] = [
+            {"id": 301, "user": {"login": "cartwmic"}, "body": "Fix line 1", "path": "STATE.md", "original_position": 1, "resolver": None, "created_at": "2026-12-08T11:01:00+00:00"}
+        ]
+        cs = self.run_cmd(["comment-sync", "check", "--pr", f"{self.host}/cartwmic/budget-steward#47", "--from", "cartwmic"])
+        self.assertEqual(cs.returncode, 1, cs.stdout + cs.stderr)
+        self.assertIn("issue:101  cartwmic  2026-12-08T11:00:00Z", cs.stdout)
+        self.assertIn("review:301  cartwmic  2026-12-08T11:01:00Z", cs.stdout)
+
+        ack = self.run_cmd(["comment-sync", "ack", "--pr", f"{self.host}/cartwmic/budget-steward#47"])
+        self.assertEqual(ack.returncode, 0, ack.stdout + ack.stderr)
+        self.gitea_state.review_comments[(47, 201)][0]["resolver"] = {"login": "cartwmic"}
+        cs2 = self.run_cmd(["comment-sync", "check", "--pr", f"{self.host}/cartwmic/budget-steward#47", "--from", "cartwmic"])
+        self.assertEqual(cs2.returncode, 0, cs2.stdout + cs2.stderr)
+
+    def test_land_io_reads_gitea_pr_and_current_main(self):
+        self.gitea_state.pulls[47] = {
+            "number": 47,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "title": "docs: coordinator relay",
+            "body": "Plane: AGENT-139\n",
+            "html_url": f"http://{self.host}/cartwmic/budget-steward/pulls/47",
+            "head": {"ref": "docs/coordinator-relay-route", "sha": self.head_sha, "repo": {"full_name": "cartwmic/budget-steward"}},
+            "base": {"ref": "main", "sha": self.main_sha},
+        }
+        node_script = (
+            "import { landIo } from " + json.dumps(str(ROOT / "dot_local/share/agent-harness/workflow_clients/land-io.ts")) + ";\n"
+            "const io = landIo({ repo: 'cartwmic/budget-steward', projectPath: process.cwd() });\n"
+            "const f = await io.forge();\n"
+            "const cur = await io.current();\n"
+            "const pin = await io.pin(47);\n"
+            "console.log(JSON.stringify({ forge: f.forge, repoArg: f.repoArg, prUrl: f.prUrl(47), cur, pinHead: pin.head }));\n"
+        )
+        res = self.run_cmd(["node", "--experimental-strip-types", "--input-type=module", "-e", node_script])
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["forge"], "gitea")
+        self.assertEqual(data["cur"], self.main_sha)
+        self.assertEqual(data["pinHead"], self.head_sha)
+        self.assertTrue(data["prUrl"].endswith("/cartwmic/budget-steward/pulls/47"))
+
+        merge_res = self.run_cmd([
+            "python3", "-IB", str(GITEA_HELPER), "api", "-X", "POST",
+            "--host", self.host,
+            "--input-json", json.dumps({"Do": "squash", "head_commit_id": self.head_sha, "force_merge": False}),
+            "/repos/cartwmic/budget-steward/pulls/47/merge",
+        ])
+        self.assertEqual(merge_res.returncode, 0, merge_res.stdout + merge_res.stderr)
+        self.assertEqual(len(self.gitea_state.merges), 1)
+        self.assertEqual(self.gitea_state.merges[0][1]["head_commit_id"], self.head_sha)
+        self.assertTrue(self.gitea_state.pulls[47]["merged"])
+
+
+if __name__ == "__main__":
+    unittest.main()

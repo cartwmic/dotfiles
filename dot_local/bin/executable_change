@@ -101,8 +101,21 @@ function fillOrClose(record, file) {
   return { sha256: record.sha256, not_done: notDone, not_run: notRun };
 }
 /** `owner/repo` of a repository, given as a name or a URL. Without one, of this checkout. */
+function hereForge(given) {
+  const helper = process.env.GITEA_FORGE_HELPER || path.join(root, "workflow_clients/gitea_forge.py");
+  if (fs.existsSync(helper)) {
+    const args = ["-IB", helper, "resolve", ...(given ? ["--repo", given] : [])];
+    const done = spawnSync("python3", args, { encoding: "utf8" });
+    if (done.status === 0 && done.stdout.trim()) {
+      const resolved = JSON.parse(done.stdout);
+      if (resolved.forge === "gitea") return resolved;
+    }
+  }
+  const slug = run("gh", "repo", "view", ...(given ? [given] : []), "--json", "nameWithOwner", "--jq", ".nameWithOwner");
+  return { forge: "github", host: "github.com", slug, repo_arg: slug };
+}
 function here(given) {
-  return run("gh", "repo", "view", ...(given ? [given] : []), "--json", "nameWithOwner", "--jq", ".nameWithOwner");
+  return hereForge(given).slug;
 }
 /** Writes the repository and the Plane item of a request in their one form. The owner's words, the lines and what is left out are for a person to say. */
 function fillIn(record, file) {
@@ -205,7 +218,7 @@ async function launch() {
 }
 function review() {
   if (rest.length || !/^[1-9]\d*$/.test(arg)) throw Error("Use change review <pr>");
-  const repo = here(), target = repo + "#" + arg, from = repo.split("/")[0];
+  const resolved = hereForge(), repo = resolved.slug, target = resolved.repo_arg + "#" + arg, from = repo.split("/")[0];
   // It only shows them. land is the step that waits for an answer.
   const { status } = spawnSync("comment-sync", ["check", "--pr", target, "--from", from], { stdio: "inherit" });
   if (status !== 0) console.log("The review starts all the same, but land waits until the owner's comments are read and answered: comment-sync check --pr " +
@@ -408,7 +421,12 @@ function main() {
   intent = record.sha256;
   verifyIntent(record);
   const { loadBars, resolveBarWithPaths } = require(root + "/seats/load-bars.ts");
-  const bar = resolveBarWithPaths(loadBars(), "github.com/" + record.repo, []);
+  let remoteHost = "github.com";
+  try {
+    const resolved = hereForge(record.repo);
+    if (resolved.host) remoteHost = resolved.host;
+  } catch {}
+  const bar = resolveBarWithPaths(loadBars(), remoteHost + "/" + record.repo, []);
   if (!bar) throw Error("Resolve repository bar before preparing a brief");
   // Only land has the pinned diff needed to escalate shared paths.
   if (bar.bar === "shared" && !record.card) throw Error("Run change intent " + file + " --ask for an owner card");
