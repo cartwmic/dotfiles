@@ -60,6 +60,8 @@ class OwnerSide(unittest.TestCase):
             os.utime(path, (world.N0.timestamp(), world.N0.timestamp()))
         self.owner(1, "one T3 message")
         info = self.w.inputs(0, env={"HOME": str(root)})
+        self.assertIn("owner or possible owner messages: 2", info["text"])
+        self.assertIn("Use standing.py capture --t3-home", info["text"])
         native = [v for k,v in self.read(info).items() if k != "t-main"]
         self.assertEqual(native, [[("cannot tell", "Can you batch updates?"), ("answer to possible owner", "From now on we reply less often.")]])
 
