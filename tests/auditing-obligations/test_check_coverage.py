@@ -142,6 +142,7 @@ class VouchVerifyTest(unittest.TestCase):
         report = str(d / "REPORT.md")
         reviewers = [dict(name="neon", model="gemini-4-neon"), dict(name="astra", model="gpt-6.3-astra")]
         env["SEAT_MODELS_PATH"] = str(d / "seat-models.json")
+        env["VOUCH_WORKFLOW_INTERNAL"] = "1"
         (d / "seat-models.json").write_text(json.dumps(dict(reviewers=reviewers)))
         receipt = json.loads(subprocess.check_output(["vouch", "check", report, "--json", "--by", "author"], env=env))
         answers = {r["name"]: dict(model=r["model"], tries=[dict(reader=r["name"], reply=dict(
