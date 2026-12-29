@@ -42,6 +42,53 @@ def tree_hashes(root: Path) -> dict[str, str]:
 
 
 class PinAndChangedTests(unittest.TestCase):
+    def test_compiler_rejects_old_home_and_explicit_versions(self):
+        from blood_toolchain import BLOOD_CLI
+        pin = BLOOD_CLI.read_pin(PINS, "blood", BLOOD_CLI.host_platform())
+        if not pin:
+            self.skipTest("no compiler pin for this platform")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            old = exe(home / ".local/bin/blood", "echo 'blood 0.0.22 (old)'")
+            clang = exe(home / "clang", "echo 'clang version 16.0.0'")
+            env = dict(os.environ, HOME=tmp, PATH=str(old.parent), BLOOD_BIN="", BLOOD_CC=str(clang))
+
+            def select():
+                return subprocess.run(
+                    [sys.executable, "-B", "-c", "from blood_toolchain import compiler; print(compiler())"],
+                    cwd=ROOT / "tests/blood", env=env, text=True, capture_output=True, timeout=30)
+
+            result = select()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "None")
+            current = exe(home / "bin/blood", f"echo 'blood {pin[0].removeprefix('v')} (current)'")
+            env["PATH"] = str(current.parent)
+            self.assertEqual(select().stdout.strip(), str(current))
+            env["BLOOD_BIN"] = str(old)
+            result = select()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("BLOOD_BIN requires", result.stderr)
+
+    def test_no_compiler_and_newer_source_reports_each_review_gaps_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in ("scripts", "tests/blood", "tests/support"):
+                (root / directory).mkdir(parents=True)
+            for name in ("scripts/ci-tool-pins.txt", "scripts/blood.py", "tests/support/t3_store.py",
+                         "tests/blood/blood_toolchain.py", "tests/blood/test_review_gaps.py"):
+                shutil.copyfile(ROOT / name, root / name)
+            shutil.copytree(ROOT / "blood", root / "blood", ignore=shutil.ignore_patterns(".blood"))
+            with (root / "blood/review-gaps/main.blood").open("a") as source:
+                source.write("\n// changed since release\n")
+            result = subprocess.run(
+                [sys.executable, "-B", ROOT / "scripts/ci-par.py", "tests/blood"],
+                cwd=root, env=dict(os.environ, BLOOD_BIN="", BLOOD_CC=str(root / "no-clang"),
+                                   CI_NIGHTLY_EVENTS=str(root / "events"), CI_PAR_JOBS="1"),
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(result.stdout.count("skipped 'not run here, no compiler"), 3, result.stdout)
+            self.assertIn("tests/blood: 3 ran, 3 skipped", result.stdout)
+
     def test_workspace_covers_every_package_checked_by_ci(self):
         root = ROOT / "blood"
         manifest = (root / "workspace.blood").read_text()

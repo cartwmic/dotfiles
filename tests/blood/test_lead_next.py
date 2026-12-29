@@ -7,7 +7,6 @@ Runs against the compiled binary when Blood + Clang 16+ are available (the CI `b
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import shutil
@@ -18,24 +17,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from blood_toolchain import BLOOD_CLI, require_compiler
+
 REPO = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO / "blood/lead-next"
 sys.path.insert(0, str(REPO / "tests/support"))
 import t3_store  # noqa: E402
-
-_spec = importlib.util.spec_from_file_location("blood_cli", REPO / "scripts/blood.py")
-BLOOD_CLI = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(BLOOD_CLI)
-
-
-def _find_blood() -> str | None:
-    env_bin = os.environ.get("BLOOD_BIN")
-    if env_bin and os.access(env_bin, os.X_OK):
-        return env_bin
-    cand = Path.home() / ".local/bin/blood"
-    if cand.is_file() and os.access(cand, os.X_OK):
-        return str(cand)
-    return shutil.which("blood")
 
 
 def _write_fake_bin(path: Path, body: str) -> Path:
@@ -50,12 +37,7 @@ class LeadNextCli(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        blood_bin = _find_blood()
-        cc_ok, _, cc_detail = BLOOD_CLI.check_clang()
-        if not blood_bin or not cc_ok:
-            if os.environ.get("BLOOD_BIN"):
-                raise RuntimeError(f"BLOOD_BIN is set but blood or clang 16+ is unusable ({blood_bin=}, {cc_detail})")
-            raise unittest.SkipTest(f"blood toolchain or clang 16+ unavailable ({blood_bin=}, {cc_detail})")
+        blood_bin = require_compiler()
         cls._build_dir = tempfile.TemporaryDirectory(prefix="lead-next-blood-test-")
         out = Path(cls._build_dir.name) / "lead-next"
         db = Path(cls._build_dir.name) / "db"
