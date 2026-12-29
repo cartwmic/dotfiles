@@ -78,6 +78,14 @@ class Command(unittest.TestCase):
         self.assertRegex(args[4], r"^daily-\d{4}-\d\d-\d\d$")
         self.assertEqual(json.loads(args[-1]), {"why": "daily", "allModels": True})
 
+    def test_daily_prints_the_grading_stop_reason(self):
+        log = self.home / "state/agent-ops/workflows.jsonl"
+        log.parent.mkdir(parents=True)
+        reason = "no grades, tests key lookup failed"
+        row = {"workflow": "agent-cases", "run": "run-1", "stage": "result", "outcome": "failed", "summary": reason}
+        log.write_text(json.dumps(row) + "\n")
+        self.assertIn(reason, self.run_it("run", "--daily", "--all-models"))
+
     def test_daily_is_only_for_main(self):
         for args in [("compare",), ("run", "--agent", "lead"), ("run", "--dry-run"),
                      ("run", "--repo", "o/rules", "--base", "a"*40, "--head", "b"*40)]:
@@ -91,6 +99,8 @@ class Command(unittest.TestCase):
         with (self.home / "state/agent-ops/workflows.jsonl").open("a") as log:
             for outcome in ("right", "wrong"):
                 print(json.dumps({"workflow": "agent-cases", "action": "case", "agent": "lead", "case": "a", "key": key, "outcome": outcome, "version": self.new}), file=log)
+        self.env["AGENT_CHECK_OP_REF"] = "conflicting-reference"
+        self.env["OPENROUTER_API_KEY"] = "conflicting-setting"
         said = self.run_it("run", "--dry-run")
         self.assertIn("Kept: lead, a, claude-sonnet-5-5 high: 1 of 2 right", said)
         self.assertIn(f"To run: lead, a, claude-sonnet-5-5 high at {self.new[:9]}: 1 times", said)

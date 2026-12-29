@@ -47,7 +47,7 @@ claude();
 const asked = () => fs.existsSync(claudeLog) ? fs.readFileSync(claudeLog, 'utf8').trim().split('\n').map(JSON.parse) : [];
 // Internal grader stand-in finds the answer right when it holds the sentence. "outage" is what it prints when its model cannot be reached.
 const check = body => {
-  standIn('agent-cases-grader', body);
+  standIn('agent-cases-grader', '[ "$1" != check-key ] || exit 0\n' + body);
   process.env.AGENT_CASES_GRADER_BIN = path.join(bin, 'agent-cases-grader');
 };
 const CHECK = `[ "$1 $2 $4 $6 $7" = "grade --claim-file --evidence-file --timeout 20" ] || exit 9
@@ -202,6 +202,43 @@ for (const [name, why] of [['OPENROUTER_API_KEY','daily'], ['AGENT_CHECK_OP_REF'
   has(row.problems.join(), name);
   assert(!JSON.stringify(row).includes('wrong-key-fixture'));
 }
+""")
+
+    def test_failed_or_slow_key_lookup_buys_nothing_even_on_retry(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare' });
+delete process.env.AGENT_CASES_GRADER_BIN;
+delete process.env.AGENT_CHECK_DISABLE_OP;
+process.env.AGENT_CASES_SYSTEM1_PY = path.join(repoRoot, 'dot_local/share/agent-harness/agent_cases/system1.py');
+process.env.AGENT_CHECK_OP_HELPER = path.join(bin, 'lookup');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+for (const why of ['daily', 'command']) {
+  standIn('lookup', 'echo private-marker >&2\n' + (why === 'daily' ? 'exit 1' : 'mkfifo "$HOME/wait-for-lookup" && read -r reply < "$HOME/wait-for-lookup"'));
+  const {runId, result} = await start({why});
+  assert.equal(asked().length, 0);
+  assert.equal(result.outcome, 'failed');
+  const row = logRows().find(r => r.run === runId && r.stage === 'result');
+  has(row.summary, 'tests key lookup');
+  has(last().text, 'tests key lookup');
+  assert(!JSON.stringify([logRows(), sends()]).includes('private-marker'));
+}
+""")
+
+    def test_lookup_lost_during_grading_keeps_finished_cases_and_stops_next_batch(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list({cases: [...list().cases, {...list().cases[0], id:'extra', given:'{{instructions}} another case'}]}) });
+commit('o/rules', { 'lead.md': 'Say compare' });
+check(`if grep -q 'carry on' "$3"; then
+echo '{"error":"missing OPENROUTER_API_KEY"}' > "$AGENT_OPS_LOG"
+exit 0
+fi
+` + CHECK);
+const {runId, result} = await start();
+assert.equal(result.outcome, 'incomplete');
+assert.equal(asked().length, 6);
+has(last().text, '3 grades saved', 'tests key lookup', '3 of 3 right');
+eq(logRows().find(r => r.run === runId && r.stage === 'result').held.map(h => h.case), ['board']);
 """)
 
     def test_partial_grades_keep_completed_losses(self):
