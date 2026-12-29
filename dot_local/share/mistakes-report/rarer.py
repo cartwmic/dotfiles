@@ -245,6 +245,14 @@ Result = namedtuple("Result", "t run repair agents moved chance")
 OUTCOMES = ("right", "wrong", "no-answer", "no-grade")
 
 
+def score(m, side):
+    right = pw.number(m, side, (int,))
+    total = pw.number(m, side + "Total", (int,)) if side + "Total" in m else 3
+    if total is None or total < 3 or right is None or right > total:
+        raise ValueError("invalid case score")
+    return right, total
+
+
 def pick_run(r):
     if pw.text(r, "workflow") != "agent-cases" or pw.text(r, "why") == "building":
         return None
@@ -255,8 +263,10 @@ def pick_run(r):
                 and isinstance(r["moved"], list) and pw.number(r, "chance", (int,)) is not None):
             raise ValueError("invalid case result")
         for m in r["moved"]:
-            if not (all(pw.text(m, k) for k in ("agent", "case", "model", "key"))
-                    and all(pw.number(m, k, (int,)) in range(4) for k in ("before", "now")) and abs(m["before"] - m["now"]) >= 2):
+            before, old_total = score(m, "before")
+            now, new_total = score(m, "now")
+            if not all(pw.text(m, k) for k in ("agent", "case", "model", "key")) or (
+                    3 * abs(before * new_total - now * old_total) < 2 * old_total * new_total):
                 raise ValueError("invalid case comparison")
         return Result(pw.when(r.get("utc") or r["ts"]), r["run"], r.get("repair") is True, r["agents"], r["moved"], r["chance"])
     if pw.text(r, "action") != "case" or r.get("old") is True:
@@ -283,17 +293,22 @@ def totals(results, answers):
 def moves_text(moved):
     parts = []
     for title, worse in (("Worse", True), ("Better", False)):
-        names = ["{agent}, {case} ({model}) {before} → {now}".format(**m) for m in moved if (m["before"] > m["now"]) == worse]
+        names = []
+        for m in moved:
+            before, old_total = score(m, "before")
+            now, new_total = score(m, "now")
+            if (before * new_total > now * old_total) == worse:
+                names.append(f"{m['agent']}, {m['case']} ({m['model']}) {before}/{old_total} → {now}/{new_total}")
         if names:
             parts.append(title + ": " + ", ".join(names) + ".")
-    return " ".join(parts) or "No change of two or more."
+    return " ".join(parts) or "No change of two thirds or more."
 
 
 def daily_text(d):
     cost = "$%.2f" % d["cost_usd"]
     if d["unpriced"]:
         cost = "at least %s (%d unpriced)" % (cost, d["unpriced"])
-    return "%d changed agent%s tested, %d right, %d wrong, %s without the grading. %s %d differed by one answer, which can be chance." % (
+    return "%d changed agent%s tested, %d right, %d wrong, %s without the grading. %s %d smaller differences could be chance." % (
         d["agents"], "" if d["agents"] == 1 else "s", d["right"], d["wrong"], cost, moves_text(d["moved"]), d["chance"])
 
 

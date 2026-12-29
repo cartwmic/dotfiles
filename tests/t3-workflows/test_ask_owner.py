@@ -350,6 +350,7 @@ same(aoMod.readThreadId(undefined), { threadId: 'file-thread', source: 'file' },
 process.env.AGENT_COORDINATOR_THREAD_ID = 'env-thread';
 same(aoMod.readThreadId(undefined), { threadId: 'env-thread', source: 'env' }, 'env beats file');
 same(aoMod.readThreadId(' payload-thread '), { threadId: 'payload-thread', source: 'payload' }, 'payload beats env');
+same(aoMod.readThreadId('thread:delegated-task:command%3Amcp%3Aab-12').source, 'payload', 'the chat of a delegated task has % in its id');
 same(aoMod.readThreadId('has space'), { threadId: 'env-thread', source: 'env' }, 'a payload id with a space is not an id');
 const step = await probe(function* () { return yield* ao.resolveThread(undefined); });
 same(step, { ok: true, threadId: 'env-thread', source: 'env' }, 'the journaled step');

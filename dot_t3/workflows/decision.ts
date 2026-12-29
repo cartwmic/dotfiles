@@ -18,7 +18,7 @@
 // A delivered answer is `{choice, answeredBy, answeredAt}` (+ `reason`); `answeredBy` is the TITLE of the signalling thread (not caller-controlled), and the reply ends with `(answered by <title>)` on its own last line.
 //
 // Links: T3 pauses the run, with no card, on any link that is not `{label, url}` with a non-blank label and an http or https url. So a link that fails that test is dropped before the card opens, and the `opened` row says
-// `droppedLinks: n`. Thread ids (`replyThreadId`, `mainThreadId`) must match /^[A-Za-z0-9._:-]{1,200}$/: a bad `replyThreadId` is treated as no reply thread (row `reply-undelivered`, "bad reply thread id"), a bad `mainThreadId` falls back to Main.
+// `droppedLinks: n`. Thread ids (`replyThreadId`, `mainThreadId`) must match `THREAD_ID_SHAPE` (ask-owner.ts): a bad `replyThreadId` is treated as no reply thread (row `reply-undelivered`, "bad reply thread id"), a bad `mainThreadId` falls back to Main.
 //
 // The way back: `t3 workflow store set decision-inbox '"off"'`. With it set the run sends the question to Main as a chat message (never to the reply thread) and ends: outcome `off`.
 // Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent, postedIn (`coordinator`, `main` when the Coordinator could not be told, or `nowhere`), and when that is not `coordinator` postDetail (why not)}; `answered` {choice, choiceValid, reasonMissing, hasReason, waitMs, answeredBy, rawChoice when invalid};
@@ -28,7 +28,7 @@
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, bareId, collectNotices, deliverToThread, makeAskOwner, messageRecord, stageRows } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, deliverToThread, makeAskOwner, messageRecord, stageRows, THREAD_ID_SHAPE } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step } = T3;
@@ -39,7 +39,6 @@ const { askOwner, resolveThread } = makeAskOwner(T3, { Effect, Schema, runComman
 const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
 const SWITCH_KEY = "decision-inbox";
 const RAW_MAX = 80;
-const THREAD_ID_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
 const BY_MAX = 80;
 // A link is checked the way real T3 checks it: `URL.parse` (null on a bad url) and an http or https protocol. `node:url` loads in the workflow sandbox.
 // Anything that fails is dropped: it costs a link on the card, never the card.

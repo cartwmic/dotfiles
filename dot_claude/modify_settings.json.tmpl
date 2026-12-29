@@ -298,7 +298,7 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
     strip("PreToolUse"; ours) | strip("UserPromptSubmit"; ours) | strip("SessionStart"; ours);
   def ensure_vouch:
     if $svwant then
-      check("mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page"; $svmcpcmd; 60) | check("Bash|Write|Edit|NotebookEdit"; $svbashcmd; 60)
+      check("mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page"; $svmcpcmd; 60) | check("Bash|Monitor|Write|Edit|NotebookEdit"; $svbashcmd; 60)
     else . end;
 {{- if eq .profile "personal" }}
   def ensure_t3_text:

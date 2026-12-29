@@ -69,7 +69,7 @@ class AntigravityVouchHooks(unittest.TestCase):
 
     def test_personal_runs_the_adapter_on_every_tool_with_the_exact_command(self):
         groups = self.personal[NAME]["PreToolUse"]
-        self.assertEqual([group["matcher"] for group in groups[:2]], ["run_command", "*"])
+        self.assertEqual([group["matcher"] for group in groups[:2]], ["^(run_command|grep_search|find_by_name)$", "*"])
         self.assertEqual([h for h in groups[1]["hooks"] if "vouch_adapter.py" in h["command"]], [{"type": "command", "command": COMMAND, "timeout": 90}])
         self.assertEqual(adapter_commands(self.personal), [COMMAND])
 

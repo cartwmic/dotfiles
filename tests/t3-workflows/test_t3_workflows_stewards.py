@@ -406,6 +406,45 @@ const savedThread = () => JSON.parse(fs.readFileSync(process.env.STEWARD_THREADS
 const ackCalls = () => standingCalls().filter((c) => c.startsWith('ack '));
 script.answer = () => 'ack';
 
+for (const damaged of [false, true]) {
+  clearAll();
+  const home = path.join(tmpRoot, 'chat-store-' + damaged);
+  const previous = process.env.T3CODE_HOME;
+  process.env.T3CODE_HOME = home;
+  process.env.STEWARD_SKILLS_DIR = path.dirname(path.dirname(realStanding));
+  const standing = (...args) => execFileSync('python3', ['-I', '-B', path.join(realStanding, 'standing.py'), ...args], { encoding: 'utf8' });
+  fs.mkdirSync(path.join(home, 'workflows'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'workflows', 'decision.ts'), 'const MAIN_THREAD_ID = "chat";');
+  fs.rmSync(path.join(tmpState, "auditing-obligations", "standing"), { recursive: true, force: true });
+  execFileSync('python3', ['-I', '-B', '-c', `
+from pathlib import Path
+import sys, json, datetime
+sys.path.insert(0, sys.argv[1])
+from t3_store import add
+home = Path(sys.argv[2])
+add(home, 'orchestration_v2_projection_threads', thread_id='chat', title='Personal', archived_at=None, deleted_at=None, payload_json='{}')
+for mid, role, minutes, text in [('answer','assistant',3,'The file was sent.'), ('owner','user',2,'No, it is still pending.')]:
+    when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes)
+    add(home, 'orchestration_v2_projection_messages', message_id=mid, thread_id='chat', run_id=mid, role=role,
+        created_at=when.strftime('%Y-%m-%dT%H:%M:%S.000Z'), streaming=0, payload_json=json.dumps(dict(createdBy=role,text=text)))
+`, path.resolve(wfDir, '../../tests/support'), home]);
+  script.reply = (_, opts) => {
+    const out = opts.brief.match(/^OUT: (.+)$/m)[1];
+    standing('settle', '--out', out, '--empty');
+    if (damaged) fs.writeFileSync(path.join(out, '../../open.tsv'), 'damaged ledger');
+    same(JSON.parse(standing('capture', '--list')), ['owner'], 'the reader gets the correction');
+    return '["owner",["linked","answer"]]';
+  };
+  const audit = await runAsync(NAME, {});
+  same([audit.result.outcome, audit.calls.length, sends().length], damaged ? ['report-failed', 1, 1] : ['healthy', 1, 0], 'one reader and only a report failure notifies');
+  const saves = fs.readFileSync(settleLog, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.action === 'standing-capture' && row.run_id);
+  same(saves.map(row => row.linked), [1], 'one save even when the settled report cannot be read');
+  same(JSON.parse(standing('candidate', 'owner')), { text: 'The file was sent.' }, 'workflow saved the earlier reply');
+  same(JSON.parse(standing('capture', '--list')), [], 'answered once');
+  same(fs.readdirSync(path.join(tmpState, 'auditing-obligations', 'standing', 'corrections')).length, 1, 'one candidate');
+  if (previous === undefined) delete process.env.T3CODE_HOME; else process.env.T3CODE_HOME = previous;
+  process.env.STEWARD_SKILLS_DIR = skillsDir;
+}
 // a quiet day: the check says no, so no model starts, nothing is sent, and the row carries the run id the check was given
 clearAll();
 setStanding({ wake: false, text: 'nothing new' });
@@ -469,10 +508,15 @@ same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'late answer findin
 
 // the brief tells the steward to wait for its helpers: a progress note is not a finding; to prepare one sequential board copy and judge each uncached request alone with no decision model or shard probe helpers; and to join no rows itself
 clearAll();
-setStanding(woke);
+const correctionTasks = ['Does each message correct an earlier reply? Which replies?',
+                         'Use standing.py capture --t3-home /tmp/history --now 2030-01-02T00:00:00.000Z --list'];
+setStanding({ ...woke, text: [woke.text, ...correctionTasks].join('\n') });
 script.reply = () => 'HEALTHY';
 r = await runAsync(NAME, {});
-for (const re of [/the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests/, /do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /standing\.py prepare --out OUT/, /standing\.py merge-verdicts --out OUT/, /no shard probe helpers/, /no decision model/, /no item-by-item Plane loops/, /shared message tags/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
+if (!/5\. Run [^\n]*?standing\.py settle[\s\S]*?6\. Only after settle succeeds[\s\S]*?Main corrections/.test(r.calls[0].opts.brief)) fail('handle corrections only after settlement');
+if (!r.calls[0].opts.brief.includes('settle --out OUT --empty` and go directly to step 6')) fail('empty registers must still reach correction capture');
+for (const task of correctionTasks) if (!r.calls[0].opts.brief.includes(task)) fail('reader lost task: ' + task);
+for (const re of [/the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests/, /do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /standing\.py prepare --out OUT/, /standing\.py merge-verdicts --out OUT/, /no shard probe helpers/, /no decision model/, /no item-by-item Plane loops/, /shared message tags/, /standing\.py capture/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
 
 // no settle row for this run in time: a progress note is not sent, not acked, and the run ends `incomplete`; the Coordinator is told once
 process.env.STEWARD_SETTLE_WAIT_MS = '200';
@@ -564,10 +608,28 @@ setReport([{ ...ROW, reason: '' }], { files: { 'runs/RUNID/NOT-READ.txt': null }
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a finding without a reason is sent');
 if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sentText().includes(' Not read: not known. ') || !sentText().endsWith(ONE.replace(' new,', ' reason not known,'))) fail(`the message says what is not known: ${sentText()}`);
+{
+  clearAll();
+  setStanding({ ...woke, text: [woke.text, ...correctionTasks].join('\n') });
+  setReport([ROW]);
+  setSettle('none');
+  script.together = true;
+  script.reply = async () => {
+    lateSettle();
+    for await (const event of fs.promises.watch(standingLog, { signal: AbortSignal.timeout(5000) })) {
+      if (ackCalls().length) break;
+    }
+    same([sends().length, ackCalls().length], [1, 1], 'reminder sent and acknowledged while correction reader is busy');
+    return 'SETTLED';
+  };
+  try { r = await runAsync(NAME, {}); } finally { script.together = false; }
+  same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'reader completion does not resend');
+  script.reply = () => 'SETTLED';
+}
 // the whole path with the real script: the turn runs the real settle on the list an earlier run left, the run sends what that settle marked, and the real ack clears it
 {
   clearAll();
-  setStanding(woke);
+  setStanding({ ...woke, text: [woke.text, ...correctionTasks].join('\n') });
   setSettle('none');
   const finding = (id, more = {}) => ({ source: 'a-thread', ref: 'L1', time: 'no time', type: 'ask', kind: 'explicit', words: `words ${id}`, target: `target ${id}`, check: 'read it', id, first_seen: '2030-01-02', resends: '0', pending: '', verdict: 'DROPPED', evidence: 'an earlier probe', ...more });
   const before = [finding('CHANGED', { state: 'tracked', verdict: 'GATED' }), finding('OLD', { first_seen: '2029-12-31', last_sent: '2030-01-01' }), finding('UNCONFIRMED', { pending: '1', last_sent: '2030-01-02' }), finding('SENT-TODAY', { last_sent: '2030-01-03' }), finding('DONE-NOW', { last_sent: '2030-01-02' })];
@@ -579,10 +641,17 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
     const register = [...before.filter((x) => x.id !== 'SENT-TODAY'), finding('O1')];   // told today: not judged again before tomorrow
     table(path.join(out, 'OBLIGATIONS.tsv'), ['id', 'source', 'ref', 'time', 'type', 'kind', 'words', 'target', 'check'], register);
     table(path.join(out, 'VERDICTS.tsv'), ['id', 'verdict', 'probe', 'probed_at', 'evidence'], register.map(({ id }) => ({ id, verdict: id === 'DONE-NOW' ? 'DONE' : 'DROPPED', probe: 'a live read', probed_at: '2030-01-03T00:00:00Z', evidence: `found ${id}` })));
-    execFileSync('python3', ['-I', '-B', path.join(realStanding, 'standing.py'), 'settle', '--out', out, '--now', '2030-01-03T00:00:00Z'], { stdio: 'pipe' });
-    return 'SETTLED';
+    execFileSync('python3', ['-I', '-B', path.join(realStanding, 'standing.py'), 'settle', '--out', out, '--now', '2030-01-03T00:00:00Z'], { stdio: 'pipe', env: { ...process.env, TZ: 'UTC' } });
+    return '["m1",null]';
   };
+  const previous = process.env.T3CODE_HOME;
+  process.env.T3CODE_HOME = path.join(tmpRoot, 'missing-store');
   r = await runAsync(NAME, {});
+  if (previous === undefined) delete process.env.T3CODE_HOME; else process.env.T3CODE_HOME = previous;
+  same(standingCalls().map(cmd => cmd.split(' ')[0]), ['inputs', 'ack', 'capture'], 'reminders acknowledged before saving');
+  if (!outcomes().includes('capture-incomplete')) fail('missing correction store must be logged');
+  const capture = fs.readFileSync(settleLog, 'utf8').trim().split('\n').map(JSON.parse).find(row => row.action === 'standing-capture');
+  same([capture.run_id, capture.reason.includes('no T3 store')], [String(runIdOfRun()), true], 'failure linked to the audit');
   same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a run settled by the real script');
   const said = (id, words, since, from = id) => `\n\n${id} ${words}, DROPPED, found ${since}: target ${from}\nasked: words ${from}\nfound: found ${from}`;
   same(sentText(), `${many(4)}Findings: 4 (1 changed, 1 standing, 1 redelivered, 1 new; 4 DROPPED). Not read: 0. Every open finding: ${ledgerFile}`
@@ -687,9 +756,9 @@ for (const settledMeanwhile of [true, false]) {
 script.reply = () => 'SETTLED';
 
 // a crash between the send and the ack: the replay skips the journaled send and runs only the ack
-{
+for (const input of [woke, { ...woke, text: [woke.text, ...correctionTasks].join('\n') }]) {
   clearAll();
-  setStanding(woke);
+  setStanding(input);
   setReport([ROW]);
   r = await runAsync(NAME, {});
   const journal = JSON.parse(JSON.stringify(script.journal));
