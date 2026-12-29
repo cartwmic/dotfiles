@@ -226,7 +226,9 @@ const keyUnavailable = "Grading stopped because the tests key lookup failed or t
 
 async function checkGradingKey(): Promise<void> {
   const result = await inFolder(folder => grader(["check-key"], folder));
-  if (result.code !== 0) throw Error(keyUnavailable);
+  if (result.code === 3 || result.timedOut) throw Error(keyUnavailable);
+  if (result.code === 2) throw Error("Grading stopped. Check the grading configuration and endpoint before retrying.");
+  if (result.code !== 0) throw Error("Grading stopped. The grader could not check access to the tests key.");
 }
 
 async function gradeAndLog(job: Job, from: { run: string; why: string }, start: number, { answer, cost, steps }: Answer): Promise<boolean> {

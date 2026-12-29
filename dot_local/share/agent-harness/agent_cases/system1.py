@@ -596,7 +596,7 @@ def main(
 
         if args.cmd == "check-key":
             adapter = OpenRouterDecisionAdapter(key_lookup=key_lookup, **adapter_options)
-            return 0 if adapter.api_key else 1
+            return 0 if adapter.api_key else 3
 
         if args.cmd == "grade":
             route = load_claim_route()

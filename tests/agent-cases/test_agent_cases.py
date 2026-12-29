@@ -54,7 +54,7 @@ class Command(unittest.TestCase):
 
     def log(self, action="command"):
         rows = (self.home / "state/agent-ops/workflows.jsonl").read_text().splitlines()
-        return [row for row in map(json.loads, rows) if row["action"] == action]
+        return [row for row in map(json.loads, rows) if row.get("action") == action]
 
     def test_a_run_of_every_list_starts_one_workflow_for_the_thread_that_asked(self):
         self.assertIn("Started. The result comes as one message. Read t3 workflow show run-1", self.run_it("run"))
@@ -83,8 +83,10 @@ class Command(unittest.TestCase):
         log.parent.mkdir(parents=True)
         reason = "no grades, tests key lookup failed"
         row = {"workflow": "agent-cases", "run": "run-1", "stage": "result", "outcome": "failed", "summary": reason}
-        log.write_text(json.dumps(row) + "\n")
-        self.assertIn(reason, self.run_it("run", "--daily", "--all-models"))
+        for outcome in ("failed", "incomplete"):
+            log.write_text(json.dumps({**row, "outcome": outcome}) + "\n")
+            self.assertIn(reason, self.run_it("run", "--daily", "--all-models", code=1))
+            self.assertEqual(self.log()[-1]["outcome"], outcome)
 
     def test_daily_is_only_for_main(self):
         for args in [("compare",), ("run", "--agent", "lead"), ("run", "--dry-run"),
@@ -93,6 +95,10 @@ class Command(unittest.TestCase):
         self.assertFalse(self.started.exists())
 
     def test_a_dry_run_says_what_would_run_and_what_is_kept_and_starts_nothing(self):
+        helper = self.home / "bin/lookup"
+        helper.write_text('#!/bin/sh\ntouch "$HOME/looked-up"\nexit 1\n')
+        helper.chmod(0o755)
+        self.env["AGENT_CHECK_OP_HELPER"] = str(helper)
         self.assertIn(f"To run: lead, a, claude-sonnet-5-5 high at {self.new[:9]}: 3 times", self.run_it("run", "--dry-run"))
         # Two answers are there already, one of them wrong, so one is missing.
         key = self.keys()["a"]
@@ -105,6 +111,7 @@ class Command(unittest.TestCase):
         self.assertIn("Kept: lead, a, claude-sonnet-5-5 high: 1 of 2 right", said)
         self.assertIn(f"To run: lead, a, claude-sonnet-5-5 high at {self.new[:9]}: 1 times", said)
         self.assertFalse(self.started.exists())
+        self.assertFalse((self.home / "looked-up").exists())
         self.assertEqual([row["outcome"] for row in self.log()], ["dry-run", "dry-run"])
 
     def keys(self):
