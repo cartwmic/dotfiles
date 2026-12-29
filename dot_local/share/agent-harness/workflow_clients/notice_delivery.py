@@ -98,7 +98,7 @@ def route(args):
             return (
                 f"Saved and delivered together every {minutes} minutes (do not resend, unless it is urgent: "
                 "then send it again starting with URGENT:, BLOCKED:, CORRECTION:, FOR MICHAEL:, STOP:, or ANSWER:, "
-                "or send it with mode steer). Programs without that tool can use notice_delivery.py coordinator now."
+                "or send it with mode steer). Programs without that tool can pipe the message to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py coordinator now."
             )
         if args["threadId"] != target:
             continue
@@ -213,7 +213,9 @@ def send(chat, purpose, entries):
     outcome = 'sent'
     if mode == 'unknown':
         outcome = 'unconfirmed'
-        print('Delivery unconfirmed. Check the destination before resending.', file=sys.stderr)
+        print('Delivery unconfirmed. Check the destination and do not resend.', file=sys.stderr)
+        if chat == 'main' and purpose == 'correction':
+            print('If receipt is confirmed, pipe the same input to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py main save-correction.', file=sys.stderr)
     elif error:
         outcome = 'retry' if purpose == 'bundle' else 'failed'
         print(error, file=sys.stderr)
@@ -257,7 +259,8 @@ def deliver(args):
         if purpose == 'correction':
             revised, _, original = text.partition('\nOriginal:')
             quote = 'Correction. Original: ' + original.strip() if original.strip() else 'Correction (original not given).'
-            text = revised.rstrip() + '\n' + quote
+            if original.strip() or not revised.rstrip('.').endswith('Correction (original not given)'):
+                text = revised.rstrip() + '\n' + quote
         entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
         if not save_only and purpose != 'routine':
             sent = send(command, purpose, [entry])

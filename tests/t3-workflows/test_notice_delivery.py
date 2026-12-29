@@ -96,6 +96,27 @@ class Delivery(unittest.TestCase):
         saved = json.loads((self.state/'waiting-main.json').read_text())
         self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
 
+    def test_unconfirmed_main_correction_can_be_saved_after_receipt(self):
+        self.send('main', 'routine', text='old')
+        bridge = self.home/'bridge'
+        bridge.write_text('#!/bin/sh\ncat >> "$HOME/calls"\necho truncated\n')
+        bridge.chmod(0o700)
+        text = 'revised\nCorrection (original not given).'
+        result = self.send('main', 'correction', text=text, ok=False,
+                           extra_env={'T3_ACP_MCP_NODE': str(bridge)})
+        self.assertIn('main save-correction', result.stderr)
+        self.assertIn('do not resend', result.stderr)
+        self.assertEqual(json.loads(self.calls.read_text())['message'].splitlines()[1:], text.splitlines())
+        queue = self.state/'waiting-main.json'
+        self.assertEqual(len(json.loads(queue.read_text())), 1)
+        self.send('main', 'save-correction', text=text)
+        self.assertEqual([m['text'] for m in json.loads(queue.read_text())], ['old', text])
+        self.assertEqual(self.calls.read_text().count('revised'), 1)
+
+    def test_preflagged_correction_needs_only_one_warning(self):
+        self.send('coordinator', 'correction', text='new\nCorrection (original not given)')
+        self.assertEqual(self.calls.read_text().count('original not given'), 1)
+
     def test_native_correction_save_never_sends(self):
         self.send('catch-up')
         self.send('main', 'save-correction', text='no news')
