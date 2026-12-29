@@ -68,7 +68,9 @@ class SkillFolderTest(unittest.TestCase):
             md = re.sub(r'{{-? if eq \.profile "personal" -?}}(.*?){{-? else -?}}(.*?){{-? end }}', branch, MD, flags=re.S)
             return md.split("## Standing audits", 1)[1]
         personal, work = text("personal"), text("work")
-        self.assertIn("> For every row ask one thing: is it answered, live, or on the board? One yes is `DONE`. A passed test, a green check or a merge is none of the three.", personal)
+        self.assertIn("> For every row ask one thing: is it answered, live, or on the board? For promises, check for delivery first.", personal)
+        self.assertIn("A task alone is board coverage only and keeps the promise tracked.", personal)
+        self.assertIn("For other rows one yes is `DONE`. A passed test, a green check or a merge is none of the three.", personal)
         self.assertIn("an open item of the AGENT project in Plane", personal)
         self.assertIn("a copy of a GitHub issue does not count", personal)
         self.assertIn("> For every row ask one thing: is it answered or live? One yes is `DONE`. A passed test, a green check or a merge is neither.", work)

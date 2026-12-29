@@ -65,6 +65,7 @@ EXPECTED_T3_REMINDERS = {   # one-off reminders Michael approved via Main on 202
     "t3-task-f18e801b-d996-479e-8e1a-2f562e43135e": "scheduled-task:f18e801b-d996-479e-8e1a-2f562e43135e",
     "t3-task-98d593db-9b83-48a4-b639-9b2b1d2ba989": "scheduled-task:98d593db-9b83-48a4-b639-9b2b1d2ba989",
 }
+EXPECTED_APPROVALS = (*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING, "work-computer-files-nightly")
 REMOVED_STEWARDS = ("steward-email", "steward-backups", "steward-security", "steward-dotfiles-hygiene", "steward-alert", "steward-budget", "steward-homelab")
 SEAT_NAMES = ("main", "coordinator", "lead", "builder", "scout", "computer")
 
@@ -750,7 +751,7 @@ process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 const t3Calls = () => (fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 // `t3 thread configure` (a steward giving its saved thread today's model) is kept apart, so a scenario that counts messages counts messages only.
 const isConfigure = (c) => c.args[1] === 'configure';
-const sends = () => t3Calls().filter((c) => !isConfigure(c));
+const sends = () => t3Calls().filter((c) => !isConfigure(c) && c.args[1] !== 'settle');
 const configures = () => t3Calls().filter(isConfigure).map((c) => c.args);
 
 const Option = {

@@ -20,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402
 import node_worker  # noqa: E402
-from harness_lib import full_seat  # noqa: E402
+from harness_lib import EXPECTED_APPROVALS, full_seat  # noqa: E402
 from harness_lib import APPROVALS, OMARCHY_T3_RECURRING, OMARCHY_STEWARDS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, REPO, SEAT_NAMES, WATCHDOG_END, WATCHDOG_PLANE_LOG_ONLY, WATCHDOG_SETUP, run_harness, workflow_source  # noqa: E402
 
 
@@ -513,6 +513,9 @@ const correctionTasks = ['Does each message correct an earlier reply? Which repl
 setStanding({ ...woke, text: [woke.text, ...correctionTasks].join('\n') });
 script.reply = () => 'HEALTHY';
 r = await runAsync(NAME, {});
+const extraction = r.calls[0].opts.brief.split('3. Run adapt_inputs.py')[1].split('4. Run')[0];
+if (!/you or your helper.*standing\.py earlier --out OUT SOURCE NUMBER TERM.*same conversation/i.test(extraction)
+    || r.calls[0].opts.brief.includes('Step 6 alone uses earlier Main history')) fail('recover a corrected promise during extraction before settlement');
 if (!/5\. Run [^\n]*?standing\.py settle[\s\S]*?6\. Only after settle succeeds[\s\S]*?Main corrections/.test(r.calls[0].opts.brief)) fail('handle corrections only after settlement');
 if (!r.calls[0].opts.brief.includes('settle --out OUT --empty` and go directly to step 6')) fail('empty registers must still reach correction capture');
 for (const task of correctionTasks) if (!r.calls[0].opts.brief.includes(task)) fail('reader lost task: ' + task);
@@ -1705,7 +1708,7 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_approvals_list_exactly_the_stewards_and_the_watchdog(self):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
-        self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING)))
+        self.assertEqual(sorted(names), sorted(EXPECTED_APPROVALS))
         # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md), and the two old Claude checks (docs/allowance-warning.md)
         off = ("agent-events", "steward-token-efficiency", "steward-token-burn-rate", "steward-board-gaps")
         self.assertEqual(text.count("    enabled: false\n"), len(off))
@@ -1762,6 +1765,9 @@ class T3WorkflowsTests(unittest.TestCase):
         # Use chezmoi's YAML reader to check the approved cadence.
         template = '{{ (include "%s" | fromYaml).schedules | toJson }}' % APPROVALS.relative_to(REPO)
         schedules = json.loads(source_tree.ScratchChezmoi().run("execute-template", template, check=True).stdout)
+        work = schedules["work-computer-files-nightly"]
+        self.assertEqual((work["kind"], work["hosts"], work["approved_at"]), ("launchd", ["work-computer"], "2026-12-29"))
+        self.assertIn("'Twelve nightly.'", work["approved_by"])
         for name, task_id in OMARCHY_T3_RECURRING.items():
             entry = schedules[name]
             self.assertEqual(entry["kind"], "t3-task")

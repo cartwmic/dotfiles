@@ -743,8 +743,11 @@ def fake_delete(fake, pods):
         return 0   # the sweep's label delete
     fails = os.environ.get("FAKE_DELETE_FAIL", "")
     counter = os.path.join(fake, "delete-tries")
-    n = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
-    open(counter, "w").write(str(n))
+    # Workers cancel together. Each append gives this attempt its own offset
+    # without exposing an empty or partially rewritten count to a peer.
+    with open(counter, "ab", buffering=0) as attempts:
+        attempts.write(b"x")
+        n = attempts.tell()
     if os.environ.get("FAKE_DELETE_SLOW") and n == 1:
         open(os.path.join(fake, "delete-started"), "w").write("x")
         if os.environ["FAKE_DELETE_SLOW"] == "hang":   # in flight until the signal that cuts it off
@@ -2918,6 +2921,8 @@ class Black(unittest.TestCase):
             entries = [json.loads(p.read_text()) for p in self.active().glob("*.json")]
             self.assertEqual(len(entries), 3)
             self.assertEqual([e["pid"] for e in entries if e["job"] == run], [proc.pid])
+            # A peer can see the counter after creation but before the first write.
+            (self.fake / "delete-tries").touch()
             done = self.kgate("cancel", run)
             self.assertEqual(done.returncode, 0, done.stdout)
             out, _ = proc.communicate(timeout=15)
@@ -6156,7 +6161,7 @@ class GiveUpDeletesThePod:
 
     def tries(self):
         path = self.fake / "delete-tries"
-        return int(path.read_text()) if path.exists() else 0
+        return path.stat().st_size if path.exists() else 0
 
     def test_cmd_fails_and_the_first_deletes_time_out(self):
         done = self.job("--", "sh", "-c", "exit 1", env={"FAKE_DELETE_FAIL": "2"})

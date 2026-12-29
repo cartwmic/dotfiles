@@ -4,9 +4,10 @@ import type { Intent } from "./intent.ts";
 
 export type Marking = "fixed" | "declined" | "follow-up";
 // `round` is the number of rounds there were when the lead marked it. A fix needs a later round.
-export type Mark = { mark: Marking; reason: string; at: string; round: number; card: string; withdrawn?: { card: string; reason: string } };
+export type Cut = { impact: "small" | "noticeable" | "safety" | "proof" | "cost"; loss: string; recommendation: string; list: string; comment: string; replaces?: string };
+export type Mark = { proof?: string; cut?: Cut; mark: Marking; reason: string; at: string; round: number; card: string; withdrawn?: { card: string; reason: string } };
 export type Finding = {
-  id: string; round: number; reviewer: string; key: string; where: string; breaks: string; serious: boolean;
+  id: string; round: number; reviewer: string; approved?: boolean; key: string; where: string; breaks: string; serious: boolean;
   // What somebody does in normal use so that it occurs. Findings from before this field, and those the tool adds, have none.
   happens?: string;
   // The version before the change does just the same. It is reported, but it does not hold this change up.
@@ -27,6 +28,7 @@ export type ReviewRecord = {
   lock?: string;
   // Every run that ever took it. A run that had the PR and lost it never gets it back.
   runs: string[];
+  lastCuts?: Record<string, Mark>;
 };
 export type Seat = { name: string; model: string };
 type Found = Omit<Finding, "id" | "round" | "reviewer">;
@@ -170,7 +172,7 @@ function putDoubt(record: ReviewRecord, doubt: Finding): ReviewRecord {
 // A reviewer can answer a round more than once. New findings and a "does not fit" add up, and a later
 // answer never undoes a finished one. Once anyone called a finding serious, or the owner was asked about it, a repeat of it is serious too, and
 // so is a finding that names it, or a repeat of it, as not really fixed. A repeat that is newly serious is a finding of its own.
-// Only a plain `false` makes a finding small, because a small one stops nothing.
+
 export function addReview(record: ReviewRecord, number: number, result: Reviewed, found: Found[]): ReviewRecord {
   const round = record.rounds[number - 1];
   const before = round.reviewers.find(item => item.name === result.name);
@@ -189,6 +191,7 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
     rounds: record.rounds.with(number - 1, { ...round, reviewers: [...round.reviewers.filter(item => item !== before), entry] }),
     findings: [...record.findings, ...added.map((item, i) => ({
       id: [number, result.name, mine.length + i + 1].join("-"), round: number, reviewer: result.name, ...item,
+      ...(record.findings.some(old => old.id === item.key && approvedFinding(old)) ? { approved: true } : {}),
     }))],
   };
   // On personal work review.ts gives this finding itself, and it is not a doubt. Only the tool leaves out `happens`.
@@ -200,6 +203,8 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   const finding = record.findings.find(item => item.id === id);
   if (!finding) throw Error("No finding " + id);
   if (!["fixed", "declined", "follow-up"].includes(mark.mark)) throw Error("Mark " + id + " fixed, declined or follow-up");
+  const problem = answerProblem(finding, mark);
+  if (problem) throw Error(problem);
   const next = putMark(record, id, mark);
   if (next.marks[id].card && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
   // A follow-up leaves a real risk in place. Declined says the risk is not real, and the owner reads that after the merge.
@@ -214,15 +219,47 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
 
 // The mark belongs to the last round there is when it is stored, so a review that was already open never counts as its recheck.
 function putMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): ReviewRecord {
-  const previous = record.marks[id]?.card;
+  const previous = (record.marks[id] ?? record.lastCuts?.[id])?.card;
   const card = mark.card || (previous && previous !== mark.withdrawn?.card ? previous : "");
-  return { ...record, marks: { ...record.marks, [id]: { ...mark, card, round: record.rounds.length } } };
+  const saved = { ...mark, card, round: record.rounds.length };
+  return { ...record, marks: { ...record.marks, [id]: saved },
+    ...(mark.cut || mark.card ? { lastCuts: { ...record.lastCuts, [id]: saved } } : {}) };
 }
 
-// A small finding stops nothing, nor does a fault that was already there. One the owner was asked about does, and so does work
-// that does not fit the request: on personal work review.ts calls that not serious, but no reviewer said so.
-export function needsAnswer({ serious, key, already }: Finding, mark?: Mark): boolean {
-  return (serious && !already) || key === "fits" || !!mark?.card;
+type Comment = { id: string; text: string };
+export function activeComments(rows: Comment[]) {
+  const replaced = new Set(rows.flatMap(row => row.text.match(/^Replaces comment: (\S+)$/m)?.[1] ?? []));
+  return rows.filter(row => !replaced.has(row.id));
+}
+
+export function delayGroup(row: Comment) {
+  return row.text.match(/^Same delay as comment: (\S+)$/m)?.[1] ?? row.id;
+}
+
+export function checkDelay(unavailable: boolean, released: boolean, open: string[], waiting: string[], lost: string[]) {
+  return !unavailable && !released && !open.length && !waiting.length && !lost.length;
+}
+
+export function approvedFinding(item: Finding): boolean {
+  return !!item.approved || item.key === "fits" || /^(line|exclusion)-[1-9]\d*$/.test(item.key);
+}
+
+export function answerProblem(item: Finding, answer: Omit<Mark, "round">): string {
+  if (!approvedFinding(item)) return "";
+  if (!answer.reason.trim()) return "Give a reason for " + item.id;
+  if (answer.mark === "fixed") return "";
+  if (answer.mark === "declined") return answer.proof?.trim() ? "" : "Use wrong 'claim and rebuttal' 'evidence reference'";
+  const cut = answer.cut;
+  if (!cut || !["small", "noticeable", "safety", "proof", "cost"].includes(cut.impact) ||
+      !cut.loss.trim() || !cut.recommendation.trim() || !cut.list.trim() || !cut.comment.trim()) {
+    return "Use cut small|noticeable|safety|proof|cost 'loss' 'reason' 'recommendation' and record it on the shared list";
+  }
+  if ((cut.impact !== "small" || item.serious) && !answer.card) return "This cut needs owner approval";
+  return "";
+}
+
+export function needsAnswer(item: Finding, mark?: Mark): boolean {
+  return approvedFinding(item) || (item.serious && !item.already) || !!mark?.card;
 }
 
 function refersTo(item: Finding, earlier: Finding) {
@@ -241,7 +278,7 @@ export function repairList(record: ReviewRecord) {
       if (sameScope || refersTo(item, earlier)) include(earlier);
     }
   };
-  for (const item of record.findings) if (!record.marks[item.id] && needsAnswer(item)) include(item);
+  for (const item of record.findings) if (needsAnswer(item) && (!record.marks[item.id] || answerProblem(item, record.marks[item.id]))) include(item);
   const active = ordered.size;
   for (const item of record.findings) ordered.add(item);
   const ids = new Set(record.findings.map(item => item.id));
@@ -279,10 +316,12 @@ export function openReasons(record: ReviewRecord | null, head: string, intent: s
   for (const finding of record.findings) {
     const { id, breaks } = finding, mark = record.marks[id];
     if (!needsAnswer(finding, mark)) continue;
-    if (!mark && isDoubt(finding)) reasons.push("one reviewer says #" + record.pr + " does not fit (" + breaks + "). Fix it, or run change settle " +
-      record.pr + " " + id + " declined \"<reason>\", then land " + record.pr);
+    if (!mark && isDoubt(finding)) reasons.push("one reviewer says #" + record.pr + " does not fit (" + breaks + "). Run change settle " +
+      record.pr + " " + id + " with fixed, wrong or cut");
     else if (!mark) reasons.push(id + " is not marked");
+    else if (mark.cut?.comment === "pending") reasons.push(id + ": repeat the cut answer to confirm the shared entry");
     else if (mark.mark !== "fixed" && !mark.reason.trim()) reasons.push(id + " is " + mark.mark + " without a reason");
+    else if (answerProblem(finding, mark)) reasons.push(id + ": " + answerProblem(finding, mark));
     else if (mark.mark === "fixed" && mark.round >= record.rounds.length) reasons.push(id + " is marked fixed but not rechecked");
   }
   return reasons;
@@ -297,8 +336,11 @@ export function markKey(record: ReviewRecord, id: string): string {
   return ["land-finding", record.repo + "#" + record.pr, id, ""].join("-");
 }
 
-export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, "mark" | "reason" | "at">) {
+export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, "mark" | "reason" | "at" | "cut">) {
   const finding = record.findings.find(item => item.id === id)!;
+  if (mark.cut) return ownerQuestion(markKey(record, id) + mark.at,
+    "Accept this " + mark.cut.impact + " cut in " + record.repo + "#" + record.pr + "? " + finding.breaks +
+    " You lose " + mark.cut.loss + ". Reason: " + mark.reason, mark.cut.recommendation);
   return ownerQuestion(markKey(record, id) + mark.at,
     "Merge " + record.repo + "#" + record.pr + " with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
       "? The reviewer says: " + finding.breaks + " The lead says: " + mark.reason,
@@ -306,13 +348,13 @@ export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, 
 }
 
 // Every finding that repeats earlier ones with an owner card: its reviewer names the ID, for a misfit in the reason, or says the same again.
-export function askedBefore({ findings, marks }: ReviewRecord): { id: string; before: string[] }[] {
+export function askedBefore({ findings, marks, lastCuts }: ReviewRecord): { id: string; before: string[] }[] {
   const repeats = (item: Finding, old: Finding) => item.key === old.id || (item.key === "fits" && (" " + item.breaks).includes(" " + old.id + ":")) ||
     (item.key === old.key && item.where === old.where && item.breaks === old.breaks);
   return findings.flatMap((item, i) => {
     const same = [item];
     for (const old of findings.slice(0, i).toReversed()) if (same.some(later => repeats(later, old))) same.push(old);
-    const before = same.slice(1).map(({ id }) => id).filter(id => marks[id]?.card);
+    const before = same.slice(1).map(({ id }) => id).filter(id => (marks[id] ?? lastCuts?.[id])?.card);
     return before.length ? [{ id: item.id, before }] : [];
   });
 }

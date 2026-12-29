@@ -74,6 +74,9 @@ function clients(p: Payload) {
       await about(pr, run("python3", ["-IB", path.join(harness, "hooks/pr_plane_key.py"), "gate", p.repo, String(pr)])
         .catch(() => { throw Error("Plane check failed for #" + pr + ". Check the work item and Plane access."); }));
     }
+    const checkParityBoard = run("python3", ["-IB", path.join(harness, "hooks/parity_table.py"), "--check-board-items", "--git-dir", p.projectPath, "--ref", combined.head])
+      .catch(() => { throw Error("Parity board-item check failed" + (pins.length === 1 ? " for #" + pins[0].pr : "") + ". Every gap in parity_table.py must name an open board item."); });
+    await (pins.length === 1 ? about(pins[0].pr, checkParityBoard) : checkParityBoard);
     const latest = await protection(personal);
     if (latest?.strict !== required?.strict || JSON.stringify(latest?.names) !== JSON.stringify(required?.names)) {
       throw Error("Main protection changed. Restart land to compose and test again.");
