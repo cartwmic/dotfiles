@@ -339,10 +339,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             WHERE thread_id=? AND archived_at IS NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.settledAt') IS NULL`);
           for (const [key, job] of Object.entries(automatic)) {
             if (!job.lead) continue;
-            if (ended.get(job.lead)) {
-              job.closed = true;
-              continue;
-            }
             const row = thread.get(job.lead);
             const plan = row && pool(String(row.driver), String(row.model));
             const reason = !plan ? "unknown account" : held.has(job.lead) ? "held" :
@@ -358,9 +354,10 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const allowances = rows.filter(row => candidates.some(a => a.key === account(row)));
         const snapshot = join(dir, "dispatch-reading.jsonl");
         writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
-        const board = await runCommandResult(picker, ["--json", "--project", automatic ? "AGENT" : item!.split("-")[0]!], {
+        const board = await runCommandResult(picker, automatic ? ["--json", "--board-stdin"] : ["--json", "--project", item!.split("-")[0]!], {
           timeout: 90000,
-          env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot, LEAD_NEXT_JOB_KIND: kind, ...(automatic ? { LEAD_NEXT_AUTOMATIC: JSON.stringify(automatic) } : {}) },
+          input: automatic && JSON.stringify(Object.entries(automatic).map(([key, job]) => ({ ...job, key, group: "ready" }))),
+          env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot, LEAD_NEXT_JOB_KIND: kind },
         }).finally(() => unlinkSync(snapshot));
         if (board.code) throw Error("lead-next could not read the board");
         const report = JSON.parse(board.stdout);

@@ -1261,24 +1261,13 @@ async function deliverInstallWakes(): Promise<boolean> {
 }
 
 // Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails.
-export interface ReadyJob { closed?: boolean; updated_at: string; lead: string; wake: string; brief?: string; rank: number }
-interface Handoff { prepared?: boolean; later?: boolean; paused?: boolean; ordered?: boolean; wake_id?: string; key: string; created_at: string; updated_at: string; request: boolean; handoff: string; lead?: string; card?: string; words?: string }
+export interface ReadyJob { updated_at: string; lead: string; wake: string; brief?: string; rank: number }
+interface Handoff { brief?: string; source?: Handoff; threads?: string[]; blocked?: boolean; prepared?: boolean; later?: boolean; paused?: boolean; ordered?: boolean; wake_id?: string; key: string; created_at: string; updated_at: string; request: boolean; handoff: string; lead?: string; card?: string; words?: string }
 interface DecisionRef { item?: string; runId?: string }
 export interface DecisionRow extends DecisionRef { kind: string; folded_cards?: DecisionRef[] }
 
-function leadTitles(leads: Pick<LeadRow, "title" | "thread_id">[]) {
-  const titles = new Map<string, string>();
-  for (const lead of leads) {
-    for (const [group] of lead.title.matchAll(/\bAGENT-\d+\b(?:,\s*\d+\b)*/gi)) {
-      for (const [id] of group.matchAll(/\d+/g)) titles.set("AGENT-" + id, lead.thread_id);
-    }
-  }
-  return titles;
-}
-
 export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title" | "thread_id">[], cards: DecisionRow[], now: number, reasons: Record<string, string> = {}): string[] {
   const threads = new Set(leads.map(row => row.thread_id));
-  const titles = leadTitles(leads);
   const decisions = cards.flatMap(row => row.kind === "card" ? [row] : row.folded_cards ?? []);
   const waiting = new Map(decisions.map(d => [d.item?.match(/\bAGENT-\d+\b/i)?.[0].toUpperCase(), d]));
   const open = new Map(board.map(row => [row.key, row]));
@@ -1289,8 +1278,8 @@ export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title"
       const { key, handoff, card } = row;
       seen.add(key);
       const via = row === start ? "" : start.handoff;
-      if (row.lead && threads.has(row.lead)) return via || "Given to: " + row.lead;
-      if (titles.has(key)) return via || "lead title: " + titles.get(key);
+      const active = row.threads?.find(id => threads.has(id));
+      if (active) return via || (active === (row.source ?? row).lead ? "Given to: " : "lead title: ") + active;
       const decision = waiting.get(key) ?? (card && decisions.find(d => d.runId?.startsWith(card)));
       if (decision) return via || "open card: " + (decision.runId ?? key);
       const given = /^Given to: (\S+)/.exec(handoff);
@@ -1313,16 +1302,15 @@ export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title"
 }
 
 const REQUEST_NOTICE = "Check for a lead or a named wait, oldest first: ";
-async function readBoard(alerted: Alerted) {
+async function readBoard() {
   if (stewardHostname() !== "omarchy") return;
   const started = Date.now();
-  const result = await runCommandResult(planeItemBin(process.env.WATCHDOG_PLANE_ITEM_BIN), ["list", "AGENT", "--handoffs"],
-    { input: JSON.stringify(alerted.handoffs ?? {}), timeout: WATCHDOG_PERIOD_MS });
+  const result = await runCommandResult(planeItemBin(process.env.WATCHDOG_PLANE_ITEM_BIN), ["list", "AGENT", "--automatic"], { timeout: WATCHDOG_PERIOD_MS });
   if (result.timedOut || result.code !== 0) throw Error(result.timedOut ? "plane-item timed out" : `plane-item exited ${result.code}`);
   let board: Handoff[];
   try {
     board = JSON.parse(result.stdout);
-    if (!board.every(row => typeof row.request === "boolean" && typeof row.handoff === "string" && (row.lead == null || typeof row.lead === "string"))) throw Error();
+    if (!board.every(row => typeof row.paused === "boolean" && typeof row.later === "boolean" && Array.isArray(row.threads) && typeof row.blocked === "boolean" && typeof row.handoff === "string")) throw Error();
   } catch {
     throw Error("plane-item returned invalid handoffs");
   }
@@ -1334,7 +1322,7 @@ function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, found: Ca
   const covered: Record<string, string> = {};
   const gaps = unclaimedRequests(board, leads, cards, now, covered);
   const changed = board.filter(row => alerted.handoffs?.[row.key]?.updated_at !== row.updated_at).length;
-  alerted.handoffs = Object.fromEntries(board.map(row => [row.key, row]));
+  alerted.handoffs = Object.fromEntries(board.map(row => [row.key, row.source ?? row]));
   // A second request can arrive while the first is still unclaimed. Ignore metadata edits.
   const fresh = raiseFaults(alerted.requests, new Map(gaps.map(key => [key + ":" + (alerted.handoffs?.[key].words ?? ""), key])));
   // A failed send can be joined by an older loss. Rebuild just this line, in current board order.
@@ -1352,17 +1340,15 @@ function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, found: Ca
 }
 
 async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>, board?: Handoff[]): Promise<LeadRow[]> {
-  const assigned = board && new Set(board.flatMap(row => row.lead ? [row.lead] : []));
+  const assigned = board && new Set(board.map(row => row.source?.lead ?? row.lead ?? ""));
   const excluded = nonLeadThreads();
   const candidates = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString(), assigned ?? new Set()))) as unknown as LeadRow[];
   const rows = candidates.filter(r => !excluded.has(bareId(r.thread_id)));
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
   const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
-  const titles = leadTitles(rows);
-  const paused = new Set((board ?? []).filter(job => job.paused || job.later)
-    .flatMap(job => [job.lead, titles.get(job.key)]).filter((id): id is string => !!id));
+  const paused = new Set(board?.flatMap(job => job.paused || job.later ? job.threads ?? [] : []));
   found.pausedLeads = [...paused];
-  const managed = new Set(paused);
+  const managed = new Set<string>();
   if (board?.length && stewardHostname() === "omarchy" && !watchdogCheckOff("STEWARD_WATCHDOG_SLOT_WAKE") && !watchdogCheckOff("STEWARD_WATCHDOG_ALLOWANCES")) {
     const open = new Set(candidates.map(r => r.thread_id));
     const resting = new Map(rows.filter(r => !r.child && !r.pinned && r.ended && !held.has(r.thread_id) && !live(r)).map(r => [r.thread_id, r]));
@@ -1374,16 +1360,11 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
     for (const job of board) {
       if (!/^AGENT-\d+$/.test(job.key)) continue;
       const lead = job.lead ?? "";
-      if (titles.has(job.key) && titles.get(job.key) !== lead) {
-        found.skippedStarts[job.key] = "another lead";
-        continue;
-      }
-      const file = path.join(os.homedir(), ".local/share/coordinator-workspace/google-leads/briefs", job.key.slice(6) + ".md");
-      const brief = fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() ? file : undefined;
       const skip = job.later ? "later" : job.paused || paused.has(lead) ? "paused" :
-        !job.prepared && !brief ? "missing brief or finish line" :
+        job.blocked ? "blocked" :
         lead && open.has(lead) && !resting.has(lead) ? "lead busy or waiting" : "";
       if (skip) {
+        if (job.blocked && (job.prepared || job.brief)) for (const id of job.threads ?? []) managed.add(id);
         found.skippedStarts[job.key] = skip;
         continue;
       }
@@ -1396,10 +1377,11 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
         continue;
       }
       if (lead) managed.add(lead);
-      found.automatic[job.key] = { updated_at: job.updated_at, lead, wake, brief, rank: job.ordered ? 1 : 4 };
+      const { source, words, threads, ...item } = job;
+      found.automatic[job.key] = { ...item, lead, wake, rank: job.ordered ? 1 : 4 };
     }
   }
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: managed.has(r.thread_id) || r.pinned || r.child || held.has(r.thread_id) || live(r) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: paused.has(r.thread_id) || (managed.has(r.thread_id) && alerted.leads[r.thread_id]?.stop !== r.stop) || r.pinned || r.child || held.has(r.thread_id) || live(r) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
@@ -1810,7 +1792,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
       crash("cannot check open requests", err);
       appendWorkflowLog("watchdog-hourly", "unavailable", found.details.at(-1) ?? "", { action: "watchdog-requests" });
     };
-    const snapshot = await readBoard(alerted).catch(err => {
+    const snapshot = await readBoard().catch(err => {
       boardError(err);
       return null;
     });

@@ -437,21 +437,21 @@ class PlaneItemTests(unittest.TestCase):
             {"id":"a", "created_at":"1", "comment_html":"Given to: mcp:cleanup"},
             {"id":"b", "created_at":"2", "comment_html":"Waits for: answer, until card " + "a"*32}]
         self.state["comments"]["item-3"] = [{"id":"c", "created_at":"3", "comment_html":"Paused by Michael"}]
-        def keys(**env):
-            result = self.run_script("list", "WORK", "--state", "Todo", "--json", "--leads", LEAD_NEXT_JOB_KIND="lead", **env)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return [r["key"] for r in json.loads(result.stdout) if not r["waits_for_owner"]]
-        self.assertEqual(keys(), ["WORK-2", "WORK-4", "WORK-5"])
-        jobs = {f"WORK-{i}": {"updated_at":"", "brief":"brief.md", "lead":"mcp:cleanup" if i==1 else ""} for i in (1,2,3)}
-        self.assertEqual(keys(LEAD_NEXT_AUTOMATIC=json.dumps(jobs)), ["WORK-1","WORK-2"])
-        jobs["WORK-1"]["updated_at"] = "old"
-        self.assertEqual(keys(LEAD_NEXT_AUTOMATIC=json.dumps(jobs)), ["WORK-2"])
+        t3_store.add(Path(self.tmp.name)/".t3", "orchestration_v2_projection_messages", thread_id="second", role="user", created_at="1", payload_json=json.dumps({"text":"Seat: Lead"}))
+        t3_store.add(Path(self.tmp.name)/".t3", "orchestration_v2_projection_threads",
+                     thread_id="mcp:cleanup", title="WORK-1", archived_at=None, deleted_at=None, payload_json="{}")
+        manual = self.run_script("list", "WORK", "--state", "Todo", "--json", "--leads", LEAD_NEXT_JOB_KIND="lead")
+        self.assertEqual([r["key"] for r in json.loads(manual.stdout) if not r["waits_for_owner"]], ["WORK-2", "WORK-4", "WORK-5"])
+        rows = json.loads(self.run_script("list","WORK","--automatic").stdout)
+        self.assertEqual(rows[0]["lead"], "mcp:cleanup")
+        self.assertTrue(rows[2]["blocked"])
 
     def test_returned_todo_can_replace_a_settled_lead(self):
         self.state["items"] = items(1)
         self.state["comments"]["item-1"] = [{"id":"a","created_at":"1","comment_html":"Given to: prior"}]
+        t3_store.add(Path(self.tmp.name)/".t3", "orchestration_v2_projection_messages", thread_id="prior", role="user", created_at="1", payload_json=json.dumps({"text":"Seat: Lead"}))
         t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_threads",
-                     thread_id="prior", archived_at=None, deleted_at=None, payload_json=json.dumps({"settledAt":"today"}))
+                     thread_id="prior", title="WORK-1", archived_at=None, deleted_at=None, payload_json=json.dumps({"settledAt":"today"}))
         result = self.run_script("list","WORK","--state","Todo","--json","--leads", LEAD_NEXT_JOB_KIND="lead")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([row["key"] for row in json.loads(result.stdout)], ["WORK-1"])
@@ -459,14 +459,20 @@ class PlaneItemTests(unittest.TestCase):
     def test_only_ranked_prepared_backlog_can_start(self):
         self.state["states"] = [*STATES, {"id": "back", "name": "Backlog", "group": "backlog"}]
         self.state["items"] = items(4, "back")
-        jobs = {f"WORK-{i}": {"updated_at": "", "lead": "", "brief": "brief.md"} for i in range(1, 5)}
-        del jobs["WORK-3"]["brief"]
+        t3_store.add(Path(self.tmp.name)/".t3", "orchestration_v2_projection_messages", thread_id="second", role="user", created_at="1", payload_json=json.dumps({"text":"Seat: Lead"}))
+        t3_store.add(Path(self.tmp.name)/".t3", "orchestration_v2_projection_threads",
+                     thread_id="other", title="", archived_at=None, deleted_at=None, payload_json="{}")
         for n in (1, 3):
             self.state["comments"][f"item-{n}"] = [{"id":"a", "created_at":"1", "comment_html":"Now: owner's choice, today, on the board page."}]
+        briefs = Path(self.tmp.name)/".local/share/coordinator-workspace/google-leads/briefs"
+        briefs.mkdir(parents=True)
+        for n in (1, 2, 4):
+            (briefs/f"{n}.md").write_text("Read the board.")
+        (briefs/"3.md").write_text("  ")
         self.state["items"][3]["labels"] = [{"name": "2 · Trust"}]
-        result = self.run_script("list", "WORK", "--state", "Todo", "--json", "--leads", LEAD_NEXT_AUTOMATIC=json.dumps(jobs))
+        result = self.run_script("list", "WORK", "--automatic")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([r["key"] for r in json.loads(result.stdout)], ["WORK-1", "WORK-4"])
+        self.assertEqual([r["key"] for r in json.loads(result.stdout) if not r["blocked"]], ["WORK-1", "WORK-4"])
 
     def test_quoted_comment_does_not_change_the_wake(self):
         self.state["comments"]["item-1"] = [
@@ -1163,8 +1169,14 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [BASE + PROJECT + "/issues/item-5/comments/"])
         self.assertNotIn("please compare", self.log.read_text())
         self.state["comments"]["item-5"].append({"id": "pause", "created_at": "3", "comment_html": "Paused by Michael"})
-        paused = inproc.run(SCRIPT, "list", "WORK", "--paused-leads", env=self.env())
-        self.assertEqual(json.loads(paused.stdout), ["first"], paused.stderr)
+        t3_store.add(Path(self.tmp.name)/".t3", "orchestration_v2_projection_messages", thread_id="second", role="user", created_at="1", payload_json=json.dumps({"text":"Seat: Lead"}))
+        t3_store.add(Path(self.tmp.name)/".t3", "orchestration_v2_projection_threads",
+                     thread_id="second", title="WORK-4, 3", archived_at=None, deleted_at=None, payload_json="{}")
+        self.state["comments"]["item-4"] = [{"id":"p","created_at":"3","comment_html":"Paused by Michael"}]
+        rows = json.loads(self.run_script("list", "WORK", "--automatic").stdout)
+        self.assertEqual([r["threads"] for r in rows if r["key"] in ("WORK-3", "WORK-4")], [["second"], ["second"]])
+        paused = inproc.run(SCRIPT, "list", "WORK", "--automatic", "--paused-leads", env=self.env())
+        self.assertEqual(json.loads(paused.stdout), ["first", "second"], paused.stderr)
 
     def test_comments_since_gives_changed_items_whole_and_keeps_what_did_not_change(self):
         self.state["items"] = items(3)

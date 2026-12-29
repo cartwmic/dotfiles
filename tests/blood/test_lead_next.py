@@ -318,6 +318,10 @@ case "$1 $2" in
     test -n "$SCAN" || grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
     tail -1 "$HOME/agent-ops/workflows.jsonl" | grep -q '"outcome":"estimate"' || exit 8
     cat > "$HOME/received"
+    if test -n "$SCAN"; then
+      item=$(grep "^Board item: " "$HOME/received") || item="missing board item"
+      echo "$item" >> "$HOME/starts"
+    fi
     if test -f "$HOME/accepted"; then python3 "$HOME/accept.py" || exit 13; exit 130; fi
     if test -f "$HOME/interrupted"; then exit 130; fi
     if test -f "$HOME/refuse"; then echo "Model example is not advertised by provider sample." >&2; exit 1; fi
@@ -375,21 +379,17 @@ esac""")
         saved_plane = self.plane_file.read_text()
         saved_history = (meters/"history.jsonl").read_text()
         saved_limits = (self.dir/"limits").read_text()
-        self.plane_file.write_text(json.dumps([dict(key=f"AGENT-{n}",group="ready",sort_order=n,created_at=at(-100)) for n in [2,1]]))
         (self.dir/"limits").write_text(json.dumps(dict(accounts=[accounts[0],dict(accounts[1],limits=dict(checkedAt=at(0),windows=[dict(kind="weekly",label="Weekly",usedPercent=10,resetsAt=at(48*60))]))])))
-        jobs = {f"AGENT-{n}": dict(updated_at=at(-10), lead="", wake="turn", rank=2) for n in [1,2]}
-        self.assertEqual(automatic(jobs), "Started new")
-        self.assertIn("Board item: AGENT-1", (self.dir/"received").read_text())
-        (self.dir/"received").unlink()
-        automatic(jobs)
-        self.assertFalse((self.dir/"received").exists())
-        self.plane_file.write_text(json.dumps([dict(key="AGENT-2",group="ready",sort_order=2,created_at=at(-100))]))
+        jobs = {f"AGENT-{n}": dict(updated_at=at(-10), lead="", wake="turn", rank=2, sort_order=n, created_at=at(-100)) for n in [2,1]}
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(2) as scans:
+            self.assertEqual(list(scans.map(automatic, [jobs, jobs])).count("Started new"), 1)
+        self.assertEqual((self.dir/"starts").read_text().splitlines(), ["Board item: AGENT-1"])
         env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
-        self.assertEqual(automatic(jobs, 10), "Started new")
+        self.assertEqual(automatic({"AGENT-2":jobs["AGENT-2"]}, 10), "Started new")
+        self.assertEqual((self.dir/"starts").read_text().splitlines(), ["Board item: AGENT-1", "Board item: AGENT-2"])
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
-        self.assertIn("Board item: AGENT-2", (self.dir/"received").read_text())
         (self.dir/"received").unlink()
-        self.plane_file.write_text(json.dumps([dict(key=f"AGENT-{n}",group="ready",sort_order=n,created_at=at(-100)) for n in [2,1]]))
         (meters/"dispatch.json").unlink()
         self._add_thread("resting", "claudeAgent", at(-120))
         t3_store.add_column(self.t3_home, "orchestration_v2_projection_runs", "ordinal")
@@ -418,7 +418,9 @@ esac""")
         self.assertTrue(any(r.get("outcome") == "wait" and r.get("reason") == "No prepared job with room" for r in log))
         jobs["AGENT-1"]["lead"] = "resting"
         self.assertEqual(automatic(jobs), "Resumed AGENT-1")
-        jobs["AGENT-2"].update(lead="resting", wake="second-answer")
+        jobs["AGENT-2"].update(lead="resting", wake="second-answer", handoff="Waits for: reply, until AGENT-3")
+        self.assertNotIn("Resumed", automatic(jobs, 5))
+        jobs["AGENT-2"]["dependency_done"] = True
         self.assertEqual(automatic(jobs, 10), "Resumed AGENT-2")
         self.assertEqual(automatic(jobs, 20), "No prepared job with room")
         self.assertTrue(any(r.get("outcome") == "skipped" and r.get("reason") == "already woken"

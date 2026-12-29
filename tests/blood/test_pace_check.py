@@ -594,7 +594,7 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(json.loads(h.stdout)["terminationBehavior"], "terminate")
 
         board = self.dir / ".local/bin/plane-item"
-        _write_fake_bin(board, """test "$*" = "list AGENT --paused-leads" && echo '["t-agy"]'""")
+        _write_fake_bin(board, """test "$*" = "list AGENT --automatic --paused-leads" && echo '["t-agy"]'""")
         paused_off = self.run_cli("off", now="2026-12-28T06:03:00Z")
         self.assertEqual(paused_off.returncode, 0, paused_off.stderr)
         self.assertFalse(self.sends_log.exists())
@@ -680,6 +680,12 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(corrupt.returncode, 0)
         self.assertEqual(corrupt.stdout, "")
         self.assertEqual((self.state_dir / "queue.json").read_text(encoding="utf-8"), "{broken json")
+        bad = self.run_cli("off")
+        self.assertEqual(bad.returncode, 1)
+        last = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(last["action"], "off")
+        self.assertIn("queue.json", last["error"])
+        self.run_cli("on")
         (self.state_dir / "queue.json").unlink()
 
         # Live WAL writer: Codex session_id resolves thread_id and holds over-pace turn.

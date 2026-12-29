@@ -250,7 +250,7 @@ same((await scan()).texts.length, 1, 'the real warning still comes, in the same 
 show({ driver: 'codex', used: 10, reset: 100 });
 const inputs = path.join(tmpRoot, 'scan-inputs');
 const board = [{key:'AGENT-1',paused:true,prepared:true},{key:'AGENT-2',later:true,prepared:true}]
-  .map(job=>({...job,request:false,handoff:'',updated_at:at(0),created_at:at(-1)}));
+  .map(job=>({paused:false,later:false,blocked:true,threads:[],...job,request:false,handoff:'',updated_at:at(0),created_at:at(-1)}));
 standIn('plane-item', `echo '${JSON.stringify(board)}'`);
 process.env.STEWARD_NODE_BIN = fakeBin('record-usage', `cat >> '${inputs}'
 echo >> '${inputs}'

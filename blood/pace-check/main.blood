@@ -1638,6 +1638,7 @@ priv fn cmd_off(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) ->
         std.sys.Stdio.eprintln("pace-check off: failed to write ${paths.off_file}")
         return 1
     }
+    append_log(paths, simple_log(utc, "off", "disabled", timer.elapsed_ms()))
     cmd_tick(paths, false, now, timer, true)
 }
 
@@ -2232,18 +2233,14 @@ priv fn cmd_list(paths: Paths, as_json: bool, now: std.time.Timestamp) -> u8 nee
 priv fn board_pauses() -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process } {
     if std.sys.Env.var("PACE_CHECK_PAUSED_THREADS") is .Some(ids) { return .Some(ids.split(",")) }
     let cmd = std.sys.command(std.path.join(env_or("HOME", ""), ".local/bin/plane-item"))
-    std.sys.arg(mut cmd, "list")
-    std.sys.arg(mut cmd, "AGENT")
-    std.sys.arg(mut cmd, "--paused-leads")
+    for arg in ["list", "AGENT", "--automatic", "--paused-leads"] { std.sys.arg(mut cmd, arg) }
     std.sys.timeout(mut cmd, BOARD_SCAN_NS)
     let res = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return .None, std.sys.Nonzero { .. } => return .None }
     if res.timed_out { return .None }
-    match res.status {
-        .Code { code } if code == 0 => {
-            try { .Some(std.json.decode<Vec<str>>(res.stdout)?) } catch { std.json.Bad { .. } => .None }
-        }
-        _ => .None
+    if res.status is .Code { code } && code == 0 {
+        return try { .Some(std.json.decode<Vec<str>>(res.stdout)?) } catch { std.json.Bad { .. } => .None }
     }
+    .None
 }
 
 priv fn tick_candidates(snapshot: HoldQueue, paused: [str]) -> HoldQueue {
@@ -2254,6 +2251,14 @@ priv fn tick_candidates(snapshot: HoldQueue, paused: [str]) -> HoldQueue {
     }
     queue.held = eligible
     queue
+}
+
+priv fn tick_failed(paths: Paths, utc: str, action: str, err: str, ms: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let row = simple_log(utc, action, "flush-failed", ms)
+    row.error = .Some(err.clone())
+    append_log(paths, row)
+    std.sys.Stdio.eprintln("pace-check $action: $err")
+    1
 }
 
 priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: std.time.Timer, switching_off: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
@@ -2269,11 +2274,7 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
         }
     }
     let off = file_exists(paths.off_file)
-    let paces: Vec<PlanPace> = []
-    if !off {
-        let turns = query_turns(paths, now_ms)
-        paces = compute_all_paces(paths, turns.view_of(), now_ms)
-    }
+    let paces: Vec<PlanPace> = if off { [] } else { compute_all_paces(paths, query_turns(paths, now_ms).view_of(), now_ms) }
     let ranks = read_ranks(paths)
     let queue_snap = if acquire_lock(paths) is .Some(lk_rec) {
         match read_queue_strict(paths) {
@@ -2284,13 +2285,11 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
             }
             .Err(err) => {
                 std.sys.Fs.Lock.release(move lk_rec)
-                std.sys.Stdio.eprintln("pace-check tick: $err")
-                return 1
+                return tick_failed(paths, utc, action, err, timer.elapsed_ms())
             }
         }
     } else {
-        std.sys.Stdio.eprintln("pace-check tick: could not acquire queue lock")
-        return 1
+        return tick_failed(paths, utc, action, "could not acquire queue lock", timer.elapsed_ms())
     }
     let eligible = tick_candidates(queue_snap, paused.view_of())
     let to_release = if off {
@@ -2301,8 +2300,11 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
     let released: Vec<str> = []
     let flush_errors: u64 = 0
     for tid in to_release {
-        let (ok, _) = release_one_chat(paths, tid, .None, utc, now_ms, true)
-        if ok { released.push(tid.clone()) } else { flush_errors += 1u64 }
+        let (ok, err) = release_one_chat(paths, tid, .None, utc, now_ms, true)
+        if ok { released.push(tid.clone()) } else {
+            flush_errors += 1u64
+            let _ = tick_failed(paths, utc, action, "$tid: $err", timer.elapsed_ms())
+        }
     }
     if off {
         let remaining: Vec<str> = []

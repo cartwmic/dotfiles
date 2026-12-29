@@ -5,7 +5,7 @@ priv const CMD_TIMEOUT_NS: u64 = 30_000_000_000
 priv const WORKFLOWS_TAIL_BYTES: u64 = 2_097_152
 priv const LEAD_THREADS_SQL: str = "SELECT t.thread_id AS thread_id, json_extract(t.payload_json, '$.title') AS title, COALESCE(json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId')) AS driver, json_extract(t.payload_json, '$.modelSelection.model') AS model, t.created_at AS created_at, json_extract(t.payload_json, '$.settledAt') AS settled_at FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json) AND json_extract(t.payload_json, '$.createdBy') = 'agent' AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL AND json_extract(t.payload_json, '$.handoff.state') IS NOT 'departed' AND (SELECT json_extract(m.payload_json, '$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%' ORDER BY t.created_at;"
 
-pub struct CliArgs { pub as_json: bool = false, pub project: str = "AGENT", pub state: str = "Todo", pub show_help: bool = false }
+pub struct CliArgs { pub board_stdin: bool = false, pub as_json: bool = false, pub project: str = "AGENT", pub state: str = "Todo", pub show_help: bool = false }
 pub struct RunError { pub detail: str }
 
 @derive(std.Json)
@@ -64,6 +64,7 @@ pub fn parse_args(args: Vec<str>) -> CliArgs fails { RunError } {
     while i < args.len() {
         let a = args[i]
         if a == "--json" { out.as_json = true }
+        else if a == "--board-stdin" { out.board_stdin = true }
         else if a == "-h" || a == "--help" { out.show_help = true }
         else if a == "--project" || a == "--state" {
             i += 1
@@ -242,7 +243,7 @@ priv fn build_rotation(seats: SeatModelsFile, defaults: Vec<RotationEntry>, play
     fb
 }
 
-priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { RunError } {
+priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { RunError } {
     let home = env_or("HOME", "")
     let ops = env_or("LEAD_NEXT_STATE_DIR", std.path.join(env_or("XDG_STATE_HOME", std.path.join(home, ".local/state")), "agent-ops"))
     let seat_path = env_or("SEAT_MODELS_PATH", std.path.join(home, ".config/agent-harness/seat-models.json"))
@@ -259,7 +260,9 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
 
     let query: Vec<str> = ["list", cli.project.clone(), "--state", cli.state.clone(), "--json"]
     if !player { query.push("--leads") }
-    let plane_json = run_cmd(env_or("LEAD_NEXT_PLANE_BIN", std.path.join(home, ".local/bin/plane-item")), query, false)?
+    let plane_json = if cli.board_stdin {
+        try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch { std.sys.IoError { .. } => fail RunError { detail: "cannot read board input" }, std.Malformed { .. } => fail RunError { detail: "invalid board input" } }
+    } else { run_cmd(env_or("LEAD_NEXT_PLANE_BIN", std.path.join(home, ".local/bin/plane-item")), query, false)? }
     let items = try { std.json.decode<Vec<QueueItem>>(plane_json)? } catch { e => fail RunError { detail: "plane-item JSON: ${e.format()}" } }
 
     let oi_json = run_cmd(env_or("LEAD_NEXT_OPEN_ITEMS_BIN", std.path.join(home, ".local/bin/open-items")), ["--json"], true)?

@@ -70,6 +70,7 @@ import http.client
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -87,7 +88,7 @@ PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
 NO_REQUEST = "Request: none"
-HANDOFF_READER = 6
+HANDOFF_READER = 7
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
@@ -876,17 +877,37 @@ def with_comments(plane, project_id, rows, entries, since):
     return [row for _, _, row in done]
 
 
+def assignments(project, infos):
+    db = Path(os.environ.get("LEAD_NEXT_T3_DB", Path.home() / ".t3/userdata/statev2.sqlite"))
+    titles, closed = {}, set()
+    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
+        for thread, title, ended in conn.execute("""SELECT thread_id, title, archived_at IS NOT NULL OR deleted_at IS NOT NULL
+            OR json_extract(payload_json,'$.settledAt') IS NOT NULL OR json_extract(payload_json,'$.handoff.state')='departed'
+            FROM orchestration_v2_projection_threads t WHERE thread_id IN (SELECT value FROM json_each(?))
+            OR (title LIKE ? AND archived_at IS NULL AND deleted_at IS NULL AND thread_id NOT LIKE 'workflow:%'
+            AND json_extract(payload_json,'$.lineage.relationshipToParent') IS NULL
+            AND (SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m
+                 WHERE m.thread_id=t.thread_id AND m.role='user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%')""",
+            (json.dumps([i['lead'] for i in infos if i['lead']]), f"%{project}-%")):
+            if ended:
+                closed.add(thread)
+            else:
+                for group in re.findall(rf"\b{project}-\d+\b(?:,\s*\d+\b)*", title or "", re.I):
+                    for n in re.findall(r"\d+", group):
+                        titles.setdefault(f"{project}-{n}", []).append(thread)
+    return titles, closed
+
+
 def list_items(plane, project, state_name=None, prior=None, *, leads=False, snapshot=False, comments_since=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
         states_f = pool.submit(plane.states, project_id)
-        fields = {"fields": "sequence_id,state,updated_at,created_at"} if (prior is not None and not snapshot) else {}
-        labels_f = pool.submit(plane.labels, project_id) if prior is None else None
+        fields = {"fields": "sequence_id,state,updated_at,created_at"} if (prior is not None and not snapshot and not leads) else {}
+        labels_f = pool.submit(plane.labels, project_id) if prior is None or leads else None
         entries = list(plane.pages(project_id, "issues", **fields))
         states, labels = states_f.result(), labels_f.result() if labels_f else []
-    automatic = json.loads(os.environ["LEAD_NEXT_AUTOMATIC"]) if leads and "LEAD_NEXT_AUTOMATIC" in os.environ else None
-    wanted_state = plane.state(states, state_name)["id"] if state_name and automatic is None else None
+    wanted_state = plane.state(states, state_name)["id"] if state_name else None
     state_by_id = {s.get("id"): s for s in states if isinstance(s, dict)}
     label_by_id = {lb.get("id"): str(lb.get("name") or "") for lb in labels if isinstance(lb, dict) and lb.get("id")}
     rows = []
@@ -919,47 +940,38 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
             "updated_at": str(entry.get("updated_at") or ""),
         })
     if leads:
-        cached = cached_handoffs() if automatic is None else {}
-        active = [r for r in rows if r["group"] not in ("completed", "cancelled")
-                  and (automatic is None or r["key"] in automatic)]
+        active = [r for r in rows if r["group"] not in ("completed", "cancelled")]
         by_key = {f"{project.upper()}-{e['sequence_id']}": e for e in entries}
-        external = {}
-        for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key), strict=True):
-            row["handoff"] = info["handoff"]
-            row["lead"] = info.get("lead", "")
-            row["wake_id"] = info.get("wake_id") or row["updated_at"]
-            dependency = row["handoff"].rpartition(", until ")[2]
-            if wait_kind(row["handoff"]) == "item" and not dependency.startswith(project.upper() + "-"):
-                if dependency not in external:
-                    external[dependency] = plane.group(*plane.lookup(dependency)) == "completed"
-                row["dependency_done"] = external[dependency]
-            if info["paused"] or info["later"]:
-                row["waits_for_owner"] = True
-            if automatic is not None:
-                candidate = automatic.get(row["key"])
-                if not candidate or candidate["updated_at"] != row["updated_at"] or candidate["lead"] != row["lead"]:
-                    continue
-                if row["group"] == "backlog" and not (info["ordered"] or any(re.match(r"^[1-9]\d* · ", name) for name in row["labels"])):
-                    continue
-                if not info["prepared"] and not candidate.get("brief"):
-                    continue
-                if row["group"] == "started" and (not row["lead"] or candidate.get("closed")):
-                    continue
-                if row["group"] in ("unstarted", "started", "backlog") and not row["waits_for_owner"]:
-                    row["group"] = "ready"
-        if automatic is not None:
-            return [row for row in rows if row["group"] in ("completed", "ready")]
-        if os.environ.get("LEAD_NEXT_JOB_KIND") == "lead":
-            todo = [row for row in rows if row["group"] != "started"]
-            if any(r.get("lead") for r in todo):
-                import sqlite3
-                db = Path(os.environ.get("LEAD_NEXT_T3_DB", Path.home() / ".t3/userdata/statev2.sqlite"))
-                with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
-                    return [r for r in todo if not r.get("lead") or conn.execute(
-                        """SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=? AND
-                           (archived_at IS NOT NULL OR deleted_at IS NOT NULL OR json_extract(payload_json,'$.settledAt') IS NOT NULL)""",
-                        (r["lead"],)).fetchone()]
-            return todo
+        done = {r["key"] for r in rows if r["group"] == "completed"}
+        infos = read_handoffs(plane, project_id, active, cached_handoffs(), by_key)
+        automatic = prior is not None
+        manual = os.environ.get("LEAD_NEXT_JOB_KIND") == "lead"
+        titles, closed = assignments(project.upper(), infos) if automatic or manual else ({}, set())
+        for row, info in zip(active, infos, strict=True):
+            row.update(info)
+            key, lead = row["key"], row["lead"]
+            threads = set(titles.get(key, []))
+            if lead and lead not in closed:
+                threads.add(lead)
+            row["threads"] = sorted(threads)
+            if automatic or manual:
+                row["lead"] = lead if lead in threads else min(threads, default="")
+            end = row["handoff"].rpartition(", until ")[2]
+            if wait_kind(row["handoff"]) == "item":
+                row["dependency_done"] = end in done if end.startswith(project.upper()+"-") else plane.group(*plane.lookup(end)) == "completed"
+            row["waits_for_owner"] |= row["paused"] or row["later"]
+            if automatic:
+                row["source"] = info
+                brief = Path.home() / ".local/share/coordinator-workspace/google-leads/briefs" / (key.split("-")[1] + ".md")
+                if brief.is_file() and brief.read_text().strip():
+                    row["brief"] = str(brief)
+                ordered = row["ordered"] or any(re.match(r"^[1-9]\d* · ", name) for name in row["labels"])
+                row["blocked"] = (not (row["prepared"] or "brief" in row) or row["waits_for_owner"] or len(threads) > 1 or row["group"] not in ("started", "unstarted", "backlog")
+                    or row["group"] == "backlog" and not ordered or row["group"] == "started" and not threads)
+        if automatic:
+            return active
+        if manual:
+            return [r for r in rows if r["group"] != "started" and not r.get("threads")]
     if snapshot:
         return snapshot_items(rows, entries)
     if comments_since:
@@ -1104,6 +1116,7 @@ def parser():
     p.add_argument("--state", help='filter to one state name (case-insensitive), for example "Todo"')
     p.add_argument("--json", action="store_true", help="print items as a JSON array")
     p.add_argument("--leads", action="store_true", help="include started jobs with their handoffs and completed keys")
+    p.add_argument("--automatic", action="store_true", help="include current assignments and eligibility in the board scan")
     p.add_argument("--paused-leads", action="store_true", help="list paused and deferred lead threads as JSON")
     p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
     p.add_argument("--snapshot", action="store_true", help="return open items with descriptions and no comments as JSON in one pass")
@@ -1151,7 +1164,7 @@ def main(argv=None):
             outcome = "shown"
             print(json.dumps(show(plane, args.item, not args.no_comments)))
         elif args.command == "list":
-            prior = cached_handoffs() if args.paused_leads else None
+            prior = {} if args.automatic or args.paused_leads else None
             if args.handoffs:
                 try:
                     prior = json.load(sys.stdin)
@@ -1160,13 +1173,13 @@ def main(argv=None):
                 if not isinstance(prior, dict) or not all(isinstance(row, dict) for row in prior.values()):
                     raise Usage("expected previous handoffs by key")
                 args.json = True
-            if args.snapshot or args.comments_since:
+            if args.automatic or args.snapshot or args.comments_since:
                 args.json = True
-            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, snapshot=args.snapshot, comments_since=args.comments_since)
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads or args.automatic or args.paused_leads, snapshot=args.snapshot, comments_since=args.comments_since)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
             if args.paused_leads:
-                print(json.dumps(sorted({row["lead"] for row in rows if row["lead"] and (row["paused"] or row["later"])})))
+                print(json.dumps(sorted({t for row in rows if row["paused"] or row["later"] for t in row["threads"]})))
             elif args.json:
                 print(json.dumps(rows))
             else:

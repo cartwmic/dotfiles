@@ -39,6 +39,7 @@ const look = async (m) => {
 };
 const who = async (m) => (await look(m)).map(([thread]) => thread);
 const begin = async () => same(await who(-10), [], 'the first scan');
+const scanRows = rows => JSON.stringify(rows.map(r => ({paused:false,later:false,blocked:!r.prepared,threads:r.lead?[r.lead]:[],...r})));
 const paceBin = path.join(tmpRoot, 'pace-check');
 const setHeld = (ids) => fs.writeFileSync(paceBin, `#!/bin/sh\necho '${JSON.stringify({held: ids.map(thread => ({thread}))})}'\n`, {mode: 0o755});
 process.env.WATCHDOG_PACE_CHECK_BIN = paceBin;
@@ -62,7 +63,7 @@ const cards = [{kind: 'card', item: 'Plane: agent-5-alerts'}, {kind: 'gate', fol
 same(unclaimedRequests(board, [{thread_id:'one', title:'AGENT-90'}], cards, T0), ['AGENT-3','AGENT-7','AGENT-9'], 'only uncovered requests, oldest first');
 same(unclaimedRequests(board, [], [], T0 + 5*MIN), ['AGENT-1','AGENT-2','AGENT-3','AGENT-5','AGENT-6','AGENT-7','AGENT-9'], 'lead, date and cards ended');
 const linked = (from, to) => row(from, 'Waits for: build, until ' + to);
-same(unclaimedRequests([linked('AGENT-8', at(-5)), linked('AGENT-7','card closed'), linked('AGENT-6','missing')],
+same(unclaimedRequests([linked('AGENT-8', at(-5)), linked('AGENT-7','card closed'), linked('AGENT-6','missing')].map(r=>({...r,threads:['two']})),
   [{thread_id:'two',title:'(AGENT-8, 7, 6)'}], [], T0), [], 'active again after a wait');
 const chain = [linked('A','B'), linked('B','C'), row('C','Waits for: approval, until ' + at(10))];
 same(unclaimedRequests(chain, [], [], T0), [], 'a dated wait at the end of a chain');
@@ -70,7 +71,7 @@ same(unclaimedRequests(chain.slice(0,2), [], [], T0), ['A','B'], 'finished job r
 same(unclaimedRequests([...chain.slice(0,2),linked('C','A')], [], [], T0), ['A','B','C'], 'circular wait');
 same(unclaimedRequests([linked('A','card open')], [], [{kind:'card',runId:'open'}], T0), [], 'named card');
 const reasons = {};
-unclaimedRequests([linked('AGENT-7','card open'),row('AGENT-8')], [{thread_id:'running',title:'AGENT-8'}],
+unclaimedRequests([linked('AGENT-7','card open'),{...row('AGENT-8'),threads:['running']}], [{thread_id:'running',title:'AGENT-8'}],
   [{kind:'card',runId:'open',item:'AGENT-7'}], T0, reasons);
 same(reasons, {'AGENT-7':'open card: open','AGENT-8':'lead title: running'}, 'specific coverage sources');
 same(unclaimedRequests([linked('A','card open')], [], [], T0), ['A'], 'answered card');
@@ -83,9 +84,10 @@ process.env.STEWARD_HOSTNAME = 'omarchy';
 const board = [
   {key:'AGENT-41',lead:'assigned',prepared:true},
   {key:'AGENT-43',lead:'assigned',prepared:true},
+  {key:'AGENT-44',lead:'assigned',prepared:true,dependency_done:false},
   {key:'AGENT-42',lead:'paused',paused:true}
-].map(row=>({...row,handoff:'Given to: '+row.lead,request:true,created_at:at(-100),updated_at:at(0)}));
-standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+].map(row=>({...row,handoff:row.dependency_done===false?'Waits for: dependency, until AGENT-42':'Given to: '+row.lead,request:true,created_at:at(-100),updated_at:at(0)}));
+standIn('plane-item', `echo '${scanRows(board)}'`);
 chats = {assigned:lead(),paused:lead()};
 same(await who(60), [], 'no competing alarm reminder');
 same(await who(120), [], 'no competing escalation');
@@ -111,7 +113,7 @@ const board = [
   {key:'AGENT-42',lead:'assigned',handoff:'Waits for: delivery, until '+at(30)},
   {key:'AGENT-43',handoff:'Waits for: delivery, until AGENT-42'}
 ].map(row=>({...row, request:true, created_at:at(-100), updated_at:at(0)}));
-standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+standIn('plane-item', `echo '${scanRows(board)}'`);
 const turns = ['Please pick this up.\n'+LEAD];
 chats = {assigned: lead({turns}), unrelated: lead({turns})};
 same(await who(0), [], 'open assignment without a seat prefix');
@@ -133,7 +135,7 @@ const board = [
   {key:'AGENT-41',lead:main,handoff:'Given to: '+main},
   {key:'AGENT-42',lead:'coord-thread',handoff:'Waits for: delivery, until '+at(30)}
 ].map(row=>({...row, request:true, created_at:at(-100), updated_at:at(0)}));
-standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+standIn('plane-item', `echo '${scanRows(board)}'`);
 chats = {[main]: {turns:['Hello'],payload:{pinnedAt:at(-20)}}, 'coord-thread': {turns:['Seat: Coordinator']}};
 const notices = async m => (await look(m)).map(([id,text])=>[id,text.match(/AGENT-\d+/g)]);
 same(await notices(0), [['coord-thread',['AGENT-41']]], 'only the dated wait covers work');
@@ -147,9 +149,9 @@ process.env.STEWARD_HOSTNAME = 'omarchy';
 const board = [
   {key:'AGENT-41',lead:'assigned',handoff:'Given to: assigned'},
   {key:'AGENT-42',handoff:'Waits for: delivery, until AGENT-41'},
-  {key:'AGENT-43',handoff:''}
+  {key:'AGENT-43',handoff:'',threads:['AGENT-43']}
 ].map(row=>({...row, request:true, created_at:at(-100), updated_at:at(0)}));
-standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+standIn('plane-item', `echo '${scanRows(board)}'`);
 const payload = {pinnedAt:at(-1)};
 chats = {assigned: lead({turns:[['You lead this job.', 'running']],payload}),
          'AGENT-43': lead({turns:[[LEAD,'running']],payload})};
@@ -165,10 +167,10 @@ same((await look(60)).map(([id,text])=>[id,text.match(/AGENT-\d+/g)]),
 await begin();
 process.env.STEWARD_HOSTNAME = 'omarchy';
 const board = ['Backlog','In Progress','Todo'].map((state,i) => ({
-  key: 'AGENT-' + (41+i), state, request:true, lead: i===2 ? 'assigned' : '', handoff: i===2 ? 'Given to: assigned' : '', created_at:at(-100-i), updated_at:at(0)
+  key: 'AGENT-' + (41+i), state, request:true, lead: i===2 ? 'assigned' : '', threads:[i===2 ? 'assigned' : 'AGENT-'+(41+i)], handoff: i===2 ? 'Given to: assigned' : '', created_at:at(-100-i), updated_at:at(0)
 }));
-standIn('plane-item', `test "$*" = "list AGENT --handoffs" || exit 1
-echo '${JSON.stringify(board)}'`);
+standIn('plane-item', `test "$*" = "list AGENT --automatic" || exit 1
+echo '${scanRows(board)}'`);
 const running = lead({turns: [[LEAD, 'running']]});
 chats = {'AGENT-41': running, 'AGENT-42': running, assigned: running};
 const alerts = async m => (await look(m)).filter(([,text]) => text.includes('AGENT-')).map(([who,text]) => {
@@ -187,10 +189,10 @@ same(await alerts(30), [], 'taken again');
 chats = {'AGENT-41': lead()};
 same(await alerts(40), notice, 'lost again');
 board[0].updated_at = at(45);
-standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+standIn('plane-item', `echo '${scanRows(board)}'`);
 same(await alerts(50), [], 'metadata edit');
 board[0].words = 'new request';
-standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+standIn('plane-item', `echo '${scanRows(board)}'`);
 same(await alerts(60), [['coord-thread',['AGENT-41']]], 'new words on an already reported item');
 same(await alerts(70), [], 'new words reported once');
 """)
@@ -492,14 +494,16 @@ class Failures(unittest.TestCase):
         scenario("lead-board-outage", r"""
 await begin();
 process.env.STEWARD_HOSTNAME = 'omarchy';
-const board = `echo '[{"key":"AGENT-41","lead":"one","handoff":"Given to: one","request":true}]'`;
+const board = `echo '${scanRows([{key:"AGENT-41",lead:"one",handoff:"Given to: one",request:true}])}'`;
 standIn('plane-item', board);
 chats = {one: lead({turns:['You lead this job.']})};
 same(await who(60), ['one'], 'assigned lead reminded');
-standIn('plane-item', 'exit 1');
+standIn('plane-item', `echo '[{"key":"AGENT-41","lead":"one","handoff":"Given to: one","request":true}]'`);
 chats.two = lead();
 setHeld([]);
-same(await who(70), ['coord-thread'], 'board failure');
+same(await who(70), ['coord-thread'], 'old reader');
+standIn('plane-item', 'exit 1');
+same((await who(80)).filter(id=>id!=='coord-thread'), [], 'board outage');
 delete chats.two;
 same(wdRows().filter(r=>r.action==='pace-check').at(-1)?.outcome, 'unavailable', 'no release without pauses');
 standIn('plane-item', board);
@@ -511,8 +515,8 @@ same(await who(110), ['coord-thread'], 'escalate the original stop instead of re
 await begin();
 process.env.STEWARD_HOSTNAME = 'omarchy';
 const row = i => ({key:'AGENT-'+i,request:true,handoff:'',created_at:at(-i)});
-const board = `echo '${JSON.stringify([row(1),row(3)])}'`;
-standIn('plane-item', `echo '${JSON.stringify([row(1),row(2)])}'`);
+const board = `echo '${scanRows([row(1),row(3)])}'`;
+standIn('plane-item', `echo '${scanRows([row(1),row(2)])}'`);
 setSendMode('fail');
 const sent = async m => (await look(m)).map(([dest,text])=>[dest,text.match(/AGENT-\d+/g)]);
 same(await sent(0), [['coord-thread',['AGENT-2','AGENT-1']]], 'attempt');
@@ -577,7 +581,7 @@ setHeld([id]);
 chats = {[id]: lead()};
 const board = [{key:'AGENT-650',lead:id,handoff:'Given to: '+id},{key:'AGENT-651',handoff:''}]
   .map(row => ({...row,request:true,created_at:at(-100)}));
-standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+standIn('plane-item', `echo '${scanRows(board)}'`);
 same((await look(60)).map(([dest,text]) => [dest,text.match(/AGENT-\d+/g)]),
      [['coord-thread',['AGENT-651']]], 'a hold does not claim the task mentioned in the title');
 """)
@@ -608,7 +612,7 @@ await begin();
 process.env.STEWARD_HOSTNAME = 'omarchy';
 const helperId = 'thread:delegated-task:helper-1';
 const board = [{key:'AGENT-650', lead:helperId, handoff:'Given to: ' + helperId, request:true, created_at:at(-100), updated_at:at(0)}];
-standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+standIn('plane-item', `echo '${scanRows(board)}'`);
 chats = {[helperId]: {turns:['Inspect watchdog.'], payload:{lineage:{relationshipToParent:'subagent'}}}};
 same(await who(0), [], 'open coordinator helper covers board item');
 chats[helperId].payload.pinnedAt = at(1);
