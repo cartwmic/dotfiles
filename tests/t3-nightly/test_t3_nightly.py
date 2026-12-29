@@ -1004,6 +1004,36 @@ exit %d
             self.assertEqual(self.files()[-1]["result"], "failed")
             self.assertEqual(self.left("told").count("The nightly update of our set-up failed: pull failed."), night)
 
+    def four_am(self):
+        utc = time.gmtime()
+        four_am = "UTC%d:%02d" % ((utc.tm_hour - 4) % 24, utc.tm_min)
+        return dict(os.environ, TZ=four_am)
+
+    def run_files_night(self):
+        (self.home / "t3.is.up").touch()
+        return subprocess.run([sys.executable, "-I", self.job.__file__, "mac"], env=self.four_am(), capture_output=True, text=True, timeout=30)
+
+    def test_restarting_during_the_desktop_notice_delivers_the_hold_once(self):
+        self.update_of_our_files("~/a", code=3)
+        self.put(self.home / "bin/osascript", '#!/bin/sh\nkill -KILL "$PPID"\n')
+        self.assertNotEqual(self.run_files_night().returncode, 0)
+        self.assertEqual((self.files(), self.left("told")), ([], ""))
+        self.put(self.home / "bin/osascript", "#!/bin/sh\nexit 0\n")
+        self.assertEqual(self.run_files_night().returncode, 0)
+        self.assertEqual(self.left("told").count("left them as they are: ~/a."), 1)
+
+    def test_an_unreadable_history_does_not_repeat_the_hold(self):
+        self.update_of_our_files("~/a", code=3)
+        self.assertEqual(self.run_files_night().returncode, 0)
+        history = self.job.LOGS / "t3-nightly.jsonl"
+        history.rename(history.with_suffix(".old"))
+        history.touch(mode=0o200)
+        try:
+            self.assertEqual(self.run_files_night().returncode, 0)
+        finally:
+            history.chmod(0o600)
+        self.assertEqual((self.left("updates"), self.left("told").count("left them as they are: ~/a.")), ("0\n0\n", 1))
+
     def test_the_hold_is_remembered_only_after_the_message_is_queued(self):
         self.update_of_our_files("~/a", code=3)
         queue = self.job.LOGS / "t3-nightly.unsent"
@@ -1109,10 +1139,8 @@ esac
         self.assertEqual(plistlib.loads((self.home / "loaded").read_bytes())["StartCalendarInterval"]["Hour"], 2)
         (self.home / "calls").unlink()
         commit(**{plist: current})
-        utc = time.gmtime()
-        four_am = "UTC%d:%02d" % ((utc.tm_hour - 4) % 24, utc.tm_min)
         start = ['sh', '-c', 'echo $$ > "$HOME/job"; exec "$@"', 'launch', sys.executable, "-I", self.job.__file__, "mac"]
-        job = subprocess.Popen(start, env=dict(os.environ, TZ=four_am), stdout=subprocess.PIPE, start_new_session=True)
+        job = subprocess.Popen(start, env=self.four_am(), stdout=subprocess.PIPE, start_new_session=True)
         job.communicate(timeout=60)
         self.assertEqual((job.returncode, self.left("calls").split(), (self.home / "loaded").exists()), (-signal.SIGKILL, ["bootout", "print", "bootstrap"], True))
         self.assertEqual((self.files()[-1]["result"], self.files()[-1]["scripts"]), ("done", ["98_t3_nightly_launchd.sh"]))

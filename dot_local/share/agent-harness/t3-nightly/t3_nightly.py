@@ -501,23 +501,32 @@ def night(world, machines):
     return "\n".join(["The nightly update of %s:" % date, *told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
 
 
-def keep(world, told):
-    """Behind what still waits there."""
-    with open(LOGS / "t3-nightly.unsent", "a") as unsent:
-        unsent.write(told + "\n\n")
-    world.notice(told)
-
-
-def held_before():
-    """Return the last reported hold list, ignoring incomplete log entries."""
+def queued():
+    """The last held paths and the message still awaiting delivery. Older queues contain only message text."""
     try:
-        lines = (LOGS / "t3-nightly.jsonl").read_text(errors="replace").splitlines()
-    except OSError:
-        return []
-    for text in reversed(lines):
-        with contextlib.suppress(ValueError, TypeError, KeyError):
-            return json.loads(text)["held"]
-    return []
+        text = (LOGS / "t3-nightly.unsent").read_text()
+    except FileNotFoundError:
+        return [], ""
+    if text.startswith('{"held":'):
+        state = json.loads(text)
+        return state["held"], state["pending"]
+    return [], text
+
+
+def save_queue(held, pending):
+    queue = LOGS / "t3-nightly.unsent"
+    if not held and not pending:
+        queue.unlink(missing_ok=True)
+        return
+    temp = queue.with_suffix(".unsent.new")
+    temp.write_text(json.dumps({"held": held, "pending": pending}) if held else pending)
+    temp.replace(queue)
+
+
+def keep(world, told, held=None):
+    previous, pending = queued()
+    save_queue(previous if held is None else held, pending + told + "\n\n")
+    world.notice(told)
 
 
 def update_files():
@@ -545,7 +554,7 @@ def files(world, config):
             line["held"] = sorted(row["path"] for row in done["held"])
         if line.get("held"):
             line["result"] = "held"
-            if line["held"] != held_before():
+            if line["held"] != queued()[0]:
                 told.append("These files were changed on this computer, so the nightly update of our set-up left them as they are: %s. The installation steps wait until each one is settled. That is the owner's decision: "
                             "ask, and then run `dotfiles-update --take-source PATH` (it saves the copy here first)." % ", ".join(line["held"]))
         if code != 0 and not (code == 3 and line.get("held")):
@@ -555,17 +564,24 @@ def files(world, config):
         told.append("The nightly update of our set-up failed: %s. It is tried again the next night. Whole output: ~/Library/Logs/t3-nightly.log" % line["why"])
     line["minutes"] = round((world.now() - began) / 60, 1)
     if told:
-        keep(world, "\n".join([*told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]))
+        keep(world, "\n".join([*told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]), line.get("held"))
+    elif line.get("held") == []:
+        previous, pending = queued()
+        if previous:
+            save_queue([], pending)
     log(line)
 
 
 def deliver(world):
-    """One try to tell what lies in the file; why it failed, or None. The file goes only when T3 has the message, so it outlives a restart of this computer."""
+    """Clear only the pending message when T3 accepts it. Retain the last held paths."""
     unsent = LOGS / "t3-nightly.unsent"
     try:
-        error = world.tell(unsent.read_text()) if unsent.exists() else None
+        held, pending = queued()
+        if not pending:
+            return None
+        error = world.tell(pending)
         if not error:
-            unsent.unlink(missing_ok=True)
+            save_queue(held, "")
     except Exception as broken:   # nothing about a message may stop a night
         error = "%s: %s" % (type(broken).__name__, broken)
     if error and not SAID:   # once a run
