@@ -320,11 +320,16 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
     return 0, out_buf.getvalue(), err_buf.getvalue()
 
 
+def reply(stdout, stderr, rc):
+    def escape(text):
+        return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\0", "\\0000")
+
+    return f"{escape(stdout)}\n{escape(stderr)}\n{rc}\n"
+
+
 def _handle_request(sock_dir, req_id, server_ppid):
     q_path = sock_dir / ("q." + req_id)
     r_path = sock_dir / ("r." + req_id)
-    o_path = sock_dir / ("o." + req_id)
-    e_path = sock_dir / ("e." + req_id)
     rc, stdout, stderr = 1, "", ""
     try:
         raw = q_path.read_bytes()
@@ -344,12 +349,10 @@ def _handle_request(sock_dir, req_id, server_ppid):
         stderr = f"{type(exc).__name__}: {exc}\n"
         rc = 1
     try:
-        if stdout:
-            o_path.write_text(stdout, encoding="utf-8")
-        if stderr:
-            e_path.write_text(stderr, encoding="utf-8")
         with open(r_path, "w", encoding="utf-8") as rf:
-            rf.write(f"{rc}\n")
+            q_path.unlink()
+            r_path.unlink()
+            rf.write(reply(stdout, stderr, rc))
     except OSError:
         pass
 
