@@ -307,7 +307,7 @@ def standalone_exchanges(db, window, stats, positions, wanted=None):
                 if start <= when < end:
                     last_line = entry.line
             if start <= when < end:
-                messages.append({"message_id": f"{tid}-{entry.line}", "ref": f"line {entry.line}" + (" (file time)" if entry.time is None else ""),
+                messages.append({"line": entry.line, "message_id": f"{tid}-{entry.line}", "ref": f"line {entry.line}" + (" (file time)" if entry.time is None else ""),
                                  "time": fmt(when), "author": "cannot tell" if entry.kind == "user" else "answer to possible owner",
                                  "text": entry.text})
         if wanted is None and last_line > previous:
@@ -998,7 +998,7 @@ def load_direct_answers(t3_home, threads, min_time, end_iso, term=None):
             for (tid, _), messages in exchanges.items():
                 for m in messages:
                     if m["author"] == "answer to possible owner" and (term is None or term.casefold() in m["text"].casefold()):
-                        answers.append({"thread_id": tid, "message_id": m["message_id"], "time": m["time"],
+                        answers.append({"thread_id": tid, "line": m["line"], "message_id": m["message_id"], "time": m["time"],
                                         "text": m["text"], "run_id": "", "run_times": []})
         for tid in valid_threads:
             if tid in native:
@@ -1034,7 +1034,10 @@ def cmd_earlier(a, stats):
     correction = next((m for m in messages if m["ref"].removesuffix(" (file time)") == ref and m["author"] == author), None)
     if not correction:
         raise Refused("choose the message number of an answer to the owner")
-    earlier = load_direct_answers(a.t3_home, [tid], None, correction["time"], a.term)
+    end = read_window(a.out)["end"] if native else correction["time"]
+    earlier = load_direct_answers(a.t3_home, [tid], None, end, a.term)
+    if native:
+        earlier = [m for m in earlier if standing_narrow.is_later(correction, m["time"], m["line"])]
     if a.before:
         index = next((i for i, m in enumerate(earlier) if m["message_id"] == a.before), None)
         if index is None:
@@ -1210,7 +1213,7 @@ def cmd_replies(a, stats):
     stats.update(run_id=plan["run_id"], request_id=a.id, full=a.all, replies=len(replies),
                  characters=sum(len(r["text"]) for r in replies))
     for reply in replies:
-        print(json.dumps({"time": reply["time"], "text": reply["text"]}, ensure_ascii=False))
+        print(json.dumps({key: reply[key] for key in ("time", "line", "text") if key in reply}, ensure_ascii=False))
     return 0
 
 

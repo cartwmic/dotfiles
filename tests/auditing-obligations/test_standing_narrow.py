@@ -706,6 +706,55 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(tsv_rows(out / "NEW.tsv"), [])
         self.assertNotIn(finding["id"], (STATE / "standing/open.tsv").read_text())
 
+    def test_same_batch_uses_line_order_for_lookup_evidence_and_delivery(self):
+        self.add_msg("2030-05-01T09:01:00Z", "another conversation")
+        home = self.t3 / "home"
+        env = {"HOME": str(home), "STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
+        path = home / ".cursor/projects/project/agent-transcripts/one.jsonl"
+        path.parent.mkdir(parents=True)
+        turns = ["Send exports", "Old exports", "I will send exports", "Exports sent", "Correction: exports failed"]
+        with path.open("w") as stream:
+            for i, text in enumerate(turns):
+                print(json.dumps({"role": "assistant" if i else "user",
+                                  "message": {"content": [{"type": "text", "text": text}]}}), file=stream)
+        stamp = datetime.datetime.fromisoformat("2030-05-01T09:10:00+00:00").timestamp()
+        os.utime(path, (stamp, stamp))
+
+        def run(*args):
+            result = stand(*args, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        end = "2030-05-01T10:00:00Z"
+        out = Path(json.loads(run("inputs", "--now", end, "--run-id", "602", "--t3-home", str(self.t3)))["out"])
+        source, = (out / "threads").glob("standalone-*.json")
+        messages = json.loads(source.read_text())["messages"]
+        when = messages[2]["time"]
+        self.assertEqual({m["time"] for m in messages}, {when})
+        found = json.loads(run("earlier", "--out", str(out), str(source), "5", "will send", "--t3-home", str(self.t3)))
+        self.assertEqual(found["earlier"]["text"], turns[2])
+        row = make_reg_row("P", turns[2], "send exports", when, "promise", str(source))
+        rows = [dict(row, id=rid, ref=ref) for rid, ref in (
+            ("P", messages[2]["ref"]), ("U", "unknown"),
+            ("C", f"correction {found['correction']} promise {found['earlier']['message_id']}"))]
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" +
+            "".join("\t".join(r[c] for c in obligations.COLUMNS) + "\n" for r in rows))
+        run("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3))
+        for rid in ("P", "C"):
+            replies = [json.loads(line) for line in run("replies", "--out", str(out), rid, "--all").splitlines()]
+            self.assertEqual([(a["line"], a["text"]) for a in replies], [(4, turns[3]), (5, turns[4])])
+            self.assertIn(turns[4], (out / ("narrow/requests/" + rid + ".md")).read_text())
+        self.assertEqual(run("replies", "--out", str(out), "U", "--all"), "")
+        plan = json.loads((out / "narrow-plan.json").read_text())
+        for line in (None, 2, 3, 4):
+            judged = [dict(id=r["id"], verdict="DONE", reply_at=when, reply_line=line, evidence=turns[3]) for r in rows]
+            verdicts, _, _, problems = sn.merge_narrow_verdicts(plan, judged, [], {}, "602", end)
+            self.assertEqual(problems, [])
+            result = {v["id"]: v["verdict"] for v in verdicts}
+            self.assertEqual(result["P"], "DONE" if line == 4 else "UNVERIFIED")
+            self.assertEqual(result["U"], "UNVERIFIED")
+            self.assertEqual(result["C"], "UNVERIFIED")
+
     def test_standalone_promise_delivery_and_correction(self):
         self.add_msg("2030-05-01T09:06:00Z", "Another thread")
         home = self.t3 / "home"
