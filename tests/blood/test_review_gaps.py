@@ -1,7 +1,6 @@
 """End-to-end tests for the review-gaps Blood command (WAL SQLite, scripted gh, bundles, chats, traces, floor)."""
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -9,27 +8,28 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from blood_toolchain import BLOOD_CLI, PINS, compiler
+
 REPO = Path(__file__).resolve().parents[2]
 PKG = REPO / "blood/review-gaps"
 sys.path.insert(0, str(REPO / "tests/support"))
 import t3_store  # noqa: E402
 
 
-def _find_blood() -> str | None:
-    env_bin = os.environ.get("BLOOD_BIN")
-    if env_bin and os.access(env_bin, os.X_OK):
-        return env_bin
-    cand = Path.home() / ".local/bin/blood"
-    if cand.is_file() and os.access(cand, os.X_OK):
-        return str(cand)
-    return shutil.which("blood")
-
-
-def _build_binary(out_dir: Path) -> Path:
+def _build_binary(out_dir: Path) -> Path | None:
     binary = out_dir / "review-gaps"
-    blood = _find_blood()
+    blood = compiler()
     if not blood:
-        raise unittest.SkipTest("blood compiler not on PATH")
+        platform = BLOOD_CLI.host_platform()
+        pin = BLOOD_CLI.read_pin(PINS, PKG.name, platform)
+        source = BLOOD_CLI.expected_source_hashes(REPO, [PKG])[PKG.name][:12]
+        if not pin or pin[2] != f"{PKG.name}-{source}-{platform}.tar.gz":
+            return None
+        subprocess.run(["sh", REPO / "scripts/ci-install-tool.sh", PKG.name, out_dir],
+                       env={**os.environ, "CI_TOOL_PINS": str(PINS)}, check=True)
+        return binary
+    if not BLOOD_CLI.fetch_locked_deps(blood, PKG):
+        raise AssertionError("blood pkg fetch failed for review-gaps")
     res = subprocess.run(
         [blood, "build", "-o", str(binary)],
         cwd=str(PKG),
@@ -70,11 +70,12 @@ class ReviewGapsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._tmp.cleanup)
         cls.binary = _build_binary(Path(cls._tmp.name))
 
-    @classmethod
-    def tearDownClass(cls):
-        cls._tmp.cleanup()
+    def setUp(self):
+        if self.binary is None:
+            self.skipTest("not run here, no compiler and no matching review-gaps release")
 
     def _populate_store(self, t3_home: Path) -> None:
         t3_store.add(

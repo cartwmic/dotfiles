@@ -7664,5 +7664,366 @@ class GithubReceiptTree(unittest.TestCase):
         self.assertEqual(len(self.gh_calls(dirty=False)), 1)
 
 
+
+class IdleTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "personal Linux timer")
+    def test_idle_cli_stops_its_real_client_when_another_job_arrives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "-c", "user.email=t@t", "-c", "user.name=test", "commit", "--allow-empty", "-qm", "base")
+            git(repo, "remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
+            (root / "systemctl").write_text("#!/bin/sh\necho inactive\n")
+            os.mkfifo(root / "block")
+            (root / "ssh").write_text("""#!/bin/sh
+for last do :; done
+case "$last" in
+  *'get pods'*)
+    if test -e "$HOME/started"; then
+      echo '{"items":[{"status":{"phase":"Pending"},"metadata":{"name":"ordinary"}}]}'
+    else echo '{"items":[]}'; fi ;;
+  *'get cronjobs'*) echo 'failover-check ' ;;
+  *'get --raw'*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
+  *'get namespace '*) touch "$HOME/started"; exec cat "$HOME/block" ;;
+  *'touch /out/nightly-stop'*) touch "$HOME/request"; exit 1 ;;
+  *) exit 2 ;;
+esac
+""")
+            for f in ("ssh", "systemctl"):
+                (root / f).chmod(0o755)
+            env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake", PATH=tmp + ":" + os.environ["PATH"])
+            log = root / "job.log"
+            result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(int(time.time()) + 600), log],
+                                    env=env, cwd=repo, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 75, result.stderr + log.read_text())
+            self.assertIn("another pod", result.stderr)
+            self.assertIn("SIGTERM", log.read_text())
+            self.assertTrue((root / "request").exists())
+
+    def test_yield_reads_the_last_failure_without_reporting_interrupted_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "test_yield.py").write_text(
+                "import pathlib, signal, unittest\nclass T(unittest.TestCase):\n"
+                "    def test_first(self): self.fail('before stop')\n"
+                "    def test_second(self): pathlib.Path('nightly-stop').touch(); signal.pause()\n")
+            env = dict(os.environ, KGATE_OUT=tmp, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 30))
+            cmd = [sys.executable, str(ROOT / "scripts/nightly_result.py"), "test_yield"]
+            lines = []
+            with (root / "result").open("w") as log:
+                def write(line):
+                    log.write(line)
+                    lines.append(line)
+                rc = K.nightly_command(cmd, tmp, env, {"stderr": subprocess.DEVNULL}, write)
+                log.flush()
+                self.assertEqual(K.idle_interruption_result(log), 1)
+            self.assertEqual(rc, 1)
+            cases = [json.loads(line.split(": ", 1)[1])[0] for line in lines if line.startswith("nightly case: ")]
+            self.assertEqual(cases, ["test_yield.T.test_first"])
+
+    @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
+    def test_yield_keeps_a_dead_worker_but_not_the_live_one(self):
+        import runpy
+        parse = runpy.run_path(str(ROOT / "dot_local/bin/executable_plane-item"))["nightly_failures"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.mkfifo(root / "ready")
+            for suite, action in (("dead", "open('ready').close(); os._exit(9)"),
+                                  ("alive", "open('ready', 'w').close(); signal.pause()")):
+                (root / suite).mkdir()
+                (root / suite / "test_case.py").write_text(
+                    "import unittest, signal, os\nclass T(unittest.TestCase):\n"
+                    "    def test_case(self): " + action + "\n")
+            lines = []
+            def send(line):
+                lines.append(line)
+                if line.startswith("nightly job: "):
+                    (root / "nightly-stop").touch()
+            cmd = [sys.executable, str(ROOT / "scripts/ci-par-suites.py"), "2", "dead", "alive"]
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 35), KGATE_OUT=tmp)
+            self.assertEqual(K.nightly_command(cmd, tmp, env, {"stdout": subprocess.DEVNULL}, send), 1)
+            self.assertEqual(parse(lines), {"dead / test_case.T.test_case": "running test_case (worker exited 9)"})
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("node"), "Linux overnight runner")
+    def test_yield_keeps_exits_after_the_pool_before_the_shell_summary(self):
+        import runpy
+        parse = runpy.run_path(str(ROOT / "dot_local/bin/executable_plane-item"))["nightly_failures"]
+        script = (ROOT / "scripts/ci-linux.sh").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").symlink_to(ROOT / "scripts")
+            (root / "tests/kgate").mkdir(parents=True)
+            (root / "tests/kgate/test_hold.py").write_text(
+                "import unittest, os\nclass T(unittest.TestCase):\n    def test_case(self): os._exit(9)\n")
+            (root / "ids").write_text("test_hold.T.test_case\n")
+            (root / "tests/pi-trim").mkdir()
+            (root / "tests/pi-trim/runtime.test.mjs").write_text(
+                'import {test} from "node:test"; test("crashed", () => process.exit(9));')
+            shell = ("set -eu\n. scripts/ci-wait.sh\nstatus=0 logs=. kgate_timing=ids\n"
+                     "node_compile_cache= nightly_import=--import=./scripts/nightly-node.mjs\n"
+                     + script[script.index("kgate_timing_ids="):script.index("# The node and bun tests ended")]
+                     + script[script.index("pi_started="):script.index("vps_started=")]
+                     + 'touch "$KGATE_OUT/nightly-stop"\nexec tail -f /dev/null')
+            lines = []
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 35), KGATE_OUT=tmp)
+            rc = K.nightly_command(["sh", "-c", shell], tmp, env, {"stdout": subprocess.DEVNULL}, lines.append)
+            self.assertEqual(rc, 1)
+            self.assertEqual(parse(lines), {"tests/kgate / test_hold.T.test_case": "running test_case (worker exited 9)",
+                                            "Terminal crashed": "running Node test crashed (worker exited 9)"})
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("node"), "Linux overnight runner")
+    def test_a_dead_node_file_is_reported_while_its_sibling_is_live(self):
+        import runpy
+        parse = runpy.run_path(str(ROOT / "dot_local/bin/executable_plane-item"))["nightly_failures"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lost.test.mjs").write_text(
+                'import {test} from "node:test"; import fs from "node:fs";\n'
+                'test("lost", () => { fs.writeFileSync("pid", String(process.pid)); process.exit(9); });')
+            (root / "live.test.mjs").write_text("""
+import {test} from "node:test";
+import fs from "node:fs";
+test("live", () => new Promise(() => {
+    function check() {
+        const pid = fs.existsSync("pid") && Number(fs.readFileSync("pid"));
+        if (pid) {
+            try { process.kill(pid, 0); }
+            catch (e) {
+                if (e.code !== "ESRCH") throw e;
+                fs.writeFileSync("nightly-stop", "");
+                return;
+            }
+        }
+        setImmediate(check);
+    }
+    check();
+    process.stdin.resume();
+}));
+""")
+            lines = []
+            cmd = [sys.executable, str(ROOT / "scripts/ci-par.py"), "--nightly-run", "node-and-bun-tests",
+                   "node", "--import=" + str(ROOT / "scripts/nightly-node.mjs"), "--test", "lost.test.mjs", "live.test.mjs"]
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 35), KGATE_OUT=tmp)
+            rc = K.nightly_command(cmd, tmp, env, {"stdin": subprocess.PIPE, "stdout": subprocess.DEVNULL}, lines.append)
+            self.assertEqual(rc, 1)
+            self.assertEqual(parse(lines), {"Node lost": "running Node test lost (worker exited 9)"})
+
+    def test_a_command_without_an_end_record_cannot_pass_or_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cmd = [sys.executable, "-c", """import os, json
+with open(os.environ["CI_NIGHTLY_EVENTS"], "a") as journal:
+    print(json.dumps([os.getpid(), "lost", {"start": True}]), file=journal)
+"""]
+            for stop in (False, True):
+                lines = []
+                env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 35), KGATE_OUT=tmp)
+                shell = 'touch "$KGATE_OUT/nightly-stop"; exec tail -f /dev/null' if stop else 'exit 0'
+                rc = K.nightly_command(["sh", "-c", '"$@"; ' + shell, "test", *cmd], tmp, env, {}, lines.append)
+                self.assertEqual(rc, 1)
+                self.assertIn('nightly case: ["lost", "not finished: lost"]\n', lines)
+
+    def test_a_stalled_tool_install_names_the_tool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            installer = root / "scripts/ci-install-tool.sh"
+            installer.parent.mkdir()
+            installer.write_text("#!/bin/sh\nexec tail -f /dev/null\n")
+            installer.chmod(0o755)
+            header = (ROOT / "scripts/ci-linux.sh").read_text().split("# --- ci-linux main ---")[0]
+            lines = []
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 20))
+            cmd = ["sh", "-c", header + '\npwsh() { return 1; }\nci_linux_start_tools ""']
+            self.assertEqual(K.nightly_command(cmd, tmp, env, {}, lines.append), 124)
+            self.assertIn('nightly case: ["install PowerShell", "running install PowerShell"]\n', lines)
+
+    def test_idle_cli_checks_the_backup_queue_and_meter_before_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "systemctl").write_text("""#!/bin/sh
+test "$3" = mac-backup.service || exit 2
+echo "$BACKUP"
+""")
+            (root / "ssh").write_text("""#!/bin/sh
+for last do :; done
+case "$last" in
+  *'get pods'*) echo "$PODS" ;;
+  *'get cronjobs'*) echo 'failover-check ' ;;
+  *'get --raw'*ipmi_fancontrol_target_pwm*ipmi_fancontrol_manual*node_textfile_mtime_seconds*host*) echo '{"data":{"result":[]}}' ;;
+  *) exit 2 ;;
+esac
+""")
+            for f in ("ssh", "systemctl"):
+                (root / f).chmod(0o755)
+            for backup, pods, reason in (("active", [], "backup"),
+                                          ("inactive", [{"status": {"phase": "Pending"}, "metadata": {"name": "other"}}], "another pod"),
+                                          ("inactive", [], "fan command missing")):
+                env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake", BACKUP=backup,
+                           PODS=json.dumps({"items": pods}), PATH=tmp + ":" + os.environ["PATH"])
+                log = root / "job.log"
+                result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(int(time.time()) + 600), log],
+                                        env=env, cwd=root, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 75, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(log.read_text(), "")
+
+    @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
+    def test_the_deadline_stops_a_real_shard_and_keeps_only_its_unfinished_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "test_wait.py").write_text(
+                "import signal, unittest\nclass T(unittest.TestCase):\n"
+                "    def test_a(self): pass\n    def test_b(self): signal.pause()\n"
+                "    def test_failure(self): self.fail('lost')\n")
+            (root / "timing.py").write_text(
+                "import signal, unittest\nclass T(unittest.TestCase):\n    def test_timer(self): signal.pause()\n")
+            runner = ROOT / "scripts/ci-par.py"
+            launch = """import pathlib, runpy, subprocess, sys
+held = pathlib.Path(sys.argv[1]).with_name("nightly_result.py")
+subprocess.Popen([sys.executable, held, "-v", "timing.T.test_timer"], stderr=subprocess.DEVNULL)
+run = runpy.run_path(sys.argv[1])['run']
+for case in ('test_failure', 'test_a', 'test_b'):
+    run([sys.executable, '-m', 'unittest', '-v', 'test_wait.T.' + case], '.')
+"""
+            lines = []
+            env = dict(os.environ, TMPDIR=tmp, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 20))
+            rc = K.nightly_command([sys.executable, "-c", launch, str(runner)], tmp, env, {}, lines.append)
+            self.assertEqual(rc, 124)
+            self.assertIn("nightly deadline reached\n", lines)
+            records = [json.loads(line.removeprefix("nightly case: ")) for line in lines if line.startswith("nightly case: ")]
+            self.assertEqual(sorted(records), [["test_wait.T.test_b", "running test_b"],
+                                               ["test_wait.T.test_failure", "test_failure (test_wait.py:5)"],
+                                               ["timing.T.test_timer", "running test_timer"]])
+
+    @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
+    def test_nightly_preserves_a_failure_and_a_hang_with_the_same_test_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for suite, body in (("first", "self.fail('failed')"), ("second", "signal.pause()")):
+                folder = Path(tmp) / suite
+                folder.mkdir()
+                (folder / "test_retired.py").write_text(
+                    "import signal, unittest\nclass T(unittest.TestCase):\n    def test_stop(self): " + body + "\n")
+            for name, action in (("left", "raise RuntimeError()"), ("right", "raise RuntimeError()"), ("waiting", "signal.pause()")):
+                folder = Path(tmp) / name
+                folder.mkdir()
+                (folder / "test_skill.py").write_text(
+                    "import signal, unittest\nclass SkillTest(unittest.TestCase):\n"
+                    "    @classmethod\n    def setUpClass(cls): " + action + "\n    def test_skill(self): pass\n")
+            lines = []
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 20))
+            module = Path(tmp) / "module"
+            module.mkdir()
+            (module / "test_skill.py").write_text(
+                "import signal, unittest\ndef setUpModule(): signal.pause()\n"
+                "class SkillTest(unittest.TestCase):\n    def test_skill(self): pass\n")
+            cleanup = Path(tmp) / "cleanup"
+            cleanup.mkdir()
+            case = "import unittest, signal\nclass T(unittest.TestCase):\n    def test_case(self): pass\n"
+            (cleanup / "test_a.py").write_text(case + "def tearDownModule(): signal.pause()\n")
+            (cleanup / "test_b.py").write_text(case + "def setUpModule(): raise RuntimeError()\n")
+            cmd = [sys.executable, str(ROOT / "scripts/ci-par-suites.py"), "7", "first", "second", "left", "right", "waiting", "module", "cleanup"]
+            self.assertEqual(K.nightly_command(cmd, tmp, env, {"stdout": subprocess.DEVNULL}, lines.append), 124)
+            cases = dict(json.loads(line.removeprefix("nightly case: ")) for line in lines if line.startswith("nightly case: "))
+            self.assertEqual(cases, {"first / test_retired.T.test_stop": "test_stop (test_retired.py:3)",
+                                     "second / test_retired.T.test_stop": "running test_stop",
+                                     "left / setUpClass (test_skill.SkillTest)": "setUpClass (test_skill.py:4)",
+                                     "right / setUpClass (test_skill.SkillTest)": "setUpClass (test_skill.py:4)",
+                                     "waiting / setUpClass (test_skill.SkillTest)": "running setUpClass",
+                                     "cleanup / tearDownModule (test_a)": "running module cleanup",
+                                     "module / setUpModule (test_skill)": "running setUpModule"})
+
+    @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
+    def test_nightly_preserves_separate_setup_and_worker_failures_in_one_directory(self):
+        import runpy
+        parse = runpy.run_path(str(ROOT / "dot_local/bin/executable_plane-item"))["nightly_failures"]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "jobs"
+            folder.mkdir()
+            (folder / "test_setup.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n"
+                "    @classmethod\n    def setUpClass(cls): raise RuntimeError()\n    def test_case(self): pass\n")
+            (folder / "test_exit.py").write_text("import os; os._exit(9)\n")
+            lines = []
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 60))
+            cmd = [sys.executable, str(ROOT / "scripts/ci-par-suites.py"), "2", "jobs:test_setup.py", "jobs:test_exit.py"]
+            self.assertEqual(K.nightly_command(cmd, tmp, env, {"stdout": subprocess.DEVNULL}, lines.append), 1)
+            cases = parse(lines + ["FAIL jobs:test_setup.py (exit 1, 0s)", "FAIL jobs:test_exit.py (exit 9, 0s)"])
+            self.assertEqual(cases, {"jobs / setUpClass (test_setup.T)": "setUpClass (test_setup.py:4)",
+                                     "jobs:test_exit.py": "worker exited 9 before reporting a failure"})
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("node"), "Linux Node runner")
+    def test_nightly_keeps_the_failed_callback_and_the_blocked_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cases.test.mjs").write_text(
+                'import { test } from "node:test";\n'
+                'test("first failure", () => { throw Error("expected"); });\n'
+                'test("finished", () => {});\n'
+                'import { channel } from "node:diagnostics_channel";\n'
+                'test("still waiting", t => { channel("ci.test.step").publish({ t, name: "load the profile" });\n'
+                'return new Promise(() => setInterval(() => {}, 1000)); });\n')
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 20))
+            lines = []
+            cmd = ["node", "--import", str(ROOT / "scripts/nightly-node.mjs"), "--test", "cases.test.mjs"]
+            self.assertEqual(K.nightly_command(cmd, tmp, env, {"stdout": subprocess.DEVNULL}, lines.append), 124)
+            records = dict(json.loads(line.removeprefix("nightly case: ")) for line in lines if line.startswith("nightly case: "))
+            self.assertEqual(set(records), {"Node first failure", "Node still waiting"})
+            self.assertEqual(records["Node still waiting"], "running load the profile")
+
+    def room(self, fan="20", backup="inactive", pods=(), pid=None, schedules=b"failover-check "):
+        cluster = mock.Mock()
+        def read(args, timeout):
+            if args[1] == "cronjobs":
+                return subprocess.CompletedProcess(args, 0, schedules)
+            payload = ({"items": list(pods)} if args[1] == "pods" else
+                       {"data": {"result": [] if fan is None else [{"value": [0, fan]}]}})
+            return subprocess.CompletedProcess(args, 0, json.dumps(payload))
+        cluster.run.side_effect = read
+        with mock.patch.object(K, "active_entries", return_value=[{"pid": pid, "id": "kgate-123-45"}] if pid == 45 else []), mock.patch.object(
+                K.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, backup)):
+            return K.idle_room(cluster, "host", pid)
+
+    def test_only_a_fresh_manual_setting_and_no_other_job_allow_the_slot(self):
+        self.assertIsNone(self.room("40"))
+        for value in (None, "41", "0", "NaN"):
+            self.assertTrue(self.room(value))
+        self.assertTrue(self.room(backup="activating"))
+        for jobs in (b"", b"failover-check active", b"failover-check \ndb-backup active"):
+            self.assertTrue(self.room(schedules=jobs))
+        pod = {"metadata": {"name": "kgate-123-45"}, "status": {"phase": "Pending"}}
+        self.assertIsNone(self.room(pods=[pod], pid=45))
+        self.assertTrue(self.room(pods=[pod], pid=46))
+
+    def test_unavailable_before_the_command_is_not_a_test_failure(self):
+        with tempfile.NamedTemporaryFile("w") as log:
+            self.assertEqual(K.idle_result(69, log), 75)
+            log.write("kgate[kgate-123-45]: running [scripts/ci-linux.sh]\n")
+            log.flush()
+            self.assertEqual(K.idle_result(69, log), 1)
+            self.assertEqual(K.idle_result(143, log), 1)
+            self.assertEqual(K.idle_result(0, log), 0)
+
+    def test_a_failure_during_the_probe_is_not_a_skip(self):
+        with mock.patch.object(K, "Cluster"), mock.patch.object(K, "idle_room", side_effect=[None, "busy"]), \
+             mock.patch.object(K.subprocess, "Popen") as start:
+            child = start.return_value
+            child.poll.return_value = 75
+            child.returncode = 75
+            child.wait.side_effect = subprocess.TimeoutExpired("job", 3)
+            self.assertEqual(K.idle_run("node", "host", time.time() + 60, None), 1)
+            child.terminate.assert_not_called()
+
+    def test_a_regular_test_takes_the_place_of_an_idle_run(self):
+        with mock.patch.object(K, "Cluster"), mock.patch.object(K, "idle_room", side_effect=[None, "busy"]), \
+             mock.patch.object(K.subprocess, "Popen") as start:
+            child = start.return_value
+            child.poll.return_value = None
+            child.wait.side_effect = [subprocess.TimeoutExpired("job", 3), 143]
+            self.assertEqual(K.idle_run("node", "host", time.time() + 60, None), 75)
+            child.terminate.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
