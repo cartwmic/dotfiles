@@ -47,7 +47,7 @@ claude();
 const asked = () => fs.existsSync(claudeLog) ? fs.readFileSync(claudeLog, 'utf8').trim().split('\n').map(JSON.parse) : [];
 // Internal grader stand-in finds the answer right when it holds the sentence. "outage" is what it prints when its model cannot be reached.
 const check = body => {
-  standIn('agent-cases-grader', body);
+  standIn('agent-cases-grader', '[ "$1" != check-key ] || exit 0\n' + body);
   process.env.AGENT_CASES_GRADER_BIN = path.join(bin, 'agent-cases-grader');
 };
 const CHECK = `[ "$1 $2 $4 $6 $7" = "grade --claim-file --evidence-file --timeout 20" ] || exit 9
@@ -57,6 +57,14 @@ if grep -q outage "$5"; then echo "claim-check: error-let-through"; exit 0; fi
 if grep -qF "$(cat "$3")" "$5"; then echo "claim-check: pass"; exit 0; fi
 echo "agent-check [claim-check / playbook:5e3b1a97]: The cited evidence does not support the claim." >&2; exit 2`;
 check(CHECK);
+const useGradingHelper = body => {
+  delete process.env.AGENT_CASES_GRADER_BIN;
+  delete process.env.AGENT_CHECK_DISABLE_OP;
+  process.env.AGENT_CASES_SYSTEM1_PY = path.join(repoRoot, 'dot_local/share/agent-harness/agent_cases/system1.py');
+  process.env.AGENT_CHECK_OP_HELPER = path.join(bin, 'lookup');
+  standIn('lookup', 'echo called >> "$HOME/lookups"\n' + body);
+};
+const lookups = () => fs.readFileSync(path.join(scratchHome, 'lookups'), 'utf8').trim().split('\n').length;
 const start = (payload = {}) => runAsync('agent-cases', { why: 'command', notifyThreadId: 'lead-thread', ...payload });
 const last = () => { const all = sends(); return { thread: all.at(-1).args[2], text: all.at(-1).stdin }; };
 const has = (text, ...parts) => { for (const part of parts) assert(text.includes(part), part + ' is missing in:\n' + text); };
@@ -258,6 +266,113 @@ for (const [name, why] of [['OPENROUTER_API_KEY','daily'], ['AGENT_CHECK_OP_REF'
   has(row.problems.join(), name);
   assert(!JSON.stringify(row).includes('wrong-key-fixture'));
 }
+""")
+
+    def test_failed_or_slow_key_lookup_buys_nothing_even_on_retry(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+for (const why of ['daily', 'command']) {
+  useGradingHelper('echo private-marker >&2\n' + (why === 'daily' ? 'exit 1' : 'mkfifo "$HOME/wait-for-lookup" && read -r reply < "$HOME/wait-for-lookup"'));
+  const {runId, result} = await start({why});
+  assert.equal(asked().length, 0);
+  assert.equal(result.outcome, 'failed');
+  const row = logRows().find(r => r.run === runId && r.stage === 'result');
+  assert.equal(lookups(), why === 'daily' ? 1 : 2);
+  has(row.summary, 'tests key lookup');
+  has(last().text, 'tests key lookup');
+  assert(!JSON.stringify([logRows(), sends()]).includes('private-marker'));
+}
+""")
+
+    def test_bad_grading_settings_stop_before_lookup_with_a_distinct_reason(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare' });
+useGradingHelper('exit 1');
+process.env.OPENROUTER_API_BASE = 'invalid-private-marker';
+await start();
+assert.equal(asked().length, 0);
+assert(!fs.existsSync(path.join(scratchHome, 'lookups')));
+has(last().text, 'grading configuration');
+assert(!JSON.stringify([logRows(), sends()]).includes('invalid-private-marker'));
+""")
+
+    def test_second_batch_and_retry_check_access_before_asking_again(self):
+        self.scenario(r"""
+const extra = {...list().cases[0], id:'extra', given:'{{instructions}} another case'};
+commit('o/lists', { 'agent-cases/lead.json': list({cases: [...list().cases, extra]}) });
+commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+await start({why:'daily'});
+commit('o/rules', { 'lead.md': 'Say wait' });
+const before = asked().length;
+useGradingHelper('[ ! -f "$HOME/unavailable" ] || exit 1\necho test-fixture');
+let graded = 0;
+const server = require('node:http').createServer(async (req, res) => {
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  const {model, questions} = JSON.parse(raw);
+  if (++graded === 6) fs.writeFileSync(path.join(scratchHome, 'unavailable'), '');
+  res.end(JSON.stringify({model, answers:{[Object.keys(questions)[0]]:{type:'noul',noul:0.99}}}));
+});
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+try {
+  Object.assign(process.env, {AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',
+    OPENROUTER_API_BASE:'http://127.0.0.1:' + server.address().port + '/api/v1/systemone'});
+  const {runId, result} = await start({why:'daily'});
+  assert.equal(result.outcome, 'incomplete');
+  assert.equal(asked().length - before, 6);
+  assert.equal(caseRows().filter(r => r.run === runId).length, 6);
+  has(last().text, 'Worse: lead, board', '6 grades saved', 'tests key lookup', '3 of 3 right before, 0 of 3 right now');
+  eq(logRows().find(r => r.run === runId && r.stage === 'result').held.map(h => h.case), ['board','quiet']);
+  eq((await planCases({})).jobs.map(j => j.id), ['extra']);
+  const previous = lookups();
+  await start({why:'daily'});
+  assert.equal(lookups(), previous + 1);
+  assert.equal(asked().length - before, 6);
+  has(last().text, 'tests key lookup');
+} finally { server.close(); }
+""")
+
+    def test_lookup_lost_while_grading_stops_without_another_batch(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list({cases: [...list().cases, {...list().cases[0], id:'extra', given:'{{instructions}} another case'}]}) });
+commit('o/rules', { 'lead.md': 'Say compare' });
+Object.assign(process.env, {AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1', OPENROUTER_API_BASE:'http://127.0.0.1:1/api/v1/systemone'});
+useGradingHelper('mkdir "$HOME/checked" || exit 1\necho test-fixture');
+const {result} = await start();
+assert.equal(result.outcome, 'incomplete');
+assert.equal(asked().length, 6);
+assert.equal(lookups(), 7);
+assert.equal(caseRows().length, asked().length);
+assert(caseRows().every(r => r.outcome === 'no-grade' && r.credit_issue.includes('tests key lookup')));
+has(last().text, 'no grades', 'tests key lookup');
+""")
+
+    def test_manual_caller_gets_finished_score_and_all_six_attempts_on_partial_lookup_failure(self):
+        self.scenario(r"""
+const extra = {...list().cases[0], id:'extra', given:'{{instructions}} another case'};
+commit('o/lists', { 'agent-cases/lead.json': list({cases: [...list().cases, extra]}) });
+commit('o/rules', { 'lead.md': 'Say carry on' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+await start({why:'daily'});
+commit('o/rules', { 'lead.md': 'Say compare' });
+const before = asked().length;
+check(`if grep -q 'carry on' "$3"; then
+echo '{"error":"missing OPENROUTER_API_KEY"}' > "$AGENT_OPS_LOG"
+exit 0
+fi
+` + CHECK);
+const {runId, result} = await start();
+assert.equal(result.outcome, 'incomplete');
+assert.equal(asked().length - before, 6);
+assert.equal(last().thread, 'lead-thread');
+has(last().text, '3 grades saved', 'tests key lookup', '0 of 3 right before, 3 of 3 right now', '6 runs, $0.06');
+const rows = caseRows().filter(r => r.run === runId);
+eq(rows.map(r => [r.case, r.outcome]).sort(), [...Array(3).fill(['board','right']), ...Array(3).fill(['quiet','no-grade'])]);
+eq(logRows().find(r => r.run === runId && r.stage === 'result').held.map(h => h.case), ['board']);
 """)
 
     def test_partial_grades_keep_completed_losses(self):
