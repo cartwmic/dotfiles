@@ -228,6 +228,18 @@ class ClassifyTest(Base):
                 mr.call_claude("p", "m")
         self.assertEqual(str(cm.exception), "claude did not answer within 600 seconds")
 
+    def test_failed_publication_keeps_known_repair(self):
+        import contextlib
+        import io
+        from unittest import mock
+        output = io.StringIO()
+        found = ([], "", {"failures": {"todo": ["repair W-7"]}})
+        with mock.patch.object(mr, "failures_section", return_value=found), mock.patch.object(
+                mr, "publish", side_effect=RuntimeError("offline")), contextlib.redirect_stdout(output):
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                self.run_at(NOW)
+        self.assertEqual(output.getvalue().splitlines(), ["todo: repair W-7"])
+
     def test_main_prints_a_failure_as_one_line_and_exits_1(self):
         import contextlib
         import io

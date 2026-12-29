@@ -103,7 +103,9 @@ function countBy(words: string[]): string {
 const ALL_CLEAR = "HEALTHY";
 // The message for the rows a settled run has to send, or ALL_CLEAR when there are none. Like every finding it starts with what was found and what it needs; the counts and the rows follow. `first_seen` is the day the finding was found. `notRead` is what the audit could not read; undefined means that is not known, which is not the same as none.
 export function findingsMessage(send: LedgerRow[], notRead: string[] | undefined, ledgerFile: string): string {
-  if (!send.length) return ALL_CLEAR;
+  if (!send.length) return notRead?.length
+    ? ["The audit could not read every source. Check what was missed.", ...notRead].join("\n")
+    : ALL_CLEAR;
   // What the Coordinator was told on an earlier day stands in one line each, with the day it was found.
   const standing = send.filter((r) => r.reason === "standing");
   const news = send.filter((r) => r.reason !== "standing");
@@ -925,15 +927,15 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
     const own = path.join(tryOutDir(), "mistakes-report");
     if (tryOut && fs.existsSync(skillStateDir("mistakes-report"))) fs.cpSync(skillStateDir("mistakes-report"), own, { recursive: true }); // it compares with the saved weeks
     const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts }))), ...(tryOut ? ["--no-publish", "--state-dir", own] : [])], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
-    const pageFailed = (message: string) => ({ ...fail(message), wrong: untried });
+    const todo = off ? [] : r.stdout.split("\n").filter((line) => line.startsWith("todo: ")).map((line) => line.slice(6));
+    const repeat = todo.length ? `Failures that repeat: ${todo.join(" ")}\nIt needs you to finish, repeat or start repairs as your playbook says, without asking the owner.` : "";
+    const pageFailed = (message: string) => ({ ...fail(message), wrong: [repeat, untried].filter(Boolean).join("\n") });
     if (r.code !== 0) return pageFailed(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
     const url = lastLineOf(r.stdout);
     const page = path.join(own, "page.html");
     if (tryOut) return url === `page written to ${page}` ? { status: "quiet", text: "", detail: page, runId } : fail("mistakes-report did not say that it only wrote the page");
     if (!/^https?:\/\/\S+$/.test(url)) return pageFailed("mistakes-report printed no page URL (its last line was not one)");
-    const todo = off ? [] : r.stdout.split("\n").filter((line) => line.startsWith("todo: ")).map((line) => line.slice(6));
     const steps = r.stdout.split("\n").find((line) => line.startsWith("state: ")); // none when the board could not be read
-    const repeat = todo.length ? `Failures that repeat: ${todo.join(" ")}\nIt needs you to finish, repeat or start repairs as your playbook says, without asking the owner.` : "";
     return { status: "quiet", text: repeat, wrong: untried, detail: url, runId, ...(steps && !off && { state: JSON.parse(steps.slice(7)) }) };
   }
   if (pre.kind === "skill-script") {

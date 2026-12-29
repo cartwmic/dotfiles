@@ -448,6 +448,10 @@ class Starts(Gate):
         self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
         history.with_name("manual").unlink()
         saved = history.read_bytes()
+        for data in (b'{"at":', b'{"at":"invalid","account":"example"}'):
+            history.write_bytes(data)
+            self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
+            self.assertEqual(self.rows()[-1]["action"], "error")
         history.unlink()
         history.mkdir()
         self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
@@ -457,8 +461,8 @@ class Starts(Gate):
         self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
         rows = self.rows()
         self.assertNotIn("private brief", json.dumps(rows))
-        self.assertEqual([r.get("reason") for r in rows], ["redirect", "redirect", "permitted", "manual", "check failed", "check failed"])
-        self.assertEqual([r["action"] for r in rows], ["refuse", "refuse", "allow", "override", "error", "error"])
+        self.assertEqual([r.get("reason") for r in rows], ["redirect", "redirect", "permitted", "manual"] + ["check failed"] * 4)
+        self.assertEqual([r["action"] for r in rows], ["refuse", "refuse", "allow", "override"] + ["error"] * 4)
         self.assertEqual(len({r["action_id"] for r in rows}), len(rows))
 
     def test_delegates_launch_gate_decision_to_lead_next_check_launch(self):

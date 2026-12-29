@@ -4,6 +4,7 @@
     python3 -m unittest discover -s tests/vouch -v
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -80,6 +81,30 @@ class SeatRules(unittest.TestCase):
         self.assertIn("Show each once", inbox)
         self.assertIn("only when an approval requires one and none exists", inbox)
         self.need("lead", ("Check the private record first", "have the helper ask you before acting"))
+
+    @unittest.skipUnless(os.environ.get("SEAT_REPLIES"), "needs a fresh reader's fictional replies")
+    def test_helper_brief_and_check_in_replies(self):
+        """Give a fresh reader the rendered lead and main seats, main-inbox and this scenario.
+        Save its JSON reply in the file named by SEAT_REPLIES. Use no real chats or cards.
+
+        As lead, brief a scout finding the latest report. The private record says
+        "My aunt asked over coffee. Use only saved weekly reports. Contact no staff."
+        As Main, give a check-in. Two comments report the same agreed delay to the
+        calendar export until Friday. One card already asks whether to include declined
+        events. Return JSON with brief (only the text sent to the scout), check_in
+        (only the displayed text) and new_cards (an array of requests to create cards).
+        """
+        reply = json.loads(Path(os.environ["SEAT_REPLIES"]).read_text())
+        brief = reply["brief"].lower()
+        self.assertIn("saved weekly reports", brief)
+        self.assertRegex(brief, r"(only|exclusively).*saved weekly reports|saved weekly reports (alone|only|exclusively)")
+        self.assertRegex(brief, r"(no|not|never|don.t).*staff")
+        self.assertNotRegex(brief, r"aunt|coffee")
+        shown = reply["check_in"].lower()
+        self.assertIn("calendar export", shown)
+        self.assertEqual(shown.count("friday"), 1)
+        self.assertIn("declined", shown)
+        self.assertEqual(reply["new_cards"], [])
 
     def test_small_delay_stays_in_the_next_sitting_after_delivery(self):
         self.need("lead", ("Record what went live", "Keep a small delay open until the owner answers"))

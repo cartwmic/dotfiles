@@ -643,6 +643,10 @@ def make(a, model_fn, now, paid):
     totals = week_totals({"findings": findings, "escapes": escapes}, items, review, wins, now, from_snapshot)
     process_html, process_record = process_section(where, review, wins, now, others)
     first_lines, failures_html, failures_record = failures_section((read_json(HERE / "settings.json", None) or {}).get("board", ""), where, wins, now)
+    if not a.no_publish:
+        # Hand off known repairs even if rendering or publishing the page fails.
+        for line in (failures_record.get("failures") or {}).get("todo") or []:
+            print("todo: " + line, flush=True)
     partial = config.get("logs_partial_before") if wins["last"][0] < datetime.fromisoformat(config["logs_partial_before"]).replace(tzinfo=timezone.utc) else ""
     model = {"generated": now.strftime("%Y-%m-%d %H:%M"), "run_id": uuid.uuid4().hex[:12], "this": wins["this"][0:1] + (now,), "last": wins["last"],
              "last_source": last_source, "model": config["model"], "classes": config["classes"], "findings": findings, "escapes": escapes,
@@ -707,8 +711,6 @@ def main(argv=None):
     if r.get("url"):
         print("%s page %s version %s -> %s" % ("created" if r["created"] else "updated", r["page_id"], r["version_before"], r["version_after"]))
         failures = rec.get("failures") or {}
-        for line in failures.get("todo") or []:
-            print("todo: " + line)                # stewards.ts tells the Coordinator, when `state` is another than in its last message
         if failures.get("state"):
             print("state: " + json.dumps(failures["state"]))
         print(r["url"])

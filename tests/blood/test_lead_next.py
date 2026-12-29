@@ -306,7 +306,13 @@ case "$1 $2" in
     if test -f "$HOME/accepted"; then python3 "$HOME/accept.py" || exit 13; exit 130; fi
     if test -f "$HOME/interrupted"; then exit 130; fi
     if test -f "$HOME/refuse"; then echo "Model example is not advertised by provider sample." >&2; exit 1; fi
+    if test -f "$HOME/request-helper"; then
+      python3 "$HOME/request-helper" new < "$HOME/received" || exit 14
+    fi
     echo '{"threadId":"new"}' ;;
+  "delegate task")
+    test -n "$T3CODE_THREAD_ID" || exit 15
+    cat > "$HOME/$T3CODE_THREAD_ID-helper" ;;
   *) exit 11 ;;
 esac""")
         env = dict(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), ASK_OWNER_T3_BIN=str(t3),
@@ -378,13 +384,25 @@ esac""")
         self.assertFalse((self.dir / "received").exists())
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
         env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
+        # The simulated thread service runs the lead request only once it has received
+        # the real picker's brief. Pass the helper call through the installed hook.
+        request = self.dir / "request-helper"
+        request.write_text("""
+import json, os, subprocess, sys
+from pathlib import Path
+brief = sys.stdin.read()
+item = next(line.removeprefix("Board item: ") for line in brief.splitlines() if line.startswith("Board item: "))
+os.environ["T3CODE_THREAD_ID"] = sys.argv[1]
+args = {"task": "Seat: Builder" + chr(10) + "Check " + item}
+payload = dict(tool_name="mcp__t3_code_direct__delegate_task", tool_input=args)
+hook = Path.home() / ".local/share/agent-harness/hooks/t3_text_gate.py"
+if subprocess.run([sys.executable, "-I", hook, "--harness", "codex"], input=json.dumps(payload), text=True).returncode != 10:
+    sys.exit(1)
+subprocess.run([os.environ["ASK_OWNER_T3_BIN"], "delegate", "task"], input=json.dumps(args), text=True, check=True)
+""")
         self.assertIn("Started new", start().stdout)
-        self.assertIn("Board item: JOB-1", (self.dir / "received").read_text())
-        payload = dict(tool_name="mcp__t3_code_direct__delegate_task", tool_input={"task": "Seat: Builder\nCheck JOB-1"})
-        helper = subprocess.run([sys.executable, "-I", str(hooks / "t3_text_gate.py"), "--harness", "codex"],
-                                env={**os.environ, **env, "T3CODE_THREAD_ID": "new"}, input=json.dumps(payload),
-                                text=True, capture_output=True, timeout=30)
-        self.assertEqual(helper.returncode, 10, helper.stderr)
+        request.unlink()
+        self.assertEqual(json.loads((self.dir / "new-helper").read_text())["task"], "Seat: Builder\nCheck JOB-1 (hard-build)")
         self.assertIn('"reason": "permitted"', (self.dir / ".local/state/agent-harness/guard.jsonl").read_text())
         saved = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
         self.assertEqual(sorted(saved["reviews"]), ["claudeAgent", "codex"])

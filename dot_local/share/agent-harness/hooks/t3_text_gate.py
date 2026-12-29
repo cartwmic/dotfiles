@@ -52,7 +52,11 @@ def has_local_reading():
     state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     try:
         with open(os.path.join(state, "steward-checks/allowances/history.jsonl"), encoding="utf-8") as history:
+            damaged = False
             for raw in history:
+                if not raw.strip():
+                    continue
+                damaged = True
                 try:
                     row = json.loads(raw)
                     if isinstance(row, dict) and isinstance(row.get("account"), str) and isinstance(row.get("at"), str):
@@ -60,6 +64,8 @@ def has_local_reading():
                         return True
                 except ValueError:
                     continue
+            if damaged:
+                raise ValueError("no valid allowance reading")
     except FileNotFoundError:
         pass
     return False
@@ -210,7 +216,7 @@ def decide(harness, raw):
                 timeout=5,
                 stderr=subprocess.DEVNULL,
             )
-        except (OSError, UnicodeError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError):
             return decision("error", "check failed")
         reason = out.decode("utf-8", "replace").strip()
         if reason:
