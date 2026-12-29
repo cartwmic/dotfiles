@@ -143,10 +143,22 @@ pub fn is_plan_stopped(queue: HoldQueue, plan: str) -> Option<StoppedPlan> {
 }
 
 pub fn is_explicit_stop_order(prompt: str) -> bool {
-    if is_owner_card_answer(prompt) { return true }
     let lower = strip_t3_wrapper(prompt).trim().lower()
-    if lower == "stop" || lower.starts_with("stop ") || lower.starts_with("stop\n") || lower.starts_with("stop.") { return true }
-    if lower.starts_with("please stop") || lower.starts_with("halt ") || lower == "halt" { return true }
+    let body = if lower.starts_with("urgent:") {
+        lower[7u64..lower.len()].trim()
+    } else if lower.starts_with("urgent ") {
+        lower[7u64..lower.len()].trim()
+    } else {
+        lower
+    }
+    if body == "stop" || body.starts_with("stop ") || body.starts_with("stop\n") || body.starts_with("stop.")
+        || body.starts_with("stop!") || body.starts_with("stop,") || body.starts_with("stop:") {
+        return true
+    }
+    if body.starts_with("please stop") || body == "halt" || body.starts_with("halt ")
+        || body.starts_with("halt!") || body.starts_with("halt.") {
+        return true
+    }
     false
 }
 
@@ -595,14 +607,21 @@ pub fn pick_next_release(
             .None => true
             .Some(e) => e.top
         }
-        if (!known || exempt_now) && !to_release.contains(h.thread) {
+        if !known || exempt_now {
             let already_picking_plan = for chosen in to_release {
                 let cplan = for hc in queue.held {
                     if hc.thread == chosen { break hc.plan.clone() }
                 } else { "" }
                 if cplan == h.plan { break true }
             } else { false }
-            if !already_picking_plan { to_release.push(h.thread.clone()) }
+            if !already_picking_plan {
+                let candidate = if !known {
+                    pick_highest_ranked_held(queue.clone(), ranks, h.plan) ?? h.thread.clone()
+                } else {
+                    h.thread.clone()
+                }
+                if !to_release.contains(candidate) { to_release.push(candidate) }
+            }
         }
     }
     to_release

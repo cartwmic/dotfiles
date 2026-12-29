@@ -373,15 +373,27 @@ test "stopped plan blocks pick_next_release and pick_one_per_plan_release" {
 test "coordinator and stop orders always pass a hold" {
     assert is_explicit_stop_order("Stop everything now")
     assert is_explicit_stop_order("stop codex")
-    assert is_explicit_stop_order("Please stop now")
-    assert is_explicit_stop_order("Yes\n(answered by Main)")
-    assert !is_explicit_stop_order("URGENT: start a new build")
-    assert !is_explicit_stop_order("Continue the routine build")
-    assert is_explicit_stop_order("stop codex")
+    assert is_explicit_stop_order("Stop!")
+    assert is_explicit_stop_order("URGENT: stop codex now")
     assert is_explicit_stop_order("Please stop now")
     assert is_explicit_stop_order("[T3 Code: the agent in T3 thread \"coord-1\" sent this message, not the user.]\n\nPlease stop codex immediately")
     assert !is_explicit_stop_order("URGENT: start a new build")
+    assert !is_explicit_stop_order("Yes\n(answered by Main)")
     assert !is_explicit_stop_order("Continue the routine build")
+    // Unknown plan (no pace sample) still picks highest-ranked held chat, not first saved.
+    let q_unk = HoldQueue {
+        held: [
+            HeldChat { thread: "t-low", plan: "codex", harness: "codex", held_since: "2026-12-28T05:00:00Z", held_since_ms: 1000 },
+            HeldChat { thread: "t-hi", plan: "codex", harness: "codex", held_since: "2026-12-28T05:01:00Z", held_since_ms: 2000 },
+        ],
+    }
+    let r_unk: Vec<RankEntry> = [
+        RankEntry { thread: "t-low", rank: 5 },
+        RankEntry { thread: "t-hi", rank: 1 },
+    ]
+    let empty_paces: Vec<PlanPace> = []
+    let unk_picked = pick_next_release(q_unk, r_unk.view_of(), empty_paces.view_of(), 999_999)
+    assert unk_picked.len() == 1u64 && unk_picked[0] == "t-hi"
     assert canonical_plan_arg("gemini") == "antigravity"
     assert canonical_plan_arg("claude") == "claudeAgent"
     assert canonical_plan_arg("codex") == "codex"

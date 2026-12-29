@@ -486,16 +486,16 @@ class PaceCheckCli(unittest.TestCase):
             extra_env={"T3CODE_THREAD_ID": "t-agy"},
         )
         with transcript.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"step_index": 4, "type": "USER_INPUT", "content": "stop"}) + "\n")
+            fh.write(json.dumps({"step_index": 4, "type": "USER_INPUT", "content": "next step"}) + "\n")
         self.run_cli(
             "hook", "antigravity",
-            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "stop", "transcriptPath": str(transcript)}),
+            stdin=json.dumps({"invocationNum": 0, "lastUserInput": "next step", "transcriptPath": str(transcript)}),
             extra_env={"T3CODE_THREAD_ID": "t-agy"},
         )
         q_after = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
         agy_held = [h for h in q_after["held"] if h["thread"] == "t-agy"]
         self.assertEqual(len(agy_held), 1)
-        self.assertEqual([m["prompt"] for m in agy_held[0]["messages"]], ["continue", "continue", "stop"])
+        self.assertEqual([m["prompt"] for m in agy_held[0]["messages"]], ["continue", "continue", "next step"])
 
         # Held message with attachments preserves attachment name and disk path in queue.json.
         self._add_thread("t-claude-att", "claudeAgent", "claude-opus-5-6", "Claude att lead")
@@ -850,61 +850,170 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(self.run_cli("mark", "t-ag-hi", "--rank", "2").returncode, 0)
         self.assertEqual(self.run_cli("mark", "t-ag-lo", "--rank", "5").returncode, 0)
 
-        # 2) `stop codex` without T3_ACP_MCP_NODE fails closed (exit 1) while STILL persisting stopped_plans.
+        # 2) `stop codex` without T3_ACP_MCP_NODE fails closed (exit 1) while STILL persisting stopped_plans
+        #    AND still killing local detached processes carrying T3CODE_THREAD_ID for the stopped plan.
+        ext_nomcp_env = os.environ.copy()
+        ext_nomcp_env["T3CODE_THREAD_ID"] = "t-cx-lo"
+        ext_nomcp = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], env=ext_nomcp_env)
+        self.addCleanup(lambda: (ext_nomcp.kill(), ext_nomcp.wait()) if ext_nomcp.poll() is None else None)
         stop_no_mcp = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": ""})
         self.assertEqual(stop_no_mcp.returncode, 1)
+        self.assertIn("mcp:T3_ACP_MCP_NODE-unset", stop_no_mcp.stderr)
         q_stopped = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
         self.assertEqual([sp["plan"] for sp in q_stopped["stopped_plans"]], ["codex"])
+        if sys.platform.startswith("linux"):
+            self.assertNotEqual(ext_nomcp.wait(timeout=5), None)
 
-        # 3) Fake T3_ACP_MCP_NODE with pagination on t3_thread_list and t3_queue.
+        # 3) Stateful fake T3_ACP_MCP_NODE covering:
+        #    - offset-sliced pagination with mutation on cancel/interrupt (discovery-before-mutation)
+        #    - local lead + local delegated helper (`task_cancel` + `t3_thread_interrupt`)
+        #    - reachable linked host (`env-linked`) vs excluded host (`env-skip`)
+        #    - waiting `run-and-wake` scope stopped via `systemctl --user stop`
+        #    - real detached child process tagged with T3CODE_THREAD_ID=t-cx-hi killed on Linux
+        mcp_state = self.dir / "mcp-state.json"
+        mcp_state.write_text(json.dumps({
+            "local_threads": [
+                {"threadId": "t-cx-hi", "providerInstanceId": "codex", "model": "gpt-6.3-astra"},
+                {"threadId": "thread:delegated-task:helper-1", "providerInstanceId": "codex", "model": "gpt-6.3-astra"},
+            ],
+            "remote_threads": {
+                "env-linked": [
+                    {"threadId": "t-remote-1", "providerInstanceId": "codex", "model": "gpt-6.3-astra"},
+                ],
+            },
+            "queues": {
+                "t-cx-hi": ["q1", "q2"],
+                "thread:delegated-task:helper-1": ["q3"],
+                "t-remote-1": ["q4"],
+            },
+            "refuse_thread": "",
+        }), encoding="utf-8")
         mcp_log = self.dir / "mcp-calls.jsonl"
         mcp_script = self.dir / "fake_mcp.py"
         mcp_script.write_text(
             "import json, sys\n"
             f"log_path = {json.dumps(str(mcp_log))}\n"
+            f"state_path = {json.dumps(str(mcp_state))}\n"
             "args = sys.argv[1:]\n"
             "idx = args.index('acp-mcp-call')\n"
             "tool = args[idx + 1]\n"
             "payload = json.loads(args[idx + 2])\n"
             "open(log_path, 'a').write(json.dumps({'tool': tool, 'payload': payload}) + '\\n')\n"
+            "st = json.loads(open(state_path).read())\n"
+            "eid = payload.get('environmentId', '')\n"
             "if tool == 't3_environment_links':\n"
-            "    print(json.dumps({'structuredContent': {'links': [{'environmentId': 'env-skip', 'label': 'skip-host', 'status': 'reachable'}]}}))\n"
+            "    print(json.dumps({'structuredContent': {'links': [\n"
+            "        {'environmentId': 'env-skip', 'label': 'skip-host', 'status': 'reachable'},\n"
+            "        {'environmentId': 'env-linked', 'label': 'linked-host', 'status': 'reachable'},\n"
+            "    ]}}))\n"
             "elif tool == 't3_thread_list':\n"
-            "    cur = payload.get('cursor')\n"
-            "    if not cur:\n"
-            "        print(json.dumps({'structuredContent': {'threads': [{'threadId': 't-cx-hi', 'providerInstanceId': 'codex', 'model': 'gpt-6.3-astra'}], 'nextCursor': 1}}))\n"
-            "    else:\n"
-            "        print(json.dumps({'structuredContent': {'threads': [{'threadId': 't-cx-lo', 'providerInstanceId': 'codex', 'model': 'gpt-6.3-astra'}]}}))\n"
+            "    cur = int(payload.get('cursor') or 0)\n"
+            "    arr = st['remote_threads'].get(eid, []) if eid else st['local_threads']\n"
+            "    page = arr[cur:cur+1]\n"
+            "    out = {'threads': page}\n"
+            "    if cur + 1 < len(arr): out['nextCursor'] = cur + 1\n"
+            "    print(json.dumps({'structuredContent': out}))\n"
             "elif tool == 't3_queue':\n"
+            "    tid = payload['threadId']\n"
             "    if payload.get('action') == 'list':\n"
-            "        cur = payload.get('cursor')\n"
-            "        if not cur:\n"
-            "            print(json.dumps({'structuredContent': {'items': [{'queuedRunId': 'q1'}], 'nextCursor': 1}}))\n"
-            "        else:\n"
-            "            print(json.dumps({'structuredContent': {'items': [{'queuedRunId': 'q2'}]}}))\n"
+            "        cur = int(payload.get('cursor') or 0)\n"
+            "        q = st['queues'].get(tid, [])\n"
+            "        page = [{'queuedRunId': x} for x in q[cur:cur+1]]\n"
+            "        out = {'items': page}\n"
+            "        if cur + 1 < len(q): out['nextCursor'] = cur + 1\n"
+            "        print(json.dumps({'structuredContent': out}))\n"
+            "    elif payload.get('action') == 'cancel':\n"
+            "        qid = payload['queuedRunId']\n"
+            "        st['queues'][tid] = [x for x in st['queues'].get(tid, []) if x != qid]\n"
+            "        open(state_path, 'w').write(json.dumps(st))\n"
+            "        print(json.dumps({'structuredContent': {'ok': True}}))\n"
+            "elif tool == 't3_thread_interrupt':\n"
+            "    tid = payload['threadId']\n"
+            "    if st.get('refuse_thread') == tid:\n"
+            "        print(json.dumps({'isError': True, 'content': [{'type': 'text', 'text': 'refused'}]}))\n"
             "    else:\n"
+            "        if eid:\n"
+            "            st['remote_threads'][eid] = [t for t in st['remote_threads'].get(eid, []) if t['threadId'] != tid]\n"
+            "        else:\n"
+            "            st['local_threads'] = [t for t in st['local_threads'] if t['threadId'] != tid]\n"
+            "        open(state_path, 'w').write(json.dumps(st))\n"
             "        print(json.dumps({'structuredContent': {'ok': True}}))\n"
             "else:\n"
             "    print(json.dumps({'structuredContent': {'ok': True}}))\n",
             encoding="utf-8",
         )
         fake_mcp = _write_fake_bin(self.dir / "fake-mcp", f'exec "{sys.executable}" "{mcp_script}" "$@"')
+        # Fake systemctl + run-and-wake log to prove waiting run-and-wake scopes for stopped threads are stopped.
+        fake_bin_dir = self.dir / "fake-bin"
+        fake_bin_dir.mkdir(exist_ok=True)
+        systemctl_log = self.dir / "systemctl.log"
+        _write_fake_bin(
+            fake_bin_dir / "systemctl",
+            f'if [ "$2" = "list-units" ]; then echo "run-and-wake-test1.scope loaded active running test"; exit 0; fi\n'
+            f'echo "$@" >> "{systemctl_log}"\n'
+            'exit 0',
+        )
+        xdg_state = self.dir / "xdg-state"
+        (xdg_state / "run-and-wake").mkdir(parents=True, exist_ok=True)
+        (xdg_state / "run-and-wake/log.jsonl").write_text(
+            json.dumps({"event": "start", "scope": "run-and-wake-test1.scope", "thread": "t-cx-hi"}) + "\n",
+            encoding="utf-8",
+        )
+        ext_env = os.environ.copy()
+        ext_env["T3CODE_THREAD_ID"] = "t-cx-hi"
+        ext_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], env=ext_env)
+        self.addCleanup(lambda: (ext_proc.kill(), ext_proc.wait()) if ext_proc.poll() is None else None)
         stop_ok = self.run_cli(
             "stop", "codex", "--reason", "test stop",
             extra_env={
                 "T3_ACP_MCP_NODE": str(fake_mcp),
                 "T3_ACP_MCP_ENTRYPOINT": "",
                 "PACE_CHECK_SKIP_ENVS": "skip-host",
+                "XDG_STATE_HOME": str(xdg_state),
+                "PATH": f"{fake_bin_dir}:{os.environ.get('PATH', '')}",
             },
         )
         self.assertEqual(stop_ok.returncode, 0, stop_ok.stderr)
         self.assertIn("Stopped codex", stop_ok.stdout)
-        self.assertIn("threads=2 queues=4", stop_ok.stdout)
+        self.assertIn("threads=3 queues=4 run_and_wake=1", stop_ok.stdout)
+        st_after = json.loads(mcp_state.read_text(encoding="utf-8"))
+        self.assertEqual(st_after["local_threads"], [])
+        self.assertEqual(st_after["remote_threads"]["env-linked"], [])
+        self.assertEqual(st_after["queues"], {"t-cx-hi": [], "thread:delegated-task:helper-1": [], "t-remote-1": []})
         calls = [json.loads(line) for line in mcp_log.read_text(encoding="utf-8").splitlines()]
-        interrupted = [c["payload"]["threadId"] for c in calls if c["tool"] == "t3_thread_interrupt" and c["payload"].get("stop") is True]
-        self.assertEqual(interrupted, ["t-cx-hi", "t-cx-lo"])
+        self.assertIn("node:delegated-task:helper-1", [c["payload"]["taskId"] for c in calls if c["tool"] == "task_cancel"])
+        self.assertIn(("env-linked", "t-remote-1"), [(c["payload"].get("environmentId", ""), c["payload"]["threadId"]) for c in calls if c["tool"] == "t3_thread_interrupt"])
+        self.assertIn("run-and-wake-test1.scope", systemctl_log.read_text(encoding="utf-8"))
+        # Detached external process carrying T3CODE_THREAD_ID must be terminated on Linux.
+        if sys.platform.startswith("linux"):
+            self.assertNotEqual(ext_proc.wait(timeout=5), None)
 
-        # 4) While codex is stopped: ordinary turns AND routine Coordinator tasks are blocked; explicit stop order passes.
+        # Tool-level JSON refusal (`isError: true` with exit 0) must fail closed (exit 1) and name the refused thread.
+        mcp_state.write_text(json.dumps({
+            "local_threads": [{"threadId": "t-cx-refused", "providerInstanceId": "codex", "model": "gpt-6.3-astra"}],
+            "remote_threads": {},
+            "queues": {},
+            "refuse_thread": "t-cx-refused",
+        }), encoding="utf-8")
+        stop_refused = self.run_cli(
+            "stop", "codex",
+            extra_env={"T3_ACP_MCP_NODE": str(fake_mcp), "T3_ACP_MCP_ENTRYPOINT": ""},
+        )
+        self.assertEqual(stop_refused.returncode, 1)
+        self.assertIn("thread:t-cx-refused", stop_refused.stderr)
+
+        # 4) While codex is stopped: ordinary turns, routine Coordinator tasks, AND owner card answers are blocked;
+        #    explicit stop orders (including `URGENT: stop ...` and agent-wrapped `Please stop ...`) pass.
+        #    Pre-assigned item rank (`item:AGENT-999` rank 1) is promoted even when first turn arrives while stopped.
+        self._add_thread("t-cx-new", "codex", "gpt-6.3-astra", "AGENT-999 lead")
+        self.assertEqual(self.run_cli("mark", "item:AGENT-999", "--rank", "1").returncode, 0)
+        self.assertEqual(self.run_cli("mark", "t-cx-hi", "--rank", "2").returncode, 0)
+        h_cx_new = self.run_cli(
+            "hook", "codex",
+            stdin=json.dumps({"prompt": "Board item: AGENT-999\nStart lead work"}),
+            extra_env={"T3CODE_THREAD_ID": "t-cx-new"},
+        )
+        self.assertEqual(json.loads(h_cx_new.stdout)["decision"], "block")
         h_cx_hi = self.run_cli(
             "hook", "codex",
             stdin=json.dumps({"prompt": "ordinary task"}),
@@ -917,40 +1026,48 @@ class PaceCheckCli(unittest.TestCase):
             extra_env={"T3CODE_THREAD_ID": "t-cx-lo"},
         )
         self.assertEqual(json.loads(h_cx_lo.stdout)["decision"], "block")
+        h_card_stopped = self.run_cli(
+            "hook", "codex",
+            stdin=json.dumps({"prompt": "Yes, go ahead\n(answered by Main)"}),
+            extra_env={"T3CODE_THREAD_ID": "t-cx-hi"},
+        )
+        self.assertEqual(json.loads(h_card_stopped.stdout)["decision"], "block")
         h_stop_order = self.run_cli(
             "hook", "codex",
-            stdin=json.dumps({"prompt": '[T3 Code: the agent in T3 thread "t-coord" sent this message, not the user.]\n\nPlease stop codex immediately'}),
+            stdin=json.dumps({"prompt": '[T3 Code: the agent in T3 thread "t-coord" sent this message, not the user.]\n\nURGENT: stop codex immediately'}),
             extra_env={"T3CODE_THREAD_ID": "t-cx-hi"},
         )
         self.assertEqual(h_stop_order.stdout, "")
 
         # 5) While codex is stopped, `release` refuses (exit 1) and `mark --top` sends nothing.
         self.assertEqual(self.run_cli("release", "t-cx-hi").returncode, 1)
-        mark_top = self.run_cli("mark", "t-cx-hi", "--rank", "1", "--top")
+        mark_top = self.run_cli("mark", "t-cx-hi", "--rank", "2", "--top")
         self.assertEqual(mark_top.returncode, 0)
         self.assertIn("is stopped", mark_top.stderr)
         self.assertFalse(self.sends_log.exists())
 
-        # 6) Hold two Antigravity chats (lowest first), then run `pace-check off`:
+        # 6) Hold two Antigravity chats (lowest first), verify explicit stop order passes pace hold too, then `pace-check off`:
         #    codex (stopped) stays untouched, and antigravity releases ONLY rank 2 (t-ag-hi), leaving t-ag-lo queued.
         h_ag_lo = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "ag low work"}), extra_env={"T3CODE_THREAD_ID": "t-ag-lo"})
         h_ag_hi = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "ag high work"}), extra_env={"T3CODE_THREAD_ID": "t-ag-hi"})
         self.assertEqual(json.loads(h_ag_lo.stdout)["terminationBehavior"], "terminate")
         self.assertEqual(json.loads(h_ag_hi.stdout)["terminationBehavior"], "terminate")
+        h_ag_stop = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "Stop!"}), extra_env={"T3CODE_THREAD_ID": "t-ag-lo"})
+        self.assertEqual(h_ag_stop.stdout, "{}")
         off_res = self.run_cli("off", now="2026-12-28T06:05:00Z")
         self.assertEqual(off_res.returncode, 0, off_res.stderr)
         sends_after_off = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([s["thread"] for s in sends_after_off], ["t-ag-hi"])
         self.assertEqual(self.run_cli("on").returncode, 0)
 
-        # 7) `release-next codex` clears stopped_plans and releases ONLY t-cx-hi (rank 1), leaving t-cx-lo queued.
+        # 7) `release-next codex` clears stopped_plans and releases ONLY t-cx-new (promoted rank 1), leaving t-cx-hi/t-cx-lo queued.
         rel_next = self.run_cli("release-next", "codex", now="2026-12-28T06:06:00Z")
         self.assertEqual(rel_next.returncode, 0, rel_next.stderr)
-        self.assertIn("t-cx-hi", rel_next.stdout)
+        self.assertIn("t-cx-new", rel_next.stdout)
         q_final = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
         self.assertEqual(q_final["stopped_plans"], [])
         sends_final = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([s["thread"] for s in sends_final], ["t-ag-hi", "t-cx-hi"])
+        self.assertEqual([s["thread"] for s in sends_final], ["t-ag-hi", "t-cx-new"])
 
 
 if __name__ == "__main__":
