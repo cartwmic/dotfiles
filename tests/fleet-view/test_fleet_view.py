@@ -118,6 +118,36 @@ def view_of(**over):
 class Text(unittest.TestCase):
     """The rules of the text, on records in memory."""
 
+    def test_review_and_checks_are_independent_for_each_change(self):
+        watched = {"repository": "org/app", "number": 4, "state": "open", "watch": {"passed": True}}
+        db = {"active_runs": [{"workflow": "review", "status": "running", "repo": "org/app", "prs": [4]}],
+              "threads": [{"pullRequests": [watched]}]}
+        evidence = fleet_view.change_evidence
+        self.assertEqual(evidence(db, "org/app", 4), "Review: running. Automatic checks (last watch): passed.")
+        self.assertEqual(evidence(db, "org/other", 4).count("no evidence found"), 2)
+        watched["watch"] = {"checksPending": True, "failedChecks": ["lint"]}
+        self.assertIn("failed, pending", evidence(db, "org/app", 4))
+
+    def test_keyboard_example_keeps_the_shortcut_and_both_screen_conditions(self):
+        before = ("Phone open, Split keyboard on: the button left of the clipboard switches between split and right thumb. "
+                  "You don't need to go into settings anymore. Split off, or phone closed: it switches between full width "
+                  "and right thumb. The icon shows what the next tap gives you, and each screen remembers its own choice.")
+        for skill in (ROOT / "dot_local/share/agent-harness").glob("**/canonical/skills/main-inbox/SKILL.md"):
+            example = next(line for line in skill.read_text().splitlines() if line.startswith("Keyboard,"))
+            self.assertEqual((len(before.split()), len(example.split())), (54, 45))
+            for phrase in ("one-handed?", "left of the clipboard", "right thumb and split", "split off",
+                           "phone closed", "full width", "Each screen remembers", "icon previews"):
+                self.assertIn(phrase, example)
+
+    def test_notice_with_clipped_title_uses_the_recorded_item_and_ambiguous_news_stays_unassigned(self):
+        item = {"title": "Update (AGENT-7", "result": "Fixed. [AGENT-766]"}
+        self.assertEqual(fleet_view.ic.recorded_items(item, {"board_items": ["AGENT-7"]}), ["AGENT-766"])
+        subjects = fleet_view.ic.CatchUpSubjects({"board_contexts": {}, "related_state_by_key": {}})
+        item["result"] = "Two questions. [AGENT-716] [AGENT-789]"
+        subjects.add(fleet_view.ic.recorded_items(item, {}), "progress", ["Read both"])
+        self.assertIn("Other news", " ".join(subjects.lines()))
+        self.assertEqual(subjects.lines().count("Read both"), 1)
+
     def test_every_line_break_survives_markdown(self):
         self.assertEqual(fleet_view.markdown(["**A: 1**", "- one", "", "**B: 0**"]), "**A: 1**  \n- one\n\n**B: 0**\n")
 
@@ -360,7 +390,7 @@ class CheckIn(FleetCase):
             self.assertEqual(self.run_view("--item", n).returncode, 2)
 
     def test_a_quiet_day_says_so(self):
-        self.assertIn("# Open changes\nNothing.", self.view())
+        self.assertIn("Open changes: 0", self.view())
         self.assertEqual(self.run_view("--item", "1").returncode, 2)
 
     def test_github_that_does_not_answer_is_said_and_never_counted_as_nothing(self):
@@ -375,7 +405,7 @@ class CheckIn(FleetCase):
                 self.assertIsNone(self.rows()[-1]["merged"])
         self.gh = {**good, "opened": {"exit": 1, "stderr": "no"}}
         text = self.view()
-        self.assertIn("# Open changes\nNot known.", text)
+        self.assertIn("Open changes: no evidence found", text)
         self.assertIn("Could not be read: changes being built.", text)
 
     def test_missing_start_collects_three_days(self):
@@ -594,7 +624,8 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         self.assertFalse((self.state / "unread-results.json").exists())
         first = self.view("--since", hours_ago(3), **env)
         self.assertTrue((self.state / "unread-results.json").exists())
-        self.assertIn("# Unread results and answers", first)
+        self.assertIn("### ", first)
+        self.assertIn("To clear:", first)
         self.assertIn("What is TextFold", first)
         self.assertIn("Slow starts report", first)
 
@@ -891,10 +922,17 @@ sys.exit(0)
         self.assertIn("Earlier chat.", text)
         self.assertNotIn("Two leaks.", text)
 
-    def test_unread_results_appear_after_decisions(self):
+    def test_recorded_subject_unites_answer_terms_card_and_result(self):
         self.oi["json"]["stdout"] = json.dumps([
-            card_entry("r-pump", "pump: Start the pump tonight?", recommendation="Yes: tank is full.", asked="2026-12-08T09:00:00Z")
+            card_entry("r-pump", "pump: Start the pump tonight?", item="AGENT-42", recommendation="Yes: tank is full.", asked="2026-12-08T09:00:00Z")
         ])
+        add_workflow(self.con, "pump-terms", "decision", "Pump", "completed", hours_ago(2),
+                     asked={"item": "AGENT-42", "decision": "Keep the backup until the next update."},
+                     result={"choice": "yes", "outcome": "answered"}, ended_at=hours_ago(1))
+        self.con.execute("INSERT INTO fixture_rows VALUES ('workflow_step', ?)", (json.dumps({
+            "run_id": "pump-terms", "name": "decision", "kind": "ask", "status": "completed",
+            "result_json": json.dumps({"choice": "yes", "reason": "Only after the tank is full."}),
+        }),))
         ur_state = self.state / "unread-results.json"
         ur_state.write_text(json.dumps({
             "version": 1, "seq": 2, "cursors": {}, "backlog": None, "last_shown": {},
@@ -910,7 +948,7 @@ sys.exit(0)
                 },
                 {
                     "id": "m-0002", "subject": "Homelab", "kind": "answer", "title": "Pump speed",
-                    "request": "How fast is the pump?", "result": "Four gallons a minute.",
+                    "request": "How fast is the pump?", "result": "Four gallons a minute. [AGENT-42]",
                     "links": [], "asked_at": "2026-12-07T08:00:00Z", "asked_message_id": "a2",
                     "updated_at": "2026-12-07T08:05:00Z", "source_message_id": "s2",
                     "in_backlog": False, "status": "unread",
@@ -920,6 +958,7 @@ sys.exit(0)
         }), encoding="utf-8")
         repo_root = Path(__file__).resolve().parents[2]
         text = self.view(
+            HOME=self.home(),
             FLEET_VIEW_UNREAD_SYNC="0",
             BLOOD_EXEC=str(repo_root / "dot_local/bin/executable_blood-exec"),
             FLEET_VIEW_UNREAD_RESULTS=str(repo_root / "dot_local/bin/executable_unread-results"),
@@ -927,11 +966,14 @@ sys.exit(0)
             UNREAD_RESULTS_STATE=str(ur_state),
             UNREAD_RESULTS_LOG=str(self.state / "unread-results.jsonl"),
         )
-        self.assertIn("# Waits for the owner: 1", text)
-        self.assertIn("# Unread results and answers", text)
-        self.assertLess(text.index("# Waits for the owner: 1"), text.index("# Unread results and answers"))
+        self.assertNotIn("# Unread results and answers", text)
+        self.assertEqual(text.count("[m-0002]"), 1)
+        self.assertEqual(text.count("Start the pump tonight?"), 1)
+        block = next(b for b in text.split("\n## ") if "Start the pump tonight?" in b)
+        self.assertLess(block.index("Four gallons"), block.index("Start the pump tonight?"))
+        self.assertIn("Keep the backup until the next update. — yes — Only after the tank is full.", block)
+        self.assertNotIn("Garden review", block)
         self.assertIn("Garden review", text)
-        self.assertIn("Pump speed", text)
 
     def test_a_focused_catch_up_does_not_reset_overnight_results(self):
         self.say("03:44", "catch me up", "owner")
@@ -1056,10 +1098,9 @@ sys.exit(0)
                 "thread_id": "lead", "status": status, "updated_at": hours_ago(2),
                 "payload_json": json.dumps({"title": title, "result": result})}),))
         text = self.material()
-        self.assertIn("# Failed or interrupted helpers\n- Garden / Broken helper: failed", text)
-        self.assertIn("# Uncertain\n", text)
-        uncertain_section = text.split("# Uncertain\n", 1)[1].split("\n\n", 1)[0]
-        failed_section = text.split("# Failed or interrupted helpers\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("Failed or interrupted helpers: Garden / Broken helper: failed", text)
+        uncertain_section = "\n".join(line for line in text.splitlines() if "Uncertain:" in line)
+        failed_section = "\n".join(line for line in text.splitlines() if "Failed or interrupted helpers:" in line)
         for title in ("Silent child", "Silent helper", "Empty helper", "Resumed child"):
             self.assertIn(title, uncertain_section)
             self.assertNotIn(title, failed_section)
@@ -1177,7 +1218,7 @@ The owner, 8 December 19:59:
         self.say("19:59", "catch me up", "owner")
         self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.view("--with-chat", "--since", hours_ago(11), HOME=self.home()))
 
-    def test_consecutive_owner_messages_within_fifteen_minutes_stay_together_in_since(self):
+    def test_consecutive_owner_messages_do_not_shift_since(self):
         add_message(self.con, "thread-main", "m-0740", "user", "2026-12-25T07:35:43.000Z", "Earlier unrelated note", "user")
         add_message(self.con, "thread-main", "m-0750", "user", "2026-12-25T07:50:44.409Z", "Exactly fifteen minutes earlier", "user")
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z",
@@ -1188,23 +1229,23 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
         talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
-        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:50:44.409Z"))
+        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T08:05:49.843Z"))
         text = self.view("--all-sections", "--since", "2026-12-25T08:05:49.843Z", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
         said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
-        self.assertIn("Exactly fifteen minutes earlier", said)
-        self.assertIn("what it's this?", said)
+        self.assertNotIn("Exactly fifteen minutes earlier", said)
+        self.assertNotIn("what it's this?", said)
         self.assertIn("going to bed", said)
         self.assertIn("TextFold is a free tool from your reading list.", said)
         self.assertNotIn("Earlier unrelated note", said)
 
-    def test_quick_followup_burst_stays_together_before_reply_and_within_fifteen_minutes(self):
+    def test_separate_check_ins_seconds_apart_respect_the_start(self):
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
         add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
         no_reply = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
-        self.assertEqual(no_reply["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
-        self.assertIn("what is TextFold?", [m["text"] for m in no_reply["said"]])
+        self.assertEqual(no_reply["since"], fs.parse_time("2026-12-25T08:05:49.843Z"))
+        self.assertNotIn("what is TextFold?", [m["text"] for m in no_reply["said"]])
 
         add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
         add_message(self.con, "thread-main", "m-081500", "user", "2026-12-25T08:15:00.000Z", "catch me up", "user")
@@ -1213,7 +1254,7 @@ The owner, 8 December 19:59:
         self.assertEqual(soon["since"], fs.parse_time("2026-12-25T02:15:10Z"))
         self.assertIn("what is TextFold?", [m["text"] for m in soon["said"]])
 
-    def test_short_assistant_progress_line_does_not_split_fifteen_minute_burst(self):
+    def test_progress_before_second_check_in_does_not_extend_window(self):
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
         add_message(self.con, "thread-main", "m-080546", "assistant", "2026-12-25T08:05:46.000Z", "Checking what TextFold is.", "agent")
         add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
@@ -1221,10 +1262,10 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
         talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
-        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
+        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T08:05:49.843Z"))
         texts = [m["text"] for m in talk["said"]]
-        self.assertIn("what is TextFold?", texts)
-        self.assertIn("Checking what TextFold is.", texts)
+        self.assertNotIn("what is TextFold?", texts)
+        self.assertNotIn("Checking what TextFold is.", texts)
         self.assertIn("TextFold folds papers.", texts)
 
     def test_a_supplied_start_keeps_at_least_six_hours(self):
@@ -1585,7 +1626,13 @@ class InFlightCLI(FleetCase):
             "handoffs": {"AGENT-404": {"handoff": "Waits for: count: 24h alerts, until 2026-12-29", "lead": ""}},
         }), encoding="utf-8")
 
-        out = self.view(FLEET_VIEW_PACE_CHECK_BIN=str(pc), FLEET_VIEW_WATCHDOG_ALERTED=str(wa))
+        compact = self.view(FLEET_VIEW_PACE_CHECK_BIN=str(pc), FLEET_VIEW_WATCHDOG_ALERTED=str(wa))
+        self.assertNotIn("# In flight", compact)
+        self.assertIn("- Running:", compact)
+        self.assertIn("- Held:", compact)
+        self.assertIn("- Resting:", compact)
+        self.assertNotIn("AGENT-800", "\n".join(line for line in compact.splitlines() if line.startswith("- Running:")))
+        out = self.view("--all-sections", FLEET_VIEW_PACE_CHECK_BIN=str(pc), FLEET_VIEW_WATCHDOG_ALERTED=str(wa))
         self.assertIn("# In flight", out)
         self.assertIn("## Running now (1)", out)
         self.assertIn("AGENT-736", out)
@@ -1649,7 +1696,7 @@ class InFlightCLI(FleetCase):
                     "id": "m-900", "status": "unread", "updated_at": "2026-12-08T19:40:00Z",
                     "subject": "Catch-up endings",
                     "title": "Catch-up older check (AGENT-736)", "request": "Check AGENT-736 / AGENT-768",
-                    "result": "Waiting on card for AGENT-768.", "board_keys": ["AGENT-736", "AGENT-768"], "links": [],
+                    "result": "Waiting on card for AGENT-768. [AGENT-736]", "board_keys": ["AGENT-736", "AGENT-768"], "links": [],
                 },
                 {
                     "id": "m-902", "status": "unread", "updated_at": "2026-12-08T19:30:00Z",
@@ -1684,7 +1731,7 @@ class InFlightCLI(FleetCase):
         )
 
         def _subject_endings(text):
-            sec = text.split("# Unread results and answers", 1)[1].split("\n# ", 1)[0]
+            sec = text
             blocks = {}
             for chunk in sec.split("\n### "):
                 if not chunk.strip() or chunk.lstrip().startswith("Clear with "):
@@ -1733,7 +1780,7 @@ class InFlightCLI(FleetCase):
         ])
         renumbered = self.view(**env)
         re_end = _subject_endings(renumbered)
-        self.assertIn("### Catch-up endings (AGENT-736, AGENT-768) — 2 unread", renumbered)
+        self.assertIn("### Catch-up endings (AGENT-736) — 2 unread", renumbered)
         self.assertNotIn("[CACHED — unchanged, paste verbatim", renumbered)
         self.assertEqual(len(re_end["Catch-up endings"]), 2, re_end)
         self.assertTrue(re_end["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), re_end)

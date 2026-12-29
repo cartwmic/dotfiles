@@ -654,10 +654,12 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                 run["needsOpenChange"] = True
             (failed_runs if failed else active_runs).append(run)
         decisions_ended = []
+        step_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_steps)")}
+        answer_column = "(SELECT s.result_json FROM workflow_steps s WHERE s.run_id = workflow_runs.run_id AND s.name = 'decision' AND s.kind = 'ask')" if "result_json" in step_cols else "NULL"
         off_cutoff = min(cutoff, closed_since or cutoff, now - timedelta(days=7))
-        for rid, title, status, input_json, result_json, ended_at in con.execute(
-            """
-            SELECT run_id, title, status, input_json, result_json, ended_at
+        for rid, title, status, input_json, result_json, ended_at, response in con.execute(
+            f"""
+            SELECT run_id, title, status, input_json, result_json, ended_at, {answer_column}
             FROM workflow_runs
             WHERE workflow = 'decision' AND ended_at IS NOT NULL
             ORDER BY julianday(ended_at) DESC
@@ -668,7 +670,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             ended = parse_time(ended_at)
             win_start = off_cutoff if outcome == "off" else cutoff
             if ended is not None and in_window(ended, win_start, until):
-                decisions_ended.append({"runId": rid, "title": title or rid, "status": status, "key": key, "outcome": outcome,
+                decisions_ended.append({"runId": rid, "response": json_object(response), "title": title or rid, "status": status, "key": key, "outcome": outcome,
                                         "choice": choice, "endedAt": ended_at, "asked": json_object(input_json)})
 
         # Open steps for active non-decision workflows (e.g. active reviewer agents).
@@ -816,7 +818,6 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
         con.close()
 
 
-SAME_MOMENT = timedelta(minutes=15)
 CATCH_UP_STRETCH = timedelta(hours=6)
 QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s?]+\?([^)\s]*)\)")
 
@@ -849,10 +850,10 @@ def _message_text(payload):
 
 
 def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):
-    """Keep six hours or more, including the owner’s whole burst across the start."""
+    """Keep six hours or more, without extending the window across separate check-ins."""
     start = min(since or now, now - CATCH_UP_STRETCH)
     prefix = owner_message_prefix()
-    said, last_owner = [], None
+    said = []
     con = connect(db_path)
     try:
         for message_id, role, created_at, raw in con.execute(
@@ -863,13 +864,10 @@ def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):
             at = parse_time(created_at)
             if at is None or at > now:
                 continue
-            if at < start and (not last_owner or last_owner - at > SAME_MOMENT):
+            if at < start:
                 break
             payload = json_object(raw)
             owner = _is_owner(message_id, role, payload, prefix)
-            if owner:
-                last_owner = at
-                start = min(start, at)
             if owner or role == "assistant":
                 if text := _message_text(payload):
                     said.append({"at": at, "owner": owner, "text": text})
@@ -1456,37 +1454,48 @@ def build_in_flight(
     }
 
 
-def format_in_flight_lines(in_flight, now):
+def format_in_flight_lines(in_flight, now, *, subjects=None):
     """Render `# In flight` as four factual subsections with plain titles."""
-    out = ["", "# In flight"]
+    out = [] if subjects is not None else ["", "# In flight"]
+
+    def emit(item, label, text):
+        if subjects is None:
+            out.append("- " + text)
+        else:
+            keys = item.get("boardKeys") or ([item["boardKey"]] if item.get("boardKey") else [])
+            subjects.add(keys, "activity", [f"- {label}: {text}"])
+
     running = in_flight.get("running") or []
-    out.append("## Running now (%d)" % len(running))
-    if not running:
-        out.append("- None.")
-    else:
+    if subjects is None:
+        out.append("## Running now (%d)" % len(running))
+        if not running:
+            out.append("- None.")
+    if running:
         for item in running:
             bks = ", ".join(item["boardKeys"])
             bk_s = (" (%s)" % bks) if bks else ""
             actors = ", ".join(item["actors"]) if item["actors"] else "agent"
             ago_s = _fmt_ago_short(now, item.get("lastActivityAt"))
             act_s = (", last activity %s" % ago_s) if ago_s else ""
-            out.append("- %s%s: %s running%s" % (item["title"], bk_s, actors, act_s))
+            emit(item, "Running", "%s%s: %s running%s" % (item["title"], bk_s, actors, act_s))
 
     waiting = in_flight.get("waiting") or []
-    out.append("## Waiting on build, review, or merge (%d)" % len(waiting))
-    if not waiting:
-        out.append("- None.")
-    else:
+    if subjects is None:
+        out.append("## Waiting on build, review, or merge (%d)" % len(waiting))
+        if not waiting:
+            out.append("- None.")
+    if waiting:
         for item in waiting:
             bks = ", ".join(item["boardKeys"])
             bk_s = (" (%s)" % bks) if bks else ""
-            out.append("- %s%s: %s" % (item["title"], bk_s, "; ".join(item["reasons"])))
+            emit(item, "Waiting", "%s%s: %s" % (item["title"], bk_s, "; ".join(item["reasons"])))
 
     held = in_flight.get("held") or []
-    out.append("## Held by allowance check (%d)" % len(held))
-    if not held:
-        out.append("- None.")
-    else:
+    if subjects is None:
+        out.append("## Held by allowance check (%d)" % len(held))
+        if not held:
+            out.append("- None.")
+    if held:
         for item in held:
             bks = ", ".join(item["boardKeys"])
             bk_s = (" (%s)" % bks) if bks else ""
@@ -1494,16 +1503,17 @@ def format_in_flight_lines(in_flight, now):
             held_for = ("held since %s; " % since_s) if since_s else ""
             q_s = ("%d queued; " % item["queuedCount"]) if item.get("queuedCount") else ""
             also_s = "next turn held while current turn finishes; " if item.get("alsoRunning") else ""
-            out.append("- %s%s: %s%s%s%s" % (item["title"], bk_s, also_s, held_for, q_s, item["frees"]))
+            emit(item, "Held", "%s%s: %s%s%s%s" % (item["title"], bk_s, also_s, held_for, q_s, item["frees"]))
 
     resting = in_flight.get("resting") or []
     backlog_cnt = int(in_flight.get("backlog_resting_count") or 0)
-    out.append("## Resting (%d)" % len(resting))
-    if not resting:
-        out.append("- None.")
-    else:
+    if subjects is None:
+        out.append("## Resting (%d)" % len(resting))
+        if not resting:
+            out.append("- None.")
+    if resting:
         for item in resting:
-            out.append("- %s (%s): waits for %s" % (item["title"], item["boardKey"], item["waitsFor"]))
+            emit(item, "Resting", "%s (%s): waits for %s" % (item["title"], item["boardKey"], item["waitsFor"]))
     if backlog_cnt > 0:
         out.append("  (+%d deferred Backlog items with board wait dates omitted)" % backlog_cnt)
     return out

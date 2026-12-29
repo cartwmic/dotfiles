@@ -484,6 +484,7 @@ def need_lines(need, now, *, expand_cached=False):
         return [
             "**%d. [CACHED — unchanged, paste verbatim%s; key=%s]**" % (need["n"], age_s, tag),
             str(need["cached_text"]).strip(),
+            *(ln for ln in need.get("links", []) if ln not in need["cached_text"]),
             "(Current card #%d; to answer: fleet-view --item %d)" % (need["n"], need["n"]),
         ]
     tag_s = (" [WRITE NEW — save as === %s ===]" % need["memo_tag"]) if (not expand_cached and need.get("memo_tag")) else ""
@@ -1260,6 +1261,40 @@ DEFAULT_RUNNING_GROUPS = frozenset({
 })
 
 
+def change_evidence(db, repo, number):
+    reviews = {run["status"] for run in db.get("active_runs", [])
+               if run.get("workflow") == "review" and run.get("repo") == repo and number in run.get("prs", [])}
+    checks = set()
+    threads = [*db.get("threads", []), *db.get("running_threads", []), *(db.get("unsettled_thread_meta") or {}).values()]
+    for thread in threads:
+        for pr in thread.get("pullRequests") or []:
+            if (pr.get("repository"), pr.get("number"), pr.get("state")) != (repo, number, "open") or pr.get("host") not in (None, "", "github.com"):
+                continue
+            watch = pr.get("watch") or {}
+            if watch.get("failedChecks"):
+                checks.add("failed")
+            if watch.get("checksPending") or watch.get("owedChecks"):
+                checks.add("pending")
+            if watch.get("passed"):
+                checks.add("passed")
+    if checks - {"passed"}:
+        checks.discard("passed")
+    return "Review: %s. Automatic checks (last watch): %s." % (
+        ", ".join(sorted(reviews)) or "no evidence found", ", ".join(sorted(checks)) or "no evidence found")
+
+
+def decision_terms(decision):
+    asked = decision["asked"]
+    response = decision.get("response") or {}
+    choice = decision["choice"]
+    description = next((c.get("description") for c in asked.get("choices") or []
+                        if isinstance(c, dict) and c.get("value") == choice), None)
+    terms = asked.get("decision") or asked.get("question") or "no evidence found"
+    reason = response.get("reason") if response.get("choice") == choice else None
+    return "Decision (%s): %s — %s" % (decision["endedAt"], flat(terms),
+                                        " — ".join(flat(x) for x in (choice, description, reason) if x))
+
+
 def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sections=False, use_memo=True):
     thread = row["thread"]
     since = fs.parse_time(start)
@@ -1328,6 +1363,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     view = gather_view(data, now, compact, since)
     needs, groups = view["needs"], view["groups"]
     ctx_bundle = None
+    subjects = None
     seen_keys = set()
     covered_pr_refs = set()
     memo_stats = {"hits": 0, "misses": 0}
@@ -1345,6 +1381,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             unread_state_path=unread_state_path,
             main_thread_id=thread if main else None,
             plane_prefetched=data.get("plane_prefetched"),
+            recorded_only=not effective_all,
         )
         if ctx_bundle.get("plane_error"):
             errors["plane_context"] = ctx_bundle["plane_error"]
@@ -1355,6 +1392,17 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         plane_err = ctx_bundle.get("plane_error")
         plane_global_err = ctx_bundle.get("plane_global_error")
         memo_entries = memo_store.get("entries") if isinstance(memo_store, dict) else {}
+        if not effective_all:
+            subjects = ic.CatchUpSubjects(ctx_bundle)
+            for d in data["db"]["decisions_ended"]:
+                if not d["choice"] or d["outcome"] != "answered":
+                    continue
+                asked = d["asked"]
+                intent = asked.get("intent")
+                keys = ic.extract_plane_keys(asked.get("item") or (intent.get("plane") if isinstance(intent, dict) else ""))
+                if len(keys) == 1:
+                    state = ctx_bundle["related_state_by_key"].setdefault(keys[0], {})
+                    state.setdefault("terms", []).append(decision_terms(d))
         for need in needs:
             need["board_keys"] = list(ctx_bundle["need_keys"].get(need["n"], []))
             n_ctxs = ctx_bundle["need_contexts"].get(need["n"], [])
@@ -1368,7 +1416,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                 memo_stats["hits"] += 1
                 memo_hit_ids.append(memo_id)
             else:
-                need["context_lines"] = ic.format_context_block(n_ctxs, plane_err, seen_keys=seen_keys)
+                need["context_lines"] = [] if subjects and len(need["board_keys"]) == 1 else ic.format_context_block(n_ctxs, plane_err, seen_keys=seen_keys)
                 memo_stats["misses"] += 1
     elif pre_context_error:
         errors["owner_context"] = pre_context_error
@@ -1398,6 +1446,9 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         coordinator_id=coordinator_id or None,
         steward_ids=steward_ids,
     )
+    if subjects:
+        for need in needs:
+            subjects.add(need["board_keys"], "choice", need_lines(need, now))
     if ctx_bundle is not None and ic is not None and unread_lines:
         ending_for = fs.build_ending_resolver(
             needs=needs,
@@ -1409,7 +1460,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         )
         unread_lines, covered_pr_refs, _covered_board_keys, u_stats = ic.consolidate_unread_lines(
             unread_lines, ctx_bundle, seen_keys=seen_keys, memo_store=memo_store, use_memo=use_memo,
-            ending_for=ending_for,
+            ending_for=ending_for, subjects=subjects,
         )
         memo_stats["hits"] += u_stats["hits"]
         memo_stats["misses"] += u_stats["misses"]
@@ -1432,7 +1483,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             return ["- [CACHED — unchanged, paste verbatim; key=%s@%s] %s" % (m_id, fp_h, str(cached["text"]).strip())]
         memo_stats["misses"] += 1
         out_b = ["- %s [WRITE NEW — save as === %s@%s ===]" % (bullet_text, m_id, fp_h)]
-        if ctxs or require_context_line:
+        if (ctxs or require_context_line) and not (subjects and len(board_ks) == 1):
             out_b.append(ic.format_context_inline(ctxs, p_err, seen_keys=seen_keys))
         return out_b
 
@@ -1446,7 +1497,10 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             pnum = pr.get("number")
             ks = ctx_bundle["pr_keys"].get((host, repo, pnum), [])
             ctxs = ctx_bundle["contexts_for"](ks)
-            opened.extend(_render_memo_bullet(
+            if subjects:
+                item_o += " " + change_evidence(data["db"], repo, pnum)
+            dest = subjects.add(ks, "change") if subjects else opened
+            dest.extend(_render_memo_bullet(
                 "pr", item_o, ctxs, ks, stable_id="%s/%s:%s" % (host, repo, pnum), require_context_line=True,
             ))
         else:
@@ -1485,6 +1539,9 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             p_err = ctx_bundle.get("plane_error")
             p_gerr = ctx_bundle.get("plane_global_error")
             for note_txt, n_ks, n_ctxs in zip(ctx_bundle["note_cleaned"], note_keys_list, ctx_bundle["note_contexts"]):
+                if subjects:
+                    sec_lines = subjects.add(n_ks, "progress")
+                    note_txt = "Coordinator note: " + note_txt
                 rel_state = ic.related_state_for_keys(ctx_bundle, n_ks)
                 n_memo_id, n_fp_hash = ic.build_note_memo_key_and_hash(note_txt, n_ctxs, plane_error=p_gerr, related_state=rel_state)
                 n_cached = memo_entries.get(n_memo_id) if (use_memo and isinstance(memo_entries, dict)) else None
@@ -1495,7 +1552,8 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                 else:
                     memo_stats["misses"] += 1
                     sec_lines.append("- %s [WRITE NEW — save as === %s@%s ===]" % (note_txt, n_memo_id, n_fp_hash))
-                    sec_lines.append(ic.format_context_inline(n_ctxs, p_err, seen_keys=seen_keys))
+                    if not subjects or len(n_ks) != 1:
+                        sec_lines.append(ic.format_context_inline(n_ctxs, p_err, seen_keys=seen_keys))
         else:
             for value in items:
                 if ctx_bundle is not None and ic is not None:
@@ -1503,12 +1561,16 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                     b_ks = [str(c.get("key") or "") for c in ctxs if c.get("key")]
                     tids = ic.THREAD_LINK_RE.findall(str(value or ""))
                     sid = tids[0] if tids else ""
+                    if subjects:
+                        sec_lines = subjects.add(b_ks, "progress")
+                        value = ("Lead report (unchecked)" if title == "Working" else title) + ": " + value
                     sec_lines.extend(_render_memo_bullet(
                         title, value, ctxs, b_ks, stable_id=sid, require_context_line=(title in ALWAYS_CONTEXT_GROUPS),
                     ))
                 else:
                     sec_lines.append("- " + value)
-        rendered_group_sections.extend(sec_lines)
+        if not subjects:
+            rendered_group_sections.extend(sec_lines)
 
     held_section_lines = []
     if data["held"]:
@@ -1558,7 +1620,9 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         fresh_bits.append("memo hits %d/%d" % (memo_stats["hits"], memo_stats["hits"] + memo_stats["misses"]))
     freshness_note = "Data: " + "; ".join(fresh_bits) if fresh_bits else ""
 
-    in_flight_lines = fs.format_in_flight_lines(in_flight, now)
+    in_flight_lines = fs.format_in_flight_lines(in_flight, now, subjects=subjects)
+    if subjects:
+        row["subject_count"] = len(subjects.blocks)
 
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
     merged = merged_lines(
@@ -1566,15 +1630,20 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         seen_keys=seen_keys,
     ) if effective_all else []
     lines = check_in_lines(
-        needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now,
-        unread_lines=unread_lines, include_chat=show_chat, include_merged=effective_all, freshness_note=freshness_note,
+        [] if subjects else needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now,
+        unread_lines=None if subjects else unread_lines, include_chat=show_chat, include_merged=effective_all, freshness_note=freshness_note,
     )
     lines.insert(1, "Finished work from %s." % fs.utc_stamp(since))
     if start is None:
         lines.insert(1, "No start time supplied. If the last full update was earlier, rerun with --since.")
     if compact:
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
-    lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
+    if subjects:
+        lines.append("Open changes: %s" % ("no evidence found" if "opened" in errors else len(data["opened"])))
+        lines.extend(subjects.lines())
+        lines.extend(unread_lines)
+    else:
+        lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += in_flight_lines
     lines += rendered_group_sections
     lines += held_section_lines
