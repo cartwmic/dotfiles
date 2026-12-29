@@ -911,12 +911,9 @@ class PaceCheckCli(unittest.TestCase):
         stop_srv = threading.Event()
 
         def _serve_ws() -> None:
-            srv.settimeout(0.2)
             while not stop_srv.is_set():
                 try:
                     conn, _ = srv.accept()
-                except socket.timeout:
-                    continue
                 except OSError:
                     break
                 with conn:
