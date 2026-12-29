@@ -7,6 +7,8 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
 {{ if eq .profile "personal" }}       standing.py capture [--list | --reopen DISMISSED_ID | --correct ID REPLY ...] [--t3-home DIR] [--now ISO] < ANSWERS.jsonl
        standing.py candidate OWNER_MESSAGE_ID
        standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
+       standing.py earlier --out OUT SOURCE NUMBER TERM [--before ID]
+       standing.py replies --out OUT ID [--all]
        standing.py merge-verdicts --out OUT [--judged F] [--now ISO]
 {{ end }}       standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
@@ -51,7 +53,7 @@ import readers
 import standing_narrow  # noqa: E402
 import thread_seats  # noqa: E402
 {{ end }}
-COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "merge-verdicts", "capture", "candidate"]{{ end }}
+COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "earlier", "replies", "merge-verdicts", "capture", "candidate"]{{ end }}
 # `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
 LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
@@ -300,26 +302,33 @@ def standalone_exchanges(db, window, stats, positions):
     return sessions
 
 
+OWNER_VISIBLE = f"(m.thread_id IN (:main, 'mcp:' || :main) OR {OWNER_ANSWER} OR ({PROJECT_REPLY}))"
+
+
+def has_update_time(db, table):
+    return any(row[1] == "updated_at" for row in db.execute("PRAGMA table_info(orchestration_v2_projection_" + table + ")"))
+
+
+def completion_time(db):
+    return "COALESCE(NULLIF(m.updated_at, ''), m.created_at)" if has_update_time(db, "messages") else "m.created_at"
+
+
 def owner_exchanges(db, t3_home, window):
     register_seats(db)
-
-    def updated(table):
-        return any(row[1] == "updated_at" for row in db.execute("PRAGMA table_info(orchestration_v2_projection_" + table + ")"))
-
-    completion = "COALESCE(NULLIF(m.updated_at, ''), m.created_at)" if updated("messages") else "m.created_at"
-    active = "AND (t.updated_at IS NULL OR t.updated_at >= :start)" if updated("threads") else ""
-    sql = f"""SELECT t.thread_id, substr(t.title,1,80), m.created_at, m.role, json_extract(m.payload_json,'$.text')
+    completion = completion_time(db)
+    active = "AND (t.updated_at IS NULL OR t.updated_at >= :start)" if has_update_time(db, "threads") else ""
+    sql = f"""SELECT t.thread_id, substr(t.title,1,80), m.message_id, m.created_at, m.role, json_extract(m.payload_json,'$.text')
         FROM orchestration_v2_projection_threads t CROSS JOIN orchestration_v2_projection_messages m
         WHERE t.deleted_at IS NULL {active} AND m.thread_id = t.thread_id
           AND m.created_at < :end AND m.streaming = 0 AND (
             (m.created_at >= :start AND {OWNER.format(a='m')})
             OR (m.role = 'assistant' AND {completion} >= :start AND {completion} < :end
-                AND {REAL.format(a='m')} AND (m.thread_id IN (:main, 'mcp:' || :main) OR {OWNER_ANSWER} OR ({PROJECT_REPLY}))))
+                AND {REAL.format(a='m')} AND {OWNER_VISIBLE}))
         ORDER BY t.thread_id, m.created_at, m.role DESC, m.message_id"""
     result = {}
-    for tid, title, when, role, text in db.execute(sql, {**window, "main": main_thread_id(t3_home)}):
+    for tid, title, mid, when, role, text in db.execute(sql, {**window, "main": main_thread_id(t3_home)}):
         messages = result.setdefault((tid, title), [])
-        messages.append({"ref": f"message {len(messages) + 1}", "time": when, "author": "owner" if role == "user" else "answer to the owner", "text": text})
+        messages.append({"message_id": mid, "ref": f"message {len(messages) + 1}", "time": when, "author": "owner" if role == "user" else "answer to the owner", "text": text})
     return result
 
 
@@ -944,31 +953,38 @@ def load_waiting_cards(t3_home, end_iso):
     return cards
 
 
-def load_direct_answers(t3_home, threads, min_time, end_iso):
+def load_direct_answers(t3_home, threads, min_time, end_iso, term=None):
     valid_threads = sorted({t for t in threads if t and t != "-"})
     if not valid_threads:
         return []
     since_iso = fmt((parse(min_time) - datetime.timedelta(hours=1)).replace(microsecond=0)) if min_time else fmt(parse(end_iso) - datetime.timedelta(days=30))
+    if term is not None:
+        since_iso = ""
     db = open_store(t3_home)
     answers = []
-    sql = f"""SELECT time, author, text, owner_run FROM (
-      SELECT m.message_id, m.created_at AS time, CASE m.role WHEN 'user' THEN 'owner' ELSE 'answer to the owner' END AS author, json_extract(m.payload_json,'$.text') AS text,
-        (SELECT max(o.created_at) FROM orchestration_v2_projection_messages o WHERE {PERSONAL_OWNER_COND}) AS asked,
-        (SELECT o.run_id FROM orchestration_v2_projection_messages o WHERE {PERSONAL_OWNER_COND} ORDER BY o.created_at DESC, o.message_id DESC LIMIT 1) AS owner_run
-      FROM orchestration_v2_projection_messages m WHERE m.thread_id = :thread AND m.created_at >= :start AND (m.role = 'assistant' AND {REAL.format(a='m')} OR {OWNER.format(a='m')})
-    ) WHERE asked >= :start AND asked < :end ORDER BY time, author DESC, message_id"""
     try:
-        window = {"start": since_iso, "end": end_iso, "sign_in": owner_sign_in()}
+        register_seats(db)
+        sql = f"""SELECT m.message_id, m.created_at, m.role, json_extract(m.payload_json,'$.text'),
+            COALESCE((SELECT o.run_id FROM orchestration_v2_projection_messages o WHERE {PERSONAL_OWNER_COND}
+                      ORDER BY o.created_at DESC, o.message_id DESC LIMIT 1), m.run_id)
+            FROM orchestration_v2_projection_messages m JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
+            WHERE m.thread_id = :thread AND t.deleted_at IS NULL AND m.created_at >= :start AND m.created_at < :end
+            AND (:term IS NULL OR (m.role = 'assistant' AND instr(lower(json_extract(m.payload_json,'$.text')),lower(:term))))
+            AND (
+                (m.role = 'assistant' AND {completion_time(db)} < :end AND {REAL.format(a='m')} AND {OWNER_VISIBLE})
+                OR ({OWNER.format(a='m')}))
+            ORDER BY m.created_at, m.role DESC, m.message_id"""
+        window = {"term": term, "start": since_iso, "end": end_iso, "sign_in": owner_sign_in(), "main": main_thread_id(t3_home)}
         for tid in valid_threads:
             rows = db.execute(sql, {"thread": tid, **window}).fetchall()
             run_times = {}
-            for created_at, author, _, owner_run in rows:
-                if author == "owner" and owner_run:
+            for _, created_at, author, _, owner_run in rows:
+                if author == "user" and owner_run:
                     run_times.setdefault(owner_run, set()).add(created_at[:19])
-            for created_at, author, text, owner_run in rows:
-                if author == "answer to the owner" and created_at <= end_iso:
+            for mid, created_at, author, text, owner_run in rows:
+                if author == "assistant":
                     answers.append({
-                        "thread_id": tid,
+                        "message_id": mid, "thread_id": tid,
                         "time": created_at,
                         "run_id": owner_run or "",
                         "run_times": sorted(run_times.get(owner_run, ())),
@@ -977,6 +993,27 @@ def load_direct_answers(t3_home, threads, min_time, end_iso):
     finally:
         db.close()
     return answers
+
+
+def cmd_earlier(a, stats):
+    tid = make_resolver(a.out)(a.source)
+    thread = next((r for r in read_tsv(os.path.join(a.out, "THREADS.tsv")) if r["thread_id"] == tid), None)
+    if not thread or not a.term.strip():
+        raise Refused("give the current thread source and a search term")
+    messages = read_json_dict(thread["file"]).get("messages", [])
+    correction = next((m for m in messages if m["ref"] == f"message {a.number}" and m["author"] == "answer to the owner"), None)
+    if not correction:
+        raise Refused("choose the message number of an answer to the owner")
+    earlier = load_direct_answers(a.t3_home, [tid], None, correction["time"], a.term)
+    if a.before:
+        index = next((i for i, m in enumerate(earlier) if m["message_id"] == a.before), None)
+        if index is None:
+            raise Refused("use a message id returned for the same search")
+        earlier = earlier[:index]
+    hit = earlier[-1] if earlier else None
+    stats.update(run_id=read_window(a.out)["run_id"], replies=int(bool(hit)), characters=len(hit["text"]) if hit else 0)
+    print(json.dumps({"correction": correction["message_id"], "earlier": hit or "not found", "more": len(earlier) > 1}))
+    return 0
 
 
 def read_place_digests(paths):
@@ -1021,20 +1058,26 @@ def earliest_request_time(reg, end_iso):
     return fmt(min(valid).replace(microsecond=0)) if valid else fmt(parse(end_iso) - datetime.timedelta(days=30))
 
 
-def plan_sources(t3_home, rows, thread_map, prev_cache):
+def plan_sources(t3_home, rows, thread_map, prev_cache, end):
     sources = [(thread_map.get(r["id"]), r) for r in rows]
     sources.extend((e.get("thread"), e.get("row") or {}) for k, e in prev_cache.items()
                    if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE")
     internal = internal_promises(t3_home, ((tid, r.get("time", "")) for tid, r in sources if r.get("type") == "promise"))
-    return {tid for tid, _ in sources}, internal
+    requests = {}
+    for tid, row in sources:
+        if tid and tid != "-" and (tid, row.get("time")) not in internal:
+            requests.setdefault(tid, []).append(row)
+    answers = []
+    for tid, entries in requests.items():
+        answers.extend(load_direct_answers(t3_home, [tid], earliest_request_time(entries, end), end))
+    return answers, internal
 
 
 def quiet_board_check(carried, thread_map, prev_cache, t3_home, end_iso, today):
     try:
         board_items = fetch_board_snapshot("AGENT")
         open_cards = load_waiting_cards(t3_home, end_iso)
-        _, internal = plan_sources(t3_home, carried, thread_map, prev_cache)
-        answers = load_direct_answers(t3_home, thread_map.values(), earliest_request_time(carried, end_iso), end_iso) if carried else []
+        answers, internal = plan_sources(t3_home, carried, thread_map, prev_cache, end_iso)
     except (Refused, OSError, sqlite3.Error, ValueError):
         return None
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
@@ -1060,8 +1103,7 @@ def cmd_prepare(a, stats):
     open_cards = load_waiting_cards(a.t3_home, end)
     thread_map = resolve_row_threads(a.out, reg)
     prev_cache = read_json_dict(verdict_cache_path())
-    all_threads, internal = plan_sources(a.t3_home, reg, thread_map, prev_cache)
-    answers = load_direct_answers(a.t3_home, all_threads, earliest_request_time(reg, end), end)
+    answers, internal = plan_sources(a.t3_home, reg, thread_map, prev_cache, end)
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
     plan = standing_narrow.build_narrow_plan(
         reg,
@@ -1120,6 +1162,21 @@ def cmd_prepare(a, stats):
         **plan["counts"],
     )
     print(json.dumps({**plan["counts"], "board_items": len(board_items), "task": task_path}))
+    return 0
+
+
+def cmd_replies(a, stats):
+    plan = read_json_dict(os.path.join(a.out, "narrow-plan.json"))
+    if "answers" not in plan or plan.get("run_id") != read_window(a.out)["run_id"]:
+        raise Refused("no current reply snapshot, run prepare before judging")
+    entry = next((e for e in plan["to_check"] if e["id"] == a.id and e["row"]["type"] == "promise"), None)
+    if not entry:
+        raise Refused("choose a promise from the current task")
+    replies = standing_narrow.promise_replies(entry, plan["answers"], a.all)
+    stats.update(run_id=plan["run_id"], request_id=a.id, full=a.all, replies=len(replies),
+                 characters=sum(len(r["text"]) for r in replies))
+    for reply in replies:
+        print(json.dumps({"time": reply["time"], "text": reply["text"]}, ensure_ascii=False))
     return 0
 
 
@@ -1252,6 +1309,17 @@ def cli(argv, stats):
     p.add_argument("--project", default="AGENT")
     p.add_argument("--t3-home")
     p.add_argument("--allow-empty", action="store_true")
+    p = sub.add_parser("earlier")
+    p.add_argument("--out", required=True)
+    p.add_argument("--t3-home")
+    p.add_argument("source")
+    p.add_argument("number", type=int)
+    p.add_argument("term")
+    p.add_argument("--before")
+    p = sub.add_parser("replies")
+    p.add_argument("--out", required=True)
+    p.add_argument("id")
+    p.add_argument("--all", action="store_true")
     p = sub.add_parser("merge-verdicts")
     p.add_argument("--out", required=True)
     p.add_argument("--judged")
@@ -1265,7 +1333,7 @@ def cli(argv, stats):
     p.add_argument("--miss", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "capture": cmd_capture, "candidate": cmd_candidate, "prepare": cmd_prepare, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
+        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "capture": cmd_capture, "candidate": cmd_candidate, "prepare": cmd_prepare, "earlier": cmd_earlier, "replies": cmd_replies, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
     except Refused as e:
         return refuse(stats, str(e))
     except (OSError, sqlite3.Error) as e:

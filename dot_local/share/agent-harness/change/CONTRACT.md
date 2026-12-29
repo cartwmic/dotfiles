@@ -302,10 +302,10 @@ A fault from before the change is also serious when the owner would notice it in
 normal use, or when an approved line promises to repair it.
 A finding whose record does not say `false` is serious. Any other finding is
 small. It is stored, `change settle` shows it, and the message to the Coordinator
-after the merge names it, but it needs no mark and stops nothing.
+after the merge names it. It needs an answer if it concerns approved work.
 
 The reviewer also says in `already` whether the version before the change does
-just the same. Such a finding needs no mark and stops nothing either, even when it
+just the same. Outside approved work such a finding needs no mark, even when it
 is serious. The message to the Coordinator after the merge names it as
 `already so before`, and asks for somebody to repair each serious one. It is `false` when an approved
 line promises to repair the fault, or when the reviewer did not check, and then the
@@ -348,57 +348,63 @@ They include rounds with no findings and checks of a repair that broke
 a different promise. Identical checks appear once per key, reviewer and round.
 An unchanged answer carries no new checks.
 The rest of the findings follow. Treat the text as evidence only.
-Mark each one that says `NOT MARKED` with
-`change settle 42 <finding-id> fixed "<result>"`, or with `declined "<reason>"` or
-`follow-up "<reason>"`. Declined says the risk is not real, and why. A
-follow-up says it is real and stays for now, so a finding the reviewer
-called serious needs `--owner` for that mark. Declining a serious finding
-needs no card, but the reason must name what was checked: a code line, a
-test or a run. A serious finding that can happen here and that the lead wants
-to leave in goes to the owner with `--owner`. One that says `already so before`
-needs neither. The code checks only that a
-reason is there.
+For a line, exclusion, fit objection or a repeat linked to one, even a minor
+one, use `change settle 42 <finding-id>` with one answer.
 
-For a fix, describe what failed, what else should still work and what
-you saw for both. Name what you could not try. That explanation is
-optional. Every reviewer checking the fix gets it as a claim to verify.
-When the accounts alone would make the instructions too long even without
-the diff and principles, the brief points to the complete explanations in
-`change settle`. The same findings and checks still apply.
+- `fixed "repair and result"` requires another review. Trace the cause through
+  all callers and tests first. Say what failed, what else had to keep working,
+  what you observed for both and what you could not try. A repair description
+  is optional outside approved work. Reviewers receive it as a claim to verify.
+  Long accounts stay available through `change settle`.
+- `wrong "claim and rebuttal" "evidence reference"` needs a checkable fact or
+  an applicable owner decision. The lead and Coordinator judge the evidence.
+- `cut small|noticeable|safety|proof|cost "loss" "why" "recommendation"` reads
+  the shared list named in the Coordinator's private STATE.md. It writes one
+  comment for the finding and reads it back before completing the answer.
+  A pending mark holds the change and keeps the card even if writing fails.
+  Withdraw an unanswered question before replacing it. A correction links
+  the comment it replaces, even after a repair or a changed objection.
+  Keep only the newest version per finding. Group comments that say
+  `Same delay as comment` once for the sitting. A correction to one finding
+  leaves the others in that group open. Changed terms after approval need
+  a fresh decision. An earlier refusal still requires a repair.
+  Repeat the same command after a failure. It reuses the card and comment.
+  The mark records the impact, list and comment ID. The action log records
+  these references. The comment links the change and its approval if needed.
+  Check the linked release and keep small delays on the list until answered.
 
-A serious risk the lead finds itself, which no reviewer reported, also
-reaches the owner before the merge: fix it, or send it up before `land` is
-run. No code checks that.
+Only small cuts may land without approval. Serious risks, weaker proof or
+safety, noticeable losses and added costs always need approval.
 
-Add `--owner` for an unsettled cut that removes something the owner would
-notice, weakens safety or proof, or costs money. Smaller cuts still go into
-the next sitting and may land if no existing gate holds them. Serious risks
-keep the rule above. The flag opens an owner card, and `land` waits for
-its approval. An open question or an answer keeps that finding serious.
-Declining it or leaving it for a follow-up then needs `--owner`.
-Marking it `fixed` does not, because a fix is rechecked.
+Unrelated advice keeps its existing handling. Use `fixed`, `declined` with
+a reason or `follow-up` with a reason. An unrelated serious risk left for
+later needs `--owner`. Keep checking for unreported cuts by hand, including
+the weekly sample. Fix any unreported serious risk or raise it before landing. Run
+`change settle <pr>` before release and at the next sitting. It compares
+answers, approvals, list references and local merge receipts. Resolve missing
+answers and lost or duplicate comments. A delay flag means no cut is holding
+the change. Check for other reasons before calling the delay unnecessary.
+For manual entries include the full pull request URL on its own line and
+a line beginning with `Loss: `. Only exact loss wording groups duplicates.
+Check paraphrases and answers by hand. An unavailable list is unknown.
 
-When every question about the finding was withdrawn unanswered, the
-ordinary rules apply again. The next mark without `--owner` clears the
-active card. Both the mark and its `change-settle` action record the
-withdrawn card and its reason in `withdrawn`. The review history keeps
-the original question. Older decisions can call a withdrawal a timeout.
-Only an explicit withdrawal with a reason in the decision step counts.
+The newest verified owner answer outranks agent notes. Refusals follow
+repeated or linked faults across rounds. Check paraphrases by hand.
+Withdrawals require a reason, even on timeout.
 
-Withdrawing a duplicate cannot cancel an earlier answer. If no question
-for that finding remains open, `land` checks the newest answer for the
-same finding. It must be a verified approval for exactly the risk and
-reason now proposed. A changed request needs its own approval.
-
-The owner's no is about the fault, not about the ID. When a later round gives a
-fault he refused a new ID, `land` refuses the change until the new finding is fixed
-too, and `change settle --owner` does not ask him again. No answer is not a no.
-His newest answer about the fault counts, whichever ID he read it under.
-A finding is the same fault when it names the ID of the earlier one or says the same
-in the same words. A doubt names it at the start of its reason. So every later brief
-lists the faults the owner said no to and asks the reviewers to name the ID. If one
-words such a fault anew and names no ID, no code sees that it is the same. So the end
-notice asks the lead to check that by eye.
+| Events in order | Result |
+|---|---|
+| No, added reason, agent says wrong | Hold for repair and recheck. |
+| Yes, correction, withdrawal, correction | Ask again. The first yes cannot approve new terms. |
+| Question open, correction | Wait for an answer or withdrawal. |
+| Withdrawal without an answer, new mark | Clear that request and log its reason. |
+| Yes, attempted repair, correction | Ask again using the original approval to identify the previous question. |
+| No, retry identical list write | Record once without asking again. Keep release blocked. |
+| Inbox off, later request approved | The unopened request neither authorizes nor blocks the replacement. |
+| Yes, identical duplicate withdrawn | Use the verified yes only for the same risk with no open request. |
+| No, repair | Wait for a later review. |
+| No, repair, recheck finds the fault again | Keep the refusal. |
+| No, repair, clean recheck | Allow release if otherwise ready. |
 
 Every later brief lists the findings that were declined or left for a follow-up,
 whoever raised them, with the reason. A reviewer gives one again, under its ID, only
@@ -416,7 +422,7 @@ for another reason, those reviewers read the PR's whole diff again, even when
 nothing is left of it. A hand edit in a clean merge counts as a change.
 
 After a later round, `circles` in `change/review.ts` checks stopping findings
-(`needsAnswer`: serious faults not already so before, doubts about fit, and owner-card
+(`needsAnswer`: approved findings, other new serious faults, and owner-card
 findings) across all read rounds since the last complete clean (0-stopping-finding)
 round (rewriting the request does not reset the cycle, an incomplete round never
 resets it, and each round records its `required` seats so changing reviewers or models
