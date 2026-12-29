@@ -11,6 +11,8 @@ agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH]
                                      # only the agents whose prompts differ between the two commits
 ```
 
+Previews never check credentials. Before each batch the grader checks access to the tests key without sending a model request. If lookup fails or times out, the runner reports why and keeps completed results. Answers already requested can still cost money. Restore access before retrying.
+
 A manual run sends one message to the thread that started it, with the old and new scores, the number of runs and the cost. A review starts no cases. When repairing a mistake, use the two commits above to check the repair by hand. Nothing blocks a merge.
 
 Every morning the job that makes the page of repeated failures starts `agent-cases run --all-models --daily` before it builds the page. It compares main with what main had on the last morning, so three changes in one day give one comparison, and the first morning has nothing to compare with. A repair tried by hand since then that landed is compared and not asked again. A returning text or model needs three fresh grades to finish. The comparison includes all its grades. An unfinished run fills in missing answers the next morning. The page waits for the results, at most an hour; after that the Coordinator is told, and they are on the page of the next day.

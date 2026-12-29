@@ -129,6 +129,12 @@ async function sendOnce(run: OwnerRunner, threadId: string, message: string, max
   return { ok: true, detail: "", firstLine: "" };
 }
 
+/** Release a finished review without changing the verdict if T3 is unreachable. */
+export function settleReview(run: OwnerRunner, threadId: string): Promise<string> {
+  return run(t3Bin(), ["thread", "settle", threadId], { timeout: DIRECT_TIMEOUT_MS }).then(result =>
+    result.code === 0 ? "" : "The verdict was saved but cleanup failed. Retry with t3 thread settle " + threadId);
+}
+
 /** Gives a saved thread this model for its next turns: T3 continues a thread on the model it started with. `detail` says why it failed. */
 export function setThreadModel(run: OwnerRunner, threadId: string, to: { instanceId: string; model: string; options: { id: string; value: string | boolean }[] }): Promise<{ ok: boolean; detail: string }> {
   const options = to.options.flatMap((o) => ["--option", `${o.id}=${o.value}`]);
