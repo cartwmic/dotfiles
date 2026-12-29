@@ -477,6 +477,11 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         p_digest = pointers_digest(pointers)
         rec["text_sha256"] = digest
         rec["pointers_sha256"] = p_digest
+        if shartifact_urls:
+            pages = sorted(extract_shartifact_id(url, api_url=shartifacts.api_url()) for url in shartifact_urls)
+            rec["request_sha256"] = text_digest(json.dumps(pages))
+        elif request := os.environ.get("WORDS_CHECK_REQUEST"):
+            rec["request_sha256"] = text_digest(request)
         if send_with_missing and not has_prior_refusal(read_log_rows(), item_key, digest, p_digest):
             print(
                 "words-check: --send-with-missing requires seeing the reader's finding on this exact text and message set first. "
@@ -514,6 +519,8 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         previous = next((
             row for row in reversed(read_log_rows())
             if row.get("item") == rec["item"] and row.get("pointers_sha256") == p_digest
+            and (not row.get("request_sha256") or not rec.get("request_sha256")
+                 or row["request_sha256"] == rec["request_sha256"])
             and str(row.get("caller", "")).partition(":")[0] == caller.partition(":")[0]
             and row.get("outcome") in ("refused", "clean", "sent_with_missing")
         ), {})

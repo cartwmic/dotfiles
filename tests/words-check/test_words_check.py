@@ -285,6 +285,18 @@ class WordsCheckJourneyTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 1)
         self.assertIn("Drops the one-command off switch.", bad.stderr)
 
+    def test_interleaved_questions_keep_separate_retry_warnings(self):
+        def page(name, runner=None):
+            env = {"WORDS_CHECK_RUNNER": runner} if runner else {}
+            return self.run_check("--item", "WORK-1", "--caller", "decision-open:" + name,
+                                  "--shartifact-url", f"{self.base_url}/view/{name}", **env)
+
+        self.assertEqual(page("plan-bad").returncode, 1)
+        self.assertEqual(json.loads(page("plan-good", "/bin/false").stdout)["missing"], "")
+        self.assertEqual(json.loads(page("plan-good").stdout)["status"], "clean")
+        self.assertEqual(json.loads(page("plan-bad", "/bin/false").stdout)["missing"],
+                         "The earlier check found a gap. We couldn’t check this retry.")
+
     def test_off_t3_item_skips_reader_and_legacy_item_fails_closed_with_attach_command(self):
         off = self.run_check("--item", "WORK-2", "--caller", "test-off", "--text-stdin", stdin_text="Fix issue.")
         self.assertEqual((off.returncode, json.loads(off.stdout)), (0, {"status": "off_t3", "missing": ""}), off.stderr)
