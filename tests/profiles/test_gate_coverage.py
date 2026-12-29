@@ -102,11 +102,11 @@ PERSONAL_GATES = {".local/bin/comment-sync", ".local/bin/land", ".local/bin/shar
 GATED = "ci-main-status --merge-gate acme/app && pr-body-check acme/app 12 && gh pr merge 12 -R acme/app"
 EXTRA_ACTIONS = {"raw_merge": "merge", "status_write": "merge", "docker": "heavy", "issue_body": "pr_body"}
 SAMPLES = {
+    "merge": ("gh pr merge 12 -R acme/app", GATED),
     "raw_merge": (GATED, "land 12"),
     "issue_body": ("gh issue create --title t --body 'x'", "issue-open --title t --body-file body"),
     "status_write": ("gh api -X POST repos/acme/app/statuses/0123abc -f state=success -f context=merge-gate/passed", "gh api repos/acme/app/commits/0123abc/status"),
     "docker": ("docker run alpine", "docker ps"),
-    "merge": ("gh pr merge 12 -R acme/app", GATED),
     "pr_body": ("gh pr create --title t --body 'x'", "pr-open --title t --body-file body"),
     "shartifacts_link": ("gh api repos/acme/app/issues/5/comments -f body='see https://shartifacts.internal.cartwmic.com/a/1'", "gh issue list"),
     "public_comment": ("gh pr comment 12 --body 'x'", "gh pr view 12"),

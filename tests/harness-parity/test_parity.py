@@ -155,7 +155,7 @@ class Core(unittest.TestCase):
         self.assertIs(hp.TOOLS, pt.TOOLS)
         self.assertIs(hp.NOT_GUARDS, pt.NOT_GUARDS)
         self.assertEqual(pt.HARNESSES, tuple(pt.TOOLS))
-        non_stop = {ac_models.INTENT_RULE.name}
+        non_stop = {ac_models.INTENT_RULE.name, ac_models.CLAIM_CHECK_RULE.name}
         discovered_stop = set(ac_models.STOP_RULES) | {
             val.name for val in ac_models.__dict__.values()
             if isinstance(val, ac_models.RuleSpec) and val.name not in non_stop
