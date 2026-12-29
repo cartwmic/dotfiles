@@ -163,25 +163,28 @@ export function landIo(p: { repo: string; projectPath: string }) {
   const giteaHelper = process.env.GITEA_FORGE_HELPER || path.join(harness, "workflow_clients/gitea_forge.py");
   let env: ReturnType<typeof githubEnv> | undefined;
   let cachedForge: ForgeInfo | undefined;
-  const run = (bin: string, args: string[], input = "", tolerate?: Tolerated) => new Promise<string>((resolve, reject) => {
+  const run = async (bin: string, args: string[], input = "", tolerate?: Tolerated): Promise<string> => {
     const isGit = bin === "git" || path.basename(bin) === "git";
-    const needsGh = !isGit && cachedForge?.forge !== "gitea";
+    const resolvedForge = isGit ? cachedForge : await forge();
+    const needsGh = !isGit && resolvedForge?.forge !== "gitea";
     if (needsGh) env ??= githubEnv(home);
-    const child = execFile(bin, args, { cwd: p.projectPath, env: needsGh ? env : process.env, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
-      // Never copy stderr, private comments or the command's input into the log.
-      if (err && (tolerate === "protection" || tolerate === "workflows")) {
-        const message = stderr.toString();
-        if (/\bHTTP 404\b/.test(message) || (tolerate === "protection" && /\bHTTP 403\b/.test(message) &&
-            /\bUpgrade to GitHub Pro\b/i.test(message + data.toString()))) return resolve("null");
-      }
-      if (err) return reject(Error(path.basename(bin) + " " + args[0] + " failed (" + err.code + ")"));
-      const text = data.toString("utf8");
-      if (!Buffer.from(text).equals(data)) return reject(Error("Non-UTF8 output. Cannot review exact bytes."));
-      resolve(text);
+    return new Promise<string>((resolve, reject) => {
+      const child = execFile(bin, args, { cwd: p.projectPath, env: needsGh ? env : process.env, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
+        // Never copy stderr, private comments or the command's input into the log.
+        if (err && (tolerate === "protection" || tolerate === "workflows")) {
+          const message = stderr.toString();
+          if (/\bHTTP 404\b/.test(message) || (tolerate === "protection" && /\bHTTP 403\b/.test(message) &&
+              /\bUpgrade to GitHub Pro\b/i.test(message + data.toString()))) return resolve("null");
+        }
+        if (err) return reject(Error(path.basename(bin) + " " + args[0] + " failed (" + err.code + ")"));
+        const text = data.toString("utf8");
+        if (!Buffer.from(text).equals(data)) return reject(Error("Non-UTF8 output. Cannot review exact bytes."));
+        resolve(text);
+      });
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(input);
     });
-    child.stdin?.on("error", () => {});
-    child.stdin?.end(input);
-  });
+  };
   const git = (...args: string[]) => run("git", args).then(s => s.trimEnd());
   const forge = async (): Promise<ForgeInfo> => {
     if (cachedForge) return cachedForge;

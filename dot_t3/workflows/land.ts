@@ -24,7 +24,7 @@ type Payload = {
 const noteOf = (repo: string, { pr, head, title, branch, body }: Pin) => ({ pr, head, title, plane: field(body, "Plane"),
   left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "", caused: causedBy({ title, branch, body }, repo) });
 
-function clients(p: Payload) {
+export function clients(p: Payload) {
   const openCard = async (request: Question): Promise<string> => {
     // The answer goes to the thread that started land. Without one the Coordinator gets it.
     const starter = readThreadId(p.notifyThreadId);

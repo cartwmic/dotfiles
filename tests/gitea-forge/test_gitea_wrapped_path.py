@@ -76,10 +76,12 @@ class PureUnitTests(unittest.TestCase):
                 gitea_forge.resolve_repo("git@github-personal:cartwmic/dotfiles.git"),
                 {"forge": "github", "host": "github.com", "slug": "cartwmic/dotfiles", "repo_arg": "cartwmic/dotfiles"},
             )
-            self.assertEqual(
-                gitea_forge.resolve_repo("ssh://git@gitea.internal.cartwmic.com:2222/cartwmic/dotfiles.git")["forge"],
-                "gitea",
-            )
+            ssh_gitea = gitea_forge.resolve_repo("ssh://git@gitea.internal.cartwmic.com:2222/cartwmic/dotfiles.git")
+            self.assertEqual(ssh_gitea["forge"], "gitea")
+            self.assertEqual(ssh_gitea["host"], "gitea.internal.cartwmic.com")
+            self.assertEqual(gitea_forge.gitea_api(ssh_gitea["host"]), "https://gitea.internal.cartwmic.com/api/v1")
+            with self.assertRaises(ValueError):
+                gitea_forge.resolve_repo("git.example.org/cartwmic/dotfiles")
         finally:
             if old_host is not None:
                 os.environ["GITEA_HOST"] = old_host
@@ -493,6 +495,8 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         self.gitea_state.pulls[47]["body"] = "Plane: AGENT-139\n\nPath /Users/someone/secret.txt"
         ptc_refuse = self.run_cmd(["public-text-check", "--repo", f"{self.host}/cartwmic/budget-steward", "--pr", "47"])
         self.assertEqual(ptc_refuse.returncode, 1, "public Gitea PR with home path must be refused")
+        pbc_pub_refuse = self.run_cmd(["pr-body-check", f"{self.host}/cartwmic/budget-steward", "47"])
+        self.assertEqual(pbc_pub_refuse.returncode, 1, "pr-body-check must refuse private details on public Gitea PR")
         self.gitea_state.pulls[47]["body"] = "Plane: AGENT-139\n\nClean body."
 
         self.gitea_state.issue_comments[47] = [
@@ -539,11 +543,20 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         kgate_log = self.tmp / "kgate.jsonl"
         kgate_log.write_text(json.dumps({"repo": "budget-steward", "tree": self.head_tree, "ran": True, "cmd": "npm run typecheck && npm test", "exit": 0, "id": "job-land"}) + "\n")
         (self.home / ".local/bin").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(CI_MAIN_STATUS, self.home / ".local/bin/ci-main-status")
-        (self.home / ".local/bin/ci-main-status").chmod(0o755)
+        for name, src in (("ci-main-status", CI_MAIN_STATUS), ("comment-sync", COMMENT_SYNC), ("public-text-check", PUBLIC_TEXT_CHECK)):
+            shutil.copy2(src, self.home / ".local/bin" / name)
+            (self.home / ".local/bin" / name).chmod(0o755)
+        wf_root = self.tmp / "wfroot"
+        (wf_root / ".t3/workflows").mkdir(parents=True)
+        (wf_root / ".local/share").mkdir(parents=True)
+        shutil.copy2(ROOT / "dot_t3/workflows/land.ts", wf_root / ".t3/workflows/land.ts")
+        (wf_root / ".local/share/agent-harness").symlink_to(ROOT / "dot_local/share/agent-harness")
         node_script = (
-            "import { landReady } from " + json.dumps(str(ROOT / "dot_local/share/agent-harness/workflow_clients/land-ready.ts")) + ";\n"
-            "const io = landReady({ repo: 'cartwmic/budget-steward', projectPath: process.cwd() });\n"
+            "globalThis.T3 = { workflow() {}, step() {} };\n"
+            "globalThis.Effect = { fn: f => f, gen: f => f, promise: f => f() };\n"
+            "globalThis.Schema = { Struct: x => x, Array: x => x, String: 's', Number: 'n', Boolean: 'b', optionalKey: x => x };\n"
+            "const { clients } = await import(" + json.dumps(str(wf_root / ".t3/workflows/land.ts")) + ");\n"
+            "const io = clients({ repo: 'cartwmic/budget-steward', project: 'p', projectPath: process.cwd(), prs: [47], heads: [], override: '', change_id: 'cid' });\n"
             "const f = await io.forge();\n"
             "const cur = await io.current();\n"
             "const pin = await io.pin(47);\n"
@@ -553,9 +566,11 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
             "const combined = await io.compose([pin], prot);\n"
             "await io.api('statuses/' + pin.head, '-f', 'context=land/reviewed', '-f', 'state=success');\n"
             "const ghPin = io.toPin({ number: 1, draft: false, state: 'open', title: 'WIP: ready on github', body: '', base: { ref: 'main' }, head: { ref: 'b', sha: pin.head, repo: { full_name: 'cartwmic/budget-steward' } } }, false);\n"
-            "await io.giteaApi('pulls/47/merge', { method: 'POST', body: { Do: 'squash', head_commit_id: pin.head, force_merge: false } });\n"
-            "const merged = await io.api('pulls/47');\n"
-            "console.log(JSON.stringify({ forge: f.forge, cur, base, combinedTree: combined.tree, pinHead: pin.head, ghTitle: ghPin.title, mergeSha: merged.merge_commit_sha }));\n"
+            "let giteaDraftRejected = false, giteaWipRejected = false;\n"
+            "try { io.toPin({ number: 2, draft: true, state: 'open', title: 'Ready', body: '', base: { ref: 'main' }, head: { ref: 'b', sha: pin.head, repo: { full_name: 'cartwmic/budget-steward' } } }, true); } catch { giteaDraftRejected = true; }\n"
+            "try { io.toPin({ number: 3, draft: false, state: 'open', title: 'WIP: draft', body: '', base: { ref: 'main' }, head: { ref: 'b', sha: pin.head, repo: { full_name: 'cartwmic/budget-steward' } } }, true); } catch { giteaWipRejected = true; }\n"
+            "const mergeSha = await io.merge(pin, combined, [pin], null, true, async () => {});\n"
+            "console.log(JSON.stringify({ forge: f.forge, cur, base, combinedTree: combined.tree, pinHead: pin.head, ghTitle: ghPin.title, giteaDraftRejected, giteaWipRejected, mergeSha }));\n"
         )
         res = self.run_cmd(
             ["node", "--experimental-strip-types", "--input-type=module", "-e", node_script],
@@ -569,6 +584,8 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         self.assertEqual(data["combinedTree"], self.head_tree)
         self.assertEqual(data["pinHead"], self.head_sha)
         self.assertEqual(data["ghTitle"], "WIP: ready on github")
+        self.assertTrue(data["giteaDraftRejected"])
+        self.assertTrue(data["giteaWipRejected"])
         self.assertEqual(len(self.gitea_state.posted_statuses), 1)
         self.assertEqual(self.gitea_state.posted_statuses[0][1], {"context": "land/reviewed", "state": "success"})
         self.assertEqual(len(self.gitea_state.merges), 1)

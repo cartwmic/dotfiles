@@ -84,7 +84,7 @@ def parse_remote_url(raw):
 
 
 def origin_remote(cwd=None):
-    for argv in (["git", "config", "--get", "remote.origin.url"], ["git", "remote", "get-url", "origin"]):
+    for argv in (["git", "remote", "get-url", "origin"], ["git", "config", "--get", "remote.origin.url"]):
         try:
             done = subprocess.run(
                 argv,
@@ -102,6 +102,10 @@ def origin_remote(cwd=None):
     return None
 
 
+def _is_explicit_web_host_arg(raw):
+    return bool(re.match(r"^(?:https?://|[^/@:\s]+(?:\.[^/@:\s]+|:\d+)/[^/\s]+/[^/\s]+$)", raw, re.I))
+
+
 def resolve_repo(spec=None, cwd=None):
     raw = (spec or "").strip()
     if raw:
@@ -109,7 +113,12 @@ def resolve_repo(spec=None, cwd=None):
         if with_host:
             host, slug = with_host
             if _matches_gitea_host(host):
-                return {"forge": "gitea", "host": host, "slug": slug, "repo_arg": f"{host}/{slug}"}
+                api_host = gitea_host()
+                return {"forge": "gitea", "host": api_host, "slug": slug, "repo_arg": f"{api_host}/{slug}"}
+            if host.split(":")[0] == "github.com":
+                return {"forge": "github", "host": "github.com", "slug": slug, "repo_arg": slug}
+            if _is_explicit_web_host_arg(raw):
+                raise ValueError(f"unsupported forge host '{host}' in '{raw}'")
             return {"forge": "github", "host": "github.com", "slug": slug, "repo_arg": slug}
         if not re.fullmatch(r"[^/\s]+/[^/\s]+", raw):
             raise ValueError(f"cannot read OWNER/REPO from '{raw}'")
@@ -118,11 +127,12 @@ def resolve_repo(spec=None, cwd=None):
         if origin and origin[1].lower() == slug.lower():
             host = origin[0]
             if _matches_gitea_host(host):
-                return {"forge": "gitea", "host": host, "slug": slug, "repo_arg": f"{host}/{slug}"}
+                api_host = gitea_host()
+                return {"forge": "gitea", "host": api_host, "slug": slug, "repo_arg": f"{api_host}/{slug}"}
             return {"forge": "github", "host": "github.com", "slug": slug, "repo_arg": slug}
         if slug.lower() in KNOWN_GITEA_REPOS:
-            host = gitea_host()
-            return {"forge": "gitea", "host": host, "slug": slug, "repo_arg": f"{host}/{slug}"}
+            api_host = gitea_host()
+            return {"forge": "gitea", "host": api_host, "slug": slug, "repo_arg": f"{api_host}/{slug}"}
         return {"forge": "github", "host": "github.com", "slug": slug, "repo_arg": slug}
 
     origin = origin_remote(cwd)
@@ -130,7 +140,8 @@ def resolve_repo(spec=None, cwd=None):
         raise ValueError("no --repo and this directory has no git remote named origin")
     host, slug = origin
     if _matches_gitea_host(host):
-        return {"forge": "gitea", "host": host, "slug": slug, "repo_arg": f"{host}/{slug}"}
+        api_host = gitea_host()
+        return {"forge": "gitea", "host": api_host, "slug": slug, "repo_arg": f"{api_host}/{slug}"}
     return {"forge": "github", "host": "github.com", "slug": slug, "repo_arg": slug}
 
 

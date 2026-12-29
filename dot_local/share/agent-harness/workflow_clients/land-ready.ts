@@ -189,10 +189,15 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         }
         pending.push(...missing);
         if (f.forge === "gitea") {
-          if (!pending.length) {
-            await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
-              .catch(() => { throw failed("Gitea merge gate failed for #" + target.pr + " on " + target.head); });
-            return;
+          if (integration && !results.length && !expected.size && Date.now() < deadline) {
+            pending.push("integration CI");
+          } else if (!pending.length) {
+            let gateOut = "";
+            const ok = await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
+              .then(() => true, err => { gateOut = String(err?.message || err); return false; });
+            if (ok) return;
+            if (Date.now() < deadline) pending.push("Gitea merge gate");
+            else throw Object.assign(Error("Gitea merge gate failed for #" + target.pr + " on " + target.head + (gateOut ? ": " + gateOut : "")), { red: results.some(r => r.state === "failure" || r.state === "error") });
           }
         } else {
           if (integration && !results.length && !expected.size) pending.push("integration CI");
