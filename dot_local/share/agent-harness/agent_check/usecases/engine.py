@@ -15,7 +15,7 @@ from agent_check.domain.models import (
     INTENT_SPOTTER_CRITERIA_FALSE,
     INTENT_SPOTTER_CRITERIA_TRUE,
     INTENT_SPOTTER_QUESTION,
-    LEGACY_MODE_KEYS,
+    CLAIM_CHECK_RULE,
     ManyVerdict,
     OverLimitError,
     QuestionSpec,
@@ -78,7 +78,7 @@ class StatePort(Protocol):
     def set_mode(self, rule: str, mode: CheckMode) -> None:
         ...
 
-    def clear_mode(self, rule: str) -> None:
+    def clear_mode(self, rule: str) -> bool:
         """Forget any saved mode for `rule` (and the one saved under its old name), so its code default applies again."""
         ...
 
@@ -936,30 +936,34 @@ def run_mode_reset(
     now_utc: Callable[[], str],
     new_id: Callable[[], str],
     session: Optional[str],
+    now_ms: Callable[[], int] = lambda: 0,
 ) -> List[str]:
     """`mode RULE|all default`: drop the saved mode so each rule's built-in default applies. One `mode-reset` row per rule, with the default as its mode."""
     names = list(ALL_RULES.keys()) if target == "all" else [target]
     for name in names:
         if name not in ALL_RULES:
             raise ValueError(f"unknown rule: {name!r}")
-    utc = now_utc()
-    for name in names:
-        state.clear_mode(name)
+    specs = [ALL_RULES[name] for name in names]
+    if target == "all":
+        specs.append(CLAIM_CHECK_RULE)
+    utc, action_id, started = now_utc(), new_id(), now_ms()
+    for spec in specs:
+        changed = state.clear_mode(spec.name)
+        if spec.name not in names:
+            if not changed:
+                continue
+            names.append(spec.name)
         log.record_action(
-            action_id=new_id(),
+            action_id=action_id,
             utc=utc,
             action="mode",
-            rule=name,
-            playbook_id=ALL_RULES[name].playbook_id if name in ALL_RULES else "",
+            rule=spec.name,
+            playbook_id=spec.playbook_id,
             model="",
-            mode=ALL_RULES[name].default_mode.value,
+            mode=spec.default_mode.value,
             outcome="mode-reset",
             confidence=None,
-            duration_ms=0,
+            duration_ms=now_ms() - started,
             session=session,
         )
-    if target == "all":
-        for legacy_rule in LEGACY_MODE_KEYS:
-            if legacy_rule not in ALL_RULES:
-                state.clear_mode(legacy_rule)
     return names

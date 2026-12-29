@@ -764,6 +764,18 @@ class Rendered(unittest.TestCase):
         self.assertEqual((len(start[True]), len(start[False])), (1, 1))
         self.assertNotIn("agent-host-sync", start[False][0])
         script = start[True][0].removeprefix("ExecStart=/bin/sh -c '").removesuffix("'")
+        with tempfile.TemporaryDirectory() as tmp:
+            audit = Path(tmp) / ".local/share/chezmoi/scripts/main-audit.py"
+            audit.parent.mkdir(parents=True)
+            audit.write_text("import sys, pathlib\nif sys.argv[1] == 'repo-settings':\n"
+                             "    if not pathlib.Path.home().joinpath('compared').exists(): sys.exit(124)\n"
+                             "    pathlib.Path.home().joinpath('settings').touch()\n")
+            compare = Path(tmp) / ".local/bin/agent-host-sync"
+            compare.parent.mkdir(parents=True)
+            compare.write_text('#!/bin/sh\n[ "$*" = "compare --tell" ] || exit 9\ntouch "$HOME/compared"\n')
+            compare.chmod(0o755)
+            self.assertEqual(subprocess.run(["/bin/sh", "-c", script], env={**os.environ, "HOME": tmp}).returncode, 0)
+            self.assertTrue((Path(tmp) / "settings").exists())
         for drift, differs, expected in ((0, 0, 0), (1, 0, 1), (0, 2, 2), (1, 2, 2)):
             with self.subTest((drift, differs)), tempfile.TemporaryDirectory() as tmp:
                 for path, code in ((".local/share/chezmoi/scripts/main-audit.py", "import sys\nsys.exit(%d)\n" % drift), (".local/bin/agent-host-sync", "#!/bin/sh\ntouch \"$HOME/compared\"\nexit %d\n" % differs)):

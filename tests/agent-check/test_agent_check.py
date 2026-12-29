@@ -889,6 +889,20 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         row = self._action_logs()[-1]
         self.assertEqual((row["action"], row["rule"], row["outcome"], row["mode"]), ("mode", "intent-preservation", "mode-reset", "once"))
 
+    def test_reset_reports_saved_claim_grading(self):
+        for key in ("claim-check", "vouch"):
+            with self.subTest(key):
+                path = self.root / "state/modes.json"
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_text(json.dumps({key: "off"}))
+                result = self._run("mode", "all", "default")
+                self.assertIn("claim-check", result.stdout)
+                rows = self._action_logs()
+                row = rows[-1]
+                self.assertEqual(row["action_id"], rows[-2]["action_id"])
+                self.assertEqual((row["rule"], row["outcome"], row["mode"]), ("claim-check", "mode-reset", "always"))
+                self.assertNotIn(key, json.loads(path.read_text()))
+
     def test_mode_all_default_restores_every_rules_default_and_a_missing_file_is_a_no_op(self):
         self.assertEqual(self._run("mode", "all", "count").returncode, 0)
         self.assertEqual(set(self._modes().values()), {"count"})

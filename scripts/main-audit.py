@@ -1929,24 +1929,28 @@ def _rs_write_log(log_root, record):
         print("repo-settings: could not write %s: %s" % (path, error), file=sys.stderr)
 
 
+def _rs_log_root(requested):
+    return os.path.abspath(os.path.expanduser(
+        requested or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "main-audit")
+    ))
+
+
+def _rs_record(repo_name=None):
+    return {
+        "action": "repo-settings",
+        "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "repo": repo_name, "differences": 0, "unreadable": 0, "detail": [], "error": None,
+    }
+
 def repo_settings(a):
     import tomllib
     expected_path = os.path.abspath(os.path.expanduser(a.expected or os.path.join("~", ".local", "share", "repo-settings-check", "expected.toml")))
-    log_root = os.path.abspath(os.path.expanduser(
-        a.log_root or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "main-audit")
-    ))
-
-    def new_record(repo_name=None):
-        return {
-            "action": "repo-settings",
-            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "repo": repo_name, "differences": 0, "unreadable": 0, "detail": [], "error": None,
-        }
+    log_root = _rs_log_root(a.log_root)
 
     started = time.time()
     if a.repo is not None and not re.fullmatch(r"[\w.-]+/[\w.-]+", a.repo):
         err = "the repository is OWNER/REPO, not %r" % a.repo
-        rec = new_record(a.repo)
+        rec = _rs_record(a.repo)
         rec.update(error=err, exit=2, duration_ms=round((time.time() - started) * 1000))
         _rs_write_log(log_root, rec)
         print("repo-settings: %s\nusage: main-audit.py repo-settings [--expected FILE] [--log-root DIR] [OWNER/REPO]" % err, file=sys.stderr)
@@ -1956,7 +1960,7 @@ def repo_settings(a):
             expected = tomllib.load(handle)
     except (OSError, ValueError) as error:
         err = "cannot read the expected file %s: %s" % (expected_path, error)
-        rec = new_record(a.repo)
+        rec = _rs_record(a.repo)
         rec.update(error=err, exit=2, duration_ms=round((time.time() - started) * 1000))
         _rs_write_log(log_root, rec)
         print("repo-settings: %s\nusage: main-audit.py repo-settings [--expected FILE] [--log-root DIR] [OWNER/REPO]" % err, file=sys.stderr)
@@ -1965,7 +1969,7 @@ def repo_settings(a):
     if a.repo is not None:
         if a.repo not in expected:
             err = "%s has no table in %s" % (a.repo, expected_path)
-            rec = new_record(a.repo)
+            rec = _rs_record(a.repo)
             rec.update(error=err, exit=2, duration_ms=round((time.time() - started) * 1000))
             _rs_write_log(log_root, rec)
             print("repo-settings: %s\nusage: main-audit.py repo-settings [--expected FILE] [--log-root DIR] [OWNER/REPO]" % err, file=sys.stderr)
@@ -1975,7 +1979,7 @@ def repo_settings(a):
         targets = list(expected.keys())
         if not targets:
             err = "%s has no repository tables" % expected_path
-            rec = new_record(None)
+            rec = _rs_record(None)
             rec.update(error=err, exit=2, duration_ms=round((time.time() - started) * 1000))
             _rs_write_log(log_root, rec)
             print("repo-settings: %s" % err, file=sys.stderr)
@@ -1984,7 +1988,7 @@ def repo_settings(a):
     overall = 0
     for target in targets:
         t0 = time.time()
-        rec = new_record(target)
+        rec = _rs_record(target)
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", target):
             err = "the repository is OWNER/REPO, not %r" % target
             rec.update(error=err, exit=2, duration_ms=round((time.time() - t0) * 1000))
@@ -2015,7 +2019,27 @@ def repo_settings(a):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="main-audit.py", description=__doc__.splitlines()[0])
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            if argv[:1] == ["repo-settings"]:
+                # Only retain the option name. Values and extra positional arguments can be private.
+                option = next((word.split("=")[0] for word in message.split() if word.startswith("--")), "")
+                reason = message.split(":", 1)[0] + (" " + option if option else "")
+                record = _rs_record()
+                record.update(error=reason, exit=2, duration_ms=round((time.monotonic() - started) * 1000))
+                _rs_write_log(_rs_log_root(root.log_root), record)
+            super().error(message)
+
+    argv = sys.argv[1:] if argv is None else argv
+    started = time.monotonic()
+    if argv[:1] == ["repo-settings"]:
+        roots = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+        roots.add_argument("--log-root")
+        try:
+            root, _ = roots.parse_known_args(argv[1:])
+        except argparse.ArgumentError:
+            root = argparse.Namespace(log_root=None)
+    p = Parser(prog="main-audit.py", description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("collect", help="take a raw read-only snapshot")
     c.add_argument("--repo", required=True)
@@ -2033,13 +2057,17 @@ def main(argv=None):
     lh.add_argument("--config")
     lh.add_argument("--no-fetch", action="store_true")
     lh.add_argument("--log-root")
-    rs = sub.add_parser("repo-settings", help="compare live GitHub repository settings against expected.toml (read only)")
+    rs = sub.add_parser("repo-settings", help="compare live GitHub repository settings against expected.toml (read only)",
+                        description="Accepted settings: " + ", ".join(RS_ORDER),
+                        epilog="Exit 0 when all settings agree, 1 for differences or unreadable values, 2 for bad arguments or expected files. Without OWNER/REPO check every table.")
     rs.add_argument("repo", nargs="?", metavar="OWNER/REPO")
     rs.add_argument("--expected", help="the expected-values TOML file (default ~/.local/share/repo-settings-check/expected.toml)")
     rs.add_argument("--log-root")
     try:
         a = p.parse_args(argv)
     except SystemExit as e:
+        if argv[:1] == ["repo-settings"]:
+            return e.code
         return EXIT_OK if e.code == 0 else EXIT_USAGE
     try:
         if a.cmd == "collect":

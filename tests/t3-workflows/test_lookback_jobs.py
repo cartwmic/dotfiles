@@ -246,7 +246,7 @@ const NEEDS = 'It needs you to find out why, and to get the missing part checked
 const answer = (answers) => { script.computer = (name, opts) => (answers[name] ?? computerRead)(opts); };
 const THREE = ['agent-host', 'budget-steward', 'homelab-steward'];
 const ALL_READ = 'Read: omarchy (this computer), agent-host, budget-steward, homelab-steward. Not read: none.';
-const mistakes = Array.from({ length: 8 }, (_, i) => ({ what: `pattern ${i + 1}`, count: 9 - i, where: 'guard.jsonl', fix: 'do\nthis' }));
+const mistakes = Array.from({ length: 8 }, (_, i) => ({ what: `pattern ${i + 1}`, count: 9 - i, recent: i === 6, where: 'guard.jsonl', fix: 'do\nthis' }));
 
 // the page of repeated failures + daily/Monday retro synthesis: the helpers read 7-day counts AND repeated mistakes; Monday or news/remote-mistakes wakes the model with the page URL, while a quiet non-Monday stays precheck-quiet
 fs.writeFileSync(cfg, shipped);
@@ -267,6 +267,9 @@ const report = async (keep) => {
 answer({ 'read-agent-host': (o) => computerRead(o, { refused: { merge: 2 }, missing: ['landings'] }, mistakes) });
 let r = await report();
 same([r.outcome, r.messages, r.computers, Boolean(r.model)], ['healthy', 0, ALL_READ, true], 'Monday wakes the model with the page and remote readings');
+if (!r.model.opts.brief.includes("pattern 7 (recent")) fail("the daily reader lost the recent label");
+for (const c of r.calls.filter(c => c.opts.environment)) if (!c.opts.brief.includes("prioritizing mistakes that repeated in the last 24 hours") || !c.opts.brief.includes("Set recent to true")) fail("helper was not asked for recent repeats");
+if (!r.model.opts.brief.includes('pattern 7') || r.model.opts.brief.includes('pattern 6')) fail('six older repeats hid a new repeat');
 same(r.calls.filter((c) => c.opts.environment).map((c) => c.name), THREE.map((n) => `read-${n}`), 'three linked computer helpers');
 for (const { opts } of r.calls.filter((c) => c.opts.environment)) if (!opts.brief.includes('count_days.py 7`') || !opts.brief.includes('mistakes that repeat') || opts.brief.includes('Leave `mistakes` empty')) fail(`counts of 7 days AND repeated mistakes: ${opts.brief.slice(0, 1500)}`);
 if (!r.model.opts.brief.includes(`Page of repeated failures: ${URL_LINE}`) || !r.model.opts.brief.includes('weekly retro') || !r.model.opts.brief.includes('pattern 1')) fail(`Monday brief must include page URL, weekly retro and remote mistakes: ${r.model.opts.brief}`);
