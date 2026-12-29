@@ -169,6 +169,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             "AGENT_OPS_LOG": str(self.root / "state/agent-check.jsonl"),
             "AGENT_HARNESS_GUARD_LOG": str(self.root / "state/guard.jsonl"),
             "AGENT_CHECK_ROUTING_FILE": str(routing_file),
+            "AGENT_CHECK_STOP_OFF_THREADS": str(self.root / "agent-check-stop-off-threads"),
             "AGENT_CHECK_ALLOW_TEST_LOOPBACK": "1",
             "OPENROUTER_API_BASE": f"http://127.0.0.1:{self.port}/api/v1/systemone",
             "OPENROUTER_API_KEY": "sk-or-v1-test-secret-value-12345",
@@ -1178,6 +1179,113 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         again = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "g1")
         self.assertEqual(again.returncode, 0)
         self.assertEqual(self._action_logs()[-1]["outcome"], "let-through")
+
+    def test_stop_off_threads_skips_listed_session_and_keeps_others_and_unreadable_on(self):
+        msg = self.root / "flag-thread.txt"
+        msg.write_text("T3 Code doesn't have workflows.")
+        off_file = self.root / "agent-check-stop-off-threads"
+
+        def assert_refused_by_classifier(res, reqs_before):
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertGreater(len(_StubHandler.requests_seen), reqs_before)
+            self.assertEqual(self._action_logs()[-1]["outcome"], "refused")
+
+        # Missing file: checks stay on and refuse via classifier.
+        before = len(_StubHandler.requests_seen)
+        r_missing = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "so1")
+        assert_refused_by_classifier(r_missing, before)
+
+        # Unreadable file (directory path and invalid UTF-8): checks stay on.
+        bad_dir = self.root / "not-a-file"
+        bad_dir.mkdir()
+        before = len(_StubHandler.requests_seen)
+        r_dir = self._run(
+            "stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "so2",
+            env={**self.env, "AGENT_CHECK_STOP_OFF_THREADS": str(bad_dir)},
+        )
+        assert_refused_by_classifier(r_dir, before)
+
+        bad_utf8 = self.root / "bad-utf8"
+        bad_utf8.write_bytes(b"\xff\xfe\x00")
+        before = len(_StubHandler.requests_seen)
+        r_utf8 = self._run(
+            "stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "so3",
+            env={**self.env, "AGENT_CHECK_STOP_OFF_THREADS": str(bad_utf8)},
+        )
+        assert_refused_by_classifier(r_utf8, before)
+
+        # Listed session skips stop with outcome skipped-off and zero classifier calls; comments and blanks ignored.
+        off_file.write_text("# comment line\n\n  thread-test-1  \n# another comment\n", encoding="utf-8")
+        before_requests = len(_StubHandler.requests_seen)
+        r_listed = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "so4")
+        self.assertEqual(r_listed.returncode, 0, r_listed.stderr)
+        self.assertEqual(len(_StubHandler.requests_seen), before_requests)
+        last_row = self._action_logs()[-1]
+        self.assertEqual(last_row["action"], "stop")
+        self.assertEqual(last_row["mode"], "off")
+        self.assertEqual(last_row["outcome"], "skipped-off")
+        self.assertEqual(last_row["session"], "thread-test-1")
+        self.assertEqual((last_row["attempts"], last_row["retries"]), (0, 0))
+
+        # Listed session skips stop even when routing file is invalid/disabled (no exit 2 send-back).
+        bad_routing = self.root / "broken-routing.json"
+        bad_routing.write_text("{invalid-json", encoding="utf-8")
+        before_bad_routing = len(_StubHandler.requests_seen)
+        r_bad_routing = self._run(
+            "stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "so-bad-route",
+            env={**self.env, "AGENT_CHECK_ROUTING_FILE": str(bad_routing)},
+        )
+        self.assertEqual(r_bad_routing.returncode, 0, r_bad_routing.stderr)
+        self.assertEqual(len(_StubHandler.requests_seen), before_bad_routing)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "skipped-off")
+
+        # Default path under HOME/.config/agent-harness/agent-check-stop-off-threads works without override env var.
+        default_off = self.root / ".config/agent-harness/agent-check-stop-off-threads"
+        default_off.parent.mkdir(parents=True, exist_ok=True)
+        default_off.write_text("thread-home-1\n", encoding="utf-8")
+        env_default = {k: v for k, v in self.env.items() if k != "AGENT_CHECK_STOP_OFF_THREADS"}
+        env_default.update({"HOME": str(self.root), "T3CODE_THREAD_ID": "thread-home-1"})
+        before_default = len(_StubHandler.requests_seen)
+        r_default = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "so-home", env=env_default)
+        self.assertEqual(r_default.returncode, 0, r_default.stderr)
+        self.assertEqual(len(_StubHandler.requests_seen), before_default)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "skipped-off")
+
+        # Pre-tool guard still refuses a disallowed command for the same listed chat.
+        guard_script = REPO / "dot_local/share/agent-harness/hooks/executable_antigravity_guard.py"
+        guard_payload = json.dumps({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "pkill -f foo"}},
+            "conversationId": "thread-home-1",
+        })
+        g_res = subprocess.run(
+            [sys.executable, "-IB", str(guard_script)],
+            input=guard_payload,
+            capture_output=True,
+            text=True,
+            env=env_default,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(g_res.returncode, 0, g_res.stderr)
+        self.assertEqual(json.loads(g_res.stdout).get("decision"), "deny", g_res.stdout)
+
+        # Unlisted session still runs stop and refuses.
+        before = len(_StubHandler.requests_seen)
+        r_other = self._run(
+            "stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "so5",
+            env={**self.env, "T3CODE_THREAD_ID": "thread-other-2"},
+        )
+        assert_refused_by_classifier(r_other, before)
+
+        # Listed session supplied on stdin (with all session env vars cleared) also skips all stop rules.
+        env_no_sess = {k: v for k, v in self.env.items() if k not in ("T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")}
+        stdin_payload = json.dumps({"session_id": "thread-test-1", "last_assistant_message": "T3 Code doesn't have workflows."})
+        before_stdin = len(_StubHandler.requests_seen)
+        r_stdin = self._run("stop", env=env_no_sess, stdin_text=stdin_payload)
+        self.assertEqual(r_stdin.returncode, 0, r_stdin.stderr)
+        self.assertEqual(len(_StubHandler.requests_seen), before_stdin)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "skipped-off")
 
     def test_engine_run_mode_reset_clears_the_saved_mode_and_logs_one_row_per_rule(self):
         """The `engine` use case itself (the CLI test above goes through it too): it drops the saved and the legacy key and records the default."""
