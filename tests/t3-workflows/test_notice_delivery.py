@@ -96,6 +96,24 @@ class Delivery(unittest.TestCase):
         saved = json.loads((self.state/'waiting-main.json').read_text())
         self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
 
+    def test_prepare_main_correction_saves_without_sending(self):
+        self.send('catch-up')
+        missing = self.send('main', 'prepare-correction', text='new')
+        self.assertEqual(missing.stdout.strip(), 'new\nCorrection (original not given).')
+        self.assertFalse((self.state/'waiting-main.json').exists())
+        self.send('main', 'routine', text='old')
+        prepared = self.send('main', 'prepare-correction', text='new\nOriginal: old')
+        self.assertEqual(prepared.stdout.strip(), 'new\nCorrection. Original: old')
+        self.assertEqual(self.deliveries(), [])
+        self.send('main', 'now', text=prepared.stdout, extra_env={'T3_ACP_MCP_NODE': ''})
+        self.assertEqual(self.deliveries(), ['main-chat', 'new', 'Correction. Original: old'])
+        saved = json.loads((self.state/'waiting-main.json').read_text())
+        self.assertEqual([item['text'] for item in saved], ['old', prepared.stdout.strip()])
+        self.send('direct')
+        self.calls.write_text('')
+        self.send('main', 'prepare-correction', text='direct')
+        self.assertEqual(self.deliveries(), [])
+
     def test_correction_after_rollback_travels_with_waiting_news(self):
         self.send('catch-up')
         self.send('main','routine',text='old')
@@ -276,6 +294,8 @@ print(os.environ['REPLY'])
         env = {'T3_ACP_MCP_NODE': str(node), 'REPLY': '{"structuredContent":{"delivery":"steered"}}'}
         self.send('coordinator', 'routine', text='Stop completed yesterday', extra_env=env)
         self.assertFalse(attempts.exists())
+        saved = json.loads((self.state/'waiting-coordinator.json').read_text())
+        self.assertEqual([item['text'] for item in saved], ['Stop completed yesterday'])
         self.send('coordinator', 'now', text='Stop now', extra_env=env)
         self.send('coordinator', 'correction', text='Corrected', extra_env=env)
         env['REPLY'] = '{"structuredContent":{"delivery":"queued"}}'
@@ -292,6 +312,11 @@ print(os.environ['REPLY'])
         self.assertEqual(self.deliveries(), ['coord', 'Rejected'])
         self.assertIn('queued, not read yet', self.send('coordinator', 'now', text='No bridge').stderr)
         self.assertEqual(self.deliveries(), ['coord', 'Rejected', 'coord', 'No bridge'])
+
+        events = [json.loads(line) for line in (self.state/'workflows.jsonl').read_text().splitlines()]
+        self.assertEqual([(e['delivery_mode'], e['outcome']) for e in events if 'delivery_mode' in e], [
+            ('steered', 'sent'), ('steered', 'sent'), ('queued', 'queued'),
+            ('unknown', 'unconfirmed'), ('cli-queue', 'queued'), ('cli-queue', 'queued')])
 
     def _route_in_subproc(self, args, extra_env=None):
         env = dict(os.environ, HOME=str(self.home), T3CODE_THREAD_ID='mcp:lead-1',
