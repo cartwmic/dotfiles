@@ -729,22 +729,25 @@ esac
 
     def lines(self):
         log = self.job.LOGS / "t3-nightly.jsonl"
-        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        rows = []
+        for line in log.read_text().splitlines() if log.exists() else []:
+            with contextlib.suppress(json.JSONDecodeError):
+                rows.append(json.loads(line))
+        return rows
 
     def files(self):
         return [line for line in self.lines() if line["machine"] == "files"]
 
-    def update_of_our_files(self, *held, code=0, says="dotfiles-update: applied 1 file(s)", first=":"):
+    def update_of_our_files(self, *held, code=0, says="dotfiles-update: applied 1 file(s)", more=None):
         """A stand-in for dotfiles-update, with the log line that the real one writes."""
-        row = {"source_was": "aaa", "source_now": "bbb", "applied": ["~/one"], "scripts": [{"name": "10_x.sh", "exit": 0}], "held": [{"path": path, "reason": "edited here"} for path in held], "exit": code}
+        row = {"source_was": "aaa", "source_now": "bbb", "applied": ["~/one"], "scripts": [] if held else [{"name": "10_x.sh", "exit": 0}], "held": [{"path": path, "reason": "edited here"} for path in held], "exit": code, **(more or {})}
         self.put(self.home / "bin/dotfiles-update", """#!/bin/sh
-%s
 echo "$#" >> "$HOME/updates"
 mkdir -p "$HOME/.local/state/dotfiles-update"
 echo '%s' >> "$HOME/.local/state/dotfiles-update/log.jsonl"
 echo '%s'
 exit %d
-""" % (first, json.dumps(row), says, code))
+""" % (json.dumps(row), says, code))
 
     def program(self, name, command, can=True):
         """What T3 has saved about a program, and how it would update it."""
@@ -970,6 +973,7 @@ exit %d
         self.night()
         self.assertEqual([line["machine"] for line in self.lines()], ["work-computer", "files"])
         line, = self.files()
+        self.assertEqual((line["run"], line["minutes"]), (self.lines()[0]["run"], 0))
         self.assertEqual({key: line[key] for key in ("result", "before", "after", "applied", "scripts", "held")},
                          {"result": "done", "before": "aaa", "after": "bbb", "applied": 1, "scripts": ["10_x.sh"], "held": []})
         self.assertEqual((self.left("updates"), self.left("told"), self.left("notices")), ("0\n", "", ""))
@@ -984,11 +988,111 @@ exit %d
             self.assertEqual((self.files()[-1]["held"], self.left("told").count("were changed on this computer")), (sorted(held), told))
         self.assertIn("left them as they are: ~/a, ~/b.", self.left("told"))
 
-    def test_an_update_of_our_files_that_fails_is_told_with_its_last_words(self):
+    def test_an_update_of_our_files_that_fails_is_told_each_night_with_its_last_words(self):
         self.update_of_our_files(code=1, says="dotfiles-update: the pull failed")
-        self.assertEqual(self.night()["result"], "done")
-        line = self.files()[-1]
-        self.assertEqual((line["result"], line["why"], self.left("told").count("The nightly update of our set-up failed: dotfiles-update: the pull failed.")), ("failed", "dotfiles-update: the pull failed", 1))
+        for nights in (1, 2):
+            self.assertEqual(self.night()["result"], "done")
+            line = self.files()[-1]
+            self.assertEqual((line["result"], line["why"], self.left("told").count("The nightly update of our set-up failed: dotfiles-update: the pull failed.")), ("failed", "dotfiles-update: the pull failed", nights))
+
+    def test_a_failed_refresh_still_names_held_files_and_a_failed_script_is_named(self):
+        self.update_of_our_files("~/a", code=1, more={"error": "external refresh failed"})
+        self.night()
+        self.assertEqual((self.files()[-1]["result"], self.files()[-1]["held"]), ("failed", ["~/a"]))
+        self.assertIn("left them as they are: ~/a.", self.left("told"))
+        self.assertIn("set-up failed: external refresh failed.", self.left("told"))
+        self.update_of_our_files(code=1, more={"error": "script run stopped", "scripts": [{"name": "10_x.sh", "exit": 0}, {"name": "47_y.sh", "exit": 1}]})
+        self.night()
+        self.assertIn("set-up failed: script run stopped: 47_y.sh.", self.left("told"))
+
+    def test_a_log_line_that_was_cut_off_stops_no_update(self):
+        self.update_of_our_files("~/a", code=3)
+        self.night()
+        for log in (self.job.LOGS / "t3-nightly.jsonl", self.home / ".local/state/dotfiles-update/log.jsonl"):
+            with open(log, "a") as handle:
+                handle.write('{"run": "cut o\n')
+        self.night()
+        self.assertEqual((self.left("updates"), self.left("told").count("~/a"), self.files()[-1]["result"]), ("0\n0\n", 1, "held"))
+
+    def test_a_missing_login_shell_is_reported(self):
+        (self.home / "bin/zsh").unlink()
+        (self.home / "bin/cat").symlink_to(shutil.which("cat"))
+        os.environ["PATH"] = os.pathsep.join(map(str, (self.base / "bin", self.home / "bin")))
+        self.night(hour=4)
+        self.assertEqual((self.files()[-1]["result"], self.left("updates")), ("failed", ""))
+        self.assertIn("The nightly update of our set-up failed: FileNotFoundError", self.left("told"))
+
+    def test_no_other_word_starts_the_work_computers_night(self):
+        self.put(self.home / OFF, "")
+        def never():
+            raise AssertionError("this is the work computer's night")
+        self.job.Mac = never
+        for words in (["--help"], ["files"], []):
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                self.job.main(words)
+            self.assertIn("t3-nightly: off", said.getvalue())
+
+    def real_update(self):
+        """The real dotfiles-update and chezmoi, with a small set-up of our own in a repository."""
+        upstream, source = self.home / "upstream", self.home / "source"
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+        def commit(**files):
+            for name, text in files.items():
+                (upstream / name).write_text(text)
+            subprocess.run([*git, "-C", str(upstream), "add", "-A"], check=True)
+            subprocess.run([*git, "-C", str(upstream), "commit", "-qm", "x"], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(upstream)], check=True)
+        commit(dot_a="one\n", dot_b="one\n")
+        subprocess.run(["git", "clone", "-q", str(upstream), str(source)], check=True)
+        (self.home / "bin/zsh").unlink()
+        os.environ["ZDOTDIR"] = str(self.home)
+        self.put(self.home / ".zprofile", 'export PATH="$HOME/bin:$PATH"\n')
+        (self.home / "bin/dotfiles-update").unlink()
+        shutil.copy(ROOT / "dot_local/bin/executable_dotfiles-update", self.home / "bin/dotfiles-update")
+        (self.home / "bin/dotfiles-update").chmod(0o755)
+        self.put(self.home / "chezmoi.yaml", "")
+        flags = "--config %s --config-format yaml --source %s --destination %s" % (self.home / "chezmoi.yaml", source, self.home)
+        os.environ["DOTFILES_UPDATE_CHEZMOI_ARGS"] = flags
+        subprocess.run(["chezmoi", "--no-tty", *flags.split(), "apply"], check=True, stdin=subprocess.DEVNULL)
+        return commit
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi applies the files")
+    def test_what_landed_in_the_evening_is_there_in_the_morning_and_a_hand_changed_file_stays(self):
+        commit = self.real_update()
+        (self.home / ".b").write_text("by hand\n")
+        commit(dot_a="two\n", dot_b="two\n", **{"run_onchange_after_10_x.sh": '#!/bin/sh\necho ran >> "$HOME/ran"\n'})
+        for night in (1, 2):
+            self.night()
+            self.assertEqual((self.left(".a"), self.left(".b"), self.left("ran"), self.files()[-1]["held"], self.left("told").count("~/.b")), ("two\n", "by hand\n", "", ["~/.b"], 1))
+        (self.home / ".b").write_text("one\n")
+        self.night()
+        self.assertEqual((self.left(".b"), self.left("ran"), self.files()[-1]["result"], self.files()[-1]["scripts"]), ("two\n", "ran\n", "done", ["10_x.sh"]))
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi applies the files")
+    def test_an_update_that_replaces_this_job_finishes_and_leaves_it_loaded(self):
+        """The real update and the real loader. launchctl is a stand-in that does what launchd does: it ends the job with its whole process group."""
+        commit = self.real_update()
+        (self.home / "t3.is.up").touch()
+        self.put(self.home / ".local/share/launchd-reload/launchd_reload.sh", (ROOT / "dot_local/share/launchd-reload/launchd_reload.sh").read_text())
+        self.put(self.home / "bin/launchctl", """#!/bin/sh
+echo "$1" >> "$HOME/calls"
+case "$1" in
+  bootout) rm "$HOME/loaded"; kill -9 "-$(cat "$HOME/job")" ;;
+  print) [ -e "$HOME/loaded" ] ;;
+  bootstrap) touch "$HOME/loaded" ;;
+esac
+""")
+        (self.home / "loaded").touch()
+        loader = WorkComputerFiles.chezmoi(self, "execute-template", text=(ROOT / "run_onchange_after_98_t3_nightly_launchd.sh.tmpl").read_text())
+        self.put(self.home / "chezmoi.yaml", "")
+        commit(dot_a="two\n", **{"run_onchange_after_98_t3_nightly_launchd.sh": loader})
+        utc = time.gmtime()
+        four_am = "UTC%d:%02d" % ((utc.tm_hour - 4) % 24, utc.tm_min)
+        start = ['sh', '-c', 'echo $$ > "$HOME/job"; exec "$@"', 'launch', sys.executable, "-I", self.job.__file__, "mac"]
+        job = subprocess.Popen(start, env=dict(os.environ, TZ=four_am), stdout=subprocess.PIPE, start_new_session=True)
+        job.communicate(timeout=60)
+        self.assertEqual((job.returncode, self.left("calls").split(), (self.home / "loaded").exists()), (-signal.SIGKILL, ["bootout", "print", "bootstrap"], True))
+        self.assertEqual((self.files()[-1]["result"], self.files()[-1]["scripts"], self.left(".a")), ("done", ["98_t3_nightly_launchd.sh"], "two\n"))
 
     def test_our_files_wait_for_the_next_night_in_the_working_day_and_have_an_off_file_of_their_own(self):
         self.night(hour=9)
@@ -1000,16 +1104,6 @@ exit %d
         off.unlink()
         self.night(hour=4, minute=30)   # too late for T3, not for the files
         self.assertEqual(self.files()[-1]["result"], "done")
-
-    def test_an_update_that_loads_this_job_anew_and_so_ends_it_still_finishes_and_is_told(self):
-        """What the loader does when the plist changed: launchd ends the job with its whole process group, in the middle of the update that the job started."""
-        (self.home / "t3.is.up").touch()
-        self.update_of_our_files("~/a", code=3, first='kill -9 "-$(cat "$HOME/job")"')
-        start = "import os, runpy, sys; from pathlib import Path; Path(os.environ['HOME'], 'job').write_text(str(os.getpid())); job = runpy.run_path(sys.argv[1]); mac = job['Mac'](); mac.now = lambda: %r; mac.files(Path('none'))"
-        job = subprocess.Popen([sys.executable, "-c", start % time.mktime((2026, 12, 24, 3, 9, 0, 0, 0, -1)), self.job.__file__], stdout=subprocess.PIPE, start_new_session=True)
-        job.communicate(timeout=60)   # until the update, which writes to the same pipe, has ended too
-        self.assertEqual(job.returncode, -signal.SIGKILL)
-        self.assertEqual((self.files()[-1]["held"], self.left("told").count("~/a")), (["~/a"], 1))
 
     def test_a_message_that_nobody_takes_ends_before_the_next_night(self):
         self.t3.answer = {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"reason": "No."}}]}
