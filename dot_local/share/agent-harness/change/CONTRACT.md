@@ -373,10 +373,8 @@ one, use `change settle 42 <finding-id>` with one answer.
   these references. The comment links the change and its approval if needed.
   Check the linked release and keep small delays on the list until answered.
 
-Only small cuts may land without approval and only if otherwise ready.
-A serious risk always needs approval if left in. Cuts affecting proof, safety,
-cost or what the owner gets use the same owner card even for a minor finding.
-An open question or answer keeps the existing protection. A repair is rechecked.
+Only small cuts may land without approval. Serious risks, weaker proof or
+safety, noticeable losses and added costs always need approval.
 
 Unrelated advice keeps its existing handling. Use `fixed`, `declined` with
 a reason or `follow-up` with a reason. An unrelated serious risk left for
@@ -390,10 +388,9 @@ For manual entries include the full pull request URL on its own line and
 a line beginning with `Loss: `. Only exact loss wording groups duplicates.
 Check paraphrases and answers by hand. An unavailable list is unknown.
 
-One history per finding. Read the newest verified owner answer before
-acting on any agent note. A refusal also follows a fault across rounds
-when a reviewer cites its earlier ID or repeats it. Check paraphrases by
-hand. Only a withdrawal with an explicit reason counts, even on timeout.
+The newest verified owner answer outranks agent notes. Refusals follow
+repeated or linked faults across rounds. Check paraphrases by hand.
+Withdrawals require a reason, even on timeout.
 
 | Events in order | Result |
 |---|---|
@@ -401,7 +398,9 @@ hand. Only a withdrawal with an explicit reason counts, even on timeout.
 | Yes, correction, withdrawal, correction | Ask again. The first yes cannot approve new terms. |
 | Question open, correction | Wait for an answer or withdrawal. |
 | Withdrawal without an answer, new mark | Clear that request and log its reason. |
-| Yes, correction | Ask again before releasing changed terms. |
+| Yes, attempted repair, correction | Ask again using the original approval to identify the previous question. |
+| No, retry identical list write | Record once without asking again. Keep release blocked. |
+| Inbox off, later request approved | The unopened request neither authorizes nor blocks the replacement. |
 | Yes, identical duplicate withdrawn | Use the verified yes only for the same risk with no open request. |
 | No, repair | Wait for a later review. |
 | No, repair, recheck finds the fault again | Keep the refusal. |

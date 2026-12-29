@@ -351,13 +351,13 @@ async function settle() {
       record = await io.addUnlessHeld(record.pr, () => null);
       const old = record.marks[id] ?? record.lastCuts?.[id], previous = old?.cut;
       const prefix = markKey(record, id);
-      const { answer, pending, withdrawn } = evidence("history", prefix);
-      const closed = !pending && old?.card && withdrawn[old.card];
-      if (closed && !answer && !owner) given.withdrawn = { card: old.card, reason: closed.reason };
+      const { answer, pending, withdrawn, unopened } = evidence("history", prefix);
+      const closed = !pending && old?.card && (withdrawn[old.card] || unopened.includes(old.card));
+      if (closed?.reason && !answer && !owner) given.withdrawn = { card: old.card, reason: closed.reason };
       checked(record);
       const retry = given.cut && record.marks[id]?.cut && !closed && old.reason === reason && previous.loss === given.cut.loss &&
         previous.impact === detail && previous.recommendation === given.cut.recommendation && previous.list === given.cut.list && !!old.card === owner;
-      if (owner) {
+      if (owner && (!retry || old.card === "asking")) {
         if (answer && answer.choice !== "approve") throw Error("The owner said no to " + id + ". Fix it");
         const again = (await refusedBefore(record, key => key === prefix ? answer : io.evidence("answer", key))).find(item => item.id === id);
         if (again) throw Error(id + " is " + again.before + " again, and the owner said no to this fault. Fix it");
@@ -370,7 +370,7 @@ async function settle() {
           const prior = activeComments(listComments(given.cut.list)).filter(row => row.text.split("\n")[0] === marker);
           if (prior.length > 1) throw Error("Resolve duplicate comments for " + marker);
           if (prior.length) given.cut.replaces = prior[0].id;
-          if (old?.card && (pending || (!closed && !(answer?.id === old.card && answer.answeredBy && answer.key === prefix + old.at))))
+          if (old?.card && (pending || (!closed && !(answer?.id === old.card && answer.answeredBy && answer.key === prefix + record.lastCuts[id].at))))
             throw Error("Resolve the earlier owner request first. Repair a refused cut or withdraw an unanswered request before replacing it");
           record = await io.addUnlessHeld(record.pr, checked);
         }
@@ -378,10 +378,10 @@ async function settle() {
       if (owner) {
         if (given.card === "asking") {
           given.card = askCard(markQuestion(record, id, given));
+          console.log("Asked the owner: card " + given.card);
           if (given.cut) record = await io.addUnlessHeld(record.pr, checked);
         }
         cutAction.card = given.card;
-        console.log("Asked the owner: card " + given.card);
       }
       if (given.cut) {
         given.cut.comment = recordCut(record, finding, given);

@@ -131,11 +131,14 @@ def evidence(db, kind, args):
           WHERE w.workflow='decision' AND instr(json_extract(w.input_json, '$.key'), ?)=1
           ORDER BY julianday(json_extract(s.result_json, '$.answeredAt')) DESC NULLS FIRST""", args)
         newest = fallback = None
-        pending, withdrawn = False, {}
+        pending, withdrawn, unopened = False, {}, []
         for run, status, request, result, reply in rows:
             q, out, step = json.loads(request), json.loads(result or '{}'), json.loads(reply or '{}')
             done = status == 'completed'
             matches = done and out.get('key') == q['key']
+            if matches and reply is None and out.get('outcome') in ('off', 'off-undelivered') and out.get('choice') == '':
+                unopened.append(run)
+                continue
             reason = (step.get('withdrawn') or {}).get('reason')
             if (matches and out.get('outcome') in ('withdrawn', 'timeout') and out.get('choice') == ''
                     and set(step) == {'withdrawn'} and isinstance(reason, str) and reason.strip()):
@@ -152,7 +155,7 @@ def evidence(db, kind, args):
                 if card['choice'] != 'approve' or card['answeredBy']:
                     newest = card
         answer = newest or fallback
-        return answer if kind == 'answer' else dict(answer=answer, pending=pending, withdrawn=withdrawn)
+        return answer if kind == 'answer' else dict(answer=answer, pending=pending, withdrawn=withdrawn, unopened=unopened)
     if kind == "card":
         card, = args
         row = db.execute("""
