@@ -16,7 +16,7 @@
               inspected.
   gh surface  The merge, pr-body and issue-body rules do not read gh arguments. Each asks `gh_surface.surface()` (gh_surface.py, one allow table) what a gh command does to a pull
               request or an issue, and acts on the verdict: ALLOW, PR_BODY, ISSUE_OPEN, MERGE_GATE or REFUSE. Anything the table does not list is refused, and the refusal names the table.
-              A command that writes a commit status is status_write_rule's, on the table's STATUS effect alone.
+              A command that writes a commit status is refused by merge_rule, on the table's STATUS effect alone.
   raw_merge   (personal)  Use land or land --override <card-id> where main requires land/reviewed. LAND_RAW_MERGE=1 forces it on, 0 restores the checks below.
   merge       (work and personal outside raw_merge)  `gh pr merge` unless BOTH gates, in their real form, are joined to it by `&&` earlier in the same and-list
               (any order; a check counts only when the command runs on its success: not after `!`, not on either side of `||`, not before a
@@ -1496,7 +1496,7 @@ def _body_file_problem(body_file, verb, number, mktemps):
 def pr_body_rule(walk, ctx):
     """Text of a pull request or an issue, from gh_surface's verdict. PR_BODY (`gh pr create`, `gh pr edit` with a title, body, body file or attachment) passes only through the
     checked-body form below. Every other REFUSE the table gives (a REST or graphql write of a title or body, `gh issue edit` text, `gh pr revert`, `gh issue delete`) is refused with
-    the table's own reason. merge_rule has already taken the merges and the commands the table cannot read; a status write is status_write_rule's."""
+    the table's own reason. merge_rule has already taken the merges, status writes, and commands the table cannot read."""
     if ctx.profile not in GATE_PROFILES:
         return None
     for cmd in walk.cmds:
