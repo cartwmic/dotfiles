@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { harnessOfInstance, isLeadJob, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModel } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, collectNotices, collectUpdate, makeAskOwner, readThreadId, sendToThread, setThreadModel, t3Bin } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, collectNotices, collectUpdate, isRelayTarget, makeAskOwner, readThreadId, sendToThread, setThreadModel, t3Bin } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { scheduleApproval, scheduleApprovalNow, approvalsPath, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { isOff as casesAreOff } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
@@ -982,7 +982,7 @@ for (const spec of STEWARDS) {
           const owner = yield* getOwner();
           if (owner.threadId) {
             const msg = result.outcome === "flagged" ? findingMessage(`[${spec.name} · ${run.id}]`, result.summary) : "";
-            if (spec.routine && result.outcome === "flagged" && collectNotices()) {
+            if (spec.routine && result.outcome === "flagged" && !isRelayTarget(owner.threadId) && collectNotices()) {
               const queued = yield* step(
                 "queue-routine-end",
                 { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -994,7 +994,7 @@ for (const spec of STEWARDS) {
               );
               if (queued.ok) return result;
             }
-            yield* helpers.notifyRunEnd(owner, result.outcome === "flagged" ? { ...result, message: msg } : result);
+            yield* helpers.notifyRunEnd(owner, result.outcome === "flagged" ? { ...result, message: msg, ...(spec.routine ? { routine: true } : {}) } : result);
           } else {
             // Nobody to send it to. Other workflows log that as skipped; a steward opens no card that shows its result, so here it is a lost message.
             yield* step(
@@ -1371,7 +1371,7 @@ for (const spec of STEWARDS) {
                 return { ok: false, detail: "no Coordinator thread id; nothing was sent" };
               }
               const text = findingMessage(spec.deliverHeader ?? `${spec.name}:`, reply);
-              if (spec.routine && collectNotices()) {
+              if (spec.routine && !isRelayTarget(coordinator) && collectNotices()) {
                 const queued = yield* Effect.promise(() => collectUpdate(runCommandResult, "coordinator", text));
                 if (queued) {
                   appendWorkflowLog(spec.name, "delivered", "queued for Coordinator routine delivery", { ...runExtra, route: "routine" });

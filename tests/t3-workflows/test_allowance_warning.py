@@ -510,6 +510,7 @@ if (r1.coord.some((m) => m.includes('Unranked lead(s)'))) fail('unranked must qu
 const q1 = readWaiting();
 const roomEntries = q1.filter((e) => e.text.includes('has room if you want to move'));
 same(roomEntries.length, 1, 'multiple room_offers combine into one queued entry');
+same(roomEntries[0].text.split('\n').length, 1, 'combined room_offers fit on one line');
 if (!roomEntries[0].text.includes('codex') || !roomEntries[0].text.includes('claudeAgent')) fail('combined room_offers must carry both lines');
 if (!q1.some((e) => e.text.includes('Unranked lead(s)'))) fail('unranked must be queued in waiting-coordinator.json');
 
@@ -521,6 +522,27 @@ if (!q2.some((e) => e.text.includes('Check for a lead or a named wait'))) fail('
 const beforeDirect = sends().length;
 await scanMod.tellCoordinator(['dotfiles: RED on abc123'], []);
 same(sends().length, beforeDirect + 1, 'broken main must stay direct');
+
+// 3. 'used too slowly' (side === 'too slow') queues into waiting-coordinator.json instead of going direct.
+for (hour of [1, 2, 3, 4, 5, 6, 7]) {
+  show({ driver: 'cursor', used: 2 + 0.05 * hour, reset: 100 });
+  const slowRes = await scan();
+  if (slowRes.coord.some((m) => m.includes('used too slowly'))) fail('used too slowly must queue, not go direct');
+}
+if (!readWaiting().some((e) => e.text.includes('used too slowly'))) fail('used too slowly must be saved in waiting-coordinator.json');
+
+// 4. Slot-open ('a place is free') queues via --replace slot-open so only the newest state is kept.
+const pickFile = path.join(tmpRoot, 'slot-pick.json');
+process.env.WATCHDOG_LEAD_NEXT_BIN = fakeBin('lead-next', `cat '${pickFile}'`);
+fs.writeFileSync(pickFile, JSON.stringify({ actionId: 's1', pick: null, wake_id: 'w1', wake: 'AGENT-684', wake_model: 'lead', paused: ['AGENT-684'], models: [{ name: 'opus', instanceId: 'claudeAgent', eligible: true, headroomPerHour: 0.5 }] }));
+hour = 8;
+await scan();
+fs.writeFileSync(pickFile, JSON.stringify({ actionId: 's2', pick: null, wake_id: 'w2', wake: 'AGENT-684', wake_model: 'google-opus', paused: ['AGENT-684'], models: [{ name: 'opus', instanceId: 'claudeAgent', eligible: true, headroomPerHour: 0.5 }] }));
+hour = 9;
+await scan();
+const slotQueued = readWaiting().filter((e) => e.replace_key === 'slot-open');
+same(slotQueued.length, 1, 'only the newest slot-open entry is kept in waiting-coordinator.json');
+if (!slotQueued[0].text.includes('Room on google-opus')) fail(`expected newest slot-open text, got: ${slotQueued[0].text}`);
 """)
 
 

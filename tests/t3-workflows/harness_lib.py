@@ -2524,6 +2524,11 @@ fresh12();
   for (const l of kube) { const [, mode, file, secret] = l.split(' '); same([mode, secret], ['600', '1'], `the kubeconfig is 0600 and holds the secret while kubectl reads it (${l})`); if (fs.existsSync(file) || fs.existsSync(path.dirname(file))) fail(`the kubeconfig was left behind: ${file}`); }
   same(calls(opCalls), ['read op://developer/homelab-bot/kubeconfig', 'read op://developer/homelab-bot/kubeconfig'].slice(0, 1), 'op was asked for the view-only kubeconfig once');
   for (const f of [wfLog, alertedFile]) if (fs.existsSync(f) && fs.readFileSync(f, 'utf8').includes(KUBECONFIG_SENTINEL)) fail(`the kubeconfig reached ${f}`);
+  // Non-omarchy host skips Kubernetes stewards so two computers do not both alert on one restart storm.
+  process.env.STEWARD_HOSTNAME = 'agent-host';
+  await runAsync(WD, {});
+  if (!newestScan().stewards.includes('skipped: only omarchy scans Kubernetes stewards')) fail(`expected non-omarchy skip, got: ${newestScan().stewards}`);
+  process.env.STEWARD_HOSTNAME = 'omarchy';
 }
 
 // 12b. A stalled thread: alerted once, remembered, cleared when its run ends, alerted again on the next stall.

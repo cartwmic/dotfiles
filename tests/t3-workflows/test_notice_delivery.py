@@ -316,6 +316,15 @@ sys.exit(int(first))
         self.assertNotIn('Resume AGENT-684. Room on lead.', delivered)
         self.assertNotIn('Resume AGENT-684. Room on google-opus.', delivered)
 
+        # An entry belonging to an attempted (unconfirmed) bundle is NOT overwritten by --replace.
+        self.send('coordinator', 'routine', '--replace', 'slot-open', text='Resume AGENT-700 (in-flight).')
+        (self.home/'fail').touch()
+        self.send('flush', ok=False)
+        (self.home/'fail').unlink()
+        self.send('coordinator', 'routine', '--replace', 'slot-open', text='Resume AGENT-700 (newer).')
+        pending2 = json.loads((self.state/'waiting-coordinator.json').read_text())
+        self.assertEqual([item['text'] for item in pending2], ['Resume AGENT-700 (in-flight).', 'Resume AGENT-700 (newer).'])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -401,7 +401,12 @@ await withT3({}, async (calls) => {
   const lines = c[0].stdin.split('\n');
   same(lines[0], `RELAY-TO-COORDINATOR env=${ENV} thread=coord-thread`, 'first line');
   if (!/^NONCE: \S+$/.test(lines[1])) fail(`nonce line: ${lines[1]}`);
-  if (!lines[2].startsWith('INSTRUCTION: ') || !lines[2].includes('t3_thread_send') || !lines[2].includes('threadId=coord-thread') || !lines[2].includes(`environmentId=${ENV}`) || !lines[2].includes('clientRequestId="relay-')) fail(`instruction: ${lines[2]}`);
+  if (!lines[2].startsWith('INSTRUCTION: ') || !lines[2].includes('t3_thread_send') || !lines[2].includes('threadId=coord-thread') || !lines[2].includes(`environmentId=${ENV}`) || !lines[2].includes('clientRequestId="now-relay-')) fail(`instruction: ${lines[2]}`);
+  // Routine relay uses routine-relay-<nonce> and instructs relay to treat saved-bundle replies as relayed.
+  const r2 = await aoMod.sendToThread(runCommand, 'coord-thread', 'daily board audit', true);
+  same(r2.ok, true, 'routine relay ok');
+  const c2 = calls().at(-1).stdin.split('\n');
+  if (!c2[2].includes('clientRequestId="routine-relay-') || !c2[2].includes('saved and delivered together')) fail(`routine relay instruction: ${c2[2]}`);
   same(lines[3], '----- BODY -----', 'delimiter');
   same(lines.slice(4).join('\n'), body, 'the body is byte for byte, even when it holds the delimiter');
   const parsed = JSON.parse(fs.readFileSync(schema, 'utf8'));

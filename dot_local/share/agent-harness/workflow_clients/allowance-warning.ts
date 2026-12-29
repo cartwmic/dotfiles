@@ -44,7 +44,7 @@ async function warnAllowances(now: number, test = false): Promise<string> {
         const isBackIn = notice.mark?.side === "in" && (role === "coordinator" || role === "main") &&
             reading.paceChanges?.some((c: { name: string; to: string; reset?: boolean }) =>
               c.name === notice.name && c.to === "in" && !c.reset);
-        const isTooSlow = notice.mark?.side === "low" && role === "coordinator";
+        const isTooSlow = notice.mark?.side === "too slow" && role === "coordinator";
         if (!test && (isBackIn || isTooSlow) &&
             collectNotices() && await collectUpdate(runCommandResult, role, notice.text)) {
           remaining.delete(role);
@@ -233,8 +233,8 @@ async function tickPaceCheck(now: number): Promise<string> {
       } else unsent += 1;
     }
     if (roomOffers.length > 0) {
-      const text = roomOffers.join("\n");
-      const ok = (collectNotices() && await collectUpdate(runCommandResult, "coordinator", text, "pace-check-room"))
+      const text = roomOffers.join("; ");
+      const ok = (collectNotices() && await collectUpdate(runCommandResult, "coordinator", text))
         || (await deliverNotice("pace-check", coord, text, { items: ["pace-check-room"] })).ok;
       if (ok) {
         for (const p of report.room_offer_plans ?? []) if (p) ackRoomPlans.push(p);

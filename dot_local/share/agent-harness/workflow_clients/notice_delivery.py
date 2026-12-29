@@ -236,7 +236,9 @@ def deliver(args):
                 entry['routine'] = True
                 if replace_key:
                     entry['replace_key'] = replace_key
-                    pending = [item for item in pending if item.get('chat_delivered') or item.get('replace_key') != replace_key]
+                    last_att = max((i for i, item in enumerate(pending) if 'attempted' in item), default=-1)
+                    pending = [item for i, item in enumerate(pending)
+                               if i <= last_att or item.get('chat_delivered') or item.get('replace_key') != replace_key]
                 pending.append(entry)
                 save(queue, json.dumps(pending))
                 log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
