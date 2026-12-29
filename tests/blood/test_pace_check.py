@@ -854,7 +854,7 @@ class PaceCheckCli(unittest.TestCase):
         #    AND still killing local detached processes carrying T3CODE_THREAD_ID for the stopped plan.
         ext_nomcp_env = os.environ.copy()
         ext_nomcp_env["T3CODE_THREAD_ID"] = "t-cx-lo"
-        ext_nomcp = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], env=ext_nomcp_env)
+        ext_nomcp = subprocess.Popen([sys.executable, "-c", "import select; select.select([], [], [])"], env=ext_nomcp_env)
         self.addCleanup(lambda: (ext_nomcp.kill(), ext_nomcp.wait()) if ext_nomcp.poll() is None else None)
         stop_no_mcp = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": ""})
         self.assertEqual(stop_no_mcp.returncode, 1)
@@ -961,7 +961,7 @@ class PaceCheckCli(unittest.TestCase):
         )
         ext_env = os.environ.copy()
         ext_env["T3CODE_THREAD_ID"] = "t-cx-hi"
-        ext_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], env=ext_env)
+        ext_proc = subprocess.Popen([sys.executable, "-c", "import select; select.select([], [], [])"], env=ext_env)
         self.addCleanup(lambda: (ext_proc.kill(), ext_proc.wait()) if ext_proc.poll() is None else None)
         stop_ok = self.run_cli(
             "stop", "codex", "--reason", "test stop",
