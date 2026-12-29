@@ -119,7 +119,7 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                 key = args[args.index("--key") + 1]
                 for prefix, card in (("land-intent-reserved-", "reserved"), ("land-finding-", "risk")):
                     if key.startswith(prefix):
-                        emit({"runId": card})
+                        emit({"runId": (cwd / "risk-id").read_text() if card == "risk" and (cwd / "risk-id").exists() else card})
                 # Each distinct intent opens its own card, even for a batch answer, and so does each distinct question about the fit.
                 ids = cwd / "decision-ids"
                 cards = json.loads(ids.read_text()) if ids.exists() else {}

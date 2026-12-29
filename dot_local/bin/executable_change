@@ -300,9 +300,9 @@ function cutReport(record, open) {
         report.listed.push(comment);
       }
       if (mark.card) {
-        const answer = evidence("answer", markKey(record, id));
+        const { answer, pending } = evidence("history", markKey(record, id));
         const request = markQuestion(record, id, mark);
-        const accepted = answer?.id === mark.card && answer.key === request.key && answer.choice === "approve" && !!answer.answeredBy;
+        const accepted = !pending && answer?.id === mark.card && answer.key === request.key && answer.choice === "approve" && !!answer.answeredBy;
         if (!accepted) report.waiting.push(id);
         report.approvals.push({ id, card: mark.card, accepted });
       }
@@ -342,23 +342,24 @@ async function settle() {
     const checked = current => {
       if (current.findings.find(item => item.id === id)?.breaks !== finding?.breaks)
         throw Error("The finding changed. Read change settle again");
-      const previous = current.marks[id]?.card;
-      const withdrawn = previous && !owner && evidence("withdrawal", previous, markKey(current, id));
-      const entry = withdrawn ? { ...given, withdrawn } : given;
-      addMark(current, id, entry);
-      return { type: "mark", id, mark: entry };
+      addMark(current, id, given);
+      return { type: "mark", id, mark: given };
     };
     const lock = given.cut && new (require("node:sqlite").DatabaseSync)(path.join(state, "cuts-" + repo.replace("/", "-") + "-" + record.pr + ".sqlite"));
     try {
       if (lock) lock.exec("BEGIN EXCLUSIVE");
-      if (owner || given.cut) record = await io.addUnlessHeld(record.pr, current => checked(current) && null);
-      const old = record.lastCuts?.[id] ?? record.marks[id];
-      const previous = old?.cut;
-      const withdrawn = previous && old.card && old.card !== "asking" && evidence("withdrawal", old.card, markKey(record, id));
-      const retry = given.cut && record.marks[id]?.cut && previous && !withdrawn && old.reason === reason && previous.loss === given.cut.loss &&
+      record = await io.addUnlessHeld(record.pr, () => null);
+      const old = record.marks[id] ?? record.lastCuts?.[id], previous = old?.cut;
+      const prefix = markKey(record, id);
+      const { answer, pending, withdrawn } = evidence("history", prefix);
+      const closed = !pending && old?.card && withdrawn[old.card];
+      if (closed && !answer && !owner) given.withdrawn = { card: old.card, reason: closed.reason };
+      checked(record);
+      const retry = given.cut && record.marks[id]?.cut && !closed && old.reason === reason && previous.loss === given.cut.loss &&
         previous.impact === detail && previous.recommendation === given.cut.recommendation && previous.list === given.cut.list && !!old.card === owner;
       if (owner) {
-        const again = (await refusedBefore(record, key => io.evidence("answer", key))).find(item => item.id === id);
+        if (answer && answer.choice !== "approve") throw Error("The owner said no to " + id + ". Fix it");
+        const again = (await refusedBefore(record, key => key === prefix ? answer : io.evidence("answer", key))).find(item => item.id === id);
         if (again) throw Error(id + " is " + again.before + " again, and the owner said no to this fault. Fix it");
       }
       if (given.cut) {
@@ -369,12 +370,8 @@ async function settle() {
           const prior = activeComments(listComments(given.cut.list)).filter(row => row.text.split("\n")[0] === marker);
           if (prior.length > 1) throw Error("Resolve duplicate comments for " + marker);
           if (prior.length) given.cut.replaces = prior[0].id;
-          if (previous && old.card && !withdrawn) {
-            const answer = evidence("answer", markKey(record, id));
-            if (!owner || answer?.id !== old.card || answer.key !== markKey(record, id) + old.at ||
-                answer.choice !== "approve" || !answer.answeredBy)
-              throw Error("Resolve the earlier owner request first. Repair a refused cut or withdraw an unanswered request before replacing it");
-          }
+          if (old?.card && (pending || (!closed && !(answer?.id === old.card && answer.answeredBy && answer.key === prefix + old.at))))
+            throw Error("Resolve the earlier owner request first. Repair a refused cut or withdraw an unanswered request before replacing it");
           record = await io.addUnlessHeld(record.pr, checked);
         }
       }

@@ -1857,7 +1857,7 @@ assert.deepEqual([row.action,row.stage,row.outcome,row.prs,row.attempts],['land'
 assert.match(row.merge_sha,/^[a-f0-9]{40}$/);
 """)
 
-    def test_cut_corrections_keep_independent_finding_links(self):
+    def cut_journey(self, code):
         self.journey(r"""
 const stateFile=path.join(scratchHome,'.local/share/coordinator-workspace/STATE.md');
 fs.mkdirSync(path.dirname(stateFile),{recursive:true});
@@ -1866,18 +1866,43 @@ const id='1-'+first.name+'-1', other='1-'+second.name+'-1';
 const sitting=()=>JSON.parse(cli('settle','7').split('Review answers and sitting: ')[1].split('\n')[0]);
 const cut=(who,impact='small',loss='Later')=>cli('settle','7',who,'cut',impact,loss,'Waiting','Accept');
 const entries=()=>JSON.parse(fs.readFileSync(file('shared-list')));
+const questionAsked=()=>JSON.parse(fs.readFileSync(file('decision')));
+""" + code)
+
+    def test_an_expanded_doubt_still_requires_repair_after_refusal(self):
+        self.cut_journey(r"""
+reviewed(7,doubted([first]));
+await reject('',/fit|marked/,[7],'',{change:null});
+cut(doubt(first),'proof');
+decision('risk',questionAsked(),'reject','no');
+addEntry(repo,7,()=>({type:'answer',round:1,reviewer:answerOf(first,{fits:false,fitsReason:'Another gap.'}),findings:[]}));
+assert.throws(()=>cli('settle','7',doubt(first),'wrong','Detail present','price.py:1'),/owner was asked/);
+assert.throws(()=>cut(doubt(first),'proof'),/owner said no/);
+cli('settle','7',doubt(first),'fixed','Restored');
+await reject('',/fixed but not rechecked/,[7],'',{change:null});
+""")
+
+    def test_cut_corrections_keep_independent_finding_links(self):
+        self.cut_journey(r"""
 reviewed(7,r=>R.addReview(withFinding({key:'line-1'})(r),1,answerOf(second),[note({key:'line-2'})]));
 await reject("",/is not marked/,[7],"",{change:null});
 cut(id); cut(other); cut(other);
 const shared=sitting(), linked=entries().some(row=>row.text.includes('/'+other));
 cut(id,'noticeable','Less detail');
 const split=sitting();
-const ask=JSON.parse(fs.readFileSync(file('decision')));
+const ask=questionAsked();
 decision('risk',ask,'approve','yes');
+fs.writeFileSync(file('risk-id'),'clarify');
 cut(id,'proof','Fewer samples');
-const updated=JSON.parse(fs.readFileSync(file('decision')));
+const updated=questionAsked();
 assert.notEqual(updated.key,ask.key);
 assert.deepEqual(sitting().waiting,[id]);
+assert.throws(()=>cut(id,'proof','Clarified'),/Resolve the earlier/);
+event('decision',{id:'clarify',request:updated,result:{key:updated.key,outcome:'withdrawn',choice:''},answer:{withdrawn:{by:'cli',reason:'Clarify'}}});
+fs.writeFileSync(file('risk-id'),'replacement');
+cut(id,'proof','Clarified');
+assert.notEqual(questionAsked().key,updated.key);
+await reject('',/Await owner decision replacement/,[7],'',{change:null});
 assert(linked);
 assert.equal(shared.listed.length,1);
 assert.deepEqual(shared.duplicates,[]);
@@ -1888,6 +1913,7 @@ assert.equal(sitting().listed.length,2);
 cli('settle','7',other,'fixed','Repaired');
 cut(other,'small','Still delayed');
 assert.match(entries().at(-1).text,/Replaces comment: 2/);
+sql("DELETE FROM transcript WHERE event->>'$.id' IN ('risk','clarify')");
 reviewed(7,withFinding({key:'line-1'}));
 fs.writeFileSync(file('shared-list'),'[]');
 cli('settle','7',id,'wrong','It covers the line','price.py:1');
@@ -1897,23 +1923,17 @@ assert(sitting().checkDelay);
 """)
 
     def test_approved_cut_survives_delivery_and_a_failed_list_write(self):
-        self.journey(r"""
-const stateFile=path.join(scratchHome,'.local/share/coordinator-workspace/STATE.md');
-fs.mkdirSync(path.dirname(stateFile),{recursive:true});
-fs.writeFileSync(stateFile,'SHARED LIST OF QUESTIONS AND CUTS (live): TASK-8;');
-const id='1-'+first.name+'-1';
+        self.cut_journey(r"""
 reviewed(7,withFinding({key:'line-1'}));
 await reject('',/is not marked/,[7],'',{change:null});
 assert.throws(()=>cli('settle','7',id,'declined','Later'),/evidence/);
-const cut=impact=>cli('settle','7',id,'cut',impact,'Formatting later','Waiting for sample','Accept delay');
-const sitting=()=>JSON.parse(cli('settle','7').split('Review answers and sitting: ')[1].split('\n')[0]);
+const delay=impact=>cut(id,impact,'Formatting later');
 assert.deepEqual(sitting().missing,[id]);
 fs.writeFileSync(file('lose-confirmation'),'');
-assert.throws(()=>cut('small'));
+assert.throws(()=>delay('small'));
 assert.equal(readRecord(repo,7).marks[id].cut.comment,'pending');
 assert.match(JSON.parse(fs.readFileSync(file('shared-list')))[0].text.split('\n')[0],/^Review cut /);
-cut('small'); cut('small');
-const entries=()=>JSON.parse(fs.readFileSync(file('shared-list')));
+delay('small'); delay('small');
 assert.equal(entries().length,1);
 assert.match(entries()[0].text,/Formatting later/);
 assert(sitting().checkDelay);
@@ -1935,15 +1955,15 @@ assert.match(entries()[0].text,/Keep open for the next sitting/);
 reviewed(7,withFinding({key:'line-2'}));
 fs.rmSync(file('shared-list'));
 fs.writeFileSync(file('lose-confirmation'),'');
-assert.throws(()=>cut('proof'),/Retry the same answer/);
+assert.throws(()=>delay('proof'),/Retry the same answer/);
 assert.equal(readRecord(repo,7).marks[id].cut.comment,'pending');
-const ask=JSON.parse(fs.readFileSync(file('decision')));
+const ask=questionAsked();
 fs.rmSync(file('shared-list'));
 decision('risk',ask,'reject','no');
-assert.throws(()=>cut('small'),/owner was asked/);
+assert.throws(()=>delay('small'),/owner was asked/);
 sql("DELETE FROM transcript WHERE event->>'$.id'='risk'");
 fs.rmSync(file('decision'));
-cut('proof');
+delay('proof');
 assert(!fs.existsSync(file('decision')));
 assert.equal(entries().length,1);
 assert.equal(ask.key,R.markQuestion(readRecord(repo,7),id,readRecord(repo,7).marks[id]).key);
@@ -1951,15 +1971,15 @@ assert.match(entries()[0].text,/Approval: risk/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
 
 event('decision',{id:'risk',request:ask,result:{key:ask.key,outcome:'withdrawn',choice:''},answer:{withdrawn:{by:'cli',reason:'Ask again'}}});
-cut('proof');
+delay('proof');
 assert.notEqual(JSON.parse(fs.readFileSync(file('decision'))).key,ask.key);
 assert.match(entries().at(-1).text,/Replaces comment: 1/);
 assert.equal(sitting().listed.length,1);
 sql("DELETE FROM transcript WHERE event->>'$.id'='risk'");
 reviewed(7,withFinding({key:'line-1'}));
 fs.rmSync(file('shared-list'));
-cut('small');
-cut('proof');
+delay('small');
+delay('proof');
 assert.deepEqual(sitting().waiting,[id]);
 assert.deepEqual(sitting().duplicates,[]);
 await reject('',/Await owner decision risk/,[7],'',{change:null});

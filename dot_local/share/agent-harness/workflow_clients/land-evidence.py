@@ -122,60 +122,37 @@ def evidence(db, kind, args):
                     executed = models[0][0]
             if isinstance(executed, str) and executed.strip():
                 return dict(model=requested, executedModel=executed)
-    if kind in ("withdrawal", "duplicate"):
-        card, prefix, *expected = args
-        rows = db.execute("""
-          SELECT w.run_id, w.status, json_extract(w.input_json, '$.key'), w.result_json, s.status, s.result_json
-          FROM workflow_runs w LEFT JOIN workflow_steps s ON s.run_id=w.run_id AND s.name='decision'
-          WHERE w.workflow='decision' AND instr(json_extract(w.input_json, '$.key'), ?)=1""", (prefix,))
-        withdrawal = None
-        for run, status, key, result, step, reply in rows:
-            if status != 'completed' or step != 'completed' or not result or not reply:
-                return None
-            outcome, answer = json.loads(result), json.loads(reply)
-            if kind == "duplicate" and run != card and outcome.get("outcome") == "answered":
-                continue
-            if (outcome.get("outcome") not in ("withdrawn", "timeout") or outcome.get("key") != key
-                    or outcome.get("choice") != "" or set(answer) != {"withdrawn"}):
-                return None
-            reason = answer["withdrawn"].get("reason")
-            if not isinstance(reason, str) or not reason.strip():
-                return None
-            if run == card and (not expected or expected == [key]):
-                withdrawal = dict(card=card, reason=reason)
-        if kind == "duplicate" and withdrawal:
-            previous = evidence(db, "answer", [prefix])
-            return previous and dict(id=previous["id"], key=previous["key"])
-        return withdrawal
-    if kind == "answer":
-        # The newest answer to any card whose key starts so, or null. One without a time comes first: it may be the newest.
-        # Reads completed decision steps even while the workflow is still delivering the reply (before w.status='completed'),
-        # and never lets an unproven "approve" (empty answeredBy) shadow an earlier non-"approve" answer.
-        prefix, = args
+    if kind in ("history", "answer"):
+        # A completed step can carry a refusal before delivery finishes. Only a finished workflow can authorize release.
         rows = db.execute("""
           SELECT w.run_id, w.status, w.input_json, w.result_json, s.result_json
-          FROM workflow_runs w JOIN workflow_steps s ON s.run_id=w.run_id
-          WHERE w.workflow='decision' AND s.name='decision' AND s.status='completed'
-            AND json_type(s.result_json, '$.choice')='text' AND json_extract(s.result_json, '$.choice')!=''
-            AND (w.status!='completed' OR json_extract(w.result_json, '$.outcome')='answered')
-            AND instr(json_extract(w.input_json, '$.key'), ?)=1
-          ORDER BY julianday(json_extract(s.result_json, '$.answeredAt')) DESC NULLS FIRST""", (prefix,)).fetchall()
-        newest = None
-        for run_id, status, input_json, result_json, step_json in rows:
-            question, answer = json.loads(input_json), json.loads(step_json)
-            if status == 'completed':
-                if not result_json:
-                    continue
-                result = json.loads(result_json)
-                if (result.get('outcome') != 'answered' or result.get('choice') != answer.get('choice')
-                        or question.get('key') != result.get('key')):
-                    continue
-            data = _build_card(db, run_id, question, answer)
+          FROM workflow_runs w LEFT JOIN workflow_steps s
+            ON s.run_id=w.run_id AND s.name='decision' AND s.status='completed'
+          WHERE w.workflow='decision' AND instr(json_extract(w.input_json, '$.key'), ?)=1
+          ORDER BY julianday(json_extract(s.result_json, '$.answeredAt')) DESC NULLS FIRST""", args)
+        newest = fallback = None
+        pending, withdrawn = False, {}
+        for run, status, request, result, reply in rows:
+            q, out, step = json.loads(request), json.loads(result or '{}'), json.loads(reply or '{}')
+            done = status == 'completed'
+            matches = done and out.get('key') == q['key']
+            reason = (step.get('withdrawn') or {}).get('reason')
+            if (matches and out.get('outcome') in ('withdrawn', 'timeout') and out.get('choice') == ''
+                    and set(step) == {'withdrawn'} and isinstance(reason, str) and reason.strip()):
+                withdrawn[run] = dict(key=q['key'], reason=reason)
+                continue
+            pending |= not done
+            if not isinstance(step.get('choice'), str) or not step['choice'] or (done and not (
+                    matches and out.get('outcome') == 'answered' and out.get('choice') == step['choice'])):
+                pending = True
+                continue
             if newest is None:
-                newest = data
-            if data['choice'] != 'approve' or data['answeredBy']:
-                return data
-        return newest
+                card = _build_card(db, run, q, step)
+                fallback = fallback or card
+                if card['choice'] != 'approve' or card['answeredBy']:
+                    newest = card
+        answer = newest or fallback
+        return answer if kind == 'answer' else dict(answer=answer, pending=pending, withdrawn=withdrawn)
     if kind == "card":
         card, = args
         row = db.execute("""

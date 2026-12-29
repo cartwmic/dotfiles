@@ -390,27 +390,22 @@ For manual entries include the full pull request URL on its own line and
 a line beginning with `Loss: `. Only exact loss wording groups duplicates.
 Check paraphrases and answers by hand. An unavailable list is unknown.
 
-When every question about the finding was withdrawn unanswered, the
-ordinary rules apply again. The next mark without `--owner` clears the
-active card. Both the mark and its `change-settle` action record the
-withdrawn card and its reason in `withdrawn`. The review history keeps
-the original question. Older decisions can call a withdrawal a timeout.
-Only an explicit withdrawal with a reason in the decision step counts.
+One history per finding. Read the newest verified owner answer before
+acting on any agent note. A refusal also follows a fault across rounds
+when a reviewer cites its earlier ID or repeats it. Check paraphrases by
+hand. Only a withdrawal with an explicit reason counts, even on timeout.
 
-Withdrawing a duplicate cannot cancel an earlier answer. If no question
-for that finding remains open, `land` checks the newest answer for the
-same finding. It must be a verified approval for exactly the risk and
-reason now proposed. A changed request needs its own approval.
-
-The owner's no is about the fault, not about the ID. When a later round gives a
-fault he refused a new ID, `land` refuses the change until the new finding is fixed
-too, and `change settle --owner` does not ask him again. No answer is not a no.
-His newest answer about the fault counts, whichever ID he read it under.
-A finding is the same fault when it names the ID of the earlier one or says the same
-in the same words. A doubt names it at the start of its reason. So every later brief
-lists the faults the owner said no to and asks the reviewers to name the ID. If one
-words such a fault anew and names no ID, no code sees that it is the same. So the end
-notice asks the lead to check that by eye.
+| Events in order | Result |
+|---|---|
+| No, added reason, agent says wrong | Hold for repair and recheck. |
+| Yes, correction, withdrawal, correction | Ask again. The first yes cannot approve new terms. |
+| Question open, correction | Wait for an answer or withdrawal. |
+| Withdrawal without an answer, new mark | Clear that request and log its reason. |
+| Yes, correction | Ask again before releasing changed terms. |
+| Yes, identical duplicate withdrawn | Use the verified yes only for the same risk with no open request. |
+| No, repair | Wait for a later review. |
+| No, repair, recheck finds the fault again | Keep the refusal. |
+| No, repair, clean recheck | Allow release if otherwise ready. |
 
 Every later brief lists the findings that were declined or left for a follow-up,
 whoever raised them, with the reason. A reviewer gives one again, under its ID, only

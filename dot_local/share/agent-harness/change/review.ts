@@ -219,11 +219,11 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
 
 // The mark belongs to the last round there is when it is stored, so a review that was already open never counts as its recheck.
 function putMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): ReviewRecord {
-  const previous = record.marks[id]?.card;
+  const previous = (record.marks[id] ?? record.lastCuts?.[id])?.card;
   const card = mark.card || (previous && previous !== mark.withdrawn?.card ? previous : "");
   const saved = { ...mark, card, round: record.rounds.length };
   return { ...record, marks: { ...record.marks, [id]: saved },
-    ...(mark.cut ? { lastCuts: { ...record.lastCuts, [id]: saved } } : {}) };
+    ...(mark.cut || mark.card ? { lastCuts: { ...record.lastCuts, [id]: saved } } : {}) };
 }
 
 type Comment = { id: string; text: string };
@@ -348,13 +348,13 @@ export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, 
 }
 
 // Every finding that repeats earlier ones with an owner card: its reviewer names the ID, for a misfit in the reason, or says the same again.
-export function askedBefore({ findings, marks }: ReviewRecord): { id: string; before: string[] }[] {
+export function askedBefore({ findings, marks, lastCuts }: ReviewRecord): { id: string; before: string[] }[] {
   const repeats = (item: Finding, old: Finding) => item.key === old.id || (item.key === "fits" && (" " + item.breaks).includes(" " + old.id + ":")) ||
     (item.key === old.key && item.where === old.where && item.breaks === old.breaks);
   return findings.flatMap((item, i) => {
     const same = [item];
     for (const old of findings.slice(0, i).toReversed()) if (same.some(later => repeats(later, old))) same.push(old);
-    const before = same.slice(1).map(({ id }) => id).filter(id => marks[id]?.card);
+    const before = same.slice(1).map(({ id }) => id).filter(id => (marks[id] ?? lastCuts?.[id])?.card);
     return before.length ? [{ id: item.id, before }] : [];
   });
 }
