@@ -1,0 +1,5 @@
+#!/bin/sh
+# What each board task cost and which models worked on it, from T3's own cost and records (blood/task-cost).
+# There is no fallback: when the Blood binary is missing or stale, it says so and exits 1.
+set -eu
+exec "${BLOOD_EXEC:-$HOME/.local/bin/blood-exec}" task-cost sh -c 'echo "task-cost: the Blood binary is not installed or is stale; run dotfiles-apply" >&2; exit 1' task-cost -- "$@"
