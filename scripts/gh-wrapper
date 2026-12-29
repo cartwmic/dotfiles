@@ -719,14 +719,25 @@ def is_repository_id(endpoint):
 
 def clear_read(args):
     """True when a call whose `api` does not come first can only read: `api` stands in it once, every flag is in the table, and it asks for help (last_help: `--help
-    --help=false` does not), or the method is GET or HEAD and there is one endpoint, not GraphQL, and no field or --input."""
+    --help=false` does not), or it is a GET/HEAD REST read (with no --input, and with -f/-F only when GET/HEAD is explicit so gh sends them as query parameters),
+    or it is a GraphQL read-only query with inline query text and no --input."""
     at = args.index("api")
     read = parse_flags(args[:at] + args[at + 1:], "api", "", True)
     method, endpoint, fields, inputs, _, helped, unknown, missing = read_api(read)
     if args.count("api") > 1 or unknown is not None or missing is not None:
         return False
-    return helped or ((method or "GET").upper() in ("GET", "HEAD") and len(read[1]) == 1 and not fields and not inputs
-                      and address_path(endpoint) not in ("graphql", "api/graphql"))
+    if helped:
+        return True
+    if len(read[1]) != 1 or inputs:
+        return False
+    path = address_path(endpoint)
+    if path in ("graphql", "api/graphql"):
+        if method and method.upper() != "POST":
+            return False
+        queries = [(typed, kv.partition("=")[2]) for typed, kv in fields if kv.partition("=")[0] == "query"]
+        return bool(queries) and not any(typed and val.startswith("@") for typed, val in queries) and not any(is_mutation(val.encode()) for _, val in queries)
+    eff_method = (method or ("POST" if fields else "GET")).upper()
+    return eff_method in ("GET", "HEAD")
 
 
 def layer_command(args):

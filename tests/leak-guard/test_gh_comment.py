@@ -478,7 +478,8 @@ class Rest(Comments):
 class FlagBeforeApi(Comments):
     """`gh -X GET api user`: gh runs `api` with the flags given before it. A call that can only read passes as it was typed; every other one is refused."""
     READS = (["-X", "GET", "api", "user"], ["--hostname", "github.com", "api", "user"], ["-XGET", "--hostname=github.com", "api", "user"], ["--method", "head", "api", "user"],
-             ["--jq", ".login", "api", "-X", "GET", "user"], ["-X", "POST", "api", "user", "-X", "GET"], ["--paginate=true", "api", ISSUE_COMMENTS], ["--cache", "1h", "api", "user"])
+             ["--jq", ".login", "api", "-X", "GET", "user"], ["-X", "POST", "api", "user", "-X", "GET"], ["--paginate=true", "api", ISSUE_COMMENTS], ["--cache", "1h", "api", "user"],
+             ["-X", "GET", "api", ISSUE_COMMENTS, "-f", "per_page=10"], ["--hostname", "github.com", "api", "graphql", "-f", "query={ viewer { login } }"])
 
     def test_a_clear_read_passes_as_it_was_typed_and_is_not_logged_as_a_comment(self):
         for args in self.READS:
@@ -504,12 +505,15 @@ class FlagBeforeApi(Comments):
     def test_a_call_that_may_post_or_cannot_be_read_is_refused(self):
         body = self.doc({"body": BARE})
         for lead in (["-X", "GET"], ["--hostname", "github.com"]):
-            for more in (["-X", "POST"], ["--method=PATCH"], ["-f", "body=" + BARE], ["-F", "body=@" + self.body(BARE)], ["--input", body], ["--frobnicate"], ["-X"], ["extra"]):
+            for more in (["-X", "POST"], ["--method=PATCH"], ["--input", body], ["--frobnicate"], ["-X"], ["extra"]):
                 with self.subTest(lead=lead, more=more):
                     self.refused(self.run_gh(*lead, "api", ISSUE_COMMENTS, *more), "method and path cannot be told", "Put `api` right after `gh`")
+        for more in (["-f", "body=" + BARE], ["-F", "body=@" + self.body(BARE)]):
+            with self.subTest(more=more):
+                self.refused(self.run_gh("--hostname", "github.com", "api", ISSUE_COMMENTS, *more), "method and path cannot be told", "Put `api` right after `gh`")
         for args in (["-X", "POST", "api", "user"], ["-f", "body=" + BARE, "api", ISSUE_COMMENTS], ["--input", body, "api", ISSUE_COMMENTS], ["--frobnicate", "x", "api", "user"],
                      ["--frobnicate=x", "api", "user"], ["-X", "GET", "--frobnicate", "x", "api", "user"], ["-X", "api", "api", "user"], ["-X", "GET", "api"],
-                     ["--hostname", "github.com", "api", "graphql", "-f", "query=" + mutation("addComment")], ["--hostname", "github.com", "api", "graphql", "-f", "query={ viewer { login } }"],
+                     ["--hostname", "github.com", "api", "graphql", "-f", "query=" + mutation("addComment")],
                      ["-X", "GET", "api", "/GraphQL?query=x"]):
             with self.subTest(args):
                 self.refused(self.run_gh(*args), "method and path cannot be told", "Put `api` right after `gh`")
@@ -658,12 +662,24 @@ class GraphQL(Comments):
         self.refused(self.run_gh(*self.graphql(query)))
         self.refused(self.run_gh(*self.graphql("query Q($a: [ID!] = [1]) { viewer { login } } " + mutation("addComment", 'body: "bare"'))))
 
-    def test_a_query_next_to_a_comment_mutation_is_refused_and_told_to_go_in_its_own_call(self):
+    def test_a_query_next_to_a_comment_mutation_passes_when_operation_name_selects_the_query_and_refuses_otherwise(self):
         read, says = "query Read { viewer { login } } ", "send the query in its own call, without the mutation"
-        for document in (read + mutation("addComment", 'body: "bare"'), mutation("addComment", 'body: "bare"') + " { viewer { login } }",
-                         read + "mutation Write($i: AddCommentInput!) { addComment(input: $i) { clientMutationId } }"):
-            with self.subTest(document):
-                self.refused(self.run_gh(*self.graphql(document, "-f", "operationName=Read")), says)
+        named_write = "mutation Write($i: AddCommentInput!) { addComment(input: $i) { clientMutationId } }"
+        # Unambiguously selecting the named query passes as a read (via -f or --input JSON).
+        args = self.graphql(read + named_write, "-f", "operationName=Read")
+        self.passed(self.run_gh(*args), args)
+        doc_path = self.doc({"query": read + named_write, "operationName": "Read"})
+        self.assertEqual(self.run_gh("api", "graphql", "--input", doc_path).returncode, 0)
+        # Missing operationName, selecting the mutation, anonymous operations, or duplicate names remain refused.
+        for extra_args in (
+            self.graphql(read + mutation("addComment", 'body: "bare"'), "-f", "operationName=Read"),
+            self.graphql(mutation("addComment", 'body: "bare"') + " { viewer { login } }", "-f", "operationName=Read"),
+            self.graphql(read + named_write),
+            self.graphql(read + named_write, "-f", "operationName=Write"),
+            self.graphql(read + "mutation Read($i: AddCommentInput!) { addComment(input: $i) { clientMutationId } }", "-f", "operationName=Read"),
+        ):
+            with self.subTest(extra_args):
+                self.refused(self.run_gh(*extra_args), says)
         self.assertNotIn(says, self.run_gh(*self.graphql(mutation("addComment", 'body: "bare"'))).stderr)
         for args in (self.graphql(read), self.graphql(read + mutation("addComment", "body: $b"), "-f", "b=" + GOOD)):
             with self.subTest(args):
