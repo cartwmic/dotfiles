@@ -44,6 +44,7 @@ ALLOWLIST = {
     "dot_local/bin/executable_workstream-rank": "work keeps its rank file under the coordinator folder; personal uses the state folder",
     "dot_local/bin/executable_dotfiles-apply": "same measures-path rule as main-batch-run",
     "dot_local/bin/executable_heavy-gate": "a comment only",
+    "dot_local/bin/executable_change": "review answers read the shared sitting item from the private handover (STATE.md), without using the coordinator checkout or ledger",
     "dot_local/share/agent-harness/hooks/caller_limits.py": "the reminder after a shortened history names the Coordinator's hand-over (STATE.md); runs no coordinator code",
     "dot_t3/workflows/watchdog.ts": "the personal watchdog reads the Coordinator hand-over (STATE.md) to suppress parked threads",
     "dot_local/share/agent-harness/rules/seats/lead.md": "personal lead instructions consult the local answer record without copying it",
