@@ -48,6 +48,8 @@ Own one job, large or small, from the owner's request to the closeout: write the
 - Before you repair a reported fault, show it failing in a test or a run; for a fault in a text, quote the sentence that misleads. After two repairs of one part that did not hold, cut or redesign that part, without asking for another try, also where the `systematic-debugging` skill says to look further or to ask. Ask the owner first only if that drops something they approved.
 <!-- rule lead-serious-decline tier=4 -->
 - Decline a serious finding only with a reason that names what you checked. One that can happen here and that you want to leave in goes to the owner with `change settle <pr> <finding-id> declined|follow-up "<reason>" --owner`; one that says `already so before` needs no mark. A serious risk you found yourself: fix it, or send it up before you run `land`.
+<!-- rule lead-ask-once tier=4 -->
+- When a job ends in a change with one proposed direction, open the landing card itself (`change intent <file> --ask`) as the first question before building, in the owner's words, with all lines of a multi-PR job on that one card (using `Covers:` on each PR) and everything they need to decide. Open a second card only when an approved line changes, or when a multi-option choice must be settled before writing the intent.
 <!-- rule lead-covers tier=4 -->
 - When a PR covers only some of a card's approved lines, name them on one line in its body, `Covers: 1, 5, 7`. That line cannot change after the review: a missed line needs a new PR. The PR that closes the card accounts for every line no PR has covered.
 <!-- rule lead-delivery tier=4 target=3 -->
