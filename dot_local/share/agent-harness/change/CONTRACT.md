@@ -370,8 +370,10 @@ A serious risk the lead finds itself, which no reviewer reported, also
 reaches the owner before the merge: fix it, or send it up before `land` is
 run. No code checks that.
 
-Also add `--owner` to any declined or follow-up finding that changes
-something the owner approved. It opens an owner card, and `land` waits for
+Add `--owner` for an unsettled cut that removes something the owner would
+notice, weakens safety or proof, or costs money. Smaller cuts still go into
+the next sitting and may land if no existing gate holds them. Serious risks
+keep the rule above. The flag opens an owner card, and `land` waits for
 its approval. An open question or an answer keeps that finding serious.
 Declining it or leaving it for a follow-up then needs `--owner`.
 Marking it `fixed` does not, because a fix is rechecked.

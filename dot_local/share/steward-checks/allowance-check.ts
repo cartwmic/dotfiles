@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { announcedReset, fromHub, fromT3, judge, needsHub, refillSince, validAnnouncement } from "./allowances.ts";
+import { announcedReset, codexReset, fromHub, fromT3, judge, needsHub, refillSince, validAnnouncement } from "./allowances.ts";
 import type { Announcement, Allowance, Expected, Marks } from "./allowances.ts";
 import { hubStatusOf } from "./burn-check.ts";
 import { keepHistory, readHistory } from "./history.ts";
@@ -72,6 +72,20 @@ function readExpected(file: string): { expected: Expected; expectedSince?: numbe
   }
 }
 
+async function readSite(url: string, parse: typeof announcedReset, now: number) {
+  try {
+    const response = await fetch(url, {
+      redirect: "error", credentials: "omit", signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) return { status: "unavailable" };
+    const feed = await response.json();
+    const post = parse(feed, now);
+    return { status: post ? "read" : "no new deadline", post };
+  } catch (error) {
+    return { status: error instanceof SyntaxError ? "invalid reply" : "unavailable" };
+  }
+}
+
 async function readAnnouncement(dir: string, now: number, refresh: boolean) {
   const file = join(dir, "announced.json");
   let saved: Announcement | undefined;
@@ -82,27 +96,23 @@ async function readAnnouncement(dir: string, now: number, refresh: boolean) {
     } catch { /* A broken cache does not block a new reading. */ }
   }
   if (!refresh) return { saved, status: "cached" };
-  let status = "unavailable";
+  const [beacon, resets] = await Promise.all([
+    readSite(process.env.RESET_BEACON_URL ?? "https://resetbeacon.com/api/history", announcedReset, now),
+    readSite(process.env.CODEX_RESETS_URL ?? "https://codex-resets.com/api/resets", codexReset, now),
+  ]);
+  const sources = { beacon: beacon.status, resets: resets.status };
+  const useSecond = resets.post && (!beacon.post || resets.post.announcedAt > beacon.post.announcedAt);
+  const post = useSecond ? resets.post : beacon.post;
+  if (!post) return { saved, sources, status: "no new deadline" };
+  if (saved && saved.announcedAt >= post.announcedAt) return { saved, sources, status: "cached" };
+  const source = useSecond ? "codex-resets" : "resetbeacon";
   try {
-    const response = await fetch(process.env.RESET_BEACON_URL ?? "https://resetbeacon.com/api/history", {
-      redirect: "error", credentials: "omit", signal: AbortSignal.timeout(5_000),
-    });
-    if (!response.ok) throw Error();
-    status = "invalid reply";
-    const feed = await response.json();
-    if (!Array.isArray(feed?.items)) return { saved, status };
-    const post = announcedReset(feed, now);
-    if (!post) return { saved, status: "no new deadline" };
-    if (!saved || post.announcedAt > saved.announcedAt) {
-      status = "cannot save";
-      const tmp = file + "." + process.pid;
-      writeFileSync(tmp, JSON.stringify({ ...post, sinceMs: refillSince(post) }) + "\n", { mode: 0o600 });
-      renameSync(tmp, file);
-      saved = post;
-    }
-    return { saved, status: "read" };
+    const tmp = file + "." + process.pid;
+    writeFileSync(tmp, JSON.stringify({ ...post, sinceMs: refillSince(post) }) + "\n", { mode: 0o600 });
+    renameSync(tmp, file);
+    return { saved: post, sources, source, status: "read" };
   } catch {
-    return { saved, status };
+    return { saved, sources, source, status: "cannot save" };
   }
 }
 

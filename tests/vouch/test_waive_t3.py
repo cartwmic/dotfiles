@@ -419,8 +419,9 @@ class T3WaiveAdapterAndCli(unittest.TestCase):
         _set_fake_t3(fake, _decision_payload(self.RUN_ID, choice))
         _write_logs(self.ops, self.RUN_ID, choice)
 
-        def run_cli(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
-            return subprocess.run([str(VOUCH), *args], input=stdin, env=env, cwd=self.root,
+        def run_cli(*args: str, stdin: str | None = None, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            run_env = {**env, **extra_env} if extra_env else env
+            return subprocess.run([str(VOUCH), *args], input=stdin, env=run_env, cwd=self.root,
                                   text=True, capture_output=True, timeout=15)
 
         def run_inproc(*args: str) -> int:
@@ -441,14 +442,14 @@ class T3WaiveAdapterAndCli(unittest.TestCase):
             seats = self.root / ".config/agent-harness/seat-models.json"
             seats.parent.mkdir(parents=True, exist_ok=True)
             seats.write_text(json.dumps(dict(reviewers=[reviewer, dict(name="astra", model="gpt-6.3-astra")])))
-            checked = run_cli("check", str(target), "--by", "alice", "--json")
+            checked = run_cli("check", str(target), "--by", "alice", "--json", extra_env={"VOUCH_WORKFLOW_INTERNAL": "1"})
             self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
             receipt = json.loads(checked.stdout)
             replies = {"neon": {"model": reviewer["model"], "tries": [{"reader": "r-n", "reply": {"file_sha256": receipt["sha256"], "unread": [], "findings": [
                 {"kind": "hidden-risk", "section": "1", "detail": "omission", "misleads": "Thinks it can be undone"}]}}]}}
             replies["astra"] = dict(model="gpt-6.3-astra", tries=[dict(reader="r-a", reply=dict(
                 file_sha256=receipt["sha256"], unread=[], findings=[]))])
-            judged = run_cli("judge", str(target), "--submission", receipt["submission"], stdin=json.dumps(replies))
+            judged = run_cli("judge", str(target), "--submission", receipt["submission"], stdin=json.dumps(replies), extra_env={"VOUCH_WORKFLOW_INTERNAL": "1"})
             self.assertEqual(judged.returncode, 0, judged.stderr + judged.stdout)
 
         record_failed_review(self.report)

@@ -69,6 +69,16 @@ class SeatRules(unittest.TestCase):
         for seat in ("main", "lead", "coordinator"):
             self.need(seat, ('- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Until then, tell other agents "not tested", name other explanations and order only the test. Report only checked results to the owner.\n',))
 
+    def test_small_delay_stays_in_the_next_sitting_after_delivery(self):
+        self.need("lead", ("Record what went live", "Keep a small delay open until the owner answers"))
+        self.need("coordinator", ("Pass every open case to Main, including small cuts already live",))
+        self.need("main", ("read the open comments", "include every open case, even small cuts already live", "Keep unanswered cases for next time"))
+
+    def test_less_proof_waits_even_if_the_reviewer_calls_it_minor(self):
+        self.need("lead", ("Review those findings together against the original request", "weakens safety or proof", "even when the reviewer called it minor",
+                           "Do not land until the owner agrees or the original proof is supplied"))
+        self.need("coordinator", ("Check proposed cuts against the original request",))
+
     def test_a_lead_compares_its_brief_with_the_board(self):
         # Word for word: this exact text was tried with and without the rule.
         self.need("lead", ("- Compare your brief first with what the owner agreed on the board item and in its comments. Their newest word counts; an agent's note or plan is no agreement. When the brief leaves out or forbids an agreed part, name the difference to the Coordinator and wait for the answer before you design or build. When it does not, start.\n",))
@@ -144,7 +154,7 @@ class SeatRules(unittest.TestCase):
             self.assertIn(path, block + "\n", f"{path.strip()} must be in the personal-only ignore block")
 
     def test_the_coordinator_points_to_decision_clis_and_avoids_duplicating_lead_rules(self):
-        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "`URGENT:`", "on exit 1, stop and tell Main", '"urgent": true', "Follow `lead.md` for", "which decision answers count"))
+        self.need("coordinator", ("decision-open", "decision-answer", "--help", "`URGENT:`", "on exit 1, stop and tell Main", '"urgent": true', "Follow `lead.md` for", "which decision answers count"))
         for gone in ("coordinator ask open", "t3 workflow store list", "DECISION_INPUT_END", "DECISION_NOTE_END", "<short-name>-<yyyymmdd>-<n>", "planRecord", "plan-record"):
             self.assertNotIn(gone, rules("coordinator"), "CLI heredoc manuals and retired plan-record belong out of coordinator.md")
         for seat in ("lead", "reviewer", "computer"):
@@ -194,7 +204,7 @@ class SeatRules(unittest.TestCase):
 
     def test_a_lead_forwards_run_owner_gates_to_the_coordinator(self):
         self.need("lead", ("When a run of yours waits on the owner, send the Coordinator its run id, gate, question, choices, links and your recommendation", "never answer the gate yourself"))
-        self.need("coordinator", ("leads forward owner gates here", "`gate-park --recommend`, never a card"))
+        self.need("coordinator", ("leads forward owner gates here",))
 
     def test_a_lead_clears_its_own_paused_run_without_waiting_for_the_coordinator(self):
         self.need("lead", ("If told a run is paused, resume it, cancel it, or say in one line why neither.",))

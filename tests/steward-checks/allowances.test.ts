@@ -1,7 +1,7 @@
 // Which allowances need a warning, and the words of it, as a table of cases. Pure: no clock, no files, no T3, no hub.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { announcedReset, fromHub, fromT3, judge, needsHub } from "../../dot_local/share/steward-checks/allowances.ts";
+import { announcedReset, codexReset, fromHub, fromT3, judge, needsHub } from "../../dot_local/share/steward-checks/allowances.ts";
 import type { JudgeInput, Marks } from "../../dot_local/share/steward-checks/allowances.ts";
 import { forecast } from "../../dot_local/share/steward-checks/job-pace.ts";
 import type { HistoryLine } from "../../dot_local/share/steward-checks/burn-rate.ts";
@@ -461,6 +461,21 @@ describe("Public reset dates", () => {
   const last = { ...first, announcedAt: "2026-12-27T01:21:52.000Z", targetAt: "2026-12-28T08:00:00.000Z",
     summaryFull: "Plus reset got a bit stuck, but done now. Tomorrow there is another one to celebrate the holidays. Lands by 4pm PST." };
   const read = (...items: unknown[]) => announcedReset({ items }, Date.parse(last.announcedAt));
+  it("uses the Pacific calendar for tomorrow and ignores guesses and limited resets", () => {
+    const scheduled = { reset_type: "regular", tweet_url: "https://x.com/thsottiaux/status/123",
+      announced_at: last.announcedAt, scheduled_for: last.targetAt, text: "@someone We will reset again tomorrow" };
+    const parse = (change: Record<string, unknown>) => codexReset({ scheduled: { ...scheduled, ...change } }, Date.parse(last.announcedAt));
+    assert.equal(parse({})?.resetsAt, last.targetAt);
+    assert.equal(parse({ text: "Reset tomorrow by 4pm PST." })?.resetsAt, "2026-12-28T00:00:00.000Z");
+    assert.equal(read({ ...last, summaryFull: "Tomorrow, we reset again." })?.resetsAt, last.targetAt);
+    for (const text of ["Reset tomorrow?", "Maybe reset tomorrow", "Reset tomorrow at noon", "Reset tomorrow at 3pm",
+      "We will reset only Pro by 4pm PST tomorrow.", "Will we reset tomorrow?", "We will not reset tomorrow"]) {
+      assert.equal(parse({ text }), undefined, text);
+    }
+    for (const change of [{ reset_type: "banked" }, { tweet_url: "https://x.com/other/status/123" },
+      { announced_at: "2026-12-31T00:00:00.000Z" }, { scheduled_for: "invalid" }]) assert.equal(parse(change), undefined);
+    assert.equal(codexReset({ scheduled: null }, NOW), undefined);
+  });
   it("keeps Saturday when a newer post hints at daily resets and uses the full post on Sunday", () => {
     const hint = { ...first, eventKind: "intent", announcedAt: "2026-12-26T06:40:48.758Z", summaryFull: "How about I reset every single day for a few days." };
     assert.equal(announcedReset({ items: [hint, first] }, Date.parse("2026-12-26T08:22Z"))?.resetsAt, first.targetAt);

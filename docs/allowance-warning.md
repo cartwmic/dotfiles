@@ -8,7 +8,7 @@ Main and the Coordinator both get one message per reset period when an allowance
 
 ### Announced earlier resets
 
-The ten-minute check reads [Reset Beacon](https://resetbeacon.com/api/history) for an active, scheduled Codex reset for everyone. It reads the Pacific time from the full post, including a deadline in the next sentence. It ignores hints, unclear times, and expired posts, and keeps the last valid date in `~/.local/state/steward-checks/allowances/announced.json` through outages. Both `allowance-check` and `pace-check` read `announced.json` with a 10% reserve until a measured refill cancels it.
+The ten-minute check reads [Reset Beacon](https://resetbeacon.com/api/history) and [Codex Resets](https://codex-resets.com) in parallel. The newest clear scheduled reset for everyone wins. A promise to reset “tomorrow” without an hour means the end of the next Pacific day. A hand entry takes priority. It reads the Pacific time from the full post, including a deadline in the next sentence. It ignores hints, unclear times, and expired posts, and keeps the last valid date in `~/.local/state/steward-checks/allowances/announced.json` through outages. Both `allowance-check` and `pace-check` read `announced.json` with a 10% reserve until a measured refill cancels it.
 
 A manual entry takes priority. Write it, and the share to keep until then, into `~/.local/state/steward-checks/allowances/expected.json` (keys `codex`, `claudeAgent`, `antigravity`). If the date passes without a measured renewal, the reserve stays until the provider's own reset. A measured refill cancels the entry.
 
