@@ -245,10 +245,9 @@ class OwnerSide(unittest.TestCase):
         })
 
     def test_main_thread_keeps_owner_asks_decisions_and_promises_while_dropping_agent_chatter(self):
-        main_tid = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
+        main_tid = "t-main"
         coord = "mcp:t-coord-internal"
         lead = "t-lead-internal"
-        self.w.thread(main_tid, "Main", json.dumps({"createdBy": "user"}))
         self.w.thread(coord, "Coordinator", json.dumps({"createdBy": "agent"}))
         self.w.thread(lead, "Lead: Work", json.dumps({"createdBy": "agent"}))
         self.owner(1, "Decide: ship the narrow filter and please confirm when live.", thread=main_tid, run="r-1")
@@ -266,29 +265,38 @@ class OwnerSide(unittest.TestCase):
             ]
         })
 
-    def test_active_lead_thread_merges_owner_messages_and_coordinator_triggered_lead_promises(self):
+    def test_only_agent_created_threads_without_owner_messages_lose_carried_promises(self):
+        self.w.thread("internal", "Main", json.dumps({"createdBy": "agent"}))
+        self.w.thread("mixed", "Lead", json.dumps({"createdBy": "agent"}))
+        self.owner(1, "Tell me when it is ready.", thread="mixed", run="r-owner")
+        self.agent(2, "Internal note", thread="internal", run="r-internal")
+        self.answer(3, "I will let the lead know.", thread="internal", run="r-internal")
+        candidates = {"internal", "mixed", "t-main", "missing"}
+        self.assertEqual(world.standing.find_agent_only_threads(self.w.t3, candidates), {"internal"})
+
+    def test_mixed_lead_thread_keeps_owner_exchange_and_skips_later_internal_run(self):
         lead = "t-lead-mixed"
         self.w.thread(lead, "Lead: Change B", json.dumps({"createdBy": "agent"}))
         self.agent(1, "Seat: Lead — Opus 4.7. Implement Change B.", thread=lead, run="r-0")
         self.owner(2, "Please prioritize the stop hook fix.", thread=lead, run="r-1")
         self.answer(3, "Got it, doing the stop hook fix first.", thread=lead, run="r-1")
-        self.agent(4, "Coordinator: also watch PR #3172 checks.", thread=lead, run="r-2")
-        self.answer(5, "I will keep watching PR #3172 until checks pass and report back.", thread=lead, run="r-2")
+        self.agent(4, "Coordinator: also watch the export checks.", thread=lead, run="r-2")
+        self.answer(5, "I will keep watching the export until checks pass and report back.", thread=lead, run="r-2")
         self.answer(24 * 60 + 5, "Next window follow-up.", thread=lead, run="r-2")
 
         info = self.w.inputs(0)
         self.assertEqual(info["wake"], True)
-        self.assertIn("lead replies: 2", info["text"])
+        self.assertIn("messages of the owner: 1, answers to them: 1", info["text"])
         self.assertEqual(self.read(info), {
             lead: [
                 ("owner", "Please prioritize the stop hook fix."),
-                ("lead", "Got it, doing the stop hook fix first."),
-                ("lead", "I will keep watching PR #3172 until checks pass and report back."),
+                ("answer to the owner", "Got it, doing the stop hook fix first."),
             ]
         })
         self.settled(0)
         info1 = self.w.inputs(1)
-        self.assertEqual(self.read(info1), {lead: [("lead", "Next window follow-up.")]})
+        self.assertFalse(info1["wake"], info1)
+        self.assertIn("the owner wrote nothing", info1["text"])
 
 
 if __name__ == "__main__":

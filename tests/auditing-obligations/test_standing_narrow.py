@@ -778,29 +778,19 @@ class RealCallerJourneyTest(unittest.TestCase):
         ledger_lines = [ln for ln in (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
         self.assertEqual(len(ledger_lines), 1)
 
-    def test_middle_way_scope_keeps_owner_asks_and_main_promises_and_drops_agent_to_agent_promises(self):
-        main_tid = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
+    def test_settle_keeps_owner_decision_and_main_promise_and_retires_internal_promise(self):
+        main_tid = "t-owner-main"
         coord = "mcp:t-coord-e2e"
         lead = "t-lead-e2e"
-        t3_store.add(self.t3, TABLES + "threads", thread_id=main_tid, title="Main", archived_at=None, deleted_at=None, payload_json=json.dumps({"createdBy": "user"}))
-        t3_store.add(self.t3, TABLES + "threads", thread_id=coord, title="Coordinator", archived_at=None, deleted_at=None, payload_json=json.dumps({"createdBy": "agent"}))
-        t3_store.add(self.t3, TABLES + "threads", thread_id=lead, title="Lead: Change C", archived_at=None, deleted_at=None, payload_json=json.dumps({"createdBy": "agent"}))
-        # Owner ask/decision + promise that reached Michael in Main
-        t3_store.add(self.t3, TABLES + "messages", message_id="m-owner", thread_id=main_tid, run_id="r-main", role="user", created_at="2030-05-01T02:01:00.000Z", streaming=0,
-                     payload_json=json.dumps({"createdBy": "user", "text": "Decision: keep Main promises and check the hourly export."}))
-        t3_store.add(self.t3, TABLES + "messages", message_id="m-main-ans", thread_id=main_tid, run_id="r-main", role="assistant", created_at="2030-05-01T02:02:00.000Z", streaming=0,
-                     payload_json=json.dumps({"createdBy": "agent", "text": "I will tell you in Main as soon as the hourly export is live."}))
-        # Internal agent-to-agent promises in Coordinator and Lead threads (owner never wrote in either)
-        t3_store.add(self.t3, TABLES + "messages", message_id="m-coord-in", thread_id=coord, run_id="r-coord", role="user", created_at="2030-05-01T02:03:00.000Z", streaming=0,
-                     payload_json=json.dumps({"createdBy": "agent", "text": "Lead update: retrying build"}))
-        t3_store.add(self.t3, TABLES + "messages", message_id="m-coord-out", thread_id=coord, run_id="r-coord", role="assistant", created_at="2030-05-01T02:04:00.000Z", streaming=0,
-                     payload_json=json.dumps({"createdBy": "agent", "text": "I saved the internal launch rule in my memory for future leads."}))
-        t3_store.add(self.t3, TABLES + "messages", message_id="m-lead-in", thread_id=lead, run_id="r-lead", role="user", created_at="2030-05-01T02:05:00.000Z", streaming=0,
-                     payload_json=json.dumps({"createdBy": "agent", "text": "Seat: Lead. Build it."}))
-        t3_store.add(self.t3, TABLES + "messages", message_id="m-lead-out", thread_id=lead, run_id="r-lead", role="assistant", created_at="2030-05-01T02:06:00.000Z", streaming=0,
-                     payload_json=json.dumps({"createdBy": "agent", "text": "I will always verify CI before handing back to the Coordinator."}))
+        for tid, title, creator in [(main_tid, "Main", "user"), (coord, "Coordinator", "agent"), (lead, "Lead", "agent")]:
+            t3_store.add(self.t3, TABLES + "threads", thread_id=tid, title=title, archived_at=None, deleted_at=None, payload_json=json.dumps({"createdBy": creator}))
+        self.add_msg("2030-05-01T02:01:00.000Z", "Decision: keep Main promises and check the hourly export.", main_tid, run="r-main")
+        self.add_msg("2030-05-01T02:02:00.000Z", "I will tell you in Main as soon as the hourly export is live.", main_tid, "assistant", "agent", "r-main")
+        self.add_msg("2030-05-01T02:03:00.000Z", "Lead update: retrying build", coord, by="agent", run="r-coord")
+        self.add_msg("2030-05-01T02:04:00.000Z", "I saved the internal launch rule in my memory for future leads.", coord, "assistant", "agent", "r-coord")
+        self.add_msg("2030-05-01T02:05:00.000Z", "Seat: Lead. Build it.", lead, by="agent", run="r-lead")
+        self.add_msg("2030-05-01T02:06:00.000Z", "I will always verify CI before handing back to the Coordinator.", lead, "assistant", "agent", "r-lead")
 
-        # Seed a carried internal agent-to-agent promise from before Change C in open.tsv
         standing_dir = STATE / "standing"
         standing_dir.mkdir(parents=True, exist_ok=True)
         ledger_cols = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
@@ -824,7 +814,6 @@ class RealCallerJourneyTest(unittest.TestCase):
         info = json.loads(r_in.stdout.strip().splitlines()[-1])
         self.assertTrue(info["wake"])
         out = Path(info["out"])
-        # Only Main thread was read; Coordinator and Lead threads were dropped at inputs
         threads_rows = tsv_rows(out / "THREADS.tsv")
         self.assertEqual([r["thread_id"] for r in threads_rows], [main_tid])
 
@@ -855,7 +844,6 @@ class RealCallerJourneyTest(unittest.TestCase):
         r_prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
         self.assertEqual(r_prep.returncode, 0, r_prep.stderr)
         prep = json.loads(r_prep.stdout.strip())
-        # Carried Coordinator-only promise (F20300501-1) is deterministically dropped; owner decision + Main promise are kept
         self.assertEqual(prep["dropped_agent_promises"], 1)
         self.assertEqual(prep["to_check"], 2)
         plan = json.loads((out / "narrow-plan.json").read_text(encoding="utf-8"))
@@ -865,7 +853,6 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(plan["cached_verdicts"][0]["verdict"], "DONE")
         self.assertEqual(plan["cached_verdicts"][0]["probe"], "standing-narrow-scope")
 
-        # Judge the two kept rows as DROPPED and settle: only those two appear in NEW.tsv and open.tsv; the carried agent-to-agent promise is gone
         judged_lines = [
             json.dumps({"id": e["id"], "verdict": "DROPPED", "item": "", "place_path": "", "evidence": "No open board item covers this request."})
             for e in plan["to_check"]
@@ -886,7 +873,7 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertNotIn("F20300501-1", {r["id"] for r in led_rows})
 
     def test_build_narrow_plan_drops_only_agent_to_agent_promises_and_skips_reopening_their_rules(self):
-        main_tid = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
+        main_tid = "t-owner-main"
         coord = "mcp:t-coord-only"
         lead = "t-lead-only"
         rows = [

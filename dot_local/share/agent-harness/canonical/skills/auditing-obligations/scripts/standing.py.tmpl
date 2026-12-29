@@ -189,44 +189,19 @@ PERSONAL_OWNER_COND = f"(o.run_id IN ({STARTED_BY_SQL}) OR o.message_id IN ({UNN
 MESSAGES_SQL = MESSAGES_SQL.replace("o.run_id = m.run_id AND o.created_at <= m.created_at AND " + OWNER.format(a="o"), PERSONAL_OWNER_COND)
 
 
-MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
-
-
-def is_main_thread(thread_id):
-    raw = (thread_id or "").strip()
-    if not raw:
-        return False
-    bare = raw[4:] if raw.startswith("mcp:") else raw
-    return bare == MAIN_THREAD_ID
-
-
 def find_agent_only_threads(t3_home, thread_ids):
-    """Return the subset of `thread_ids` that exist in the T3 store, are not Main, and have zero owner messages.
-
-    Internal promises from these threads (e.g. Coordinator-to-lead or lead-to-Coordinator threads) never
-    reached the owner and are dropped by `prepare`. Threads not present in the store (or Main) are kept.
-    """
-    candidates = sorted({t for t in thread_ids if t and t != "-" and not is_main_thread(t)})
+    candidates = sorted({t for t in thread_ids if t and t != "-"})
     if not candidates:
         return set()
+    sql = f"""SELECT t.thread_id FROM orchestration_v2_projection_threads t
+        WHERE t.thread_id IN (SELECT value FROM json_each(:candidates))
+        AND json_extract(t.payload_json, '$.createdBy') = 'agent'
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m
+                        WHERE m.thread_id = t.thread_id AND {OWNER.format(a="m")})"""
     db = open_store(t3_home)
     try:
-        sign_in = owner_sign_in()
-        agent_only = set()
-        for tid in candidates:
-            exists = db.execute(
-                "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = :tid LIMIT 1",
-                {"tid": tid},
-            ).fetchone()
-            if not exists:
-                continue
-            has_owner = db.execute(
-                f"SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.thread_id = :tid AND {OWNER.format(a='m')} LIMIT 1",
-                {"tid": tid, "sign_in": sign_in},
-            ).fetchone()
-            if not has_owner:
-                agent_only.add(tid)
-        return agent_only
+        params = {"candidates": json.dumps(candidates), "sign_in": owner_sign_in()}
+        return {tid for tid, in db.execute(sql, params)}
     finally:
         db.close()
 #{{ end }}
@@ -744,11 +719,15 @@ def earliest_request_time(reg, end_iso):
     return fmt(min(valid).replace(microsecond=0)) if valid else fmt(parse(end_iso) - datetime.timedelta(days=30))
 
 
+def plan_threads(thread_map, prev_cache):
+    return set(thread_map.values()) | {e.get("thread", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE"}
+
+
 def quiet_board_check(carried, thread_map, prev_cache, t3_home, end_iso, today):
     try:
         board_items = fetch_board_snapshot("AGENT")
         open_cards = load_waiting_cards(t3_home, end_iso)
-        all_threads = set(thread_map.values()) | {e.get("thread", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE"}
+        all_threads = plan_threads(thread_map, prev_cache)
         agent_only_threads = find_agent_only_threads(t3_home, all_threads)
         answers = load_direct_answers(t3_home, thread_map.values(), earliest_request_time(carried, end_iso), end_iso) if carried else []
     except (Refused, OSError, sqlite3.Error, ValueError):
@@ -776,7 +755,7 @@ def cmd_prepare(a, stats):
     open_cards = load_waiting_cards(a.t3_home, end)
     thread_map = resolve_row_threads(a.out, reg)
     prev_cache = read_json_dict(verdict_cache_path())
-    all_threads = set(thread_map.values()) | {e.get("thread", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE"}
+    all_threads = plan_threads(thread_map, prev_cache)
     agent_only_threads = find_agent_only_threads(a.t3_home, all_threads)
     answers = load_direct_answers(a.t3_home, all_threads, earliest_request_time(reg, end), end)
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
