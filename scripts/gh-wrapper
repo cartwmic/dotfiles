@@ -641,8 +641,11 @@ def gather_api(fields, inputs, texts, graphql):
     return query
 
 
+_GQL_SKIP = re.compile(rb'"""(?:\\"""|(?!""").)*"""|"(?:[^"\\\n]|\\.)*"|#[^\n]*', re.S)
+
+
 def is_mutation(query):
-    return re.search(rb"\bmutation\b", re.sub(rb"#[^\n]*", b"", query)) is not None
+    return re.search(rb"\bmutation\b", _GQL_SKIP.sub(b" ", query)) is not None
 
 
 def endpoint_path(endpoint):
@@ -735,10 +738,11 @@ def clear_read(args, *, allow_fields_and_graphql=False):
     if not allow_fields_and_graphql:
         return (method or "GET").upper() in ("GET", "HEAD") and not fields and path not in ("graphql", "api/graphql")
     if path in ("graphql", "api/graphql"):
-        if method and method.upper() != "POST":
+        if (method and method.upper() != "POST") or "?" in endpoint:
             return False
         queries = [(typed, kv.partition("=")[2]) for typed, kv in fields if kv.partition("=")[0] == "query"]
-        return bool(queries) and not any(typed and val.startswith("@") for typed, val in queries) and not any(re.search(rb"\bmutation\b", val.encode()) for _, val in queries)
+        return (bool(queries) and not any(typed and val.startswith("@") for typed, val in queries)
+                and all(val.strip() for _, val in queries) and not any(is_mutation(val.encode()) for _, val in queries))
     eff_method = (method or ("POST" if fields else "GET")).upper()
     return eff_method in ("GET", "HEAD")
 

@@ -130,13 +130,16 @@ class CommandWords(Units):
             with self.subTest(args):
                 self.assertTrue(W.clear_read(args))
                 self.assertEqual(W.layer_command(args), ("", None))
-        for args in (["-X", "GET", "api", COMMENTS, "-f", "per_page=10"], ["--hostname", "github.com", "api", "graphql", "-f", "query={ viewer { login } }"]):
+        for args in (["-X", "GET", "api", COMMENTS, "-f", "per_page=10"], ["--hostname", "github.com", "api", "graphql", "-f", "query={ viewer { login } }"],
+                     ["--hostname=github.com", "api", "graphql", "-f", "query=# a mutation\nquery { viewer { login } }"]):
             with self.subTest(args):
                 self.assertFalse(W.clear_read(args))
                 self.assertTrue(W.clear_read(args, allow_fields_and_graphql=True))
                 self.assertEqual(W.layer_command(args), ("", None))
         for args in (["-X", "POST", "api", COMMENTS], ["--hostname", "github.com", "api", COMMENTS, "-f", "body=x"], ["-X", "GET", "api", COMMENTS, "--input", "f"], ["-X", "GET", "api", "graphql"],
                      ["--hostname=github.com", "api", "graphql", "-f", 'query=query Read { search(query:"#123", type:ISSUE) { issueCount } } mutation Write { addComment(input:{}) { clientMutationId } }'],
+                     ["--hostname", "github.com", "api", "graphql?query=mutation", "-f", "query={ viewer { login } }"],
+                     ["--hostname", "github.com", "api", "graphql", "-f", "query=   "],
                      ["-X", "GET", "api", "/graphql?query=x"], *(["-X", "GET", "api", spelled] for spelled in ("graphql/", "./graphql", "%67raphql", "%47raphql", "GraphQL#x", "HTTPS://api.github.com//graphql", "a/../api/graphql")),
                      ["-X", "GET", "api", "user", "more"], ["-X", "GET", "api", "api"], ["--frob", "x", "api", "user"], ["", "api", "user"],
                      ["--help", "--help=false", "api", COMMENTS, "-f", "body=x"]):
@@ -303,6 +306,15 @@ class ApiTexts(Units):
 
 
 class GraphQL(Units):
+    def test_selected_query_only_matches_unique_named_query(self):
+        doc = 'query Read { viewer { login } } mutation Write { addComment(input: {body: "bare"}) { id } }'
+        self.assertEqual(K.graphql_posts([("raw-field", "query=" + doc), ("raw-field", "operationName=Read")], "graphql"), [])
+        r = K.Reader(doc)
+        r.mutation_fields()
+        self.assertEqual(r.ops, [("query", "Read"), ("mutation", "Write")])
+        self.assertTrue(K._selected_query_only({"operationName": "Read"}, r))
+        self.assertFalse(K._selected_query_only({"operationName": "Write"}, r))
+        self.assertFalse(K._selected_query_only({}, r))
     def test_the_reader_gives_each_root_field_of_a_mutation_and_notes_a_query(self):
         for text, want, reads in (("{ viewer { login } }", [], True), ("query Q { a }", [], True), ('mutation { x: addComment(input: {body: "b", n: null, l: [1, two]}) { id } }',
                                    [("addComment", {"input": {"body": "b", "n": None, "l": ["1", "two"]}})], False),
