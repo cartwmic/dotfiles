@@ -499,6 +499,9 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 # t3-nightly (the nightly update of T3 and the agent programs, docs/t3-nightly.md): the script, its settings, its timer units and the loader. It runs on the personal desktop and reaches the pods from there.
 .config/agent-harness/t3-nightly.json
 .local/share/agent-harness/t3-nightly/release_jobs.py
+.config/systemd/user/nightly-full-check.service
+.config/systemd/user/nightly-full-check.timer
+98_nightly_full_check.sh
 .config/systemd/user/t3-nightly.service
 .config/systemd/user/t3-nightly.timer
 98_t3_nightly_systemd.sh

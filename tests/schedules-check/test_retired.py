@@ -41,6 +41,13 @@ class GateTest(unittest.TestCase):
         self.assertIn(RETIRE_DEST, ignored(installed=False))
         self.assertIn(RETIRE_DEST, ignored(profile="axon-work-computer", installed=False))
 
+    def test_nightly_linux_check_is_left_out_of_mac_and_work_homes(self):
+        files = {"98_nightly_full_check.sh", ".config/systemd/user/nightly-full-check.timer",
+                 ".config/systemd/user/nightly-full-check.service"}
+        self.assertFalse(files & ignored())
+        for profile, os_name in (("personal", "darwin"), ("axon-work-computer", "linux")):
+            self.assertFalse(files - ignored(profile, os_name))
+
     def test_other_systems_never_run_it(self):
         for profile, os_name in (("personal", "darwin"), ("axon-work-computer", "darwin"), ("termux", "android")):
             self.assertIn(RETIRE_DEST, ignored(profile=profile, os_name=os_name, installed=True), (profile, os_name))
