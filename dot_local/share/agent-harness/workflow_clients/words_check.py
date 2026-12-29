@@ -216,9 +216,10 @@ def retry_warning(rows, current):
             continue
         if str(row.get("caller", "")).partition(":")[0] != sender:
             continue
-        if row.get("outcome") == "refused":
+        # The checker finishes before the sender tries to open the card.
+        if row.get("outcome") in ("refused", "sent_with_missing"):
             return "The earlier check found a gap. We couldn’t check this retry."
-        if row.get("outcome") in ("clean", "sent_with_missing"):
+        if row.get("outcome") == "clean":
             break
     return ""
 
