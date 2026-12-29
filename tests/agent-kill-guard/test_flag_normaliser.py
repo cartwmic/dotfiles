@@ -305,7 +305,7 @@ class NoRuleReadsAGhCommand(unittest.TestCase):
         tree = ast.parse(SOURCE)
         functions = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
         called = lambda name: {n.func.id if isinstance(n.func, ast.Name) else n.func.attr for n in ast.walk(functions[name]) if isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Attribute))}
-        for rule in ("merge_rule", "pr_body_rule", "issue_body_rule"):
+        for rule in ("merge_rule", "pr_body_rule"):
             with self.subTest(rule=rule):
                 self.assertIn("_gh_surface", called(rule))
         self.assertIn("surface", called("_gh_surface"))

@@ -242,14 +242,40 @@ def commands(entries):
             if Path(path).parent == Path(".local/bin") and (mode == "link" or mode & 0o111)}
 
 
-def check_command_diff(rendered):
+def _retired_paths(src, chezmoi_os, profile, cfg, scratch, container=None):
+    remove_file = src / ".chezmoiremove"
+    if not remove_file.is_file():
+        return frozenset()
+    home = scratch / ("home-%s-%s" % (chezmoi_os, profile))
+    home.mkdir(exist_ok=True)
+    data = json.loads(overrides(profile, chezmoi_os))
+    env = source_tree.chezmoi_env(home)
+    if container:
+        data["container"] = {"enabled": True}
+        env["STEWARD_HOSTNAME"] = container
+    data["chezmoi"]["sourceDir"] = str(src) if container else "/source"
+    r = subprocess.run(
+        ["chezmoi", "--source", str(src), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
+        input=remove_file.read_text(encoding="utf-8"),
+        capture_output=True, text=True, timeout=120, env=env,
+    )
+    if r.returncode != 0:
+        raise GateFailed(f".chezmoiremove render failed for {profile}/{chezmoi_os}: {r.stderr.strip()[-300:]}")
+    return frozenset(line.strip() for line in r.stdout.splitlines() if line.strip() and not line.strip().startswith("#"))
+
+
+def check_command_diff(rendered, retired=None):
     all_old = set().union(*(old for _, _, old, _ in rendered))
     changed = False
     for label, profile, old, new in rendered:
         print(f"{label}: {len(old)} commands before, {len(new)} after")
+        retired_here = (retired or {}).get(label, frozenset())
         for path in sorted(old - new):
-            print(f"{label}: removed {path}")
-            changed = True
+            if path in retired_here:
+                print(f"{label}: retired {path}")
+            else:
+                print(f"{label}: removed {path}")
+                changed = True
         for path in sorted(new - old):
             if path in all_old or profile == "axon-work-computer":
                 print(f"{label}: added {path}")
@@ -263,13 +289,15 @@ def compare_commands(head, base, cfg, scratch):
     cases = [(os_name, profile, None) for os_name in OS_NAMES for profile in PROFILES]
     cases.extend(("linux", "personal", host) for host in ("steward", "agent-host"))
     rendered = []
+    retired = {}
     for os_name, profile, host in cases:
         label = f"{profile}/{os_name}/{host or 'desktop'}"
         old, new = (commands(target_state(src, os_name, profile, cfg, scratch, host)) for src in (base, head))
         if not old or not new:
             raise GateFailed(f"no commands rendered for {label}")
         rendered.append((label, profile, old, new))
-    return check_command_diff(rendered)
+        retired[label] = _retired_paths(head, os_name, profile, cfg, scratch, host)
+    return check_command_diff(rendered, retired=retired)
 
 
 def main_strict(args, base):
