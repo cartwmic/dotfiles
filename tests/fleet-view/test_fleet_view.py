@@ -1409,7 +1409,7 @@ class GateMeasures(FleetCase):
     def test_gate_measures_counts_the_b2_and_b5_outcomes_of_the_last_24_hours_from_workflows_jsonl(self):
         rows = [{"utc": "2026-12-08T19:00:00.000000Z", "outcome": "dup-refused"},
                 {"utc": "2026-12-08T19:30:00Z", "outcome": "card-closed"},
-                {"utc": "2026-12-08T19:31:00Z", "outcome": "gate-park-refused"},
+                {"utc": "2026-12-08T19:31:00Z", "outcome": "dup-check-error"},
                 {"utc": "bad", "outcome": "dup-refused"},
                 {"utc": "2026-12-06T19:00:00Z", "outcome": "dup-refused"},
                 {"utc": "2026-12-08T19:32:00Z", "outcome": "watchdog-something-failed"},
@@ -1418,11 +1418,11 @@ class GateMeasures(FleetCase):
         done = self.run_view("--gate-measures")
         self.assertEqual(done.returncode, 0, done.stderr)
         counts = self.rows()[0]["workflow_rows_24h"]
-        self.assertEqual((counts["dup-refused"], counts["card-closed"], counts["gate-park-refused"]), (1, 1, 1))
+        self.assertEqual((counts["dup-refused"], counts["card-closed"], counts["dup-check-error"]), (1, 1, 1))
         self.assertNotIn("card-superseded", counts)
         self.assertNotIn("supersede-error", counts)
         self.assertNotIn("watchdog-something-failed", counts)
-        self.assertIn("last 24 h: gate-park-refused 1, dup-refused 1, card-closed 1", done.stdout)
+        self.assertIn("last 24 h: dup-refused 1, dup-check-error 1, card-closed 1", done.stdout)
 
     def test_gate_measures_counts_gates_cleared_from_open_items_in_24_hours_with_the_median_age(self):
         rows = [{"utc": "2026-12-08T19:00:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 3600000},

@@ -218,30 +218,30 @@ class TestClean(Case):
 
 class TestShape(Case):
     def test_trigger_missing_schedule(self):
-        del self.agent("steward-retro")["triggers"][0]["schedule"]
-        self.fails("agents[steward-retro].triggers[workflow:steward-retro].schedule: missing")
+        del self.agent("steward-board-grooming")["triggers"][0]["schedule"]
+        self.fails("agents[steward-board-grooming].triggers[workflow:steward-board-grooming].schedule: missing")
 
     def test_agent_missing_required_field(self):
         for f in ("host", "brain", "seat", "owner_repo", "triggers"):
             reg = copy.deepcopy(self.reg)
-            del next(a for a in reg["agents"] if a["name"] == "steward-retro")[f]
-            self.fails(f"agents[steward-retro].{f}: missing", reg=reg)
+            del next(a for a in reg["agents"] if a["name"] == "steward-board-grooming")[f]
+            self.fails(f"agents[steward-board-grooming].{f}: missing", reg=reg)
 
     def test_empty_triggers(self):
-        self.agent("steward-retro")["triggers"] = []
-        self.fails("agents[steward-retro].triggers: must be a non-empty list")
+        self.agent("steward-board-grooming")["triggers"] = []
+        self.fails("agents[steward-board-grooming].triggers: must be a non-empty list")
 
     def test_duplicate_name(self):
-        self.reg["agents"].append(copy.deepcopy(self.agent("steward-retro")))
-        self.fails("agents[steward-retro].name: duplicate")
+        self.reg["agents"].append(copy.deepcopy(self.agent("steward-board-grooming")))
+        self.fails("agents[steward-board-grooming].name: duplicate")
 
     def test_duplicate_brain(self):
-        self.agent("steward-retro")["brain"] = "thread:steward-token-efficiency"
-        self.fails("agents[steward-retro].brain: duplicate of steward-token-efficiency")
+        self.agent("steward-board-grooming")["brain"] = "thread:steward-token-efficiency"
+        self.fails("agents[steward-board-grooming].brain: duplicate of steward-token-efficiency")
 
     def test_bad_brain_prefix(self):
-        self.agent("steward-retro")["brain"] = "vm:steward-retro"
-        self.fails("agents[steward-retro].brain: must start thread: or pod:")
+        self.agent("steward-board-grooming")["brain"] = "vm:steward-board-grooming"
+        self.fails("agents[steward-board-grooming].brain: must start thread: or pod:")
 
     def test_host_brain_mismatch(self):
         self.agent("budget-steward")["brain"] = "pod:other-steward"
@@ -250,8 +250,8 @@ class TestShape(Case):
         self.fails("agents[budget-steward].host: own-pod:budget-steward needs brain")
 
     def test_unknown_seat(self):
-        self.agent("steward-retro")["seat"] = "seat-scout"
-        self.fails("agents[steward-retro].seat: 'seat-scout' is not a key of seats.json")
+        self.agent("steward-board-grooming")["seat"] = "seat-scout"
+        self.fails("agents[steward-board-grooming].seat: 'seat-scout' is not a key of seats.json")
 
     def test_seat_none_needs_a_note(self):
         del self.agent("steward-retro-mistakes-report")["note"]
@@ -262,20 +262,20 @@ class TestShape(Case):
         self.fails("agents[budget-steward].triggers[shim:budget-steward].note: needed")
 
     def test_unknown_trigger_prefix(self):
-        self.agent("steward-retro")["triggers"][0]["trigger"] = "cron:steward-retro"
-        self.fails("agents[steward-retro].triggers[cron:steward-retro].trigger: prefix must be one of")
+        self.agent("steward-board-grooming")["triggers"][0]["trigger"] = "cron:steward-board-grooming"
+        self.fails("agents[steward-board-grooming].triggers[cron:steward-board-grooming].trigger: prefix must be one of")
 
     def test_unknown_approval_row(self):
-        self.agent("steward-retro")["triggers"][0]["approval_row"] = "steward-retro-x"
-        self.fails("approval_row: 'steward-retro-x' is not a row in schedule-approvals.yaml")
+        self.agent("steward-board-grooming")["triggers"][0]["approval_row"] = "steward-board-grooming-x"
+        self.fails("approval_row: 'steward-board-grooming-x' is not a row in schedule-approvals.yaml")
 
     def test_duplicate_trigger(self):
-        self.agent("steward-retro")["triggers"].append(copy.deepcopy(self.agent("steward-token-efficiency")["triggers"][0]))
+        self.agent("steward-board-grooming")["triggers"].append(copy.deepcopy(self.agent("steward-token-efficiency")["triggers"][0]))
         self.fails("duplicate of steward-token-efficiency")
 
     def test_schedule_differs_from_the_approval_row(self):
-        self.agent("steward-retro")["triggers"][0]["schedule"] = "daily 03:00"
-        self.fails("agents[steward-retro].triggers[workflow:steward-retro].schedule: 'daily 03:00' differs")
+        self.agent("steward-board-grooming")["triggers"][0]["schedule"] = "daily 03:00"
+        self.fails("agents[steward-board-grooming].triggers[workflow:steward-board-grooming].schedule: 'daily 03:00' differs")
 
     def test_wrong_types_are_a_problem_not_a_crash(self):
         for field, value, needle in (
@@ -287,7 +287,7 @@ class TestShape(Case):
             ("lead_types", [1], "lead_types: must be a list of non-blank strings"),
         ):
             reg = copy.deepcopy(self.reg)
-            row = next(a for a in reg["agents"] if a["name"] == "steward-retro")
+            row = next(a for a in reg["agents"] if a["name"] == "steward-board-grooming")
             row[field] = value
             code, out = self.cli(reg=reg)
             self.assertEqual(code, 1, f"{field}: {out}")
@@ -297,23 +297,23 @@ class TestShape(Case):
     def test_blank_required_strings(self):
         for f in ("owner_repo", "seat", "host", "brain"):
             reg = copy.deepcopy(self.reg)
-            next(a for a in reg["agents"] if a["name"] == "steward-retro")[f] = "  "
-            self.fails(f"agents[steward-retro].{f}: must be a non-blank string", reg=reg)
+            next(a for a in reg["agents"] if a["name"] == "steward-board-grooming")[f] = "  "
+            self.fails(f"agents[steward-board-grooming].{f}: must be a non-blank string", reg=reg)
 
     def test_a_trigger_field_of_the_wrong_type(self):
-        self.agent("steward-retro")["triggers"][0]["schedule"] = ["daily"]
+        self.agent("steward-board-grooming")["triggers"][0]["schedule"] = ["daily"]
         self.fails("schedule: must be a non-blank string")
-        self.agent("steward-retro")["triggers"][0]["trigger"] = 5
+        self.agent("steward-board-grooming")["triggers"][0]["trigger"] = 5
         self.fails("trigger: must be a non-blank string")
 
     def test_empty_suffixes_are_rejected(self):
-        self.agent("steward-retro")["brain"] = "thread:"
-        self.fails("agents[steward-retro].brain: 'thread:' has nothing after thread:")
+        self.agent("steward-board-grooming")["brain"] = "thread:"
+        self.fails("agents[steward-board-grooming].brain: 'thread:' has nothing after thread:")
         self.agent("budget-steward")["host"] = "own-pod:"
         self.fails("agents[budget-steward].host: 'own-pod:' has nothing after own-pod:")
         for trig in ("workflow:", "shim:", "bridge:", "keeper:"):
             reg = copy.deepcopy(self.reg)
-            next(a for a in reg["agents"] if a["name"] == "steward-retro")["triggers"][0]["trigger"] = trig
+            next(a for a in reg["agents"] if a["name"] == "steward-board-grooming")["triggers"][0]["trigger"] = trig
             self.fails(f"trigger: nothing after {trig}", reg=reg)
 
     def test_a_malformed_keeper_trigger(self):
@@ -325,7 +325,7 @@ class TestShape(Case):
     def test_a_ghost_bridge_or_shim_namespace(self):
         for prefix in ("bridge", "shim"):
             reg = copy.deepcopy(self.reg)
-            next(a for a in reg["agents"] if a["name"] == "steward-retro")["triggers"][0]["trigger"] = f"{prefix}:does-not-exist"
+            next(a for a in reg["agents"] if a["name"] == "steward-board-grooming")["triggers"][0]["trigger"] = f"{prefix}:does-not-exist"
             self.fails("'does-not-exist' is not a k8s steward directory", reg=reg)
 
     def test_t3_thread_trigger_rejects_empty_suffix_and_needs_no_workload(self):
@@ -367,18 +367,18 @@ class TestShape(Case):
 
 class TestCoverage(Case):
     def test_a_spec_removed_from_the_register(self):
-        self.reg["agents"] = [a for a in self.reg["agents"] if a["name"] != "steward-retro"]
+        self.reg["agents"] = [a for a in self.reg["agents"] if a["name"] != "steward-retro-mistakes-report"]
         code, out = self.cli()
         self.assertEqual(code, 1, out)
-        self.assertIn("stewards.ts spec steward-retro: no row has trigger workflow:steward-retro", out)
+        self.assertIn("stewards.ts spec steward-retro-mistakes-report: no row has trigger workflow:steward-retro-mistakes-report", out)
 
     def test_a_spec_trigger_on_the_wrong_row(self):
         t = self.agent("steward-board-grooming")["triggers"].pop()  # steward-board-gaps
-        self.agent("steward-retro")["triggers"].append(t)
-        self.fails("agents[steward-retro].brain: spec steward-board-gaps has threadKey steward-board-grooming")
+        self.agent("steward-token-efficiency")["triggers"].append(t)
+        self.fails("agents[steward-token-efficiency].brain: spec steward-board-gaps has threadKey steward-board-grooming")
 
     def test_a_ghost_workflow_trigger(self):
-        self.agent("steward-retro")["triggers"].append({"trigger": "workflow:steward-ghost", "schedule": "daily 01:00", "approval_row": "steward-retro"})
+        self.agent("steward-board-grooming")["triggers"].append({"trigger": "workflow:steward-ghost", "schedule": "daily 01:00", "approval_row": "steward-board-grooming"})
         self.fails("workflow:steward-ghost is not a spec in stewards.ts")
 
     def test_a_pinned_k8s_workload_mismatch(self):
@@ -386,8 +386,8 @@ class TestCoverage(Case):
         self.fails("agents[budget-steward].workload: expected deployment other-pod from k8s/budget-steward, got deployment budget-steward")
 
     def test_an_extra_workload_on_non_k8s_row(self):
-        self.agent("steward-retro")["workload"] = {"namespace": "steward-retro", "kind": "deployment", "name": "retro"}
-        self.fails("agents[steward-retro].workload: namespace 'steward-retro' has no matching k8s manifest workload")
+        self.agent("steward-board-grooming")["workload"] = {"namespace": "steward-board-grooming", "kind": "deployment", "name": "board"}
+        self.fails("agents[steward-board-grooming].workload: namespace 'steward-board-grooming' has no matching k8s manifest workload")
 
     def test_an_approvals_row_left_unlisted(self):
         text = APPROVALS.read_text() + '  brand-new-agent:\n    kind: t3-workflow\n    schedule: "daily 01:00"\n    enabled: true\n'
@@ -398,8 +398,8 @@ class TestCoverage(Case):
         self.fails("not_agents approval-row no-such-row: not a row in schedule-approvals.yaml")
 
     def test_an_excluded_approval_row_that_is_a_trigger(self):
-        self.reg["not_agents"].append({"kind": "approval-row", "id": "steward-retro", "reason": "x"})
-        self.fails("not_agents approval-row steward-retro: also used")
+        self.reg["not_agents"].append({"kind": "approval-row", "id": "steward-board-grooming", "reason": "x"})
+        self.fails("not_agents approval-row steward-board-grooming: also used")
 
     def test_every_not_agent_approval_row_is_checked_against_the_file(self):
         rows = checker.parse_approvals(APPROVALS.read_text())
@@ -500,7 +500,7 @@ class TestThreadsFile(Case):
         return p
 
     def test_the_known_keys_pass(self):
-        code, out = self.cli(threads=self.write(["steward-board-grooming", "steward-token-efficiency", "steward-retro"]))
+        code, out = self.cli(threads=self.write(["steward-board-grooming", "steward-token-efficiency", "steward-retro-mistakes-report"]))
         self.assertEqual(code, 0, out)
 
     def test_an_orphan_key_fails(self):

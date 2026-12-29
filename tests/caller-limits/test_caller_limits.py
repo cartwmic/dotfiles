@@ -324,6 +324,14 @@ class HomelabChat(Home):
         for name in ("a new chat", "workflow:1"):
             self.assertEqual(self.answers(name, [("Bash", BOT), READS[1]]), {"deny"})
 
+    def test_empty_thread_id_on_homelab_host_does_not_false_refuse_non_thread_subprocess(self):
+        """An empty T3CODE_THREAD_ID='' (even with other T3CODE_* env vars set) on a host with HOMELAB_FILE must not call caller('') or refuse."""
+        self.hide_record()
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}})
+        done = self.run_command(self.in_scratch(command("claude")), "", payload, T3CODE_THREAD_ID="", T3CODE_HOME=str(self.home / ".t3"))
+        self.assertEqual((done.returncode, done.stdout.strip(), done.stderr.strip()), (0, "", ""))
+        self.assertEqual([line for line in self.lines("agent-harness/guard.jsonl") if line.get("action") == "record-unreadable"], [])
+
 
 class Relay(Home):
     """The pod's notice relay: agent-made, on the small model, and its first message has no `Seat:` line."""

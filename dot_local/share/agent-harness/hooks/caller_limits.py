@@ -354,7 +354,7 @@ def main(argv):
             print("caller_limits.py cannot read T3's record: %s: %s" % (type(err).__name__, err), file=sys.stderr)
             return 1
         return 0
-    thread_id = os.environ.get("T3CODE_THREAD_ID", "")
+    thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip()
     if argv == ["--remind"]:
         try:
             if not thread_id and not sys.stdin.isatty():
@@ -369,7 +369,7 @@ def main(argv):
     harness = argv[1]
     load("guard_deadline").arm("caller check", DEADLINE_S)
     kind = NORMAL
-    if thread_id or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
+    if thread_id:
         kind = caller(thread_id)
     raw = sys.stdin.read()
     why = judge(kind, harness, raw) if kind != NORMAL or (thread_id and harness == "antigravity") else None

@@ -1,5 +1,8 @@
 """The command line: arguments, what is printed, and one JSON log line per run (design principle 14).
 
+Synchronous entrypoints: `verify --json` (used by shartifact_vouch_gate.py and vouch-sign-off.ts) and `waive`.
+Internal workflow helpers: `check` and `judge` (driven by dot_t3/workflows/vouch.ts).
+
 Exit codes: 0 pass or recorded; 1 not passed or refused; 2 typed wrong. A refusal prints the reason and a `Next:` line on stderr.
 The log is `${XDG_STATE_HOME:-~/.local/state}/agent-ops/vouch.jsonl` (`VOUCH_LOG` moves it). A line holds the action, the outcome, the
 exit code, the duration, the file's name and a 12-character fingerprint. It never holds a file's text.

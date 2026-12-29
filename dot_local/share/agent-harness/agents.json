@@ -31,20 +31,6 @@
       ]
     },
     {
-      "name": "steward-retro",
-      "host": "omarchy",
-      "brain": "thread:steward-retro",
-      "seat": "scout",
-      "owner_repo": "cartwmic/dotfiles",
-      "triggers": [
-        {
-          "trigger": "workflow:steward-retro",
-          "schedule": "daily 17:30",
-          "approval_row": "steward-retro"
-        }
-      ]
-    },
-    {
       "name": "steward-retro-mistakes-report",
       "host": "omarchy",
       "brain": "thread:steward-retro-mistakes-report",

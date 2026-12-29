@@ -54,7 +54,8 @@ runScenario(async () => {
   setSendMode('ok');
   process.env.COORDINATOR_STATE_FILE = path.join(tmpRoot, 'STATE.md');
   const paths = watchdogPaths('');
-  fs.mkdirSync(path.dirname(paths.openItemsPath), {recursive:true});
+  const ownerHoldsPath = path.join(path.dirname(paths.alertedPath), 'owner-holds.jsonl');
+  fs.mkdirSync(path.dirname(ownerHoldsPath), {recursive:true});
   const scan = async (ongoing, why, ...sources) => {
     const found = await scanAndTell(Date.now());
     const told = found.details.filter(d => d.startsWith('source-error ')).length;
@@ -63,15 +64,17 @@ runScenario(async () => {
     same(lines, sources, why+': what the Coordinator is told');
   };
   await scan(0, 'missing files are no error');
-  fs.writeFileSync(paths.openItemsPath, '{');
-  await scan(1, 'unreadable gates', 'open-gates');
+  fs.mkdirSync(ownerHoldsPath);
+  await scan(1, 'unreadable owner holds', 'owner');
   await scan(1, 'the same error again');
   fs.mkdirSync(paths.stateFile);
   await scan(2, 'a second source is new, and does not clear the first', 'coordinator');
-  fs.writeFileSync(paths.openItemsPath, '{"items":{}}');
+  fs.rmSync(ownerHoldsPath, {recursive:true});
+  fs.writeFileSync(ownerHoldsPath, '');
   await scan(1, 'a good read clears only its own source');
-  fs.writeFileSync(paths.openItemsPath, '{');
-  await scan(2, 'and the next failure is told again', 'open-gates');
+  fs.rmSync(ownerHoldsPath);
+  fs.mkdirSync(ownerHoldsPath);
+  await scan(2, 'and the next failure is told again', 'owner');
   console.log(JSON.stringify({ok:true}));
 });
 """)
@@ -321,7 +324,7 @@ if (/ledger|liveness/.test(JSON.stringify(scans().pop()))) fail('the scan row st
 reset();
 const now = Date.now();
 fs.writeFileSync(process.env.COORDINATOR_STATE_FILE = path.join(tmpRoot, 'STATE.md'), '- **Parked:** `mcp:lead`');
-execFileSync('python3', [path.resolve(wfDir, '../../dot_local/bin/executable_gate-park'), '--owner', 'mcp:lead', '--parked-at', iso(45*24*HOUR)]);
+writeJsonl(path.join(opsDir, 'owner-holds.jsonl'), [{name: 'mcp:lead', owner_hold: true, parked_at: iso(45*24*HOUR)}]);
 const {holdSnapshot, readJsonlRows} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const marks = readJsonlRows(path.join(opsDir, 'owner-holds.jsonl'));
 const prior = {'state:mcp:lead':String(now-45*24*HOUR)}, note = fs.readFileSync(process.env.COORDINATOR_STATE_FILE, 'utf8');
