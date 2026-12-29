@@ -213,7 +213,7 @@ def send(chat, purpose, entries):
     outcome = 'sent'
     if mode == 'unknown':
         outcome = 'unconfirmed'
-        print('Delivery unconfirmed. Check the destination and do not resend.', file=sys.stderr)
+        print('Delivery unconfirmed. Check the destination and do not resend. If missing, report the failed delivery.', file=sys.stderr)
         if chat == 'main' and purpose == 'correction':
             print('If receipt is confirmed, pipe the same input to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py main save-correction.', file=sys.stderr)
     elif error:
@@ -239,6 +239,16 @@ def due(previous, now, minutes):
     return not previous or round((now - previous) / 600) >= minutes // 10
 
 
+def format_correction(text):
+    revised, _, original = text.partition('\nOriginal:')
+    original = original.strip()
+    missing = 'Correction (original not given)'
+    if not original and revised.rstrip('.').endswith(missing):
+        return text
+    quote = 'Correction. Original: ' + original if original else missing + '.'
+    return revised.rstrip() + '\n' + quote
+
+
 def deliver(args):
     command = args[0]
     replace_key = purpose = ''
@@ -257,10 +267,7 @@ def deliver(args):
         if not text:
             raise ValueError('Empty message')
         if purpose == 'correction':
-            revised, _, original = text.partition('\nOriginal:')
-            quote = 'Correction. Original: ' + original.strip() if original.strip() else 'Correction (original not given).'
-            if original.strip() or not revised.rstrip('.').endswith('Correction (original not given)'):
-                text = revised.rstrip() + '\n' + quote
+            text = format_correction(text)
         entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
         if not save_only and purpose != 'routine':
             sent = send(command, purpose, [entry])
@@ -384,12 +391,8 @@ def main(args):
     if args == ['tick'] and not INTERVAL.exists():
         return 0
     ok = deliver(args)
-    if args[:2] in (['main', 'save-correction'], ['main', 'correction']):
-        return 0 if ok else 1
     if args == ['tick'] and INTERVAL.exists():
         measure()
-    if not ok:
-        print('Delivery not confirmed. Check the destination before retrying a direct message.', file=sys.stderr)
     return 0 if ok else 1
 
 

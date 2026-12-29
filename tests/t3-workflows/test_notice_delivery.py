@@ -13,11 +13,19 @@ HOOK = Path(__file__).resolve().parents[2]/"dot_local/share/agent-harness/workfl
 
 
 sys.path.insert(0, str(HOOK.parent))
-from notice_delivery import due
+from notice_delivery import due, format_correction
 from notice_usage import rates, usage
 
 
 class Policy(unittest.TestCase):
+    def test_format_correction(self):
+        self.assertEqual(format_correction('new\nOriginal: old'), 'new\nCorrection. Original: old')
+        flagged = 'new\nCorrection (original not given)'
+        for text in ('new', 'new\nOriginal: '):
+            self.assertEqual(format_correction(text), flagged + '.')
+        for text in (flagged, flagged + '.'):
+            self.assertEqual(format_correction(text), text)
+
     def test_windows_and_price(self):
         self.assertFalse(due(1, 600, 20))
         self.assertTrue(due(1, 600, 10))
@@ -378,6 +386,9 @@ print(os.environ['REPLY'])
         env['REPLY'] = 'truncated'
         unknown = self.send('coordinator', 'now', text='Lost reply', extra_env=env, ok=False)
         self.assertIn('unconfirmed', unknown.stderr)
+        self.assertIn('do not resend', unknown.stderr)
+        self.assertIn('report the failed delivery', unknown.stderr)
+        self.assertNotIn('retry', unknown.stderr)
         self.assertEqual(self.calls.read_text(), '')
         env['REPLY'] = '{"isError":true}'
         fallback = self.send('coordinator', 'now', text='Rejected', extra_env=env)
