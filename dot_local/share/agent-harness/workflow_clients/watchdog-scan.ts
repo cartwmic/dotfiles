@@ -2072,6 +2072,13 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
     const message = resume
       ? `Resume ${resume} before starting new work.${parsed.wake_model ? " Room on " + parsed.wake_model + "." : ""} ${parsed.wake_model ? "Check the latest allowance before resuming." : "Check the lead and choose the account manually."}`
       : `Slot open (${trigger}): next ready item is ${pick.item.key} (${pick.item.title}) on ${pick.model.label} (${pick.model.name}). Run \`lead-next\` to review and launch.`;
+    const saveSlot = () => {
+      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" });
+    };
+    if (collectNotices() && await collectUpdate(runCommandResult, "coordinator", message, "slot-open")) {
+      saveSlot();
+      return row("told", "queued", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
+    }
     const sent = await deliverNotice("slot-open", coord, message, {
       items: [pick.item.key, `lead-next:${actionId}`],
       told: (saved) => { saved.slotWake = { lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" }; },
