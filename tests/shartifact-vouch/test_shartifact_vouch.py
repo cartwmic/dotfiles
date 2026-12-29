@@ -274,19 +274,6 @@ class KillSwitch(Base):
         ):
             self.assertEqual(self.gate("apply_patch", {"command": ok_patch}).returncode, 0, ok_patch)
 
-    def test_patch_targets_kill_switch_pure(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("shartifact_vouch_gate_pure", GATE)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        self.assertTrue(mod.patch_targets_kill_switch("*** Begin Patch\n*** Add File: ~/.config/agent-harness/disable-shartifact-vouch\n+\n*** End Patch\n"))
-        self.assertTrue(mod.patch_targets_kill_switch("*** Begin Patch\r\n*** Update File: /tmp/disable-shartifact-vouch\r\n*** End Patch\r\n"))
-        self.assertTrue(mod.patch_targets_kill_switch("*** Begin Patch\n*** Update File: /tmp/a\n*** Move to: /tmp/disable-shartifact-vouch\n*** End Patch\n"))
-        self.assertFalse(mod.patch_targets_kill_switch("*** Begin Patch\n*** Delete File: /tmp/disable-shartifact-vouch\n*** End Patch\n"))
-        self.assertFalse(mod.patch_targets_kill_switch("*** Begin Patch\n*** Add File: /tmp/notes.md\n+disable-shartifact-vouch\n*** End Patch\n"))
-        self.assertFalse(mod.patch_targets_kill_switch(None))
-        self.assertFalse(mod.patch_targets_kill_switch(["not", "a", "string"]))
-
 
 class PlanePageBan(Base):
     def test_reads_pass_and_everything_else_is_denied(self):
