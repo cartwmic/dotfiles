@@ -1933,8 +1933,14 @@ def nightly_command(argv, cwd, env, as_user, emit):
                     if isinstance(step, dict) and isinstance(step.get("exit"), int):
                         emit("\n")
                         emit("nightly job: " + json.dumps(name) + "\n")
-                        if pid not in errors and not any(p == pid for p, _ in active):
+                        unfinished = [key for key in active if key[0] == pid]
+                        for key in unfinished:
+                            last = active.pop(key)
+                            if key[1] not in failed:
+                                report(key[1], f"{last} (worker exited {step['exit']})")
+                        if pid not in errors and not unfinished:
                             report(name, f"worker exited {step['exit']} before reporting a failure")
+                        errors.discard(pid)
                     elif step is None:
                         active.pop((pid, name), None)
                     elif isinstance(step, str) and step.startswith("running "):

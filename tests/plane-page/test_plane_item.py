@@ -209,6 +209,13 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(list(parse(lines)), ["test_a.T.test_busy"])
         self.assertEqual(parse(["FAIL setup (exit 1, 4s)"]), {"setup": "suite failed"})
 
+    def test_nightly_disconnect_reports_only_what_reached_the_log(self):
+        parse = runpy.run_path(str(SCRIPT))["nightly_failures"]
+        lines = ["kgate[kgate-123-45]: running [scripts/ci-linux.sh]", "kgate: connection lost"]
+        self.assertEqual(parse(lines), {"Linux check": "no further test output recorded"})
+        lines.insert(1, 'nightly case: ["suite / test_file.T.test_bad", "running test_bad"]')
+        self.assertEqual(parse(lines), {"suite / test_file.T.test_bad": "running test_bad"})
+
     def test_nightly_keeps_unrelated_failures_alongside_named_cases(self):
         parse = runpy.run_path(str(SCRIPT))["nightly_failures"]
         lines = ["FAIL tests/retired (exit 1, 1.0s)", "FAIL vouch-pass-string (exit 1, 1.0s)",

@@ -747,6 +747,16 @@ another step shows the callback it entered last.
 No agent starts. If the board is unavailable, the service fails and the log
 remains available for replay with `plane-item nightly AGENT --log FILE --revision COMMIT`.
 
+| How the overnight run ends | What reaches the board |
+| --- | --- |
+| All checks pass | Nothing. |
+| A test fails | Its name and last recorded step. A repeat adds a comment. |
+| The deadline expires | Unfinished tests or setup and cleanup steps, plus earlier failures. |
+| A worker exits abnormally | Its unfinished test and exit status, or the job name if no test started. |
+| The worker yields to ordinary work, maintenance or a fan check | Failures already recorded, including crashed workers. Interrupted tests stay off the board. |
+| Someone stops it by hand | Disabling the timer stops future starts. Cancelling the client alone reports available failures or a generic check failure. Stopping the service itself can prevent reporting. |
+| The connection drops | Unavailability before launch skips the slot. A lost worker after launch reports the names received or a generic check failure. Records still in transit can be lost. |
+
 The first scheduled attempt records the date fourteen days later in `until`.
 On that date the timer disables itself unless a person has confirmed an
 intermittent failure caught before it delayed a change. Record the evidence

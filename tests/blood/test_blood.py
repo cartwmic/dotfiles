@@ -66,6 +66,7 @@ class NightlyTimerTests(unittest.TestCase):
 *) exec /usr/bin/date "$@";;
 esac""")
             exe(root / "kgate", '''echo "$TODAY $SLOT" >>"$HOME/calls"
+if [ "$OUTCOME" = stop ]; then kill -TERM "$SCHEDULER"; exit 143; fi
 if [ "$OUTCOME" = long ]; then touch "$HOME/finished"; exit 1; fi
 if [ "$OUTCOME" = busy ]; then echo backup >&2; exit 75; fi
 exit "$OUTCOME"''')
@@ -93,7 +94,15 @@ exit "$OUTCOME"''')
             (state / "confirmed").write_text("early catch: AGENT-123")
             run("2027-01-17")
             self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-17 02:35")
-            log = run("2027-01-18", "02:25", "long", expected=1)
+            for code in ("124", "143"):
+                run("2027-01-18", outcome=code, expected=1)
+                self.assertEqual((root / "calls").read_text().splitlines()[-2:], ["2027-01-18 02:35", "reported"])
+            env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY="2027-01-19", SLOT="02:25", OUTCOME="stop")
+            stopped = subprocess.run(["sh", "-c", 'export SCHEDULER=$$; exec "$1"', "test", binary],
+                                     cwd=repo, env=env, capture_output=True, timeout=60)
+            self.assertEqual(stopped.returncode, -15, stopped.stderr)
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-19 02:25")
+            log = run("2027-01-20", "02:25", "long", expected=1)
             self.assertIn("not run: 02:35", log)
             self.assertIn("not run: 02:45", log)
             self.assertNotIn("not run: 02:25", log)

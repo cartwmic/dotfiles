@@ -7723,6 +7723,29 @@ esac
             cases = [json.loads(line.split(": ", 1)[1])[0] for line in lines if line.startswith("nightly case: ")]
             self.assertEqual(cases, ["test_yield.T.test_first"])
 
+    @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
+    def test_yield_keeps_a_dead_worker_but_not_the_live_one(self):
+        import runpy
+        parse = runpy.run_path(str(ROOT / "dot_local/bin/executable_plane-item"))["nightly_failures"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.mkfifo(root / "ready")
+            for suite, action in (("dead", "open('ready').close(); os._exit(9)"),
+                                  ("alive", "open('ready', 'w').close(); signal.pause()")):
+                (root / suite).mkdir()
+                (root / suite / "test_case.py").write_text(
+                    "import unittest, signal, os\nclass T(unittest.TestCase):\n"
+                    "    def test_case(self): " + action + "\n")
+            lines = []
+            def send(line):
+                lines.append(line)
+                if line.startswith("nightly job: "):
+                    (root / "nightly-stop").touch()
+            cmd = [sys.executable, str(ROOT / "scripts/ci-par-suites.py"), "2", "dead", "alive"]
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 35), KGATE_OUT=tmp)
+            self.assertEqual(K.nightly_command(cmd, tmp, env, {"stdout": subprocess.DEVNULL}, send), 1)
+            self.assertEqual(parse(lines), {"dead / test_case.T.test_case": "running test_case (worker exited 9)"})
+
     def test_a_stalled_tool_install_names_the_tool(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -7900,6 +7923,8 @@ for case in ('test_failure', 'test_a', 'test_b'):
             log.write("kgate[kgate-123-45]: running [scripts/ci-linux.sh]\n")
             log.flush()
             self.assertEqual(K.idle_result(69, log), 1)
+            self.assertEqual(K.idle_result(143, log), 1)
+            self.assertEqual(K.idle_result(0, log), 0)
 
     def test_a_failure_during_the_probe_is_not_a_skip(self):
         with mock.patch.object(K, "Cluster"), mock.patch.object(K, "idle_room", side_effect=[None, "busy"]), \
