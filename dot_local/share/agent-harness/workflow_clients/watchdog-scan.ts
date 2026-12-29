@@ -1876,10 +1876,12 @@ function scanMemoryCeiling(alerted: Alerted, found: Candidates): void {
   const match = /^oom_kill\s+(\d+)\s*$/m.exec(read(eventsFile));
   const ended = match ? Number(match[1]) : null;
   const before = state.lastEnded ?? null;
-  if (ended !== null && before !== null && ended > before) {
-    found.memoryEnded = ended - before;
+  // A lower count than before means that the group was made again (a restart): every one it holds is new.
+  const more = ended === null || before === null ? 0 : ended >= before ? ended - before : ended;
+  if (more > 0) {
+    found.memoryEnded = more;
     found.memoryLimitAlerts += 1;
-    noteStuck(found, `memory ran out for the agents: Linux ended ${ended - before} of their processes since the previous scan. A job says so in its own end message. Which ones: journalctl -k -g "Memory cgroup out of memory"`);
+    noteStuck(found, `memory ran out for the agents: Linux ended ${more} of their processes since the previous scan. A job says so in its own end message. Which ones: journalctl -k -g "Memory cgroup out of memory"`);
   }
   const root = process.env.WATCHDOG_CGROUP_ROOT ?? "/sys/fs/cgroup";
   const guaranteed = Number(read(path.join(root, "user.slice/memory.low")).trim()) > 0;
@@ -1889,7 +1891,7 @@ function scanMemoryCeiling(alerted: Alerted, found: Candidates): void {
     found.memoryLimitAlerts += 1;
     noteStuck(found, "the memory guarantee for the cluster and T3 on omarchy does nothing now: the kernel option memory_recursiveprot is gone. Put it back: run the homelab play 83_omarchy_memory_guarantee.yaml again");
   }
-  alerted.memoryLimit = { ...state, lastEnded: ended, guaranteeOff };
+  alerted.memoryLimit = { ...state, lastEnded: ended ?? before, guaranteeOff };
 }
 
 // How many faults a scan found. Diagnostics and faults told before never enter it.

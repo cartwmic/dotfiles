@@ -520,6 +520,14 @@ setOption(false);
 same((await look())[0], 'told', 'and a second loss is told again');
 setEnded(0);
 same(await look(), ['healthy'], 'a restart sets the count back to 0: nothing to tell');
+setEnded(9);
+await look();
+fs.unlinkSync(memFile);
+await look();
+setEnded(10);
+same((await look())[1].includes('Linux ended 1 of their processes'), true, 'a scan that could not read the count keeps the last one');
+setEnded(2);
+same((await look())[1].includes('Linux ended 2 of their processes'), true, 'a lower count after a restart: all of it is new');
 """)
 
 

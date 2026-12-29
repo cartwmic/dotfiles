@@ -37,6 +37,10 @@ if [ ! -f "$unit" ]; then
   t3 service install || { log ERROR "t3 service install failed"; exit 1; }
   fresh=yes
 fi
+# One computer has a saved memory limit of 14G, the same as the new ceiling: nothing would slow the agents before the kernel ends one. Once: 13G, before the reload brings the ceiling.
+if grep -qsx "MemoryHigh=15032385536" "$HOME/.config/systemd/user.control/app-t3code.slice.d/50-MemoryHigh.conf"; then
+  "$HOME/.local/bin/agent-limits" memory 13G || log WARN "could not lower the saved memory limit; run by hand: agent-limits memory 13G"
+fi
 if ! systemctl --user daemon-reload; then
   log WARN "systemctl --user daemon-reload failed; run it by hand (the PATH drop-in is read after it)"
   exit 0

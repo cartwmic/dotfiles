@@ -704,6 +704,17 @@ class RunAndWake(unittest.TestCase):
         for text, want in (("low 0\nhigh 9\nmax 4\noom 2\noom_kill 0\noom_group_kill 0\n", 0), ("oom 2\noom_kill 3\noom_group_kill 0\n", 3), ("oom_kill x\n", 0)):
             (group / "memory.events").write_text(text)
             self.assertEqual(read(), want, text)
+        said = mod.status_of({"exit": 1, "signal": None, "ended_for_memory": 3})
+        self.assertIn("exit 1 (memory ran out: Linux ended 3 of its processes", said)
+        self.assertEqual(mod.status_of({"exit": 1, "signal": None}), "exit 1")
+
+    def test_a_wait_says_that_memory_ran_out(self):
+        result = self.launch("--", "true")
+        job = self.job_id(result)
+        self.replay(job)
+        lines = self.log.read_text().splitlines()
+        self.log.write_text("".join(json.dumps({**r, "ended_for_memory": 2} if r["event"] == "end" and r["job"] == job else r) + "\n" for r in map(json.loads, lines)))
+        self.assertIn("memory ran out: Linux ended 2 of its processes", self.launch("--wait", job).stdout)
 
     # --- a job outlives the systemd scope of the session that started it (T3 stops a Claude session's scope, killing its cgroup) ---
     def scope_env(self):

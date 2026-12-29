@@ -519,9 +519,7 @@ def watch(job, cmd, output, thread, report, scope, slice_):
             starved = ended_for_memory() if scope else 0  # only in a scope of its own: elsewhere the count is not this job's
             record(job, "end", exit=code if code >= 0 else None, signal=sig, duration_s=round(time.monotonic() - started, 3), **({"stopped": stopped} if stopped else {}),
                    **({"ended_for_memory": starved} if starved else {}))
-            status = f"killed by {sig}" if sig else f"exit {code}"
-            if starved:
-                status += f" (memory ran out: Linux ended {starved} of its processes; this is not a normal result, run it again, on the cluster if it is big)"
+            status = status_of({"signal": sig, "exit": code, "ended_for_memory": starved})
     deliver(job, thread, message(job, status, time.monotonic() - started, cmd, output), stopped)
     try:
         os.unlink(lock_path(job))  # the job is settled: a sweep has nothing to look at
@@ -629,7 +627,11 @@ def owed(rs, boot):
 
 
 def status_of(end):
-    return f"killed by {end['signal']}" if end.get("signal") else f"exit {end.get('exit')}"
+    """How a job ended, in the words of every message about it: the wake, a wait, a late wake and a lost job."""
+    status = f"killed by {end['signal']}" if end.get("signal") else f"exit {end.get('exit')}"
+    if end.get("ended_for_memory"):
+        status += f" (memory ran out: Linux ended {end['ended_for_memory']} of its processes; this is not a normal result, run it again, on the cluster if it is big)"
+    return status
 
 
 def lost_message(job, start, end, restarted):
