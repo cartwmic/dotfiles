@@ -1494,6 +1494,34 @@ for(const {brief} of seen.agents){
  assert(!brief.includes('private fixture ask 721') && !brief.includes('private fixture value 947'));
 }
 assert(log().some(row=>row.stage==='evidence'&&row.report_seconds===52&&row.pending===1&&row.other_versions===1));
+out.observations.use.result='Both spaces disappeared';
+fs.writeFileSync(form,JSON.stringify(out));
+const changed=await review();
+assert(changed.agents.length>0,'changed evidence was skipped');
+assert(changed.agents.every(agent=>agent.brief.includes('Both spaces disappeared')));
+out.asked[0].words='different private wording';
+fs.writeFileSync(form,JSON.stringify(out));
+assert.equal((await review()).agents.length,0);
+const problems=[];
+for(const length of [109000,121000]){
+ out.observations.use.result='y'.repeat(length)+' remaining spaces';
+ fs.writeFileSync(form,JSON.stringify(out));
+ const long=await review();
+ assert(long.agents.length);
+ for(const {brief} of long.agents){
+  if(brief.length>110000) problems.push('oversize');
+  if(brief.includes(form)) problems.push('private file');
+  const match=/Review evidence file: (.+)/.exec(brief);
+  if(!match){problems.push('no separate evidence');continue;}
+  const evidence=fs.readFileSync(match[1],'utf8');
+  assert(evidence.includes(out.observations.use.result));
+  assert(!evidence.includes('private fixture value 947')&&!evidence.includes('different private wording'));
+ }
+}
+assert.deepEqual(problems,[]);
+fs.writeFileSync(form,'{');
+const broken=await review();
+assert(broken.summary.includes(form),broken.summary);
 """)
 
     def test_the_diff_and_the_principles_come_with_the_brief(self):
@@ -3913,6 +3941,17 @@ same(R.repairList(both).repairs.flatMap(r=>r.checks).map(x=>[x.reviewer,x.key,x.
 const personal=R.addReview(R.newRound(fixed,at('c','changed')),2,done(b,fit),[
  {...risk,key:'fits',breaks:'1-astra-1: Still missing the text.'}]);
 same(R.repairList(personal).findings.filter(r=>r.active).map(r=>r.item.id),['2-nova-1','1-astra-1']);
+""")
+
+    def test_report_edits_need_a_read_even_on_the_same_commit(self):
+        self.check(r"""
+const first={...at('a'),report:'original'};
+const read=R.addReview(R.newRound(empty,first),1,done(a),[]);
+same(R.newRound(read,first).rounds.length,1);
+const changed=R.newRound(read,{...first,report:'edited'});
+same(changed.rounds.length,2);
+assert.equal(R.assignment(changed,a).since,undefined);
+same(R.assignment(R.newRound(read,{...at('b'),report:'original'}),a).since.head,first.head);
 """)
 
     def test_the_mark_dates_the_fix_and_the_finding_identifies_its_reviewer(self):

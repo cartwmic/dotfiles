@@ -100,6 +100,19 @@ test("a request to the owner needs a recommendation and a first sentence of at m
   assert.throws(ask("Yes.", sentence(121)), /The first sentence of line 1 is 121 characters and the limit is 120\./);
 });
 
+test("only the evidence seen by reviewers changes the review fingerprint", () => {
+  const out = closeoutTemplate(RECORD);
+  const digest = () => checkCloseout(RECORD, out, true).digest;
+  assert.equal(digest(), undefined);
+  out.lines[0].not_done = "Waiting on the bank";
+  const first = digest();
+  assert.ok(first);
+  out.asked[0].words = "private note";
+  assert.equal(digest(), first);
+  out.lines[0].not_done = "Waiting on delivery";
+  assert.notEqual(digest(), first);
+});
+
 test("a passing test stays separate from reopening a saved value in use", () => {
   const out = filled();
   const report = checkCloseout(RECORD, out);

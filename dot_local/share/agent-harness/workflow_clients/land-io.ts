@@ -4,8 +4,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { authorize, closeoutTemplate, question, verifyIntent } from "../change/intent.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { authorize, checkCloseout, closeoutTemplate, question, verifyIntent } from "../change/intent.ts";
 import type { RecordFile } from "../change/intent.ts";
 import { reviewRule, selectedReviewers } from "../seats/load-seat-models.ts";
 import type { Reviewer } from "../seats/load-seat-models.ts";
@@ -21,20 +21,39 @@ function stateDir(): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "coordinator");
 }
 
+export function reviewEvidenceFile(evidence: string) {
+  const dir = path.join(stateDir(), "review-evidence");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, createHash("sha256").update(evidence).digest("hex") + ".txt");
+  fs.writeFileSync(file, evidence, { mode: 0o600 });
+  return file;
+}
+
 export function openReport(intent: RecordFile) {
   const dir = path.join(stateDir(), "closeouts");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const original = path.join(dir, intent.sha256 + ".json");
-  const read = (file: string) => JSON.parse(fs.readFileSync(file, "utf8"));
+  const guidance = (file: string) => "Reread the owner's messages at " + intent.source + ". Fill " + file +
+    " and run the command again. For friction, none is the normal answer.";
+  const read = (file: string) => {
+    const body = fs.readFileSync(file, "utf8");
+    try { return JSON.parse(body); } catch { throw Error("Invalid JSON. " + guidance(file)); }
+  };
   const earlier = unlessMissing(() => read(original), null);
-  const file = earlier && !("observations" in earlier) ? original + ".new.json" : original;
+  const file = !earlier?.observations && Array.isArray(earlier?.lines) && earlier.lines.some((row: object) => row && Object.hasOwn(row, "proof")) ? original + ".new.json" : original;
+  let created = false;
   try {
     fs.writeFileSync(file, JSON.stringify(closeoutTemplate(intent), null, 2) + "\n", { mode: 0o600, flag: "wx" });
-    return { file, created: true, input: read(file) };
+    created = true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    return { file, created: false, input: read(file) };
   }
+  const check = (reviewing = false) => {
+    const input = read(file);
+    try { return { ...checkCloseout(intent, input, reviewing), friction: input.friction }; }
+    catch (error) { throw Error((error as Error).message + ". " + guidance(file)); }
+  };
+  return { file, created, guidance: guidance(file), check };
 }
 
 // Only a file or folder that is not there is empty. Anything else that stops a read is an error.

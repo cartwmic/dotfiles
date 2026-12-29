@@ -270,5 +270,7 @@ export function checkCloseout(record: RecordFile, input: Closeout, reviewing = f
   if (!reviewing) for (const key of Object.keys(observations)) {
     if (!used.has(key)) throw Error("Unreferenced observation: " + key);
   }
-  return { notDone, missing, seconds, tests, pending: pending.size, versions: [...versions], report };
+  const filled = used.size || tests || [...lines, ...examples].some(row => row.not_done);
+  const digest = filled ? createHash("sha256").update(JSON.stringify(report)).digest("hex") : undefined;
+  return { notDone, missing, seconds, tests, pending: pending.size, versions: [...versions], report, digest };
 }

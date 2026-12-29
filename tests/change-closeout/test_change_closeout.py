@@ -299,6 +299,17 @@ class ChangeCloseout(unittest.TestCase):
         self.assertEqual(row["sha256"], out["intent"])
         self.assertEqual(self.friction(), [])
 
+    def test_existing_report_errors_point_back_to_the_form_and_source(self):
+        self.intent()
+        self.change("intent")
+        self.change("brief")
+        for content in (self.form().read_text(), "{"):
+            self.form().write_text(content)
+            error = self.change("closeout", ok=False)
+            self.assertIn(str(self.form()), error)
+            self.assertIn("owner-1", error)
+            self.assertIn("Reread", error)
+
     def test_review_starts_the_report_and_installation_stays_open(self):
         self.intent()
         self.change("intent")

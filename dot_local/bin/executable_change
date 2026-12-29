@@ -16,7 +16,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { authorize, checkAsk, checkCloseout, hashIntent, LONGEST, planeLine, question, verifyIntent } = require(root + "/change/intent.ts");
+const { authorize, checkAsk, hashIntent, LONGEST, planeLine, question, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 const thread = (process.env.T3CODE_THREAD_ID || "").trim();
@@ -83,12 +83,12 @@ function reportForm(record) {
 }
 function fillOrClose(record) {
   if (closed(record.sha256)) throw Error("This intent is already closed out: " + record.sha256);
-  const { file, created, input } = reportForm(record);
+  const { file, created, guidance, check } = reportForm(record);
   if (created) {
-    console.log("Source: " + record.source + "\nReread the owner's own messages, not a summary. Fill " + file + " and run the command again.\nFor friction, none is the normal answer. One line only if something really cost time.");
+    console.log(guidance);
     return { template: true, sha256: record.sha256 };
   }
-  const { notDone, missing, seconds, tests, pending, versions, report } = checkCloseout(record, input);
+  const { notDone, missing, seconds, tests, pending, versions, report, friction } = check();
   for (const version of versions) {
     if (git("cat-file", "-t", version).trim() !== "commit") throw Error("Expected commit " + version);
   }
@@ -103,7 +103,7 @@ function fillOrClose(record) {
   fs.mkdirSync(path.dirname(log), { recursive: true });
   // The same fields as a line from agent-report.
   fs.appendFileSync(log, JSON.stringify({ ts: new Date().toISOString().slice(0, 19) + "Z", run: record.sha256, stage: "closeout", seat: COORDINATOR_SEAT || "lead",
-    message: record.repo + ": " + input.friction.trim(), session: T3CODE_THREAD_ID || CODEX_THREAD_ID || CLAUDE_CODE_SESSION_ID || null }) + "\n");
+    message: record.repo + ": " + friction.trim(), session: T3CODE_THREAD_ID || CODEX_THREAD_ID || CLAUDE_CODE_SESSION_ID || null }) + "\n");
   if (!closed(record.sha256)) throw Error("The feedback log " + log + " did not keep the line, so this is not closed. Run this again");
   console.log([...report, "Not done: " + notDone + ". Test results reported separately: " + tests,
     "When the owner has everything they asked for, finish the item: plane-item transition " + record.plane.slice("Plane: ".length) +
