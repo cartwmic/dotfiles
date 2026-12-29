@@ -145,6 +145,7 @@ class WaitTests(unittest.TestCase):
         self.assertFalse(read("<p>Finished when: it works</p>", [])["prepared"])
         self.assertTrue(read(body, [])["prepared"])
         self.assertTrue(read(body.replace("t3:thread/message", "off-t3: phone call"), [])["prepared"])
+        self.assertTrue(read(body.replace("t3:thread/message", "off-t3:phone call"), [])["prepared"])
         self.assertTrue(note("Now: owner's choice, Tuesday, on the board page.")["ordered"])
         self.assertTrue(note("Paused by Michael until he says go.")["paused"])
         self.assertTrue(note("Given to: mcp:active")["paused"])
@@ -1161,6 +1162,9 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(second["WORK-4"], first["WORK-4"])
         self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [BASE + PROJECT + "/issues/item-5/comments/"])
         self.assertNotIn("please compare", self.log.read_text())
+        self.state["comments"]["item-5"].append({"id": "pause", "created_at": "3", "comment_html": "Paused by Michael"})
+        paused = inproc.run(SCRIPT, "list", "WORK", "--paused-leads", env=self.env())
+        self.assertEqual(json.loads(paused.stdout), ["first"], paused.stderr)
 
     def test_comments_since_gives_changed_items_whole_and_keeps_what_did_not_change(self):
         self.state["items"] = items(3)

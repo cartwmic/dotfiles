@@ -82,6 +82,7 @@ await begin();
 process.env.STEWARD_HOSTNAME = 'omarchy';
 const board = [
   {key:'AGENT-41',lead:'assigned',prepared:true},
+  {key:'AGENT-43',lead:'assigned',prepared:true},
   {key:'AGENT-42',lead:'paused',paused:true}
 ].map(row=>({...row,handoff:'Given to: '+row.lead,request:true,created_at:at(-100),updated_at:at(0)}));
 standIn('plane-item', `echo '${JSON.stringify(board)}'`);
@@ -89,11 +90,15 @@ chats = {assigned:lead(),paused:lead()};
 same(await who(60), [], 'no competing alarm reminder');
 same(await who(120), [], 'no competing escalation');
 same(wdRows().filter(r=>r.action==='watchdog-requests').at(-1).skipped['AGENT-42'], 'paused', 'pause logged');
-chats.assigned = lead({turns:[LEAD, '[board-wake AGENT-41 '+at(0)+'] Continue']});
+const dir = path.join(tmpState,'steward-checks/allowances');
+fs.mkdirSync(dir,{recursive:true});
+fs.writeFileSync(path.join(dir,'dispatch.json'),JSON.stringify({wakes:{'AGENT-41':at(0),'AGENT-43':at(0)}}));
+chats.assigned = lead({turns:[LEAD, '[board-wake AGENT-41 '+at(0)+'] Continue','follow-up']});
 same(await who(130), ['coord-thread'], 'a lead that stops again after the wake is reported once');
 same(await who(140), [], 'no second wake or escalation');
 same(wdRows().filter(r=>r.action==='watchdog-requests').at(-1).skipped['AGENT-41'], 'already woken', 'wake logged');
 process.env.STEWARD_WATCHDOG_SLOT_WAKE = '0';
+process.env.STEWARD_WATCHDOG_REQUESTS = '0';
 same(await who(150), [], 'owner pauses also suppress ordinary reminders');
 """)
 
@@ -492,7 +497,11 @@ standIn('plane-item', board);
 chats = {one: lead({turns:['You lead this job.']})};
 same(await who(60), ['one'], 'assigned lead reminded');
 standIn('plane-item', 'exit 1');
+chats.two = lead();
+setHeld([]);
 same(await who(70), ['coord-thread'], 'board failure');
+delete chats.two;
+same(wdRows().filter(r=>r.action==='pace-check').at(-1)?.outcome, 'unavailable', 'no release without pauses');
 standIn('plane-item', board);
 same(await who(110), ['coord-thread'], 'escalate the original stop instead of repeating the reminder');
 """)

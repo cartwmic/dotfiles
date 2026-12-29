@@ -1,5 +1,6 @@
 namespace pacecheck
 
+priv const BOARD_SCAN_NS: u64 = 600_000_000_000
 priv const CMD_TIMEOUT_NS: u64 = 30_000_000_000
 priv const WORKFLOWS_TAIL_BYTES: u64 = 2_097_152
 priv const LOCK_TIMEOUT_MS: i64 = 5_000
@@ -1626,9 +1627,8 @@ priv fn cmd_release(paths: Paths, args: Vec<str>, now: std.time.Timestamp) -> u8
     0
 }
 
-priv fn cmd_off(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+priv fn cmd_off(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
     let utc = std.time.format_rfc3339(now)
-    let now_ms = ts_ms(now)
     let wrote = try {
         std.sys.Fs.make_dir_all(std.path.parent(paths.off_file)?)?
         std.sys.Fs.write_atomic(paths.off_file, std.bytes.of_str("$utc\n").view_of())?
@@ -1638,53 +1638,7 @@ priv fn cmd_off(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) ->
         std.sys.Stdio.eprintln("pace-check off: failed to write ${paths.off_file}")
         return 1
     }
-    let ranks = read_ranks(paths)
-    let to_flush: Vec<str> = []
-    if acquire_lock(paths) is .Some(lk) {
-        match read_queue_strict(paths) {
-            .Ok(q) => {
-                let _ = reconcile_held_locked(paths, mut q, now_ms)
-                to_flush = pick_one_per_plan_release(q, ranks.entries.view_of())
-                std.sys.Fs.Lock.release(move lk)
-            }
-            .Err(err) => {
-                std.sys.Fs.Lock.release(move lk)
-                let row = simple_log(utc, "off", "flush-failed", timer.elapsed_ms())
-                row.error = .Some(err.clone())
-                append_log(paths, row)
-                std.sys.Stdio.eprintln("pace-check off: $err")
-                return 1
-            }
-        }
-    } else {
-        let row = simple_log(utc, "off", "flush-failed", timer.elapsed_ms())
-        row.error = .Some("could not acquire queue lock")
-        append_log(paths, row)
-        std.sys.Stdio.eprintln("pace-check off: could not acquire queue lock; held chats were not flushed")
-        return 1
-    }
-    let flushed: u64 = 0
-    let failed: u64 = 0
-    let last_err = ""
-    for tid in to_flush {
-        let (ok, err) = release_one_chat(paths, tid, .None, utc, now_ms, true)
-        if ok {
-            flushed += 1u64
-        } else {
-            failed += 1u64
-            last_err = err
-        }
-    }
-    let row = simple_log(utc, "off", if failed == 0u64 { "ok" } else { "flush-failed" }, timer.elapsed_ms())
-    row.detail = .Some("flushed=$flushed failed=$failed (max 1 per plan)")
-    if failed > 0u64 { row.error = .Some(last_err.clone()) }
-    append_log(paths, row)
-    if failed > 0u64 {
-        std.sys.Stdio.eprintln("pace-check off: switched off, released $flushed highest-ranked chat(s), $failed failed ($last_err)")
-        return 1
-    }
-    let _ = try { std.sys.Stdio.write_out("Pace check switched off; released $flushed highest-ranked held chat(s) (at most 1 per plan).\n")?; true } catch { std.sys.IoError { .. } => false }
-    0
+    cmd_tick(paths, false, now, timer, true)
 }
 
 @derive(std.Json)
@@ -2275,49 +2229,51 @@ priv fn cmd_list(paths: Paths, as_json: bool, now: std.time.Timestamp) -> u8 nee
     0
 }
 
-// Exclude owner pauses only from selection. Never discard the stored messages.
-priv fn tick_candidates(snapshot: HoldQueue) -> HoldQueue needs { std.sys.Env } {
+priv fn board_pauses() -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("PACE_CHECK_PAUSED_THREADS") is .Some(ids) { return .Some(ids.split(",")) }
+    let cmd = std.sys.command(std.path.join(env_or("HOME", ""), ".local/bin/plane-item"))
+    std.sys.arg(mut cmd, "list")
+    std.sys.arg(mut cmd, "AGENT")
+    std.sys.arg(mut cmd, "--paused-leads")
+    std.sys.timeout(mut cmd, BOARD_SCAN_NS)
+    let res = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return .None, std.sys.Nonzero { .. } => return .None }
+    if res.timed_out { return .None }
+    match res.status {
+        .Code { code } if code == 0 => {
+            try { .Some(std.json.decode<Vec<str>>(res.stdout)?) } catch { std.json.Bad { .. } => .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn tick_candidates(snapshot: HoldQueue, paused: [str]) -> HoldQueue {
     let queue = snapshot.clone()
-    let paused = env_or("PACE_CHECK_PAUSED_THREADS", "").split(",")
     let eligible: Vec<HeldChat> = []
     for chat in queue.held {
-        if !paused.contains(chat.thread) || !chat.pending_nonce.is_empty() { eligible.push(chat.clone()) }
+        if !str_in(paused, chat.thread) || !chat.pending_nonce.is_empty() { eligible.push(chat.clone()) }
     }
     queue.held = eligible
     queue
 }
 
-priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: std.time.Timer, switching_off: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
     let utc = std.time.format_rfc3339(now)
     let now_ms = ts_ms(now)
-    if file_exists(paths.off_file) {
-        // While off, release at most ONE highest-ranked held chat per unstopped plan (never flush all at once).
-        let ranks_off = read_ranks(paths)
-        let to_flush: Vec<str> = []
-        let flush_errors: u64 = 0
-        if acquire_lock(paths) is .Some(lk_off) {
-            if read_queue_strict(paths) is .Ok(q_off) {
-                let _ = reconcile_held_locked(paths, mut q_off, now_ms)
-                to_flush = pick_one_per_plan_release(tick_candidates(q_off), ranks_off.entries.view_of())
-            }
-            std.sys.Fs.Lock.release(move lk_off)
+    let action = if switching_off { "off" } else { "tick" }
+    let paused = match board_pauses() {
+        .Some(ids) => ids
+        .None => {
+            append_log(paths, simple_log(utc, action, "board-unavailable", timer.elapsed_ms()))
+            std.sys.Stdio.eprintln("Cannot confirm board pauses. Saved work waits for the next scan.")
+            return 1
         }
-        let released: Vec<str> = []
-        for tid in to_flush {
-            let (ok, _) = release_one_chat(paths, tid, .None, utc, now_ms, true)
-            if ok { released.push(tid.clone()) } else { flush_errors += 1u64 }
-        }
-        let remaining: Vec<str> = []
-        if read_queue_strict(paths) is .Ok(q_after) {
-            for h in q_after.held { remaining.push(h.thread.clone()) }
-        }
-        let rep = TickReport { utc: utc.clone(), off: true, released, held: remaining, flush_errors }
-        let out = if as_json { "${std.json.encode(rep)}\n" } else { "Pace check is off (flushed=${rep.released.len()} remaining=${rep.held.len()}).\n" }
-        let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
-        return 0
     }
-    let turns = query_turns(paths, now_ms)
-    let paces = compute_all_paces(paths, turns.view_of(), now_ms)
+    let off = file_exists(paths.off_file)
+    let paces: Vec<PlanPace> = []
+    if !off {
+        let turns = query_turns(paths, now_ms)
+        paces = compute_all_paces(paths, turns.view_of(), now_ms)
+    }
     let ranks = read_ranks(paths)
     let queue_snap = if acquire_lock(paths) is .Some(lk_rec) {
         match read_queue_strict(paths) {
@@ -2336,12 +2292,31 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
         std.sys.Stdio.eprintln("pace-check tick: could not acquire queue lock")
         return 1
     }
-    let to_release = pick_next_release(tick_candidates(queue_snap), ranks.entries.view_of(), paces.view_of(), now_ms)
+    let eligible = tick_candidates(queue_snap, paused.view_of())
+    let to_release = if off {
+        pick_one_per_plan_release(eligible, ranks.entries.view_of())
+    } else {
+        pick_next_release(eligible, ranks.entries.view_of(), paces.view_of(), now_ms)
+    }
     let released: Vec<str> = []
     let flush_errors: u64 = 0
     for tid in to_release {
         let (ok, _) = release_one_chat(paths, tid, .None, utc, now_ms, true)
         if ok { released.push(tid.clone()) } else { flush_errors += 1u64 }
+    }
+    if off {
+        let remaining: Vec<str> = []
+        if read_queue_strict(paths) is .Ok(q_after) {
+            for h in q_after.held { remaining.push(h.thread.clone()) }
+        }
+        let row = simple_log(utc, action, if flush_errors == 0u64 { "ok" } else { "flush-failed" }, timer.elapsed_ms())
+        row.detail = .Some("released=${released.len()} held=${remaining.len()} flush_errors=$flush_errors")
+        append_log(paths, row)
+        let rep = TickReport { utc: utc.clone(), off: true, released, held: remaining, flush_errors }
+        let out = if as_json { "${std.json.encode(rep)}\n" } else { "Pace check is off (flushed=${rep.released.len()} remaining=${rep.held.len()} failed=$flush_errors).\n" }
+        let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
+        if switching_off && flush_errors > 0u64 { return 1 }
+        return 0
     }
     let main_id = configured_main_thread()
     let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
@@ -2436,7 +2411,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         if cmd == "unmark" { return cmd_unmark(paths, args, now, timer) }
         if cmd == "release" { return cmd_release(paths, args, now) }
         if cmd == "list" { return cmd_list(paths, args.contains("--json"), now) }
-        if cmd == "tick" { return cmd_tick(paths, args.contains("--json"), now, timer) }
+        if cmd == "tick" { return cmd_tick(paths, args.contains("--json"), now, timer, false) }
         if cmd == "ack-notices" { return cmd_ack_notices(paths, now, timer) }
         if cmd == "off" { return cmd_off(paths, now, timer) }
         if cmd == "on" { return cmd_on(paths, now, timer) }

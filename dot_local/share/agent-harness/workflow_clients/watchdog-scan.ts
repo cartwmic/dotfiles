@@ -1124,7 +1124,7 @@ const LEAD_LINE = /^lead (\S+) ".*" has been idle for (\d+) min with an open cha
 const leadLine = ({ threadId, minutes }: LeadStop, title = ""): string => `lead ${threadId} "${title}" has been idle for ${minutes} min with an open chat, and set no alarm after a reminder`;
 interface LeadMark { stop: string; remindedAt: number; told: boolean }
 interface LeadStop { threadId: string; stop: string; minutes: number }
-interface LeadRow { wake?: string; thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; excused: number }
+interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; excused: number }
 
 function leadMarks(v: unknown): Record<string, LeadMark> {
   const out: Record<string, LeadMark> = {};
@@ -1154,8 +1154,6 @@ function nonLeadThreads() {
 }
 
 const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>) => `SELECT t.thread_id, t.title AS title,
-  (SELECT substr(json_extract(m.payload_json,'$.text'),1,160) FROM orchestration_v2_projection_messages m
-    WHERE m.thread_id=t.thread_id AND m.role='user' AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS wake,
   (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
   (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
   json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL AS pinned,
@@ -1316,7 +1314,7 @@ export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title"
 
 const REQUEST_NOTICE = "Check for a lead or a named wait, oldest first: ";
 async function readBoard(alerted: Alerted) {
-  if (stewardHostname() !== "omarchy" || watchdogCheckOff("STEWARD_WATCHDOG_REQUESTS")) return;
+  if (stewardHostname() !== "omarchy") return;
   const started = Date.now();
   const result = await runCommandResult(planeItemBin(process.env.WATCHDOG_PLANE_ITEM_BIN), ["list", "AGENT", "--handoffs"],
     { input: JSON.stringify(alerted.handoffs ?? {}), timeout: WATCHDOG_PERIOD_MS });
@@ -1369,6 +1367,8 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
     const open = new Set(candidates.map(r => r.thread_id));
     const resting = new Map(rows.filter(r => !r.child && !r.pinned && r.ended && !held.has(r.thread_id) && !live(r)).map(r => [r.thread_id, r]));
 
+    const dispatch = path.join(path.dirname(LOG_PATH), "../steward-checks/allowances/dispatch.json");
+    const wakes: Record<string, string> = fs.existsSync(dispatch) ? JSON.parse(fs.readFileSync(dispatch, "utf8")).wakes ?? {} : {};
     found.automatic = {};
     found.skippedStarts = {};
     for (const job of board) {
@@ -1380,7 +1380,6 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
       }
       const file = path.join(os.homedir(), ".local/share/coordinator-workspace/google-leads/briefs", job.key.slice(6) + ".md");
       const brief = fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() ? file : undefined;
-      if (lead && (paused.has(lead) || job.prepared || brief)) managed.add(lead);
       const skip = job.later ? "later" : job.paused || paused.has(lead) ? "paused" :
         !job.prepared && !brief ? "missing brief or finish line" :
         lead && open.has(lead) && !resting.has(lead) ? "lead busy or waiting" : "";
@@ -1390,13 +1389,13 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
       }
       const wake = job.wake_id || job.updated_at;
       const chat = resting.get(lead);
-      if (chat?.wake?.startsWith(`[board-wake ${job.key} ${wake}]`)) {
+      if (chat && wakes[job.key] === wake) {
         // The automatic wake was the reminder. Keep the existing escalation if the lead stopped again.
         if (alerted.leads[lead]?.stop !== chat.stop) alerted.leads[lead] = { stop: chat.stop, remindedAt: Date.parse(chat.stop), told: false };
         found.skippedStarts[job.key] = "already woken";
-        managed.delete(lead);
         continue;
       }
+      if (lead) managed.add(lead);
       found.automatic[job.key] = { updated_at: job.updated_at, lead, wake, brief, rank: job.ordered ? 1 : 4 };
     }
   }
@@ -1816,8 +1815,8 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
       return null;
     });
     try {
-      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, allHeld, installWaiters, snapshot === null ? undefined : snapshot?.board ?? []);
-      if (snapshot) {
+      const leads = snapshot === null ? [] : await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, allHeld, installWaiters, snapshot?.board ?? []);
+      if (snapshot && !watchdogCheckOff("STEWARD_WATCHDOG_REQUESTS")) {
         try {
           scanRequests(now, leads, alerted, found, snapshot.board, snapshot.started, cards);
         } catch (err) {
@@ -2019,7 +2018,7 @@ async function warnAllowances(now: number, test = false, automatic?: Candidates[
 
 // Ten-minute turn-start pace-check tick (AGENT-713): releases eligible held chats (or flushes remaining held chats while pace-check.off is present),
 // delivers Coordinator notices (top-only over-pace alerts and unranked leads), and acknowledges delivered alerts.
-async function tickPaceCheck(now: number, paused: string[] = []): Promise<string> {
+async function tickPaceCheck(now: number, paused?: string[]): Promise<string> {
   const bin = process.env.WATCHDOG_PACE_CHECK_BIN || path.join(os.homedir(), ".local/share/blood/bin/pace-check");
   if (stewardHostname() !== "omarchy" || !fs.existsSync(bin)) return "not here";
   const row = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => {
@@ -2028,6 +2027,7 @@ async function tickPaceCheck(now: number, paused: string[] = []): Promise<string
   };
   try {
     if (watchdogCheckOff("STEWARD_WATCHDOG_ALLOWANCES")) return row("off", "STEWARD_WATCHDOG_ALLOWANCES=0");
+    if (!paused) return row("unavailable", "Cannot confirm board pauses");
     const res = await runCommandResult(bin, ["tick", "--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath(), PACE_CHECK_PAUSED_THREADS: paused.join(",") } });
     if (res.code !== 0) return row("unavailable", res.timedOut ? "pace-check tick timed out" : `pace-check exited ${res.code}: ${lastLineOf(res.stderr)}`);
     const report = JSON.parse(lastLineOf(res.stdout)) as {

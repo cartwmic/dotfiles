@@ -95,6 +95,8 @@ class PaceCheckCli(unittest.TestCase):
         self.off_file = self.dir / "pace-check.off"
         self.sends_log = self.dir / "t3-sends.jsonl"
         self.fail_flag = self.dir / "t3-fail"
+        (self.dir / ".local/bin").mkdir(parents=True, exist_ok=True)
+        _write_fake_bin(self.dir / ".local/bin/plane-item", "echo '[]'")
         # Validate exact real `t3 thread send <thread> -` CLI contract (reject unknown flags like --client-request-id, require stdin `-`).
         t3_script = self.dir / "fake_t3.py"
         t3_script.write_text(
@@ -591,6 +593,15 @@ class PaceCheckCli(unittest.TestCase):
         h = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "work"}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
         self.assertEqual(json.loads(h.stdout)["terminationBehavior"], "terminate")
 
+        board = self.dir / ".local/bin/plane-item"
+        _write_fake_bin(board, """test "$*" = "list AGENT --paused-leads" && echo '["t-agy"]'""")
+        paused_off = self.run_cli("off", now="2026-12-28T06:03:00Z")
+        self.assertEqual(paused_off.returncode, 0, paused_off.stderr)
+        self.assertFalse(self.sends_log.exists())
+        _write_fake_bin(board, "exit 1")
+        self.assertNotEqual(self.run_cli("off", now="2026-12-28T06:04:00Z").returncode, 0)
+        self.assertFalse(self.sends_log.exists())
+        _write_fake_bin(board, "echo '[]'")
         # Simulate t3 delivery outage during `pace-check off`: must exit 1 and keep chat queued.
         self.fail_flag.write_text("1", encoding="utf-8")
         off_fail = self.run_cli("off", now="2026-12-28T06:05:00Z")

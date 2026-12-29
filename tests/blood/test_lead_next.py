@@ -383,6 +383,13 @@ esac""")
         (self.dir/"received").unlink()
         automatic(jobs)
         self.assertFalse((self.dir/"received").exists())
+        self.plane_file.write_text(json.dumps([dict(key="AGENT-2",group="ready",sort_order=2,created_at=at(-100))]))
+        env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
+        self.assertEqual(automatic(jobs, 10), "Started new")
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        self.assertIn("Board item: AGENT-2", (self.dir/"received").read_text())
+        (self.dir/"received").unlink()
+        self.plane_file.write_text(json.dumps([dict(key=f"AGENT-{n}",group="ready",sort_order=n,created_at=at(-100)) for n in [2,1]]))
         (meters/"dispatch.json").unlink()
         self._add_thread("resting", "claudeAgent", at(-120))
         t3_store.add_column(self.t3_home, "orchestration_v2_projection_runs", "ordinal")
@@ -400,6 +407,11 @@ esac""")
             (self.dir/"received").unlink()
             (meters/"dispatch.json").unlink()
         self.assertFalse((self.dir/"resumed").exists())
+        jobs["AGENT-2"]["lead"] = "cleanup"
+        self.assertEqual(automatic(jobs), "No eligible account for waiting leads")
+        self.assertFalse((self.dir/"received").exists())
+        self.assertFalse((self.dir/"resumed").exists())
+        jobs["AGENT-2"]["lead"] = ""
         self.assertEqual(automatic({}), "No prepared job with room")
         log = [json.loads(line) for line in (self.dir/"agent-ops/workflows.jsonl").read_text().splitlines()]
         self.assertTrue(any(r.get("outcome") == "started" and r.get("item") == "AGENT-2" for r in log))

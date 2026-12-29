@@ -87,7 +87,7 @@ PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
 NO_REQUEST = "Request: none"
-HANDOFF_READER = 5
+HANDOFF_READER = 6
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
@@ -802,9 +802,17 @@ def handoff_fields(description, comments):
     paused = next((line.startswith("Paused") for line in reversed(controls)
                    if re.match(r"^(Paused|Resumed) by Michael\b", line)), False)
     order = next((line.split(":")[0] for line in reversed(controls) if BOARD_CHOICE.match(line)), "")
-    prepared = bool(re.search(r"(?im)^Said: (?:t3:\S+/\S+|off-t3: +\S+)", text) and re.search(r"(?m)^Finished when(?:, also)?: \S", text))
+    prepared = bool(any(extract_said_messages(text)) and re.search(r"(?m)^Finished when(?:, also)?: \S", text))
     return {"prepared": prepared, "paused": paused, "ordered": order == "Now", "later": order == "Later",
             "request": request, "handoff": last_handoff(written), "card": card, "words": words, "lead": lead, "wake_id": wake_id}
+
+
+def cached_handoffs():
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    try:
+        return json.loads((root / "agent-ops/watchdog-alerted.json").read_text()).get("handoffs", {})
+    except (OSError, ValueError):
+        return {}
 
 
 def read_handoffs(plane, project_id, rows, prior, entries=None):
@@ -911,14 +919,7 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
             "updated_at": str(entry.get("updated_at") or ""),
         })
     if leads:
-        cached = {}
-        if automatic is None:
-            root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-            try:
-                cached = json.loads((root / "agent-ops/watchdog-alerted.json").read_text()).get("handoffs", {})
-            except (OSError, ValueError):
-                pass
-
+        cached = cached_handoffs() if automatic is None else {}
         active = [r for r in rows if r["group"] not in ("completed", "cancelled")
                   and (automatic is None or r["key"] in automatic)]
         by_key = {f"{project.upper()}-{e['sequence_id']}": e for e in entries}
@@ -1103,6 +1104,7 @@ def parser():
     p.add_argument("--state", help='filter to one state name (case-insensitive), for example "Todo"')
     p.add_argument("--json", action="store_true", help="print items as a JSON array")
     p.add_argument("--leads", action="store_true", help="include started jobs with their handoffs and completed keys")
+    p.add_argument("--paused-leads", action="store_true", help="list paused and deferred lead threads as JSON")
     p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
     p.add_argument("--snapshot", action="store_true", help="return open items with descriptions and no comments as JSON in one pass")
     p.add_argument("--comments-since", metavar="DAY", help="return the items changed since YYYY-MM-DD with their text and comments as JSON in one pass")
@@ -1149,7 +1151,7 @@ def main(argv=None):
             outcome = "shown"
             print(json.dumps(show(plane, args.item, not args.no_comments)))
         elif args.command == "list":
-            prior = None
+            prior = cached_handoffs() if args.paused_leads else None
             if args.handoffs:
                 try:
                     prior = json.load(sys.stdin)
@@ -1163,7 +1165,9 @@ def main(argv=None):
             rows = list_items(plane, args.item, args.state, prior, leads=args.leads, snapshot=args.snapshot, comments_since=args.comments_since)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
-            if args.json:
+            if args.paused_leads:
+                print(json.dumps(sorted({row["lead"] for row in rows if row["lead"] and (row["paused"] or row["later"])})))
+            elif args.json:
                 print(json.dumps(rows))
             else:
                 for row in rows:

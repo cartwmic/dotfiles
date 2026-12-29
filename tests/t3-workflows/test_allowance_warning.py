@@ -249,11 +249,15 @@ same((await scan()).texts.length, 1, 'the real warning still comes, in the same 
         run("ready", r"""
 show({ driver: 'codex', used: 10, reset: 100 });
 const inputs = path.join(tmpRoot, 'scan-inputs');
+const board = [{key:'AGENT-1',paused:true,prepared:true},{key:'AGENT-2',later:true,prepared:true}]
+  .map(job=>({...job,request:false,handoff:'',updated_at:at(0),created_at:at(-1)}));
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
 process.env.STEWARD_NODE_BIN = fakeBin('record-usage', `cat >> '${inputs}'
 echo >> '${inputs}'
 echo '{"notices":[],"marks":{},"allowances":[]}'`);
 for (hour of [0, 1/6]) await scan();
 same(fs.readFileSync(inputs, 'utf8').trim().split('\n').map(s => JSON.parse(s).balance), [true,true], 'both scans run the check');
+same(fs.readFileSync(inputs, 'utf8').trim().split('\n').map(s => JSON.parse(s).automatic), [{},{}], 'no starts with only paused and deferred work');
 same(sends().filter(s => s.stdin.includes('Slot open')), [], 'no room reminders');
 """)
 
