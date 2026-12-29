@@ -375,7 +375,7 @@ def run_grade(
         )
         return 0, "counted", ""
 
-    turn_key = hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16]
+    turn_key = hashlib.sha256(f"{claim}\0{evidence}".encode("utf-8")).hexdigest()[:12]
     refusal_key = f"{session or 'default'}:{CLAIM_CHECK_RULE.name}:{turn_key}"
     if effective_mode == CheckMode.ONCE and state is not None and state.has_seen_refusal(refusal_key):
         log.record_action(

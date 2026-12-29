@@ -248,8 +248,19 @@ class System1CLITests(unittest.TestCase):
         modes = json.loads(modes_path.read_text(encoding="utf-8"))
         self.assertEqual(modes["claim-check"], "once")
 
-        # Once mode: first unsupported claim in a session refuses, identical repeat lets through
-        sess_env = {**self.env, "AGENT_CHECK_SESSION": "sess-once-1"}
+        # Once mode: recognizes pre-update 12-hex seen-refusals.json key and lets identical repeat through
+        import hashlib
+        seen_path = self.root / "state/agent-ops/seen-refusals.json"
+        legacy_key = f"sess-legacy:claim-check:{hashlib.sha256((claim.read_text(encoding='utf-8') + chr(0) + ev.read_text(encoding='utf-8')).encode('utf-8')).hexdigest()[:12]}"
+        seen_path.write_text(json.dumps({legacy_key: True}), encoding="utf-8")
+        r_legacy = subprocess.run(
+            [sys.executable, "-I", str(SYSTEM1_SCRIPT), "grade", "--claim-file", str(claim), "--evidence-file", str(ev)],
+            env={**self.env, "T3CODE_THREAD_ID": "sess-legacy"}, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(r_legacy.returncode, 0, r_legacy.stdout + r_legacy.stderr)
+        self.assertIn("claim-check: let-through", r_legacy.stdout)
+
+        sess_env = {**self.env, "T3CODE_THREAD_ID": "sess-once-1"}
         r1 = subprocess.run(
             [sys.executable, "-I", str(SYSTEM1_SCRIPT), "grade", "--claim-file", str(claim), "--evidence-file", str(ev)],
             env=sess_env, capture_output=True, text=True, timeout=15,
