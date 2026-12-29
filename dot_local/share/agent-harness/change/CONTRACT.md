@@ -54,8 +54,9 @@ the request (`lines`, `exclusions`, `examples`, `exceptions`) against them.
 contains one or more shartifacts page URLs. The reader's model comes from
 `seat-models get lead --json` (never hardcoded in code); explicit `off-t3:`
 items skip the reader. If the reader fails or takes over 60 seconds, the card
-still opens as before with nothing extra added, and the log records
-`outcome: "reader-error"`.
+still opens and the log records `outcome: "reader-error"`. The first failure
+adds nothing. A failed `--send-with-missing` retry after a refusal shows
+“Missing: The earlier check found a gap. We couldn’t check this retry.”
 
 What the reader finds goes to the author first (no card opens) so the author
 can repair the text and run again. If the author intentionally leaves something
@@ -363,8 +364,10 @@ A serious risk the lead finds itself, which no reviewer reported, also
 reaches the owner before the merge: fix it, or send it up before `land` is
 run. No code checks that.
 
-Also add `--owner` to any declined or follow-up finding that changes
-something the owner approved. It opens an owner card, and `land` waits for
+Add `--owner` for an unsettled cut that removes something the owner would
+notice, weakens safety or proof, or costs money. Smaller cuts still go into
+the next sitting and may land if no existing gate holds them. Serious risks
+keep the rule above. The flag opens an owner card, and `land` waits for
 its approval. An open question or an answer keeps that finding serious.
 Declining it or leaving it for a follow-up then needs `--owner`.
 Marking it `fixed` does not, because a fix is rechecked.

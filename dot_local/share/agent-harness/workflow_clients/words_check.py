@@ -6,7 +6,7 @@ Reads `plane-item show <ITEM>`, loads those T3 messages (+1 preceding turn), str
 reader (`seat-models get lead --json`) what the owner asked for that is missing.
 Author sees findings first (exit 1); `--send-with-missing` after a prior refusal for the same `(item, text, pointers)`
 returns one short `Missing:` line (<=120 chars). On reader failure or >60s timeout, logs `reader-error` and exits 0
-with no Missing line so the card still opens.
+with a warning only when a previously refused request is sent again with --send-with-missing.
 Log: `WORDS_CHECK_LOG` or `$XDG_STATE_HOME/agent-ops/words-check.jsonl` (never owner text, message IDs, or secrets).
 """
 import argparse
@@ -511,7 +511,8 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         return finish(1, "refused", loss=True, cost_usd=cost, seconds=reader_s)
     except ReaderError as exc:
         print("words-check: %s (card still opens)" % mask_sign_in(str(exc)), file=sys.stderr)
-        return finish(0, "reader-error", {"status": "reader_error", "missing": ""}, error=exc.code)
+        warning = "The earlier check found a gap. We couldn’t check this retry." if send_with_missing else ""
+        return finish(0, "reader-error", {"status": "reader_error", "missing": warning}, error=exc.code)
     except CheckError as exc:
         print("words-check: %s" % mask_sign_in(str(exc)), file=sys.stderr)
         return finish(2, "error", error=exc.code)

@@ -594,6 +594,17 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(sent["recommendation"], self.PLAN["recommendation"])
         self.assertEqual(sent["missing"], "Drops the off switch.")
 
+    def test_previously_refused_card_warns_if_the_reader_fails_on_retry(self):
+        card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
+        refused = self.open(card, real=True)
+        self.assertEqual((refused.returncode, self.t3_calls()), (64, []), refused.stderr)
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        retry = self.open(card, args=["--send-with-missing"], real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+        self.assertEqual(self.sent()["recommendation"], self.PLAN["recommendation"])
+        self.assertEqual(self.last()["words_check"], "reader_error")
+
     def test_multi_shartifact_card_checks_pages_together_and_supports_send_with_missing(self):
         ok_card = {**self.PLAN, "links": [
             {"label": "Plan", "url": f"{self.api_base}/view/plan-ok"},

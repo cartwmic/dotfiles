@@ -310,6 +310,19 @@ class WordsCheckJourneyTests(unittest.TestCase):
         self.assertEqual((timed.returncode, json.loads(timed.stdout)), (0, {"status": "reader_error", "missing": ""}))
         self.assertEqual((self.log_rows()[-1]["outcome"], self.log_rows()[-1]["error"]), ("reader-error", "reader-timeout"))
 
+        text = "1. Log cost per run."
+        args = ("--item", "WORK-1", "--caller", "test-retry", "--text-stdin")
+        refused = self.run_check(*args, stdin_text=text)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        retry = self.run_check(*args, "--send-with-missing", stdin_text=text,
+                               WORDS_CHECK_RUNNER=f"{sys.executable} {slow}", WORDS_CHECK_TIMEOUT="0.2")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout), {
+            "status": "reader_error",
+            "missing": "The earlier check found a gap. We couldn’t check this retry.",
+        })
+        self.assertEqual(self.log_rows()[-1]["error"], "reader-timeout")
+
         # off-t3 board item skips shartifact fetch too (even when a linked page is script-only or absent).
         off_shart = self.run_check("--item", "WORK-2", "--caller", "test-off-shart", "--shartifact-url", f"{self.base_url}/view/script-only")
         self.assertEqual((off_shart.returncode, json.loads(off_shart.stdout)), (0, {"status": "off_t3", "missing": ""}), off_shart.stderr)
