@@ -88,10 +88,9 @@ function fillOrClose(record) {
     console.log(guidance);
     return { template: true, sha256: record.sha256 };
   }
-  const { notDone, missing, seconds, tests, pending, versions, report, friction } = check();
-  for (const version of versions) {
-    if (git("cat-file", "-t", version).trim() !== "commit") throw Error("Expected commit " + version);
-  }
+  const { notDone, missing, seconds, tests, pending, report, friction } = check(version => {
+    if (git("cat-file", "-t", version).trim() !== "commit") throw Error("Expected commit");
+  });
   const counts = { sha256: record.sha256, not_done: notDone, missing, report_seconds: seconds, tests, pending };
   if (pending) {
     console.log([...report, "Still open. Observe each installation result in " + file + " and run this again."].join("\n"));

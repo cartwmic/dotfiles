@@ -199,7 +199,7 @@ workflow("review", {
     const base = await io.fetchAll(pins);
     const loaded = await io.load(pins[0], base, true);
     const { check } = openReport(loaded.intent);
-    const { report, digest, missing, seconds, pending, tests, versions } = check(true);
+    const { report, digest, missing, seconds, pending, tests, versions } = check("review");
     const other = versions.filter(version => version !== loaded.head);
     const unavailable: string[] = [];
     for (const version of other) {

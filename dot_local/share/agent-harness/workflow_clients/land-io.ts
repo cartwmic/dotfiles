@@ -48,10 +48,17 @@ export function openReport(intent: RecordFile) {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
-  const check = (reviewing = false) => {
+  const check = (mode: "review" | ((version: string) => void)) => {
     const input = read(file);
-    try { return { ...checkCloseout(intent, input, reviewing), friction: input.friction }; }
-    catch (error) { throw Error((error as Error).message + ". " + guidance(file)); }
+    let checking = "";
+    try {
+      const result = checkCloseout(intent, input, mode === "review");
+      if (mode !== "review") for (const version of result.versions) {
+        checking = version + ": ";
+        mode(version);
+      }
+      return { ...result, friction: input.friction };
+    } catch (error) { throw Error(checking + (error as Error).message + ". " + guidance(file)); }
   };
   return { file, created, guidance: guidance(file), check };
 }

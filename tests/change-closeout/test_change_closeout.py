@@ -291,13 +291,20 @@ class ChangeCloseout(unittest.TestCase):
         self.assertEqual(self.form().read_bytes(), before)
         self.assertEqual(self.read(other)["observations"], {})
         out = self.closed_intent("other-request")
-        out["observations"]["refund"]["version"] = "0" * 40
-        self.save(self.form(), out)
-        self.assertIn("git cat-file failed", self.change("closeout", ok=False))
-        row = self.rows("coordinator/actions.jsonl")[-1]
-        self.assertIn("git cat-file failed", row["reason"])
-        self.assertEqual(row["sha256"], out["intent"])
-        self.assertEqual(self.friction(), [])
+        tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=self.repo, text=True).strip()
+        for target, version, reason in ((out["observations"]["refund"], "0" * 40, "git cat-file failed"),
+                                        (out["examples"][0]["test"], tree, "Expected commit")):
+            with self.subTest(version=version):
+                target["version"] = version
+                self.save(self.form(), out)
+                error = self.change("closeout", ok=False)
+                row = self.rows("coordinator/actions.jsonl")[-1]
+                self.assertEqual(row["sha256"], out["intent"])
+                for detail in (reason, str(self.form()), "other-request", "Reread", version):
+                    self.assertIn(detail, error)
+                    self.assertIn(detail, row["reason"])
+                self.assertEqual(self.friction(), [])
+            target["version"] = self.head()
 
     def test_existing_report_errors_point_back_to_the_form_and_source(self):
         self.intent()
