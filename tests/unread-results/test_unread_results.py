@@ -335,20 +335,28 @@ class PureDomainTests(unittest.TestCase):
         UR._update_notice_item_in_place(target, "notice:a2", "2026-12-26T07:05:00Z", "lead-a", corr, "2026-12-26T07:05:00Z")
         self.assertEqual(target["result"], "AGENT-901 v2 ready: https://shartifacts.example.invalid/view/p2. Disk full.")
         self.assertEqual(store["items"][1]["result"], "Disk full.", "other sender's item must remain untouched")
-        # Mark seen, then a newer board-key update without repeating the URL reopens it and keeps the link visible in older render.
+        # Replaying the same correction from a flushed bundle at the same timestamp must be idempotent and preserve "Disk full.".
+        dup = UR._find_matching_verbatim_notice(store, "msg-flush-1#block:1", "2026-12-26T07:05:00Z", "lead-a", corr)
+        self.assertIsNotNone(dup)
+        self.assertEqual(dup["id"], "m-0001")
+        # A separate non-correction notice from the same sender sharing a board key stays a separate matter (no overwrite).
+        self.assertIsNone(UR._find_in_place_notice_target(store, "lead-a", "AGENT-901 backup failed on secondary disk."))
+        # Mark seen, then a newer correction without repeating the URL reopens it and keeps the link visible in older render.
         target["status"] = "seen"
         target["seen_at"] = "2026-12-26T07:06:00Z"
         target["seen_version_at"] = "2026-12-26T07:05:00Z"
-        upd = UR._find_in_place_notice_target(store, "lead-a", "AGENT-901 rechecked and green.")
+        corr2 = "AGENT-901 rechecked and green. Correction. Original: AGENT-901 v2 ready: https://shartifacts.example.invalid/view/p2."
+        upd = UR._find_in_place_notice_target(store, "lead-a", corr2)
         self.assertEqual(upd["id"], "m-0001")
-        UR._update_notice_item_in_place(upd, "notice:a3", "2026-12-26T07:10:00Z", "lead-a", "AGENT-901 rechecked and green.", "2026-12-26T07:10:00Z")
+        UR._update_notice_item_in_place(upd, "notice:a3", "2026-12-26T07:10:00Z", "lead-a", corr2, "2026-12-26T07:10:00Z")
         self.assertEqual(upd["status"], "unread")
+        self.assertEqual(upd["result"], "AGENT-901 rechecked and green. Disk full.")
         self.assertEqual(upd["links"][0], "https://shartifacts.example.invalid/view/p2")
         lines, _, _ = UR.render_catchup(store, since="2026-12-26T08:00:00Z", thread="t-1")
         self.assertIn("https://shartifacts.example.invalid/view/p2", "\n".join(lines), "older notice report must keep its clickable link even when replacement text omits it")
         # Out-of-order older notice merges link without overwriting newer result.
         UR._update_notice_item_in_place(upd, "notice:a0", "2026-12-26T06:50:00Z", "lead-a", "AGENT-901 draft: https://shartifacts.example.invalid/view/p0", "2026-12-26T07:11:00Z")
-        self.assertEqual(upd["result"], "AGENT-901 rechecked and green.")
+        self.assertEqual(upd["result"], "AGENT-901 rechecked and green. Disk full.")
         self.assertIn("https://shartifacts.example.invalid/view/p0", upd["links"])
 
 

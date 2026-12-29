@@ -83,7 +83,7 @@ Usage:
   unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
 
 Scope (what this tool does not do and why):
-  - One entry per matter: waiting notices and flushed update bundles update an existing entry in place when a correction ("Correction. Original: ...") or newer update from the same sender on the same board item or link arrives, and chat sync can update them in place on newer versions or corrections. Distinct matters from different senders stay separate.
+  - One entry per matter: waiting notices and flushed update bundles update an existing entry from the same sender in place when an explicit correction ("Correction. Original: ...") arrives (preserving any unmentioned text), and chat sync can update them in place on newer versions or corrections. Distinct matters stay separate.
   - The owner's English and which list was posted are interpreted by Main (as with decision-answer); `seen` verifies only the owner/voice message id, thread, non-blank text, message time >= last shown list, and version-shown guard. Cleared titles are printed and `unseen` restores in one command.
   - Default initial lookback for unread Main chats is 7 days (use --since for earlier history).
 """
@@ -122,7 +122,7 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
 }
 
 Rules:
-1. One entry per matter, newest state only: if an existing item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan/notice), emit UPDATE instead of ADD. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
+1. One entry per matter, newest state only: if an existing item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan/notice), emit UPDATE instead of ADD; if the existing unread item also carries an unrelated unread alert (e.g. "Backup failed."), keep that alert in the updated result until seen. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
 2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
 3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet." and "open_question": true.
 4. NEVER auto-clear items. Clearing happens only through the explicit seen command.
@@ -1580,6 +1580,8 @@ def read_messages_range(
 
 def _find_matching_verbatim_notice(store: dict, source_id: str, ts: str, sender: str, clean_body: str) -> dict | None:
     low = clean_body.lower()
+    corr_m = CORRECTION_ORIGINAL_RE.search(clean_body)
+    corr_new_low = flat(clean_body[:corr_m.start()]).lower() if corr_m else ""
     want_req = f"Saved update from {sender}".lower()
     is_queue = source_id.startswith("notice:")
     for it in store.get("items") or []:
@@ -1590,12 +1592,12 @@ def _find_matching_verbatim_notice(store: dict, source_id: str, ts: str, sender:
         other_is_block = "#block:" in smid
         if not ((is_queue and other_is_block) or (not is_queue and other_is_queue)):
             continue
-        if flat(it.get("result") or "").lower() != low:
-            continue
         if flat(it.get("request") or "").lower() != want_req:
             continue
+        res_low = flat(it.get("result") or "").lower()
         if ts and (it.get("asked_at") == ts or it.get("updated_at") == ts):
-            return it
+            if res_low == low or (corr_new_low and corr_new_low in res_low):
+                return it
     return None
 
 
@@ -1603,24 +1605,21 @@ CORRECTION_ORIGINAL_RE = re.compile(r"\bCorrection\.\s+Original:\s*(.+)$", re.I)
 
 
 def _find_in_place_notice_target(store: dict, sender: str, clean_body: str) -> dict | None:
-    """Find an existing item from the same sender to update in place for a correction or newer update on the same matter."""
-    want_req = f"Saved update from {sender}".lower()
+    """Find an existing item from the same sender to update in place for an explicit 'Correction. Original: ...' notice."""
     corr_m = CORRECTION_ORIGINAL_RE.search(clean_body)
-    orig_text = flat(corr_m.group(1)).lower() if corr_m else ""
-    orig_links = {_norm_url(u) for u in URL_RE.findall(orig_text)} if orig_text else set()
-    body_links = {_norm_url(u) for u in URL_RE.findall(clean_body)}
-    body_keys = set(_extract_board_keys(clean_body))
+    if not corr_m:
+        return None
+    orig_text = flat(corr_m.group(1)).lower()
+    if not orig_text:
+        return None
+    want_req = f"Saved update from {sender}".lower()
+    orig_links = {_norm_url(u) for u in URL_RE.findall(orig_text)}
     for it in reversed(store.get("items") or []):
         if flat(it.get("request") or "").lower() != want_req:
             continue
         res_low = flat(it.get("result") or "").lower()
         it_links = {_norm_url(u) for u in (it.get("links") or []) if u}
-        if orig_text:
-            if orig_text in res_low or (orig_links and (orig_links & it_links)):
-                return it
-        if body_links and (body_links & it_links):
-            return it
-        if body_keys and (body_keys & set(_extract_board_keys(f"{it.get('title') or ''} {it.get('result') or ''}"))):
+        if orig_text in res_low or (orig_links and (orig_links & it_links)):
             return it
     return None
 
@@ -1635,9 +1634,16 @@ def _merge_correction_text(old_result: str, clean_body: str) -> str:
     if not new_part or not orig_part:
         return clean_body
     old_flat = flat(old_result)
+    if new_part.lower() in old_flat.lower():
+        return old_flat
     idx = old_flat.lower().find(orig_part.lower())
     if idx < 0:
-        return new_part
+        orig_links = {_norm_url(u) for u in URL_RE.findall(orig_part)}
+        kept = [
+            s.strip() for s in re.split(r"(?<=[.!?])\s+", old_flat)
+            if s.strip() and not any(_norm_url(u) in orig_links for u in URL_RE.findall(s))
+        ]
+        return flat(" ".join([new_part, *kept])) if kept else new_part
     before = old_flat[:idx].strip()
     after = old_flat[idx + len(orig_part):].strip()
     parts = [p for p in (before, new_part, after) if p]
