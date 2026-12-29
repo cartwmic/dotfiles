@@ -117,6 +117,17 @@ class CoverageTest(unittest.TestCase):
         n = sum(1 for *_, reason in self.rows if reason == NEEDED)
         print("\nprofiles: %d of %d rows say %r" % (n, len(self.rows), NEEDED), file=sys.stderr)
 
+    def test_render_diff_includes_scripts_files_in_templates(self):
+        import tempfile
+        from render_diff import HEAD, home_for, render
+        tmpl = (HEAD / "run_onchange_after_47_install-gh-wrapper.sh.tmpl").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "chezmoi.yaml"
+            cfg.write_text("{}\n")
+            out = render(HEAD, tmpl, "axon-work-computer", "darwin", home_for("darwin"), cfg)
+        self.assertIn("gh_policy.py", out)
+        self.assertNotIn(str(HEAD), out)
+
 
 if __name__ == "__main__":
     unittest.main()

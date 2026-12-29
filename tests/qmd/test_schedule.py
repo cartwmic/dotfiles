@@ -217,11 +217,22 @@ esac
 """
 
 
+CHECK_SCRIPT = REPO / "dot_local/user_scripts/executable_qmd_refresh_check.py"
+APPROVED_YAML = (
+    "schedules:\n"
+    "  qmd-refresh:\n"
+    "    enabled: true\n"
+    "    hosts: [test-mac]\n"
+    "    approved_by: michael\n"
+    "    approved_at: \"2026-12-28\"\n"
+)
+
+
 class LoaderTest(unittest.TestCase):
     """The run_onchange script, rendered, then run with a fake launchctl and uname first on PATH."""
 
-    def run_loader(self, data="", installed=True, loaded=False, **env):
-        r, home = render(LOADER, data=data)
+    def run_loader(self, data="", installed=True, loaded=False, profile="personal", approvals=APPROVED_YAML, install_check=True, **env):
+        r, home = render(LOADER, profile=profile, data=data)
         script = r.stdout
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -235,13 +246,21 @@ class LoaderTest(unittest.TestCase):
             f.chmod(0o755)
         (h / ".local/share/launchd-reload").mkdir(parents=True)
         shutil.copy(LIB, h / ".local/share/launchd-reload/launchd_reload.sh")
+        if install_check:
+            (h / ".local/user_scripts").mkdir(parents=True, exist_ok=True)
+            shutil.copy(CHECK_SCRIPT, h / ".local/user_scripts/qmd_refresh_check.py")
+        if approvals is not None:
+            (h / ".config/agent-harness").mkdir(parents=True, exist_ok=True)
+            (h / ".config/agent-harness/schedule-approvals.yaml").write_text(approvals)
         plist = h / "Library/LaunchAgents/local.qmd-refresh.plist"
         if installed:
             plist.write_text("<plist/>")
         if loaded:
             (fake / "loaded").write_text("")
+        run_env = dict(STEWARD_HOSTNAME="test-mac", QMD_REFRESH_LOG_DIR=str(root / "logs"))
+        run_env.update(env)
         p = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=30,
-                           env=dict(env, HOME=str(h), FAKE=str(fake), PATH="%s:%s" % (bin_, SYS), LAUNCHD_POLL_SLEEP="0.01", LAUNCHD_RETRY_SLEEP="0"))
+                           env=dict(run_env, HOME=str(h), FAKE=str(fake), PATH="%s:%s" % (bin_, SYS), LAUNCHD_POLL_SLEEP="0.01", LAUNCHD_RETRY_SLEEP="0"))
         calls = (fake / "calls").read_text().splitlines() if (fake / "calls").exists() else []
         self.loaded = (fake / "loaded").exists()
         return p, [c.split()[1] for c in calls], plist, h, script
@@ -300,6 +319,27 @@ class LoaderTest(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("is not installed", p.stdout)
         self.assertNotIn("bootstrap", calls)
+
+    def test_unapproved_host_leaves_job_unloaded_and_never_bootstraps(self):
+        # Personal Mac not listed in schedule-approvals.yaml (or missing the file) unloads if loaded and never bootstraps.
+        for approvals, loaded in ((APPROVED_YAML, True), (None, False)):
+            p, calls, _, _, _ = self.run_loader(loaded=loaded, approvals=approvals, STEWARD_HOSTNAME="unapproved-mac")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertNotIn("bootstrap", calls)
+            self.assertFalse(self.loaded)
+            self.assertIn("left unloaded", p.stdout)
+
+    def test_missing_check_script_fails_apply_and_never_bootstraps(self):
+        p, calls, _, _, _ = self.run_loader(install_check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("bootstrap", calls)
+        self.assertFalse(self.loaded)
+
+    def test_work_profile_loads_without_approval_file(self):
+        p, calls, _, _, _ = self.run_loader(profile="axon-work-computer", approvals=None, install_check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(calls, ["print", "bootstrap"])
+        self.assertTrue(self.loaded)
 
     def test_the_rendered_script_changes_with_the_setting_so_chezmoi_reruns_it(self):
         a = render(LOADER)[0].stdout
