@@ -38,3 +38,44 @@ def pings():
     while True:
         send("ping")
         time.sleep(ping_every)  # EXPECT: fixed-sleep
+
+
+def indirect_waits(ready):
+    from time import sleep as pause
+    pause(2)  # EXPECT: fixed-sleep
+    threading.Event().wait(2)  # EXPECT: fixed-sleep
+    threading.Event().wait(None)
+    threading.Event().wait(timeout=None)
+    threading.Event().wait(timeout=2)  # real-clock: model a slow reply
+    ready.wait(2)
+    pause(1)  # real-clock: exercise timer expiry
+    run(["python3", "-c", "from time import sleep as pause; pause(2)"])  # EXPECT: fixed-sleep
+    run(["python3", "-c", "import threading; threading.Event().wait(2)"])  # EXPECT: fixed-sleep
+    run(["python3", "-c", f"from time import sleep as pause; pause({seconds})"])  # EXPECT: fixed-sleep
+    run(["python3", "-c", f"import threading; threading.Event().wait({seconds})"])  # EXPECT: fixed-sleep
+    run(["python3", "-c", textwrap.dedent("\n        from time import sleep as pause\n        pause(2)\n    ")])  # EXPECT: fixed-sleep
+    threading.Event().wait(**{"timeout": 2})  # EXPECT: fixed-sleep
+    print(f"ready={threading.Event().wait(2)}")  # EXPECT: fixed-sleep
+
+
+def outer_imports():
+    from threading import Event
+    from time import sleep as pause
+    def shadowed_event(Event, pause):
+        Event().wait(2)
+        pause(2)
+    delays = [pause for pause in [1, 2] if pause > 0]
+    pause(2)  # EXPECT: fixed-sleep
+    run(["python3", "-c", """
+        from time import sleep as pause
+        pause(2)  # real-clock: intentional wait
+        pause(2)  # EXPECT: fixed-sleep
+        while not ready():
+            pause(0.1)
+    """])
+    run(["python3", "-c", textwrap.dedent("""\
+        from time import sleep as pause
+        pause(2)  # real-clock: intentional wait
+        pause(2)  # EXPECT: fixed-sleep
+    """)])
+    return shadowed_event, delays
