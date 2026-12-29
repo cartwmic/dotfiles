@@ -374,16 +374,28 @@ class PureDomainTests(unittest.TestCase):
         self.assertEqual(UR.split_direct_correction("Agent update from lead-a:\nOrdinary update.", "2026-12-26T07:05:02Z"), [])
         store = UR.empty_store()
         UR._append_verbatim_notice_item(store, "notice:q1", "2026-12-26T07:00:00Z", "lead-a", orig, "2026-12-26T07:00:00Z")
+        consumed: set[str] = set()
         added, updated = UR.ingest_flushed_bundles_deterministic(
-            store, [{"raw_id": "direct-1", "at": "2026-12-26T07:05:02Z", "blocks": blocks}], "2026-12-26T07:05:02Z",
-            extra_terms=[],
+            store, [{"raw_id": "direct-1", "at": "2026-12-26T07:05:02Z", "blocks": blocks, "is_direct_correction": True}],
+            extra_terms=[], consumed_raw_ids=consumed,
         )
         self.assertEqual(added, [])
         self.assertEqual(updated, ["m-0001"])
+        self.assertEqual(consumed, {"direct-1"})
         self.assertEqual(store["items"][0]["result"], "Roof audit v2 ready: https://shartifacts.example.invalid/view/r2.")
         # Queued copy and later flushed-bundle copy with slight timestamp skew both deduplicate with zero new items.
         self.assertEqual(UR._find_matching_verbatim_notice(store, "notice:q2", "2026-12-26T07:05:00Z", "lead-a", corr)["id"], "m-0001")
         self.assertEqual(UR._find_matching_verbatim_notice(store, "flush-2#block:1", "2026-12-26T07:05:00Z", "lead-a", corr)["id"], "m-0001")
+        # Unmatched direct correction (e.g. correcting an urgent/model-managed message) is left unconsumed for the model.
+        unmatched_blocks = UR.split_direct_correction("Agent update from lead-z:\nFixed.\nCorrection. Original: Urgent alert.", "2026-12-26T07:06:00Z")
+        consumed2: set[str] = set()
+        added2, updated2 = UR.ingest_flushed_bundles_deterministic(
+            store, [{"raw_id": "direct-urgent", "at": "2026-12-26T07:06:00Z", "blocks": unmatched_blocks, "is_direct_correction": True}],
+            extra_terms=[], consumed_raw_ids=consumed2,
+        )
+        self.assertEqual(added2, [])
+        self.assertEqual(updated2, [])
+        self.assertEqual(consumed2, set())
 
 
 class JourneyAndParityTests(unittest.TestCase):

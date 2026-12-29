@@ -1672,7 +1672,7 @@ def read_messages_range(
         else:
             continue
         if speaker == "COORDINATOR":
-            blocks = split_flushed_bundle(raw_text) or split_direct_correction(raw_text, str(created_at or ""))
+            blocks = split_flushed_bundle(raw_text)
             if blocks:
                 flushed_bundles.append({
                     "raw_id": mid,
@@ -1682,6 +1682,16 @@ def read_messages_range(
                     "is_backfill": is_backfill,
                 })
                 continue
+            direct_blocks = split_direct_correction(raw_text, str(created_at or ""))
+            if direct_blocks:
+                flushed_bundles.append({
+                    "raw_id": mid,
+                    "thread_id": thread_id,
+                    "at": str(created_at or ""),
+                    "blocks": direct_blocks,
+                    "is_backfill": is_backfill,
+                    "is_direct_correction": True,
+                })
         scrubbed_id = scrub_text(mid, prefix, extra_terms)
         id_map[scrubbed_id] = mid
         scrubbed_text = scrub_text(raw_text, prefix, extra_terms)
@@ -1926,12 +1936,15 @@ def ingest_flushed_bundles_deterministic(
     flushed_bundles: list[dict],
     sign_in_prefix: str | None = None,
     extra_terms: list[str] | None = None,
+    *,
+    consumed_raw_ids: set[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     added_ids: list[str] = []
     updated_ids: list[str] = []
     now_s = now_utc_str()
     for fb in flushed_bundles:
         safe_raw_id = scrub_text(fb["raw_id"], sign_in_prefix, extra_terms)
+        is_direct = bool(fb.get("is_direct_correction"))
         for blk_idx, blk_ts, blk_sender, blk_body in fb["blocks"]:
             src_id = f"{safe_raw_id}#block:{blk_idx}"
             ts = blk_ts or fb["at"] or now_s
@@ -1941,11 +1954,17 @@ def ingest_flushed_bundles_deterministic(
             sender = flat(scrub_text(blk_sender, sign_in_prefix, extra_terms))
             matched = _find_matching_verbatim_notice(store, src_id, ts, sender, clean_body)
             if matched is not None:
+                if is_direct and consumed_raw_ids is not None:
+                    consumed_raw_ids.add(fb["raw_id"])
                 continue
             hit = _find_exact_correction_target(store, sender, clean_body)
             if hit is not None:
                 target, new_display = hit
                 updated_ids.append(_update_notice_item_in_place(target, src_id, ts, sender, clean_body, new_display, now_s))
+                if is_direct and consumed_raw_ids is not None:
+                    consumed_raw_ids.add(fb["raw_id"])
+                continue
+            if is_direct:
                 continue
             added_ids.append(_append_verbatim_notice_item(store, src_id, ts, sender, clean_body, now_s))
     return added_ids, updated_ids
@@ -2165,7 +2184,8 @@ def check_pending_sync(
                     pending_notices += 1
         except (OSError, ValueError):
             pending_notices = 0
-    eff_msgs = 0 if (not t_flushed and _is_only_bare_checkin(t_msgs)) else (len(t_msgs) + len(t_flushed))
+    flushed_only = sum(1 for fb in t_flushed if not fb.get("is_direct_correction"))
+    eff_msgs = 0 if (not flushed_only and _is_only_bare_checkin(t_msgs)) else (len(t_msgs) + flushed_only)
     sync_at = store.get("last_sync_at")
     if not sync_at:
         try:
@@ -2341,13 +2361,19 @@ def run_sync(
 
         flushed_added_ids: list[str] = []
         flushed_updated_ids: list[str] = []
+        consumed_direct: set[str] = set()
         if flushed_bundles or empty_bf_ranges:
             with state_lock(state_path):
                 st_e = load_store(state_path)
-                flushed_added_ids, flushed_updated_ids = ingest_flushed_bundles_deterministic(st_e, flushed_bundles, prefix, extra_terms)
+                flushed_added_ids, flushed_updated_ids = ingest_flushed_bundles_deterministic(
+                    st_e, flushed_bundles, prefix, extra_terms, consumed_raw_ids=consumed_direct,
+                )
+                if consumed_direct:
+                    chat_msgs = [m for m in chat_msgs if m["raw_id"] not in consumed_direct]
+                handled_bundles = [fb for fb in flushed_bundles if not fb.get("is_direct_correction") or fb["raw_id"] in consumed_direct]
                 st_dirty = bool(flushed_added_ids or flushed_updated_ids)
-                if not chat_msgs and flushed_bundles:
-                    if _advance_cursors_for_flushed_bundles(st_e, flushed_bundles):
+                if not chat_msgs and handled_bundles:
+                    if _advance_cursors_for_flushed_bundles(st_e, handled_bundles):
                         st_dirty = True
                 for tid, r_since, r_end in empty_bf_ranges:
                     c_ent = (st_e.get("cursors") or {}).get(tid)
