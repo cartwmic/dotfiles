@@ -184,24 +184,23 @@ for line in {lines!r}:
         self.assertIn("exit 17", events[3]["error"])
         self.assertEqual(events[0]["report"]["rows"], rows)
 
-    def test_abbreviated_breakdown_records_success_and_refusal(self):
+    def test_shortened_options_are_refused_and_logged_once(self):
         self.tasks()
         self.cost()
-        args = ("--since", DAY, "--until", DAY, "--break")
-        self.assertEqual(self.run_it(*args).returncode, 0)
-        self.assertEqual(self.run_it(*args, "--through", "bad").returncode, 2)
+        for flag, args in [
+            ("--break", ["--break", "--since", DAY, "--until", DAY]),
+            ("--si", ["--breakdown", "--si", DAY, "--until", DAY]),
+            ("--thr", ["--breakdown", "--thr", "bad"]),
+        ]:
+            result = self.run_it(*args)
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            self.assertIn("unrecognized arguments: " + flag, result.stderr)
         history = self.userdata.parent / ".local/state/agent-ops/role-cost.jsonl"
-        self.assertEqual([json.loads(line)["exit"] for line in history.read_text().splitlines()], [0, 2])
-
-    def test_ambiguous_cutoff_records_one_refusal_before_validation(self):
-        result = self.run_it("--breakdown", "--since", DAY, "--until", DAY, "--thread", "t2", "--thr", "bad")
-        self.assertEqual((result.returncode, result.stdout), (2, ""))
-        history = self.userdata.parent / ".local/state/agent-ops/role-cost.jsonl"
-        event, = map(json.loads, history.read_text().splitlines())
-        self.assertEqual((event["action"], event["step"], event["exit"]), ("breakdown", "arguments", 2))
-        self.assertEqual((event["since"], event["until"], event["thread"]), (DAY, DAY, "t2"))
-        self.assertIn("ambiguous option: --thr", event["error"])
-        self.assertIn(event["error"], result.stderr)
+        events = [json.loads(line) for line in history.read_text().splitlines()]
+        self.assertEqual([(e["action"], e["step"], e["exit"]) for e in events],
+                         [("breakdown", "arguments", 2)] * 3)
+        for event, flag in zip(events, ("--break", "--si", "--thr")):
+            self.assertIn("unrecognized arguments: " + flag, event["error"])
 
     def test_outside_only_day_needs_no_turn(self):
         self.tasks()

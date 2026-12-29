@@ -395,7 +395,6 @@ def run(action):
     class Parser(argparse.ArgumentParser):
         def error(self, message):
             action["error"] = message.split(": '", 1)[0] if message.startswith("argument ") else message
-            # argparse can reject an ambiguous option before it stores any selections.
             for index, arg in enumerate(sys.argv[1:], 1):
                 flag, equals, value = arg.partition("=")
                 if flag in ("--thread", "--since", "--until"):
@@ -405,7 +404,7 @@ def run(action):
                         action[flag[2:]] = value
             super().error(message)
 
-    parser = Parser(prog="role-cost", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = Parser(prog="role-cost", allow_abbrev=False, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name, text in (("--since", "first UTC day"), ("--until", "last UTC day")):
         parser.add_argument(name, metavar="DAY", type=datetime.date.fromisoformat, default=today(), help=text + ", YYYY-MM-DD (default: today)")
     parser.add_argument("--breakdown", action="store_true", help="JSON by day, job, role and token kind")
