@@ -240,8 +240,10 @@ def seat_list():
         return None
 
 
-def installed_commit():
-    return next(row["commit"] for row in rows(APPLY_LOG) if row.get("exit") == 0 and not row.get("dry_run"))
+def latest_install():
+    receipts = rows(APPLY_LOG)
+    return next((len(receipts) - index, row["commit"]) for index, row in enumerate(receipts)
+                if row.get("exit") == 0 and not row.get("dry_run"))
 
 
 def mini_apply(commit):
@@ -272,7 +274,7 @@ def mini_apply(commit):
 def follow_mini():
     while True:
         result = send_mini_update()
-        if not result.get("commit") or installed_commit() == result["commit"]:
+        if "source_line" not in result or latest_install()[0] == result["source_line"]:
             return int(result["outcome"] in ("failed", "held", "busy"))
 
 
@@ -291,10 +293,10 @@ def send_mini_update():
                 return log(began, "mini", outcome="coalesced")
             if switch.read_text().strip() != "on":
                 return log(began, "mini", outcome="disabled")
-            commit = installed_commit()
+            row["source_line"], commit = latest_install()
             row["commit"] = commit
             command = shlex.join(["python3", "-I", "-", "mini-apply", commit])
-            done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=30", "mac-mini", command],
+            done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", "mac-mini", command],
                                   input=Path(__file__).read_text(), capture_output=True, text=True, errors="replace")
             if done.returncode:
                 row["reason"] = "connection failed" if done.returncode == 255 else "remote command failed"
@@ -313,7 +315,7 @@ def send_mini_update():
 
 def to_send():
     """What a run makes the agent host equal to: the commit this computer installed last (its checkout can be ahead of that), whether to go on following, the chosen settings and the seat list."""
-    commit = installed_commit()
+    _, commit = latest_install()
     with open(os.path.join(HOME, ".config/agent-harness/agent-host-follow"), encoding="utf-8") as handle:
         following = handle.read().strip() == "on"
     return [commit, following, {key: value for key, value in load(SETTINGS).items() if key in CHOSEN_HERE}, seat_list()]

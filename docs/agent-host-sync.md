@@ -70,8 +70,8 @@ own gate and can take a newer tested commit. It receives no seat list, settings 
 pinned checkout. Local edits stay in place and hold back setup scripts.
 
 When another install finishes here during a transfer, the active sender checks the
-latest successful local install again after releasing its lock. If the revision changed,
-it sends the new revision too. The overlapping request logs `coalesced`.
+latest successful local install again after releasing its lock. A later successful install triggers another attempt,
+even for the same revision. The overlapping request logs `coalesced`.
 
 The installer, builds and Mac tests each create `~/.mini-worker-lock` on the mini
 with `mkdir -m 700` and remove it only after their own foreground job ends. An existing
@@ -81,8 +81,8 @@ install here. No timer is involved.
 
 Read the `mini` rows in `~/.local/state/agent-ops/agent-host-sync.jsonl` here for the
 requested and installed revisions, a disabled switch or the reason for failure. Failures and held edits go
-to the Coordinator. Check `not_told` if delivery failed. The `receipt_line` field points to the matching line
-in `~/.local/state/dotfiles-apply/log.jsonl` on the mini.
+to the Coordinator. Check `not_told` if delivery failed. The `source_line` and `receipt_line` fields point to
+the corresponding lines in `~/.local/state/dotfiles-apply/log.jsonl` here and on the mini.
 
 Return to manual updates here with `echo off > ~/.config/agent-harness/mini-follow`.
 Use `on` to resume. The file is created once. Switching off leaves running jobs alone.

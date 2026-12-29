@@ -302,6 +302,20 @@ class Mini(World):
         self.assertEqual(self.install()[-1].get("installed"), change, self.log())
         self.assertFalse(lock.exists())
 
+    def test_same_revision_installed_again_while_offline_still_retries(self):
+        change = self.source({"dot_rules": "two\n"})
+        (self.w / "mode").write_text("waitdown")
+        self.assertEqual(self.apply().returncode, 0)
+        self.wait_for("asked")
+        (self.w / "mode").unlink()
+        try:
+            self.install()
+        finally:
+            subprocess.run(["sh", "-c", 'echo > "$1"', "sh", str(self.w / "go")], check=True, timeout=60)
+            self.wait_for("ended")
+        self.assertEqual((self.mini / ".rules").read_text(), "two\n")
+        self.assertEqual([r["commit"] for r in self.log() if r["action"] == "mini" and r.get("commit")], [change, change])
+
     def test_second_install_during_first_reaches_the_mini_without_a_third(self):
         self.source({"dot_rules": "two\n"})
         gate = self.mini / "at-gate"
