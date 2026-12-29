@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -29,6 +28,7 @@ from agent_check.adapters.openrouter import (  # noqa: E402
 from agent_check.adapters.storage import (  # noqa: E402
     FileStateAdapter,
     JsonlLogAdapter,
+    default_routing_path,
     load_routing_config,
 )
 from agent_check.domain.models import (  # noqa: E402
@@ -38,7 +38,6 @@ from agent_check.domain.models import (  # noqa: E402
     DEFAULT_MODEL,
     INTENT_RULE,
     OverLimitError,
-    QuestionSpec,
     RuleSpec,
     STOP_RULES,
     stop_claims,
@@ -161,13 +160,97 @@ def default_claim_route(model: str = DEFAULT_MODEL) -> RoleRoute:
     )
 
 
+def load_claim_route(routing_path: Optional[Path] = None) -> RoleRoute:
+    """Read the optional `claim-check` role directly from system1-routing.json, falling back to default."""
+    path = routing_path or default_routing_path()
+    if not path.exists() and not path.is_symlink():
+        return default_claim_route()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid routing file {path}: {exc}") from exc
+    roles = raw.get("roles") if isinstance(raw, dict) else None
+    if not isinstance(roles, dict) or "claim-check" not in roles:
+        return default_claim_route()
+    r_raw = roles["claim-check"]
+    if not isinstance(r_raw, dict):
+        raise ValueError("routing: roles.claim-check must be an object")
+    fallback = default_claim_route()
+    enabled = r_raw.get("enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        raise ValueError("routing: roles.claim-check.enabled must be a boolean")
+    raw_status = r_raw.get("status")
+    if raw_status is not None and raw_status not in ("active", "disabled"):
+        raise ValueError("routing: roles.claim-check.status must be active or disabled")
+    if enabled is False or raw_status == "disabled":
+        status = "disabled"
+    else:
+        status = raw_status or fallback.status
+    model = r_raw.get("model", fallback.model)
+    if not isinstance(model, str):
+        raise ValueError("routing: roles.claim-check.model must be a string")
+    validate_model(model)
+    batch_limit = r_raw.get("batch_limit", fallback.batch_limit)
+    if type(batch_limit) is not int or batch_limit < 1 or batch_limit > 16:
+        raise ValueError("routing: roles.claim-check.batch_limit must be an integer [1, 16]")
+    max_latency_ms = r_raw.get("max_latency_ms", fallback.max_latency_ms)
+    if type(max_latency_ms) is not int or max_latency_ms < 1:
+        raise ValueError("routing: roles.claim-check.max_latency_ms must be an integer >= 1")
+    cal_raw = r_raw.get("calibrator", {"type": "identity"})
+    if not isinstance(cal_raw, dict) or cal_raw != {"type": "identity"}:
+        raise ValueError('routing: roles.claim-check.calibrator must be {"type": "identity"}')
+    t_low = r_raw.get("t_low", fallback.t_low)
+    t_high = r_raw.get("t_high", fallback.t_high)
+    if isinstance(t_low, bool) or not isinstance(t_low, (int, float)) or not 0.0 <= t_low <= 1.0:
+        raise ValueError("routing: roles.claim-check.t_low must be a finite number in [0, 1]")
+    if isinstance(t_high, bool) or not isinstance(t_high, (int, float)) or not 0.0 <= t_high <= 1.0:
+        raise ValueError("routing: roles.claim-check.t_high must be a finite number in [0, 1]")
+    if t_low > t_high:
+        raise ValueError(f"routing: roles.claim-check.t_low ({t_low}) must be <= t_high ({t_high})")
+    default_q = fallback.question("claim-check")
+    q_raw = r_raw.get("questions")
+    if q_raw is None:
+        q_route = default_q
+    else:
+        if not isinstance(q_raw, dict) or "claim-check" not in q_raw or not isinstance(q_raw["claim-check"], dict):
+            raise ValueError("routing: roles.claim-check.questions must contain claim-check object")
+        q_item = q_raw["claim-check"]
+        instr = q_item.get("instructions", default_q.instructions)
+        if not isinstance(instr, str) or not instr.strip():
+            raise ValueError("routing: roles.claim-check.questions.claim-check.instructions must be a non-empty string")
+        crit = q_item.get("criteria")
+        if crit is None:
+            c_spec = default_q.criteria
+        else:
+            if not isinstance(crit, dict) or set(crit.keys()) != {"true", "false"}:
+                raise ValueError("routing: roles.claim-check.questions.claim-check.criteria must have true and false")
+            c_true, c_false = crit["true"], crit["false"]
+            if not isinstance(c_true, str) or not c_true.strip() or not isinstance(c_false, str) or not c_false.strip():
+                raise ValueError("routing: roles.claim-check.questions.claim-check.criteria values must be non-empty strings")
+            if c_true.strip() == c_false.strip():
+                raise ValueError("routing: roles.claim-check.questions.claim-check.criteria true and false must be contrastive")
+            c_spec = CriteriaSpec(true=c_true, false=c_false)
+        q_route = QuestionRoute(instructions=instr, criteria=c_spec)
+    return RoleRoute(
+        role="claim-check",
+        model=model,
+        status=status,
+        batch_limit=batch_limit,
+        max_latency_ms=max_latency_ms,
+        calibrator=CalibratorSpec(type="identity"),
+        t_low=float(t_low),
+        t_high=float(t_high),
+        questions=(("claim-check", q_route),),
+    )
+
+
 def run_grade(
     *,
     claim: str,
     evidence: str,
     model: str,
     session: Optional[str],
-    classifier: ClassifierPort,
+    classifier: Optional[ClassifierPort],
     log: LogPort,
     now_utc: Callable[[], str],
     now_ms: Callable[[], int],
@@ -176,9 +259,30 @@ def run_grade(
 ) -> Tuple[int, str, str]:
     """Grade whether EVIDENCE supports CLAIM. Returns (exit_code, outcome, message)."""
     validate_model(model)
-    active_route = (route or default_claim_route(model)).require_active()
+    active_route = route or default_claim_route(model)
     if not claim.strip():
         raise ValueError("grade: claim is empty")
+    if active_route.status != "active":
+        log.record_action(
+            action_id=new_id(),
+            utc=now_utc(),
+            action="claim-check",
+            rule=CLAIM_CHECK_RULE.name,
+            playbook_id=CLAIM_CHECK_RULE.playbook_id,
+            model=model,
+            mode=CheckMode.OFF.value,
+            outcome="skipped-off",
+            confidence=None,
+            duration_ms=0,
+            session=session,
+            input_tokens=0,
+            output_tokens=0,
+            cost_usd=0.0,
+            attempts=0,
+            retries=0,
+        )
+        return 0, "skipped-off", ""
+    assert classifier is not None
     combined = f"CLAIM:\n{claim}\n\nEVIDENCE:\n{evidence if evidence.strip() else '(none provided)'}"
     q_spec = active_route.question_spec("claim-check", spec_id="q1")
     action_id = new_id()
@@ -447,7 +551,7 @@ def main(
             adapter_options["model_limits"] = routing_cfg.model_limits_map()
 
         if args.cmd == "grade":
-            route = default_claim_route()
+            route = load_claim_route()
             model = validate_model(args.model if args.model is not None else route.model)
             timeout = _resolve_timeout(args.timeout, route.max_latency_ms)
             try:
@@ -455,12 +559,17 @@ def main(
                 evidence = args.evidence_file.read_text(encoding="utf-8")
             except OSError as exc:
                 raise ValueError(f"grade: cannot read input file: {exc}") from exc
+            classifier = (
+                None
+                if route.status != "active"
+                else OpenRouterDecisionAdapter(timeout_s=timeout, transport=transport, key_lookup=key_lookup, **adapter_options)
+            )
             exit_code, outcome, message = run_grade(
                 claim=claim,
                 evidence=evidence,
                 model=model,
                 session=session,
-                classifier=OpenRouterDecisionAdapter(timeout_s=timeout, transport=transport, key_lookup=key_lookup, **adapter_options),
+                classifier=classifier,
                 log=log,
                 now_utc=_utc_now,
                 now_ms=_ms_now,
@@ -475,7 +584,7 @@ def main(
 
         if args.cmd == "bench":
             if args.rule == CLAIM_CHECK_RULE.name:
-                route = default_claim_route()
+                route = load_claim_route().require_active()
             else:
                 route = routing_cfg.role(role_for_rule(args.rule)).require_active()
             model = validate_model(args.model if args.model is not None else route.model)

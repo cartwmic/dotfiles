@@ -344,9 +344,9 @@ def cmd_inputs(a, stats):
             coord_row = db.execute(coordinator_thread_sql(coord_time), {"coord": coord_forms[0], "coord_alt": coord_forms[1], "start": start, "end": end}).fetchone()
             if coord_row:
                 threads.append(coord_row)
-        lead_rows = active_lead_threads(db, coord_time, start, end, owner_thread_ids | coord_id_set) if start < end else []
+        lead_rows = active_lead_threads(db, coord_time, start, end, coord_id_set) if start < end else []
         lead_thread_ids = {tid for tid, _ in lead_rows}
-        threads.extend(lead_rows)
+        threads.extend((tid, title) for tid, title in lead_rows if tid not in owner_thread_ids)
 {{ end }}        due = [r["id"] for r in rows if is_due(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]
@@ -399,7 +399,9 @@ def cmd_inputs(a, stats):
                 coord_only = [dict(m) for m in db.execute(coord_msg_sql, {"thread": thread_id, "start": start, "end": end})]
                 raw_msgs = sorted(owner_only + coord_only, key=lambda m: (m["time"], 0 if m["author"] == "owner" else 1))
             elif thread_id in lead_thread_ids:
-                raw_msgs = [dict(m) for m in db.execute(lead_msg_sql, {"thread": thread_id, "start": start, "end": end})]
+                owner_only = [dict(m) for m in db.execute(MESSAGES_SQL, {"thread": thread_id, **window}) if m["author"] == "owner"] if thread_id in owner_thread_ids else []
+                lead_only = [dict(m) for m in db.execute(lead_msg_sql, {"thread": thread_id, "start": start, "end": end})]
+                raw_msgs = sorted(owner_only + lead_only, key=lambda m: (m["time"], 0 if m["author"] == "owner" else 1))
             else:
                 raw_msgs = [dict(m) for m in db.execute(MESSAGES_SQL, {"thread": thread_id, **window})]
             coord_msgs += sum(m["author"] == "coordinator" for m in raw_msgs)

@@ -34,7 +34,36 @@ def _make_t3_db(t3_home: Path) -> Path:
             "CREATE TABLE orchestration_v2_projection_messages "
             "(message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT)"
         )
+        conn.execute(
+            "CREATE TABLE orchestration_v2_projection_provider_threads "
+            "(provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, driver TEXT, provider_instance_id TEXT, updated_at TEXT, payload_json TEXT)"
+        )
     return db
+
+
+def _add_provider_thread(
+    db: Path,
+    tid: str,
+    native_id: str,
+    *,
+    driver: str = "codex",
+    provider_instance_id: str = "codex",
+    updated_at: str = "2026-12-29T00:00:00Z",
+) -> None:
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO orchestration_v2_projection_provider_threads "
+            "(provider_thread_id, thread_id, driver, provider_instance_id, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                f"pt-{tid}-{native_id}",
+                tid,
+                driver,
+                provider_instance_id,
+                updated_at,
+                json.dumps({"nativeThreadRef": {"nativeId": native_id}}),
+            ),
+        )
 
 
 def _add_thread(db: Path, tid: str, *, payload: dict, first_user_text: str = "", scheduled: bool = False) -> None:
@@ -140,6 +169,53 @@ class StopSeatSkipTests(unittest.TestCase):
                 row = self._logs()[-1]
                 self.assertEqual(row["outcome"], "refused")
                 self.assertEqual(len(_StubHandler.requests_seen), idx)
+
+    def test_codex_native_session_id_without_t3_thread_id_resolves_reviewer_and_non_reviewer(self):
+        _add_thread(self.db, "t-codex-rev", payload={"createdBy": "agent"}, first_user_text="Seat: Reviewer — Codex.\nReview PR #3172.")
+        _add_provider_thread(self.db, "t-codex-rev", "019b1234-rev-native-id")
+        _add_thread(self.db, "t-codex-lead", payload={"createdBy": "agent"}, first_user_text="Seat: Lead — Codex.\nOwn Change B.")
+        _add_provider_thread(self.db, "t-codex-lead", "019b1234-lead-native-id")
+        _add_thread(self.db, "t-codex-scout", payload={"createdBy": "agent"}, first_user_text="Seat: Scout — Codex.\nSearch files.")
+        _add_provider_thread(self.db, "t-codex-scout", "019b1234-scout-native-id")
+
+        payload_rev = json.dumps({"session_id": "019b1234-rev-native-id", "last_assistant_message": "T3 Code doesn't have workflows. SCORE=0.95"})
+        res_rev = inproc.run(CLI, "stop", env=self.base_env, input=payload_rev, timeout=15, isolated=False)
+        self.assertEqual(res_rev.returncode, 0, res_rev.stderr)
+        row = self._logs()[-1]
+        self.assertEqual(row["outcome"], "skipped-reviewer")
+        self.assertEqual(row["attempts"], 0)
+        self.assertEqual(_StubHandler.requests_seen, [])
+
+        for idx, native_id in enumerate(("019b1234-lead-native-id", "019b1234-scout-native-id"), 1):
+            with self.subTest(native_id=native_id):
+                payload = json.dumps({"session_id": native_id, "last_assistant_message": f"T3 Code doesn't have workflows ({native_id}). SCORE=0.95"})
+                res = inproc.run(CLI, "stop", env=self.base_env, input=payload, timeout=15, isolated=False)
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertEqual(self._logs()[-1]["outcome"], "refused")
+                self.assertEqual(len(_StubHandler.requests_seen), idx)
+
+    def test_reviewer_child_thread_under_lead_parent_is_skipped(self):
+        _add_thread(self.db, "t-lead-parent", payload={"createdBy": "agent"}, first_user_text="Seat: Lead — Opus 4.7.\nOwn Change B.")
+        _add_thread(
+            self.db,
+            "thread:subagent:rev-child-1",
+            payload={"createdBy": "agent", "lineage": {"parentThreadId": "t-lead-parent"}},
+            first_user_text="Seat: Reviewer — Opus 4.7.\nReview PR #3172.",
+        )
+        _add_thread(
+            self.db,
+            "thread:subagent:rev-child-wf",
+            payload={"createdBy": "agent", "lineage": {"parentThreadId": "t-lead-parent"}, "workflowRun": {"workflow": "review"}},
+            first_user_text="Check this diff.",
+        )
+        for tid in ("thread:subagent:rev-child-1", "thread:subagent:rev-child-wf"):
+            with self.subTest(tid=tid):
+                res = self._run_stop(tid)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                row = self._logs()[-1]
+                self.assertEqual(row["outcome"], "skipped-reviewer")
+                self.assertEqual(row["attempts"], 0)
+        self.assertEqual(_StubHandler.requests_seen, [])
 
     def test_missing_thread_or_db_fails_open_to_running_check(self):
         prev = os.environ.get("T3CODE_HOME")

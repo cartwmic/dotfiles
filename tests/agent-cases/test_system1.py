@@ -131,6 +131,75 @@ class System1CLITests(unittest.TestCase):
         self.assertEqual(r_err.returncode, 0)
         self.assertIn("claim-check: error-let-through", r_err.stdout)
 
+    def test_grade_respects_disabled_claim_check_route_and_custom_criteria(self):
+        seed = json.loads((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text(encoding="utf-8"))
+        claim = self.root / "claim.txt"
+        ev = self.root / "evidence.txt"
+        claim.write_text("The answer says two parts are missing.", encoding="utf-8")
+        ev.write_text("Two parts are missing from the design.", encoding="utf-8")
+
+        for disable_patch in ({"status": "disabled"}, {"enabled": False}):
+            with self.subTest(disable_patch=disable_patch):
+                _StubHandler.requests_seen = []
+                cfg = json.loads(json.dumps(seed))
+                cfg["roles"]["claim-check"] = {
+                    "model": DEFAULT_MODEL,
+                    "status": "active",
+                    "batch_limit": 1,
+                    "max_latency_ms": 5000,
+                    "calibrator": {"type": "identity"},
+                    "t_low": 0.5,
+                    "t_high": 0.5,
+                    "questions": {
+                        "claim-check": {
+                            "instructions": "Custom disabled question?",
+                            "criteria": {"true": "yes custom", "false": "no custom"},
+                        }
+                    },
+                    **disable_patch,
+                }
+                routing_file = self.root / "routing-disabled.json"
+                routing_file.write_text(json.dumps(cfg), encoding="utf-8")
+                env = {**self.env, "AGENT_CHECK_ROUTING_FILE": str(routing_file)}
+                r = subprocess.run(
+                    [sys.executable, "-I", str(SYSTEM1_SCRIPT), "grade", "--claim-file", str(claim), "--evidence-file", str(ev)],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("claim-check: skipped-off", r.stdout)
+                self.assertEqual(_StubHandler.requests_seen, [])
+
+        cfg_custom = json.loads(json.dumps(seed))
+        cfg_custom["roles"]["claim-check"] = {
+            "model": DEFAULT_MODEL,
+            "status": "active",
+            "batch_limit": 1,
+            "max_latency_ms": 5000,
+            "calibrator": {"type": "identity"},
+            "t_low": 0.5,
+            "t_high": 0.5,
+            "questions": {
+                "claim-check": {
+                    "instructions": "Custom claim-check prompt?",
+                    "criteria": {"true": "custom unsupported criterion", "false": "custom supported criterion"},
+                }
+            },
+        }
+        routing_custom = self.root / "routing-custom.json"
+        routing_custom.write_text(json.dumps(cfg_custom), encoding="utf-8")
+        env_custom = {**self.env, "AGENT_CHECK_ROUTING_FILE": str(routing_custom)}
+        r_custom = subprocess.run(
+            [sys.executable, "-I", str(SYSTEM1_SCRIPT), "grade", "--claim-file", str(claim), "--evidence-file", str(ev)],
+            env=env_custom, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(r_custom.returncode, 0, r_custom.stderr)
+        self.assertIn("claim-check: pass", r_custom.stdout)
+        self.assertEqual(len(_StubHandler.requests_seen), 1)
+        q1 = _StubHandler.requests_seen[0]["questions"]["q1"]
+        self.assertEqual(q1["instructions"], "Custom claim-check prompt?")
+        self.assertEqual(q1["criteria"]["true"], "custom unsupported criterion")
+        self.assertEqual(q1["criteria"]["false"], "custom supported criterion")
+
     def test_agent_cases_bench_cli_evaluates_gold_set_and_promotes(self):
         gold = self.root / "gold.jsonl"
         rows = [json.dumps({"text": f"POSITIVE claim {i}", "expected": True}) for i in range(40)] + [

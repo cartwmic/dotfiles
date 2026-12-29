@@ -313,6 +313,30 @@ class OwnerSide(unittest.TestCase):
         self.assertIn("[written by: lead]", adapted)
         self.assertNotIn("Seat: Lead — Opus 4.7", adapted)
 
+    def test_active_lead_thread_merges_owner_messages_and_coordinator_triggered_lead_promises(self):
+        lead = "t-lead-mixed"
+        self.w.thread(lead, "Lead: Change B", json.dumps({"createdBy": "agent"}))
+        self.agent(1, "Seat: Lead — Opus 4.7. Implement Change B.", thread=lead, run="r-0")
+        self.owner(2, "Please prioritize the stop hook fix.", thread=lead, run="r-1")
+        self.answer(3, "Got it, doing the stop hook fix first.", thread=lead, run="r-1")
+        self.agent(4, "Coordinator: also watch PR #3172 checks.", thread=lead, run="r-2")
+        self.answer(5, "I will keep watching PR #3172 until checks pass and report back.", thread=lead, run="r-2")
+        self.answer(24 * 60 + 5, "Next window follow-up.", thread=lead, run="r-2")
+
+        info = self.w.inputs(0)
+        self.assertEqual(info["wake"], True)
+        self.assertIn("lead replies: 2", info["text"])
+        self.assertEqual(self.read(info), {
+            lead: [
+                ("owner", "Please prioritize the stop hook fix."),
+                ("lead", "Got it, doing the stop hook fix first."),
+                ("lead", "I will keep watching PR #3172 until checks pass and report back."),
+            ]
+        })
+        self.settled(0)
+        info1 = self.w.inputs(1)
+        self.assertEqual(self.read(info1), {lead: [("lead", "Next window follow-up.")]})
+
 
 if __name__ == "__main__":
     unittest.main()

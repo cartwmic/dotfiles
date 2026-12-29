@@ -880,10 +880,10 @@ export function shouldRunUtilitySample(now: Date, utilityLogPath: string): boole
 }
 
 async function maybeRunUtilitySample(now: Date): Promise<string> {
-  const bin = process.env.STEWARD_AGENT_CHECK_BIN || path.join(os.homedir(), ".local/bin/agent-check");
-  if (!fs.existsSync(bin)) return "";
   const utilityLog = path.join(path.dirname(LOG_PATH), "agent-check-utility.jsonl");
   if (!shouldRunUtilitySample(now, utilityLog)) return "";
+  const bin = process.env.STEWARD_AGENT_CHECK_BIN || path.join(os.homedir(), ".local/bin/agent-check");
+  if (!fs.existsSync(bin)) return `Weekly stop-hook utility sample skipped: agent-check is not installed (${bin})`;
   const r = await runCommandResult(bin, ["utility-sample"], { timeout: 10 * 60_000, env: { ...process.env, PATH: checkPath() } });
   return r.code === 0 ? "" : `Weekly stop-hook utility sample failed: ${lastLineOf(r.stderr) || `agent-check exited ${r.code}`}`;
 }

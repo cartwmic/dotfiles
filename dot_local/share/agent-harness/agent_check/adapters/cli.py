@@ -362,6 +362,7 @@ def main(
             )
 
         if args.cmd == "stop":
+            stdin_session: Optional[str] = None
             if args.message_file:
                 text = args.message_file.read_text(encoding="utf-8")
                 turn_key = args.turn_key or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
@@ -405,7 +406,10 @@ def main(
                 _maybe_kick_main_turn_sync()
                 return 0
 
-            seat_skip = None if args.message_file else stop_seat_skip(os.environ.get("T3CODE_THREAD_ID"))
+            seat_skip = None if args.message_file else stop_seat_skip(
+                os.environ.get("T3CODE_THREAD_ID"),
+                session_id=stdin_session or session,
+            )
             outcomes = run_stop_check(
                 message_text=text,
                 model=args.model,

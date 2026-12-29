@@ -867,6 +867,7 @@ fs.mkdirSync(path.dirname(utilityLogFile), { recursive: true });
 const utilityCalls = path.join(tmpState, 'utility-calls.log');
 const fakeAgentCheck = path.join(tmpState, 'fake-agent-check');
 fs.writeFileSync(fakeAgentCheck, `#!/bin/sh\necho "$*" >> ${JSON.stringify(utilityCalls)}\necho '{"action":"utility-sample","ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}' >> ${JSON.stringify(utilityLogFile)}\n`, { mode: 0o755 });
+const prevAgentCheckBin = process.env.STEWARD_AGENT_CHECK_BIN;
 process.env.STEWARD_AGENT_CHECK_BIN = fakeAgentCheck;
 clearLog();
 // Tuesday with a fresh utility sample (<7d): utility-sample is skipped
@@ -886,7 +887,12 @@ day(1);
 r = await runHome('steward-retro-mistakes-report');
 same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Monday');
 same(fs.readFileSync(utilityCalls, 'utf8').trim().split('\n'), ['utility-sample'], 'utility-sample runs on Monday');
-delete process.env.STEWARD_AGENT_CHECK_BIN;
+// Missing agent-check executable when due reports a clear note instead of silent success
+process.env.STEWARD_AGENT_CHECK_BIN = '/nonexistent/agent-check';
+r = await runHome('steward-retro-mistakes-report');
+same([r.result.outcome, here(r)], ['flagged', 0], 'missing agent-check binary is reported when utility-sample is due');
+if (!r.result.summary.includes('Weekly stop-hook utility sample skipped: agent-check is not installed')) fail(`missing agent-check note expected: ${r.result.summary}`);
+process.env.STEWARD_AGENT_CHECK_BIN = prevAgentCheckBin;
 if (!rowsOf('steward-retro-mistakes-report').some((x) => x.outcome === 'precheck-quiet' && x.detail === 'https://shartifacts.example/a/mistakes-1')) fail(`the page URL must be logged: ${JSON.stringify(rowsOf('steward-retro-mistakes-report'))}`);
 for (const [mode, what] of [['nourl', 'prints no page URL'], ['fail', 'exits non-zero']]) {
   setMistakes(mode);

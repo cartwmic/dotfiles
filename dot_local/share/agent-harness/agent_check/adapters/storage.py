@@ -233,6 +233,25 @@ def _named_seat(brief: str) -> str:
     return "lead" if "lead" in known else known[0] if known else name
 
 
+def _resolve_session_thread_id(conn: sqlite3.Connection, session_id: str) -> str:
+    """Resolve a native provider session_id (e.g. Codex shared app-server) to its T3 thread_id."""
+    indexed = (
+        "SELECT thread_id FROM orchestration_v2_projection_provider_threads "
+        "WHERE driver = ? AND provider_instance_id = ? "
+        "AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ? LIMIT 1"
+    )
+    row = conn.execute(indexed, ("codex", "codex", session_id)).fetchone()
+    if row and row[0]:
+        return str(row[0])
+    fallback = (
+        "SELECT thread_id FROM orchestration_v2_projection_provider_threads "
+        "WHERE (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ? "
+        "ORDER BY updated_at DESC LIMIT 1"
+    )
+    row = conn.execute(fallback, (session_id,)).fetchone()
+    return str(row[0]) if row and row[0] else ""
+
+
 def _classify_thread_skip(conn: sqlite3.Connection, thread_id: str, seen: set[str]) -> Optional[str]:
     if thread_id in seen:
         return None
@@ -242,10 +261,6 @@ def _classify_thread_skip(conn: sqlite3.Connection, thread_id: str, seen: set[st
         (thread_id,),
     ).fetchone()
     thread = json.loads(trow[0]) if trow and trow[0] else {}
-    if thread_id.startswith("thread:subagent:"):
-        parent = (thread.get("lineage") or {}).get("parentThreadId")
-        if isinstance(parent, str) and parent:
-            return _classify_thread_skip(conn, parent, seen)
     run = thread.get("workflowRun")
     if isinstance(run, dict) and str(run.get("workflow") or "") == "review":
         return "skipped-reviewer"
@@ -257,19 +272,28 @@ def _classify_thread_skip(conn: sqlite3.Connection, thread_id: str, seen: set[st
     first = json.loads(mrow[0]) if mrow and mrow[0] else {}
     if _named_seat(first.get("text") or "") == "reviewer":
         return "skipped-reviewer"
+    if thread_id.startswith("thread:subagent:"):
+        parent = (thread.get("lineage") or {}).get("parentThreadId")
+        if isinstance(parent, str) and parent:
+            return _classify_thread_skip(conn, parent, seen)
     return None
 
 
-def stop_seat_skip(thread_id: Optional[str]) -> Optional[str]:
+def stop_seat_skip(thread_id: Optional[str], *, session_id: Optional[str] = None) -> Optional[str]:
     """Return 'skipped-reviewer' for T3 reviewer threads; None otherwise."""
     tid = (thread_id or "").strip()
-    if not tid:
+    sid = (session_id or "").strip()
+    if not tid and not sid:
         return None
     db = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata/statev2.sqlite"
     if not db.is_file():
         return None
     try:
         with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as conn:
+            if not tid:
+                tid = _resolve_session_thread_id(conn, sid)
+                if not tid:
+                    return None
             return _classify_thread_skip(conn, tid, set())
     except (sqlite3.Error, ValueError, TypeError, KeyError):
         return None
