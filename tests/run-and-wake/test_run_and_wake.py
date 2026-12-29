@@ -1590,7 +1590,7 @@ class RunAndWake(unittest.TestCase):
     @LINUX_BOOT
     def test_the_job_keeps_its_kill_score_and_the_watcher_takes_the_chats(self):
         raise_it = "import os,sys;open('/proc/self/oom_score_adj','w').write('1000');os.execv(sys.argv[1],sys.argv[1:])"
-        result = subprocess.run([sys.executable, "-c", raise_it, sys.executable, str(SCRIPT), "--", "sh", "-c", "sleep 1; cat /proc/self/oom_score_adj /proc/$PPID/oom_score_adj > scores"],
+        result = subprocess.run([sys.executable, "-c", raise_it, sys.executable, str(SCRIPT), "--", "sh", "-c", "i=0; until [ $(cat /proc/$PPID/oom_score_adj) -le 300 ] || [ $i -ge 30 ]; do i=$((i+1)); sleep 0.1; done; cat /proc/self/oom_score_adj /proc/$PPID/oom_score_adj > scores"],
                                 env=self.env, cwd=self.root, text=True, capture_output=True, timeout=20)
         self.replay(self.job_id(result))
         job, watcher = map(int, (self.root / "scores").read_text().split())
