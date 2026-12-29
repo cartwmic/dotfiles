@@ -469,10 +469,15 @@ same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'late answer findin
 
 // the brief tells the steward to wait for its helpers: a progress note is not a finding; to prepare one sequential board copy and judge each uncached request alone with no decision model or shard probe helpers; and to join no rows itself
 clearAll();
-setStanding(woke);
+const correctionTasks = ['Does each message correct an earlier reply? Which replies?',
+                         'Use standing.py capture --t3-home /tmp/history --now 2030-01-02T00:00:00.000Z --list'];
+setStanding({ ...woke, text: [woke.text, ...correctionTasks].join('\n') });
 script.reply = () => 'HEALTHY';
 r = await runAsync(NAME, {});
-for (const re of [/the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests/, /do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /standing\.py prepare --out OUT/, /standing\.py merge-verdicts --out OUT/, /no shard probe helpers/, /no decision model/, /no item-by-item Plane loops/, /shared message tags/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
+if (!/5\. Run [^\n]*?standing\.py settle[\s\S]*?6\. Only after settle succeeds[\s\S]*?Main corrections/.test(r.calls[0].opts.brief)) fail('handle corrections only after settlement');
+if (!r.calls[0].opts.brief.includes('settle --out OUT --empty` and go directly to step 6')) fail('empty registers must still reach correction capture');
+for (const task of correctionTasks) if (!r.calls[0].opts.brief.includes(task)) fail('reader lost task: ' + task);
+for (const re of [/the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests/, /do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /standing\.py prepare --out OUT/, /standing\.py merge-verdicts --out OUT/, /no shard probe helpers/, /no decision model/, /no item-by-item Plane loops/, /shared message tags/, /standing\.py capture/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
 
 // no settle row for this run in time: a progress note is not sent, not acked, and the run ends `incomplete`; the Coordinator is told once
 process.env.STEWARD_SETTLE_WAIT_MS = '200';
@@ -567,7 +572,7 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
 // the whole path with the real script: the turn runs the real settle on the list an earlier run left, the run sends what that settle marked, and the real ack clears it
 {
   clearAll();
-  setStanding(woke);
+  setStanding({ ...woke, text: [woke.text, ...correctionTasks].join('\n') });
   setSettle('none');
   const finding = (id, more = {}) => ({ source: 'a-thread', ref: 'L1', time: 'no time', type: 'ask', kind: 'explicit', words: `words ${id}`, target: `target ${id}`, check: 'read it', id, first_seen: '2030-01-02', resends: '0', pending: '', verdict: 'DROPPED', evidence: 'an earlier probe', ...more });
   const before = [finding('CHANGED', { state: 'tracked', verdict: 'GATED' }), finding('OLD', { first_seen: '2029-12-31', last_sent: '2030-01-01' }), finding('UNCONFIRMED', { pending: '1', last_sent: '2030-01-02' }), finding('SENT-TODAY', { last_sent: '2030-01-03' }), finding('DONE-NOW', { last_sent: '2030-01-02' })];
@@ -579,7 +584,13 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
     const register = [...before.filter((x) => x.id !== 'SENT-TODAY'), finding('O1')];   // told today: not judged again before tomorrow
     table(path.join(out, 'OBLIGATIONS.tsv'), ['id', 'source', 'ref', 'time', 'type', 'kind', 'words', 'target', 'check'], register);
     table(path.join(out, 'VERDICTS.tsv'), ['id', 'verdict', 'probe', 'probed_at', 'evidence'], register.map(({ id }) => ({ id, verdict: id === 'DONE-NOW' ? 'DONE' : 'DROPPED', probe: 'a live read', probed_at: '2030-01-03T00:00:00Z', evidence: `found ${id}` })));
-    execFileSync('python3', ['-I', '-B', path.join(realStanding, 'standing.py'), 'settle', '--out', out, '--now', '2030-01-03T00:00:00Z'], { stdio: 'pipe' });
+    execFileSync('python3', ['-I', '-B', path.join(realStanding, 'standing.py'), 'settle', '--out', out, '--now', '2030-01-03T00:00:00Z'], { stdio: 'pipe', env: { ...process.env, TZ: 'UTC' } });
+    try {
+      execFileSync('python3', ['-I', '-B', path.join(realStanding, 'standing.py'), 'capture', '--t3-home', path.join(out, 'missing')], { input: '["m1",null]', stdio: 'pipe' });
+      fail('missing correction store must refuse');
+    } catch (error) {
+      if (!String(error.stderr).includes('no T3 store')) throw error;
+    }
     return 'SETTLED';
   };
   r = await runAsync(NAME, {});
