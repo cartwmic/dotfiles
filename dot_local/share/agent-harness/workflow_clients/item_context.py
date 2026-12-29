@@ -2761,7 +2761,6 @@ def resolve_all_context(
         "note_cleaned": note_cleaned,
         "note_keys": note_keys,
         "note_contexts": [contexts_for(note_keys[i], note_ptrs[i]) for i in range(len(note_cleaned))],
-        "held_contexts": contexts_for([k for tid in sorted(held_thread_ids) for k in thread_keys.get(tid, [])]),
         "unread_items": unread_items,
         "unread_by_id": unread_by_id,
         "unread_resolved_keys": unread_resolved_keys,
@@ -3480,6 +3479,8 @@ def render_subjects(pieces: list[dict], ctx_bundle: dict | None, *, memo_entries
     for piece in pieces:
         key = piece["keys"][0] if piece.get("keys") else ""
         sid = f"subject:{key}" if key else str(piece.get("id") or "")
+        if not key and sid.startswith(("thread:", "pr:", "wf:")):
+            sid = "work:" + compute_subject_fingerprint(sid)
         if not sid:
             loose.append(piece)
             continue
@@ -3526,6 +3527,7 @@ def render_subjects(pieces: list[dict], ctx_bundle: dict | None, *, memo_entries
         contexts = [boards[k] for k in keys if k in boards] or [c for p in parts for c in p.get("contexts") or ()]
         fingerprint = compute_subject_fingerprint({
             "id": subject["id"],
+            "title": title_of(subject) if not keys and subject["id"].startswith("work:") else "",
             "plane_error": _scoped_plane_error(contexts, bundle.get("plane_global_error")),
             "related_state": related_state_for_keys(bundle, keys),
             "contexts": _canonical_context_facts(contexts),
@@ -3555,18 +3557,19 @@ def render_subjects(pieces: list[dict], ctx_bundle: dict | None, *, memo_entries
         for p in parts:
             out += p["lines"]
 
+    if loose:
+        out += ["", "# Without a board item"]
+        for p in loose:
+            title = f"{p['title']}: " if p.get("title") else ""
+            if p.get("contexts"):
+                out += format_context_block(p["contexts"], bundle.get("plane_error"))
+            out += [f"- {title}{p['lines'][0].removeprefix('- ')}", *p["lines"][1:]]
     if waiting:
         out += ["", f"# Only waiting, nothing new ({len(waiting)})"]
         for subject in waiting:
             texts = "; ".join(line for p in subject["pieces"] if p.get("line_only") for line in p["lines"])
-            out.append(f"- {title_of(subject)} ({subject['key']}): {texts}")
-    if loose:
-        out += ["", "# Without a board item (none of his words are on record: say in one sentence why he hears of it, or leave out internal noise)"]
-        for p in loose:
-            title = f"{p['title']}: " if p.get("title") else ""
-            out += [f"- {title}{p['lines'][0].removeprefix('- ')}", *p["lines"][1:]]
-            if p.get("contexts"):
-                out += format_context_block(p["contexts"], bundle.get("plane_error"))
+            suffix = f" ({subject['key']})" if subject["key"] else ""
+            out.append(f"- {title_of(subject)}{suffix}: {texts}")
     return out, stats
 
 

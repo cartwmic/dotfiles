@@ -1383,8 +1383,8 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         pieces += [dict(group, kind="result") for group in unread["groups"]]
         unread_rest = unread["notes"] + unread["rest"]
     for job in fs.in_flight_pieces(in_flight, now):
-        pieces.append({"kind": "running" if job["bucket"] == "running" else "next", "keys": job["keys"], "title": job["title"], "lines": [job["text"]], "fresh": [job["text"]],
-                       "facts": job["fact"], "line_only": job["bucket"] == "resting"})
+        pieces.append({"kind": "running" if job["bucket"] == "running" else "next", "keys": job["keys"], "id": job["id"], "title": job["title"], "lines": [job["text"]], "fresh": [job["text"]],
+                       "facts": job["fact"], "line_only": job["bucket"] != "running"})
 
     lead_items = {}
     for key, handoff in (data.get("handoffs") or {}).items():
@@ -1392,14 +1392,14 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         if lead:
             lead_items.setdefault(lead, []).append(key)
 
-    def bullet(label, text, keys=None, *, kind="other", optional=""):
-        contexts = []
+    def bullet(label, text, keys=None, *, kind="other", optional="", contexts=()):
+        thread = ic.THREAD_LINK_RE.search(text) if ic else None
         if keys is None and ctx_bundle is not None:
             contexts = ctx_bundle["context_for_text"](text)
             keys = [str(c["key"]) for c in contexts if c.get("key")]
             if not keys:  # a lead whose title names no board item: the board says whose it is
-                keys = [key for thread_id in ic.THREAD_LINK_RE.findall(text) for key in lead_items.get(thread_id, [])]
-        pieces.append({"kind": kind, "keys": keys or [], "contexts": contexts, "lines": ["- %s: %s" % (label, text)],
+                keys = lead_items.get(thread[1], []) if thread else []
+        pieces.append({"kind": kind, "id": "thread:" + thread[1] if thread and kind == "progress" else "", "keys": keys or [], "contexts": contexts, "lines": ["- %s: %s" % (label, text)],
                        "facts": ic.TICKING_AGE_RE.sub("", text) if ic is not None else text, "optional": optional})
 
     pr_keys = (ctx_bundle or {}).get("pr_keys") or {}
@@ -1415,15 +1415,19 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             if not shown:
                 continue
             if title == "Notes from the Coordinator" and ctx_bundle is not None:
-                bullet("Note from the Coordinator", ctx_bundle["note_cleaned"][place], ctx_bundle["note_keys"][place])
+                bullet("Note from the Coordinator", ctx_bundle["note_cleaned"][place], ctx_bundle["note_keys"][place], contexts=ctx_bundle["note_contexts"][place])
                 continue
             if compact and title in ("Failed or interrupted helpers", "Failed or incomplete jobs"):
                 value = one_line(value, 180)
-            if lead_words and not effective_all:
-                value = one_line(value, 420)
             bullet("Lead's last words, raw and unchecked (%s)" % title.lower() if lead_words else GROUP_LABELS.get(title, title), value,
                    kind="progress" if lead_words else "other",
                    optional=title if lead_words and title != "Working" and not effective_all else "")
+
+    for line in (data["held"] or "").splitlines():
+        if line.strip():
+            keys = [key for tid in ic.THREAD_ID_BACKTICK_RE.findall(line)
+                    for key in ctx_bundle["thread_keys"].get(tid) or lead_items.get(tid, [])] if ctx_bundle else []
+            bullet("Held", line.removeprefix("- "), keys or None, kind="next")
 
     if ic is not None:
         subject_lines, memo_stats = ic.render_subjects(pieces, ctx_bundle, memo_entries=memo_entries if use_memo else None)
@@ -1475,8 +1479,6 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     lines += subject_lines or ["", "Nothing."]
     if unread_rest:
         lines += ["", "# More unread results"] + unread_rest
-    if data["held"]:
-        lines += ["", "# Held threads", data["held"]]
     if show_chat:
         lines += chat_lines(talk)
     backlog_waits = int(in_flight.get("backlog_resting_count") or 0)

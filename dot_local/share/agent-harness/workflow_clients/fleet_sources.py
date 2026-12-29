@@ -1399,6 +1399,7 @@ def build_in_flight(
         for bk_list in targets:
             primary_bk = bk_list[0] if bk_list else ""
             held_items.append({
+                "groupKey": "thread:" + tid,
                 "boardKeys": bk_list,
                 "title": _clean_plain_title(t_rec.get("title") or tid, primary_bk, plane_items),
                 "plan": plan,
@@ -1458,7 +1459,7 @@ def in_flight_pieces(in_flight, now):
 
     def add(bucket, item, fact, age=""):
         keys = item.get("boardKeys") or ([item["boardKey"]] if item.get("boardKey") else [])
-        out.append({"bucket": bucket, "keys": list(keys), "title": item["title"], "fact": fact, "text": fact + age})
+        out.append({"bucket": bucket, "id": item.get("groupKey"), "keys": list(keys), "title": item["title"], "fact": fact, "text": fact + age})
 
     for item in in_flight.get("running") or []:
         ago_s = _fmt_ago_short(now, item.get("lastActivityAt"))

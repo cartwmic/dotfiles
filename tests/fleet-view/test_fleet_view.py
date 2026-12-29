@@ -1548,10 +1548,11 @@ class InFlightCLI(FleetCase):
             return next(part for part in out.split("\n# ") if "(%s)" % key in part.splitlines()[0])
 
         self.assertIn("\nRunning now: lead", block("AGENT-736"))
-        self.assertIn("Held by the allowance check: codex over pace", block("AGENT-800"))
-        self.assertIn("(AGENT-404): Next step: waits for count: 24h alerts", out.split("# Only waiting, nothing new (1)")[1])
+        waiting = out.split("# Only waiting, nothing new (2)")[1]
+        self.assertIn("(AGENT-800): Held by the allowance check: codex over pace", waiting)
+        self.assertIn("(AGENT-404): Next step: waits for count: 24h alerts", waiting)
         # A quiet open chat is never shown as running
-        self.assertNotIn("Running now", block("AGENT-800"))
+        self.assertNotIn("Running now", waiting)
         for gone in ("# In flight", "# Working", "# Open changes", "same subject as above"):
             self.assertNotIn(gone, out)
 
