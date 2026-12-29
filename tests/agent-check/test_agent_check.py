@@ -6,6 +6,7 @@ import ast
 import contextlib
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -317,6 +318,41 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         env = {**self.env, "T3CODE_THREAD_ID": thread_id}
         payload = json.dumps({"session_id": "stdin-session", "last_assistant_message": text})
         return self._run("stop", *args, env=env, stdin_text=payload)
+
+    def test_existing_claims_stop_matches_its_unscored_baseline(self):
+        baseline = json.loads((PKG / "claims-baseline.json").read_text())
+        self.assertIsNone(baseline["reserved_score"])
+        self.assertEqual(baseline["rule"], "unverified-assertion")
+        boundary = baseline["refuse_at"]
+        below = math.nextafter(boundary, 0.0)
+        attempts = 1 + baseline["transient_retries"]
+        for source in ("seed", "builtin"):
+            if source == "builtin":
+                self.env.pop("AGENT_CHECK_ROUTING_FILE")
+                self.env["XDG_CONFIG_HOME"] = str(self.root / "empty-config")
+            relay = "Tool output: 11 passed"
+            claim = relay + "\nI checked the build.  All targets passed.\n"
+            for text, behavior, expected, calls in (
+                (relay, "ok", "skipped-relay", 0),
+                (claim + f"SCORE={below}", "ok", "pass", 1),
+                (claim + f"SCORE={boundary}", "http503_once", "refused", attempts),
+                (claim + f"SCORE={boundary}", "ok", "let-through", 1),
+                (claim + "SCORE=1", "ok", "refused", 1),
+                (claim, "http429", "error-let-through", attempts),
+            ):
+                with self.subTest(source=source, expected=expected):
+                    _StubHandler.behavior = behavior
+                    _StubHandler.requests_seen = []
+                    result = self._stop_json(text, "baseline-" + source)
+                    self.assertEqual(result.returncode, 2 if expected == "refused" else 0, result.stderr)
+                    row = self._stop_rows()[-1]
+                    self.assertEqual((row["rule"], row["mode"], row["outcome"]),
+                                     (baseline["rule"], baseline["mode"], expected))
+                    request = {"model": baseline["model"], "state": {"text": text},
+                               "questions": {baseline["rule"]: baseline["question"]}}
+                    self.assertEqual(_StubHandler.requests_seen, [request] * calls,
+                                     "Keep the current stop active. Run the candidate in count mode "
+                                     "until scored against reserved owner answers.")
 
     def test_both_rules_still_run_on_a_workflow_thread(self):
         rw = self._stop_json("T3 Code doesn't have workflows.", "workflow:abc", "--rule", "unverified-assertion")

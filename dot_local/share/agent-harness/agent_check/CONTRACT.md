@@ -72,6 +72,10 @@ Stop rules and `intent-preservation` start in `once` mode. A first flag refuses 
 - `unverified-assertion` (playbook `752e92b4`) requires cited output, a correction supported by evidence or removal of the claim. Reviewers are skipped before classification (`skipped-reviewer`), while read-only helpers, scouts, leads, Coordinator, and Main still run.
 - `intent-preservation` (playbook `cd5df9fd`, invoked via `agent-check intent`)
 
+The existing claims stop has an unscored baseline in `claims-baseline.json`. A null reserved score means there is no score tied to this version on withheld owner answers. The example bank and a past run without version evidence cannot supply that score. Keep private passages and answers outside the repository.
+
+The baseline test sends synthetic replies through the default stop hook with both the initial configuration and the built-in fallback. It checks the complete request, relay handling, the decision boundary, repeat refusals and retries. It leaves local overrides alone. Keep this baseline fixed when comparing a candidate. Run a candidate separately in count mode so the current stop keeps working.
+
 Modes: `off` | `count` | `once` | `always`. One-command kill switch: `agent-check mode all off` or `agent-check mode <rule> off`.
 
 Per-chat Stop skip: an optional local file `~/.config/agent-harness/agent-check-stop-off-threads` (overridable with `AGENT_CHECK_STOP_OFF_THREADS` for tests; one thread id per line, blank lines and `#` comments ignored; kept local and never committed to the repository) switches off `agent-check stop` for one chat the owner names, logging `outcome: "skipped-off"` and exiting `0` while keeping pre-tool guards on and all other chats checked. Missing or unreadable files keep all checks on. One-command undo: remove the line from that local file.
