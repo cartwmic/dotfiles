@@ -102,10 +102,18 @@ class PaceCheckCli(unittest.TestCase):
             f"fail_flag = {json.dumps(str(self.fail_flag))}\n"
             f"log_path = {json.dumps(str(self.sends_log))}\n"
             "args = sys.argv[1:]\n"
+            "if args == ['usage', 'limits']:\n"
+            "    first = not os.path.exists(log_path + '.sample')\n"
+            "    open(log_path + '.sample', 'a').close()\n"
+            "    print(json.dumps({'accounts':[{'driver':'codex','limits':{'windows':[{'kind':'weekly','usedPercent':42 if first else 2}]}}]}))\n"
+            "    sys.exit(0)\n"
             "if len(args) != 4 or args[0] != 'thread' or args[1] != 'send' or args[3] != '-':\n"
             "    sys.stderr.write('Unrecognized flag or bad args: ' + repr(args) + '\\n')\n"
             "    sys.exit(2)\n"
             "body = sys.stdin.read()\n"
+            "if body.startswith('URGENT: STOP codex'):\n"
+            "    with open(os.path.join(os.environ['PACE_CHECK_STATE_DIR'], 'queue.json')) as queue:\n"
+            "        assert json.load(queue)['stopped_plans'][0]['plan'] == 'codex'\n"
             "if os.path.exists(fail_flag):\n"
             "    sys.stderr.write('simulated t3 delivery outage\\n')\n"
             "    sys.exit(1)\n"
@@ -826,6 +834,21 @@ class PaceCheckCli(unittest.TestCase):
             extra_env={"T3CODE_THREAD_ID": "t-low-wait"},
         )
         self.assertEqual(json.loads(h_low.stdout)["decision"], "block")
+
+    def test_refill_holds_before_waking_coordinator(self) -> None:
+        _write_fake_bin(self.dir / "sleep", 'test "$1" = 120')
+        env = {"PATH": str(self.dir) + os.pathsep + os.environ["PATH"]}
+        result = self.run_cli("push-watch", "codex", extra_env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        holds = json.loads((self.state_dir / "queue.json").read_text())["stopped_plans"]
+        self.assertEqual([h["plan"] for h in holds], ["codex"])
+        send = json.loads(self.sends_log.read_text())
+        self.assertEqual(send["thread"], "coord-thread-1")
+        self.assertIn("URGENT: STOP codex", send["body"])
+        self._add_thread("watch-lead", "codex", "gpt-6.3-astra", "Held lead")
+        blocked = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": "Continue"}),
+                               extra_env={"T3CODE_THREAD_ID": "watch-lead"})
+        self.assertEqual(json.loads(blocked.stdout)["decision"], "block")
 
     def test_stop_release_next_off_and_explicit_stop_order_cli(self) -> None:
         # 1) Set up Coordinator, two Codex leads (rank 1 and rank 5), and two Antigravity leads (rank 1 and rank 5).

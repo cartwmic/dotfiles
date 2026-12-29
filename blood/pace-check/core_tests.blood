@@ -459,3 +459,10 @@ test "past expected reset date and reserve are completely ignored" {
     assert a.allowed_pts_per_h == b.allowed_pts_per_h
     assert a.hours_to_reset == b.hours_to_reset
 }
+
+test "a refill advances the reset or drops weekly use by more than one point" {
+    assert weekly_refilled(42.0, 2.0, 0, 0)
+    assert weekly_refilled(10.0, 10.0, 1000, 2000)
+    assert !weekly_refilled(10.0, 9.0, 1000, 1000)
+    assert !weekly_refilled(10.0, 11.0, 0, 2000)
+}
