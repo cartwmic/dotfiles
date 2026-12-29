@@ -1571,7 +1571,9 @@ def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_item
             w = waiting_by_bk.get(bk)
             if w is not None:
                 reasons = "; ".join(w.get("reasons") or ["waiting"])
-                return "next step (%s): %s" % (bk, reasons), "waiting:%s:%s" % (bk, reasons)
+                owner = _lead_label(bk)
+                who = ("%s, " % owner) if owner else ""
+                return "next step (%s): %s%s" % (bk, who, reasons), "waiting:%s:%s:%s" % (bk, owner, reasons)
 
         for bk in bks:
             pe = plane_items.get(bk) if isinstance(plane_items.get(bk), dict) else {}
@@ -1580,7 +1582,9 @@ def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_item
             h = held_by_bk.get(bk)
             if h is not None:
                 frees = str(h.get("frees") or "held by allowance check")
-                return "next step (%s): held by allowance check (%s)" % (bk, frees), "held:%s:%s" % (bk, h.get("plan") or "")
+                owner = _lead_label(bk)
+                who = ("%s, " % owner) if owner else ""
+                return "next step (%s): %sheld by allowance check (%s)" % (bk, who, frees), "held:%s:%s:%s" % (bk, owner, frees)
 
         for bk in bks:
             pe = plane_items.get(bk) if isinstance(plane_items.get(bk), dict) else {}

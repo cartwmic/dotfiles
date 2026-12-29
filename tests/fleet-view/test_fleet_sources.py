@@ -845,6 +845,56 @@ class InFlight(unittest.TestCase):
         self.assertNotEqual(r_fp, resolve_done(["AGENT-337"])[1])
         self.assertEqual(resolve_done(["AGENT-337"])[0], "finished, nothing follows")
 
+        # 1-astra-1 & 1-neon-1: consolidate_unread_lines prints per-item Ending: for newest AND older unread results
+        # (no cross-item leakage), prints Ending: on [CACHED] hits, and invalidates memo when ONLY the ending changes!
+        import item_context as ic
+        u_items = [
+            {
+                "id": "m-901", "status": "unread", "in_backlog": False, "subject": "CI", "kind": "answer",
+                "title": "CI newer update (AGENT-337)", "request": "Status?", "result": "Still running.",
+                "updated_at": "2026-12-29T00:55:00Z",
+            },
+            {
+                "id": "m-900", "status": "unread", "in_backlog": False, "subject": "CI", "kind": "answer",
+                "title": "CI older audit (AGENT-337, AGENT-768)", "request": "Audit?", "result": "Needs card.",
+                "updated_at": "2026-12-29T00:10:00Z",
+            },
+        ]
+        bundle = {
+            "unread_items": u_items,
+            "unread_by_id": {it["id"]: it for it in u_items},
+            "board_contexts": {"AGENT-337": {"key": "AGENT-337", "title": "Reliable CI", "asks": []}},
+            "contexts_for": lambda ks: [{"key": k, "title": plane_items[k]["name"], "asks": []} for k in ks if k in plane_items],
+            "links_map": {}, "pr_keys": {}, "t3_messages": {}, "next_asst_by_msg": {}, "looked_up_mids": set(),
+            "plane_error": None, "plane_global_error": None, "related_state_by_key": {},
+        }
+        raw_lines = [
+            "1. [m-901] CI newer update (AGENT-337)",
+            "2. [m-900] CI older audit (AGENT-337, AGENT-768)",
+        ]
+        out1, _, _, st1 = ic.consolidate_unread_lines(raw_lines, bundle, memo_store={"version": 1, "entries": {}}, use_memo=True, ending_for=resolve)
+        txt1 = "\n".join(out1)
+        # Newest item (m-901, AGENT-337 only) gets running ending — NOT AGENT-768's decision card!
+        self.assertIn("Ending: next step (AGENT-337): lead running, last activity 10s ago (00:59Z)", txt1)
+        # Older item (m-900, AGENT-337 + AGENT-768) gets its own Ending: with AGENT-768's decision card!
+        self.assertIn("— Ending: decision for him — card #5 (ae598838)", txt1)
+        self.assertEqual(st1["misses"], 1)
+
+        # Extract memo tag and verify [CACHED] hit prints Ending:, then changing ONLY the ending busts the cache!
+        m_tag = re.search(r"=== (unread:AGENT-337)@([0-9a-f]+) ===", txt1)
+        self.assertIsNotNone(m_tag)
+        memo_store = {"version": 1, "entries": {m_tag.group(1): {"hash": m_tag.group(2), "text": "Saved CI summary on 29 Dec."}}}
+        out_hit, _, _, st_hit = ic.consolidate_unread_lines(raw_lines, bundle, memo_store=memo_store, use_memo=True, ending_for=resolve)
+        txt_hit = "\n".join(out_hit)
+        self.assertEqual(st_hit["hits"], 1)
+        self.assertIn("[CACHED — unchanged, paste verbatim", txt_hit)
+        self.assertIn("Ending: next step (AGENT-337): lead running", txt_hit)
+
+        # Change ONLY the ending (AGENT-337 moves from running -> Done, nothing else in bundle changes) -> cache miss!
+        out_bust, _, _, st_bust = ic.consolidate_unread_lines(raw_lines, bundle, memo_store=memo_store, use_memo=True, ending_for=resolve_done)
+        self.assertEqual((st_bust["hits"], st_bust["misses"]), (0, 1))
+        self.assertIn("Ending: finished, nothing follows", "\n".join(out_bust))
+
 
 
 if __name__ == "__main__":
