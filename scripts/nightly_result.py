@@ -16,13 +16,33 @@ def recording(base):
     root = os.environ.get("CI_NIGHTLY_ROOT", os.getcwd())
 
     def case_name(test):
-        source = getattr(sys.modules.get(type(test).__module__), "__file__", None)
+        module = type(test).__module__
+        fixture = re.fullmatch(r"(?:setUp|tearDown)(Class|Module) [(](.+)[)]", test.id())
+        if fixture:
+            module = fixture[2].rpartition(".")[0] if fixture[1] == "Class" else fixture[2]
+        source = getattr(sys.modules.get(module), "__file__", None)
         if not source:
             return test.id()
         suite = os.path.relpath(os.path.dirname(os.path.realpath(source)), root)
         return test.id() if suite == "." or suite.startswith("../") else f"{suite} / {test.id()}"
 
+    class Suite(unittest.TestSuite):
+        def _handleClassSetUp(self, test, result):
+            if result._previousTestClass is type(test):
+                return super()._handleClassSetUp(test, result)
+            result.record(test, "running setUpClass")
+            try:
+                return super()._handleClassSetUp(test, result)
+            finally:
+                result.record(test, None)
+
+    unittest.TestLoader.suiteClass = Suite
+
     class Result(base):
+        def startTestRun(self):
+            unittest.TestLoader.suiteClass = unittest.TestSuite
+            super().startTestRun()
+
         def record(self, test, step):
             with open(path, "a", encoding="utf8") as stream:
                 stream.write(json.dumps([os.getpid(), case_name(test), step]) + "\n")

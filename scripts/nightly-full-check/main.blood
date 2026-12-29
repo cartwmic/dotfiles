@@ -37,6 +37,14 @@ priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
     std.sys.Fs.make_dir_all(state)?
     let now = checked("date", ["+%F %H:%M"])?.split(" ")
     if now.len() != 2 || !slot(now[1]) { return 0 }
+    defer {
+        let finished = checked("date", ["+%H:%M"]) ?? now[1].clone()
+        for minute in ["02:35", "02:45"] {
+            if now[1] < minute && minute <= finished {
+                std.sys.Stdio.eprintln("not run: $minute occupied by the ${now[1]} check")
+            }
+        }
+    }
     let last = "$state/until"
     if !std.sys.Fs.exists(last)? {
         let end = checked("date", ["-d", "${now[0]} +14 days", "+%F"])?

@@ -41,8 +41,9 @@ def run_child(tid, out_path):
     try:
         sys.stdout = os.fdopen(1, "w", closefd=False)
         sys.stderr = os.fdopen(2, "w", closefd=False)
+        result_class = result_type(unittest.TextTestResult)
         suite = unittest.TestLoader().loadTestsFromNames(tid.split(","))
-        result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=result_type(unittest.TextTestResult)).run(suite)
+        result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=result_class).run(suite)
         rc = 0 if result.wasSuccessful() else 1
     except BaseException as e:   # an id that cannot load is a failure, as `python3 -m unittest ID` makes it
         sys.stderr.write(f"{type(e).__name__}: {e}\n")

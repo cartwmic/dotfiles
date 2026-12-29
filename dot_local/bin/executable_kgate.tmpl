@@ -1913,49 +1913,63 @@ def nightly_command(argv, cwd, env, as_user, emit):
         if "user" in as_user:
             os.fchown(journal.fileno(), as_user["user"], as_user["group"])
         env = dict(env, CI_NIGHTLY_EVENTS=journal.name, CI_NIGHTLY_ROOT=os.path.realpath(cwd))
+        active, failed, errors = {}, {}, set()
+        def report(name, step):
+            emit("\n")
+            emit("nightly case: " + json.dumps([name, step]) + "\n")
+            failed[name] = step
+
+        def drain():
+            while True:
+                offset = journal.tell()
+                line = journal.readline()
+                if not line.endswith("\n"):
+                    journal.seek(offset)
+                    break
+                try:
+                    pid, name, step = json.loads(line)
+                    if not isinstance(pid, int) or not isinstance(name, str):
+                        continue
+                    if isinstance(step, dict) and isinstance(step.get("exit"), int):
+                        emit("\n")
+                        emit("nightly job: " + json.dumps(name) + "\n")
+                        if pid not in errors and not any(p == pid for p, _ in active):
+                            report(name, f"worker exited {step['exit']} before reporting a failure")
+                    elif step is None:
+                        active.pop((pid, name), None)
+                    elif isinstance(step, str) and step.startswith("running "):
+                        active[pid, name] = step
+                    elif isinstance(step, str):
+                        errors.add(pid)
+                        if name != "node-and-bun-tests" or not any(n.startswith(("Node ", "Bun ")) for n in failed):
+                            report(name, step)
+                except (ValueError, TypeError):
+                    continue
+
         expired = False
+        deadline = int(env["CI_NIGHTLY_DEADLINE"]) - 15
         with subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, **as_user) as proc:
-            try:
-                proc.wait(timeout=max(0, int(env["CI_NIGHTLY_DEADLINE"]) - time.time() - 15))
-            except subprocess.TimeoutExpired:
-                if proc.poll() is None:
+            while proc.poll() is None:
+                remaining = deadline - time.time()
+                if remaining <= 0:
                     expired = True
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
-        active, failed, exits, errors = {}, {}, {}, set()
-        for line in journal:
-            try:
-                pid, name, step = json.loads(line)
-                if not isinstance(pid, int) or not isinstance(name, str):
-                    continue
-                if isinstance(step, dict) and isinstance(step.get("exit"), int):
-                    exits[pid] = (name, step["exit"])
-                elif step is None:
-                    active.pop((pid, name), None)
-                elif isinstance(step, str) and step.startswith("running "):
-                    active[pid, name] = step
-                elif isinstance(step, str):
-                    failed[name] = step
-                    errors.add(pid)
-            except (ValueError, TypeError):
-                continue
-        cases = {name: step for (_, name), step in active.items()}
-        cases.update(failed)
-        errors.update(pid for pid, _ in active)
-        if exits or cases:
-            emit("\n")
-        for pid, (job, code) in exits.items():
-            if pid not in errors:
-                cases.setdefault(job, f"worker exited {code} before reporting a failure")
-            emit("nightly job: " + json.dumps(job) + "\n")
+                    break
+                try:
+                    proc.wait(timeout=min(1, remaining))
+                except subprocess.TimeoutExpired:
+                    drain()
+        drain()
+        cases = {name: step for (_, name), step in active.items() if name not in failed}
         if any(name.startswith(("Node ", "Bun ")) for name in cases):
             cases.pop("node-and-bun-tests", None)
-        for case in cases.items():
-            emit("nightly case: " + json.dumps(case) + "\n")
+        for name, step in cases.items():
+            report(name, step)
         if expired:
             emit("nightly deadline reached\n")
             return 124
-        return proc.returncode or int(bool(cases))
+        return proc.returncode or int(bool(failed))
 
 
 
@@ -5658,7 +5672,9 @@ def idle_run(node, sensor, deadline, log):
             remaining = int(deadline - time.time())
             if reason or remaining <= 5:
                 print("idle check stopped:", reason or "time limit", file=sys.stderr)
-                return 75 if reason or child is None else 124
+                if not reason and child is not None:
+                    return 124
+                break
             if child is None:
                 child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--node", node, "--wait", str(remaining),
                                           "--", "scripts/ci-linux.sh"], stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, KGATE_IDLE_UNTIL=str(deadline)))
@@ -5670,12 +5686,20 @@ def idle_run(node, sensor, deadline, log):
         if child and child.poll() is not None:
             return idle_result(child.returncode, log)
         print("idle check unavailable:", type(exc).__name__, file=sys.stderr)
-        return 75
     finally:
         if child and child.poll() is None:
             child.terminate()
             child.wait()
         cluster.close()
+    return idle_interruption_result(log)
+
+
+def idle_interruption_result(log):
+    if log is not None:
+        with open(log.name, errors="replace") as stream:
+            if any(line.startswith(("nightly case: ", "FAIL ")) for line in stream):
+                return 1
+    return 75
 
 
 def main(argv):

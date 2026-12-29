@@ -7699,6 +7699,10 @@ esac
             self.assertEqual(result.returncode, 75, result.stderr + log.read_text())
             self.assertIn("another pod", result.stderr)
             self.assertIn("SIGTERM", log.read_text())
+            with log.open("a") as stream:
+                stream.write('nightly case: ["failed", "in setup"]\n')
+                stream.flush()
+                self.assertEqual(K.idle_interruption_result(stream), 1)
 
     def test_idle_cli_checks_the_backup_queue_and_meter_before_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -7766,13 +7770,22 @@ for case in ('test_failure', 'test_a', 'test_b'):
                 folder.mkdir()
                 (folder / "test_retired.py").write_text(
                     "import signal, unittest\nclass T(unittest.TestCase):\n    def test_stop(self): " + body + "\n")
+            for name, action in (("left", "raise RuntimeError()"), ("right", "raise RuntimeError()"), ("waiting", "signal.pause()")):
+                folder = Path(tmp) / name
+                folder.mkdir()
+                (folder / "test_skill.py").write_text(
+                    "import signal, unittest\nclass SkillTest(unittest.TestCase):\n"
+                    "    @classmethod\n    def setUpClass(cls): " + action + "\n    def test_skill(self): pass\n")
             lines = []
             env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 20))
-            cmd = [sys.executable, str(ROOT / "scripts/ci-par-suites.py"), "2", "first", "second"]
+            cmd = [sys.executable, str(ROOT / "scripts/ci-par-suites.py"), "5", "first", "second", "left", "right", "waiting"]
             self.assertEqual(K.nightly_command(cmd, tmp, env, {"stdout": subprocess.DEVNULL}, lines.append), 124)
             cases = dict(json.loads(line.removeprefix("nightly case: ")) for line in lines if line.startswith("nightly case: "))
             self.assertEqual(cases, {"first / test_retired.T.test_stop": "test_stop (test_retired.py:3)",
-                                     "second / test_retired.T.test_stop": "running test_stop"})
+                                     "second / test_retired.T.test_stop": "running test_stop",
+                                     "left / setUpClass (test_skill.SkillTest)": "setUpClass (test_skill.py:4)",
+                                     "right / setUpClass (test_skill.SkillTest)": "setUpClass (test_skill.py:4)",
+                                     "waiting / test_skill.SkillTest.test_skill": "running setUpClass"})
 
     @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
     def test_nightly_preserves_separate_setup_and_worker_failures_in_one_directory(self):
@@ -7790,7 +7803,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
             cmd = [sys.executable, str(ROOT / "scripts/ci-par-suites.py"), "2", "jobs:test_setup.py", "jobs:test_exit.py"]
             self.assertEqual(K.nightly_command(cmd, tmp, env, {"stdout": subprocess.DEVNULL}, lines.append), 1)
             cases = parse(lines + ["FAIL jobs:test_setup.py (exit 1, 0s)", "FAIL jobs:test_exit.py (exit 9, 0s)"])
-            self.assertEqual(cases, {"setUpClass (test_setup.T)": "setUpClass (test_setup.py:4)",
+            self.assertEqual(cases, {"jobs / setUpClass (test_setup.T)": "setUpClass (test_setup.py:4)",
                                      "jobs:test_exit.py": "worker exited 9 before reporting a failure"})
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("node"), "Linux Node runner")

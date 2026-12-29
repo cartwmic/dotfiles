@@ -62,10 +62,11 @@ class NightlyTimerTests(unittest.TestCase):
             git("update-ref", "refs/remotes/origin/main", "HEAD")
             exe(root / "date", """case "$1" in
 "+%F %H:%M") echo "$TODAY $SLOT";;
-"+%H:%M") echo "$SLOT";;
+"+%H:%M") if test -f "$HOME/finished"; then echo 03:00; else echo "$SLOT"; fi;;
 *) exec /usr/bin/date "$@";;
 esac""")
             exe(root / "kgate", '''echo "$TODAY $SLOT" >>"$HOME/calls"
+if [ "$OUTCOME" = long ]; then touch "$HOME/finished"; exit 1; fi
 if [ "$OUTCOME" = busy ]; then echo backup >&2; exit 75; fi
 exit "$OUTCOME"''')
             exe(root / "plane-item", 'echo reported >>"$HOME/calls"')
@@ -92,6 +93,10 @@ exit "$OUTCOME"''')
             (state / "confirmed").write_text("early catch: AGENT-123")
             run("2027-01-17")
             self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-17 02:35")
+            log = run("2027-01-18", "02:25", "long", expected=1)
+            self.assertIn("not run: 02:35", log)
+            self.assertIn("not run: 02:45", log)
+            self.assertNotIn("not run: 02:25", log)
 
 
 class PinAndChangedTests(unittest.TestCase):
