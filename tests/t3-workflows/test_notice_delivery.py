@@ -96,23 +96,36 @@ class Delivery(unittest.TestCase):
         saved = json.loads((self.state/'waiting-main.json').read_text())
         self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
 
-    def test_prepare_main_correction_saves_without_sending(self):
-        self.send('catch-up')
-        missing = self.send('main', 'prepare-correction', text='new')
-        self.assertEqual(missing.stdout.strip(), 'new\nCorrection (original not given).')
-        self.assertFalse((self.state/'waiting-main.json').exists())
+    def test_main_correction_reaches_bridge_before_routine_lock(self):
+        import fcntl
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+
         self.send('main', 'routine', text='old')
-        prepared = self.send('main', 'prepare-correction', text='new\nOriginal: old')
-        self.assertEqual(prepared.stdout.strip(), 'new\nCorrection. Original: old')
+        bridge = self.home/'bridge'
+        bridge.write_text("""#!/usr/bin/env python3
+import os, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+    sock.sendto(sys.stdin.buffer.read(), os.environ['RECEIPT'])
+print('{"structuredContent":{"delivery":"steered"}}')
+""")
+        bridge.chmod(0o700)
+        address = str(self.home/'receipt')
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receipt, ThreadPoolExecutor(1) as pool:
+            receipt.bind(address)
+            receipt.settimeout(15)
+            with (self.state/'notice.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                sent = pool.submit(self.send, 'main', 'correction', text='new\nOriginal: old',
+                                   extra_env={'T3_ACP_MCP_NODE': str(bridge), 'RECEIPT': address})
+                payload = json.loads(receipt.recv(4096))
+                self.assertEqual(payload['threadId'], 'main-chat')
+                self.assertEqual(payload['mode'], 'steer')
+                self.assertIn('new\nCorrection. Original: old', payload['message'])
+            sent.result()
         self.assertEqual(self.deliveries(), [])
-        self.send('main', 'now', text=prepared.stdout, extra_env={'T3_ACP_MCP_NODE': ''})
-        self.assertEqual(self.deliveries(), ['main-chat', 'new', 'Correction. Original: old'])
         saved = json.loads((self.state/'waiting-main.json').read_text())
-        self.assertEqual([item['text'] for item in saved], ['old', prepared.stdout.strip()])
-        self.send('direct')
-        self.calls.write_text('')
-        self.send('main', 'prepare-correction', text='direct')
-        self.assertEqual(self.deliveries(), [])
+        self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
 
     def test_correction_after_rollback_travels_with_waiting_news(self):
         self.send('catch-up')

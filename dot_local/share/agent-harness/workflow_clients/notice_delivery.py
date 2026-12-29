@@ -238,27 +238,22 @@ def deliver(args):
             purpose, replace_key = args[1], args[3].strip()
         else:
             purpose, = args[1:]
+        if purpose not in ('routine', 'now', 'correction'):
+            raise ValueError('Use routine, now or correction')
         text = sys.stdin.read().strip()
         if not text:
             raise ValueError('Empty message')
-        prepare = args == ['main', 'prepare-correction']
-        if purpose == 'prepare-correction' and not prepare:
-            raise ValueError('Use main prepare-correction')
-        if prepare:
-            purpose = 'correction'
         if purpose == 'correction':
             revised, _, original = text.partition('\nOriginal:')
             quote = 'Correction. Original: ' + original.strip() if original.strip() else 'Correction (original not given).'
             text = revised.rstrip() + '\n' + quote
         entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
-        if prepare:
-            print(text)
-        elif purpose != 'routine':
+        if purpose != 'routine':
             sent = send(command, purpose, [entry])
             if not sent or command != 'main' or purpose != 'correction':
                 return sent
     elif args not in (['10'], ['20'], ['catch-up'], ['direct'], ['flush'], ['tick']):
-        raise ValueError('Use main|coordinator routine|correction|now with text on stdin, main prepare-correction, or catch-up|20|10|direct|flush|tick')
+        raise ValueError('Use main|coordinator routine|correction|now with text on stdin, or catch-up|20|10|direct|flush|tick')
     with (STATE/'notice.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if command in ('10','20','catch-up'):
