@@ -292,7 +292,16 @@ class PureDomainTests(unittest.TestCase):
             }, db, si)
             self.assertEqual(len(store["items"]), 3, "two adds sharing message and request must both stay, while updates to a notice entry update it in place and keep prior sources")
             self.assertEqual(store["items"][0]["result"], "Backup failed. Certificate expired.")
+            self.assertEqual(store["items"][0]["title"], "Backup failed.")
             self.assertIn("Backup audit ready. Restore failed.", [s["text"] for s in store["items"][0]["sources"]])
+            catchup_lines, _, _ = UR.render_catchup(store, since="2026-12-26T08:00:00Z", thread="t-1")
+            show_lines, _, _ = UR.render_show(store, subject=None, show_all=True, show_seen=False)
+            self.assertIn("   Earlier: Backup audit ready. Restore failed.", catchup_lines)
+            self.assertIn("   Earlier: Backup audit ready. Restore failed.", show_lines)
+            self.assertEqual(
+                UR._find_matching_verbatim_notice(store, "flush-9#block:1", "2026-12-26T07:00:00Z", "lead", "Backup audit ready. Restore failed.")["id"],
+                "m-0001",
+            )
             self.assertEqual(store["items"][1]["result"], "Backup works again.")
             self.assertEqual(store["items"][2]["result"], "Certificate expired.")
             UR.apply_ops(store, {
@@ -316,14 +325,12 @@ class PureDomainTests(unittest.TestCase):
             self.assertEqual(store["items"][1]["result"], "Backup works again. Disk still full.", "same-message update already contained in unread item must keep full text while adding links")
             self.assertEqual(store["items"][1]["links"], ["https://shartifacts.example.invalid/view/aud1"])
 
-    def test_source_history_exact_correction_replay_and_mixed_notice_preservation(self):
+    def test_exact_correction_updates_in_place_keeps_source_history_and_dedups_replay(self):
         store = UR.empty_store()
-        # 1. Single-matter notice + exact correction from same sender updates in place and keeps full history in sources[].
         orig = "Roof audit ready: https://shartifacts.example.invalid/view/r1."
         corr = "Roof audit v2 ready: https://shartifacts.example.invalid/view/r2. Correction. Original: " + orig
         UR._append_verbatim_notice_item(store, "notice:q1", "2026-12-26T07:00:00Z", "lead-a", orig, "2026-12-26T07:00:00Z")
         UR._append_verbatim_notice_item(store, "notice:b1", "2026-12-26T07:01:00Z", "lead-b", orig, "2026-12-26T07:01:00Z")
-        # Separate notice from lead-a sharing r1 link must NOT be overwritten by a correction quoting orig.
         UR._append_verbatim_notice_item(store, "notice:q-sep", "2026-12-26T07:02:00Z", "lead-a", "Backup failed while archiving https://shartifacts.example.invalid/view/r1.", "2026-12-26T07:02:00Z")
         hit = UR._find_exact_correction_target(store, "lead-a", corr)
         self.assertIsNotNone(hit)
@@ -336,20 +343,8 @@ class PureDomainTests(unittest.TestCase):
         self.assertEqual([s["text"] for s in target["sources"]], [orig, corr])
         self.assertEqual(store["items"][1]["result"], orig, "other sender's identical notice must stay untouched")
         self.assertEqual(store["items"][2]["result"], "Backup failed while archiving https://shartifacts.example.invalid/view/r1.", "separate notice sharing a link must stay untouched")
-        # 2. Full flushed-bundle replay (original FIRST, then correction) matches sources[] and creates ZERO duplicates.
         self.assertEqual(UR._find_matching_verbatim_notice(store, "flush-1#block:1", "2026-12-26T07:00:00Z", "lead-a", orig)["id"], "m-0001")
         self.assertEqual(UR._find_matching_verbatim_notice(store, "flush-1#block:2", "2026-12-26T07:05:00Z", "lead-a", corr)["id"], "m-0001")
-        # 3. Replacement that is a substring of the original still takes effect ("Backup not complete." -> "Complete.").
-        UR._append_verbatim_notice_item(store, "notice:s1", "2026-12-26T07:06:00Z", "lead-c", "Backup not complete.", "2026-12-26T07:06:00Z")
-        sub_corr = "Complete. Correction. Original: Backup not complete."
-        t_sub, d_sub = UR._find_exact_correction_target(store, "lead-c", sub_corr)
-        UR._update_notice_item_in_place(t_sub, "notice:s2", "2026-12-26T07:07:00Z", "lead-c", sub_corr, d_sub, "2026-12-26T07:07:00Z")
-        self.assertEqual(t_sub["result"], "Complete.")
-        self.assertEqual(len(t_sub["sources"]), 2)
-        # 4. Mixed notice stays its own entry when a correction quotes only part of it.
-        UR._append_verbatim_notice_item(store, "notice:m1", "2026-12-26T07:08:00Z", "lead-d", orig + " Backup failed.", "2026-12-26T07:08:00Z")
-        self.assertIsNone(UR._find_exact_correction_target(store, "lead-d", corr))
-        # 5. Reopening seen item on newer exact correction without URL keeps clickable link visible in older render.
         target["status"] = "seen"
         target["seen_at"] = "2026-12-26T07:09:00Z"
         target["seen_version_at"] = "2026-12-26T07:05:00Z"
@@ -359,7 +354,23 @@ class PureDomainTests(unittest.TestCase):
         self.assertEqual(t2["status"], "unread")
         self.assertEqual(t2["result"], "Roof audit approved.")
         lines, _, _ = UR.render_catchup(store, since="2026-12-26T08:00:00Z", thread="t-1")
-        self.assertIn("https://shartifacts.example.invalid/view/r2", "\n".join(lines))
+        joined = "\n".join(lines)
+        self.assertIn("1. [m-0001] Roof audit approved. https://shartifacts.example.invalid/view/r2", joined)
+        self.assertIn("   Earlier: " + orig, joined)
+        self.assertIn("Backup failed while archiving https://shartifacts.example.invalid/view/r1.", joined)
+
+    def test_substring_correction_applies_and_mixed_notice_stays_separate(self):
+        store = UR.empty_store()
+        UR._append_verbatim_notice_item(store, "notice:s1", "2026-12-26T07:06:00Z", "lead-c", "Backup not complete.", "2026-12-26T07:06:00Z")
+        sub_corr = "Complete. Correction. Original: Backup not complete."
+        t_sub, d_sub = UR._find_exact_correction_target(store, "lead-c", sub_corr)
+        UR._update_notice_item_in_place(t_sub, "notice:s2", "2026-12-26T07:07:00Z", "lead-c", sub_corr, d_sub, "2026-12-26T07:07:00Z")
+        self.assertEqual(t_sub["result"], "Complete.")
+        self.assertEqual(len(t_sub["sources"]), 2)
+        orig = "Roof audit ready: https://shartifacts.example.invalid/view/r1."
+        corr = "Roof audit v2 ready: https://shartifacts.example.invalid/view/r2. Correction. Original: " + orig
+        UR._append_verbatim_notice_item(store, "notice:m1", "2026-12-26T07:08:00Z", "lead-d", orig + " Backup failed.", "2026-12-26T07:08:00Z")
+        self.assertIsNone(UR._find_exact_correction_target(store, "lead-d", corr))
 
 
 class JourneyAndParityTests(unittest.TestCase):
@@ -1411,6 +1422,67 @@ else:
                 self.assertEqual(sorted(l2.get("ingested_notice_ids") or []), ["n-done-1", "n-new-2"])
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def test_source_history_and_earlier_render_parity(self):
+        store = {
+            "version": 1, "seq": 2, "cursors": {}, "backlog": None, "last_shown": {},
+            "items": [
+                {
+                    "id": "m-0001", "subject": "News", "kind": "doc",
+                    "title": "Roof audit approved.", "request": "News from lead-a",
+                    "result": "Roof audit approved.",
+                    "links": ["https://shartifacts.example.invalid/view/r2", "https://shartifacts.example.invalid/view/r1"],
+                    "source_message_id": "chat-msg-9",
+                    "asked_at": "2026-12-26T07:00:00Z", "updated_at": "2026-12-26T07:10:00Z",
+                    "in_backlog": False, "status": "unread",
+                    "sources": [
+                        {
+                            "source_id": "notice:q1", "ts": "2026-12-26T07:00:00Z", "sender": "lead-a",
+                            "text": "Roof audit ready: https://shartifacts.example.invalid/view/r1.",
+                            "links": ["https://shartifacts.example.invalid/view/r1"],
+                        },
+                        {
+                            "source_id": "chat-msg-9", "ts": "2026-12-26T07:10:00Z", "sender": "lead-a",
+                            "text": "Roof audit approved.",
+                            "links": ["https://shartifacts.example.invalid/view/r2"],
+                        },
+                    ],
+                },
+                {
+                    "id": "m-0002", "subject": "News", "kind": "answer",
+                    "title": "Backup failed.", "request": "News from lead-b",
+                    "result": "Backup failed.",
+                    "links": [],
+                    "source_message_id": "notice:q2",
+                    "asked_at": "2026-12-26T07:11:00Z", "updated_at": "2026-12-26T07:11:00Z",
+                    "in_backlog": False, "status": "unread",
+                    "sources": [
+                        {
+                            "source_id": "notice:q2", "ts": "2026-12-26T07:11:00Z", "sender": "lead-b",
+                            "text": "Backup failed.", "links": [],
+                        },
+                    ],
+                },
+            ],
+        }
+        outputs: dict[str, tuple[str, str, str]] = {}
+        for name, runner in self.runners():
+            st = self.tmp / f"src-parity-{name}.json"
+            st.write_text(json.dumps(store), encoding="utf-8")
+            r_old = self.run_cli(runner, ["render", "--since", "2026-12-26T08:00:00Z", "--thread", "thread-main"], state=st)
+            r_new = self.run_cli(runner, ["render", "--since", "2026-12-26T06:00:00Z", "--thread", "thread-main"], state=st)
+            r_show = self.run_cli(runner, ["show", "--all", "--thread", "thread-main"], state=st)
+            self.assertEqual(r_old.returncode, 0, f"{name}: {r_old.stderr}")
+            self.assertEqual(r_new.returncode, 0, f"{name}: {r_new.stderr}")
+            self.assertEqual(r_show.returncode, 0, f"{name}: {r_show.stderr}")
+            self.assertIn("1. [m-0001] Roof audit approved. https://shartifacts.example.invalid/view/r2", r_old.stdout)
+            self.assertIn("   Earlier: Roof audit ready: https://shartifacts.example.invalid/view/r1.", r_old.stdout)
+            self.assertIn("   Earlier: Roof audit ready: https://shartifacts.example.invalid/view/r1.", r_new.stdout)
+            self.assertIn("   Earlier: Roof audit ready: https://shartifacts.example.invalid/view/r1.", r_show.stdout)
+            self.assertIn("Backup failed.", r_new.stdout)
+            outputs[name] = (r_old.stdout, r_new.stdout, r_show.stdout)
+        if "blood" in outputs:
+            self.assertEqual(outputs["python"], outputs["blood"])
 
 
 if __name__ == "__main__":

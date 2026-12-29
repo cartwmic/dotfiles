@@ -401,6 +401,8 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{n}. [{it['id']}] {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
             lines.append(f"   {flat(it.get('result'))}{lnk}")
+            for prev in earlier_sources(it):
+                lines.append(f"   Earlier: {prev}")
 
     if new_ans:
         lines.append("## New answers, results and news")
@@ -411,6 +413,8 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{n}. [{it['id']}] {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
             lines.append(f"   {flat(it.get('result'))}{lnk}")
+            for prev in earlier_sources(it):
+                lines.append(f"   Earlier: {prev}")
 
     if old_docs:
         lines.append("## Older unread reports, pages and files")
@@ -435,6 +439,8 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
                 else:
                     lnk = f" {it['links'][0]}" if it.get("links") else ""
                     lines.append(f"{n}. [{it['id']}] {flat(it.get('title'))} — {first_sentence(it.get('result') or '')}{lnk}")
+                for prev in earlier_sources(it):
+                    lines.append(f"   Earlier: {prev}")
 
     if old_ans:
         lines.append("## Older unread answers, results and news")
@@ -475,6 +481,8 @@ def render_show(store: dict, subject: str | None, show_all: bool, show_seen: boo
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{i}. [{it['id']}] ({it.get('subject')}) {flat(it.get('title'))} — {flat(it.get('request'))}")
             lines.append(f"   {flat(it.get('result'))}{lnk}")
+            for prev in earlier_sources(it):
+                lines.append(f"   Earlier: {prev}")
         return lines, [], {}
 
     unread = [it for it in items if it.get("status") == "unread"]
@@ -502,6 +510,8 @@ def render_show(store: dict, subject: str | None, show_all: bool, show_seen: boo
         lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
         lines.append(f"{i}. [{it['id']}] {flat(it.get('title'))} — {flat(it.get('request'))}")
         lines.append(f"   {flat(it.get('result'))}{lnk}")
+        for prev in earlier_sources(it):
+            lines.append(f"   Earlier: {prev}")
     lines.append('Clear with "seen 1", "seen all" (this list only), or "seen <subject>".')
     return lines, shown_ids, versions
 
@@ -543,6 +553,8 @@ def render_backlog_page(store: dict, before: str | None = None) -> tuple[list[st
             date_s = format_day_month(item_time(it))
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{idx}. **{flat(it.get('title'))}** ({date_s}) — {first_sentence(it.get('result') or '')}{lnk}")
+            for prev in earlier_sources(it):
+                lines.append(f"   Earlier: {prev}")
         lines.append("")
     return lines, shown_ids, versions
 
@@ -787,7 +799,24 @@ def _norm_req(text: str) -> str:
 
 def is_verbatim_notice_item(item: dict) -> bool:
     smid = str(item.get("source_message_id") or "")
-    return smid.startswith("notice:") or "#block:" in smid
+    if smid.startswith("notice:") or "#block:" in smid:
+        return True
+    for s in item.get("sources") or []:
+        sid = str(s.get("source_id") or "")
+        if sid.startswith("notice:") or "#block:" in sid:
+            return True
+    return False
+
+
+def earlier_sources(item: dict) -> list[str]:
+    cur = flat(item.get("result") or "")
+    out: list[str] = []
+    for s in reversed(item.get("sources") or []):
+        txt = flat(s.get("text") or "")
+        if not txt or txt == cur or txt in out:
+            continue
+        out.append(txt)
+    return out
 
 
 def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verified_owners: dict[str, tuple[str, str]] | None = None) -> dict:
@@ -862,6 +891,8 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                     it["result"] = f"{old_res} {new_res}"
             else:
                 it["result"] = new_res
+            if is_verbatim_notice_item(it) or it.get("sources"):
+                it["title"] = first_sentence(it["result"])[:80] or it.get("title") or ""
         new_links = prepend_unique_links(list(it.get("links") or []), incoming_links)
         it["links"] = new_links
         if u.get("kind") == "doc" or any(is_doc_url(x) for x in new_links):
@@ -1612,20 +1643,19 @@ def _find_matching_verbatim_notice(store: dict, source_id: str, ts: str, sender:
     is_queue = source_id.startswith("notice:")
     for it in store.get("items") or []:
         smid = str(it.get("source_message_id") or "")
-        if smid == source_id:
+        sources = it.get("sources") or []
+        if smid == source_id or any(s.get("source_id") == source_id for s in sources):
             return it
-        for s in it.get("sources") or []:
-            if s.get("source_id") == source_id:
-                return it
-        other_is_queue = smid.startswith("notice:")
-        other_is_block = "#block:" in smid
+        all_sids = [smid, *(str(s.get("source_id") or "") for s in sources)]
+        other_is_queue = any(sid.startswith("notice:") for sid in all_sids)
+        other_is_block = any("#block:" in sid for sid in all_sids)
         if not ((is_queue and other_is_block) or (not is_queue and other_is_queue)):
             continue
         if flat(it.get("request") or "").lower() != want_req:
             continue
         if ts and (it.get("asked_at") == ts or it.get("updated_at") == ts) and flat(it.get("result") or "").lower() == low:
             return it
-        for s in it.get("sources") or []:
+        for s in sources:
             if ts and s.get("ts") == ts and flat(s.get("text") or "").lower() == low:
                 return it
     return None

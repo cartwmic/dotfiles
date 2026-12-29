@@ -381,6 +381,35 @@ priv fn group_by_subject(items: [Item]) -> Vec<SubjectBucket> {
     buckets
 }
 
+fn is_verbatim_notice_item(it: Item) -> bool {
+    if it.source_message_id.starts_with("notice:") || it.source_message_id.contains("#block:") {
+        return true
+    }
+    for s in it.sources {
+        if s.source_id.starts_with("notice:") || s.source_id.contains("#block:") {
+            return true
+        }
+    }
+    false
+}
+
+fn earlier_sources(it: Item) -> Vec<str> {
+    let cur = flat(it.result)
+    let out: Vec<str> = []
+    let i = it.sources.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let txt = flat(it.sources[i].text)
+        if txt.is_empty() || txt == cur { continue }
+        let seen = false
+        for prev in out {
+            if prev == txt { seen = true }
+        }
+        if !seen { out.push(txt) }
+    }
+    out
+}
+
 pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
     let active: Vec<Item> = []
     let backlog_unread: Vec<Item> = []
@@ -426,6 +455,9 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
             let heading = if !flat(it.title).is_empty() { flat(it.title) } else { flat(it.subject) }
             lines.push("${n}. [${it.id}] ${heading} — ${flat(it.request)}")
             lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
+            for prev in earlier_sources(it) {
+                lines.push("   Earlier: ${prev}")
+            }
         }
     }
     if !new_ans.is_empty() {
@@ -437,6 +469,9 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
             let heading = if !flat(it.title).is_empty() { flat(it.title) } else { flat(it.subject) }
             lines.push("${n}. [${it.id}] ${heading} — ${flat(it.request)}")
             lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
+            for prev in earlier_sources(it) {
+                lines.push("   Earlier: ${prev}")
+            }
         }
     }
     if !old_docs.is_empty() {
@@ -454,13 +489,16 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
                 n = n + 1u64
                 shown_ids.push(it.id.clone())
                 versions.insert(it.id.clone(), item_time(it))
-                if it.source_message_id.starts_with("notice:") || it.source_message_id.contains("#block:") {
+                if is_verbatim_notice_item(it) {
                     let res_flat = flat(it.result)
                     let lnk = if !it.links.is_empty() && !res_flat.contains(it.links[0u64]) { " ${it.links[0u64]}" } else { "" }
                     lines.push("${n}. [${it.id}] ${res_flat}${lnk}")
                 } else {
                     let lnk = if !it.links.is_empty() { " ${it.links[0u64]}" } else { "" }
                     lines.push("${n}. [${it.id}] ${flat(it.title)} — ${first_sentence(it.result)}${lnk}")
+                }
+                for prev in earlier_sources(it) {
+                    lines.push("   Earlier: ${prev}")
                 }
             }
         }
@@ -512,6 +550,9 @@ pub fn render_show(store: Store, subject: Option<str>, show_all: bool, show_seen
             let it = matched[i]
             lines.push("${i + 1u64}. [${it.id}] (${it.subject}) ${flat(it.title)} — ${flat(it.request)}")
             lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
+            for prev in earlier_sources(it) {
+                lines.push("   Earlier: ${prev}")
+            }
         }
         return RenderOut { lines, shown_ids: [], versions: Map.new() }
     }
@@ -554,6 +595,9 @@ pub fn render_show(store: Store, subject: Option<str>, show_all: bool, show_seen
         versions.insert(it.id.clone(), item_time(it))
         lines.push("${n}. [${it.id}] ${flat(it.title)} — ${flat(it.request)}")
         lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
+        for prev in earlier_sources(it) {
+            lines.push("   Earlier: ${prev}")
+        }
     }
     for it in others {
         n = n + 1u64
@@ -561,6 +605,9 @@ pub fn render_show(store: Store, subject: Option<str>, show_all: bool, show_seen
         versions.insert(it.id.clone(), item_time(it))
         lines.push("${n}. [${it.id}] ${flat(it.title)} — ${flat(it.request)}")
         lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
+        for prev in earlier_sources(it) {
+            lines.push("   Earlier: ${prev}")
+        }
     }
     lines.push("Clear with \"seen 1\", \"seen all\" (this list only), or \"seen <subject>\".")
     RenderOut { lines, shown_ids, versions }
@@ -618,10 +665,16 @@ pub fn render_backlog_page(store: Store, before: Option<str>) -> RenderOut {
         for it in docs {
             idx = idx + 1u64
             lines.push("${idx}. **${flat(it.title)}** (${format_day_month(item_time(it))}) — ${first_sentence(it.result)}${join_links(it.links.view_of())}")
+            for prev in earlier_sources(it) {
+                lines.push("   Earlier: ${prev}")
+            }
         }
         for it in ans {
             idx = idx + 1u64
             lines.push("${idx}. **${flat(it.title)}** (${format_day_month(item_time(it))}) — ${first_sentence(it.result)}${join_links(it.links.view_of())}")
+            for prev in earlier_sources(it) {
+                lines.push("   Earlier: ${prev}")
+            }
         }
         lines.push("")
     }

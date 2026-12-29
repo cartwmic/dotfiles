@@ -119,3 +119,39 @@ test "seen version-shown guard, strict owner-text check, backlog draft, and pdf 
     assert !scrubbed.contains("secret-uuid-99")
     assert scrubbed.contains("mcp-client:v1")
 }
+
+test "source history renders earlier entries under current text and preserves notice links" {
+    let store = empty_store()
+    store.items.push(Item {
+        id: "m-0001", subject: "News", kind: "doc", title: "Roof audit approved.",
+        request: "News from lead-a", result: "Roof audit approved.",
+        links: ["https://shartifacts.example.invalid/view/r2", "https://shartifacts.example.invalid/view/r1"],
+        source_message_id: "chat-msg-9",
+        asked_at: "2026-12-26T07:00:00Z", updated_at: "2026-12-26T07:10:00Z",
+        in_backlog: false, status: "unread",
+        sources: [
+            SourceEntry {
+                source_id: "notice:q1",
+                ts: "2026-12-26T07:00:00Z",
+                sender: "lead-a",
+                text: "Roof audit ready: https://shartifacts.example.invalid/view/r1.",
+                links: ["https://shartifacts.example.invalid/view/r1"],
+            },
+            SourceEntry {
+                source_id: "chat-msg-9",
+                ts: "2026-12-26T07:10:00Z",
+                sender: "lead-a",
+                text: "Roof audit approved.",
+                links: ["https://shartifacts.example.invalid/view/r2"],
+            },
+        ],
+    })
+    let older = render_catchup(store, .Some("2026-12-26T08:00:00Z"))
+    let joined_older = std.text.join(older.lines, "\n")
+    assert joined_older.contains("1. [m-0001] Roof audit approved. https://shartifacts.example.invalid/view/r2")
+    assert joined_older.contains("   Earlier: Roof audit ready: https://shartifacts.example.invalid/view/r1.")
+
+    let shown = render_show(store, .None, true, false)
+    let joined_shown = std.text.join(shown.lines, "\n")
+    assert joined_shown.contains("   Earlier: Roof audit ready: https://shartifacts.example.invalid/view/r1.")
+}
