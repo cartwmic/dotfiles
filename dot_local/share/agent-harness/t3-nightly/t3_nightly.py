@@ -304,6 +304,7 @@ def reason(jobs, volumes, replicas, here, backup):
 
 class World:
     """What the night reaches outside itself."""
+    accepted = ""
     host = os.uname().nodename.split(".")[0]
     now, sleep = staticmethod(time.time), staticmethod(time.sleep)
     began = time.time()
@@ -572,21 +573,34 @@ def files(world, config):
     log(line)
 
 
+def delivery_failure(world, error, final=False):
+    queue = LOGS / "t3-nightly.unsent"
+    if world.accepted:
+        return f"T3 accepted the message but could not record delivery in {queue} ({error})"
+    verb = "stays" if final else "waits"
+    return f"T3 did not take the message ({error}); it {verb} in {queue}"
+
+
 def deliver(world):
-    """Clear only the pending message when T3 accepts it. Retain the last held paths."""
-    unsent = LOGS / "t3-nightly.unsent"
+    """Retry a failed local save without resending accepted text. New notices can follow it in the same queue."""
     try:
         held, pending = queued()
+        if world.accepted:
+            pending = pending.removeprefix(world.accepted)
+            save_queue(held, pending)
+            world.accepted = ""
         if not pending:
             return None
         error = world.tell(pending)
         if not error:
+            world.accepted = pending
             save_queue(held, "")
-    except Exception as broken:   # nothing about a message may stop a night
+            world.accepted = ""
+    except Exception as broken:
         error = "%s: %s" % (type(broken).__name__, broken)
-    if error and not SAID:   # once a run
+    if error and not SAID:
         SAID.append(error)
-        print("t3-nightly: T3 did not take the message (%s); it waits in %s" % (error, unsent), flush=True)
+        print("t3-nightly: " + delivery_failure(world, error), flush=True)
     return error
 
 
@@ -640,7 +654,7 @@ def main(argv, world=None):
         world.files(config)
     while error := deliver(world):   # without the lock: this computer's own T3 may be the one that is down
         if world.now() > until:
-            sys.exit("t3-nightly: T3 did not take the message (%s); it stays in %s" % (error, LOGS / "t3-nightly.unsent"))
+            sys.exit("t3-nightly: " + delivery_failure(world, error, final=True))
         world.sleep(60)
 
 

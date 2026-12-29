@@ -1022,6 +1022,28 @@ exit %d
         self.assertEqual(self.run_files_night().returncode, 0)
         self.assertEqual(self.left("told").count("left them as they are: ~/a."), 1)
 
+    def test_after_acceptance_only_the_local_save_retries(self):
+        self.update_of_our_files("~/a", code=3)
+        self.put(self.tool, """#!/bin/sh
+cat >> "$HOME/told"
+mkdir -p "$HOME/.local/state/agent-ops/t3-nightly.unsent.new"
+""")
+        mac = self.job.Mac()
+        mac.now = lambda: time.mktime((2026, 12, 24, 4, 0, 0, 0, 0, -1))
+        waits = []
+        def recover(seconds):
+            waits.append(seconds)
+            if len(waits) == 2:
+                (self.job.LOGS / "t3-nightly.unsent.new").rmdir()
+            self.assertLessEqual(len(waits), 2)
+        mac.sleep = recover
+        with contextlib.redirect_stdout(io.StringIO()) as journal:
+            self.job.main(["mac"], mac)
+        self.assertEqual(waits, [60, 60])
+        self.assertIn("T3 accepted", journal.getvalue())
+        self.assertEqual(self.run_files_night().returncode, 0)
+        self.assertEqual(self.left("told").count("left them as they are: ~/a."), 1)
+
     def test_an_unreadable_history_does_not_repeat_the_hold(self):
         self.update_of_our_files("~/a", code=3)
         self.assertEqual(self.run_files_night().returncode, 0)
