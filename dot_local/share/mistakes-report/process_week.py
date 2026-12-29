@@ -144,7 +144,7 @@ def pick_guard(r):
     rule = text(r, "rule").split(":")[0] or text(r, "door")
     if rule == "merge":
         rule = {"a commit status written by an agent": "status_write", "raw merge outside land": "raw_merge"}.get(r.get("reason"), rule)
-    elif rule == "heavy" and text(r, "matched").startswith("docker "):
+    elif rule == "heavy" and text(r, "matched").partition(" ")[0] == "docker":
         rule = "docker"
     elif rule == "pr_body" and "issue-create" in text(r, "effects").split():
         rule = "issue_body"

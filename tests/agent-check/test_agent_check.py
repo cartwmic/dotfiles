@@ -897,7 +897,9 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
                 path.write_text(json.dumps({key: "off"}))
                 result = self._run("mode", "all", "default")
                 self.assertIn("claim-check", result.stdout)
-                row = self._action_logs()[-1]
+                rows = self._action_logs()
+                row = rows[-1]
+                self.assertEqual(row["action_id"], rows[-2]["action_id"])
                 self.assertEqual((row["rule"], row["outcome"], row["mode"]), ("claim-check", "mode-reset", "always"))
                 self.assertNotIn(key, json.loads(path.read_text()))
 

@@ -2019,7 +2019,27 @@ def repo_settings(a):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="main-audit.py", description=__doc__.splitlines()[0])
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            if argv[:1] == ["repo-settings"]:
+                # Only retain the option name. Values and extra positional arguments can be private.
+                option = next((word.split("=")[0] for word in message.split() if word.startswith("--")), "")
+                reason = message.split(":", 1)[0] + (" " + option if option else "")
+                record = _rs_record()
+                record.update(error=reason, exit=2, duration_ms=round((time.monotonic() - started) * 1000))
+                _rs_write_log(_rs_log_root(root.log_root), record)
+            super().error(message)
+
+    argv = sys.argv[1:] if argv is None else argv
+    started = time.monotonic()
+    if argv[:1] == ["repo-settings"]:
+        roots = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+        roots.add_argument("--log-root")
+        try:
+            root, _ = roots.parse_known_args(argv[1:])
+        except argparse.ArgumentError:
+            root = argparse.Namespace(log_root=None)
+    p = Parser(prog="main-audit.py", description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("collect", help="take a raw read-only snapshot")
     c.add_argument("--repo", required=True)
@@ -2043,16 +2063,11 @@ def main(argv=None):
     rs.add_argument("repo", nargs="?", metavar="OWNER/REPO")
     rs.add_argument("--expected", help="the expected-values TOML file (default ~/.local/share/repo-settings-check/expected.toml)")
     rs.add_argument("--log-root")
-    argv = sys.argv[1:] if argv is None else argv
-    started = time.monotonic()
     try:
         a = p.parse_args(argv)
     except SystemExit as e:
-        if e.code and argv[:1] == ["repo-settings"]:
-            record = _rs_record()
-            record.update(error="invalid arguments", exit=2, duration_ms=round((time.monotonic() - started) * 1000))
-            _rs_write_log(_rs_log_root(None), record)
-            return 2
+        if argv[:1] == ["repo-settings"]:
+            return e.code
         return EXIT_OK if e.code == 0 else EXIT_USAGE
     try:
         if a.cmd == "collect":

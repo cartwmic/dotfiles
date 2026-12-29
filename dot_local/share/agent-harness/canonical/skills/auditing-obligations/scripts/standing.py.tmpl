@@ -47,9 +47,7 @@ from logged import logged  # noqa: E402
 {{ if eq .profile "personal" }}import hashlib  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
-import cut_window
 import readers
-from pathlib import Path
 import standing_narrow  # noqa: E402
 import thread_seats  # noqa: E402
 {{ end }}
@@ -258,19 +256,21 @@ def standalone_sessions(start, stats):
                 yield kind, native, path
 
 
-def standalone_exchanges(db, window, stats):
+def standalone_exchanges(db, window, stats, positions):
     start, end = parse(window["start"]), parse(window["end"])
     linked = set()
     if db.execute("PRAGMA table_info(orchestration_v2_projection_provider_threads)").fetchone():
         linked.update(row[0] for row in db.execute(
             "SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') "
             "FROM orchestration_v2_projection_provider_threads WHERE json_valid(payload_json)"))
-    internal = re.compile("|".join(cut_window.AGENT))
+    internal = re.compile(r"Delegated task\b|mcp:|<task-notification")
     sessions = {}
     stats.update(standalone=0, unread_entries=0, untimed_entries=0)
     for kind, native, path in standalone_sessions(start, stats):
         if native in linked:
             continue
+        tid = "standalone-" + kind + "-" + hashlib.sha256(native.encode()).hexdigest()[:32]
+        previous = positions.get(tid, 0)
         messages = []
         personal = False
         for entry in readers.by_kind(kind).read(path):
@@ -285,13 +285,16 @@ def standalone_exchanges(db, window, stats):
             when = entry.time
             if when is None:
                 stats["untimed_entries"] += 1
+                if entry.line <= previous:
+                    continue
                 when = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+                if start <= when < end:
+                    positions[tid] = entry.line
             if start <= when < end:
                 messages.append({"ref": f"line {entry.line}" + (" (file time)" if entry.time is None else ""),
                                  "time": fmt(when), "author": "cannot tell" if entry.kind == "user" else "answer to possible owner",
                                  "text": entry.text})
         if messages:
-            tid = "standalone-" + kind + "-" + hashlib.sha256(native.encode()).hexdigest()[:32]
             sessions[tid, kind + " standalone"] = messages
     stats["standalone"] = len(sessions)
     return sessions
@@ -421,8 +424,11 @@ def cmd_inputs(a, stats):
     try:
         window = {"start": start, "end": end, "sign_in": owner_sign_in()}
 {{ if eq .profile "personal" }}        threads = owner_exchanges(db, a.t3_home, window) if start < end else {}
+        # Only a settled run can advance the position in an untimed transcript.
+        positions = read_json_dict(os.path.join(state_dir(), "runs", header.get("run_id", ""), "untimed.json"))
         if start < end:
-            threads.update(standalone_exchanges(db, window, stats))
+            threads.update(standalone_exchanges(db, window, stats, positions))
+        native_unread = stats.get("unread_entries", 0)
         internal = internal_promises(a.t3_home, ((r["thread"], r["time"]) for r in rows if r["type"] == "promise"))
         stats["ignored_internal_promises"] = len(internal)
         rows = [r for r in rows if r["type"] != "promise" or (r["thread"], r["time"]) not in internal]
@@ -432,10 +438,10 @@ def cmd_inputs(a, stats):
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]
         look = tracked and day_of(parse(start)) < today   # once a day also without a message of the owner: work that has stopped makes none. `start` is when the last run looked, not when it ended, which can be after midnight
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
-        comments, unread = (0, "") if threads or due or unacked or look or start >= end else page_comments(start, end)   # any run reads the pages itself
+        comments, unread = (0, "") if threads or due or unacked or look or start >= end{{ if eq .profile "personal" }} or native_unread{{ end }} else page_comments(start, end)   # any run reads the pages itself
         stats["page_comments"] = comments
-{{ if eq .profile "personal" }}        quiet_wake = False
-        if not threads and not comments and not due and not unacked and start < end:
+{{ if eq .profile "personal" }}        quiet_wake = bool(native_unread)
+        if not native_unread and not threads and not comments and not due and not unacked and start < end:
             prev_cache = read_json_dict(verdict_cache_path())
             carried = [register_row(r) for r in rows if r["state"] == "tracked"]
             has_rules = any(k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" for k, e in prev_cache.items())
@@ -453,6 +459,8 @@ def cmd_inputs(a, stats):
                                 raise Refused(f"the comments on pages could not all be read, and the next check looks at this window again: {unread}")
                             with locked():
                                 _, live_rows = read_ledger()
+                                if positions:
+                                    write_json_atomic(os.path.join(state_dir(), "runs", run_id, "untimed.json"), positions)
                                 write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, live_rows)
                             stats["cache_quiet"] = len(carried)
                             print(json.dumps({"wake": False, "text": f"all {len(carried)} carried requests unchanged in [{start}, {end}) (reused saved answers without starting a model)"}))
@@ -481,10 +489,14 @@ def cmd_inputs(a, stats):
         with open(os.path.join(out, "ADAPT-ARGS.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
-{{ if eq .profile "personal" }}        label = "owner or possible owner messages" if stats.get("standalone") else "messages of the owner"
+{{ if eq .profile "personal" }}        if positions:
+            write_json_atomic(os.path.join(out, "untimed.json"), positions)
+        if native_unread:
+            Path(out, "NOT-READ.txt").write_text(f"{native_unread} unread standalone records or headers\n")
+        label = "owner or possible owner messages" if stats.get("standalone") else "messages of the owner"
 {{ end }}        text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
                           f"{{ if eq .profile "personal" }}{label}{{ else }}messages of the owner{{ end }}: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
-        print(json.dumps({"wake": True, "out": out, "text": text{{ if eq .profile "personal" }} + correction_task(a.t3_home, end){{ end }}, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
+        print(json.dumps({"wake": True, "out": out, "text": text{{ if eq .profile "personal" }} + (f"\n{native_unread} unread standalone records or headers" if native_unread else "") + correction_task(a.t3_home, end){{ end }}, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:
         db.close()

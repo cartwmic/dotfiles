@@ -37,6 +37,10 @@ class LeadNextCli(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        if os.environ.get("LEAD_NEXT_BINARY"):
+            cls._binary = Path(os.environ["LEAD_NEXT_BINARY"]).resolve(strict=True)
+            cls._build_dir = None
+            return
         blood_bin = require_compiler()
         cls._build_dir = tempfile.TemporaryDirectory(prefix="lead-next-blood-test-")
         out = Path(cls._build_dir.name) / "lead-next"
@@ -375,6 +379,13 @@ esac""")
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
         env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
         self.assertIn("Started new", start().stdout)
+        self.assertIn("Board item: JOB-1", (self.dir / "received").read_text())
+        payload = dict(tool_name="mcp__t3_code_direct__delegate_task", tool_input={"task": "Seat: Builder\nCheck JOB-1"})
+        helper = subprocess.run([sys.executable, "-I", str(hooks / "t3_text_gate.py"), "--harness", "codex"],
+                                env={**os.environ, **env, "T3CODE_THREAD_ID": "new"}, input=json.dumps(payload),
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(helper.returncode, 10, helper.stderr)
+        self.assertIn('"reason": "permitted"', (self.dir / ".local/state/agent-harness/guard.jsonl").read_text())
         saved = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
         self.assertEqual(sorted(saved["reviews"]), ["claudeAgent", "codex"])
         def select(run, *prior):

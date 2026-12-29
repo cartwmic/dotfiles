@@ -501,6 +501,7 @@ class GuardrailTest(unittest.TestCase):
         rows = [{**refuse(at(2), "merge"), "reason": "a commit status written by an agent"},
                 {**refuse(at(2), "merge"), "reason": "raw merge outside land"},
                 {**refuse(at(2), "pr_body"), "effects": "body issue-create title"},
+                {**refuse(at(2), "heavy"), "matched": "docker"},
                 {**refuse(at(2), "heavy"), "matched": "docker run"}]
         report, html = section({"guard": rows})
         self.assertEqual({r["name"] for r in report["guardrails"]}, {"status_write", "raw_merge", "issue_body", "docker"})

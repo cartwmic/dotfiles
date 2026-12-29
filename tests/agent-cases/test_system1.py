@@ -242,6 +242,20 @@ class System1CLITests(unittest.TestCase):
         modes = json.loads((self.root / "state/agent-ops/modes.json").read_text(encoding="utf-8"))
         self.assertEqual(modes["unverified-assertion"], "once")
 
+    def test_passing_without_promotion_preserves_mode(self):
+        gold = self.root / "gold.jsonl"
+        gold.write_text("".join(json.dumps({"text": word, "expected": positive}) + "\n"
+                                for word, positive in (("POSITIVE", True), ("clean", False)) for _ in range(40)))
+        modes = Path(self.env["AGENT_OPS_STATE_DIR"]) / "modes.json"
+        modes.parent.mkdir(parents=True)
+        modes.write_text('{"unverified-assertion":"off"}')
+        result = subprocess.run([str(AGENT_CASES_CLI), "bench", "--rule", "unverified-assertion", "--gold", str(gold)],
+                                env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ELIGIBLE rule=", result.stdout)
+        self.assertIn("promoted=not-requested", result.stdout)
+        self.assertEqual(json.loads(modes.read_text()), {"unverified-assertion": "off"})
+
     def test_eligible_score_cannot_claim_a_failed_mode_write(self):
         gold = self.root / "gold.jsonl"
         gold.write_text("".join(json.dumps({"text": word, "expected": positive}) + "\n"

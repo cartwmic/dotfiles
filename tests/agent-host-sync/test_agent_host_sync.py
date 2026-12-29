@@ -640,7 +640,7 @@ class Rendered(unittest.TestCase):
                              "    pathlib.Path.home().joinpath('settings').touch()\n")
             compare = Path(tmp) / ".local/bin/agent-host-sync"
             compare.parent.mkdir(parents=True)
-            compare.write_text('#!/bin/sh\ntouch "$HOME/compared"\n')
+            compare.write_text('#!/bin/sh\n[ "$*" = "compare --tell" ] || exit 9\ntouch "$HOME/compared"\n')
             compare.chmod(0o755)
             self.assertEqual(subprocess.run(["/bin/sh", "-c", script], env={**os.environ, "HOME": tmp}).returncode, 0)
             self.assertTrue((Path(tmp) / "settings").exists())

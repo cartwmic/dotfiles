@@ -30,6 +30,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from collections import namedtuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves it out
@@ -59,7 +60,7 @@ def has_local_reading():
                         return True
                 except ValueError:
                     continue
-    except (OSError, UnicodeError):
+    except FileNotFoundError:
         pass
     return False
 
@@ -190,7 +191,7 @@ def decide(harness, raw):
         started = time.monotonic()
 
         def decision(action, reason, refusal=None):
-            vouch_adapter.log_row({"action": action, "rule": "lead-next", "tool": call.tool, "harness": harness,
+            vouch_adapter.log_row({"action_id": str(uuid.uuid4()), "action": action, "rule": "lead-next", "tool": call.tool, "harness": harness,
                                    "reason": reason, "duration_s": round(time.monotonic() - started, 3)})
             return refusal
 
@@ -209,7 +210,7 @@ def decide(harness, raw):
                 timeout=5,
                 stderr=subprocess.DEVNULL,
             )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, UnicodeError, subprocess.SubprocessError):
             return decision("error", "check failed")
         reason = out.decode("utf-8", "replace").strip()
         if reason:

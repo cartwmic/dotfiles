@@ -65,6 +65,29 @@ class OwnerSide(unittest.TestCase):
         native = [v for k,v in self.read(info).items() if k != "t-main"]
         self.assertEqual(native, [[("cannot tell", "Can you batch updates?"), ("answer to possible owner", "From now on we reply less often.")]])
 
+    def test_standalone_untimed_append_and_unread_header(self):
+        root = self.w.t3 / "home"
+        env = {"HOME": str(root)}
+        path = root / ".cursor/projects/project/agent-transcripts/sample.jsonl"
+        path.parent.mkdir(parents=True)
+        for k, word in enumerate(("Coordinator, can you follow up?", "Only this new turn")):
+            with path.open("a") as f:
+                f.write(json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": word}]}}) + "\n")
+            stamp = (world.N0 + k * world.DAY).timestamp() - 10
+            os.utime(path, (stamp, stamp))
+            self.owner(2, "check", run=str(k))
+            info = self.w.inputs(k, env=env)
+            self.assertEqual([v for t,v in self.read(info).items() if t != "t-main"], [[("cannot tell", word)]])
+            settled = world.stand("settle", "--empty", "--out", info["out"], "--now", self.w.day(k), env=env)
+            self.assertEqual(settled.returncode, 0, settled.stderr)
+        bad = root / ".codex/sessions/2030/01/01/rollout-bad.jsonl"
+        bad.parent.mkdir(parents=True)
+        bad.write_text("broken\n")
+        os.utime(bad, (stamp+100, stamp+100))
+        unread = self.w.inputs(2, env=env)
+        self.assertTrue(unread["wake"])
+        self.assertIn("unread", (Path(unread["out"]) / "NOT-READ.txt").read_text())
+
     def test_standalone_chats_wake_the_reader_without_a_t3_message(self):
         root = self.w.t3 / "home"
         records = {

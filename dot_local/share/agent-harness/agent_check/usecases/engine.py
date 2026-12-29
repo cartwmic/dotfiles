@@ -936,6 +936,7 @@ def run_mode_reset(
     now_utc: Callable[[], str],
     new_id: Callable[[], str],
     session: Optional[str],
+    now_ms: Callable[[], int] = lambda: 0,
 ) -> List[str]:
     """`mode RULE|all default`: drop the saved mode so each rule's built-in default applies. One `mode-reset` row per rule, with the default as its mode."""
     names = list(ALL_RULES.keys()) if target == "all" else [target]
@@ -945,7 +946,7 @@ def run_mode_reset(
     specs = [ALL_RULES[name] for name in names]
     if target == "all":
         specs.append(CLAIM_CHECK_RULE)
-    utc = now_utc()
+    utc, action_id, started = now_utc(), new_id(), now_ms()
     for spec in specs:
         changed = state.clear_mode(spec.name)
         if spec.name not in names:
@@ -953,7 +954,7 @@ def run_mode_reset(
                 continue
             names.append(spec.name)
         log.record_action(
-            action_id=new_id(),
+            action_id=action_id,
             utc=utc,
             action="mode",
             rule=spec.name,
@@ -962,7 +963,7 @@ def run_mode_reset(
             mode=spec.default_mode.value,
             outcome="mode-reset",
             confidence=None,
-            duration_ms=0,
+            duration_ms=now_ms() - started,
             session=session,
         )
     return names

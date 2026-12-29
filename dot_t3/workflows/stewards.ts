@@ -770,7 +770,7 @@ const STEWARDS: StewardSpec[] = [
     },
     task:
       "Audit, every hour, of what the owner asked and was promised, with the auditing-obligations skill (its scripts are in ~/.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/; read its SKILL.md, step list and `Standing audits` section first). " +
-      "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests, one file per thread, with ADAPT-ARGS.txt, THREADS.tsv and NOT-READ.txt, into OUT. For the register read no other thread and no session record as a source. Step 6 alone uses earlier Main history. " +
+      "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests, one file per thread, with ADAPT-ARGS.txt, THREADS.tsv and NOT-READ.txt, into OUT. Include the supplied standalone exchanges with uncertain authorship as the skill directs. Read no additional threads or raw session files for the register. Keep unread entries in NOT-READ.txt. Step 6 alone uses earlier Main history. " +
       "1. Save, as JSON per references/inputs.md into OUT/extra/, the owner's shartifacts comments that changed in the window (the `comments` key alone, not the page). Pull requests and Plane items are no source. Name anything you could not fetch in OUT/NOT-READ.txt. " +
       "2. Run `python3 -I <skill>/scripts/standing.py carry --out OUT`. " +
       "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/ when there are inputs. Keep wish-finding small and replaceable (shared message tags will replace it later): extract owner asks and agent promises from OUT/sources/ with one read-only small-model helper per file (or do it yourself when there is one short file), giving every helper `What is a request` in `Standing audits`, word for word. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing). Join, drop or reword no row yourself, by hand or with a script. When there is nothing to extract, merge carry.tsv alone; when both are empty, continue to step 4 with `--allow-empty` so changed standing rules are still checked. " +
@@ -870,21 +870,28 @@ function newsOf(r: PrecheckResult, finding: string, notRead: string[], before: T
   };
 }
 
-// Run `agent-check utility-sample` on Mondays or when the last recorded sample is older than 7 days (or missing).
-export function shouldRunUtilitySample(now: Date, utilityLogPath: string): boolean {
-  if (now.getDay() === 1) return true;
-  if (!fs.existsSync(utilityLogPath)) return true;
-  let latest = -Infinity;
-  for (const line of readLines(utilityLogPath)) {
+// The sampler writes one row for the sole stop rule, tagged with the run ID.
+function latestSample(file: string) {
+  let latest: { id: string; time: number } | undefined;
+  if (!fs.existsSync(file)) return latest;
+  for (const line of readLines(file)) {
+    if (!line.trim()) continue;
+    latest = undefined;
     try {
       const row = JSON.parse(line);
-      const t = Date.parse(String(row?.ts ?? ""));
-      if (Number.isFinite(t) && t > latest) latest = t;
+      const time = Date.parse(row.ts);
+      if (row.action === "utility-sample" && row.rule === "unverified-assertion" && typeof row.action_id === "string" && row.action_id &&
+          Number.isFinite(time) && row.errors === 0 && ["ok", "no-sample"].includes(row.outcome)) latest = { id: row.action_id, time };
     } catch {
-      // ignore malformed line
+      // An incomplete last record cannot prove the sample ran.
     }
   }
-  return !Number.isFinite(latest) || now.getTime() - latest > 7 * DAY_MS;
+  return latest;
+}
+
+export function shouldRunUtilitySample(now: Date, utilityLogPath: string): boolean {
+  const latest = latestSample(utilityLogPath);
+  return now.getDay() === 1 || !latest || now.getTime() - latest.time > 7 * DAY_MS;
 }
 
 async function maybeRunUtilitySample(now: Date): Promise<string> {
@@ -892,8 +899,13 @@ async function maybeRunUtilitySample(now: Date): Promise<string> {
   if (!shouldRunUtilitySample(now, utilityLog)) return "";
   const bin = process.env.STEWARD_AGENT_CHECK_BIN || path.join(os.homedir(), ".local/bin/agent-check");
   if (!fs.existsSync(bin)) return `Weekly stop-hook utility sample skipped: agent-check is not installed (${bin})`;
+  const prior = latestSample(utilityLog)?.id;
   const r = await runCommandResult(bin, ["utility-sample"], { timeout: 10 * 60_000, env: { ...process.env, PATH: checkPath() } });
-  return r.code === 0 ? "" : `Weekly stop-hook utility sample failed: ${lastLineOf(r.stderr) || `agent-check exited ${r.code}`}`;
+  if (r.code === 0) {
+    const latest = latestSample(utilityLog);
+    return latest && latest.id !== prior ? "" : "Weekly stop-hook utility sample incomplete: no new result";
+  }
+  return `Weekly stop-hook utility sample failed: ${lastLineOf(r.stderr) || `agent-check exited ${r.code}`}`;
 }
 
 // `computers`: which computers were read, for a report that says it at its top. `readings`: their numbers, for its tables.
@@ -913,11 +925,12 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
     const own = path.join(tryOutDir(), "mistakes-report");
     if (tryOut && fs.existsSync(skillStateDir("mistakes-report"))) fs.cpSync(skillStateDir("mistakes-report"), own, { recursive: true }); // it compares with the saved weeks
     const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts }))), ...(tryOut ? ["--no-publish", "--state-dir", own] : [])], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
-    if (r.code !== 0) return fail(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
+    const pageFailed = (message: string) => ({ ...fail(message), wrong: untried });
+    if (r.code !== 0) return pageFailed(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
     const url = lastLineOf(r.stdout);
     const page = path.join(own, "page.html");
     if (tryOut) return url === `page written to ${page}` ? { status: "quiet", text: "", detail: page, runId } : fail("mistakes-report did not say that it only wrote the page");
-    if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
+    if (!/^https?:\/\/\S+$/.test(url)) return pageFailed("mistakes-report printed no page URL (its last line was not one)");
     const todo = off ? [] : r.stdout.split("\n").filter((line) => line.startsWith("todo: ")).map((line) => line.slice(6));
     const steps = r.stdout.split("\n").find((line) => line.startsWith("state: ")); // none when the board could not be read
     const repeat = todo.length ? `Failures that repeat: ${todo.join(" ")}\nIt needs you to finish, repeat or start repairs as your playbook says, without asking the owner.` : "";
@@ -1127,14 +1140,15 @@ for (const spec of STEWARDS) {
             const isMistakes = spec.precheck!.kind === "mistakes-report";
             const daily = isMistakes && !tryOut;
             const news = daily && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", readings.flatMap((x) => (x.counts ? Object.keys(x.counts.failed).map((log) => `${log} on ${x.name}`) : [x.name])), lastTold(spec.name)) : undefined;
+            const known = news?.text || (daily && checked.status === "failed" ? [checked.wrong, ownReport?.finding].filter(Boolean).join("\n") : "");
             const wakeMistakes = isMistakes && (checked.status === "quiet" || (daily && checked.status === "failed"));
             const wakeContext = wakeMistakes
               ? checked.status === "failed"
-                ? `Page of repeated failures failed: ${checked.detail}`
+                ? [`Page of repeated failures failed: ${checked.detail}`, known].filter(Boolean).join("\n")
                 : [`Page of repeated failures: ${checked.detail}`, news?.text ?? "", !daily ? checked.wrong ?? "" : ""].filter(Boolean).join("\n\n")
               : "";
             const r = wakeMistakes
-              ? { ...checked, status: "wake" as const, text: wakeContext, ...(news?.text ? { news: news.text } : {}), ...(checked.status === "quiet" ? { url: checked.detail } : {}) }
+              ? { ...checked, status: "wake" as const, text: wakeContext, ...(known ? { news: known } : {}), ...(checked.status === "quiet" ? { url: checked.detail } : {}) }
               : checked;
             const withRun = { ...runExtra, ...(r.runId && { run_id: r.runId }), ...(news && { told: news.told, ...(news.text && { tells: true }) }) };
             if (checked.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", checked.detail, withRun);

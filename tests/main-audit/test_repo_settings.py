@@ -201,6 +201,13 @@ class RepoSettingsSubcommand(unittest.TestCase):
                 self.assertIn(why, err)
                 self.assertEqual((self.log()[-1]["exit"], why in self.log()[-1]["error"]), (2, True))
 
+    def test_typo_respects_log_root(self):
+        log = self.state / "alternate"
+        code, lines, err = self.run_check({}, "--log-root", str(log), "--typo", repo=None)
+        self.assertEqual((code, lines), (2, []))
+        row = json.loads((log / "repo-settings.jsonl").read_text())
+        self.assertIn("--typo", row["error"])
+
     def test_parser_errors_return_two_and_log_usage(self):
         for args in (("--typo",), ("--expected",), ("one", "two")):
             with self.subTest(args=args):

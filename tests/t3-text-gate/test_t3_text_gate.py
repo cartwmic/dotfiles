@@ -447,11 +447,19 @@ class Starts(Gate):
         history.with_name("manual").touch()
         self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
         history.with_name("manual").unlink()
+        saved = history.read_bytes()
+        history.unlink()
+        history.mkdir()
+        self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
+        history.rmdir()
+        history.write_bytes(saved)
         picker.write_bytes(b"invalid executable")
         self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
         rows = self.rows()
         self.assertNotIn("private brief", json.dumps(rows))
-        self.assertEqual([r.get("reason") for r in rows], ["redirect", "redirect", "permitted", "manual", "check failed"])
+        self.assertEqual([r.get("reason") for r in rows], ["redirect", "redirect", "permitted", "manual", "check failed", "check failed"])
+        self.assertEqual([r["action"] for r in rows], ["refuse", "refuse", "allow", "override", "error", "error"])
+        self.assertEqual(len({r["action_id"] for r in rows}), len(rows))
 
     def test_delegates_launch_gate_decision_to_lead_next_check_launch(self):
         picker = self.home / ".local/share/blood/bin/lead-next"

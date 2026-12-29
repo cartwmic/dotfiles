@@ -75,6 +75,11 @@ class SeatRules(unittest.TestCase):
         inbox = (SEATS.parent / "canonical/skills/main-inbox/SKILL.md").read_text()
         self.assertIn("read the open comments", inbox)
         self.assertIn("small cuts already live", inbox)
+        self.assertIn("agreed delays", inbox)
+        self.assertIn("Match each to its existing card and latest answer", inbox)
+        self.assertIn("Show each once", inbox)
+        self.assertIn("only when an approval requires one and none exists", inbox)
+        self.need("lead", ("Check the private record first", "have the helper ask you before acting"))
 
     def test_small_delay_stays_in_the_next_sitting_after_delivery(self):
         self.need("lead", ("Record what went live", "Keep a small delay open until the owner answers"))
