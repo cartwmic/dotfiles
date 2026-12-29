@@ -17,6 +17,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from blood_toolchain import require_compiler
+
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
 import source_tree  # noqa: E402
@@ -25,23 +27,9 @@ SKILL_DIR = REPO / "dot_local/share/agent-harness/canonical/skills/designing-the
 PKG_DIR = REPO / "blood/design-matrix"
 ORIG_TEST_PATH = REPO / "tests/designing-the-smallest-version/test_design_matrix.py"
 
-_blood_spec = importlib.util.spec_from_file_location("blood_cli", REPO / "scripts/blood.py")
-BLOOD_CLI = importlib.util.module_from_spec(_blood_spec)
-_blood_spec.loader.exec_module(BLOOD_CLI)
-
 _orig_spec = importlib.util.spec_from_file_location("orig_design_matrix_tests", ORIG_TEST_PATH)
 ORIG_TESTS = importlib.util.module_from_spec(_orig_spec)
 _orig_spec.loader.exec_module(ORIG_TESTS)
-
-
-def _find_blood() -> str | None:
-    env_bin = os.environ.get("BLOOD_BIN")
-    if env_bin and os.access(env_bin, os.X_OK):
-        return env_bin
-    cand = Path.home() / ".local/bin/blood"
-    if cand.is_file() and os.access(cand, os.X_OK):
-        return str(cand)
-    return shutil.which("blood")
 
 
 _BUILD_DIR: tempfile.TemporaryDirectory | None = None
@@ -52,12 +40,7 @@ def _ensure_binary() -> Path:
     global _BUILD_DIR, _BINARY
     if _BINARY is not None:
         return _BINARY
-    blood_bin = _find_blood()
-    cc_ok, _, cc_detail = BLOOD_CLI.check_clang()
-    if not blood_bin or not cc_ok:
-        if os.environ.get("BLOOD_BIN"):
-            raise RuntimeError(f"BLOOD_BIN is set but blood or clang 16+ is unusable ({blood_bin=}, {cc_detail})")
-        raise unittest.SkipTest(f"blood toolchain or clang 16+ unavailable ({blood_bin=}, {cc_detail})")
+    blood_bin = require_compiler()
     _BUILD_DIR = tempfile.TemporaryDirectory(prefix="dmat-blood-test-")
     out = Path(_BUILD_DIR.name) / "design-matrix"
     db = Path(_BUILD_DIR.name) / "db"

@@ -1045,6 +1045,52 @@ def comment(plane, item_ref, text, extra):
     return "commented"
 
 
+def nightly_failures(lines):
+    cases, suites, covered = {}, {}, set()
+    for line in lines:
+        if line.startswith("nightly case: "):
+            try:
+                name, step = json.loads(line.split(": ", 1)[1])
+                if isinstance(name, str) and isinstance(step, str):
+                    cases[name] = step
+            except (ValueError, TypeError):
+                continue
+        elif line.startswith("nightly job: "):
+            try:
+                covered.add(json.loads(line.split(": ", 1)[1]))
+            except (ValueError, TypeError):
+                continue
+        elif line.startswith("FAIL ") and len(line.split()) > 1:
+            suite = re.split(r" \((?:exit |[0-9])", line[5:], maxsplit=1)[0].strip().rstrip(":")
+            suites[suite] = "suite failed"
+    covered.update(name.partition(" / ")[0] for name in cases if " / " in name)
+    if any(name.startswith(("Node ", "Bun ")) for name in cases):
+        covered.add("node-and-bun-tests")
+    if any(name.startswith("Terminal ") for name in cases):
+        covered.add("pi-terminal")
+    for suite, step in suites.items():
+        if suite not in covered:
+            cases.setdefault(suite, step)
+    return cases or {"Linux check": "no further test output recorded"}
+
+
+def report_nightly(plane, project, log, revision):
+    if not re.fullmatch("[0-9a-f]{40}", revision):
+        raise Usage("expected a full commit name")
+    with open(log, errors="replace") as stream:
+        failed = nightly_failures(stream)
+    pid = plane.project(project)
+    by_name = {row["name"]: row["id"] for row in plane.pages(pid, "issues", fields="id,name")}
+    for test, step in failed.items():
+        title = "Nightly Linux failure in " + test
+        detail = comment_to_html(f"{Path(log).name} on {revision}\nTest: {test}\nLast step: {step}")
+        if title in by_name:
+            plane.add_comment(pid, by_name[title], detail)
+        else:
+            plane.add_item(pid, {"name": title, "description_html": detail})
+    return len(failed)
+
+
 def read_text(args):
     """The comment text the arguments name."""
     if args.text_file:
@@ -1089,6 +1135,10 @@ def parser():
     p.add_argument("--parent", help="the goal it belongs to, an item of the same project")
     p.add_argument("--state", help="a state's name; without it the project's own first state")
     p.add_argument("--priority", choices=("urgent", "high", "medium", "low", "none"))
+    p = sub.add_parser("nightly", help="record Linux test failures, one board entry per test")
+    p.add_argument("item", metavar="project")
+    p.add_argument("--log", required=True)
+    p.add_argument("--revision", required=True)
     p = sub.add_parser("transition")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--state", required=True, help='the state\'s name, for example "In Progress"')
@@ -1135,6 +1185,9 @@ def main(argv=None):
             if not all((text or "").strip() for text in needed) or (args.words is not None and not args.words.strip()):
                 raise Usage("the title, the words, where they were said, when it is finished and who does it must all say something")
             extra = {}
+        elif args.command == "nightly":
+            if not re.fullmatch(PROJECT, args.item):
+                raise Usage("expected project identifier")
         elif args.command == "list":
             if not re.fullmatch(PROJECT, args.item):
                 raise Usage("project must be an identifier such as WORK, not %r" % args.item)
@@ -1158,6 +1211,10 @@ def main(argv=None):
                 raise Usage("expected an answer time and jobs with titles, or incomplete board response") from exc
             outcome = "recorded"
             print(json.dumps(extra["parts"]))
+        elif args.command == "nightly":
+            count = report_nightly(plane, args.item, args.log, args.revision)
+            outcome = "reported"
+            print(f"recorded {count} nightly failures")
         elif args.command == "exists":
             outcome = exists(plane, args.item)
             print("%s %s" % (args.item, outcome))
