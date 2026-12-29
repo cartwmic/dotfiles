@@ -10,8 +10,6 @@
 #   - Headless 1Password auth uses a service-account token (ops_...), read
 #     from the same file the rest of the harness uses:
 #       ~/.config/agent-harness/op-service-token
-#   - The key is written straight into Termux ~/.ssh via a proot bind mount,
-#     then you ssh from bare Termux. proot stays a thin fetch tool.
 #
 # Idempotent: re-running re-installs nothing already present and re-pulls
 # the key.
@@ -94,27 +92,16 @@ fi
 mkdir -p "$(dirname "$KEY_PATH")"
 chmod 700 "$(dirname "$KEY_PATH")"
 
-log "fetching private key from 1Password: $OP_SSH_KEY_REF"
-
-# Bind Termux ~/.ssh and the token file into the guest. The token is passed
-# via a read-only bind (not argv) so it never appears in `ps`. The op://
-# reference (not secret) is passed via env.
-SSH_DIR="$(cd "$(dirname "$KEY_PATH")" && pwd)"
-pending=$(mktemp "$SSH_DIR/.incoming.XXXXXXXX")
+log "fetching private key"
+pending=$(mktemp "$(dirname "$KEY_PATH")/.incoming.XXXXXXXX")
 trap 'rm -f "$pending" "$pending.pub"' EXIT
 
-proot-distro login "$DISTRO" \
-  --bind "$SSH_DIR:/mnt/ssh" \
-  --bind "$OP_TOKEN_FILE:/mnt/op-token:ro" \
-  -- env OP_REF="$OP_SSH_KEY_REF" PENDING="${pending##*/}" bash -lc '
-    set -eu
-    export OP_SERVICE_ACCOUNT_TOKEN="$(cat /mnt/op-token)"
-    umask 077
-    op read "$OP_REF" > "/mnt/ssh/$PENDING"
-    [ -s "/mnt/ssh/$PENDING" ] || { echo "op read returned empty" >&2; exit 1; }
-  '
-
-# --- finalize on the Termux side -------------------------------------------
+proot-distro login "$DISTRO" -- env OP_REF="$OP_SSH_KEY_REF" bash -c '
+  set -eu
+  OP_SERVICE_ACCOUNT_TOKEN=$(cat)
+  export OP_SERVICE_ACCOUNT_TOKEN
+  exec op read "$OP_REF"
+' < "$OP_TOKEN_FILE" > "$pending"
 
 chmod 600 "$pending"
 if ! ssh-keygen -y -f "$pending" > "$pending.pub" 2>/dev/null; then

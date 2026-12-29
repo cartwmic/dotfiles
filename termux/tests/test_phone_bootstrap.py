@@ -7,6 +7,7 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -459,8 +460,11 @@ class PhoneCLITest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required to render the phone profile")
     def test_phone_apply_refuses_to_replace_unexpected_existing_key(self):
+        guide = (ROOT / "termux/README.md").read_text()
+        installer = re.search(r"`(run_after_05_provision_\w+\.sh\.tmpl)`", guide)[1]
+        self.assertIn(f"`{installer.removeprefix('run_after_').removesuffix('.sh.tmpl')}`", guide)
         rendered = subprocess.run(["chezmoi", "--override-data", '{"profile":"termux"}',
-                                   "execute-template", "-f", str(ROOT / "run_after_05_provision_ssh_keys.sh.tmpl")],
+                                   "execute-template", "-f", str(ROOT / installer)],
                                   capture_output=True, text=True, check=True)
         script = Path(self.temp.name) / "phone-key.sh"
         script.write_text(rendered.stdout)
@@ -477,17 +481,18 @@ class PhoneCLITest(unittest.TestCase):
         guest.write_text(r"""#!/bin/bash
 set -eu
 if [[ $1 == list ]]; then echo debian; exit; fi
-if [[ $* == *--bind* ]]; then
-    while [[ $1 != -- ]]; do shift; done
-    shift
-    body=${!#}
-    body=${body//\/mnt\/ssh/$HOME\/.ssh}
-    body=${body//\/mnt\/op-token/$OP_TOKEN_FILE}
-    env "${@:2:$#-4}" bash -c "$body"
-fi
+[[ $1 == login && $2 == debian && $3 == -- ]] || exit 2
+shift 3
+if [[ $1 == bash && $2 == -lc ]]; then exec bash -c "$3"; fi
+exec "$@"
 """)
         guest.chmod(0o700)
-        (self.bt / "op").write_text('#!/bin/sh\ncat "$HOME/download"\n')
+        (self.bt / "op").write_text("""#!/bin/sh
+set -eu
+[ "$OP_SERVICE_ACCOUNT_TOKEN" = ops_fixture ] && [ "$1" = read ] && [ "$2" = fixture ] || exit 2
+cat "$HOME/download"
+exit "${FETCH_STATUS:-0}"
+""")
         (self.home / "fixture-token").write_text("ops_fixture")
         key = self.home / ".ssh/test"
         public = key.with_suffix(".pub")
@@ -504,6 +509,9 @@ fi
         self.assertTrue(original == (key.read_bytes(), public.read_bytes()))
         download.unlink()
         subprocess.run([*generate, download], check=True, env=env)
+        interrupted = subprocess.run(setup, env=dict(env, FETCH_STATUS="1"), capture_output=True)
+        self.assertNotEqual(interrupted.returncode, 0)
+        self.assertTrue(original == (key.read_bytes(), public.read_bytes()))
         subprocess.run(setup, env=env, check=True, capture_output=True)
         self.assertTrue(key.read_bytes() == download.read_bytes())
         self.assertTrue(public.read_bytes() == download.with_suffix(".pub").read_bytes())
