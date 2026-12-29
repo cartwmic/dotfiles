@@ -268,7 +268,8 @@ try {
   const {runId, result} = await start({why:'daily'});
   assert.equal(result.outcome, 'incomplete');
   assert.equal(asked().length - before, 6);
-  has(last().text, 'Worse: lead, board', '6 grades saved', 'tests key lookup');
+  assert.equal(caseRows().filter(r => r.run === runId).length, 6);
+  has(last().text, 'Worse: lead, board', '6 grades saved', 'tests key lookup', '3 of 3 right before, 0 of 3 right now');
   eq(logRows().find(r => r.run === runId && r.stage === 'result').held.map(h => h.case), ['board','quiet']);
   eq((await planCases({})).jobs.map(j => j.id), ['extra']);
   const previous = lookups();
@@ -289,8 +290,33 @@ const {result} = await start();
 assert.equal(result.outcome, 'incomplete');
 assert.equal(asked().length, 6);
 assert.equal(lookups(), 7);
+assert.equal(caseRows().length, asked().length);
 assert(caseRows().every(r => r.outcome === 'no-grade' && r.credit_issue.includes('tests key lookup')));
 has(last().text, 'no grades', 'tests key lookup');
+""")
+
+    def test_manual_caller_gets_finished_score_and_all_six_attempts_on_partial_lookup_failure(self):
+        self.scenario(r"""
+const extra = {...list().cases[0], id:'extra', given:'{{instructions}} another case'};
+commit('o/lists', { 'agent-cases/lead.json': list({cases: [...list().cases, extra]}) });
+commit('o/rules', { 'lead.md': 'Say carry on' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+await start({why:'daily'});
+commit('o/rules', { 'lead.md': 'Say compare' });
+const before = asked().length;
+check(`if grep -q 'carry on' "$3"; then
+echo '{"error":"missing OPENROUTER_API_KEY"}' > "$AGENT_OPS_LOG"
+exit 0
+fi
+` + CHECK);
+const {runId, result} = await start();
+assert.equal(result.outcome, 'incomplete');
+assert.equal(asked().length - before, 6);
+assert.equal(last().thread, 'lead-thread');
+has(last().text, '3 grades saved', 'tests key lookup', '0 of 3 right before, 3 of 3 right now', '6 runs, $0.06');
+const rows = caseRows().filter(r => r.run === runId);
+eq(rows.map(r => [r.case, r.outcome]).sort(), [...Array(3).fill(['board','right']), ...Array(3).fill(['quiet','no-grade'])]);
+eq(logRows().find(r => r.run === runId && r.stage === 'result').held.map(h => h.case), ['board']);
 """)
 
     def test_partial_grades_keep_completed_losses(self):

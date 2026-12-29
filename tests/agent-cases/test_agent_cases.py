@@ -85,7 +85,9 @@ class Command(unittest.TestCase):
         row = {"workflow": "agent-cases", "run": "run-1", "stage": "result", "outcome": "failed", "summary": reason}
         for outcome in ("failed", "incomplete"):
             log.write_text(json.dumps({**row, "outcome": outcome}) + "\n")
-            self.assertIn(reason, self.run_it("run", "--daily", "--all-models", code=1))
+            result = subprocess.run([COMMAND, "run", "--daily", "--all-models"], env=self.env, cwd=self.home, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip().splitlines()[-1], reason)
             self.assertEqual(self.log()[-1]["outcome"], outcome)
 
     def test_daily_is_only_for_main(self):
