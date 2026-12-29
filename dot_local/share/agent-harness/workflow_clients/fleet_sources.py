@@ -518,7 +518,8 @@ LAND_INTENT = re.compile(r"land-intent-([0-9a-f]{64})")
 def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator_id=None, steward_ids=frozenset(), until=None, connect=connect_ro):
     """Read leads, runs and answered decisions from statev2.sqlite in read-only mode.
 
-    Ended decisions start at cutoff, closed leads at closed_since or cutoff. Both exclude until.
+    The recent list starts at cutoff. Decision history also retains older answers and gates.
+    Closed leads start at closed_since or cutoff. All exclude until.
     `last_messages` holds the last message of each returned lead.
     An ended decision holds in `asked` what it was opened with: the question, its recommendation, choices and links, and the thread that asked.
     `unreadable_thread_ids` lists every live thread whose data could not be decoded, for the log; they are in no other list.
@@ -600,6 +601,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                     entry = ("%s / %s: %s %s" % (parents[parent], title or tid, status, message)).strip()
                     _route_helper_issue(con, tid, status, message, entry, failures, uncertain)
         active_runs, failed_runs, later = [], [], set()
+        latest_reviews = {}
         wfr_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_runs)")}
         has_wfr_updated = "updated_at" in wfr_cols
         wfr_sel = "run_id, workflow, title, status, detail, started_at, input_json, result_json, ended_at" + (", updated_at" if has_wfr_updated else "")
@@ -628,6 +630,9 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             failed = status in ("failed", "interrupted", "incomplete", "crashed")
             if wf == "review" and request.get("repo") and request.get("pr"):
                 key = (request["repo"], request["pr"])
+                if status:
+                    latest_reviews.setdefault(key, {"status": status, "run": rid,
+                                                    "summary": response.get("summary")})
                 if key in later and failed:
                     continue
                 if failed or status == "reviewed" or (not ended and status in ("running", "waiting")):
@@ -650,14 +655,16 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             run = {"runId": rid, "workflow": wf, "title": title or rid, "status": status,
                    "detail": detail, "startedAt": started, "updatedAt": wf_updated or started, "endedAt": ended,
                    "repo": request.get("repo"), "prs": request.get("prs") or [request.get("pr")]}
-            if wf == "review" and ended and parse_time(ended) < closed_since:
+            if wf == "review" and ended and parse_time(ended) < (closed_since if request.get("pr") else min(closed_since, cutoff)):
                 run["needsOpenChange"] = True
             (failed_runs if failed else active_runs).append(run)
-        decisions_ended = []
+        decisions_ended, decision_history = [], []
+        step_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_steps)")}
+        answer_column = "(SELECT s.result_json FROM workflow_steps s WHERE s.run_id = workflow_runs.run_id AND s.name = 'decision' AND s.kind = 'ask')" if "result_json" in step_cols else "NULL"
         off_cutoff = min(cutoff, closed_since or cutoff, now - timedelta(days=7))
-        for rid, title, status, input_json, result_json, ended_at in con.execute(
-            """
-            SELECT run_id, title, status, input_json, result_json, ended_at
+        for rid, title, status, input_json, result_json, ended_at, response in con.execute(
+            f"""
+            SELECT run_id, title, status, input_json, result_json, ended_at, {answer_column}
             FROM workflow_runs
             WHERE workflow = 'decision' AND ended_at IS NOT NULL
             ORDER BY julianday(ended_at) DESC
@@ -666,13 +673,44 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             res = json_object(result_json)
             key, outcome, choice = (value if isinstance(value, str) else "" for value in map(res.get, ("key", "outcome", "choice")))
             ended = parse_time(ended_at)
-            win_start = off_cutoff if outcome == "off" else cutoff
-            if ended is not None and in_window(ended, win_start, until):
-                decisions_ended.append({"runId": rid, "title": title or rid, "status": status, "key": key, "outcome": outcome,
-                                        "choice": choice, "endedAt": ended_at, "asked": json_object(input_json)})
+            if ended is None or not in_window(ended, None, until):
+                continue
+            entry = {"runId": rid, "response": json_object(response), "title": title or rid,
+                     "status": status, "key": key, "outcome": outcome, "choice": choice,
+                     "endedAt": ended_at, "asked": json_object(input_json)}
+            if outcome == "answered" and choice:
+                decision_history.append(entry)
+            if ended >= (off_cutoff if outcome == "off" else cutoff):
+                decisions_ended.append(entry)
+
+        if "result_json" in step_cols:
+            proposals = {(rid, name): json_object(raw) for rid, name, raw in con.execute(
+                "SELECT run_id, name, request_json FROM workflow_waits WHERE name LIKE 'approve-%'"
+            )}
+            for rid, title, raw, name, result, ended_at in con.execute("""
+                SELECT r.run_id, r.title, r.input_json, s.name, s.result_json, s.ended_at
+                FROM workflow_runs r JOIN workflow_steps s ON s.run_id = r.run_id
+                WHERE r.workflow IN ('change', 'merge-gate') AND s.kind = 'ask'
+                  AND s.name LIKE 'approve-%' AND s.result_json IS NOT NULL
+            """):
+                response = json_object(result)
+                ended_at = response.get("answeredAt") or ended_at
+                ended = parse_time(ended_at)
+                if not response.get("choice") or ended is None or not in_window(ended, None, until):
+                    continue
+                decision_history.append({"runId": rid, "response": response, "title": title,
+                                         "gate": name, "proposal": proposals.get((rid, name)), "choice": response["choice"],
+                                         "endedAt": ended_at, "asked": json_object(raw)})
+
+        gates = {d["runId"] + ":" + d["gate"]: d for d in decision_history if d.get("gate")}
+        for d in decision_history:
+            item = d["asked"].get("item")
+            if isinstance(item, str) and item in gates:
+                d["gate_item"] = gates[item]["asked"].get("planeItem")
+        decision_history.sort(key=lambda d: parse_time(d["endedAt"]))
 
         # Open steps for active non-decision workflows (e.g. active reviewer agents).
-        wf_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_steps)")}
+        wf_cols = step_cols
         has_step_thread = "thread_id" in wf_cols
         has_step_ended = "ended_at" in wf_cols
         active_non_decision_ids = [r["runId"] for r in active_runs if r["workflow"] != "decision"]
@@ -798,6 +836,8 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             "unreadable_thread_ids": unreadable_ids,
             "closed_leads": closed_leads,
             "active_runs": active_runs,
+            "latest_reviews": latest_reviews,
+            "decision_history": decision_history,
             "running_threads": running_threads,
             "running_subagents": running_subagents,
             "unsettled_thread_meta": unsettled_thread_meta,
@@ -816,7 +856,6 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
         con.close()
 
 
-SAME_MOMENT = timedelta(minutes=15)
 CATCH_UP_STRETCH = timedelta(hours=6)
 QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s?]+\?([^)\s]*)\)")
 
@@ -849,10 +888,10 @@ def _message_text(payload):
 
 
 def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):
-    """Keep six hours or more, including the owner’s whole burst across the start."""
-    start = min(since or now, now - CATCH_UP_STRETCH)
+    """Use six hours only when no earlier check-in is known."""
+    start = since or now - CATCH_UP_STRETCH
     prefix = owner_message_prefix()
-    said, last_owner = [], None
+    said = []
     con = connect(db_path)
     try:
         for message_id, role, created_at, raw in con.execute(
@@ -863,13 +902,10 @@ def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):
             at = parse_time(created_at)
             if at is None or at > now:
                 continue
-            if at < start and (not last_owner or last_owner - at > SAME_MOMENT):
+            if at < start:
                 break
             payload = json_object(raw)
             owner = _is_owner(message_id, role, payload, prefix)
-            if owner:
-                last_owner = at
-                start = min(start, at)
             if owner or role == "assistant":
                 if text := _message_text(payload):
                     said.append({"at": at, "owner": owner, "text": text})
@@ -1456,54 +1492,51 @@ def build_in_flight(
     }
 
 
-def format_in_flight_lines(in_flight, now):
+def format_in_flight_lines(in_flight, now, *, subjects=None):
     """Render `# In flight` as four factual subsections with plain titles."""
-    out = ["", "# In flight"]
-    running = in_flight.get("running") or []
-    out.append("## Running now (%d)" % len(running))
-    if not running:
-        out.append("- None.")
-    else:
-        for item in running:
-            bks = ", ".join(item["boardKeys"])
-            bk_s = (" (%s)" % bks) if bks else ""
-            actors = ", ".join(item["actors"]) if item["actors"] else "agent"
-            ago_s = _fmt_ago_short(now, item.get("lastActivityAt"))
-            act_s = (", last activity %s" % ago_s) if ago_s else ""
-            out.append("- %s%s: %s running%s" % (item["title"], bk_s, actors, act_s))
+    out = [] if subjects is not None else ["", "# In flight"]
 
-    waiting = in_flight.get("waiting") or []
-    out.append("## Waiting on build, review, or merge (%d)" % len(waiting))
-    if not waiting:
-        out.append("- None.")
-    else:
-        for item in waiting:
-            bks = ", ".join(item["boardKeys"])
-            bk_s = (" (%s)" % bks) if bks else ""
-            out.append("- %s%s: %s" % (item["title"], bk_s, "; ".join(item["reasons"])))
+    def emit(item, label, text):
+        if subjects is None:
+            out.append("- " + text)
+        else:
+            keys = item.get("boardKeys") or ([item["boardKey"]] if item.get("boardKey") else [])
+            subjects.add(keys, "activity", [f"- {label}: {text}"])
 
-    held = in_flight.get("held") or []
-    out.append("## Held by allowance check (%d)" % len(held))
-    if not held:
-        out.append("- None.")
-    else:
-        for item in held:
-            bks = ", ".join(item["boardKeys"])
-            bk_s = (" (%s)" % bks) if bks else ""
-            since_s = _fmt_ago_short(now, item.get("heldSince"))
-            held_for = ("held since %s; " % since_s) if since_s else ""
-            q_s = ("%d queued; " % item["queuedCount"]) if item.get("queuedCount") else ""
-            also_s = "next turn held while current turn finishes; " if item.get("alsoRunning") else ""
-            out.append("- %s%s: %s%s%s%s" % (item["title"], bk_s, also_s, held_for, q_s, item["frees"]))
+    def section(name, title):
+        items = in_flight.get(name) or []
+        if subjects is None:
+            out.append(f"## {title} ({len(items)})")
+            if not items:
+                out.append("- None.")
+        return items
 
-    resting = in_flight.get("resting") or []
+    for item in section("running", "Running now"):
+        bks = ", ".join(item["boardKeys"])
+        bk_s = (" (%s)" % bks) if bks else ""
+        actors = ", ".join(item["actors"]) if item["actors"] else "agent"
+        ago_s = _fmt_ago_short(now, item.get("lastActivityAt"))
+        act_s = (", last activity %s" % ago_s) if ago_s else ""
+        emit(item, "Running", "%s%s: %s running%s" % (item["title"], bk_s, actors, act_s))
+
+    for item in section("waiting", "Waiting on build, review, or merge"):
+        bks = ", ".join(item["boardKeys"])
+        bk_s = (" (%s)" % bks) if bks else ""
+        emit(item, "Waiting", "%s%s: %s" % (item["title"], bk_s, "; ".join(item["reasons"])))
+
+    for item in section("held", "Held by allowance check"):
+        bks = ", ".join(item["boardKeys"])
+        bk_s = (" (%s)" % bks) if bks else ""
+        since_s = _fmt_ago_short(now, item.get("heldSince"))
+        held_for = ("held since %s; " % since_s) if since_s else ""
+        q_s = ("%d queued; " % item["queuedCount"]) if item.get("queuedCount") else ""
+        also_s = "next turn held while current turn finishes; " if item.get("alsoRunning") else ""
+        emit(item, "Held", "%s%s: %s%s%s%s" % (item["title"], bk_s, also_s, held_for, q_s, item["frees"]))
+
+    for item in section("resting", "Resting"):
+        emit(item, "Resting", "%s (%s): waits for %s" % (item["title"], item["boardKey"], item["waitsFor"]))
+
     backlog_cnt = int(in_flight.get("backlog_resting_count") or 0)
-    out.append("## Resting (%d)" % len(resting))
-    if not resting:
-        out.append("- None.")
-    else:
-        for item in resting:
-            out.append("- %s (%s): waits for %s" % (item["title"], item["boardKey"], item["waitsFor"]))
     if backlog_cnt > 0:
         out.append("  (+%d deferred Backlog items with board wait dates omitted)" % backlog_cnt)
     return out

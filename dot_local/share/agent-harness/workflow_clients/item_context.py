@@ -647,9 +647,8 @@ def strip_note_tags(note: str, allowed_projects: set[str] | None = None) -> tupl
         elif m.group(2):
             ptrs.extend(extract_t3_ptrs(m.group(2)))
         text = text[: m.start()].rstrip()
-    for k in extract_plane_keys(text, allowed_projects=allowed_projects):
-        if k not in keys:
-            keys.append(k)
+    if not keys:
+        keys = extract_plane_keys(text, allowed_projects=allowed_projects)
     for p in extract_t3_ptrs(text):
         if p not in ptrs:
             ptrs.append(p)
@@ -919,6 +918,7 @@ def build_board_context(
     looked_up_mids: set[str] | None = None,
     states_map: dict[str, str] | None = None,
     plane_item_error: str = "",
+    recorded_keys: dict | None = None,
 ) -> dict:
     """Assemble first ask, all ask changes, and chronological Q&A for one board key (zero word-overlap guessing)."""
     parsed = parse_plane_description(
@@ -932,6 +932,10 @@ def build_board_context(
     linked_ur: list[dict] = []
     for it in unread_items:
         link_rec = links_map.get(str(it.get("id") or "")) or {}
+        if recorded_keys is not None:
+            if recorded_keys.get(it.get("id")) == [key]:
+                linked_ur.append(it)
+            continue
         b_items = link_rec.get("board_items") or []
         if key in b_items or key in extract_plane_keys(
             f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}"
@@ -1326,11 +1330,13 @@ def format_context_block(
     plane_error: str | None = None,
     *,
     seen_keys: set[str] | None = None,
+    decisions: dict | None = None,
 ) -> list[str]:
     """Multi-line context block for Waits for the owner (cards & gates) — prints each subject in full once."""
     if not contexts:
         return ["Owner context (for writer only — none on record; explain in one sentence why he hears of this)"]
     lines: list[str] = []
+    pending = dict(decisions or {})
     for ctx in contexts:
         key = ctx.get("key") or ""
         label = f"Owner context ({key}):" if key else "Owner context:"
@@ -1368,6 +1374,7 @@ def format_context_block(
                 lines.append(f'- Relayed ask{d} (not his own typed words): {first["text"]}{ans_s}')
             else:
                 lines.append(f'- First ask{d}: "{first["text"]}"{ans_s}')
+            lines.extend(pending.pop(first.get("msg_id") or None, []))
         for upd in updates:
             if _is_duplicate_of_first(first, upd):
                 continue
@@ -1382,6 +1389,7 @@ def format_context_block(
         for q in open_qs:
             d = f" {q['date']}" if q.get("date") else ""
             lines.append(f'- [OPEN — no answer yet] Asked{d}: "{q["question"]}"')
+            lines.extend(pending.pop(q.get("msg_id") or None, []))
         for q in unlinked_qs:
             d = f" {q['date']}" if q.get("date") else ""
             replies = q.get("next_replies") or []
@@ -1390,9 +1398,13 @@ def format_context_block(
                 lines.append(f'- [not linked, judge from these] Asked{d}: "{q["question"]}" -> Main replied after: {r_bits}')
             else:
                 lines.append(f'- [not linked, judge from these — no message ID looked up] Asked{d}: "{q["question"]}"')
+            lines.extend(pending.pop(q.get("msg_id") or None, []))
         for q in ans_qs:
             d = f" {q['date']}" if q.get("date") else ""
             lines.append(f'- Asked{d}: "{q["question"]}" -> {q["answer"]}')
+            lines.extend(pending.pop(q.get("msg_id") or None, []))
+    for terms in pending.values():
+        lines.extend(terms)
     return lines
 
 
@@ -2160,6 +2172,7 @@ def resolve_all_context(
     unread_state_path: Path,
     main_thread_id: str | None,
     plane_prefetched: dict | None = None,
+    recorded_only: bool = False,
 ) -> dict:
     """Resolve owner ask & Q&A context for every item across all sections of fleet-view."""
     t0_ctx = time.monotonic()
@@ -2429,6 +2442,9 @@ def resolve_all_context(
                                     p = (main_thread_id, am)
                                     if p not in ptrs:
                                         ptrs.append(p)
+        if recorded_only:
+            primary = raw.get("item") or (intent_obj.get("plane") if isinstance(intent_obj, dict) else None)
+            ks = extract_plane_keys(primary, allowed_projects) or ks
         need_keys[n] = ks
         need_ptrs[n] = ptrs
         priority_keys.update(ks)
@@ -2443,7 +2459,7 @@ def resolve_all_context(
         note_ptrs.append(ps)
         priority_keys.update(ks)
 
-    all_needed_keys: set[str] = set()
+    all_needed_keys: set[str] = set(view.get("recent_decision_keys", []))
     all_direct_ptrs: set[str] = set()
     for ks in need_keys.values():
         all_needed_keys.update(ks)
@@ -2469,10 +2485,16 @@ def resolve_all_context(
         am = str(it.get("asked_message_id") or "")
         if am and not am.startswith("notice:"):
             unread_asked_mids.add(am)
-        if it.get("status") != "unread" or it.get("in_backlog"):
-            continue
         uid = str(it.get("id") or "")
         lrec = links_map.get(uid) or {}
+        if recorded_only:
+            unread_resolved_keys[uid] = recorded_items(it, lrec, allowed_projects)
+        if it.get("status") != "unread" or it.get("in_backlog"):
+            continue
+        if recorded_only:
+            all_needed_keys.update(unread_resolved_keys[uid])
+            priority_keys.update(unread_resolved_keys[uid])
+            continue
         ks = list(lrec.get("board_items") or [])
         for k in extract_plane_keys(
             f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}",
@@ -2498,6 +2520,8 @@ def resolve_all_context(
         if gname == "Notes from the Coordinator":
             continue
         for val in gitems or []:
+            if isinstance(val, dict):  # Jobs already have run_keys.
+                continue
             all_needed_keys.update(extract_plane_keys(val, allowed_projects=allowed_projects))
             for host, repo, pnum in extract_pr_refs(val):
                 all_needed_keys.update(pr_keys.get((host, repo, pnum), []))
@@ -2541,7 +2565,8 @@ def resolve_all_context(
         repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
         num = pr.get("number")
         if repo and isinstance(num, int):
-            rec_p = [repo, num, bool(pr.get("isDraft")), flat(pr.get("title")), flat(pr.get("body"))]
+            rec_p = [repo, num, bool(pr.get("isDraft")), flat(pr.get("title")), flat(pr.get("body")),
+                     pr.get("review_run") or "", pr.get("evidence") or ""]
             for bk in pr_keys.get((_pr_host_of(pr), repo, num), []):
                 _rel_bucket(bk)["open_prs"].append(rec_p)
     for pr in data.get("merged") or []:
@@ -2631,7 +2656,7 @@ def resolve_all_context(
     all_known_plane.update(plane_items)
 
     mid_to_boards: dict[str, list[tuple[str, str]]] = {}
-    for bkey, pe in all_known_plane.items():
+    for bkey, pe in all_known_plane.items() if not recorded_only else ():
         parsed_b = parse_plane_description(str(pe.get("description_html") or ""), pe.get("comments") or [])
         for blk in parsed_b["asks"]:
             ex = blk.get("excerpt") or ""
@@ -2639,14 +2664,14 @@ def resolve_all_context(
                 mid_to_boards.setdefault(pmid, []).append((bkey, ex))
     effective_links_map: dict[str, dict] = {k: dict(v) for k, v in links_map.items()}
     # Unify PR-URL / delivery-resolved keys into effective_links_map so build_board_context sees them too (2-astra-15)
-    for uid_r, ks_r in unread_resolved_keys.items():
+    for uid_r, ks_r in unread_resolved_keys.items() if not recorded_only else ():
         if not ks_r:
             continue
         prev_l = effective_links_map.get(uid_r) or {}
         merged_bks = list(dict.fromkeys(list(prev_l.get("board_items") or []) + list(ks_r)))
         effective_links_map[uid_r] = {**prev_l, "board_items": merged_bks}
 
-    for it in unread_items:
+    for it in unread_items if not recorded_only else ():
         uid = str(it.get("id") or "")
         if not uid:
             continue
@@ -2822,6 +2847,7 @@ def resolve_all_context(
             t3_messages,
             unread_items,
             effective_links_map,
+            recorded_keys=unread_resolved_keys if recorded_only else None,
             prev_asst_by_msg=prev_asst_by_msg,
             next_asst_by_msg=next_asst_by_msg,
             looked_up_mids=looked_up_mids,
@@ -2863,7 +2889,7 @@ def resolve_all_context(
         "elapsed_ms": round((time.monotonic() - t0_ctx) * 1000, 1),
         "allowed_projects": allowed_projects,
         "contexts_for": contexts_for,
-        "context_for_text": lambda txt: _context_for_text(txt, thread_keys, thread_title_keys, pr_keys, run_keys, allowed_projects, contexts_for),
+        "context_for_text": lambda txt: _context_for_text(txt, thread_keys, thread_title_keys, pr_keys, run_keys, allowed_projects, contexts_for, recorded_only),
     }
 
 
@@ -2875,12 +2901,20 @@ def _context_for_text(
     run_keys: dict[str, list[str]],
     allowed_projects: set[str] | None,
     contexts_for,
+    recorded_only=False,
 ) -> list[dict]:
     ks: list[str] = []
     for tid in THREAD_LINK_RE.findall(str(text or "")):
         for k in thread_keys.get(tid, []):
             if k not in ks:
                 ks.append(k)
+    if recorded_only:
+        if ks:
+            return contexts_for(ks)
+        for rid, rks in run_keys.items():
+            if rid and rid in text:
+                ks.extend(rks)
+        return contexts_for(list(dict.fromkeys(ks)))
     if not ks:
         head_title = flat(str(text or "").split(":", 1)[0])
         for k in thread_title_keys.get(head_title, []):
@@ -3280,7 +3314,7 @@ def build_need_memo_key_and_hash(
     } if isinstance(req, dict) else None
     scoped_plane_err = _scoped_plane_error(contexts, plane_error)
     payload = {
-        "kind": "need",
+        "kind": "choice-only",
         "runId": run_id,
         "name": str(need.get("name") or ""),
         "type": str(need.get("kind") or ""),
@@ -3322,6 +3356,7 @@ def build_section_item_memo_key_and_hash(
     scoped_plane_err = _scoped_plane_error(contexts, plane_error)
     payload = {
         "kind": "section_item",
+        "source": stable_id,
         "section": section,
         "text": clean_text,
         "plane_error": scoped_plane_err,
@@ -3425,6 +3460,79 @@ def _is_verbatim_news(it: dict) -> bool:
     )
 
 
+def decision_keys(decision):
+    asked = decision["asked"]
+    intent = asked.get("intent")
+    primary = decision.get("gate_item") or asked.get("item") or asked.get("planeItem") or (intent.get("plane") if isinstance(intent, dict) else "")
+    return extract_plane_keys(primary)
+
+
+def recorded_items(item, links, allowed_projects=None):
+    stored = list(dict.fromkeys(links.get("board_items") or item.get("board_keys") or []))
+    if not _is_verbatim_news(item) and stored:
+        return stored
+    result = str(item.get("result") or "")
+    tags = re.findall(r"\[([A-Z]{2,12}-\d+)\]", result.partition("Correction. Original:")[0])
+    keys = extract_plane_keys(" ".join(tags), allowed_projects)
+    return keys or stored
+
+
+class CatchUpSubjects:
+    def __init__(self, context):
+        self.context = context
+        self.blocks = {}
+        self.sources = {}
+        self.answers = {}
+
+    def record(self, keys, part, source, detail=None):
+        key = keys[0] if len(keys) == 1 else None
+        self.sources.setdefault(key, []).append([part, source, detail])
+
+    def add(self, keys, part, lines=()):
+        key = keys[0] if len(keys) == 1 else None
+        block = self.blocks.setdefault(key, {})
+        slot = block.setdefault(part, [])
+        slot.extend(lines)
+        return slot
+
+    def lines(self):
+        out = []
+        for key, block in sorted(self.blocks.items(), key=lambda pair: pair[0] is None):
+            ctx = self.context["board_contexts"].get(key) or {}
+            title = ctx.get("title") or key or "Other news — keep separate unless the source connects it"
+            out.extend(["", f"## {title} ({key})" if key and title != key else f"## {title}"])
+            state = self.context["related_state_by_key"].get(key, {})
+            terms = state.get("terms", {})
+            if ctx:
+                shown = self.answers.get(key, {})
+                def once(q):
+                    uid = shown.get((q.get("msg_id"), q.get("full_answer")))
+                    return dict(q, answer=f"see [{uid}] below") if uid else dict(q)
+                ctx = dict(ctx, qa=[once(q) for q in ctx.get("qa", [])])
+                if ctx.get("first_ask"):
+                    ctx["first_ask"] = once(ctx["first_ask"])
+            if ctx or terms:
+                out.extend(format_context_block([ctx], self.context.get("plane_error"), decisions=terms))
+            out.extend(block.get("decision", []))
+            if not terms and "unread" in block:
+                out.append("Approval terms: no evidence found.")
+            for part in ("unread", "choice", "results", "change", "activity", "progress"):
+                out.extend(block.get(part, []))
+        return out
+
+
+def writing_note(entries, stats, key, fingerprint):
+    """Saved wording accompanies the source facts. It never replaces them."""
+    entry = entries.get(key)
+    tag = f"{key}@{fingerprint}"
+    if isinstance(entry, dict) and entry.get("hash") == fingerprint and isinstance(entry.get("text"), str) and entry["text"].strip():
+        stats["hits"] += 1
+        stats["hit_ids"].append(key)
+        return f"[CACHED — unchanged, paste verbatim; key={tag}] {entry['text'].strip()}"
+    stats["misses"] += 1
+    return f"[WRITE NEW — save as === {tag} ===]"
+
+
 def consolidate_unread_lines(
     unread_lines: list[str],
     ctx_bundle: dict,
@@ -3433,6 +3541,7 @@ def consolidate_unread_lines(
     memo_store: dict | None = None,
     use_memo: bool = True,
     ending_for=None,
+    subjects=None,
 ) -> tuple[list[str], set[tuple[str, str, int]], set[str], dict]:
     """Consolidate `# Unread results and answers` into one entry per subject with newest state, links, Q&A,
     and item-level memoization. Never drops or hides any unacknowledged item or merge receipt!
@@ -3457,6 +3566,8 @@ def consolidate_unread_lines(
 
     def _keys_for_unread(it: dict) -> list[str]:
         uid = str(it.get("id") or "")
+        if subjects is not None:
+            return unread_resolved_keys.get(uid, [])
         ks = list(unread_resolved_keys.get(uid) or [])
         if ks:
             return ks
@@ -3544,12 +3655,15 @@ def consolidate_unread_lines(
     group_order: list[str] = []
     covered_pr_refs: set[tuple[str, str, int]] = set()
     covered_board_keys: set[str] = set()
-    unlinked_news_items = [it for it in active_items if not _keys_for_unread(it)]
-    news_shared_prefixes = _saved_news_shared_prefixes(unlinked_news_items)
+    news_shared_prefixes = {}
+    if subjects is None:
+        news_shared_prefixes = _saved_news_shared_prefixes([it for it in active_items if not _keys_for_unread(it)])
 
     for it in active_items:
         uid = str(it.get("id") or "")
         ks = _keys_for_unread(it)
+        if subjects is not None and len(ks) > 1:
+            ks = []
         if ks:
             primary_k = ks[0]
             covered_board_keys.update(ks)
@@ -3588,13 +3702,15 @@ def consolidate_unread_lines(
     group_order.sort(key=lambda gk: max((_item_ts(x) for x in groups[gk]["items"]), default=""), reverse=True)
 
     # 3. Render one consolidated entry per subject (keeping every unread answer AND every merge receipt; nothing is suppressed!)
-    out: list[str] = list(preamble_lines)
+    remaining = list(preamble_lines)
     memo_stats: dict = {"hits": 0, "misses": 0, "hit_ids": []}
 
     for gk in group_order:
         grp = groups[gk]
         gitems = sorted(grp["items"], key=_item_ts, reverse=True)
         g_board_keys = grp["board_keys"]
+        part = "unread" if any(it.get("kind") == "answer" for it in gitems) else "results"
+        out = subjects.add(g_board_keys, part) if subjects is not None else remaining
         kept_items = list(gitems)
 
         newest = kept_items[0]
@@ -3637,7 +3753,12 @@ def consolidate_unread_lines(
             uid_i = str(it.get("id") or "")
             it_ks = _keys_for_unread(it)
             it_text = f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}"
-            it_end_disp, it_end_fp = ending_for(it_ks, it_text) if callable(ending_for) else ("", "")
+            if subjects is not None:
+                subjects.record(g_board_keys, "result", uid_i, num_by_id.get(uid_i))
+                references = g_board_keys
+            else:
+                references = list(dict.fromkeys([*it_ks, *(it.get("board_keys") or [])]))
+            it_end_disp, it_end_fp = ending_for(references, it_text) if callable(ending_for) else ("", "")
             item_endings[uid_i] = (it_end_disp, it_end_fp)
             am = str(it.get("asked_message_id") or "")
             owner_txt_i, owner_date_i = _owner_ask_from_t3(it, t3_messages, full=True)
@@ -3666,9 +3787,8 @@ def consolidate_unread_lines(
                 "unlinked_replies": unlinked_replies_full,
                 "ending": it_end_fp,
             })
-        newest_ending_display = item_endings.get(str(newest.get("id") or ""), ("", ""))[0]
         fp_payload = {
-            "kind": "unread_subject",
+            "kind": "recorded_unread" if subjects else "unread_subject",
             "id": memo_id,
             "title": grp["title"],
             "plane_error": scoped_plane_err,
@@ -3679,87 +3799,56 @@ def consolidate_unread_lines(
         }
         fp_hash = compute_subject_fingerprint(fp_payload)
 
-        cached = memo_entries.get(memo_id) if (use_memo and isinstance(memo_entries, dict)) else None
         key_label = f" ({', '.join(g_board_keys)})" if g_board_keys else ""
-        if isinstance(cached, dict) and str(cached.get("hash") or "") == fp_hash and str(cached.get("text") or "").strip():
-            memo_stats["hits"] += 1
-            memo_stats["hit_ids"].append(memo_id)
-            d_s = f"; newest {newest_date}" if newest_date else ""
-            out.append(f"### {grp['title']}{key_label} — [CACHED — unchanged, paste verbatim{d_s}; key={memo_id}@{fp_hash}]")
-            out.append(str(cached["text"]).strip())
-            if newest_ending_display:
-                out.append(f"Ending: {newest_ending_display}")
-            for old_it in kept_items[1:]:
-                oid = str(old_it.get("id") or "")
-                old_end = item_endings.get(oid, ("", ""))[0]
-                if old_end:
-                    onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
-                    out.append(f"Ending ({onum}[{oid}]): {old_end}")
-            out.append(f"To clear ({len(gitems)} unread): {clear_hint}")
-            out.append("")
-            continue
-
-        memo_stats["misses"] += 1
-        d_s = f", newest {newest_date}" if newest_date else ""
-        out.append(f"### {grp['title']}{key_label} — {len(kept_items)} unread{d_s} [WRITE NEW — save as === {memo_id}@{fp_hash} ===]")
+        d_s = f"; newest {newest_date}" if newest_date else ""
+        note = writing_note(memo_entries if use_memo else {}, memo_stats, memo_id, fp_hash)
+        out.append(f"### {grp['title']}{key_label} — {len(kept_items)} unread{d_s} {note}")
         if ctxs:
-            out.extend(format_context_block(ctxs, plane_err, seen_keys=seen_keys))
-        else:
+            if subjects is None:
+                out.extend(format_context_block(ctxs, plane_err, seen_keys=seen_keys))
+        elif subjects is None or "none on record" not in unlinked_ctx_text:
             out.append(unlinked_ctx_text)
 
-        newest_id = str(newest.get("id") or "")
-        newest_num = f"#{num_by_id[newest_id]} " if newest_id in num_by_id else ""
-        newest_title = flat(newest.get("title"))
-        newest_res = flat(newest.get("result")) if _is_verbatim_news(newest) else clip(flat(newest.get("result")), 1200)
-        newest_req = flat(newest.get("request"))
-        newest_tag = _format_open_status_tag(newest, next_asst_by_msg, looked_up_mids, prefix=" ") if newest_open_flag else ""
-        req_bit = (
-            f' [Asked: "{newest_req}"]'
-            if newest_req and not newest_req.lower().startswith("saved update from ") and newest_req.lower() != newest_title.lower()
-            else ""
-        )
-        out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {newest_title}{req_bit} — {newest_res}{newest_tag}")
-        if newest_ending_display:
-            out.append(f"Ending: {newest_ending_display}")
-        if all_links:
-            out.append("Links: " + " | ".join(all_links))
-
-        if len(kept_items) > 1:
-            newest_am = str(newest.get("asked_message_id") or "")
-            out.append(f"Earlier unread in this subject ({len(kept_items) - 1} older):")
-            for old_it in kept_items[1:]:
-                oid = str(old_it.get("id") or "")
-                onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
-                odate = fmt_date(_item_ts(old_it))
-                otitle = flat(old_it.get("title"))
-                ores = flat(old_it.get("result")) if _is_verbatim_news(old_it) else clip(flat(old_it.get("result")), 600)
-                oreq = flat(old_it.get("request"))
-                oopen = _is_open_item(old_it)
-                otag = _format_open_status_tag(old_it, next_asst_by_msg, looked_up_mids, prefix=" ") if oopen else ""
-                olinks = f" ({', '.join(old_it.get('links') or [])})" if old_it.get("links") else ""
-                oreq_bit = ""
-                if oreq and not oreq.lower().startswith("saved update from ") and oreq.lower() != otitle.lower():
-                    oreq_bit = f' [Asked: "{oreq}"]'
-                old_end_disp = item_endings.get(oid, ("", ""))[0]
-                end_bit = f" — Ending: {old_end_disp}" if old_end_disp else ""
-                out.append(f"- {onum}[{oid}] ({odate}) {otitle}{oreq_bit}: {ores}{olinks}{otag}{end_bit}")
-                if not ctxs:
-                    old_am = str(old_it.get("asked_message_id") or "")
-                    if old_am and old_am != newest_am:
-                        o_ctx = _format_unlinked_unread_context(
-                            old_it, t3_messages, oopen, next_asst_by_msg=next_asst_by_msg, looked_up_mids=looked_up_mids
-                        )
-                        if "none on record" not in o_ctx:
-                            out.append(f"  {o_ctx}")
+        for index, item in enumerate(kept_items):
+            uid = item["id"]
+            number = f"#{num_by_id[uid]} " if uid in num_by_id else ""
+            date = fmt_date(_item_ts(item))
+            title, request, result = (flat(item.get(k)) for k in ("title", "request", "result"))
+            message = item.get("asked_message_id")
+            if subjects and g_board_keys and message and result:
+                subjects.answers.setdefault(g_board_keys[0], {}).setdefault((message, result), uid)
+            if not subjects and not _is_verbatim_news(item):
+                result = clip(result, 600 if index else 1200)
+            if request and not request.lower().startswith("saved update from ") and request.lower() != title.lower():
+                title += f' [Asked: "{request}"]'
+            is_open = _is_open_item(item)
+            tag = _format_open_status_tag(item, next_asst_by_msg, looked_up_mids, prefix=" ") if is_open else ""
+            ending = item_endings[uid][0]
+            if not index:
+                out.append(f"Newest state ({number}[{uid}], {date or 'recent'}): {title} — {result}{tag}")
+                if ending:
+                    out.append(f"Ending: {ending}")
+                if all_links:
+                    out.append("Links: " + " | ".join(all_links))
+                continue
+            if index == 1:
+                out.append(f"Earlier unread in this subject ({len(kept_items) - 1} older):")
+            links = f" ({', '.join(item['links'])})" if item.get("links") else ""
+            end_bit = f" — Ending: {ending}" if ending else ""
+            out.append(f"- {number}[{uid}] ({date}) {title}: {result}{links}{tag}{end_bit}")
+            if not ctxs and message and message != newest.get("asked_message_id"):
+                context = _format_unlinked_unread_context(
+                    item, t3_messages, is_open, next_asst_by_msg=next_asst_by_msg, looked_up_mids=looked_up_mids
+                )
+                if "none on record" not in context:
+                    out.append(f"  {context}")
 
         out.append(f"To clear: {clear_hint}")
         out.append("")
 
-    if unrecognized_lines:
-        out.extend(unrecognized_lines)
-    if footer_lines:
-        out.extend(footer_lines)
-    return out, covered_pr_refs, covered_board_keys, memo_stats
+    remaining.extend(unrecognized_lines)
+    remaining.extend(footer_lines)
+    return remaining, covered_pr_refs, covered_board_keys, memo_stats
 
 
 def fmt_time(iso_str: str | None) -> str:

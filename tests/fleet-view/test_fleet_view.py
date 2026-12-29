@@ -118,6 +118,74 @@ def view_of(**over):
 class Text(unittest.TestCase):
     """The rules of the text, on records in memory."""
 
+    def test_write_in_does_not_erase_original_alternatives(self):
+        asked = {"decision": "Move?", "choices": [{"value": "move", "description": "Only half"},
+                                                  {"value": "keep", "description": "No disruption"}]}
+        row = {"asked": asked, "runId": "card", "endedAt": NOW, "choice": "other",
+               "response": {"choice": "other", "reason": "Move everything."}}
+        for choice in ("other", "move"):
+            row["choice"] = choice
+            text = fleet_view.decision_terms(row)
+            for fact in ("Only half", "No disruption"):
+                self.assertEqual(text.count(fact), 1)
+            self.assertEqual("Move everything." in text, choice == "other")
+
+    def test_approval_stays_with_its_exact_question(self):
+        ctx = {"key": "SHOP-1", "qa": [{"msg_id": key, "question": key, "answer": "answer " + key}
+                                      for key in ("delivery", "refund")]}
+        state = {"terms": {"refund": ["Refund tomorrow"], "delivery": ["Delivery today"], "": ["Separate decision"]}}
+        subjects = fleet_view.ic.CatchUpSubjects({"board_contexts": {"SHOP-1": ctx},
+                                                  "related_state_by_key": {"SHOP-1": state}})
+        subjects.add(["SHOP-1"], "decision")
+        lines = subjects.lines()
+        for key, term in (("delivery", "Delivery today"), ("refund", "Refund tomorrow")):
+            self.assertTrue(lines[lines.index(term) - 1].endswith("answer " + key))
+        self.assertEqual(lines.count("Separate decision"), 1)
+
+
+    def test_review_and_checks_are_independent_for_each_change(self):
+        watched = {"repository": "org/app", "number": 4, "state": "open", "watch": {"passed": True}}
+        db = {"active_runs": [{"workflow": "review", "status": "running", "repo": "org/app", "prs": [4]}],
+              "threads": [{"pullRequests": [watched]}]}
+        evidence = fleet_view.change_evidence
+        self.assertEqual(evidence(db, "org/app", 4), "Review: running. Automatic checks (last watch): passed.")
+        self.assertEqual(evidence(db, "org/other", 4).count("no evidence found"), 2)
+        watched["watch"] = {"checksPending": True, "failedChecks": ["lint"]}
+        self.assertIn("failed, pending", evidence(db, "org/app", 4))
+
+    def test_keyboard_example_keeps_the_shortcut_and_both_screen_conditions(self):
+        before = ("Phone open, Split keyboard on: the button left of the clipboard switches between split and right thumb. "
+                  "You don't need to go into settings anymore. Split off, or phone closed: it switches between full width "
+                  "and right thumb. The icon shows what the next tap gives you, and each screen remembers its own choice.")
+        for skill in (ROOT / "dot_local/share/agent-harness").glob("**/canonical/skills/main-inbox/SKILL.md"):
+            example = next(line for line in skill.read_text().splitlines() if line.startswith("Keyboard,"))
+            self.assertLess(len(example.split()), len(before.split()))
+            self.assertEqual(example, (
+                "Keyboard, 29 Dec. Switch one-handed without settings? Tap the button left of the clipboard. "
+                "Phone open with split enabled, it toggles split and right thumb. Otherwise it toggles "
+                "full width and right thumb. Each screen remembers its choice. The icon previews the next layout."
+            ))
+
+    def test_stored_answer_and_tagged_note_outrank_mentions(self):
+        ic = fleet_view.ic
+        self.assertEqual(ic.recorded_items({"kind": "answer", "result": "Compare [AGENT-2]"},
+                                           {"board_items": ["AGENT-1"]}), ["AGENT-1"])
+        self.assertEqual(ic.strip_note_tags("See AGENT-2. [AGENT-1]")[1], ["AGENT-1"])
+        def keys(text):
+            return ic._context_for_text(text, {"t": ["AGENT-1"]}, {"Same": ["AGENT-3"]},
+                                        {}, {}, None, lambda ks: ks, True)
+        self.assertEqual(keys("Same: [link](t3-thread://v2/env/t) See AGENT-2"), ["AGENT-1"])
+        self.assertEqual(keys("Same: no recorded source"), [])
+
+    def test_notice_with_clipped_title_uses_the_recorded_item_and_ambiguous_news_stays_unassigned(self):
+        item = {"kind": "news", "title": "Update (AGENT-7", "result": "Fixed. [AGENT-766]"}
+        self.assertEqual(fleet_view.ic.recorded_items(item, {"board_items": ["AGENT-7"]}), ["AGENT-766"])
+        subjects = fleet_view.ic.CatchUpSubjects({"board_contexts": {}, "related_state_by_key": {}})
+        item["result"] = "Two questions. [AGENT-716] [AGENT-789]"
+        subjects.add(fleet_view.ic.recorded_items(item, {}), "progress", ["Read both"])
+        self.assertIn("Other news", " ".join(subjects.lines()))
+        self.assertEqual(subjects.lines().count("Read both"), 1)
+
     def test_every_line_break_survives_markdown(self):
         self.assertEqual(fleet_view.markdown(["**A: 1**", "- one", "", "**B: 0**"]), "**A: 1**  \n- one\n\n**B: 0**\n")
 
@@ -360,7 +428,7 @@ class CheckIn(FleetCase):
             self.assertEqual(self.run_view("--item", n).returncode, 2)
 
     def test_a_quiet_day_says_so(self):
-        self.assertIn("# Open changes\nNothing.", self.view())
+        self.assertIn("Open changes: 0", self.view())
         self.assertEqual(self.run_view("--item", "1").returncode, 2)
 
     def test_github_that_does_not_answer_is_said_and_never_counted_as_nothing(self):
@@ -375,7 +443,7 @@ class CheckIn(FleetCase):
                 self.assertIsNone(self.rows()[-1]["merged"])
         self.gh = {**good, "opened": {"exit": 1, "stderr": "no"}}
         text = self.view()
-        self.assertIn("# Open changes\nNot known.", text)
+        self.assertIn("Open changes: no evidence found", text)
         self.assertIn("Could not be read: changes being built.", text)
 
     def test_missing_start_collects_three_days(self):
@@ -594,7 +662,8 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         self.assertFalse((self.state / "unread-results.json").exists())
         first = self.view("--since", hours_ago(3), **env)
         self.assertTrue((self.state / "unread-results.json").exists())
-        self.assertIn("# Unread results and answers", first)
+        self.assertIn("### ", first)
+        self.assertIn("To clear:", first)
         self.assertIn("What is TextFold", first)
         self.assertIn("Slow starts report", first)
 
@@ -818,14 +887,61 @@ sys.exit(0)
         self.assertIn("review someone/garden #18 incomplete A reviewer timed out.", text)
         self.assertIn("change Gate failed No water.", text)
 
+    def test_same_title_reviews_stay_with_their_own_changes(self):
+        self.gh["opened"]["stdout"] = json.dumps([
+            dict(open_pr(n), body=f"Plane: AGENT-{n}") for n in (41, 42)])
+        self.add_run("first", "review", "Same title", status="running",
+                     asked={"repo": "someone/garden", "pr": 41})
+        self.add_run("second", "review", "Same title", status="completed", ended_at=hours_ago(1),
+                     asked={"repo": "someone/garden", "pr": 42}, result={"outcome": "incomplete"})
+        text = self.material()
+        for number, status in ((41, "running"), (42, "incomplete")):
+            job = f"review someone/garden #{number} {status}"
+            self.assertEqual(text.count(job), 1)
+            block = next(b for b in text.split("\n## ") if job in b)
+            self.assertIn(f"AGENT-{number}", block.splitlines()[0])
+            self.assertIn(f"garden #{number}]", block)
+
+    def test_saved_words_cannot_hide_thirteen_unanswered_findings(self):
+        change = {"repo": "someone/garden", "pr": 1}
+        summary = "Review of abcdef123: 13 findings to answer, 3 that stop nothing."
+        self.add_run("initial", "review", "review", status="completed", started_at=hours_ago(4),
+                     ended_at=hours_ago(3), asked=change, result={"outcome": "reviewed", "summary": summary})
+        self.gh["opened"]["stdout"] = json.dumps([open_pr(1)])
+        first = self.material()
+        tag = re.search(r"=== (pr:[^ ]+@[0-9a-f]+) ===", first).group(1)
+        wording = "The garden change needs attention."
+        put = inproc.run(SCRIPT, "cache-put", "--batch", input=f"=== {tag} ===\n{wording}\n",
+                         env=self.env(HOME=self.home()))
+        self.assertEqual(put.returncode, 0, put.stderr)
+        again = self.material()
+        self.assertIn(wording, again)
+        self.assertIn(summary, again)
+        self.assertIn("garden #1]", again)
+        self.add_run("retry", "review", "review", status="completed", started_at=hours_ago(2),
+                     ended_at=hours_ago(1), asked=change, result={"outcome": "reviewed"})
+        retry = self.material()
+        self.assertNotIn(wording, retry)
+        self.assertNotIn(summary, retry)
+        self.assertIn("findings: no evidence found", retry)
+
     def test_an_open_change_keeps_its_failed_review_past_the_chat_window(self):
         for number in (1, 2, 3):
             self.add_run(str(number), "review", "old", status="completed", started_at=hours_ago(39), ended_at=hours_ago(38),
                          asked={"repo": "someone/garden", "pr": number}, result={"outcome": "incomplete"})
         self.add_run("retry", "review", "retry", status="completed", started_at=hours_ago(18), ended_at=hours_ago(17),
-                     asked={"repo": "someone/garden", "pr": 2}, result={"outcome": "reviewed"})
+                     asked={"repo": "someone/garden", "pr": 2},
+                     result={"outcome": "reviewed", "summary": "Review of abcdef123: 2 findings to answer, 1 that stop nothing."})
+        self.add_thread("review-lead", "Pump review", prs=[
+            {"repository": "someone/garden", "number": n, "snapshot": {"state": "open"}, "watch": watch}
+            for n, watch in [(1, {"passed": True}), (2, {"failedChecks": ["lint"]})]
+        ])
         self.gh["opened"]["stdout"] = json.dumps([open_pr(1), open_pr(2)])
         text = self.view("--since", hours_ago(2), HOME=self.home())
+        lines = {n: next(line for line in text.splitlines() if f"garden #{n}]" in line) for n in (1, 2)}
+        self.assertIn("Review: incomplete. Automatic checks (last watch): passed.", lines[1])
+        self.assertIn("Review of abcdef123: 2 findings to answer", lines[2])
+        self.assertIn("Automatic checks (last watch): failed.", lines[2])
         self.assertIn("garden #1 incomplete", text)
         self.assertNotIn("garden #2 incomplete", text)
         self.assertNotIn("garden #3 incomplete", text)
@@ -877,7 +993,7 @@ sys.exit(0)
         self.assertIn("garden #3 incomplete", text)
         self.assertNotIn("steward-obligations old failed", text)
 
-    def test_no_start_compacts_results_and_reuses_only_a_supplied_start(self):
+    def test_no_start_compacts_results_then_uses_last_check_in(self):
         self.say("07:00", "Earlier chat.", "owner")
         self.say("19:59", "status?", "owner")
         self.add_thread("survey", "Survey", "Two leaks. " + "Details. " * 100, settled_at=hours_ago(36))
@@ -888,19 +1004,84 @@ sys.exit(0)
         self.assertIn("Details. " * 50, self.view("--all-sections", "--since", hours_ago(40)))
         self.view("--all-sections", "--since", hours_ago(14))
         text = self.view("--all-sections", HOME=self.home())
-        self.assertIn("Earlier chat.", text)
+        self.assertNotIn("Earlier chat.", text)
         self.assertNotIn("Two leaks.", text)
 
-    def test_unread_results_appear_after_decisions(self):
+    def test_standalone_decision_keeps_original_option_link_and_old_gate(self):
+        option = "Keep a backup until the new pump is tested under load."
+        add_workflow(self.con, "standalone", "decision", "Pump", "completed", hours_ago(2),
+                     asked={"decision": "Which backup?", "choices": [option],
+                            "links": [{"url": "https://example.org/pump"}]},
+                     result={"choice": "keep-a-backup-until-the-new-pump-is-test", "outcome": "answered"},
+                     ended_at=hours_ago(1))
+        add_workflow(self.con, "old-gate", "change", "Pump", "completed", hours_ago(90),
+                     asked={"planeItem": "AGENT-42", "goal": "Replace pump"}, ended_at=hours_ago(70))
+        self.con.execute("INSERT INTO fixture_rows VALUES ('workflow_step', ?)", (json.dumps({
+            "run_id": "old-gate", "name": "approve-plan", "kind": "ask", "status": "completed",
+            "ended_at": hours_ago(71), "result_json": json.dumps({"choice": "approve", "reason": "Only in daylight."}),
+        }),))
+        text = self.view("--since", hours_ago(80), HOME=self.home())
+        self.assertEqual(text.count(option), 1)
+        self.assertIn("https://example.org/pump", text)
+        self.assertIn("approve-plan: proposal not on record — Original goal: Replace pump — approve — Only in daylight.", text)
+        log = json.loads(self.log.read_text().splitlines()[-1])
+        self.assertIn(["decision", "old-gate", "approve-plan"], log["subjects"]["AGENT-42"])
+
+    def test_gate_history_uses_its_proposal_and_folded_answer_on_a_later_visit(self):
+        add_workflow(self.con, "prior", "change", "Pump", "completed", hours_ago(90),
+                     asked={"planeItem": "AGENT-42", "goal": "Original goal"}, ended_at=hours_ago(70))
+        for kind, row in [
+            ("workflow_step", {"kind": "ask", "status": "completed", "ended_at": hours_ago(71),
+                               "result_json": json.dumps({"choice": "approve", "reason": "After rain."})}),
+            ("workflow_wait", {"request_json": json.dumps({"title": "Revised plan?",
+                               "links": [{"url": "https://example.org/revised"}]})}),
+        ]:
+            self.con.execute("INSERT INTO fixture_rows VALUES (?, ?)", (kind, json.dumps({
+                "run_id": "prior", "name": "approve-plan-o1", **row})))
+        add_workflow(self.con, "folded", "decision", "Pump", "completed", hours_ago(75),
+                     asked={"item": "prior:approve-plan-o1", "decision": "Use the other tank?",
+                            "intent": {"exclusions": ["No pipes"], "exceptions": ["Allow downtime"]}},
+                     result={"choice": "yes", "outcome": "answered"}, ended_at=hours_ago(72))
+        self.oi["json"]["stdout"] = json.dumps([card_entry("later", "Start now?", item="AGENT-42")])
+        text = self.view("--since", hours_ago(1), HOME=self.home())
+        block = next(b for b in text.split("\n## ") if "Start now?" in b)
+        for fact in ("Revised plan?", "https://example.org/revised", "After rain.", "Use the other tank?",
+                     "No pipes", "Allow downtime"):
+            self.assertEqual(block.count(fact), 1, fact)
+
+    def test_a_closed_gate_keeps_the_last_shown_number_proposal_and_page(self):
+        gate = gate_entry("prior", "approve-plan-o1", "Revised pump plan?", links=["https://example.org/revision"])
+        self.oi["json"]["stdout"] = json.dumps([gate])
+        self.view(HOME=self.home())
+        add_workflow(self.con, "prior", "change", "Pump", "completed", hours_ago(2),
+                     asked={"planeItem": "AGENT-42", "goal": "Original goal"}, ended_at=hours_ago(1))
+        self.con.execute("INSERT INTO fixture_rows VALUES ('workflow_step', ?)", (json.dumps({
+            "run_id": "prior", "name": "approve-plan-o1", "kind": "ask", "status": "completed",
+            "ended_at": hours_ago(1), "result_json": json.dumps({"choice": "approve", "reason": "After rain."}),
+        }),))
+        self.oi["json"]["stdout"] = json.dumps([card_entry("later", "Start now?", item="AGENT-42")])
+        for visit in range(2):
+            text = self.view(HOME=self.home())
+            for fact in ("Previously #1", "Revised pump plan?", "https://example.org/revision", "After rain."):
+                self.assertEqual(text.count(fact), 1, (visit, fact))
+
+    def test_recorded_subject_unites_answer_terms_card_and_result(self):
         self.oi["json"]["stdout"] = json.dumps([
-            card_entry("r-pump", "pump: Start the pump tonight?", recommendation="Yes: tank is full.", asked="2026-12-08T09:00:00Z")
+            card_entry("r-pump", "pump: Start the pump tonight?", item="AGENT-42", links=["https://example.org/pump"], recommendation="Yes: tank is full.", asked="2026-12-08T09:00:00Z")
         ])
+        add_workflow(self.con, "pump-terms", "decision", "Pump", "completed", hours_ago(50),
+                     asked={"item": "AGENT-42", "decision": "Keep the backup until the next update."},
+                     result={"choice": "yes", "outcome": "answered"}, ended_at=hours_ago(49))
+        self.con.execute("INSERT INTO fixture_rows VALUES ('workflow_step', ?)", (json.dumps({
+            "run_id": "pump-terms", "name": "decision", "kind": "ask", "status": "completed",
+            "result_json": json.dumps({"choice": "yes", "reason": "Only after the tank is full."}),
+        }),))
         ur_state = self.state / "unread-results.json"
         ur_state.write_text(json.dumps({
             "version": 1, "seq": 2, "cursors": {}, "backlog": None, "last_shown": {},
             "items": [
                 {
-                    "id": "m-0001", "subject": "Reading reviews", "kind": "doc", "title": "Garden review",
+                    "id": "m-0001", "subject": "Reading reviews", "kind": "doc", "title": "Garden review", "board_keys": ["AGENT-42", "AGENT-47"],
                     "request": "Review the garden book.", "result": "Worth keeping.",
                     "links": ["https://shartifacts.example.invalid/view/g1"],
                     "asked_at": "2026-12-08T08:00:00Z", "asked_message_id": "a1",
@@ -910,7 +1091,7 @@ sys.exit(0)
                 },
                 {
                     "id": "m-0002", "subject": "Homelab", "kind": "answer", "title": "Pump speed",
-                    "request": "How fast is the pump?", "result": "Four gallons a minute.",
+                    "request": "How fast is the pump?", "result": "Four gallons a minute. [AGENT-42]",
                     "links": [], "asked_at": "2026-12-07T08:00:00Z", "asked_message_id": "a2",
                     "updated_at": "2026-12-07T08:05:00Z", "source_message_id": "s2",
                     "in_backlog": False, "status": "unread",
@@ -919,7 +1100,8 @@ sys.exit(0)
             ],
         }), encoding="utf-8")
         repo_root = Path(__file__).resolve().parents[2]
-        text = self.view(
+        env = dict(
+            HOME=self.home(),
             FLEET_VIEW_UNREAD_SYNC="0",
             BLOOD_EXEC=str(repo_root / "dot_local/bin/executable_blood-exec"),
             FLEET_VIEW_UNREAD_RESULTS=str(repo_root / "dot_local/bin/executable_unread-results"),
@@ -927,11 +1109,43 @@ sys.exit(0)
             UNREAD_RESULTS_STATE=str(ur_state),
             UNREAD_RESULTS_LOG=str(self.state / "unread-results.jsonl"),
         )
-        self.assertIn("# Waits for the owner: 1", text)
-        self.assertIn("# Unread results and answers", text)
-        self.assertLess(text.index("# Waits for the owner: 1"), text.index("# Unread results and answers"))
+        text = self.view(**env)
+        self.assertNotIn("# Unread results and answers", text)
+        self.assertEqual(text.count("[m-0002]"), 1)
+        self.assertEqual(text.count("Four gallons a minute."), 1)
+        self.assertIn("Only after the tank is full.", self.view("--item", "1"))
+        self.assertEqual(text.count("Start the pump tonight?"), 1)
+        block = next(b for b in text.split("\n## ") if "Start the pump tonight?" in b)
+        self.assertLess(block.index("Four gallons"), block.index("Start the pump tonight?"))
+        self.assertIn("Keep the backup until the next update. — yes — Only after the tank is full.", block)
+        self.assertNotIn("Garden review", block)
         self.assertIn("Garden review", text)
-        self.assertIn("Pump speed", text)
+        self.assertIn("Garden review", text.split("## Other news")[1])
+        self.assertIn("Pump speed", block)
+        finished = "Start the pump on 8 Dec? I recommend yes because the tank is full. No leaves it off. You decide."
+        tag = re.search(r"=== (card:r-pump@[0-9a-f]+) ===", block).group(1)
+        put = inproc.run(SCRIPT, "cache-put", "--batch", input=f"=== {tag} ===\n{finished}\n",
+                         env={**self.env(), **env})
+        self.assertEqual(put.returncode, 0, put.stderr)
+        again = self.view(**env)
+        shown = next(b for b in again.split("\n## ") if "key=card:r-pump@" in b)
+        self.assertIn("https://example.org/pump", shown)
+        self.assertIn("**1. ", shown)
+        self.assertIn("Start the pump tonight?", shown)
+        source = json.loads(ur_state.read_text())["items"][1]
+        for fact in (source["request"], source["result"], "Only after the tank is full.",
+                     "Keep the backup until the next update.", "You decide."):
+            self.assertEqual(shown.count(fact), 1, fact)
+        date = fleet_view.ic.fmt_date(source["asked_at"])
+        self.assertIn(date, next(line for line in shown.splitlines() if source["request"] in line))
+        card, = json.loads(self.oi["json"]["stdout"])
+        question = card["question"].split(": ", 1)[1].replace("tonight", "on " + fleet_view.ic.fmt_date(card["askedAt"]))
+        advice, why = card["recommendation"].split(": ", 1)
+        self.assertIn(question, shown)
+        self.assertIn(f"I recommend {advice.lower()} because the {why}", shown)
+        self.assertIn("No leaves it off. You decide.", shown)
+        self.assertIn("Only after the tank is full.", self.view("--item", "1"))
+        self.assertNotIn("Garden review", shown)
 
     def test_a_focused_catch_up_does_not_reset_overnight_results(self):
         self.say("03:44", "catch me up", "owner")
@@ -963,7 +1177,7 @@ sys.exit(0)
         for value in ("wrong", hours_ago(-2)):
             self.assertNotEqual(self.run_view("--since", value).returncode, 0)
 
-    def test_second_full_answer_moves_results_but_keeps_chat_and_unresolved_failures(self):
+    def test_second_full_answer_moves_chat_and_results_but_keeps_unresolved_failures(self):
         self.say("15:00", "Is the well safe?", "owner")
         self.say("18:00", "status?", "owner")
         self.say("18:01", "The fence is painted.")
@@ -976,7 +1190,8 @@ sys.exit(0)
             self.assertIn(words, first)
         for args in (("--all-sections", "--since", hours_ago(2)), ("--all-sections",)):
             text = self.view(*args, HOME=self.home())
-            for words in ("Is the well safe?", "Fix roof", "review Gate failed"):
+            self.assertNotIn("Is the well safe?", text)
+            for words in ("Fix roof", "review Gate failed"):
                 self.assertIn(words, text)
             self.assertNotIn("Paint fence", text)
             self.assertNotIn("Old result.", text)
@@ -1056,10 +1271,9 @@ sys.exit(0)
                 "thread_id": "lead", "status": status, "updated_at": hours_ago(2),
                 "payload_json": json.dumps({"title": title, "result": result})}),))
         text = self.material()
-        self.assertIn("# Failed or interrupted helpers\n- Garden / Broken helper: failed", text)
-        self.assertIn("# Uncertain\n", text)
-        uncertain_section = text.split("# Uncertain\n", 1)[1].split("\n\n", 1)[0]
-        failed_section = text.split("# Failed or interrupted helpers\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("Failed or interrupted helpers: Garden / Broken helper: failed", text)
+        uncertain_section = "\n".join(line for line in text.splitlines() if "Uncertain:" in line)
+        failed_section = "\n".join(line for line in text.splitlines() if "Failed or interrupted helpers:" in line)
         for title in ("Silent child", "Silent helper", "Empty helper", "Resumed child"):
             self.assertIn(title, uncertain_section)
             self.assertNotIn(title, failed_section)
@@ -1080,7 +1294,7 @@ sys.exit(0)
         self.assertIn("Old result.", text)
         self.assertIn("Paint fence", text)
 
-    def test_every_check_in_renews_the_numbered_list_and_keeps_six_hours_of_chat(self):
+    def test_every_check_in_renews_the_numbered_list_and_starts_a_new_interval(self):
         self.say("15:00", "Is the well safe?", "owner")
         self.say("15:01", "The sample is clean.")
         self.say("18:00", "status?", "owner")
@@ -1089,8 +1303,9 @@ sys.exit(0)
         self.oi["json"]["stdout"] = json.dumps([card_entry("second", "shed: Paint the shed?")])
         self.say("19:59", "catch me up", "owner")
         text = self.view("--with-chat", HOME=self.home())
-        self.assertIn("Is the well safe?", text)
-        self.assertIn("The sample is clean.", text)
+        self.assertNotIn("Is the well safe?", text)
+        self.assertNotIn("The sample is clean.", text)
+        self.assertIn("The fence is painted.", text)
         self.assertIn("Paint the shed?", text)
         self.assertIn("--run 'second'", self.view("--item", "1"))
 
@@ -1177,7 +1392,7 @@ The owner, 8 December 19:59:
         self.say("19:59", "catch me up", "owner")
         self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.view("--with-chat", "--since", hours_ago(11), HOME=self.home()))
 
-    def test_consecutive_owner_messages_within_fifteen_minutes_stay_together_in_since(self):
+    def test_consecutive_owner_messages_do_not_shift_since(self):
         add_message(self.con, "thread-main", "m-0740", "user", "2026-12-25T07:35:43.000Z", "Earlier unrelated note", "user")
         add_message(self.con, "thread-main", "m-0750", "user", "2026-12-25T07:50:44.409Z", "Exactly fifteen minutes earlier", "user")
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z",
@@ -1188,32 +1403,32 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
         talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
-        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:50:44.409Z"))
+        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T08:05:49.843Z"))
         text = self.view("--all-sections", "--since", "2026-12-25T08:05:49.843Z", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
         said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
-        self.assertIn("Exactly fifteen minutes earlier", said)
-        self.assertIn("what it's this?", said)
+        self.assertNotIn("Exactly fifteen minutes earlier", said)
+        self.assertNotIn("what it's this?", said)
         self.assertIn("going to bed", said)
         self.assertIn("TextFold is a free tool from your reading list.", said)
         self.assertNotIn("Earlier unrelated note", said)
 
-    def test_quick_followup_burst_stays_together_before_reply_and_within_fifteen_minutes(self):
+    def test_separate_check_ins_seconds_apart_respect_the_start(self):
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
         add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
         no_reply = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
-        self.assertEqual(no_reply["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
-        self.assertIn("what is TextFold?", [m["text"] for m in no_reply["said"]])
+        self.assertEqual(no_reply["since"], fs.parse_time("2026-12-25T08:05:49.843Z"))
+        self.assertNotIn("what is TextFold?", [m["text"] for m in no_reply["said"]])
 
         add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
         add_message(self.con, "thread-main", "m-081500", "user", "2026-12-25T08:15:00.000Z", "catch me up", "user")
         self.con.commit()
         soon = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T08:15:10Z"), since=fs.parse_time("2026-12-25T08:05:44Z"))
-        self.assertEqual(soon["since"], fs.parse_time("2026-12-25T02:15:10Z"))
+        self.assertEqual(soon["since"], fs.parse_time("2026-12-25T08:05:44Z"))
         self.assertIn("what is TextFold?", [m["text"] for m in soon["said"]])
 
-    def test_short_assistant_progress_line_does_not_split_fifteen_minute_burst(self):
+    def test_progress_before_second_check_in_does_not_extend_window(self):
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
         add_message(self.con, "thread-main", "m-080546", "assistant", "2026-12-25T08:05:46.000Z", "Checking what TextFold is.", "agent")
         add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
@@ -1221,13 +1436,13 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
         talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
-        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
+        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T08:05:49.843Z"))
         texts = [m["text"] for m in talk["said"]]
-        self.assertIn("what is TextFold?", texts)
-        self.assertIn("Checking what TextFold is.", texts)
+        self.assertNotIn("what is TextFold?", texts)
+        self.assertNotIn("Checking what TextFold is.", texts)
         self.assertIn("TextFold folds papers.", texts)
 
-    def test_a_supplied_start_keeps_at_least_six_hours(self):
+    def test_a_supplied_start_is_exact(self):
         add_message(self.con, "thread-main", "m-072650", "user", "2026-12-25T07:26:50.000Z", "catch me up", "user")
         add_message(self.con, "thread-main", "m-072710", "assistant", "2026-12-25T07:27:10.000Z", "Morning catch-up.", "agent")
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
@@ -1246,7 +1461,7 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-195000", "user", "2026-12-25T19:50:00.000Z", "catch me up", "user")
         self.con.commit()
         six_hour = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T19:50:10Z"), since=fs.parse_time("2026-12-25T16:44:52Z"))
-        self.assertEqual(six_hour["since"], fs.parse_time("2026-12-25T13:50:10Z"))
+        self.assertEqual(six_hour["since"], fs.parse_time("2026-12-25T16:44:52Z"))
         self.assertIn("Afternoon catch-up.", [m["text"] for m in six_hour["said"]])
 
     def test_quoted_question_does_not_change_the_supplied_start(self):
@@ -1585,7 +1800,13 @@ class InFlightCLI(FleetCase):
             "handoffs": {"AGENT-404": {"handoff": "Waits for: count: 24h alerts, until 2026-12-29", "lead": ""}},
         }), encoding="utf-8")
 
-        out = self.view(FLEET_VIEW_PACE_CHECK_BIN=str(pc), FLEET_VIEW_WATCHDOG_ALERTED=str(wa))
+        compact = self.view(FLEET_VIEW_PACE_CHECK_BIN=str(pc), FLEET_VIEW_WATCHDOG_ALERTED=str(wa))
+        self.assertNotIn("# In flight", compact)
+        self.assertIn("- Running:", compact)
+        self.assertIn("- Held:", compact)
+        self.assertIn("- Resting:", compact)
+        self.assertNotIn("AGENT-800", "\n".join(line for line in compact.splitlines() if line.startswith("- Running:")))
+        out = self.view("--all-sections", FLEET_VIEW_PACE_CHECK_BIN=str(pc), FLEET_VIEW_WATCHDOG_ALERTED=str(wa))
         self.assertIn("# In flight", out)
         self.assertIn("## Running now (1)", out)
         self.assertIn("AGENT-736", out)
@@ -1643,13 +1864,13 @@ class InFlightCLI(FleetCase):
                     "id": "m-901", "status": "unread", "updated_at": "2026-12-08T19:50:00Z",
                     "subject": "Catch-up endings",
                     "title": "Catch-up newer status (AGENT-736)", "request": "Status on AGENT-736",
-                    "result": "Wired endings into fleet-view.", "board_keys": ["AGENT-736"], "links": [],
+                    "result": "Wired endings into fleet-view.", "board_keys": ["AGENT-736"], "links": ["https://example.org/doc"],
                 },
                 {
                     "id": "m-900", "status": "unread", "updated_at": "2026-12-08T19:40:00Z",
                     "subject": "Catch-up endings",
                     "title": "Catch-up older check (AGENT-736)", "request": "Check AGENT-736 / AGENT-768",
-                    "result": "Waiting on card for AGENT-768.", "board_keys": ["AGENT-736", "AGENT-768"], "links": [],
+                    "kind": "news", "result": "Waiting on card f01ded9988776655 for AGENT-768. [AGENT-736]", "board_keys": ["AGENT-736", "AGENT-768"], "links": [],
                 },
                 {
                     "id": "m-902", "status": "unread", "updated_at": "2026-12-08T19:30:00Z",
@@ -1684,7 +1905,7 @@ class InFlightCLI(FleetCase):
         )
 
         def _subject_endings(text):
-            sec = text.split("# Unread results and answers", 1)[1].split("\n# ", 1)[0]
+            sec = text
             blocks = {}
             for chunk in sec.split("\n### "):
                 if not chunk.strip() or chunk.lstrip().startswith("Clear with "):
@@ -1715,11 +1936,13 @@ class InFlightCLI(FleetCase):
         )
         self.assertEqual(put.returncode, 0, put.stderr)
         cached = self.view(**env)
+        self.assertIn("https://example.org/doc", cached)
         ce = _subject_endings(cached)
         self.assertIn("[CACHED — unchanged, paste verbatim", cached)
         self.assertEqual(len(ce["Catch-up endings"]), 2, ce)
         self.assertTrue(ce["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), ce)
-        self.assertEqual(ce["Catch-up endings"][1], "Ending ([m-900]): decision for him — card #1 (ae598838)", ce)
+        # The second visit folds the older number. Its source and ending must still be present.
+        self.assertEqual(ce["Catch-up endings"][1], fe["Catch-up endings"][1].replace("#2 [m-900]", "[m-900]"))
         self.assertEqual(len(ce["Held subject"]), 1, ce)
         self.assertTrue(ce["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ce)
         self.assertEqual(ce["Card notice"], ["Ending: decision for him — card #1 (ae598838)"], ce)
@@ -1733,7 +1956,7 @@ class InFlightCLI(FleetCase):
         ])
         renumbered = self.view(**env)
         re_end = _subject_endings(renumbered)
-        self.assertIn("### Catch-up endings (AGENT-736, AGENT-768) — 2 unread", renumbered)
+        self.assertIn("### Catch-up endings (AGENT-736) — 2 unread", renumbered)
         self.assertNotIn("[CACHED — unchanged, paste verbatim", renumbered)
         self.assertEqual(len(re_end["Catch-up endings"]), 2, re_end)
         self.assertTrue(re_end["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), re_end)

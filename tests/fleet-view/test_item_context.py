@@ -846,7 +846,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     "kind": "card", "runId": "run-alpha-000001", "name": "decision",
                     "question": "AGENT-801: Approve fast catch-up?", "askedAt": "2026-12-27T02:00:00Z",
                     "recommendation": "Approve: saves 20s.", "choices": ["approve", "reject"],
-                    "links": [], "mover": "owner", "item": "AGENT-801",
+                    "links": [{"url": "https://example.org/fast"}], "mover": "owner", "item": "AGENT-801",
                 }
                 card_b = {
                     "kind": "card", "runId": "run-beta-0000002", "name": "decision",
@@ -953,6 +953,10 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 # Second run: 4/4 cached verbatim, AND all unacknowledged items remain listed!
                 out1 = run_fv()
                 self.assertIn("memo hits 4/4)", out1)
+                self.assertIn("see [m-0001] below", out1)
+                self.assertEqual(out1.count("Down to 2.5 seconds."), 1)
+                self.assertIn("[m-0001]", out1)
+                self.assertIn("https://example.org/fast", out1)
                 for k in tags:
                     self.assertIn(f"Saved finished text for {k}.", out1)
                 self.assertNotIn("[WRITE NEW", out1)
@@ -1029,7 +1033,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 self.assertEqual(len(write_new_keys(out_nomemo)), 4)
 
                 # Fresh relative age ("4 hours old") stays OUTSIDE the stored text on cached cards!
-                self.assertIn("; 4 hours old; key=card:run-alpha-000001@", out1)
+                self.assertRegex(out1, r"(?s)4 hours old.*?key=card:run-alpha-000001@")
 
                 # cache-put MUST refuse relative-time wording ("less than an hour old", "today", "tonight", "running now", "3 hours ago")
                 # with the offending sentence and write NOTHING; exact dates/times & quoted owner words are accepted!
@@ -1357,13 +1361,14 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         self.assertNotEqual(h_la, h_lb, "1-astra-6: change past char 1500 in first_ask must invalidate")
         self.assertNotEqual(h_la, h_lc, "1-astra-6: change past char 420 in answer must invalidate")
 
-        # 1-neon-6: memo hit does NOT populate seen_keys!
+        # A subject may be marked shown only because its source context was printed.
         seen_k: set[str] = set()
         h_u = re.search(r"=== unread:AGENT-725@([0-9a-f]{16}) ===", joined).group(1)
         memo_s = {"version": 1, "entries": {"unread:AGENT-725": {"hash": h_u, "text": "Cached summary."}}}
         out_hit, _, _, hit_stats = ic.consolidate_unread_lines(raw_lines, ctx_bundle, seen_keys=seen_k, memo_store=memo_s, use_memo=True)
         self.assertIn("Cached summary.", "\n".join(out_hit))
-        self.assertNotIn("AGENT-725", seen_k)
+        self.assertIn("Owner context (AGENT-725):", "\n".join(out_hit))
+        self.assertIn("AGENT-725", seen_k)
         self.assertIn("unread:AGENT-725", hit_stats["hit_ids"])
 
     def test_round1_ttl_retention_backfill_multipart_gitea_legacy_approvals_and_chat_for_cli(self):
