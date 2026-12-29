@@ -1594,6 +1594,88 @@ class InFlightCLI(FleetCase):
         self.assertEqual(partial.returncode, 0, partial.stderr)
         self.assertIn("Could not be read: allowance holds.", partial.stdout)
 
+    def test_cli_prints_result_endings_on_fresh_cached_and_ending_change(self):
+        workflows = Path(self.dir / "home") / ".t3/workflows"
+        workflows.mkdir(parents=True, exist_ok=True)
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";', encoding="utf-8")
+
+        con = make_db(self.db)
+        add_thread(con, "lead-run", "p-dot", "Catch-up endings (AGENT-736)", "codex", "2026-12-08T19:59:50Z", run_status="running")
+        con.commit()
+        con.close()
+
+        pc = self.dir / "ok-pace-check.py"
+        pc.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'paces': [], 'held': []}))\n", encoding="utf-8")
+        pc.chmod(0o755)
+        plane_cache = self.state / "plane-context-cache.json"
+        plane_cache.write_text(json.dumps({
+            "version": 1,
+            "items": {
+                "AGENT-736": {"key": "AGENT-736", "name": "Catch-up endings", "state_name": "In Progress", "description": ""},
+                "AGENT-768": {"key": "AGENT-768", "name": "Decision subject", "state_name": "In Progress", "description": ""},
+            },
+        }), encoding="utf-8")
+        unread_json = self.state / "unread-results.json"
+        unread_json.write_text(json.dumps({
+            "version": 1,
+            "items": [
+                {
+                    "id": "m-901", "status": "unread", "updated_at": "2026-12-08T19:50:00Z",
+                    "subject": "Catch-up endings",
+                    "title": "Catch-up newer status (AGENT-736)", "request": "Status on AGENT-736",
+                    "result": "Wired endings into fleet-view.", "board_keys": ["AGENT-736"], "links": [],
+                },
+                {
+                    "id": "m-900", "status": "unread", "updated_at": "2026-12-08T19:40:00Z",
+                    "subject": "Catch-up endings",
+                    "title": "Catch-up older check (AGENT-736)", "request": "Check AGENT-736 / AGENT-768",
+                    "result": "Waiting on card for AGENT-768.", "board_keys": ["AGENT-736", "AGENT-768"], "links": [],
+                },
+            ],
+        }), encoding="utf-8")
+        self.oi["json"]["stdout"] = json.dumps([card_entry("ae598838deadbeef", "AGENT-768: Approve rollout?")])
+        env = dict(
+            HOME=str(self.dir / "home"),
+            FLEET_VIEW_PACE_CHECK_BIN=str(pc),
+            FLEET_VIEW_PLANE_CACHE=str(plane_cache),
+        )
+        fresh = self.view(**env)
+        self.assertIn("Ending: next step (AGENT-736): lead running", fresh)
+        self.assertIn("— Ending: decision for him — card #1 (ae598838)", fresh)
+        m_tag = re.search(r"=== (unread:AGENT-736)@([0-9a-f]+) ===", fresh)
+        self.assertIsNotNone(m_tag, fresh)
+
+        # Save memo via real fleet-view cache-put --batch, then verify [CACHED] hit keeps BOTH newest and older endings!
+        put = inproc.run(
+            SCRIPT, "cache-put", "--batch",
+            input=f"=== {m_tag.group(1)}@{m_tag.group(2)} ===\nCatch-up endings wired on 8 December.\n",
+            env=self.env(**env),
+        )
+        self.assertEqual(put.returncode, 0, put.stderr)
+        cached = self.view(**env)
+        self.assertIn("[CACHED — unchanged, paste verbatim", cached)
+        self.assertIn("Ending: next step (AGENT-736): lead running", cached)
+        self.assertIn("Ending ([m-900]): decision for him — card #1 (ae598838)", cached)
+
+        # Change ONLY the ending (lead completes + AGENT-736 becomes Done) -> cache miss + finished ending!
+        self.db.unlink()
+        con = make_db(self.db)
+        add_thread(con, "lead-run", "p-dot", "Catch-up endings (AGENT-736)", "codex", "2026-12-08T19:59:50Z", run_status="completed")
+        con.commit()
+        con.close()
+        plane_cache.write_text(json.dumps({
+            "version": 1,
+            "items": {
+                "AGENT-736": {"key": "AGENT-736", "name": "Catch-up endings", "state_name": "Done", "description": ""},
+                "AGENT-768": {"key": "AGENT-768", "name": "Decision subject", "state_name": "In Progress", "description": ""},
+            },
+        }), encoding="utf-8")
+        changed = self.view(**env)
+        self.assertIn("[WRITE NEW — save as ===", changed)
+        self.assertNotIn("[CACHED — unchanged, paste verbatim", changed)
+        self.assertIn("Ending: finished, nothing follows", changed)
+        self.assertIn("— Ending: decision for him — card #1 (ae598838)", changed)
+
 
 if __name__ == "__main__":
     unittest.main()

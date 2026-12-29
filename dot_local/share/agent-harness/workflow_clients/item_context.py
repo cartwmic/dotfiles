@@ -3688,6 +3688,12 @@ def consolidate_unread_lines(
             out.append(str(cached["text"]).strip())
             if newest_ending_display:
                 out.append(f"Ending: {newest_ending_display}")
+            for old_it in kept_items[1:]:
+                oid = str(old_it.get("id") or "")
+                old_end = item_endings.get(oid, ("", ""))[0]
+                if old_end:
+                    onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
+                    out.append(f"Ending ({onum}[{oid}]): {old_end}")
             out.append(f"To clear ({len(gitems)} unread): {clear_hint}")
             out.append("")
             continue

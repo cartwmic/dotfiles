@@ -1541,18 +1541,19 @@ def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_item
 
         # 1. Decision for him, with its card
         for bk in bks:
-            nd = need_by_bk.get(bk)
+            nd = None
+            h = handoffs.get(bk) if isinstance(handoffs.get(bk), dict) else {}
+            ho = str(h.get("handoff") or "")
+            m = re.search(r"\bcard\s+([0-9a-f]{8,64})\b", ho, re.IGNORECASE)
+            if m:
+                cid = m.group(1).lower()
+                for rid, cand in need_by_run.items():
+                    if rid.lower().startswith(cid):
+                        nd = cand
+                        break
             if nd is None:
-                h = handoffs.get(bk) if isinstance(handoffs.get(bk), dict) else {}
-                ho = str(h.get("handoff") or "")
-                m = re.search(r"\bcard\s+([0-9a-f]{8,64})\b", ho, re.IGNORECASE)
-                if m:
-                    cid = m.group(1).lower()
-                    for rid, cand in need_by_run.items():
-                        if rid.lower().startswith(cid):
-                            nd = cand
-                            break
-            if nd is not None:
+                nd = need_by_bk.get(bk)
+            if nd is not None and str(nd.get("runId") or "").strip():
                 rid = str(nd.get("runId") or "")
                 num = nd.get("n")
                 card_s = ("card #%s (%s)" % (num, rid[:8])) if num else ("card %s" % rid[:8])
