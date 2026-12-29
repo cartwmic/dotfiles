@@ -1,0 +1,95 @@
+namespace fleet
+
+pub fn instant(dt: str) -> i64 {
+    let t = std.time.parse_rfc3339(dt) ?? return 0
+    t.ns
+}
+
+pub fn shifted(dt: str, seconds: i64) -> str {
+    stamp(std.time.format_rfc3339(std.time.Timestamp { ns: instant(dt) + seconds * 1000000000 }))
+}
+
+pub fn owner_prefix(mut run: common.Run) -> str needs { std.sys.Fs,std.sys.Env } {
+    let path = "${std.sys.Env.var("HOME") ?? ""}/.config/agent-harness/owner-sign-in"
+    let raw = common.read_input(mut run,path) ?? return ""
+    let id = raw.trim()
+    if id.is_empty() { "" } else { "message:mcp:client%3A$id:" }
+}
+
+priv fn decode(query: str, key: str) -> str {
+    for part in std.text.split(query,"&") {
+        let kv = std.text.splitn(part,"=",2)
+        if kv.len() == 2 && kv[0] == key && !kv[1].is_empty() {
+            let text = ""
+            std.enc.push_percent_decode_form_lossy(mut text,kv[1])
+            return text
+        }
+    }
+    ""
+}
+
+pub fn message(text: str) -> str {
+    let prefix = "[Assistant quote](t3-citation://"
+    let parts = std.text.split(text,prefix)
+    let out = parts[0].clone()
+    for i in 1u64..parts.len() {
+        let tail = std.text.splitn(parts[i],")",2)
+        let url = std.text.splitn(tail[0],"?",2)
+        if tail.len() != 2 || url.len() != 2 || url[0].is_empty() || flat(tail[0]) != tail[0] || tail[0].contains(" ") {
+            out.push(prefix)
+            out.push(parts[i])
+            continue
+        }
+        let quoted = decode(url[1],"text")
+        let comment = decode(url[1],"comment").trim()
+        if !quoted.is_empty() { out.push("“$quoted”") }
+        if !comment.is_empty() {
+            if !quoted.is_empty() { out.push(" ") }
+            out.push(comment)
+        }
+        out.push(tail[1])
+    }
+    out.trim()
+}
+
+pub fn talk(db: sqlite.Snapshot, tid: str, now: str, since: str, prefix: str) -> std.json.Value needs { sqlite.SqlShim } fails { sqlite.DbErr } {
+    let start = shifted(now,-21600)
+    if !since.is_empty() && std.text.cmp(since,start) is .Less { start = since.clone() }
+    let sql = "SELECT message_id,role,created_at,payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ? ORDER BY created_at DESC"
+    let cursor = sqlite.stream(db,sql,tid,"",1,4)?
+    defer { sqlite.finish(move cursor) }
+    let said: Vec<std.json.Value> = []
+    let last = ""
+    let done = false
+    while !done {
+        let rows = sqlite.next_batch(cursor)?
+        if rows.is_empty() { break }
+        let i = 0u64
+        while i < rows.len() {
+            let id = rows[i].clone()
+            let role = rows[i+1].clone()
+            let dt = stamp(rows[i+2])
+            let raw = rows[i+3].clone()
+            i += 4
+            if dt.is_empty() || std.text.cmp(dt,now) is .Greater { continue }
+            let earlier = std.text.cmp(dt,start) is .Less
+            if earlier && (last.is_empty() || instant(last)-instant(dt) > 900000000000) { done = true; break }
+            let payload = parse(raw)
+            let owner = role == "user" && (field(payload,"createdBy") == "user" || (!prefix.is_empty() && id.starts_with(prefix)))
+            if owner {
+                last = dt.clone()
+                if earlier { start = dt.clone() }
+            }
+            if owner || role == "assistant" {
+                let body = message(field(payload,"text"))
+                if !body.is_empty() { said.push(obj(["at","owner","text"],[s(dt),flag(owner),s(body)])) }
+            }
+        }
+    }
+    let kept: Vec<std.json.Value> = []
+    for i in 0u64..said.len() {
+        let row = said[said.len()-1-i].clone()
+        if inside(field(row,"at"),start,"") { kept.push(move row) }
+    }
+    obj(["since","said"],[s(start),list(kept)])
+}

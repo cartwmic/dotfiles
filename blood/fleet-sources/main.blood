@@ -1,0 +1,98 @@
+namespace fleet
+
+pub struct Problem { pub msg: str }
+
+pub fn invoke(req: std.json.Value, mut run: common.Run) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, sqlite.SqlShim } fails { Problem } {
+    let name = field(req,"function")
+    if name.is_empty() || !get(req,"args").is_array() || !get(req,"kwargs").is_object() { fail Problem { msg: "expected function, args and kwargs" } }
+    common.step(mut run,name,.None)
+    let first = arg(req,0,"row")
+    if name == "resolve_endings" { return resolve_endings(get(req,"kwargs"))? }
+    if name == "build_in_flight" { return in_flight(get(req,"kwargs")) }
+    if name == "extract_board_keys_from_text" { return strings(board_keys(string(arg(req,0,"text")))) }
+    if name == "format_in_flight_lines" { return render(arg(req,0,"in_flight"),stamp(string(arg(req,1,"now")))) }
+    if name == "owner_message_prefix" {
+        let prefix = owner_prefix(mut run)
+        return if prefix.is_empty() { .Null } else { s(prefix) }
+    }
+    if name == "coordinator_dir" { return s(fallback(std.sys.Env.var(string(arg(req,0,"env_var"))) ?? "","${common.state_dir()}/coordinator")) }
+    if name == "read_talk" || name == "read_threads_db" {
+        return try { database(req,mut run)? } catch { sqlite.DbErr { op: _, detail } => fail Problem { msg: detail } }
+    }
+    if name == "read_pace_check" { return pace(string(arg(req,0,"bin_name")),arg(req,1,"timeout").as_u64() ?? 15) }
+    if name == "coordinator_thread_id" || name == "load_steward_ids" || name == "read_board_handoffs" {
+        return state_file(name,string(arg(req,0,"agent_ops_dir")),mut run)
+    }
+    if name == "read_state_fyis" {
+        let path = string(arg(req,0,"state_md_path"))
+        let raw = common.read_input(mut run,path) ?? return obj(["fyis","error","heading_found"],[list([]),s("cannot read $path"),flag(true)])
+        return state_notes(raw)
+    }
+    if name == "parse_unsent_fyis" { return get(state_notes(string(arg(req,0,"state_md_text"))),"fyis") }
+    if name == "has_evidence" { return flag(evidence(first)) }
+    if name == "is_terminal_result" { return flag(terminal(first)) }
+    if name == "receipt_ids" { return receipt(arg(req,0,"rec")) }
+    if name == "is_routine_outcome" { return flag(routine(string(arg(req,0,"outcome")))) }
+    if name == "may_hold_alert" { return flag(may_hold_alert(string(arg(req,0,"line")))?) }
+    if name == "parse_time" || name == "utc_stamp" {
+        let dt = stamp(string(arg(req,0,if name == "parse_time" { "text" } else { "when" })))
+        return if dt.is_empty() { .Null } else { s(dt) }
+    }
+    let low = stamp(string(arg(req,1,"cutoff")))
+    let high = stamp(string(arg(req,2,"until")))
+    if name == "in_window" { return flag(inside(stamp(string(arg(req,0,"when"))),low,high)) }
+    if name == "parse_actions_lines" || name == "parse_workflow_alerts" {
+        let lines: Vec<str> = []
+        for x in elements(arg(req,0,"lines")) { lines.push(string(x)) }
+        return if name == "parse_actions_lines" { actions(lines,low,high) } else { alerts(lines,low,high) }
+    }
+    if name == "read_actions" || name == "read_workflow_alerts" {
+        let land = name == "read_actions"
+        let path = string(arg(req,0,if land { "actions_path" } else { "workflows_path" }))
+        let lines: Vec<str> = []
+        let error = ""
+        if std.sys.Fs.exists(path) ?? true {
+            let text = common.read_input(mut run,path) ?? {
+                error = if land { "actions.jsonl: cannot read $path" } else { "workflows.jsonl: cannot read $path" }
+                ""
+            }
+            lines = std.text.split(text,"\n")
+        }
+        return pair(if land { actions(lines,low,high) } else { alerts(lines,low,high) },error)
+    }
+    classify(name,req)?
+}
+
+priv fn cli() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, sqlite.SqlShim } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--help" {
+        std.sys.Stdio.write_out("Usage: fleet-sources\nRead one JSON object with function, args and kwargs from stdin. Write the JSON result to stdout.\n") ?? return 1
+        return 0
+    }
+    if !args.is_empty() {
+        std.sys.Stdio.eprintln("fleet-sources accepts one JSON request on stdin")
+        return 2
+    }
+    let run = common.start_run("fleet-sources")
+    let input = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut input) ?? return 1) > 0 {}
+    let req = parse(input.to_str() ?? "")
+    let code = try {
+        let answer = invoke(req,mut run)?
+        std.sys.Stdio.write_out("${answer.encode()}\n") ?? fail Problem { msg: "cannot write result" }
+        0u8
+    } catch {
+        Problem { msg } => {
+            std.sys.Stdio.eprintln(msg)
+            1u8
+        }
+    }
+    let log = obj(["action_id","utc","action","operation","inputs","duration_ms","exit"],[
+        s(run.action_id),s(std.time.format_rfc3339(std.sys.Clock.wall())),s(field(req,"function")),s(run.operation),strings(run.inputs),num(run.timer.elapsed_ms()),num(code.to_u64())])
+    let _ = common.append_state_jsonl("fleet-sources","actions.jsonl","${log.encode()}\n")
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    provide { sqlite.SqlShim } { cli() }
+}

@@ -1,0 +1,148 @@
+namespace fleet
+
+priv struct Cards {
+    pub needs: Vec<std.json.Value>,
+    pub runs: Vec<str> = [],
+    pub by_run: Map<str,u64> = Map.new(),
+    pub by_key: Map<str,u64> = Map.new(),
+}
+
+priv fn cards(needs: std.json.Value) -> Cards {
+    let c = Cards { needs: elements(needs) }
+    for i in 0u64..c.needs.len() {
+        let row = c.needs[i].clone()
+        let id = field(row,"runId")
+        if !id.is_empty() {
+            add_unique(mut c.runs,[id.clone()])
+            c.by_run.insert(id.clone(),i)
+        }
+        for fold in labels(get(row,"folds")) {
+            let alias = fold.trim()
+            if !alias.is_empty() && !c.by_run.contains(alias) {
+                c.runs.push(alias.clone())
+                c.by_run.insert(alias.clone(),i)
+            }
+        }
+        for key in labels(get(row,"board_keys")) {
+            if !c.by_key.contains(key) { c.by_key.insert(key.clone(),i) }
+        }
+    }
+    c
+}
+
+priv fn match_card(c: Cards, prefix: str, unique: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    for id in c.runs {
+        if !std.text.lower(id).starts_with(prefix) { continue }
+        let index = c.by_run.get_cloned(id) ?? continue
+        if !unique { return .Some(index) }
+        if found is .Some(prev) && prev != index { return .None }
+        found = .Some(index)
+    }
+    found
+}
+
+priv fn decision(row: std.json.Value) -> std.json.Value {
+    let id = field(row,"runId").trim()
+    if id.is_empty() { return .Null }
+    let n = get(row,"n")
+    let number = if truth(n) { n.as_str() ?? n.encode() } else { "" }
+    let short = clip(id,8)
+    let label = if number.is_empty() { short } else { "#$number ($short)" }
+    strings(["decision for him — card $label","decision:$number:$id"])
+}
+
+priv fn lead_name(b: Board, key: str) -> str {
+    let id = handoff_lead(get(b.handoffs,key))
+    if id.is_empty() { return "" }
+    for row in b.watches {
+        if field(row,"threadId") == id { return plain(b,field(row,"title"),"") }
+    }
+    clip(id,24)
+}
+
+priv fn follow_up(b: Board, flight: std.json.Value, keys: Vec<str>, now: str) -> std.json.Value {
+    if keys.is_empty() { return strings(["no board item","no-board-item"]) }
+    let finished = true
+    for group in ["running","waiting","held","resting"] {
+        let rows = elements(get(flight,group))
+        for key in keys {
+            if group == "held" || group == "resting" {
+                let state = std.text.lower(field(get(b.items,key),"state_name").trim())
+                if has(["done","cancelled","canceled"],state) { continue }
+                finished = false
+            }
+            let start = "next step ($key): "
+            let owner = lead_name(b,key)
+            let who = if owner.is_empty() { "" } else { "$owner, " }
+            if group == "resting" {
+                let handoff = field(get(b.handoffs,key),"handoff").trim()
+                if handoff.starts_with("Waits for:") {
+                    let waits = handoff[10..].trim()
+                    return strings(["$start${who}waits for $waits","resting:$key:$owner:$waits"])
+                }
+                if !owner.is_empty() { return strings(["${start}assigned to $owner (idle)","assigned:$key:$owner"]) }
+                continue
+            }
+            for row in rows {
+                if !has(labels(get(row,"boardKeys")),key) { continue }
+                if group == "running" {
+                    let actors = fallback(std.text.join(labels(get(row,"actors")),", "),"agent")
+                    let ago = if now.is_empty() { "" } else { age(now,field(row,"lastActivityAt")) }
+                    let suffix = if ago.is_empty() { "" } else { ", last activity $ago" }
+                    return strings(["$start$actors running$suffix","running:$key:$actors"])
+                }
+                if group == "waiting" {
+                    let reasons = fallback(std.text.join(labels(get(row,"reasons")),"; "),"waiting")
+                    return strings(["$start$who$reasons","waiting:$key:$owner:$reasons"])
+                }
+                let why = fallback(field(row,"frees"),"held by allowance check")
+                return strings(["$start${who}held by allowance check ($why)","held:$key:$owner:$why"])
+            }
+        }
+    }
+    if finished { strings(["finished, nothing follows","finished"]) } else { strings(["nobody is following this up","nobody"]) }
+}
+
+priv fn resolve_card(c: Cards, b: Board, keys: Vec<str>, text: str, token: regex.Matcher, card: regex.Matcher) -> std.json.Value {
+    for span in regex.find_all(token,text) {
+        let id = std.text.lower(text[span.lo..span.hi])
+        if match_card(c,id,true) is .Some(i) {
+            let result = decision(c.needs[i])
+            if !result.is_null() { return result }
+            break
+        }
+    }
+    for key in keys {
+        let handoff = std.text.lower(field(get(b.handoffs,key),"handoff"))
+        let found: Option<u64> = .None
+        if card.captures(handoff) is .Some(caps) {
+            if caps.text(handoff,1u64) is .Some(id) { found = match_card(c,id,false) }
+        }
+        if found is .None { found = c.by_key.get_cloned(key) }
+        let i = found ?? continue
+        let result = decision(c.needs[i])
+        if !result.is_null() { return result }
+    }
+    .Null
+}
+
+pub fn resolve_endings(args: std.json.Value) -> std.json.Value fails { Problem } {
+    let opts = regex.CompileOptions { unicode: true }
+    let token = regex.Matcher.compile("\\b[0-9a-fA-F]{8,64}\\b",opts) ?? fail Problem { msg: "invalid card token pattern" }
+    let card = regex.Matcher.compile("\\bcard\\s+([0-9a-f]{8,64})\\b",opts) ?? fail Problem { msg: "invalid handoff pattern" }
+    let c = cards(get(args,"needs"))
+    let b = board(args,get(args,"db"))
+    let flight = get(args,"in_flight")
+    let now = stamp(field(args,"now"))
+    let result: Vec<std.json.Value> = []
+    for q in elements(get(args,"queries")) {
+        let keys: Vec<str> = []
+        for key in labels(at(q,0)) {
+            if !key.trim().is_empty() { keys.push(std.text.ascii_upper_str(key)) }
+        }
+        let matched = resolve_card(c,b,keys,string(at(q,1)),token,card)
+        result.push(if matched.is_null() { follow_up(b,flight,keys,now) } else { matched })
+    }
+    list(result)
+}

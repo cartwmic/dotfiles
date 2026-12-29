@@ -1,0 +1,108 @@
+namespace fleet
+
+priv fn watch_reason(w: std.json.Value, label: str, busy: bool) -> str {
+    let failed = labels(get(w,"failedChecks"))
+    let pending = truth(get(w,"checksPending"))
+    let owed: Vec<str> = []
+    for check in labels(get(w,"owedChecks")) {
+        if !has(failed,check) { owed.push(check.clone()) }
+    }
+    let suffix = parens(std.text.join(owed,", "))
+    if !failed.is_empty() {
+        let more = if pending { "; still waiting on checks$suffix" } else { "" }
+        return "checks failed on $label (${std.text.join(failed,", ")})$more"
+    }
+    if pending { return "waiting on build/checks for $label$suffix" }
+    if busy { return "" }
+    if field(w,"until") == "merged" { return "waiting on review or merge of $label" }
+    if field(w,"until") == "checks" { return "waiting on checks for $label" }
+    ""
+}
+
+priv fn watches(b: Board, current: Set<str>, busy: Set<str>, mut waits: Groups) {
+    for row in b.watches {
+        let tid = field(row,"threadId")
+        let title = field(row,"title")
+        let link = field(row,"link")
+        let prs = get(row,"pullRequests")
+        let keys = thread_keys(b,tid,title,prs,[])
+        for pr in elements(prs) {
+            let w = get(pr,"watch")
+            if !w.is_object() || field(pr,"state") != "open" { continue }
+            let repo = field(pr,"repository")
+            let n = get(pr,"number")
+            let key = pr_id(repo,n)
+            let items = pr_keys(b,key)
+            if items.is_empty() { items = keys.clone() }
+            let group = if !repo.is_empty() && truth(n) { "pr:$key" } else { "thread:$tid" }
+            let label = pr_id(short_repo(fallback(repo,"PR")),n)
+            let reason = watch_reason(w,label,busy.contains(key))
+            if !reason.is_empty() { add(mut waits,b,group,items,title,reason,"",link) }
+        }
+        let count = get(row,"pendingBackgroundTasks").len()
+        if count > 0 && !current.contains(tid) {
+            let plural = if count == 1 { "" } else { "s" }
+            add(mut waits,b,"thread:$tid",keys,title,"waiting on $count background job$plural","",link)
+        }
+    }
+}
+
+priv fn held_rows(b: Board, current: Set<str>, pace_data: std.json.Value, mut used: Set<str>) -> std.json.Value {
+    let held: Vec<std.json.Value> = []
+    let paces = get(pace_data,"paces")
+    for h in elements(get(pace_data,"held")) {
+        if !h.is_object() { continue }
+        let tid = field(h,"thread")
+        let row = lookup_thread(b,tid)
+        let title = field(row,"title")
+        let keys = thread_keys(b,tid,title,get(row,"pullRequests"),[])
+        let plan = fallback(field(h,"plan"),fallback(field(h,"harness"),"allowance"))
+        if keys.is_empty() { keys.push("") }
+        for key in keys {
+            let ids: Vec<str> = []
+            if !key.is_empty() {
+                let _ = used.insert(key.clone())
+                ids.push(key.clone())
+            }
+            held.push(obj(["boardKeys","title","plan","heldSince","queuedCount","frees","link","alsoRunning"],
+                [strings(ids),s(plain(b,fallback(title,tid),key)),s(plan),s(field(h,"held_since")),num(elements(get(h,"messages")).len()),s(frees(plan,paces)),s(field(row,"link")),flag(current.contains(tid))]))
+        }
+    }
+    list(held)
+}
+
+priv fn board_order(key: str) -> u64 {
+    let parts = std.text.split(key,"-")
+    if parts.len() < 2 { return 999999 }
+    std.num.parse_u64(parts[1]) ?? 999999
+}
+
+pub fn in_flight(args: std.json.Value) -> std.json.Value {
+    let db = get(args,"db")
+    let b = board(args,db)
+    let active = Groups {}
+    let waits = Groups {}
+    let current = collect_threads(b,db,mut active)
+    let busy = collect_runs(b,db,mut active,mut waits)
+    watches(b,current,busy,mut waits)
+    let used = Set.new<str>()
+    let held = held_rows(b,current,get(args,"pace_data"),mut used)
+    let resting: Vec<std.json.Value> = []
+    let backlog = 0u64
+    let keys = names_of(b.handoffs)
+    keys.sort_by() { a,c =>
+        let x = board_order(a)
+        let y = board_order(c)
+        if x < y { .Less } else if x > y { .Greater } else { std.text.cmp(a,c) }
+    }
+    for key in keys {
+        if used.contains(key) || active.positions.contains(key) || waits.positions.contains(key) { continue }
+        let handoff = field(get(b.handoffs,key),"handoff").trim()
+        if !handoff.starts_with("Waits for:") { continue }
+        let state = std.text.lower(field(get(b.items,key),"state_name").trim())
+        if has(["done","cancelled","canceled"],state) { continue }
+        if state == "backlog" { backlog += 1; continue }
+        resting.push(obj(["boardKey","title","waitsFor"],[s(key),s(plain(b,key,key)),s(handoff[10..].trim())]))
+    }
+    obj(["running","waiting","held","resting","backlog_resting_count"],[grouped(active,true),grouped(waits,false),held,list(resting),num(backlog)])
+}

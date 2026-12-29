@@ -1,0 +1,84 @@
+namespace fleet
+
+pub fn has(xs: Vec<str>, text: str) -> bool {
+    for x in xs { if x == text { return true } }
+    false
+}
+
+pub fn labels(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in elements(v) {
+        if truth(x) { out.push(x.as_str() ?? x.encode()) }
+    }
+    out
+}
+
+pub fn lead(id: str, payload: std.json.Value, coordinator: str, exclude: Vec<str>) -> bool {
+    !id.is_empty() && id != coordinator && !has(exclude,id) && field(payload,"createdBy") == "agent" && !truth(get(get(payload,"lineage"),"parentThreadId"))
+}
+
+pub fn running(status: str) -> bool { status == "running" || status == "starting" || status == "preparing" }
+
+pub fn idle(row: std.json.Value) -> bool {
+    let status = field(row,"status")
+    !running(status) && status != "waiting" && status != "queued" && !truth(get(row,"pendingBackgroundTasks")) && !truth(get(row,"blockedOnThreadWait"))
+}
+
+pub fn tasks(v: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for row in elements(v) { if row.is_object() { out.push(row.clone()) } }
+    list(out)
+}
+
+priv fn watch(v: std.json.Value) -> std.json.Value {
+    if !v.is_object() { return .Null }
+    obj(["until","checksPending","passed","failedChecks","owedChecks","awaitingApproval","startedAt"],
+        [s(field(v,"until")),flag(truth(get(v,"checksPending"))),flag(truth(get(v,"passed"))),strings(labels(get(v,"failedChecks"))),
+         strings(labels(get(v,"owedChecks"))),strings(labels(get(v,"awaitingApproval"))),s(field(v,"startedAt"))])
+}
+
+pub fn pulls(raw: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for pr in elements(raw) {
+        let number = get(pr,"number")
+        if (number.as_u64() ?? 0) == 0 { continue }
+        let snap = get(pr,"snapshot")
+        let state = get(snap,"state")
+        let lower: std.json.Value = if state.is_null() { .Null } else { s(std.text.lower(state.as_str() ?? state.encode())) }
+        out.push(obj(["repository","number","url","state","host","title","watch"],
+            [s(field(pr,"repository")),number,s(field(pr,"url")),lower,s(field(pr,"host")),s(field(snap,"title")),watch(get(pr,"watch"))]))
+    }
+    list(out)
+}
+
+pub fn open_count(prs: std.json.Value, raw: std.json.Value) -> std.json.Value {
+    let count = 0u64
+    for pr in elements(prs) { if field(pr,"state") == "open" { count += 1 } }
+    num(std.num.max(count,raw.as_u64() ?? 0))
+}
+
+pub fn unreadable(ids: Vec<str>) -> std.json.Value {
+    let n = ids.len()
+    if n == 0 { return .Null }
+    let shown: Vec<str> = []
+    for i in 0u64..std.num.min(n,3u64) { shown.push(ids[i].clone()) }
+    let suffix = if n > 3 { " and ${n-3} more" } else { "" }
+    let word = if n == 1 { "thread" } else { "threads" }
+    s("statev2.sqlite: $n $word could not be decoded: ${std.text.join(shown,", ")}$suffix")
+}
+
+pub fn as_object(text: str) -> std.json.Value {
+    let v = parse(text)
+    if v.is_object() { v } else { obj([],[]) }
+}
+
+pub fn classify(name: str, req: std.json.Value) -> std.json.Value fails { Problem } {
+    if name == "is_lead_thread" { return flag(lead(string(arg(req,0,"thread_id")),arg(req,1,"payload"),string(arg(req,2,"coordinator_id")),labels(arg(req,3,"steward_ids")))) }
+    if name == "is_idle_thread" { return flag(idle(arg(req,0,"thread"))) }
+    if name == "normalize_background_tasks" { return tasks(arg(req,0,"raw")) }
+    if name == "normalize_prs" { return pulls(arg(req,0,"raw_prs")) }
+    if name == "normalize_open_pr_count" { return open_count(arg(req,0,"prs"),arg(req,1,"raw_count")) }
+    if name == "unreadable_threads_error" { return unreadable(labels(arg(req,0,"thread_ids"))) }
+    if name == "json_object" { return as_object(string(arg(req,0,"raw_json"))) }
+    fail Problem { msg: "unknown fleet source function: $name" }
+}

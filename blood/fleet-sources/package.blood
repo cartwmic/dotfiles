@@ -1,0 +1,11 @@
+Package {
+    name: "fleet_sources"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet.main"
+    deps: [
+        Dep { name: "common", source: .Path { path: "../common" } }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true }
+    ]
+}

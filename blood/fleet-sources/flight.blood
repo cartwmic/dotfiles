@@ -1,0 +1,175 @@
+namespace fleet
+
+priv struct Group {
+    pub id: str,
+    pub keys: Vec<str>,
+    pub title: str,
+    pub details: Vec<str> = [],
+    pub last: str,
+    pub link: str,
+}
+
+priv struct Groups {
+    pub rows: Vec<Group> = [],
+    pub positions: Map<str,u64> = Map.new(),
+}
+
+priv fn add(mut groups: Groups, b: Board, id: str, keys: Vec<str>, title: str, detail: str, last: str, link: str) {
+    let targets: Vec<str> = if keys.is_empty() { [id.clone()] } else { keys.clone() }
+    for target in targets {
+        let i = groups.positions.get_cloned(target) ?? groups.rows.len()
+        if i == groups.rows.len() {
+            let primary = if keys.is_empty() { "" } else { target.clone() }
+            let labels: Vec<str> = if keys.is_empty() { [] } else { [target.clone()] }
+            groups.positions.insert(target.clone(),i)
+            groups.rows.push(Group { id: target.clone(),keys: labels,title: plain(b,title,primary),last: last.clone(),link: link.clone() })
+        } else {
+            if groups.rows[i].link.is_empty() && !last.is_empty() { groups.rows[i].link = link.clone() }
+            if std.text.cmp(stamp(last),stamp(groups.rows[i].last)) is .Greater { groups.rows[i].last = last.clone() }
+        }
+        if !detail.is_empty() { add_unique(mut groups.rows[i].details,[detail.clone()]) }
+    }
+}
+
+priv fn grouped(groups: Groups, active: bool) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for row in groups.rows {
+        if active {
+            out.push(obj(["groupKey","boardKeys","title","actors","lastActivityAt","link"],
+                [s(row.id),strings(row.keys),s(row.title),strings(row.details),s(row.last),s(row.link)]))
+        } else {
+            out.push(obj(["groupKey","boardKeys","title","reasons","link"],
+                [s(row.id),strings(row.keys),s(row.title),strings(row.details),s(row.link)]))
+        }
+    }
+    if active { out.sort_by() { a,b => std.text.cmp(stamp(field(b,"lastActivityAt")),stamp(field(a,"lastActivityAt"))) } }
+    else { out.sort_by() { a,b => std.text.cmp(std.text.lower(field(a,"title")),std.text.lower(field(b,"title"))) } }
+    list(out)
+}
+
+priv fn system(wf: str) -> bool { has(["decision","watchdog","steward-watchdog","steward-obligations"],wf) }
+
+priv fn short_repo(repo: str) -> str {
+    let parts = std.text.split(repo,"/")
+    parts[parts.len()-1].clone()
+}
+
+priv struct Assignment {
+    pub id: str,
+    pub keys: Vec<str>,
+    pub label: str,
+    pub refs: Vec<str>,
+}
+
+priv fn assignment(b: Board, row: std.json.Value, id: str) -> Assignment {
+    let repo = field(row,"repo")
+    let keys: Vec<str> = []
+    let refs: Vec<str> = []
+    let names: Vec<str> = []
+    for n in elements(get(row,"prs")) {
+        if !truth(n) { continue }
+        let key = pr_id(repo,n)
+        add_unique(mut keys,pr_keys(b,key))
+        refs.push(key.clone())
+        names.push(pr_id(short_repo(repo),n))
+    }
+    let known = !refs.is_empty() && !repo.is_empty()
+    let label = if known { std.text.join(names,", ") } else { fallback(field(row,"title"),field(row,"workflow")) }
+    Assignment { id: if known { "pr:${refs[0]}" } else { id.clone() },keys: keys,label: label,refs: refs }
+}
+
+priv fn reviewer(name: str) -> str {
+    std.text.strip_prefix(fallback(name,"reviewer"),"review-") ?? fallback(name,"reviewer")
+}
+
+priv fn review_title(title: str) -> std.json.Value {
+    let words = std.text.split_whitespace(title)
+    for i in 1u64..words.len() {
+        if std.text.lower(words[i-1]) != "review" { continue }
+        let parts = std.text.split(words[i],"#")
+        if parts.len() != 2 || !parts[0].contains("/") { continue }
+        let n = std.num.parse_u64(parts[1]) ?? continue
+        let who = if i+1 < words.len() { words[i+1].clone() } else { "reviewer" }
+        return obj(["workflow","repo","prs","name"],[s("review"),s(parts[0]),list([num(n)]),s(who)])
+    }
+    .Null
+}
+
+priv fn collect_threads(b: Board, db: std.json.Value, mut active: Groups) -> Set<str> {
+    let current = Set.new<str>()
+    let assignments = Map.new<str,std.json.Value>()
+    for wf in elements(get(db,"active_runs")) {
+        if system(field(wf,"workflow")) { continue }
+        for step in elements(get(wf,"openSteps")) {
+            let id = field(step,"threadId")
+            if !id.is_empty() { assignments.insert(id,list([wf.clone(),get(step,"name")])) }
+        }
+    }
+    for row in elements(get(db,"running_threads")) {
+        let tid = field(row,"threadId")
+        if tid.is_empty() || tid == b.main_id || tid == b.coordinator || has(b.stewards,tid) { continue }
+        let _ = current.insert(tid.clone())
+        let title = field(row,"title")
+        let last = fallback(field(row,"lastActivityAt"),field(row,"startedAt"))
+        let link = field(row,"link")
+        let info: std.json.Value = assignments.get_cloned(tid) ?? .Null
+        let run: std.json.Value = if !info.is_null() { at(info,0) } else if tid.starts_with("workflow:") { review_title(title) } else { .Null }
+        if !run.is_null() {
+            let wf = field(run,"workflow")
+            let name = reviewer(fallback(string(at(info,1)),field(run,"name")))
+            let actor = if wf == "review" { "reviewer ($name)" } else { "$wf ($name)" }
+            let a = assignment(b,run,"thread:$tid")
+            add(mut active,b,a.id,a.keys,fallback(title,a.label),actor,last,link)
+            continue
+        }
+        let parent = field(row,"parentThreadId")
+        let creator = field(row,"createdBy")
+        if parent.is_empty() && !creator.is_empty() && creator != "agent" { continue }
+        let keys = thread_keys(b,tid,title,get(row,"pullRequests"),[])
+        let group = if parent.is_empty() || parent == b.coordinator { tid } else { parent.clone() }
+        add(mut active,b,"thread:$group",keys,title,if parent.is_empty() { "lead" } else { "helper" },last,link)
+    }
+    for sub in elements(get(db,"running_subagents")) {
+        let child = field(sub,"childThreadId")
+        let parent = field(sub,"parentThreadId")
+        if current.contains(child) || parent.is_empty() || parent == b.main_id || has(b.stewards,parent) { continue }
+        let row = lookup_thread(b,parent)
+        let title = fallback(field(sub,"title"),fallback(field(row,"title"),"helper"))
+        let tid = if parent == b.coordinator { fallback(child,parent) } else { parent.clone() }
+        let keys = if parent == b.coordinator { thread_keys(b,tid,title,.Null,[]) } else { thread_keys(b,parent,field(row,"title"),get(row,"pullRequests"),[]) }
+        add(mut active,b,"thread:$tid",keys,title,"helper",field(sub,"lastActivityAt"),field(row,"link"))
+    }
+    current
+}
+
+priv fn collect_runs(b: Board, db: std.json.Value, mut active: Groups, mut waits: Groups) -> Set<str> {
+    let busy = Set.new<str>()
+    for row in elements(get(db,"active_runs")) {
+        let wf = field(row,"workflow")
+        if system(wf) { continue }
+        let a = assignment(b,row,"wf:${fallback(field(row,"runId"),wf)}")
+        let detail = parens(field(row,"detail"))
+        let started = field(row,"startedAt")
+        if wf == "review" || wf == "land" {
+            for key in a.refs { let _ = busy.insert(key.clone()) }
+            if wf == "review" {
+                let found = false
+                for step in elements(get(row,"openSteps")) {
+                    if field(step,"kind") != "agent" || !running(field(step,"status")) { continue }
+                    found = true
+                    let actor = "reviewer (${reviewer(field(step,"name"))})"
+                    add(mut active,b,a.id,a.keys,a.label,actor,fallback(field(step,"startedAt"),started),"")
+                }
+                if found { continue }
+            } else if running(field(row,"status")) {
+                add(mut active,b,a.id,a.keys,a.label,"merge (${a.label})",fallback(field(row,"updatedAt"),started),"")
+                continue
+            }
+            let what = if wf == "land" { "merge" } else { "review" }
+            add(mut waits,b,a.id,a.keys,a.label,"waiting on $what of ${a.label}$detail","","")
+        } else if field(row,"status") == "waiting" {
+            add(mut waits,b,a.id,a.keys,fallback(field(row,"title"),wf),"waiting on $wf$detail","","")
+        }
+    }
+    busy
+}

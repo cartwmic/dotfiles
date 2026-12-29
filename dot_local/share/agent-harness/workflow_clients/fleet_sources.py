@@ -5,6 +5,7 @@ Reads T3's statev2.sqlite strictly read-only (?mode=ro, PRAGMA query_only=1,
 coordinator-workspace/STATE.md. Never mutates any file or database.
 """
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 import hashlib
 import json
 import os
@@ -1674,3 +1675,102 @@ def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_item
         return "nobody is following this up", "nobody"
 
     return resolve
+
+
+def _resolve_reader():
+    dispatcher = os.environ.get("BLOOD_EXEC") or Path.home() / ".local/bin/blood-exec"
+    try:
+        resolved = subprocess.run([dispatcher, "--resolve", "true", "--", "fleet-sources"],
+                                  check=True, capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
+    return resolved.stdout.strip() or None
+
+
+def _wire_value(value):
+    if isinstance(value, datetime):
+        return utc_stamp(value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
+    raise TypeError(f"unsupported fleet source value: {type(value).__name__}")
+
+
+def _from_wire(name, result):
+    if name in ("read_actions", "read_workflow_alerts", "coordinator_thread_id", "load_steward_ids",
+                "read_pace_check", "read_board_handoffs"):
+        value, error = result
+        if name == "load_steward_ids":
+            value = frozenset(value)
+        if name in ("read_actions", "read_workflow_alerts"):
+            value = _from_wire("parse_actions_lines" if name == "read_actions" else "parse_workflow_alerts", value)
+        return value, error
+    if name == "parse_actions_lines":
+        for rows in result.values():
+            for row in rows:
+                row["dt"] = parse_time(row["dt"])
+    if name == "parse_workflow_alerts":
+        for row in result:
+            row["dt"] = parse_time(row["dt"])
+    if name == "read_talk":
+        result["since"] = parse_time(result["since"])
+        for row in result["said"]:
+            row["at"] = parse_time(row["at"])
+    return result
+
+
+def _request(binary, name, args, kwargs):
+    request = json.dumps(dict(function=name, args=args, kwargs=kwargs), default=_wire_value, ensure_ascii=False)
+    output = subprocess.run([binary], input=request.encode(), capture_output=True)
+    if output.returncode:
+        message = output.stderr.decode(errors="replace").strip() or f"fleet-sources exited {output.returncode}"
+        if name in ("read_talk", "read_threads_db"):
+            raise sqlite3.OperationalError(message)
+        raise RuntimeError(message)
+    return _from_wire(name, json.loads(output.stdout))
+
+
+def _native_ending_resolver(binary, function):
+    @wraps(function)
+    def build(*, needs=(), in_flight=None, handoffs=None, plane_items=None, db=None, now=None):
+        context = dict(needs=list(needs or ()), in_flight=in_flight, handoffs=handoffs,
+                       plane_items=plane_items, db=db, now=now)
+
+        def resolve(board_keys, text=""):
+            query = [list(board_keys or ()), text]
+            result, = _request(binary, "resolve_endings", [], dict(context, queries=[query]))
+            return tuple(result)
+
+        return resolve
+
+    return build
+
+
+def _native_reader(binary, function):
+    name = function.__name__
+
+    @wraps(function)
+    def read(*args, **kwargs):
+        if "connect" in kwargs:
+            return function(*args, **kwargs)
+        if name in ("parse_actions_lines", "parse_workflow_alerts"):
+            if args:
+                args = (list(args[0]), *args[1:])
+            else:
+                kwargs["lines"] = list(kwargs["lines"])
+        if name == "build_in_flight" and isinstance(kwargs.get("pr_keys_map"), dict):
+            kwargs["pr_keys_map"] = list(kwargs["pr_keys_map"].items())
+        return _request(binary, name, args, kwargs)
+
+    return read
+
+
+_READER = _resolve_reader()
+if _READER:
+    build_ending_resolver = _native_ending_resolver(_READER, build_ending_resolver)
+    for _function in (read_threads_db, read_talk, read_actions, read_workflow_alerts, read_state_fyis,
+                      coordinator_thread_id, load_steward_ids, read_pace_check, read_board_handoffs,
+                      parse_actions_lines, parse_workflow_alerts, parse_unsent_fyis, has_evidence,
+                      build_in_flight, format_in_flight_lines):
+        globals()[_function.__name__] = _native_reader(_READER, _function)
