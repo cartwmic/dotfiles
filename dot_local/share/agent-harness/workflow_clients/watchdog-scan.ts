@@ -1981,7 +1981,7 @@ async function warnAllowances(now: number, test = false): Promise<string> {
     if (!test && !watchdogCheckOff("STEWARD_WATCHDOG_SLOT_WAKE") && fs.existsSync(ready) &&
         fs.readdirSync(ready).some(name => /^AGENT-[0-9]+$/.test(name))) {
       const attempt = await runStewardCheck(script, ["--automatic"], { timeout: ALLOWANCE_CHECK_TIMEOUT_MS, input: "" });
-      appendWorkflowLog("watchdog-hourly", attempt.code ? "unavailable" : "checked",
+      appendWorkflowLog("watchdog-hourly", attempt.code ? "unavailable" : "ok",
         attempt.code ? "Automatic start failed. Check the launch log." : lastLineOf(attempt.stdout), { action: "ready-brief" });
     }
     const outcome = unsent > 0 ? "not-sent" : notices.length > 0 ? "warned" : reading.allowances.some((a: { state: string }) => a.state !== "not known") ? "ok" : "unavailable";
