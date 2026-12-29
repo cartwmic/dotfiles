@@ -43,21 +43,29 @@ class SkillTest(unittest.TestCase):
                 self.assertNotRegex(text, pattern, what)
 
     def test_personal_requires_all_three_companies_and_leaves_work_unchanged(self):
-        first_lines = "\n".join(self.personal.splitlines()[:16])
+        first_lines = "\n".join(self.personal.splitlines()[:18])
         for phrase in (
-            "Claude",
-            "Codex",
-            "Gemini",
+            "council-start",
+            "Claude, Codex and Gemini",
             "own blind seat",
-            "quote his exact words in the brief",
-            "do not start without it: tell the Coordinator",
+            "--quote",
+            "--message-id",
+            "refuses and starts none: tell the Coordinator",
             "seat-models",
             "Code reviews are separate",
-            "not yet enforced",
+            "still gets around it",
         ):
             self.assertIn(phrase, first_lines)
-        self.assertNotIn("Coordinator", self.work)
-        self.assertNotIn("Claude, Codex and Gemini", self.work)
+        for forbidden_on_work in (
+            "council-start",
+            "Coordinator",
+            "Claude, Codex and Gemini",
+            "--quote",
+            "--message-id",
+            "Code reviews are separate",
+            "still gets around it",
+        ):
+            self.assertNotIn(forbidden_on_work, self.work)
         self.assertIn("seat-models show", self.work)
 
 

@@ -182,6 +182,7 @@ bin/**
 {{- if ne .profile "personal" }}
 .local/bin/comment-sync
 .local/bin/change
+.local/bin/council-start
 .local/bin/land
 # shartifacts Lock 3 and the Plane Pages ban: the publisher and the PreToolUse gate name the personal shartifacts host, so they are personal only.
 .local/bin/shartifact-publish
