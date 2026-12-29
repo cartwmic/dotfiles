@@ -53,6 +53,7 @@ def _empty_db():
         CREATE VIEW orchestration_v2_projection_messages AS
             SELECT data->>'$.message_id' message_id,
                    data->>'$.thread_id' thread_id,
+                   data->>'$.run_id' run_id,
                    data->>'$.role' role,
                    data->>'$.created_at' created_at,
                    data->>'$.payload_json' payload_json
@@ -124,7 +125,7 @@ def add_thread(con, tid, project_id, title, prov, updated_at, *, created_by="age
     if msg is not None:
         con.execute(
             "INSERT INTO fixture_rows VALUES ('message', ?)",
-            (json.dumps({"message_id": "msg-" + tid, "thread_id": tid, "role": role, "created_at": updated_at, "payload_json": json.dumps({"text": msg})}),),
+            (json.dumps({"message_id": "msg-" + tid, "thread_id": tid, "run_id": "run-" + tid, "role": role, "created_at": updated_at, "payload_json": json.dumps({"text": msg, "runId": "run-" + tid})}),),
         )
 
 

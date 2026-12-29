@@ -91,7 +91,7 @@ fs.mkdirSync(path.join(tmpCfg, 'agent-harness'), { recursive: true });
 fs.mkdirSync(tmpState, { recursive: true });
 // the two old Claude checks ship switched off, and many scenarios drive the shared steward code through them: the copy the runs read turns the two on.
 const runtimeApprovalsPath = path.join(tmpRoot, 'approvals-for-runs.yaml');
-fs.writeFileSync(runtimeApprovalsPath, fs.readFileSync(approvalsPath, 'utf8').replace(/(\n  steward-(?:token-efficiency|token-burn-rate):\n(?:    .*\n)*?    enabled: )false/g, '$1true'));
+fs.writeFileSync(runtimeApprovalsPath, fs.readFileSync(approvalsPath, 'utf8').replace(/(\n  steward-(?:token-efficiency|token-burn-rate|board-gaps):\n(?:    .*\n)*?    enabled: )false/g, '$1true'));
 fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 process.env.XDG_CONFIG_HOME = tmpCfg;
 process.env.XDG_STATE_HOME = tmpState;
