@@ -447,14 +447,11 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(keys(LEAD_NEXT_AUTOMATIC=json.dumps(jobs)), ["WORK-2"])
 
     def test_returned_todo_can_replace_a_settled_lead(self):
-        import sqlite3
         self.state["items"] = items(1)
         self.state["comments"]["item-1"] = [{"id":"a","created_at":"1","comment_html":"Given to: prior"}]
-        db = Path(self.tmp.name) / "example.sqlite"
-        with sqlite3.connect(db) as conn:
-            conn.execute("CREATE TABLE orchestration_v2_projection_threads(thread_id, archived_at, deleted_at, payload_json)")
-            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('prior',NULL,NULL,?)", (json.dumps({"settledAt":"today"}),))
-        result = self.run_script("list","WORK","--state","Todo","--json","--leads", LEAD_NEXT_JOB_KIND="lead", LEAD_NEXT_T3_DB=str(db))
+        t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_threads",
+                     thread_id="prior", archived_at=None, deleted_at=None, payload_json=json.dumps({"settledAt":"today"}))
+        result = self.run_script("list","WORK","--state","Todo","--json","--leads", LEAD_NEXT_JOB_KIND="lead")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([row["key"] for row in json.loads(result.stdout)], ["WORK-1"])
 
