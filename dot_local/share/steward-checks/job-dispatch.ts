@@ -125,8 +125,10 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const listed = await runCommandResult(paceBinForRead, ["list", "--json"], { timeout: 10000 }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
         if (!listed.code && listed.stdout.trim()) {
           try {
-            const parsed = JSON.parse(listed.stdout) as { paces?: { plan?: string; over_pace?: boolean }[] };
-            for (const p of parsed.paces ?? []) if (p.over_pace && p.plan) overPacePlans.add(p.plan);
+            const parsed = JSON.parse(listed.stdout) as { off?: boolean; paces?: { plan?: string; over_pace?: boolean }[] };
+            if (!parsed.off) {
+              for (const p of parsed.paces ?? []) if (p.over_pace && p.plan) overPacePlans.add(p.plan);
+            }
           } catch {}
         }
       }
@@ -208,17 +210,26 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           FROM orchestration_v2_projection_runs WHERE thread_id=? AND requested_at<=?
           AND json_extract(payload_json,'$.startedAt') IS NOT NULL ORDER BY requested_at DESC LIMIT 1`).get(lead, utc);
         const writer = launch?.key ?? (author && pool(String(author.driver), String(author.model))) ?? "";
-        const prior = args.slice(2);
-        const unread = prior.filter(key => seats.reviewers.some(r => r.instanceId === key) && !reviewers.some(m => m.key === key));
-        const candidate = reviewPlan(reviewers, rule, writer, { prior, changesPerHour, overPacePlans });
+        const prior: string[] = [];
+        const excluded = new Set<string>();
+        for (let i = 2; i < args.length; i++) {
+          if (args[i] === "--exclude" && i + 1 < args.length) {
+            excluded.add(args[++i]!);
+          } else {
+            prior.push(args[i]!);
+          }
+        }
+        const eligibleReviewers = excluded.size ? reviewers.filter(m => !excluded.has(m.key)) : reviewers;
+        const unread = prior.filter(key => !excluded.has(key) && seats.reviewers.some(r => r.instanceId === key) && !eligibleReviewers.some(m => m.key === key));
+        const candidate = reviewPlan(eligibleReviewers, rule, writer, { prior, changesPerHour, overPacePlans });
         const plan = unread.length && candidate?.accounts.some(key => !prior.includes(key)) ? null : candidate;
         const claude = weekly.find(a => account(a) === "claudeAgent");
-        const detail = { rule, writer, prior,
+        const detail = { rule, writer, prior, ...(excluded.size ? { excluded: [...excluded] } : {}),
           reading: claude?.resetsAt ? { claude_left: claude.left, claude_at: claude.readingAt, claude_reset: claude.resetsAt } : undefined,
           forecast: launch?.reviews, workflow: request.workflow, repo: request.repo, pr: request.pr, reviewRun: args[1],
           ...(plan ?? { reason: unread.length ? "Wait for a fresh allowance reading for " + unread.join(", ") :
             "Wait for " + (rule === "three" ? "three" : "two") + " funded reviewer families",
-            budgets: reviewBudgets(reviewers, writer, { changesPerHour, overPacePlans }) }) };
+            budgets: reviewBudgets(eligibleReviewers, writer, { changesPerHour, overPacePlans }) }) };
         if (plan) {
           panels[args[1]!] = plan.accounts;
           if (launch) delete launch.reviews;
@@ -255,16 +266,15 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const usable = accounts.filter(a => a.usable);
       const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
         ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
-      const ready = available.filter(a => choose([a], kind, plans));
-      // Keep estimate, remaining-balance affordability, and required review-family funding checks;
-      // remove only the start-only over-pace and spacing blocks.
+      const isTopStart = args.includes("--top");
+      const ready = available.filter(a => (isTopStart || !overPacePlans.has(a.key)) && choose([a], kind, plans));
       const launchable = usable.filter(a => {
         const quote = a.estimates[kind];
-        return quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
+        return (isTopStart || !overPacePlans.has(a.key)) && quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
       });
       for (const row of weekly) {
         const a = accounts.find(f => f.key === account(row));
-        Object.assign(row, { jobReady: !!a && launchable.includes(a), overPace: !!a && a.recent > a.rate });
+        Object.assign(row, { jobReady: !!a && launchable.includes(a), overPace: overPacePlans.has(account(row)) || (!!a && a.recent > a.rate) });
       }
       if (args.length) {
         const [, item, path, ...rest] = args;
@@ -295,6 +305,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             if (!a) return name + (weekly.some((w) => account(w) === key) ? "no usage history yet" : "weekly reading failed");
             if (!(a.expires > now)) return name + "waiting for a fresh reset time";
             if (!a.usable) return name + "allowance exhausted";
+            if (!isTopStart && overPacePlans.has(key)) return name + "over pace per pace-check";
             const quote = a.estimates[kind];
             if (!quote) return name + "no comparable jobs yet";
             if (plans.get(a) === null) return name + (rule === "three" ? "three" : "two") + " review families cannot fit this job";

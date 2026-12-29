@@ -15,6 +15,7 @@ setSendMode('ok');
 process.env.STEWARD_HOSTNAME = 'omarchy';
 process.env.STEWARD_CHECKS_DIR = path.join(repoRoot, 'dot_local/share/steward-checks');
 process.env.WATCHDOG_PACE_CHECK_BIN = path.join(tmpRoot, 'missing-pace-check');
+process.env.RESET_BEACON_URL = '';
 // Only the watchdog is approved, so days of made-up time bring no "missed wake" of another schedule.
 const approvals = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
 fs.writeFileSync(approvals, 'version: 1\nschedules:\n' + /^  watchdog-hourly:\n(?:    .*\n)+/m.exec(fs.readFileSync(approvals, 'utf8'))[0]);

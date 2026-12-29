@@ -408,6 +408,10 @@ esac""")
         page_state = json.loads((meters / "dispatch.json").read_text())
         self.assertEqual(page_state["starts"][-1]["reviews"], saved["reviews"])
         self.assertEqual(page_state["panels"]["page"], ["codex","antigravity"])
+        # --exclude drops a failed reviewer family and lets the remaining funded pair step in.
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0], google, competing])))
+        self.assertEqual(sorted(select("page", "--exclude", "antigravity")["accounts"]), ["claudeAgent", "codex"])
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0], google])))
         t3_store.finish_workflow(self.t3_home, "page")
         import threading
         with sqlite3.connect(meters / "dispatch.lock", check_same_thread=False) as lock:
@@ -570,9 +574,28 @@ fi
                                 (self.dir / "received").stat().st_mtime_ns // 1_000_000 / 1000)
         self.assertIn("Do the work",(self.dir/"received").read_text())
         self.assertIn("Already started", start().stdout)
-        # A test player must not start when the item waits for an owner answer (open card or description wait).
         (meters/"dispatch.json").unlink()
         (self.dir/"received").unlink()
+        over_pace_bin = self.dir / "pace-check-over"
+        over_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":false,"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
+        over_pace_bin.chmod(0o755)
+        over_res = self.run_cli("--start", "JOB-1", str(brief), "--rank", "2", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
+        self.assertEqual(over_res.returncode, 0, over_res.stderr)
+        self.assertIn("over pace per pace-check", over_res.stdout)
+        self.assertFalse((self.dir/"received").exists())
+        # --top still starts even while pace-check reports over_pace, and pace-check off also allows normal starts.
+        top_over_res = self.run_cli("--start", "JOB-1", str(brief), "--rank", "1", "--top", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
+        self.assertIn("Started new", top_over_res.stdout, top_over_res.stderr)
+        (meters/"dispatch.json").unlink()
+        (self.dir/"received").unlink()
+        off_pace_bin = self.dir / "pace-check-off"
+        off_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":true,"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
+        off_pace_bin.chmod(0o755)
+        off_res = self.run_cli("--start", "JOB-1", str(brief), "--rank", "2", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(off_pace_bin)})
+        self.assertIn("Started new", off_res.stdout, off_res.stderr)
+        (meters/"dispatch.json").unlink()
+        (self.dir/"received").unlink()
+        # A test player must not start when the item waits for an owner answer (open card or description wait).
         self.open_items_file.write_text(json.dumps([{"kind": "card", "item": "JOB-1", "runId": "card-1"}]))
         waiting_player = start("--player")
         self.assertEqual(waiting_player.returncode, 0, waiting_player.stderr)
@@ -600,7 +623,7 @@ fi
         def scan(minutes=0):
             r=subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
                              input=json.dumps(dict(now=int(now.timestamp()*1000)+minutes*60000,marks={},balance=True)),
-                             env={**os.environ,**env},text=True,capture_output=True,check=True)
+                             env={**os.environ,**env,"RESET_BEACON_URL":"data:application/json,{}"},text=True,capture_output=True,check=True)
             return json.loads(r.stdout)["balance"]
         self.assertEqual(scan(), "Recorded job costs")
         # A settled lead has a paid source turn and a flat destination.
@@ -630,7 +653,7 @@ fi
         costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
         self.assertEqual(costs, {"codex": 2, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
-        self.assertEqual(outcomes.count("started"),9)
+        self.assertEqual(outcomes.count("started"),11)
         self.assertEqual(outcomes.count("refused"),1)
 
     def test_shared_titles_previous_lead_and_utc(self):

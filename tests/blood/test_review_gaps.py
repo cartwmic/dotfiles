@@ -2,15 +2,17 @@
 import json
 import os
 import shutil
-import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PKG = REPO / "blood/review-gaps"
+sys.path.insert(0, str(REPO / "tests/support"))
+import t3_store  # noqa: E402
 
 
 def _find_blood() -> str | None:
@@ -74,53 +76,69 @@ class ReviewGapsTests(unittest.TestCase):
     def tearDownClass(cls):
         cls._tmp.cleanup()
 
-    def _make_wal_db(self, path: Path) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(path))
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA wal_autocheckpoint=0")
-        conn.execute(
-            "CREATE TABLE workflow_runs (run_id TEXT PRIMARY KEY, workflow TEXT, input_json TEXT, result_json TEXT)"
+    def _populate_store(self, t3_home: Path) -> None:
+        t3_store.add(
+            t3_home,
+            "workflow_runs",
+            run_id="r1",
+            workflow="review",
+            input_json=json.dumps({"repo": "cartwmic/dotfiles", "pr": 3003}),
+            result_json=json.dumps({"outcome": "reviewed"}),
         )
-        conn.execute(
-            "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, created_at TEXT)"
+        t3_store.add(
+            t3_home,
+            "workflow_runs",
+            run_id="r2",
+            workflow="review",
+            input_json=json.dumps({"repo": "cartwmic/dotfiles", "pr": 3002}),
+            result_json=json.dumps({"outcome": "incomplete"}),
         )
-        conn.execute(
-            "CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT)"
+        # Workflow child thread of an incomplete review run must NOT mark #3002 reviewed
+        t3_store.add(
+            t3_home,
+            "orchestration_v2_projection_threads",
+            thread_id="workflow:wf-incomplete",
+            title="Review cartwmic/dotfiles#3002 neon",
+            created_at="2026-12-27T10:00:00Z",
         )
-        conn.execute(
-            "INSERT INTO workflow_runs VALUES (?, ?, ?, ?)",
-            ("r1", "review", json.dumps({"repo": "cartwmic/dotfiles", "pr": 3003}), json.dumps({"outcome": "reviewed"})),
+        t3_store.add(
+            t3_home,
+            "orchestration_v2_projection_messages",
+            message_id="m2",
+            thread_id="workflow:wf-incomplete",
+            role="assistant",
         )
-        conn.execute(
-            "INSERT INTO workflow_runs VALUES (?, ?, ?, ?)",
-            ("r2", "review", json.dumps({"repo": "cartwmic/dotfiles", "pr": 3002}), json.dumps({"outcome": "incomplete"})),
+        # Unfinished non-workflow chat (no assistant reply) must NOT mark #3002 reviewed
+        t3_store.add(
+            t3_home,
+            "orchestration_v2_projection_threads",
+            thread_id="mcp:empty-review",
+            title="Review dotfiles #3002",
+            created_at="2026-12-27T11:00:00Z",
         )
         # Completed non-workflow chat review from BEFORE Dec 22 (still counts for a PR merged after Dec 22)
-        conn.execute(
-            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
-            ("mcp:chat-1", "Review dotfiles #3004", "2026-12-20T10:00:00Z"),
+        t3_store.add(
+            t3_home,
+            "orchestration_v2_projection_threads",
+            thread_id="mcp:chat-1",
+            title="Review dotfiles #3004",
+            created_at="2026-12-20T10:00:00Z",
         )
-        conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?)", ("m1", "mcp:chat-1", "assistant"))
-        # Workflow child thread of an incomplete review run must NOT mark #3002 reviewed
-        conn.execute(
-            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
-            ("workflow:wf-incomplete", "Review cartwmic/dotfiles#3002 neon", "2026-12-27T10:00:00Z"),
-        )
-        conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?)", ("m2", "workflow:wf-incomplete", "assistant"))
-        # Unfinished non-workflow chat (no assistant reply) must NOT mark #3002 reviewed
-        conn.execute(
-            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
-            ("mcp:empty-review", "Review dotfiles #3002", "2026-12-27T11:00:00Z"),
-        )
-        conn.commit()
-        return conn
 
     def test_end_to_end_wal_scripted_gh_bundles_traces_chats_and_floor(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            db = root / "statev2.sqlite"
-            conn = self._make_wal_db(db)
-            try:
+            t3_home = root / "t3"
+            self._populate_store(t3_home)
+            db = t3_home / "userdata" / "statev2.sqlite"
+            # Hold an open WAL writer with an uncheckpointed assistant reply for mcp:chat-1
+            with t3_store.wal_writer(
+                t3_home,
+                "orchestration_v2_projection_messages",
+                message_id="m1",
+                thread_id="mcp:chat-1",
+                role="assistant",
+            ):
                 traces = root / "traces"
                 (traces / "dotfiles#3001").mkdir(parents=True)
                 (traces / "dotfiles#3001" / "findings.jsonl").write_text("{}\n")
@@ -197,8 +215,6 @@ class ReviewGapsTests(unittest.TestCase):
                 self.assertEqual(row["outcome"], "ok")
                 self.assertEqual(row["repos"], ["cartwmic/dotfiles"])
                 self.assertEqual(row["gap_prs"], ["cartwmic/dotfiles#3006", "cartwmic/dotfiles#3002"])
-            finally:
-                conn.close()
 
     def test_fails_closed_when_db_or_traces_dir_is_missing(self):
         with tempfile.TemporaryDirectory() as td:
@@ -214,28 +230,26 @@ class ReviewGapsTests(unittest.TestCase):
             self.assertEqual(res_db.returncode, 1)
             self.assertIn("cannot open", res_db.stderr)
 
-            db = root / "statev2.sqlite"
-            conn = self._make_wal_db(db)
-            try:
-                res_tr = subprocess.run(
-                    [
-                        str(self.binary),
-                        "--repo",
-                        "cartwmic/dotfiles",
-                        "--db",
-                        str(db),
-                        "--traces-dir",
-                        str(root / "missing-traces"),
-                    ],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                self.assertEqual(res_tr.returncode, 1)
-                self.assertIn("cannot read review traces dir", res_tr.stderr)
-            finally:
-                conn.close()
+            t3_home = root / "t3"
+            self._populate_store(t3_home)
+            db = t3_home / "userdata" / "statev2.sqlite"
+            res_tr = subprocess.run(
+                [
+                    str(self.binary),
+                    "--repo",
+                    "cartwmic/dotfiles",
+                    "--db",
+                    str(db),
+                    "--traces-dir",
+                    str(root / "missing-traces"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res_tr.returncode, 1)
+            self.assertIn("cannot read review traces dir", res_tr.stderr)
 
 
 if __name__ == "__main__":

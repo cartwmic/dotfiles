@@ -22,9 +22,9 @@ design-matrix blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles design-matri
 lead-next blood-bins-7b748d763247 darwin-arm64 cartwmic/dotfiles lead-next-05a8effe2def-darwin-arm64.tar.gz 0e6f2321a55325c12ca86577a33cf69bc62abc9913312ea3e14a4dca16f66830 lead-next
 lead-next blood-bins-7b748d763247 linux-amd64 cartwmic/dotfiles lead-next-05a8effe2def-linux-amd64.tar.gz ad807e5c4832660c996be4f497f1d27f04e4a3752702cb2b726edbb6d16c1cd0 lead-next
 lead-next blood-bins-7b748d763247 linux-arm64 cartwmic/dotfiles lead-next-05a8effe2def-linux-arm64.tar.gz 1241df9ce69bfd6a4b303618c5c3004b204bcbbdadf682008d4f124eb6a66dd3 lead-next
-pace-check blood-bins-c5a21846ef40 darwin-arm64 cartwmic/dotfiles pace-check-72824ffe20a3-darwin-arm64.tar.gz f1131822ec76c990337b36935fdd2631c995d8728f741f528e8147fadc06d433 pace-check
-pace-check blood-bins-c5a21846ef40 linux-amd64 cartwmic/dotfiles pace-check-72824ffe20a3-linux-amd64.tar.gz bcee932115f9ca40c0c0937e94eec7b483dad9a7c34a1f40f4e738ddb3249818 pace-check
-pace-check blood-bins-c5a21846ef40 linux-arm64 cartwmic/dotfiles pace-check-72824ffe20a3-linux-arm64.tar.gz 44952af0a002a1aa1a13e9f1028a2e4e9ed5020427f9dd9118fe09e5f4ea734a pace-check
+pace-check blood-bins-a5be15543fb9 darwin-arm64 cartwmic/dotfiles pace-check-7ece0c8b437f-darwin-arm64.tar.gz 411f8a46951376c04a48605f7b22487f401dbae4293ab3b875850c9fc9db12f4 pace-check
+pace-check blood-bins-a5be15543fb9 linux-amd64 cartwmic/dotfiles pace-check-7ece0c8b437f-linux-amd64.tar.gz 57e9f895b4583a6fd088a167b0c758c53550fc98739b0d1234d7891cac942536 pace-check
+pace-check blood-bins-a5be15543fb9 linux-arm64 cartwmic/dotfiles pace-check-7ece0c8b437f-linux-arm64.tar.gz 5ed4051b1885057d1e477884f84ce6a925bb2e394559e0a7eb8b8780462d7878 pace-check
 repo-facts blood-bins-ea06f3d30137 darwin-arm64 cartwmic/dotfiles repo-facts-a5f5d4f7d1ad-darwin-arm64.tar.gz 2a1b01b90f2eb3232e727920bba06fbdcb02228e6df2d11aee59c3972f6f2c3a libexec/repo-facts
 repo-facts blood-bins-ea06f3d30137 linux-amd64 cartwmic/dotfiles repo-facts-a5f5d4f7d1ad-linux-amd64.tar.gz f871be1bbfc4a7cf7c3ae52bba8aadbfc78251eaf0d8a3dccbe15708b7edf285 libexec/repo-facts
 repo-facts blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles repo-facts-a5f5d4f7d1ad-linux-arm64.tar.gz 0cdf7470e60ed16852204340cdf71c1e1f13d95fb6671366f686cee45f3f161c libexec/repo-facts
@@ -34,6 +34,9 @@ shx-share blood-bins-ca442b8f0398 linux-arm64 cartwmic/dotfiles shx-share-9f601d
 shx-waiting blood-bins-ea06f3d30137 darwin-arm64 cartwmic/dotfiles shx-waiting-8dc343785f30-darwin-arm64.tar.gz ee3ab4b7657216adfa4f9f34eba71d13ffccd056d73bf62dc66243a282740c89 shx-waiting
 shx-waiting blood-bins-ea06f3d30137 linux-amd64 cartwmic/dotfiles shx-waiting-8dc343785f30-linux-amd64.tar.gz ecb41226ddf7abed4d1e90c290f92b214b2f73d0868e536ba27c80c073a2bec7 shx-waiting
 shx-waiting blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles shx-waiting-8dc343785f30-linux-arm64.tar.gz a1bf8637453874dc10fe482d713c670cea00230869e00d6c43a02fa3bd911043 shx-waiting
+task-cost blood-bins-930704bbc414 darwin-arm64 cartwmic/dotfiles task-cost-b33a095c5ae6-darwin-arm64.tar.gz 5fc08a0fcd3b8a1edeb99452d7eb15fba534721a9962fe9970eec705b4f74057 task-cost
+task-cost blood-bins-930704bbc414 linux-amd64 cartwmic/dotfiles task-cost-b33a095c5ae6-linux-amd64.tar.gz 73859705fa77e9563c560eb707f321b32a7fa33b9737a64a07d3d16b525b75ae task-cost
+task-cost blood-bins-930704bbc414 linux-arm64 cartwmic/dotfiles task-cost-b33a095c5ae6-linux-arm64.tar.gz 8cdb9f7ffaab168aacd26ea79a531fb3afc034c76ce85a5045bcb4e06813ee20 task-cost
 test-changed blood-bins-ea06f3d30137 darwin-arm64 cartwmic/dotfiles test-changed-08ba9157ea99-darwin-arm64.tar.gz 66b2835d65e9ea4d850a6b205805cdd406d0679a990ecae47da6a1a346cb64e9 test-changed
 test-changed blood-bins-ea06f3d30137 linux-amd64 cartwmic/dotfiles test-changed-08ba9157ea99-linux-amd64.tar.gz 0ecfb75301b33442a3cf57ec87329f244d184f743ab5da951278f8073e230210 test-changed
 test-changed blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles test-changed-08ba9157ea99-linux-arm64.tar.gz 8825f0f8e7865ea0aa8c4bb52757f2c2edd793efa9da8ba55018eb24e8a25cf0 test-changed
