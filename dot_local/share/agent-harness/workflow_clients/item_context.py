@@ -1336,8 +1336,7 @@ def format_context_block(
         label = f"Owner context ({key}):" if key else "Owner context:"
         if seen_keys is not None and key:
             if key in seen_keys:
-                t_bit = f' ("{clip(ctx.get("title") or "", 80)}")' if ctx.get("title") else ""
-                lines.append(f"{label} same subject as above{t_bit}.")
+                lines.append(f"{label} same subject as above.")
                 continue
             seen_keys.add(key)
         if ctx.get("missing_plane"):
@@ -1411,8 +1410,7 @@ def format_context_inline(
         tag = f"({key})" if key else ""
         if seen_keys is not None and key:
             if key in seen_keys:
-                t_bit = f' ("{clip(ctx.get("title") or "", 80)}")' if ctx.get("title") else ""
-                parts.append(f"{tag} same subject as above{t_bit}.".strip())
+                parts.append(f"{tag} same subject as above.".strip())
                 continue
             seen_keys.add(key)
         if ctx.get("missing_plane"):
@@ -3685,23 +3683,12 @@ def consolidate_unread_lines(
             memo_stats["hits"] += 1
             memo_stats["hit_ids"].append(memo_id)
             d_s = f"; newest {newest_date}" if newest_date else ""
-            out.append(f"### {grp['title']}{key_label} — [CACHED — unchanged, paste verbatim{d_s}; key={memo_id}@{fp_hash}]")
+            out.append(f"### {grp['title']}{key_label} — [CACHED — check against full item{d_s}; key={memo_id}@{fp_hash}]")
             out.append(str(cached["text"]).strip())
-            if newest_ending_display:
-                out.append(f"Ending: {newest_ending_display}")
-            for old_it in kept_items[1:]:
-                oid = str(old_it.get("id") or "")
-                old_end = item_endings.get(oid, ("", ""))[0]
-                if old_end:
-                    onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
-                    out.append(f"Ending ({onum}[{oid}]): {old_end}")
-            out.append(f"To clear ({len(gitems)} unread): {clear_hint}")
-            out.append("")
-            continue
-
-        memo_stats["misses"] += 1
-        d_s = f", newest {newest_date}" if newest_date else ""
-        out.append(f"### {grp['title']}{key_label} — {len(kept_items)} unread{d_s} [WRITE NEW — save as === {memo_id}@{fp_hash} ===]")
+        else:
+            memo_stats["misses"] += 1
+            d_s = f", newest {newest_date}" if newest_date else ""
+            out.append(f"### {grp['title']}{key_label} — {len(kept_items)} unread{d_s} [WRITE NEW — save as === {memo_id}@{fp_hash} ===]")
         if ctxs:
             out.extend(format_context_block(ctxs, plane_err, seen_keys=seen_keys))
         else:
@@ -3718,7 +3705,9 @@ def consolidate_unread_lines(
             if newest_req and not newest_req.lower().startswith("saved update from ") and newest_req.lower() != newest_title.lower()
             else ""
         )
-        out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {newest_title}{req_bit} — {newest_res}{newest_tag}")
+        # A saved notice often uses the opening words of its own body as the title.
+        prefix = "" if newest_res.startswith(newest_title) and not req_bit else f"{newest_title}{req_bit} — "
+        out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {prefix}{newest_res}{newest_tag}")
         if newest_ending_display:
             out.append(f"Ending: {newest_ending_display}")
         if all_links:
@@ -3742,7 +3731,8 @@ def consolidate_unread_lines(
                     oreq_bit = f' [Asked: "{oreq}"]'
                 old_end_disp = item_endings.get(oid, ("", ""))[0]
                 end_bit = f" — Ending: {old_end_disp}" if old_end_disp else ""
-                out.append(f"- {onum}[{oid}] ({odate}) {otitle}{oreq_bit}: {ores}{olinks}{otag}{end_bit}")
+                prefix = "" if ores.startswith(otitle) and not oreq_bit else f"{otitle}{oreq_bit}: "
+                out.append(f"- {onum}[{oid}] ({odate}) {prefix}{ores}{olinks}{otag}{end_bit}")
                 if not ctxs:
                     old_am = str(old_it.get("asked_message_id") or "")
                     if old_am and old_am != newest_am:

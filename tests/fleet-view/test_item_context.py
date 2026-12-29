@@ -956,6 +956,12 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 for k in tags:
                     self.assertIn(f"Saved finished text for {k}.", out1)
                 self.assertNotIn("[WRITE NEW", out1)
+                # Saved one-liners must never replace the facts needed to answer.
+                for card in (card_a, card_b):
+                    for fact in (card["question"], card["recommendation"], "- approve", "- reject"):
+                        self.assertIn(fact, out1)
+                self.assertIn(unread_x["result"], out1)
+                self.assertIn(unread_x["links"][0], out1)
 
                 # Renumbering cards (swap order / ask time) keeps both cards and unrelated subjects cached,
                 # while refreshing unread:AGENT-801 because its live Ending: cites card #2.
@@ -1029,7 +1035,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 self.assertEqual(len(write_new_keys(out_nomemo)), 4)
 
                 # Fresh relative age ("4 hours old") stays OUTSIDE the stored text on cached cards!
-                self.assertIn("; 4 hours old; key=card:run-alpha-000001@", out1)
+                self.assertRegex(out1, r"4 hours old\*\* *\n\[CACHED — check against full item; key=card:run-alpha-000001@")
 
                 # cache-put MUST refuse relative-time wording ("less than an hour old", "today", "tonight", "running now", "3 hours ago")
                 # with the offending sentence and write NOTHING; exact dates/times & quoted owner words are accepted!
@@ -1246,13 +1252,13 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             cached = json.loads((st_dir / "plane-context-cache.json").read_text(encoding="utf-8"))
             self.assertEqual((cached.get("pr_keys") or {}).get("github.com/cartwmic/budget-steward#48"), [])
 
-    def test_round1_merged_suppression_comma_folded_verbatim_and_seen_keys(self):
+    def test_round1_merged_suppression_comma_folded_verbatim_and_cached_facts(self):
         """Round 1 fixes:
         - 1-neon-1 / 1-astra-1: Merged notice for PR #2 on same board item as open question or PR #1 report is NOT suppressed;
           substantive multi-line 'Merged ...' report (>240 chars) is NOT suppressed; merged_lines skips ONLY exact PR ref.
         - 1-astra-3: Folded subject with comma ('Garden, plumbing') is parsed and NOT dropped; unrecognized lines survive.
         - 1-astra-4: Verbatim Saved news >900 chars is NOT truncated; earlier unlinked items keep requests & owner context.
-        - 1-neon-6: Cached unread/card hit does NOT add board keys to seen_keys.
+        - 1-neon-6: Cached unread items keep the original facts.
         - 1-astra-8: Unrelated plane_error does NOT change hash when item has no missing_plane.
         """
         long_news = "Verbatim alert: " + ("detail sentence about deployment step. " * 30) + "FINAL_TOKEN_END"
@@ -1357,13 +1363,14 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         self.assertNotEqual(h_la, h_lb, "1-astra-6: change past char 1500 in first_ask must invalidate")
         self.assertNotEqual(h_la, h_lc, "1-astra-6: change past char 420 in answer must invalidate")
 
-        # 1-neon-6: memo hit does NOT populate seen_keys!
-        seen_k: set[str] = set()
+        # 1-neon-6: memo hit still prints the original result.
         h_u = re.search(r"=== unread:AGENT-725@([0-9a-f]{16}) ===", joined).group(1)
         memo_s = {"version": 1, "entries": {"unread:AGENT-725": {"hash": h_u, "text": "Cached summary."}}}
+        seen_k = set()
         out_hit, _, _, hit_stats = ic.consolidate_unread_lines(raw_lines, ctx_bundle, seen_keys=seen_k, memo_store=memo_s, use_memo=True)
         self.assertIn("Cached summary.", "\n".join(out_hit))
-        self.assertNotIn("AGENT-725", seen_k)
+        self.assertIn("Does it cover logs?", "\n".join(out_hit))
+        self.assertIn("AGENT-725", seen_k)
         self.assertIn("unread:AGENT-725", hit_stats["hit_ids"])
 
     def test_round1_ttl_retention_backfill_multipart_gitea_legacy_approvals_and_chat_for_cli(self):

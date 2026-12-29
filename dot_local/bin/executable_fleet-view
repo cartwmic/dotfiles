@@ -476,18 +476,15 @@ def gather_view(data, now, compact=False, results_since=None):
 
 
 def need_lines(need, now, *, expand_cached=False):
-    """One numbered item in full (or its memoized text verbatim when unchanged, with fresh age outside)."""
+    """Always include the full question. Saved wording is only a writing aid."""
     asked = fs.parse_time(need["askedAt"])
-    if not expand_cached and need.get("cached_text"):
-        tag = need.get("memo_tag") or ""
-        age_s = ("; %s old" % ago(now - asked)) if asked else ""
-        return [
-            "**%d. [CACHED — unchanged, paste verbatim%s; key=%s]**" % (need["n"], age_s, tag),
-            str(need["cached_text"]).strip(),
-            "(Current card #%d; to answer: fleet-view --item %d)" % (need["n"], need["n"]),
-        ]
-    tag_s = (" [WRITE NEW — save as === %s ===]" % need["memo_tag"]) if (not expand_cached and need.get("memo_tag")) else ""
-    out = ["**%d. %s%s**%s" % (need["n"], need["kind"].capitalize(), ", %s old" % ago(now - asked) if asked else "", tag_s)]
+    age = ", %s old" % ago(now - asked) if asked else ""
+    tag = need.get("memo_tag") if not expand_cached else None
+    saved = need.get("cached_text") if not expand_cached else None
+    suffix = " [WRITE NEW — save as === %s ===]" % tag if tag and not saved else ""
+    out = ["**%d. %s%s**%s" % (need["n"], need["kind"].capitalize(), age, suffix)]
+    if saved:
+        out.append("[CACHED — check against full item; key=%s] %s" % (tag, saved))
     if need["request"]:
         out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
         for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
@@ -1364,12 +1361,11 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             cached = memo_entries.get(memo_id) if (use_memo and isinstance(memo_entries, dict)) else None
             if isinstance(cached, dict) and str(cached.get("hash") or "") == fp_hash and str(cached.get("text") or "").strip():
                 need["cached_text"] = str(cached["text"]).strip()
-                need["context_lines"] = []
                 memo_stats["hits"] += 1
                 memo_hit_ids.append(memo_id)
             else:
-                need["context_lines"] = ic.format_context_block(n_ctxs, plane_err, seen_keys=seen_keys)
                 memo_stats["misses"] += 1
+            need["context_lines"] = ic.format_context_block(n_ctxs, plane_err, seen_keys=seen_keys)
     elif pre_context_error:
         errors["owner_context"] = pre_context_error
     coordinator_id, _ = fs.coordinator_thread_id(state_dir())
@@ -1429,9 +1425,10 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         if isinstance(cached, dict) and str(cached.get("hash") or "") == fp_h and str(cached.get("text") or "").strip():
             memo_stats["hits"] += 1
             memo_hit_ids.append(m_id)
-            return ["- [CACHED — unchanged, paste verbatim; key=%s@%s] %s" % (m_id, fp_h, str(cached["text"]).strip())]
-        memo_stats["misses"] += 1
-        out_b = ["- %s [WRITE NEW — save as === %s@%s ===]" % (bullet_text, m_id, fp_h)]
+            out_b = ["- %s [CACHED — check against full item; key=%s@%s] %s" % (bullet_text, m_id, fp_h, str(cached["text"]).strip())]
+        else:
+            memo_stats["misses"] += 1
+            out_b = ["- %s [WRITE NEW — save as === %s@%s ===]" % (bullet_text, m_id, fp_h)]
         if ctxs or require_context_line:
             out_b.append(ic.format_context_inline(ctxs, p_err, seen_keys=seen_keys))
         return out_b
@@ -1491,11 +1488,11 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                 if isinstance(n_cached, dict) and str(n_cached.get("hash") or "") == n_fp_hash and str(n_cached.get("text") or "").strip():
                     memo_stats["hits"] += 1
                     memo_hit_ids.append(n_memo_id)
-                    sec_lines.append("- [CACHED — unchanged, paste verbatim; key=%s@%s] %s" % (n_memo_id, n_fp_hash, str(n_cached["text"]).strip()))
+                    sec_lines.append("- %s [CACHED — check against full item; key=%s@%s] %s" % (note_txt, n_memo_id, n_fp_hash, str(n_cached["text"]).strip()))
                 else:
                     memo_stats["misses"] += 1
                     sec_lines.append("- %s [WRITE NEW — save as === %s@%s ===]" % (note_txt, n_memo_id, n_fp_hash))
-                    sec_lines.append(ic.format_context_inline(n_ctxs, p_err, seen_keys=seen_keys))
+                sec_lines.append(ic.format_context_inline(n_ctxs, p_err, seen_keys=seen_keys))
         else:
             for value in items:
                 if ctx_bundle is not None and ic is not None:
@@ -1524,16 +1521,15 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                 memo_stats["hits"] += 1
                 memo_hit_ids.append(h_id)
                 held_section_lines = [
-                    "", "# Held threads [CACHED — unchanged, paste verbatim; key=%s@%s]" % (h_id, h_fp),
+                    "", "# Held threads [CACHED — check against full item; key=%s@%s]" % (h_id, h_fp),
                     str(h_cached["text"]).strip(),
                 ]
             else:
                 memo_stats["misses"] += 1
                 held_section_lines = [
                     "", "# Held threads [WRITE NEW — save as === %s@%s ===]" % (h_id, h_fp),
-                    data["held"],
-                    ic.format_context_inline(h_ctxs, ctx_bundle.get("plane_error"), seen_keys=seen_keys),
                 ]
+            held_section_lines.extend([data["held"], ic.format_context_inline(h_ctxs, ctx_bundle.get("plane_error"), seen_keys=seen_keys)])
         else:
             held_section_lines = ["", "# Held threads", data["held"]]
 
@@ -1562,8 +1558,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
 
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
     merged = merged_lines(
-        data["merged"], since, now, compact, ctx_bundle=ctx_bundle,
-        seen_keys=seen_keys,
+        data["merged"], since, now, compact, ctx_bundle=ctx_bundle, seen_keys=seen_keys,
     ) if effective_all else []
     lines = check_in_lines(
         needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now,
