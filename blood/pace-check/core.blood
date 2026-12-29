@@ -44,9 +44,17 @@ pub struct HeldChat {
 }
 
 @derive(std.Json)
+pub struct StoppedPlan {
+    pub plan: str
+    pub stopped_at: str
+    pub reason: str = ""
+}
+
+@derive(std.Json)
 pub struct HoldQueue {
     pub next_seq: u64 = 1
     pub held: Vec<HeldChat> = []
+    pub stopped_plans: Vec<StoppedPlan> = []
     pub alerted_top_plans: Vec<str> = []
     pub notified_top_plans: Vec<str> = []
     pub reported_unranked: Vec<str> = []
@@ -116,6 +124,30 @@ pub fn harness_to_default_plan(harness: str) -> str {
     if harness == "antigravity" { return "antigravity" }
     if harness == "codex" { return "codex" }
     harness.clone()
+}
+
+pub fn canonical_plan_arg(raw: str) -> str {
+    let s = raw.trim()
+    if s == "claude" || s == "claudeAgent" || s == "claude-code" { return "claudeAgent" }
+    if s == "gemini" || s == "antigravity" { return "antigravity" }
+    if s == "codex" { return "codex" }
+    if s == "antigravity/Claude and GPT" { return "antigravity/Claude and GPT" }
+    s.clone()
+}
+
+pub fn is_plan_stopped(queue: HoldQueue, plan: str) -> Option<StoppedPlan> {
+    for sp in queue.stopped_plans {
+        if sp.plan == plan { return .Some(sp.clone()) }
+    }
+    .None
+}
+
+pub fn is_coordinator_or_stop_order(sender_thread: str, coord_id: str, prompt: str) -> bool {
+    if is_owner_card_answer(prompt) { return true }
+    if !coord_id.is_empty() && sender_thread == coord_id { return true }
+    let stripped = strip_t3_wrapper(prompt)
+    if stripped.starts_with("URGENT:") || stripped.starts_with("Stop ") { return true }
+    false
 }
 
 pub fn is_owner_card_answer(prompt: str) -> bool {
@@ -235,19 +267,7 @@ pub fn compute_plan_pace(
     let hours_to_reset = std.num.max(1.0 / 60.0, (resets_at_ms - now_ms).to_f64() / 3_600_000.0)
     let allowed_pts_per_h = (effective_left * REVIEW_RESERVE_FACTOR) / hours_to_reset
 
-    let short_start = now_ms - SHORT_WINDOW_MS
-    let short_ms: i64 = 0
-    let day_start = now_ms - DAY_MS
-    let day_ms: i64 = 0
-    for t in turns {
-        if t.plan == plan {
-            short_ms += overlap_ms(t.start_ms, t.end_ms, short_start, now_ms)
-            day_ms += overlap_ms(t.start_ms, t.end_ms, day_start, now_ms)
-        }
-    }
-    let short_agent_h_per_h = (short_ms.to_f64() / 3_600_000.0) / SHORT_WINDOW_HOURS
-    let rolling_24h_hours = day_ms.to_f64() / 3_600_000.0
-
+    let latest_reset_ms: i64 = 0
     let points: f64 = 0.0
     let runtime_ms: f64 = 0.0
     let reflected_at = sorted[0].at_ms
@@ -259,6 +279,7 @@ pub fn compute_plan_pace(
         let reset_changed = !same_reset(prev.resets_at_ms, next.resets_at_ms) || delta < -1.0
         if reset_changed {
             reflected_at = next.at_ms
+            if next.at_ms > latest_reset_ms { latest_reset_ms = next.at_ms }
             if next.used_pct > 0.0 {
                 let win_start = prev.at_ms
                 let win_end = next.at_ms
@@ -280,6 +301,19 @@ pub fn compute_plan_pace(
         }
         i += 1
     }
+    let short_start = std.num.max(now_ms - SHORT_WINDOW_MS, latest_reset_ms)
+    let short_span_hours = std.num.max(1.0 / 60.0, (now_ms - short_start).to_f64() / 3_600_000.0)
+    let short_ms: i64 = 0
+    let day_start = now_ms - DAY_MS
+    let day_ms: i64 = 0
+    for t in turns {
+        if t.plan == plan {
+            short_ms += overlap_ms(t.start_ms, t.end_ms, short_start, now_ms)
+            day_ms += overlap_ms(t.start_ms, t.end_ms, day_start, now_ms)
+        }
+    }
+    let short_agent_h_per_h = (short_ms.to_f64() / 3_600_000.0) / short_span_hours
+    let rolling_24h_hours = day_ms.to_f64() / 3_600_000.0
     // After a long quiet stretch or refill to 0%, no positive delta exists in the 3-day window;
     // keep the plan visible with 0 burn so held chats can release once allowance returns.
     if runtime_ms <= 0.0 || points <= 0.0 {
@@ -462,6 +496,44 @@ pub fn extract_board_item(prompt: str) -> str {
     ""
 }
 
+pub fn pick_highest_ranked_held(
+    queue: HoldQueue,
+    ranks: [RankEntry],
+    plan: str,
+) -> Option<str> {
+    let best_thread = ""
+    let best_rank: u64 = 18_446_744_073_709_551_615
+    for h in queue.held {
+        if h.plan != plan || !h.pending_nonce.is_empty() { continue }
+        let rk: u64 = match find_rank(ranks, h.thread) {
+            .Some(e) => e.rank
+            .None => 999_999
+        }
+        if rk < best_rank {
+            best_rank = rk
+            best_thread = h.thread.clone()
+        }
+    }
+    if best_thread.is_empty() { .None } else { .Some(best_thread) }
+}
+
+pub fn pick_one_per_plan_release(
+    queue: HoldQueue,
+    ranks: [RankEntry],
+) -> Vec<str> {
+    let seen_plans: Vec<str> = []
+    let out: Vec<str> = []
+    for h in queue.held {
+        if seen_plans.contains(h.plan) { continue }
+        seen_plans.push(h.plan.clone())
+        if is_plan_stopped(queue, h.plan).is_some() { continue }
+        if pick_highest_ranked_held(queue, ranks, h.plan) is .Some(tid) {
+            out.push(tid)
+        }
+    }
+    out
+}
+
 pub fn pick_next_release(
     queue: HoldQueue,
     ranks: [RankEntry],
@@ -471,6 +543,7 @@ pub fn pick_next_release(
     let to_release: Vec<str> = []
     for p in paces {
         if p.over_pace { continue }
+        if is_plan_stopped(queue, p.plan).is_some() { continue }
         // Do not release a lower-ranked chat while an earlier release on this plan has not started yet.
         let plan_has_pending_release = for h in queue.held {
             if h.plan == p.plan && !h.pending_nonce.is_empty() { break true }
@@ -498,9 +571,10 @@ pub fn pick_next_release(
         }
     }
     // Any held chat whose plan is empty/unknown, or that is now top or unranked,
-    // is never held and goes out on the next tick.
+    // is never held and goes out on the next tick (unless its plan is explicitly stopped).
     for h in queue.held {
         if !h.pending_nonce.is_empty() { continue }
+        if is_plan_stopped(queue, h.plan).is_some() { continue }
         let known = for p in paces {
             if p.plan == h.plan { break true }
         } else { false }
