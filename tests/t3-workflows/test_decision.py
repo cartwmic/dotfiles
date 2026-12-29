@@ -677,6 +677,10 @@ same(JSON.stringify(sim.questions("decision")).includes("nightly"),false,"metada
 const answer = '{"choice":"current"}';
 await sim.signal(run.runId, "decision", "one", answer);
 const first = JSON.parse(fs.readFileSync(process.env.PLANE_ITEM_LOG, 'utf8').trim().split('\n').at(-1));
+const queue = JSON.parse(require("node:child_process").execFileSync(process.env.DECISION_PLANE_ITEM_BIN,
+  ["list", "AGENT", "--state", "Todo", "--json"], {encoding:"utf8"}));
+same(queue.slice(5).map(j=>[j.title,j.start_date,j.waits_for_owner]),
+  [["Run Mac tests","2026-12-28",false],["Run nightly checks","2027-01-02",false]], "picker input before any replay");
 same(first.parts, {"1":"AGENT-6","2":"AGENT-7"}, "both entries on the first answer despite a temporary failure");
 same(toThread(REPLY).map(r=>r.stdin),['Decision k1: current.\n(answered by Main)'],'normal reply');
 same((await sim.signal(run.runId, "decision", "one", answer)).stdout,"Already delivered.","duplicate signal");
@@ -686,7 +690,7 @@ for (const choice of ['no','merge','dismissed']) await answerWith(JSON.stringify
 await answerWith(answer, card, 'Another lead');
 await answerPast(answer, {choices:[{value:"current",jobs,requireReason:true}]}, 'Main');
 process.env.DECISION_PLANE_ITEM_BIN = "false";
-const failed = await answerWith(answer, card, "Main");
+const failed = await answerWith(JSON.stringify({choice:"current",answeredBySession:"app-session"}), card, "T3 Code client");
 same(failed.lines.length, 1, "no extra reminder");
 same(failed.lines[0].includes("Board entries unconfirmed"), true, "report a failed write");
 """)
