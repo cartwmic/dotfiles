@@ -1,0 +1,45 @@
+name: Measure a shared test claim
+description: Read back the first saved worker number before running extra tests
+inputs:
+  worker:
+    description: Linux job number
+    required: true
+  group:
+    description: Extra test class
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      id: start
+      env:
+        WORKER: ${{ inputs.worker }}
+      run: |
+        echo "ns=$(date +%s%N)" >> "$GITHUB_OUTPUT"
+        echo "$WORKER" > "$RUNNER_TEMP/claim-worker"
+    - uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.temp }}/claim-worker
+        key: claim-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.group }}
+    - shell: bash
+      run: rm "$RUNNER_TEMP/claim-worker"
+    - uses: actions/cache/restore@v6
+      id: owner
+      with:
+        path: ${{ runner.temp }}/claim-worker
+        key: claim-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.group }}
+        fail-on-cache-miss: true
+    - shell: bash
+      env:
+        HIT: ${{ steps.owner.outputs.cache-hit }}
+        START: ${{ steps.start.outputs.ns }}
+        GROUP: ${{ inputs.group }}
+        WORKER: ${{ inputs.worker }}
+      run: |
+        test "$HIT" = true
+        owner=$(cat "$RUNNER_TEMP/claim-worker")
+        [[ $owner =~ ^([1-9]|10|11)$ ]]
+        echo "claim $GROUP owner=$owner worker=$WORKER $(( $(date +%s%N) - START )) ns"
+        if [ "$owner" = "$WORKER" ]; then
+          python3 -B tests/suite-receipt/test_suite_receipt.py "$GROUP" -v
+        fi
