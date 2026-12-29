@@ -82,11 +82,10 @@ export interface Judged {
   state: "ok" | "low" | "used up" | "not known";
   why?: string;
   left?: number;
-  /** Points used per day at the recent pace; null while there are too few readings. */
+  /** Points used per day at the job picker’s pace; null while there are too few readings. */
   perDay?: number | null;
-  /** Points used per hour at the recent pace; null while there are too few readings. */
+  /** Points used per hour at the job picker’s pace; null while there are too few readings. */
   perHour?: number | null;
-  /** Meter change and elapsed time for display only. Never substitute the picker rate. */
   recentPace?: string | null;
   /** Allowed points per hour to reach the reset (`left / hoursToReset`); null when no reset is known. */
   mayUsePerHour?: number | null;
@@ -254,8 +253,9 @@ export function needsHub(t3: T3Reading, now: number): boolean {
   return t3 === undefined || t3.unread.some(onHub) || t3.allowances.some((a) => onHub(a) && staleForHub(a, now));
 }
 
-const day = (iso: string | number): string => {
+const day = (iso: string | number, compact = false): string => {
   const at = new Date(iso);
+  if (compact) return at.toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }).replace(",", "");
   const date = at.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" }).replace(",", "");
   return `${date} at ${at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`;
 };
@@ -264,7 +264,7 @@ function meterChange(driver: string, basis: { points: number; hours: number } | 
   if (!basis) return null;
   const points = Number(basis.points.toFixed(2));
   const whole = driver === "claudeAgent" || driver === "codex";
-  return `${points} point${points === 1 ? "" : "s"} in ${Math.round(basis.hours * 60)} min${whole ? " (whole points)" : ""}`;
+  return `${points} point${points === 1 ? "" : "s"} in ${Math.round(basis.hours * 60)} minutes${whole ? " (whole points)" : ""}`;
 }
 
 /** The provider, with the plan when two accounts of it have the same kind of allowance. */
@@ -469,8 +469,11 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
     const name = `${owner}'s ${thing}`.replace(/^one /, "One ");
     const amount = `${name} has ${left}% left${a.resetsAt === null ? "" : ` and resets on ${day(a.resetsAt)}`}.`;
     const text = rest === 0 ? `${name} is used up. It comes back on ${day(a.resetsAt ?? now)}.`
-      : recent.shortByHours !== null ? `${amount} ${recentPace}, budget ${mayUse!.toFixed(2)}/h. At this pace it runs out on ${day(recent.runOutAt!)}.`
-      : `${amount} ${recentPace === null ? "How long it will last is not known yet." : `${recentPace}: would last.`}`;
+      : !recentPace || !a.resetsAt ? `${amount} Too few readings in the last hour.`
+      : `${[owner, a.kind, a.scope].filter(Boolean).join(" ")}: ${left}% left. ${recentPace}. ` +
+        (recent.shortByHours !== null
+          ? `Aim ${mayUse!.toFixed(2)}/h. Out ${day(recent.runOutAt!, true)}, reset ${day(a.resetsAt, true)}.`
+          : `At this pace it lasts to reset ${day(a.resetsAt, true)}.`);
     return { a, log, stage, text, amount, name, range, told, over, paceKey, end, early, left };
   });
 

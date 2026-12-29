@@ -31,7 +31,7 @@ describe("when a message is due", () => {
     const r = run(reading, { history: earlier(reading, 24, 36, 1) }); // 1 point an hour, 40 left, 72 hours to go
     assert.deepEqual(r.allowances, [{
       name: "Claude weekly allowance", key: reading!.allowances[0]!.key, driver: "claudeAgent", kind: "weekly", scope: "",
-      state: "low", left: 40, perDay: 24, perHour: 1, mayUsePerHour: 0.56, headroomPerHour: -0.44, basisHours: 2, recentPace: "1 point in 60 min (whole points)",
+      state: "low", left: 40, perDay: 24, perHour: 1, mayUsePerHour: 0.56, headroomPerHour: -0.44, basisHours: 2, recentPace: "1 point in 60 minutes (whole points)",
       sessionLeft: 78, sessionResetsAt: at(3), range: { side: "too fast", perHour: 1, hours: 8, mayUsePerHour: 0.56 }, runsOutAt: at(40), resetsAt: RESET, readingAt: at(0), ageMinutes: 0, source: "t3",
     }]);
   });
@@ -42,12 +42,12 @@ describe("when a message is due", () => {
       ({ at: at(-minutes / 60), account: reading!.allowances[0]!.key, usedPercent, resetsAt });
     const view = (...history: HistoryLine[]) => run(reading, { history }).allowances[0]!;
     const row = view(sample(96, 56), sample(54, 59), sample(30, 60));
-    assert.equal(row.recentPace, "1 point in 54 min (whole points)");
+    assert.equal(row.recentPace, "1 point in 54 minutes (whole points)");
     assert.deepEqual([row.basisHours, row.perHour, row.headroomPerHour], [1.6, 2.5, -1.94]);
-    assert.equal(view(sample(60, 60)).recentPace, "0 points in 60 min (whole points)");
+    assert.equal(view(sample(60, 60)).recentPace, "0 points in 60 minutes (whole points)");
     const google = t3(account("antigravity", [{ used: 60 }]));
-    assert.equal(run(google, { history: earlier(google, 1, 59.86, 0) }).allowances[0]!.recentPace, "0.14 points in 60 min");
-    assert.equal(view(sample(30, 59)).recentPace, "1 point in 30 min (whole points)");
+    assert.equal(run(google, { history: earlier(google, 1, 59.86, 0) }).allowances[0]!.recentPace, "0.14 points in 60 minutes");
+    assert.equal(view(sample(30, 59)).recentPace, "1 point in 30 minutes (whole points)");
     for (const h of [sample(29, 59), sample(61, 59), sample(54, 59, at(48)), sample(50, 90)])
       assert.equal(view(h).recentPace, null);
   });
@@ -61,14 +61,32 @@ describe("when a message is due", () => {
 
   it("below 10% with more than a day to go, and not with less", () => {
     const below = (resetsAt: string, used = 92) => texts(run(t3(account("codex", [{ used, resetsAt }]))));
-    assert.deepEqual(below(at(48)), ["Codex's weekly allowance has 8% left and resets on Friday 25 December at 12:00. How long it will last is not known yet."]);
+    assert.deepEqual(below(at(48)), ["Codex's weekly allowance has 8% left and resets on Friday 25 December at 12:00. Too few readings in the last hour."]);
     assert.deepEqual(below(at(23)), []);
     assert.deepEqual(below(at(48), 90), []);
   });
 
+  it("keeps the low warning short after a gap, including on retry", () => {
+    const reading = t3(account("codex", [{ used: 92, resetsAt: at(40) }]));
+    const key = reading!.allowances[0]!.key;
+    const history = [{ at: at(-50 / 60), account: key, usedPercent: 90, resetsAt: at(40) }];
+    const old = "Codex's weekly allowance has 8% left and resets on Friday 25 December at 04:00. How long it will last is not known yet.";
+    const first = run(reading, { history }).notices[0]!;
+    assert.ok(first.text.length <= old.length, first.text);
+    assert.match(first.text, /2 points in 50 minutes .*15:20/);
+    const slow = run(reading, { history: [-6, -50 / 60].map(h => ({ at: at(h), account: key, usedPercent: 91, resetsAt: at(40) })) });
+    assert.equal(slow.allowances[0]!.runsOutAt, at(48), "the job picker expects the balance to last");
+    assert.match(slow.notices[0]!.text, /1 point in 50 minutes .*18:40/);
+    assert.ok(slow.notices[0]!.text.length <= old.length);
+    const retry = run(reading, { history, marks: { [key]: { ...first.mark, pending: ["main"] } } });
+    assert.deepEqual(retry.notices.filter(n => n.key === key).map(n => [n.text, n.targets]), [[first.text, ["main"]]]);
+  });
+
   it("below 10% but slow enough: the message says that it lasts", () => {
+    const google = t3(account("antigravity", [{ used: 92 }]));
+    assert.match(texts(run(google, { history: earlier(google, 24, 91.9, 0) }))[0]!, /0\.1 points in 60 minutes\. At this pace it lasts to reset/);
     const reading = t3(account("codex", [{ used: 92 }]));
-    assert.deepEqual(texts(run(reading, { history: earlier(reading, 24, 92, 0) })), ["Codex's weekly allowance has 8% left and resets on Saturday 26 December at 12:00. 0 points in 60 min (whole points): would last."]);
+    assert.deepEqual(texts(run(reading, { history: earlier(reading, 24, 92, 0) })), ["Codex weekly: 8% left. 0 points in 60 minutes (whole points). At this pace it lasts to reset 26 Dec 12:00."]);
   });
 
   it("is used up", () => {
@@ -275,6 +293,9 @@ describe("the pace against its good range", () => {
         if (!deliver(h)) continue;
         const { pending: _, ...told } = n.mark;
         marks[n.key] = told;
+        const change = r.paceChanges.find(c => c.name === n.name && !c.retry && !c.reset);
+        if ("side" in n.mark && n.mark.side !== "in" && change)
+          assert.ok(n.text.includes(` ${change.minutes} min trend:`), n.text);
         heard.push({ h: Number(h.toFixed(1)), to: n.targets?.join("+") ?? "both", text: n.text });
       }
       used += rate(h) / 6;
@@ -287,7 +308,7 @@ describe("the pace against its good range", () => {
     const { heard } = live("codex", { hours: 7, start: 10, resetHour: 165, expected: CODEX, rate: (h) => (h >= 2 && h < 3.5 ? 8 : 3) });
     assert.deepEqual(heard.map((m) => m.to), ["coordinator", "coordinator"], JSON.stringify(heard));
     assert.ok(heard[0]!.h > 2 && heard[0]!.h <= 3, `heard at ${heard[0]!.h}`);
-    assert.match(heard[0]!.text, /^Codex's weekly allowance is used too fast: \d+ points? in 60 min \(whole points\), budget 3\.\d\d\/h\. \d+ min trend: shift \d\.\d\/h away\. \d\d% left, empty on .*; the reset expected on Thursday 24 December at 12:00 \(keeping 10%\)\.$/);
+    assert.match(heard[0]!.text, /^Codex's weekly allowance is used too fast: \d+ points? in 60 minutes \(whole points\), budget 3\.\d\d\/h\. \d+ min trend: shift \d\.\d\/h away\. \d\d% left, empty on .*; the reset expected on Thursday 24 December at 12:00 \(keeping 10%\)\.$/);
     assert.match(heard[1]!.text, /^Codex's weekly allowance is back in its range: /);
   });
 
@@ -372,7 +393,7 @@ describe("the pace against its good range", () => {
   it("below 10% and running out: recent meter change and hourly budget", () => {
     const reading = t3(account("codex", [{ used: 92, resetsAt: at(40) }]));
     const both = run(reading, { history: earlier(reading, 6, 86, 1, at(40)) }).notices.filter((n) => !n.targets);
-    assert.deepEqual(both.map((n) => n.text), ["Codex's weekly allowance has 8% left and resets on Friday 25 December at 04:00. 1 point in 60 min (whole points), budget 0.20/h. At this pace it runs out on Wednesday 23 December at 20:00."]);
+    assert.deepEqual(both.map((n) => n.text), ["Codex weekly: 8% left. 1 point in 60 minutes (whole points). Aim 0.20/h. Out 23 Dec 20:00, reset 25 Dec 04:00."]);
   });
 
   it("a jump counts at once: Claude's first hour of the week of 26 December, 4% at 02:39 and 10% at 02:49", () => {
@@ -386,14 +407,16 @@ describe("the pace against its good range", () => {
     assert.match(texts(seen("02:10", 5, []))[0]!, /too fast/, "the first reading of a week is not blind");
     assert.deepEqual(texts(seen("02:10", 2, [])), [], "two points can be rounding");
     // After ten quiet hours the long windows still look fine; the jump does not.
-    assert.match(texts(seen("12:10", 10, [["12:00", 4], ["05:00", 4], ["03:00", 3]]))[0]!, /too fast: no 30–60 min reading/);
+    const burst = seen("12:10", 10, [["12:00", 4], ["05:00", 4], ["03:00", 3]]);
+    assert.match(texts(burst)[0]!, /too fast: no 30–60 min reading, .*10 min trend:/);
+    assert.equal(burst.allowances[0]!.range!.perHour, 36);
   });
 
   it("Claude on course to leave a third of its week: the Coordinator hears within half a day how much more can be used", () => {
     const { heard } = live("claudeAgent", { hours: 30, start: 0, resetHour: 168, rate: () => 0.4 });
     assert.equal(heard.length, 1);
     assert.ok(heard[0]!.h <= 12, `heard at ${heard[0]!.h}`);
-    assert.match(heard[0]!.text, /^Claude's weekly allowance is used too slowly: \d+ points? in 60 min \(whole points\), budget 0\.\d\d\/h\. \d+ min trend: room for 0\.\d\d\/h more, \d\d% unused; it resets on /);
+    assert.match(heard[0]!.text, /^Claude's weekly allowance is used too slowly: \d+ points? in 60 minutes \(whole points\), budget 0\.\d\d\/h\. \d+ min trend: room for 0\.\d\d\/h more, \d\d% unused; it resets on /);
   });
 
   it("too slow clears when projected leftover drops below half the entry threshold, even just below the allowed pace", () => {

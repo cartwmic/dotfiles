@@ -158,7 +158,7 @@ describe("allowance-check.ts as a process", () => {
     const got = await check(prints(account("claudeAgent", "c@example.test", 1, hoursAgo(3)), account("codex", "x@example.test", 1, hoursAgo(3)), account("cursor", "u@example.test", 99, hoursAgo(3))));
     assert.equal(got.hub, "read");
     assert.deepEqual(got.allowances.map((a) => [a.name, a.state, a.left, a.source]), [["Claude weekly allowance", "low", 5, "hub"], ["Codex weekly allowance", "ok", 45, "hub"], ["Cursor weekly allowance", "not known", undefined, undefined]]);
-    assert.deepEqual(got.notices.map((n) => n.text), ["Claude's weekly allowance has 5% left and resets on Saturday 14 November at 16:00. How long it will last is not known yet."]);
+    assert.deepEqual(got.notices.map((n) => n.text), ["Claude's weekly allowance has 5% left and resets on Saturday 14 November at 16:00. Too few readings in the last hour."]);
   });
 
   it("a T3 that crashes, prints rubbish or is not there: the hub still gives Claude and Codex", async () => {
