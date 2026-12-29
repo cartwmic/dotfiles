@@ -3432,6 +3432,7 @@ def consolidate_unread_lines(
     seen_keys: set[str] | None = None,
     memo_store: dict | None = None,
     use_memo: bool = True,
+    ending_for=None,
 ) -> tuple[list[str], set[tuple[str, str, int]], set[str], dict]:
     """Consolidate `# Unread results and answers` into one entry per subject with newest state, links, Q&A,
     and item-level memoization. Never drops or hides any unacknowledged item or merge receipt!
@@ -3658,12 +3659,14 @@ def consolidate_unread_lines(
                 "open": it_open,
                 "unlinked_replies": unlinked_replies_full,
             })
+        ending_display, ending_fp = ending_for(g_board_keys) if callable(ending_for) else ("", "")
         fp_payload = {
             "kind": "unread_subject",
             "id": memo_id,
             "title": grp["title"],
             "plane_error": scoped_plane_err,
             "related_state": rel_state,
+            "ending": ending_fp,
             "contexts": _canonical_context_facts(ctxs),
             "unlinked_context": unlinked_ctx_text,
             "items": fp_items,
@@ -3678,6 +3681,8 @@ def consolidate_unread_lines(
             d_s = f"; newest {newest_date}" if newest_date else ""
             out.append(f"### {grp['title']}{key_label} — [CACHED — unchanged, paste verbatim{d_s}; key={memo_id}@{fp_hash}]")
             out.append(str(cached["text"]).strip())
+            if ending_display:
+                out.append(f"Ending: {ending_display}")
             out.append(f"To clear ({len(gitems)} unread): {clear_hint}")
             out.append("")
             continue
@@ -3702,6 +3707,8 @@ def consolidate_unread_lines(
             else ""
         )
         out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {newest_title}{req_bit} — {newest_res}{newest_tag}")
+        if ending_display:
+            out.append(f"Ending: {ending_display}")
         if all_links:
             out.append("Links: " + " | ".join(all_links))
 

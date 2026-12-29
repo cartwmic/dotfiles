@@ -1475,3 +1475,134 @@ def format_in_flight_lines(in_flight, now):
     if backlog_cnt > 0:
         out.append("  (+%d deferred Backlog items with board wait dates omitted)" % backlog_cnt)
     return out
+
+
+def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_items=None, db=None, now=None):
+    """Build an O(1) resolver returning `(display_ending, fingerprint_ending)` for a result's board keys.
+
+    Every result ends in exactly one of:
+      - decision for him, with its card
+      - next step, with who has it and whether it runs or what it waits for
+      - finished, nothing follows
+      - nobody is following this up
+    `fingerprint_ending` omits ticking relative ages and transient card numbers so unchanged memo items stay cached.
+    """
+    in_flight = in_flight if isinstance(in_flight, dict) else {}
+    handoffs = handoffs if isinstance(handoffs, dict) else {}
+    plane_items = plane_items if isinstance(plane_items, dict) else {}
+    db = db if isinstance(db, dict) else {}
+
+    need_by_bk = {}
+    need_by_run = {}
+    for nd in needs or ():
+        if not isinstance(nd, dict):
+            continue
+        rid = str(nd.get("runId") or "")
+        if rid:
+            need_by_run[rid] = nd
+        for bk in nd.get("board_keys") or ():
+            need_by_bk.setdefault(str(bk), nd)
+
+    running_by_bk = {}
+    for r in in_flight.get("running") or ():
+        for bk in r.get("boardKeys") or ():
+            running_by_bk.setdefault(bk, r)
+
+    waiting_by_bk = {}
+    for w in in_flight.get("waiting") or ():
+        for bk in w.get("boardKeys") or ():
+            waiting_by_bk.setdefault(bk, w)
+
+    held_by_bk = {}
+    for h in in_flight.get("held") or ():
+        for bk in h.get("boardKeys") or ():
+            held_by_bk.setdefault(bk, h)
+
+    thread_titles = {}
+    for t in list(db.get("threads") or []) + list(db.get("running_threads") or []) + list((db.get("unsettled_thread_meta") or {}).values()):
+        if isinstance(t, dict) and t.get("threadId"):
+            thread_titles.setdefault(str(t["threadId"]), _clean_plain_title(t.get("title") or "", "", {}))
+
+    def _lead_label(bk):
+        h = handoffs.get(bk) if isinstance(handoffs.get(bk), dict) else {}
+        tid = str(h.get("lead") or "").strip()
+        if not tid:
+            ho = str(h.get("handoff") or "").strip()
+            if ho.startswith("Given to:"):
+                tid = ho.removeprefix("Given to:").strip().rstrip(".")
+        if not tid:
+            return ""
+        return thread_titles.get(tid) or tid[:24]
+
+    def resolve(board_keys):
+        bks = [str(k).upper() for k in (board_keys or ()) if str(k).strip()]
+        if not bks:
+            return "nobody is following this up", "nobody"
+
+        # 1. Decision for him, with its card
+        for bk in bks:
+            nd = need_by_bk.get(bk)
+            if nd is None:
+                h = handoffs.get(bk) if isinstance(handoffs.get(bk), dict) else {}
+                ho = str(h.get("handoff") or "")
+                m = re.search(r"\bcard\s+([0-9a-f]{8,64})\b", ho, re.IGNORECASE)
+                if m:
+                    cid = m.group(1).lower()
+                    for rid, cand in need_by_run.items():
+                        if rid.lower().startswith(cid):
+                            nd = cand
+                            break
+            if nd is not None:
+                rid = str(nd.get("runId") or "")
+                num = nd.get("n")
+                card_s = ("card #%s (%s)" % (num, rid[:8])) if num else ("card %s" % rid[:8])
+                return "decision for him — %s" % card_s, "decision:%s" % rid
+
+        # 2. Next step (running -> waiting -> held -> board Waits for -> assigned lead)
+        for bk in bks:
+            r = running_by_bk.get(bk)
+            if r is not None:
+                actors = ", ".join(r.get("actors") or ["agent"])
+                ago_s = _fmt_ago_short(now, r.get("lastActivityAt")) if now is not None else ""
+                act_s = (", last activity %s" % ago_s) if ago_s else ""
+                return "next step (%s): %s running%s" % (bk, actors, act_s), "running:%s:%s" % (bk, actors)
+
+        for bk in bks:
+            w = waiting_by_bk.get(bk)
+            if w is not None:
+                reasons = "; ".join(w.get("reasons") or ["waiting"])
+                return "next step (%s): %s" % (bk, reasons), "waiting:%s:%s" % (bk, reasons)
+
+        for bk in bks:
+            pe = plane_items.get(bk) if isinstance(plane_items.get(bk), dict) else {}
+            if str(pe.get("state_name") or "").strip().lower() in ("done", "cancelled", "canceled"):
+                continue
+            h = held_by_bk.get(bk)
+            if h is not None:
+                frees = str(h.get("frees") or "held by allowance check")
+                return "next step (%s): held by allowance check (%s)" % (bk, frees), "held:%s:%s" % (bk, h.get("plan") or "")
+
+        for bk in bks:
+            pe = plane_items.get(bk) if isinstance(plane_items.get(bk), dict) else {}
+            st = str(pe.get("state_name") or "").strip().lower()
+            if st in ("done", "cancelled", "canceled"):
+                continue
+            h = handoffs.get(bk) if isinstance(handoffs.get(bk), dict) else {}
+            ho = str(h.get("handoff") or "").strip()
+            owner = _lead_label(bk)
+            if ho.startswith("Waits for:"):
+                waits = ho.removeprefix("Waits for:").strip()
+                who = ("%s, " % owner) if owner else ""
+                return "next step (%s): %swaits for %s" % (bk, who, waits), "resting:%s:%s:%s" % (bk, owner, waits)
+            if owner:
+                return "next step (%s): assigned to %s (idle)" % (bk, owner), "assigned:%s:%s" % (bk, owner)
+
+        # 3. Finished, nothing follows (all linked board items are Done or Cancelled)
+        states = [str((plane_items.get(bk) or {}).get("state_name") or "").strip().lower() for bk in bks]
+        if states and all(st in ("done", "cancelled", "canceled") for st in states):
+            return "finished, nothing follows", "finished"
+
+        # 4. Nobody is following this up
+        return "nobody is following this up", "nobody"
+
+    return resolve

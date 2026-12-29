@@ -775,6 +775,76 @@ class InFlight(unittest.TestCase):
             self.assertNotIn("AGENT-800", rendered)
             self.assertNotIn("AGENT-801", rendered)
 
+    def test_result_endings_cover_all_four_outcomes_and_invalidate_memo(self):
+        now = datetime.datetime(2026, 12, 29, 1, 0, 0, tzinfo=datetime.timezone.utc)
+        in_flight = {
+            "running": [{"boardKeys": ["AGENT-337"], "actors": ["lead"], "lastActivityAt": "2026-12-29T00:59:50Z"}],
+            "waiting": [{"boardKeys": ["AGENT-757"], "reasons": ["waiting on build/checks for dotfiles#3070"]}],
+            "held": [{"boardKeys": ["AGENT-715"], "plan": "codex", "frees": "codex over pace (72% left); frees when pace drops below limit or resets"}],
+        }
+        needs = [
+            {"n": 5, "runId": "ae59883863bc6dea", "board_keys": ["AGENT-768"]},
+            {"n": 17, "runId": "d972bde54ea6e04e", "board_keys": []},
+        ]
+        handoffs = {
+            "AGENT-425": {"handoff": "Waits for: answer, until card d972bde54ea6e04e", "lead": ""},
+            "AGENT-404": {"handoff": "Waits for: count: 24h alerts, until 2026-12-29", "lead": "lead-404"},
+            "AGENT-770": {"handoff": "Given to: lead-770", "lead": "lead-770"},
+            "AGENT-771": {"handoff": "", "lead": ""},
+        }
+        plane_items = {
+            "AGENT-768": {"name": "Audit of decisions", "state_name": "In Progress"},
+            "AGENT-425": {"name": "Sure trial", "state_name": "In Progress"},
+            "AGENT-337": {"name": "Reliable CI", "state_name": "In Progress"},
+            "AGENT-757": {"name": "Restart reminder", "state_name": "In Progress"},
+            "AGENT-715": {"name": "Mac mini", "state_name": "In Progress"},
+            "AGENT-404": {"name": "Stewards", "state_name": "In Progress"},
+            "AGENT-770": {"name": "Search refresh", "state_name": "In Progress"},
+            "AGENT-771": {"name": "Orphan open item", "state_name": "In Progress"},
+            "AGENT-555": {"name": "Context7 removed", "state_name": "Done"},
+        }
+        db = {
+            "threads": [{"threadId": "lead-404", "title": "Stewards lead"}, {"threadId": "lead-770", "title": "Search lead"}],
+            "running_threads": [],
+            "unsettled_thread_meta": {},
+        }
+        resolve = fs.build_ending_resolver(needs=needs, in_flight=in_flight, handoffs=handoffs, plane_items=plane_items, db=db, now=now)
+
+        # 1. Decision for him (direct board_keys match + handoff `until card` match)
+        d1, fp1 = resolve(["AGENT-768"])
+        self.assertEqual(d1, "decision for him — card #5 (ae598838)")
+        self.assertEqual(fp1, "decision:ae59883863bc6dea")
+        d2, fp2 = resolve(["AGENT-425"])
+        self.assertEqual(d2, "decision for him — card #17 (d972bde5)")
+        self.assertEqual(fp2, "decision:d972bde54ea6e04e")
+
+        # 2. Next step (running, waiting, held, resting with lead, assigned idle)
+        r_disp, r_fp = resolve(["AGENT-337"])
+        self.assertIn("next step (AGENT-337): lead running, last activity 10s ago (00:59Z)", r_disp)
+        self.assertEqual(r_fp, "running:AGENT-337:lead")
+        w_disp, _ = resolve(["AGENT-757"])
+        self.assertEqual(w_disp, "next step (AGENT-757): waiting on build/checks for dotfiles#3070")
+        h_disp, _ = resolve(["AGENT-715"])
+        self.assertIn("next step (AGENT-715): held by allowance check (codex over pace", h_disp)
+        rest_disp, _ = resolve(["AGENT-404"])
+        self.assertEqual(rest_disp, "next step (AGENT-404): Stewards lead, waits for count: 24h alerts, until 2026-12-29")
+        idle_disp, _ = resolve(["AGENT-770"])
+        self.assertEqual(idle_disp, "next step (AGENT-770): assigned to Search lead (idle)")
+
+        # 3. Finished, nothing follows
+        fin_disp, fin_fp = resolve(["AGENT-555"])
+        self.assertEqual((fin_disp, fin_fp), ("finished, nothing follows", "finished"))
+
+        # 4. Nobody is following this up (unlinked result OR open item with no owner/wait/card)
+        self.assertEqual(resolve([]), ("nobody is following this up", "nobody"))
+        self.assertEqual(resolve(["AGENT-771"]), ("nobody is following this up", "nobody"))
+
+        # Verify memo fingerprint changes when ending changes (e.g. AGENT-337 moves from running -> Done)
+        plane_done = dict(plane_items, **{"AGENT-337": {"name": "Reliable CI", "state_name": "Done"}})
+        resolve_done = fs.build_ending_resolver(needs=needs, in_flight={"running": [], "waiting": [], "held": []}, handoffs=handoffs, plane_items=plane_done, db=db, now=now)
+        self.assertNotEqual(r_fp, resolve_done(["AGENT-337"])[1])
+        self.assertEqual(resolve_done(["AGENT-337"])[0], "finished, nothing follows")
+
 
 
 if __name__ == "__main__":
