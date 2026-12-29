@@ -27,6 +27,7 @@ import fcntl
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import json
 import os
 from pathlib import Path
@@ -1576,6 +1577,9 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += in_flight_lines
+    if main or thread == "cli":
+        entry, _ = last_allowances(state_dir() / "workflows.jsonl")
+        lines += pace_table(entry, now)
     lines += rendered_group_sections
     lines += held_section_lines
     if omitted_counts:
@@ -1716,13 +1720,60 @@ def last_allowances(path):
                 if "allowances" not in line:
                     continue
                 entry = fs.json_object(line)
-                if entry.get("action") == "allowances" and not entry.get("test"):
+                if entry.get("action") == "allowances" and not (entry.get("test") or entry.get("isTest")):
                     last = entry
     except FileNotFoundError:
         pass
     except (OSError, UnicodeError) as error:
         return {}, "%s: %s" % (path.name, one_line(error, 200))
     return last, None
+
+
+def pace_table(entry, now):
+    """Show the last scan, never the longer rate used to choose jobs."""
+    pacific = ZoneInfo("America/Los_Angeles")
+
+    def when(t):
+        return t.astimezone(pacific).strftime("%b %-d %-I:%M %p").replace("AM", "am").replace("PM", "pm") if t else "—"
+
+    def number(n):
+        if type(n) not in (float, int) or not 0 <= n < float("inf"):
+            return "—"
+        return "<0.01" if 0 < n < .01 else f"{n:.2f}".rstrip("0").rstrip(".")
+
+    items = entry.get("allowances")
+    if not isinstance(items, list) or entry.get("outcome") == "off":
+        return ["", "# Allowance pace", "No current readings."]
+    rows = {(str(a.get("driver")), str(a.get("scope", ""))): a for a in items
+            if isinstance(a, dict) and a.get("kind") == "weekly" and a.get("state") != "not known"}
+    lines = ["", "# Allowance pace",
+             "Pacific time. Last scan %s. Claude and Codex report whole points." % when(fs.parse_time(entry.get("utc"))),
+             "", "| Plan | Left | Renews | Target | Used per hour (points, last period) | May use per hour (points) | Lasts until |",
+             "|---|---|---|---|---|---|---|"]
+    for driver, scope, name in (("claudeAgent", "", "Claude"), ("codex", "", "Codex"),
+                                ("antigravity", "", "Google"), ("antigravity", "Claude and GPT", "Claude on Google's plan")):
+        a = rows.get((driver, scope), {})
+        read = fs.parse_time(a.get("readingAt"))
+        reset = fs.parse_time(a.get("resetsAt"))
+        left = number(a.get("left"))
+        if left == "—" or not read or not timedelta() <= now - read <= timedelta(hours=2) or (reset and reset <= now):
+            lines.append(f"| {name} | — | — | — | — | — | too few readings to say |")
+            continue
+        order = a["expected"] if isinstance(a.get("expected"), dict) else {}
+        target = fs.parse_time(order.get("resetsAt"))
+        goal = f"{number(order.get('keep'))}% by {when(target)}" if target else "Renewal"
+        if not target and a.get("heldBack"):
+            goal = f"{number(a['heldBack'])}% at renewal"
+        budget = number(a.get("mayUsePerHour"))
+        recent = a["recent"] if isinstance(a.get("recent"), dict) else {}
+        rate = number(recent.get("perHour"))
+        minutes = recent.get("minutes")
+        used = f"{rate} ({minutes} min)" if rate != "—" and type(minutes) is int and 30 <= minutes <= 60 else "—"
+        lasts = when(fs.parse_time(recent.get("lastsUntil"))) if used != "—" else "too few readings to say"
+        if target and target <= now:
+            goal, budget, lasts = "Target ended", "—", "Awaiting next scan"
+        lines.append(f"| {name} | {left}% | {when(reset)} | {goal} | {used} | {budget} | {lasts} |")
+    return lines
 
 
 LEAD_ALLOWANCE_ORDER = ("Claude weekly allowance", "Antigravity weekly allowance", "Codex weekly allowance")

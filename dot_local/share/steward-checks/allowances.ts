@@ -92,6 +92,8 @@ export interface Judged {
   headroomPerHour?: number | null;
   /** Hours spanned by the two readings behind `perHour`; null when `perHour` is null. */
   basisHours?: number | null;
+  /** Catch-up display only. Stop at the reserve or the target time, whichever comes first. */
+  recent?: { perHour: number; minutes: number; lastsUntil: string | null };
   /** Five-hour session share left for the same account (matching weekly scope); null when absent. */
   sessionLeft?: number | null;
   sessionResetsAt?: string | null;
@@ -410,7 +412,9 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
   const judged = usable.map((a) => {
     const owner = ownerOf(a, usable);
     const thing = [a.kind, a.scope, "allowance"].filter(Boolean).join(" ");
-    const burn = burnRate({ now: new Date(a.at), accounts: [a.key], readings: [{ name: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt }], history, ...PACE }).accounts[0]!;
+    const input = { now: new Date(a.at), accounts: [a.key], readings: [{ name: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt }], history };
+    const burn = burnRate({ ...input, ...PACE }).accounts[0]!;
+    const recent = burnRate({ ...input, lookBackHours: 1, leastHistoryHours: 0.5, resetFall: RESET_FALL }).accounts[0]!;
     const rest = Math.max(0, 100 - a.usedPercent);
     const left = rest === 0 ? 0 : Math.max(1, Math.round(rest)); // for the text: 0% only when nothing is left
     const resetMs = a.resetsAt === null ? null : Date.parse(a.resetsAt);
@@ -460,6 +464,14 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
       ...(early ? { expected: early } : held ? { heldBack: held } : {}),
       runsOutAt: burn.runOutAt, resetsAt: a.resetsAt, readingAt: new Date(a.at).toISOString(), ageMinutes: Math.round((now - a.at) / 60_000), source: a.source,
     };
+    if (recent.basis && recent.rate !== null) {
+      const usable = Math.max(0, rest - held);
+      const until = usable === 0 ? a.at : recent.rate > 0 ? a.at + usable / recent.rate * HOUR_MS : Infinity;
+      log.recent = {
+        perHour: recent.rate, minutes: Math.round(recent.basis.hours * 60),
+        lastsUntil: end === null ? null : new Date(Math.min(end, until)).toISOString(),
+      };
+    }
     const name = `${owner}'s ${thing}`.replace(/^one /, "One ");
     const amount = `${name} has ${left}% left${a.resetsAt === null ? "" : ` and resets on ${day(a.resetsAt)}`}.`;
     const spanHours = burn.basis !== null ? Math.round(burn.basis.hours) : 0;

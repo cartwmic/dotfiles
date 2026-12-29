@@ -31,9 +31,22 @@ describe("when a message is due", () => {
     const r = run(reading, { history: earlier(reading, 24, 36, 1) }); // 1 point an hour, 40 left, 72 hours to go
     assert.deepEqual(r.allowances, [{
       name: "Claude weekly allowance", key: reading!.allowances[0]!.key, driver: "claudeAgent", kind: "weekly", scope: "",
-      state: "low", left: 40, perDay: 24, perHour: 1, mayUsePerHour: 0.56, headroomPerHour: -0.44, basisHours: 2,
+      state: "low", left: 40, perDay: 24, perHour: 1, mayUsePerHour: 0.56, headroomPerHour: -0.44, basisHours: 2, recent: { perHour: 1, minutes: 60, lastsUntil: at(40) },
       sessionLeft: 78, sessionResetsAt: at(3), range: { side: "too fast", perHour: 1, hours: 8, mayUsePerHour: 0.56 }, runsOutAt: at(40), resetsAt: RESET, readingAt: at(0), ageMinutes: 0, source: "t3",
     }]);
+  });
+
+  it("reports the last 30–60 minutes up to the reserve, independent of the longer pace", () => {
+    const reading = t3(account("codex", [{ used: 80 }]));
+    const recent = (minutes: number, usedPercent = 74, resetsAt = RESET) => run(reading, {
+      expected: { codex: { resetsAt: at(4), keep: 4 } },
+      history: [...earlier(reading, 2, 60, 7).slice(0, 1), { account: reading!.allowances[0]!.key, at: at(-minutes / 60), usedPercent, resetsAt }],
+    }).allowances[0]!.recent;
+    assert.deepEqual(recent(45), { perHour: 8, minutes: 45, lastsUntil: at(2) });
+    assert.deepEqual(recent(30, 80), { perHour: 0, minutes: 30, lastsUntil: at(4) });
+    assert.equal(recent(29), undefined);
+    assert.equal(recent(61), undefined);
+    assert.equal(recent(45, 74, at(1)), undefined);
   });
 
   it("the shorter pace for lead picking needs 1 hour of readings", () => {

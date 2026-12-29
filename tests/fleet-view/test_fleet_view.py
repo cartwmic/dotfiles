@@ -489,6 +489,31 @@ class CatchUp(FleetCase):
     def material(self):
         return self.view(HOME=self.home())
 
+    def test_catch_up_pace(self):
+        weekly = dict(kind="weekly", scope="", readingAt=NOW, resetsAt="2026-12-10T20:00:00Z",
+                      left=20, perHour=99, mayUsePerHour=0.42, state="ok")
+        rows = [dict(weekly, driver="claudeAgent"), dict(weekly, driver="claudeAgent", scope="Fable"),
+                dict(weekly, driver="codex", expected=dict(keep=4, resetsAt="2026-12-09T00:00:00Z"),
+                     mayUsePerHour=4, recent=dict(perHour=8, minutes=45, lastsUntil="2026-12-08T22:00:00Z")),
+                dict(weekly, driver="antigravity", recent=dict(perHour=0, minutes=60, lastsUntil=weekly["resetsAt"])),
+                dict(weekly, driver="antigravity", scope="Claude and GPT", readingAt=hours_ago(3))]
+        path = self.state / "workflows.jsonl"
+        path.write_text(json.dumps(dict(action="allowances", utc=NOW, allowances=rows)) + "\n")
+        report = self.material()
+        self.assertIn("| Codex | 20% | Dec 10 12:00 pm | 4% by Dec 8 4:00 pm | 8 (45 min) | 4 | Dec 8 2:00 pm |", report)
+        self.assertIn("| Claude | 20% | Dec 10 12:00 pm | Renewal | — | 0.42 | too few readings to say |", report)
+        self.assertIn("| Google | 20% | Dec 10 12:00 pm | Renewal | 0 (60 min) | 0.42 | Dec 10 12:00 pm |", report)
+        self.assertIn("| Claude on Google's plan | —", report)
+        self.assertEqual(report.count("| Claude |"), 1)
+        self.assertIn("Pacific", report)
+        rows[2]["expected"]["resetsAt"] = NOW
+        rows[3]["recent"] = "bad data"
+        path.write_text(json.dumps(dict(action="allowances", utc=NOW, allowances=rows)) + "\n"
+                        + json.dumps(dict(action="allowances", utc=NOW, isTest=True, allowances=[])) + "\n")
+        report = self.material()
+        self.assertIn("Target ended | 8 (45 min) | — | Awaiting next scan", report)
+        self.assertIn("| Google | 20% | Dec 10 12:00 pm | Renewal | — | 0.42 | too few readings to say |", report)
+
     def test_main_catch_up_preserves_news_outside_chat_and_never_expires_without_ack(self):
         workflows = Path(self.home()) / ".t3/workflows"
         workflows.mkdir(parents=True)
