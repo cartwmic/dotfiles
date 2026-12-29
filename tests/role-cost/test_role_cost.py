@@ -193,6 +193,16 @@ for line in {lines!r}:
         history = self.userdata.parent / ".local/state/agent-ops/role-cost.jsonl"
         self.assertEqual([json.loads(line)["exit"] for line in history.read_text().splitlines()], [0, 2])
 
+    def test_ambiguous_cutoff_records_one_refusal_before_validation(self):
+        result = self.run_it("--breakdown", "--since", DAY, "--until", DAY, "--thread", "t2", "--thr", "bad")
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        history = self.userdata.parent / ".local/state/agent-ops/role-cost.jsonl"
+        event, = map(json.loads, history.read_text().splitlines())
+        self.assertEqual((event["action"], event["step"], event["exit"]), ("breakdown", "arguments", 2))
+        self.assertEqual((event["since"], event["until"], event["thread"]), (DAY, DAY, "t2"))
+        self.assertIn("ambiguous option: --thr", event["error"])
+        self.assertIn(event["error"], result.stderr)
+
     def test_outside_only_day_needs_no_turn(self):
         self.tasks()
         self.cost(dict(bucket("codex", "a", 1, 0, 0, 0), t3CostUsd=0))

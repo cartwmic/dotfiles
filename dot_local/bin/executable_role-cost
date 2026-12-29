@@ -395,6 +395,14 @@ def run(action):
     class Parser(argparse.ArgumentParser):
         def error(self, message):
             action["error"] = message.split(": '", 1)[0] if message.startswith("argument ") else message
+            # argparse can reject an ambiguous option before it stores any selections.
+            for index, arg in enumerate(sys.argv[1:], 1):
+                flag, equals, value = arg.partition("=")
+                if flag in ("--thread", "--since", "--until"):
+                    if not equals and index + 1 < len(sys.argv):
+                        value = sys.argv[index + 1]
+                    if value and not value.startswith("--"):
+                        action[flag[2:]] = value
             super().error(message)
 
     parser = Parser(prog="role-cost", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -480,16 +488,10 @@ def run(action):
 
 
 def main():
-    # Collect selections before validation so a bad cutoff cannot hide a valid chat or day.
-    selection = argparse.ArgumentParser(add_help=False)
-    selection.add_argument("--breakdown", action="store_true")
-    for option in ("--since", "--until", "--thread", "--through", "--after"):
-        selection.add_argument(option, nargs="?")
-    chosen, _ = selection.parse_known_args()
-    if not chosen.breakdown:
+    if not any(arg.startswith("--") and len(arg) > 2 and "--breakdown".startswith(arg) for arg in sys.argv[1:]):
         return run({})
     start = time.monotonic()
-    action = dict(action="breakdown", action_id=uuid.uuid4().hex, thread=chosen.thread, since=chosen.since, until=chosen.until,
+    action = dict(action="breakdown", action_id=uuid.uuid4().hex,
                   utc=datetime.datetime.now(datetime.timezone.utc).isoformat(), exit=1)
     try:
         action["exit"] = run(action)
