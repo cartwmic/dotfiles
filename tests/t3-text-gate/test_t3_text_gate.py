@@ -337,6 +337,8 @@ class Refusals(Gate):
         state = self.home / ".local/state/agent-ops"
         state.mkdir(parents=True, exist_ok=True)
         (state / "notice-minutes").write_text("20")
+        queue = state / "waiting-coordinator.json"
+        queued = []
         for harness in self.HARNESSES:
             args = {"threadId":"coord", "message":"private"}
             for fields, allowed in [
@@ -361,18 +363,21 @@ class Refusals(Gate):
                   "clientRequestId":"coordinator-clear-run"}, True),
                 ({"threadId":"peer"}, True),
             ]:
-                for refusal in self.call(harness, "t3_thread_send", {**args, **fields}, AGENT_COORDINATOR_THREAD_ID="coord"):
-                    if allowed:
-                        self.assertIsNone(refusal)
-                    else:
-                        self.assertIn("do not resend, unless it is urgent", refusal)
-                        self.assertIn("URGENT:", refusal)
-        queued = json.loads((state/"waiting-coordinator.json").read_text())
-        messages = {entry["text"] for entry in queued}
-        self.assertIn("Ready for review later", messages)
-        self.assertIn("Status: ready for review: first draft", messages)
-        self.assertNotIn("READY FOR REVIEW: first draft", messages)
-        self.assertNotIn("ready for review: #1372", messages)
+                message = {**args, **fields}
+                for name, payload in shell_names(harness, "t3_thread_send", message):
+                    with self.subTest(harness=harness, tool=name, fields=fields):
+                        refusal = self.run_hook(harness, name, payload, AGENT_COORDINATOR_THREAD_ID="coord",
+                                                T3CODE_THREAD_ID=harness)
+                        previous = queued
+                        queued = json.loads(queue.read_text()) if queue.exists() else []
+                        self.assertEqual(queued[:len(previous)], previous)
+                        added = [(entry["sender"], entry["text"]) for entry in queued[len(previous):]]
+                        self.assertEqual(added, [] if allowed else [(harness, message["message"])])
+                        if allowed:
+                            self.assertIsNone(refusal)
+                        else:
+                            self.assertIn("do not resend, unless it is urgent", refusal)
+                            self.assertIn("URGENT:", refusal)
         self.assertNotIn("private", (state/"workflows.jsonl").read_text())
 
 
