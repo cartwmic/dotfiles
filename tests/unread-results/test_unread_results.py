@@ -315,6 +315,42 @@ class PureDomainTests(unittest.TestCase):
             self.assertEqual(store["items"][1]["result"], "Backup works again. Disk still full.", "same-message update already contained in unread item must keep full text while adding links")
             self.assertEqual(store["items"][1]["links"], ["https://shartifacts.example.invalid/view/aud1"])
 
+    def test_in_place_notice_matching_preserves_other_senders_alerts_and_links(self):
+        store = UR.empty_store()
+        UR._append_verbatim_notice_item(
+            store, "notice:a1", "2026-12-26T07:00:00Z", "lead-a",
+            "AGENT-901 ready: https://shartifacts.example.invalid/view/p1. Disk full.",
+            "2026-12-26T07:00:00Z",
+        )
+        UR._append_verbatim_notice_item(
+            store, "notice:b1", "2026-12-26T07:01:00Z", "lead-b",
+            "Disk full.",
+            "2026-12-26T07:01:00Z",
+        )
+        # Correction from lead-a must NOT match lead-b's shorter "Disk full." item, and must preserve "Disk full." on lead-a's item.
+        corr = "AGENT-901 v2 ready: https://shartifacts.example.invalid/view/p2. Correction. Original: AGENT-901 ready: https://shartifacts.example.invalid/view/p1."
+        target = UR._find_in_place_notice_target(store, "lead-a", corr)
+        self.assertIsNotNone(target)
+        self.assertEqual(target["id"], "m-0001")
+        UR._update_notice_item_in_place(target, "notice:a2", "2026-12-26T07:05:00Z", "lead-a", corr, "2026-12-26T07:05:00Z")
+        self.assertEqual(target["result"], "AGENT-901 v2 ready: https://shartifacts.example.invalid/view/p2. Disk full.")
+        self.assertEqual(store["items"][1]["result"], "Disk full.", "other sender's item must remain untouched")
+        # Mark seen, then a newer board-key update without repeating the URL reopens it and keeps the link visible in older render.
+        target["status"] = "seen"
+        target["seen_at"] = "2026-12-26T07:06:00Z"
+        target["seen_version_at"] = "2026-12-26T07:05:00Z"
+        upd = UR._find_in_place_notice_target(store, "lead-a", "AGENT-901 rechecked and green.")
+        self.assertEqual(upd["id"], "m-0001")
+        UR._update_notice_item_in_place(upd, "notice:a3", "2026-12-26T07:10:00Z", "lead-a", "AGENT-901 rechecked and green.", "2026-12-26T07:10:00Z")
+        self.assertEqual(upd["status"], "unread")
+        self.assertEqual(upd["links"][0], "https://shartifacts.example.invalid/view/p2")
+        lines, _, _ = UR.render_catchup(store, since="2026-12-26T08:00:00Z", thread="t-1")
+        self.assertIn("https://shartifacts.example.invalid/view/p2", "\n".join(lines), "older notice report must keep its clickable link even when replacement text omits it")
+        # Out-of-order older notice merges link without overwriting newer result.
+        UR._update_notice_item_in_place(upd, "notice:a0", "2026-12-26T06:50:00Z", "lead-a", "AGENT-901 draft: https://shartifacts.example.invalid/view/p0", "2026-12-26T07:11:00Z")
+        self.assertEqual(upd["result"], "AGENT-901 rechecked and green.")
+        self.assertIn("https://shartifacts.example.invalid/view/p0", upd["links"])
+
 
 class JourneyAndParityTests(unittest.TestCase):
     blood_bin: Path | None = None
@@ -881,10 +917,11 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         self.assertNotIn("AcmeCorp", raw_store_text, "private terms must be scrubbed before storing saved notices")
         saved = json.loads(raw_store_text)
         self.assertEqual(len(saved["items"]), 6, "a queued correction updates its existing notice entry in place while distinct matters stay separate")
+        self.assertEqual(info["updated"], 1, "deterministic in-place correction must be counted in updated")
         joined = "\n".join(it["result"] for it in saved["items"])
         self.assertIn("backup failed on volume A.", joined)
         self.assertIn("certificate expires on Friday.", joined)
-        self.assertIn("Roof audit v2 ready: https://shartifacts.example.invalid/view/r2.", joined)
+        self.assertIn("Roof audit v2 ready: https://shartifacts.example.invalid/view/r2. Backup failed.", joined)
         roof_items = [it for it in saved["items"] if "Roof audit v2 ready" in it["result"]]
         self.assertEqual(len(roof_items), 1)
         self.assertEqual(roof_items[0]["links"], ["https://shartifacts.example.invalid/view/r2", "https://shartifacts.example.invalid/view/r1"])

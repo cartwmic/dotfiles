@@ -444,7 +444,9 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
                 shown_ids.push(it.id.clone())
                 versions.insert(it.id.clone(), item_time(it))
                 if it.source_message_id.starts_with("notice:") || it.source_message_id.contains("#block:") {
-                    lines.push("${n}. [${it.id}] ${flat(it.result)}")
+                    let res_flat = flat(it.result)
+                    let lnk = if !it.links.is_empty() && !res_flat.contains(it.links[0u64]) { " ${it.links[0u64]}" } else { "" }
+                    lines.push("${n}. [${it.id}] ${res_flat}${lnk}")
                 } else {
                     let lnk = if !it.links.is_empty() { " ${it.links[0u64]}" } else { "" }
                     lines.push("${n}. [${it.id}] ${flat(it.title)} — ${first_sentence(it.result)}${lnk}")
