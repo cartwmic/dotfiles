@@ -61,20 +61,23 @@ if os.environ.get("TASK_COST_REPLAY"):
             )
             buckets = ("no turn (T3 unavailable)", "outside T3", "several tasks", "no link")
             for day, total, unknown, parts in [
-                ("2026-12-27", 2609, 242, (129, 63, 46, 4)),
-                ("2026-12-28", 2052, 312, (171, 139, 0, 2)),
+                ("2026-12-27", 260863, 24206, (12904, 6298, 4650, 354)),
+                ("2026-12-28", 205232, 31560, (17126, 13855, 395, 184)),
             ]:
                 amounts = dict.fromkeys(buckets, 0)
                 billed = 0
                 for line in result.stdout.splitlines():
-                    date, task, _, _, micros, _ = line.split("\t")
+                    date, task, reason, _, micros, _ = line.split("\t")
                     if date == day:
+                        if task == "several tasks":
+                            expected = "one message for several:" if day == "2026-12-27" else "before the first known time:"
+                            self.assertIn(expected, reason)
                         billed += int(micros)
                         if task in amounts:
                             amounts[task] += int(micros)
-                self.assertEqual(round(billed / 1_000_000), total, day)
-                self.assertEqual(round(sum(amounts.values()) / 1_000_000), unknown, day)
-                self.assertEqual(tuple(round(n / 1_000_000) for n in amounts.values()), parts, day)
+                self.assertEqual(round(billed / 10_000), total, day)
+                self.assertEqual(round(sum(amounts.values()) / 10_000), unknown, day)
+                self.assertEqual(tuple(round(n / 10_000) for n in amounts.values()), parts, day)
 
 
 class TaskCostCli(unittest.TestCase):
@@ -374,6 +377,28 @@ class TaskCostCli(unittest.TestCase):
             "sentence": "AGENT-485", "status": "AGENT-485", "manual": "no link",
             "mixed": "several tasks", "clear": "checks",
         })
+
+    def test_status_list_is_not_an_assignment(self) -> None:
+        self.message("late", "2026-01-01T16", "Closed: AGENT-7/8, AGENT-9")
+        self.message("late", "2026-01-01T17", "AGENT-7: update")
+        self.turn("late", "2026-01-02T18", 1)
+        rows = self.rows("--since", "2026-01-02")
+        self.assertEqual({r[1] for r in rows if r[5] == "late"}, {"AGENT-485"})
+
+    def test_inactive_sender_still_assigns_work(self) -> None:
+        self.chat("sender", "Coordinator", updated_at="2026-01-01T19:00:00.000Z")
+        self.chat("ongoing", "Work")
+        self.message("ongoing", "2026-01-01T11", "Ready")
+        t3_store.add(
+            self.t3_home, "orchestration_v2_projection_messages", thread_id="ongoing",
+            created_at="2026-01-01T18:00:00.000Z", role="user",
+            payload_json=json.dumps({"text": "Item: AGENT-42", "senderThreadId": "sender", "createdBy": "agent"}),
+        )
+        self.turn("ongoing", "2026-01-02T18", 1)
+        for since in ("2026-01-01", "2026-01-02"):
+            with self.subTest(since=since):
+                rows = self.rows("--since", since, "--until", "2026-01-02")
+                self.assertEqual({r[1] for r in rows if r[5] == "ongoing"}, {"AGENT-42"})
 
     def test_all_tasks_are_listed(self) -> None:
         self.costs.append(bucket("2026-01-01", "codex", "m", 40.0, 40, t3_dollars=40.0))

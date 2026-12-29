@@ -249,18 +249,13 @@ pub fn subject(text: str) -> Option<Event> {
         if keys.is_empty() { continue }
         return .Some(Event { at: "", item: if keys.len() == 1u64 { keys[0u64].clone() } else { "several tasks" }, how: "message" })
     }
-    let end = std.num.min(120u64, text.len())
-    while end < text.len() && text.byte(end) != ' ' && text.byte(end) != '\n' { end = end + 1u64 }
-    let head = text[0u64..end].trim()
-    let keys = item_keys(head)
-    if keys.is_empty() { return .None }
+    let first = text.trim()
+    let head = (std.text.strip_prefix(first, "From the Coordinator,") ?? (std.text.strip_prefix(first, "From the coordinator,") ?? first.clone())).trim()
+    let end = head.find(" ") catch { _ => head.len() }
+    let keys = item_keys(head[0u64..end])
+    if keys.is_empty() || !head.starts_with(keys[0u64]) { return .None }
     let key = keys[0u64].clone()
-    let at = head.find(key) catch { _ => return .None }
-    let before = at
-    while before > 0u64 && head.byte(before - 1u64) == ' ' { before = before - 1u64 }
-    let opens = before == 0u64 || head.byte(before - 1u64) == ',' || head.byte(before - 1u64) == ':' || head.byte(before - 1u64) == '.' || head.byte(before - 1u64) == ']'
-    if !opens { return .None }
-    let after = at + key.len()
+    let after = key.len()
     let several = false
     while after + 1u64 < head.len() && head.byte(after) == '/' && is_digit(head.byte(after + 1u64)) {
         several = true
