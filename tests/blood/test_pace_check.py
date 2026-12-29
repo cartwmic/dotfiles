@@ -221,15 +221,16 @@ class PaceCheckCli(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=1) as pool:
             hook = pool.submit(self.run_cli, "hook", "codex", stdin=json.dumps({"prompt": "keep me"}),
                                extra_env={"T3CODE_THREAD_ID": "racing"})
-            deadline = time.monotonic() + 20
-            while True:
+            while not hook.done():
                 try:
                     writer = os.open(history, os.O_WRONLY | os.O_NONBLOCK)
                     break
                 except OSError as exc:
-                    if exc.errno != errno.ENXIO or hook.done() or time.monotonic() >= deadline:
+                    if exc.errno != errno.ENXIO:
                         raise
                     time.sleep(0.01)
+            else:
+                self.fail(f"hook exited before reading history: {hook.result()}")
             queue = self.state_dir / "queue.json"
             with os.fdopen(writer, "w"), (self.state_dir / "queue.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
