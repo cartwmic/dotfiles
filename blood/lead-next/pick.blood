@@ -380,7 +380,7 @@ priv fn room_wait(handoff: str) -> bool {
     h.starts_with("waits for: renewal:") || h.starts_with("waits for: room on ") || h.starts_with("waits for: a place") || h.starts_with("waits for: a free place")
 }
 
-pub fn current_waits(items: Vec<QueueItem>, cards: Set<str>, today: str, now_ns: i64) -> Vec<QueueItem> {
+pub fn current_waits(items: Vec<QueueItem>, today: str, now_ns: i64) -> Vec<QueueItem> {
     let done: Set<str> = Set.new()
     for item in items { if item.group == "completed" { let _ = done.insert(item.key.clone()) } }
     let out: Vec<QueueItem> = []
@@ -389,15 +389,15 @@ pub fn current_waits(items: Vec<QueueItem>, cards: Set<str>, today: str, now_ns:
             let parts = item.handoff.split(", until ")
             if parts.len() < 2 { continue }
             let end = parts[parts.len() - 1].trim()
-            let words = end.split(" ")
-            let answered = words.len() == 2 && words[0] == "card" && !cards.contains(words[1])
+            // Only the board reader can confirm delivery. A dismissed card also disappears.
+            if end.starts_with("card ") { continue }
             let past = if end.len() == 10 {
                 try { let _ = std.time.parse_date(end)?; std.text.cmp(end, today) != .Greater } catch { std.Malformed { .. } => false }
             } else {
                 let time = if end.len() == 17 && end.ends_with("Z") { "${end[0u64..16u64]}:00Z" } else { end.clone() }
                 try { std.time.parse_rfc3339(time)?.ns <= now_ns } catch { std.Malformed { .. } => false }
             }
-            if !item.dependency_done && !done.contains(end) && !answered && !past { continue }
+            if !item.dependency_done && !done.contains(end) && !past { continue }
         }
         out.push(item.clone())
     }

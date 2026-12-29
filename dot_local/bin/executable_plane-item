@@ -88,7 +88,7 @@ PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
 NO_REQUEST = "Request: none"
-HANDOFF_READER = 5
+HANDOFF_READER = 4
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
@@ -802,24 +802,46 @@ def handoff_fields(description, comments):
     return {"request": request, "handoff": last_handoff(written), "card": card, "words": words, "lead": lead, "wake_id": wake_id}
 
 
+def forwarded_answer(conn, card, receipt):
+    # A request to forward is not delivery. Look for the exact validated reply
+    # from the selected relay in the destination after this answer was given.
+    return conn.execute("""
+        SELECT 1 FROM workflow_steps a JOIN orchestration_v2_projection_messages m
+          ON m.thread_id = ? AND m.role = 'user' AND m.created_at >= a.started_at
+        WHERE a.run_id = ? AND a.name = 'log-answered' AND a.status = 'completed'
+          AND json_extract(a.result_json, '$.release') = 1
+          AND json_extract(m.payload_json, '$.senderThreadId') = ?
+          AND trim(json_extract(m.payload_json, '$.text')) = trim(json_extract(a.result_json, '$.text'))
+        LIMIT 1""", (receipt["recipient"], card, receipt["forwarder"])).fetchone() is not None
+
+
 def release_answers(rows):
     waits = [(row, row["handoff"].rsplit(" ", 1)[-1]) for row in rows if wait_kind(row["handoff"]) == "card"]
+    cards = {card for _, card in waits}
+    cards.update(row["card"] for row in rows if len(row.get("card", "")) == 32)
     db = Path.home() / ".t3/userdata/statev2.sqlite"
-    if not waits or not db.is_file():
+    if not cards or not db.is_file():
         return rows
+    delivered = set()
     try:
         conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
         try:
-            cards = sorted({card for _, card in waits})
             args = ",".join("?" for _ in cards)
-            delivered = {row[0] for row in conn.execute(f"""
-                SELECT run_id FROM workflow_steps WHERE run_id IN ({args}) AND name = 'reply'
-                AND status = 'completed' AND json_extract(result_json, '$.ok') = 1
-                AND json_extract(result_json, '$.release') = 1""", cards)}
+            for card, result in conn.execute(f"""
+                    SELECT run_id, result_json FROM workflow_steps WHERE run_id IN ({args})
+                    AND name = 'reply' AND status = 'completed'""", sorted(cards)):
+                receipt = json.loads(result or "null") or {}
+                if receipt.get("ok") is True and receipt.get("release") is True:
+                    delivered.add(card)
+                elif receipt.get("forwarder") and receipt.get("recipient") and forwarded_answer(conn, card, receipt):
+                    delivered.add(card)
         finally:
             conn.close()
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, ValueError) as exc:
         raise Failure(f"cannot read decision deliveries: {exc}") from exc
+    for row in rows:
+        if row.get("card") in delivered:
+            row["owner_released"] = row["card"]
     for row, card in waits:
         if card in delivered:
             row["handoff"] = "Given to: " + row["lead"] if row["lead"] else ""
@@ -831,10 +853,10 @@ def read_handoffs(plane, project_id, rows, prior, entries=None):
     def read(row):
         cached = prior.get(row["key"], {})
         if (row["updated_at"] and cached.get("updated_at") == row["updated_at"]
-                and cached.get("reader") in (4, HANDOFF_READER) and cached.get("key") == row["key"]
+                and cached.get("reader") == HANDOFF_READER and cached.get("key") == row["key"]
                 and isinstance(cached.get("request"), bool) and isinstance(cached.get("handoff"), str)
                 and cached.get("words") and "lead" in cached and "wake_id" in cached):
-            return {**cached, "reader": HANDOFF_READER}
+            return cached.copy()
         entry = entries[row["key"]] if entries is not None else plane.lookup(row["key"])[1]
         comments = plane.comments(project_id, entry["id"])
         fields = handoff_fields(entry.get("description_html"), comments)
@@ -942,6 +964,8 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
         for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key), strict=True):
             row["handoff"] = info["handoff"]
             row["lead"] = info.get("lead", "")
+            if info.get("owner_released"):
+                row["waits_for_owner"] = False
             if info.get("released"):
                 row["released"] = info["released"]
                 if row["group"] == "unstarted" and row["lead"]:

@@ -1186,14 +1186,14 @@ const THREAD_ID_RE = /^[A-Za-z0-9:_.-]+$/;
 // The line about such a lead, as leadLine writes it: its thread and the minutes.
 const LEAD_LINE = /^lead (\S+) ".*" has been idle for (\d+) min with an open chat, and set no alarm/;
 const leadLine = ({ threadId, minutes }: LeadStop, title = ""): string => `lead ${threadId} "${title}" has been idle for ${minutes} min with an open chat, and set no alarm after a reminder`;
-interface LeadMark { stop: string; remindedAt: number; told: boolean }
-interface LeadStop { threadId: string; stop: string; minutes: number; repeat?: number }
-interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; paused?: number; excused: number; repeat?: number }
+interface LeadMark { checkHold?: boolean; completion?: number; stop: string; remindedAt: number; told: boolean }
+interface LeadStop { threadId: string; stop: string; minutes: number; repeat?: string }
+interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; paused?: number; excused: number; repeat?: string }
 
 function leadMarks(v: unknown): Record<string, LeadMark> {
   const out: Record<string, LeadMark> = {};
   if (v && typeof v === "object" && !Array.isArray(v)) {
-    for (const [id, x] of Object.entries(v as Record<string, any>)) if (typeof x?.stop === "string" && Number.isFinite(x.remindedAt)) out[id] = { stop: x.stop, remindedAt: x.remindedAt, told: x.told === true };
+    for (const [id, x] of Object.entries(v as Record<string, any>)) if (typeof x?.stop === "string" && Number.isFinite(x.remindedAt)) out[id] = { checkHold: x.checkHold === true, completion: Number(x.completion) || 0, stop: x.stop, remindedAt: x.remindedAt, told: x.told === true };
   }
   return out;
 }
@@ -1218,28 +1218,30 @@ function nonLeadThreads() {
   return new Set([bareId(MAIN_THREAD_ID), bareId(readThreadId().threadId)]);
 }
 
-const finishedRepeatSql = (nowIso: string) => `SELECT json_extract(pr.value,'$.number')
-  FROM json_each(t.payload_json,'$.pullRequests') pr
+// A rerun can start before the lead stops. Only its completion must follow the
+// last turn. Pair each completion with the preceding observation of that watch.
+const sameWatch = (event: string) => ["number","repository","host","watch.startedAt","watch.headSha"]
+  .map(field => `json_extract(${event}.payload_json,'$.${field}') = json_extract(pr.value,'$.${field}')`).join(" AND ");
+
+const finishedRepeatSql = (nowIso: string) => `SELECT group_concat(json_extract(pr.value,'$.number') || ':' || e.sequence)
+  FROM json_each(t.payload_json,'$.pullRequests') pr JOIN orchestration_events e ON e.stream_id = t.thread_id
   WHERE COALESCE(json_extract(t.payload_json,'$.snoozedUntil') > ${sqlQuote(nowIso)}, 0) = 0
     AND json_extract(pr.value,'$.snapshot.state') = 'open'
-    AND json_extract(pr.value,'$.snapshot.checksState') = 'passing'
+    AND json_extract(pr.value,'$.snapshot.checksState') IN ('passing','failing')
     AND json_extract(pr.value,'$.watch.checksPending') = 0
-    AND json_array_length(pr.value,'$.watch.passedChecks') > 0
     AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL})
-    AND EXISTS (
-      SELECT 1 FROM orchestration_events e
-      WHERE e.application_event_version = 2 AND e.aggregate_kind = 'thread' AND e.stream_id = t.thread_id
-        AND e.sequence > COALESCE((SELECT MAX(sequence) FROM orchestration_events INDEXED BY orchestration_events_v2_run_updated_idx
-          WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = t.thread_id AND event_type = 'run.updated'), 0)
-        AND e.event_type = 'thread.pull-request-link-updated'
-        AND json_extract(e.payload_json,'$.number') = json_extract(pr.value,'$.number')
-        AND json_extract(e.payload_json,'$.repository') = json_extract(pr.value,'$.repository')
-        AND json_extract(e.payload_json,'$.host') = json_extract(pr.value,'$.host')
-        AND json_extract(e.payload_json,'$.watch.startedAt') = json_extract(pr.value,'$.watch.startedAt')
-        AND json_extract(e.payload_json,'$.watch.headSha') = json_extract(pr.value,'$.watch.headSha')
-        AND json_extract(e.payload_json,'$.watch.checksPending') = 1
-        AND json_array_length(e.payload_json,'$.watch.passedChecks') > 0)
-  LIMIT 1`;
+    AND e.application_event_version = 2 AND e.aggregate_kind = 'thread'
+    AND e.sequence > COALESCE((SELECT MAX(sequence) FROM orchestration_events INDEXED BY orchestration_events_v2_run_updated_idx
+      WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = t.thread_id AND event_type = 'run.updated'), 0)
+    AND e.event_type = 'thread.pull-request-link-updated' AND ${sameWatch("e")}
+    AND json_extract(e.payload_json,'$.watch.checksPending') = 0
+    AND json_extract(e.payload_json,'$.snapshot.checksState') IN ('passing','failing')
+    AND (SELECT json_extract(prev.payload_json,'$.watch.checksPending') = 1
+                AND json_array_length(prev.payload_json,'$.watch.passedChecks') > 0
+         FROM orchestration_events prev
+         WHERE prev.stream_id = t.thread_id AND prev.application_event_version = 2 AND prev.aggregate_kind = 'thread'
+           AND prev.event_type = 'thread.pull-request-link-updated' AND prev.sequence < e.sequence AND ${sameWatch("prev")}
+         ORDER BY prev.sequence DESC LIMIT 1)`;
 
 const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>, only?: string) => `SELECT t.thread_id, t.title AS title,
   (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
@@ -1276,7 +1278,8 @@ export function dueLeads(rows: LeadRow[], marks: Record<string, LeadMark>, now: 
     if (excused || !at) continue;
     const mark = marks[threadId]?.stop === stop ? marks[threadId] : undefined;
     if (repeat) {
-      if (!mark) due.remind.push({ threadId, stop, repeat, minutes: Math.floor((now - at) / 60_000) });
+      const unseen = repeat.split(",").filter(pair => Number(pair.split(":")[1]) > (marks[threadId]?.completion ?? 0));
+      if (unseen.length) due.remind.push({ threadId, stop, repeat: unseen.join(","), minutes: Math.floor((now - at) / 60_000) });
       continue;
     }
     if (mark?.told || now - Math.max(at, mark?.remindedAt ?? 0) < LEAD_WAIT_MS) continue;
@@ -1446,13 +1449,27 @@ function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, found: Ca
   appendWorkflowLog("watchdog-hourly", "ok", "", { action: "watchdog-requests", changed, gaps, fresh, covered, duration_ms: Date.now() - started });
 }
 
-async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>, assigned?: Set<string>): Promise<LeadRow[]> {
+async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>, listed: Set<string>, assigned?: Set<string>): Promise<LeadRow[]> {
   const excluded = nonLeadThreads();
   const candidates = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString(), assigned ?? new Set()))) as unknown as LeadRow[];
   const rows = candidates.filter(r => !excluded.has(bareId(r.thread_id)));
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
   const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || r.child || r.paused || held.has(r.thread_id) || (!r.repeat && live(r)) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
+  // Wording alone cannot establish or release a hold. Route a possible
+  // pause to the Coordinator for judgment at the normal idle deadline.
+  const due = dueLeads(rows.map(r => {
+    const id = r.thread_id;
+    const guarded = r.paused || listed.has(id);
+    const mark = alerted.leads[id];
+    if (!guarded && mark?.checkHold) delete alerted.leads[id];
+    const excused = r.pinned || r.child || held.has(id) || (!r.repeat && live(r));
+    if (guarded && !excused && now - Date.parse(r.ended) >= LEAD_WAIT_MS &&
+        !(mark?.checkHold && mark.stop === r.stop)) {
+      noteStuck(found, `Check whether the pause for lead ${id} still applies. Leave it stopped until the person who paused it releases it.`);
+      alerted.leads[id] = { stop: r.stop, remindedAt: now, told: true, checkHold: true };
+    }
+    return { ...r, excused: guarded || excused ? 1 : 0 };
+  }), alerted.leads, now, assigned !== undefined);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
@@ -1548,13 +1565,15 @@ async function remindLeads(now: number, leads: readonly LeadStop[], paths: Retur
     const sql = LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString(), new Set([threadId]), threadId);
     const [current] = await sqliteRows(paths.sqliteBin, paths.t3Db, sql);
     if (!current || current.stop !== stop || current.paused || current.pinned || current.child ||
-        (repeat ? current.repeat !== repeat : current.excused)) continue;
+        (repeat ? !repeat.split(",").every(pair => String(current.repeat).split(",").includes(pair)) : current.excused)) continue;
     const state = fs.existsSync(paths.stateFile) ? fs.readFileSync(paths.stateFile, "utf8") : "";
     const holds = holdSnapshot(state, now, readAlerted(paths.alertedPath).holdAnchor);
     if (holds.heldLeads.has(threadId) || holds.threads.has(threadId)) continue;
-    const marker = LEAD_MARKER + Date.parse(stop).toString(36);
-    const message = repeat ? `Watchdog: the repeated checks on #${repeat} passed. Check the result. Keep any pause or hold in effect.` : LEAD_REMINDER;
-    const { ok } = await deliverNotice("no-alarm", threadId, message, { marker, told: (saved) => { saved.leads[threadId] = { stop, remindedAt: now, told: false }; } });
+    const pairs = repeat?.split(",").map(pair => pair.split(":")) ?? [];
+    const completion = Math.max(0, ...pairs.map(pair => Number(pair[1])));
+    const marker = LEAD_MARKER + (completion ? "check-" + completion : Date.parse(stop).toString(36));
+    const message = repeat ? `Watchdog: repeated checks finished on ${pairs.map(([number]) => "#" + number).join(", ")}. Check the result. Keep any pause or hold in effect.` : LEAD_REMINDER;
+    const { ok } = await deliverNotice("no-alarm", threadId, message, { marker, told: (saved) => { saved.leads[threadId] = { stop, remindedAt: now, told: false, completion: completion || saved.leads[threadId]?.completion }; } });
     if (!ok) continue; // its `watchdog-delivery` row says why, and the next scan tries again
     sent += 1;
     appendWorkflowLog("watchdog-hourly", "reminded", "", { action: "watchdog-lead", threadId, minutes, repeat });
@@ -1855,7 +1874,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
     });
     const assigned = snapshot === null ? undefined : new Set(snapshot?.board.flatMap(row => row.lead ? [row.lead] : []) ?? []);
     try {
-      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, new Set([...allHeld, ...holds.heldLeads]), installWaiters, assigned);
+      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, allHeld, installWaiters, holds.heldLeads, assigned);
       if (snapshot) {
         try {
           scanRequests(now, leads, alerted, found, snapshot.board, snapshot.started, cards);

@@ -415,7 +415,7 @@ workflow(
 
     const reply = yield* step(
       "reply",
-      { returns: Schema.Struct({ ok: Schema.Boolean, release: Schema.optionalKey(Schema.Boolean) }) },
+      { returns: Schema.Struct({ ok: Schema.Boolean, release: Schema.optionalKey(Schema.Boolean), forwarder: Schema.optionalKey(Schema.String), recipient: Schema.optionalKey(Schema.String) }) },
       Effect.gen(function* () {
         const opening = `Decision ${key} is answered, but it ${replyThreadId === "" ? "has no thread to go to" : `was not confirmed in thread ${replyThreadId}`}`;
         // The Coordinator hears it, or Main when the send to the Coordinator failed: two threads told to pass it on would resume the lead twice.
@@ -437,7 +437,10 @@ workflow(
           if (state !== "absent") break;
         }
         row({ outcome: res.state === "absent" ? "reply-undelivered" : "reply-unconfirmed", thread: replyThreadId, detail: res.detail, told });
-        return { ok: false };
+        const relay = told.find(t => t.state !== "absent");
+        return relay && replyThreadId && given.release
+          ? { ok: false, forwarder: relay.thread, recipient: replyThreadId }
+          : { ok: false };
       }),
     );
     // Step 3 (gate movers): appended after `reply`, so a run journaled before it replays unchanged. A card about an open owner gate also reaches that gate's run.

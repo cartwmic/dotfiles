@@ -235,7 +235,7 @@ function makeT3Db(file, rows = {}) {
   // messages {id, thread, role, at (ms since epoch), createdBy, text, streaming, extra (payload fields)}; tasks {thread, enabled}
   for (const m of rows.messages || []) sql.push(`INSERT INTO orchestration_v2_projection_messages VALUES (${sqlq(m.id)}, ${sqlq(m.thread)}, NULL, NULL, ${sqlq(m.role || 'assistant')}, ${m.streaming ? 1 : 0}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(JSON.stringify({ createdBy: m.createdBy ?? 'agent', text: m.text ?? 'a message', ...(m.extra || {}) }))});`);
   for (const [i, k] of (rows.tasks || []).entries()) sql.push(`INSERT INTO scheduled_tasks VALUES ('task${i}', ${sqlq(k.thread)}, ${k.enabled === false ? 0 : 1});`);
-  for (const e of rows.watchEvents ?? []) sql.push(`INSERT INTO orchestration_events VALUES (NULL, ${sqlq(e.thread)}, 2, 'thread', 'thread.pull-request-link-updated', ${sqlq(e.time)}, ${sqlq(JSON.stringify(e.link))});`);
+  for (const e of rows.watchEvents ?? []) sql.push(`INSERT INTO orchestration_events VALUES (NULL, ${sqlq(e.thread)}, 2, 'thread', ${sqlq(e.type ?? 'thread.pull-request-link-updated')}, ${sqlq(e.time)}, ${sqlq(JSON.stringify(e.link))});`);
   for (const id of rows.answered ?? []) sql.push(`INSERT INTO workflow_steps VALUES (${sqlq(id)}, 'log-answered', 'completed');`);
   // workflowRuns {input, ended}
   for (const [i, w] of (rows.workflowRuns || []).entries()) sql.push(`INSERT INTO workflow_runs VALUES ('wr${i}', ${sqlq(JSON.stringify(w.input))}, ${sqlq(w.ended ? minsAgo(1) : null)});`);
