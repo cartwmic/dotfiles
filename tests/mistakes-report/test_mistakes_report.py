@@ -335,9 +335,11 @@ class WeeklyTest(Base):
         self.assertEqual(len(Shartifacts.log), 1)
 
     def test_a_run_that_paid_and_made_no_page_leaves_its_cost(self):
+        from urllib.error import HTTPError
         for hour in (0, 1):
-            with self.assertRaises(OSError):
+            with self.assertRaises(HTTPError) as failure:
                 self.run_at(NOW + timedelta(hours=hour), fake_model, "--shartifacts", self.url + "/unavailable", "--others", json.dumps([{"name": "b", "notRead": "it is off"}] * hour))
+            failure.exception.close()
         self.run_at(NOW + timedelta(hours=2), fake_model, "--others", json.dumps([{"name": "a", "notRead": "it is off"}]))
         rows = [json.loads(l) for l in (self.state / "runs.jsonl").read_text().splitlines()]
         self.assertEqual([(r["published"], r["calls"], r["input_tokens"]) for r in rows], [(False, 1, 400), (False, 0, 0), (True, 0, 0)])

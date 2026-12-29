@@ -258,6 +258,10 @@ def standalone_sessions(start, stats):
                 yield kind, native, path
 
 
+def untimed_positions(header):
+    return read_json_dict(os.path.join(state_dir(), "runs", header.get("run_id", ""), "untimed.json"))
+
+
 def standalone_exchanges(db, window, stats, positions, wanted=None):
     start, end = parse(window["start"]), parse(window["end"])
     linked = set()
@@ -273,7 +277,13 @@ def standalone_exchanges(db, window, stats, positions, wanted=None):
         tid = "standalone-" + kind + "-" + hashlib.sha256(native.encode()).hexdigest()[:32]
         if wanted is not None and tid not in wanted:
             continue
-        previous = positions.get(tid, 0)
+        # Keep one file time per observed batch. Appending a correction must
+        # not move an older untimed promise into the correction's window.
+        batches = positions.get(tid, [])
+        previous = batches[-1][0] if batches else 0
+        batch_index = 0
+        last_line = previous
+        file_time = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
         messages = []
         personal = False
         for entry in readers.by_kind(kind).read(path):
@@ -289,15 +299,19 @@ def standalone_exchanges(db, window, stats, positions, wanted=None):
             when = entry.time
             if when is None:
                 stats["untimed_entries"] += 1
-                if entry.line <= previous:
+                if wanted is None and entry.line <= previous:
                     continue
-                when = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+                while batch_index < len(batches) and batches[batch_index][0] < entry.line:
+                    batch_index += 1
+                when = parse(batches[batch_index][1]) if batch_index < len(batches) else file_time
                 if start <= when < end:
-                    positions[tid] = entry.line
+                    last_line = entry.line
             if start <= when < end:
                 messages.append({"message_id": f"{tid}-{entry.line}", "ref": f"line {entry.line}" + (" (file time)" if entry.time is None else ""),
                                  "time": fmt(when), "author": "cannot tell" if entry.kind == "user" else "answer to possible owner",
                                  "text": entry.text})
+        if wanted is None and last_line > previous:
+            positions[tid] = [*batches, [last_line, fmt(file_time)]]
         if messages:
             sessions[tid, kind + " standalone"] = messages
     stats["standalone"] = len(sessions)
@@ -436,7 +450,7 @@ def cmd_inputs(a, stats):
         window = {"start": start, "end": end, "sign_in": owner_sign_in()}
 {{ if eq .profile "personal" }}        threads = owner_exchanges(db, a.t3_home, window) if start < end else {}
         # Only a settled run can advance the position in an untimed transcript.
-        positions = read_json_dict(os.path.join(state_dir(), "runs", header.get("run_id", ""), "untimed.json"))
+        positions = untimed_positions(header)
         if start < end:
             threads.update(standalone_exchanges(db, window, stats, positions))
         native_unread = stats.get("unread_entries", 0)
@@ -980,7 +994,7 @@ def load_direct_answers(t3_home, threads, min_time, end_iso, term=None):
         native = {tid for tid in valid_threads if tid.startswith("standalone-")}
         if native:
             bounds = {"start": since_iso or "1970-01-01T00:00:00Z", "end": end_iso}
-            exchanges = standalone_exchanges(db, bounds, {}, {}, wanted=native)
+            exchanges = standalone_exchanges(db, bounds, {}, untimed_positions(read_ledger()[0]), wanted=native)
             for (tid, _), messages in exchanges.items():
                 for m in messages:
                     if m["author"] == "answer to possible owner" and (term is None or term.casefold() in m["text"].casefold()):

@@ -89,6 +89,30 @@ class OwnerSide(unittest.TestCase):
         self.assertTrue(unread["wake"])
         self.assertIn("unread", (Path(unread["out"]) / "NOT-READ.txt").read_text())
 
+    def test_untimed_correction_preserves_prior_file_time(self):
+        root = self.w.t3 / "home"
+        env = {"HOME": str(root)}
+        path = root / ".cursor/projects/project/agent-transcripts/sample.jsonl"
+        path.parent.mkdir(parents=True)
+        for k, turns in enumerate(([("user", "Fix exports"), ("assistant", "I will fix exports")],
+                                   [("assistant", "Correction: exports still fail")])):
+            with path.open("a") as stream:
+                for role, text in turns:
+                    print(json.dumps({"role": role, "message": {"content": [{"type": "text", "text": text}]}}), file=stream)
+            stamp = (world.N0 + k * world.DAY).timestamp() - 10
+            os.utime(path, (stamp, stamp))
+            self.owner(2, "check", run=str(k))
+            out = self.w.inputs(k, env=env)["out"]
+            source, = (Path(out) / "threads").glob("standalone-*.json")
+            if not k:
+                first = json.loads(source.read_text())["messages"][-1]
+                self.assertEqual(world.stand("settle", "--empty", "--out", out, "--now", self.w.day(k), env=env).returncode, 0)
+        result = world.stand("earlier", "--out", out, str(source), "3", "fix exports", "--t3-home", str(self.w.t3), env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        earlier = json.loads(result.stdout)["earlier"]
+        self.assertEqual(earlier["text"], first["text"])
+        self.assertEqual(earlier["time"], first["time"])
+
     def test_standalone_chats_wake_the_reader_without_a_t3_message(self):
         root = self.w.t3 / "home"
         records = {
