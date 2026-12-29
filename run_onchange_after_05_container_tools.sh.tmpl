@@ -23,6 +23,10 @@ export MISE_DISABLE_TOOLS=codex
 {{ end -}}
 log INFO "mise install"
 mise install || { log ERROR "mise install failed"; exit 1; }
+{{ if $agentHost -}}
+# That install wrote the commands anew without Codex's, also when it had nothing to install. This brings back the command of a Codex that is there.
+env -u MISE_DISABLE_TOOLS mise reshim || log ERROR "mise reshim failed; the codex command may be missing"
+{{ end -}}
 log INFO "mise run install-claude"
 mise run install-claude || { log ERROR "the Claude Code install failed"; exit 1; }
 "$HOME/.local/user_scripts/install_t3.sh" --container || exit 1

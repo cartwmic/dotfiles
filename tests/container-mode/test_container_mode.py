@@ -447,12 +447,16 @@ import os, sys, tomllib
 from pathlib import Path
 wanted = {t for f in Path.home().glob(".config/mise/conf.d/*.toml") for t in tomllib.loads(f.read_text()).get("tools", {})}
 installed = Path.home() / "installed"
-wanted.discard(os.environ.get("MISE_DISABLE_TOOLS"))
+disabled = os.environ.get("MISE_DISABLE_TOOLS")
+wanted.discard(disabled)
+if sys.argv[1:] in (["install"], ["reshim"]):   # like mise, both write the commands anew, without those of a disabled tool
+    earlier = Path.home() / "installed-earlier"
+    (Path.home() / "commands").write_text(" ".join(t for t in (earlier.read_text().split() if earlier.exists() else []) if t != disabled))
 if sys.argv[1:] == ["install"]:
     installed.write_text(" ".join(sorted(wanted - {os.environ.get("NOT_INSTALLED")})))
 elif sys.argv[1:] == ["ls", "--missing"]:
     print("".join(t + " (missing)\\n" for t in sorted(wanted - set(installed.read_text().split()))), end="")
-elif sys.argv[1:] != ["run", "install-claude"]:
+elif sys.argv[1:] not in (["run", "install-claude"], ["reshim"]):
     sys.exit("unexpected: %%s" %% sys.argv[1:])
 """ % sys.executable
 
@@ -481,6 +485,12 @@ elif sys.argv[1:] != ["run", "install-claude"]:
 class SetupScriptOnTheAgentHost(SetupScript):
     """The same script where Codex belongs: the same tools and no complaint, because script 96 installs Codex."""
     STEWARD, MORE = "agent-host", FOLLOWS
+
+    def test_the_codex_command_from_an_earlier_start_is_still_there_after_the_setup(self):
+        (self.home / "installed-earlier").write_text("codex gh")
+        done = self.setup_script()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual((self.home / "commands").read_text().split(), ["codex", "gh"])
 
 
 class OffAndWrong(unittest.TestCase):
