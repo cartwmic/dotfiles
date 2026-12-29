@@ -365,6 +365,42 @@ def main(
             print(str(rollback_path))
             return 0
 
+        stop_input = None
+        if args.cmd == "stop":
+            completed_tools = None
+            if args.message_file:
+                text = args.message_file.read_text(encoding="utf-8")
+                turn_key = args.turn_key or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+                stop_hook_active = False
+                transcript_path = args.transcript_path
+            else:
+                text, inferred_key, stdin_session, stop_hook_active, stdin_transcript, completed_tools = _read_text_from_stop_stdin()
+                if stdin_session and not session:
+                    session = stdin_session
+                turn_key = args.turn_key or inferred_key or "empty"
+                transcript_path = args.transcript_path or stdin_transcript
+            invocation_id = _new_id()
+            if _is_stop_disabled_for_session(session):
+                log.record_action(
+                    action_id=_new_id(),
+                    utc=_utc_now(),
+                    action="stop",
+                    rule="all",
+                    playbook_id="",
+                    model="",
+                    mode="off",
+                    outcome="skipped-off",
+                    confidence=None,
+                    duration_ms=0,
+                    session=session,
+                    invocation_id=invocation_id,
+                    attempts=0,
+                    retries=0,
+                )
+                _maybe_kick_main_turn_sync()
+                return 0
+            stop_input = (text, turn_key, stop_hook_active, transcript_path, completed_tools, invocation_id)
+
         ep_only_stop = args.cmd == "stop" and bool(args.rule) and all(r == EMPTY_PROMISE_RULE.name for r in args.rule)
         experiment = (args.cmd in ("bench", "utility-sample") or getattr(args, "grade", False)
                       or getattr(args, "model", None) is not None or bool(getattr(args, "message_file", None)))
@@ -449,40 +485,11 @@ def main(
             )
 
         if args.cmd == "stop":
-            completed_tools = None
-            if args.message_file:
-                text = args.message_file.read_text(encoding="utf-8")
-                turn_key = args.turn_key or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-                stop_hook_active = False
-                transcript_path = args.transcript_path
-            else:
-                text, inferred_key, stdin_session, stop_hook_active, stdin_transcript, completed_tools = _read_text_from_stop_stdin()
-                if stdin_session and not session:
-                    session = stdin_session
-                turn_key = args.turn_key or inferred_key or "empty"
-                transcript_path = args.transcript_path or stdin_transcript
+            assert stop_input is not None
+            text, turn_key, stop_hook_active, transcript_path, completed_tools, invocation_id = stop_input
 
             requested_rules = list(args.rule) if args.rule else None
             deadline_at = started + float(args.deadline)
-            invocation_id = _new_id()
-
-            if _is_stop_disabled_for_session(session):
-                log.record_action(
-                    action_id=_new_id(),
-                    utc=_utc_now(),
-                    action="stop",
-                    rule="all",
-                    playbook_id="",
-                    model=args.model or "",
-                    mode="off",
-                    outcome="skipped-off",
-                    confidence=None,
-                    duration_ms=0,
-                    session=session,
-                    invocation_id=invocation_id,
-                )
-                _maybe_kick_main_turn_sync()
-                return 0
 
             if requested_rules:
                 for name in requested_rules:
