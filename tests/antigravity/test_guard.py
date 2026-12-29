@@ -175,11 +175,19 @@ class AntigravityGuard(unittest.TestCase):
         ):
             bad_raw = json.dumps({"hookEventName": "PreToolUse", "toolCall": {"id": "toolu_03", "name": tool, "args": bad_args}, "cwd": str(project)})
             good_raw = json.dumps({"hookEventName": "PreToolUse", "toolCall": {"id": "toolu_04", "name": tool, "args": good_args}, "cwd": str(project)})
+            log = Path(tempfile.mkdtemp()) / "guard.jsonl"
+            self.addCleanup(shutil.rmtree, log.parent, True)
             with self.subTest(tool=tool, bad=bad_args):
-                out = self.guard(bad_raw)
+                r = subprocess.run(["sh", "-c", self.command], input=bad_raw, capture_output=True, text=True, timeout=30,
+                                   env=dict(os.environ, HOME=str(self.home), AGENT_HARNESS_GUARD_LOG=str(log)))
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                out = json.loads(r.stdout)
                 self.assertEqual(out["decision"], "deny", out)
                 self.assertIn("refused", out["reason"].lower())
-                self.assertEqual(self.guard(good_raw), {"decision": "allow"})
+                rows = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["action"], "refuse")
+                self.assertEqual(self.guard(good_raw), {})
 
 
 if __name__ == "__main__":

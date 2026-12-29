@@ -160,6 +160,16 @@ class CursorShellGuard(unittest.TestCase):
             with self.subTest(profile=profile, case="file_path in project"):
                 ok_payload = json.dumps({"hook_event_name": "preToolUse", "tool_name": "Grep", "tool_input": {"pattern": "foo", "file_path": str(project)}, "cwd": str(project)})
                 self.assertPasses(profile, ok_payload)
+        log = Path(tempfile.mkdtemp()) / "guard.jsonl"
+        self.addCleanup(shutil.rmtree, log.parent, True)
+        bad_payload = json.dumps({"hook_event_name": "preToolUse", "tool_name": "Grep", "tool_input": {"pattern": "foo", "file_path": str(self.home)}, "cwd": str(project)})
+        r = subprocess.run(["sh", "-c", self.commands["personal"]], input=bad_payload, capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, HOME=str(self.home), AGENT_HARNESS_GUARD_LOG=str(log)))
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(json.loads(r.stdout)["permission"], "deny")
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["action"], "refuse")
 
 
 if __name__ == "__main__":

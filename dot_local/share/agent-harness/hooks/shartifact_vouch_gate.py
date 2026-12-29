@@ -288,7 +288,7 @@ def patch_targets_kill_switch(patch):
     if not isinstance(patch, str):
         return False
     for line in patch.splitlines():
-        match = PATCH_WRITE_HEADER.match(line.rstrip("\r"))
+        match = PATCH_WRITE_HEADER.match(line)
         if match and kill_switch_path(match.group(1).strip()):
             return True
     return False
@@ -303,13 +303,13 @@ def decide(data):
         if action in PLANE_READS:
             return "plane-page-deny", "page " + action, None, "a read"
         return "plane-page-deny", "page %s" % (action if isinstance(action, str) else "unknown"), "plane-page-deny: %s." % PLANE_REASON, PLANE_REASON
-    if tool in ("Write", "Edit", "NotebookEdit"):
-        if kill_switch_path(tool_input.get("notebook_path") if tool == "NotebookEdit" else tool_input.get("file_path")):
-            why = "the vouch kill switch is the operator's: an agent does not create it"
-            return "shartifact-vouch", "kill-switch write", "shartifact-vouch gate: %s." % why, why
-        return None
-    if tool == "apply_patch":
-        if patch_targets_kill_switch(tool_input.get("command")):
+    if tool in ("Write", "Edit", "NotebookEdit", "apply_patch"):
+        targets_switch = (
+            patch_targets_kill_switch(tool_input.get("command"))
+            if tool == "apply_patch"
+            else kill_switch_path(tool_input.get("notebook_path") if tool == "NotebookEdit" else tool_input.get("file_path"))
+        )
+        if targets_switch:
             why = "the vouch kill switch is the operator's: an agent does not create it"
             return "shartifact-vouch", "kill-switch write", "shartifact-vouch gate: %s." % why, why
         return None

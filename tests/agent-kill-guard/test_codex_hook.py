@@ -112,6 +112,23 @@ class HooksJson(unittest.TestCase):
     def setUpClass(cls):
         cls.scripts = {"personal": render(HOOKS_TMPL, PERSONAL_HUB), "work": render(HOOKS_TMPL, WORK)}
 
+    def test_upgrading_vouch_matcher_replaces_group_in_place(self):
+        old_vouch = {
+            "matcher": "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$",
+            "hooks": GATE_GROUP["hooks"],
+        }
+        existing = json.dumps({
+            "hooks": {
+                "PreToolUse": [OURS, old_vouch, OWNER_GROUP, T3_TEXT_GROUP],
+                "Stop": [STOP_GROUP],
+                "SessionStart": [REMIND_GROUP],
+                "UserPromptSubmit": [PACE_GROUP],
+            }
+        })
+        upgraded = json.loads(modify(self.scripts["personal"], existing))
+        self.assertEqual(upgraded["hooks"]["PreToolUse"], [OURS, GATE_GROUP, OWNER_GROUP, T3_TEXT_GROUP])
+        self.assertEqual(modify(self.scripts["personal"], json.dumps(upgraded)), json.dumps(upgraded))
+
     def test_a_missing_or_empty_file_gets_only_our_group_and_both_profiles_share_one_command(self):
         for profile, script in self.scripts.items():
             for existing in ("", "  \n"):
