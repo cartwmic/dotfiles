@@ -326,9 +326,10 @@ def py_indirect_child_findings(src):
     for start_line, end_line, nested in children:
         if start_line - 1 < len(in_doc) and in_doc[start_line - 1]:
             continue
+        offset = 1 if end_line > start_line and lines[start_line - 1].rstrip().endswith("\\") else 0
         for child_line, kind in py_indirect_child_findings(nested):
-            parent_line = start_line if end_line == start_line else min(start_line + child_line - 1, end_line)
-            if kind == "fixed-sleep" and real_clock_marked(lines, parent_line, "py"):
+            parent_line = start_line if end_line == start_line else min(start_line + offset + child_line - 1, end_line)
+            if end_line == start_line and kind == "fixed-sleep" and real_clock_marked(lines, parent_line, "py"):
                 continue
             out.append((parent_line, kind))
     return out
@@ -346,9 +347,10 @@ def py_text_findings(text):
     for start_line, end_line, child_src in children:
         if start_line - 1 < len(in_doc) and in_doc[start_line - 1]:
             continue
+        offset = 1 if end_line > start_line and lines[start_line - 1].rstrip().endswith("\\") else 0
         for child_line, kind in py_indirect_child_findings(child_src):
-            parent_line = start_line if end_line == start_line else min(start_line + child_line - 1, end_line)
-            if kind == "fixed-sleep" and real_clock_marked(lines, parent_line, "py"):
+            parent_line = start_line if end_line == start_line else min(start_line + offset + child_line - 1, end_line)
+            if end_line == start_line and kind == "fixed-sleep" and real_clock_marked(lines, parent_line, "py"):
                 continue
             out.append((parent_line, kind))
     for i in range(len(lines)):

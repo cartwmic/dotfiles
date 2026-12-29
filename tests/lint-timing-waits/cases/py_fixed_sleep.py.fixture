@@ -73,4 +73,9 @@ def outer_imports():
         while not ready():
             pause(0.1)
     """])
+    run(["python3", "-c", textwrap.dedent("""\
+        from time import sleep as pause
+        pause(2)  # real-clock: intentional wait
+        pause(2)  # EXPECT: fixed-sleep
+    """)])
     return shadowed_event, delays
