@@ -45,11 +45,15 @@ class Delivery(unittest.TestCase):
         cli.chmod(0o700)
         self.send('20')
 
-    def send(self, *args, text='', ok=True):
+    def send(self, *args, text='', ok=True, extra_env=None):
+        env = dict(os.environ, HOME=str(self.home), T3CODE_THREAD_ID='source', AGENT_COORDINATOR_THREAD_ID='coord',
+                   XDG_STATE_HOME=str(self.home), PATH=str(self.home)+':'+os.environ['PATH'])
+        env.pop('T3_ACP_MCP_NODE', None)
+        env.pop('T3_ACP_MCP_ENTRYPOINT', None)
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run([sys.executable, '-IB', HOOK, *args],
-                                env=dict(os.environ, HOME=str(self.home), T3CODE_THREAD_ID='source', AGENT_COORDINATOR_THREAD_ID='coord', XDG_STATE_HOME=str(self.home),
-                                         PATH=str(self.home)+':'+os.environ['PATH']),
-                                text=True, input=text, capture_output=True)
+                                env=env, text=True, input=text, capture_output=True)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
 
     def deliveries(self):
@@ -253,6 +257,33 @@ sys.exit(int(first))
         self.assertTrue(saved[0].get('chat_delivered'))
         self.send('flush')
         self.assertEqual(self.deliveries(), ['main-chat', 'keep until unread store confirms'])
+
+    def test_urgent_steers_via_acp_mcp_and_falls_back_to_cli(self):
+        steer_log = self.home/'steer.jsonl'
+        fake_node = self.home/'fake-t3-node'
+        fake_node.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "if os.path.exists(os.path.join(os.environ['HOME'], 'steer-fail')): sys.exit(1)\n"
+            "with open(os.path.join(os.environ['HOME'], 'steer.jsonl'), 'a') as f:\n"
+            "    f.write(json.dumps({'argv': sys.argv[1:], 'node_flag': os.environ.get('ELECTRON_RUN_AS_NODE')}) + '\\n')\n"
+        )
+        fake_node.chmod(0o700)
+        self.send('coordinator', 'now', text='Stop codex now', extra_env={'T3_ACP_MCP_NODE': str(fake_node)})
+        rows = [json.loads(line) for line in steer_log.read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['node_flag'], '1')
+        self.assertEqual(rows[0]['argv'][0], 'acp-mcp-call')
+        self.assertEqual(rows[0]['argv'][1], 't3_thread_send')
+        payload = json.loads(rows[0]['argv'][2])
+        self.assertEqual(payload['threadId'], 'coord')
+        self.assertEqual(payload['mode'], 'steer')
+        self.assertIn('Stop codex now', payload['message'])
+        self.assertEqual(self.calls.read_text(), '')
+        # Fallback to t3 CLI when steer fails.
+        (self.home/'steer-fail').touch()
+        self.send('coordinator', 'now', text='Fallback urgent', extra_env={'T3_ACP_MCP_NODE': str(fake_node)})
+        self.assertEqual(self.deliveries(), ['coord', 'Fallback urgent'])
 
 
 if __name__ == "__main__":

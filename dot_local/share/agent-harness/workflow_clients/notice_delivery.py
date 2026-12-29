@@ -97,21 +97,61 @@ def unconfirmed(chat, pending):
     return pending
 
 
+def send_steer(target, text):
+    node = os.environ.get('T3_ACP_MCP_NODE', '').strip()
+    if not node:
+        return False, ''
+    entry = os.environ.get('T3_ACP_MCP_ENTRYPOINT', '').strip()
+    cmd = [node] + ([entry] if entry else []) + [
+        'acp-mcp-call',
+        't3_thread_send',
+        json.dumps({'threadId': target, 'message': text, 'mode': 'steer'}),
+    ]
+    env = dict(os.environ, ELECTRON_RUN_AS_NODE='1')
+    try:
+        result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=15)
+        if result.returncode == 0:
+            return True, ''
+        return False, f'acp-mcp-call exit {result.returncode}'
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return False, type(exc).__name__
+
+
 def send(chat, purpose, entries):
     started = time.time()
     text = body(entries)
-    try:
-        result = subprocess.run(['t3','thread','send',destination(chat),'-'], input=text+'\n',
-                                text=True, capture_output=True, timeout=15)
-        error = '' if result.returncode == 0 else f't3 exit {result.returncode}'
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        error = type(exc).__name__
+    target = destination(chat)
+    urgent = purpose in ('now', 'correction') or any(
+        str(entry.get('text', '')).lstrip().startswith(('URGENT:', 'Stop ')) for entry in entries
+    )
+    delivery_mode = 'cli-queue'
+    error = ''
+    if urgent:
+        steered, steer_err = send_steer(target, text)
+        if steered:
+            delivery_mode = 'steer'
+        else:
+            try:
+                result = subprocess.run(['t3','thread','send',target,'-'], input=text+'\n',
+                                        text=True, capture_output=True, timeout=15)
+                error = '' if result.returncode == 0 else f't3 exit {result.returncode}'
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                error = type(exc).__name__
+            if error and steer_err:
+                error = f'{steer_err}; {error}'
+    else:
+        try:
+            result = subprocess.run(['t3','thread','send',target,'-'], input=text+'\n',
+                                    text=True, capture_output=True, timeout=15)
+            error = '' if result.returncode == 0 else f't3 exit {result.returncode}'
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            error = type(exc).__name__
     ok = not error
     if error:
         print(error, file=sys.stderr)
     outcome = 'retry' if purpose == 'bundle' else 'failed'
-    log('notice', 'sent' if ok else outcome, error=error, chat=chat, purpose=purpose, count=len(entries),
-        ids=[entry['id'] for entry in entries], oldest_seconds=round(started-entries[0]['at'], 3),
+    log('notice', 'sent' if ok else outcome, error=error, chat=chat, purpose=purpose, delivery_mode=delivery_mode,
+        count=len(entries), ids=[entry['id'] for entry in entries], oldest_seconds=round(started-entries[0]['at'], 3),
         duration_ms=round(1000*(time.time()-started)))
     return ok
 
