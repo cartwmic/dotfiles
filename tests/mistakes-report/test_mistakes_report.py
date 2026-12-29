@@ -295,7 +295,45 @@ class WeeklyTest(Base):
         self.assertEqual(rows[0]["input_tokens"], 400)
 
 
+class ScoreInventoryTest(unittest.TestCase):
+    def test_each_check_and_agent_list_has_a_scoring_owner_and_next_step(self):
+        html = mr.score_inventory()
+        checks = ("Unproved claims", "Empty promises", "Forgotten requests", "Delivered work", "Plans",
+                  "Changed code", "Approval wording", "Review hints", "Excess work", "Repeated findings",
+                  "Change review", "Page review", "Useful refusals", "Answer grading", "Benchmark promotion",
+                  "Agent regressions", "Failure categories", "Weekly review", "Board upkeep", "Review gaps",
+                  "Allowance reports")
+        tests = {"Coordinator": 2, "Request tracking": 7, "Lead": 5, "Main": 4, "Review search": 3,
+                 "Reviewer": 2, "Home systems": 4}
+        for name in (*checks, *tests):
+            with self.subTest(name=name):
+                rows = [line for line in html.split("</tr>") if "<th>" + name + "</th>" in line]
+                self.assertEqual(len(rows), 1)
+                self.assertIn("Evaluation lead · not yet scored against your answers", rows[0])
+                self.assertRegex(rows[0], r"<td>[^<]+</td>$")
+                if name in tests:
+                    self.assertIn(f"{tests[name]} cases", rows[0])
+        self.assertIn("2 cases on three models", html)
+        self.assertIn("restore the previous tested version", html)
+
+
 class MissingReviewLogTest(Base):
+    def test_reserved_scores_are_visible_without_activity_logs(self):
+        (self.review / "x#1/findings.jsonl").unlink()
+        html = Path(self.run_at(NOW)["page_html"]).read_text()
+        self.assertIn("Checks against your answers", html)
+        for check, needed in (("Unproved claims", "evidence available at the time"),
+                              ("Empty promises", "action taken"),
+                              ("Forgotten requests", "already answered")):
+            row = next(line for line in html.split("</tr>") if "<th>" + check + "</th>" in line)
+            self.assertIn("Evaluation lead", row)
+            self.assertIn("not yet scored against your answers", row)
+            self.assertIn(needed, row)
+        self.assertIn("hourly review", html)
+        self.assertIn("second miss", html)
+        self.assertIn("another program", html)
+        self.assertEqual(FAKE.calls, [])
+
     def test_a_machine_without_the_review_log_never_shows_zero_findings(self):
         (self.review / "x#1/findings.jsonl").unlink()
         html = Path(self.run_at(NOW)["page_html"]).read_text()
