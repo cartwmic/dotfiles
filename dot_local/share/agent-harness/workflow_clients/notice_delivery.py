@@ -187,8 +187,12 @@ def due(previous, now, minutes):
 
 def deliver(args):
     command = args[0]
+    replace_key = ''
     if command in CHATS:
-        purpose, = args[1:]
+        if len(args) == 4 and args[2] == '--replace' and args[3].strip():
+            purpose, replace_key = args[1], args[3].strip()
+        else:
+            purpose, = args[1:]
         text = sys.stdin.read().strip()
         if not text:
             raise ValueError('Empty message')
@@ -230,6 +234,11 @@ def deliver(args):
                 if purpose == 'correction' and not unsent:
                     return True
                 entry['routine'] = True
+                if replace_key:
+                    entry['replace_key'] = replace_key
+                    last_att = max((i for i, item in enumerate(pending) if 'attempted' in item), default=-1)
+                    pending = [item for i, item in enumerate(pending)
+                               if i <= last_att or item.get('chat_delivered') or item.get('replace_key') != replace_key]
                 pending.append(entry)
                 save(queue, json.dumps(pending))
                 log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
@@ -248,6 +257,13 @@ def deliver(args):
                 else:
                     queue.unlink(missing_ok=True)
                 continue
+            # After history confirms an earlier attempt was not delivered, keep only the newest entry per replace_key before retrying.
+            last_for_key = {item['replace_key']: i for i, item in enumerate(pending)
+                            if not item.get('chat_delivered') and item.get('replace_key')}
+            if last_for_key:
+                pending = [item for i, item in enumerate(pending)
+                           if item.get('chat_delivered') or not item.get('replace_key') or last_for_key[item['replace_key']] == i]
+                to_send = [item for item in pending if not item.get('chat_delivered')]
             to_send[-1].setdefault('attempted', datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z'))
             save(queue, json.dumps(pending))
             if send(chat, 'bundle', to_send):
