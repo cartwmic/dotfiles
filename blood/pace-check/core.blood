@@ -142,11 +142,17 @@ pub fn is_plan_stopped(queue: HoldQueue, plan: str) -> Option<StoppedPlan> {
     .None
 }
 
-pub fn is_coordinator_or_stop_order(sender_thread: str, coord_id: str, prompt: str) -> bool {
+pub fn is_explicit_stop_order(prompt: str) -> bool {
     if is_owner_card_answer(prompt) { return true }
+    let lower = strip_t3_wrapper(prompt).trim().lower()
+    if lower == "stop" || lower.starts_with("stop ") || lower.starts_with("stop\n") || lower.starts_with("stop.") { return true }
+    if lower.starts_with("please stop") || lower.starts_with("halt ") || lower == "halt" { return true }
+    false
+}
+
+pub fn is_coordinator_or_stop_order(sender_thread: str, coord_id: str, prompt: str) -> bool {
+    if is_explicit_stop_order(prompt) { return true }
     if !coord_id.is_empty() && sender_thread == coord_id { return true }
-    let stripped = strip_t3_wrapper(prompt)
-    if stripped.starts_with("URGENT:") || stripped.starts_with("Stop ") { return true }
     false
 }
 
@@ -279,7 +285,12 @@ pub fn compute_plan_pace(
         let reset_changed = !same_reset(prev.resets_at_ms, next.resets_at_ms) || delta < -1.0
         if reset_changed {
             reflected_at = next.at_ms
-            if next.at_ms > latest_reset_ms { latest_reset_ms = next.at_ms }
+            let reset_boundary = if prev.resets_at_ms > prev.at_ms && prev.resets_at_ms <= next.at_ms {
+                prev.resets_at_ms
+            } else {
+                next.at_ms
+            }
+            if reset_boundary > latest_reset_ms { latest_reset_ms = reset_boundary }
             if next.used_pct > 0.0 {
                 let win_start = prev.at_ms
                 let win_end = next.at_ms
@@ -496,11 +507,19 @@ pub fn extract_board_item(prompt: str) -> str {
     ""
 }
 
+pub fn plan_has_pending_release(queue: HoldQueue, plan: str) -> bool {
+    for h in queue.held {
+        if h.plan == plan && !h.pending_nonce.is_empty() { return true }
+    }
+    false
+}
+
 pub fn pick_highest_ranked_held(
     queue: HoldQueue,
     ranks: [RankEntry],
     plan: str,
 ) -> Option<str> {
+    if plan_has_pending_release(queue.clone(), plan) { return .None }
     let best_thread = ""
     let best_rank: u64 = 18_446_744_073_709_551_615
     for h in queue.held {
@@ -526,8 +545,8 @@ pub fn pick_one_per_plan_release(
     for h in queue.held {
         if seen_plans.contains(h.plan) { continue }
         seen_plans.push(h.plan.clone())
-        if is_plan_stopped(queue, h.plan).is_some() { continue }
-        if pick_highest_ranked_held(queue, ranks, h.plan) is .Some(tid) {
+        if is_plan_stopped(queue.clone(), h.plan).is_some() { continue }
+        if pick_highest_ranked_held(queue.clone(), ranks, h.plan) is .Some(tid) {
             out.push(tid)
         }
     }
@@ -543,38 +562,22 @@ pub fn pick_next_release(
     let to_release: Vec<str> = []
     for p in paces {
         if p.over_pace { continue }
-        if is_plan_stopped(queue, p.plan).is_some() { continue }
-        // Do not release a lower-ranked chat while an earlier release on this plan has not started yet.
-        let plan_has_pending_release = for h in queue.held {
-            if h.plan == p.plan && !h.pending_nonce.is_empty() { break true }
-        } else { false }
-        if plan_has_pending_release { continue }
-        // Pick the highest-ranked held chat on this plan first; if it has not yet reached
-        // MIN_HOLD_MS, wait rather than letting a lower-ranked background job jump ahead.
-        let best_thread = ""
-        let best_rank: u64 = 18_446_744_073_709_551_615
-        let best_held_since_ms: i64 = 0
-        for h in queue.held {
-            if h.plan != p.plan { continue }
-            let rk: u64 = match find_rank(ranks, h.thread) {
-                .Some(e) => e.rank
-                .None => 999_999
+        if is_plan_stopped(queue.clone(), p.plan).is_some() { continue }
+        if plan_has_pending_release(queue.clone(), p.plan) { continue }
+        if pick_highest_ranked_held(queue.clone(), ranks, p.plan) is .Some(best_thread) {
+            let best_held_since_ms: i64 = 0
+            for h in queue.held {
+                if h.thread == best_thread { best_held_since_ms = h.held_since_ms; break }
             }
-            if rk < best_rank {
-                best_rank = rk
-                best_thread = h.thread.clone()
-                best_held_since_ms = h.held_since_ms
+            if (now_ms - best_held_since_ms) >= MIN_HOLD_MS {
+                to_release.push(best_thread)
             }
-        }
-        if !best_thread.is_empty() && (now_ms - best_held_since_ms) >= MIN_HOLD_MS {
-            to_release.push(best_thread)
         }
     }
-    // Any held chat whose plan is empty/unknown, or that is now top or unranked,
-    // is never held and goes out on the next tick (unless its plan is explicitly stopped).
     for h in queue.held {
         if !h.pending_nonce.is_empty() { continue }
-        if is_plan_stopped(queue, h.plan).is_some() { continue }
+        if is_plan_stopped(queue.clone(), h.plan).is_some() { continue }
+        if plan_has_pending_release(queue.clone(), h.plan) { continue }
         let known = for p in paces {
             if p.plan == h.plan { break true }
         } else { false }
@@ -583,7 +586,13 @@ pub fn pick_next_release(
             .Some(e) => e.top
         }
         if (!known || exempt_now) && !to_release.contains(h.thread) {
-            to_release.push(h.thread.clone())
+            let already_picking_plan = for chosen in to_release {
+                let cplan = for hc in queue.held {
+                    if hc.thread == chosen { break hc.plan.clone() }
+                } else { "" }
+                if cplan == h.plan { break true }
+            } else { false }
+            if !already_picking_plan { to_release.push(h.thread.clone()) }
         }
     }
     to_release
