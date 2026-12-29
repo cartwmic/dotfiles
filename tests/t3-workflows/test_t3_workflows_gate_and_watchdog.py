@@ -52,14 +52,55 @@ await runAsync(WD, {});
 same(scans().at(-1).traceErrors, 0, 'one notice');
 """ + WATCHDOG_END)
 
+    def test_failed_log_stream_keeps_failure_for_retry(self):
+        run_harness("watchdog-read-retry", WATCHDOG_SETUP + r"""
+reset();
+writeJsonl(wfLog, [{workflow:'change',stage:'end',outcome:'turn-failed',utc:iso(1000)}]);
+const open = fs.promises.open;
+try {
+  fs.promises.open = async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (file === wfLog) handle.createReadStream = async function* () {
+      yield fs.readFileSync(file, 'utf8');
+      throw Error('late read error');
+    };
+    return handle;
+  };
+  const partial = await watchdogMod.scanCandidates(Date.now());
+  same(partial.workflowFailures, 0, 'partial result discarded');
+  if (!partial.details.includes('cannot read workflows.jsonl: late read error')) fail(JSON.stringify(partial));
+} finally {
+  fs.promises.open = open;
+}
+same((await watchdogMod.scanCandidates(Date.now())).workflowFailures, 1, 'retry reports failure');
+same((await watchdogMod.scanCandidates(Date.now())).workflowFailures, 0, 'only once');
+""" + WATCHDOG_END)
+
     def test_inactive_history_does_not_cost_a_full_table_read(self):
         run_harness("watchdog-pages", WATCHDOG_SETUP + r"""
-const {ORPHAN_SUBAGENTS_SQL, LEADS_SQL} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const {ORPHAN_SUBAGENTS_SQL, LEADS_SQL, dueLeads} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const file = t3MadeDb();
 const sql = (text) => execFileSync('sqlite3', ['-bail', file], {input:text, encoding:'utf8'});
 const helpers = 'orchestration_v2_projection_subagents', threads = 'orchestration_v2_projection_threads';
-const queries = [ORPHAN_SUBAGENTS_SQL(30), LEADS_SQL(iso(0), iso(60000), new Set())];
-const original = queries.map(sql);
+const ended = iso(2 * HOUR);
+sql(`
+INSERT INTO ${helpers}(subagent_id,thread_id,parent_node_id,provider,origin,status,updated_at,payload_json)
+VALUES ('orphan','absent','p','provider','app_owned','running','${ended}','{}');
+INSERT INTO ${threads}(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+VALUES ('due','p','lead','provider','default','default','${ended}','${ended}','{}'),
+       ('assigned','p','assigned','provider','default','default','${ended}','${ended}','{}');
+INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,role,streaming,created_at,updated_at,payload_json)
+VALUES ('brief','due','user',0,'${ended}','${ended}',json_object('text','Seat: Lead'));
+INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+SELECT 'run-'||thread_id,thread_id,1,'provider','completed','${ended}','${ended}','{}' FROM ${threads} WHERE thread_id IN ('due','assigned');`);
+const queries = [ORPHAN_SUBAGENTS_SQL(30), LEADS_SQL(iso(0), iso(60000), new Set(['assigned']))];
+const reminders = () => {
+  const [helpers, leads] = queries.map(q => JSON.parse(sql('.mode json\n' + q) || '[]'));
+  return [helpers.filter(h => h.child_open).map(h => h.subagent_id),
+    dueLeads(leads, {}, Date.now()).remind.map(r => r.threadId).sort()];
+};
+const expected = [['orphan'], ['assigned','due']];
+same(reminders(), expected, 'active reminders');
 sql(`
 WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<80)
 INSERT INTO ${helpers}(subagent_id,thread_id,parent_node_id,provider,origin,status,updated_at,payload_json)
@@ -72,8 +113,8 @@ const misses = query => {
   if (!match) fail(result);
   return Number(match[1]);
 };
+same(reminders(), expected, 'same reminders among inactive records');
 for (const [i,table] of [helpers, threads].entries()) {
-  same(sql(queries[i]), original[i], table + ' same reminders');
   const scan = misses('SELECT sum(length(payload_json)) FROM ' + table + ' NOT INDEXED;');
   const actual = misses(queries[i]);
   if (actual >= scan) fail(table + ' read ' + actual + ' pages vs ' + scan + ' for the whole table');

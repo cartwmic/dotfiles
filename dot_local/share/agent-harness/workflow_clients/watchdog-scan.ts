@@ -355,22 +355,24 @@ async function* logRows(file: string, required: RegExp): AsyncGenerator<Record<s
 
 // With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
 async function scanJsonl(rows: AsyncIterable<Record<string, unknown>>, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): Promise<{ count: number; details: string[] }> {
-  let count = 0;
-  const details: string[] = [];
+  // A later read error discards this scan. Don't suppress a retry or describe a
+  // lost notice until the whole snapshot (including close) has succeeded.
+  const matches: Record<string, unknown>[] = [];
   for await (const row of rows) {
-    if (rowTime(row) >= cutoff && isCandidate(row)) {
-      if (once && !firstSight(once.alerted, `${once.prefix}|${row.utc}|${failureKey(row)}`, rowTime(row))) continue;
-      if (once?.repeatKey) {
-        const key = `${once.prefix}|${once.repeatKey(row)}`;
-        const seen = once.alerted.failures[key];
-        once.alerted.failures[key] = String(seen === undefined ? rowTime(row) : Math.max(Number(seen) || 0, rowTime(row)));
-        if (seen !== undefined) continue; // the same failure as one already alerted: refreshed, not counted
-      }
-      count += 1;
-      details.push(describe(row));
-    }
+    if (rowTime(row) >= cutoff && isCandidate(row)) matches.push(row);
   }
-  return { count, details };
+  const details: string[] = [];
+  for (const row of matches) {
+    if (once && !firstSight(once.alerted, `${once.prefix}|${row.utc}|${failureKey(row)}`, rowTime(row))) continue;
+    if (once?.repeatKey) {
+      const key = `${once.prefix}|${once.repeatKey(row)}`;
+      const seen = once.alerted.failures[key];
+      once.alerted.failures[key] = String(seen === undefined ? rowTime(row) : Math.max(Number(seen) || 0, rowTime(row)));
+      if (seen !== undefined) continue; // the same failure as one already alerted: refreshed, not counted
+    }
+    details.push(describe(row));
+  }
+  return { count: details.length, details };
 }
 
 // A trace line's time in ms: T3's spans carry nanosecond timestamps; a plain ISO `utc`/`timestamp` is accepted too.
