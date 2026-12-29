@@ -433,9 +433,17 @@ class Open(Base):
         self.assertEqual(len(self.t3_calls()), 1, "a refused card never reaches t3")
 
     def test_a_reply_thread_that_is_not_a_thread_id_is_refused_because_the_answer_would_be_lost(self):
-        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId="bad id")))
-        self.assertEqual((r.returncode, self.t3_calls()), (64, []))
-        self.assertIn("the answer would be lost", r.stderr)
+        for bad in ("bad id", "%", "thread:delegated-task:command%3", "x" * 201):
+            with self.subTest(bad=bad[:40]):
+                r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId=bad)))
+                self.assertEqual((r.returncode, self.t3_calls()), (64, []))
+                self.assertIn("the answer would be lost", r.stderr)
+
+    def test_the_chat_of_a_delegated_task_can_get_the_answer(self):
+        chat = "thread:delegated-task:command%3Amcp%3Aab-12%3Adelegate-task%3Acd-34"
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId=chat)), env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7])["replyThreadId"], chat)
 
     def test_the_log_line_has_the_key_and_status_but_no_card_text(self):
         self.open(env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))
