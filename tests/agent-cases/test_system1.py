@@ -48,7 +48,7 @@ class _StubHandler(BaseHTTPRequestHandler):
         if "BOUNDARY" in text:
             noul = 0.5
         if type(self).behavior == "timeout" and len(type(self).requests_seen) == 1:
-            threading.Event().wait(0.5)
+            self.rfile.read(1)  # Withhold the response until the client times out and closes the connection.
             return
         resp = {
             "model": body["model"],
