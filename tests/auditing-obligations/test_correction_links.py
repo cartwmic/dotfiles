@@ -137,9 +137,15 @@ class CorrectionLinks(unittest.TestCase):
                 stats = world.log_rows("standing-capture")[-1]
                 self.assertEqual(stats["outcomes"][world.standing.record_path(owner).stem[:16]], "rejected")
                 self.assertEqual(stats["rejected"], 1)
-                self.assertEqual(stats["errors"][world.standing.record_path(owner).stem[:16]],
-                                 "earlier reply missing or edited after correction")
+                self.assertEqual(stats["errors"], [dict(line=2, message=world.standing.record_path(owner).stem[:16],
+                                                        reason="earlier reply missing or edited after correction")])
                 self.assertEqual(self.listed(info), [owner])
+        result = self.capture(info, "private malformed answer", (owner, ["linked", later]), (owner, ["linked"]))
+        self.assertNotEqual(result.returncode, 0)
+        trace = world.log_rows("standing-capture")[-1]
+        self.assertEqual(trace["rejected"], 3)
+        self.assertEqual(len(trace["errors"]), 3)
+        self.assertNotIn("private malformed answer", str(trace))
         w.assertion_ok(self.capture(info, (owner, ["linked", valid])))
         self.assertEqual(self.listed(info), [])
 

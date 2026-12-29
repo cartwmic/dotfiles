@@ -672,7 +672,7 @@ def save_correction(db, home, owners, mid, value, *, replace=False):
 def cmd_capture(a, stats):
     home = os.path.realpath(authors.t3_home(a.t3_home))
     end = fmt(parse(a.now) if a.now else utcnow())
-    stats.update(outcomes={}, errors={}, linked=0, dismissed=0, uncertain=0, existing=0, rejected=0)
+    stats.update(outcomes={}, errors=[], linked=0, dismissed=0, uncertain=0, existing=0, rejected=0)
     if a.run_id:
         stats["run_id"] = a.run_id
         if not a.run_id.isdecimal():
@@ -702,13 +702,13 @@ def cmd_capture(a, stats):
                 path.unlink()
             stats["outcomes"][path.stem[:16]] = "reopened"
             return 0
-        for line in sys.stdin:
+        for number, line in enumerate(sys.stdin, 1):
             ref = None
             if a.run_id and line.strip() == "SETTLED":
                 continue
             try:
                 pair = json.loads(line)
-                if not isinstance(pair, list):
+                if not isinstance(pair, list) or len(pair) != 2:
                     raise Refused("expected a message and answer")
                 mid, value = pair
                 if not isinstance(mid, str) or mid not in owners:
@@ -719,10 +719,10 @@ def cmd_capture(a, stats):
                 stats["uncertain" if status == "not certain" else status] += 1
             except (OSError, Refused, ValueError, TypeError, sqlite3.Error) as exc:
                 stats["rejected"] += 1
-                stats["error"] = type(exc).__name__
+                reason = str(exc) if isinstance(exc, Refused) else type(exc).__name__
+                stats["errors"].append(dict(line=number, message=ref, reason=reason))
                 if ref:
                     stats["outcomes"][ref] = "rejected"
-                    stats["errors"][ref] = str(exc) if isinstance(exc, Refused) else type(exc).__name__
         if a.run_id:
             stats["unanswered"] = sum(not record_path(mid).is_file() for mid in owners)
     return int(bool(stats["rejected"] or stats.get("unanswered")))
