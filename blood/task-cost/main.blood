@@ -82,7 +82,7 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
             fail Stop { detail: "t3 usage cost is not contract 6 in UTC any more", code: 1u8 }
         }
         total = f64_of(head[2u64])
-        unpriced = head[3u64]
+        unpriced = head[3u64].clone()
         let flat = q(db, COST_ROWS, cost_json, "", 1, 13)?
         costs = cost_rows(flat, total)?
     }
