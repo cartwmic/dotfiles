@@ -31,9 +31,25 @@ describe("when a message is due", () => {
     const r = run(reading, { history: earlier(reading, 24, 36, 1) }); // 1 point an hour, 40 left, 72 hours to go
     assert.deepEqual(r.allowances, [{
       name: "Claude weekly allowance", key: reading!.allowances[0]!.key, driver: "claudeAgent", kind: "weekly", scope: "",
-      state: "low", left: 40, perDay: 24, perHour: 1, mayUsePerHour: 0.56, headroomPerHour: -0.44, basisHours: 2,
+      state: "low", left: 40, perDay: 24, perHour: 1, mayUsePerHour: 0.56, headroomPerHour: -0.44, basisHours: 2, recentPace: "1 point in 60 min (whole points)",
       sessionLeft: 78, sessionResetsAt: at(3), range: { side: "too fast", perHour: 1, hours: 8, mayUsePerHour: 0.56 }, runsOutAt: at(40), resetsAt: RESET, readingAt: at(0), ageMinutes: 0, source: "t3",
     }]);
+  });
+
+  it("shows only the last 30–60 minutes, independent of the lead picker", () => {
+    const reading = t3(account("codex", [{ used: 60 }]));
+    const sample = (minutes: number, usedPercent: number, resetsAt = RESET) =>
+      ({ at: at(-minutes / 60), account: reading!.allowances[0]!.key, usedPercent, resetsAt });
+    const view = (...history: HistoryLine[]) => run(reading, { history }).allowances[0]!;
+    const row = view(sample(96, 56), sample(54, 59), sample(30, 60));
+    assert.equal(row.recentPace, "1 point in 54 min (whole points)");
+    assert.deepEqual([row.basisHours, row.perHour, row.headroomPerHour], [1.6, 2.5, -1.94]);
+    assert.equal(view(sample(60, 60)).recentPace, "0 points in 60 min (whole points)");
+    const google = t3(account("antigravity", [{ used: 60 }]));
+    assert.equal(run(google, { history: earlier(google, 1, 59.86, 0) }).allowances[0]!.recentPace, "0.14 points in 60 min");
+    assert.equal(view(sample(30, 59)).recentPace, "1 point in 30 min (whole points)");
+    for (const h of [sample(29, 59), sample(61, 59), sample(54, 59, at(48)), sample(50, 90)])
+      assert.equal(view(h).recentPace, null);
   });
 
   it("the shorter pace for lead picking needs 1 hour of readings", () => {
@@ -52,7 +68,7 @@ describe("when a message is due", () => {
 
   it("below 10% but slow enough: the message says that it lasts", () => {
     const reading = t3(account("codex", [{ used: 92 }]));
-    assert.deepEqual(texts(run(reading, { history: earlier(reading, 24, 91.9, 0) })), ["Codex's weekly allowance has 8% left and resets on Saturday 26 December at 12:00. At the pace of the last 2 hours it lasts until then."]);
+    assert.deepEqual(texts(run(reading, { history: earlier(reading, 24, 92, 0) })), ["Codex's weekly allowance has 8% left and resets on Saturday 26 December at 12:00. 0 points in 60 min (whole points): would last."]);
   });
 
   it("is used up", () => {
@@ -271,14 +287,14 @@ describe("the pace against its good range", () => {
     const { heard } = live("codex", { hours: 7, start: 10, resetHour: 165, expected: CODEX, rate: (h) => (h >= 2 && h < 3.5 ? 8 : 3) });
     assert.deepEqual(heard.map((m) => m.to), ["coordinator", "coordinator"], JSON.stringify(heard));
     assert.ok(heard[0]!.h > 2 && heard[0]!.h <= 3, `heard at ${heard[0]!.h}`);
-    assert.match(heard[0]!.text, /^Codex's weekly allowance is used too fast: \d\.\d points an hour over the last 1\.\d hours, may use 3\.\d\. Shift about \d\.\d points an hour away from it\. It has \d\d% left and runs out on .* at this pace; the reset expected on Thursday 24 December at 12:00 \(keeping 10%\)\.$/);
+    assert.match(heard[0]!.text, /^Codex's weekly allowance is used too fast: \d+ points? in 60 min \(whole points\), budget 3\.\d\d\/h\. \d+ min trend: shift \d\.\d\/h away\. \d\d% left, empty on .*; the reset expected on Thursday 24 December at 12:00 \(keeping 10%\)\.$/);
     assert.match(heard[1]!.text, /^Codex's weekly allowance is back in its range: /);
   });
 
   it("too slow: the Coordinator hears how much room there is, once, and Main hears nothing", () => {
     const { heard } = live("codex", { hours: 6, start: 10, resetHour: 165, expected: CODEX, rate: () => 0.5 });
     assert.deepEqual(heard.map((m) => m.to), ["coordinator"]);
-    assert.match(heard[0]!.text, /is used too slowly: .* There is room for about \d\.\d\d? points an hour more\. At this pace \d\d% is left over; /);
+    assert.match(heard[0]!.text, /is used too slowly: .* \d+ min trend: room for \d\.\d\d?\/h more, \d\d% unused; /);
   });
 
   it("Claude at its even 0.6 points an hour stays quiet although every step is a whole point; three times that is told", () => {
@@ -323,7 +339,7 @@ describe("the pace against its good range", () => {
     const reading = t3(account("codex", [{ used: 17, resetsAt: "2027-01-01T22:50:30Z" }], { checkedAt: new Date(now).toISOString() }));
     const history = [{ at: new Date(now - 2 * HOUR).toISOString(), account: reading!.allowances[0]!.key, usedPercent: 1, resetsAt: "2027-01-01T22:50:30Z" }];
     const r = run(reading, { now, history, expected: { codex: { resetsAt: "2026-12-27T00:00:00Z", keep: 10 } } });
-    assert.deepEqual(texts(r), ["Codex's weekly allowance is used too fast: 8.0 points an hour over the last 2 hours, may use 3.4. Shift about 4.6 points an hour away from it. It has 83% left and runs out on Saturday 26 December at 12:43 at this pace; the reset expected on Sunday 27 December at 00:00 (keeping 10%)."]);
+    assert.deepEqual(texts(r), ["Codex's weekly allowance is used too fast: no 30–60 min reading, budget 3.37/h. 120 min trend: shift 4.6/h away. 83% left, empty on Saturday 26 December at 12:43; the reset expected on Sunday 27 December at 00:00 (keeping 10%)."]);
   });
 
   it("a jump after a quiet day is told as too fast, and small bursts never turn into the opposite message", () => {
@@ -353,10 +369,10 @@ describe("the pace against its good range", () => {
     assert.deepEqual(r.notices.filter((n) => !n.targets).map((n) => n.name), ["Cursor monthly allowance"]);
   });
 
-  it("below 10% and running out: both rates, as before", () => {
+  it("below 10% and running out: recent meter change and hourly budget", () => {
     const reading = t3(account("codex", [{ used: 92, resetsAt: at(40) }]));
     const both = run(reading, { history: earlier(reading, 6, 86, 1, at(40)) }).notices.filter((n) => !n.targets);
-    assert.deepEqual(both.map((n) => n.text), ["At the pace of the last 2 hours, Codex's weekly allowance runs out on Wednesday 23 December at 20:00, before it resets on Friday 25 December at 04:00. It has 8% left; uses 1.0 points an hour, may use 0.2."]);
+    assert.deepEqual(both.map((n) => n.text), ["Codex's weekly allowance has 8% left and resets on Friday 25 December at 04:00. 1 point in 60 min (whole points), budget 0.20/h. At this pace it runs out on Wednesday 23 December at 20:00."]);
   });
 
   it("a jump counts at once: Claude's first hour of the week of 26 December, 4% at 02:39 and 10% at 02:49", () => {
@@ -370,14 +386,14 @@ describe("the pace against its good range", () => {
     assert.match(texts(seen("02:10", 5, []))[0]!, /too fast/, "the first reading of a week is not blind");
     assert.deepEqual(texts(seen("02:10", 2, [])), [], "two points can be rounding");
     // After ten quiet hours the long windows still look fine; the jump does not.
-    assert.match(texts(seen("12:10", 10, [["12:00", 4], ["05:00", 4], ["03:00", 3]]))[0]!, /too fast: 36\.0 points an hour over the last 10 minutes/);
+    assert.match(texts(seen("12:10", 10, [["12:00", 4], ["05:00", 4], ["03:00", 3]]))[0]!, /too fast: no 30–60 min reading/);
   });
 
   it("Claude on course to leave a third of its week: the Coordinator hears within half a day how much more can be used", () => {
     const { heard } = live("claudeAgent", { hours: 30, start: 0, resetHour: 168, rate: () => 0.4 });
     assert.equal(heard.length, 1);
     assert.ok(heard[0]!.h <= 12, `heard at ${heard[0]!.h}`);
-    assert.match(heard[0]!.text, /^Claude's weekly allowance is used too slowly: 0\.\d\d? points an hour over the last \d+(\.\d)? hours, may use 0\.\d\d?\. There is room for about 0\.\d\d points an hour more\. At this pace \d\d% is left over; it resets on /);
+    assert.match(heard[0]!.text, /^Claude's weekly allowance is used too slowly: \d+ points? in 60 min \(whole points\), budget 0\.\d\d\/h\. \d+ min trend: room for 0\.\d\d\/h more, \d\d% unused; it resets on /);
   });
 
   it("too slow clears when projected leftover drops below half the entry threshold, even just below the allowed pace", () => {

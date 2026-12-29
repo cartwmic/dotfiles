@@ -70,7 +70,7 @@ for (let i = 0; i <= 16 * 6; i += 1) {   // 3 points an hour are allowed; 8 are 
 const short = heard.map(([, to, t]) => `${to}: ${/is (back|used too \w+)/.exec(t)[1]}`);
 same(short, ['coordinator: used too fast', 'coordinator: back', 'coordinator: used too slowly', 'coordinator: back'], 'who hears what');
 if (heard[0][0] <= 2 || heard[0][0] > 3) fail(`too fast was told at hour ${heard[0][0]}`);
-if (!/points an hour over the last .*, may use .*Shift about .* points an hour away/.test(heard[0][2])) fail(heard[0][2]);
+if (!/points in 60 min \(whole points\), budget .*min trend: shift .* away/.test(heard[0][2])) fail(heard[0][2]);
 const changes = logRows().filter((r) => r.action === 'allowances').flatMap((r) => r.paceChanges);
 same(changes.map((c) => c.to), ['too fast', 'in', 'too slow', 'in'], 'every change is on the log with its minutes');
 """)
