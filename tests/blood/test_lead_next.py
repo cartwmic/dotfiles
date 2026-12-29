@@ -409,6 +409,8 @@ esac""")
         jobs["AGENT-2"].update(lead="resting", wake="second-answer")
         self.assertEqual(automatic(jobs, 10), "Resumed AGENT-2")
         self.assertEqual(automatic(jobs, 20), "No prepared job with room")
+        self.assertTrue(any(r.get("outcome") == "skipped" and r.get("reason") == "already woken"
+                            for r in map(json.loads, (self.dir/"agent-ops/workflows.jsonl").read_text().splitlines())))
         self.assertEqual((self.dir/"resumed").read_text().count("AGENT-2"), 1)
         self.assertEqual((self.dir/"resumed").read_text().count("AGENT-1"), 1)
         self.assertFalse((self.dir/"received").exists())

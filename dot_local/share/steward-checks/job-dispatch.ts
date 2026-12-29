@@ -345,8 +345,13 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             }
             const row = thread.get(job.lead);
             const plan = row && pool(String(row.driver), String(row.model));
-            if (!plan || held.has(job.lead) || state.wakes?.[key] === job.wake || !candidates.some(a => a.key === plan)) delete automatic[key];
-            else resumes.set(key, plan);
+            const reason = !plan ? "unknown account" : held.has(job.lead) ? "held" :
+              state.wakes?.[key] === job.wake ? "already woken" :
+              !candidates.some(a => a.key === plan) ? "no room on lead account" : "";
+            if (reason) {
+              log("skipped", { item: key, kind, reason });
+              delete automatic[key];
+            } else if (plan) resumes.set(key, plan);
           }
           if (!Object.keys(automatic).length) return idle("No prepared job with room");
         }

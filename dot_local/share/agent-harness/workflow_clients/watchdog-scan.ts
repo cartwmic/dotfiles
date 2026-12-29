@@ -80,6 +80,7 @@ export interface Candidates {
   mergeGap?: MergeGap;
   pausedLeads?: string[];
   automatic?: Record<string, ReadyJob>;
+  skippedStarts?: Record<string, string>;
   // Only leads outside automatic dispatch still need the separate reminder.
   leadsToRemind: LeadStop[];
   circlesToTell: CircleAlert[];
@@ -1349,7 +1350,7 @@ function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, found: Ca
   if (due.length) noteStuck(found, REQUEST_NOTICE + due.join(", ") +
     ". Record “Given to: THREAD” or “Waits for: count: WHAT, until YYYY-MM-DD”. Use delivery or renewal for those waits. For another active job or an answer use “Waits for: REASON, until ACTIVE_ITEM” or “Waits for: answer, until card FULL_RUN_ID”. For unrelated work use plane-item comment ITEM --text 'Request: none'.");
   found.requestAlerts = due.length;
-  appendWorkflowLog("watchdog-hourly", "ok", "", { action: "watchdog-requests", changed, gaps, fresh, covered, duration_ms: Date.now() - started });
+  appendWorkflowLog("watchdog-hourly", "ok", "", { action: "watchdog-requests", changed, gaps, fresh, covered, boardSize: board.length, skipped: found.skippedStarts, duration_ms: Date.now() - started });
 }
 
 async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>, board?: Handoff[]): Promise<LeadRow[]> {
@@ -1369,19 +1370,30 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
     const resting = new Map(rows.filter(r => !r.child && !r.pinned && r.ended && !held.has(r.thread_id) && !live(r)).map(r => [r.thread_id, r]));
 
     found.automatic = {};
+    found.skippedStarts = {};
     for (const job of board) {
       if (!/^AGENT-\d+$/.test(job.key)) continue;
       const lead = job.lead ?? "";
-      if (titles.has(job.key) && titles.get(job.key) !== lead) continue;
+      if (titles.has(job.key) && titles.get(job.key) !== lead) {
+        found.skippedStarts[job.key] = "another lead";
+        continue;
+      }
       const file = path.join(os.homedir(), ".local/share/coordinator-workspace/google-leads/briefs", job.key.slice(6) + ".md");
       const brief = fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() ? file : undefined;
       if (lead && (paused.has(lead) || job.prepared || brief)) managed.add(lead);
-      if (job.paused || job.later || paused.has(lead) || (!job.prepared && !brief) || (lead && open.has(lead) && !resting.has(lead))) continue;
+      const skip = job.later ? "later" : job.paused || paused.has(lead) ? "paused" :
+        !job.prepared && !brief ? "missing brief or finish line" :
+        lead && open.has(lead) && !resting.has(lead) ? "lead busy or waiting" : "";
+      if (skip) {
+        found.skippedStarts[job.key] = skip;
+        continue;
+      }
       const wake = job.wake_id || job.updated_at;
       const chat = resting.get(lead);
       if (chat?.wake?.startsWith(`[board-wake ${job.key} ${wake}]`)) {
         // The automatic wake was the reminder. Keep the existing escalation if the lead stopped again.
         if (alerted.leads[lead]?.stop !== chat.stop) alerted.leads[lead] = { stop: chat.stop, remindedAt: Date.parse(chat.stop), told: false };
+        found.skippedStarts[job.key] = "already woken";
         managed.delete(lead);
         continue;
       }

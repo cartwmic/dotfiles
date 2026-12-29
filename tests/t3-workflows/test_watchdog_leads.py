@@ -88,9 +88,11 @@ standIn('plane-item', `echo '${JSON.stringify(board)}'`);
 chats = {assigned:lead(),paused:lead()};
 same(await who(60), [], 'no competing alarm reminder');
 same(await who(120), [], 'no competing escalation');
+same(wdRows().filter(r=>r.action==='watchdog-requests').at(-1).skipped['AGENT-42'], 'paused', 'pause logged');
 chats.assigned = lead({turns:[LEAD, '[board-wake AGENT-41 '+at(0)+'] Continue']});
 same(await who(130), ['coord-thread'], 'a lead that stops again after the wake is reported once');
 same(await who(140), [], 'no second wake or escalation');
+same(wdRows().filter(r=>r.action==='watchdog-requests').at(-1).skipped['AGENT-41'], 'already woken', 'wake logged');
 process.env.STEWARD_WATCHDOG_SLOT_WAKE = '0';
 same(await who(150), [], 'owner pauses also suppress ordinary reminders');
 """)
