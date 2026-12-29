@@ -406,6 +406,42 @@ const savedThread = () => JSON.parse(fs.readFileSync(process.env.STEWARD_THREADS
 const ackCalls = () => standingCalls().filter((c) => c.startsWith('ack '));
 script.answer = () => 'ack';
 
+{
+  clearAll();
+  const home = path.join(tmpRoot, 'chat-store');
+  const previous = process.env.T3CODE_HOME;
+  process.env.T3CODE_HOME = home;
+  process.env.STEWARD_SKILLS_DIR = path.dirname(path.dirname(realStanding));
+  const standing = (...args) => execFileSync('python3', ['-I', '-B', path.join(realStanding, 'standing.py'), ...args], { encoding: 'utf8' });
+  fs.mkdirSync(path.join(home, 'workflows'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'workflows', 'decision.ts'), 'const MAIN_THREAD_ID = "chat";');
+  fs.rmSync(path.join(tmpState, "auditing-obligations", "standing"), { recursive: true, force: true });
+  execFileSync('python3', ['-I', '-B', '-c', `
+from pathlib import Path
+import sys, json, datetime
+sys.path.insert(0, sys.argv[1])
+from t3_store import add
+home = Path(sys.argv[2])
+add(home, 'orchestration_v2_projection_threads', thread_id='chat', title='Personal', archived_at=None, deleted_at=None, payload_json='{}')
+for mid, role, minutes, text in [('answer','assistant',3,'The file was sent.'), ('owner','user',2,'No, it is still pending.')]:
+    when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes)
+    add(home, 'orchestration_v2_projection_messages', message_id=mid, thread_id='chat', run_id=mid, role=role,
+        created_at=when.strftime('%Y-%m-%dT%H:%M:%S.000Z'), streaming=0, payload_json=json.dumps(dict(createdBy=role,text=text)))
+`, path.resolve(wfDir, '../../tests/support'), home]);
+  script.reply = (_, opts) => {
+    const out = opts.brief.match(/^OUT: (.+)$/m)[1];
+    standing('settle', '--out', out, '--empty');
+    same(JSON.parse(standing('capture', '--list')), ['owner'], 'the reader gets the correction');
+    return '["owner",["linked","answer"]]';
+  };
+  const audit = await runAsync(NAME, {});
+  same([audit.result.outcome, audit.calls.length, sends().length], ['healthy', 1, 0], 'one ordinary reader, no notification');
+  same(JSON.parse(standing('candidate', 'owner')), { text: 'The file was sent.' }, 'workflow saved the earlier reply');
+  same(JSON.parse(standing('capture', '--list')), [], 'answered once');
+  same(fs.readdirSync(path.join(tmpState, 'auditing-obligations', 'standing', 'corrections')).length, 1, 'one candidate');
+  if (previous === undefined) delete process.env.T3CODE_HOME; else process.env.T3CODE_HOME = previous;
+  process.env.STEWARD_SKILLS_DIR = skillsDir;
+}
 // a quiet day: the check says no, so no model starts, nothing is sent, and the row carries the run id the check was given
 clearAll();
 setStanding({ wake: false, text: 'nothing new' });
@@ -585,15 +621,16 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
     table(path.join(out, 'OBLIGATIONS.tsv'), ['id', 'source', 'ref', 'time', 'type', 'kind', 'words', 'target', 'check'], register);
     table(path.join(out, 'VERDICTS.tsv'), ['id', 'verdict', 'probe', 'probed_at', 'evidence'], register.map(({ id }) => ({ id, verdict: id === 'DONE-NOW' ? 'DONE' : 'DROPPED', probe: 'a live read', probed_at: '2030-01-03T00:00:00Z', evidence: `found ${id}` })));
     execFileSync('python3', ['-I', '-B', path.join(realStanding, 'standing.py'), 'settle', '--out', out, '--now', '2030-01-03T00:00:00Z'], { stdio: 'pipe', env: { ...process.env, TZ: 'UTC' } });
-    try {
-      execFileSync('python3', ['-I', '-B', path.join(realStanding, 'standing.py'), 'capture', '--t3-home', path.join(out, 'missing')], { input: '["m1",null]', stdio: 'pipe' });
-      fail('missing correction store must refuse');
-    } catch (error) {
-      if (!String(error.stderr).includes('no T3 store')) throw error;
-    }
-    return 'SETTLED';
+    return '["m1",null]';
   };
+  const previous = process.env.T3CODE_HOME;
+  process.env.T3CODE_HOME = path.join(tmpRoot, 'missing-store');
   r = await runAsync(NAME, {});
+  if (previous === undefined) delete process.env.T3CODE_HOME; else process.env.T3CODE_HOME = previous;
+  same(standingCalls().map(cmd => cmd.split(' ')[0]), ['inputs', 'ack', 'capture'], 'reminders acknowledged before saving');
+  if (!outcomes().includes('capture-incomplete')) fail('missing correction store must be logged');
+  const capture = fs.readFileSync(settleLog, 'utf8').trim().split('\n').map(JSON.parse).find(row => row.action === 'standing-capture');
+  same([capture.run_id, capture.reason.includes('no T3 store')], [String(runIdOfRun()), true], 'failure linked to the audit');
   same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a run settled by the real script');
   const said = (id, words, since, from = id) => `\n\n${id} ${words}, DROPPED, found ${since}: target ${from}\nasked: words ${from}\nfound: found ${from}`;
   same(sentText(), `${many(4)}Findings: 4 (1 changed, 1 standing, 1 redelivered, 1 new; 4 DROPPED). Not read: 0. Every open finding: ${ledgerFile}`

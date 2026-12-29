@@ -775,8 +775,8 @@ const STEWARDS: StewardSpec[] = [
       "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/ when there are inputs. Keep wish-finding small and replaceable (shared message tags will replace it later): extract owner asks and agent promises from OUT/sources/ with one read-only small-model helper per file (or do it yourself when there is one short file), giving every helper `What is a request` in `Standing audits`, word for word. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing). Join, drop or reword no row yourself, by hand or with a script. When there is nothing to extract, merge carry.tsv alone; when both are empty, continue to step 4 with `--allow-empty` so changed standing rules are still checked. " +
       "4. Run `python3 -I <skill>/scripts/standing.py prepare --out OUT` (add `--allow-empty` if nothing was extracted or carried). Plain code takes one copy of open board items (descriptions only, no comments), reuses saved answers for unchanged requests and standing rules, and flags requests with no matching open board item, card, or owner-thread answer directly. If `total` is 0, run `standing.py settle --out OUT --empty` and go directly to step 6. If `to_check` is 0, skip straight to `merge-verdicts`. Otherwise read OUT/narrow/TASK.md, each separate request file in OUT/narrow/requests/, and only its matched board descriptions in OUT/narrow/board/, judge each request alone against what its matched board item promises (Finished when lines, ignoring comments) and direct answers in the same thread with no shard probe helpers, no decision model, and no item-by-item Plane loops, write one JSON line per ID to OUT/narrow/judged.jsonl, and run `python3 -I <skill>/scripts/standing.py merge-verdicts --out OUT`. " +
       "5. Run `python3 -I <skill>/scripts/standing.py settle --out OUT`. On a refusal, fix the cause it names and run it again; never edit the ledger by hand. " +
-      "6. Only after settle succeeds, if the check includes standing.py capture, follow Main corrections in the skill yourself, even without new sources. Never start another reader. If listing or saving fails, leave unanswered messages for the next ordinary audit and return SETTLED. " +
-      "Do not end your turn, and do not reply, until every helper has returned and `standing.py settle` has succeeded: run helpers in the foreground, or wait for every background task; never reply with a progress note. Then the status is `healthy` and the text SETTLED: the findings are sent from settle's own output, not from your reply. " +
+      "6. Only after settle succeeds, if the check includes standing.py capture, follow Main corrections in the skill yourself, even without new sources. Never start another reader. Return the correction answers as JSON lines in the result text. The workflow saves them after handling reminders. If listing fails or the list is empty, return SETTLED. " +
+      "Do not end your turn, and do not reply, until every helper has returned and `standing.py settle` has succeeded: run helpers in the foreground, or wait for every background task; never reply with a progress note. Then the status is `healthy` and the text contains only correction answers or SETTLED: the findings are sent from settle's own output, not from your reply. " +
       "Do not vouch or publish a report. Read-only except OUT and the ledger and correction files the script keeps: change no repo, thread or Plane item.",
   },
   {
@@ -1335,7 +1335,9 @@ for (const spec of STEWARDS) {
       const words = BARE_ALL_CLEAR.test(reply) ? "" : reply;
       if (status === "finding") {
         const body = [precheckNews, words || ownFinding(ownReport), precheckUrl].filter(Boolean).join("\n");
-        return yield* tellFinding(body);
+        const delivered = yield* tellFinding(body);
+        yield* saveCorrections();
+        return delivered;
       }
       if (precheckNews) {
         const incompleteNote = status === "could-not-finish" && words ? `Daily retro did not finish: ${words}` : "";
@@ -1362,7 +1364,25 @@ for (const spec of STEWARDS) {
           return { ok: true };
         }),
       );
+      yield* saveCorrections();
       return { outcome: "healthy", summary: summaryOf(reply) };
+
+      function* saveCorrections() {
+        if (!spec.ack || !checkText.includes("standing.py capture")) return;
+        const script = path.join(stewardSkillsDir(), spec.ack.skill, "scripts", spec.ack.script);
+        yield* step(
+          "capture-corrections",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const saved = yield* Effect.promise(() => runCommandResult(pythonBin(),
+              ["-I", script, "capture", "--run-id", String(runExtra.run_id)],
+              { input: res?.value.text.trim() || "SETTLED", timeout: 120_000, env: { ...process.env, PATH: checkPath() } })
+              .then(result => result.code === 0, () => false));
+            if (!saved) appendWorkflowLog(spec.name, "capture-incomplete", "Check standing-capture for this run. Unanswered messages wait for the next ordinary audit.", runExtra);
+            return { ok: saved };
+          }),
+        );
+      }
 
       // A turn that ended without a submitted result is logged as `turn-failed`. Then one look, no wait, whether an audit settled its list in this run all the same: if so, the run is reported from that list.
       function* settledAnyway() {

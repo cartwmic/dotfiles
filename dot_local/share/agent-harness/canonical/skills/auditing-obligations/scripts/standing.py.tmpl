@@ -4,7 +4,7 @@
 Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py carry --out OUT
        standing.py settle --out OUT [--register F] [--verdicts F] [--empty] [--now ISO]
-{{ if eq .profile "personal" }}       standing.py capture [--list | --reopen DISMISSED_ID] [--t3-home DIR] [--now ISO] < ANSWERS.jsonl
+{{ if eq .profile "personal" }}       standing.py capture [--list | --reopen DISMISSED_ID | --correct ID REPLY ...] [--t3-home DIR] [--now ISO] < ANSWERS.jsonl
        standing.py candidate OWNER_MESSAGE_ID
        standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
        standing.py merge-verdicts --out OUT [--judged F] [--now ISO]
@@ -640,17 +640,26 @@ def correction_owners(db, home, end):
         dict(main=main_thread_id(home), end=end, sign_in=owner_sign_in())))
 
 
-def save_correction(db, home, owners, mid, value):
+def save_correction(db, home, owners, mid, value, *, replace=False):
     path = record_path(mid)
-    if path.is_file():
+    if not replace and path.is_file():
         return "existing"
     status, ids = ("dismissed", []) if value is None else correction_selection(value)
     row = dict(message_id=mid, thread_id=owners[mid], t3_home=home, status=status, reply_ids=ids)
     earlier_replies(db, row)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8") as f:
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp, open(Path(tmp, "answer"), "x", encoding="utf-8") as f:
+        os.fchmod(f.fileno(), 0o600)
         json.dump(row, f)
         f.flush()
+        if replace:
+            with locked():
+                previous = read_json_dict(path)
+                if (previous.get("message_id") != mid or previous.get("thread_id") != owners[mid]
+                        or previous.get("t3_home") != home or previous.get("status") not in ("linked", "not certain")):
+                    raise Refused("only an existing candidate can be corrected")
+                os.replace(f.name, path)
+            return "corrected"
         try:
             os.link(f.name, path)
         except FileExistsError:
@@ -663,13 +672,25 @@ def save_correction(db, home, owners, mid, value):
 def cmd_capture(a, stats):
     home = os.path.realpath(authors.t3_home(a.t3_home))
     end = fmt(parse(a.now) if a.now else utcnow())
-    stats.update(outcomes={}, linked=0, dismissed=0, uncertain=0, existing=0, rejected=0)
+    stats.update(outcomes={}, errors={}, linked=0, dismissed=0, uncertain=0, existing=0, rejected=0)
+    if a.run_id:
+        stats["run_id"] = a.run_id
+        if not a.run_id.isdecimal():
+            raise Refused("invalid audit run")
+        end = read_window(os.path.join(state_dir(), "runs", a.run_id))["end"]
     with contextlib.closing(open_store(home)) as db:
         owners = correction_owners(db, home, end)
         if a.list:
             missing = [mid for mid in owners if not record_path(mid).is_file()]
             stats["unanswered"] = len(missing)
             print(json.dumps(missing))
+            return 0
+        if a.correct:
+            mid, *ids = a.correct
+            if mid not in owners:
+                raise Refused("not an eligible owner message")
+            stats["outcomes"][record_path(mid).stem[:16]] = save_correction(
+                db, home, owners, mid, ["linked", *ids], replace=True)
             return 0
         if a.reopen is not None:
             path = record_path(a.reopen)
@@ -683,6 +704,8 @@ def cmd_capture(a, stats):
             return 0
         for line in sys.stdin:
             ref = None
+            if a.run_id and line.strip() == "SETTLED":
+                continue
             try:
                 pair = json.loads(line)
                 if not isinstance(pair, list):
@@ -699,7 +722,10 @@ def cmd_capture(a, stats):
                 stats["error"] = type(exc).__name__
                 if ref:
                     stats["outcomes"][ref] = "rejected"
-    return int(bool(stats["rejected"]))
+                    stats["errors"][ref] = str(exc) if isinstance(exc, Refused) else type(exc).__name__
+        if a.run_id:
+            stats["unanswered"] = sum(not record_path(mid).is_file() for mid in owners)
+    return int(bool(stats["rejected"] or stats.get("unanswered")))
 
 
 def earlier_replies(db, row):
@@ -1118,6 +1144,8 @@ def cli(argv, stats):
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--list", action="store_true")
     mode.add_argument("--reopen", metavar="DISMISSED_ID")
+    mode.add_argument("--correct", nargs="+", metavar="ID")
+    mode.add_argument("--run-id")
     p.add_argument("--t3-home")
     p.add_argument("--now")
     p = sub.add_parser("candidate")

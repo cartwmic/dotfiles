@@ -1,12 +1,9 @@
 """The personal hourly reader's handoff, with real input windows and settlement."""
 import support
-import contextlib
 import datetime
 import json
 import os
-import re
 import shlex
-import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -140,9 +137,37 @@ class CorrectionLinks(unittest.TestCase):
                 stats = world.log_rows("standing-capture")[-1]
                 self.assertEqual(stats["outcomes"][world.standing.record_path(owner).stem[:16]], "rejected")
                 self.assertEqual(stats["rejected"], 1)
+                self.assertEqual(stats["errors"][world.standing.record_path(owner).stem[:16]],
+                                 "earlier reply missing or edited after correction")
                 self.assertEqual(self.listed(info), [owner])
         w.assertion_ok(self.capture(info, (owner, ["linked", valid])))
         self.assertEqual(self.listed(info), [])
+
+    def test_clarify_and_replace_links_without_losing_a_candidate(self):
+        w = self.main_world()
+        for text in ("First", "Second"):
+            w.msg(world.iso(w.window(0)[0]), "chat", text, role="assistant")
+        second = f"m{w.n}"
+        first = f"m{w.n - 1}"
+        w.chat(0, "chat")
+        owner = f"m{w.n}"
+        info = w.inputs(0)
+        path = world.standing.record_path(owner)
+        w.assertion_ok(self.capture(info, (owner, ["not certain", first])))
+        command = shlex.split(info["text"].split("Use standing.py ")[1])[:-1]
+        def revise(target):
+            return world.stand(*command, "--correct", owner, target)
+        for old, target in (("not certain", first), ("linked", second)):
+            before = path.read_bytes()
+            self.assertEqual(json.loads(before)["status"], old)
+            self.assertNotEqual(revise(owner).returncode, 0)
+            self.assertEqual(path.read_bytes(), before)
+            w.assertion_ok(revise(target))
+            self.assertEqual(json.loads(path.read_text())["reply_ids"], [target])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        w.assertion_ok(self.capture(info, (owner, None)))
+        self.assertEqual(json.loads(world.stand("candidate", owner).stdout), {"text": "Second"})
+        self.assertEqual(len(list(path.parent.iterdir())), 1)
 
     def test_main_corrections_are_private_and_repeatable(self):
         w = self.main_world()
@@ -156,7 +181,7 @@ class CorrectionLinks(unittest.TestCase):
         message(-10, "Unrelated." * 2000)
         correction = message(1, "The export and file are both still pending.", "user")
         uncertain = message(2, "That earlier answer was wrong.", "user")
-        message(3, "Thanks.", "user")
+        dismissed = message(3, "Thanks.", "user")
         message(4, "I have now sent it.")
         message(-2, "Elsewhere", thread="t-lead")
         table = world.TABLES + "messages"
@@ -166,22 +191,9 @@ class CorrectionLinks(unittest.TestCase):
         out = Path(info["out"])
         path = world.standing.record_path(correction)
         self.assertRegex(info["text"], r"(?i)correct.*earlier repl.*which")
-        store = re.search(r"Main in (.+?)\. Does", info["text"])[1]
-        picks = {}
-        with contextlib.closing(sqlite3.connect(Path(store).as_uri() + "?mode=ro", uri=True)) as db:
-            for ref in self.listed(info):
-                thread, when, words = db.execute(f"""SELECT thread_id, created_at, json_extract(payload_json, '$.text')
-                    FROM {table} WHERE message_id=?""", (ref,)).fetchone()
-                earlier = db.execute(f"""SELECT message_id, json_extract(payload_json, '$.text') FROM {table}
-                    WHERE role='assistant' AND thread_id=? AND created_at<? AND updated_at<? ORDER BY created_at""",
-                    (thread, when, when)).fetchall()
-                if "pending" in words:
-                    picks[ref] = ["linked", *(mid for mid, body in earlier
-                                              if any(term in words and term in body for term in ("export", "file")))]
-                elif "wrong" in words:
-                    picks[ref] = ["not certain", earlier[0][0]]
-                else:
-                    picks[ref] = None
+        self.assertEqual(self.listed(info), [correction, uncertain, dismissed])
+        w.assertion_ok(world.stand("settle", "--out", out, "--empty"))
+        picks = {correction: ["linked", first, second], uncertain: ["not certain", first], dismissed: None}
         w.assertion_ok(self.capture(info, *picks.items()))
         trace = world.log_rows("standing-capture")[-1]["outcomes"]
         for ref, pick in picks.items():
@@ -190,7 +202,6 @@ class CorrectionLinks(unittest.TestCase):
             self.assertEqual([row["status"], *row["reply_ids"]], expected)
             self.assertEqual(trace[world.standing.record_path(ref).stem[:16]], expected[0])
         self.assertEqual(self.listed(info), [])
-        w.assertion_ok(world.stand("settle", "--out", out, "--empty"))
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(path.read_text()), dict(t3_home=str(w.t3), thread_id="chat",
                          message_id=correction, status="linked", reply_ids=[first, second]))
