@@ -328,6 +328,9 @@ def _parse_lacks_from_source(source_text):
             if name == "CHECK_MODES":
                 check_modes_node = stmt.value
                 continue
+            if _references_name(stmt.value, "LACKS"):
+                problems.append(dict(kind="gap-policy", harness="*", item="LACKS", detail="LACKS must not be aliased or referenced at module level after its literal definition"))
+                continue
             val = _eval_string_node(stmt.value, env)
             if val is None:
                 val = _eval_string_tuple(stmt.value, env)
