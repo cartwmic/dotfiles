@@ -69,7 +69,7 @@ Existing v1 files can still contain old Stop questions (`unlinked-report`, `unvo
 
 ## Built-in Rules & Modes
 Stop rules and `intent-preservation` start in `once` mode. A first flag refuses the reply (exit 2). New rules start in `count` until they pass the promotion gate.
-- `unverified-assertion` (playbook `752e92b4`) requires cited output, a correction supported by evidence or removal of the claim. Reviewers and read-only helpers are skipped before classification (`skipped-reviewer` / `skipped-readonly`), while leads, Coordinator, and Main still run.
+- `unverified-assertion` (playbook `752e92b4`) requires cited output, a correction supported by evidence or removal of the claim. Reviewers are skipped before classification (`skipped-reviewer`), while read-only helpers, scouts, leads, Coordinator, and Main still run.
 - `intent-preservation` (playbook `cd5df9fd`, invoked via `agent-check intent`)
 
 Modes: `off` | `count` | `once` | `always`. One-command kill switch: `agent-check mode all off` or `agent-check mode <rule> off`.
@@ -80,7 +80,7 @@ Modes: `off` | `count` | `once` | `always`. One-command kill switch: `agent-chec
 
 ## Stop filtering and weekly utility
 
-Stop uses explicit attribution only to decide which checks to skip. When a check runs, the classifier gets the full reply, including the attribution on mixed claims. The routed question also tells the classifier to ignore paraphrased relays, including on hosts with older questions. A pure relay logs `skipped-relay`. Reviewers and read-only T3 threads log `skipped-reviewer` or `skipped-readonly` before calling the classifier. None of these skips sends a question or consumes tokens.
+Stop uses explicit attribution only to decide which checks to skip. When a check runs, the classifier gets the full reply, including the attribution on mixed claims. The routed question also tells the classifier to ignore paraphrased relays, including on hosts with older questions. A pure relay logs `skipped-relay`. Reviewer T3 threads log `skipped-reviewer` before calling the classifier. None of these skips sends a question or consumes tokens.
 
 Run `agent-check utility-sample` weekly on the personal host (driven by `steward-retro-mistakes-report` on Mondays or when the last sample is older than 7 days). It installs no schedule. It scans the preceding seven days of `stop` refusals in `agent-check.jsonl` and appends one summary per rule to `agent-check-utility.jsonl` beside that file. The command prints the same JSON lines. Use `--model` and `--timeout` to override the Stop route's fast model and per-request timeout.
 
@@ -111,7 +111,7 @@ Run `agent-check utility-sample` weekly on the personal host (driven by `steward
   - Target: error rate at most 0.1% over 24 h, and no error row in a bench of the three benchmark gold sets. Between 0.1% and 2%: read the causes. Mostly timeouts: raise `STOP_TIMEOUT_S` (a constant in `adapters/openrouter.py`; the frozen Claude and Codex commands do not change). Mostly 5xx: provider side, note it. Above 2% in any 24 h: run the rollback in "Built-in Rules & Modes".
 
 ## Stop Hook & Exit Codes
-- `0` — pass, `skipped-off`, `skipped-relay`, `skipped-reviewer`, `skipped-readonly`, `counted`, `let-through`, `pass-retry` (`stop_hook_active: true`), or `error-let-through` (fail-open on missing key, timeout, HTTP error, invalid JSON).
+- `0` — pass, `skipped-off`, `skipped-relay`, `skipped-reviewer`, `counted`, `let-through`, `pass-retry` (`stop_hook_active: true`), or `error-let-through` (fail-open on missing key, timeout, HTTP error, invalid JSON).
 - `2` — refusal (`refused` or invalid arguments). Refusal stderr always names the rule, playbook ID, and the correction to make.
 - When a harness passes `{"stop_hook_active": true, ...}` on stdin, Stop rules pass immediately (`pass-retry`) so Stop hooks stay bounded and never loop.
 

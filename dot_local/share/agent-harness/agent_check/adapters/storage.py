@@ -1,7 +1,6 @@
 """Filesystem state, routing loader, and append-only JSONL log adapters for agent-check."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -211,7 +210,6 @@ class FileStateAdapter:
 
 _SEAT_LINE_RE = re.compile(r"[\s#*_-]*seat\s*:[\s*_]*([a-z][a-z /-]*)", re.I)
 _SEAT_NAME_ENDS_RE = re.compile(r"\s-\s|\s(?:for|to|on|of|at|via|with|from|model|under|by|in|and)\s", re.I)
-_SCOUT_RE = re.compile(r"seat\s*:[\s*_`]*scout", re.I)
 _SEAT_WORDS = {
     "lead": "lead",
     "builder": "builder",
@@ -235,42 +233,10 @@ def _named_seat(brief: str) -> str:
     return "lead" if "lead" in known else known[0] if known else name
 
 
-def _caller_cache_kind(thread_id: str) -> Optional[str]:
-    xdg = os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
-    cache = Path(xdg) / "agent-harness/callers" / hashlib.sha256(thread_id.encode("utf-8")).hexdigest()
-    try:
-        kind = cache.read_text(encoding="utf-8").strip()
-        return kind if kind else None
-    except OSError:
-        return None
-
-
-def _lead_jobs() -> set[str]:
-    path = Path(__file__).resolve().parents[2] / "seats/seats.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        jobs = data.get("lead_jobs")
-        return {str(j) for j in jobs} if isinstance(jobs, list) else set()
-    except (OSError, ValueError):
-        return set()
-
-
-def _scout_model_id() -> Optional[str]:
-    path = Path(os.environ.get("SEAT_MODELS_PATH") or Path.home() / ".config/agent-harness/seat-models.json")
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        scout = data.get("scout")
-        return str(scout.get("model")) if isinstance(scout, dict) and scout.get("model") else None
-    except (OSError, ValueError):
-        return None
-
-
 def _classify_thread_skip(conn: sqlite3.Connection, thread_id: str, seen: set[str]) -> Optional[str]:
     if thread_id in seen:
         return None
     seen.add(thread_id)
-    if _caller_cache_kind(thread_id) == "read-only":
-        return "skipped-readonly"
     trow = conn.execute(
         "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?",
         (thread_id,),
@@ -281,46 +247,24 @@ def _classify_thread_skip(conn: sqlite3.Connection, thread_id: str, seen: set[st
         if isinstance(parent, str) and parent:
             return _classify_thread_skip(conn, parent, seen)
     run = thread.get("workflowRun")
-    if isinstance(run, dict):
-        wf = str(run.get("workflow") or "")
-        step = str(run.get("step") or "")
-        if wf == "review":
-            return "skipped-reviewer"
-        if step.startswith("run-steward"):
-            if wf not in _lead_jobs():
-                return "skipped-readonly"
-            if thread_id.startswith("workflow:"):
-                return None
+    if isinstance(run, dict) and str(run.get("workflow") or "") == "review":
+        return "skipped-reviewer"
     mrow = conn.execute(
         "SELECT payload_json FROM orchestration_v2_projection_messages "
         "WHERE thread_id = ? AND role = 'user' ORDER BY created_at, message_id LIMIT 1",
         (thread_id,),
     ).fetchone()
     first = json.loads(mrow[0]) if mrow and mrow[0] else {}
-    brief = first.get("text") or ""
-    seat = _named_seat(brief)
-    if seat == "reviewer":
+    if _named_seat(first.get("text") or "") == "reviewer":
         return "skipped-reviewer"
-    if seat == "scout" or _SCOUT_RE.search(brief[:600]) or bool(first.get("scheduledTaskId")):
-        return "skipped-readonly"
-    if seat:
-        return None
-    if thread.get("createdBy") == "user":
-        return None
-    model = (thread.get("modelSelection") or {}).get("model")
-    scout_model = _scout_model_id()
-    if model and scout_model and model == scout_model:
-        return "skipped-readonly"
     return None
 
 
 def stop_seat_skip(thread_id: Optional[str]) -> Optional[str]:
-    """Return 'skipped-reviewer' or 'skipped-readonly' for T3 reviewers and read-only helpers; None otherwise."""
+    """Return 'skipped-reviewer' for T3 reviewer threads; None otherwise."""
     tid = (thread_id or "").strip()
     if not tid:
         return None
-    if _caller_cache_kind(tid) == "read-only":
-        return "skipped-readonly"
     db = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata/statev2.sqlite"
     if not db.is_file():
         return None

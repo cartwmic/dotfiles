@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and CLI tests proving `agent-check stop` skips reviewers and read-only helpers before calling the classifier, while leads, Coordinator, and Main still run."""
+"""Unit and CLI tests proving `agent-check stop` skips reviewers only before calling the classifier, while read-only helpers, scouts, leads, Coordinator, and Main still run."""
 from __future__ import annotations
 
 import hashlib
@@ -110,7 +110,7 @@ class StopSeatSkipTests(unittest.TestCase):
                 self.assertEqual(row["input_tokens"], 0)
         self.assertEqual(_StubHandler.requests_seen, [])
 
-    def test_readonly_helpers_and_callers_cache_are_skipped_before_classifier(self):
+    def test_readonly_helpers_and_callers_cache_are_not_skipped(self):
         _add_thread(self.db, "t-scout", payload={"createdBy": "agent"}, first_user_text="Seat: Scout — Haiku.\nRead files.")
         _add_thread(self.db, "t-steward-ro", payload={"createdBy": "agent", "workflowRun": {"workflow": "steward-retro", "step": "run-steward"}}, first_user_text="Daily retro.")
         _add_thread(self.db, "thread:subagent:sub-1", payload={"createdBy": "agent", "lineage": {"parentThreadId": "t-scout"}}, first_user_text="Helper task.")
@@ -118,14 +118,14 @@ class StopSeatSkipTests(unittest.TestCase):
         cache_dir.mkdir(parents=True, exist_ok=True)
         (cache_dir / hashlib.sha256(b"t-cached-ro").hexdigest()).write_text("read-only", encoding="utf-8")
 
-        for tid in ("t-scout", "t-steward-ro", "thread:subagent:sub-1", "t-cached-ro"):
+        for idx, tid in enumerate(("t-scout", "t-steward-ro", "thread:subagent:sub-1", "t-cached-ro"), 1):
             with self.subTest(tid=tid):
-                res = self._run_stop(tid)
-                self.assertEqual(res.returncode, 0, res.stderr)
+                res = self._run_stop(tid, text=f"T3 Code doesn't have workflows ({tid}). SCORE=0.95")
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn("unverified-assertion", res.stderr)
                 row = self._logs()[-1]
-                self.assertEqual(row["outcome"], "skipped-readonly")
-                self.assertEqual(row["attempts"], 0)
-        self.assertEqual(_StubHandler.requests_seen, [])
+                self.assertEqual(row["outcome"], "refused")
+                self.assertEqual(len(_StubHandler.requests_seen), idx)
 
     def test_leads_coordinator_and_main_still_run_and_refuse_unverified_assertions(self):
         _add_thread(self.db, "t-lead", payload={"createdBy": "agent"}, first_user_text="Seat: Lead — Opus 4.7.\nOwn Change B.")
