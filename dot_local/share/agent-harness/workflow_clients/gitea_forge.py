@@ -105,9 +105,7 @@ def resolve_repo(spec=None, cwd=None):
             host, slug = with_host
             if _matches_gitea_host(host):
                 return {"forge": "gitea", "host": host, "slug": slug, "repo_arg": f"{host}/{slug}"}
-            if host == "github.com":
-                return {"forge": "github", "host": "github.com", "slug": slug, "repo_arg": slug}
-            raise ValueError(f"unsupported forge host '{host}' in '{raw}'")
+            return {"forge": "github", "host": "github.com", "slug": slug, "repo_arg": slug}
         if not re.fullmatch(r"[^/\s]+/[^/\s]+", raw):
             raise ValueError(f"cannot read OWNER/REPO from '{raw}'")
         slug = raw[:-4] if raw.endswith(".git") else raw
@@ -116,9 +114,7 @@ def resolve_repo(spec=None, cwd=None):
             host = origin[0]
             if _matches_gitea_host(host):
                 return {"forge": "gitea", "host": host, "slug": slug, "repo_arg": f"{host}/{slug}"}
-            if host == "github.com":
-                return {"forge": "github", "host": "github.com", "slug": slug, "repo_arg": slug}
-            raise ValueError(f"unsupported forge host '{host}' on origin")
+            return {"forge": "github", "host": "github.com", "slug": slug, "repo_arg": slug}
         if slug.lower() in KNOWN_GITEA_REPOS:
             host = gitea_host()
             return {"forge": "gitea", "host": host, "slug": slug, "repo_arg": f"{host}/{slug}"}
@@ -130,9 +126,7 @@ def resolve_repo(spec=None, cwd=None):
     host, slug = origin
     if _matches_gitea_host(host):
         return {"forge": "gitea", "host": host, "slug": slug, "repo_arg": f"{host}/{slug}"}
-    if host == "github.com":
-        return {"forge": "github", "host": "github.com", "slug": slug, "repo_arg": slug}
-    raise ValueError(f"unsupported forge host '{host}' on origin")
+    return {"forge": "github", "host": "github.com", "slug": slug, "repo_arg": slug}
 
 
 def _scrub(text, token):
@@ -209,20 +203,20 @@ def request(method, path, body=None, host=None, timeout=30):
         raise GiteaError(_scrub(f"Gitea {method.upper()} {rel} returned invalid JSON: {e}", token))
 
 
-def paged(path, limit=50, max_pages=40, host=None):
+def paged(path, limit=50, host=None):
     items = []
     sep = "&" if "?" in path else "?"
-    for page in range(1, max_pages + 1):
+    page = 1
+    while True:
         chunk = request("GET", f"{path}{sep}page={page}&limit={limit}", host=host)
-        if chunk is None:
+        if not chunk:
             break
         if not isinstance(chunk, list):
             raise GiteaError(f"Gitea GET {path} page {page} did not return a JSON list")
         items.extend(chunk)
         if len(chunk) < limit:
             break
-    else:
-        raise GiteaError(f"Gitea GET {path} exceeded {max_pages} pages")
+        page += 1
     return items
 
 
@@ -239,12 +233,6 @@ def normalize_ts(value):
         return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     except ValueError:
         return text
-
-
-def is_draft_pr(pull):
-    if not isinstance(pull, dict):
-        return False
-    return bool(pull.get("draft")) or bool(WIP_PREFIX.match(str(pull.get("title") or "")))
 
 
 def _read_body_file(path):
@@ -286,9 +274,6 @@ def _cmd_api(args):
             i += 1
         elif a == "--host" and i + 1 < len(args):
             host = args[i + 1]
-            i += 2
-        elif a == "--input-file" and i + 1 < len(args):
-            body = json.loads(_read_body_file(args[i + 1]))
             i += 2
         elif a == "--input-json" and i + 1 < len(args):
             body = json.loads(args[i + 1])
@@ -411,7 +396,7 @@ def _cmd_issue_create(args):
             body_file = args[i + 1]
             i += 2
         elif a == "--label" and i + 1 < len(args):
-            labels.append(args[i + 1])
+            labels.extend(part.strip() for part in args[i + 1].split(",") if part.strip())
             i += 2
         elif a == "--assignee" and i + 1 < len(args):
             assignees.append(args[i + 1])

@@ -83,6 +83,10 @@ function clients(p: Payload) {
       await about(pr, run(path.join(home, ".local/bin/public-text-check"), ["--repo", f.repoArg, "--pr", String(pr), "--caller", "land"]));
       await about(pr, run("python3", ["-IB", path.join(harness, "hooks/pr_plane_key.py"), "gate", f.repoArg, String(pr)])
         .catch(() => { throw Error("Plane check failed for #" + pr + ". Check the work item and Plane access."); }));
+      if (f.forge === "gitea") {
+        await about(pr, run(path.join(home, ".local/bin/ci-main-status"), ["--threads", f.repoArg, String(pr)])
+          .catch(() => { throw Error("Unresolved review threads remain on #" + pr + "."); }));
+      }
     }
     const latest = await protection(personal);
     if (latest?.strict !== required?.strict || JSON.stringify(latest?.names) !== JSON.stringify(required?.names)) {

@@ -482,7 +482,7 @@ def id_list(state, key):
 def target(args):
     """(kind, ref, state key) of the target the arguments name."""
     if args.pr is not None:
-        return "pr", args.pr, "pr:%s" % args.pr
+        return "pr", args.pr, key_of("pr", args.pr)
     return "shartifact", args.shartifact, "shartifact:%s" % args.shartifact
 
 
@@ -508,6 +508,10 @@ def is_token(key, text):
 
 def key_of(kind, ref):
     if kind == "pr":
+        found = PR_REF.fullmatch(ref)
+        if found:
+            _, owner, repo, number = found.groups()
+            return "pr:%s/%s#%s" % (owner, repo, number)
         return "pr:%s" % ref
     return "shartifact:%s" % ref
 
@@ -639,7 +643,8 @@ def run(args):
     if unread:
         show_unread(key, unread)
     if threads:
-        print("comment-sync: %d open review thread(s) from %s on %s; answer and resolve them on GitHub:" % (len(threads), login, key))
+        where = "Gitea" if _pr_target(ref)[1] == "gitea" else "GitHub"
+        print("comment-sync: %d open review thread(s) from %s on %s; answer and resolve them on %s:" % (len(threads), login, key, where))
         for c in threads:
             print("  %s  %s  %s" % (c["id"], c["at"], excerpt(c["body"])))
     waiting = {c["id"]: c["token"] for c in threads + unread}

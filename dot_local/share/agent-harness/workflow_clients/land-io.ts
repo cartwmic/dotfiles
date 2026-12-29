@@ -161,11 +161,12 @@ export function landIo(p: { repo: string; projectPath: string }) {
   const home = os.homedir();
   const harness = path.join(home, ".local/share/agent-harness");
   const giteaHelper = process.env.GITEA_FORGE_HELPER || path.join(harness, "workflow_clients/gitea_forge.py");
-  let env: ReturnType<typeof githubEnv>;
+  let env: ReturnType<typeof githubEnv> | undefined;
   let cachedForge: ForgeInfo | undefined;
   const run = (bin: string, args: string[], input = "", tolerate?: Tolerated) => new Promise<string>((resolve, reject) => {
-    env ??= githubEnv(home);
-    const child = execFile(bin, args, { cwd: p.projectPath, env, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
+    const needsGh = bin === "gh" || path.basename(bin) === "gh";
+    if (needsGh) env ??= githubEnv(home);
+    const child = execFile(bin, args, { cwd: p.projectPath, env: needsGh ? env : process.env, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
       // Never copy stderr, private comments or the command's input into the log.
       if (err && (tolerate === "protection" || tolerate === "workflows")) {
         const message = stderr.toString();
@@ -214,10 +215,31 @@ export function landIo(p: { repo: string; projectPath: string }) {
   const api = async (endpoint: string, ...args: string[]) => {
     const f = await forge();
     if (f.forge === "gitea") {
-      const paginate = args.includes("--paginate");
-      const slurp = args.includes("--slurp");
+      let method: string | undefined;
+      let paginate = false;
+      let slurp = false;
+      const fields: Record<string, string> = {};
+      let hasFields = false;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === "--paginate") paginate = true;
+        else if (a === "--slurp") slurp = true;
+        else if ((a === "-X" || a === "--method") && i + 1 < args.length) method = args[++i];
+        else if ((a === "-f" || a === "-F") && i + 1 < args.length) {
+          const kv = args[++i];
+          const eq = kv.indexOf("=");
+          if (eq > 0) {
+            fields[kv.slice(0, eq)] = kv.slice(eq + 1);
+            hasFields = true;
+          }
+        }
+      }
       const cleaned = endpoint.replace(/([?&])per_page=\d+&?/g, "$1").replace(/[?&]$/, "");
-      const data = await giteaApi(cleaned, { paginate });
+      const data = await giteaApi(cleaned, {
+        method: method ?? (hasFields ? "POST" : "GET"),
+        body: hasFields ? fields : undefined,
+        paginate,
+      });
       return slurp ? [data ?? []] : data;
     }
     return run("gh", ["api", "repos/" + p.repo + "/" + endpoint, ...args]).then(JSON.parse);
@@ -231,18 +253,22 @@ export function landIo(p: { repo: string; projectPath: string }) {
     return sha((await api("commits/main")).sha);
   };
   // A PR as GitHub or Gitea describes it.
-  const toPin = (info: any): Pin => {
-    if (info.draft || /^(?:\[wip\]|wip:)\s*/i.test(String(info.title || ""))) throw Error("It is a draft. Expected an open same-repo PR to main");
+  const toPin = (info: any, isGitea = cachedForge?.forge === "gitea"): Pin => {
+    if (info.draft || (isGitea && /^(?:\[wip\]|wip:)\s*/i.test(String(info.title || "")))) throw Error("It is a draft. Expected an open same-repo PR to main");
     if (info.state !== "open" || info.base.ref !== "main" || String(info.head.repo?.full_name || "").toLowerCase() !== p.repo.toLowerCase()) {
       throw Error("Expected an open same-repo PR to main");
     }
     return { pr: info.number, head: sha(info.head.sha), branch: info.head.ref || "", title: info.title, body: info.body || "" };
   };
-  const pin = async (pr: number): Promise<Pin> => toPin({ ...await api("pulls/" + pr), number: pr });
+  const pin = async (pr: number): Promise<Pin> => {
+    const f = await forge();
+    return toPin({ ...await api("pulls/" + pr), number: pr }, f.forge === "gitea");
+  };
   // Have the commits of these PRs and of main here, and return main.
   const fetchAll = async (pins: Pin[]): Promise<string> => {
     const f = await forge();
-    if (!/^[\w-]+\/[\w.-]+$/.test(p.repo) || normalizeRemote(await git("config", "--get", "remote.origin.url")) !== f.host + "/" + p.repo.toLowerCase()) {
+    const normHost = f.host.split(":")[0];
+    if (!/^[\w-]+\/[\w.-]+$/.test(p.repo) || normalizeRemote(await git("config", "--get", "remote.origin.url")) !== normHost + "/" + p.repo.toLowerCase()) {
       throw Error("Repository mismatch");
     }
     const base = await current();
@@ -265,9 +291,10 @@ export function landIo(p: { repo: string; projectPath: string }) {
     if (intent.repo !== p.repo || intent.plane !== "Plane: " + field(item.body, "Plane")) throw Error("Intent repo or Plane key mismatch");
     field(item.body, "Builder");
     const f = await forge();
+    const normHost = f.host.split(":")[0];
     const fork = sha(await git("merge-base", base, item.head));
     const files = (await run("git", ["diff", "--name-only", "--no-renames", "-z", fork, item.head])).split("\0").filter(Boolean);
-    const bar = resolveBarWithPaths(loadBars(), f.host + "/" + p.repo, files);
+    const bar = resolveBarWithPaths(loadBars(), normHost + "/" + p.repo, files);
     if (!bar || bar.invalidPath) throw Error("Resolve repository bar before landing");
     if (bar.bar === "shared" && !intent.card) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
     if (intent.card) {

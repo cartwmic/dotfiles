@@ -178,6 +178,12 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
       const failed = (why: string) => Object.assign(Error(why), { red: ended("failure") || !ended("cancelled") });
       const pending: string[] = [];
       if (!required) {
+        const f = await io.forge();
+        if (f.forge === "gitea") {
+          await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
+            .catch(() => { throw failed("Gitea merge gate failed for #" + target.pr + " on " + target.head); });
+          return;
+        }
         const missing = new Set(expected);
         const results = await signals(target.head, runs);
         for (const { name, state, optional } of results) {
@@ -189,12 +195,6 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         pending.push(...missing);
         if (integration && !results.length && !expected.size) pending.push("integration CI");
         if (!integration && !results.length) {
-          const f = await io.forge();
-          if (f.forge === "gitea") {
-            await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
-              .catch(() => { throw failed("Gitea merge gate failed for #" + target.pr + " on " + target.head); });
-            return;
-          }
           activeWorkflows ??= await hasActiveWorkflows();
           if (activeWorkflows) pending.push("GitHub Actions checks");
         }
@@ -224,7 +224,12 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
   };
   const compose = async (pins: Pin[], required: Protection, overrideBase?: string): Promise<Combined> => {
     const base = await current();
-    await git("fetch", "--no-tags", "origin", base);
+    if ((await io.forge()).forge === "gitea") {
+      await git("fetch", "--no-tags", "origin", "refs/heads/main");
+      await git("cat-file", "-e", base + "^{commit}");
+    } else {
+      await git("fetch", "--no-tags", "origin", base);
+    }
     if (overrideBase && (overrideBase !== base || pins.length !== 1 ||
         await git("merge-base", base, pins[0].head) !== base)) {
       throw Error("Override requires the approved head on current main. Rebase and obtain a new decision.");

@@ -2252,7 +2252,7 @@ def gitea_pr_gate(name, spec, pr, rec):
         return 1, [f"{name}: RED  {where} is aimed at {base}, not main"]
     verdict, what = gitea_evidence(name, spec, head, rec)
     if verdict == "pass":
-        code, lines = check_threads(repo, pr)   # this repo's only merge gate: the unresolved-thread check has no other place to run
+        code, lines = check_threads(repo, pr, force_gitea=True)   # this repo's only merge gate: the unresolved-thread check has no other place to run
         if code:   # the verdict line comes first, because log_gitea reads the verdict from it: a thread refusal is RED (or ERROR), never GREEN
             kind = "ERROR" if ": ERROR " in lines[0] else "RED"
             return code, [f"{name}: {kind}  {where}: the evidence passed ({what}), but the review threads refuse it"] + lines
@@ -2422,9 +2422,9 @@ def log_threads(slug, pr, forge, started, code, found, error):
                 "threads": [{"where": t["where"], "url": t["url"]} for t in found or []], "exit": code, "detail": detail[:300]})
 
 
-def check_threads(arg, pr):
+def check_threads(arg, pr, force_gitea=False):
     """One PR's review threads: (exit code, lines). A read that fails is ERROR, exit 1. Every call leaves one line in threads.jsonl."""
-    slug, on_gitea = thread_repo(arg)
+    slug, on_gitea = (arg, True) if force_gitea else thread_repo(arg)
     started = time.time()
     found, error = [], None
     try:
@@ -2773,6 +2773,7 @@ def main(argv):
     URGENT = tip_only or merge_gate
     argv = [a for a in argv if a not in ("--tip", "--merge-gate")]
     by_slug = {(v.get("github") or v["gitea"]).lower(): k for k, v in repos().items() if v}
+    gitea_by_slug = {v["gitea"].lower(): k for k, v in repos().items() if v and "gitea" in v}
     gf = _load_gitea()
     norm_argv = []
     ad_hoc_gitea = {}
@@ -2780,15 +2781,11 @@ def main(argv):
         if a.startswith("-"):
             norm_argv.append(a)
             continue
-        mapped = by_slug.get(a.lower())
-        if mapped:
-            norm_argv.append(mapped)
-            continue
         if gf is not None and "/" in a:
             try:
                 resolved = gf.resolve_repo(a)
                 if resolved["forge"] == "gitea":
-                    table_hit = by_slug.get(resolved["slug"].lower())
+                    table_hit = gitea_by_slug.get(resolved["slug"].lower())
                     if table_hit:
                         norm_argv.append(table_hit)
                     else:
@@ -2797,7 +2794,8 @@ def main(argv):
                     continue
             except ValueError:
                 pass
-        norm_argv.append(a)
+        mapped = by_slug.get(a.lower())
+        norm_argv.append(mapped if mapped else a)
     argv = norm_argv
     pr = None
     if "--pr" in argv:
@@ -2812,6 +2810,8 @@ def main(argv):
     if argv == ["--all"]:
         names = order()
     elif len(argv) == 1 and argv[0] in repos():
+        names = argv
+    elif len(argv) == 1 and argv[0] in ad_hoc_gitea:
         names = argv
     elif len(argv) == 1 and "/" in argv[0] and not tip_only:
         names = argv   # OWNER/REPO: a GitHub repo not in the table; --tip is not for these repos

@@ -247,27 +247,17 @@ def gate(args):
 def head_runs(args):
     gf, target = _resolve_target(args)
     if gf and target["forge"] == "gitea":
-        try:
-            pull = gf.request("GET", "/repos/%s/pulls/%s" % (target["slug"], args["pr"]), host=target["host"], timeout=TIMEOUT)
-            head = (pull.get("head") or {}).get("sha") if isinstance(pull, dict) else None
-            if not head:
-                raise Refuse("head-runs", "Gitea PR #%s has no head SHA" % args["pr"])
-            status = gf.request("GET", "/repos/%s/commits/%s/status" % (target["slug"], head), host=target["host"], timeout=TIMEOUT)
-        except gf.GiteaError as exc:
-            raise Refuse("head-runs", "could not read Gitea PR #%s checks (%s)" % (args["pr"], exc))
-        if isinstance(status, dict) and isinstance(status.get("total_count"), int) and status["total_count"] > 0:
-            state = status.get("state")
-            if state == "success":
-                return
-            raise Refuse("head-runs", "Gitea PR #%s commit status is %s" % (args["pr"], state))
         cms = shutil.which("ci-main-status")
-        if cms:
+        if not cms:
+            raise Refuse("head-runs", "ci-main-status is not on PATH: cannot verify Gitea PR #%s checks" % args["pr"])
+        try:
             done = subprocess.run([cms, "--merge-gate", target["repo_arg"], "--pr", args["pr"]], capture_output=True, text=True, timeout=TIMEOUT)
-            if done.returncode == 0:
-                return
-            detail = " ".join((done.stdout or done.stderr or "").split())[:240]
-            raise Refuse("head-runs", "PR head checks refused: %s" % (detail or "ci-main-status exited %d" % done.returncode))
-        raise Refuse("head-runs", "Gitea PR #%s has no passing commit status and ci-main-status is not on PATH" % args["pr"])
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Refuse("head-runs", "ci-main-status failed for Gitea PR #%s (%s)" % (args["pr"], type(exc).__name__))
+        if done.returncode == 0:
+            return
+        detail = " ".join((done.stdout or done.stderr or "").split())[:240]
+        raise Refuse("head-runs", "PR head checks refused: %s" % (detail or "ci-main-status exited %d" % done.returncode))
     data = gh_json(args, "statusCheckRollup,headRefOid")
     verify_head(args["repo"], data.get("headRefOid"), data.get("statusCheckRollup"))
 
