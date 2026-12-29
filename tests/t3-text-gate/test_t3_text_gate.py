@@ -339,14 +339,32 @@ class Refusals(Gate):
         (state / "notice-minutes").write_text("20")
         for harness in self.HARNESSES:
             args = {"threadId":"coord", "message":"private"}
-            for fields, allowed in [({},True), ({"clientRequestId":"routine-123"},False), ({"clientRequestId":"correction-123"},True), ({"message":"URGENT: help"},True), ({"clientRequestId":"now-123"},True),
-                                    ({"message":"[coordinator-clear:run] Fresh start", "freshContext":True,
-                                      "clientRequestId":"coordinator-clear-run"},True), ({"threadId":"peer"},True)]:
+            for fields, allowed in [
+                ({}, False),
+                ({"clientRequestId":"routine-123"}, False),
+                ({"clientRequestId":"correction-123"}, True),
+                ({"message":"URGENT: help"}, True),
+                ({"message":"BLOCKED: waiting on decision"}, True),
+                ({"message":"FOR MICHAEL: result ready"}, True),
+                ({"message":"ANSWER: yes, it can wait"}, True),
+                ({"message":"Urgent, this computer is overloaded"}, True),
+                ({"message":"Stop codex now"}, True),
+                ({"mode":"steer"}, True),
+                ({"message":"[alert-steward] EtcdNodeCpuBusy"}, True),
+                ({"message":"[Automatic, Homelab Lead's storage alarm, no model] STOP"}, True),
+                ({"clientRequestId":"now-123"}, True),
+                ({"message":"[coordinator-clear:run] Fresh start", "freshContext":True,
+                  "clientRequestId":"coordinator-clear-run"}, True),
+                ({"threadId":"peer"}, True),
+            ]:
                 for refusal in self.call(harness, "t3_thread_send", {**args, **fields}, AGENT_COORDINATOR_THREAD_ID="coord"):
                     if allowed:
                         self.assertIsNone(refusal)
                     else:
-                        self.assertIn("notice_delivery.py coordinator routine", refusal)
+                        self.assertIn("do not resend, unless it is urgent", refusal)
+                        self.assertIn("URGENT:", refusal)
+        queued = json.loads((state/"waiting-coordinator.json").read_text())
+        self.assertGreaterEqual(len(queued), 2)
         self.assertNotIn("private", (state/"workflows.jsonl").read_text())
 
 
