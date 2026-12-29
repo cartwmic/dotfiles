@@ -60,6 +60,7 @@ export interface Candidates {
   stewardFaults: number;
   // AGENT-506: delta of app-t3code.slice memory.events `high` hits since the last scan, consecutive >1000 streak, and Coordinator-only alert count.
   memoryLimitHits?: number;
+  memoryEnded?: number;
   memoryLimitStreak?: number;
   memoryLimitAlerts: number;
   threadsInfo: string;
@@ -440,7 +441,7 @@ interface Alerted {
 }
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
 export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastModelRoom: Record<string, boolean>; lastPickKey: string; pendingTrigger: string }
-export interface MemoryLimitState { lastHigh: number | null; streak: number }
+export interface MemoryLimitState { lastHigh: number | null; streak: number; lastEnded?: number | null; guaranteeOff?: boolean }
 
 function readAlerted(file: string): Alerted {
   const empty: Alerted = { sourceErrors: {}, requests: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, circles: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
@@ -459,6 +460,8 @@ function readAlerted(file: string): Alerted {
       ? {
           lastHigh: typeof raw.memoryLimit.lastHigh === "number" && Number.isFinite(raw.memoryLimit.lastHigh) && raw.memoryLimit.lastHigh >= 0 ? raw.memoryLimit.lastHigh : null,
           streak: Number.isInteger(raw.memoryLimit.streak) && raw.memoryLimit.streak >= 0 ? raw.memoryLimit.streak : 0,
+          lastEnded: Number.isInteger(raw.memoryLimit.lastEnded) && raw.memoryLimit.lastEnded >= 0 ? raw.memoryLimit.lastEnded : null,
+          guaranteeOff: raw.memoryLimit.guaranteeOff === true,
         }
       : undefined;
     return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), handoffs: raw.handoffs, requests: map(raw.requests), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), circles: map(raw.circles), leads: leadMarks(raw.leads)};
@@ -1778,6 +1781,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
 
   // 11. AGENT-506: count how often agents hit their memory limit (app-t3code.slice memory.events `high`) since the last scan; alert Coordinator after 3 scans in a row > 1,000.
   scanMemoryLimit(alerted, found);
+  scanMemoryCeiling(alerted, found);
 
   takeUntold(alerted, found);
   // Every check has run by now, so one that is not in `broken` works. A broken one stays a candidate on every scan and is told once.
@@ -1836,17 +1840,17 @@ function scanMemoryLimit(alerted: Alerted, found: Candidates): void {
   try {
     text = fs.readFileSync(eventsFile, "utf8");
   } catch {
-    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    if (alerted.memoryLimit) alerted.memoryLimit = { ...alerted.memoryLimit, lastHigh: null, streak: 0 };
     return;
   }
   const match = /^high\s+(\d+)\s*$/m.exec(text);
   if (!match) {
-    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    if (alerted.memoryLimit) alerted.memoryLimit = { ...alerted.memoryLimit, lastHigh: null, streak: 0 };
     return;
   }
   const currentHigh = Number(match[1]);
   if (!Number.isFinite(currentHigh) || currentHigh < 0) {
-    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    if (alerted.memoryLimit) alerted.memoryLimit = { ...alerted.memoryLimit, lastHigh: null, streak: 0 };
     return;
   }
   const prev = alerted.memoryLimit ?? { lastHigh: null, streak: 0 };
@@ -1858,7 +1862,34 @@ function scanMemoryLimit(alerted: Alerted, found: Candidates): void {
     found.memoryLimitAlerts += 1;
     noteStuck(found, `agents hit their memory limit (app-t3code.slice) above ${MEMORY_LIMIT_THRESHOLD.toLocaleString("en-US")} times for ${streak} scans in a row (since the previous scan: ${delta.toLocaleString("en-US")})`);
   }
-  alerted.memoryLimit = { lastHigh: currentHigh, streak };
+  alerted.memoryLimit = { ...alerted.memoryLimit, lastHigh: currentHigh, streak };
+}
+
+// The ceiling of the agents' group (app-t3code.slice.d/40-agent-fence.conf): says how many of its processes the kernel ended since the last scan (`oom_kill`), and says once when the kernel
+// option is gone that lets a memory guarantee reach the programs under a group. The homelab play 83_omarchy_memory_guarantee.yaml sets that option and the guarantees; Calico mounts the same file
+// system again when it starts, and that takes the option off. Nothing is said while no guarantee is set.
+function scanMemoryCeiling(alerted: Alerted, found: Candidates): void {
+  const eventsFile = memoryEventsPath();
+  if (!eventsFile) return;
+  const read = (file: string): string => { try { return fs.readFileSync(file, "utf8"); } catch { return ""; } };
+  const state: MemoryLimitState = alerted.memoryLimit ?? { lastHigh: null, streak: 0 };
+  const match = /^oom_kill\s+(\d+)\s*$/m.exec(read(eventsFile));
+  const ended = match ? Number(match[1]) : null;
+  const before = state.lastEnded ?? null;
+  if (ended !== null && before !== null && ended > before) {
+    found.memoryEnded = ended - before;
+    found.memoryLimitAlerts += 1;
+    noteStuck(found, `memory ran out for the agents: Linux ended ${ended - before} of their processes since the previous scan. A job says so in its own end message. Which ones: journalctl -k -g "Memory cgroup out of memory"`);
+  }
+  const root = process.env.WATCHDOG_CGROUP_ROOT ?? "/sys/fs/cgroup";
+  const guaranteed = Number(read(path.join(root, "user.slice/memory.low")).trim()) > 0;
+  const mount = read(process.env.WATCHDOG_MOUNTINFO_PATH ?? "/proc/self/mountinfo").split("\n").find((line) => line.split(" ")[4] === "/sys/fs/cgroup") ?? "";
+  const guaranteeOff = guaranteed && mount !== "" && !mount.includes("memory_recursiveprot");
+  if (guaranteeOff && !state.guaranteeOff) {
+    found.memoryLimitAlerts += 1;
+    noteStuck(found, "the memory guarantee for the cluster and T3 on omarchy does nothing now: the kernel option memory_recursiveprot is gone. Put it back: run the homelab play 83_omarchy_memory_guarantee.yaml again");
+  }
+  alerted.memoryLimit = { ...state, lastEnded: ended, guaranteeOff };
 }
 
 // How many faults a scan found. Diagnostics and faults told before never enter it.

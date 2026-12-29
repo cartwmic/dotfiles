@@ -516,8 +516,12 @@ def watch(job, cmd, output, thread, report, scope, slice_):
             for signum in handled:  # nothing left to forward to: a signal now ends the wake wait as it always did
                 signal.signal(signum, signal.SIG_DFL)
             sig = signal.Signals(-code).name if code < 0 else None
-            record(job, "end", exit=code if code >= 0 else None, signal=sig, duration_s=round(time.monotonic() - started, 3), **({"stopped": stopped} if stopped else {}))
+            starved = ended_for_memory() if scope else 0  # only in a scope of its own: elsewhere the count is not this job's
+            record(job, "end", exit=code if code >= 0 else None, signal=sig, duration_s=round(time.monotonic() - started, 3), **({"stopped": stopped} if stopped else {}),
+                   **({"ended_for_memory": starved} if starved else {}))
             status = f"killed by {sig}" if sig else f"exit {code}"
+            if starved:
+                status += f" (memory ran out: Linux ended {starved} of its processes; this is not a normal result, run it again, on the cluster if it is big)"
     deliver(job, thread, message(job, status, time.monotonic() - started, cmd, output), stopped)
     try:
         os.unlink(lock_path(job))  # the job is settled: a sweep has nothing to look at
@@ -563,6 +567,17 @@ def scope_runner():
     except (OSError, subprocess.SubprocessError):
         return None
     return argv if done.returncode == 0 else None
+
+
+def ended_for_memory(own="/proc/self/cgroup", root="/sys/fs/cgroup"):
+    """How many processes of this job's scope the kernel ended because memory ran out (the group's or the computer's); 0 when it cannot be read."""
+    try:
+        with open(own) as cgroup:
+            path = cgroup.read().strip().rsplit("::", 1)[1]
+        with open(f"{root}{path}/memory.events") as events:
+            return next((int(line.split()[1]) for line in events if line.startswith("oom_kill ")), 0)
+    except (OSError, IndexError, ValueError):
+        return 0
 
 
 def own_slice():

@@ -489,6 +489,39 @@ const secondEp = await look();
 same(secondEp[0], 'told', 'second episode alerts Coordinator again on streak 3');
 """)
 
+    def test_processes_ended_at_the_ceiling_and_a_lost_guarantee_are_told_once(self):
+        scenario("memory-ceiling", r"""
+const memFile = path.join(tmpRoot, 'memory.events');
+const root = path.join(tmpRoot, 'cgroup');
+const mounts = path.join(tmpRoot, 'mountinfo');
+fs.mkdirSync(path.join(root, 'user.slice'), { recursive: true });
+const setEnded = (n) => fs.writeFileSync(memFile, `low 0\nhigh 0\nmax 0\noom ${n}\noom_kill ${n}\n`);
+const setOption = (on) => fs.writeFileSync(mounts, `47 45 0:29 / /sys rw - sysfs sysfs rw\n48 45 0:30 / /sys/fs/cgroup rw,nosuid shared:8 - cgroup2 cgroup2 rw${on ? ',memory_recursiveprot' : ''}\n`);
+const setLow = (n) => fs.writeFileSync(path.join(root, 'user.slice/memory.low'), `${n}\n`);
+Object.assign(process.env, { WATCHDOG_MEMORY_EVENTS_PATH: memFile, WATCHDOG_CGROUP_ROOT: root, WATCHDOG_MOUNTINFO_PATH: mounts });
+
+setEnded(8); setLow(0); setOption(false);
+same(await look(), ['healthy'], 'the first look only remembers the count, and no guarantee is set, so the option is not missed');
+setEnded(11);
+const ended = await look();
+same(ended[0], 'told', 'ended processes are told');
+if (!ended[1].includes('Linux ended 3 of their processes since the previous scan')) fail(`unexpected notice: ${ended[1]}`);
+same(scans().at(-1).memoryEnded, 3, 'and logged');
+same(await look(), ['healthy'], 'the same count is not told again');
+
+setLow(2684354560);
+const lost = await look();
+same(lost[0], 'told', 'a guarantee without the option is told');
+if (!lost[1].includes('memory_recursiveprot is gone')) fail(`unexpected notice: ${lost[1]}`);
+same(await look(), ['healthy'], 'once');
+setOption(true);
+same(await look(), ['healthy'], 'the option is back');
+setOption(false);
+same((await look())[0], 'told', 'and a second loss is told again');
+setEnded(0);
+same(await look(), ['healthy'], 'a restart sets the count back to 0: nothing to tell');
+""")
+
 
 class SameThread(unittest.TestCase):
     def test_the_scan_and_the_decision_workflow_name_the_same_main_thread(self):

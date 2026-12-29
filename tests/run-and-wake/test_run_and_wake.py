@@ -692,6 +692,19 @@ class RunAndWake(unittest.TestCase):
         self.assertEqual([records[-1]["target"], records[-1]["result"]], ["t3", "sent"])
         self.assertEqual([s["argv"][2] for s in self.t3_sends()], [THREAD])
 
+    def test_a_job_whose_processes_linux_ended_for_memory_says_so(self):
+        spec = importlib.machinery.SourceFileLoader("run_and_wake_mod", str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("run_and_wake_mod", spec))
+        spec.exec_module(mod)
+        own, group = self.root / "own-cgroup", self.root / "cgroup/user.slice/job.scope"
+        group.mkdir(parents=True)
+        own.write_text("0::/user.slice/job.scope\n")
+        read = lambda: mod.ended_for_memory(str(own), str(self.root / "cgroup"))
+        self.assertEqual(read(), 0, "no such file")
+        for text, want in (("low 0\nhigh 9\nmax 4\noom 2\noom_kill 0\noom_group_kill 0\n", 0), ("oom 2\noom_kill 3\noom_group_kill 0\n", 3), ("oom_kill x\n", 0)):
+            (group / "memory.events").write_text(text)
+            self.assertEqual(read(), want, text)
+
     # --- a job outlives the systemd scope of the session that started it (T3 stops a Claude session's scope, killing its cgroup) ---
     def scope_env(self):
         (self.root / "systemd-scope").mkdir()

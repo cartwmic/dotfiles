@@ -54,6 +54,26 @@ class ZshenvOpToken(unittest.TestCase):
         self.assertEqual(self.token_in_shell(inherited="ops_inherited"), "ops_inherited")
 
 
+@unittest.skipUnless(ZSH and Path("/proc/self/oom_score_adj").exists(), "needs zsh and Linux")
+class AgentCommandsEndFirst(unittest.TestCase):
+    """When memory runs out the kernel ends the highest kill score: an agent's command before the chat that runs it."""
+
+    def score(self, **env):
+        home = Path(tempfile.mkdtemp(prefix="zshenv-score-"))
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        (home / ".zshenv").write_text(zsh_startup.render("zshenv"))
+        done = subprocess.run([ZSH, "-c", "cat /proc/self/oom_score_adj"], env={"HOME": str(home), "PATH": "/usr/bin:/bin", **env}, capture_output=True, text=True, check=True, timeout=30)
+        self.assertEqual(done.stderr, "")
+        return int(done.stdout)
+
+    def test_an_agents_command_gets_600_and_a_persons_keeps_its_own(self):
+        own = int(Path("/proc/self/oom_score_adj").read_text())
+        for marker in ("T3CODE_THREAD_ID", "CLAUDECODE", "CODEX_THREAD_ID"):
+            with self.subTest(marker=marker):
+                self.assertEqual(self.score(**{marker: "x"}), max(600, own))
+        self.assertEqual(self.score(), own)
+
+
 @unittest.skipUnless(ZSH, "zsh is not installed")
 class ZshenvOpShim(unittest.TestCase):
     """A fresh non-interactive zsh finds the op shim before any other op, even Homebrew's.
