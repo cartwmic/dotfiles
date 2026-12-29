@@ -62,6 +62,7 @@ UNREAD = {
     "actions": "refused merges", "workflows": "alerts", "notes": "notes from the Coordinator",
     "paused_since": "how long jobs were paused", "talk": "what was said in this chat",
     "unread_results": "unread reports and answers", "plane_context": "owner ask context from Plane",
+    "background": "older card background",
     "owner_context": "owner ask context", "pace_check": "allowance holds", "handoffs": "board wait lines",
 }
 
@@ -273,7 +274,7 @@ def strip_card_key(question, card_key=None):
     return CARD_KEY.sub("", question)
 
 
-def need_of(row):
+def need_of(row, paragraphs=None):
     question, recommendation = str(row.get("question") or "").strip(), str(row.get("recommendation") or "").strip()
     missing = flat(row.get("missing")) if isinstance(row.get("missing"), str) and row.get("missing").strip() else ""
     also = [flat(a["text"]) for a in row.get("also_recommended") or [] if isinstance(a, dict) and a.get("text")]
@@ -326,6 +327,10 @@ def need_of(row):
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
+        "background": list(dict.fromkeys(
+            note for card in [row, *(row.get("folded_cards") or [])] if isinstance(card, dict)
+            if isinstance(note := card.get("background") or (paragraphs or {}).get(card.get("runId")), str) and note.strip()
+        )),
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
         "choices": [c if isinstance(c, dict) else {"value": c} for c in row.get("choices") or []],
@@ -340,6 +345,7 @@ def undelivered_row(decision):
     asked = decision["asked"]
     return {"kind": "card", "runId": decision["runId"], "question": "%s: %s" % (decision["key"] or "question", asked.get("decision") or decision["title"]),
             "recommendation": asked.get("recommendation"), "missing": asked.get("missing"), "choices": asked.get("choices"), "links": asked.get("links"),
+            "background": asked.get("background"),
             "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or "",
             **({"card_key": decision["key"]} if decision.get("key") else {}),
             **({"intent": asked["intent"]} if isinstance(asked.get("intent"), dict) else {})}
@@ -455,7 +461,7 @@ def gather_view(data, now, compact=False, results_since=None):
     lost = [undelivered_row(d) for d in db["decisions_ended"] if d["outcome"] == "off-undelivered"]
     chat = [d for d in db["decisions_ended"] if d["outcome"] == "off"]
     answered = [d for d in db["decisions_ended"] if d["outcome"] not in ("off", "off-undelivered")]
-    needs = order_needs([need_of(row) for row in [r for r in rows if r["section"] == "needs"] + lost])
+    needs = order_needs([need_of(row, data.get("paragraphs")) for row in [r for r in rows if r["section"] == "needs"] + lost])
     groups = {
         "Working": threads["working"],
         "Active jobs": [run_name(run) for run in jobs],
@@ -483,11 +489,13 @@ def need_lines(need, now, *, expand_cached=False):
         age_s = ("; %s old" % ago(now - asked)) if asked else ""
         return [
             "**%d. [CACHED — unchanged, paste verbatim%s; key=%s]**" % (need["n"], age_s, tag),
+            *(note for note in need.get("background", []) if note not in need["cached_text"]),
             str(need["cached_text"]).strip(),
             "(Current card #%d; to answer: fleet-view --item %d)" % (need["n"], need["n"]),
         ]
     tag_s = (" [WRITE NEW — save as === %s ===]" % need["memo_tag"]) if (not expand_cached and need.get("memo_tag")) else ""
     out = ["**%d. %s%s**%s" % (need["n"], need["kind"].capitalize(), ", %s old" % ago(now - asked) if asked else "", tag_s)]
+    out.extend(need.get("background", []))
     if need["request"]:
         out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
         for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
@@ -1325,6 +1333,15 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         errors["talk"] = talk_error
     if unread_error:
         errors["unread_results"] = unread_error
+    try:
+        paragraphs = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
+        if not isinstance(paragraphs, dict):
+            raise ValueError
+        data["paragraphs"] = paragraphs
+    except FileNotFoundError:
+        pass
+    except (ValueError, OSError):
+        errors["background"] = "Could not read older card paragraphs."
     view = gather_view(data, now, compact, since)
     needs, groups = view["needs"], view["groups"]
     ctx_bundle = None

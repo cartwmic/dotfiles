@@ -3286,6 +3286,7 @@ def build_need_memo_key_and_hash(
         "type": str(need.get("kind") or ""),
         "question": str(need.get("question") or ""),
         "request": req_canon,
+        "background": need.get("background", []),
         "recommendation": str(need.get("recommendation") or need.get("rec") or ""),
         "missing": str(need.get("missing") or ""),
         "also": list(need.get("also") or []),
@@ -3423,6 +3424,14 @@ def _is_verbatim_news(it: dict) -> bool:
         or str(it.get("subject") or "") == "Saved news"
         or str(it.get("asked_message_id") or "").startswith("notice:")
     )
+
+
+def _unread_result(item: dict, limit: int) -> str:
+    result = flat(item.get("result"))
+    note = item.get("background")
+    if note:
+        return result if note in result else f"{note} {result}"
+    return result if _is_verbatim_news(item) else clip(result, limit)
 
 
 def consolidate_unread_lines(
@@ -3658,6 +3667,7 @@ def consolidate_unread_lines(
                 "title": flat(it.get("title")),
                 "request": flat(it.get("request")),
                 "result": flat(it.get("result")),
+                **({"background": it["background"]} if it.get("background") else {}),
                 "links": list(it.get("links") or []),
                 "owner_message_id": am,
                 "owner_message_date": owner_date_i,
@@ -3687,6 +3697,10 @@ def consolidate_unread_lines(
             d_s = f"; newest {newest_date}" if newest_date else ""
             out.append(f"### {grp['title']}{key_label} — [CACHED — unchanged, paste verbatim{d_s}; key={memo_id}@{fp_hash}]")
             out.append(str(cached["text"]).strip())
+            for item in kept_items:
+                note = item.get("background")
+                if note and note not in cached["text"]:
+                    out.append(f"{flat(item.get('title'))} — {note}")
             if newest_ending_display:
                 out.append(f"Ending: {newest_ending_display}")
             for old_it in kept_items[1:]:
@@ -3710,7 +3724,7 @@ def consolidate_unread_lines(
         newest_id = str(newest.get("id") or "")
         newest_num = f"#{num_by_id[newest_id]} " if newest_id in num_by_id else ""
         newest_title = flat(newest.get("title"))
-        newest_res = flat(newest.get("result")) if _is_verbatim_news(newest) else clip(flat(newest.get("result")), 1200)
+        newest_res = _unread_result(newest, 1200)
         newest_req = flat(newest.get("request"))
         newest_tag = _format_open_status_tag(newest, next_asst_by_msg, looked_up_mids, prefix=" ") if newest_open_flag else ""
         req_bit = (
@@ -3732,7 +3746,7 @@ def consolidate_unread_lines(
                 onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
                 odate = fmt_date(_item_ts(old_it))
                 otitle = flat(old_it.get("title"))
-                ores = flat(old_it.get("result")) if _is_verbatim_news(old_it) else clip(flat(old_it.get("result")), 600)
+                ores = _unread_result(old_it, 600)
                 oreq = flat(old_it.get("request"))
                 oopen = _is_open_item(old_it)
                 otag = _format_open_status_tag(old_it, next_asst_by_msg, looked_up_mids, prefix=" ") if oopen else ""
