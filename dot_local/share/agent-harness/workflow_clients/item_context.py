@@ -1285,15 +1285,14 @@ def build_direct_ptr_context(
 
 def _first_ask_status_suffix(first: dict, *, inline: bool = False) -> str:
     if first.get("answer"):
-        ans = clip(first["answer"], 300) if inline else first["answer"]
+        ans = first.get("full_answer") or first["answer"]
         return f" -> {ans}"
     if first.get("unlinked"):
         replies = first.get("next_replies") or []
         if replies:
-            if inline:
-                r_bits = "; ".join(f'({r["time"]}) "{clip(r.get("snippet", ""), 200)}"' for r in replies)
-                return f" [not linked, judge from these: {r_bits}]"
             r_bits = "; ".join(f'({r["time"]}) "{r["snippet"]}"' for r in replies)
+            if inline:
+                return f" [not linked, judge from these: {r_bits}]"
             return f" -> [not linked, judge from these] Main replied after: {r_bits}"
         return " [not linked, judge from these — no message ID looked up]"
     if first.get("open"):
@@ -1302,7 +1301,7 @@ def _first_ask_status_suffix(first: dict, *, inline: bool = False) -> str:
 
 
 def _is_duplicate_of_first(first: dict | None, upd: dict) -> bool:
-    if not first or upd["text"] != first["text"]:
+    if not first or (upd.get("full_text") or upd["text"]) != (first.get("full_text") or first["text"]):
         return False
     # Keep distinct-source, distinct-date, distinct-time, or distinct-choice approvals (including pointerless legacy approvals)
     if upd.get("msg_id") and first.get("msg_id") and upd["msg_id"] != first["msg_id"]:
@@ -1364,34 +1363,34 @@ def format_context_block(
             if first.get("replied_to"):
                 lines.append(f'- In reply to: "{first["replied_to"]}"')
             if first.get("relayed"):
-                lines.append(f'- Relayed ask{d} (not his own typed words): {first["text"]}{ans_s}')
+                lines.append(f'- Relayed ask{d} (not his own typed words): {first.get("full_text") or first["text"]}{ans_s}')
             else:
-                lines.append(f'- First ask{d}: "{first["text"]}"{ans_s}')
+                lines.append(f'- First ask{d}: "{first.get("full_text") or first["text"]}"{ans_s}')
         for upd in updates:
             if _is_duplicate_of_first(first, upd):
                 continue
             d = f" ({upd['date']})" if upd.get("date") else ""
             if upd.get("replied_to"):
-                lines.append(f'- Updated ask{d} (in reply to "{clip(upd["replied_to"], 140)}"): "{upd["text"]}"')
+                lines.append(f'- Updated ask{d} (in reply to "{upd["replied_to"]}"): "{upd.get("full_text") or upd["text"]}"')
             else:
-                lines.append(f'- Updated ask{d}: "{upd["text"]}"')
+                lines.append(f'- Updated ask{d}: "{upd.get("full_text") or upd["text"]}"')
         open_qs = [q for q in qa if q.get("open") and not q.get("answer")]
         unlinked_qs = [q for q in qa if q.get("unlinked") and not q.get("answer")]
         ans_qs = [q for q in qa if q.get("answer")]
         for q in open_qs:
             d = f" {q['date']}" if q.get("date") else ""
-            lines.append(f'- [OPEN — no answer yet] Asked{d}: "{q["question"]}"')
+            lines.append(f'- [OPEN — no answer yet] Asked{d}: "{q.get("full_question") or q["question"]}"')
         for q in unlinked_qs:
             d = f" {q['date']}" if q.get("date") else ""
             replies = q.get("next_replies") or []
             if replies:
                 r_bits = "; ".join(f'({r["time"]}) "{r["snippet"]}"' for r in replies)
-                lines.append(f'- [not linked, judge from these] Asked{d}: "{q["question"]}" -> Main replied after: {r_bits}')
+                lines.append(f'- [not linked, judge from these] Asked{d}: "{q.get("full_question") or q["question"]}" -> Main replied after: {r_bits}')
             else:
-                lines.append(f'- [not linked, judge from these — no message ID looked up] Asked{d}: "{q["question"]}"')
+                lines.append(f'- [not linked, judge from these — no message ID looked up] Asked{d}: "{q.get("full_question") or q["question"]}"')
         for q in ans_qs:
             d = f" {q['date']}" if q.get("date") else ""
-            lines.append(f'- Asked{d}: "{q["question"]}" -> {q["answer"]}')
+            lines.append(f'- Asked{d}: "{q.get("full_question") or q["question"]}" -> {q.get("full_answer") or q["answer"]}')
     return lines
 
 
@@ -1434,18 +1433,18 @@ def format_context_inline(
             segs.append(f"State: {state_name}")
         if first:
             d = f" ({first['date']})" if first.get("date") else ""
-            rt = f' (in reply to "{clip(first["replied_to"], 140)}")' if first.get("replied_to") else ""
+            rt = f' (in reply to "{first["replied_to"]}")' if first.get("replied_to") else ""
             st_s = _first_ask_status_suffix(first, inline=True)
             if first.get("relayed"):
-                segs.append(f'Relayed ask{d}: {first["text"]}{st_s}')
+                segs.append(f'Relayed ask{d}: {first.get("full_text") or first["text"]}{st_s}')
             else:
-                segs.append(f'First ask{d}{rt}: "{first["text"]}"{st_s}')
+                segs.append(f'First ask{d}{rt}: "{first.get("full_text") or first["text"]}"{st_s}')
         for upd in updates:
             if _is_duplicate_of_first(first, upd):
                 continue
             d = f" ({upd['date']})" if upd.get("date") else ""
-            rt_u = f' (in reply to "{clip(upd["replied_to"], 140)}")' if upd.get("replied_to") else ""
-            segs.append(f'Updated{d}{rt_u}: "{upd["text"]}"')
+            rt_u = f' (in reply to "{upd["replied_to"]}")' if upd.get("replied_to") else ""
+            segs.append(f'Updated{d}{rt_u}: "{upd.get("full_text") or upd["text"]}"')
         if qa:
             open_qs = [q for q in qa if q.get("open") and not q.get("answer")]
             unlinked_qs = [q for q in qa if q.get("unlinked") and not q.get("answer")]
@@ -1454,19 +1453,19 @@ def format_context_inline(
             for q in open_qs + unlinked_qs + ans_qs:
                 d = f"{q['date']} " if q.get("date") else ""
                 if q.get("open") and not q.get("answer"):
-                    qa_bits.append(f'[OPEN {d}"{q["question"]}"]')
+                    qa_bits.append(f'[OPEN {d}"{q.get("full_question") or q["question"]}"]')
                 elif q.get("unlinked") and not q.get("answer"):
                     replies = q.get("next_replies") or []
                     if replies:
                         r_bits = "; ".join(
-                            f'({r["time"]}) "{clip(r.get("snippet", ""), 200)}"'
+                            f'({r["time"]}) "{r["snippet"]}"'
                             for r in replies
                         )
-                        qa_bits.append(f'[not linked, judge from these: {d}"{q["question"]}" -> {r_bits}]')
+                        qa_bits.append(f'[not linked, judge from these: {d}"{q.get("full_question") or q["question"]}" -> {r_bits}]')
                     else:
-                        qa_bits.append(f'[not linked, judge from these — no message ID looked up: {d}"{q["question"]}"]')
+                        qa_bits.append(f'[not linked, judge from these — no message ID looked up: {d}"{q.get("full_question") or q["question"]}"]')
                 else:
-                    qa_bits.append(f'[{d}"{q["question"]}" -> {clip(q["answer"], 300)}]')
+                    qa_bits.append(f'[{d}"{q.get("full_question") or q["question"]}" -> {q.get("full_answer") or q["answer"]}]')
             segs.append("Q&A: " + "; ".join(qa_bits))
         prefix = f"{tag} " if tag else ""
         parts.append(prefix + " | ".join(segs))
@@ -2929,28 +2928,20 @@ def _format_open_status_tag(
     if c_open:
         return f"{prefix}[OPEN — no answer yet]"
     if nxt:
-        r_bits = "; ".join(f'({r["time"]}) "{clip(r.get("snippet", ""), 180)}"' for r in nxt)
+        r_bits = "; ".join(f'({r["time"]}) "{r["snippet"]}"' for r in nxt)
         return f"{prefix}[not linked, judge from these: {r_bits}]"
     return f"{prefix}[not linked, judge from these — no message ID looked up]"
 
 
-def _format_unlinked_unread_context(
-    it: dict,
-    t3_messages: dict[str, dict],
-    is_open: bool,
-    *,
-    next_asst_by_msg: dict[str, list[dict]] | None = None,
-    looked_up_mids: set[str] | None = None,
-) -> str:
-    """Honest owner context for an unlinked unread item: short owner message, long-message note with opening words, or writer-only none on record."""
-    owner_txt, owner_date = _owner_ask_from_t3(it, t3_messages)
+def _format_unlinked_unread_context(it: dict, t3_messages: dict[str, dict]) -> str:
+    """Honest owner context for an unlinked unread item: short owner message, long message with a warning, or writer-only none on record."""
+    owner_txt, owner_date = _owner_ask_from_t3(it, t3_messages, full=True)
     if not owner_txt:
         return "Owner context (for writer only — none on record; explain in one sentence why he hears of this)"
     d_part = f" ({owner_date})" if owner_date else ""
-    open_s = _format_open_status_tag(it, next_asst_by_msg, looked_up_mids, prefix=" | Status: ") if is_open else ""
     if len(owner_txt) > 350:
-        return f'Owner context: Owner message{d_part} is long ({len(owner_txt)} chars); judge from chat — starts: "{clip(owner_txt, 140)}"{open_s}'
-    return f'Owner context: First ask{d_part}: "{owner_txt}"{open_s}'
+        return f'Owner context: Owner message{d_part} is long ({len(owner_txt)} chars); check which part applies: "{owner_txt}"'
+    return f'Owner context: First ask{d_part}: "{owner_txt}"'
 
 
 # ---- item-level catch-up memoization, one-entry-per-subject consolidation, and single-item chat lookup ----
@@ -3415,12 +3406,10 @@ def _saved_news_shared_prefixes(items: list[dict]) -> dict[str, str]:
     return assigned
 
 
-def _is_verbatim_news(it: dict) -> bool:
-    return (
-        str(it.get("kind") or "") == "news"
-        or str(it.get("subject") or "") == "Saved news"
-        or str(it.get("asked_message_id") or "").startswith("notice:")
-    )
+def _extra_links(item: dict, result: str) -> list[str]:
+    """Keep each link with its own result, including distinct case-sensitive paths."""
+    present = {url.rstrip(".,;)") for url in URL_RE.findall(result)}
+    return list(dict.fromkeys(str(url) for url in item.get("links") or [] if url and str(url) not in present))
 
 
 def consolidate_unread_lines(
@@ -3600,16 +3589,6 @@ def consolidate_unread_lines(
         newest_date = fmt_date(newest_ts)
         ctxs = contexts_for(g_board_keys) if (g_board_keys and contexts_for) else []
 
-        # Collect ALL distinct links across every item in this subject (never drop a shartifacts/PR/doc link!)
-        all_links: list[str] = []
-        seen_links: set[str] = set()
-        for it in kept_items:
-            for u in (it.get("links") or []):
-                nu = norm_url(u)
-                if nu and nu not in seen_links:
-                    seen_links.add(nu)
-                    all_links.append(str(u))
-
         # Build clear-command hint covering EVERY item in this subject
         all_group_ids = [str(it.get("id") or "") for it in gitems if it.get("id")]
         numbered_tokens = [str(num_by_id[uid]) for uid in all_group_ids if uid in num_by_id]
@@ -3623,9 +3602,8 @@ def consolidate_unread_lines(
 
         # Compute deterministic fingerprint over EVERY unclipped fact in this subject entry
         newest_open_flag = _is_open_item(newest)
-        unlinked_ctx_text = "" if ctxs else _format_unlinked_unread_context(
-            newest, t3_messages, newest_open_flag, next_asst_by_msg=next_asst_by_msg, looked_up_mids=looked_up_mids
-        )
+        # The result line already carries its status and any unlinked reply previews.
+        unlinked_ctx_text = "" if ctxs else _format_unlinked_unread_context(newest, t3_messages)
         memo_id = f"unread:{g_board_keys[0]}" if g_board_keys else gk
         scoped_plane_err = _scoped_plane_error(ctxs, ctx_bundle.get("plane_global_error"))
         rel_state = related_state_for_keys(ctx_bundle, g_board_keys)
@@ -3697,7 +3675,7 @@ def consolidate_unread_lines(
         newest_id = str(newest.get("id") or "")
         newest_num = f"#{num_by_id[newest_id]} " if newest_id in num_by_id else ""
         newest_title = flat(newest.get("title"))
-        newest_res = flat(newest.get("result")) if _is_verbatim_news(newest) else clip(flat(newest.get("result")), 1200)
+        newest_res = flat(newest.get("result"))
         newest_req = flat(newest.get("request"))
         newest_tag = _format_open_status_tag(newest, next_asst_by_msg, looked_up_mids, prefix=" ") if newest_open_flag else ""
         req_bit = (
@@ -3710,8 +3688,9 @@ def consolidate_unread_lines(
         out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {prefix}{newest_res}{newest_tag}")
         if newest_ending_display:
             out.append(f"Ending: {newest_ending_display}")
-        if all_links:
-            out.append("Links: " + " | ".join(all_links))
+        links = _extra_links(newest, newest_res)
+        if links:
+            out.append("Links: " + " | ".join(links))
 
         if len(kept_items) > 1:
             newest_am = str(newest.get("asked_message_id") or "")
@@ -3721,11 +3700,12 @@ def consolidate_unread_lines(
                 onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
                 odate = fmt_date(_item_ts(old_it))
                 otitle = flat(old_it.get("title"))
-                ores = flat(old_it.get("result")) if _is_verbatim_news(old_it) else clip(flat(old_it.get("result")), 600)
+                ores = flat(old_it.get("result"))
                 oreq = flat(old_it.get("request"))
                 oopen = _is_open_item(old_it)
                 otag = _format_open_status_tag(old_it, next_asst_by_msg, looked_up_mids, prefix=" ") if oopen else ""
-                olinks = f" ({', '.join(old_it.get('links') or [])})" if old_it.get("links") else ""
+                links = _extra_links(old_it, ores)
+                olinks = f" ({', '.join(links)})" if links else ""
                 oreq_bit = ""
                 if oreq and not oreq.lower().startswith("saved update from ") and oreq.lower() != otitle.lower():
                     oreq_bit = f' [Asked: "{oreq}"]'
@@ -3736,9 +3716,7 @@ def consolidate_unread_lines(
                 if not ctxs:
                     old_am = str(old_it.get("asked_message_id") or "")
                     if old_am and old_am != newest_am:
-                        o_ctx = _format_unlinked_unread_context(
-                            old_it, t3_messages, oopen, next_asst_by_msg=next_asst_by_msg, looked_up_mids=looked_up_mids
-                        )
+                        o_ctx = _format_unlinked_unread_context(old_it, t3_messages)
                         if "none on record" not in o_ctx:
                             out.append(f"  {o_ctx}")
 

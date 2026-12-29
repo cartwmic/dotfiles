@@ -1643,13 +1643,15 @@ class InFlightCLI(FleetCase):
                     "id": "m-901", "status": "unread", "updated_at": "2026-12-08T19:50:00Z",
                     "subject": "Catch-up endings",
                     "title": "Catch-up newer status (AGENT-736)", "request": "Status on AGENT-736",
-                    "result": "Wired endings into fleet-view.", "board_keys": ["AGENT-736"], "links": [],
+                    "result": "Wired endings into fleet-view. " + "Notes. " * 190 + "Only after a restart.",
+                    "board_keys": ["AGENT-736"], "links": ["https://example.test/new"],
                 },
                 {
                     "id": "m-900", "status": "unread", "updated_at": "2026-12-08T19:40:00Z",
                     "subject": "Catch-up endings",
                     "title": "Catch-up older check (AGENT-736)", "request": "Check AGENT-736 / AGENT-768",
-                    "result": "Waiting on card for AGENT-768.", "board_keys": ["AGENT-736", "AGENT-768"], "links": [],
+                    "result": "Waiting on card for AGENT-768. " + "Notes. " * 100 + "Only before noon.",
+                    "board_keys": ["AGENT-736", "AGENT-768"], "links": ["https://example.test/old"],
                 },
                 {
                     "id": "m-902", "status": "unread", "updated_at": "2026-12-08T19:30:00Z",
@@ -1719,7 +1721,16 @@ class InFlightCLI(FleetCase):
         self.assertIn("[CACHED — check against full item", cached)
         self.assertEqual(len(ce["Catch-up endings"]), 2, ce)
         self.assertTrue(ce["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), ce)
-        self.assertEqual(ce["Catch-up endings"][1], fe["Catch-up endings"][1].replace("- #2 [m-900]", "- [m-900]"))
+        for visit in (fresh, cached):
+            current, earlier = visit.split("Earlier unread in this subject", 1)
+            self.assertIn("Only after a restart.", current)
+            self.assertIn("https://example.test/new", current)
+            self.assertNotIn("https://example.test/old", current)
+            older_line = next(line for line in earlier.splitlines() if "[m-900]" in line)
+            self.assertIn("Only before noon.", older_line)
+            self.assertIn("https://example.test/old", older_line)
+            self.assertTrue(older_line.rstrip().endswith("card #1 (ae598838)"))
+        self.assertIn("#2 [m-900]", fe["Catch-up endings"][1])
         self.assertEqual(len(ce["Held subject"]), 1, ce)
         self.assertTrue(ce["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ce)
         self.assertEqual(ce["Card notice"], ["Ending: decision for him — card #1 (ae598838)"], ce)

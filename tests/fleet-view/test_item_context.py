@@ -349,11 +349,11 @@ class ItemContextPureTests(unittest.TestCase):
             "m-short": {"created_at": "2026-12-25T10:00:00Z", "text": "how much OpenRouter credit is left?", "is_owner": True},
             "m-multi": {"created_at": "2026-12-26T10:00:00Z", "text": "item 1 question. " * 30, "is_owner": True},
         }
-        self.assertIn("none on record", ic._format_unlinked_unread_context({"asked_message_id": "m-agent"}, t3_mix, False))
-        self.assertIn('First ask (25 Dec): "how much OpenRouter credit is left?"', ic._format_unlinked_unread_context({"asked_message_id": "m-short"}, t3_mix, False))
-        long_line = ic._format_unlinked_unread_context({"asked_message_id": "m-multi"}, t3_mix, False)
+        self.assertIn("none on record", ic._format_unlinked_unread_context({"asked_message_id": "m-agent"}, t3_mix))
+        self.assertIn('First ask (25 Dec): "how much OpenRouter credit is left?"', ic._format_unlinked_unread_context({"asked_message_id": "m-short"}, t3_mix))
+        long_line = ic._format_unlinked_unread_context({"asked_message_id": "m-multi"}, t3_mix)
         self.assertIn("is long (509 chars)", long_line)
-        self.assertIn("starts:", long_line)
+        self.assertIn(t3_mix["m-multi"]["text"].strip(), long_line)
         self.assertNotIn("covered multiple items", long_line)
 
     def test_single_open_rule_multi_quote_parser_and_shared_msg_single_answer(self):
@@ -510,7 +510,7 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
             sf.add_thread(con, "main-1", "p-hq", "Main", "prov-1", "2026-12-27T06:00:00Z", created_by="user")
             # Thread title omits AGENT-725 (resolved via linked PR #42!) so section assertion proves real context
             sf.add_thread(
-                con, "lead-725", "p-dot", "Claims check", "prov-1", "2026-12-27T06:00:00Z",
+                con, "lead-claims-725", "p-dot", "Claims check", "prov-1", "2026-12-27T06:00:00Z",
                 run_status="running", prs=[sf.pr_obj("cartwmic/dotfiles", 42)],
             )
             sf.add_workflow(
@@ -599,6 +599,7 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 "# Coordinator State\n## Unsent FYIs\n"
                 "- Second reader scored 17 of 29 in replay. [AGENT-725]\n"
                 "- Backup moved to 11 pm.\n"
+                "## Held threads\nAGENT-725 waits for the cost report. `lead-claims-725`\n"
             )
 
             ur_path = state_dir / "unread-results.json"
@@ -745,6 +746,26 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 self.assertNotIn("in replay. [AGENT-725]", notes_sec)
                 self.assertIn("Owner context (for writer only — none on record", notes_sec)
 
+                tags = re.findall(r"=== ([^@\s=]+@[0-9a-f]{16}) ===", out1)
+                saved = subprocess.run(
+                    [sys.executable, str(FLEET_VIEW), "cache-put", "--batch"],
+                    input="".join(f"=== {tag} ===\nBrief wording.\n" for tag in dict.fromkeys(tags)),
+                    capture_output=True, text=True, env=env,
+                )
+                self.assertEqual(saved.returncode, 0, saved.stderr)
+                repeat = subprocess.run(
+                    [sys.executable, str(FLEET_VIEW), "--all-sections", "--no-save-shown", "--since", "2026-12-26T20:00:00Z"],
+                    capture_output=True, text=True, env=env,
+                )
+                self.assertEqual(repeat.returncode, 0, repeat.stderr)
+                for heading, fact in (("Open changes", "second reader live."),
+                                      ("Notes from the Coordinator", "Second reader scored 17 of 29 in replay."),
+                                      ("Held threads", "AGENT-725 waits for the cost report.")):
+                    block = section(repeat.stdout, heading)
+                    self.assertIn("Brief wording.", block)
+                    self.assertIn(fact, block)
+                    self.assertIn("same subject as above", block)
+
                 # Bulk description_html fetch required ZERO /work-items/ calls even on cold cache
                 self.assertEqual([c for c in fake_plane.calls if "/work-items/" in c], [])
 
@@ -796,6 +817,16 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
     """Proof tests for AGENT-736 Part 2: item-level memoization (single-fact staleness),
     one-entry-per-subject consolidation + duplicate Merged suppression, concise Main defaults
     (--with-chat / --chat-for / --all-sections / freshness line), and deferred #2976 fixes."""
+
+    def test_context_keeps_conditions_beyond_the_short_summary(self):
+        ask = {"text": "A short preview", "full_text": "a" * 1501 + " only on weekends",
+               "answer": "Yes", "full_answer": "b" * 450 + " after the backup"}
+        followup = {"question": "When?", "full_question": "c" * 1501 + " before noon?",
+                    "answer": "Later", "full_answer": "d" * 450 + " only after lunch"}
+        ctx = {"key": "AGENT-801", "first_ask": ask, "qa": [followup]}
+        for rendered in ("\n".join(ic.format_context_block([ctx])), ic.format_context_inline([ctx])):
+            for fact in ("only on weekends", "after the backup", "before noon?", "only after lunch"):
+                self.assertIn(fact, rendered)
 
     def test_memoization_single_fact_invalidation_and_card_renumbering(self):
         """Approved line 1 proof: mutate each fact once (ask, answer, recommendation, request lines,
@@ -956,10 +987,14 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 for k in tags:
                     self.assertIn(f"Saved finished text for {k}.", out1)
                 self.assertNotIn("[WRITE NEW", out1)
-                # Saved one-liners must never replace the facts needed to answer.
-                for card in (card_a, card_b):
-                    for fact in (card["question"], card["recommendation"], "- approve", "- reject"):
-                        self.assertIn(fact, out1)
+                def check_cards(text):
+                    for card, other in ((card_a, card_b), (card_b, card_a)):
+                        block = text.split("key=card:" + card["runId"] + "@", 1)[1].split("\n**", 1)[0].split("\n# ", 1)[0]
+                        for fact in (card["question"], card["recommendation"], "- approve", "- reject"):
+                            self.assertIn(fact, block)
+                        self.assertNotIn(other["recommendation"], block)
+
+                check_cards(out1)
                 self.assertIn(unread_x["result"], out1)
                 self.assertIn(unread_x["links"][0], out1)
 
@@ -967,11 +1002,37 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 # while refreshing unread:AGENT-801 because its live Ending: cites card #2.
                 write_cards([dict(card_b, askedAt="2026-12-27T01:00:00Z"), card_a])
                 out_renum = run_fv()
+                check_cards(out_renum)
                 self.assertIn("memo hits 3/4)", out_renum)
                 self.assertIn("Saved finished text for card:run-alpha-000001.", out_renum)
                 self.assertIn("Saved finished text for card:run-beta-0000002.", out_renum)
                 self.assertIn("Saved finished text for subject:backups.", out_renum)
                 self.assertIn("Ending: decision for him — card #2 (run-alph)", out_renum)
+                write_cards([card_a, card_b])
+
+                # Correct only one saved paragraph, using the key printed on a hit.
+                tag = re.search(r"key=(card:run-alpha-000001@[a-f0-9]+)", out1).group(1)
+                correction = "Approve fast catch-up? Approval saves 20 seconds. Rejection keeps the delay."
+                put = subprocess.run(
+                    [sys.executable, str(FLEET_VIEW), "cache-put", "--batch"],
+                    input=f"=== {tag} ===\n{correction}\n", capture_output=True, text=True, env=env,
+                )
+                self.assertEqual(put.returncode, 0, put.stderr)
+                corrected = run_fv()
+                self.assertIn(correction, corrected)
+                self.assertNotIn("Saved finished text for card:run-alpha-000001.", corrected)
+                self.assertIn("Saved finished text for card:run-beta-0000002.", corrected)
+
+                # A second card on the same subject must stand alone in detail view.
+                second = dict(card_a, runId="run-alpha-000003", askedAt="2026-12-27T03:00:00Z",
+                              question="AGENT-801: Keep this speed?", recommendation="Reject: high cost.")
+                write_cards([card_a, second])
+                repeated = run_fv()
+                self.assertIn("same subject as above", repeated)
+                detail = run_fv("--item", "2")
+                self.assertIn("make the catch-up fast", detail)
+                self.assertNotIn("same subject as above", detail)
+                self.assertIn(second["recommendation"], detail)
                 write_cards([card_a, card_b])
 
                 def write_new_keys(text: str) -> set[str]:
@@ -1327,6 +1388,11 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         out, covered_prs, _covered_keys, _stats = ic.consolidate_unread_lines(raw_lines, ctx_bundle, use_memo=False)
         joined = "\n".join(out)
         # 1-neon-1 / 1-astra-1 / 3-neon-1: PR #2999 merge notice AND substantive 'Merged analysis:' BOTH stay visible; nothing is suppressed!
+        notice = next(line for line in out if "[m-0102]" in line)
+        self.assertEqual(notice.count("Merged PR #2999"), 1)
+        self.assertEqual(notice.count("https://github.com/cartwmic/dotfiles/pull/2999"), 1)
+        self.assertIn("Long verbatim notice — Verbatim alert:", joined)
+        self.assertIn('Report on PR #2950 [Asked: "Check 2950"]', joined)
         self.assertIn("m-0102", joined)
         self.assertNotIn("also clears", joined)
         self.assertIn("SUBSTANTIVE_END", joined)

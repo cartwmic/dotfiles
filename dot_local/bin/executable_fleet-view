@@ -1558,7 +1558,8 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
 
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
     merged = merged_lines(
-        data["merged"], since, now, compact, ctx_bundle=ctx_bundle, seen_keys=seen_keys,
+        data["merged"], since, now, compact, ctx_bundle=ctx_bundle,
+        seen_keys=seen_keys,
     ) if effective_all else []
     lines = check_in_lines(
         needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now,
@@ -1599,7 +1600,16 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             except OSError:
                 pass
     else:
-        current_shot = {"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs}
+        # A single-card view has no preceding subject to refer to.
+        details = needs
+        if ctx_bundle is not None and ic is not None:
+            details = [
+                dict(need, context_lines=ic.format_context_block(
+                    ctx_bundle["need_contexts"].get(need["n"], []), ctx_bundle.get("plane_error")
+                ))
+                for need in needs
+            ]
+        current_shot = {"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": details}
         try:
             staged_name, staged_path = stage_shot(current_shot)
         except Failure:
