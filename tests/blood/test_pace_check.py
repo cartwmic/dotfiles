@@ -209,6 +209,69 @@ class PaceCheckCli(unittest.TestCase):
             env.update(extra_env)
         return subprocess.run([str(self._binary), *args], input=stdin, capture_output=True, text=True, timeout=30, env=env)
 
+    def test_stop_during_history_read_keeps_the_message(self) -> None:
+        import errno
+        import fcntl
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._add_thread("racing", "codex", "gpt-6.3-astra", "Racing")
+        history = self.allow_dir / "history.jsonl"
+        os.mkfifo(history)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            hook = pool.submit(self.run_cli, "hook", "codex", stdin=json.dumps({"prompt": "keep me"}),
+                               extra_env={"T3CODE_THREAD_ID": "racing"})
+            deadline = time.monotonic() + 20
+            while True:
+                try:
+                    writer = os.open(history, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.ENXIO or hook.done() or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            queue = self.state_dir / "queue.json"
+            with os.fdopen(writer, "w"), (self.state_dir / "queue.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                queue.write_text(json.dumps({"stopped_plans": [{"plan": "codex", "stopped_at": "2026-12-28T06:00:00Z"}]}))
+            self.assertEqual(json.loads(hook.result().stdout)["decision"], "block")
+            self.assertEqual(json.loads(queue.read_text())["held"][0]["messages"][0]["prompt"], "keep me")
+
+    def test_concurrent_starts(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from time import monotonic
+
+        count = 96
+        self._add_thread("burst", "codex", "gpt-6.3-astra", "Burst")
+        self._write_history([
+            {"at": "2026-12-28T02:00:00Z", "account": "acc-codex", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-codex", "usedPercent": 52, "resetsAt": "2026-12-30T06:00:00Z"},
+        ] * 2250)
+        self._add_run("recent", "burst", "codex", "gpt-6.3-astra", "2026-12-28T04:00:00Z", "2026-12-28T04:00:01Z")
+        t3_store.repeat_run(self.t3_home, "recent", 11080)
+        self.assertEqual(self.run_cli("mark", "burst", "--rank", "5").returncode, 0)
+        gate = Barrier(count)
+
+        def start(index):
+            gate.wait(timeout=20)
+            return self.run_cli("hook", "codex", stdin=json.dumps({"prompt": f"work {index}"}),
+                                extra_env={"T3CODE_THREAD_ID": "burst"})
+
+        before = monotonic()
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            results = list(pool.map(start, range(count)))
+        rows = [json.loads(line) for line in (self.state_dir / "log.jsonl").read_text().splitlines()]
+        hooks = [row for row in rows if row["action"] == "hook"]
+        from collections import Counter
+        print(f"starts={count} elapsed={monotonic()-before:.3f}s outcomes={Counter(row['outcome'] for row in hooks)}")
+        self.assertEqual(len(hooks), count)
+        self.assertTrue(all(result.returncode == 0 for result in results))
+        self.assertEqual({row["outcome"] for row in hooks}, {"hold"})
+        self.assertTrue(all(json.loads(result.stdout)["decision"] == "block" for result in results))
+        held = json.loads((self.state_dir / "queue.json").read_text())["held"]
+        self.assertCountEqual([m["prompt"] for h in held for m in h["messages"]], [f"work {i}" for i in range(count)])
+
     def test_over_pace_holds_in_rank_order_protects_release_nonce_and_acks_notices(self) -> None:
         self._add_thread("t-top", "codex", "gpt-6.3-astra", "Top request")
         self._add_thread("t-mid", "codex", "gpt-6.3-astra", "Mid priority job")

@@ -1,5 +1,5 @@
 """A made-up T3 store in a scratch folder, for tests of commands that read who wrote a message. T3 has no command that makes one."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import sqlite3
 
@@ -74,3 +74,13 @@ def wal_writer(home, table, **row):
         yield writer
     finally:
         writer.close()
+
+
+def repeat_run(home, run_id, copies):
+    with closing(sqlite3.connect(home / "userdata" / "statev2.sqlite")) as db, db:
+        db.executemany(
+            "insert into orchestration_v2_projection_runs "
+            "select ?, thread_id, provider_instance_id, requested_at, completed_at, status, payload_json "
+            "from orchestration_v2_projection_runs where rowid = (select rowid from orchestration_v2_projection_runs where run_id = ? limit 1)",
+            ((f"{run_id}-{i}", run_id) for i in range(copies)),
+        )
