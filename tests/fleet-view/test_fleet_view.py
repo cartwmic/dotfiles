@@ -661,6 +661,7 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         self.say("17:15", "Second reply. " + big, "main")
         queue = self.state / "waiting-main.json"
         queue.write_text(json.dumps([
+            dict(id="n-tagged", at=1796760000, sender="lead", text="Pump repaired. [AGENT-736]", routine=True),
             dict(id="n-later", at=1796760000, sender="lead", text="Later report: https://shartifacts.example.invalid/view/later1", routine=True),
         ]))
         fake_runner = self.dir / "scout-slow.py"
@@ -678,7 +679,7 @@ print(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))
             HOME=self.home(),
             FLEET_VIEW_UNREAD_SYNC="0",
         )
-        self.assertIn("# Saved news for catch-up", out, "notice must stay visible in Saved news while sync is off")
+        self.assertIn("# Other news", out, "notice must stay visible in Saved news while sync is off")
         self.assertIn("Later report", out)
 
         (self.state / "notice-minutes").write_text("20")
@@ -690,7 +691,7 @@ print(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))
             HOME=self.home(),
             FLEET_VIEW_UNREAD_SYNC="0",
         )
-        self.assertIn("# Saved news for catch-up", still_visible, "chat_delivered notice must stay visible in catch-up while sync is off or failing")
+        self.assertIn("# Other news", still_visible, "chat_delivered notice must stay visible in catch-up while sync is off or failing")
         self.assertIn("Later report", still_visible)
 
         partial = self.view(
@@ -706,6 +707,14 @@ print(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))
         self.assertIn("Could not be read:", partial)
         self.assertIn("Later report", partial, "waiting notice is captured verbatim immediately even when chat sync hits budget")
         self.assertFalse(queue.exists())
+        queue.write_text(json.dumps(remaining))
+        replay = self.view(HOME=self.home(), FLEET_VIEW_UNREAD_SYNC="0")
+        self.assertEqual(json.loads(queue.read_text()), remaining)
+        for text in (out, still_visible, partial, replay):
+            self.assertNotIn("[AGENT-736]", text)
+            self.assertEqual(text.count("Pump repaired."), 1)
+            block = next(b for b in text.split("\n# ") if "Pump repaired." in b)
+            self.assertIn("AGENT-736", block.splitlines()[0])
 
     def test_failed_unread_save_shown_preserves_previous_decision_numbers(self):
         workflows = Path(self.home()) / ".t3/workflows"
@@ -1527,23 +1536,34 @@ class InFlightCLI(FleetCase):
     """End-to-end fleet-view check-in puts each job in flight in its subject's block and degrades gracefully on pace-check failure."""
 
     def test_unlinked_change_and_held_lead_share_their_running_blocks(self):
+        home = self.dir / "home"
+        workflows = home / ".t3/workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
         self.gh["opened"]["stdout"] = json.dumps([open_pr(42, "Replace pump", draft=False)])
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(41, "Old pump", "Plane: AGENT-899")])
+        (self.state / "unread-results.json").write_text(json.dumps({"version": 1, "items": [{
+            "id": "m-912", "status": "unread", "updated_at": "2026-12-08T19:50:00Z",
+            "subject": "Garden news", "title": "Parts delivered", "request": "Is it ready?",
+            "result": "Impeller arrived.", "links": ["https://github.com/someone/garden/pull/42"],
+        }]}))
         self.add_run("review-pump", "review", "someone/garden#42", asked={"repo": "someone/garden", "prs": [42]})
         (self.dir / "actions.jsonl").write_text(json.dumps({
             "stage": "result", "ts": hours_ago(1), "action": "land", "outcome": "refused",
             "repo": "someone/garden", "prs": [42], "failed_stage": "review", "reason": "Still under review.",
         }) + "\n")
-        self.add_thread("mcp:pump-lead", "Pump repair", "Fitting impeller", run_status="running",
+        self.add_thread("mcp:pump-lead", "Pump repair", "Fitting impeller. Previous work: https://github.com/someone/garden/pull/41", run_status="running",
                         prs=[pr_obj("someone/garden", 42), pr_obj("someone/garden", 41, state="merged")])
         self.add_thread("mcp:running-lead", "Check drains", "Inspecting pipes", run_status="running")
         self.state_md.write_text("## Held threads (today)\n- `mcp:running-lead` until tomorrow\n- `mcp:pump-lead` awaiting inspection\n")
-        out = self.view()
+        out = self.view(HOME=str(home))
         blocks = out.split("\n# ")
         change = next(b for b in blocks if "Open change: Replace pump" in b)
         self.assertIn("WRITE NEW", change)
         self.assertIn("waiting on review of garden#42", change)
         self.assertIn("Active job:", change)
         self.assertIn("Refused merge:", change)
+        self.assertIn("[m-912]", change)
         self.assertIn("Fitting impeller", change)
         self.assertIn("Running now: lead", change)
         self.assertIn("awaiting inspection", change)
@@ -1554,20 +1574,34 @@ class InFlightCLI(FleetCase):
         tags = [re.search(r"=== (work:[^ ]+) ===", b)[1] for b in (change, lead)]
         saved = inproc.run(SCRIPT, "cache-put", "--batch", input="".join(
             f"=== {tag} ===\n{summary}\n" for tag, summary in zip(tags, ("Pump review pending.", "Drains on hold."))
-        ), env=self.env())
+        ), env=self.env(HOME=str(home)))
         self.assertEqual(saved.returncode, 0, saved.stderr)
-        again = self.view()
+        again = self.view(HOME=str(home))
         self.assertEqual(again.count("Pump review pending."), 1)
         self.assertEqual(again.count("Drains on hold."), 1)
         self.assertNotIn("Open change: Replace pump", again)
         self.assertNotIn("until tomorrow", again)
+        self.assertIn("[m-912]", again)
         self.assertNotIn("Fitting impeller", again)
         self.assertNotIn("awaiting inspection", again)
         self.gh["opened"]["stdout"] = json.dumps([open_pr(42, "Replace pump", draft=True)])
-        changed = self.view()
+        changed = self.view(HOME=str(home))
         self.assertIn("Draft change: Replace pump", changed)
         self.assertNotIn("Pump review pending.", changed)
         self.assertEqual(changed.count("Drains on hold."), 1)
+
+    def test_current_assignment_supersedes_previous_task_in_lead_title(self):
+        self.add_thread("mcp:assigned-lead", "Old task (AGENT-717)", "New task in progress.", run_status="running")
+        self.state_md.write_text("## Held threads (today)\n- `mcp:assigned-lead` until Friday\n")
+        handoffs = self.state / "watchdog-alerted.json"
+        handoffs.write_text(json.dumps({"handoffs": {"AGENT-736": {"lead": "mcp:assigned-lead",
+                                                                  "handoff": "Given to: mcp:assigned-lead"}}}))
+        out = self.view(FLEET_VIEW_WATCHDOG_ALERTED=str(handoffs))
+        block = next(b for b in out.split("\n# ") if "New task in progress." in b)
+        self.assertIn("subject:AGENT-736@", block.splitlines()[0])
+        self.assertIn("Running now: lead", block)
+        self.assertIn("until Friday", block)
+        self.assertNotIn("subject:AGENT-717@", out)
 
     def test_coordinator_hold_only_is_one_final_line(self):
         self.add_thread("mcp:waiting-lead", "Repair gate (AGENT-800)", "Idle: waiting for reply")

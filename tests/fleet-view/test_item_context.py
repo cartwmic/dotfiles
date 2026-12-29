@@ -1059,7 +1059,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
 
     def test_consolidation_merged_suppression_preamble_and_chat_for(self):
         """One entry per subject, duplicate Merged notice suppression + clear-hint inclusion,
-        generic Saved news prefix grouping, Note: preamble preservation, concise default footer,
+        unlinked news grouping, Note: preamble preservation, concise default footer,
         and --chat-for <ITEM>."""
         ctx_bundle = {
             "unread_items": [
@@ -1104,8 +1104,8 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         self.assertIn("[m-0010]", joined)
         self.assertIn("[m-0011]", joined)
         self.assertIn("Merged Claims report v2", joined)
-        # Generic Saved news prefix grouping consolidated m-0012 + m-0013 under "Widget audit" with NO hardcoded names!
-        self.assertRegex(joined, r"# Widget audit .*\n(?:.*\n)?\*\*Unread results\*\* \(2; to clear: unread-results seen 4 3\)")
+        self.assertRegex(joined, r"# Other news .*\n(?:.*\n)?\*\*Unread results\*\* \(2; to clear: unread-results seen 4 3\)")
+        self.assertNotIn("# Widget audit", joined)
         self.assertIn("pass 2 fixed both leaks", joined)
 
         # --chat-for <ITEM> returns matching messages from T3 SQLite

@@ -2063,6 +2063,14 @@ def _item_pr_refs(it: dict) -> list[tuple[str, str, int]]:
     )
 
 
+def unread_keys(it, links_map, allowed_projects, pr_keys):
+    keys = strip_note_tags(it.get("result") or "", allowed_projects)[1] if _is_verbatim_news(it) else []
+    keys.extend((links_map.get(it.get("id")) or {}).get("board_items") or [])
+    keys += extract_plane_keys(" ".join(str(it.get(k) or "") for k in ("title", "request", "result")), allowed_projects=allowed_projects)
+    keys.extend(k for ref in _item_pr_refs(it) for k in pr_keys.get(ref, []))
+    return list(dict.fromkeys(keys))
+
+
 def resolve_all_context(
     *,
     data: dict,
@@ -2239,14 +2247,7 @@ def resolve_all_context(
         uid = str(it.get("id") or "")
         if uid:
             unread_by_id[uid] = it
-        lrec = links_map.get(uid) or {}
-        ks = list(lrec.get("board_items") or [])
-        for k in extract_plane_keys(
-            f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}",
-            allowed_projects=allowed_projects,
-        ):
-            if k not in ks:
-                ks.append(k)
+        ks = unread_keys(it, links_map, allowed_projects, {})
         if ks:
             for u in it.get("links") or []:
                 nu = norm_url(u)
@@ -2260,6 +2261,13 @@ def resolve_all_context(
         if e.get("runId"):
             entries_by_run[str(e["runId"])] = e
 
+    subjects = fs.subject_index(db, data.get("opened") or [], data.get("handoffs") or {}, pr_keys, data.get("coordinator_id"))
+    _, linked_changes, keys_for_thread, keys_for_pr = subjects
+    for pr in data.get("opened") or ():
+        repo, num = pr["repository"]["nameWithOwner"], pr["number"]
+        if ks := keys_for_pr(repo, num):
+            pr_keys[(_pr_host_of(pr), repo, num)] = ks
+
     all_threads = list(db.get("threads") or []) + list(db.get("closed_leads") or [])
     held_text = str(data.get("held") or "")
     held_thread_ids = set(THREAD_ID_BACKTICK_RE.findall(held_text))
@@ -2268,12 +2276,7 @@ def resolve_all_context(
     threads_needing_first_msg: set[str] = set()
     for t in all_threads:
         tid = str(t.get("threadId") or "")
-        ks = extract_plane_keys(t.get("title") or "", allowed_projects=allowed_projects)
-        if not ks:
-            for pr in t.get("pullRequests") or []:
-                pks = pr_keys.get((_pr_host_of(pr), str(pr.get("repository") or ""), pr.get("number")))
-                if pks:
-                    ks.extend(k for k in pks if k not in ks)
+        ks = keys_for_thread(tid, t.get("title") or "", t.get("pullRequests") or ())
         if ks:
             thread_keys[tid] = ks
             tt = flat(t.get("title") or "")
@@ -2282,10 +2285,10 @@ def resolve_all_context(
                 for k in ks:
                     if k not in thread_title_keys[tt]:
                         thread_title_keys[tt].append(k)
-        elif tid:
+        elif tid and "thread:" + tid not in linked_changes:
             threads_needing_first_msg.add(tid)
     for htid in held_thread_ids:
-        if htid not in thread_keys:
+        if htid not in thread_keys and "thread:" + htid not in linked_changes:
             threads_needing_first_msg.add(htid)
 
     need_keys: dict[int, list[str]] = {}
@@ -2349,7 +2352,8 @@ def resolve_all_context(
     note_cleaned: list[str] = []
     note_keys: list[list[str]] = []
     note_ptrs: list[list[tuple[str, str]]] = []
-    for note in (view.get("groups") or {}).get("Notes from the Coordinator") or []:
+    notes = (view.get("groups") or {}).get("Notes from the Coordinator") or []
+    for note in [*notes, *(entry["text"] for entry in data.get("pending_news", ()))]:
         clean_n, ks, ps = strip_note_tags(note, allowed_projects=allowed_projects)
         note_cleaned.append(clean_n)
         note_keys.append(ks)
@@ -2385,18 +2389,7 @@ def resolve_all_context(
         if it.get("status") != "unread" or it.get("in_backlog"):
             continue
         uid = str(it.get("id") or "")
-        lrec = links_map.get(uid) or {}
-        ks = list(lrec.get("board_items") or [])
-        for k in extract_plane_keys(
-            f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}",
-            allowed_projects=allowed_projects,
-        ):
-            if k not in ks:
-                ks.append(k)
-        for host, repo, pnum in _item_pr_refs(it):
-            for k in pr_keys.get((host, repo, pnum), []):
-                if k not in ks:
-                    ks.append(k)
+        ks = unread_keys(it, links_map, allowed_projects, pr_keys)
         if not ks:
             for u in it.get("links") or []:
                 for k in url_to_keys.get(norm_url(u), []):
@@ -2758,6 +2751,7 @@ def resolve_all_context(
         "pr_keys": pr_keys,
         "run_keys": run_keys,
         "thread_keys": thread_keys,
+        "subjects": subjects,
         "note_cleaned": note_cleaned,
         "note_keys": note_keys,
         "note_contexts": [contexts_for(note_keys[i], note_ptrs[i]) for i in range(len(note_cleaned))],
@@ -2873,7 +2867,6 @@ def _format_unlinked_unread_context(
 MEMO_FILENAME = "catchup-memo.json"
 MEMO_TTL_DAYS = 30
 MEMO_BATCH_HEADER_RE = re.compile(r"^===\s*([A-Za-z0-9._:/-]+)@([0-9a-f]{8,64})\s*===\s*$")
-MERGED_PREFIX_RE = re.compile(r"^Merged\s+", re.I)
 
 # Relative-time phrases forbidden inside stored memo paragraphs (they go stale tomorrow).
 RELATIVE_TIME_RE = re.compile(
@@ -3179,66 +3172,6 @@ def _slugify_subject(text: str) -> str:
     return s[:48] or "general"
 
 
-def _saved_news_clause_prefix(it: dict) -> str:
-    """Extract a leading topic clause before `:` or `,` (3..45 chars) for generic Saved news grouping."""
-    title = flat(it.get("title") or it.get("result") or "")
-    if not title or MERGED_PREFIX_RE.match(title):
-        return ""
-    m = re.match(r"^([^:,\n]{3,45})[:,]\s+", title)
-    if not m:
-        return ""
-    cand = m.group(1).strip()
-    low = cand.lower()
-    if low.startswith(("http", "note", "warning", "correction", "fyi", "update", "two ", "one ", "three ")):
-        return ""
-    return cand
-
-
-def _saved_news_shared_prefixes(items: list[dict]) -> dict[str, str]:
-    """Group unlinked Saved news items that share an explicit leading topic clause (`Topic: ...` / `Topic, ...`)
-    or a >=5-word common opening phrase. Purely structural — no hardcoded topic names."""
-    unlinked = [
-        it for it in items
-        if flat(it.get("subject") or "") == "Saved news"
-        and not MERGED_PREFIX_RE.match(flat(it.get("title") or it.get("result") or ""))
-    ]
-    if len(unlinked) < 2:
-        return {}
-    by_clause: dict[str, list[tuple[str, str]]] = {}
-    for it in unlinked:
-        uid = str(it.get("id") or "")
-        pref = _saved_news_clause_prefix(it)
-        if uid and pref:
-            by_clause.setdefault(pref.lower(), []).append((uid, pref))
-    assigned: dict[str, str] = {}
-    for entries in by_clause.values():
-        if len(entries) >= 2:
-            label = entries[0][1]
-            for uid, _ in entries:
-                assigned[uid] = label
-    # For remaining unlinked Saved news items, group pairs sharing >=5 leading words
-    rem = [(str(it.get("id") or ""), flat(it.get("title") or "").split()) for it in unlinked if str(it.get("id") or "") not in assigned]
-    by_w5: dict[str, list[tuple[str, list[str]]]] = {}
-    for uid, words in rem:
-        if uid and len(words) >= 5:
-            key5 = " ".join(w.lower().strip(",.:;\"'") for w in words[:5])
-            by_w5.setdefault(key5, []).append((uid, words))
-    for entries in by_w5.values():
-        if len(entries) >= 2:
-            # Find longest common word prefix (up to 9 words)
-            common = list(entries[0][1])
-            for _, ws in entries[1:]:
-                n = 0
-                while n < len(common) and n < len(ws) and common[n].lower() == ws[n].lower():
-                    n += 1
-                common = common[:n]
-            label = " ".join(common[:9]).rstrip(",.:;-")
-            if label:
-                for uid, _ in entries:
-                    assigned[uid] = label
-    return assigned
-
-
 def _is_verbatim_news(it: dict) -> bool:
     return (
         str(it.get("kind") or "") == "news"
@@ -3263,27 +3196,8 @@ def group_unread(unread_lines: list[str], ctx_bundle: dict, *, ending_for=None) 
     t3_messages = ctx_bundle.get("t3_messages") or {}
     next_asst_by_msg = ctx_bundle.get("next_asst_by_msg") or {}
     looked_up_mids = ctx_bundle.get("looked_up_mids")
-    pr_keys = ctx_bundle.get("pr_keys") or {}
-    allowed_projects = ctx_bundle.get("allowed_projects")
-
     def _keys_for_unread(it: dict) -> list[str]:
-        uid = str(it.get("id") or "")
-        ks = list(unread_resolved_keys.get(uid) or [])
-        if ks:
-            return ks
-        lrec = links_map.get(uid) or {}
-        ks = list(lrec.get("board_items") or [])
-        for k in extract_plane_keys(
-            f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}",
-            allowed_projects=allowed_projects,
-        ):
-            if k not in ks:
-                ks.append(k)
-        for host, repo, pnum in _item_pr_refs(it):
-            for k in pr_keys.get((host, repo, pnum), []):
-                if k not in ks:
-                    ks.append(k)
-        return ks
+        return unread_resolved_keys.get(it.get("id")) or unread_keys(it, links_map, ctx_bundle.get("allowed_projects"), ctx_bundle.get("pr_keys") or {})
 
     def _is_open_item(it: dict) -> bool:
         uid = str(it.get("id") or "")
@@ -3350,11 +3264,8 @@ def group_unread(unread_lines: list[str], ctx_bundle: dict, *, ending_for=None) 
     if not active_items:
         return {"notes": [], "groups": [], "rest": list(unread_lines)}
 
-    # 2. Group active unread items into one entry per subject (primary board key first, else Saved news prefix / subject)
     groups: dict[str, dict] = {}
     group_order: list[str] = []
-    unlinked_news_items = [it for it in active_items if not _keys_for_unread(it)]
-    news_shared_prefixes = _saved_news_shared_prefixes(unlinked_news_items)
 
     for it in active_items:
         uid = str(it.get("id") or "")
@@ -3367,14 +3278,11 @@ def group_unread(unread_lines: list[str], ctx_bundle: dict, *, ending_for=None) 
             g_board_keys = list(ks)
         else:
             subj = flat(it.get("subject") or "General")
-            if subj == "Saved news":
-                pref = news_shared_prefixes.get(uid) or ""
-                if pref:
-                    gkey = f"news:{_slugify_subject(pref)}"
-                    gtitle = pref
-                else:
-                    gkey = f"unread:{uid}"
-                    gtitle = clip(flat(it.get("title") or subj), 90)
+            refs = _item_pr_refs(it)
+            if len(refs) == 1 and refs[0][0] == "github.com":
+                gkey, gtitle = fs.pr_group(*refs[0][1:]), subj
+            elif _is_verbatim_news(it):
+                gkey, gtitle = "news:other", "Other news"
             else:
                 gkey = f"subject:{_slugify_subject(subj)}"
                 gtitle = subj
@@ -3418,6 +3326,8 @@ def group_unread(unread_lines: list[str], ctx_bundle: dict, *, ending_for=None) 
             am = str(it.get("asked_message_id") or "")
             is_open = _is_open_item(it)
             title, request, result = flat(it.get("title")), flat(it.get("request")), flat(it.get("result"))
+            if _is_verbatim_news(it):
+                title, result = strip_note_tags(title)[0], strip_note_tags(result)[0]
             ending, ending_fact = ending_for(_keys_for_unread(it), f"{title} {request} {result}") if callable(ending_for) else ("", "")
             replies: list[dict] = []
             if is_open:
@@ -3458,7 +3368,8 @@ def group_unread(unread_lines: list[str], ctx_bundle: dict, *, ending_for=None) 
             "lines": [f"**Unread results** ({len(gitems)}; to clear: {clear})", *lines],
             "fresh": [f"**Unread results** ({len(gitems)}; to clear: {clear})", *fresh],
         })
-    return {"notes": preamble_lines, "groups": out, "rest": unrecognized_lines + footer_lines}
+    sources = {it.get("source_message_id") for it in active_items}
+    return {"notes": preamble_lines, "groups": out, "rest": unrecognized_lines + footer_lines, "sources": sources}
 
 
 # What stands in a subject's block, in this order, after his own words

@@ -1178,16 +1178,8 @@ def print_check_in(lines, row, now, pending_queue, pending_news, ingested_notice
         print_lines(lines)
         return
     try:
-        ingested = set()
-        news = []
-        for entry in pending_news:
-            eid = str(entry["id"])
-            if eid in ingested_notice_ids:
-                ingested.add(eid)
-            else:
-                news.append(entry)
-        if news:
-            lines[-2:-2] = ["", "# Saved news for catch-up", *notices.body(news).splitlines()]
+        ingested = {str(e["id"]) for e in pending_news} & ingested_notice_ids
+        news = [e for e in pending_news if str(e["id"]) not in ingested]
         print_lines(lines)
         row["notices"] = len(news)
         row["notice_ids"] = [entry["id"] for entry in news]
@@ -1317,6 +1309,9 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         errors["unread_results"] = unread_error
     view = gather_view(data, now, compact, since)
     needs, groups = view["needs"], view["groups"]
+    coordinator_id, _ = fs.coordinator_thread_id(state_dir())
+    data["coordinator_id"] = coordinator_id
+    data["pending_news"] = [e for e in pending_news or () if str(e["id"]) not in ingested_notice_ids]
     ctx_bundle = None
     memo_entries = {}
     unread_state_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
@@ -1344,7 +1339,6 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             need["context_lines"] = ic.format_context_block(ctx_bundle["need_contexts"].get(need["n"], []), ctx_bundle.get("plane_error"))
     elif pre_context_error:
         errors["owner_context"] = pre_context_error
-    coordinator_id, _ = fs.coordinator_thread_id(state_dir())
     steward_ids, _ = fs.load_steward_ids(state_dir())
     plane_items_map = {}
     if isinstance(data.get("plane_prefetched"), dict) and isinstance(data["plane_prefetched"].get("index"), dict):
@@ -1365,7 +1359,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         pace_data=data.get("pace_check"),
         handoffs=data.get("handoffs"),
         plane_items=plane_items_map,
-        pr_keys_map=(ctx_bundle or {}).get("pr_keys") or {},
+        subjects=(ctx_bundle or {}).get("subjects"),
         main_thread_id=thread if main else None,
         coordinator_id=coordinator_id or None,
         steward_ids=steward_ids,
@@ -1380,35 +1374,32 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             "fresh": ["%s (its text is above; to answer: fleet-view --item %d)" % (need_head(need, now), need["n"])],
             "facts": {k: v for k, v in need.items() if k not in ("n", "askedAt", "context_lines", "board_keys")},
         })
+    displayed_sources = set()
     unread_rest = unread_lines
     if ctx_bundle is not None and unread_lines:
         unread = ic.group_unread(unread_lines, ctx_bundle, ending_for=fs.build_ending_resolver(
             needs=needs, in_flight=in_flight, handoffs=data.get("handoffs"), plane_items=plane_items_map, db=data["db"], now=now,
         ))
         pieces += [dict(group, kind="result") for group in unread["groups"]]
+        displayed_sources = unread.get("sources", set())
         unread_rest = unread["notes"] + unread["rest"]
     for job in fs.in_flight_pieces(in_flight, now):
         pieces.append({"kind": "running" if job["bucket"] == "running" else "next", "keys": job["keys"], "id": job["id"], "title": job["title"], "lines": [job["text"]], "fresh": [job["text"]],
                        "facts": job["fact"], "line_only": job["bucket"] != "running"})
 
-    lead_items = {}
-    for key, handoff in (data.get("handoffs") or {}).items():
-        lead = str(handoff.get("lead") or "") if isinstance(handoff, dict) else ""
-        if lead:
-            lead_items.setdefault(lead, []).append(key)
-
     thread_titles = {t["threadId"]: t["title"] for t in data["db"]["threads"] + data["db"]["closed_leads"]}
 
     def bullet(label, text, keys=None, *, kind="other", optional="", contexts=(), subject="", title="", line_only=False):
         thread = ic.THREAD_LINK_RE.search(text) if ic else None
+        if thread and kind == "progress":
+            subject = "thread:" + thread[1]
+            title = thread_titles.get(thread[1]) or label
+            keys = (ctx_bundle or {}).get("thread_keys", {}).get(thread[1])
+            if not keys and subject in in_flight["linked_changes"]:
+                keys = []
         if keys is None and ctx_bundle is not None:
             contexts = ctx_bundle["context_for_text"](text)
             keys = [str(c["key"]) for c in contexts if c.get("key")]
-            if not keys:  # a lead whose title names no board item: the board says whose it is
-                keys = lead_items.get(thread[1], []) if thread else []
-        if not subject and thread and kind == "progress":
-            subject = "thread:" + thread[1]
-            title = thread_titles.get(thread[1]) or label
         line = "- %s: %s" % (label, text)
         pieces.append({"kind": kind, "id": subject, "title": title, "line_only": line_only,
                        "keys": keys or [], "contexts": contexts, "lines": [line],
@@ -1442,12 +1433,23 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                    kind="progress" if lead_words else "other",
                    optional=title if lead_words and title != "Working" and not effective_all else "")
 
+    if data["pending_news"]:
+        import notice_delivery as notices
+        for place, entry in enumerate(data["pending_news"], len(data["notes"])):
+            if "notice:" + str(entry["id"]) in displayed_sources:
+                continue
+            text, keys, contexts = entry["text"], [], []
+            if ctx_bundle:
+                text, keys, contexts = (ctx_bundle[k][place] for k in ("note_cleaned", "note_keys", "note_contexts"))
+            bullet("Update", notices.body([{**entry, "text": text}]), keys, contexts=contexts,
+                   kind="result", subject="news:other", title="Other news")
+
     for line in (data["held"] or "").splitlines():
         if line.strip():
             tids = ic.THREAD_ID_BACKTICK_RE.findall(line) if ic else []
             thread_keys = (ctx_bundle or {}).get("thread_keys", {})
-            keys = [key for tid in tids for key in thread_keys.get(tid) or lead_items.get(tid, [])]
-            bullet("Held", line.removeprefix("- "), keys or None, kind="next", line_only=True,
+            keys = [key for tid in tids for key in thread_keys.get(tid, [])]
+            bullet("Held", line.removeprefix("- "), keys if tids else None, kind="next", line_only=True,
                    subject="thread:" + tids[0] if tids else "", title=thread_titles.get(tids[0], "Held thread") if tids else "")
 
     for piece in pieces:

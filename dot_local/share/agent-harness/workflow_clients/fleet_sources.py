@@ -1044,34 +1044,7 @@ def run_group(run):
     return "wf:" + str(rid) if rid else ""
 
 
-def build_in_flight(
-    *,
-    db,
-    now,
-    opened_prs=(),
-    pace_data=None,
-    handoffs=None,
-    plane_items=None,
-    pr_keys_map=None,
-    main_thread_id=None,
-    coordinator_id=None,
-    steward_ids=frozenset(),
-):
-    """Build the four-bucket in-flight snapshot from T3's live run records, pace-check, and board Waits-for lines.
-
-    Buckets (facts only, plain titles, one line per board item):
-      1. running: active T3 runs/subagents/reviewers/merges right now (never idle/open chats)
-      2. waiting: open watched PR checks/reviews/merges, waiting review/land workflows, or pending background tasks
-      3. held: threads held by pace-check with what frees them
-      4. resting: active (non-Done/Cancelled/Backlog) board items with a 'Waits for:' line
-    """
-    db = db or {}
-    pace_data = pace_data if isinstance(pace_data, dict) else {}
-    handoffs = handoffs if isinstance(handoffs, dict) else {}
-    plane_items = plane_items if isinstance(plane_items, dict) else {}
-    pr_keys_map = pr_keys_map if isinstance(pr_keys_map, dict) else {}
-    steward_set = set(steward_ids or ())
-
+def subject_index(db, opened_prs, handoffs, pr_keys_map, coordinator_id):
     # Index lead threads, running threads, and unsettled thread metadata (including non-lead helpers)
     threads_by_id = {}
     pr_to_thread_ids = {}
@@ -1085,11 +1058,10 @@ def build_in_flight(
         threads_by_id[tid] = thread
         for pr in thread.get("pullRequests") or ():
             repo, num = pr.get("repository"), pr.get("number")
-            if not repo or not num:
+            if not repo or not num or pr.get("state") != "open":
                 continue
             pr_to_thread_ids.setdefault((repo, num), {})[tid] = None
-            if pr.get("state") == "open":
-                open_by_thread.setdefault(tid, set()).add(pr_group(repo, num))
+            open_by_thread.setdefault(tid, set()).add(pr_group(repo, num))
     linked_changes = {"thread:" + tid: next(iter(changes)) for tid, changes in open_by_thread.items() if len(changes) == 1}
 
     # Reverse map: thread_id -> active board keys from handoffs (`Given to:` / non-resting `lead`),
@@ -1109,42 +1081,19 @@ def build_in_flight(
             else:
                 thread_to_active_keys.setdefault(lead_tid, []).append(bk)
 
-    # Normalize pr_keys_map (may be keyed by (host, repo, num) or (repo, num))
-    repo_num_to_keys = {}
-    for pk, ks in pr_keys_map.items():
-        if not ks:
-            continue
-        if isinstance(pk, tuple) and len(pk) == 3:
-            _, repo, num = pk
-        elif isinstance(pk, tuple) and len(pk) == 2:
-            repo, num = pk
-        else:
-            continue
-        for k in ks:
-            lst = repo_num_to_keys.setdefault((repo, num), [])
-            if k not in lst:
-                lst.append(k)
-    for pr in opened_prs or []:
-        repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
-        num = pr.get("number")
-        if repo and num:
-            for k in extract_board_keys_from_text(str(pr.get("title") or "") + "\n" + str(pr.get("body") or "")):
-                lst = repo_num_to_keys.setdefault((repo, num), [])
-                if k not in lst:
-                    lst.append(k)
+    repo_num_to_keys = {pk[-2:]: list(ks) for pk, ks in pr_keys_map.items()
+                        if isinstance(pk, tuple) and (len(pk) == 2 or len(pk) == 3 and pk[0] == "github.com")}
+    for pr in opened_prs:
+        pair = ((pr.get("repository") or {}).get("nameWithOwner"), pr.get("number"))
+        if all(pair) and not repo_num_to_keys.get(pair):
+            repo_num_to_keys[pair] = extract_board_keys_from_text(f"{pr.get('title', '')} {pr.get('body', '')}")
 
     def keys_for_thread(tid, title="", prs=(), visited=None):
         visited = set(visited or ())
         if tid in visited:
             return []
         visited.add(tid)
-        keys = []
-        for k in extract_board_keys_from_text(title):
-            if k not in keys:
-                keys.append(k)
-        for k in thread_to_active_keys.get(tid, []):
-            if k not in keys:
-                keys.append(k)
+        keys = list(thread_to_active_keys.get(tid) or extract_board_keys_from_text(title))
         for pr in prs or []:
             repo, num = pr.get("repository"), pr.get("number")
             if repo and num and pr.get("state") == "open":
@@ -1178,6 +1127,42 @@ def build_in_flight(
                 if k not in keys:
                     keys.append(k)
         return keys
+
+    return threads_by_id, linked_changes, keys_for_thread, keys_for_pr
+
+
+def build_in_flight(
+    *,
+    db,
+    now,
+    opened_prs=(),
+    pace_data=None,
+    handoffs=None,
+    plane_items=None,
+    pr_keys_map=None,
+    subjects=None,
+    main_thread_id=None,
+    coordinator_id=None,
+    steward_ids=frozenset(),
+):
+    """Build the four-bucket in-flight snapshot from T3's live run records, pace-check, and board Waits-for lines.
+
+    Buckets (facts only, plain titles, one line per board item):
+      1. running: active T3 runs/subagents/reviewers/merges right now (never idle/open chats)
+      2. waiting: open watched PR checks/reviews/merges, waiting review/land workflows, or pending background tasks
+      3. held: threads held by pace-check with what frees them
+      4. resting: active (non-Done/Cancelled/Backlog) board items with a 'Waits for:' line
+    """
+    db = db or {}
+    pace_data = pace_data if isinstance(pace_data, dict) else {}
+    handoffs = handoffs if isinstance(handoffs, dict) else {}
+    plane_items = plane_items if isinstance(plane_items, dict) else {}
+    pr_keys_map = pr_keys_map if isinstance(pr_keys_map, dict) else {}
+    steward_set = set(steward_ids or ())
+
+    threads_by_id, linked_changes, keys_for_thread, keys_for_pr = subjects or subject_index(
+        db, opened_prs, handoffs, pr_keys_map, coordinator_id
+    )
 
     # Map active workflow agent threads -> (workflow, repo, prs, step_name)
     wf_thread_info = {}
