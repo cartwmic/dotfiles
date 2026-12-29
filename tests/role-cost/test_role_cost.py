@@ -91,15 +91,23 @@ class RoleCost(unittest.TestCase):
         env = {"PATH": str(self.bin), "HOME": str(self.userdata.parent), "T3CODE_HOME": str(self.userdata.parent)}
         return subprocess.run([sys.executable, str(COMMAND), *(args or ("--since", DAY, "--until", DAY))], env=env, capture_output=True, text=True, timeout=30)
 
-    def tasks(self, *rows):
+    def tasks(self, *rows, how="title"):
         program = self.bin / "task-cost"
-        lines = ["\t".join((day, job, "title", "codex/a", "1", thread)) for day, job, thread in rows]
-        program.write_text("#!" + sys.executable + "\n" + "".join(f"print({line!r})\n" for line in lines))
+        lines = ["\t".join((day, job, how, "codex/a", "1", thread)) for day, job, thread in rows]
+        program.write_text(f"""#!{sys.executable}
+import sys
+_, since, start, until, end, mode = sys.argv
+assert (since, until, mode) == ("--since", "--until", "--rows")
+for line in {lines!r}:
+    if start <= line.split("\t")[0] <= end:
+        print(line)
+""")
         program.chmod(0o755)
 
-    def test_breakdown_prices_saved_history_once_across_days_and_models(self):
+    def test_allowance_snapshot_keeps_timed_assignments_unknown(self):
         first, second = "2026-12-26", "2026-12-27"
-        self.tasks((first, "JOB-12", "t2"), (second, "JOB-12", "t2"))
+        self.tasks((first, "JOB-12", "t2"), (second, "JOB-12", "t2"), (second, "JOB-13", "t2"),
+                   how="by time, message (since 12)")
         self.turn("Seat: Lead", "codex", "codex", usage(0, 248_972_805, 0, 0, "a"), at=first + "T23:53:58Z")
         for n, time, count in [(3, "02:36:02", 37_676_807), (4, "02:44:21", 7_753_465)]:
             t3_store.add(self.userdata.parent, TABLES + "provider_turns", provider_turn_id=f"u{n}", thread_id="t2",
@@ -113,9 +121,35 @@ class RoleCost(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["rows"], [
-            dict(day=first, job="JOB-12", role="lead", kind="cacheRead", tokens=248_972_805, cents=9959),
-            dict(day=second, job="JOB-12", role="lead", kind="cacheRead", tokens=37_676_807, cents=1507)])
+            dict(day=first, job="job unknown", role="lead", kind="cacheRead", tokens=248_972_805, cents=9959),
+            dict(day=second, job="job unknown", role="lead", kind="cacheRead", tokens=37_676_807, cents=1507)])
         self.assertEqual((report["totalTokens"], report["totalCents"], report["turns"]), (286_649_612, 11466, 2))
+
+    def test_two_priced_models_count_the_turn_once(self):
+        self.tasks((DAY, "JOB-1", "t2"))
+        self.turn("Seat: Lead", "codex", "codex", usage(0, 15, 0, 0, "a", "b"))
+        self.cost(bucket("codex", "a", 0, 1, 0, 0), bucket("codex", "b", 0, 2, 0, 0))
+        result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["rows"], [
+            dict(day=DAY, job="job unknown", role="lead", kind="cacheRead", tokens=15, cents=300)])
+
+    def test_turn_eligibility_without_commands(self):
+        certain = runpy.run_path(str(COMMAND))["certain_turn"]
+        key = DAY, "codex", "a"
+        priced = usage(1, 0, 0, 0, "a")
+
+        def eligible(record, *, cap=1, unpriced=0, price=1):
+            return certain(DAY, "codex", record, {key: {"input": price}}, {key: dict(cap=cap, unpriced=unpriced)})
+
+        self.assertTrue(eligible(priced))
+        for bad in (None, dict(priced, usageStatus="unavailable"), dict(priced, otherUsage={"inputTokens": 1}),
+                    dict(priced, models=["a", "b"]), dict(priced, models=[]), dict(priced, models=["b"]),
+                    dict(priced, inputTokens=0)):
+            self.assertFalse(eligible(bad), bad)
+        self.assertFalse(eligible(priced, cap=0))
+        self.assertFalse(eligible(priced, unpriced=1))
+        self.assertFalse(eligible(priced, price=0))
 
     def test_rules_without_commands(self):
         rules = runpy.run_path(str(COMMAND))
@@ -139,9 +173,14 @@ class RoleCost(unittest.TestCase):
         self.assertEqual([(r["job"], r["cents"]) for r in rows], [("JOB-1", 800), ("outside T3", 200)])
         self.assertEqual(json.loads(self.run_it(*args, "--thread", "t2").stdout)["totalCents"], 800)
         self.assertEqual(self.run_it(*args, "--through", "bad").returncode, 2)
+        self.answer({"fail": 17})
+        self.assertEqual(self.run_it(*args, "--thread", "t3").returncode, 1)
         history = self.userdata.parent / ".local/state/agent-ops/role-cost.jsonl"
         events = [json.loads(line) for line in history.read_text().splitlines()]
-        self.assertEqual([e["exit"] for e in events], [0, 0, 2])
+        self.assertEqual([e["exit"] for e in events], [0, 0, 2, 1])
+        self.assertEqual([events[i]["thread"] for i in (1, 3)], ["t2", "t3"])
+        self.assertIn("--through", events[2]["error"])
+        self.assertIn("exit 17", events[3]["error"])
         self.assertEqual(events[0]["report"]["rows"], rows)
 
     def test_outside_only_day_needs_no_turn(self):

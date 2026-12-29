@@ -392,7 +392,12 @@ def today():
 
 
 def run(action):
-    parser = argparse.ArgumentParser(prog="role-cost", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            action["error"] = message.split(": '", 1)[0] if message.startswith("argument ") else message
+            super().error(message)
+
+    parser = Parser(prog="role-cost", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name, text in (("--since", "first UTC day"), ("--until", "last UTC day")):
         parser.add_argument(name, metavar="DAY", type=datetime.date.fromisoformat, default=today(), help=text + ", YYYY-MM-DD (default: today)")
     parser.add_argument("--breakdown", action="store_true", help="JSON by day, job, role and token kind")
@@ -403,7 +408,7 @@ def run(action):
     action["options"] = [name for name in ("--since", "--until", "--thread", "--through", "--after") if name in sys.argv]
     days = parser.parse_args()
     action.update(since=str(days.since), until=str(days.until), through=days.through and days.through.isoformat(),
-                  filtered=bool(days.thread))
+                  thread=days.thread)
     if days.through:
         if not days.breakdown or not days.through.tzinfo:
             parser.error("--through needs --breakdown and a time with its zone")
@@ -465,7 +470,7 @@ def run(action):
         else:
             report(days.since, days.until, *read_cost(t3), *turns)
     except Stop as stop:
-        action["error"] = str(stop).split(":")[0]
+        action["error"] = str(stop)
         print("role-cost: %s." % stop, file=sys.stderr)
         return 1
     finally:
