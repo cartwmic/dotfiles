@@ -25,7 +25,12 @@ log INFO "mise install"
 mise install || { log ERROR "mise install failed"; exit 1; }
 {{ if $agentHost -}}
 # That install wrote the commands anew without Codex's, also when it had nothing to install. This brings back the command of a Codex that is there.
-env -u MISE_DISABLE_TOOLS mise reshim || log ERROR "mise reshim failed; the codex command may be missing"
+# A failure does not stop the setup, because the host must start without Codex too. It makes script 96 due, which installs Codex again at the next apply.
+env -u MISE_DISABLE_TOOLS mise reshim || {
+  log ERROR "mise reshim failed; the codex command may be missing until the next apply"
+  mkdir -p "$HOME/.local/state/agent-ops"
+  date -u +%Y-%m-%dT%H:%M:%S.%NZ >"$HOME/.local/state/agent-ops/codex-last-failure"
+}
 {{ end -}}
 log INFO "mise run install-claude"
 mise run install-claude || { log ERROR "the Claude Code install failed"; exit 1; }
