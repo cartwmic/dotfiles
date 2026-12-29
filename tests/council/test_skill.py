@@ -53,7 +53,6 @@ class SkillTest(unittest.TestCase):
             "do not start without it: tell the Coordinator",
             "seat-models",
             "Code reviews are separate",
-            "not yet enforced",
         ):
             self.assertIn(phrase, first_lines)
         self.assertNotIn("Coordinator", self.work)
