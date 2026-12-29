@@ -645,7 +645,7 @@ def is_mutation(query):
     return re.search(rb"\bmutation\b", re.sub(rb"#[^\n]*", b"", query)) is not None
 
 
-def _is_graphql_read_only(query_text):
+def _is_graphql_read_only(query_text, op_name=None):
     if not query_text or not query_text.strip():
         return False
     try:
@@ -660,10 +660,16 @@ def _is_graphql_read_only(query_text):
             import gh_comment_check
         except Exception:
             return False
+    except Exception:
+        return False
     try:
         reader = gh_comment_check.Reader(query_text)
         reader.mutation_fields()
-        return bool(reader.ops) and all(kind == "query" for kind, _ in reader.ops)
+        if not reader.ops:
+            return False
+        if all(kind == "query" for kind, _ in reader.ops):
+            return True
+        return bool(op_name) and gh_comment_check._selected_query_only({"operationName": op_name}, reader)
     except Exception:
         return False
 
@@ -761,8 +767,12 @@ def clear_read(args, *, allow_fields_and_graphql=False):
         if (method and method.upper() != "POST") or "?" in endpoint:
             return False
         queries = [(typed, kv.partition("=")[2]) for typed, kv in fields if kv.partition("=")[0] == "query"]
+        ops = [(typed, kv.partition("=")[2]) for typed, kv in fields if kv.partition("=")[0] == "operationName"]
+        if any(typed and val.startswith("@") for typed, val in ops) or len(ops) > 1:
+            return False
+        op_name = ops[0][1] if ops else None
         return (bool(queries) and not any(typed and val.startswith("@") for typed, val in queries)
-                and all(_is_graphql_read_only(val) for _, val in queries))
+                and all(_is_graphql_read_only(val, op_name) for _, val in queries))
     eff_method = (method or ("POST" if fields else "GET")).upper()
     return eff_method in ("GET", "HEAD")
 

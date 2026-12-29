@@ -481,7 +481,8 @@ class FlagBeforeApi(Comments):
              ["--jq", ".login", "api", "-X", "GET", "user"], ["-X", "POST", "api", "user", "-X", "GET"], ["--paginate=true", "api", ISSUE_COMMENTS], ["--cache", "1h", "api", "user"],
              ["-X", "GET", "api", ISSUE_COMMENTS, "-f", "per_page=10"], ["--hostname", "github.com", "api", "graphql", "-f", "query={ viewer { login } }"],
              ["--hostname=github.com", "api", "graphql", "-f", "query=# a mutation\nquery { viewer { login } }"],
-             ["--hostname=github.com", "api", "graphql", "-f", "query=query mutation { viewer { login } }"])
+             ["--hostname=github.com", "api", "graphql", "-f", "query=query mutation { viewer { login } }"],
+             ["--hostname=github.com", "api", "graphql", "-f", "query=query Read { viewer { login } } mutation Write($i: AddCommentInput!) { addComment(input: $i) { clientMutationId } }", "-f", "operationName=Read"])
 
     def test_a_clear_read_passes_as_it_was_typed_and_is_not_logged_as_a_comment(self):
         for args in self.READS:
