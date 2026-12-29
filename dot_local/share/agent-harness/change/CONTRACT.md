@@ -363,7 +363,11 @@ one, use `change settle 42 <finding-id>` with one answer.
   comment for the finding and reads it back before completing the answer.
   A pending mark holds the change and keeps the card even if writing fails.
   Withdraw an unanswered question before replacing it. A correction links
-  the comment it replaces. Only the newest version belongs in the sitting.
+  the comment it replaces, even after a repair or a changed objection.
+  Keep only the newest version per finding. Group comments that say
+  `Same delay as comment` once for the sitting. A correction to one finding
+  leaves the others in that group open. Changed terms after approval need
+  a fresh decision. An earlier refusal still requires a repair.
   Repeat the same command after a failure. It reuses the card and comment.
   The mark records the impact, list and comment ID. The action log records
   these references. The comment links the change and its approval if needed.

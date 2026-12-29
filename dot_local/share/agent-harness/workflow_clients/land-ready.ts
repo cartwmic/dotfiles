@@ -62,7 +62,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         if (override) await laterNo(prefix, override);
         else {
           const request = markQuestion(record, id, mark);
-          const previous = await evidence("duplicate", mark.card, prefix, request.key);
+          const previous = mark.cut ? null : await evidence("duplicate", mark.card, prefix, request.key);
           await approved(previous?.id ?? mark.card, { key: previous?.key ?? request.key, decision: request.decision });
         }
       } catch (error) {

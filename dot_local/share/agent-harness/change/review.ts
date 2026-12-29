@@ -28,6 +28,7 @@ export type ReviewRecord = {
   lock?: string;
   // Every run that ever took it. A run that had the PR and lost it never gets it back.
   runs: string[];
+  lastCuts?: Record<string, Mark>;
 };
 export type Seat = { name: string; model: string };
 type Found = Omit<Finding, "id" | "round" | "reviewer">;
@@ -220,7 +221,23 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
 function putMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): ReviewRecord {
   const previous = record.marks[id]?.card;
   const card = mark.card || (previous && previous !== mark.withdrawn?.card ? previous : "");
-  return { ...record, marks: { ...record.marks, [id]: { ...mark, card, round: record.rounds.length } } };
+  const saved = { ...mark, card, round: record.rounds.length };
+  return { ...record, marks: { ...record.marks, [id]: saved },
+    ...(mark.cut ? { lastCuts: { ...record.lastCuts, [id]: saved } } : {}) };
+}
+
+type Comment = { id: string; text: string };
+export function activeComments(rows: Comment[]) {
+  const replaced = new Set(rows.flatMap(row => row.text.match(/^Replaces comment: (\S+)$/m)?.[1] ?? []));
+  return rows.filter(row => !replaced.has(row.id));
+}
+
+export function delayGroup(row: Comment) {
+  return row.text.match(/^Same delay as comment: (\S+)$/m)?.[1] ?? row.id;
+}
+
+export function checkDelay(unavailable: boolean, released: boolean, open: string[], waiting: string[], lost: string[]) {
+  return !unavailable && !released && !open.length && !waiting.length && !lost.length;
 }
 
 export function approvedFinding(item: Finding): boolean {

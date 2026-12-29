@@ -228,35 +228,35 @@ function listComments(list) {
   return item.comments;
 }
 
-function activeComments(rows) {
-  const replaced = new Set(rows.flatMap(row => row.text.match(/^Replaces comment: (\S+)$/m)?.[1] ?? []));
-  return rows.filter(row => !replaced.has(row.id));
-}
+const { activeComments, delayGroup, checkDelay } = require(root + "/change/review.ts");
+const cutMarker = (record, id) => "Review cut " + record.repo + "#" + record.pr + "/" + id;
 
 function recordCut(record, finding, given) {
   const { repo, pr } = record, { cut, card, reason } = given;
   const intent = record.rounds[finding.round - 1].intent;
   const job = JSON.parse(fs.readFileSync(path.join(state, "intents", intent + ".json"), "utf8")).plane;
-  const marker = "Review cut " + repo + "#" + pr + "/" + finding.id;
+  const marker = cutMarker(record, finding.id);
   const text = [marker, ...(cut.replaces ? ["Replaces comment: " + cut.replaces] : []), job + " https://github.com/" + repo + "/pull/" + pr,
     "Class: " + cut.impact, "Asked: " + finding.key + " — " + finding.breaks,
     "Loss: " + cut.loss, "Why: " + reason, "Recommendation: " + cut.recommendation,
     card ? "Approval: " + card : "Keep open for the next sitting even after delivery until answered."].join("\n");
+  let link = "";
   const lookup = () => {
     const rows = activeComments(listComments(cut.list)).filter(c => c.id !== cut.replaces);
     const matches = rows.filter(c => c.text.split("\n")[0].trim() === marker);
     if (!matches.length) {
       const duplicate = rows.find(c => c.text.includes("https://github.com/" + repo + "/pull/" + pr + "\n") &&
         c.text.includes("Class: small\n") && normal(c.text).includes(normal("Loss: " + cut.loss + " Why: " + reason + " Recommendation: " + cut.recommendation)));
-      return !card && duplicate ? duplicate.id : "";
+      if (!card && duplicate) link = "\nSame delay as comment: " + delayGroup(duplicate);
+      return "";
     }
-    if (matches.length !== 1 || !matches[0].id || normal(matches[0].text) !== normal(text))
+    if (matches.length !== 1 || !matches[0].id || normal(matches[0].text.replace(/\nSame delay as comment: \S+$/, "")) !== normal(text))
       throw Error("Check the existing entry for " + marker + " on " + cut.list + " before retrying");
     return matches[0].id;
   };
   const previous = lookup();
   if (previous) return previous;
-  try { execFileSync(listBin, ["comment", cut.list, "--text", "-"], { input: text, stdio: ["pipe", "ignore", "ignore"] }); }
+  try { execFileSync(listBin, ["comment", cut.list, "--text", "-"], { input: text + link, stdio: ["pipe", "ignore", "ignore"] }); }
   catch { throw Error("Could not confirm the comment on " + cut.list + ". Retry the same answer"); }
   const saved = lookup();
   if (!saved) throw Error("Cannot confirm the shared entry. Retry this same answer");
@@ -284,8 +284,9 @@ function cutReport(record, open) {
       const loss = row.text.match(/^Loss: (.+)$/m)?.[1];
       if (!loss) continue;
       const key = normal(loss);
-      if (counts.has(key)) report.duplicates.push([counts.get(key), row.id]);
-      counts.set(key, row.id);
+      const group = delayGroup(row);
+      if (counts.has(key) && counts.get(key) !== group) report.duplicates.push([counts.get(key), row.id]);
+      counts.set(key, group);
       if (!row.text.startsWith("Review cut ")) report.manual.push(row.id);
     }
     for (const [id, mark] of Object.entries(marks)) {
@@ -294,8 +295,8 @@ function cutReport(record, open) {
       const row = linked.find(c => c.id === comment);
       if (!row || !normal(row.text).includes(normal("Loss: " + loss)) || (mark.card && !row.text.includes("Approval: " + mark.card)))
         report.lost.push(id);
-      else if (!seen.has(comment)) {
-        seen.add(comment);
+      else if (!seen.has(delayGroup(row))) {
+        seen.add(delayGroup(row));
         report.listed.push(comment);
       }
       if (mark.card) {
@@ -307,7 +308,7 @@ function cutReport(record, open) {
       }
     }
   }
-  report.checkDelay = !report.listUnavailable && !released && !open.length && !report.waiting.length && !report.lost.length && !!report.listed.length;
+  report.checkDelay = checkDelay(report.listUnavailable, released, open, report.waiting, report.lost);
   return report;
 }
 
@@ -351,10 +352,10 @@ async function settle() {
     try {
       if (lock) lock.exec("BEGIN EXCLUSIVE");
       if (owner || given.cut) record = await io.addUnlessHeld(record.pr, current => checked(current) && null);
-      const old = record.marks[id];
+      const old = record.lastCuts?.[id] ?? record.marks[id];
       const previous = old?.cut;
       const withdrawn = previous && old.card && old.card !== "asking" && evidence("withdrawal", old.card, markKey(record, id));
-      const retry = given.cut && previous && !withdrawn && old.reason === reason && previous.loss === given.cut.loss &&
+      const retry = given.cut && record.marks[id]?.cut && previous && !withdrawn && old.reason === reason && previous.loss === given.cut.loss &&
         previous.impact === detail && previous.recommendation === given.cut.recommendation && previous.list === given.cut.list && !!old.card === owner;
       if (owner) {
         const again = (await refusedBefore(record, key => io.evidence("answer", key))).find(item => item.id === id);
@@ -364,12 +365,15 @@ async function settle() {
         Object.assign(cutAction, { repo, pr: record.pr, finding: id, list: given.cut.list, impact: detail });
         if (retry) Object.assign(given, { at: old.at, card: old.card, cut: { ...previous } });
         else {
-          if (previous && old.card && !withdrawn && old.mark !== "fixed")
-            throw Error("Resolve the earlier owner request first. Repair a refused cut or withdraw an unanswered request before replacing it");
-          if (previous?.list === given.cut.list) {
-            const prior = previous.comment === "pending" ? activeComments(listComments(previous.list)).find(row =>
-              row.text.split("\n")[0] === "Review cut " + repo + "#" + record.pr + "/" + id)?.id : previous.comment;
-            if (prior) given.cut.replaces = prior;
+          const marker = cutMarker(record, id);
+          const prior = activeComments(listComments(given.cut.list)).filter(row => row.text.split("\n")[0] === marker);
+          if (prior.length > 1) throw Error("Resolve duplicate comments for " + marker);
+          if (prior.length) given.cut.replaces = prior[0].id;
+          if (previous && old.card && !withdrawn) {
+            const answer = evidence("answer", markKey(record, id));
+            if (!owner || answer?.id !== old.card || answer.key !== markKey(record, id) + old.at ||
+                answer.choice !== "approve" || !answer.answeredBy)
+              throw Error("Resolve the earlier owner request first. Repair a refused cut or withdraw an unanswered request before replacing it");
           }
           record = await io.addUnlessHeld(record.pr, checked);
         }

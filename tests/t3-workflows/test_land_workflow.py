@@ -1857,6 +1857,45 @@ assert.deepEqual([row.action,row.stage,row.outcome,row.prs,row.attempts],['land'
 assert.match(row.merge_sha,/^[a-f0-9]{40}$/);
 """)
 
+    def test_cut_corrections_keep_independent_finding_links(self):
+        self.journey(r"""
+const stateFile=path.join(scratchHome,'.local/share/coordinator-workspace/STATE.md');
+fs.mkdirSync(path.dirname(stateFile),{recursive:true});
+fs.writeFileSync(stateFile,'SHARED LIST OF QUESTIONS AND CUTS (live): TASK-8;');
+const id='1-'+first.name+'-1', other='1-'+second.name+'-1';
+const sitting=()=>JSON.parse(cli('settle','7').split('Review answers and sitting: ')[1].split('\n')[0]);
+const cut=(who,impact='small',loss='Later')=>cli('settle','7',who,'cut',impact,loss,'Waiting','Accept');
+const entries=()=>JSON.parse(fs.readFileSync(file('shared-list')));
+reviewed(7,r=>R.addReview(withFinding({key:'line-1'})(r),1,answerOf(second),[note({key:'line-2'})]));
+await reject("",/is not marked/,[7],"",{change:null});
+cut(id); cut(other); cut(other);
+const shared=sitting(), linked=entries().some(row=>row.text.includes('/'+other));
+cut(id,'noticeable','Less detail');
+const split=sitting();
+const ask=JSON.parse(fs.readFileSync(file('decision')));
+decision('risk',ask,'approve','yes');
+cut(id,'proof','Fewer samples');
+const updated=JSON.parse(fs.readFileSync(file('decision')));
+assert.notEqual(updated.key,ask.key);
+assert.deepEqual(sitting().waiting,[id]);
+assert(linked);
+assert.equal(shared.listed.length,1);
+assert.deepEqual(shared.duplicates,[]);
+assert.deepEqual(split.lost,[]);
+assert.equal(split.listed.length,2);
+assert.deepEqual(sitting().lost,[]);
+assert.equal(sitting().listed.length,2);
+cli('settle','7',other,'fixed','Repaired');
+cut(other,'small','Still delayed');
+assert.match(entries().at(-1).text,/Replaces comment: 2/);
+reviewed(7,withFinding({key:'line-1'}));
+fs.writeFileSync(file('shared-list'),'[]');
+cli('settle','7',id,'wrong','It covers the line','price.py:1');
+assert(sitting().checkDelay);
+fs.writeFileSync(file('shared-list'),JSON.stringify([{id:'manual',text:'https://github.com/'+repo+'/pull/7\nClass: small\nLoss: delayed example'}]));
+assert(sitting().checkDelay);
+""")
+
     def test_approved_cut_survives_delivery_and_a_failed_list_write(self):
         self.journey(r"""
 const stateFile=path.join(scratchHome,'.local/share/coordinator-workspace/STATE.md');
@@ -3627,6 +3666,26 @@ const risk={...found,serious:true};
 const mark=(kind,reason='because',card='')=>({mark:kind,...(kind==='declined'?{proof:'price.py:1'}:{}),reason,at:'2026-12-22T00:00:00Z',card});
 const open=(record,head='a',text='text',seats=[a,b])=>R.openReasons(record,head.repeat(40),text,seats);
 """ + code + "\nconsole.log(JSON.stringify({ok:true}));")["ok"])
+
+    def test_cut_history_grouping_and_possible_waits(self):
+        self.check(r"""
+const first={id:'1',text:'Review cut one'}, second={id:'2',text:'Review cut two\nSame delay as comment: 1'};
+const correction={id:'3',text:'Review cut one\nReplaces comment: 1'};
+same(R.activeComments([first,second]).map(R.delayGroup),['1','1']);
+same(R.activeComments([first,second,correction]).map(R.delayGroup),['1','3']);
+assert(R.checkDelay(false,false,[],[],[]));
+for(const reason of [[true,false,[],[],[]],[false,true,[],[],[]],[false,false,['open'],[],[]],
+                     [false,false,[],['waiting'],[]],[false,false,[],[],['lost']]])
+  assert(!R.checkDelay(...reason));
+const doubt=why=>done(a,{fits:false,fitsReason:why});
+const once=R.addReview(R.newRound(empty,at('a')),1,doubt('Missing detail'),[]);
+const id='1-astra-fits', cut={impact:'proof',loss:'Detail',recommendation:'Wait',list:'TASK-8',comment:'7'};
+const asked=R.addMark(once,id,{...mark('follow-up','why','old'),cut});
+for(const changed of [R.addReview(asked,1,doubt('Another gap'),[]),R.addMark(asked,id,mark('fixed'))]){
+  assert(!changed.marks[id]?.cut);
+  same(changed.lastCuts[id],asked.marks[id]);
+}
+""")
 
     def test_a_record_is_complete_only_when_every_reviewer_finished_and_every_serious_finding_is_marked(self):
         self.check(r"""
