@@ -28,10 +28,7 @@ try:
     import item_context as _ic
 except ImportError:
     _ic = None
-try:
-    import correction_candidates as _cc
-except ImportError:
-    _cc = None
+import correction_candidates as _cc
 
 DEFAULT_DB = Path.home() / ".t3/userdata/statev2.sqlite"
 DEFAULT_SIGN_IN = Path.home() / ".config/agent-harness/owner-sign-in"
@@ -123,7 +120,7 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
       "open_question": false
     }
   ],
-  "corrections": ["optional exact message_id of any OWNER/OWNER_VOICE message correcting, disputing, or challenging a claim, fact, or promise made by MAIN; leave [] if none"]
+  "corrections": ["optional exact message_id of any OWNER/OWNER_VOICE message correcting MAIN (disputing a claim or fact, calling out an empty promise, or correcting how MAIN understood or followed a request/format/instruction); leave [] if none"]
 }
 
 Rules:
@@ -134,7 +131,7 @@ Rules:
 5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs.
 6. Messages labeled COORDINATOR carry results sent to Main by agents. Check every part of each COORDINATOR message independently — even if it ends with "No action needed" and even if MAIN's reply omitted or ignored part of it.
 7. If <board_items> is present, set "board_items" to matching key(s) ONLY when the question, quote, decision number, or result clearly belongs to that item; leave [] when unsure (never guess). Never invent an answer: when an owner question has no answer in <messages>, write "Waiting — no answer yet." and set "open_question": true.
-8. For "corrections", include ONLY exact message_id(s) of OWNER or OWNER_VOICE messages that correct, dispute, or challenge a claim, fact, or promise made by MAIN (yes/no by listing the id; never copy passages and never include MAIN or COORDINATOR messages).
+8. For "corrections", include ONLY exact message_id(s) of OWNER or OWNER_VOICE messages that correct MAIN — whether disputing a claim or fact, calling out an empty promise, or correcting how MAIN understood or followed a request, format, or instruction (yes/no by listing the id; never copy passages, never include ordinary approvals/questions, and never include MAIN or COORDINATOR messages).
 """
 
 
@@ -1435,7 +1432,7 @@ def invoke_model(model: str, effort: str, prompt: str, timeout: float = 90.0) ->
         if effort:
             cmd += ["--effort", effort]
     try:
-        child_env = dict(os.environ, UNREAD_RESULTS_IN_SYNC="1")
+        child_env = dict(os.environ, UNREAD_RESULTS_IN_SYNC="1", UNREAD_RESULTS_SYSTEM_PROMPT=SYNC_SYSTEM_PROMPT)
         with tempfile.TemporaryDirectory(prefix="unread-sync-") as wd:
             proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=wd, env=child_env)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -2226,6 +2223,7 @@ def run_sync(
             "cost_usd": 0.0, "model": model, "chunks": 0, "remaining_chunks": 0,
             "pending_from_utc": None, "pending_to_utc": None,
             "corrections_captured": 0, "corrections_existing": 0, "corrections_rejected": 0,
+            "corrections_rejected_reasons": {},
         }
 
         board_block = load_board_items_for_prompt(state_path, prefix, extra_terms)
@@ -2242,7 +2240,7 @@ def run_sync(
                 "<state>\n" + build_bounded_state(snap_items, ch, prefix, extra_terms) + "\n</state>\n\n"
                 + board_section
                 + "<messages>\n" + formatted + "\n</messages>\n\n"
-                "Return the single JSON object with adds and updates."
+                "Return the single JSON object with adds, updates, and corrections."
             )
             return invoke_model(model, effort, prompt)
 
@@ -2319,17 +2317,23 @@ def run_sync(
                             bl_updates[iid] = rec
                     if bl_updates:
                         merge_board_links(state_path, bl_updates)
-                    if _cc is not None and norm_ops.get("corrections"):
-                        cap_res = _cc.capture_batch(
-                            list(norm_ops["corrections"]),
-                            db_path=db_path,
-                            sign_in_path=sign_in_path,
-                            candidates_path=_cc.resolve_candidates_path(state_path=state_path),
-                            source="auto",
-                        )
+                    if norm_ops.get("corrections"):
+                        try:
+                            cap_res = _cc.capture_batch(
+                                list(norm_ops["corrections"]),
+                                db_path=db_path,
+                                sign_in_path=sign_in_path,
+                                candidates_path=_cc.resolve_candidates_path(state_path=state_path),
+                                source="auto",
+                            )
+                        except _cc.CandidateIOError as exc:
+                            raise Failure(f"correction capture failed: {exc}", 1) from exc
                         totals["corrections_captured"] = int(totals["corrections_captured"]) + int(cap_res["captured"])
                         totals["corrections_existing"] = int(totals["corrections_existing"]) + int(cap_res["existing"])
                         totals["corrections_rejected"] = int(totals["corrections_rejected"]) + int(cap_res["rejected"])
+                        rr = totals["corrections_rejected_reasons"]
+                        for rkey, rcnt in (cap_res.get("rejected_reasons") or {}).items():
+                            rr[rkey] = int(rr.get(rkey, 0)) + int(rcnt)
 
                     cursors_map = store.setdefault("cursors", {})
                     touched_bf_threads: set[str] = set()

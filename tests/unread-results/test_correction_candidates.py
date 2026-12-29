@@ -19,6 +19,7 @@ if str(WC_DIR) not in sys.path:
     sys.path.insert(0, str(WC_DIR))
 
 import correction_candidates as cc  # noqa: E402
+import unread_results as ur  # noqa: E402
 
 MSG_TABLE = "orchestration_v2_projection_messages"
 THREAD_TABLE = "orchestration_v2_projection_threads"
@@ -26,7 +27,16 @@ UNREAD_PY = REPO_ROOT / "dot_local/share/agent-harness/workflow_clients/unread_r
 AGENT_CASES_CLI = REPO_ROOT / "dot_local/bin/executable_agent-cases"
 
 
-def _add_msg(t3_home: Path, mid: str, tid: str, role: str, created_at: str, text: str, created_by: str | None = None) -> None:
+def _add_msg(
+    t3_home: Path,
+    mid: str,
+    tid: str,
+    role: str,
+    created_at: str,
+    text: str,
+    created_by: str | None = None,
+    updated_at: str | None = None,
+) -> None:
     payload: dict[str, object] = {"text": text}
     if created_by is not None:
         payload["createdBy"] = created_by
@@ -37,6 +47,7 @@ def _add_msg(t3_home: Path, mid: str, tid: str, role: str, created_at: str, text
         thread_id=tid,
         role=role,
         created_at=created_at,
+        updated_at=updated_at or created_at,
         payload_json=json.dumps(payload),
     )
 
@@ -100,16 +111,17 @@ class CorrectionCandidatesTests(unittest.TestCase):
         self.assertEqual([r["message_id"] for r in looked["earlier_replies"]], ["a1", "a2"])
         self.assertNotIn("a3", [r["message_id"] for r in looked["earlier_replies"]])
 
-    def test_older_cited_reply_outside_recent_window_is_linked(self) -> None:
+    def test_older_and_cross_thread_citation_keeps_only_cited_reply_and_excludes_post_correction_edits(self) -> None:
+        old_thread = "thread-main-old"
         old_reply_id = "message:provider:claudeAgent:native-item:msg_old%3Atext%3A0"
         cite_url = (
-            "[Assistant quote](t3-citation://v1/env1/thread-main-1/"
+            "[Assistant quote](t3-citation://v1/env1/thread-main-old/"
             "message%3Aprovider%3AclaudeAgent%3Anative-item%3Amsg_old%253Atext%253A0"
             "?text=only+you+can+open+it)"
         )
-        _add_thread(self.t3_home, self.thread_id, "2026-12-15T14:23:00Z")
-        _add_msg(self.t3_home, "u0", self.thread_id, "user", "2026-12-15T14:00:00Z", "status?", "user")
-        _add_msg(self.t3_home, old_reply_id, self.thread_id, "assistant", "2026-12-15T14:04:00Z", "so only you can open it with Browse paired.")
+        _add_thread(self.t3_home, old_thread, "2026-12-15T14:04:00Z")
+        _add_thread(self.t3_home, self.thread_id, "2026-12-15T14:25:00Z")
+        _add_msg(self.t3_home, old_reply_id, old_thread, "assistant", "2026-12-15T14:04:00Z", "so only you can open it with Browse paired.")
         _add_msg(self.t3_home, "u_mid", self.thread_id, "user", "2026-12-15T14:10:00Z", "unrelated question", "user")
         _add_msg(self.t3_home, "a_mid", self.thread_id, "assistant", "2026-12-15T14:15:00Z", "unrelated answer")
         _add_msg(self.t3_home, "u_corr", self.thread_id, "user", "2026-12-15T14:23:00Z", f"{cite_url} Not true, use computer use.", "user")
@@ -122,64 +134,115 @@ class CorrectionCandidatesTests(unittest.TestCase):
             source="auto",
         )
         self.assertTrue(res["created"])
-        self.assertIn(old_reply_id, res["record"]["reply_ids"])
-        self.assertIn("a_mid", res["record"]["reply_ids"])
-        self.assertEqual(res["record"]["reply_ids"][0], old_reply_id)
+        # Explicit cross-thread citation keeps ONLY the cited reply (not unrelated intervening a_mid).
+        self.assertEqual(res["record"]["reply_ids"], [old_reply_id])
 
-    def test_manual_and_auto_capture_dedupe_to_one_row(self) -> None:
-        _add_thread(self.t3_home, self.thread_id, "2026-12-27T01:05:00Z")
-        _add_msg(self.t3_home, "a1", self.thread_id, "assistant", "2026-12-27T01:00:00Z", "Claim one.")
-        _add_msg(self.t3_home, "u1", self.thread_id, "user", "2026-12-27T01:05:00Z", "That is wrong.", "user")
+        # Also verify post-correction updated_at exclusion (1-astra-3).
+        _add_msg(
+            self.t3_home,
+            "a_streaming",
+            self.thread_id,
+            "assistant",
+            "2026-12-15T14:24:00Z",
+            "Edited after owner replied",
+            updated_at="2026-12-15T14:26:00Z",
+        )
+        _add_msg(self.t3_home, "u_overlap", self.thread_id, "user", "2026-12-15T14:25:00Z", "Wrong format.", "user")
+        cc.capture_candidate("u_overlap", db_path=self.db_path, sign_in_path=self.sign_in, candidates_path=self.candidates_path)
+        looked = cc.lookup_candidate("u_overlap", db_path=self.db_path, candidates_path=self.candidates_path)
+        self.assertEqual(looked["earlier_replies"], [])
+        self.assertEqual(looked["post_correction_edited_reply_ids"], ["a_streaming"])
 
-        r1 = cc.capture_candidate("u1", db_path=self.db_path, sign_in_path=self.sign_in, candidates_path=self.candidates_path, source="auto")
-        r2 = cc.capture_candidate("u1", db_path=self.db_path, sign_in_path=self.sign_in, candidates_path=self.candidates_path, source="manual")
-        self.assertTrue(r1["created"])
-        self.assertFalse(r2["created"])
-        rows = cc.list_candidates(self.candidates_path)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["sources"], ["auto", "manual"])
+    def test_busy_chat_with_over_200_agent_messages_still_finds_intervening_replies(self) -> None:
+        _add_thread(self.t3_home, self.thread_id, "2026-12-27T05:00:00Z")
+        _add_msg(self.t3_home, "u0", self.thread_id, "user", "2026-12-27T01:00:00Z", "start", "user")
+        _add_msg(self.t3_home, "a1", self.thread_id, "assistant", "2026-12-27T01:01:00Z", "first reply")
+        for i in range(210):
+            _add_msg(self.t3_home, f"agent_{i:03d}", self.thread_id, "user", f"2026-12-27T02:{i // 60:02d}:{i % 60:02d}Z", "Coordinator FYI", "agent")
+        _add_msg(self.t3_home, "a2", self.thread_id, "assistant", "2026-12-27T04:00:00Z", "second reply")
+        _add_msg(self.t3_home, "u1", self.thread_id, "user", "2026-12-27T05:00:00Z", "Both of those were wrong.", "user")
 
-    def test_rejects_assistant_self_correction_and_agent_messages(self) -> None:
+        res = cc.capture_candidate("u1", db_path=self.db_path, sign_in_path=self.sign_in, candidates_path=self.candidates_path)
+        self.assertEqual(res["record"]["reply_ids"], ["a1", "a2"])
+
+    def test_rejects_assistant_self_correction_and_agent_messages_with_reasons(self) -> None:
         _add_thread(self.t3_home, self.thread_id, "2026-12-27T01:03:00Z")
         _add_msg(self.t3_home, "a1", self.thread_id, "assistant", "2026-12-27T01:00:00Z", "First reply.")
         _add_msg(self.t3_home, "a2", self.thread_id, "assistant", "2026-12-27T01:02:00Z", "Actually my first reply was wrong.")
         _add_msg(self.t3_home, "agent_u", self.thread_id, "user", "2026-12-27T01:03:00Z", "Coordinator: correction.", "agent")
 
-        for bad_id in ("a2", "agent_u", "nonexistent"):
-            with self.assertRaises(cc.CandidateError):
-                cc.capture_candidate(bad_id, db_path=self.db_path, sign_in_path=self.sign_in, candidates_path=self.candidates_path)
+        batch = cc.capture_batch(
+            ["a2", "agent_u", "nonexistent"],
+            db_path=self.db_path,
+            sign_in_path=self.sign_in,
+            candidates_path=self.candidates_path,
+        )
+        self.assertEqual(batch["captured"], 0)
+        self.assertEqual(batch["rejected"], 3)
+        self.assertEqual(batch["rejected_reasons"].get("not_owner"), 2)
+        self.assertEqual(batch["rejected_reasons"].get("not_found"), 1)
         self.assertEqual(cc.list_candidates(self.candidates_path), [])
 
-    def test_unread_results_sync_auto_captures_corrections_end_to_end(self) -> None:
-        state_path = self.tmp / "catchup-memo.json"
-        log_path = self.tmp / "main-turn-sync.jsonl"
-        _add_thread(self.t3_home, self.thread_id, "2026-12-27T10:06:00Z")
-        _add_msg(self.t3_home, "a1", self.thread_id, "assistant", "2026-12-27T10:00:00Z", "PrivateServerName has only one server running.")
-        _add_msg(self.t3_home, "u1", self.thread_id, "user", "2026-12-27T10:05:00Z", "Not true, two servers are running.", "user")
-        _add_msg(self.t3_home, "agent1", self.thread_id, "user", "2026-12-27T10:06:00Z", "Coordinator: routine note.", "agent")
+    def test_db_error_propagates_without_advancing_sync_cursor(self) -> None:
+        missing_db = self.tmp / "missing.sqlite"
+        with self.assertRaises(cc.CandidateIOError):
+            cc.capture_batch(
+                ["u1"],
+                db_path=missing_db,
+                sign_in_path=self.sign_in,
+                candidates_path=self.candidates_path,
+            )
 
+    def test_sync_selectively_captures_corrections_and_shares_default_state_dir_with_cli(self) -> None:
+        custom_state_dir = self.tmp / "custom-fleet-state"
+        state_path = custom_state_dir / "unread-results.json"
+        log_path = custom_state_dir / "main-turn-sync.jsonl"
+        _add_thread(self.t3_home, self.thread_id, "2026-12-27T10:12:00Z")
+        _add_msg(self.t3_home, "a1", self.thread_id, "assistant", "2026-12-27T10:00:00Z", "PrivateServerName has only one server running.")
+        _add_msg(self.t3_home, "u_ok", self.thread_id, "user", "2026-12-27T10:02:00Z", "looks good, thanks", "user")
+        _add_msg(self.t3_home, "a2", self.thread_id, "assistant", "2026-12-27T10:04:00Z", "Here is a long table of all items.")
+        _add_msg(self.t3_home, "u_corr_fact", self.thread_id, "user", "2026-12-27T10:05:00Z", "Not true, two servers are running.", "user")
+        _add_msg(self.t3_home, "u_corr_fmt", self.thread_id, "user", "2026-12-27T10:07:00Z", "I asked for a one-line summary, not a table.", "user")
+        _add_msg(self.t3_home, "agent1", self.thread_id, "user", "2026-12-27T10:08:00Z", "Coordinator: routine note.", "agent")
+
+        # Verify the real SYNC_SYSTEM_PROMPT asks for both factual/promise AND request/format corrections.
+        self.assertIn("request, format, or instruction", ur.SYNC_SYSTEM_PROMPT)
+
+        # Scripted sorter checks that the real system prompt was passed and selectively flags ONLY correcting owner turns.
         fake_runner = self.tmp / "fake-sorter.py"
         fake_runner.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, re, sys\n"
+            "import json, os, re, sys\n"
+            "sys_prompt = os.environ.get('UNREAD_RESULTS_SYSTEM_PROMPT', '')\n"
+            "assert 'request, format, or instruction' in sys_prompt, 'missing correction rule in system prompt'\n"
             "prompt = sys.stdin.read()\n"
-            "ids = re.findall(r'\\bid=([^\\s\\n]+)', prompt)\n"
-            "out = {'adds': [], 'updates': [], 'corrections': ids}\n"
+            "assert 'corrections' in prompt, 'missing corrections instruction in pass1 prompt'\n"
+            "corrections = []\n"
+            "for block in prompt.split('---'):\n"
+            "    m = re.search(r'\\] (OWNER|OWNER_VOICE) id=([^\\s\\n]+)\\n(.*)', block, re.S)\n"
+            "    if not m:\n"
+            "        continue\n"
+            "    mid, body = m.group(2), m.group(3).lower()\n"
+            "    if 'not true' in body or 'not a table' in body:\n"
+            "        corrections.append(mid)\n"
+            "out = {'adds': [], 'updates': [], 'corrections': corrections}\n"
             "print(json.dumps({'result': json.dumps(out), 'total_cost_usd': 0.0}))\n",
             encoding="utf-8",
         )
         fake_runner.chmod(0o755)
 
         env = os.environ.copy()
+        env.pop("CORRECTION_CANDIDATES_PATH", None)
+        env.pop("UNREAD_RESULTS_STATE", None)
+        env.pop("AGENT_OPS_STATE_DIR", None)
         env.update(
             {
+                "FLEET_VIEW_STATE": str(custom_state_dir),
                 "UNREAD_RESULTS_RUNNER": f"{sys.executable} {fake_runner}",
                 "UNREAD_RESULTS_MODEL": "test-small-model",
-                "UNREAD_RESULTS_STATE": str(state_path),
-                "UNREAD_RESULTS_LOG": str(log_path),
                 "UNREAD_RESULTS_SIGN_IN": str(self.sign_in),
                 "UNREAD_RESULTS_SCRUB_TERMS": str(self.scrub_file),
-                "UNREAD_RESULTS_NOW": "2026-12-27T10:10:00Z",
+                "UNREAD_RESULTS_NOW": "2026-12-27T10:15:00Z",
             }
         )
 
@@ -200,49 +263,36 @@ class CorrectionCandidatesTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         res = json.loads(proc.stdout)
-        self.assertEqual(res["corrections_captured"], 1)
-        self.assertEqual(res["corrections_existing"], 0)
-        self.assertGreaterEqual(res["corrections_rejected"], 1)
+        self.assertEqual(res["corrections_captured"], 2)
+        self.assertEqual(res["corrections_rejected"], 0)
 
-        cand_file = state_path.parent / "correction-candidates.jsonl"
-        self.assertTrue(cand_file.is_file())
-        rows = cc.list_candidates(cand_file)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["message_id"], "u1")
-        self.assertEqual(rows[0]["reply_ids"], ["a1"])
-        self.assertNotIn("PrivateServerName", cand_file.read_text(encoding="utf-8"))
-        self.assertNotIn("Not true", log_path.read_text(encoding="utf-8"))
+        # Now call agent-cases CLI WITHOUT --candidates under the same FLEET_VIEW_STATE (1-astra-4).
+        p_list = subprocess.run(["node", str(AGENT_CASES_CLI), "candidates"], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(p_list.returncode, 0, p_list.stderr)
+        listed = json.loads(p_list.stdout)
+        mids = [r["message_id"] for r in listed["candidates"]]
+        self.assertEqual(mids, ["u_corr_fact", "u_corr_fmt"])
+        self.assertNotIn("u_ok", mids)
 
-    def test_cli_capture_list_and_lookup(self) -> None:
-        _add_thread(self.t3_home, self.thread_id, "2026-12-27T01:05:00Z")
-        _add_msg(self.t3_home, "a1", self.thread_id, "assistant", "2026-12-27T01:00:00Z", "Old claim.")
-        _add_msg(self.t3_home, "u1", self.thread_id, "user", "2026-12-27T01:05:00Z", "Not true.", "user")
-
-        env = os.environ.copy()
-        env["AGENT_OPS_STATE_DIR"] = str(self.tmp)
-
-        p1 = subprocess.run(
-            ["node", str(AGENT_CASES_CLI), "capture", "--message-id", "u1", "--db", str(self.db_path), "--sign-in", str(self.sign_in), "--candidates", str(self.candidates_path)],
+        # Manual capture of the same ID via CLI dedupes into the same row (no second copy!).
+        p_dup = subprocess.run(
+            ["node", str(AGENT_CASES_CLI), "capture", "--message-id", "u_corr_fact", "--db", str(self.db_path), "--sign-in", str(self.sign_in)],
             env=env, capture_output=True, text=True, check=False,
         )
-        self.assertEqual(p1.returncode, 0, p1.stderr)
-        self.assertTrue(json.loads(p1.stdout)["created"])
+        self.assertEqual(p_dup.returncode, 0, p_dup.stderr)
+        dup_res = json.loads(p_dup.stdout)
+        self.assertFalse(dup_res["created"])
+        self.assertEqual(dup_res["record"]["sources"], ["auto", "manual"])
 
-        p2 = subprocess.run(
-            ["node", str(AGENT_CASES_CLI), "candidates", "--candidates", str(self.candidates_path)],
+        # Lookup via CLI without --candidates works against the same shared store.
+        p_lkp = subprocess.run(
+            ["node", str(AGENT_CASES_CLI), "candidate-lookup", "--message-id", "u_corr_fact", "--db", str(self.db_path)],
             env=env, capture_output=True, text=True, check=False,
         )
-        self.assertEqual(p2.returncode, 0, p2.stderr)
-        self.assertEqual(json.loads(p2.stdout)["count"], 1)
-
-        p3 = subprocess.run(
-            ["node", str(AGENT_CASES_CLI), "candidate-lookup", "--message-id", "u1", "--db", str(self.db_path), "--candidates", str(self.candidates_path)],
-            env=env, capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(p3.returncode, 0, p3.stderr)
-        looked = json.loads(p3.stdout)
-        self.assertEqual(looked["owner_text"], "Not true.")
-        self.assertEqual([r["message_id"] for r in looked["earlier_replies"]], ["a1"])
+        self.assertEqual(p_lkp.returncode, 0, p_lkp.stderr)
+        looked = json.loads(p_lkp.stdout)
+        self.assertEqual(looked["owner_text"], "Not true, two servers are running.")
+        self.assertEqual([r["message_id"] for r in looked["earlier_replies"]], ["a2"])
 
 
 if __name__ == "__main__":

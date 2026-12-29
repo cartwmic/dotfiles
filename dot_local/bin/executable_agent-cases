@@ -50,9 +50,20 @@ async function main() {
   }
   if (["capture", "candidates", "candidate-lookup"].includes(process.argv[2])) {
     const py = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
-    const res = spawnSync(py, ["-I", path.join(root, "workflow_clients/correction_candidates.py"), ...process.argv.slice(2)], { stdio: "inherit" });
+    const sub = process.argv[2];
+    const action_id = randomUUID();
+    const res = spawnSync(py, ["-I", path.join(root, "workflow_clients/correction_candidates.py"), ...process.argv.slice(2)], { encoding: "utf8" });
+    if (res.stdout) process.stdout.write(res.stdout);
+    if (res.stderr) process.stderr.write(res.stderr);
     process.exitCode = res.status ?? 2;
-    return { outcome: res.status === 0 ? process.argv[2] : process.argv[2] + "-failed" };
+    if (res.status === 0 && sub === "capture") {
+      try {
+        const parsed = JSON.parse(res.stdout || "{}");
+        return { outcome: parsed.created ? "captured" : "existing", action_id };
+      } catch {}
+    }
+    const reason = (res.stderr || "").split("\n")[0].slice(0, 120);
+    return { outcome: res.status === 0 ? sub : sub + "-failed", action_id, ...(res.status !== 0 && reason ? { reason } : {}) };
   }
   const text = { type: "string" }, flag = { type: "boolean" };
   const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, daily: flag, faults: text, version: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
