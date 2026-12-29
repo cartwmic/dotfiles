@@ -4,7 +4,9 @@
 
 The watchdog on omarchy reads weekly and monthly allowances from T3 (with account-hub refresh for Claude and Codex copies older than 10 minutes) every ten minutes and records readings in `~/.local/state/steward-checks/allowances/history.jsonl` (14 days, hashed account keys only).
 
-Main and the Coordinator both get one message per reset period when an allowance drops below 10% with more than a day to go, and one when it is used up. Five-hour allowances give none. Existing Coordinator pace-range warnings and ready-board slot-open wakes stay active alongside turn-start pacing.
+Main and the Coordinator both get one message per reset period when an allowance drops below 10% with more than a day to go, and one when it is used up. Five-hour allowances give none. Pace warnings remain active. The scan uses available room to start one prepared job in board order or to wake its resting lead once per handoff. It sends no spare-room reminder. A held chat, an open decision, an alarm, a dependency or a later date keeps that job waiting. The Coordinator alone decides when to stop work.
+
+The workflow log records the selection and outcome under `job-pace`. To disable these automatic starts and wakes, run `echo STEWARD_WATCHDOG_SLOT_WAKE=0 >> ~/.config/agent-harness/watchdog.env`. Remove that line to turn them back on.
 
 ### Announced earlier resets
 
