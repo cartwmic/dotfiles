@@ -1057,6 +1057,11 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             finally:
                 fake_plane.close()
 
+    def test_notice_title_cut_through_change_number(self):
+        body = "Review is ready for the next step at https://github.com/cartwmic/dotfiles/pull/3203"
+        item = dict(kind="news", title=body[:80], result=body, links=[body.split()[-1]])
+        self.assertEqual(ic._item_pr_refs(item), [("github.com", "cartwmic/dotfiles", 3203)])
+
     def test_consolidation_merged_suppression_preamble_and_chat_for(self):
         """One entry per subject, duplicate Merged notice suppression + clear-hint inclusion,
         unlinked news grouping, Note: preamble preservation, concise default footer,
@@ -1115,6 +1120,11 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                                       memo_entries={k: {"hash": h, "text": "Saved."} for k, h in tags})
         self.assertEqual(stats["hits"], 1)
         self.assertNotIn("# Widget audit", joined)
+        for uid in ("m-0012", "m-0013"):
+            ctx_bundle["unread_by_id"][uid].update(kind="news", subject="Widget audit")
+        named = grouped(raw_lines, ctx_bundle)
+        self.assertEqual(named.count("## Widget audit"), 1)
+        self.assertIn("unread-results seen 4 3)", named)
         self.assertIn("pass 2 fixed both leaks", joined)
 
         # --chat-for <ITEM> returns matching messages from T3 SQLite

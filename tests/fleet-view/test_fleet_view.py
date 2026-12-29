@@ -1595,6 +1595,22 @@ class InFlightCLI(FleetCase):
         self.assertNotIn("Pump review pending.", changed)
         self.assertEqual(changed.count("Drains on hold."), 1)
 
+    def test_open_change_keeps_brief_and_standalone_hold(self):
+        self.gh["opened"]["stdout"] = json.dumps([open_pr(42, "Replace pump"), open_pr(43, "Replace hose")])
+        self.add_thread("mcp:pump-inspection", "Pump", "Fitting pump.", prs=[pr_obj("someone/garden", 42)])
+        add_message(self.con, "mcp:pump-inspection", "brief", "user", hours_ago(4), "Board item: AGENT-736")
+        self.add_thread("mcp:hose-inspection", "Hose", "Fitting hose.", prs=[pr_obj("someone/garden", 43)])
+        self.state_md.write_text("## Held threads (today)\n- `mcp:hose-inspection` awaiting inspection\n")
+        (self.state / "waiting-main.json").write_text(json.dumps([
+            dict(id="n-hose", at=1796760000, sender="lead", text="Ready https://github.com/someone/garden/pull/43", routine=True)]))
+        home = self.dir / "home"
+        (home / ".t3/workflows").mkdir(parents=True)
+        (home / ".t3/workflows/decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
+        out = self.view("--all-sections", HOME=str(home))
+        with self.subTest(brief=True):
+            self.assertIn("AGENT-736", next(b for b in out.split("\n# ") if "Draft change: Replace pump" in b))
+        self.assertRegex(out, r"Ending: next step.*awaiting inspection")
+
     def test_current_assignment_supersedes_previous_task_in_lead_title(self):
         self.add_thread("mcp:assigned-lead", "Old task (AGENT-717)", "New task in progress.", run_status="running")
         self.state_md.write_text("## Held threads (today)\n- `mcp:assigned-lead` until Friday\n")

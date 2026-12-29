@@ -929,14 +929,7 @@ def build_board_context(
     plane_answered = parsed["answered"]
 
     # Collect ONLY explicitly linked unread-results items (tagged in links_map or carrying literal `key`)
-    linked_ur: list[dict] = []
-    for it in unread_items:
-        link_rec = links_map.get(str(it.get("id") or "")) or {}
-        b_items = link_rec.get("board_items") or []
-        if key in b_items or key in extract_plane_keys(
-            f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}"
-        ):
-            linked_ur.append(it)
+    linked_ur = [it for it in unread_items if key in unread_keys(it, links_map, None, {})]
 
     linked_ur_by_mid: dict[str, list[dict]] = {}
     for it in linked_ur:
@@ -2057,17 +2050,19 @@ def _pr_host_of(pr: dict) -> str:
     return m.group(1).lower() if m else "github.com"
 
 
-def _item_pr_refs(it: dict) -> list[tuple[str, str, int]]:
-    return extract_pr_refs(
-        f"{it.get('title') or ''} {it.get('result') or ''} {' '.join(it.get('links') or [])}"
-    )
+def _item_pr_refs(it):
+    return extract_pr_refs(" ".join([it.get("result") or "", *(it.get("links") or [])]))
 
 
 def unread_keys(it, links_map, allowed_projects, pr_keys):
-    keys = strip_note_tags(it.get("result") or "", allowed_projects)[1] if _is_verbatim_news(it) else []
+    text = it.get("result") or ""
+    news = _is_verbatim_news(it)
+    keys = strip_note_tags(text, allowed_projects)[1] if news else []
     keys.extend((links_map.get(it.get("id")) or {}).get("board_items") or [])
-    keys += extract_plane_keys(" ".join(str(it.get(k) or "") for k in ("title", "request", "result")), allowed_projects=allowed_projects)
-    keys.extend(k for ref in _item_pr_refs(it) for k in pr_keys.get(ref, []))
+    if not news:
+        keys += extract_plane_keys(f"{it.get('title') or ''} {it.get('request') or ''} {text}", allowed_projects)
+    if pr_keys:
+        keys.extend(k for ref in _item_pr_refs(it) for k in pr_keys.get(ref, []))
     return list(dict.fromkeys(keys))
 
 
@@ -2149,17 +2144,11 @@ def resolve_all_context(
         seen_missing_prs.add(triple)
         missing_pr_refs.append(triple)
 
-    for it in unread_items:
-        if it.get("status") != "unread" or it.get("in_backlog"):
-            continue
-        txt_u = f"{it.get('title') or ''} {it.get('result') or ''} {' '.join(it.get('links') or [])}"
-        if extract_plane_keys(txt_u, allowed_projects=allowed_projects):
-            continue
-        for host, repo, pnum in extract_pr_refs(txt_u):
-            _note_pr_ref(host, repo, pnum)
-    for entry in data.get("pending_news", ()):
-        for ref in extract_pr_refs(entry["text"]):
-            _note_pr_ref(*ref)
+    queued = [{"kind": "news", "result": e["text"]} for e in data.get("pending_news", ())]
+    for it in [*unread_items, *queued]:
+        if it.get("status", "unread") == "unread" and not it.get("in_backlog") and not unread_keys(it, {}, allowed_projects, {}):
+            for ref in _item_pr_refs(it):
+                _note_pr_ref(*ref)
     for rec in data.get("refused") or []:
         if isinstance(rec, dict) and isinstance(rec.get("repo"), str):
             for pnum in rec.get("prs") or []:
@@ -2223,27 +2212,6 @@ def resolve_all_context(
             if save_err:
                 context_errors.append(save_err)
 
-    # Map structured active/failed workflow runId -> Plane keys via run["repo"] + run["prs"]
-    run_keys: dict[str, list[str]] = {}
-    for run in list(db.get("active_runs") or []) + list(db.get("failed_runs") or []):
-        if not isinstance(run, dict):
-            continue
-        rid = str(run.get("runId") or "")
-        repo = run.get("repo")
-        prs = run.get("prs")
-        ks: list[str] = []
-        if isinstance(repo, str) and isinstance(prs, list):
-            for pnum in prs:
-                if isinstance(pnum, int):
-                    for k in pr_keys.get(("github.com", repo, pnum), []):
-                        if k not in ks:
-                            ks.append(k)
-        for k in extract_plane_keys(run.get("title") or "", allowed_projects=allowed_projects):
-            if k not in ks:
-                ks.append(k)
-        if rid and ks:
-            run_keys[rid] = ks
-
     card_run_to_keys, url_to_keys = _index_cached_plane_refs(cached_plane.get("items") or {})
     unread_by_id: dict[str, dict] = {}
     for it in unread_items:
@@ -2266,12 +2234,7 @@ def resolve_all_context(
 
     thread_keys: dict[str, list[str]] = {}
     subjects = fs.subject_index(db, data.get("opened") or [], data.get("handoffs") or {}, pr_keys, data.get("coordinator_id"), thread_keys=thread_keys)
-    _, linked_changes, keys_for_thread, keys_for_pr = subjects
-    for pr in data.get("opened") or ():
-        repo, num = pr["repository"]["nameWithOwner"], pr["number"]
-        if ks := keys_for_pr(repo, num):
-            pr_keys[(_pr_host_of(pr), repo, num)] = ks
-
+    _, _, keys_for_thread, keys_for_pr = subjects
     all_threads = list(db.get("threads") or []) + list(db.get("closed_leads") or [])
     held_text = str(data.get("held") or "")
     held_thread_ids = set(THREAD_ID_BACKTICK_RE.findall(held_text))
@@ -2288,11 +2251,28 @@ def resolve_all_context(
                 for k in ks:
                     if k not in thread_title_keys[tt]:
                         thread_title_keys[tt].append(k)
-        elif tid and "thread:" + tid not in linked_changes:
+        elif tid:
             threads_needing_first_msg.add(tid)
-    for htid in held_thread_ids:
-        if htid not in thread_keys and "thread:" + htid not in linked_changes:
-            threads_needing_first_msg.add(htid)
+
+    mids = {it["asked_message_id"] for it in unread_items if it.get("asked_message_id") and not it["asked_message_id"].startswith("notice:")}
+    pre_t3_msgs, briefs, pre_db_err = _batch_read_t3(db_path, mids, (threads_needing_first_msg | held_thread_ids) - thread_keys.keys())
+    if pre_db_err:
+        context_errors.append(pre_db_err)
+    for tid, txt in briefs.items():
+        if ks := extract_plane_keys(txt, allowed_projects)[:2]:
+            thread_keys[tid] = ks
+    for pr in data.get("opened") or ():
+        repo, num = pr["repository"]["nameWithOwner"], pr["number"]
+        if ks := keys_for_pr(repo, num):
+            pr_keys[(_pr_host_of(pr), repo, num)] = ks
+
+    run_keys = {}
+    for run in [*db.get("active_runs", []), *db.get("failed_runs", [])]:
+        rid, repo = run.get("runId"), run.get("repo")
+        ks = [k for n in run.get("prs") or () for k in pr_keys.get(("github.com", repo, n), [])]
+        ks.extend(extract_plane_keys(run.get("title"), allowed_projects))
+        if rid and ks:
+            run_keys[str(rid)] = list(dict.fromkeys(ks))
 
     need_keys: dict[int, list[str]] = {}
     need_ptrs: dict[int, list[tuple[str, str]]] = {}
@@ -2359,38 +2339,20 @@ def resolve_all_context(
     for place, note in enumerate([*notes, *(entry["text"] for entry in data.get("pending_news", ()))]):
         clean_n, ks, ps = strip_note_tags(note, allowed_projects=allowed_projects)
         if place >= len(notes):
-            ks = unread_keys({"kind": "news", "result": note}, {}, allowed_projects, pr_keys)
+            ks = unread_keys(queued[place - len(notes)], {}, allowed_projects, pr_keys)
         note_cleaned.append(clean_n)
         note_keys.append(ks)
         note_ptrs.append(ps)
         priority_keys.update(ks)
 
-    all_needed_keys: set[str] = set()
-    all_direct_ptrs: set[str] = set()
-    for ks in need_keys.values():
-        all_needed_keys.update(ks)
-    for ps in need_ptrs.values():
-        all_direct_ptrs.update(mid for _, mid in ps)
-    for ks in pr_keys.values():
-        all_needed_keys.update(ks)
-    for ks in run_keys.values():
-        all_needed_keys.update(ks)
+    for ks in [*run_keys.values(), *thread_keys.values()]:
         priority_keys.update(ks)
-    for ks in thread_keys.values():
-        all_needed_keys.update(ks)
-        priority_keys.update(ks)
-    for ks in note_keys:
-        all_needed_keys.update(ks)
-    for ps in note_ptrs:
-        all_direct_ptrs.update(mid for _, mid in ps)
+    all_needed_keys = priority_keys.union(*pr_keys.values())
+    all_direct_ptrs = {mid for ps in [*need_ptrs.values(), *note_ptrs] for _, mid in ps}
 
-    # Pre-resolve unread items' board keys (explicit tags, literal keys, PR refs in title/result/links, URLs)
+    # Pre-resolve unread items' board keys (explicit tags, literal keys, PR refs in full results and links, URLs)
     unread_resolved_keys: dict[str, list[str]] = {}
-    unread_asked_mids: set[str] = set()
     for it in unread_items:
-        am = str(it.get("asked_message_id") or "")
-        if am and not am.startswith("notice:"):
-            unread_asked_mids.add(am)
         if it.get("status") != "unread" or it.get("in_backlog"):
             continue
         uid = str(it.get("id") or "")
@@ -2413,16 +2375,6 @@ def resolve_all_context(
             for host, repo, pnum in extract_pr_refs(val):
                 all_needed_keys.update(pr_keys.get((host, repo, pnum), []))
 
-    # Pre-read first messages of threads lacking title keys + unread asked_message_ids (to follow explicit board keys in deliveries like m-0307 -> AGENT-717)
-    pre_t3_msgs, t3_first_only, pre_db_err = _batch_read_t3(db_path, unread_asked_mids, threads_needing_first_msg)
-    if pre_db_err:
-        context_errors.append(pre_db_err)
-    for tid, txt in t3_first_only.items():
-        ks = extract_plane_keys(txt, allowed_projects=allowed_projects)[:2]
-        if ks:
-            thread_keys[tid] = ks
-            all_needed_keys.update(ks)
-            priority_keys.update(ks)
     # Follow explicit board keys inside delivery/source messages for unlinked unread items (3-astra-3)
     for it in unread_items:
         if it.get("status") != "unread" or it.get("in_backlog"):
@@ -3190,7 +3142,8 @@ def unboarded_subject(it):
     if len(refs) == 1 and refs[0][0] == "github.com":
         return fs.pr_group(*refs[0][1:])
     if _is_verbatim_news(it):
-        return "news:" + compute_subject_fingerprint(it.get("source_message_id") or it["id"])
+        topic = flat(it.get("subject"))
+        return "news:" + compute_subject_fingerprint(topic if topic and topic != "Saved news" else it.get("source_message_id") or it["id"])
     return "subject:" + _slugify_subject(flat(it.get("subject") or "General"))
 
 
@@ -3335,7 +3288,7 @@ def group_unread(unread_lines: list[str], ctx_bundle: dict, *, ending_for=None) 
             title, request, result = flat(it.get("title")), flat(it.get("request")), flat(it.get("result"))
             if _is_verbatim_news(it):
                 title, result = strip_note_tags(title)[0], strip_note_tags(result)[0]
-            ending, ending_fact = ending_for(_keys_for_unread(it), f"{title} {request} {result}", gk) if callable(ending_for) else ("", "")
+            ending, ending_fact = ending_for(_keys_for_unread(it), result if _is_verbatim_news(it) else f"{title} {request} {result}", gk) if callable(ending_for) else ("", "")
             replies: list[dict] = []
             if is_open:
                 still_open, _u, next_replies = _classify_unanswered(
@@ -3458,7 +3411,7 @@ def render_subjects(pieces: list[dict], ctx_bundle: dict | None, *, memo_entries
             if not news_started:
                 out += ["", "# Other news"]
                 news_started = True
-            head = "-"
+            head = "-" if title_of(subject) in ("Saved news", "General", "Update") else "## " + title_of(subject)
         saved = (memo_entries or {}).get(subject["id"])
         out.append("")
         if isinstance(saved, dict) and str(saved.get("hash") or "") == fingerprint and str(saved.get("text") or "").strip():

@@ -1498,20 +1498,11 @@ def build_ending_resolver(*, jobs=(), needs=(), in_flight=None, handoffs=None, p
         for bk in nd.get("board_keys") or ():
             need_by_bk.setdefault(str(bk), nd)
 
-    running_by_bk = {}
-    for r in in_flight.get("running") or ():
-        for bk in r.get("boardKeys") or ():
-            running_by_bk.setdefault(bk, r)
-
-    waiting_by_bk = {}
-    for w in in_flight.get("waiting") or ():
-        for bk in w.get("boardKeys") or ():
-            waiting_by_bk.setdefault(bk, w)
-
-    held_by_bk = {}
-    for h in in_flight.get("held") or ():
-        for bk in h.get("boardKeys") or ():
-            held_by_bk.setdefault(bk, h)
+    status = {}
+    for bucket in ("running", "waiting", "held"):
+        for row in in_flight.get(bucket) or ():
+            for key in row.get("boardKeys") or ():
+                status.setdefault(key, (bucket, row))
 
     thread_titles = {}
     for t in list(db.get("threads") or []) + list(db.get("running_threads") or []) + list((db.get("unsettled_thread_meta") or {}).values()):
@@ -1552,8 +1543,13 @@ def build_ending_resolver(*, jobs=(), needs=(), in_flight=None, handoffs=None, p
     work = {}
     aliases = in_flight.get("linked_changes") or {}
     for job in jobs:
+        if job["bucket"] == "inspection":
+            for key in job["keys"]:
+                status.setdefault(key, ("inspection", job))
         if job["id"] and not job["keys"]:
-            work.setdefault(aliases.get(job["id"], job["id"]), []).append(job["fact"].removeprefix("Next step: "))
+            key = aliases.get(job["id"], job["id"])
+            if job["bucket"] != "inspection" or key not in work:
+                work.setdefault(key, []).append(job["fact"].removeprefix("Next step: ").removeprefix("- "))
 
     def resolve(board_keys, text="", subject=""):
         bks = [str(k).upper() for k in (board_keys or ()) if str(k).strip()]
@@ -1589,42 +1585,27 @@ def build_ending_resolver(*, jobs=(), needs=(), in_flight=None, handoffs=None, p
         if not bks:
             return "no board item", "no-board-item"
 
-        # 2. Next step (running -> waiting -> held -> board Waits for -> assigned lead)
         for bk in bks:
-            r = running_by_bk.get(bk)
-            if r is not None:
-                actors = ", ".join(r.get("actors") or ["agent"])
-                ago_s = _fmt_ago_short(now, r.get("lastActivityAt")) if now is not None else ""
-                act_s = (", last activity %s" % ago_s) if ago_s else ""
-                return "next step (%s): %s running%s" % (bk, actors, act_s), "running:%s:%s" % (bk, actors)
-
-        for bk in bks:
-            w = waiting_by_bk.get(bk)
-            if w is not None:
-                reasons = "; ".join(w.get("reasons") or ["waiting"])
-                owner = _lead_label(bk)
-                who = ("%s, " % owner) if owner else ""
-                return "next step (%s): %s%s" % (bk, who, reasons), "waiting:%s:%s:%s" % (bk, owner, reasons)
-
-        for bk in bks:
-            pe = plane_items.get(bk) if isinstance(plane_items.get(bk), dict) else {}
-            if str(pe.get("state_name") or "").strip().lower() in ("done", "cancelled", "canceled"):
-                continue
-            h = held_by_bk.get(bk)
-            if h is not None:
-                frees = str(h.get("frees") or "held by allowance check")
-                owner = _lead_label(bk)
-                who = ("%s, " % owner) if owner else ""
-                return "next step (%s): %sheld by allowance check (%s)" % (bk, who, frees), "held:%s:%s:%s" % (bk, owner, frees)
-
-        for bk in bks:
-            pe = plane_items.get(bk) if isinstance(plane_items.get(bk), dict) else {}
+            bucket, row = status.get(bk, ("", {}))
+            owner = _lead_label(bk)
+            who = (owner + ", ") if owner else ""
+            prefix = f"next step ({bk}): "
+            if bucket == "running":
+                actors = ", ".join(row.get("actors") or ["agent"])
+                ago = _fmt_ago_short(now, row.get("lastActivityAt")) if now else ""
+                return prefix + actors + " running" + (", last activity " + ago if ago else ""), f"running:{bk}:{actors}"
+            if bucket == "waiting":
+                step = prefix + who + "; ".join(row.get("reasons") or ["waiting"])
+                return step, step
+            pe = plane_items.get(bk) or {}
             st = str(pe.get("state_name") or "").strip().lower()
             if st in ("done", "cancelled", "canceled"):
                 continue
             h = handoffs.get(bk) if isinstance(handoffs.get(bk), dict) else {}
             ho = str(h.get("handoff") or "").strip()
-            owner = _lead_label(bk)
+            if bucket in ("inspection", "held"):
+                detail = row["fact"].removeprefix("- ") if bucket == "inspection" else "held by allowance check (%s)" % row.get("frees", "held")
+                return prefix + who + detail, prefix + who + detail
             if ho.startswith("Waits for:"):
                 waits = ho.removeprefix("Waits for:").strip()
                 who = ("%s, " % owner) if owner else ""

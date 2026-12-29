@@ -1377,6 +1377,14 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     displayed_sources = set()
     unread_rest = unread_lines
     jobs = fs.in_flight_pieces(in_flight, now)
+    for line in (data["held"] or "").splitlines():
+        if line.strip():
+            tids = ic.THREAD_ID_BACKTICK_RE.findall(line) if ic else []
+            keys = [k for tid in tids for k in (ctx_bundle or {}).get("thread_keys", {}).get(tid, [])]
+            if not tids and ctx_bundle:
+                keys = [c["key"] for c in ctx_bundle["context_for_text"](line) if c.get("key")]
+            fact = "- Held: " + line.removeprefix("- ")
+            jobs.append(dict(bucket="inspection", keys=keys, id="thread:" + tids[0] if tids else "", title="Held thread", text=fact, fact=fact))
     ending_for = fs.build_ending_resolver(
         jobs=jobs, needs=needs, in_flight=in_flight, handoffs=data.get("handoffs"), plane_items=plane_items_map, db=data["db"], now=now,
     )
@@ -1386,7 +1394,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         displayed_sources = unread.get("sources", set())
         unread_rest = unread["notes"] + unread["rest"]
     for job in jobs:
-        pieces.append({"kind": "running" if job["bucket"] == "running" else "next", "keys": job["keys"], "id": job["id"], "title": job["title"], "lines": [job["text"]], "fresh": [job["text"]],
+        pieces.append({"kind": "running" if job["bucket"] == "running" else "next", "keys": job["keys"], "id": job["id"], "title": job["title"], "lines": [job["text"]], "fresh": [] if job["bucket"] == "inspection" else [job["text"]],
                        "facts": job["fact"], "line_only": job["bucket"] != "running"})
 
     thread_titles = {t["threadId"]: t["title"] for t in data["db"]["threads"] + data["db"]["closed_leads"]}
@@ -1446,14 +1454,6 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             body = notices.body([{**entry, "text": text}])
             bullet("Update", body + " — Ending: " + ending, keys, contexts=contexts, kind="result", subject=subject, title="Update")
             pieces[-1].update(facts=[body, fact], fresh=["Ending: " + ending])
-
-    for line in (data["held"] or "").splitlines():
-        if line.strip():
-            tids = ic.THREAD_ID_BACKTICK_RE.findall(line) if ic else []
-            thread_keys = (ctx_bundle or {}).get("thread_keys", {})
-            keys = [key for tid in tids for key in thread_keys.get(tid, [])]
-            bullet("Held", line.removeprefix("- "), keys if tids else None, kind="next", line_only=True,
-                   subject="thread:" + tids[0] if tids else "", title=thread_titles.get(tids[0], "Held thread") if tids else "")
 
     for piece in pieces:
         linked = in_flight["linked_changes"].get(piece.get("id"))
