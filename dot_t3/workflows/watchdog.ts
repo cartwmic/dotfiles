@@ -229,6 +229,7 @@ workflow(
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
           ...(found.memoryLimitHits !== undefined ? { memoryLimitHits: found.memoryLimitHits, memoryLimitStreak: found.memoryLimitStreak } : {}),
+          ...(found.memoryEnded !== undefined ? { memoryEnded: found.memoryEnded } : {}),
           mainAlerts: found.main.length,
           sourceErrors: found.sourceErrors,
           ongoingSourceErrors: found.ongoingSourceErrors ?? 0,
