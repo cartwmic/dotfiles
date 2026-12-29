@@ -303,6 +303,26 @@ def _references_name(node, target_name):
     return any(isinstance(sub, ast.Name) and sub.id == target_name for sub in ast.walk(node))
 
 
+def _is_main_guard(stmt):
+    if not isinstance(stmt, ast.If) or stmt.orelse:
+        return False
+    test = stmt.test
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == "__name__"
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value == "__main__"
+    )
+
+
+def _has_call(node):
+    return any(isinstance(sub, ast.Call) for sub in ast.walk(node))
+
+
 def _parse_lacks_from_source(source_text):
     """Parse LACKS (plus TOOLS keys and CHECK_MODES when present) using AST only (never executes candidate code)."""
     try:
@@ -315,6 +335,8 @@ def _parse_lacks_from_source(source_text):
     check_modes_node = None
     problems = []
     for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) or _is_main_guard(stmt):
+            continue
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
             name = stmt.targets[0].id
             if name == "LACKS":
@@ -322,24 +344,22 @@ def _parse_lacks_from_source(source_text):
                     problems.append(dict(kind="gap-policy", harness="*", item="LACKS", detail="LACKS must be assigned once as a literal dict"))
                 lacks_node = stmt.value
                 continue
+            if _references_name(stmt.value, "LACKS") or (lacks_node is not None and _has_call(stmt.value)):
+                problems.append(dict(kind="gap-policy", harness="*", item="LACKS", detail="top-level statements after LACKS must not reference LACKS or call functions"))
+                continue
             if name == "TOOLS":
                 tools_node = stmt.value
                 continue
             if name == "CHECK_MODES":
                 check_modes_node = stmt.value
                 continue
-            if _references_name(stmt.value, "LACKS"):
-                problems.append(dict(kind="gap-policy", harness="*", item="LACKS", detail="LACKS must not be aliased or referenced at module level after its literal definition"))
-                continue
             val = _eval_string_node(stmt.value, env)
             if val is None:
                 val = _eval_string_tuple(stmt.value, env)
             if val is not None:
                 env[name] = val
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        elif _references_name(stmt, "LACKS"):
-            problems.append(dict(kind="gap-policy", harness="*", item="LACKS", detail="LACKS must not be mutated or dynamically modified after its literal definition"))
+        elif lacks_node is not None or _references_name(stmt, "LACKS"):
+            problems.append(dict(kind="gap-policy", harness="*", item="LACKS", detail="top-level statements after LACKS must be literal assignments, defs, classes, or __main__"))
     if not isinstance(lacks_node, ast.Dict):
         return None, None, None, problems + [dict(kind="gap-policy", harness="*", item="LACKS", detail="parity_table.py does not define a literal LACKS dict")]
     candidate_lacks = {}

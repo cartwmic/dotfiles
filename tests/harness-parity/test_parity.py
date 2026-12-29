@@ -252,6 +252,7 @@ else:
         for label, extra in (
             ("loop-mutation", 'for h in ("claude",):\n    LACKS[h] = {"brand-new-check@t3": Gap(reason="loop", item="AGENT-999")}\n'),
             ("alias-mutation", 'nh_gaps = LACKS["newharness"]\nnh_gaps["brand-new-check@standalone"] = Gap(reason="alias", item="AGENT-999")\n'),
+            ("helper-alias", 'def get_gaps():\n    return LACKS["newharness"]\nnh_gaps = get_gaps()\nnh_gaps["brand-new-check@standalone"] = Gap(reason="helper", item="AGENT-999")\n'),
             ("duplicate-assign", 'LACKS = {"claude": {}}\n'),
         ):
             with self.subTest(label=label):
