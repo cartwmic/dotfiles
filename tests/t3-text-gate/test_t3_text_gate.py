@@ -346,6 +346,7 @@ class Refusals(Gate):
                 ({"message":"URGENT: help"}, True),
                 ({"message":"BLOCKED: waiting on decision"}, True),
                 ({"message":"FOR MICHAEL: result ready"}, True),
+                ({"message":"ANSWER: yes, it can wait"}, True),
                 ({"message":"Urgent, this computer is overloaded"}, True),
                 ({"message":"Stop codex now"}, True),
                 ({"mode":"steer"}, True),

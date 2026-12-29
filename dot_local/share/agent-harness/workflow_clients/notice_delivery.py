@@ -1,5 +1,4 @@
 """Local chat delivery for the T3 gate and scheduled check."""
-import contextlib
 import fcntl
 import json
 import os
@@ -20,44 +19,13 @@ STATE = state_dir()
 INTERVAL = STATE/'notice-minutes'
 CHATS = ('main', 'coordinator')
 IMMEDIATE_RE = re.compile(
-    r'^(urgent|blocked|for michael|stop|correction)\b|\[alert-steward\]|\[automatic,',
+    r'^(urgent|blocked|for michael|stop|correction|answer)\b|\[alert-steward\]|\[automatic,',
     re.IGNORECASE,
 )
 
 
 def _bare(thread_id):
     return (thread_id or '').strip().removeprefix('mcp:')
-
-
-def answering_recent_coordinator_question(coord_thread):
-    sender = _bare(os.environ.get('T3CODE_THREAD_ID'))
-    bare_coord = _bare(coord_thread)
-    if not sender or not bare_coord or sender == bare_coord:
-        return False
-    db = Path(os.environ.get('ASK_OWNER_T3_DB') or Path.home()/'.t3/userdata/statev2.sqlite')
-    if not db.exists():
-        return False
-    cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
-    try:
-        with contextlib.closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=0.5)) as conn:
-            qs = conn.execute("""SELECT created_at
-                FROM orchestration_v2_projection_messages
-                WHERE thread_id IN (?,?) AND role='user' AND created_at>=?
-                  AND json_extract(payload_json, '$.senderThreadId') IN (?,?)
-                  AND instr(COALESCE(json_extract(payload_json, '$.text'), ''), '?') > 0
-                ORDER BY created_at ASC""",
-                (sender, 'mcp:' + sender, cutoff, bare_coord, 'mcp:' + bare_coord)).fetchall()
-            if not qs:
-                return False
-            replies = conn.execute("""SELECT json_extract(payload_json, '$.text')
-                FROM orchestration_v2_projection_messages
-                WHERE thread_id IN (?,?) AND role='user' AND created_at>?
-                  AND json_extract(payload_json, '$.senderThreadId') IN (?,?)""",
-                (bare_coord, 'mcp:' + bare_coord, qs[0][0], sender, 'mcp:' + sender)).fetchall()
-            ordinary_replies = sum(1 for (t,) in replies if not IMMEDIATE_RE.match((t or '').lstrip()))
-            return ordinary_replies < len(qs)
-    except (sqlite3.Error, OSError, ValueError):
-        return False
 
 
 def enqueue(chat, text, purpose='routine'):
@@ -122,7 +90,6 @@ def route(args):
                 or purpose in ("now", "urgent", "correction")
                 or bool(IMMEDIATE_RE.match(msg))
                 or (main_thread and sender == main_thread)
-                or answering_recent_coordinator_question(target)
             ):
                 log("notice-route", "immediate", chat=chat)
                 return None
@@ -130,7 +97,7 @@ def route(args):
             log("notice-route", "queued", chat=chat, purpose=purpose or "default")
             return (
                 f"Saved and delivered together every {minutes} minutes (do not resend, unless it is urgent: "
-                "then send it again starting with URGENT:, BLOCKED:, CORRECTION:, FOR MICHAEL:, or STOP:, "
+                "then send it again starting with URGENT:, BLOCKED:, CORRECTION:, FOR MICHAEL:, STOP:, or ANSWER:, "
                 "or pipe it to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py coordinator now)."
             )
         if args["threadId"] != target:
