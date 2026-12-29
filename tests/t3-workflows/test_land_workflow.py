@@ -313,7 +313,7 @@ const calls=()=>fs.readFileSync(file('calls'),'utf8').split('\n').filter(Boolean
 const mainThread='a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
 const appendRow=row=>fs.appendFileSync(path.join(dir,'actions.jsonl'),JSON.stringify(row)+'\n');
 const plane=()=>fs.existsSync(file('plane'))?fs.readFileSync(file('plane'),'utf8').trim().split('\n').map(JSON.parse):[];
-const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin}));
+const threadSends=()=>sends().filter(s=>s.args[1]!=='settle').map(s=>({thread:s.args[2],body:s.stdin}));
 // `change` edits the finished review land finds. Only plain land starts a run with several PRs. null leaves the record that is there.
 async function land(fault='',prs=[7],override='',{change=r=>r,...extra}={}){
  landStep('starting land for '+prs);
@@ -2341,6 +2341,23 @@ script.reply=async(name,opts)=>{
 const two=await review();
 assert.deepEqual(reading.sort(),[first,second,third].map(s=>'review-'+s.name).sort());
 same(two.agents.length,3); same(two.record.rounds.map(r=>r.look||'whole'),['whole','whole']);
+""")
+
+    def test_google_review_settles_only_after_the_last_saved_answer(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+const settled=()=>t3Calls().filter(c=>c.args[1]==='settle').map(c=>c.args);
+says=(name,brief,again)=>{
+ if(name!==second.name)return {};
+ same(settled(),[]);
+ return again?{findings:[note()]}:{rows:[]};
+};
+const result=await review();
+const google=result.record.rounds[0].reviewers.find(r=>r.name===second.name);
+assert.equal(result.outcome,'reviewed');
+assert.equal(result.agents.find(a=>a.name.endsWith('-again')).thread.threadId,google.thread);
+same(settled(),[['thread','settle',google.thread]]);
+assert.equal(result.record.findings[0].breaks,'It loses a space.');
 """)
 
     def test_only_the_claude_reviewer_leaves_plan_mode(self):

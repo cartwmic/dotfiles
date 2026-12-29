@@ -10,7 +10,7 @@ import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change
 import { harnessOfInstance, loadSeatModels, modelOf, selectedReviewers } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { agentCheckBin, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread, t3Bin } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { actionLines, addEntry, landIo, readRecord, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 
@@ -367,6 +367,13 @@ workflow("review", {
     });
     const save = (...args: Parameters<typeof store>) => Effect.gen(function* () {
       const { value, reason } = yield* store(...args);
+      if (value && !value.left && seat.instanceId === "antigravity") {
+        yield* attempt("settle-" + seat.name + s, "settle", async () => {
+          const result = await runCommand(t3Bin(), ["thread", "settle", answer.thread.threadId], { cwd: p.projectPath, timeout: 30_000 });
+          if (result.code !== 0) throw Error("Could not settle " + seat.name + " after recording its answer: " + (result.code ?? "unavailable"));
+          return true;
+        });
+      }
       const currentRecord = value ? readRecord(p.repo, p.pr) : null;
       const earlyLink = round > 1 && currentRecord?.rounds.length === round ? judgeCircles(currentRecord, reviewers) : null;
       const linkReason = earlyLink?.kind === "churn" ? earlyLink.reason : "";
