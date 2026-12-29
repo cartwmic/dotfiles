@@ -254,6 +254,74 @@ sys.exit(int(first))
         self.send('flush')
         self.assertEqual(self.deliveries(), ['main-chat', 'keep until unread store confirms'])
 
+    def _route_in_subproc(self, args, extra_env=None):
+        env = dict(os.environ, HOME=str(self.home), T3CODE_THREAD_ID='mcp:lead-1',
+                   AGENT_COORDINATOR_THREAD_ID='mcp:coord', XDG_STATE_HOME=str(self.home),
+                   ASK_OWNER_T3_DB=str(self.home/'.t3/userdata/statev2.sqlite'))
+        if extra_env:
+            env.update(extra_env)
+        code = (
+            f"import json, sys; sys.path.insert(0, {json.dumps(str(HOOK.parent))}); "
+            f"import notice_delivery; print(json.dumps(notice_delivery.route({json.dumps(args)})))"
+        )
+        res = subprocess.run([sys.executable, '-IB', '-c', code], env=env, text=True, capture_output=True, check=True)
+        return json.loads(res.stdout)
+
+    def test_coordinator_route_bundles_routine_and_passes_alarms_main_and_recent_answers(self):
+        db = self.history()
+        # 1. Ordinary unprefixed lead send lands directly in waiting-coordinator.json with plain notice.
+        reply = self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Card opened, resting for decisions.'})
+        self.assertIsNotNone(reply)
+        self.assertIn('20-minute bundle (do not resend)', reply)
+        self.assertIn('URGENT:', reply)
+        queued = json.loads((self.state/'waiting-coordinator.json').read_text())
+        self.assertEqual([item['text'] for item in queued], ['Card opened, resting for decisions.'])
+
+        # 2. Condition 3 real senders never land in the bundle: Homelab stop/memory alarms, alert steward, AGENT-772 urgent orders, Main.
+        for args, env in [
+            ({'threadId': 'mcp:coord', 'message': "[Automatic, Homelab Lead's storage alarm, no model] STOP"}, None),
+            ({'threadId': 'mcp:coord', 'message': 'Urgent, this computer is overloaded again.'}, None),
+            ({'threadId': 'mcp:coord', 'message': '[alert-steward] EtcdNodeCpuBusy on omarchy, worsening.'}, None),
+            ({'threadId': 'mcp:coord', 'message': 'Stop codex now'}, None),
+            ({'threadId': 'mcp:coord', 'message': 'Agent 772 urgent order', 'mode': 'steer'}, None),
+            ({'threadId': 'mcp:coord', 'message': 'Correction to a number I gave you at 23:38.'}, None),
+            ({'threadId': 'mcp:coord', 'message': 'Michael, verbatim: go ahead.'}, {'T3CODE_THREAD_ID': 'main-chat'}),
+        ]:
+            self.assertIsNone(self._route_in_subproc(args, env), f"Expected immediate pass for {args}")
+        self.assertEqual(len(json.loads((self.state/'waiting-coordinator.json').read_text())), 1)
+
+        # 3. Condition 2: answering Coordinator's question from the last hour passes immediately once, then subsequent updates bundle.
+        now = datetime.now(timezone.utc)
+        ten_min_ago = (now - timedelta(minutes=10)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        five_min_ago = (now - timedelta(minutes=5)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        two_hours_ago = (now - timedelta(hours=2)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        with sqlite3.connect(db) as conn:
+            # Question from Coordinator 10 min ago -> first reply passes immediately.
+            conn.execute('INSERT INTO received VALUES(?,?,?)',
+                         ('mcp:lead-1', ten_min_ago, json.dumps({'senderThreadId': 'mcp:coord', 'text': 'Can this wait until tomorrow?'})))
+        self.assertIsNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Yes, it can wait.'}))
+        # Once the reply is recorded in history, a later unrelated update from lead-1 bundles again.
+        with sqlite3.connect(db) as conn:
+            conn.execute('INSERT INTO received VALUES(?,?,?)',
+                         ('mcp:coord', five_min_ago, json.dumps({'senderThreadId': 'mcp:lead-1', 'text': 'Yes, it can wait.'})))
+        self.assertIsNotNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Status update: PR is green.'}))
+        # Non-question Coordinator assignment (no '?') or question older than 1 hour still bundles.
+        with sqlite3.connect(db) as conn:
+            conn.execute('INSERT INTO received VALUES(?,?,?)',
+                         ('mcp:lead-2', ten_min_ago, json.dumps({'senderThreadId': 'mcp:coord', 'text': 'Start AGENT-714 now.'})))
+            conn.execute('INSERT INTO received VALUES(?,?,?)',
+                         ('mcp:lead-3', two_hours_ago, json.dumps({'senderThreadId': 'mcp:coord', 'text': 'Old question?'})))
+        self.assertIsNotNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Started.'}, {'T3CODE_THREAD_ID': 'mcp:lead-2'}))
+        self.assertIsNotNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Late reply.'}, {'T3CODE_THREAD_ID': 'mcp:lead-3'}))
+
+        # Flush delivers all 4 bundled messages cleanly in order.
+        self.send('flush')
+        delivered = self.deliveries()
+        self.assertIn('Card opened, resting for decisions.', delivered)
+        self.assertIn('Status update: PR is green.', delivered)
+        self.assertIn('Started.', delivered)
+        self.assertIn('Late reply.', delivered)
+
 
 if __name__ == "__main__":
     unittest.main()

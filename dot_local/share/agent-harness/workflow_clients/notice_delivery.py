@@ -1,4 +1,5 @@
 """Local chat delivery for the T3 gate and scheduled check."""
+import contextlib
 import fcntl
 import json
 import os
@@ -11,22 +12,78 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-STATE = Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')/'agent-ops'
+def state_dir():
+    return Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')/'agent-ops'
+
+
+STATE = state_dir()
 INTERVAL = STATE/'notice-minutes'
 CHATS = ('main', 'coordinator')
+IMMEDIATE_RE = re.compile(
+    r'^(urgent|blocked|for michael|stop|correction)\b|\[alert-steward\]|\[automatic,',
+    re.IGNORECASE,
+)
+
+
+def _bare(thread_id):
+    return (thread_id or '').strip().removeprefix('mcp:')
+
+
+def answering_recent_coordinator_question(coord_thread):
+    sender = _bare(os.environ.get('T3CODE_THREAD_ID'))
+    bare_coord = _bare(coord_thread)
+    if not sender or not bare_coord or sender == bare_coord:
+        return False
+    db = Path(os.environ.get('ASK_OWNER_T3_DB') or Path.home()/'.t3/userdata/statev2.sqlite')
+    if not db.exists():
+        return False
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    try:
+        with contextlib.closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=0.5)) as conn:
+            row = conn.execute("""SELECT created_at, json_extract(payload_json, '$.text')
+                FROM orchestration_v2_projection_messages
+                WHERE thread_id IN (?,?) AND role='user' AND created_at>=?
+                  AND json_extract(payload_json, '$.senderThreadId') IN (?,?)
+                ORDER BY created_at DESC LIMIT 1""",
+                (sender, 'mcp:' + sender, cutoff, bare_coord, 'mcp:' + bare_coord)).fetchone()
+            if not row or '?' not in (row[1] or ''):
+                return False
+            replied = conn.execute("""SELECT 1 FROM orchestration_v2_projection_messages
+                WHERE thread_id IN (?,?) AND role='user' AND created_at>?
+                  AND json_extract(payload_json, '$.senderThreadId') IN (?,?) LIMIT 1""",
+                (bare_coord, 'mcp:' + bare_coord, row[0], sender, 'mcp:' + sender)).fetchone()
+            return replied is None
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+
+
+def enqueue(chat, text, purpose='routine'):
+    os.umask(0o077)
+    st = state_dir()
+    st.mkdir(parents=True, exist_ok=True)
+    entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text,
+                 sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent', routine=True)
+    with (st/'notice.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        queue = st/('waiting-'+chat+'.json')
+        pending = json.loads(queue.read_text()) if queue.exists() else []
+        pending.append(entry)
+        save(queue, json.dumps(pending))
+        log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
+    return entry
 
 
 def destination(chat):
     if chat == 'coordinator':
-        return (os.environ.get('AGENT_COORDINATOR_THREAD_ID') or (STATE/'coordinator-thread-id').read_text()).strip()
+        return (os.environ.get('AGENT_COORDINATOR_THREAD_ID') or (state_dir()/'coordinator-thread-id').read_text()).strip()
     source = (Path.home()/'.t3/workflows/decision.ts').read_text()
     thread, = re.findall(r'^const MAIN_THREAD_ID\s*=\s*"([a-zA-Z0-9._:-]+)"', source, re.MULTILINE)
     return thread
 
 
-def setting(path=INTERVAL):
+def setting(path=None):
     try:
-        return path.read_text().strip()
+        return (path or (state_dir()/'notice-minutes')).read_text().strip()
     except (OSError, ValueError):
         return ''
 
@@ -43,10 +100,37 @@ def route(args):
             target = destination(chat)
         except (OSError, ValueError):
             continue
-        if args["threadId"] != target:
+        if _bare(args.get("threadId")) != _bare(target):
             continue
         purpose = str(args.get("clientRequestId", "")).partition("-")[0]
-        if args.get("freshContext") is True or purpose != "routine" or str(args["message"]).startswith("URGENT:"):
+        msg = str(args.get("message", "")).strip()
+        if chat == "coordinator":
+            if not msg:
+                return None
+            try:
+                main_thread = _bare(destination("main"))
+            except (OSError, ValueError):
+                main_thread = ""
+            sender = _bare(os.environ.get("T3CODE_THREAD_ID"))
+            if (
+                args.get("freshContext") is True
+                or args.get("mode") == "steer"
+                or purpose in ("now", "urgent", "correction", "coordinator")
+                or bool(IMMEDIATE_RE.match(msg))
+                or (main_thread and sender == main_thread)
+                or answering_recent_coordinator_question(target)
+            ):
+                log("notice-route", "immediate", chat=chat)
+                return None
+            enqueue("coordinator", msg, purpose=purpose or "routine")
+            log("notice-route", "queued", chat=chat, purpose=purpose or "default")
+            return (
+                "Saved to the Coordinator's next 20-minute bundle (do not resend). "
+                "To send at once instead—only for danger, a question blocking your work, a correction, "
+                "or a result Michael is waiting for—start the message with URGENT:, BLOCKED:, CORRECTION:, "
+                "or FOR MICHAEL:, or pipe it to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py coordinator now."
+            )
+        if args.get("freshContext") is True or purpose != "routine" or msg.startswith("URGENT:"):
             log("notice-route", "immediate", chat=chat)
             return None
         log("notice-route", "redirect", chat=chat, purpose=purpose)
@@ -56,7 +140,9 @@ def route(args):
 
 
 def log(action, outcome, **fields):
-    with (STATE/'workflows.jsonl').open('a') as stream:
+    st = state_dir()
+    st.mkdir(parents=True, exist_ok=True)
+    with (st/'workflows.jsonl').open('a') as stream:
         print(json.dumps(dict(utc=datetime.now(timezone.utc).isoformat(), workflow='chat-notices',
                               action=action, outcome=outcome, **fields), separators=(',', ':')), file=stream)
 
