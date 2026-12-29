@@ -513,6 +513,9 @@ const correctionTasks = ['Does each message correct an earlier reply? Which repl
 setStanding({ ...woke, text: [woke.text, ...correctionTasks].join('\n') });
 script.reply = () => 'HEALTHY';
 r = await runAsync(NAME, {});
+const extraction = r.calls[0].opts.brief.split('3. Run adapt_inputs.py')[1].split('4. Run')[0];
+if (!/you or your helper.*standing\.py earlier --out OUT SOURCE NUMBER TERM.*same conversation/i.test(extraction)
+    || r.calls[0].opts.brief.includes('Step 6 alone uses earlier Main history')) fail('recover a corrected promise during extraction before settlement');
 if (!/5\. Run [^\n]*?standing\.py settle[\s\S]*?6\. Only after settle succeeds[\s\S]*?Main corrections/.test(r.calls[0].opts.brief)) fail('handle corrections only after settlement');
 if (!r.calls[0].opts.brief.includes('settle --out OUT --empty` and go directly to step 6')) fail('empty registers must still reach correction capture');
 for (const task of correctionTasks) if (!r.calls[0].opts.brief.includes(task)) fail('reader lost task: ' + task);

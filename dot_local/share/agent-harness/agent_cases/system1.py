@@ -558,6 +558,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="agent-cases-system1", description="System One grading and gold-set benchmarking for agent-cases.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    sub.add_parser("check-key", help="Check access to the grading key without sending a request.")
     p_grade = sub.add_parser("grade", help="Grade whether EVIDENCE supports CLAIM using the System One tests key.")
     p_grade.add_argument("--claim-file", type=Path, required=True)
     p_grade.add_argument("--evidence-file", type=Path, required=True)
@@ -592,6 +593,10 @@ def main(
         adapter_options: dict = {"experiment": True}
         if routing_cfg.has_model_limits:
             adapter_options["model_limits"] = routing_cfg.model_limits_map()
+
+        if args.cmd == "check-key":
+            adapter = OpenRouterDecisionAdapter(key_lookup=key_lookup, **adapter_options)
+            return 0 if adapter.api_key else 3
 
         if args.cmd == "grade":
             route = load_claim_route()

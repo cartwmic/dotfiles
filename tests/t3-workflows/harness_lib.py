@@ -750,7 +750,7 @@ process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 const t3Calls = () => (fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 // `t3 thread configure` (a steward giving its saved thread today's model) is kept apart, so a scenario that counts messages counts messages only.
 const isConfigure = (c) => c.args[1] === 'configure';
-const sends = () => t3Calls().filter((c) => !isConfigure(c));
+const sends = () => t3Calls().filter((c) => !isConfigure(c) && c.args[1] !== 'settle');
 const configures = () => t3Calls().filter(isConfigure).map((c) => c.args);
 
 const Option = {

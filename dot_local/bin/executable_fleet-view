@@ -1816,7 +1816,7 @@ def allowances_lines(entry, now):
         return ["Allowances (%s%s): no readings (%s)." % (when, age, entry.get("outcome") or "unknown")]
     rank = {name: i for i, name in enumerate(LEAD_ALLOWANCE_ORDER)}
     ordered = sorted(items, key=lambda a: (rank.get(a.get("name"), len(rank)), str(a.get("name") or "")))
-    lines = ["Allowances (last scan %s%s; headroom = %% left / hours to reset - pts/h used):" % (when, age)]
+    lines = ["Allowances (%s%s; job headroom first, in pts/h):" % (when, age)]
     for item in ordered:
         name = str(item.get("name") or "unknown")
         state = str(item.get("state") or "not known")
@@ -1826,14 +1826,13 @@ def allowances_lines(entry, now):
             continue
         is_num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
         headroom = item.get("headroomPerHour")
-        head_text = "%+.2f pts/h" % headroom if is_num(headroom) else "not known yet"
+        head_text = "%+.2f" % headroom if is_num(headroom) else "not known yet"
         parts = []
         if is_num(item.get("left")):
             parts.append("%g%% left" % item["left"])
-        if is_num(item.get("perHour")):
-            parts.append("uses %.2f/h" % item["perHour"])
+        parts.append(item.get("recentPace") or "no 30–60 min reading")
         if is_num(item.get("mayUsePerHour")):
-            parts.append("may use %.2f/h" % item["mayUsePerHour"])
+            parts.append("budget %.2f/h" % item["mayUsePerHour"])
         if is_num(item.get("sessionLeft")) and item["sessionLeft"] < 15:
             session_reset = fs.parse_time(item.get("sessionResetsAt"))
             if session_reset is None or session_reset > now:
@@ -1846,7 +1845,7 @@ def allowances_lines(entry, now):
         if state != "ok":
             parts.append(state)
         detail = " (%s)" % ", ".join(parts) if parts else ""
-        lines.append("  %s: headroom %s%s" % (name, head_text, detail))
+        lines.append("  %s: %s%s" % (name, head_text, detail))
     return lines
 
 
