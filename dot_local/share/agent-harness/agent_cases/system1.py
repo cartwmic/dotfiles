@@ -256,13 +256,15 @@ def run_grade(
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
     route: Optional[RoleRoute] = None,
+    mode: Optional[CheckMode] = None,
 ) -> Tuple[int, str, str]:
     """Grade whether EVIDENCE supports CLAIM. Returns (exit_code, outcome, message)."""
     validate_model(model)
     active_route = route or default_claim_route(model)
+    effective_mode = mode if mode is not None else CLAIM_CHECK_RULE.default_mode
     if not claim.strip():
         raise ValueError("grade: claim is empty")
-    if active_route.status != "active":
+    if effective_mode == CheckMode.OFF or active_route.status != "active":
         log.record_action(
             action_id=new_id(),
             utc=now_utc(),
@@ -450,7 +452,7 @@ def run_bench(
 
     res = evaluate_bench(rule=rule, model=model, pairs=pairs)
     promoted = False
-    if promote and res.eligible and rule in ALL_RULES:
+    if promote and res.eligible:
         state.set_mode(rule, CheckMode.ONCE)
         promoted = True
     log.record_action(
@@ -552,6 +554,7 @@ def main(
 
         if args.cmd == "grade":
             route = load_claim_route()
+            saved_mode = state.get_mode(CLAIM_CHECK_RULE.name, CLAIM_CHECK_RULE.default_mode)
             model = validate_model(args.model if args.model is not None else route.model)
             timeout = _resolve_timeout(args.timeout, route.max_latency_ms)
             try:
@@ -561,7 +564,7 @@ def main(
                 raise ValueError(f"grade: cannot read input file: {exc}") from exc
             classifier = (
                 None
-                if route.status != "active"
+                if (saved_mode == CheckMode.OFF or route.status != "active")
                 else OpenRouterDecisionAdapter(timeout_s=timeout, transport=transport, key_lookup=key_lookup, **adapter_options)
             )
             exit_code, outcome, message = run_grade(
@@ -575,6 +578,7 @@ def main(
                 now_ms=_ms_now,
                 new_id=_new_id,
                 route=route,
+                mode=saved_mode,
             )
             if exit_code != 0:
                 print(message, file=sys.stderr)

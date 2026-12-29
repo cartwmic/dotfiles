@@ -139,7 +139,9 @@ REQ_CAP = 40
 REQ_BATCH = 16
 REQ_QUOTE_CHARS = 120
 
-LEGACY_MODE_KEYS: Dict[str, str] = {}
+LEGACY_MODE_KEYS: Dict[str, str] = {
+    "claim-check": "vouch",
+}
 
 ALL_RULES: Dict[str, RuleSpec] = {
     **STOP_RULES,

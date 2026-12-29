@@ -215,6 +215,39 @@ class System1CLITests(unittest.TestCase):
         modes = json.loads((self.root / "state/agent-ops/modes.json").read_text(encoding="utf-8"))
         self.assertEqual(modes["unverified-assertion"], "once")
 
+    def test_claim_check_saved_off_mode_and_legacy_vouch_off_skip_model_and_bench_promotes(self):
+        claim = self.root / "claim-mode.txt"
+        ev = self.root / "ev-mode.txt"
+        claim.write_text("POSITIVE unsupported claim", encoding="utf-8")
+        ev.write_text("no evidence", encoding="utf-8")
+        modes_path = self.root / "state/agent-ops/modes.json"
+        modes_path.parent.mkdir(parents=True, exist_ok=True)
+        for key in ("claim-check", "vouch"):
+            with self.subTest(mode_key=key):
+                _StubHandler.requests_seen.clear()
+                modes_path.write_text(json.dumps({key: "off"}), encoding="utf-8")
+                r = subprocess.run(
+                    [sys.executable, "-I", str(SYSTEM1_SCRIPT), "grade", "--claim-file", str(claim), "--evidence-file", str(ev)],
+                    env=self.env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("claim-check: skipped-off", r.stdout)
+                self.assertEqual(_StubHandler.requests_seen, [])
+
+        gold = self.root / "gold-claim.jsonl"
+        rows = [json.dumps({"text": f"POSITIVE claim {i}", "expected": True}) for i in range(40)] + [
+            json.dumps({"text": f"clean claim {i}", "expected": False}) for i in range(40)
+        ]
+        gold.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        res = subprocess.run(
+            [str(AGENT_CASES_CLI), "bench", "--rule", "claim-check", "--gold", str(gold), "--promote"],
+            env=self.env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("ELIGIBLE rule=claim-check", res.stdout)
+        modes = json.loads(modes_path.read_text(encoding="utf-8"))
+        self.assertEqual(modes["claim-check"], "once")
+
     def test_shipped_unverified_assertion_gold_set_is_valid_40y_40n(self):
         lines = [json.loads(l) for l in GOLD_ASSERTION.read_text(encoding="utf-8").splitlines() if l.strip()]
         self.assertGreaterEqual(sum(1 for r in lines if r["expected"]), 40)
