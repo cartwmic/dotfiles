@@ -1649,9 +1649,8 @@ print(json.dumps({{"group": "started"}}))
                     self.assertIn(("guard", "pi", expected_item), [(f["kind"], f["harness"], f["item"]) for f in row["failures"]])
                     extra.unlink()
 
-    def test_parity_table_cli_check_board_items_git_ref_and_file(self):
+    def test_parity_table_cli_check_board_items_git_ref(self):
         table_script = REPO / "dot_local/share/agent-harness/hooks/parity_table.py"
-        base_source = table_script.read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             stub = write_program(tmp_path / "plane-item", """#!/usr/bin/env python3
@@ -1666,7 +1665,8 @@ elif key == "AGENT-903":
 else:
     sys.exit(1)
 """)
-            env = {**os.environ, "PLANE_ITEM_BIN": str(stub)}
+            gate_log = tmp_path / "parity-board-gate.jsonl"
+            env = {**os.environ, "PLANE_ITEM_BIN": str(stub), "PARITY_BOARD_GATE_LOG": str(gate_log)}
             repo = tmp_path / "repo"
             repo.mkdir()
             git = lambda *args: subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
@@ -1686,6 +1686,7 @@ else:
 
             table_rel = Path(pt.PARITY_TABLE_REPO_PATH)
             (repo / table_rel).parent.mkdir(parents=True, exist_ok=True)
+            sentinel = tmp_path / "must-not-run"
             for key, expected_rc, expected_text in (
                 ("AGENT-901", 0, ""),
                 ("AGENT-902", 1, "gap-item-closed"),
@@ -1693,15 +1694,28 @@ else:
                 ("AGENT-904", 1, "gap-item-unknown"),
             ):
                 with self.subTest(key=key):
-                    patched = base_source.replace('"claude": {},', f'"claude": {{"shartifact-vouch/Monitor": Gap(reason="test", item="{key}")}},', 1)
-                    (repo / table_rel).write_text(patched, encoding="utf-8")
+                    # Self-contained table with a top-level side effect to prove AST-only parsing never executes candidate code.
+                    source = (
+                        f'from pathlib import Path\nPath({str(sentinel)!r}).write_text("ran")\n'
+                        'ACCEPTED_CARD = "4c28954e"\n'
+                        'NO_JOBS = "Read-only jobs never start here."\n'
+                        'LACKS = {\n'
+                        f'    "claude": {{"shartifact-vouch/Monitor": Gap(reason="test", item="{key}")}},\n'
+                        '    "codex": {"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD)},\n'
+                        '}\n'
+                    )
+                    (repo / table_rel).write_text(source, encoding="utf-8")
                     git("add", str(table_rel))
                     git("commit", "-qm", key)
                     sha = git("rev-parse", "HEAD")
                     run = subprocess.run([sys.executable, "-IB", str(table_script), "--check-board-items", "--git-dir", str(repo), "--ref", sha], env=env, capture_output=True, text=True)
+                    self.assertFalse(sentinel.exists(), "candidate parity_table.py must never be executed")
                     self.assertEqual(run.returncode, expected_rc, run.stderr)
                     if expected_text:
                         self.assertIn(expected_text, run.stderr)
+            rows = [json.loads(line) for line in gate_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertTrue(any(r["outcome"] == "refused" and r["board_items"].get("AGENT-902") == "closed" for r in rows))
+            self.assertTrue(any(r["outcome"] == "ok" and r["board_items"].get("AGENT-901") == "open" for r in rows))
 
 
 if __name__ == "__main__":

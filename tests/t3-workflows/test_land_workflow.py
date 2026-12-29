@@ -560,11 +560,15 @@ await reject('',/answered owner card/);
     def test_parity_board_item_gate_in_land(self):
         self.journey(r"""
 const parityRel = 'dot_local/share/agent-harness/hooks/parity_table.py';
-const tableBase = fs.readFileSync(path.join(repoRoot, parityRel), 'utf8');
-const tableWithGap = item => tableBase.replace(
-  '"claude": {},',
-  `"claude": {"shartifact-vouch/Monitor": Gap(reason="tracked gap", item="${item}")},`
-);
+const tableWithGap = item => [
+  'ACCEPTED_CARD = "4c28954e"',
+  'NO_JOBS = "Read-only jobs never start here."',
+  'LACKS = {',
+  item ? `    "claude": {"shartifact-vouch/Monitor": Gap(reason="tracked gap", item="${item}")},` : '    "claude": {},',
+  '    "codex": {"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD)},',
+  '}',
+  '',
+].join('\n');
 const closedHead = commit('parity-closed', base, {[parityRel]: tableWithGap('AGENT-9001')});
 const missingHead = commit('parity-missing', base, {[parityRel]: tableWithGap('AGENT-9002')});
 const unknownHead = commit('parity-unknown', base, {[parityRel]: tableWithGap('AGENT-9003')});
@@ -579,6 +583,16 @@ for (const sha of [closedHead, missingHead, unknownHead]) {
   data[7].head.sha = sha;
   await reject('', /Parity board-item check failed for #7/);
 }
+// An un-rebased PR branched before main removed a closed gap must still merge when combined.head is clean.
+const oldMain = commit('old-main-with-closed-gap', base, {[parityRel]: tableWithGap('AGENT-9001')});
+const unrelatedPr = commit('unrelated-pr-from-old-main', oldMain, {'unrelated.txt': 'ok\n'});
+const cleanMain = commit('clean-main-without-gap', oldMain, {[parityRel]: tableWithGap(null)});
+data.base = cleanMain;
+data[7].head.sha = unrelatedPr;
+const rebasedOk = await land();
+assert.equal(rebasedOk.outcome, 'merged', JSON.stringify(rebasedOk));
+// Reset base and verify an open board item on the composed head merges.
+data.base = base;
 data[7].head.sha = openHead;
 const ok = await land();
 assert.equal(ok.outcome, 'merged', JSON.stringify(ok));

@@ -1,6 +1,8 @@
 """Single table of checks, tools, modes and gaps across all five agent programs."""
 import argparse
+import ast
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -247,72 +249,146 @@ def check_board_items(keys, *, plane_bin=None, timeout_s=90):
     return results
 
 
-def check_table_source_board_items(source_text, *, plane_bin=None, timeout_s=90):
-    """Load a parity_table.py source string and verify all referenced gap board items in Plane."""
-    ns = {}
+def _eval_string_node(node, env):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in env and isinstance(env[node.id], str):
+        return env[node.id]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_string_node(node.left, env)
+        right = _eval_string_node(node.right, env)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _parse_gap_node(node, env):
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Gap"):
+        return None, "gap entry must be a literal Gap(...) call"
+    if node.args:
+        return None, "Gap(...) in LACKS must use keyword arguments"
+    kwargs = {}
+    for kw in node.keywords:
+        if kw.arg not in ("reason", "item", "card"):
+            return None, f"unexpected Gap keyword {kw.arg!r}"
+        if isinstance(kw.value, ast.Constant) and kw.value.value is None:
+            kwargs[kw.arg] = None
+        else:
+            val = _eval_string_node(kw.value, env)
+            if val is None:
+                return None, f"Gap.{kw.arg} must be a string literal or string constant"
+            kwargs[kw.arg] = val
+    if "reason" not in kwargs or not isinstance(kwargs["reason"], str):
+        return None, "Gap(...) must specify a string reason"
+    return Gap(reason=kwargs["reason"], item=kwargs.get("item"), card=kwargs.get("card")), None
+
+
+def _parse_lacks_from_source(source_text):
+    """Parse LACKS from parity_table.py using AST only (never executes candidate code)."""
     try:
-        exec(compile(source_text, "parity_table.py", "exec"), ns)
-    except Exception as exc:
-        return {}, [dict(kind="gap-policy", harness="*", item="parity_table.py", detail=f"could not load parity_table.py: {type(exc).__name__}: {exc}")]
-    raw_lacks = ns.get("LACKS")
-    if not isinstance(raw_lacks, dict):
-        return {}, [dict(kind="gap-policy", harness="*", item="LACKS", detail="parity_table.py does not define a LACKS dict")]
-    gap_cls = ns.get("Gap")
+        tree = ast.parse(source_text, filename="parity_table.py")
+    except SyntaxError as exc:
+        return None, [dict(kind="gap-policy", harness="*", item="parity_table.py", detail=f"syntax error in parity_table.py: {exc}")]
+    str_env = {}
+    lacks_node = None
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+            continue
+        name = stmt.targets[0].id
+        if name == "LACKS":
+            lacks_node = stmt.value
+        else:
+            val = _eval_string_node(stmt.value, str_env)
+            if val is not None:
+                str_env[name] = val
+    if not isinstance(lacks_node, ast.Dict):
+        return None, [dict(kind="gap-policy", harness="*", item="LACKS", detail="parity_table.py does not define a literal LACKS dict")]
     candidate_lacks = {}
-    for harness, entries in raw_lacks.items():
-        if not isinstance(entries, dict):
-            return {}, [dict(kind="gap-policy", harness=str(harness), item="*", detail="LACKS harness entry must be a dict")]
-        candidate_lacks[harness] = {
-            key: Gap(reason=gap.reason, item=gap.item, card=gap.card)
-            if isinstance(gap_cls, type) and isinstance(gap, gap_cls) else gap
-            for key, gap in entries.items()
-        }
+    problems = []
+    for h_key, h_val in zip(lacks_node.keys, lacks_node.values):
+        harness = _eval_string_node(h_key, str_env)
+        if harness is None or not isinstance(h_val, ast.Dict):
+            problems.append(dict(kind="gap-policy", harness="*", item="LACKS", detail="each LACKS harness entry must be a literal string key mapped to a dict"))
+            continue
+        entries = {}
+        for g_key, g_val in zip(h_val.keys, h_val.values):
+            key = _eval_string_node(g_key, str_env)
+            if key is None:
+                problems.append(dict(kind="gap-policy", harness=harness, item="*", detail="gap key in LACKS must be a string literal"))
+                continue
+            gap, err = _parse_gap_node(g_val, str_env)
+            if err:
+                problems.append(dict(kind="gap-policy", harness=harness, item=key, detail=err))
+                continue
+            entries[key] = gap
+        candidate_lacks[harness] = entries
+    return candidate_lacks, problems
+
+
+def check_table_source_board_items(source_text, *, plane_bin=None, timeout_s=90):
+    """Parse a parity_table.py source string without executing it and verify gap board items in Plane."""
+    candidate_lacks, parse_problems = _parse_lacks_from_source(source_text)
+    if candidate_lacks is None:
+        return {}, parse_problems
     keys = board_items(candidate_lacks)
     item_states = check_board_items(keys, plane_bin=plane_bin, timeout_s=timeout_s) if keys else {}
-    candidate_tools = ns.get("TOOLS") if isinstance(ns.get("TOOLS"), dict) else TOOLS
-    candidate_check_modes = ns.get("CHECK_MODES") if isinstance(ns.get("CHECK_MODES"), dict) else CHECK_MODES
-    return item_states, validate_gaps(candidate_lacks, item_states=item_states, tools=candidate_tools, check_modes=candidate_check_modes)
+    problems = parse_problems + validate_gaps(candidate_lacks, item_states=item_states)
+    return item_states, problems
 
 
-def _read_git_table(git_dir, ref, repo_path):
+def _read_git_table(git_dir, ref):
     verify = subprocess.run(["git", "-C", str(git_dir), "rev-parse", "--verify", f"{ref}^{{commit}}"], capture_output=True, text=True)
     if verify.returncode != 0:
         return None, f"invalid git ref {ref!r} in {git_dir}"
-    exists = subprocess.run(["git", "-C", str(git_dir), "cat-file", "-e", f"{ref}:{repo_path}"], capture_output=True, text=True)
+    exists = subprocess.run(["git", "-C", str(git_dir), "cat-file", "-e", f"{ref}:{PARITY_TABLE_REPO_PATH}"], capture_output=True, text=True)
     if exists.returncode != 0:
         return None, None
-    shown = subprocess.run(["git", "-C", str(git_dir), "show", f"{ref}:{repo_path}"], capture_output=True, text=True)
+    shown = subprocess.run(["git", "-C", str(git_dir), "show", f"{ref}:{PARITY_TABLE_REPO_PATH}"], capture_output=True, text=True)
     if shown.returncode != 0:
-        return None, f"could not read {ref}:{repo_path}"
+        return None, f"could not read {ref}:{PARITY_TABLE_REPO_PATH}"
     return shown.stdout, None
+
+
+def _log_gate_row(ref, outcome, item_states, problems):
+    log_env = os.environ.get("PARITY_BOARD_GATE_LOG")
+    if log_env:
+        log_path = Path(log_env)
+    else:
+        state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        log_path = state_home / "agent-harness/parity-board-gate.jsonl"
+    row = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "ref": ref,
+        "outcome": outcome,
+        "board_items": item_states,
+        "problems": [{"kind": p["kind"], "harness": p["harness"], "item": p["item"], "detail": p["detail"]} for p in problems],
+    }
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError:
+        pass
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Verify board items named as gap exceptions in parity_table.py.")
     parser.add_argument("--check-board-items", action="store_true", required=True)
-    parser.add_argument("--git-dir", type=Path)
-    parser.add_argument("--ref")
-    parser.add_argument("--repo-path", default=PARITY_TABLE_REPO_PATH)
-    parser.add_argument("--file")
+    parser.add_argument("--git-dir", type=Path, required=True)
+    parser.add_argument("--ref", required=True)
     args = parser.parse_args(argv)
 
-    if args.file is not None:
-        try:
-            source_text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
-        except OSError as exc:
-            print(f"parity_table.py: could not read {args.file}: {exc}", file=sys.stderr)
-            return 1
-    elif args.git_dir is not None and args.ref is not None:
-        source_text, err = _read_git_table(args.git_dir, args.ref, args.repo_path)
-        if err:
-            print(f"parity_table.py: {err}", file=sys.stderr)
-            return 1
-        if source_text is None:
-            return 0
-    else:
-        parser.error("provide either --file PATH or both --git-dir DIR and --ref SHA")
+    source_text, err = _read_git_table(args.git_dir, args.ref)
+    if err:
+        problem = dict(kind="git-read", harness="*", item=PARITY_TABLE_REPO_PATH, detail=err)
+        _log_gate_row(args.ref, "refused", {}, [problem])
+        print(f"parity_table.py: {err}", file=sys.stderr)
+        return 1
+    if source_text is None:
+        return 0
 
-    _, problems = check_table_source_board_items(source_text)
+    item_states, problems = check_table_source_board_items(source_text)
+    _log_gate_row(args.ref, "refused" if problems else "ok", item_states, problems)
     for problem in problems:
         print(f"parity_table.py: {problem['harness']}/{problem['item']} ({problem['kind']}): {problem['detail']}", file=sys.stderr)
     return 1 if problems else 0
