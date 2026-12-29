@@ -1510,14 +1510,15 @@ def format_in_flight_lines(in_flight, now):
 
 
 def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_items=None, db=None, now=None):
-    """Build an O(1) resolver returning `(display_ending, fingerprint_ending)` for a result's board keys.
+    """Build a resolver returning `(display_ending, fingerprint_ending)` for an unread result.
 
-    Every result ends in exactly one of:
-      - decision for him, with its card
+    Returns one of:
+      - decision for him, with its card (matching an explicit open/folded card ID in text, board handoff, or board key)
       - next step, with who has it and whether it runs or what it waits for
       - finished, nothing follows
-      - nobody is following this up
-    `fingerprint_ending` omits ticking relative ages and transient card numbers so unchanged memo items stay cached.
+      - no board item (unlinked entry with no open card in text; Main judges finished vs unfollowed)
+      - nobody is following this up (open board item with no card, run, wait, or owner)
+    `fingerprint_ending` omits ticking relative ages while keeping card numbers so renumbered cards refresh unread items.
     """
     in_flight = in_flight if isinstance(in_flight, dict) else {}
     handoffs = handoffs if isinstance(handoffs, dict) else {}
@@ -1532,6 +1533,10 @@ def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_item
         rid = str(nd.get("runId") or "")
         if rid:
             need_by_run[rid] = nd
+        for fid in nd.get("folds") or ():
+            fs_id = str(fid or "").strip()
+            if fs_id:
+                need_by_run.setdefault(fs_id, nd)
         for bk in nd.get("board_keys") or ():
             need_by_bk.setdefault(str(bk), nd)
 
@@ -1566,12 +1571,36 @@ def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_item
             return ""
         return thread_titles.get(tid) or tid[:24]
 
-    def resolve(board_keys):
-        bks = [str(k).upper() for k in (board_keys or ()) if str(k).strip()]
-        if not bks:
-            return "nobody is following this up", "nobody"
+    def _fmt_decision(nd):
+        rid = str(nd.get("runId") or "").strip()
+        if not rid:
+            return None
+        num = nd.get("n")
+        card_s = ("card #%s (%s)" % (num, rid[:8])) if num else ("card %s" % rid[:8])
+        return "decision for him — %s" % card_s, "decision:%s:%s" % (num or "", rid)
 
-        # 1. Decision for him, with its card
+    def _match_open_card_in_text(text):
+        if not text or not need_by_run:
+            return None
+        for tok in re.findall(r"\b([0-9a-f]{8,64})\b", str(text), re.IGNORECASE):
+            low = tok.lower()
+            matches = [cand for rid, cand in need_by_run.items() if rid.lower().startswith(low)]
+            # Multiple runIds (e.g. gate + folded card) pointing to the same need dict still identify one card.
+            uniq = {id(c): c for c in matches}
+            if len(uniq) == 1:
+                return next(iter(uniq.values()))
+        return None
+
+    def resolve(board_keys, text=""):
+        bks = [str(k).upper() for k in (board_keys or ()) if str(k).strip()]
+
+        # 1. Decision for him, with its card (explicit card ID in text -> board handoff -> board key)
+        nd_txt = _match_open_card_in_text(text)
+        if nd_txt is not None:
+            res = _fmt_decision(nd_txt)
+            if res is not None:
+                return res
+
         for bk in bks:
             nd = None
             h = handoffs.get(bk) if isinstance(handoffs.get(bk), dict) else {}
@@ -1585,11 +1614,13 @@ def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_item
                         break
             if nd is None:
                 nd = need_by_bk.get(bk)
-            if nd is not None and str(nd.get("runId") or "").strip():
-                rid = str(nd.get("runId") or "")
-                num = nd.get("n")
-                card_s = ("card #%s (%s)" % (num, rid[:8])) if num else ("card %s" % rid[:8])
-                return "decision for him — %s" % card_s, "decision:%s:%s" % (num or "", rid)
+            if nd is not None:
+                res = _fmt_decision(nd)
+                if res is not None:
+                    return res
+
+        if not bks:
+            return "no board item", "no-board-item"
 
         # 2. Next step (running -> waiting -> held -> board Waits for -> assigned lead)
         for bk in bks:

@@ -784,6 +784,7 @@ class InFlight(unittest.TestCase):
         }
         needs = [
             {"n": 5, "runId": "ae59883863bc6dea", "board_keys": ["AGENT-768"]},
+            {"n": 6, "runId": "bb11223344556677", "board_keys": ["AGENT-768"], "folds": ["cc22334455667788"]},
             {"n": 17, "runId": "d972bde54ea6e04e", "board_keys": []},
         ]
         handoffs = {
@@ -835,8 +836,22 @@ class InFlight(unittest.TestCase):
         fin_disp, fin_fp = resolve(["AGENT-555"])
         self.assertEqual((fin_disp, fin_fp), ("finished, nothing follows", "finished"))
 
-        # 4. Nobody is following this up (unlinked result OR open item with no owner/wait/card)
-        self.assertEqual(resolve([]), ("nobody is following this up", "nobody"))
+        # 4. Open/folded card named in text beats board-key fallback and works with no board key;
+        #    no board item + no open card -> "no board item"; open board item with no owner/wait/card -> "nobody is following this up"
+        self.assertEqual(
+            resolve([], text="The first repair has its card: ae59883863bc6dea."),
+            ("decision for him — card #5 (ae598838)", "decision:5:ae59883863bc6dea"),
+        )
+        self.assertEqual(
+            resolve(["AGENT-768"], text="AGENT-768 notice for second card bb11223344556677."),
+            ("decision for him — card #6 (bb112233)", "decision:6:bb11223344556677"),
+        )
+        self.assertEqual(
+            resolve([], text="Notice for folded card cc22334455667788."),
+            ("decision for him — card #6 (bb112233)", "decision:6:bb11223344556677"),
+        )
+        self.assertEqual(resolve([], text="The closed card is 0000000011111111."), ("no board item", "no-board-item"))
+        self.assertEqual(resolve([]), ("no board item", "no-board-item"))
         self.assertEqual(resolve(["AGENT-771"]), ("nobody is following this up", "nobody"))
 
         # Verify memo fingerprint changes when ending changes (e.g. AGENT-337 moves from running -> Done)
