@@ -238,7 +238,14 @@ def share(costs, tokens, units=None, partial=False):
             everyone = sum(counts[kind] for counts in weights.values())
             if units is not None:
                 recorded = everyone
-                everyone = max(recorded, units[day, provider, model][kind])
+                billed = units[day, provider, model][kind]
+                # A filtered report can use the list rate even if the database
+                # has more tokens than the bill. Unnamed turns span models.
+                unknown = tokens.get((day, provider), {}).get(None, {})
+                if partial and not any(c[kind] for c in unknown.values()):
+                    everyone = billed or recorded
+                else:
+                    everyone = max(recorded, billed)
                 if not partial and (not everyone or everyone > recorded):
                     missing = 1 - recorded / everyone if everyone else 1
                     dollars[((day, "no turn", "not placed"), kind)] += cost * missing

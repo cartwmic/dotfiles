@@ -161,6 +161,11 @@ class RoleCost(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertEqual(report["rows"], [dict(day=DAY, job="several tasks", role="lead", kind="cacheRead", tokens=3, cents=30)])
         self.assertEqual(report["loggedCheckUSD"][DAY], {"tests": None, "live": None})
+        # The full report reconciles to the bill even if turn counts exceed
+        # billed counts. A snapshot uses the known rate of the named model.
+        self.cost(dict(bucket("codex", "a", 0, 1, 0, 0), pricedCachedInputTokens=5))
+        self.assertEqual(json.loads(self.run_it(*args).stdout)["totalCents"], 60)
+        self.assertEqual(json.loads(self.run_it(*args[:-2]).stdout)["totalCents"], 100)
         log = self.userdata.parent / ".local/state/agent-ops/agent-check.jsonl"
         log.parent.mkdir(parents=True)
         log.write_text("broken")
