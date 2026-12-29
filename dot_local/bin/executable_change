@@ -219,21 +219,18 @@ function sittingItem() {
   return key;
 }
 
-function cutCard(record, finding, given, question) {
-  const key = JSON.stringify([record.repo, record.pr, finding.id, finding.breaks, given.cut, given.reason]);
-  const pending = path.join(state, "cut-" + require("node:crypto").createHash("sha256").update(key).digest("hex") + ".json");
-  const remember = data => {
-    const temporary = pending + "." + change_id;
-    write(temporary, data);
-    fs.renameSync(temporary, pending);
-  };
-  if (!fs.existsSync(pending)) remember({ at: given.at });
-  const saved = JSON.parse(fs.readFileSync(pending, "utf8"));
-  given.at = saved.at;
-  if (saved.card) return saved.card;
-  const card = askCard(question(record, finding.id, given));
-  remember({ at: saved.at, card });
-  return card;
+const cutAction = {};
+const normal = str => str.replace(/\s+/g, " ").trim();
+const listBin = path.join(__dirname, "plane-item");
+function listComments(list) {
+  const item = JSON.parse(run(listBin, "show", list));
+  if (item.key !== list || ["completed", "cancelled"].includes(item.group)) throw Error("The shared list is closed or missing");
+  return item.comments;
+}
+
+function activeComments(rows) {
+  const replaced = new Set(rows.flatMap(row => row.text.match(/^Replaces comment: (\S+)$/m)?.[1] ?? []));
+  return rows.filter(row => !replaced.has(row.id));
 }
 
 function recordCut(record, finding, given) {
@@ -241,28 +238,77 @@ function recordCut(record, finding, given) {
   const intent = record.rounds[finding.round - 1].intent;
   const job = JSON.parse(fs.readFileSync(path.join(state, "intents", intent + ".json"), "utf8")).plane;
   const marker = "Review cut " + repo + "#" + pr + "/" + finding.id;
-  const text = [marker, job + " https://github.com/" + repo + "/pull/" + pr,
+  const text = [marker, ...(cut.replaces ? ["Replaces comment: " + cut.replaces] : []), job + " https://github.com/" + repo + "/pull/" + pr,
     "Class: " + cut.impact, "Asked: " + finding.key + " — " + finding.breaks,
     "Loss: " + cut.loss, "Why: " + reason, "Recommendation: " + cut.recommendation,
     card ? "Approval: " + card : "Keep open for the next sitting even after delivery until answered."].join("\n");
-  const bin = path.join(__dirname, "plane-item");
   const lookup = () => {
-    const item = JSON.parse(run(bin, "show", cut.list));
-    if (item.key !== cut.list || ["completed", "cancelled"].includes(item.group)) throw Error("The shared list is closed or missing");
-    const matches = item.comments.filter(c => c.text.split("\n")[0].trim() === marker);
-    if (!matches.length) return "";
-    const normal = str => str.replace(/\s+/g, " ").trim();
+    const rows = activeComments(listComments(cut.list)).filter(c => c.id !== cut.replaces);
+    const matches = rows.filter(c => c.text.split("\n")[0].trim() === marker);
+    if (!matches.length) {
+      const duplicate = rows.find(c => c.text.includes("https://github.com/" + repo + "/pull/" + pr + "\n") &&
+        c.text.includes("Class: small\n") && normal(c.text).includes(normal("Loss: " + cut.loss + " Why: " + reason + " Recommendation: " + cut.recommendation)));
+      return !card && duplicate ? duplicate.id : "";
+    }
     if (matches.length !== 1 || !matches[0].id || normal(matches[0].text) !== normal(text))
       throw Error("Check the existing entry for " + marker + " on " + cut.list + " before retrying");
     return matches[0].id;
   };
   const previous = lookup();
   if (previous) return previous;
-  try { execFileSync(bin, ["comment", cut.list, "--text", "-"], { input: text, stdio: ["pipe", "ignore", "ignore"] }); }
+  try { execFileSync(listBin, ["comment", cut.list, "--text", "-"], { input: text, stdio: ["pipe", "ignore", "ignore"] }); }
   catch { throw Error("Could not confirm the comment on " + cut.list + ". Retry the same answer"); }
   const saved = lookup();
   if (!saved) throw Error("Cannot confirm the shared entry. Retry this same answer");
   return saved;
+}
+
+function cutReport(record, open) {
+  const { approvedFinding, answerProblem, markKey, markQuestion } = require(root + "/change/review.ts");
+  const { repo, pr, findings, marks } = record;
+  const missing = findings.filter(f => approvedFinding(f) && (!marks[f.id] || answerProblem(f, marks[f.id]))).map(f => f.id);
+  const report = { missing, lost: [], duplicates: [], waiting: [], approvals: [], listed: [], manual: [] };
+  const released = readActionRows().findLast(row => row.action === "land" && row.repo === repo && row.stage === "result" &&
+    row.outcome === "merged" && row.prs?.includes(pr));
+  report.release = released?.merge_sha || "no merge receipt";
+  const lists = new Set(Object.values(marks).flatMap(m => m.cut ? [m.cut.list] : []));
+  try { lists.add(sittingItem()); } catch { report.listUnavailable = true; }
+  const seen = new Set();
+  for (const list of lists) {
+    let rows;
+    try { rows = activeComments(listComments(list)); }
+    catch { report.listUnavailable = true; continue; }
+    const linked = rows.filter(row => row.text.split(/\s+/).includes("https://github.com/" + repo + "/pull/" + pr));
+    const counts = new Map();
+    for (const row of linked) {
+      const loss = row.text.match(/^Loss: (.+)$/m)?.[1];
+      if (!loss) continue;
+      const key = normal(loss);
+      if (counts.has(key)) report.duplicates.push([counts.get(key), row.id]);
+      counts.set(key, row.id);
+      if (!row.text.startsWith("Review cut ")) report.manual.push(row.id);
+    }
+    for (const [id, mark] of Object.entries(marks)) {
+      if (mark.cut?.list !== list) continue;
+      const { comment, loss } = mark.cut;
+      const row = linked.find(c => c.id === comment);
+      if (!row || !normal(row.text).includes(normal("Loss: " + loss)) || (mark.card && !row.text.includes("Approval: " + mark.card)))
+        report.lost.push(id);
+      else if (!seen.has(comment)) {
+        seen.add(comment);
+        report.listed.push(comment);
+      }
+      if (mark.card) {
+        const answer = evidence("answer", markKey(record, id));
+        const request = markQuestion(record, id, mark);
+        const accepted = answer?.id === mark.card && answer.key === request.key && answer.choice === "approve" && !!answer.answeredBy;
+        if (!accepted) report.waiting.push(id);
+        report.approvals.push({ id, card: mark.card, accepted });
+      }
+    }
+  }
+  report.checkDelay = !report.listUnavailable && !released && !open.length && !report.waiting.length && !report.lost.length && !!report.listed.length;
+  return report;
 }
 
 async function settle() {
@@ -270,7 +316,6 @@ async function settle() {
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
   const { approvedFinding, answerProblem, addMark, markKey, markQuestion, needsAnswer, noted, openReasons, refusedBefore, repairList } = require(root + "/change/review.ts");
   const { landIo, readRecord, requiredReviewers } = require(root + "/workflow_clients/land-io.ts");
-  // Load before anything is saved, so a refusal in the log always means nothing changed.
   const { reviewers } = loadSeatModels();
   let record = readRecord(repo, Number(arg));
   if (!record?.rounds.length) throw Error("There is no review of #" + arg + ". Run change review " + arg);
@@ -302,27 +347,46 @@ async function settle() {
       addMark(current, id, entry);
       return { type: "mark", id, mark: entry };
     };
-    const lock = given.cut && new (require("node:sqlite").DatabaseSync)(path.join(state, "review-cuts.sqlite"));
+    const lock = given.cut && new (require("node:sqlite").DatabaseSync)(path.join(state, "cuts-" + repo.replace("/", "-") + "-" + record.pr + ".sqlite"));
     try {
       if (lock) lock.exec("BEGIN EXCLUSIVE");
       if (owner || given.cut) record = await io.addUnlessHeld(record.pr, current => checked(current) && null);
       const old = record.marks[id];
-      const retry = given.cut && old?.cut;
-      if (retry && (old.reason !== reason || old.cut.loss !== given.cut.loss || old.cut.impact !== detail ||
-          old.cut.recommendation !== given.cut.recommendation || old.cut.list !== given.cut.list || !!old.card !== owner))
-        throw Error("This cut is already recorded. Resolve the existing entry before changing it");
+      const previous = old?.cut;
+      const withdrawn = previous && old.card && old.card !== "asking" && evidence("withdrawal", old.card, markKey(record, id));
+      const retry = given.cut && previous && !withdrawn && old.reason === reason && previous.loss === given.cut.loss &&
+        previous.impact === detail && previous.recommendation === given.cut.recommendation && previous.list === given.cut.list && !!old.card === owner;
       if (owner) {
         const again = (await refusedBefore(record, key => io.evidence("answer", key))).find(item => item.id === id);
         if (again) throw Error(id + " is " + again.before + " again, and the owner said no to this fault. Fix it");
-        if (retry) Object.assign(given, { at: old.at, card: old.card });
-        else given.card = given.cut ? cutCard(record, finding, given, markQuestion) : askCard(markQuestion(record, id, given));
+      }
+      if (given.cut) {
+        Object.assign(cutAction, { repo, pr: record.pr, finding: id, list: given.cut.list, impact: detail });
+        if (retry) Object.assign(given, { at: old.at, card: old.card, cut: { ...previous } });
+        else {
+          if (previous && old.card && !withdrawn && old.mark !== "fixed")
+            throw Error("Resolve the earlier owner request first. Repair a refused cut or withdraw an unanswered request before replacing it");
+          if (previous?.list === given.cut.list) {
+            const prior = previous.comment === "pending" ? activeComments(listComments(previous.list)).find(row =>
+              row.text.split("\n")[0] === "Review cut " + repo + "#" + record.pr + "/" + id)?.id : previous.comment;
+            if (prior) given.cut.replaces = prior;
+          }
+          record = await io.addUnlessHeld(record.pr, checked);
+        }
+      }
+      if (owner) {
+        if (given.card === "asking") {
+          given.card = askCard(markQuestion(record, id, given));
+          if (given.cut) record = await io.addUnlessHeld(record.pr, checked);
+        }
+        cutAction.card = given.card;
         console.log("Asked the owner: card " + given.card);
       }
       if (given.cut) {
         given.cut.comment = recordCut(record, finding, given);
         console.log("Recorded on " + given.cut.list + " comment " + given.cut.comment);
       }
-      if (!retry) record = await io.addUnlessHeld(record.pr, checked);
+      if (!retry || previous.comment !== given.cut.comment) record = await io.addUnlessHeld(record.pr, checked);
     } finally { if (lock) lock.close(); }
     const { serious, already } = record.findings.find(item => item.id === id);
     if (!approved && !owner && mark !== "fixed" && serious && !already) {
@@ -354,9 +418,14 @@ async function settle() {
   }
   const last = record.rounds.at(-1);
   const open = openReasons(record, last.head, last.intent, required);
+  const cuts = !id && cutReport(record, open);
+  if (cuts) {
+    console.log("Review answers and sitting: " + JSON.stringify(cuts));
+    if (cuts.checkDelay) console.log("No cut requires a wait. Check other release conditions before delaying this change.");
+  }
   console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
   const withdrawn = record.marks[id]?.withdrawn;
-  return { repo, pr: record.pr, open: open.length, ...(withdrawn ? { withdrawn } : {}),
+  return { repo, pr: record.pr, open: open.length, ...(cuts && { cuts }), ...cutAction, ...(withdrawn ? { withdrawn } : {}),
     ...(id ? { finding: id, mark, reason, owner, ...(record.marks[id].cut ? { list: record.marks[id].cut.list, comment: record.marks[id].cut.comment, impact: record.marks[id].cut.impact } : {}), trigger: !!record.findings.find(item => item.id === id).happens } : {}) };
 }
 function readActionRows() {
@@ -523,6 +592,6 @@ let intent;
   process.exitCode = 1;
   const reason = err instanceof SyntaxError ? "Invalid JSON" : err.message;
   console.error(reason);
-  return { outcome: "refused", reason, ...(intent && { sha256: intent }) };
+  return { outcome: "refused", reason, ...cutAction, ...(intent && { sha256: intent }) };
 }).then(result => appendAction({ ts: new Date().toISOString(), duration_ms: Date.now() - started, change_id,
   action: "change-" + (["intent","brief","verify-intent","closeout","replay","land","review","settle","circles-grade","circles-counts"].includes(command) ? command : "usage"), stage: "result", ...result }));

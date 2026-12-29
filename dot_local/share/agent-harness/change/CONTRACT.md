@@ -360,7 +360,10 @@ one, use `change settle 42 <finding-id>` with one answer.
   an applicable owner decision. The lead and Coordinator judge the evidence.
 - `cut small|noticeable|safety|proof|cost "loss" "why" "recommendation"` reads
   the shared list named in the Coordinator's private STATE.md. It writes one
-  comment for the finding and reads it back before saving the answer.
+  comment for the finding and reads it back before completing the answer.
+  A pending mark holds the change and keeps the card even if writing fails.
+  Withdraw an unanswered question before replacing it. A correction links
+  the comment it replaces. Only the newest version belongs in the sitting.
   Repeat the same command after a failure. It reuses the card and comment.
   The mark records the impact, list and comment ID. The action log records
   these references. The comment links the change and its approval if needed.
@@ -374,8 +377,14 @@ An open question or answer keeps the existing protection. A repair is rechecked.
 Unrelated advice keeps its existing handling. Use `fixed`, `declined` with
 a reason or `follow-up` with a reason. An unrelated serious risk left for
 later needs `--owner`. Keep checking for unreported cuts by hand, including
-the weekly sample. Fix any unreported serious risk or raise it before landing. Compare answers, approvals, the list and merge receipts
-for missing answers, duplicates, missing cuts and needless delays.
+the weekly sample. Fix any unreported serious risk or raise it before landing. Run
+`change settle <pr>` before release and at the next sitting. It compares
+answers, approvals, list references and local merge receipts. Resolve missing
+answers and lost or duplicate comments. A delay flag means no cut is holding
+the change. Check for other reasons before calling the delay unnecessary.
+For manual entries include the full pull request URL on its own line and
+a line beginning with `Loss: `. Only exact loss wording groups duplicates.
+Check paraphrases and answers by hand. An unavailable list is unknown.
 
 When every question about the finding was withdrawn unanswered, the
 ordinary rules apply again. The next mark without `--owner` clears the

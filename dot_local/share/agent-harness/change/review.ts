@@ -4,7 +4,7 @@ import type { Intent } from "./intent.ts";
 
 export type Marking = "fixed" | "declined" | "follow-up";
 // `round` is the number of rounds there were when the lead marked it. A fix needs a later round.
-export type Cut = { impact: "small" | "noticeable" | "safety" | "proof" | "cost"; loss: string; recommendation: string; list: string; comment: string };
+export type Cut = { impact: "small" | "noticeable" | "safety" | "proof" | "cost"; loss: string; recommendation: string; list: string; comment: string; replaces?: string };
 export type Mark = { proof?: string; cut?: Cut; mark: Marking; reason: string; at: string; round: number; card: string; withdrawn?: { card: string; reason: string } };
 export type Finding = {
   id: string; round: number; reviewer: string; approved?: boolean; key: string; where: string; breaks: string; serious: boolean;
@@ -302,6 +302,7 @@ export function openReasons(record: ReviewRecord | null, head: string, intent: s
     if (!mark && isDoubt(finding)) reasons.push("one reviewer says #" + record.pr + " does not fit (" + breaks + "). Run change settle " +
       record.pr + " " + id + " with fixed, wrong or cut");
     else if (!mark) reasons.push(id + " is not marked");
+    else if (mark.cut?.comment === "pending") reasons.push(id + ": repeat the cut answer to confirm the shared entry");
     else if (mark.mark !== "fixed" && !mark.reason.trim()) reasons.push(id + " is " + mark.mark + " without a reason");
     else if (answerProblem(finding, mark)) reasons.push(id + ": " + answerProblem(finding, mark));
     else if (mark.mark === "fixed" && mark.round >= record.rounds.length) reasons.push(id + " is marked fixed but not rechecked");
