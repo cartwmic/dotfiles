@@ -1563,7 +1563,7 @@ class Heavy(unittest.TestCase):
         self.assertEqual(bash_rules.refusal("docker run x", full)[0], "heavy")
         self.assertIsNone(bash_rules.refusal("git status", full))
         self.assertEqual(bash_rules.refusal("npx vitest run", full)[2], "npx vitest")   # the matched name, for the guard log
-        self.assertIsNone(bash_rules.refusal("docker run x", full)[2])
+        self.assertEqual(bash_rules.refusal("docker run x", full)[2], "docker run")
 
 
 class DocumentedSingleTestRuns(unittest.TestCase):

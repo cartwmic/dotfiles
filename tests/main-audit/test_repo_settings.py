@@ -201,9 +201,29 @@ class RepoSettingsSubcommand(unittest.TestCase):
                 self.assertIn(why, err)
                 self.assertEqual((self.log()[-1]["exit"], why in self.log()[-1]["error"]), (2, True))
 
+    def test_typo_respects_log_root(self):
+        log = self.state / "alternate"
+        code, lines, err = self.run_check({}, "--log-root", str(log), "--typo", repo=None)
+        self.assertEqual((code, lines), (2, []))
+        row = json.loads((log / "repo-settings.jsonl").read_text())
+        self.assertIn("--typo", row["error"])
+
+    def test_parser_errors_return_two_and_log_usage(self):
+        for args in (("--typo",), ("--expected",), ("one", "two")):
+            with self.subTest(args=args):
+                code, lines, err = self.run_check({}, *args, repo=None)
+                self.assertEqual((code, lines), (2, []))
+                self.assertIn("usage:", err)
+                self.assertEqual(self.log()[-1]["exit"], 2)
+                self.assertTrue(self.log()[-1]["error"])
+
     def test_help_exits_0_prints_the_help_and_reads_nothing(self):
         helped = subprocess.run([sys.executable, str(SCRIPT), "repo-settings", "--help"], capture_output=True, text=True, env=self.env)
         self.assertEqual((helped.returncode, bool(helped.stdout.strip()), helped.stderr), (0, True, ""))
+        for key in ONE_DIFFERENCE:
+            self.assertIn(key, helped.stdout)
+        for status in ("0", "1", "2"):
+            self.assertIn(status, helped.stdout)
         self.assertFalse((self.state / "main-audit/repo-settings.jsonl").exists())
 
     def test_the_shipped_expected_file_has_a_table_for_loop_engine_with_only_known_keys(self):

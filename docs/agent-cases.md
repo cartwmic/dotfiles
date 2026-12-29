@@ -84,7 +84,7 @@ agent-cases compare                                                       # prin
 
 ## Benchmarking System One rules
 
-`agent-cases bench --rule <rule> --gold <path> [--model M] [--promote] [--timeout S] [--kind delivered|plan] [--deadline S]` evaluates a System One rule against a balanced gold set (`>= 40` positives, `>= 40` negatives, `>= 90%` precision, `>= 90%` recall) using the tests key and promotes the rule to `once` when `--promote` is passed and the rule is eligible.
+`agent-cases bench --rule <rule> --gold <path> [--model M] [--promote] [--timeout S] [--kind delivered|plan] [--deadline S]` evaluates a System One rule against a balanced gold set (`>= 40` positives, `>= 40` negatives, `>= 90%` precision, `>= 90%` recall) using the tests key and prints the result. Only `promoted=once` confirms that the command saved the mode. An eligible score alone leaves the mode unchanged. With `--promote`, an ineligible score prints `promoted=unavailable` and exits 2.
 
 ## What it cannot judge
 

@@ -249,6 +249,7 @@ def main(
                 return 2
             if args.value == "default":
                 reset = run_mode_reset(
+                    now_ms=_ms_now,
                     target=args.target,
                     state=state,
                     log=log,
