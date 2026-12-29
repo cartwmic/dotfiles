@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import time
 from typing import NamedTuple
 
 REPO = Path(__file__).resolve().parents[1]
@@ -143,7 +142,7 @@ PERSONAL = {"decision-measures", "design-matrix", "lead-next", "pace-check", "sh
 NO_RUNNER = "The job was not acquired by Runner of type hosted even after multiple attempts"
 
 
-def require_stalled(run, mini, info, page, annotations, now):
+def require_stalled(run, mini, info, page, annotations):
     tag = "blood-bins-" + mini.build[:12]
     if (not re.fullmatch("[0-9a-f]{40}", mini.build) or mini.attempt < 1 or mini.job < 1
             or info["id"] != int(run) or info["run_attempt"] != mini.attempt
@@ -167,15 +166,11 @@ def require_stalled(run, mini, info, page, annotations, now):
     if (mac["id"] != mini.job or mac["runner_id"] != 0 or mac["runner_name"] != "" or mac["steps"] != []
             or mac["runner_group_id"] != 0 or mac["runner_group_name"] != "" or mac["labels"] != ["macos-15"]):
         raise SystemExit("Expected an unassigned Mac without steps")
-    end = now
-    if (mac["status"], mac["conclusion"]) == ("completed", "cancelled"):
-        if (info["status"] != "completed" or info["conclusion"] not in ("failure", "cancelled")
-                or not any(a["message"] == NO_RUNNER for a in annotations)):
-            raise SystemExit("Expected GitHub confirmation that no runner acquired the job")
-        end = datetime.fromisoformat(mac["completed_at"].replace("Z", "+00:00"))
-    elif (mac["status"] != "queued" or mac["conclusion"] is not None
-          or info["status"] != "in_progress" or info["conclusion"] is not None):
-        raise SystemExit("Expected a queued Mac build")
+    if (mac["status"] != "completed" or mac["conclusion"] != "cancelled"
+            or info["status"] != "completed" or info["conclusion"] not in ("failure", "cancelled")
+            or not any(a["message"] == NO_RUNNER for a in annotations)):
+        raise SystemExit("Wait for GitHub to confirm that no runner acquired the job")
+    end = datetime.fromisoformat(mac["completed_at"].replace("Z", "+00:00"))
     if (end - datetime.fromisoformat(mac["created_at"].replace("Z", "+00:00"))).total_seconds() < 900:
         raise SystemExit("Mac must wait at least 15 minutes")
 
@@ -244,7 +239,7 @@ def stalled_build(run, directory):
         raise SystemExit("Missing Mac build")
     mini = MiniBuild(info["head_sha"], attempt, mac["id"], directory)
     annotations = api(f"check-runs/{mini.job}/annotations") if mac["conclusion"] == "cancelled" else []
-    require_stalled(run, mini, info, jobs, annotations, datetime.now(timezone.utc))
+    require_stalled(run, mini, info, jobs, annotations)
     ref = api("git/ref/tags/blood-bins-" + mini.build[:12])["object"]
     if ref["type"] != "commit" or ref["sha"] != mini.build:
         raise SystemExit("Release tag does not point to the build commit")
@@ -315,22 +310,6 @@ def check_personal_archive(name, file):
             raise SystemExit("Invalid personal executable")
 
 
-def monitor(run, mini, passed):
-    while True:
-        job = api(f"actions/jobs/{mini.job}")
-        if (job["id"], job["run_id"], job["run_attempt"], job["head_sha"]) != (
-                mini.job, int(run), mini.attempt, mini.build):
-            raise SystemExit("Lost the original Mac job")
-        if job["status"] == "completed":
-            if job["conclusion"] == "cancelled":
-                if stalled_build(run, mini.directory) != mini:
-                    raise SystemExit("Release attempt changed")
-            elif job["conclusion"] != ("success" if passed else "failure"):
-                raise SystemExit("Mac results disagree or are incomplete. Repair before release")
-            return job["conclusion"]
-        time.sleep(15)
-
-
 def prepare_mini(root, run, pr, directory, names):
     if not names or not names <= PERSONAL:
         raise SystemExit("Use hosted builds for work or unknown packages")
@@ -354,7 +333,6 @@ def prepare_mini(root, run, pr, directory, names):
             if result.returncode == 1:
                 post_result(run, mini, "failure", "Mini build failed")
                 pending = None
-                monitor(run, mini, False)
                 raise SystemExit("Mini build failed")
             if result.returncode:
                 raise SystemExit("Mini unavailable")
@@ -373,18 +351,15 @@ def prepare_mini(root, run, pr, directory, names):
                 check_personal_archive(name, file)
                 archives.append(file)
             check_release_text(archives)
-            try:
-                if stalled_build(run, directory) != mini:
-                    raise SystemExit("Release attempt changed")
-                directory.mkdir(mode=0o700)
-                for file in archives:
-                    shutil.copyfile(file, directory / file.name)
-                    print(f"{sha256_file(file)}  {file.name}", flush=True)
-                post_result(run, mini, "success", manifest_digest(archives))
-                pending = None
-                require_mini_pass(run, mini, archives)
-            finally:
-                monitor(run, mini, True)
+            if stalled_build(run, directory) != mini:
+                raise SystemExit("Release attempt changed")
+            directory.mkdir(mode=0o700)
+            for file in archives:
+                shutil.copyfile(file, directory / file.name)
+                print(f"{sha256_file(file)}  {file.name}", flush=True)
+            post_result(run, mini, "success", manifest_digest(archives))
+            pending = None
+            require_mini_pass(run, mini, archives)
         finally:
             if pending is not None:
                 post_result(run, mini, "error", "Mini unavailable")

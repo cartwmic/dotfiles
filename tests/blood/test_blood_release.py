@@ -1,4 +1,3 @@
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -37,9 +36,8 @@ class Release(unittest.TestCase):
         mini = release.MiniBuild("a" * 40, 1, 3, Path("mini"))
         info, page = evidence(mini.build)
         linux, _, mac = page["jobs"]
-        def check(notices=(NOTICE,), second=1):
-            now = datetime(2026, 12, 28, 15, 0, second, tzinfo=timezone.utc)
-            release.require_stalled("42", mini, info, page, [{"message": n} for n in notices], now)
+        def check(notices=(NOTICE,)):
+            release.require_stalled("42", mini, info, page, [{"message": n} for n in notices])
 
         check()
         with self.assertRaises(SystemExit):
@@ -59,9 +57,10 @@ class Release(unittest.TestCase):
                 obj[key] = old
         info.update(status="in_progress", conclusion=None)
         mac.update(status="queued", conclusion=None, completed_at=None)
-        check([])
         with self.assertRaises(SystemExit):
-            check([], 0)
+            check([])
+        with self.assertRaises(SystemExit):
+            check()
 
     def test_exact_repository_owner(self):
         repo = dict(full_name="cartwmic/dotfiles", fork=False, owner=dict(login="cartwmic", id=731))
@@ -141,7 +140,6 @@ class Release(unittest.TestCase):
                 (home / name).write_text(json.dumps(data))
             save("run", info)
             save("jobs", page)
-            save("job", page["jobs"][-1])
             save("annotations", [dict(message=NOTICE)])
             save("tag", dict(object=dict(type="commit", sha=build)))
             status = dict(context="mini/blood-release/42/1/3", creator=dict(id=731),
@@ -207,7 +205,6 @@ case "$*" in
  *"run view"*) if test -f hosted-ok; then cat hosted-ok; else echo '{"headSha":"BUILD","headBranch":"TAG","conclusion":"failure","workflowName":"Blood Release","event":"push"}'; fi;;
  *"run download"*) cp -R hosted/. "$7/";;
  *"release create"*) printf '%s\\n' "$@" > uploaded;;
- "api repos/cartwmic/dotfiles/actions/jobs/3") cat job;;
  "api repos/cartwmic/dotfiles/actions/runs/42") cat run;;
  "api repos/cartwmic/dotfiles/actions/runs/42/attempts/1/jobs") cat jobs;;
  "api repos/cartwmic/dotfiles/check-runs/3/annotations") cat annotations;;
@@ -254,6 +251,13 @@ esac
             self.assertIn("account", prepare().stderr)
             self.assertFalse((home / "calls").exists())
             save("user", owner)
+            save("run", dict(info, status="in_progress", conclusion=None))
+            save("jobs", dict(page, jobs=[*page["jobs"][:-1], dict(page["jobs"][-1], status="queued", conclusion=None, completed_at=None)]))
+            self.assertNotEqual(prepare().returncode, 0)
+            self.assertFalse((home / "started").exists())
+            self.assertFalse((home / "calls").exists())
+            save("run", info)
+            save("jobs", page)
             worker = home / "bin/mini-worker"
             (home / "bad-origin").touch()
             self.assertNotEqual(prepare().returncode, 0)
@@ -271,12 +275,10 @@ esac
             mac.write_bytes(original)
             (home / "calls").unlink()
             (home / "fail").touch()
-            save("job", dict(page["jobs"][-1], conclusion="success"))
-            self.assertIn("disagree", prepare().stderr)
+            self.assertIn("Mini build failed", prepare().stderr)
             self.assertEqual((home / "failure").read_text(), "failed\n")
             self.assertFalse((home / "verified").exists())
             (home / "fail").unlink()
-            save("job", page["jobs"][-1])
             prepared = prepare()
             self.assertEqual(prepared.returncode, 0, prepared.stderr)
             self.assertEqual((home / "calls").read_text(), "called\ncalled\n")
@@ -304,7 +306,7 @@ esac
             log = home / ".local/state/blood/mini-release.jsonl"
             records = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(sum(r["outcome"] == "success" for r in records), 2)
-            self.assertTrue(any("disagree" in r["outcome"] for r in records))
+            self.assertTrue(any("Mini build failed" in r["outcome"] for r in records))
 
 
 if __name__ == "__main__":

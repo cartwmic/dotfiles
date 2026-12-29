@@ -195,22 +195,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         if (!check || check.status !== "completed") pending.push(name);
         else if (check.conclusion !== "success") throw failed("Require successful GitHub Actions " + name + " on " + target.head);
       }
-      if (!pending.length) {
-        if (required && p.repo === "cartwmic/dotfiles") {
-          const items = new Map([...pins, target].map(pin => [pin.pr, pin]));
-          await Promise.all([...items.values()].map(async item => {
-            const pull = await api("pulls/" + item.pr);
-            if (pull.head.sha !== item.head) throw Error("Pull request changed. Restart land");
-            if (!pull.merge_commit_sha) return;
-            const merge = sha(pull.merge_commit_sha);
-            const pages = await api("commits/" + merge + "/statuses?per_page=100", "--paginate", "--slurp");
-            if (pages.flat().some((row: any) => row.context.toLowerCase().startsWith("mini/mise-tests/") &&
-                row.state === "failure" && row.creator.id === pull.base.repo.owner.id))
-              throw failed("Mini failed on " + merge + ". Investigate before landing");
-          }));
-        }
-        return;
-      }
+      if (!pending.length) return;
       if (Date.now() >= deadline) throw Error((wait ? "Timed out waiting for " : "Not finished yet: ") + pending.join(", ") + " on " + target.head);
       await timers.setTimeout(poll);
     }
@@ -334,18 +319,18 @@ async function miniTest(pr: number) {
     const open = ["queued", "in_progress"].includes(run.status) && !duplicateGate &&
       (!gate || (gate.run_id === run.id && gate.run_attempt === run.run_attempt && gate.head_sha === head &&
         gate.conclusion === null && ["queued", "waiting", "pending", "in_progress"].includes(gate.status)));
-    return { job, open };
+    if (!open) throw Error("Cannot confirm ci-ok is still open. Start a new GitHub CI attempt");
+    if (job.status !== "completed" || job.conclusion !== "cancelled" || !unassigned(job) ||
+        !(Date.parse(job.completed_at) - Date.parse(job.created_at) >= 900_000) ||
+        !(await api("check-runs/" + job.id + "/annotations")).some((n: any) =>
+          n.message === "The job was not acquired by Runner of type hosted even after multiple attempts"))
+      throw Error("Wait for GitHub to give up after at least 15 minutes without assigning a Mac or starting any step");
+    return job;
   };
-  const closed = "Cannot confirm ci-ok is still open. Start a new GitHub CI attempt";
-  const { job: first, open } = await latest();
-  if (!open) throw Error(closed);
+  const first = await latest();
   const context = "mini/mise-tests/" + first.run_id + "/" + first.run_attempt;
   const description = "reviewed " + merge + " job " + first.id;
-  Object.assign(details, { context, merge, job: first.id });
-  const stalled = async (job: any) => job.status === "completed" && job.conclusion === "cancelled" && unassigned(job) &&
-    Date.parse(job.completed_at) - Date.parse(job.created_at) >= 900_000 &&
-    (await api("check-runs/" + job.id + "/annotations")).some((n: any) =>
-      n.message === "The job was not acquired by Runner of type hosted even after multiple attempts");
+  Object.assign(details, { context, merge, job: first.id, queuedAt: first.created_at, cancelledAt: first.completed_at });
   const verdicts = async () => {
     const statuses = await api("commits/" + merge + "/statuses?per_page=100", "--paginate", "--slurp");
     return statuses.flat().filter((s: any) => s.context.toLowerCase() === context);
@@ -356,9 +341,6 @@ async function miniTest(pr: number) {
       throw Error("Cannot confirm the Mini verdict on GitHub");
     return sent.id;
   };
-  const queued = first.status === "queued" && first.conclusion === null && unassigned(first) &&
-    Date.now() - Date.parse(first.created_at) >= 900_000;
-  if (!queued && !await stalled(first)) throw Error("Only start after 15 minutes queued without a Mac");
   if ((await verdicts()).length) throw Error("Mini verdict already submitted");
   const pending = await post("pending");
   log("started");
@@ -367,21 +349,10 @@ async function miniTest(pr: number) {
   });
   if (worker.status !== 0 && worker.status !== 1) {
     await post("error");
-    throw Error("Mini unavailable. Use the hosted Mac result");
+    throw Error("Mini unavailable. Start a new GitHub CI attempt");
   }
   const state = worker.status === 0 ? "success" : "failure";
   details.mini = state;
-  const currentJob = async () => {
-    const { job, open } = await latest();
-    if (job.id !== first.id || job.run_id !== first.run_id || job.run_attempt !== first.run_attempt)
-      throw Error("Mac job changed. Check the new attempt");
-    if (["success", "failure"].includes(job.conclusion) && job.conclusion !== state) {
-      details.hosted = job.conclusion;
-      log("disagreement");
-      throw Error("DISAGREEMENT: Mini " + state + ", GitHub Mac " + job.conclusion + ". Stop landing and investigate " + merge);
-    }
-    return { job, open };
-  };
   try {
     const again = await admit();
     if (again.owner !== owner || again.merge !== merge || again.base !== base || again.head !== head || again.branch !== branch)
@@ -389,29 +360,17 @@ async function miniTest(pr: number) {
     const rows = await verdicts();
     if (rows.length !== 1 || rows[0].id !== pending || rows[0].state !== "pending" || rows[0].creator.id !== owner)
       throw Error("Mini verdict changed");
-    const { open } = await currentJob();
-    if (!open && state === "success") throw Error(closed);
+    const job = await latest();
+    if (job.id !== first.id || job.run_id !== first.run_id || job.run_attempt !== first.run_attempt)
+      throw Error("Mac job changed. Check the new attempt");
   } catch (error) {
     await post(state === "success" ? "error" : "failure");
     throw error;
   }
   await post(state);
   log("submitted");
-  console.log("Mini " + state + ". Following https://github.com/" + repo + "/actions/runs/" + first.run_id + "/job/" + first.id);
-  for (;;) {
-    const { job } = await currentJob();
-    if (job.status === "completed") {
-      details.hosted = job.conclusion;
-      const cancelled = await stalled(job);
-      log("finished");
-      if (state !== "success" || !(job.conclusion === "success" || cancelled))
-        throw Error("Mini " + state + ", GitHub Mac " + job.conclusion + ". Check ci-ok before landing");
-      console.log("GitHub Mac " + job.conclusion + ". Check ci-ok for the required verdict.");
-      return;
-    }
-    if (!["queued", "in_progress", "waiting", "pending"].includes(job.status)) throw Error("Unknown hosted Mac job state");
-    await timers.setTimeout(15_000);
-  }
+  if (state === "failure") throw Error("Mini tests failed. Repair before landing");
+  console.log("Mini pass submitted. Require successful ci-ok for this attempt before landing.");
 }
 
 if (process.argv[1] === path.join(homedir(), ".local/share/agent-harness/workflow_clients/land-ready.ts")) {

@@ -356,6 +356,8 @@ class Workflow(unittest.TestCase):
                    **{"mise-tests": hosted}, **kwargs)
 
         verdict(0)
+        verdict(0, hosted="abandoned", rows=[mac])
+        verdict(1, hosted="abandoned", rows=[mac], notice=False)
         verdict(1, repository=dict(owner, full_name="other/dotfiles"))
         for invalid in (None, 0, -1, True, 8123.0, "8123", 8124):
             verdict(1, repository=dict(owner, owner={"id": invalid}))

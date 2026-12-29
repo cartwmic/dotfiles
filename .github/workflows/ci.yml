@@ -405,6 +405,8 @@ jobs:
               return json.loads(subprocess.check_output(["gh", "api", f"repos/cartwmic/dotfiles/{path}", *options]))
 
           def check_mac(hosted):
+              if hosted == "abandoned":
+                  hosted = "cancelled"
               if hosted not in ("success", "cancelled"):
                   raise SystemExit("Mac tests must pass")
               with open(os.environ["GITHUB_EVENT_PATH"]) as payload:

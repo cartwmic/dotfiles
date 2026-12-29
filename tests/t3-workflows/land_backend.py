@@ -178,15 +178,13 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                         emit({"total_count": 1, "workflow_runs": [mini["run"]]})
                     if route == "actions/runs/33/attempts/2/jobs?per_page=100":
                         job = mini["job"]
-                        if (cwd / "sent").exists():
-                            job.update(status="completed", conclusion=mini["late"])
                         jobs = [job] + mini.get("aggregate", [])
                         emit({"total_count": len(jobs), "jobs": jobs})
                     if route == "commits/" + data["7"]["merge_commit_sha"] + "/statuses?per_page=100":
                         pending = cwd / "pending"
                         emit([[json.loads(pending.read_text())] if pending.exists() else mini.get("statuses", [])])
                     if route == "check-runs/44/annotations":
-                        emit([{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}])
+                        emit([] if mini.get("external") else [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}])
                     if route == "statuses/" + data["7"]["merge_commit_sha"]:
                         row = dict(arg.split("=", 1) for arg in args if "=" in arg)
                         row["creator"] = {"id": mini["account"]}
