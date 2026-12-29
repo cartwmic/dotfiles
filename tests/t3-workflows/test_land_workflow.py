@@ -52,7 +52,10 @@ git('config', 'url.' + origin + '.insteadOf', 'https://github.com/'+repo+'.git')
 const base = git('rev-parse','HEAD');
 function commit(branch, parent, files) {
   git('switch','-q','-c',branch,parent);
-  for (const [name, body] of Object.entries(files)) fs.writeFileSync(file(name), body);
+  for (const [name, body] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(file(name)), {recursive:true});
+    fs.writeFileSync(file(name), body);
+  }
   git('add',...Object.keys(files)); git('commit','-qm',branch); git('push','-q','origin',branch);
   return git('rev-parse','HEAD');
 }
@@ -95,7 +98,7 @@ writeClient(path.join(ghDirForLand,'gh'));
 for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
-for (const name of ['hooks/pr_plane_key.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py']) copy(path.join(harnessDir,name),path.join(installed,name));
+for (const name of ['hooks/pr_plane_key.py','hooks/parity_table.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py']) copy(path.join(harnessDir,name),path.join(installed,name));
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
@@ -552,6 +555,47 @@ assert.equal(approved.outcome,'merged',JSON.stringify(approved));
 assert(!calls().some(args=>args.includes('--admin')));
 data[7].head.sha=member;
 await reject('',/answered owner card/);
+""")
+
+    def test_parity_board_item_gate_in_land(self):
+        self.journey(r"""
+const parityRel = 'dot_local/share/agent-harness/hooks/parity_table.py';
+const tableWithGap = item => [
+  'ACCEPTED_CARD = "4c28954e"',
+  'NO_JOBS = "Read-only jobs never start here."',
+  'LACKS = {',
+  item ? `    "claude": {"shartifact-vouch/Monitor": Gap(reason="tracked gap", item="${item}")},` : '    "claude": {},',
+  '    "codex": {"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD)},',
+  '}',
+  '',
+].join('\n');
+const closedHead = commit('parity-closed', base, {[parityRel]: tableWithGap('AGENT-9001')});
+const missingHead = commit('parity-missing', base, {[parityRel]: tableWithGap('AGENT-9002')});
+const unknownHead = commit('parity-unknown', base, {[parityRel]: tableWithGap('AGENT-9003')});
+const openHead = commit('parity-open', base, {[parityRel]: tableWithGap('AGENT-9004')});
+data.plane_items = {
+  'AGENT-9001': {group: 'completed'},
+  'AGENT-9002': {exit: 3},
+  'AGENT-9003': {exit: 1},
+  'AGENT-9004': {group: 'started'},
+};
+for (const sha of [closedHead, missingHead, unknownHead]) {
+  data[7].head.sha = sha;
+  await reject('', /Parity board-item check failed for #7/);
+}
+// An un-rebased PR branched before main removed a closed gap must still merge when combined.head is clean.
+const oldMain = commit('old-main-with-closed-gap', base, {[parityRel]: tableWithGap('AGENT-9001')});
+const unrelatedPr = commit('unrelated-pr-from-old-main', oldMain, {'unrelated.txt': 'ok\n'});
+const cleanMain = commit('clean-main-without-gap', oldMain, {[parityRel]: tableWithGap(null)});
+data.base = cleanMain;
+data[7].head.sha = unrelatedPr;
+const rebasedOk = await land();
+assert.equal(rebasedOk.outcome, 'merged', JSON.stringify(rebasedOk));
+// Reset base and verify an open board item on the composed head merges.
+data.base = base;
+data[7].head.sha = openHead;
+const ok = await land();
+assert.equal(ok.outcome, 'merged', JSON.stringify(ok));
 """)
 
     def test_shared_path_and_required_workflows(self):
