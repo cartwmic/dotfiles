@@ -6,7 +6,8 @@ new version with its own record at `committed`. T3 makes the copy and goes back 
 is too old for the new build is left out, and told, and the others go on. Guide: docs/t3-nightly.md.
 
     python3 -I - there look|renew|copy|update VERSION|install TOKEN|programs     the half that runs on the machine itself; this file is sent to it over standard input
-    t3_nightly.py mac                                   the same night on the work computer, for its own T3 and nothing else (local.t3-nightly.plist)
+    t3_nightly.py mac                                   the same night on the work computer, for its own T3, and then `files` (local.t3-nightly.plist)
+    t3_nightly.py files                                 the normal update of our set-up there: `dotfiles-update`, once
 """
 import base64
 import contextlib
@@ -36,6 +37,7 @@ LOGS = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-
 LOOKS = 120        # one every 15 seconds: 30 minutes. Past updates here took 4 to 15. Not the clock: a Mac that sleeps makes no looks
 ROOM = 5 * 10 ** 9   # stays free beside the copy, for the app's own download too
 TELL_S = 23 * 3600   # a message still waiting then stays for the next night, which must begin
+FILES_S = 3600       # an update of our set-up that hangs may not keep the next night from starting
 CHECKS = 60        # one every 3 seconds, for T3's view of the programs
 RUN = os.urandom(4).hex()   # one night
 SAID = []   # why the first try to send a message failed
@@ -360,6 +362,9 @@ class World:
     def machines(self, config):
         return json.loads((config / "t3-nightly.json").read_text())["machines"]
 
+    def files(self, config):
+        """The personal machines get our set-up from `land` and `agent-host-sync`."""
+
     def notice(self, text):
         pass
 
@@ -385,6 +390,14 @@ class Mac(World):
     def too_late(self):
         """The Mac may have slept during the copy or the download. T3 does not restart in the working day."""
         return "it was 05:00 or later before the install" if time.localtime(self.now()).tm_hour >= 5 else None
+
+    def files(self, config):
+        """Our set-up, after T3 and whatever became of T3. In a session of its own: when the update brings a new plist for this job, its loader ends the job, and the update must go on to load it again."""
+        why = "%s is there" % (config / "dotfiles-nightly.off") if (config / "dotfiles-nightly.off").exists() else None
+        why = why or (None if 3 <= time.localtime(self.now()).tm_hour < 5 else "it is not between 03:00 and 05:00")
+        if why:
+            return log(entry(self, "files", result="skipped", why=why))
+        subprocess.run([sys.executable, "-I", __file__, "files"], start_new_session=True)
 
     def approved(self, config):
         return True, None   # schedule-approvals.yaml is on the personal machines only
@@ -495,6 +508,46 @@ def night(world, machines):
     return "\n".join(["The nightly update of %s:" % date, *told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
 
 
+def keep(world, told):
+    """Behind what still waits there."""
+    with open(LOGS / "t3-nightly.unsent", "a") as unsent:
+        unsent.write(told + "\n\n")
+    world.notice(told)
+
+
+def rows(path):
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def files(world):
+    """`dotfiles-update` as an agent there runs it, in a login shell. It leaves a file that was changed there alone and says so in its own log. The same files are told once, not every night."""
+    own, held = HOME / ".local/state/dotfiles-update/log.jsonl", [row["held"] for row in rows(LOGS / "t3-nightly.jsonl") if "held" in row]
+    before = len(rows(own))
+    update = subprocess.Popen(["zsh", "-lc", "dotfiles-update"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    try:
+        said = update.communicate(timeout=FILES_S)[0]
+    except subprocess.TimeoutExpired:
+        os.killpg(update.pid, signal.SIGKILL)
+        said = update.communicate()[0] + "\nit was ended after %d minutes" % (FILES_S // 60)
+    print(said, flush=True)
+    done = (rows(own)[before:] or [{}])[-1]
+    line = entry(world, "files", result="done", before=done.get("source_was"), after=done.get("source_now"), applied=len(done.get("applied", [])), scripts=[script["name"] for script in done.get("scripts", [])])
+    told = None
+    if update.returncode == 0 or update.returncode == 3 and done.get("held"):   # 3: everything else is applied
+        line["held"] = sorted(row["path"] for row in done.get("held", []))
+        if line["held"]:
+            line["result"] = "held"
+            told = None if held[-1:] == [line["held"]] else ("These files were changed on this computer, so the nightly update of our set-up left them as they are: %s. The other files are updated; the installation steps wait until "
+                                                              "each one is settled. That is the owner's decision: ask, and then run `dotfiles-update --take-source PATH` (it saves the copy here first)." % ", ".join(line["held"]))
+    else:
+        line.update(result="failed", why=(said.strip().splitlines() or ["no answer"])[-1][:300])
+        told = "The nightly update of our set-up failed: %s. It is tried again the next night. Whole output: ~/Library/Logs/t3-nightly.log" % line["why"]
+    log(line)
+    if told:
+        keep(world, told + " Log: ~/.local/state/agent-ops/t3-nightly.jsonl")
+    deliver(world)   # the job that waits for this may be gone
+
+
 def deliver(world):
     """One try to tell what lies in the file; why it failed, or None. The file goes only when T3 has the message, so it outlives a restart of this computer."""
     unsent = LOGS / "t3-nightly.unsent"
@@ -519,8 +572,10 @@ def log(line):
 def main(argv, world=None):
     if argv[:1] == ["there"]:
         return print(json.dumps({"look": look, "renew": renew, "copy": copy, "update": update, "install": install, "programs": programs}[argv[1]](*argv[2:])))
-    world, config = world or (Mac() if argv == ["mac"] else World()), HOME / ".config/agent-harness"
+    world, config = world or (Mac() if argv else World()), HOME / ".config/agent-harness"
     LOGS.mkdir(parents=True, exist_ok=True)
+    if argv == ["files"]:
+        return files(world)
     until = world.now() + world.patience()
     deliver(world)   # what an earlier night could not tell; it never holds up this one
     if (config / "t3-nightly.off").exists():
@@ -547,9 +602,8 @@ def main(argv, world=None):
                 release_error = f"Release check failed ({type(error).__name__}). It will retry next night."
                 log(entry(world, "releases", result="failed", why=release_error))
         if told:
-            with open(LOGS / "t3-nightly.unsent", "a") as unsent:   # behind what still waits there
-                unsent.write(told + "\n\n")
-            world.notice(told)
+            keep(world, told)
+        world.files(config)
     while error := deliver(world):   # without the lock: this computer's own T3 may be the one that is down
         if world.now() > until:
             sys.exit("t3-nightly: T3 did not take the message (%s); it stays in %s" % (error, LOGS / "t3-nightly.unsent"))
