@@ -1575,7 +1575,29 @@ class RunAndWake(unittest.TestCase):
         self.assertEqual(len(sends), 1)
         self.assertIn("job did NOT finish: its watcher is gone and sent no result", sends[0])
         self.assertNotIn("job finished", sends[0])
+        self.assertNotIn("Memory ran out", sends[0])
         self.assertEqual([e["event"] for e in self.records_of(job)], ["start", "end", "wake"], "its own end stays as written; no second end")
+
+    def test_a_watcher_that_died_after_a_memory_death_still_passes_that_on(self):
+        job = "20261122T150000Z-bbbbbb"
+        self.seed(job, None, end={"exit": 1, "signal": None, "ended_for_memory": 2})
+        self.log.write_text(self.log.read_text().replace('"pid": 4242', f'"pid": {2**22 + 7}'))
+        self.unheld_lock(job)
+        self.sweep_by_launching()
+        send, = [s["stdin"] for s in self.t3_sends() if f"k:{job}]" in s["stdin"]]
+        self.assertIn("Memory ran out while it ran: Linux ended 2 of its processes", send)
+
+    @LINUX_BOOT
+    def test_the_job_keeps_its_kill_score_and_the_watcher_takes_the_chats(self):
+        raise_it = "import os,sys;open('/proc/self/oom_score_adj','w').write('1000');os.execv(sys.argv[1],sys.argv[1:])"
+        result = subprocess.run([sys.executable, "-c", raise_it, sys.executable, str(SCRIPT), "--", "sh", "-c", "sleep 1; cat /proc/self/oom_score_adj /proc/$PPID/oom_score_adj > scores"],
+                                env=self.env, cwd=self.root, text=True, capture_output=True, timeout=20)
+        self.replay(self.job_id(result))
+        job, watcher = map(int, (self.root / "scores").read_text().split())
+        self.assertEqual(job, 1000)
+        if watcher == 1000:
+            self.skipTest("this machine lets nobody lower a kill score")
+        self.assertEqual(watcher, 300)
 
     @LINUX_BOOT
     def test_a_shutdown_cut_job_with_a_clean_exit_gets_recovers_text_from_the_sweep_and_not_a_result(self):

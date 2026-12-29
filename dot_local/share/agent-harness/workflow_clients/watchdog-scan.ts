@@ -441,7 +441,7 @@ interface Alerted {
 }
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
 export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastModelRoom: Record<string, boolean>; lastPickKey: string; pendingTrigger: string }
-export interface MemoryLimitState { lastHigh: number | null; streak: number; lastEnded?: number | null; guaranteeOff?: boolean }
+export interface MemoryLimitState { lastHigh: number | null; streak: number; lastEnded?: number | null; boot?: string; guaranteeOff?: boolean }
 
 function readAlerted(file: string): Alerted {
   const empty: Alerted = { sourceErrors: {}, requests: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, circles: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
@@ -461,6 +461,7 @@ function readAlerted(file: string): Alerted {
           lastHigh: typeof raw.memoryLimit.lastHigh === "number" && Number.isFinite(raw.memoryLimit.lastHigh) && raw.memoryLimit.lastHigh >= 0 ? raw.memoryLimit.lastHigh : null,
           streak: Number.isInteger(raw.memoryLimit.streak) && raw.memoryLimit.streak >= 0 ? raw.memoryLimit.streak : 0,
           lastEnded: Number.isInteger(raw.memoryLimit.lastEnded) && raw.memoryLimit.lastEnded >= 0 ? raw.memoryLimit.lastEnded : null,
+          boot: typeof raw.memoryLimit.boot === "string" ? raw.memoryLimit.boot : undefined,
           guaranteeOff: raw.memoryLimit.guaranteeOff === true,
         }
       : undefined;
@@ -1876,8 +1877,10 @@ function scanMemoryCeiling(alerted: Alerted, found: Candidates): void {
   const match = /^oom_kill\s+(\d+)\s*$/m.exec(read(eventsFile));
   const ended = match ? Number(match[1]) : null;
   const before = state.lastEnded ?? null;
-  // A lower count than before means that the group was made again (a restart): every one it holds is new.
-  const more = ended === null || before === null ? 0 : ended >= before ? ended - before : ended;
+  // After a restart of the computer the group is a new one, and every death it counts is new. A lower count means the same.
+  const boot = read(process.env.WATCHDOG_BOOT_ID_PATH ?? "/proc/sys/kernel/random/boot_id").trim();
+  const fresh = state.boot !== undefined && boot !== "" && state.boot !== boot;
+  const more = ended === null || before === null ? 0 : fresh || ended < before ? ended : ended - before;
   if (more > 0) {
     found.memoryEnded = more;
     found.memoryLimitAlerts += 1;
@@ -1891,7 +1894,7 @@ function scanMemoryCeiling(alerted: Alerted, found: Candidates): void {
     found.memoryLimitAlerts += 1;
     noteStuck(found, "the memory guarantee for the cluster and T3 on omarchy does nothing now: the kernel option memory_recursiveprot is gone. Put it back: run the homelab play 83_omarchy_memory_guarantee.yaml again");
   }
-  alerted.memoryLimit = { ...state, lastEnded: ended ?? before, guaranteeOff };
+  alerted.memoryLimit = { ...state, lastEnded: ended ?? before, boot: ended === null ? state.boot : boot, guaranteeOff };
 }
 
 // How many faults a scan found. Diagnostics and faults told before never enter it.

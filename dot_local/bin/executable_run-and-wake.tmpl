@@ -476,6 +476,17 @@ def job_env(job):
     return env, "file"
 
 
+def outlive_the_job():
+    """An agent's shell gives everything it starts the kill score 1000 (.zshenv). The job keeps it; this watcher takes the chats' 300, so that it is still there to say what happened."""
+    try:
+        with open("/proc/self/oom_score_adj", "r+") as score:
+            if int(score.read()) > 300:
+                score.seek(0)
+                score.write("300")
+    except (OSError, ValueError):
+        pass  # not Linux, or not allowed: the job is unchanged
+
+
 def watch(job, cmd, output, thread, report, scope, slice_):
     """Runs in the detached process: start the job, wait for it, then wake."""
     started = time.monotonic()
@@ -510,6 +521,7 @@ def watch(job, cmd, output, thread, report, scope, slice_):
             status = f"could not start ({error})"
         else:
             jobs.append(child)
+            outlive_the_job()
             record(job, "start", cmd=cmd, cwd=os.getcwd(), thread=thread, pid=child.pid, pid_start=proc_start(child.pid), watcher=os.getpid(), output=output, op_token=op_token, scope=scope, slice=slice_, boot=boot_id())
             tell(report, f"pid {child.pid}")
             code = child.wait()
@@ -737,10 +749,11 @@ def wake_owed(rs):
     return not any(w["result"] == "failed" and not t3_unreachable(w.get("error")) for w in wakes)
 
 
-def lost_text(job, start):
+def lost_text(job, start, end=None):
     what = " ".join(shlex.join(start["cmd"]).split())
     return (f"[{NAME} k:{job}] job did NOT finish: its watcher is gone and sent no result (the container or host restarted, or something killed it), "
-            f"so its status is unknown. Rerun it; this is not a result. Started {start['ts']}: {what}. Partial output: {start['output']}.")
+            f"so its status is unknown. Rerun it; this is not a result. Started {start['ts']}: {what}. Partial output: {start['output']}."
+            + (f" Memory ran out while it ran: Linux ended {end['ended_for_memory']} of its processes; if it is big, rerun it on the cluster." if (end or {}).get("ended_for_memory") else ""))
 
 
 def send_owed(job, start, end, text, deadline):
@@ -784,7 +797,7 @@ def sweep_job(job, deadline):
                 return None
             record(job, "end", exit=None, signal=None, duration_s=None, error="lost", lost=True)
         # Whatever the watcher recorded, its job's status is not passed on: a watcher that died before it woke may have been stopped by a shutdown, whose exit status is not a result.
-        if owed and not send_owed(job, start, end, lost_text(job, start), deadline):
+        if owed and not send_owed(job, start, end, lost_text(job, start, end), deadline):
             return "owed"
     try:
         os.unlink(lock_path(job))

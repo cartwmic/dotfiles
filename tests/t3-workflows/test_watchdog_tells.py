@@ -494,11 +494,13 @@ same(secondEp[0], 'told', 'second episode alerts Coordinator again on streak 3')
 const memFile = path.join(tmpRoot, 'memory.events');
 const root = path.join(tmpRoot, 'cgroup');
 const mounts = path.join(tmpRoot, 'mountinfo');
+const bootFile = path.join(tmpRoot, 'boot_id');
+fs.writeFileSync(bootFile, 'boot-a\n');
 fs.mkdirSync(path.join(root, 'user.slice'), { recursive: true });
 const setEnded = (n) => fs.writeFileSync(memFile, `low 0\nhigh 0\nmax 0\noom ${n}\noom_kill ${n}\n`);
 const setOption = (on) => fs.writeFileSync(mounts, `47 45 0:29 / /sys rw - sysfs sysfs rw\n48 45 0:30 / /sys/fs/cgroup rw,nosuid shared:8 - cgroup2 cgroup2 rw${on ? ',memory_recursiveprot' : ''}\n`);
 const setLow = (n) => fs.writeFileSync(path.join(root, 'user.slice/memory.low'), `${n}\n`);
-Object.assign(process.env, { WATCHDOG_MEMORY_EVENTS_PATH: memFile, WATCHDOG_CGROUP_ROOT: root, WATCHDOG_MOUNTINFO_PATH: mounts });
+Object.assign(process.env, { WATCHDOG_MEMORY_EVENTS_PATH: memFile, WATCHDOG_CGROUP_ROOT: root, WATCHDOG_MOUNTINFO_PATH: mounts, WATCHDOG_BOOT_ID_PATH: bootFile });
 
 setEnded(8); setLow(0); setOption(false);
 same(await look(), ['healthy'], 'the first look only remembers the count, and no guarantee is set, so the option is not missed');
@@ -528,6 +530,9 @@ setEnded(10);
 same((await look())[1].includes('Linux ended 1 of their processes'), true, 'a scan that could not read the count keeps the last one');
 setEnded(2);
 same((await look())[1].includes('Linux ended 2 of their processes'), true, 'a lower count after a restart: all of it is new');
+fs.writeFileSync(bootFile, 'boot-b\n');
+same((await look())[1].includes('Linux ended 2 of their processes'), true, 'the same count after a restart: all of it is new');
+same(await look(), ['healthy'], 'and told once');
 """)
 
 
