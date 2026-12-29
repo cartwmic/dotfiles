@@ -1904,7 +1904,7 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     row.plan = .Some(plan.clone())
     row.detail = .Some("threads=${stopped_threads.len()} queues=$queues_cancelled run_and_wake=$rw_stopped procs=$procs_stopped hosts=$hosts_checked")
     append_log(paths, row)
-    let _ = try { std.sys.Stdio.write_out("Stopped $plan in ${elapsed}ms (threads=${stopped_threads.len()} queues=$queues_cancelled run_and_wake=$rw_stopped procs=$procs_stopped hosts=$hosts_checked). Held until `pace-check release-next $plan`.\n")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Stdio.write_out("Stopped $plan in ${elapsed}ms (threads=${stopped_threads.len()} queues=$queues_cancelled run_and_wake=$rw_stopped procs=$procs_stopped hosts=$hosts_checked). Local hold active on this host until `pace-check release-next $plan` (linked hosts had active runs/queues stopped; remote hold sync is a follow-up).\n")?; true } catch { std.sys.IoError { .. } => false }
     0
 }
 
