@@ -4,12 +4,45 @@ pub fn remote(host: str, command: str) -> str needs { std.sys.Process } fails { 
     run(["ssh", "-oBatchMode=yes", "-oForwardAgent=no", host.clone(), command.clone()])?
 }
 
+pub fn trusted_origin(url: str) -> bool {
+    url == "https://github.com/cartwmic/dotfiles.git" || url == "https://github.com/cartwmic/dotfiles" ||
+        url == "git@github.com:cartwmic/dotfiles.git"
+}
+
+test "private checkout origins" {
+    assert trusted_origin("git@github.com:cartwmic/dotfiles.git")
+    assert trusted_origin("https://github.com/cartwmic/dotfiles")
+    assert trusted_origin("https://github.com/cartwmic/dotfiles.git")
+    assert !trusted_origin("https://github.com/other/dotfiles.git")
+}
+
+// Public metadata only. Authentication stays with the caller that posts results.
+// GitHub returns newest statuses first, so stop at the first row for this attempt.
+pub fn public_read(path: str, filter: str, context: str) -> str needs { std.sys.Process } fails { Problem } {
+    run(["/bin/bash", "-o", "pipefail", "-c",
+        "curl -qfsS -- \"$$1\" | jq -er --arg context \"$$2\" \"$$3\"",
+        "mini-read", "https://api.github.com/repos/cartwmic/dotfiles$path", context.clone(), filter.clone()])?
+}
+
+pub fn check_pending(commit: str, pending: u64, context: str) needs { std.sys.Process } fails { Problem } {
+    let owner = number(public_read("", ".owner.id", "")?)?
+    let filter = "[.[] | select((.context | ascii_downcase) == $$context)][0] as $$row | if $$row then (if $$row.id == $pending and $$row.creator.id == $owner and $$row.state == \"pending\" and ($$row.description | startswith(\"reviewed $commit job \")) then \"ok\" else \"refuse\" end) elif length == 100 then \"more\" else \"refuse\" end"
+    let page = 1u64
+    loop {
+        let result = public_read("/commits/$commit/statuses?per_page=100&page=$page", filter, context)?
+        if owner > 0 && result == "ok" { return }
+        if result != "more" { fail Problem { what: "start through mini-test or prepare-mini with an owner-reviewed job" } }
+        page += 1
+    }
+}
+
 pub fn dispatch(kind: str, commit: str, base: str, output: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env } fails { Problem, std.sys.IoError } {
     let home = std.os.env("HOME") ?? fail Problem { what: "missing home" }
     let source = "$home/.local/share/chezmoi/scripts/mini-worker"
     let host = "mac-mini"
-    if run(["git", "remote", "get-url", "origin"])? != "https://github.com/cartwmic/dotfiles.git" { fail Problem { what: "unexpected repository" } }
-    if run(["git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])? != base { fail Problem { what: "refresh the trusted main branch" } }
+    if !trusted_origin(run(["git", "remote", "get-url", "origin"])?) { fail Problem { what: "unexpected repository" } }
+    let pending = number(std.os.env("MINI_PENDING_ID") ?? fail Problem { what: "missing pending status" })?
+    if public_read("/git/ref/heads/main", ".object.sha", "")? != base { fail Problem { what: "main changed" } }
     if kind == "test" {
         if run(["git", "rev-parse", "$commit^1"])? != base { fail Problem { what: "wrong merge base" } }
         let _ = run(["git", "rev-parse", "--verify", "$commit^2"])?
@@ -17,13 +50,10 @@ pub fn dispatch(kind: str, commit: str, base: str, output: str) -> u8 needs { st
         let _ = run(["git", "merge-base", "--is-ancestor", commit.clone(), base.clone()])?
         if !run(["ls", "-A", "--", output.clone()])?.is_empty() { fail Problem { what: "need an empty output directory" } }
     }
-    let repo = "repos/cartwmic/dotfiles"
-    let owner = number(run(["gh", "api", repo.clone(), "--jq", ".owner.id"])?)?
     let prefix = if kind == "test" { "mini/mise-tests/" } else { "mini/blood-release/" }
-    let filter = "[.[] | select(.context | startswith(\"$prefix\"))] | group_by(.context) | map(max_by(.id)) | map(select(.creator.id == $owner and .state == \"pending\" and (.description | startswith(\"reviewed $commit job \")))) | length"
-    if owner == 0 || run(["gh", "api", "$repo/commits/$commit/statuses?per_page=100", "--jq", filter])? != "1" {
-        fail Problem { what: "start through mini-test or prepare-mini with an owner-reviewed job" }
-    }
+    let context = std.os.env("MINI_CONTEXT") ?? fail Problem { what: "missing job context" }
+    if !context.starts_with(prefix) { fail Problem { what: "wrong job context" } }
+    check_pending(commit, pending, context)?
     let anchor = remote(host, "git -C ~/.local/share/chezmoi rev-parse refs/heads/main")?
     if !sha(anchor) { fail Problem { what: "unknown Mini revision" } }
     let common = run(["git", "merge-base", anchor, commit.clone()])?

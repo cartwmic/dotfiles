@@ -72,7 +72,7 @@ async function check() {
   const target = {pr, head, branch: info.head.ref || "", title: info.title, body: info.body || ""};
   await gate.admit(target, round.fork);
   await gate.ci(target, {names: ["ci-ok"], strict: true}, [target], 0);
-  await gate.ci(target, null, [target], 0);
+  await gate.ci(target, null, [target], 0, true);
 }
 check().catch(error => { console.error(error.message); process.exitCode = 1; });
 """
@@ -271,6 +271,10 @@ def reviewed_main(root, build, pr, owner):
     ):
         raise SystemExit("Use the trusted dotfiles checkout")
     base = api("git/ref/heads/main")["object"]["sha"]
+    if not re.fullmatch("[0-9a-f]{40}", base):
+        raise SystemExit("Invalid main revision")
+    if subprocess.run(["git", "cat-file", "-e", base + "^{commit}"], cwd=root, stderr=subprocess.DEVNULL).returncode:
+        git("fetch", "--no-tags", "origin", base)
     pull = api(f"pulls/{pr}")
     head, merged = pull["head"]["sha"], pull["merge_commit_sha"]
     if (pull["merged"] is not True or pull["base"]["ref"] != "main" or account_id(pull["user"]) != owner
@@ -299,7 +303,7 @@ def reviewed_main(root, build, pr, owner):
 
 
 def post_result(run, mini, state, description):
-    api(f"statuses/{mini.build}", "-f", f"state={state}", "-f", f"context={context(run, mini)}",
+    return api(f"statuses/{mini.build}", "-f", f"state={state}", "-f", f"context={context(run, mini)}",
         "-f", f"description={description}")
 
 
@@ -344,46 +348,49 @@ def prepare_mini(root, run, pr, directory, names):
     if account_id(json.loads(subprocess.check_output(["gh", "api", "user"]))) != owner:
         raise SystemExit("Use the owner's GitHub account")
     with tempfile.TemporaryDirectory(prefix="blood-mini-") as tmp:
-        post_result(run, mini, "pending", f"reviewed {mini.build} job {mini.job}")
-        result = subprocess.run(["mini-worker", "build", mini.build, base, tmp], cwd=root,
-                                env={"HOME": str(Path.home()), "PATH": os.environ["PATH"]},
-                                stdin=subprocess.DEVNULL)
-        if result.returncode == 1:
-            post_result(run, mini, "failure", "Mini build failed")
-            monitor(run, mini, False)
-            raise SystemExit("Mini build failed")
-        if result.returncode:
-            post_result(run, mini, "error", "Mini unavailable")
-            raise SystemExit("Mini unavailable")
-        inputs = subprocess.check_output(["git", "archive", mini.build, "blood", "scripts/ci-tool-pins.txt"],
-                                         cwd=root)
-        with tempfile.TemporaryDirectory() as source:
-            with tarfile.open(fileobj=io.BytesIO(inputs)) as bundle:
-                bundle.extractall(source, filter="data")
-            stamps = expected_source_hashes(Path(source))
-        expected = {f"{name}-{stamp[:12]}-{MAC}.tar.gz" for name, stamp in stamps.items() if name in PERSONAL}
-        if not names <= stamps.keys() or {f.name for f in Path(tmp).iterdir()} != expected:
-            raise SystemExit("Expected the complete personal archive set")
-        archives = []
-        for name in sorted(names):
-            file = Path(tmp) / f"{name}-{stamps[name][:12]}-{MAC}.tar.gz"
-            check_personal_archive(name, file)
-            archives.append(file)
-        check_release_text(archives)
-        submitted = False
+        pending = post_result(run, mini, "pending", f"reviewed {mini.build} job {mini.job}")
         try:
-            if stalled_build(run, directory) != mini:
-                raise SystemExit("Release attempt changed")
-            directory.mkdir(mode=0o700)
-            for file in archives:
-                shutil.copyfile(file, directory / file.name)
-                print(f"{sha256_file(file)}  {file.name}", flush=True)
-            post_result(run, mini, "success", manifest_digest(archives))
-            submitted = True
-            require_mini_pass(run, mini, archives)
+            result = subprocess.run(["mini-worker", "build", mini.build, base, tmp], cwd=root,
+                                    env={"HOME": str(Path.home()), "PATH": os.environ["PATH"],
+                                         "MINI_CONTEXT": context(run, mini), "MINI_PENDING_ID": str(pending["id"])},
+                                    stdin=subprocess.DEVNULL)
+            if result.returncode == 1:
+                post_result(run, mini, "failure", "Mini build failed")
+                pending = None
+                monitor(run, mini, False)
+                raise SystemExit("Mini build failed")
+            if result.returncode:
+                raise SystemExit("Mini unavailable")
+            inputs = subprocess.check_output(["git", "archive", mini.build, "blood", "scripts/ci-tool-pins.txt"],
+                                             cwd=root)
+            with tempfile.TemporaryDirectory() as source:
+                with tarfile.open(fileobj=io.BytesIO(inputs)) as bundle:
+                    bundle.extractall(source, filter="data")
+                stamps = expected_source_hashes(Path(source))
+            expected = {f"{name}-{stamp[:12]}-{MAC}.tar.gz" for name, stamp in stamps.items() if name in PERSONAL}
+            if not names <= stamps.keys() or {f.name for f in Path(tmp).iterdir()} != expected:
+                raise SystemExit("Expected the complete personal archive set")
+            archives = []
+            for name in sorted(names):
+                file = Path(tmp) / f"{name}-{stamps[name][:12]}-{MAC}.tar.gz"
+                check_personal_archive(name, file)
+                archives.append(file)
+            check_release_text(archives)
+            try:
+                if stalled_build(run, directory) != mini:
+                    raise SystemExit("Release attempt changed")
+                directory.mkdir(mode=0o700)
+                for file in archives:
+                    shutil.copyfile(file, directory / file.name)
+                    print(f"{sha256_file(file)}  {file.name}", flush=True)
+                post_result(run, mini, "success", manifest_digest(archives))
+                pending = None
+                require_mini_pass(run, mini, archives)
+            finally:
+                monitor(run, mini, True)
         finally:
-            if monitor(run, mini, True) == "success" and not submitted:
-                post_result(run, mini, "error", "Hosted Mac finished. Use its artifacts")
+            if pending is not None:
+                post_result(run, mini, "error", "Mini unavailable")
     return 0
 
 
@@ -414,7 +421,7 @@ def publish_release(root: Path, run: str, pr: str, *, mini: MiniBuild | None = N
         subprocess.run(command, check=True)
         downloads = []
         stamps = expected_source_hashes(root)
-        selected = reviewed_packages(root, head, tag, stamps) if mini is not None else set(stamps)
+        selected = reviewed_packages(root, head, tag, stamps)
         if mini is not None and not selected <= PERSONAL:
             raise SystemExit("Use hosted builds for work or unknown packages")
         for plat in (*LINUX, MAC):
@@ -433,8 +440,7 @@ def publish_release(root: Path, run: str, pr: str, *, mini: MiniBuild | None = N
                 if not file.is_file() or file.is_symlink():
                     raise SystemExit(f"Missing release archive: {file.name}")
                 downloads.append((name, plat, file))
-        if build != head or mini is not None:
-            downloads = verify_downloads(root, build, head, stamps, downloads)
+        downloads = verify_downloads(root, build, head, stamps, downloads)
         archives = [file for _, _, file in downloads]
         if mini is not None:
             for name, plat, file in downloads:

@@ -180,7 +180,8 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                         job = mini["job"]
                         if (cwd / "sent").exists():
                             job.update(status="completed", conclusion=mini["late"])
-                        emit({"total_count": 1, "jobs": [job]})
+                        jobs = [job] + mini.get("aggregate", [])
+                        emit({"total_count": len(jobs), "jobs": jobs})
                     if route == "commits/" + data["7"]["merge_commit_sha"] + "/statuses?per_page=100":
                         pending = cwd / "pending"
                         emit([[json.loads(pending.read_text())] if pending.exists() else mini.get("statuses", [])])
@@ -306,6 +307,11 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                             run["id"] = 100 + number
                         # What an earlier (id 1) or a later (id 999) test run of the same head gave.
                         pages[0]["check_runs"][:0] = [{**pages[0]["check_runs"][0], "id": int(run), "conclusion": how} for run, how in data.get("again", {}).get(head, {}).items()]
+                        if "macSuite" in data:
+                            ok = pages[0]["check_runs"][0]
+                            ok["check_suite"] = {"id": 71}
+                            pages[0]["check_runs"].append({**ok, "name": "mise-tests", "id": 44,
+                                "check_suite": {"id": data["macSuite"]}, "conclusion": data.get("macResult", "cancelled")})
                         if broken:  # The other jobs of the run and how each ended.
                             pages[0]["check_runs"] += [{"name": name, "status": "completed", "conclusion": how, "app": {"slug": "github-actions"}, "head_sha": head}
                                                        for name, how in data.get("jobs", {}).items()]

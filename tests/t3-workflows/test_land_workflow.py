@@ -389,6 +389,20 @@ const run=()=>{ const {prs,heads,ready}=started(); return land('',prs,'',{change
     def journey(self, code, repo="cartwmic/dotfiles", *, prove_intent=False):
         self.assertTrue(run_harness(self._testMethodName, f"const landRepo='{repo}', proveIntent={str(prove_intent).lower()};\n" + SETUP + code + END)["ok"])
 
+    def test_release_requires_ci_ok_from_the_cancelled_mac_suite(self):
+        self.journey(r"""
+const releaseGate=require(path.join(clients,'land-ready.ts')).landReady({repo, projectPath});
+const releasePin={pr:7,head};
+reviewed(7);
+data.macSuite=71; flush();
+publishCheck();
+await assert.rejects(releaseGate.ci(releasePin,null,[releasePin],0),/mise-tests/);
+data.macSuite=72; flush();
+assert.throws(publishCheck,/mise-tests/);
+data.macSuite=71; data.macResult='failure'; flush();
+assert.throws(publishCheck,/mise-tests/);
+""")
+
     def test_private_mac_verdict(self):
         self.journey(r"""
 const owner={id:8123}, source={full_name:repo,owner};
@@ -429,6 +443,19 @@ job.run_attempt=1; refused(/job/i); job.run_attempt=2;
 job.runner_id=12; refused(/queued/); job.runner_id=0;
 const created=job.created_at; job.created_at=new Date().toISOString(); refused(/15 minutes/); job.created_at=created;
 data.mini.statuses=[{context:'mini/mise-tests/33/2'}]; refused(/already/); data.mini.statuses=[];
+const aggregate={name:'ci-ok',run_id:33,run_attempt:2,head_sha:head,status:'completed',conclusion:'timed_out'};
+Object.assign(job,{status:'completed',conclusion:'cancelled'});
+data.mini.aggregate=[aggregate]; refused(/ci-ok/);
+data.mini.aggregate=[]; run.status='completed'; refused(/ci-ok/);
+run.status='in_progress';
+data.mini.aggregate=[{...aggregate,status:'in_progress',conclusion:null}];
+const expired=invoke(0,"sed 's/\"in_progress\"/\"completed\"/g' snapshot > closed && mv closed snapshot");
+assert.notEqual(expired.status,0);
+assert.match(expired.stderr,/ci-ok/);
+assert.equal(sentState(),'error');
+function sentState(){return JSON.parse(fs.readFileSync(file('sent'))).state;}
+Object.assign(job,{status:'queued',conclusion:null});
+data.mini.aggregate=[];
 const ok=invoke();
 assert.equal(ok.status,0,ok.stderr);
 assert.equal(fs.readFileSync(file('ran'),'utf8').trim(),'test '+merge+' '+base);
@@ -441,9 +468,12 @@ data.mini.late='cancelled';
 assert.equal(invoke().status,0);
 job.completed_at='2020-12-28T19:13:59Z';
 assert.notEqual(invoke().status,0);
-assert.notEqual(invoke(2).status,0); assert(!fs.existsSync(file('sent')));
+assert.notEqual(invoke(2).status,0); assert.equal(sent().state,'error');
+const unreviewed=invoke(0,"sed 's/\"price\"/\"renamed\"/g' snapshot > changed && mv changed snapshot");
+assert.notEqual(unreviewed.status,0);
+assert.equal(sent().state,'error');
 const moved=invoke(0,"sed 's/\"run_attempt\":2/\"run_attempt\":3/g' snapshot > moved && mv moved snapshot");
-assert.notEqual(moved.status,0); assert(!fs.existsSync(file('sent')));
+assert.notEqual(moved.status,0); assert.equal(sent().state,'error');
 """)
 
     def test_stop_observes_a_marker_already_written_before_watch(self):

@@ -350,6 +350,7 @@ class Workflow(unittest.TestCase):
         verify("unknown", 1)
 
         def verdict(expected, hosted="cancelled", statuses=(passed,), **kwargs):
+            kwargs.setdefault("rows", [dict(mac, conclusion=hosted)])
             verify("pull_request", expected, ref="refs/pull/42/merge", statuses=statuses,
                    **{"mise-tests": hosted}, **kwargs)
 
@@ -380,6 +381,9 @@ class Workflow(unittest.TestCase):
         verdict(1, statuses=[passed, passed])
         verdict(1, statuses=[failed, passed])
         verdict(1, hosted="success", statuses=[failed])
+        unavailable = [dict(passed, state="error"), dict(passed, state="pending")]
+        verdict(0, hosted="success", statuses=unavailable)
+        verdict(1, statuses=unavailable)
         verdict(0, hosted="success", statuses=[])
 
 

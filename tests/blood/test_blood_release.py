@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -176,6 +177,8 @@ exports.landReady=()=>({
             exe("mini-worker", """
 test "$1 $2 $3" = "build BUILD HEAD"
 test -z "${RELEASE_SENTINEL-}"
+test "$MINI_PENDING_ID" = 55
+test "$MINI_CONTEXT" = mini/blood-release/42/1/3
 test -z "$(ls -A "$4")"
 echo called >> "$HOME/calls"
 if test -f "$HOME/fail"; then exit 1; fi
@@ -192,14 +195,15 @@ case "$*" in
  "api repos/cartwmic/dotfiles/commits/HEAD/statuses"*) printf '['; cat review; echo ']';;
  "api repos/cartwmic/dotfiles/statuses/BUILD "*)
     case "$*" in
-      *state=pending*) echo pending > started;;
+      *state=pending*) echo pending > started; echo '{"id":55}'; exit 0;;
+      *state=error*) echo unavailable > unavailable;;
       *state=success*"context=mini/blood-release/42/1/3"*description=DIGEST*) cp posted statuses;;
       *state=failure*) echo failed > failure;;
       *) exit 2;;
     esac
     echo "{}"
     ;;
- *"run view"*) echo '{"headSha":"BUILD","headBranch":"TAG","conclusion":"failure","workflowName":"Blood Release","event":"push"}';;
+ *"run view"*) if test -f hosted-ok; then cat hosted-ok; else echo '{"headSha":"BUILD","headBranch":"TAG","conclusion":"failure","workflowName":"Blood Release","event":"push"}'; fi;;
  *"run download"*) cp -R hosted/. "$7/";;
  *"release create"*) printf '%s\\n' "$@" > uploaded;;
  "api repos/cartwmic/dotfiles/actions/jobs/3") cat job;;
@@ -222,6 +226,22 @@ esac
             uploaded = home / "uploaded"
             self.assertIn("successful Blood Release", publish(False).stderr)
             self.assertFalse(uploaded.exists())
+            shutil.copytree(home / "mini", home / "hosted/blood-bins-darwin-arm64")
+            save("hosted-ok", dict(headSha=head, headBranch="blood-bins-" + head[:12],
+                                   conclusion="success", workflowName="Blood Release", event="push"))
+            self.assertIn("No reviewed download rows", publish(False).stderr)
+            self.assertFalse(uploaded.exists())
+            save("hosted-ok", dict(headSha=build, headBranch=tag, conclusion="success", workflowName="Blood Release", event="push"))
+            hosted = publish(False)
+            self.assertEqual(hosted.returncode, 0, hosted.stderr)
+            self.assertTrue(uploaded.exists())
+            uploaded.unlink()
+            (home / "hosted/blood-bins-darwin-arm64" / mac.name).write_bytes(b"wrong")
+            self.assertIn("exact download rows", publish(False).stderr)
+            self.assertFalse(uploaded.exists())
+            (home / "ci").unlink()
+            (home / "hosted-ok").unlink()
+            shutil.rmtree(home / "hosted/blood-bins-darwin-arm64")
             save("review", [])
             self.assertNotEqual(prepare().returncode, 0)
             self.assertFalse((home / "calls").exists())
@@ -233,6 +253,19 @@ esac
             self.assertIn("account", prepare().stderr)
             self.assertFalse((home / "calls").exists())
             save("user", owner)
+            worker = home / "bin/mini-worker"
+            worker.rename(home / "missing")
+            self.assertNotEqual(prepare().returncode, 0)
+            self.assertTrue((home / "unavailable").exists())
+            (home / "missing").rename(worker)
+            (home / "unavailable").unlink()
+            original = mac.read_bytes()
+            mac.write_bytes(b"broken archive")
+            self.assertNotEqual(prepare().returncode, 0)
+            self.assertTrue((home / "unavailable").exists())
+            self.assertFalse((home / "verified").exists())
+            mac.write_bytes(original)
+            (home / "calls").unlink()
             (home / "fail").touch()
             save("job", dict(page["jobs"][-1], conclusion="success"))
             self.assertIn("disagree", prepare().stderr)
@@ -268,3 +301,7 @@ esac
             records = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(sum(r["outcome"] == "success" for r in records), 2)
             self.assertTrue(any("disagree" in r["outcome"] for r in records))
+
+
+if __name__ == "__main__":
+    unittest.main()
