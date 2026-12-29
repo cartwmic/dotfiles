@@ -251,6 +251,9 @@ def py_indirect_pauses(text):
             joined = "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "0" for v in node.values)
             if py_indirect_pauses(joined):
                 pauses[node.lineno - 1] = node.col_offset
+            for v in node.values:
+                if isinstance(v, ast.FormattedValue):
+                    visit(v.value, names)
             return
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             if py_indirect_pauses(node.value):

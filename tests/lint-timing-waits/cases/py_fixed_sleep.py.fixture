@@ -55,6 +55,7 @@ def indirect_waits(ready):
     run(["python3", "-c", f"import threading; threading.Event().wait({seconds})"])  # EXPECT: fixed-sleep
     run(["python3", "-c", textwrap.dedent("\n        from time import sleep as pause\n        pause(2)\n    ")])  # EXPECT: fixed-sleep
     threading.Event().wait(**{"timeout": 2})  # EXPECT: fixed-sleep
+    print(f"ready={threading.Event().wait(2)}")  # EXPECT: fixed-sleep
 
 
 def outer_imports():
