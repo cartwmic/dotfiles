@@ -195,6 +195,34 @@ const RECOVERY_HOURS = 2;
 
 export interface Range { earlyClear?: boolean; side: Side; perHour: number | null; hours: number | null; mayUse: number }
 
+/** The last two observed increases, ignoring flat readings. Large gaps cannot establish a burst. */
+function lastSteps(a: Allowance, history: readonly HistoryLine[], since: number) {
+  const readings = history.filter(h => h.account === a.key && h.usedPercent !== undefined &&
+    Date.parse(h.at) < a.at && Date.parse(h.at) >= since).sort((x, y) => Date.parse(y.at) - Date.parse(x.at));
+  let at = a.at;
+  let used = a.usedPercent;
+  let separate = false;
+  let last: number | undefined;
+  for (const h of readings) {
+    const before = Date.parse(h.at);
+    if (!sameReset(h.resetsAt, a.resetsAt) || at - before > JUMP.hours * HOUR_MS || h.usedPercent! > used) break;
+    const increase = Math.floor(used) - Math.floor(h.usedPercent!);
+    if (increase === 0 && used !== h.usedPercent && last === undefined) return {};
+    if (last !== undefined && increase === 0) separate = true;
+    if (increase > 0) {
+      if (increase !== 1) return { burst: last === undefined && increase > 1 };
+      if (last !== undefined) {
+        if (!separate) return { burst: true };
+        return a.at - at <= RECOVERY_HOURS * HOUR_MS ? { hours: (last - at) / HOUR_MS } : {};
+      }
+      last = at;
+    }
+    at = before;
+    used = h.usedPercent!;
+  }
+  return {};
+}
+
 /**
  * On which side of its range the pace is. The readings are whole points, so a change of N points can be anything from N-1 to N+1: outside counts only when that whole span is outside.
  * A window is therefore as long as the allowed pace takes for some points. A heavy burst still shows at once, because its points add up within the window.
@@ -224,27 +252,18 @@ function rangeOf({ a, history, end, keep, told }: { a: Allowance; history: reado
   const jump = pace({ lookBackHours: JUMP.hours, leastHistoryHours: 0.05 });
   if (jump && jump.points >= JUMP.points && tooFast(jump)) return as("too fast", jump);
   if (!short) return { side: was, perHour: null, hours: null, mayUse };
-  if (was === "too slow" && window >= RECOVERY_HOURS && jump?.points === 1) {
-    const recent = pace({ lookBackHours: RECOVERY_HOURS + JUMP.hours, recentTargetHours: RECOVERY_HOURS, leastHistoryHours: RECOVERY_HOURS });
-    if (recent?.points === 2) {
-      // The interval between observed steps measures the new pace without the pause before it.
-      let first = a.at;
-      let second = a.at;
-      for (const h of history) {
-        if (h.account !== a.key || !sameReset(h.resetsAt, a.resetsAt)) continue;
-        const at = Date.parse(h.at);
-        if (!(at >= a.at - RECOVERY_HOURS * HOUR_MS && at < a.at)) continue;
-        if (h.usedPercent === a.usedPercent - 1) first = Math.min(first, at);
-        if (h.usedPercent === a.usedPercent) second = Math.min(second, at);
-      }
-      const hours = (second - first) / HOUR_MS;
-      if (hours > 0 && 1 / hours >= mayUse * SLOW.factor && 1 / hours <= mayUse * FAST.factor) {
-        return { ...as("in", { points: 1, hours }), earlyClear: true };
-      }
+  if (told?.side === "too slow") {
+    const steps = lastSteps(a, history, told.since);
+    if (steps.burst) return as("too slow", short);
+    const hours = steps.hours;
+    if (hours && hours <= RECOVERY_HOURS && 1 / hours >= mayUse * SLOW.factor && 1 / hours <= mayUse * FAST.factor) {
+      return { ...as("in", { points: 1, hours }), earlyClear: true };
     }
   }
   if (was !== "too fast" && tooSlow) {
-    if (told?.earlyClear && (short.points + 1) / short.hours >= mayUse * SLOW.factor) return as("in", short);
+    if (told?.earlyClear && (a.at - short.hours * HOUR_MS < told.since || (short.points + 1) / short.hours >= mayUse * SLOW.factor)) {
+      return as("in", short);
+    }
     return as("too slow", long);
   }
   // Back only at the allowed pace itself (or, for "too slow", once the long window's projected leftover drops below half the entry threshold), not at the edge of the range, where whole points would send it to and fro.

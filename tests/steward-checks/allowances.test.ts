@@ -387,15 +387,59 @@ describe("the pace against its good range", () => {
     assert.match(heard[1]!.text, /back in its range/);
   });
 
-  it("a single two-point burst does not clear a slow warning", () => {
-    const { changes } = live("claudeAgent", { hours: 14, start: 0, resetHour: 168, rate: h => h < 8 ? 0.3 : h === 8 ? 12 : 0 });
-    assert.deepEqual(changes.map(c => c.to), ["too slow"]);
+  it("one burst cannot clear a slow warning through the long projection either", () => {
+    for (const points of [2, 3]) {
+      const { changes } = live("claudeAgent", { hours: 14, start: 0, resetHour: 168, rate: h => h < 8 ? 0.3 : h === 8 ? points * 6 : 0 });
+      assert.deepEqual(changes.map(c => c.to), ["too slow"]);
+    }
+  });
+
+  it("uses only fresh readings after a long pause and two normal steps", () => {
+    const { changes } = live("claudeAgent", { hours: 32, start: 0, resetHour: 168, rate: h => h < 20 ? 0 : (h === 20 ? 6 : 2 / 3) });
+    assert.deepEqual(changes.map(c => c.to), ["too slow", "in"]);
+    assert.equal(Math.round(changes[1]!.h * 60), 1300);
+  });
+
+  it("two one-point steps twenty minutes apart can clear a three-point hourly allowance", () => {
+    const { changes } = live("codex", { hours: 10, start: 8, resetHour: 40, rate: h => h < 9.5 ? 0 : h === 9.5 ? 6 : 3 });
+    assert.deepEqual(changes.map(c => c.to), ["too slow", "in"]);
+    assert.equal(changes[1]!.h, 10);
+  });
+
+  it("recognizes separate crossings on a fractional allowance", () => {
+    const reading = t3(account("antigravity", [{ used: 53.1, resetsAt: at(80) }]));
+    const key = reading!.allowances[0]!.key;
+    const mark = { side: "too slow" as const, since: NOW - 6 * HOUR, resetsAt: at(80), usedPercent: 52.9 };
+    const history = Array.from({ length: 73 }, (_, i) => ({
+      account: key, at: at(-i / 6), resetsAt: at(80), usedPercent: i > 11 ? 51.9 : 52.9,
+    }));
+    const r = run(reading, { marks: { [key + ":pace"]: mark }, history });
+    assert.deepEqual(r.paceChanges.map(c => c.to), ["in"]);
   });
 
   it("warns again on fresh slow use after recovery", () => {
     const { changes } = live("claudeAgent", { hours: 30, start: 0, resetHour: 168, rate: h => h < 8 ? 0.3 : h < 11 ? 0.57 : 0 });
     assert.deepEqual(changes.map(c => c.to), ["too slow", "in", "too slow"]);
     assert.ok(changes[2]!.h > 11);
+  });
+
+  it("does not add notices across the 25 pace histories replayed before the change", () => {
+    const patterns: [number, (hour: number) => number, number?][] = [
+      [1, () => 0.4], [1, () => 0.5], [1, () => 0.53], [1, () => 0.55], [1, () => 0.7],
+      [1, h => h < 24 ? 0.6 : 0.53], [3, h => h < 48 ? 1 : 0.35],
+      [3, h => h % 10 < 0.5 ? 8 : 0], [50, h => h % 10 < 0.5 ? 10 : 0], [33, h => h % 10 < 0.5 ? 12 : 0],
+      [13, h => h % 24 < 12 ? 0.9 : 0.3], [3, h => h < 24 ? 0 : h < 34 ? 3 : 0.5],
+      [2, h => h < 8 ? 0.3 : 0.57], [1, h => h < 30 ? 0.6 : 0],
+      [1, h => h < 2 ? 0.5 : 3.4, 24], [1, h => h < 2 ? 0.5 : 3.25, 24], [1, h => h < 5 ? 3.6 : 0, 24],
+      [1, h => h < 6 ? 0.5 : 4, 20], [1, h => h < 4 ? 0.5 : 4.4, 22],
+      [3, () => 0.48], [0, () => 0.57], [2, h => h < 48 ? 0.3 : 0.7], [3, h => h < 48 ? 0.3 : 0.8],
+      [3, h => h < 68 ? 0.35 : 3], [2, h => h < 24 ? 0 : h < 24.5 ? 10 : h < 24.7 ? 0 : 12],
+    ];
+    for (const [before, rate, resetHour = 168] of patterns) {
+      const hours = Math.min(165, resetHour - 1);
+      const { changes } = live("claudeAgent", { hours, start: 0, resetHour, rate });
+      assert.ok(changes.length <= before, JSON.stringify({ rate: String(rate), before, changes }));
+    }
   });
 
   it("too slow clears when projected leftover drops below half the entry threshold, even just below the allowed pace", () => {
