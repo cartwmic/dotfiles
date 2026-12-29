@@ -174,18 +174,31 @@ class RoleCost(unittest.TestCase):
         self.assertEqual(report["loggedCheckUSD"], {DAY: {"live": .08, "tests": .025}})
         rows = {(r["job"], r["role"], r["kind"]): (r["tokens"], r["cents"]) for r in report["rows"]}
         self.assertEqual(len(rows), len(report["rows"]))
-        self.assertEqual(rows["JOB-12", "lead", "cacheRead"], (1, 100))
-        self.assertEqual(rows["job unknown", "lead", "cacheRead"], (3, 300))
+        self.assertEqual(rows["job unknown", "lead", "cacheRead"], (4, 400))
         self.assertEqual(rows["no turn", "not placed", "input"], (0, 100))
-        self.assertEqual(rows["JOB-12", "lead", "input"], (3, 600))
+        self.assertEqual(rows["job unknown", "lead", "input"], (4, 800))
         self.assertEqual(rows["job unknown", "reviewer", "cacheWrite"], (1, 300))
         self.assertEqual(rows["job unknown", "lead", "output"], (2, 100))
-        self.assertEqual(report["unpricedHelpers"], [dict(day=DAY, job="JOB-12", role="lead", inputTokens=40, outputTokens=2)])
+        self.assertEqual(report["unpricedHelpers"], [dict(day=DAY, job="job unknown", role="lead", inputTokens=40, outputTokens=2)])
         self.assertEqual(report["totalTokens"], 11)
         self.assertEqual(report["totalCents"], 1700)
         self.assertEqual(report["turnsWithoutTokens"], 1)
         self.assertEqual(sum(v for _, v in rows.values()), 1700)
         self.assertEqual(sum(n for n, _ in rows.values()), 11)
+
+    def test_unpriced_turn_between_paid_turns_invalidates_the_whole_chat_day(self):
+        self.tasks((DAY, "JOB-1", "t2"))
+        self.turn("Seat: Lead", "codex", "codex", usage(2, 0, 0, 0, "a"))
+        for n, model in [(3, "unpriced"), (4, "a")]:
+            t3_store.add(self.userdata.parent, TABLES + "provider_turns", provider_turn_id=f"u{n}", thread_id="t2",
+                         provider_thread_id="p2", completed_at=DAY + f"T1{n}:00:00Z",
+                         payload_json=json.dumps({"turnTokenUsage": usage(1, 0, 0, 0, model)}))
+        self.cost(bucket("codex", "a", 3, 0, 0, 0))
+        for extra, count, cost in [((), 4, 300), (("--through", DAY + "T12:30:00Z"), 2, 200)]:
+            result = self.run_it("--since", DAY, "--until", DAY, "--breakdown", *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["rows"], [
+                dict(day=DAY, job="job unknown", role="lead", kind="input", tokens=count, cents=cost)])
 
     def test_breakdown_mixed_thread_keeps_its_share_and_does_not_guess(self):
         self.tasks((DAY, "JOB-1", "t2"), (DAY, "JOB-2", "t2"))

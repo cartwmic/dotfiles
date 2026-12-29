@@ -8,7 +8,8 @@ T3's `otherUsage` (helper work inside a turn) names no model. The breakdown show
 A thread's role is the `Seat:` line at the top of its first user message, else the T3 instance it ran on.
 
 role-cost --breakdown: JSON rows by UTC day, job, role and token kind with counts and estimated cents, followed by helper usage, missing turn counts and unpriced records.
-Jobs come from task-cost. Time-dependent, mixed and missing assignments stay under "job unknown" because paid rows cannot identify individual turns.
+Jobs come from task-cost. A whole chat day stays under "job unknown" if assignments depend on time, disagree or are missing,
+or any turn lacks a reliable price or has helper usage without a separate assignment.
 Daily check costs are separate logged dollars, never added to T3 estimates. Missing test or live rows mean unknown.
 Tests are logged benchmarks, claim grading and utility samples. Live checks include stop, churn, intent, pragmatism, triage, quiet and vouch.
 These are partial figures by action. Standalone experiments may not log their spending or distinguish overrides.
@@ -88,7 +89,7 @@ def read_cost(t3, units=None):
             costs[key][kind] += dollars * parts[kind] / sum(parts.values())   # the kinds are rounded, the row's own cost is not
         if units is not None:
             totals = row.get("totals") or {}
-            units[key].update(cap=max(0, min(dollars, row.get("t3CostUsd", dollars))), input=totals.get("uncachedInputTokens", 0),
+            units[key].update(unpriced=row.get("unpricedRecords", 0), cap=max(0, min(dollars, row.get("t3CostUsd", dollars))), input=totals.get("uncachedInputTokens", 0),
                               cacheRead=row.get("pricedCachedInputTokens", totals.get("cachedInputTokens", 0)),
                               cacheWrite=totals.get("cacheCreationTokens", 0),
                               output=totals.get("outputTokens", 0))
@@ -128,7 +129,7 @@ def parse_jobs(rows):
             raise Stop("task-cost returned an unexpected row")
         day, job, how, _, _, thread = fields
         key = day, thread
-        if job in ("no link", "several tasks") or how.startswith("by time,") or how in ("message", "given to", "given to+message"):
+        if job in ("no link", "several tasks") or "by time," in how or how in ("message", "given to", "given to+message"):
             job = "job unknown"
         jobs[key] = job if jobs.get(key, job) == job else "job unknown"
     return jobs
@@ -177,6 +178,35 @@ def check_spend(since, until, through, warnings):
     return days
 
 
+def priced_model(name, day, provider, costs):
+    if name is None or (day, provider, name) in costs:
+        return name
+    name = EFFORT.sub("", name)
+    return SAME_MODEL.get(name, name)
+
+
+def certain_turn(day, driver, usage, costs, units):
+    """A paid task row is not evidence for a different turn in that chat."""
+    if not usage or usage.get("usageStatus") != "complete" or any((usage.get("otherUsage") or {}).values()):
+        return False
+    models = usage.get("models") or []
+    if len(models) != 1:
+        return False
+    provider = PROVIDERS.get(driver, driver)
+    key = day, provider, priced_model(models[0], day, provider, costs)
+    if key not in costs or units[key]["unpriced"] or not units[key]["cap"]:
+        return False
+    amounts = token_counts(usage)
+    return any(amounts.values()) and all(not n or costs[key][kind] for kind, n in amounts.items())
+
+
+def token_counts(usage):
+    where = "the turnTokenUsage of a turn in T3's database"
+    total, cached, written, output = (need(usage, field, where) for field in
+                                      ("inputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens"))
+    return dict(input=max(0, total - cached - written), cacheRead=cached, cacheWrite=written, output=output)
+
+
 def read_turns(since, until, one=None, detail=None, through=None):
     """{(day, provider): {model or None: {role: {kind: tokens}}}}, the number of finished turns, and how many of them have no token count.
     With `one` (a Counter with a thread and a time) that thread's turns since then have the role "this", every other turn "others", and it counts them and the tokens of their helpers."""
@@ -190,8 +220,15 @@ def read_turns(since, until, one=None, detail=None, through=None):
     try:
         db = sqlite3.connect("file:%s?mode=ro" % path.replace("%", "%25").replace("?", "%3f").replace("#", "%23"), uri=True)
         turns = db.execute(TURNS, (since.isoformat(), since.isoformat(), (until + datetime.timedelta(days=1)).isoformat())).fetchall()
+        if detail is not None:
+            for index, (thread, day, raw, driver, instance, done) in enumerate(turns):
+                usage = json.loads(raw) if raw else None
+                turns[index] = thread, day, usage, driver, instance, done
+                if not certain_turn(day, driver, usage, detail["costs"], detail["units"]):
+                    detail["jobs"].pop((day, thread), None)
         for thread, day, usage, driver, instance, done in turns:
-            usage = json.loads(usage) if usage else None
+            if detail is None:
+                usage = json.loads(usage) if usage else None
             excluded = (through is not None and datetime.datetime.fromisoformat(done) > through) or (
                 detail is not None and detail["thread"] is not None and thread != detail["thread"])
             if not excluded:
@@ -212,14 +249,13 @@ def read_turns(since, until, one=None, detail=None, through=None):
             if usage is None or need(usage, "usageStatus", where) == "unavailable":
                 empty += int(not excluded)
                 continue
-            total, cached, written, output = (need(usage, field, where) for field in ("inputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens"))
+            counts = token_counts(usage)
             provider = PROVIDERS.get(driver, driver)
-            if total or output:
+            if any(counts.values()):
                 (named if usage.get("models") else unnamed).add(provider)
             if one is None and detail is None and thread not in roles:
                 roles[thread], has_message = role_of(db, thread, driver, instance)
                 found = found or has_message
-            counts = dict(input=max(0, total - cached - written), cacheRead=cached, cacheWrite=written, output=output)
             if detail is not None and not excluded:
                 for kind, amount in counts.items():
                     if amount:
@@ -247,9 +283,7 @@ def share(costs, tokens, units=None, partial=False):
     for (day, provider, model), kinds in costs.items():
         weights = collections.defaultdict(collections.Counter)
         for name, roles in tokens.get((day, provider), {}).items():
-            if name is not None and (day, provider, name) not in costs:
-                name = EFFORT.sub("", name)
-                name = SAME_MODEL.get(name, name)
+            name = priced_model(name, day, provider, costs)
             if name in (None, model):
                 for role, counts in roles.items():
                     weights[role].update(counts)
@@ -396,11 +430,14 @@ def run(action):
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         except OSError as error:
             raise Stop("t3 cannot be started: %s" % ("command not found" if isinstance(error, FileNotFoundError) else error.strerror))
-        detail = {"thread": days.thread, "jobs": jobs, "tokens": collections.Counter(), "helpers": collections.defaultdict(collections.Counter)} if days.breakdown else None
-        turns = read_turns(days.since, days.until, one, detail, days.through)
+        detail = None
         if days.breakdown:
             units = collections.defaultdict(collections.Counter)
             total, costs, unpriced = read_cost(t3, units)
+            detail = dict(thread=days.thread, jobs=jobs, costs=costs, units=units,
+                          tokens=collections.Counter(), helpers=collections.defaultdict(collections.Counter))
+        turns = read_turns(days.since, days.until, one, detail, days.through)
+        if days.breakdown:
             missing = {key[0] for key, unit in units.items() if unit["cap"]} - {day for day, _ in turns[0]}
             if missing:
                 raise Stop("T3 has a cost but no turn with a token count for " + ", ".join(sorted(missing)))
