@@ -126,17 +126,22 @@ class CommandWords(Units):
         self.assertNotIn(W.layer_command(["pr", "--frob", "x", "view", "5"])[0], W.RULE_COMMANDS)
 
     def test_an_api_call_behind_a_flag_is_no_command_when_it_is_a_clear_read_and_unparsed_otherwise(self):
-        for args in (["-X", "GET", "api", "user"], ["-XGET", "api", "user"], ["--method=HEAD", "api", "user"], ["--hostname", "github.com", "api", "user"], ["--help", "api"], ["--help", "api", "graphql"],
-                     ["-X", "GET", "api", COMMENTS, "-f", "per_page=10"], ["--hostname", "github.com", "api", "graphql", "-f", "query={ viewer { login } }"]):
+        for args in (["-X", "GET", "api", "user"], ["-XGET", "api", "user"], ["--method=HEAD", "api", "user"], ["--hostname", "github.com", "api", "user"], ["--help", "api"], ["--help", "api", "graphql"]):
             with self.subTest(args):
                 self.assertTrue(W.clear_read(args))
                 self.assertEqual(W.layer_command(args), ("", None))
+        for args in (["-X", "GET", "api", COMMENTS, "-f", "per_page=10"], ["--hostname", "github.com", "api", "graphql", "-f", "query={ viewer { login } }"]):
+            with self.subTest(args):
+                self.assertFalse(W.clear_read(args))
+                self.assertTrue(W.clear_read(args, allow_fields_and_graphql=True))
+                self.assertEqual(W.layer_command(args), ("", None))
         for args in (["-X", "POST", "api", COMMENTS], ["--hostname", "github.com", "api", COMMENTS, "-f", "body=x"], ["-X", "GET", "api", COMMENTS, "--input", "f"], ["-X", "GET", "api", "graphql"],
+                     ["--hostname=github.com", "api", "graphql", "-f", 'query=query Read { search(query:"#123", type:ISSUE) { issueCount } } mutation Write { addComment(input:{}) { clientMutationId } }'],
                      ["-X", "GET", "api", "/graphql?query=x"], *(["-X", "GET", "api", spelled] for spelled in ("graphql/", "./graphql", "%67raphql", "%47raphql", "GraphQL#x", "HTTPS://api.github.com//graphql", "a/../api/graphql")),
                      ["-X", "GET", "api", "user", "more"], ["-X", "GET", "api", "api"], ["--frob", "x", "api", "user"], ["", "api", "user"],
                      ["--help", "--help=false", "api", COMMENTS, "-f", "body=x"]):
             with self.subTest(args):
-                self.assertFalse(W.clear_read(args))
+                self.assertFalse(W.clear_read(args, allow_fields_and_graphql=True))
                 self.assertEqual(W.layer_command(args), ("api", None))
 
     def test_the_layers_read_a_short_switch_with_a_value_as_its_long_form(self):

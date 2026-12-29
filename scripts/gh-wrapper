@@ -717,10 +717,11 @@ def is_repository_id(endpoint):
     return re.match(r"(api/v3/)?repositories/\d", address_path(endpoint)) is not None
 
 
-def clear_read(args):
+def clear_read(args, *, allow_fields_and_graphql=False):
     """True when a call whose `api` does not come first can only read: `api` stands in it once, every flag is in the table, and it asks for help (last_help: `--help
-    --help=false` does not), or it is a GET/HEAD REST read (with no --input, and with -f/-F only when GET/HEAD is explicit so gh sends them as query parameters),
-    or it is a GraphQL read-only query with inline query text and no --input."""
+    --help=false` does not), or the method is GET or HEAD and there is one endpoint, not GraphQL, and no field or --input.
+    With `allow_fields_and_graphql=True` (for layer_command only, keeping leak-guard decide() unchanged), explicit GET/HEAD REST reads with `-f`/`-F` query parameters
+    and inline GraphQL queries containing no `mutation` word also pass."""
     at = args.index("api")
     read = parse_flags(args[:at] + args[at + 1:], "api", "", True)
     method, endpoint, fields, inputs, _, helped, unknown, missing = read_api(read)
@@ -731,11 +732,13 @@ def clear_read(args):
     if len(read[1]) != 1 or inputs:
         return False
     path = address_path(endpoint)
+    if not allow_fields_and_graphql:
+        return (method or "GET").upper() in ("GET", "HEAD") and not fields and path not in ("graphql", "api/graphql")
     if path in ("graphql", "api/graphql"):
         if method and method.upper() != "POST":
             return False
         queries = [(typed, kv.partition("=")[2]) for typed, kv in fields if kv.partition("=")[0] == "query"]
-        return bool(queries) and not any(typed and val.startswith("@") for typed, val in queries) and not any(is_mutation(val.encode()) for _, val in queries)
+        return bool(queries) and not any(typed and val.startswith("@") for typed, val in queries) and not any(re.search(rb"\bmutation\b", val.encode()) for _, val in queries)
     eff_method = (method or ("POST" if fields else "GET")).upper()
     return eff_method in ("GET", "HEAD")
 
@@ -756,7 +759,7 @@ def layer_command(args):
         if group in groups and verb in words[words.index(group) + 1:]:
             return name, None
     if early:
-        return ("api" if "api" in words and not clear_read(args) else ""), None
+        return ("api" if "api" in words and not clear_read(args, allow_fields_and_graphql=True) else ""), None
     return command_name(args), args
 
 
@@ -858,7 +861,7 @@ def decide(args, repos, texts=None, real=None, depth=0):
         # gh accepts flags before the command group (`gh -R <repo> pr comment ...`), and the subcommand then parses the whole command line. Which command
         # that is cannot be told from here, so the any-target rule decides: refused when any target is guarded, run untouched when none is.
         words = [w for w in parse_flags(args, "api", "", True)[1] if w]      # with the flags of `api`, so the first word is `api` only when that is the command
-        misplaced = words[:1] == ["api"] and not clear_read(args) and any(is_graphql(w) or is_repository_id(w) or unclear_repository(w) for w in words[1:2])
+        misplaced = words[:1] == ["api"] and not clear_read(args, allow_fields_and_graphql=layers_on("policy")) and any(is_graphql(w) or is_repository_id(w) or unclear_repository(w) for w in words[1:2])
         if misplaced or any(t in repos for t in raw_targets(args) + [r for a in args for r in api_targets(a)]):
             raise Refuse("the command words do not come first, so what gh runs cannot be told. Put the command group first, right after `gh`, "
                          "e.g. `gh pr comment ... -R ...`")

@@ -514,6 +514,7 @@ class FlagBeforeApi(Comments):
         for args in (["-X", "POST", "api", "user"], ["-f", "body=" + BARE, "api", ISSUE_COMMENTS], ["--input", body, "api", ISSUE_COMMENTS], ["--frobnicate", "x", "api", "user"],
                      ["--frobnicate=x", "api", "user"], ["-X", "GET", "--frobnicate", "x", "api", "user"], ["-X", "api", "api", "user"], ["-X", "GET", "api"],
                      ["--hostname", "github.com", "api", "graphql", "-f", "query=" + mutation("addComment")],
+                     ["--hostname=github.com", "api", "graphql", "-f", 'query=query Read { search(query:"#123", type:ISSUE) { issueCount } } mutation Write($i:AddCommentInput!) { addComment(input:$i) { clientMutationId } }', "-f", "operationName=Write", "-f", "input[body]=" + BARE],
                      ["-X", "GET", "api", "/GraphQL?query=x"]):
             with self.subTest(args):
                 self.refused(self.run_gh(*args), "method and path cannot be told", "Put `api` right after `gh`")
@@ -665,12 +666,10 @@ class GraphQL(Comments):
     def test_a_query_next_to_a_comment_mutation_passes_when_operation_name_selects_the_query_and_refuses_otherwise(self):
         read, says = "query Read { viewer { login } } ", "send the query in its own call, without the mutation"
         named_write = "mutation Write($i: AddCommentInput!) { addComment(input: $i) { clientMutationId } }"
-        # Unambiguously selecting the named query passes as a read (via -f or --input JSON).
         args = self.graphql(read + named_write, "-f", "operationName=Read")
         self.passed(self.run_gh(*args), args)
         doc_path = self.doc({"query": read + named_write, "operationName": "Read"})
         self.assertEqual(self.run_gh("api", "graphql", "--input", doc_path).returncode, 0)
-        # Missing operationName, selecting the mutation, anonymous operations, or duplicate names remain refused.
         for extra_args in (
             self.graphql(read + mutation("addComment", 'body: "bare"'), "-f", "operationName=Read"),
             self.graphql(mutation("addComment", 'body: "bare"') + " { viewer { login } }", "-f", "operationName=Read"),
