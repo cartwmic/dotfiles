@@ -54,8 +54,15 @@ the request (`lines`, `exclusions`, `examples`, `exceptions`) against them.
 contains one or more shartifacts page URLs. The reader's model comes from
 `seat-models get lead --json` (never hardcoded in code); explicit `off-t3:`
 items skip the reader. If the reader fails or takes over 60 seconds, the card
-still opens as before with nothing extra added, and the log records
-`outcome: "reader-error"`.
+still opens and the log records `outcome: "reader-error"`. The first failure
+adds nothing. A refused request keeps a random `retryRef` in its file until it opens.
+Preserve it when editing the request. Start a different request with a new
+file, even when reusing a filename. Cards with linked pages use their unique card key even when the links change.
+Only a digest of the reference goes in the log. If a reference is missing,
+match the command, item, messages and exact request text. If only the text
+differs, warn that the check failed without attributing another request’s gap.
+A failed retry after a refusal (including a proposed repair) shows
+“Missing: The earlier check found a gap. We couldn’t check this retry.”
 
 What the reader finds goes to the author first (no card opens) so the author
 can repair the text and run again. If the author intentionally leaves something

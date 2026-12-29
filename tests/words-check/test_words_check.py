@@ -285,6 +285,28 @@ class WordsCheckJourneyTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 1)
         self.assertIn("Drops the one-command off switch.", bad.stderr)
 
+    def test_legacy_refusal_cannot_be_attributed_to_a_different_request(self):
+        args = ("--item", "WORK-1", "--caller", "change-intent:old", "--text-stdin")
+        text = "1. Log cost per run."
+        self.assertEqual(self.run_check(*args, stdin_text=text).returncode, 1)
+        def failed(candidate):
+            return json.loads(self.run_check(*args, stdin_text=candidate, WORDS_CHECK_REQUEST="new",
+                                             WORDS_CHECK_RUNNER="/bin/false").stdout)["missing"]
+        self.assertEqual(failed("Another question."), "We couldn’t check this request against your original instructions.")
+        self.assertEqual(failed(text), "The earlier check found a gap. We couldn’t check this retry.")
+
+    def test_interleaved_questions_keep_separate_retry_warnings(self):
+        def page(name, runner=None):
+            env = {"WORDS_CHECK_RUNNER": runner} if runner else {}
+            return self.run_check("--item", "WORK-1", "--caller", "decision-open:" + name,
+                                  "--shartifact-url", f"{self.base_url}/view/{name}", WORDS_CHECK_REQUEST=name, **env)
+
+        self.assertEqual(page("plan-bad").returncode, 1)
+        self.assertEqual(json.loads(page("plan-good", "/bin/false").stdout)["missing"], "")
+        self.assertEqual(json.loads(page("plan-good").stdout)["status"], "clean")
+        self.assertEqual(json.loads(page("plan-bad", "/bin/false").stdout)["missing"],
+                         "The earlier check found a gap. We couldn’t check this retry.")
+
     def test_off_t3_item_skips_reader_and_legacy_item_fails_closed_with_attach_command(self):
         off = self.run_check("--item", "WORK-2", "--caller", "test-off", "--text-stdin", stdin_text="Fix issue.")
         self.assertEqual((off.returncode, json.loads(off.stdout)), (0, {"status": "off_t3", "missing": ""}), off.stderr)
@@ -309,6 +331,28 @@ class WordsCheckJourneyTests(unittest.TestCase):
                                WORDS_CHECK_RUNNER=f"{sys.executable} {slow}", WORDS_CHECK_TIMEOUT="0.2")
         self.assertEqual((timed.returncode, json.loads(timed.stdout)), (0, {"status": "reader_error", "missing": ""}))
         self.assertEqual((self.log_rows()[-1]["outcome"], self.log_rows()[-1]["error"]), ("reader-error", "reader-timeout"))
+
+        text = "1. Log cost per run."
+        args = ("--item", "WORK-1", "--caller", "test-retry", "--text-stdin")
+        refused = self.run_check(*args, WORDS_CHECK_REQUEST="retry", stdin_text=text)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        retry = self.run_check(*args, "--send-with-missing", WORDS_CHECK_REQUEST="retry", stdin_text=text,
+                               WORDS_CHECK_RUNNER=f"{sys.executable} {slow}", WORDS_CHECK_TIMEOUT="0.2")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout), {
+            "status": "reader_error",
+            "missing": "The earlier check found a gap. We couldn’t check this retry.",
+        })
+        self.assertEqual(self.log_rows()[-1]["error"], "reader-timeout")
+
+        for candidate in (text, "1. Restore the one-command off switch."):
+            plain = self.run_check(*args, WORDS_CHECK_REQUEST="retry", stdin_text=candidate, WORDS_CHECK_RUNNER="/bin/false")
+            self.assertEqual(plain.returncode, 0, plain.stderr)
+            self.assertEqual(json.loads(plain.stdout), json.loads(retry.stdout))
+        repaired = self.run_check(*args, WORDS_CHECK_REQUEST="retry", stdin_text="1. Keep the one-command off switch and log cost.")
+        self.assertEqual(json.loads(repaired.stdout)["status"], "clean")
+        later = self.run_check(*args, WORDS_CHECK_REQUEST="retry", stdin_text="Another request", WORDS_CHECK_RUNNER="/bin/false")
+        self.assertEqual(json.loads(later.stdout)["missing"], "")
 
         # off-t3 board item skips shartifact fetch too (even when a linked page is script-only or absent).
         off_shart = self.run_check("--item", "WORK-2", "--caller", "test-off-shart", "--shartifact-url", f"{self.base_url}/view/script-only")

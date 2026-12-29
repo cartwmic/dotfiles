@@ -6,7 +6,7 @@ Reads `plane-item show <ITEM>`, loads those T3 messages (+1 preceding turn), str
 reader (`seat-models get lead --json`) what the owner asked for that is missing.
 Author sees findings first (exit 1); `--send-with-missing` after a prior refusal for the same `(item, text, pointers)`
 returns one short `Missing:` line (<=120 chars). On reader failure or >60s timeout, logs `reader-error` and exits 0
-with no Missing line so the card still opens.
+with a warning on retries after a refusal, including attempts to repair the request.
 Log: `WORDS_CHECK_LOG` or `$XDG_STATE_HOME/agent-ops/words-check.jsonl` (never owner text, message IDs, or secrets).
 """
 import argparse
@@ -203,6 +203,29 @@ def has_prior_refusal(rows, item, digest, p_digest):
         and row.get("pointers_sha256") == p_digest
         for row in rows
     )
+
+
+def retry_warning(rows, current, explicit):
+    confirmed = "The earlier check found a gap. We couldn’t check this retry."
+    if explicit:
+        return confirmed
+    uncertain = ""
+    for row in reversed(rows):
+        if row.get("item") != current["item"] or row.get("pointers_sha256") != current["pointers_sha256"]:
+            continue
+        if str(row.get("caller", "")).partition(":")[0] != current["caller"].partition(":")[0]:
+            continue
+        if row.get("outcome") not in ("refused", "clean", "sent_with_missing"):
+            continue
+        if row.get("request_sha256") and current.get("request_sha256"):
+            if row["request_sha256"] != current["request_sha256"]:
+                continue
+        elif row.get("text_sha256") != current["text_sha256"]:
+            if row["outcome"] == "refused":
+                uncertain = "We couldn’t check this request against your original instructions."
+            continue
+        return confirmed if row["outcome"] == "refused" else ""
+    return uncertain
 
 
 def extract_effort(seat_obj):
@@ -477,6 +500,8 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         p_digest = pointers_digest(pointers)
         rec["text_sha256"] = digest
         rec["pointers_sha256"] = p_digest
+        if request := os.environ.get("WORDS_CHECK_REQUEST"):
+            rec["request_sha256"] = text_digest(request)
         if send_with_missing and not has_prior_refusal(read_log_rows(), item_key, digest, p_digest):
             print(
                 "words-check: --send-with-missing requires seeing the reader's finding on this exact text and message set first. "
@@ -511,7 +536,8 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         return finish(1, "refused", loss=True, cost_usd=cost, seconds=reader_s)
     except ReaderError as exc:
         print("words-check: %s (card still opens)" % mask_sign_in(str(exc)), file=sys.stderr)
-        return finish(0, "reader-error", {"status": "reader_error", "missing": ""}, error=exc.code)
+        warning = retry_warning(read_log_rows(), rec, send_with_missing)
+        return finish(0, "reader-error", {"status": "reader_error", "missing": warning}, error=exc.code)
     except CheckError as exc:
         print("words-check: %s" % mask_sign_in(str(exc)), file=sys.stderr)
         return finish(2, "error", error=exc.code)

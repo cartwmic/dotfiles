@@ -594,6 +594,32 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(sent["recommendation"], self.PLAN["recommendation"])
         self.assertEqual(sent["missing"], "Drops the off switch.")
 
+    def test_previously_refused_card_warns_if_the_reader_fails_on_retry(self):
+        card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
+        refused = self.open(card, real=True)
+        self.assertEqual((refused.returncode, self.t3_calls()), (64, []), refused.stderr)
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        retry = self.open(card, args=["--send-with-missing"], real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+        self.assertEqual(self.sent()["recommendation"], self.PLAN["recommendation"])
+        self.assertEqual(self.last()["words_check"], "reader_error")
+
+    def test_warning_follows_the_card_key_when_pages_change_or_are_shared(self):
+        links = [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]
+        card = {**self.PLAN, "links": links}
+        refused = self.open(card, real=True)
+        self.assertEqual(refused.returncode, 64, refused.stderr)
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        other = self.open(card, key="other-question", real=True)
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        links.append({"label": "Mockup", "url": f"{self.api_base}/view/mockup"})
+        retry = self.open(card, real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+
     def test_multi_shartifact_card_checks_pages_together_and_supports_send_with_missing(self):
         ok_card = {**self.PLAN, "links": [
             {"label": "Plan", "url": f"{self.api_base}/view/plan-ok"},
@@ -704,10 +730,10 @@ class WordsCheckOnTheCard(Base):
         r = self.open(card)
         self.assertEqual((r.returncode, self.t3_calls(), self.checks()), (3, [], []), r.stderr)
 
-    def request(self, design="design: skipped A revert undoes it.", cards=(), ask=True, send_with_missing=False, **fields):
+    def request(self, design="design: skipped A revert undoes it.", cards=(), ask=True, send_with_missing=False, filename="intent.json", **fields):
         """Run `change intent --ask` (or without --ask) on a request in its own folder, while `cards` are open."""
         self.fake_t3(DISPATCH)
-        path = self.tmp / "request" / "intent.json"
+        path = self.tmp / "request" / filename
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps({
             "repo": "octo/shop", "source": "message-1",
@@ -784,6 +810,22 @@ class WordsCheckOnTheCard(Base):
         sent2 = self.sent()
         self.assertEqual(sent2["recommendation"], self.ADVICE)
         self.assertEqual(sent2["missing"], "Drops the off switch.")
+
+    def test_same_item_separate_requests_keep_independent_retry_warnings(self):
+        refused, path, _ = self.request(lines=["1. Keep it small."], examples=["You open the shop page."])
+        retry_ref = json.loads(path.read_text())["retryRef"]
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        other, _, _ = self.request(filename="other.json")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        self.request(filename="intent.json")
+        self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        retry, _, _ = self.request(lines=["1. Restore the off switch."], retryRef=retry_ref)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
 
     def test_change_intent_ask_skips_reader_for_off_t3_board_item(self):
         r, _, _ = self.request(plane="Plane: SHOP-8", lines=["1. External fix."], examples=["External fix works."])
