@@ -313,7 +313,7 @@ const calls=()=>fs.readFileSync(file('calls'),'utf8').split('\n').filter(Boolean
 const mainThread='a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
 const appendRow=row=>fs.appendFileSync(path.join(dir,'actions.jsonl'),JSON.stringify(row)+'\n');
 const plane=()=>fs.existsSync(file('plane'))?fs.readFileSync(file('plane'),'utf8').trim().split('\n').map(JSON.parse):[];
-const threadSends=()=>sends().filter(s=>s.args[1]!=='settle').map(s=>({thread:s.args[2],body:s.stdin}));
+const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin}));
 // `change` edits the finished review land finds. Only plain land starts a run with several PRs. null leaves the record that is there.
 async function land(fault='',prs=[7],override='',{change=r=>r,...extra}={}){
  landStep('starting land for '+prs);
@@ -2346,18 +2346,42 @@ same(two.agents.length,3); same(two.record.rounds.map(r=>r.look||'whole'),['whol
     def test_google_review_settles_only_after_the_last_saved_answer(self):
         self.journey(r"""
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+// Capture the actual record at the moment the CLI is called.
+const snapshot=path.join(tmpRoot,'before-settlement');
+fs.writeFileSync(t3Path,t3Text.replace("let inp = '';",`
+if(process.argv[3]==='settle')fs.cpSync(${JSON.stringify(recordDir(7))},${JSON.stringify(snapshot)},{recursive:true});
+let inp = '';`));
 const settled=()=>t3Calls().filter(c=>c.args[1]==='settle').map(c=>c.args);
 says=(name,brief,again)=>{
  if(name!==second.name)return {};
  same(settled(),[]);
- return again?{findings:[note()]}:{rows:[]};
+ return again?{findings:[note({serious:true})]}:{rows:[]};
 };
 const result=await review();
 const google=result.record.rounds[0].reviewers.find(r=>r.name===second.name);
 assert.equal(result.outcome,'reviewed');
 assert.equal(result.agents.find(a=>a.name.endsWith('-again')).thread.threadId,google.thread);
 same(settled(),[['thread','settle',google.thread]]);
-assert.equal(result.record.findings[0].breaks,'It loses a space.');
+const entries=fs.readdirSync(snapshot).map(f=>JSON.parse(fs.readFileSync(path.join(snapshot,f))));
+const savedGoogle=entries.find(e=>e.reviewer?.thread===google.thread && !e.reviewer.skipped.length);
+assert.equal(savedGoogle.findings[0].breaks,'It loses a space.');
+const finding=result.record.findings[0];
+cli('settle','7',finding.id,'fixed');
+data[7]=pin(commit('fix',data[7].head.sha,{'price.py':"print('a  b')\n"}));
+says=()=>({});
+const repair=await review();
+assert.equal(repair.agents[0].thread.threadId,google.thread);
+assert.equal(repair.record.findings[0].breaks,finding.breaks);
+assert.equal(settled()[0][2],google.thread);
+""")
+
+    def test_failed_release_keeps_the_verdict_and_names_the_chat(self):
+        self.journey(r"""
+setSendMode('fail');
+const result=await review();
+const google=result.record.rounds[0].reviewers.find(r=>r.name===second.name);
+assert.equal(result.outcome,'reviewed');
+assert(result.summary.includes('Retry with t3 thread settle '+google.thread),result.summary);
 """)
 
     def test_only_the_claude_reviewer_leaves_plan_mode(self):

@@ -10,7 +10,7 @@ import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change
 import { harnessOfInstance, loadSeatModels, modelOf, selectedReviewers } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { agentCheckBin, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread, t3Bin } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread, settleReview } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { actionLines, addEntry, landIo, readRecord, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 
@@ -163,9 +163,11 @@ workflow("review", {
     duration_ms: Math.max(0, Date.now() - start), run: run.id, repo: p.repo, pr: p.pr, ...extra,
   });
   const attempt = steps(T3, { Effect, Schema }, log);
+  const warnings: string[] = [];
   const end = (start: number, result: () => { outcome: string; summary: string }) => Effect.gen(function* () {
     const { value, reason } = yield* attempt("finish", "finish", async () => {
-      const { outcome, summary } = result();
+      const { outcome, summary: report } = result();
+      const summary = [...warnings, report].join(" ");
       log("result", outcome, start, { reason: summary });
       await notify(p, run.id, outcome, summary);
       return { outcome, summary };
@@ -367,13 +369,6 @@ workflow("review", {
     });
     const save = (...args: Parameters<typeof store>) => Effect.gen(function* () {
       const { value, reason } = yield* store(...args);
-      if (value && !value.left && seat.instanceId === "antigravity") {
-        yield* attempt("settle-" + seat.name + s, "settle", async () => {
-          const result = await runCommand(t3Bin(), ["thread", "settle", answer.thread.threadId], { cwd: p.projectPath, timeout: 30_000 });
-          if (result.code !== 0) throw Error("Could not settle " + seat.name + " after recording its answer: " + (result.code ?? "unavailable"));
-          return true;
-        });
-      }
       const currentRecord = value ? readRecord(p.repo, p.pr) : null;
       const earlyLink = round > 1 && currentRecord?.rounds.length === round ? judgeCircles(currentRecord, reviewers) : null;
       const linkReason = earlyLink?.kind === "churn" ? earlyLink.reason : "";
@@ -398,6 +393,11 @@ workflow("review", {
       }
       if (sendFirst) yield* tellFirst(seat, value!.serious, linkReason);
       else if (sendCircles) yield* tellCircles(seat, linkReason);
+      if (value && !value.left && seat.instanceId === "antigravity") {
+        const cleanup = yield* attempt("settle-" + seat.name + s, "settle", () => settleReview(runCommand, answer.thread.threadId));
+        const warning = cleanup.reason || cleanup.value;
+        if (warning) warnings.push(warning);
+      }
       return { value: value?.left, reason };
     });
     // Saved before it is asked again, so a run that stops there keeps what it said.

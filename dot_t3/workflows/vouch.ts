@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { harnessOfInstance, loadSeatModels, modelOf, selectedReviewers } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, settleReview, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { vouchVerify } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
 
 const { workflow, step, agent } = T3;
@@ -176,6 +176,7 @@ workflow("vouch", {
     findings.push({ kind: e.kind, section: "", line: e.line, column: e.column, detail: e.detail });
   }
   const seats: Reviewer[] = start.seats ? JSON.parse(start.seats) : [];
+  const warnings: string[] = [];
   let judged: Judged = { round: 0, findings: [], incomplete: [], retried: [] };
   let verifyExit = -1;
   let signed = false;
@@ -277,6 +278,14 @@ workflow("vouch", {
     ({ code: verifyExit, signed } = result);
     if (result.judged) judged = JSON.parse(result.judged);
     if (result.error) findings.push(problem(result.error));
+    if (result.judged) for (const { seat, tries } of finalSent) {
+      const last = tries.at(-1);
+      if (seat.instanceId !== "antigravity" || last?.outcome !== "done" || judged.incomplete.some(t => t.reviewer === seat.name)) continue;
+      const warning = yield* step("settle-" + seat.name, { returns: Schema.String }, Effect.gen(function* () {
+        return yield* Effect.promise(() => settleReview(runCommand, last.thread.threadId));
+      }));
+      if (warning) warnings.push(warning);
+    }
     // When judge refused them outright, what the reviewers said is still shown.
     const said = result.judged ? judged.findings : finalSent.flatMap(({ seat, tries }) => tries.flatMap((t: any) =>
       t.outcome === "done" ? t.value.findings.map((f: any) => ({ ...f, reviewer: seat.name })) : []));
@@ -323,7 +332,7 @@ workflow("vouch", {
     return last.length === 10 && sum > 30
       ? "The last ten signed-off pages took " + sum / 10 + " rounds on average, more than 3: tell the owner through the coordinator, with a proposal.\n" : "";
   }));
-  const summary = tooMany + report;
+  const summary = [...warnings, tooMany + report].join("\n");
   yield* notifyRunEnd(owner, { outcome, summary: summary.slice(0, 500) });
   return { name: p.name, file, outcome, passed, rounds, verifyExit, summary, findings, cached };
 }));
