@@ -58,7 +58,6 @@ pub struct HoldQueue {
     pub alerted_top_plans: Vec<str> = []
     pub notified_top_plans: Vec<str> = []
     pub reported_unranked: Vec<str> = []
-    pub notified_room_plans: Vec<str> = []
 }
 
 @derive(std.Json)

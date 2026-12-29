@@ -802,7 +802,7 @@ def handoff_fields(description, comments):
     paused = next((line.startswith("Paused") for line in reversed(controls)
                    if re.match(r"^(Paused|Resumed) by Michael\b", line)), False)
     order = next((line.split(":")[0] for line in reversed(controls) if BOARD_CHOICE.match(line)), "")
-    prepared = bool(re.search(r"(?im)^Said: t3:\S+", text) and re.search(r"(?m)^Finished when(?:, also)?: \S", text))
+    prepared = bool(re.search(r"(?im)^Said: (?:t3:\S+/\S+|off-t3: +\S+)", text) and re.search(r"(?m)^Finished when(?:, also)?: \S", text))
     return {"prepared": prepared, "paused": paused, "ordered": order == "Now", "later": order == "Later",
             "request": request, "handoff": last_handoff(written), "card": card, "words": words, "lead": lead, "wake_id": wake_id}
 
@@ -911,16 +911,19 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
             "updated_at": str(entry.get("updated_at") or ""),
         })
     if leads:
-        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-        try:
-            cached = json.loads((root / "agent-ops/watchdog-alerted.json").read_text()).get("handoffs", {})
-        except (OSError, ValueError):
-            cached = {}
+        cached = {}
+        if automatic is None:
+            root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+            try:
+                cached = json.loads((root / "agent-ops/watchdog-alerted.json").read_text()).get("handoffs", {})
+            except (OSError, ValueError):
+                pass
+
         active = [r for r in rows if r["group"] not in ("completed", "cancelled")
                   and (automatic is None or r["key"] in automatic)]
         by_key = {f"{project.upper()}-{e['sequence_id']}": e for e in entries}
         external = {}
-        for row, info in zip(active, read_handoffs(plane, project_id, active, {} if automatic is not None else cached, by_key), strict=True):
+        for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key), strict=True):
             row["handoff"] = info["handoff"]
             row["lead"] = info.get("lead", "")
             row["wake_id"] = info.get("wake_id") or row["updated_at"]
@@ -939,14 +942,23 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
                     continue
                 if not info["prepared"] and not candidate.get("brief"):
                     continue
-                if row["group"] == "started" and not row["lead"]:
+                if row["group"] == "started" and (not row["lead"] or candidate.get("closed")):
                     continue
                 if row["group"] in ("unstarted", "started", "backlog") and not row["waits_for_owner"]:
                     row["group"] = "ready"
         if automatic is not None:
             return [row for row in rows if row["group"] in ("completed", "ready")]
         if os.environ.get("LEAD_NEXT_JOB_KIND") == "lead":
-            return [row for row in rows if row["group"] != "started" and not row.get("lead")]
+            todo = [row for row in rows if row["group"] != "started"]
+            if any(r.get("lead") for r in todo):
+                import sqlite3
+                db = Path(os.environ.get("LEAD_NEXT_T3_DB", Path.home() / ".t3/userdata/statev2.sqlite"))
+                with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
+                    return [r for r in todo if not r.get("lead") or conn.execute(
+                        """SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=? AND
+                           (archived_at IS NOT NULL OR deleted_at IS NOT NULL OR json_extract(payload_json,'$.settledAt') IS NOT NULL)""",
+                        (r["lead"],)).fetchone()]
+            return todo
     if snapshot:
         return snapshot_items(rows, entries)
     if comments_since:

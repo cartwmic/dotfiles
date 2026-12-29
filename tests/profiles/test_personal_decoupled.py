@@ -49,6 +49,7 @@ ALLOWLIST = {
     "dot_local/share/agent-harness/rules/seats/coordinator.md": "source of the personal playbook that names its own hand-over note",
     "dot_local/share/agent-harness/seats/coordinator.md": "the Coordinator's own seat playbook; it names the Coordinator's hand-over note in its workspace (S5), which is personal by design and off the work profile",
     "dot_t3/workflows/coordinator-clear.ts": "the personal Coordinator's scheduled context clear (S5); it runs on omarchy only and is kept off the work profile",
+    "dot_local/share/agent-harness/workflow_clients/watchdog-scan.ts": "the personal scheduler reads numbered lead briefs from the workspace on the personal desktop only",
     # other work owns these (the coordinator instance, claims and alerts, the T3/Claude/Cursor hook installers, the door)
     "dot_local/bin/executable_claims.tmpl": "work computer only; the personal render is empty, so the command is not installed",
     "dot_local/bin/executable_intent-review-check.tmpl": "work computer only; the personal render is empty, so the command is not installed",

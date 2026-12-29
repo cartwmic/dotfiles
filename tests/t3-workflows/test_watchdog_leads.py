@@ -88,6 +88,11 @@ standIn('plane-item', `echo '${JSON.stringify(board)}'`);
 chats = {assigned:lead(),paused:lead()};
 same(await who(60), [], 'no competing alarm reminder');
 same(await who(120), [], 'no competing escalation');
+chats.assigned = lead({turns:[LEAD, '[board-wake AGENT-41 '+at(0)+'] Continue']});
+same(await who(130), ['coord-thread'], 'a lead that stops again after the wake is reported once');
+same(await who(140), [], 'no second wake or escalation');
+process.env.STEWARD_WATCHDOG_SLOT_WAKE = '0';
+same(await who(150), [], 'owner pauses also suppress ordinary reminders');
 """)
 
     def test_board_assignment_covers_a_prefaced_lead_and_reminds_it_until_settled(self):

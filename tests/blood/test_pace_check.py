@@ -238,7 +238,7 @@ class PaceCheckCli(unittest.TestCase):
         rep1 = json.loads(t1.stdout)
         self.assertEqual(rep1["released"], [])
         self.assertEqual(len(rep1["top_only_alerts"]), 1)
-        self.assertEqual(len(rep1["room_offers"]), 1)
+        self.assertNotIn("room_offers", rep1)
         self.assertEqual([u["thread"] for u in rep1["unranked"]], ["t-unranked"])
 
         t1_retry = self.run_cli("tick", "--json", now="2026-12-28T06:20:00Z")
@@ -250,11 +250,12 @@ class PaceCheckCli(unittest.TestCase):
             stdin=json.dumps({
                 "unranked": ["t-unranked"],
                 "top_only_plans": rep1["top_only_plans"],
-                "room_offer_plans": rep1["room_offer_plans"],
             }),
         )
         self.assertEqual(ack.returncode, 0, ack.stderr)
 
+        paused = self.run_cli("tick", "--json", now="2026-12-28T08:29:00Z", extra_env={"PACE_CHECK_PAUSED_THREADS":"t-mid,t-low"})
+        self.assertEqual(json.loads(paused.stdout)["released"], [])
         # After room opens, highest-ranked held chat (t-mid, rank 3) resumes FIRST, then t-low (rank 5) on next tick.
         t2 = self.run_cli("tick", "--json", now="2026-12-28T08:30:00Z")
         rep2 = json.loads(t2.stdout)
@@ -601,6 +602,8 @@ class PaceCheckCli(unittest.TestCase):
         # Once t3 recovers, watchdog `tick` retries via the same release path while off.
         # Messages remain in queue.held until the run carrying them starts.
         self.fail_flag.unlink()
+        paused = self.run_cli("tick", "--json", now="2026-12-28T06:09:00Z", extra_env={"PACE_CHECK_PAUSED_THREADS": "t-agy"})
+        self.assertEqual(json.loads(paused.stdout)["released"], [])
         tick_retry = self.run_cli("tick", "--json", now="2026-12-28T06:10:00Z")
         rep = json.loads(tick_retry.stdout)
         self.assertTrue(rep["off"])

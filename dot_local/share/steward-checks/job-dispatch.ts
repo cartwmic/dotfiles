@@ -339,9 +339,13 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             WHERE thread_id=? AND archived_at IS NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.settledAt') IS NULL`);
           for (const [key, job] of Object.entries(automatic)) {
             if (!job.lead) continue;
+            if (ended.get(job.lead)) {
+              job.closed = true;
+              continue;
+            }
             const row = thread.get(job.lead);
             const plan = row && pool(String(row.driver), String(row.model));
-            if (!plan || held.has(job.lead) || state.wakes?.[job.lead] === job.wake || !candidates.some(a => a.key === plan)) delete automatic[key];
+            if (!plan || held.has(job.lead) || state.wakes?.[key] === job.wake || !candidates.some(a => a.key === plan)) delete automatic[key];
             else resumes.set(key, plan);
           }
           if (!Object.keys(automatic).length) return idle("No prepared job with room");
@@ -357,15 +361,26 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const report = JSON.parse(board.stdout);
         const eligible = eligibleModels(roster, report.models);
         // A chat stays on its own account. Skip it if the picker saw a newer start or a low short window.
-        const next = automatic && report.pick ? report.waiting.find(({ key }: { key: string }) =>
-          automatic[key] && (!resumes.has(key) || eligible.some(r => pool(r.instanceId, r.model) === resumes.get(key)))) : report.pick?.item;
+        let next = report.pick?.item;
         if (automatic) {
+          if (next && resumes.size) {
+            const { WILL_WAKE_SQL, LEAD_WAIT_MS } = await import("../agent-harness/workflow_clients/watchdog-scan.ts");
+            const check = db.prepare(`SELECT 1 FROM orchestration_v2_projection_threads t WHERE t.thread_id=?
+              AND t.archived_at IS NULL AND t.deleted_at IS NULL AND json_extract(t.payload_json,'$.settledAt') IS NULL
+              AND NOT ${WILL_WAKE_SQL(new Date().toISOString(), new Date(Date.now() - LEAD_WAIT_MS).toISOString())}`);
+            next = report.waiting.find(({ key }: { key: string }) => {
+              const job = automatic[key];
+              if (!job) return false;
+              const plan = resumes.get(key);
+              return !plan || (eligible.some(r => pool(r.instanceId, r.model) === plan) && check.get(job.lead));
+            });
+          }
           if (!next) return idle(report.pick ? "No eligible account for waiting leads" : report.summary || "No eligible job");
           const job = automatic[next.key];
           if (!job || !/^AGENT-\d+$/.test(next.key)) return idle("Board changed");
           item = next.key;
           rank = job.rank;
-          log("selected", { item, kind, resume: !!job.lead, waitingSince: next.waitingSince, boardUpdatedAt: job.updated_at });
+          log("selected", { item, kind, resume: resumes.has(item!), waitingSince: next.waitingSince, boardUpdatedAt: job.updated_at });
           brief = job.brief ? readFileSync(job.brief, "utf8").trim() :
             "Read the board item and its comments with plane-item show " + item + ". Follow the owner's words and finish line there and the lead playbook in ~/.local/share/agent-harness/seats/lead.md. Check the repository bar before work.";
           if (!brief) return idle("Empty brief");
@@ -408,7 +423,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             return `Wait: ${item} is waiting for an owner answer.`;
           }
         }
-        const resume = automatic?.[item!]?.lead;
+        const resume = resumes.has(item!) && automatic?.[item!]?.lead;
         const allowed = eligible.filter(r => !resume || pool(r.instanceId, r.model) === resumes.get(item!));
         const readyCandidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
         const launchCandidates = launchable.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
@@ -417,22 +432,17 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (!pick) return wait(report.models);
         const selected = allowed.find((r) => pool(r.instanceId, r.model) === pick.key)!;
         if (resume && automatic) {
-          const { WILL_WAKE_SQL, LEAD_WAIT_MS } = await import("../agent-harness/workflow_clients/watchdog-scan.ts");
-          const check = db.prepare(`SELECT 1 FROM orchestration_v2_projection_threads t WHERE t.thread_id=?
-            AND t.archived_at IS NULL AND t.deleted_at IS NULL AND json_extract(t.payload_json,'$.settledAt') IS NULL
-            AND NOT ${WILL_WAKE_SQL(new Date().toISOString(), new Date(Date.now() - LEAD_WAIT_MS).toISOString())}`);
           if (Date.now() >= readyCandidates.find(a => a.key === pick.key)!.expires) return idle("Renewal during lookup");
-          if (!check.get(resume)) return idle("Lead active or already has a wake");
           const wakes = state.wakes ??= {};
-          wakes[resume] = automatic[item!]!.wake;
+          wakes[item!] = automatic[item!]!.wake;
           state.lastAuto = utc;
           save();
           const reply = await runCommandResult(t3Bin(), ["thread", "send", resume, "-"], {
-            input: "Room is available for " + item + ". Read the latest board item and continue unfinished work in this chat. Respect any newer pause or wait.",
+            input: `[board-wake ${item} ${wakes[item!]}] Read the latest board item and continue unfinished work in this chat. Respect any newer pause or wait.`,
             timeout: 30000,
           });
           if (reply.code !== 0) {
-            if (refused(reply)) { delete wakes[resume]; save(); }
+            if (refused(reply)) { delete wakes[item!]; save(); }
             return idle("Wake unconfirmed for " + item);
           }
           log("resumed", { item, id: resume, account: pick.key });

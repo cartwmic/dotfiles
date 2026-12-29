@@ -364,8 +364,8 @@ esac""")
         self.assertEqual(marks[-1], ["mark", "new", "--rank", "4", "--top", "--clear-item", "JOB-1"])
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
-        def automatic(jobs):
-            payload = dict(now=int(now.timestamp()*1000),marks={},balance=True,automatic=jobs)
+        def automatic(jobs, minutes=0):
+            payload = dict(now=int(now.timestamp()*1000) + minutes*60000,marks={},balance=True,automatic=jobs)
             result = subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
                 input=json.dumps(payload), env={**os.environ, **env, "SCAN":"1", "AGENT_COORDINATOR_THREAD_ID":"parent",
                 "LEAD_NEXT_PLANE_BIN":str(self.plane_bin), "LEAD_NEXT_OPEN_ITEMS_BIN":str(self.open_items_bin),
@@ -395,11 +395,21 @@ esac""")
         for blocked in ("cleanup", "question"):
             self._add_thread(blocked, "claudeAgent", at(-120))
             jobs["AGENT-1"]["lead"] = blocked
-            self.assertIn("already has a wake", automatic(jobs))
+            self.assertEqual(automatic(jobs), "Started new")
+            self.assertIn("Board item: AGENT-2", (self.dir/"received").read_text())
+            (self.dir/"received").unlink()
+            (meters/"dispatch.json").unlink()
         self.assertFalse((self.dir/"resumed").exists())
+        self.assertEqual(automatic({}), "No prepared job with room")
+        log = [json.loads(line) for line in (self.dir/"agent-ops/workflows.jsonl").read_text().splitlines()]
+        self.assertTrue(any(r.get("outcome") == "started" and r.get("item") == "AGENT-2" for r in log))
+        self.assertTrue(any(r.get("outcome") == "wait" and r.get("reason") == "No prepared job with room" for r in log))
         jobs["AGENT-1"]["lead"] = "resting"
         self.assertEqual(automatic(jobs), "Resumed AGENT-1")
-        automatic(jobs)
+        jobs["AGENT-2"].update(lead="resting", wake="second-answer")
+        self.assertEqual(automatic(jobs, 10), "Resumed AGENT-2")
+        self.assertEqual(automatic(jobs, 20), "No prepared job with room")
+        self.assertEqual((self.dir/"resumed").read_text().count("AGENT-2"), 1)
         self.assertEqual((self.dir/"resumed").read_text().count("AGENT-1"), 1)
         self.assertFalse((self.dir/"received").exists())
         (meters/"dispatch.json").unlink()

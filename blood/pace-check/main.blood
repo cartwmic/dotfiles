@@ -58,7 +58,6 @@ priv struct HookInput {
 priv struct AckNoticesInput {
     pub unranked: Vec<str> = []
     pub top_only_plans: Vec<str> = []
-    pub room_offer_plans: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -103,8 +102,6 @@ pub struct TickReport {
     pub unranked: Vec<UnrankedLead> = []
     pub top_only_alerts: Vec<str> = []
     pub top_only_plans: Vec<str> = []
-    pub room_offers: Vec<str> = []
-    pub room_offer_plans: Vec<str> = []
     pub flush_errors: u64 = 0
     pub paces: Vec<PlanPace> = []
 }
@@ -2221,9 +2218,6 @@ priv fn cmd_ack_notices(paths: Paths, now: std.time.Timestamp, timer: std.time.T
     for p in ack.top_only_plans {
         if !q.notified_top_plans.contains(p) { q.notified_top_plans.push(p.clone()) }
     }
-    for p in ack.room_offer_plans {
-        if !q.notified_room_plans.contains(p) { q.notified_room_plans.push(p.clone()) }
-    }
     let ok = write_json_atomic(paths.queue_file, q)
     std.sys.Fs.Lock.release(move lk)
     append_log(paths, simple_log(utc, "ack-notices", if ok { "ok" } else { "write-failed" }, timer.elapsed_ms()))
@@ -2281,6 +2275,18 @@ priv fn cmd_list(paths: Paths, as_json: bool, now: std.time.Timestamp) -> u8 nee
     0
 }
 
+// Exclude owner pauses only from selection. Never discard the stored messages.
+priv fn tick_candidates(snapshot: HoldQueue) -> HoldQueue needs { std.sys.Env } {
+    let queue = snapshot.clone()
+    let paused = env_or("PACE_CHECK_PAUSED_THREADS", "").split(",")
+    let eligible: Vec<HeldChat> = []
+    for chat in queue.held {
+        if !paused.contains(chat.thread) || !chat.pending_nonce.is_empty() { eligible.push(chat.clone()) }
+    }
+    queue.held = eligible
+    queue
+}
+
 priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
     let utc = std.time.format_rfc3339(now)
     let now_ms = ts_ms(now)
@@ -2292,7 +2298,7 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
         if acquire_lock(paths) is .Some(lk_off) {
             if read_queue_strict(paths) is .Ok(q_off) {
                 let _ = reconcile_held_locked(paths, mut q_off, now_ms)
-                to_flush = pick_one_per_plan_release(q_off, ranks_off.entries.view_of())
+                to_flush = pick_one_per_plan_release(tick_candidates(q_off), ranks_off.entries.view_of())
             }
             std.sys.Fs.Lock.release(move lk_off)
         }
@@ -2330,7 +2336,7 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
         std.sys.Stdio.eprintln("pace-check tick: could not acquire queue lock")
         return 1
     }
-    let to_release = pick_next_release(queue_snap, ranks.entries.view_of(), paces.view_of(), now_ms)
+    let to_release = pick_next_release(tick_candidates(queue_snap), ranks.entries.view_of(), paces.view_of(), now_ms)
     let released: Vec<str> = []
     let flush_errors: u64 = 0
     for tid in to_release {
@@ -2343,12 +2349,10 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
     let unranked_new: Vec<UnrankedLead> = []
     let top_alerts: Vec<str> = []
     let top_alert_plans: Vec<str> = []
-    let room_offers: Vec<str> = []
-    let room_offer_plans: Vec<str> = []
     let still_held: Vec<str> = []
     if acquire_lock(paths) is .Some(lk) {
         if read_queue_strict(paths) is .Ok(q) {
-            // Clear alerts/room-offers for plans that are no longer over pace or no longer held,
+            // Clear alerts for plans that are no longer over pace,
             // but DO NOT mark newly pending notices as reported until `ack-notices` confirms delivery.
             let next_alerted: Vec<str> = []
             let next_notified: Vec<str> = []
@@ -2376,25 +2380,7 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
                 }
             }
 
-            let held_by_plan: Map<str, u64> = Map.new()
-            for h in q.held {
-                still_held.push(h.thread.clone())
-                held_by_plan.insert(h.plan.clone(), (held_by_plan.lookup(h.plan) ?? 0u64) + 1u64)
-            }
-            let next_room_notified: Vec<str> = []
-            for plan in held_by_plan.keys_view() {
-                let cnt = held_by_plan.lookup(plan) ?? 0u64
-                if best_room_plan(paces.view_of(), plan) is .Some(dest) {
-                    let key = "$plan->$dest"
-                    if q.notified_room_plans.contains(key) {
-                        next_room_notified.push(key.clone())
-                    } else {
-                        room_offers.push("Pace check: $cnt chat(s) held on $plan; $dest has room if you want to move a lead.")
-                        room_offer_plans.push(key)
-                    }
-                }
-            }
-            q.notified_room_plans = next_room_notified
+            for h in q.held { still_held.push(h.thread.clone()) }
             let _ = write_json_atomic(paths.queue_file, q)
         }
         std.sys.Fs.Lock.release(move lk)
@@ -2410,15 +2396,13 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
         unranked: unranked_new,
         top_only_alerts: top_alerts,
         top_only_plans: top_alert_plans,
-        room_offers,
-        room_offer_plans,
         flush_errors,
         paces,
     }
     let out = if as_json {
         "${std.json.encode(rep)}\n"
     } else {
-        "tick: released=${rep.released.len()} held=${rep.held.len()} unranked=${rep.unranked.len()} alerts=${rep.top_only_alerts.len()} room_offers=${rep.room_offers.len()}\n"
+        "tick: released=${rep.released.len()} held=${rep.held.len()} unranked=${rep.unranked.len()} alerts=${rep.top_only_alerts.len()}\n"
     }
     let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
     0

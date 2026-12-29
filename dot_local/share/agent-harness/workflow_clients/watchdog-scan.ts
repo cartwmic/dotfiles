@@ -78,6 +78,7 @@ export interface Candidates {
   requestAlerts?: number;
   // A new gap between merges (see mergeGapLine). Not a candidate: nothing stopped.
   mergeGap?: MergeGap;
+  pausedLeads?: string[];
   automatic?: Record<string, ReadyJob>;
   // Only leads outside automatic dispatch still need the separate reminder.
   leadsToRemind: LeadStop[];
@@ -1122,7 +1123,7 @@ const LEAD_LINE = /^lead (\S+) ".*" has been idle for (\d+) min with an open cha
 const leadLine = ({ threadId, minutes }: LeadStop, title = ""): string => `lead ${threadId} "${title}" has been idle for ${minutes} min with an open chat, and set no alarm after a reminder`;
 interface LeadMark { stop: string; remindedAt: number; told: boolean }
 interface LeadStop { threadId: string; stop: string; minutes: number }
-interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; excused: number }
+interface LeadRow { wake?: string; thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; excused: number }
 
 function leadMarks(v: unknown): Record<string, LeadMark> {
   const out: Record<string, LeadMark> = {};
@@ -1152,6 +1153,8 @@ function nonLeadThreads() {
 }
 
 const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>) => `SELECT t.thread_id, t.title AS title,
+  (SELECT substr(json_extract(m.payload_json,'$.text'),1,160) FROM orchestration_v2_projection_messages m
+    WHERE m.thread_id=t.thread_id AND m.role='user' AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS wake,
   (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
   (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
   json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL AS pinned,
@@ -1259,7 +1262,7 @@ async function deliverInstallWakes(): Promise<boolean> {
 }
 
 // Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails.
-export interface ReadyJob { updated_at: string; lead: string; wake: string; brief?: string; rank: number }
+export interface ReadyJob { closed?: boolean; updated_at: string; lead: string; wake: string; brief?: string; rank: number }
 interface Handoff { prepared?: boolean; later?: boolean; paused?: boolean; ordered?: boolean; wake_id?: string; key: string; created_at: string; updated_at: string; request: boolean; handoff: string; lead?: string; card?: string; words?: string }
 interface DecisionRef { item?: string; runId?: string }
 export interface DecisionRow extends DecisionRef { kind: string; folded_cards?: DecisionRef[] }
@@ -1356,21 +1359,33 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
   const rows = candidates.filter(r => !excluded.has(bareId(r.thread_id)));
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
   const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
-  const managed = new Set<string>();
+  const titles = leadTitles(rows);
+  const paused = new Set((board ?? []).filter(job => job.paused || job.later)
+    .flatMap(job => [job.lead, titles.get(job.key)]).filter((id): id is string => !!id));
+  found.pausedLeads = [...paused];
+  const managed = new Set(paused);
   if (board?.length && stewardHostname() === "omarchy" && !watchdogCheckOff("STEWARD_WATCHDOG_SLOT_WAKE") && !watchdogCheckOff("STEWARD_WATCHDOG_ALLOWANCES")) {
+    const open = new Set(candidates.map(r => r.thread_id));
     const resting = new Map(rows.filter(r => !r.child && !r.pinned && r.ended && !held.has(r.thread_id) && !live(r)).map(r => [r.thread_id, r]));
-    const paused = new Set(board.filter(r => r.paused || r.later).map(r => r.lead).filter(Boolean));
-    const titles = leadTitles(rows);
+
     found.automatic = {};
     for (const job of board) {
       if (!/^AGENT-\d+$/.test(job.key)) continue;
       const lead = job.lead ?? "";
-      if (!lead && titles.has(job.key)) continue;
+      if (titles.has(job.key) && titles.get(job.key) !== lead) continue;
       const file = path.join(os.homedir(), ".local/share/coordinator-workspace/google-leads/briefs", job.key.slice(6) + ".md");
       const brief = fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() ? file : undefined;
       if (lead && (paused.has(lead) || job.prepared || brief)) managed.add(lead);
-      if (job.paused || job.later || paused.has(lead) || (!job.prepared && !brief) || (lead && !resting.has(lead))) continue;
-      found.automatic[job.key] = { updated_at: job.updated_at, lead, wake: job.wake_id || job.updated_at, brief, rank: job.ordered ? 1 : 4 };
+      if (job.paused || job.later || paused.has(lead) || (!job.prepared && !brief) || (lead && open.has(lead) && !resting.has(lead))) continue;
+      const wake = job.wake_id || job.updated_at;
+      const chat = resting.get(lead);
+      if (chat?.wake?.startsWith(`[board-wake ${job.key} ${wake}]`)) {
+        // The automatic wake was the reminder. Keep the existing escalation if the lead stopped again.
+        if (alerted.leads[lead]?.stop !== chat.stop) alerted.leads[lead] = { stop: chat.stop, remindedAt: Date.parse(chat.stop), told: false };
+        managed.delete(lead);
+        continue;
+      }
+      found.automatic[job.key] = { updated_at: job.updated_at, lead, wake, brief, rank: job.ordered ? 1 : 4 };
     }
   }
   const due = dueLeads(rows.map((r) => ({ ...r, excused: managed.has(r.thread_id) || r.pinned || r.child || held.has(r.thread_id) || live(r) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
@@ -1991,8 +2006,8 @@ async function warnAllowances(now: number, test = false, automatic?: Candidates[
 }
 
 // Ten-minute turn-start pace-check tick (AGENT-713): releases eligible held chats (or flushes remaining held chats while pace-check.off is present),
-// delivers Coordinator notices (top-only over-pace alerts and unranked leads), and acknowledges delivered alerts and retires obsolete room offers.
-async function tickPaceCheck(now: number): Promise<string> {
+// delivers Coordinator notices (top-only over-pace alerts and unranked leads), and acknowledges delivered alerts.
+async function tickPaceCheck(now: number, paused: string[] = []): Promise<string> {
   const bin = process.env.WATCHDOG_PACE_CHECK_BIN || path.join(os.homedir(), ".local/share/blood/bin/pace-check");
   if (stewardHostname() !== "omarchy" || !fs.existsSync(bin)) return "not here";
   const row = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => {
@@ -2001,7 +2016,7 @@ async function tickPaceCheck(now: number): Promise<string> {
   };
   try {
     if (watchdogCheckOff("STEWARD_WATCHDOG_ALLOWANCES")) return row("off", "STEWARD_WATCHDOG_ALLOWANCES=0");
-    const res = await runCommandResult(bin, ["tick", "--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } });
+    const res = await runCommandResult(bin, ["tick", "--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath(), PACE_CHECK_PAUSED_THREADS: paused.join(",") } });
     if (res.code !== 0) return row("unavailable", res.timedOut ? "pace-check tick timed out" : `pace-check exited ${res.code}: ${lastLineOf(res.stderr)}`);
     const report = JSON.parse(lastLineOf(res.stdout)) as {
       released?: string[];
@@ -2010,7 +2025,6 @@ async function tickPaceCheck(now: number): Promise<string> {
       unranked?: { thread: string; title: string; plan: string }[];
       unranked_threads?: string[];
       top_only_plans?: string[];
-      room_offer_plans?: string[];
       flush_errors?: number;
     };
     const released = Array.isArray(report.released) ? report.released : [];
@@ -2022,7 +2036,6 @@ async function tickPaceCheck(now: number): Promise<string> {
     let unsent = 0;
     const ackUnranked: string[] = [];
     const ackTopPlans: string[] = [];
-    const ackRoomPlans: string[] = [];
 
     for (let i = 0; i < topAlerts.length; i++) {
       const sent = await deliverNotice("pace-check", coord, topAlerts[i]!, { items: ["pace-check-top-only"] });
@@ -2040,17 +2053,16 @@ async function tickPaceCheck(now: number): Promise<string> {
         for (const u of unranked) ackUnranked.push(u.thread);
       } else unsent += 1;
     }
-    for (const plan of report.room_offer_plans ?? []) if (plan) ackRoomPlans.push(plan);
-    if (ackUnranked.length || ackTopPlans.length || ackRoomPlans.length) {
+    if (ackUnranked.length || ackTopPlans.length) {
       await runCommandResult(bin, ["ack-notices"], {
         timeout: 15_000,
-        input: JSON.stringify({ unranked: ackUnranked, top_only_plans: ackTopPlans, room_offer_plans: ackRoomPlans }),
+        input: JSON.stringify({ unranked: ackUnranked, top_only_plans: ackTopPlans }),
         env: { ...process.env, PATH: checkPath() },
       });
     }
     const flushErrors = typeof report.flush_errors === "number" ? report.flush_errors : 0;
     const outcome = unsent > 0 || flushErrors > 0 ? "not-sent" : (topAlerts.length + unranked.length) > 0 ? "told" : released.length > 0 ? "released" : "ok";
-    return row(outcome, "", { released, heldCount: held.length, topAlerts: topAlerts.length, unrankedCount: unranked.length, roomOffers: ackRoomPlans.length, flushErrors, checkedAt: new Date(now).toISOString() });
+    return row(outcome, "", { released, heldCount: held.length, topAlerts: topAlerts.length, unrankedCount: unranked.length, flushErrors, checkedAt: new Date(now).toISOString() });
   } catch (err) {
     return row("unavailable", String((err as Error).message ?? err).split("\n")[0]);
   }

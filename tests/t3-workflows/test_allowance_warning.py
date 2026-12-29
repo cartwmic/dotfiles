@@ -292,14 +292,13 @@ fs.writeFileSync(tickFile, JSON.stringify({
 
 setSendMode('fail');
 const failed = await scan();
-same([paceRows().at(-1).outcome, acks().length], ['not-sent', 1], 'failed sends do not ack the alerts');
+same([paceRows().at(-1).outcome, acks().length], ['not-sent', 0], 'failed sends do not ack the alerts');
 
-same(acks()[0], {unranked:[],top_only_plans:[],room_offer_plans:['codex->antigravity']}, 'retire room offers without sending');
 setSendMode('ok');
 hour = 1;
 const ok = await scan();
-same([ok.texts.length, paceRows().at(-1).outcome, acks().length], [0, 'told', 2], 'Main stays silent, Coordinator receives notices, and ack-notices runs once');
-same(acks()[1], { unranked: ['t-unranked'], top_only_plans: ['codex'], room_offer_plans: ['codex->antigravity'] }, 'ack-notices carries exact delivered keys');
+same([ok.texts.length, paceRows().at(-1).outcome, acks().length], [0, 'told', 1], 'Main stays silent, Coordinator receives notices, and ack-notices runs once');
+same(acks()[0], { unranked: ['t-unranked'], top_only_plans: ['codex'] }, 'ack-notices carries exact delivered keys');
 if (!ok.coord.some((m) => m.includes('pace-check mark t-unranked --rank N'))) fail('unranked notice must include pace-check mark command');
 """)
 

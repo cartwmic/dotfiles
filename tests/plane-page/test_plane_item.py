@@ -144,6 +144,7 @@ class WaitTests(unittest.TestCase):
             return read(body, comments)
         self.assertFalse(read("<p>Finished when: it works</p>", [])["prepared"])
         self.assertTrue(read(body, [])["prepared"])
+        self.assertTrue(read(body.replace("t3:thread/message", "off-t3: phone call"), [])["prepared"])
         self.assertTrue(note("Now: owner's choice, Tuesday, on the board page.")["ordered"])
         self.assertTrue(note("Paused by Michael until he says go.")["paused"])
         self.assertTrue(note("Given to: mcp:active")["paused"])
@@ -444,6 +445,18 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(keys(LEAD_NEXT_AUTOMATIC=json.dumps(jobs)), ["WORK-1","WORK-2"])
         jobs["WORK-1"]["updated_at"] = "old"
         self.assertEqual(keys(LEAD_NEXT_AUTOMATIC=json.dumps(jobs)), ["WORK-2"])
+
+    def test_returned_todo_can_replace_a_settled_lead(self):
+        import sqlite3
+        self.state["items"] = items(1)
+        self.state["comments"]["item-1"] = [{"id":"a","created_at":"1","comment_html":"Given to: prior"}]
+        db = Path(self.tmp.name) / "example.sqlite"
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TABLE orchestration_v2_projection_threads(thread_id, archived_at, deleted_at, payload_json)")
+            conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('prior',NULL,NULL,?)", (json.dumps({"settledAt":"today"}),))
+        result = self.run_script("list","WORK","--state","Todo","--json","--leads", LEAD_NEXT_JOB_KIND="lead", LEAD_NEXT_T3_DB=str(db))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([row["key"] for row in json.loads(result.stdout)], ["WORK-1"])
 
     def test_only_ranked_prepared_backlog_can_start(self):
         self.state["states"] = [*STATES, {"id": "back", "name": "Backlog", "group": "backlog"}]
