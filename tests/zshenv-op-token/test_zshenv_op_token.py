@@ -68,9 +68,11 @@ class AgentCommandsEndFirst(unittest.TestCase):
 
     def test_an_agents_command_gets_600_and_a_persons_keeps_its_own(self):
         own = int(Path("/proc/self/oom_score_adj").read_text())
+        if own >= 600:
+            self.skipTest("this process already has %d, as a cluster pod does: the line has nothing to raise" % own)
         for marker in ("T3CODE_THREAD_ID", "CLAUDECODE", "CODEX_THREAD_ID"):
             with self.subTest(marker=marker):
-                self.assertEqual(self.score(**{marker: "x"}), max(600, own))
+                self.assertEqual(self.score(**{marker: "x"}), 600)
         self.assertEqual(self.score(), own)
 
 
