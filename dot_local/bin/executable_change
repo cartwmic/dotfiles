@@ -228,10 +228,10 @@ function listComments(list) {
   return item.comments;
 }
 
-const { activeComments, delayGroup, checkDelay } = require(root + "/change/review.ts");
 const cutMarker = (record, id) => "Review cut " + record.repo + "#" + record.pr + "/" + id;
 
 function recordCut(record, finding, given) {
+  const { activeComments, delayGroup } = require(root + "/change/review.ts");
   const { repo, pr } = record, { cut, card, reason } = given;
   const intent = record.rounds[finding.round - 1].intent;
   const job = JSON.parse(fs.readFileSync(path.join(state, "intents", intent + ".json"), "utf8")).plane;
@@ -264,7 +264,7 @@ function recordCut(record, finding, given) {
 }
 
 function cutReport(record, open) {
-  const { approvedFinding, answerProblem, markKey, markQuestion } = require(root + "/change/review.ts");
+  const { activeComments, approvedFinding, answerProblem, checkDelay, delayGroup, markKey, markQuestion } = require(root + "/change/review.ts");
   const { repo, pr, findings, marks } = record;
   const missing = findings.filter(f => approvedFinding(f) && (!marks[f.id] || answerProblem(f, marks[f.id]))).map(f => f.id);
   const report = { missing, lost: [], duplicates: [], waiting: [], approvals: [], listed: [], manual: [] };
@@ -315,7 +315,7 @@ function cutReport(record, open) {
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { approvedFinding, answerProblem, addMark, markKey, markQuestion, needsAnswer, noted, openReasons, refusedBefore, repairList } = require(root + "/change/review.ts");
+  const { activeComments, approvedFinding, answerProblem, addMark, markKey, markQuestion, needsAnswer, noted, openReasons, refusedBefore, repairList } = require(root + "/change/review.ts");
   const { landIo, readRecord, requiredReviewers } = require(root + "/workflow_clients/land-io.ts");
   const { reviewers } = loadSeatModels();
   let record = readRecord(repo, Number(arg));
