@@ -3636,7 +3636,8 @@ def consolidate_unread_lines(
         for it in kept_items:
             uid_i = str(it.get("id") or "")
             it_ks = _keys_for_unread(it)
-            it_end_disp, it_end_fp = ending_for(it_ks) if callable(ending_for) else ("", "")
+            it_text = f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}"
+            it_end_disp, it_end_fp = ending_for(it_ks, it_text) if callable(ending_for) else ("", "")
             item_endings[uid_i] = (it_end_disp, it_end_fp)
             am = str(it.get("asked_message_id") or "")
             owner_txt_i, owner_date_i = _owner_ask_from_t3(it, t3_messages, full=True)

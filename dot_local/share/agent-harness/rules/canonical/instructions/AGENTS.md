@@ -56,7 +56,7 @@ Once I open a one-way door, it stays open for that work, including for any subag
 ## Enforcement: the inverted pyramid (stopgap)
 
 <!-- rule global-pyramid tier=4 -->
-Use this when you choose how to enforce a rule, or how to stop a repeated mistake. Pick the cheapest, highest layer that works, top first:
+Shift left when enforcing a rule or preventing a repeat mistake. Start at the top and use the cheapest layer that works. Move down only when you can show why the higher layer falls short. If a fault surfaces late, move its fix up the pyramid.
 
 <!-- rule global-codebase tier=4 -->
 1. Codebase: API design, architecture, refactoring.

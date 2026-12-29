@@ -319,13 +319,17 @@ def need_of(row):
             folded_missing = list(dict.fromkeys(flat(card.get("missing")) for card in folded if isinstance(card.get("missing"), str) and card.get("missing").strip()))
             if folded_missing:
                 missing = "; ".join(folded_missing)
+    folded_ids = list(dict.fromkeys(
+        [str(fid) for fid in (row.get("folds") or []) if str(fid).strip()]
+        + [str(c.get("runId") or "") for c in (row.get("folded_cards") or []) if isinstance(c, dict) and str(c.get("runId") or "").strip()]
+    ))
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
         "choices": [c if isinstance(c, dict) else {"value": c} for c in row.get("choices") or []],
-        "runId": row["runId"], "name": row.get("name") or "decision", "askedAt": row.get("askedAt"),
+        "runId": row["runId"], "folds": folded_ids, "name": row.get("name") or "decision", "askedAt": row.get("askedAt"),
         "reply_to": row.get("reply_to"),
     }
 

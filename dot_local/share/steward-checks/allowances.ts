@@ -324,8 +324,10 @@ function deadline(text: string, posted: number): number {
   if (/\b(?:UTC|GMT|[ECM][DS]?T|won['’]t|will not|not land|instead of|or \d+|on (?:\d+|[A-Za-z]+ \d+))\b/i.test(text)) return NaN;
   const times = [...text.matchAll(/\b\d+(?::\d+)?\s*[ap]m\b|\b(?:EOD|midnight)\b/gi)];
   const match = /\b(?:by|before|around|at|landing)\s+(?:(1[0-2]|[1-9])(?::([0-5]\d))?\s*([ap])m\s+P[DS]?T|EOD|midnight)\b/i.exec(text);
-  if (times.length !== 1 || !match) return NaN;
-  const [, hour, minute, half] = match;
+  const dayOnly = /^(?:@\w+\s+)*(?:(?:we(?:'ll| will)|global|another|codex)\s+)?reset(?: again)? tomorrow[.!]*$/i.test(text.trim()) ||
+    /^tomorrow,? we (?:will )?reset(?: again)?[.!]*$/i.test(text.trim());
+  if (!dayOnly && (times.length !== 1 || !match)) return NaN;
+  const [, hour, minute, half] = match ?? [];
   const tomorrow = /\btomorrow\b/i.test(text);
   if (tomorrow && /\btoday\b/i.test(text)) return NaN;
   const day = pacificParts(posted);
@@ -339,6 +341,23 @@ function deadline(text: string, posted: number): number {
   return matches.length === 1 ? matches[0]! : NaN;
 }
 
+function scheduledPost(announcedAt: unknown, targetAt: unknown, text: unknown, now: number): Announcement | undefined {
+  if (typeof announcedAt !== "string" || typeof text !== "string") return;
+  const posted = timestamp(announcedAt);
+  const target = timestamp(targetAt);
+  if (!(posted <= now && target > posted && target <= posted + TWO_PACIFIC_DAYS)) return;
+  const end = deadline(text, posted);
+  if (end > now) return { announcedAt, resetsAt: new Date(end).toISOString() };
+}
+
+export function codexReset(feed: unknown, now: number): Announcement | undefined {
+  const row = (feed as { scheduled?: Record<string, unknown> } | null)?.scheduled;
+  if (row?.reset_type !== "regular" || typeof row.tweet_url !== "string" ||
+      !/^https:\/\/x\.com\/thsottiaux\/status\/\d+$/.test(row.tweet_url) ||
+      typeof row.text !== "string" || /\b(?:only|banked|business|enterprise|pro|plus|free|team|model)\b/i.test(row.text)) return;
+  return scheduledPost(row.announced_at, row.scheduled_for, row.text, now);
+}
+
 export function announcedReset(feed: unknown, now: number): Announcement | undefined {
   const items = (feed as { items?: unknown[] } | null)?.items;
   if (!Array.isArray(items)) return;
@@ -347,12 +366,8 @@ export function announcedReset(feed: unknown, now: number): Announcement | undef
     if (!row || row.scope !== "all" || row.eventKind !== "scheduled" || row.status !== "active" ||
         row.kind !== "special_global" || row.evidenceClass !== "named_public_source" || row.supersededBy ||
         typeof row.summaryFull !== "string") continue;
-    const posted = timestamp(row.announcedAt);
-    const target = timestamp(row.targetAt);
-    if (!(posted <= now && target > posted && target <= posted + TWO_PACIFIC_DAYS)) continue;
-    const end = deadline(row.summaryFull, posted);
-    if (!(end > now) || (latest && row.announcedAt <= latest.announcedAt)) continue;
-    latest = { announcedAt: row.announcedAt, resetsAt: new Date(end).toISOString() };
+    const post = scheduledPost(row.announcedAt, row.targetAt, row.summaryFull, now);
+    if (post && (!latest || post.announcedAt > latest.announcedAt)) latest = post;
   }
   return latest;
 }
