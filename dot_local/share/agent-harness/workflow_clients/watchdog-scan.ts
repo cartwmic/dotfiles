@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
 import type { RelayRead } from "./ask-owner.ts";
 import { appendWorkflowRow, bareId, collectNotices, collectUpdate, deliverToThread, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
-import { planeItemBin } from "./plane-item.ts";
+import { boardUnchanged, planeItemBin } from "./plane-item.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
 import { approvalsPath, scheduleApproval, scheduleApprovalNow, scheduleEntries, scheduleEntryNames, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "./schedule-approval.ts";
@@ -79,6 +79,7 @@ export interface Candidates {
   // A new gap between merges (see mergeGapLine). Not a candidate: nothing stopped.
   mergeGap?: MergeGap;
   pausedLeads?: string[];
+  revisions?: Map<string, Record<string, string>>;
   automatic?: Record<string, ReadyJob>;
   skippedStarts?: Record<string, string>;
   // Only leads outside automatic dispatch still need the separate reminder.
@@ -1222,8 +1223,7 @@ async function readPaceHeld(): Promise<Set<string>> {
   const r = await runCommandResult(bin, ["list", "--json"], { timeout: 10_000, env: { ...process.env, PATH: checkPath(), XDG_STATE_HOME: stateHome } });
   if (r.code !== 0) return new Set();
   try {
-    const parsed = JSON.parse(r.stdout) as { off?: unknown; held?: Array<{ thread?: unknown }> };
-    if (parsed.off === true) return new Set();
+    const parsed = JSON.parse(r.stdout) as { held?: Array<{ thread?: unknown }> };
     return new Set((parsed.held ?? []).map((h) => h.thread).filter((t): t is string => typeof t === "string" && t.length > 0));
   } catch {
     return new Set();
@@ -1261,8 +1261,8 @@ async function deliverInstallWakes(): Promise<boolean> {
 }
 
 // Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails.
-export interface ReadyJob { updated_at: string; lead: string; wake: string; brief?: string; rank: number }
-interface Handoff { brief?: string; source?: Handoff; threads?: string[]; blocked?: boolean; prepared?: boolean; later?: boolean; paused?: boolean; ordered?: boolean; wake_id?: string; key: string; created_at: string; updated_at: string; request: boolean; handoff: string; lead?: string; card?: string; words?: string }
+export interface ReadyJob { dependency_done?: boolean; start_date?: string; revisions?: Record<string, string>; updated_at: string; lead: string; wake: string; brief?: string; rank: number }
+interface Handoff { rank?: number; blocked_reason?: string; brief?: string; source?: Handoff; threads?: string[]; blocked?: boolean; prepared?: boolean; later?: boolean; paused?: boolean; ordered?: boolean; wake_id?: string; key: string; created_at: string; updated_at: string; request: boolean; handoff: string; lead?: string; card?: string; words?: string }
 interface DecisionRef { item?: string; runId?: string }
 export interface DecisionRow extends DecisionRef { kind: string; folded_cards?: DecisionRef[] }
 
@@ -1348,6 +1348,11 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
   const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
   const paused = new Set(board?.flatMap(job => job.paused || job.later ? job.threads ?? [] : []));
   found.pausedLeads = [...paused];
+  const revisions = found.revisions = new Map<string, Record<string, string>>();
+  for (const job of board ?? []) for (const id of job.threads ?? []) {
+    if (!revisions.has(id)) revisions.set(id, {});
+    revisions.get(id)![job.key] = job.updated_at;
+  }
   const managed = new Set<string>();
   if (board?.length && stewardHostname() === "omarchy" && !watchdogCheckOff("STEWARD_WATCHDOG_SLOT_WAKE") && !watchdogCheckOff("STEWARD_WATCHDOG_ALLOWANCES")) {
     const open = new Set(candidates.map(r => r.thread_id));
@@ -1361,26 +1366,28 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
       if (!/^AGENT-\d+$/.test(job.key)) continue;
       const lead = job.lead ?? "";
       const skip = job.later ? "later" : job.paused || paused.has(lead) ? "paused" :
-        job.blocked ? "blocked" :
+        job.blocked ? job.blocked_reason || "blocked" :
         lead && open.has(lead) && !resting.has(lead) ? "lead busy or waiting" : "";
+      const wake = job.wake_id || job.handoff || job.key;
+      const chat = resting.get(lead);
+      if (chat && (skip === "answer delivered" || wakes[job.key] === wake)) {
+        // The answer or automatic wake was the reminder. Keep the existing escalation if the lead stopped again.
+        if (alerted.leads[lead]?.stop !== chat.stop) alerted.leads[lead] = { stop: chat.stop, remindedAt: Date.parse(chat.stop), told: false };
+        found.skippedStarts[job.key] = skip || "already woken";
+        continue;
+      }
       if (skip) {
         if (job.blocked && (job.prepared || job.brief)) for (const id of job.threads ?? []) managed.add(id);
         found.skippedStarts[job.key] = skip;
         continue;
       }
-      const wake = job.wake_id || job.updated_at;
-      const chat = resting.get(lead);
-      if (chat && wakes[job.key] === wake) {
-        // The automatic wake was the reminder. Keep the existing escalation if the lead stopped again.
-        if (alerted.leads[lead]?.stop !== chat.stop) alerted.leads[lead] = { stop: chat.stop, remindedAt: Date.parse(chat.stop), told: false };
-        found.skippedStarts[job.key] = "already woken";
-        continue;
-      }
       if (lead) managed.add(lead);
       const { source, words, threads, ...item } = job;
-      found.automatic[job.key] = { ...item, lead, wake, rank: job.ordered ? 1 : 4 };
+      found.automatic[job.key] = { ...item, lead, wake, revisions: revisions.get(lead), rank: job.rank ?? (job.ordered ? 1 : 4) };
     }
   }
+  if (found.skippedStarts && watchdogCheckOff("STEWARD_WATCHDOG_REQUESTS"))
+    appendWorkflowLog("watchdog-hourly", "ok", "", { action: "watchdog-starts", skipped: found.skippedStarts });
   const due = dueLeads(rows.map((r) => ({ ...r, excused: paused.has(r.thread_id) || (managed.has(r.thread_id) && alerted.leads[r.thread_id]?.stop !== r.stop) || r.pinned || r.child || held.has(r.thread_id) || live(r) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
@@ -2000,9 +2007,24 @@ async function warnAllowances(now: number, test = false, automatic?: Candidates[
 
 // Ten-minute turn-start pace-check tick (AGENT-713): releases eligible held chats (or flushes remaining held chats while pace-check.off is present),
 // delivers Coordinator notices (top-only over-pace alerts and unranked leads), and acknowledges delivered alerts.
-async function tickPaceCheck(now: number, paused?: string[]): Promise<string> {
+async function tickPaceCheck(now: number, found: Candidates): Promise<string> {
+  const paused = found.pausedLeads;
   const bin = process.env.WATCHDOG_PACE_CHECK_BIN || path.join(os.homedir(), ".local/share/blood/bin/pace-check");
-  if (stewardHostname() !== "omarchy" || !fs.existsSync(bin)) return "not here";
+  if (stewardHostname() !== "omarchy") return "not here";
+  const held = await readPaceHeld();
+  const targets = new Set([...held, ...found.leadsToRemind.map(r => r.threadId), ...found.circlesToTell.map(c => c.threadId)]);
+  for (const id of targets) {
+    const revisions = found.revisions?.get(id);
+    if (paused && !paused.includes(id) && (!revisions || await boardUnchanged(runCommandResult, revisions))) continue;
+    if (paused && !paused.includes(id)) paused.push(id);
+    found.leadsToRemind = found.leadsToRemind.filter(r => r.threadId !== id);
+    found.circlesToTell = found.circlesToTell.filter(c => {
+      if (c.threadId !== id) return true;
+      found.stuck.push(c.line);
+      return false;
+    });
+  }
+  if (!fs.existsSync(bin)) return "not here";
   const row = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => {
     appendWorkflowLog("watchdog-hourly", outcome, detail, { action: "pace-check", ...extra });
     return outcome;

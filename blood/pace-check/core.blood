@@ -681,3 +681,20 @@ pub fn format_hook_output(harness: str, hold_reason: Option<str>) -> str {
         }
     }
 }
+
+pub fn str_in(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+pub fn tick_candidates(snapshot: HoldQueue, paused: [str]) -> HoldQueue {
+    let queue = snapshot.clone()
+    let eligible: Vec<HeldChat> = []
+    for chat in queue.held {
+        if !str_in(paused, chat.thread) || !chat.pending_nonce.is_empty() { eligible.push(chat.clone()) }
+    }
+    queue.held = eligible
+    queue
+}

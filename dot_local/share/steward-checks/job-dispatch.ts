@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { SeatModels, LeadRotationEntry } from "../agent-harness/seats/load-seat-models.ts";
 import { loadSeatModels, reviewRule } from "../agent-harness/seats/load-seat-models.ts";
 import { appendWorkflowRow, readThreadId, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
+import { boardUnchanged } from "../agent-harness/workflow_clients/plane-item.ts";
 import { runCommandResult } from "../agent-harness/workflow_clients/scheduled-runtime.ts";
 import { reviewBudgets, reviewPlan, reserveReviews, type Commitment, account, choose, forecast, pool, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
 import { recentTurns } from "./job-records.ts";
@@ -365,6 +366,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         // A chat stays on its own account. Skip it if the picker saw a newer start or a low short window.
         let next = report.pick?.item;
         if (automatic) {
+          const waiting = new Set(report.waiting.map((row: { key: string }) => row.key));
+          for (const [key, job] of Object.entries(automatic)) {
+            if (!waiting.has(key)) log("skipped", { item: key, kind, reason:
+              job.dependency_done === false ? "dependency" : job.start_date ? "start date or wait" : "written wait or open decision" });
+          }
           if (next && resumes.size) {
             const { WILL_WAKE_SQL, LEAD_WAIT_MS } = await import("../agent-harness/workflow_clients/watchdog-scan.ts");
             const check = db.prepare(`SELECT 1 FROM orchestration_v2_projection_threads t WHERE t.thread_id=?
@@ -433,7 +439,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const pick = choose(readyCandidates, kind, plans) ?? (fallback ? { key: fallback.key, quote: fallback.estimates[kind]!, spare: fallback.rate - fallback.recent } : undefined);
         if (!pick) return wait(report.models);
         const selected = allowed.find((r) => pool(r.instanceId, r.model) === pick.key)!;
+        const unchanged = () => !automatic || boardUnchanged(runCommandResult, automatic[item!]!.revisions ?? { [item!]: automatic[item!]!.updated_at });
         if (resume && automatic) {
+          if (!await unchanged()) return idle("Board changed");
           if (Date.now() >= readyCandidates.find(a => a.key === pick.key)!.expires) return idle("Renewal during lookup");
           const wakes = state.wakes ??= {};
           wakes[item!] = automatic[item!]!.wake;
@@ -506,6 +514,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           body;
         // Save pending item rank BEFORE starting the thread so turn 1 is already ranked and
         // a rank-save failure stops before launching any worker (nothing running is ever cut).
+        if (!await unchanged()) return idle("Board changed");
         const preMark = await runCommandResult(paceBin, ["mark", `item:${item}`, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
         if (preMark.code) throw Error(`Failed to record pre-launch rank for ${item}: pace-check mark failed (exit ${preMark.code}): ${preMark.stderr.trim()}`);
         // Save before sending. A lost reply must not cause a duplicate start.

@@ -196,7 +196,7 @@ test "a wait for capacity stays in Todo while an outside dependency stays out" {
     job.group = "unstarted"
     let blocked = qi("JOB-2", "urgent", .Some("2026-12-01"), .None, [], "")
     blocked.handoff = "Waits for: the linked work, until JOB-3"
-    for note in ["a place, until JOB-3", "a free place, until JOB-3", "a place in the order, until JOB-3", "room on the account, until JOB-3", "renewal: allowance, until 2027-01-01"] {
+    for note in ["a place, until JOB-3", "a free place, until JOB-3", "a place in the order, until JOB-3", "room on the account, until JOB-3"] {
         job.handoff = "Waits for: $note"
         let (ranked, _) = rank_waiting(current_waits([blocked.clone(), job.clone()], Set.new(), "2026-12-27", 0), Set.new(), "2026-12-27")
         assert ranked.len() == 1 && ranked[0].key == "JOB-1"

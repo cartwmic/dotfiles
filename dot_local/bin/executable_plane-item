@@ -88,7 +88,7 @@ PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
 NO_REQUEST = "Request: none"
-HANDOFF_READER = 7
+HANDOFF_READER = 8
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
@@ -804,8 +804,10 @@ def handoff_fields(description, comments):
                    if re.match(r"^(Paused|Resumed) by Michael\b", line)), False)
     order = next((line.split(":")[0] for line in reversed(controls) if BOARD_CHOICE.match(line)), "")
     prepared = bool(any(extract_said_messages(text)) and re.search(r"(?m)^Finished when(?:, also)?: \S", text))
+    handoff = last_handoff(written)
     return {"prepared": prepared, "paused": paused, "ordered": order == "Now", "later": order == "Later",
-            "request": request, "handoff": last_handoff(written), "card": card, "words": words, "lead": lead, "wake_id": wake_id}
+            "request": request, "handoff": handoff, "card": card, "words": words, "lead": lead,
+            "wake_id": wake_id or hashlib.sha256(handoff.encode()).hexdigest()}
 
 
 def cached_handoffs():
@@ -895,7 +897,19 @@ def assignments(project, infos):
                 for group in re.findall(rf"\b{project}-\d+\b(?:,\s*\d+\b)*", title or "", re.I):
                     for n in re.findall(r"\d+", group):
                         titles.setdefault(f"{project}-{n}", []).append(thread)
-    return titles, closed
+        # A delivered decision already wakes its chat, regardless of which client
+        # sent it. This detects delivery only. It never grants approval.
+        answered = set()
+        for info in infos:
+            if wait_kind(info["handoff"]) != "card":
+                continue
+            card = info["handoff"].split()[-1]
+            for tid in set(titles.get(info["key"], [])) | {info["lead"]}:
+                if tid and conn.execute("""SELECT 1 FROM orchestration_v2_projection_messages
+                        WHERE thread_id=? AND role='user' AND json_extract(payload_json,'$.text') GLOB ? LIMIT 1""",
+                        (tid, f"Decision {card}:*\n(answered by *)")).fetchone():
+                    answered.add(info["key"])
+    return titles, closed, answered
 
 
 def list_items(plane, project, state_name=None, prior=None, *, leads=False, snapshot=False, comments_since=None):
@@ -946,7 +960,7 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
         infos = read_handoffs(plane, project_id, active, cached_handoffs(), by_key)
         automatic = prior is not None
         manual = os.environ.get("LEAD_NEXT_JOB_KIND") == "lead"
-        titles, closed = assignments(project.upper(), infos) if automatic or manual else ({}, set())
+        titles, closed, answered = assignments(project.upper(), infos) if automatic or manual else ({}, set(), set())
         for row, info in zip(active, infos, strict=True):
             row.update(info)
             key, lead = row["key"], row["lead"]
@@ -965,9 +979,18 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
                 brief = Path.home() / ".local/share/coordinator-workspace/google-leads/briefs" / (key.split("-")[1] + ".md")
                 if brief.is_file() and brief.read_text().strip():
                     row["brief"] = str(brief)
-                ordered = row["ordered"] or any(re.match(r"^[1-9]\d* · ", name) for name in row["labels"])
-                row["blocked"] = (not (row["prepared"] or "brief" in row) or row["waits_for_owner"] or len(threads) > 1 or row["group"] not in ("started", "unstarted", "backlog")
-                    or row["group"] == "backlog" and not ordered or row["group"] == "started" and not threads)
+                priority = min((int(m[1]) for name in row["labels"] if (m := re.match(r"^([1-9]\d*) · ", name))), default=None)
+                row["rank"] = priority or (1 if row["ordered"] else 4)
+                row["blocked_reason"] = next((reason for blocked, reason in (
+                    (row["waits_for_owner"], "owner wait"),
+                    (len(threads) > 1, "multiple leads"),
+                    (key in answered, "answer delivered"),
+                    (not (row["prepared"] or "brief" in row), "missing brief or finish line"),
+                    (row["group"] == "backlog" and not (row["ordered"] or priority), "unordered backlog"),
+                    (row["group"] == "started" and not threads, "missing lead"),
+                    (row["group"] not in ("started", "unstarted", "backlog"), "unknown state"),
+                ) if blocked), "")
+                row["blocked"] = bool(row["blocked_reason"])
         if automatic:
             return active
         if manual:
@@ -1110,6 +1133,7 @@ def parser():
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p = sub.add_parser("show", help="print the item's title, text, state, group and comments as JSON; exit 3 when the project or item is not there")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
+    p.add_argument("--revision", action="store_true", help="print only the last change time")
     p.add_argument("--no-comments", action="store_true", help="leave the comments out (one fewer read)")
     p = sub.add_parser("list", help="list items of a project, optionally filtered to one state")
     p.add_argument("item", metavar="project", help="the project's identifier, for example AGENT")
@@ -1162,7 +1186,7 @@ def main(argv=None):
             print("%s %s" % (args.item, outcome))
         elif args.command == "show":
             outcome = "shown"
-            print(json.dumps(show(plane, args.item, not args.no_comments)))
+            print(plane.lookup(args.item)[1].get("updated_at") or "" if args.revision else json.dumps(show(plane, args.item, not args.no_comments)))
         elif args.command == "list":
             prior = {} if args.automatic or args.paused_leads else None
             if args.handoffs:

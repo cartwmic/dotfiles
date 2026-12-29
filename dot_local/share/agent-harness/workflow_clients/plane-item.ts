@@ -22,6 +22,17 @@ export function planeItemBin(override: string | undefined): string {
   return override || path.join(os.homedir(), ".local/bin/plane-item");
 }
 
+// Only compare revisions here. The next scheduled scan decides what a changed job needs.
+export { boardUnchanged };
+async function boardUnchanged(run: PlaneItemRunner, revisions: Record<string, string>): Promise<boolean> {
+  const bin = planeItemBin(process.env.LEAD_NEXT_PLANE_BIN || process.env.WATCHDOG_PLANE_ITEM_BIN);
+  for (const [key, revision] of Object.entries(revisions)) {
+    const result = await run(bin, ["show", key, "--revision"], { timeout: 15_000 });
+    if (!revision || result.code !== 0 || result.stdout.trim() !== revision) return false;
+  }
+  return true;
+}
+
 /** Moves `item` (PROJECT-SEQ) to the state named `state`; `group` is the fallback when no state has that name (the project's first state in that group). */
 export function transitionPlaneItem(run: PlaneItemRunner, opts: { bin: string; item: string; state: string; group?: string; timeoutMs?: number }): Promise<PlaneItemResult> {
   return (async () => {

@@ -229,6 +229,10 @@ test "pick next release never lets lower rank jump ahead of young higher rank" {
         ],
     }
     let paces2: Vec<PlanPace> = [ok_pace.clone()]
+    let paused: Vec<str> = ["r2"]
+    let mixed = tick_candidates(q_ready, paused.view_of())
+    assert mixed.held.len() == 1u64 && mixed.held[0].thread == "r5"
+    assert q_ready.held.len() == 2u64
     let rel = pick_next_release(q_ready, ranks.view_of(), paces2.view_of(), now)
     assert rel.len() == 1u64 && rel[0] == "r2"
 
@@ -241,6 +245,7 @@ test "pick next release never lets lower rank jump ahead of young higher rank" {
         ],
     }
     let paces3: Vec<PlanPace> = [ok_pace.clone()]
+    assert tick_candidates(q_pending, paused.view_of()).held.len() == 2u64
     assert pick_next_release(q_pending, ranks.view_of(), paces3.view_of(), now).is_empty()
 
     // A held chat with an empty or unknown plan is never stranded and goes out on the next tick.

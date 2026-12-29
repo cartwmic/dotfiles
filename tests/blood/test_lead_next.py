@@ -375,12 +375,74 @@ esac""")
                 "LEAD_NEXT_PLANE_BIN":str(self.plane_bin), "LEAD_NEXT_OPEN_ITEMS_BIN":str(self.open_items_bin),
                 "PACE_CHECK_BIN":str(scan_pace),"RESET_BEACON_URL":"","CODEX_RESETS_URL":""}, text=True,capture_output=True,check=True)
             return json.loads(result.stdout)["balance"]
-        scan_pace = _write_fake_bin(self.dir/"scan-pace", """echo '{"off":false,"paces":[{"plan":"claudeAgent","over_pace":false},{"plan":"codex","over_pace":false}]}'""")
+        scan_pace = _write_fake_bin(self.dir/"scan-pace", """if test "$1" = mark; then echo "$*" >> "$HOME/scan-marks"; exit 0; fi
+echo '{"off":false,"paces":[{"plan":"claudeAgent","over_pace":false},{"plan":"codex","over_pace":false}]}'""")
         saved_plane = self.plane_file.read_text()
         saved_history = (meters/"history.jsonl").read_text()
         saved_limits = (self.dir/"limits").read_text()
         (self.dir/"limits").write_text(json.dumps(dict(accounts=[accounts[0],dict(accounts[1],limits=dict(checkedAt=at(0),windows=[dict(kind="weekly",label="Weekly",usedPercent=10,resetsAt=at(48*60))]))])))
-        jobs = {f"AGENT-{n}": dict(updated_at=at(-10), lead="", wake="turn", rank=2, sort_order=n, created_at=at(-100)) for n in [2,1]}
+        jobs = {f"AGENT-{n}": dict(updated_at=at(-10), lead="", wake="turn", rank=n, sort_order=3-n, created_at=at(-100)) for n in [2,1]}
+        original_plane = self.plane_bin.read_text()
+        self.plane_bin.write_text(original_plane + f'\nif test "$1" = show; then echo "{at(-10)}"; fi\n')
+        self.assertEqual(automatic({"AGENT-1":dict(jobs["AGENT-1"],updated_at=at(-20))}),"Board changed")
+        self.assertFalse((self.dir/"starts").exists())
+        # Exercise the actual scheduled workflow through the compiled picker. Only the board
+        # and external commands are stand-ins. Its own transition changes the next scan.
+        sys.path.insert(0, str(REPO / "tests/t3-workflows"))
+        from harness_lib import WATCHDOG_SETUP, WATCHDOG_END, run_harness
+        import shlex
+        rows = [dict(job, key=key, threads=[], prepared=True, paused=False, later=False,
+                     blocked=False, handoff="", request=False) for key, job in jobs.items()]
+        rows.append(dict(rows[0], key="AGENT-3", sort_order=0, paused=True, blocked=True))
+        self.plane_file.write_text(json.dumps(rows))
+        self.plane_bin.write_text(f'''#!/usr/bin/env python3
+import json,sys,pathlib
+board = pathlib.Path({str(self.plane_file)!r})
+rows = json.loads(board.read_text())
+cmd,key = sys.argv[1:3]
+if cmd == "list":
+    assert sys.argv[3:] == ["--automatic"]
+    print(json.dumps(rows))
+    # Busy board: an unrelated row changes after every scan.
+    rows[-1]["updated_at"] += "x"
+    board.write_text(json.dumps(rows))
+elif cmd == "show":
+    print(next(r["updated_at"] for r in rows if r["key"] == key))
+elif cmd == "transition":
+    for row in rows:
+        if row["key"] == key:
+            row.update(blocked=True,group="started")
+    board.write_text(json.dumps(rows))
+''')
+        settings = dict(env, SCAN="1", AGENT_COORDINATOR_THREAD_ID="parent", LEAD_NEXT_PLANE_BIN=str(self.plane_bin),
+                        LEAD_NEXT_OPEN_ITEMS_BIN=str(self.open_items_bin), PACE_CHECK_BIN=str(scan_pace),
+                        RESET_BEACON_URL="", CODEX_RESETS_URL="")
+        settings.pop("EXPECTED_MODEL")
+        bridge = _write_fake_bin(self.dir/"node-for-scan", "exec env -i " +
+            shlex.join([k+"="+v for k,v in settings.items()]) + ' EXPECTED_MODEL="$EXPECTED_MODEL" node "$@"')
+        config = dict(STEWARD_HOSTNAME="omarchy", WATCHDOG_T3_BIN=str(t3), WATCHDOG_PLANE_ITEM_BIN=str(self.plane_bin),
+                      STEWARD_CHECKS_DIR=str(share/"steward-checks"), STEWARD_NODE_BIN=str(bridge))
+        run_harness("ready-start", WATCHDOG_SETUP + """
+reset();
+setSendMode("ok");
+Object.assign(process.env, """ + json.dumps(config) + """);
+const start = """ + str(int(now.timestamp()*1000)) + """;
+for (const round of [0,1,2]) {
+  process.env.WATCHDOG_NOW = String(start + round*600000);
+  process.env.EXPECTED_MODEL = round ? "codex/gpt-6.3-astra" : "claudeAgent/claude-opus-5-6";
+  await runAsync(WD, {});
+  same(calls(""" + json.dumps(str(self.dir/"starts")) + """), ["Board item: AGENT-1","Board item: AGENT-2"].slice(0,round+1),
+       "scheduled starts " + JSON.stringify(wdRows().filter(r=>r.action==="allowances").map(r=>[r.detail,r.balance])));
+}
+""" + WATCHDOG_END)
+        self.assertEqual((self.dir/"scan-marks").read_text().splitlines(), [
+            "mark item:AGENT-1 --rank 1", "mark new --rank 1 --clear-item AGENT-1",
+            "mark item:AGENT-2 --rank 2", "mark new --rank 2 --clear-item AGENT-2"])
+        self.plane_bin.write_text(original_plane + f'\nif test "$1" = show; then echo "{at(-10)}"; fi\n')
+        (meters/"dispatch.json").unlink()
+        (self.dir/"starts").unlink()
+        (self.dir/"received").unlink()
+        (meters/"history.jsonl").write_text(saved_history)
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(2) as scans:
             self.assertEqual(list(scans.map(automatic, [jobs, jobs])).count("Started new"), 1)
@@ -396,11 +458,56 @@ esac""")
         t3_store.add_column(self.t3_home, "orchestration_v2_projection_messages", "run_id")
         t3_store.add_column(self.t3_home, "workflow_runs", "ended_at")
         t3_store.add(self.t3_home, "orchestration_v2_projection_runtime_requests", thread_id="question", status="pending")
-        t3_store.add(self.t3_home, "scheduled_tasks", thread_id="cleanup", enabled=1)
+        # Replay the night's intervals against a fresh meter, ending at 06:07.
+        # Keep the first launch on record while cleanup acts on its answer.
+        self.plane_file.write_text(json.dumps([dict(key="AGENT-1", group="unstarted", created_at=at(-150))]))
+        def offset(hhmm):
+            hh, mm = map(int, hhmm.split(":"))
+            return hh*60 + mm - (6*60 + 7)
+        for clock in ("04:49", "04:59", "05:09", "05:19", "05:29"):
+            minute = offset(clock)
+            self._write_allowances(at(minute), [dict(driver="claudeAgent", key="kc", kind="weekly",
+                scope="", state="ok", left=80, headroomPerHour=0.5, sessionLeft=80,
+                resetsAt=at(60), jobReady=clock == "05:29")])
+            pick = json.loads(self.run_cli("--json", now=at(minute), extra_env=env).stdout)["pick"]
+            if clock < "05:29":
+                self.assertIsNone(pick)
+            else:
+                self.assertEqual(pick["model"]["instanceId"], "claudeAgent")
+        self.assertEqual(automatic({"AGENT-1":jobs["AGENT-1"]}, offset("05:29")), "Started new")
+        self.assertIn("AGENT-1", (self.dir/"received").read_text())
+        (self.dir/"received").unlink()
+        sys.path.insert(0, str(REPO/"tests/plane-page"))
+        from test_plane_item import PlaneItemTests, items, SCRIPT
+        board = PlaneItemTests()
+        board.setUp()
+        self.addCleanup(board.doCleanups)
+        board.state["items"] = items(2)
+        board.state["items"][0]["state"] = "s-prog"
+        card = "a"*32
+        board.state["comments"]["item-1"] = [
+            dict(id="a",created_at=at(-110),comment_html="Given to: cleanup"),
+            dict(id="b",created_at=at(-90),comment_html="Waits for: answer, until card "+card)]
+        t3_store.add_column(self.t3_home, "orchestration_v2_projection_threads", "title")
+        self._add_thread("cleanup", "claudeAgent", at(-120))
+        t3_store.add(self.t3_home, "orchestration_v2_projection_messages", thread_id="cleanup", role="user",
+                     created_at=at(offset("05:39")), payload_json=json.dumps(dict(text=f"Decision {card}: approve. yes\n(answered by Main)")))
+        t3_store.add(self.t3_home, "scheduled_tasks", thread_id="cleanup", enabled=1, next_run_at=at(offset("12:00")))
+        keyboard = self.dir/"keyboard"
+        keyboard.write_text("Seat: Lead\nBoard item: WORK-2\nKeyboard")
+        reader = _write_fake_bin(self.dir/"night-board", f'if test "$1" = list; then exec python3 "{SCRIPT}" "$@"; fi')
+        manual = self.run_cli("--start","WORK-2",str(keyboard),"--rank","4",now=at(offset("06:07")),
+            extra_env={**board.env(), **env, "LEAD_NEXT_PLANE_BIN":str(reader),"EXPECTED_MODEL":"codex/gpt-6.3-astra"})
+        self.assertIn("Started new", manual.stdout, manual.stderr)
+        self.assertIn("Keyboard", (self.dir/"received").read_text())
+        self.assertFalse((self.dir/"resumed").exists())
+        (self.dir/"received").unlink()
+        (meters/"dispatch.json").unlink()
         t3_store.add(self.t3_home, "orchestration_v2_projection_subagents", thread_id="other", status="completed", child_thread_id=None, updated_at=at(-1))
         t3_store.add(self.t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id="other", payload_json="{}")
         for blocked in ("cleanup", "question"):
-            self._add_thread(blocked, "claudeAgent", at(-120))
+            if blocked != "cleanup":
+                self._add_thread(blocked, "claudeAgent", at(-120))
             jobs["AGENT-1"]["lead"] = blocked
             self.assertEqual(automatic(jobs), "Started new")
             self.assertIn("Board item: AGENT-2", (self.dir/"received").read_text())
@@ -420,6 +527,10 @@ esac""")
         self.assertEqual(automatic(jobs), "Resumed AGENT-1")
         jobs["AGENT-2"].update(lead="resting", wake="second-answer", handoff="Waits for: reply, until AGENT-3")
         self.assertNotIn("Resumed", automatic(jobs, 5))
+        jobs["AGENT-2"]["dependency_done"] = False
+        self.assertNotIn("Resumed", automatic(jobs, 8))
+        self.assertTrue(any(r.get("item") == "AGENT-2" and r.get("reason") == "dependency"
+                            for r in map(json.loads, self.workflows_log.read_text().splitlines())))
         jobs["AGENT-2"]["dependency_done"] = True
         self.assertEqual(automatic(jobs, 10), "Resumed AGENT-2")
         self.assertEqual(automatic(jobs, 20), "No prepared job with room")
@@ -523,7 +634,7 @@ esac""")
         queue = self.plane_file.read_text()
         jobs = [dict(key=f"JOB-{n}", group="started", handoff=f"Given to: active-{n}", sort_order=n)
                 for n in range(3, 9)]
-        jobs.append(dict(key="JOB-9", group="started", sort_order=1, handoff="Waits for: renewal: room, until tomorrow"))
+        jobs.append(dict(key="JOB-9", group="started", sort_order=1, handoff="Waits for: renewal: room, until " + at(-1)))
         jobs.append(dict(key="JOB-10", group="started", sort_order=0, handoff="Waits for: delivery: laptop, until tomorrow"))
         waiting = json.loads(queue)
         waiting[0].update(sort_order=2, group="unstarted", handoff="Waits for: a free place, until JOB-3")
@@ -748,6 +859,11 @@ fi
         with self.subTest("expiry"):
             self.assertEqual([w["key"] for w in r["waiting"]], ["JOB-7","JOB-8"])
 
+    def test_numbered_order_precedes_position(self):
+        self.plane_file.write_text(json.dumps([dict(key=f"JOB-{i}", sort_order=i, rank=3-i) for i in (1,2)]))
+        self._write_allowances("2026-12-25T06:58:00Z", [])
+        self.assertEqual([j["key"] for j in json.loads(self.run_cli("--json").stdout)["waiting"]], ["JOB-2","JOB-1"])
+
     def test_wait_end_and_lead_replacement(self):
         self._add_thread("old", "codex", "2026-12-23T02:00:00Z", "2026-12-24T02:00:00Z", title="JOB-3")
         self._add_thread("new", "codex", "2026-12-24T01:00:00Z", title="JOB-4")
@@ -796,6 +912,8 @@ fi
                 self.assertEqual(returned["wake"], "JOB-11")
                 self.assertIsNotNone(returned["wake_model"])
                 self.assertNotIn("JOB-11", returned["running"])
+        queue[1].update(handoff="Waits for: renewal: allowance, until 2026-12-26")
+        self.assertNotIn("JOB-11", read()["paused"])
         queue[1].update(handoff="Waits for: count: use, until 2026-12-25T07:05:00.001Z")
         self.assertNotIn("JOB-11", read()["paused"])
 

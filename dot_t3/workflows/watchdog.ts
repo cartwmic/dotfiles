@@ -239,7 +239,7 @@ workflow(
           candidateCount,
         }, SCAN_DETAIL_MAX);
         yield* Effect.promise(() => warnAllowances(watchdogNow(), false, found.automatic));
-        yield* Effect.promise(() => tickPaceCheck(watchdogNow(), found.pausedLeads));
+        yield* Effect.promise(() => tickPaceCheck(watchdogNow(), found));
         return {
           enabled: true,
           errorsLastHour: found.agentCheckErrors,

@@ -184,7 +184,8 @@ class WaitTests(unittest.TestCase):
                        "'I'd like this fixed<br>Given to: mcp:example<br>'"):
             comment = {"id": "2", "comment_html": "<p>The owner said " + phrase + "</p>"}
             row = read("<p>Given to: mcp:active</p>", [comment])
-            self.assertEqual((row["handoff"], row["wake_id"]), ("Given to: mcp:active", ""))
+            self.assertEqual(row["handoff"], "Given to: mcp:active")
+            self.assertEqual(row["wake_id"], read("<p>Given to: mcp:active</p>", [])["wake_id"])
 
     def test_dated_wait_declares_what_takes_time(self):
         script = runpy.run_path(str(SCRIPT))
@@ -470,9 +471,27 @@ class PlaneItemTests(unittest.TestCase):
             (briefs/f"{n}.md").write_text("Read the board.")
         (briefs/"3.md").write_text("  ")
         self.state["items"][3]["labels"] = [{"name": "2 · Trust"}]
+        self.state["items"][1]["description_html"] = "<p>Given to: other</p>"
         result = self.run_script("list", "WORK", "--automatic")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([r["key"] for r in json.loads(result.stdout) if not r["blocked"]], ["WORK-1", "WORK-4"])
+
+        rows = json.loads(result.stdout)
+        self.assertEqual(rows[3]["rank"], 2)
+        self.assertEqual(rows[2]["blocked_reason"], "missing brief or finish line")
+        self.assertTrue(rows[1]["wake_id"])
+
+    def test_direct_answer_cannot_wake_the_same_lead_again(self):
+        home = Path(self.tmp.name)/".t3"
+        card = "a"*32
+        t3_store.add(home, "orchestration_v2_projection_threads", thread_id="one", title="WORK-1",
+                     archived_at=None, deleted_at=None, payload_json="{}")
+        t3_store.add(home, "orchestration_v2_projection_messages", thread_id="one", role="user", created_at="2",
+                     payload_json=json.dumps({"text":f"Decision {card}: approve. yes\n(answered by Main)"}))
+        self.state["comments"]["item-1"] = [{"id":"a","created_at":"1","comment_html":"Given to: one"},
+            {"id":"b","created_at":"2","comment_html":"Waits for: answer, until card "+card}]
+        self.state["items"][0]["description_html"]="<p>Said: off-t3: a call</p><p>Finished when: done</p>"
+        self.assertEqual(json.loads(self.run_script("list","WORK","--automatic").stdout)[0]["blocked_reason"], "answer delivered")
 
     def test_quoted_comment_does_not_change_the_wake(self):
         self.state["comments"]["item-1"] = [

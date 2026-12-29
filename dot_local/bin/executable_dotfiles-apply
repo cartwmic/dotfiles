@@ -788,6 +788,17 @@ def deliver_wakes(source):
     if git(source, "rev-parse", "HEAD").stdout.strip() != head:
         return 0   # checkout moved mid-scan: skip this pass rather than pairing old status with a newer HEAD
     t3 = shutil.which("t3") or os.environ.get("T3CODE_CLI_PATH") or os.path.expanduser("~/.t3/bin/t3")
+    paused = []
+    reader = os.environ.get("WATCHDOG_PLANE_ITEM_BIN")
+    if reader or os.uname().nodename.split(".")[0] == "omarchy":
+        try:
+            result = subprocess.run([reader or os.path.expanduser("~/.local/bin/plane-item"), "list", "AGENT",
+                                     "--automatic", "--paused-leads"], capture_output=True, timeout=90, check=True)
+            paused = json.loads(result.stdout)
+            if not isinstance(paused, list):
+                return 1
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 1
     for name in names:
         path = os.path.join(wdir, name)
         try:
@@ -796,6 +807,8 @@ def deliver_wakes(source):
         except (OSError, ValueError):
             continue
         if not isinstance(w, dict) or not isinstance(w.get("thread"), str) or not isinstance(w.get("commit"), str):
+            continue
+        if w["thread"] in paused:
             continue
         status = install_status(w["commit"], source, entries, head)
         if not status:

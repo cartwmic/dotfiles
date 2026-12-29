@@ -39,7 +39,8 @@ const look = async (m) => {
 };
 const who = async (m) => (await look(m)).map(([thread]) => thread);
 const begin = async () => same(await who(-10), [], 'the first scan');
-const scanRows = rows => JSON.stringify(rows.map(r => ({paused:false,later:false,blocked:!r.prepared,threads:r.lead?[r.lead]:[],...r})));
+const boardScript = rows => `if test "$1" = show; then echo "${at(0)}"; else echo '${scanRows(rows)}'; fi`;
+const scanRows = rows => JSON.stringify(rows.map(r => ({updated_at:at(0),wake_id:at(0),paused:false,later:false,blocked:!r.prepared,threads:r.lead?[r.lead]:[],...r})));
 const paceBin = path.join(tmpRoot, 'pace-check');
 const setHeld = (ids) => fs.writeFileSync(paceBin, `#!/bin/sh\necho '${JSON.stringify({held: ids.map(thread => ({thread}))})}'\n`, {mode: 0o755});
 process.env.WATCHDOG_PACE_CHECK_BIN = paceBin;
@@ -77,6 +78,23 @@ same(reasons, {'AGENT-7':'open card: open','AGENT-8':'lead title: running'}, 'sp
 same(unclaimedRequests([linked('A','card open')], [], [], T0), ['A'], 'answered card');
 """)
 
+    def test_direct_answer_and_paused_review_do_not_wake_the_lead(self):
+        scenario("direct-answer", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+standIn('plane-item', boardScript([{key:'AGENT-40',lead:'answered',prepared:true,blocked:true,
+  blocked_reason:'answer delivered',handoff:'Waits for: answer, until card abc',created_at:at(-100)}]));
+chats = {answered:lead()};
+same(await who(60), ['coord-thread'], 'escalate a stop after direct delivery without waking again');
+same(await who(120), [], 'only one escalation');
+const {tickPaceCheck} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const found = {pausedLeads:['paused'],leadsToRemind:[],stuck:[],circlesToTell:[
+  {threadId:'paused',line:'review paused'}, {threadId:'active',line:'review active'}]};
+await tickPaceCheck(T0,found);
+same(found.circlesToTell.map(r=>r.threadId),['active'],'only the active lead receives the alert');
+same(found.stuck,['review paused'],'the Coordinator receives the other alert');
+""")
+
     def test_prepared_or_paused_leads_get_no_separate_reminder(self):
         scenario("ready-lead", r"""
 await begin();
@@ -87,7 +105,7 @@ const board = [
   {key:'AGENT-44',lead:'assigned',prepared:true,dependency_done:false},
   {key:'AGENT-42',lead:'paused',paused:true}
 ].map(row=>({...row,handoff:row.dependency_done===false?'Waits for: dependency, until AGENT-42':'Given to: '+row.lead,request:true,created_at:at(-100),updated_at:at(0)}));
-standIn('plane-item', `echo '${scanRows(board)}'`);
+standIn('plane-item', boardScript(board));
 chats = {assigned:lead(),paused:lead()};
 same(await who(60), [], 'no competing alarm reminder');
 same(await who(120), [], 'no competing escalation');
@@ -113,7 +131,7 @@ const board = [
   {key:'AGENT-42',lead:'assigned',handoff:'Waits for: delivery, until '+at(30)},
   {key:'AGENT-43',handoff:'Waits for: delivery, until AGENT-42'}
 ].map(row=>({...row, request:true, created_at:at(-100), updated_at:at(0)}));
-standIn('plane-item', `echo '${scanRows(board)}'`);
+standIn('plane-item', boardScript(board));
 const turns = ['Please pick this up.\n'+LEAD];
 chats = {assigned: lead({turns}), unrelated: lead({turns})};
 same(await who(0), [], 'open assignment without a seat prefix');
@@ -135,7 +153,7 @@ const board = [
   {key:'AGENT-41',lead:main,handoff:'Given to: '+main},
   {key:'AGENT-42',lead:'coord-thread',handoff:'Waits for: delivery, until '+at(30)}
 ].map(row=>({...row, request:true, created_at:at(-100), updated_at:at(0)}));
-standIn('plane-item', `echo '${scanRows(board)}'`);
+standIn('plane-item', boardScript(board));
 chats = {[main]: {turns:['Hello'],payload:{pinnedAt:at(-20)}}, 'coord-thread': {turns:['Seat: Coordinator']}};
 const notices = async m => (await look(m)).map(([id,text])=>[id,text.match(/AGENT-\d+/g)]);
 same(await notices(0), [['coord-thread',['AGENT-41']]], 'only the dated wait covers work');
@@ -151,7 +169,7 @@ const board = [
   {key:'AGENT-42',handoff:'Waits for: delivery, until AGENT-41'},
   {key:'AGENT-43',handoff:'',threads:['AGENT-43']}
 ].map(row=>({...row, request:true, created_at:at(-100), updated_at:at(0)}));
-standIn('plane-item', `echo '${scanRows(board)}'`);
+standIn('plane-item', boardScript(board));
 const payload = {pinnedAt:at(-1)};
 chats = {assigned: lead({turns:[['You lead this job.', 'running']],payload}),
          'AGENT-43': lead({turns:[[LEAD,'running']],payload})};
@@ -189,10 +207,10 @@ same(await alerts(30), [], 'taken again');
 chats = {'AGENT-41': lead()};
 same(await alerts(40), notice, 'lost again');
 board[0].updated_at = at(45);
-standIn('plane-item', `echo '${scanRows(board)}'`);
+standIn('plane-item', boardScript(board));
 same(await alerts(50), [], 'metadata edit');
 board[0].words = 'new request';
-standIn('plane-item', `echo '${scanRows(board)}'`);
+standIn('plane-item', boardScript(board));
 same(await alerts(60), [['coord-thread',['AGENT-41']]], 'new words on an already reported item');
 same(await alerts(70), [], 'new words reported once');
 """)
@@ -238,7 +256,12 @@ same(await who(30), [], '30 minutes later, waiting for install');
 same(fs.existsSync(wakeFile), false, 'not woken before install');
 same(await who(300), [], '5 hours later, still waiting for install');
 // The change is installed -> dotfiles-apply wakes `one` directly and clears the waiter.
+const pauseReader = fakeBin('pause-reader', `echo '["one"]'`);
+applyEnv.WATCHDOG_PLANE_ITEM_BIN = pauseReader;
 execFileSync('python3', [applyBin, '--contains', change, '.a'], {env: applyEnv});
+same(fs.existsSync(wakeFile), false, 'pause keeps install notification queued');
+fs.writeFileSync(pauseReader, '#!/bin/sh\necho "[]"\n');
+execFileSync('python3', [applyBin, '--deliver-wakes'], {env: applyEnv});
 const woken = fs.readFileSync(wakeFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 same([woken.length, woken[0].thread, woken[0].text.includes(`${change.slice(0, 12)}`) && woken[0].text.includes('are installed here')], [1, 'one', true], 'install woke lead one');
 // The wake starts `one`'s next turn (running -> completed) and `one` goes on by itself.
@@ -494,7 +517,7 @@ class Failures(unittest.TestCase):
         scenario("lead-board-outage", r"""
 await begin();
 process.env.STEWARD_HOSTNAME = 'omarchy';
-const board = `echo '${scanRows([{key:"AGENT-41",lead:"one",handoff:"Given to: one",request:true}])}'`;
+const board = boardScript([{key:'AGENT-41',lead:'one',handoff:'Given to: one',request:true}]);
 standIn('plane-item', board);
 chats = {one: lead({turns:['You lead this job.']})};
 same(await who(60), ['one'], 'assigned lead reminded');
@@ -581,7 +604,7 @@ setHeld([id]);
 chats = {[id]: lead()};
 const board = [{key:'AGENT-650',lead:id,handoff:'Given to: '+id},{key:'AGENT-651',handoff:''}]
   .map(row => ({...row,request:true,created_at:at(-100)}));
-standIn('plane-item', `echo '${scanRows(board)}'`);
+standIn('plane-item', boardScript(board));
 same((await look(60)).map(([dest,text]) => [dest,text.match(/AGENT-\d+/g)]),
      [['coord-thread',['AGENT-651']]], 'a hold does not claim the task mentioned in the title');
 """)
@@ -612,7 +635,7 @@ await begin();
 process.env.STEWARD_HOSTNAME = 'omarchy';
 const helperId = 'thread:delegated-task:helper-1';
 const board = [{key:'AGENT-650', lead:helperId, handoff:'Given to: ' + helperId, request:true, created_at:at(-100), updated_at:at(0)}];
-standIn('plane-item', `echo '${scanRows(board)}'`);
+standIn('plane-item', boardScript(board));
 chats = {[helperId]: {turns:['Inspect watchdog.'], payload:{lineage:{relationshipToParent:'subagent'}}}};
 same(await who(0), [], 'open coordinator helper covers board item');
 chats[helperId].payload.pinnedAt = at(1);

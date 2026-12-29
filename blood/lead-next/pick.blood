@@ -14,6 +14,7 @@ pub struct QueueItem {
     pub dependency_done: bool = false
     pub lead: str = ""
     pub wake_id: str = ""
+    pub rank: u64 = 4
     pub sort_order: Option<f64> = .None
     pub priority: str = "none"
     pub target_date: Option<str>
@@ -164,6 +165,7 @@ priv fn cmp_items(a: QueueItem, b: QueueItem, today: str) -> Ordering {
     let due_b = b.target_date is .Some(bd) && std.text.cmp(bd, today) != .Greater
     if due_a != due_b { return if due_a { .Less } else { .Greater } }
     if !due_a || a.target_date == b.target_date {
+        if a.rank != b.rank { return if a.rank < b.rank { .Less } else { .Greater } }
         let x = a.sort_order ?? 1e30
         let y = b.sort_order ?? 1e30
         if x != y { return if x < y { .Less } else { .Greater } }
@@ -375,7 +377,7 @@ pub fn pick_next(
 
 priv fn room_wait(handoff: str) -> bool {
     let h = std.text.ascii_lower_str(handoff)
-    h.starts_with("waits for: renewal:") || h.starts_with("waits for: room on ") || h.starts_with("waits for: a place") || h.starts_with("waits for: a free place")
+    h.starts_with("waits for: room on ") || h.starts_with("waits for: a place") || h.starts_with("waits for: a free place")
 }
 
 pub fn current_waits(items: Vec<QueueItem>, cards: Set<str>, today: str, now_ns: i64) -> Vec<QueueItem> {
@@ -383,10 +385,11 @@ pub fn current_waits(items: Vec<QueueItem>, cards: Set<str>, today: str, now_ns:
     for item in items { if item.group == "completed" { let _ = done.insert(item.key.clone()) } }
     let out: Vec<QueueItem> = []
     for item in items {
-        if item.handoff.starts_with("Waits for:") && !room_wait(item.handoff) {
+        if item.handoff.starts_with("Waits for:") {
             let parts = item.handoff.split(", until ")
             if parts.len() < 2 { continue }
             let end = parts[parts.len() - 1].trim()
+            let capacity = room_wait(item.handoff) && extract_plane_key(end) is .Some(_)
             let words = end.split(" ")
             let answered = words.len() == 2 && words[0] == "card" && !cards.contains(words[1])
             let past = if end.len() == 10 {
@@ -395,7 +398,7 @@ pub fn current_waits(items: Vec<QueueItem>, cards: Set<str>, today: str, now_ns:
                 let time = if end.len() == 17 && end.ends_with("Z") { "${end[0u64..16u64]}:00Z" } else { end.clone() }
                 try { std.time.parse_rfc3339(time)?.ns <= now_ns } catch { std.Malformed { .. } => false }
             }
-            if !item.dependency_done && !done.contains(end) && !answered && !past { continue }
+            if !capacity && !item.dependency_done && !done.contains(end) && !answered && !past { continue }
         }
         out.push(item.clone())
     }

@@ -1697,13 +1697,6 @@ priv fn acp_mcp_call(tool: str, args_json: str) -> Option<str> needs { std.sys.E
     }
 }
 
-priv fn str_in(xs: [str], needle: str) -> bool {
-    for x in xs {
-        if x == needle { return true }
-    }
-    false
-}
-
 priv fn stop_plan_run_and_wake(
     paths: Paths,
     plan: str,
@@ -2241,16 +2234,6 @@ priv fn board_pauses() -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process 
         return try { .Some(std.json.decode<Vec<str>>(res.stdout)?) } catch { std.json.Bad { .. } => .None }
     }
     .None
-}
-
-priv fn tick_candidates(snapshot: HoldQueue, paused: [str]) -> HoldQueue {
-    let queue = snapshot.clone()
-    let eligible: Vec<HeldChat> = []
-    for chat in queue.held {
-        if !str_in(paused, chat.thread) || !chat.pending_nonce.is_empty() { eligible.push(chat.clone()) }
-    }
-    queue.held = eligible
-    queue
 }
 
 priv fn tick_failed(paths: Paths, utc: str, action: str, err: str, ms: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
