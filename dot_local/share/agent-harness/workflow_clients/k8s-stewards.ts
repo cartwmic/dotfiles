@@ -16,7 +16,8 @@ export interface StewardState {
   unread: boolean;
 }
 
-const K8S_ROLLOUT_MS = 5 * 60_000;
+// A restart is no fault until a pod stays not Ready for longer than this. Nightly restarts of 25 to 29 December 2026 took up to 3 minutes.
+const K8S_RESTART_MS = 5 * 60_000;
 const K8S_STORM_RESTARTS = 3;
 const K8S_STORM_WINDOW_MS = 30 * 60_000;
 const K8S_LABEL_RX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -133,14 +134,15 @@ export function stewardState(spec: K8sStewardSpec, json: unknown, now: number): 
   const pods = wantedEntries.length > 0
     ? items.filter((i) => i.kind === "Pod" && wantedEntries.every(([k, v]) => i.metadata?.labels?.[k] === v))
     : [];
-  const age = (p: Record<string, any>) => now - Date.parse(String(p.metadata?.creationTimestamp ?? ""));
-  const rolling = pods.some((p) => age(p) < K8S_ROLLOUT_MS);
+  const readyOf = (p: Record<string, any>) => (p.status?.conditions ?? []).find((c: Record<string, any>) => c.type === "Ready");
+  // Kubernetes records when a pod last became Ready or stopped being it, for a new pod and for a container that restarts inside an old one.
+  const rolling = pods.some((p) => now - Date.parse(String(readyOf(p)?.lastTransitionTime ?? p.metadata?.creationTimestamp ?? "")) < K8S_RESTART_MS);
   let restarts = 0;
   let storm = "";
   const notReady: string[] = [];
   for (const p of pods) {
     const cs: Record<string, any>[] = p.status?.containerStatuses ?? [];
-    const readyCond = (p.status?.conditions ?? []).find((c: Record<string, any>) => c.type === "Ready")?.status === "True";
+    const readyCond = readyOf(p)?.status === "True";
     if (!rolling && (p.status?.phase !== "Running" || !readyCond || cs.some((c) => !c.ready))) notReady.push(`${p.metadata?.name} is ${p.status?.phase ?? "unknown"}${readyCond ? "" : ", not Ready"}`);
     for (const c of cs) {
       restarts += Number(c.restartCount ?? 0);
