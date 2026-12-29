@@ -1557,7 +1557,7 @@ def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_item
                 rid = str(nd.get("runId") or "")
                 num = nd.get("n")
                 card_s = ("card #%s (%s)" % (num, rid[:8])) if num else ("card %s" % rid[:8])
-                return "decision for him — %s" % card_s, "decision:%s" % rid
+                return "decision for him — %s" % card_s, "decision:%s:%s" % (num or "", rid)
 
         # 2. Next step (running -> waiting -> held -> board Waits for -> assigned lead)
         for bk in bks:

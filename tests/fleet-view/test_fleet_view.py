@@ -1601,11 +1601,18 @@ class InFlightCLI(FleetCase):
 
         con = make_db(self.db)
         add_thread(con, "lead-run", "p-dot", "Catch-up endings (AGENT-736)", "codex", "2026-12-08T19:59:50Z", run_status="running")
+        add_thread(con, "lead-held", "p-dot", "Held subject (AGENT-715)", "codex", "2026-12-08T19:00:00Z", run_status="completed")
         con.commit()
         con.close()
 
         pc = self.dir / "ok-pace-check.py"
-        pc.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'paces': [], 'held': []}))\n", encoding="utf-8")
+        pc.write_text(
+            "#!/usr/bin/env python3\nimport json\nprint(json.dumps({"
+            "'paces': [{'plan': 'codex', 'left_pct': 60.0, 'hours_to_reset': 48.0, 'over_pace': True}],"
+            "'held': [{'thread': 'lead-held', 'plan': 'codex', 'held_since': '2026-12-08T19:50:00Z', 'messages': [{'seq': 1}]}]"
+            "}))\n",
+            encoding="utf-8",
+        )
         pc.chmod(0o755)
         plane_cache = self.state / "plane-context-cache.json"
         plane_cache.write_text(json.dumps({
@@ -1613,6 +1620,7 @@ class InFlightCLI(FleetCase):
             "items": {
                 "AGENT-736": {"key": "AGENT-736", "name": "Catch-up endings", "state_name": "In Progress", "description": ""},
                 "AGENT-768": {"key": "AGENT-768", "name": "Decision subject", "state_name": "In Progress", "description": ""},
+                "AGENT-715": {"key": "AGENT-715", "name": "Held subject", "state_name": "In Progress", "description": ""},
             },
         }), encoding="utf-8")
         unread_json = self.state / "unread-results.json"
@@ -1631,6 +1639,12 @@ class InFlightCLI(FleetCase):
                     "title": "Catch-up older check (AGENT-736)", "request": "Check AGENT-736 / AGENT-768",
                     "result": "Waiting on card for AGENT-768.", "board_keys": ["AGENT-736", "AGENT-768"], "links": [],
                 },
+                {
+                    "id": "m-902", "status": "unread", "updated_at": "2026-12-08T19:30:00Z",
+                    "subject": "Held subject",
+                    "title": "Held work (AGENT-715)", "request": "Status on AGENT-715",
+                    "result": "Paused by allowance check.", "board_keys": ["AGENT-715"], "links": [],
+                },
             ],
         }), encoding="utf-8")
         self.oi["json"]["stdout"] = json.dumps([card_entry("ae598838deadbeef", "AGENT-768: Approve rollout?")])
@@ -1639,9 +1653,16 @@ class InFlightCLI(FleetCase):
             FLEET_VIEW_PACE_CHECK_BIN=str(pc),
             FLEET_VIEW_PLANE_CACHE=str(plane_cache),
         )
+
+        def _unread_ending_count(text):
+            sec = text.split("# Unread results and answers", 1)[1].split("\n# ", 1)[0]
+            return len(re.findall(r"(?:^Ending(?: \([^)]+\))?: |— Ending: )", sec, re.MULTILINE))
+
         fresh = self.view(**env)
+        self.assertEqual(_unread_ending_count(fresh), 3, fresh)
         self.assertIn("Ending: next step (AGENT-736): lead running", fresh)
         self.assertIn("— Ending: decision for him — card #1 (ae598838)", fresh)
+        self.assertIn("Ending: next step (AGENT-715): held by allowance check (codex over pace", fresh)
         m_tag = re.search(r"=== (unread:AGENT-736)@([0-9a-f]+) ===", fresh)
         self.assertIsNotNone(m_tag, fresh)
 
@@ -1653,14 +1674,28 @@ class InFlightCLI(FleetCase):
         )
         self.assertEqual(put.returncode, 0, put.stderr)
         cached = self.view(**env)
+        self.assertEqual(_unread_ending_count(cached), 3, cached)
         self.assertIn("[CACHED — unchanged, paste verbatim", cached)
         self.assertIn("Ending: next step (AGENT-736): lead running", cached)
         self.assertIn("Ending ([m-900]): decision for him — card #1 (ae598838)", cached)
 
-        # Change ONLY the ending (lead completes + AGENT-736 becomes Done) -> cache miss + finished ending!
+        # Pure ending-only change: add an unrelated higher-numbered card so AGENT-768's card renumbers #1 -> #2
+        # without touching plane-context-cache.json, SQLite, or unread-results.json -> MUST invalidate cached subject!
+        self.oi["json"]["stdout"] = json.dumps([
+            card_entry("11111111deadbeef", "AGENT-999: Earlier unrelated card?"),
+            card_entry("ae598838deadbeef", "AGENT-768: Approve rollout?"),
+        ])
+        renumbered = self.view(**env)
+        self.assertEqual(_unread_ending_count(renumbered), 3, renumbered)
+        self.assertIn("### Catch-up endings (AGENT-736, AGENT-768) — 2 unread", renumbered)
+        self.assertNotIn("[CACHED — unchanged, paste verbatim", renumbered)
+        self.assertIn("— Ending: decision for him — card #2 (ae598838)", renumbered)
+
+        # Transition AGENT-736 to Done -> finished, nothing follows!
         self.db.unlink()
         con = make_db(self.db)
         add_thread(con, "lead-run", "p-dot", "Catch-up endings (AGENT-736)", "codex", "2026-12-08T19:59:50Z", run_status="completed")
+        add_thread(con, "lead-held", "p-dot", "Held subject (AGENT-715)", "codex", "2026-12-08T19:00:00Z", run_status="completed")
         con.commit()
         con.close()
         plane_cache.write_text(json.dumps({
@@ -1668,13 +1703,13 @@ class InFlightCLI(FleetCase):
             "items": {
                 "AGENT-736": {"key": "AGENT-736", "name": "Catch-up endings", "state_name": "Done", "description": ""},
                 "AGENT-768": {"key": "AGENT-768", "name": "Decision subject", "state_name": "In Progress", "description": ""},
+                "AGENT-715": {"key": "AGENT-715", "name": "Held subject", "state_name": "In Progress", "description": ""},
             },
         }), encoding="utf-8")
         changed = self.view(**env)
-        self.assertIn("[WRITE NEW — save as ===", changed)
-        self.assertNotIn("[CACHED — unchanged, paste verbatim", changed)
+        self.assertEqual(_unread_ending_count(changed), 3, changed)
         self.assertIn("Ending: finished, nothing follows", changed)
-        self.assertIn("— Ending: decision for him — card #1 (ae598838)", changed)
+        self.assertIn("— Ending: decision for him — card #2 (ae598838)", changed)
 
 
 if __name__ == "__main__":

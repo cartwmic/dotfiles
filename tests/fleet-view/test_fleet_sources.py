@@ -813,10 +813,10 @@ class InFlight(unittest.TestCase):
         # 1. Decision for him (direct board_keys match + handoff `until card` match)
         d1, fp1 = resolve(["AGENT-768"])
         self.assertEqual(d1, "decision for him — card #5 (ae598838)")
-        self.assertEqual(fp1, "decision:ae59883863bc6dea")
+        self.assertEqual(fp1, "decision:5:ae59883863bc6dea")
         d2, fp2 = resolve(["AGENT-425"])
         self.assertEqual(d2, "decision for him — card #17 (d972bde5)")
-        self.assertEqual(fp2, "decision:d972bde54ea6e04e")
+        self.assertEqual(fp2, "decision:17:d972bde54ea6e04e")
 
         # 2. Next step (running, waiting, held, resting with lead, assigned idle)
         r_disp, r_fp = resolve(["AGENT-337"])
