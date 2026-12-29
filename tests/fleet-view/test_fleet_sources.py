@@ -835,8 +835,14 @@ class InFlight(unittest.TestCase):
         fin_disp, fin_fp = resolve(["AGENT-555"])
         self.assertEqual((fin_disp, fin_fp), ("finished, nothing follows", "finished"))
 
-        # 4. Nobody is following this up (unlinked result OR open item with no owner/wait/card)
-        self.assertEqual(resolve([]), ("nobody is following this up", "nobody"))
+        # 4. Open card named in text (even with no board key) links to that decision card;
+        #    no board item + no open card -> "no board item"; open board item with no owner/wait/card -> "nobody is following this up"
+        self.assertEqual(
+            resolve([], text="The first repair has its card: ae59883863bc6dea."),
+            ("decision for him — card #5 (ae598838)", "decision:5:ae59883863bc6dea"),
+        )
+        self.assertEqual(resolve([], text="The closed card is 0000000011111111."), ("no board item", "no-board-item"))
+        self.assertEqual(resolve([]), ("no board item", "no-board-item"))
         self.assertEqual(resolve(["AGENT-771"]), ("nobody is following this up", "nobody"))
 
         # Verify memo fingerprint changes when ending changes (e.g. AGENT-337 moves from running -> Done)

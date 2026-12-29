@@ -1534,12 +1534,20 @@ def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_item
             return ""
         return thread_titles.get(tid) or tid[:24]
 
-    def resolve(board_keys):
-        bks = [str(k).upper() for k in (board_keys or ()) if str(k).strip()]
-        if not bks:
-            return "nobody is following this up", "nobody"
+    def _match_open_card_in_text(text):
+        if not text or not need_by_run:
+            return None
+        for tok in re.findall(r"\b([0-9a-f]{8,64})\b", str(text), re.IGNORECASE):
+            low = tok.lower()
+            matches = [cand for rid, cand in need_by_run.items() if rid.lower().startswith(low)]
+            if len(matches) == 1:
+                return matches[0]
+        return None
 
-        # 1. Decision for him, with its card
+    def resolve(board_keys, text=""):
+        bks = [str(k).upper() for k in (board_keys or ()) if str(k).strip()]
+
+        # 1. Decision for him, with its card (board handoff -> board key -> card ID in item text)
         for bk in bks:
             nd = None
             h = handoffs.get(bk) if isinstance(handoffs.get(bk), dict) else {}
@@ -1558,6 +1566,16 @@ def build_ending_resolver(*, needs=(), in_flight=None, handoffs=None, plane_item
                 num = nd.get("n")
                 card_s = ("card #%s (%s)" % (num, rid[:8])) if num else ("card %s" % rid[:8])
                 return "decision for him — %s" % card_s, "decision:%s:%s" % (num or "", rid)
+
+        nd_txt = _match_open_card_in_text(text)
+        if nd_txt is not None and str(nd_txt.get("runId") or "").strip():
+            rid = str(nd_txt.get("runId") or "")
+            num = nd_txt.get("n")
+            card_s = ("card #%s (%s)" % (num, rid[:8])) if num else ("card %s" % rid[:8])
+            return "decision for him — %s" % card_s, "decision:%s:%s" % (num or "", rid)
+
+        if not bks:
+            return "no board item", "no-board-item"
 
         # 2. Next step (running -> waiting -> held -> board Waits for -> assigned lead)
         for bk in bks:
