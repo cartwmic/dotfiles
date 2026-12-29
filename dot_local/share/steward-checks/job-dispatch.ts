@@ -461,16 +461,16 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : []), "--clear-item", item!];
         const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
         if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
-        let planeWarning: string | undefined;
+        const planeBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
+        const planeErrors: string[] = [];
         if (kind === "lead") {
-          const planeBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
           const moved = await runCommandResult(planeBin, ["transition", item!, "--state", "In Progress", "--group", "started"], { timeout: 30000 });
-          const noted = await runCommandResult(planeBin, ["comment", item!, "--text", `Given to: ${start.id}`], { timeout: 30000 });
-          const planeErrors: string[] = [];
           if (moved.code) planeErrors.push(`transition failed (exit ${moved.code}): ${(moved.stderr || moved.stdout).trim()}`);
-          if (noted.code) planeErrors.push(`comment failed (exit ${noted.code}): ${(noted.stderr || noted.stdout).trim()}`);
-          if (planeErrors.length) planeWarning = planeErrors.join("; ");
         }
+        const given = `${kind === "player" ? "Player. " : ""}Given to: ${start.id}`;
+        const noted = await runCommandResult(planeBin, ["comment", item!, "--text", given], { timeout: 30000 });
+        if (noted.code) planeErrors.push(`comment failed (exit ${noted.code}): ${(noted.stderr || noted.stdout).trim()}`);
+        const planeWarning = planeErrors.join("; ");
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost, reviewPlan: plans.get(chosen), rank, top, ...(rankWarning ? { rankWarning } : {}), ...(planeWarning ? { planeWarning } : {}) });
         if (rankWarning || planeWarning) {
           const details = [rankWarning && `rank: ${rankWarning}`, planeWarning && `plane: ${planeWarning}`].filter(Boolean).join("; ");

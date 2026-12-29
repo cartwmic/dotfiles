@@ -13,12 +13,10 @@ A chat is placed on a task by its links, and each cost says which link placed it
   message        a message that gave the chat work gives it an item: "AGENT-7: ..." or an "Item:" line. It counts from
                  the owner, the chats titled Coordinator or Main, the parent chat, and as the chat's first message
   parent chat    the chat has none of these, and a parent chat has (helpers, delegates)
-A chat tied to several tasks is split by time: each turn goes to the task given last before it began ("Given to:"
-comments and messages), which holds for a day unless renewed, and the line says since when. Turns before the first known time, after a message for several
-tasks or one that only names another task, or during which the task changed stay "several tasks", also in a chat that
-only a dated comment or message ties to a task. Main and the Coordinator with their helpers
-("all tasks") and workflow checks and landings ("checks") are shared. They, "several tasks", chats with
-no link, and cost that no counted turn accounts for ("no turn", such as helpers inside a program) stand on lines of their own; nothing is spread by guess. Lines add up to T3's total.
+Each turn uses the latest dated board assignment at its start. A single task in the title applies before that.
+Without either, an explicit assignment in a message can place the turn. Passing mentions do not change assignments.
+Main and the Coordinator with their helpers ("all tasks") and workflow checks and landings ("checks") are shared.
+Unclear tasks, missing links, unallocated T3 cost and cost outside T3 are listed separately.
 
 --rows prints tab-separated lines: day, task, link, provider/model, micro-dollars, chat.
 It reads T3's database read-only and prints no message text.
@@ -54,13 +52,13 @@ priv fn q(db: str, sql: str, p1: str, p2: str, nparams: i32, ncols: i32) -> Vec<
 priv const COST_HEAD: str = "select json_extract(?1,'$.contractVersion'), json_extract(?1,'$.timeZone'), coalesce(json_extract(?1,'$.costUsd'),0), coalesce(json_extract(?1,'$.unpricedRecords'),0)"
 priv const COST_ROWS: str = "select json_extract(value,'$.day'), json_extract(value,'$.provider'), json_extract(value,'$.model'), coalesce(json_extract(value,'$.costUsd'),0), coalesce(json_extract(value,'$.categoryCostUsd.input'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheRead'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheWrite'),0), coalesce(json_extract(value,'$.categoryCostUsd.output'),0), coalesce(json_extract(value,'$.totals.uncachedInputTokens'),0), coalesce(json_extract(value,'$.totals.cachedInputTokens'),0), coalesce(json_extract(value,'$.totals.cacheCreationTokens'),0), coalesce(json_extract(value,'$.totals.outputTokens'),0), coalesce(json_extract(value,'$.t3CostUsd'),0) from json_each(?1,'$.buckets')"
 /// Turns have no index on time: start from the provider threads updated since the first day (T3 updates one whenever its turn finishes).
-priv const TURNS: str = "with x as (select t.thread_id th, substr(t.completed_at,1,10) d, coalesce(t.started_at,t.completed_at) st, t.completed_at en, p.driver dr, json_extract(t.payload_json,'$.turnTokenUsage') u from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id where p.updated_at >= ?1 and t.completed_at >= ?1 and t.completed_at < ?2) select th, d, dr, coalesce(m.value,''), coalesce(json_extract(u,'$.inputTokens'),0), coalesce(json_extract(u,'$.cachedInputTokens'),0), coalesce(json_extract(u,'$.cacheCreationTokens'),0), coalesce(json_extract(u,'$.outputTokens'),0), case when u is null or json_extract(u,'$.usageStatus') = 'unavailable' then 1 else 0 end, st, en from x left join json_each(json_extract(x.u,'$.models')) m"
-priv const THREAD_COLS: str = "select thread_id, coalesce(json_extract(payload_json,'$.lineage.parentThreadId'),''), title, coalesce((select group_concat(json_extract(value,'$.repository') || '#' || json_extract(value,'$.number'), ' ') from json_each(payload_json,'$.pullRequests')),''), created_at, coalesce(json_extract(payload_json,'$.lineage.workflowStep'),0) from orchestration_v2_projection_threads"
+priv const TURNS: str = "with x as (select t.thread_id th, substr(t.completed_at,1,10) d, coalesce(t.started_at,t.completed_at) st, p.driver dr, json_extract(t.payload_json,'$.turnTokenUsage') u from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id where p.updated_at >= ?1 and t.completed_at >= ?1 and t.completed_at < ?2) select th, d, dr, coalesce(m.value,''), coalesce(json_extract(u,'$.inputTokens'),0), coalesce(json_extract(u,'$.cachedInputTokens'),0), coalesce(json_extract(u,'$.cacheCreationTokens'),0), coalesce(json_extract(u,'$.outputTokens'),0), case when u is null or json_extract(u,'$.usageStatus') = 'unavailable' then 1 else 0 end, st from x left join json_each(json_extract(x.u,'$.models')) m"
+priv const THREAD_COLS: str = "select thread_id, coalesce(json_extract(payload_json,'$.lineage.parentThreadId'),''), title, coalesce((select group_concat(json_extract(value,'$.repository') || '#' || json_extract(value,'$.number'), ' ') from json_each(payload_json,'$.pullRequests')),''), created_at, case when json_extract(payload_json,'$.lineage.workflowStep') = 1 then case when thread_id in (select s.thread_id from workflow_runs r join workflow_steps s on r.run_id=s.run_id where r.workflow in ('agent-cases','coordinator-clear') and s.thread_id is not null) then 'check' else '1' end else '0' end from orchestration_v2_projection_threads"
 priv const PR_ROWS: str = "select json_extract(value,'$.number'), coalesce(json_extract(value,'$.body'),'') from json_each(?1)"
 /// The item's own text has no time ("Given to:" there is a link, not an event); each comment has one.
-priv const GIVEN_ROWS: str = "select k, at, tx, coalesce(strftime('%Y-%m-%dT%H:%M:%f',at,'+1 day'),'') from (select json_extract(i.value,'$.key') k, '' at, json_extract(i.value,'$.text') tx from json_each(?1) i union all select json_extract(i.value,'$.key'), json_extract(c.value,'$.created_at'), json_extract(c.value,'$.text') from json_each(?1) i, json_each(i.value,'$.comments') c) where tx like '%Given to:%'"
+priv const GIVEN_ROWS: str = "select k, coalesce(strftime('%Y-%m-%dT%H:%M:%fZ',at),at), tx from (select json_extract(i.value,'$.key') k, '' at, json_extract(i.value,'$.text') tx from json_each(?1) i union all select json_extract(i.value,'$.key'), json_extract(c.value,'$.created_at'), json_extract(c.value,'$.text') from json_each(?1) i, json_each(i.value,'$.comments') c) where tx like '%Given to:%'"
 /// Messages that can give work: from the owner, Main, the Coordinator or the parent chat, and each chat's first one.
-priv const MESSAGES: str = "select m.thread_id, m.created_at, substr(json_extract(m.payload_json,'$.text'),1,2000), m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id), strftime('%Y-%m-%dT%H:%M:%f',m.created_at,'+1 day') from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_threads s on s.thread_id = json_extract(m.payload_json,'$.senderThreadId') where t.title not in ('Coordinator','Main') and m.role = 'user' and substr(json_extract(m.payload_json,'$.text'),1,2000) glob '*[A-Z][A-Z]-[0-9]*' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (s.title in ('Coordinator','Main') or s.thread_id = json_extract(t.payload_json,'$.lineage.parentThreadId') or json_extract(m.payload_json,'$.createdBy') = 'user' or m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id)) order by m.created_at"
+priv const MESSAGES: str = "select m.thread_id, m.created_at, substr(json_extract(m.payload_json,'$.text'),1,2000), m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id) from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_threads s on s.thread_id = json_extract(m.payload_json,'$.senderThreadId') where t.title not in ('Coordinator','Main') and m.role = 'user' and substr(json_extract(m.payload_json,'$.text'),1,2000) glob '*[A-Z][A-Z]-[0-9]*' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (s.title in ('Coordinator','Main') or s.thread_id = json_extract(t.payload_json,'$.lineage.parentThreadId') or json_extract(m.payload_json,'$.createdBy') = 'user' or m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id)) order by m.created_at"
 
 priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } fails { Stop } {
     let home = std.sys.Env.var("HOME") ?? ""
@@ -82,7 +80,7 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
     let costs = cost_rows(flat, total)?
 
     // Turns and their tokens.
-    let tflat = q(db, TURNS, since, "${until}~", 2, 11)?
+    let tflat = q(db, TURNS, since, "${until}~", 2, 10)?
     let read = turn_rows(tflat)
 
     // Chats: parent, title, pull requests. Parents may be older; read them one by one.
@@ -127,7 +125,7 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
     let projects = std.sys.Env.var("TASK_COST_PROJECTS") ?? "AGENT"
     let plane_item = std.sys.Env.var("TASK_COST_PLANE_ITEM") ?? "plane-item"
     for project in projects.split(",") {
-        let given = q(db, GIVEN_ROWS, run(plane_item, ["list", project.trim(), "--comments-since", "2020-01-01"])?, "", 1, 4)?
+        let given = q(db, GIVEN_ROWS, run(plane_item, ["list", project.trim(), "--comments-since", "2020-01-01"])?, "", 1, 3)?
         take_given(mut c, mut events, given)
     }
 
@@ -135,7 +133,7 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
     // Of every chat read, parents included, and over their whole life: the first day asked for must not change a placement.
     let ids: Vec<str> = []
     for th in c.seen.items_view() { ids.push("\"${th}\"") }
-    let mflat = q(db, MESSAGES, "[${std.text.join(ids, ",")}]", "", 1, 5)?
+    let mflat = q(db, MESSAGES, "[${std.text.join(ids, ",")}]", "", 1, 4)?
     take_messages(mut events, mflat)
 
     if !unread_repos.is_empty() {

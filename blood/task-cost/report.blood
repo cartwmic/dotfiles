@@ -9,7 +9,7 @@ pub struct Stop {
 
 pub struct Read {
     pub turns: Vec<Turn>,
-    pub spans: Vec<Span>,
+    pub starts: Vec<str>,
     pub no_count: u64,
 }
 
@@ -66,9 +66,9 @@ priv fn add_link(mut links: Map<str, Vec<Link>>, thread: str, item: str, how: st
     links.insert(thread.clone(), v)
 }
 
-priv fn add_event(mut events: Map<str, Vec<Event>>, thread: str, at: str, until: str, item: str, how: str) {
+priv fn add_event(mut events: Map<str, Vec<Event>>, thread: str, at: str, item: str, how: str) {
     let v = events.lookup(thread) ?? []
-    v.push(Event { at: at.clone(), until: until.clone(), item: item.clone(), how: how.clone() })
+    v.push(Event { at: at.clone(), item: item.clone(), how: how.clone() })
     events.insert(thread.clone(), v)
 }
 
@@ -88,11 +88,6 @@ pub struct Chats {
     pub reviews: Map<str, Vec<str>>,
 }
 
-pub struct Span {
-    pub start: str,
-    pub end: str,
-}
-
 /// Reads rows of THREAD_COLS: parent, keys in the title, linked pull requests.
 pub fn take(mut c: Chats, cols: Vec<str>) {
     let k = 0u64
@@ -100,7 +95,7 @@ pub fn take(mut c: Chats, cols: Vec<str>) {
         let th = cols[k].clone()
         if c.seen.insert(th.clone()) {
             if cols[k + 2u64] == "Main" || cols[k + 2u64] == "Coordinator" { let _ = c.shared.insert(th.clone()) }
-            if cols[k + 5u64] == "1" && is_check(cols[k + 2u64]) { let _ = c.checks.insert(th.clone()) }
+            if cols[k + 5u64] == "check" || (cols[k + 5u64] == "1" && is_check(cols[k + 2u64])) { let _ = c.checks.insert(th.clone()) }
             let pr = reviewed(cols[k + 2u64])
             if !pr.is_empty() {
                 let v = c.reviews.lookup(pr) ?? []
@@ -158,10 +153,10 @@ pub fn cost_rows(flat: [str], total: f64) -> Vec<CostRow> fails { Stop } {
 /// Reads rows of TURNS.
 pub fn turn_rows(tflat: [str]) -> Read {
     let turns: Vec<Turn> = []
-    let spans: Vec<Span> = []
+    let starts: Vec<str> = []
     let no_count = 0u64
     let j = 0u64
-    while j + 11u64 <= tflat.len() {
+    while j + 10u64 <= tflat.len() {
         if tflat[j + 8u64] == "1" {
             no_count = no_count + 1u64
         } else {
@@ -170,11 +165,11 @@ pub fn turn_rows(tflat: [str]) -> Read {
             let written = u64_of(tflat[j + 6u64])
             let fresh = if all_in > cached + written { all_in - cached - written } else { 0u64 }
             turns.push(Turn { thread: tflat[j].clone(), day: tflat[j + 1u64].clone(), provider: cost_provider(tflat[j + 2u64]), model: tflat[j + 3u64].clone(), tokens: [fresh, cached, written, u64_of(tflat[j + 7u64])] })
-            spans.push(Span { start: tflat[j + 9u64].clone(), end: tflat[j + 10u64].clone() })
+            starts.push(tflat[j + 9u64].clone())
         }
-        j = j + 11u64
+        j = j + 10u64
     }
-    Read { turns: turns, spans: spans, no_count: no_count }
+    Read { turns: turns, starts: starts, no_count: no_count }
 }
 
 /// Reads number and text of a repository's pull requests: their "Plane:" lines tie the chats linked to them.
@@ -197,20 +192,20 @@ pub fn take_pulls(mut c: Chats, repo: str, pflat: [str]) {
 /// Reads rows of GIVEN_ROWS.
 pub fn take_given(mut c: Chats, mut events: Map<str, Vec<Event>>, given: [str]) {
     let k = 0u64
-    while k + 4u64 <= given.len() {
+    while k + 3u64 <= given.len() {
         for th in given_to(given[k + 2u64]) {
-            if given[k + 1u64].is_empty() { add_link(mut c.links, th, given[k], "given to") } else { add_event(mut events, th, given[k + 1u64], given[k + 3u64], given[k], "given to") }
+            if given[k + 1u64].is_empty() { add_link(mut c.links, th, given[k], "given to") } else { add_event(mut events, th, given[k + 1u64], given[k], "given to") }
         }
-        k = k + 4u64
+        k = k + 3u64
     }
 }
 
 /// Reads rows of MESSAGES and puts all events in order of time, so it comes after `take_given`.
 pub fn take_messages(mut events: Map<str, Vec<Event>>, mflat: [str]) {
     let g = 0u64
-    while g + 5u64 <= mflat.len() {
-        if subject(mflat[g + 2u64], mflat[g + 3u64] == "1") is .Some(e) { add_event(mut events, mflat[g], mflat[g + 1u64], mflat[g + 4u64], e.item, e.how) }
-        g = g + 5u64
+    while g + 4u64 <= mflat.len() {
+        if subject(mflat[g + 2u64], mflat[g + 3u64] == "1") is .Some(e) { add_event(mut events, mflat[g], mflat[g + 1u64], e.item, e.how) }
+        g = g + 4u64
     }
     for th in events.keys() {
         let v: Vec<Event> = (events.lookup(th) ?? []).clone()
@@ -223,7 +218,7 @@ pub fn take_messages(mut events: Map<str, Vec<Event>>, mflat: [str]) {
 pub fn written(since: str, until: str, rows: bool, total: f64, unpriced: str, costs: [CostRow], move read: Read, move c: Chats, move events: Map<str, Vec<Event>>) -> Written {
     let text = ""
     let turns = read.turns
-    let spans = read.spans
+    let starts = read.starts
     let no_count = read.no_count
 
     // Place every turn, then share the cost over chat and place together.
@@ -233,7 +228,7 @@ pub fn written(since: str, until: str, rows: bool, total: f64, unpriced: str, co
     let chat_of: Map<str, str> = Map.new()
     for t in 0u64..turns.len() {
         let th = turns[t].thread.clone()
-        let p = place(th, spans[t].start, spans[t].end, book)
+        let p = place(th, starts[t], book)
         let key = "${th}\t${p.bucket}\t${p.how}"
         turns[t].thread = key.clone()
         chat_of.insert(key.clone(), th)
@@ -246,9 +241,9 @@ pub fn written(since: str, until: str, rows: bool, total: f64, unpriced: str, co
     let task_models: Map<str, Vec<str>> = Map.new()
     let sum = 0.0
     for s in shares.view_of() {
-        let pl = if s.thread.is_empty() {
-            Placed { bucket: "no turn", how: "none" }
-        } else { placed.lookup(s.thread) ?? Placed { bucket: "no turn", how: "none" } }
+        let pl = if s.outside {
+            Placed { bucket: "outside T3", how: "none" }
+        } else { placed.lookup(s.thread) ?? Placed { bucket: "no turn (T3 unavailable)", how: "none" } }
         sum = sum + s.dollars
         bump(mut by_task, pl.bucket, s.dollars)
         let kind = if is_rest(pl.bucket) { pl.bucket.clone() } else {
@@ -283,7 +278,7 @@ pub fn written(since: str, until: str, rows: bool, total: f64, unpriced: str, co
     text.push("On one task           ${money(on_task)}  ${pct(on_task, total)}\n")
     by_how.for_each { how, d => if !is_rest(how) { text.push(line(how, d, total)) } }
     for group in ["Shared", "Cannot be told"] {
-        let names: Vec<str> = if group == "Shared" { ["all tasks", "checks"] } else { ["several tasks", "no link", "no turn"] }
+        let names: Vec<str> = if group == "Shared" { ["all tasks", "checks"] } else { ["several tasks", "no link", "no turn (T3 unavailable)", "outside T3"] }
         let d = 0.0
         for how in names.view_of() { d = d + (by_how.lookup(how) ?? 0.0) }
         text.push("${group}${std.text.repeat(" ", 22u64 - group.len())}${money(d)}  ${pct(d, total)}\n")

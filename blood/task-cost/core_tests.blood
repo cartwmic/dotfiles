@@ -56,6 +56,9 @@ test "outside cost stays unplaced when turns exceed priced tokens, and exact per
     let b = 0.0
     let rest2 = 0.0
     for s in out2.view_of() { if s.thread == "b" { b = b + s.dollars } else { rest2 = rest2 + s.dollars } }
+    let outside = 0.0
+    for s in out2.view_of() { if s.outside { outside = outside + s.dollars } }
+    assert(outside == 5.0)
     assert(b > 103.999 && b < 104.001)
     assert(rest2 > 5.999 && rest2 < 6.001)
 }
@@ -103,11 +106,11 @@ priv fn book() -> Book {
     links.insert("both", [Link { item: "AGENT-1", how: "title" }, Link { item: "AGENT-2", how: "pull request" }])
     let events: Map<str, Vec<Event>> = Map.new()
     events.insert("both", [
-        Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-1", how: "given to" },
-        Event { at: "2026-12-27T05", until: "2026-12-28T05", item: "AGENT-2", how: "message" },
-        Event { at: "2026-12-27T08", until: "2026-12-28T08", item: "several tasks", how: "message" },
+        Event { at: "2026-12-27T02", item: "AGENT-1", how: "given to" },
+        Event { at: "2026-12-27T05", item: "AGENT-2", how: "given to" },
+        Event { at: "2026-12-27T08", item: "several tasks", how: "message" },
     ])
-    events.insert("told", [Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-3", how: "message" }])
+    events.insert("told", [Event { at: "2026-12-27T02", item: "AGENT-3", how: "message" }])
     let parents: Map<str, str> = Map.new()
     parents.insert("helper", "lead")
     parents.insert("helper2", "both")
@@ -127,40 +130,40 @@ priv fn book() -> Book {
 
 test "a chat with one task keeps all its turns, and a helper follows its parent" {
     let b = book()
-    let a = place("helper", "2026-12-27T01", "2026-12-27T02", b)
+    let a = place("helper", "2026-12-27T01", b)
     assert(a.bucket == "AGENT-1")
     assert(a.how == "parent chat (given to)")
-    assert(place("orphan", "2026-12-27T01", "2026-12-27T02", b).bucket == "no link")
-    assert(place("main", "2026-12-27T01", "2026-12-27T02", b).bucket == "all tasks")
-    assert(place("helper3", "2026-12-27T01", "2026-12-27T02", b).bucket == "all tasks")
-    assert(place("vouch", "2026-12-27T01", "2026-12-27T02", b).bucket == "checks")
-    assert(place("landing", "2026-12-27T01", "2026-12-27T02", b).bucket == "checks")
-    assert(place("lead", "2026-12-27T01", "2026-12-27T02", b).bucket == "AGENT-1")
-    assert(place("told", "2026-12-27T01", "2026-12-27T01", b).how == "before the first known time: AGENT-3")
-    assert(place("told", "2026-12-29T01", "2026-12-29T01", b).bucket == "AGENT-3")
+    assert(place("orphan", "2026-12-27T01", b).bucket == "no link")
+    assert(place("main", "2026-12-27T01", b).bucket == "all tasks")
+    assert(place("helper3", "2026-12-27T01", b).bucket == "all tasks")
+    assert(place("vouch", "2026-12-27T01", b).bucket == "checks")
+    assert(place("landing", "2026-12-27T01", b).bucket == "checks")
+    assert(place("lead", "2026-12-27T01", b).bucket == "AGENT-1")
+    assert(place("told", "2026-12-27T01", b).how == "before the first known time: AGENT-3")
+    assert(place("told", "2026-12-29T01", b).bucket == "AGENT-3")
 }
 
 test "a chat with several tasks is split by the time each was given" {
     let b = book()
-    let early = place("both", "2026-12-27T01", "2026-12-27T01", b)
-    assert(early.bucket == "several tasks")
-    assert(early.how == "before the first known time: AGENT-1 AGENT-2")
-    let one = place("both", "2026-12-27T03", "2026-12-27T04", b)
+    let early = place("both", "2026-12-27T01", b)
+    assert(early.bucket == "AGENT-1")
+    assert(early.how == "title")
+    let one = place("both", "2026-12-27T03", b)
     assert(one.bucket == "AGENT-1")
     assert(one.how == "by time, given to (since 2026-12-27T02)")
-    assert(place("both", "2026-12-27T06", "2026-12-27T07", b).bucket == "AGENT-2")
-    assert(place("both", "2026-12-27T03", "2026-12-27T06", b).how == "changed during the turn: AGENT-1 AGENT-2")
-    assert(place("both", "2026-12-27T09", "2026-12-27T09", b).how == "one message for several: AGENT-1 AGENT-2")
+    assert(place("both", "2026-12-27T06", b).bucket == "AGENT-2")
+    assert(place("both", "2026-12-27T05", b).bucket == "AGENT-2")
+    assert(place("both", "2026-12-27T09", b).bucket == "AGENT-2")
 }
 
 test "a helper stays with the task its parent had when the helper was made" {
-    let p = place("helper2", "2026-12-27T06", "2026-12-27T07", book())
+    let p = place("helper2", "2026-12-27T06", book())
     assert(p.bucket == "AGENT-1")
     assert(p.how == "parent chat (by time, given to (since 2026-12-27T02))")
 }
 
 priv fn told(text: str, first: bool) -> str {
-    let e = subject(text, first) ?? Event { at: "", until: "", item: "nothing", how: "" }
+    let e = subject(text, first) ?? Event { at: "", item: "nothing", how: "" }
     "${e.how} ${e.item}"
 }
 
@@ -181,51 +184,51 @@ test "a message gives a task when it addresses it, and otherwise only names it" 
     assert(told("Lead. CI speed (AGENT-95) goal", true) == "message AGENT-95")
 }
 
-test "a turn after a message that only named another task is not placed" {
+test "a passing mention does not change the assignment and a board assignment never expires" {
     let b = book()
     b.events.insert("both", [
-        Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-1", how: "given to" },
-        Event { at: "2026-12-27T03", until: "2026-12-28T03", item: "AGENT-1", how: "named" },
-        Event { at: "2026-12-27T05", until: "2026-12-28T05", item: "AGENT-2", how: "named" },
-        Event { at: "2026-12-27T07", until: "2026-12-28T07", item: "AGENT-2", how: "message" },
+        Event { at: "2026-12-27T02", item: "AGENT-1", how: "given to" },
+        Event { at: "2026-12-27T03", item: "AGENT-1", how: "named" },
+        Event { at: "2026-12-27T05", item: "AGENT-2", how: "named" },
+        Event { at: "2026-12-27T07", item: "AGENT-2", how: "given to" },
     ])
-    assert(place("both", "2026-12-27T04", "2026-12-27T04", b).bucket == "AGENT-1")
-    assert(place("both", "2026-12-27T06", "2026-12-27T06", b).how == "a message only named another task: AGENT-1 AGENT-2")
-    assert(place("both", "2026-12-27T08", "2026-12-27T08", b).bucket == "AGENT-2")
-    assert(place("both", "2026-12-28T06", "2026-12-28T06", b).bucket == "AGENT-2")
-    assert(place("both", "2026-12-28T08", "2026-12-28T08", b).how == "nothing newer than a day: AGENT-1 AGENT-2")
+    assert(place("both", "2026-12-27T04", b).bucket == "AGENT-1")
+    assert(place("both", "2026-12-27T06", b).bucket == "AGENT-1")
+    assert(place("both", "2026-12-27T08", b).bucket == "AGENT-2")
+    assert(place("both", "2026-12-28T06", b).bucket == "AGENT-2")
+    assert(place("both", "2026-12-28T08", b).bucket == "AGENT-2")
 }
 
-test "one task in messages does not take what a message for several, or about another, left open" {
+test "explicit messages can give several tasks but mentions cannot" {
     let b = book()
     b.events.insert("mix", [
-        Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-7", how: "message" },
-        Event { at: "2026-12-27T04", until: "2026-12-28T04", item: "several tasks", how: "message" },
+        Event { at: "2026-12-27T02", item: "AGENT-7", how: "message" },
+        Event { at: "2026-12-27T04", item: "several tasks", how: "message" },
     ])
     b.events.insert("other", [
-        Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-7", how: "message" },
-        Event { at: "2026-12-27T04", until: "2026-12-28T04", item: "AGENT-9", how: "named" },
+        Event { at: "2026-12-27T02", item: "AGENT-7", how: "message" },
+        Event { at: "2026-12-27T04", item: "AGENT-9", how: "named" },
     ])
-    b.events.insert("open", [Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "several tasks", how: "message" }])
+    b.events.insert("open", [Event { at: "2026-12-27T02", item: "several tasks", how: "message" }])
     b.parents.insert("open", "lead")
-    assert(place("mix", "2026-12-27T03", "2026-12-27T03", b).bucket == "AGENT-7")
-    assert(place("mix", "2026-12-27T05", "2026-12-27T05", b).bucket == "several tasks")
-    assert(place("other", "2026-12-27T03", "2026-12-27T03", b).bucket == "AGENT-7")
-    assert(place("other", "2026-12-27T05", "2026-12-27T05", b).bucket == "several tasks")
-    assert(place("open", "2026-12-27T03", "2026-12-27T03", b).bucket == "several tasks")
+    assert(place("mix", "2026-12-27T03", b).bucket == "AGENT-7")
+    assert(place("mix", "2026-12-27T05", b).bucket == "several tasks")
+    assert(place("other", "2026-12-27T03", b).bucket == "AGENT-7")
+    assert(place("other", "2026-12-27T05", b).bucket == "AGENT-7")
+    assert(place("open", "2026-12-27T03", b).bucket == "several tasks")
 }
 
 test "an earlier mention does not move a chat's first assignment earlier" {
     let b = book()
     b.events.insert("late", [
-        Event { at: "2026-12-27T01", until: "2026-12-28T01", item: "AGENT-485", how: "named" },
-        Event { at: "2026-12-27T05", until: "2026-12-28T05", item: "AGENT-485", how: "given to" },
+        Event { at: "2026-12-27T01", item: "AGENT-485", how: "named" },
+        Event { at: "2026-12-27T05", item: "AGENT-485", how: "given to" },
     ])
     b.parents.insert("early_helper", "late")
     b.created.insert("early_helper", "2026-12-27T03")
-    assert(place("late", "2026-12-27T02", "2026-12-27T03", b).how == "before the first known time: AGENT-485")
-    assert(place("early_helper", "2026-12-27T06", "2026-12-27T07", b).how == "parent chat (before the first known time: AGENT-485)")
-    assert(place("late", "2026-12-27T06", "2026-12-27T07", b).bucket == "AGENT-485")
+    assert(place("late", "2026-12-27T02", b).how == "before the first known time: AGENT-485")
+    assert(place("early_helper", "2026-12-27T06", b).how == "parent chat (before the first known time: AGENT-485)")
+    assert(place("late", "2026-12-27T06", b).bucket == "AGENT-485")
 }
 
 test "a review chat's title names its pull request, and workflow checks are known by name" {

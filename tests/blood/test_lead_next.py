@@ -616,7 +616,8 @@ fi
         brief.write_text(original)
         self.assertIn("Started new",player.stdout,player.stderr)
         self.assertNotIn("transition JOB-1", self.plane_calls.read_text())
-        self.assertNotIn("comment JOB-1", self.plane_calls.read_text())
+        self.assertEqual([line for line in self.plane_calls.read_text().splitlines() if line.startswith("comment ")],
+                         ["comment JOB-1 --text Player. Given to: new"])
         self.assertTrue((self.dir/"received").read_text().startswith("Seat: Test Player"))
         self.assertIn("Try the retry button and report the result here.", (self.dir/"received").read_text())
         (meters/"dispatch.json").unlink()

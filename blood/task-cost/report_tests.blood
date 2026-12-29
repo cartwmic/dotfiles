@@ -11,7 +11,7 @@ priv fn cost(mut to: Vec<str>, day: str, provider: str, model: str, dollars: str
 }
 
 priv fn turn(mut to: Vec<str>, chat: str, hour: str, tokens: str, driver: str, model: str) {
-    row(mut to, "${chat}|${hour[0u64..10u64]}|${driver}|${model}|0|0|0|${tokens}|0|${hour}:10|${hour}:20")
+    row(mut to, "${chat}|${hour[0u64..10u64]}|${driver}|${model}|0|0|0|${tokens}|0|${hour}:10")
 }
 
 priv fn chat(mut to: Vec<str>, name: str, title: str, parent: str, workflow: bool) {
@@ -66,8 +66,8 @@ priv fn made(since: str, until: str, rows: bool, more: bool) -> Written fails { 
     take_pulls(mut c, "o/r", ["7", "Closes #1\nPlane: AGENT-1"])
     let events: Map<str, Vec<Event>> = Map.new()
     take_messages(mut events, [
-        "long", "2026-01-01T20", "AGENT-2: do this", "1", "2026-01-02T20",
-        "long", "2026-01-02T11", "AGENT-3/4: do both", "0", "2026-01-03T11",
+        "long", "2026-01-01T20", "AGENT-2: do this", "1",
+        "long", "2026-01-02T11", "AGENT-3/4: do both", "0",
     ])
     let costs = cost_rows(flat, total)?
     written(since, until, rows, total, "0", costs, move turn_rows(t), move c, move events)
@@ -81,9 +81,9 @@ test "a period shows every task with its models, reviews and helpers included, a
     }
     assert(w.text.contains("AGENT-1         $9.00  claude/opus, antigravity/gemini-4-neon") || w.text.contains("AGENT-1         $9.00  antigravity/gemini-4-neon, claude/opus"))
     assert(w.text.contains("AGENT-2         $2.00  claude/opus"))
-    // The landing names the task and is shared all the same; use outside T3 stands on the line for no turn.
+    // The landing names the task and is shared all the same.
     assert(w.text.contains("checks                      $1.00"))
-    assert(w.text.contains("no turn                     $2.00"))
+    assert(w.text.contains("outside T3                  $2.00"))
 }
 
 test "every task is listed, however many" {

@@ -98,7 +98,7 @@ class TaskCostCli(unittest.TestCase):
         (self.dir / ".local/share/blood/expected.txt").write_text(f"{stamp} task-cost\n", encoding="utf-8")
 
         # Day 1 claude/opus: $10 total, $8 T3 ($2 outside T3), 100 priced tokens, while recorded turns sum to 200 tokens.
-        # Even though turns exceed priced tokens, the $2 outside T3 must stay on "no turn".
+        # Even though turns exceed priced tokens, the $2 outside T3 must stay outside.
         self.costs = [
             bucket("2026-01-01", "claude", OPUS, 10.0, 100, t3_dollars=8.0),
             bucket("2026-01-02", "claude", OPUS, 10.0, 100, t3_dollars=10.0),
@@ -112,6 +112,8 @@ class TaskCostCli(unittest.TestCase):
             }
         ]
 
+        t3_store.add(self.t3_home, "workflow_runs", run_id="cases", workflow="agent-cases")
+        t3_store.add(self.t3_home, "workflow_steps", run_id="cases", thread_id="check")
         self.chat("lead", "Build it (AGENT-1)")
         self.turn("lead", "2026-01-01T10", 100)  # 100/200 of $8 = $4
         self.chat("helper", "Read files", parent="lead")
@@ -240,7 +242,7 @@ class TaskCostCli(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         text = " ".join(done.stdout.split())
         # Total: $23.00. On one task: AGENT-1 ($9) + AGENT-2 ($2) + AGENT-485 ($2) + AGENT-9 ($1) = $14.
-        # Shared: main ($1) + landing ($1) = $2. Cannot be told: several tasks ($5) + no turn ($2) = $7.
+        # Shared: main ($1) + landing ($1) = $2. Cannot be told: several tasks ($5) + outside T3 ($2) = $7.
         for part in (
             "T3's total $23.00",
             "Sum of the lines $23.00",
@@ -250,7 +252,7 @@ class TaskCostCli(unittest.TestCase):
             "all tasks $1.00",
             "checks $1.00",
             "several tasks $5.00",
-            "no turn $2.00",
+            "outside T3 $2.00",
             "Tasks with cost: 4",
         ):
             self.assertIn(part, text)
@@ -269,7 +271,27 @@ class TaskCostCli(unittest.TestCase):
         self.assertIn("before the first known time: AGENT-485", late_day1[0][2])
         self.assertEqual(len(late_day2), 1)
         self.assertEqual(late_day2[0][1], "AGENT-485")
-        self.assertEqual(late_day2[0][2], "given to")
+        self.assertEqual(late_day2[0][2], "by time, given to (since 2026-01-01T14:00:00.000Z)")
+
+    def test_turn_starts_and_player_assignment_define_the_split(self) -> None:
+        self.costs.append(bucket("2026-01-02", "codex", "m", 10.0, 10, t3_dollars=8.0))
+        self.chat("player", "Try it (AGENT-1)")
+        self.board_items[0]["comments"].append(
+            {"created_at": "2026-01-02T10:15:00+00:00", "text": "Player. Given to: player"}
+        )
+        self.turn("player", "2026-01-02T10", 2, "codex", "m")
+        self.message("player", "2026-01-02T11", "Do not widen AGENT-9")
+        self.turn("player", "2026-01-02T12", 3, "codex", "m")
+        self.chat("check", "Work 18-2", workflow=True)
+        self.turn("check", "2026-01-02T13", 1, "codex", "m")
+        rows = self.rows("--since", "2026-01-02")
+        self.assertEqual(sorted((r[1], int(r[4]), r[5]) for r in rows if r[3] == "codex/m"), [
+            ("AGENT-1", 2000000, "player"),
+            ("AGENT-485", 3000000, "player"),
+            ("checks", 1000000, "check"),
+            ("no turn (T3 unavailable)", 2000000, ""),
+            ("outside T3", 2000000, ""),
+        ])
 
     def test_all_tasks_are_listed(self) -> None:
         self.costs.append(bucket("2026-01-01", "codex", "m", 40.0, 40, t3_dollars=40.0))
