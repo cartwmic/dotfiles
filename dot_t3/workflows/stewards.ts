@@ -274,7 +274,7 @@ const HelperReturns = Schema.Struct({
   status: Schema.Literals(["read", "not-read"]),
   json: Schema.String,
   check: Schema.String,
-  mistakes: Schema.Array(Schema.Struct({ what: Schema.String, count: Schema.Number, where: Schema.String, fix: Schema.String })),
+  mistakes: Schema.Array(Schema.Struct({ what: Schema.String, count: Schema.Number, recent: Schema.optionalKey(Schema.Boolean), where: Schema.String, fix: Schema.String })),
   why: Schema.String,
 });
 // The list says which computers; T3 starts one helper on each, side by side, and stops it at the time limit. One that cannot be reached is an answer here, not a stopped run. A list or a settings file that cannot be read gives `failed`.

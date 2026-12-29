@@ -139,6 +139,16 @@ REQ_CAP = 40
 REQ_BATCH = 16
 REQ_QUOTE_CHARS = 120
 
+CLAIM_CHECK_RULE = RuleSpec(
+    name="claim-check",
+    playbook_id="5e3b1a97",
+    question=(
+        "Given the CLAIM and the EVIDENCE below, is the claim unsupported by the "
+        "evidence (the evidence is missing, unrelated, too weak, or contradicts it)?"
+    ),
+    default_mode=CheckMode.ALWAYS,
+)
+
 LEGACY_MODE_KEYS: Dict[str, str] = {
     "claim-check": "vouch",
 }
