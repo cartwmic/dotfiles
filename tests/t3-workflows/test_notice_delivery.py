@@ -13,11 +13,17 @@ HOOK = Path(__file__).resolve().parents[2]/"dot_local/share/agent-harness/workfl
 
 
 sys.path.insert(0, str(HOOK.parent))
-from notice_delivery import due
+from notice_delivery import IMMEDIATE_RE, due
 from notice_usage import rates, usage
 
 
 class Policy(unittest.TestCase):
+    def test_only_a_leading_review_heading_with_a_colon_is_immediate(self):
+        for text in ("ready for review: #1372", "Ready for review: first draft", "READY FOR REVIEW: first draft"):
+            self.assertIsNotNone(IMMEDIATE_RE.match(text), text)
+        for text in ("Status: ready for review: first draft", "Ready for review later", "Ready for review"):
+            self.assertIsNone(IMMEDIATE_RE.match(text), text)
+
     def test_windows_and_price(self):
         self.assertFalse(due(1, 600, 20))
         self.assertTrue(due(1, 600, 10))

@@ -6,6 +6,8 @@ The watchdog on omarchy reads weekly and monthly allowances from T3 (with accoun
 
 Main and the Coordinator both get one message per reset period when an allowance drops below 10% with more than a day to go, and one when it is used up. Five-hour allowances give none. Existing Coordinator pace-range warnings and ready-board slot-open wakes stay active alongside turn-start pacing.
 
+The allowance view and warnings show the change since the oldest reading 30 to 60 minutes before the latest one in the same reset period. Claude and Codex report whole points, so zero means the meter did not move. Without a matching reading the recent pace is unknown. Job headroom still uses the job picker’s average. Warning timing and advice still follow the separate trend shown in the warning.
+
 ### Announced earlier resets
 
 The ten-minute check reads [Reset Beacon](https://resetbeacon.com/api/history) and [Codex Resets](https://codex-resets.com) in parallel. The newest clear scheduled reset for everyone wins. A promise to reset “tomorrow” without an hour means the end of the next Pacific day. A hand entry takes priority. It reads the Pacific time from the full post, including a deadline in the next sentence. It ignores hints, unclear times, and expired posts, and keeps the last valid date in `~/.local/state/steward-checks/allowances/announced.json` through outages. Both `allowance-check` and `pace-check` read `announced.json` with a 10% reserve until a measured refill cancels it.
