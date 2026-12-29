@@ -321,8 +321,6 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
 
 
 def reply(stdout, stderr, rc):
-    # Two lines for shell printf %b. Leave backslashes literal and keep NUL
-    # out of shell variables. A complete final line carries the exit status.
     def escape(text):
         return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\0", "\\0000")
 
@@ -352,7 +350,6 @@ def _handle_request(sock_dir, req_id, server_ppid):
         rc = 1
     try:
         with open(r_path, "w", encoding="utf-8") as rf:
-            # Both ends are open now. Retire the names before the PID can be reused.
             q_path.unlink()
             r_path.unlink()
             rf.write(reply(stdout, stderr, rc))

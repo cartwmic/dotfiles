@@ -14,6 +14,12 @@ exit "${rc:-1}"
 
 
 class BackendReply(unittest.TestCase):
+    def test_reply_encodes_two_lines_then_status(self):
+        from land_backend import reply
+
+        self.assertEqual(reply("a\\n\n", "\x007\n\\c", 23), r"a\\n\n" + "\n" + r"\00007\n\\c" + "\n23\n")
+        self.assertEqual(reply("", "", 0), "\n\n0\n")
+
     def test_complete_reply_preserves_both_streams_and_a_cut_reply_fails(self):
         from land_backend import reply
 
