@@ -653,9 +653,7 @@ same(logRows().filter((x) => x.outcome === 'dup-refused' || x.outcome === 'refus
 
 
 class Decision(unittest.TestCase):
-    def test_approved_jobs_survive_answer_replay(self):
-        # The original approval chose the current login. The larger job already
-        # had a board entry. Only its independently deliverable parts are new.
+    def approval_board(self):
         sys.path.insert(0, str(REPO / "tests/plane-page"))
         from test_plane_item import PlaneItemTests
         sys.path.pop(0)
@@ -665,7 +663,60 @@ class Decision(unittest.TestCase):
         board.state.update(identifier="AGENT", default_state="s-backlog", fail_once_at=6)
         config = {k: v for k, v in board.env().items() if k.startswith("PLANE_")}
         config["DECISION_PLANE_ITEM_BIN"] = str(REPO / "dot_local/bin/executable_plane-item")
-        scenario("approved-jobs", "Object.assign(process.env, " + json.dumps(config) + ");" + r"""
+        return board, "Object.assign(process.env, " + json.dumps(config) + ");"
+
+    def test_approved_jobs_manual_recovery(self):
+        board, setup = self.approval_board()
+        board.state["fail_from"] = 6
+        scenario("approved-manual", setup + r"""
+const card = {choices:[{value:"yes", jobs:[{title:"Run Mac tests"}, {title:"Run nightly checks"}]}, "no"]};
+const reply = await answerWith('{"choice":"yes"}', card, "Main");
+same(reply.lines.length,1,"only the usual reply");
+same(reply.lines[0].includes("Board entries unconfirmed"),true,"a lasting outage is visible");
+""")
+        self.assertEqual(len(board.state["items"]), 6)
+        del board.state["fail_from"]
+        failed = board.rows()[-1]
+        self.assertEqual(failed["outcome"], "failed")
+        # Reuse the original run and choice after the board is back.
+        data = {"answeredAt":"2026-12-28T21:08:59Z", "jobs":[{"title":"Run Mac tests"}, {"title":"Run nightly checks"}]}
+        for _ in range(2):
+            result = subprocess.run([str(REPO / "dot_local/bin/executable_plane-item"), "approved", failed["item"]],
+                                    input=json.dumps(data), text=True, env=board.env(), capture_output=True, check=True)
+            self.assertEqual(json.loads(result.stdout), {"1":"AGENT-6","2":"AGENT-7"})
+        self.assertEqual(len(board.state["items"]), 7)
+
+    def test_approved_jobs_generated_and_chat(self):
+        board, setup = self.approval_board()
+        del board.state["fail_once_at"]
+        intent = REPO / "dot_local/share/agent-harness/change/intent.ts"
+        generated = subprocess.check_output(["node", "--experimental-strip-types", "--input-type=module", "-e", f"""
+import {{question}} from '{intent.as_uri()}';
+const request = {{repo:"example/test",source:"request",plane:"Plane: AGENT-1",design:"design: skipped One change with one undo",
+ lines:["1. Run checks each night.","2. Start a separate job to run Mac tests."],examples:["One nightly run."],
+ exceptions:[],exclusions:[],recommendation:"Yes, both jobs check releases."}};
+const q = question({{...request,jobs:[{{title:"Run Mac tests"}}]}});
+if (q.key === question(request).key) throw Error("Adding a job reused a previous approval");
+console.log(JSON.stringify(q));
+"""], text=True)
+        scenario("approved-generated", setup + "const generated = " + generated + r""";
+await answerWith('{"choice":"approve"}', generated, "Main");
+fresh();
+script.store.set("decision-inbox", "off");
+const card = base({choices:[{value:"yes",jobs:[{title:"Run nightly checks"}]},"no"]});
+const off = await sim.start("k1",card);
+same(off.ended,true,"chat only");
+const lastBoardRun = () => JSON.parse(fs.readFileSync(process.env.PLANE_ITEM_LOG,"utf8").trim().split("\n").at(-1)).item;
+if (lastBoardRun() === off.runId) fail("the chat question recorded work before an answer");
+const jobs = recs[0].payload.choices.find(c=>c.value==="yes").jobs;
+for (let n=0;n<2;n++) require("node:child_process").execFileSync(process.env.DECISION_PLANE_ITEM_BIN, ["approved",off.runId],
+ {input:JSON.stringify({jobs,answeredAt:"2026-12-28T12:00:00Z"})});
+""")
+        self.assertEqual([j["name"] for j in board.state["items"][5:]], ["Run Mac tests", "Run nightly checks"])
+
+    def test_approved_jobs_survive_answer_replay(self):
+        board, setup = self.approval_board()
+        scenario("approved-jobs", setup + r"""
 process.env.TZ = "America/Los_Angeles";
 Date.prototype.toISOString = () => "2026-12-28T21:08:59.032Z";
 const jobs = [{title:"Run Mac tests"}, {title:"Run nightly checks", owner:"Test lead", day:"2027-01-02"}];

@@ -94,7 +94,7 @@ class FakePlane(BaseHTTPRequestHandler):
             if state.get("fail_once_at") == len(state["items"]):
                 del state["fail_once_at"]
                 return self.reply(503, {})
-            if state.get("reject_add"):
+            if state.get("reject_add") or state.get("fail_from") == len(state["items"]):
                 return self.reply(403, {})
             new = len(state["items"]) + 1
             state["items"].append({"id": "item-%d" % new, "sequence_id": new, "state": state.get("default_state", "s-todo"), **body})

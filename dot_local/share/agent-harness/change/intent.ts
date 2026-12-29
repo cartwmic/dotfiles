@@ -11,6 +11,7 @@ export type Intent = {
   exceptions: string[];
   /** What the owner will be able to do. Absent only on intents approved before the field existed. */
   examples?: string[];
+  jobs?: Array<{ title: string; owner?: string; day?: string }>;
   /** What the owner's card advises. It is not hashed, and only `change intent --ask` needs it. */
   recommendation?: string;
 };
@@ -65,8 +66,25 @@ export function intentBody(input: Intent): string {
     if (!Array.isArray(examples) || !examples.length) throw Error("List examples: plain sentences on what the owner will be able to do");
     examples.forEach(example => requireText(example, "one plain sentence per example"));
   }
+  const jobs = input.jobs;
+  if (jobs !== undefined) {
+    if (!Array.isArray(jobs)) throw Error("List new jobs only");
+    const titles = new Set<string>();
+    for (const job of jobs) {
+      requireText(job?.title, "new job title");
+      const title = job.title.trim().toLowerCase();
+      if (titles.has(title)) throw Error("List each new job once");
+      titles.add(title);
+      if (job.owner !== undefined) requireText(job.owner, "job owner");
+      if (job.day !== undefined) {
+        requireText(job.day, "start day");
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(job.day) || new Date(job.day).toISOString().slice(0, 10) !== job.day)
+          throw Error("Use YYYY-MM-DD for the start day");
+      }
+    }
+  }
   // JSON.stringify drops an undefined field, so an intent without examples keeps its hash.
-  return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples });
+  return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples, jobs });
 }
 
 export function hashIntent(input: Intent): string {
@@ -116,13 +134,14 @@ function intentSummary(intent: Intent): string {
 
 export function question(intent: Intent) {
   const body = intentBody(intent);
+  const { jobs, ...details } = JSON.parse(body);
   const key = "land-intent-" + createHash("sha256").update(body).digest("hex");
   return {
     key,
     decision: intentSummary(intent),
-    intent: JSON.parse(body),
+    intent: details,
     recommendation: intent.recommendation,
-    choices: ["approve", "reject"],
+    choices: [jobs?.length ? { value: "approve", jobs } : "approve", "reject"],
   };
 }
 
