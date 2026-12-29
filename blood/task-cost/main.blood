@@ -15,6 +15,7 @@ A chat is placed on a task by its links, and each cost says which link placed it
   parent chat    the chat has none of these, and a parent chat has (helpers, delegates)
 Each turn uses the latest dated board assignment at its start. A single task in the title applies before that.
 Without either, an explicit assignment in a message can place the turn. Passing mentions do not change assignments.
+A message explicitly assigning several tasks leaves the cost unallocated under "several tasks".
 Main and the Coordinator with their helpers ("all tasks") and workflow checks and landings ("checks") are shared.
 Unclear tasks, missing links, unallocated T3 cost and cost outside T3 are listed separately.
 

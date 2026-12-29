@@ -330,16 +330,22 @@ pub fn place(thread: str, start: str, book: Book) -> Placed {
         let how = ""
         let board = false
         let mixed = false
+        let several = false
         for e in events.view_of() {
             if e.how == "named" { continue }
             if e.item == "several tasks" { mixed = true }
             else if !items.contains(e.item) { items.push(e.item.clone()) }
-            if e.at > from || (board && e.how != "given to") { continue }
+            if e.at > from { continue }
+            several = e.item == "several tasks"
+            if board && e.how != "given to" { continue }
             board = e.how == "given to"
             bucket = e.item.clone()
-            how = if bucket == "several tasks" { "one message for several" } else { "by time, ${e.how} (since ${e.at})" }
+            how = "by time, ${e.how} (since ${e.at})"
         }
-        if !board && titles.len() == 1u64 {
+        if several {
+            bucket = "several tasks"
+            how = "one message for several"
+        } else if !board && titles.len() == 1u64 {
             bucket = titles[0u64].clone()
             how = "title"
         }
