@@ -6289,16 +6289,17 @@ class BrakeHomelab(OnThreads, unittest.TestCase):
         payload = self.repo / "payload"
         with payload.open("wb") as f:
             f.truncate(64 * 1024 * 1024)
-        proc = self.start("--", "cat", "tracked.txt", env=self.env())
+        sent = self.tmp / "sent.tar"
+        proc = self.start("--", "true", env={**self.env(), "FAKE_KEEP_SENT": str(sent)})
         self.read_until(proc, "paused: ")
         status = Path(f"/proc/{proc.pid}/status").read_text()
         resident_kib = int(re.search(r"^VmRSS:\s+(\d+)", status, re.M)[1])
         self.assertLess(resident_kib * 1024, payload.stat().st_size)
         (self.repo / "tracked.txt").write_text("edited after submission\n")
         (folder / "lag").unlink()
-        out, _ = proc.communicate(timeout=60)
-        self.assertEqual(proc.returncode, 0, out)
-        self.assertIn("tracked and changed", out)
+        proc.communicate(timeout=60)
+        with tarfile.open(sent) as tar:
+            self.assertEqual(tar.extractfile(str(self.repo / "tracked.txt").lstrip("/")).read(), b"tracked and changed\n")
 
     def brake(self, **reasons):
         folder = self.tmp / "coordinator" / "brake"
