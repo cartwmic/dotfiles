@@ -149,13 +149,35 @@ def evidence(db, kind, args):
         return withdrawal
     if kind == "answer":
         # The newest answer to any card whose key starts so, or null. One without a time comes first: it may be the newest.
+        # Reads completed decision steps even while the workflow is still delivering the reply (before w.status='completed'),
+        # and never lets an unproven "approve" (empty answeredBy) shadow an earlier non-"approve" answer.
         prefix, = args
-        row = db.execute("""
-          SELECT w.run_id FROM workflow_runs w JOIN workflow_steps s ON s.run_id=w.run_id
-          WHERE w.workflow='decision' AND w.status='completed' AND s.name='decision' AND s.status='completed'
-            AND json_extract(w.result_json, '$.outcome')='answered' AND instr(json_extract(w.input_json, '$.key'), ?)=1
-          ORDER BY julianday(json_extract(s.result_json, '$.answeredAt')) DESC NULLS FIRST""", (prefix,)).fetchone()
-        return row and evidence(db, "card", row)
+        rows = db.execute("""
+          SELECT w.run_id, w.status, w.input_json, w.result_json, s.result_json
+          FROM workflow_runs w JOIN workflow_steps s ON s.run_id=w.run_id
+          WHERE w.workflow='decision' AND s.name='decision' AND s.status='completed'
+            AND json_type(s.result_json, '$.choice')='text' AND json_extract(s.result_json, '$.choice')!=''
+            AND (w.status!='completed' OR json_extract(w.result_json, '$.outcome')='answered')
+            AND instr(json_extract(w.input_json, '$.key'), ?)=1
+          ORDER BY julianday(json_extract(s.result_json, '$.answeredAt')) DESC NULLS FIRST""", (prefix,)).fetchall()
+        newest = None
+        for run_id, status, input_json, result_json, step_json in rows:
+            question, answer = json.loads(input_json), json.loads(step_json)
+            if status == 'completed':
+                if not result_json:
+                    continue
+                result = json.loads(result_json)
+                if (result.get('outcome') != 'answered' or result.get('choice') != answer.get('choice')
+                        or question.get('key') != result.get('key')):
+                    continue
+            data = _build_card(db, run_id, question, answer)
+            if newest is None:
+                newest = data
+                if data['choice'] != 'approve' or data['answeredBy']:
+                    return data
+            elif data['choice'] != 'approve':
+                return data
+        return newest
     if kind == "card":
         card, = args
         row = db.execute("""
@@ -168,29 +190,33 @@ def evidence(db, kind, args):
             if (result['outcome'] != 'answered' or result['choice'] != answer['choice']
                     or question['key'] != result['key']):
                 raise ValueError("unanswered or inconsistent decision")
-            choices = [v if isinstance(v, str) else v['value'] for v in question['choices']]
-            data = dict(id=card, key=result['key'], decision=question['decision'], choices=choices,
-                        choice=result['choice'], reason=answer.get('reason'), answeredBy='',
-                        answeredAt=answer.get('answeredAt'))
-            if answer.get('answeredBy') and answer.get('answeredBySession') and db.execute("""
-                    SELECT 1 FROM auth_sessions WHERE session_id=? AND revoked_at IS NULL
-                      AND client_device_type IN ('desktop', 'mobile')""", (answer['answeredBySession'],)).fetchone():
-                data['answeredBy'] = 'owner'
-            elif (answer.get('answeredBy') == 'Main' and isinstance(answer.get('ownerMessage'), str)
-                  and answer['ownerMessage'].strip()):
-                message = db.execute("""
-                  SELECT json_extract(payload_json, '$.text') FROM orchestration_v2_projection_messages
-                  WHERE message_id=? AND thread_id=? AND role='user'
-                    AND (? OR (json_extract(payload_json, '$.createdBy')='user'
-                               AND json_extract(payload_json, '$.creationSource') IN ('mobile','web')))
-                    AND json_type(payload_json, '$.text')='text'
-                    AND julianday(created_at)<julianday(?)
-                  """, (answer['ownerMessage'], main_thread_id(), from_owner_sign_in(answer['ownerMessage']),
-                        answer['answeredAt'])).fetchone()
-                if message and isinstance(message[0], str) and message[0].strip():
-                    data.update(answeredBy='Main', ownerMessage=answer['ownerMessage'], messageText=message[0])
-            return data
+            return _build_card(db, card, question, answer)
     raise ValueError("No completed T3 evidence for " + kind)
+
+
+def _build_card(db, card, question, answer):
+    choices = [v if isinstance(v, str) else v['value'] for v in question['choices']]
+    data = dict(id=card, key=question['key'], decision=question['decision'], choices=choices,
+                choice=answer['choice'], reason=answer.get('reason'), answeredBy='',
+                answeredAt=answer.get('answeredAt'))
+    if answer.get('answeredBy') and answer.get('answeredBySession') and db.execute("""
+            SELECT 1 FROM auth_sessions WHERE session_id=? AND revoked_at IS NULL
+              AND client_device_type IN ('desktop', 'mobile')""", (answer['answeredBySession'],)).fetchone():
+        data['answeredBy'] = 'owner'
+    elif (answer.get('answeredBy') == 'Main' and isinstance(answer.get('ownerMessage'), str)
+          and answer['ownerMessage'].strip()):
+        message = db.execute("""
+          SELECT json_extract(payload_json, '$.text') FROM orchestration_v2_projection_messages
+          WHERE message_id=? AND thread_id=? AND role='user'
+            AND (? OR (json_extract(payload_json, '$.createdBy')='user'
+                       AND json_extract(payload_json, '$.creationSource') IN ('mobile','web')))
+            AND json_type(payload_json, '$.text')='text'
+            AND julianday(created_at)<julianday(?)
+          """, (answer['ownerMessage'], main_thread_id(), from_owner_sign_in(answer['ownerMessage']),
+                answer['answeredAt'])).fetchone()
+        if message and isinstance(message[0], str) and message[0].strip():
+            data.update(answeredBy='Main', ownerMessage=answer['ownerMessage'], messageText=message[0])
+    return data
 
 
 if __name__ == "__main__":

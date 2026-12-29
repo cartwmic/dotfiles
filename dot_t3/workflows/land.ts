@@ -35,7 +35,7 @@ function clients(p: Payload) {
     return id;
   };
   const io = landReady(p, p.ready ? undefined : openCard);
-  const { home, harness, run, git, api, evidence, current, pin, comments, admit, protection } = io;
+  const { home, harness, run, git, api, evidence, current, pin, comments, admit, checkLaterNo, protection } = io;
   const gh = (...args: string[]) => run("gh", [...args, "--repo", p.repo]).then(s => s.trim());
   const remote = "https://github.com/" + p.repo + ".git";
   const cleanup = async (runId: string, tested?: string) => {
@@ -84,7 +84,7 @@ function clients(p: Payload) {
       if (before.head !== after.head || before.body !== after.body || before.title !== after.title) throw Error("PR changed. Restart land " + before.pr);
     }));
   };
-  const merge = async (target: Pin, combined: Combined, pins: Pin[], override: Override, hold: (sending: object) => Promise<void>) => {
+  const merge = async (target: Pin, combined: Combined, pins: Pin[], override: Override, personal: boolean, hold: (sending: object) => Promise<void>) => {
     if (override && (p.repo !== override.repo || target.pr !== override.pr || target.head !== override.head)) {
       throw Error("Override does not authorize this merge target");
     }
@@ -93,6 +93,7 @@ function clients(p: Payload) {
     if (override) overrideTarget(await evidence("card", override.card), override.card);
     if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
     await hold({ ...combined, pr: target.pr, pins: pins.map(item => noteOf(p.repo, item)), override });
+    if (override) for (const item of pins) await checkLaterNo(item.pr, personal ? "personal" : "shared", override);
     let failed: Error | undefined;
     await gh("pr", "merge", String(target.pr), "--match-head-commit", target.head,
       pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : [])).catch(error => { failed = error; });
@@ -361,7 +362,7 @@ workflow("land", {
         await io.api("statuses/" + target.head, "-f", "context=land/reviewed", "-f", "state=success");
       });
       await check("premerge", "merge", () => io.premerge(target, combined, pins, override, personal, required));
-      const merged = await check("merge", "merge", () => io.merge(target, combined, pins, override, hold));
+      const merged = await check("merge", "merge", () => io.merge(target, combined, pins, override, personal, hold));
       return { merged, pins: pins.map(item => noteOf(p.repo, item)), override, start };
     }).catch(async error => {
       if (!p.ready || !error.red) throw error;
