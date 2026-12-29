@@ -136,6 +136,7 @@ pub fn summary(read: Entries, runs: std.json.Value, paused: Map<str, std.json.Va
         let id = text(row,"runId")
         let kind = text(row,"kind")
         let ids: Vec<str> = []
+        let folds: Vec<str> = []
         if kind == "card" {
             if keys.contains(read.folds.lookup(id) ?? "") { continue }
             ids.push("card $id")
@@ -148,10 +149,15 @@ pub fn summary(read: Entries, runs: std.json.Value, paused: Map<str, std.json.Va
             }
             ids.push(name)
             for card in read.folds.keys_view() {
-                if read.folds.lookup(card) == .Some(text(row,"key")) { ids.push("card $card") }
+                if read.folds.lookup(card) == .Some(text(row,"key")) { ids.push("card $card"); folds.push(card.clone()) }
             }
         } else { continue }
-        result.needs.push(row.clone())
+        if kind == "gate" {
+            let gate = object(row)
+            folds.sort()
+            gate.insert("folds",value(folds))
+            result.needs.push(value(gate))
+        } else { result.needs.push(row.clone()) }
         for handle in ids { bump(mut counts,handle) }
         let item = text(row,"item").trim()
         if kind == "card" && handles.contains(item) { ids.push(item) }

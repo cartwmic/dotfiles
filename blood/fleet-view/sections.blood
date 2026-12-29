@@ -33,20 +33,25 @@ pub fn resolve(mut rep: Report, mut r: Readers) needs { std.sys.Env,std.sys.Proc
     let thread = if rep.main_thread { value(rep.thread) } else { std.json.Value.Null }
     let context_errors: Vec<str> = []
     if !text(rep.unread,"cache_error").is_empty() { context_errors.push(text(rep.unread,"cache_error")) }
-    if env("FLEET_VIEW_OWNER_CONTEXT","1") != "0" {
-        let args = Map.new<str,std.json.Value>()
-        let view = Map.new<str,std.json.Value>()
-        view.insert("needs",value(rep.needs))
-        view.insert("groups",value(rep.groups))
-        args.insert("view",value(view))
-        args.insert("data",value(rep.data))
-        args.insert("now",value(utc(rep.now)))
-        args.insert("main_thread",thread.clone())
-        args.insert("memo",value(rep.opts.memo))
-        args.insert("sections",value(rep.sections))
-        args.insert("merged",if rep.all { value(rep.merged) } else { value(Vec.new<str>()) })
-        args.insert("unread",field(rep.unread,"lines"))
-        rep.ctx = adapter("context",args)?
+    let args = Map.new<str,std.json.Value>()
+    let view = Map.new<str,std.json.Value>()
+    view.insert("needs",value(rep.needs))
+    view.insert("groups",value(rep.groups))
+    args.insert("view",value(view))
+    args.insert("data",value(rep.data))
+    args.insert("now",value(utc(rep.now)))
+    args.insert("main_thread",thread.clone())
+    args.insert("memo",value(rep.opts.memo))
+    args.insert("sections",value(rep.sections))
+    args.insert("merged",if rep.all { value(rep.merged) } else { value(Vec.new<str>()) })
+    args.insert("unread",field(rep.unread,"lines"))
+
+    args.insert("coordinator_id",r.coordinator.clone())
+    args.insert("steward_ids",r.stewards.clone())
+    let result = adapter("context",args)?
+    rep.flight = field(result,"flight")
+    rep.ctx = field(result,"context")
+    if rep.ctx.is_object() {
         if !text(rep.ctx,"plane_error").is_empty() { r.errors.insert("plane_context",text(rep.ctx,"plane_error")) }
         if !text(rep.ctx,"context_error").is_empty() { context_errors.push(text(rep.ctx,"context_error")) }
         rep.hits = number(rep.ctx,"unread_hits")
@@ -68,22 +73,6 @@ pub fn resolve(mut rep: Report, mut r: Readers) needs { std.sys.Env,std.sys.Proc
         rep.needs = updated
     }
     if !context_errors.is_empty() { r.errors.insert("owner_context",std.text.join(context_errors,"; ")) }
-    let cached = std.json.Value.parse(read_state("plane-context-cache.json") ?? "") ?? .Null
-    let plane = object(field(cached,"items"))
-    let live = object(field(rep.ctx,"plane_items"))
-    for k in live.keys_view() { plane.insert(k.clone(),live.lookup(k) ?? .Null) }
-    let kwargs = Map.new<str,std.json.Value>()
-    kwargs.insert("db",rep.data.lookup("db") ?? .Null)
-    kwargs.insert("now",value(utc(rep.now)))
-    kwargs.insert("opened_prs",rep.data.lookup("opened") ?? .Null)
-    kwargs.insert("pace_data",rep.data.lookup("pace_check") ?? .Null)
-    kwargs.insert("handoffs",rep.data.lookup("handoffs") ?? .Null)
-    kwargs.insert("plane_items",value(plane))
-    kwargs.insert("pr_keys_map",if rep.ctx.is_null() { value(Vec.new<str>()) } else { field(rep.ctx,"pr_keys") })
-    kwargs.insert("main_thread_id",thread)
-    kwargs.insert("coordinator_id",r.coordinator.clone())
-    kwargs.insert("steward_ids",r.stewards.clone())
-    rep.flight = source("build_in_flight",[],kwargs)?
     rep.flight_lines = strings(source("format_in_flight_lines",[rep.flight.clone(),value(utc(rep.now))],Map.new())?)
 }
 
@@ -109,7 +98,7 @@ pub fn section_lines(rep: Report, mut lines: Vec<str>) {
             lines.push(fallback(cached,body))
         } else if !cached.is_empty() { lines.push("-$label $cached") }
         else { lines.push("- $body$label") }
-        if flag(ctx,"has_context") || !(title.starts_with("Failed or ") || title == "Decisions closed" || title == "Alerts") {
+        if flag(ctx,"has_context") || !(title.starts_with("Failed or ") || title == "Decisions closed" || title == "Alerts" || title == "Uncertain") {
             add(mut lines,strings(field(ctx,"context_lines")))
         }
     }

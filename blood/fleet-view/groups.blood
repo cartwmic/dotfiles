@@ -132,6 +132,9 @@ pub fn groups(data: Map<str, std.json.Value>, db: std.json.Value, rows: Summary,
     out.insert("Working",working)
     out.insert("Active jobs",rows.jobs.clone())
     out.insert("Failed or interrupted helpers",helpers)
+    let uncertain: Vec<str> = []
+    for s in strings(field(db,"uncertain")) { uncertain.push(flat(s)) }
+    out.insert("Uncertain",uncertain)
     out.insert("Failed or incomplete jobs",failures)
     out.insert("Closed threads",closed)
     out.insert("Waiting on purpose",held)

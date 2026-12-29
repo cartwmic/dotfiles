@@ -2,7 +2,7 @@ namespace fleet
 
 pub fn workflows(raw: str, now: i64, mut log: Map<str, std.json.Value>, mut lines: Vec<str>) {
     let counts = Map.new<str,u64>()
-    for key in ["gate-recommended","gate-park-refused","gate-park-error","gate-park-usage","dup-refused","dup-check-error","card-closed","card-close-none","card-close-error","card-close-usage","gate-track-miss","gates-untracked","gates-table-missing","gate-duplicate","owner-lookup-error"] {
+    for key in ["dup-refused","dup-check-error","card-closed","card-close-none","card-close-error","card-close-usage"] {
         counts.insert(key.clone(),0)
     }
     let cleared = 0u64

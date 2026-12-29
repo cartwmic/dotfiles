@@ -76,7 +76,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.St
         let output = execute(opts,thread,now,mut log)?
         if !output.is_empty() { std.sys.Stdio.write_out(output) ?? fail Problem { msg: "cannot write output" } }
         if log.lookup("outcome") is .Some(outcome) && (outcome.as_str() ?? "") == "error" { 1u8 }
-        else if opts.action == "gate-measures" && (log.lookup("outcome") ?? std.json.Value.Null).as_str() == .Some("partial") { 1u8 }
+        else if (opts.action == "gate-measures" || (log.lookup("errors") ?? std.json.Value.Null).get_view("unread_save_shown").is_some()) && (log.lookup("outcome") ?? std.json.Value.Null).as_str() == .Some("partial") { 1u8 }
         else { 0u8 }
     } catch {
         Problem { msg, code } => {

@@ -22,18 +22,31 @@ Gate counts (null when the read behind one failed, never 0):
 
 Exit 0 printed; 1 nothing usable was printed (with --gate-measures: a read failed); 2 bad arguments, or a name that matches nothing.
 """
+import os
+import sys
+
+if __name__ == "__main__" and os.path.basename(__file__) == "fleet-view":
+    script = os.path.realpath(__file__)
+    dispatch = os.environ.get("BLOOD_EXEC") or os.path.join(os.path.dirname(script), "blood-exec")
+    if os.path.isfile(dispatch):
+        os.environ["FLEET_VIEW_SCRIPT"] = script
+        sibling = os.path.join(os.path.dirname(script), "open-items")
+        if os.path.isfile(sibling):
+            os.environ.setdefault("FLEET_VIEW_OPEN_ITEMS", sibling)
+        os.execv(dispatch, [dispatch, "fleet-view", sys.executable, "-I", "-c",
+                            "import runpy,sys;p=sys.argv.pop(1);sys.exit(runpy.run_path(p)['main']())",
+                            script, "--", *sys.argv[1:]])
+
 import argparse
 import fcntl
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
-import os
 from pathlib import Path
 import re
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 import uuid
@@ -825,11 +838,7 @@ def _kick_background_turn_sync(thread):
         return False
 
 
-def read_unread_results(thread, since, now, explicit_since=None, notices_file=None, check_in_id=None, save_shown=True):
-    if not is_main_thread(thread):
-        return [], None, set(), set(), None, False, 0
-    state_file = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
-    cmd = unread_results_bin()
+def unread_environment(state_file, now):
     here = Path(__file__).resolve().parent
     env = dict(os.environ, UNREAD_RESULTS_STATE=str(state_file), UNREAD_RESULTS_NOW=fs.utc_stamp(now))
     if not env.get("BLOOD_EXEC") and (here / "executable_blood-exec").is_file():
@@ -837,6 +846,15 @@ def read_unread_results(thread, since, now, explicit_since=None, notices_file=No
     fallback_py = here.parent / "share/agent-harness/workflow_clients/unread_results.py"
     if not env.get("UNREAD_RESULTS_PY") and fallback_py.is_file():
         env["UNREAD_RESULTS_PY"] = str(fallback_py)
+    return env
+
+
+def read_unread_results(thread, since, now, explicit_since=None, notices_file=None, check_in_id=None, save_shown=True):
+    if not is_main_thread(thread):
+        return [], None, set(), set(), None, False, 0
+    state_file = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
+    cmd = unread_results_bin()
+    env = unread_environment(state_file, now)
     sync_error = None
     ingested = set()
     pending_notices = set()
@@ -1885,22 +1903,62 @@ def main(argv=None):
         return finish(1, outcome="failed", error=str(error)[:300])
 
 
+def source_request(function, **kwargs):
+    request = {"function": function, "args": [], "kwargs": kwargs}
+    done = subprocess.run([os.environ.get("FLEET_VIEW_SOURCES") or "fleet-sources"], input=json.dumps(request),
+                          capture_output=True, text=True)
+    if done.returncode:
+        raise Failure(done.stderr.strip() or f"{function} failed")
+    return json.loads(done.stdout)
+
+
+def unread_endings(lines, bundle, **state):
+    queries = {}
+
+    def collect(keys, text):
+        queries[tuple(keys), text] = None
+        return "", ""
+
+    ic.consolidate_unread_lines(lines, bundle, seen_keys=set(), use_memo=False, ending_for=collect)
+    if queries:
+        endings = source_request("resolve_endings", queries=list(queries), **state)
+        queries = dict(zip(queries, endings, strict=True))
+    return lambda keys, text: queries[tuple(keys), text]
+
+
 def context_batch(payload, now):
     state = state_dir()
     unread_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state / "unread-results.json")
+    data = payload["data"]
+    cache = state / "plane-context-cache.json"
+    prefetched = ic.fetch_plane_index(cache)
+    try:
+        items = json.loads(cache.read_text(encoding="utf-8")).get("items") or {}
+    except (OSError, ValueError, AttributeError):
+        items = {}
+    plane = {k: v for k, v in items.items() if isinstance(v, dict)} if isinstance(items, dict) else {}
+    if isinstance(prefetched, dict) and isinstance(prefetched.get("index"), dict):
+        plane.update((k, v) for k, v in prefetched["index"].items() if isinstance(v, dict))
+    sources = dict(db=data["db"], now=payload["now"], handoffs=data["handoffs"], plane_items=plane)
+    enabled = os.environ.get("FLEET_VIEW_OWNER_CONTEXT", "1") != "0"
     bundle = ic.resolve_all_context(
-        data=payload["data"], view=payload["view"], now=now, state_dir=state,
+        data=data, view=payload["view"], now=now, state_dir=state,
         db_path=Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB),
         unread_state_path=unread_path, main_thread_id=payload["main_thread"],
-        plane_prefetched=ic.fetch_plane_index(state / "plane-context-cache.json"),
-    )
+        plane_prefetched=prefetched,
+    ) if enabled else {}
+    flight = source_request("build_in_flight", **sources, opened_prs=data["opened"], pace_data=data["pace_check"],
+                            pr_keys_map=list(bundle.get("pr_keys", {}).items()), main_thread_id=payload["main_thread"],
+                            coordinator_id=payload["coordinator_id"], steward_ids=payload["steward_ids"])
+    if not enabled:
+        return dict(flight=flight, context=None)
     use_memo = payload["memo"]
     store, memo_error = ic.load_memo_store(state) if use_memo else ({"entries": {}}, None)
     seen = set()
     hits = []
     plane_error = bundle.get("plane_error")
-    result = {k: bundle.get(k) for k in ("plane_error", "plane_items", "elapsed_ms", "cache_age_seconds")}
-    result.update(pr_keys=list(bundle["pr_keys"].items()), needs=[], sections=[], merged=[])
+    result = {k: bundle.get(k) for k in ("plane_error", "elapsed_ms", "cache_age_seconds")}
+    result.update(needs=[], sections=[], merged=[])
     entries = store.get("entries") or {}
 
     def lookup(keys, contexts, make_key, *args, block=False, **kw):
@@ -1924,8 +1982,9 @@ def context_batch(payload, now):
         result["needs"].append(lookup(keys, bundle["need_contexts"].get(n, []), ic.build_need_memo_key_and_hash, need, block=True))
     stats = {}
     if payload["unread"]:
+        ending_for = unread_endings(payload["unread"], bundle, **sources, in_flight=flight, needs=payload["view"]["needs"])
         result["unread"], _, _, stats = ic.consolidate_unread_lines(
-            payload["unread"], bundle, seen_keys=seen, memo_store=store, use_memo=use_memo)
+            payload["unread"], bundle, seen_keys=seen, memo_store=store, use_memo=use_memo, ending_for=ending_for)
         hits.extend(stats.get("hit_ids") or [])
     result["unread_hits"] = stats.get("hits", 0)
     result["unread_misses"] = stats.get("misses", 0)
@@ -1955,7 +2014,7 @@ def context_batch(payload, now):
         result["merged"].append(ic.format_context_inline(pr_context(pr)[1], plane_error, seen_keys=seen))
     touch = ic.touch_memo_hits(state, hits, now=now) if hits else None
     result["context_error"] = "; ".join(filter(None, (bundle.get("context_error"), memo_error, touch)))
-    return result
+    return dict(flight=flight, context=result)
 
 
 def native_io(operation):
@@ -2005,7 +2064,7 @@ def native_io(operation):
                 row = {}
                 if snapshot:
                     path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state / "unread-results.json")
-                    env = dict(os.environ, UNREAD_RESULTS_STATE=str(path), UNREAD_RESULTS_NOW=fs.utc_stamp(now))
+                    env = unread_environment(path, now)
                     commit_unread_shown((unread_results_bin(), thread, path, Path(snapshot), shot["id"], env), row)
                 if row.get("errors"):
                     result = row
@@ -2039,12 +2098,4 @@ def native_io(operation):
 
 
 if __name__ == "__main__":
-    script = Path(__file__).resolve()
-    if script.name == "fleet-view" or os.environ.get("FLEET_VIEW_DISPATCH"):
-        dispatch = os.environ.get("BLOOD_EXEC") or str(script.with_name("blood-exec"))
-        os.environ["FLEET_VIEW_SCRIPT"] = str(script)
-        os.environ.setdefault("FLEET_VIEW_OPEN_ITEMS", open_items_bin())
-        os.execv(dispatch, [dispatch, "fleet-view", sys.executable, "-I", "-c",
-                            "import runpy,sys;p=sys.argv.pop(1);sys.exit(runpy.run_path(p)['main']())",
-                            str(script), "--", *sys.argv[1:]])
     sys.exit(main())

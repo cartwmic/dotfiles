@@ -103,6 +103,15 @@ priv fn prepare(row: std.json.Value, mut candidates: Vec<str>) -> Map<str, std.j
         else { let choice = Map.new<str,std.json.Value>(); choice.insert("value",c.clone()); choices.push(value(choice)) }
     }
     o.insert("kind",value(if request { "request" } else { "question" }))
+    let folded: Vec<str> = []
+    for id in strings(field(row,"folds")) {
+        if !id.trim().is_empty() && !folded.contains(id) { folded.push(id.clone()) }
+    }
+    for c in array(field(row,"folded_cards")) {
+        let id = text(c,"runId")
+        if !id.trim().is_empty() && !folded.contains(id) { folded.push(id) }
+    }
+    o.insert("folds",value(folded))
     o.insert("request",req)
     o.insert("question",value(q))
     o.insert("missing",value(missing))

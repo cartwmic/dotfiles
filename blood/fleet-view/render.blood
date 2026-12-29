@@ -1,0 +1,114 @@
+namespace fleet
+
+priv fn log_report(rep: Report, r: Readers, known: bool, mut log: Map<str,std.json.Value>) {
+    let groups = Map.new<str,u64>()
+    for key in rep.groups.keys_view() {
+        let items = rep.groups.get_view(key) ?? continue
+        groups.insert(key.clone(),items.len())
+    }
+    let flight = Map.new<str,u64>()
+    for key in ["running","waiting","held","resting"] { flight.insert(key.clone(),field(rep.flight,key).len()) }
+    let missing = 0u64
+    for need in rep.needs { if text(need,"rec").is_empty() { missing += 1 } }
+    let hours: std.json.Value = .Null
+    if time(text(rep.talk,"since")) is .Some(t) {
+        hours = std.json.Value.parse(fixed((rep.now-t).to_f64()/3600000000000.0,10)) ?? .Null
+    }
+    log.insert("hours",hours)
+    log.insert("needs",if known { value(rep.needs.len()) } else { .Null })
+    log.insert("needs_no_recommendation",value(missing))
+    log.insert("said",if r.errors.contains("talk") { .Null } else { value(field(rep.talk,"said").len()) })
+    log.insert("merged",if r.errors.contains("merged") { .Null } else if rep.all { value(rep.merged.len()) } else { value(0u64) })
+    log.insert("groups",value(groups))
+    log.insert("in_flight",value(flight))
+    log.insert("db_ms",field(rep.data.lookup("db") ?? .Null,"elapsed_ms"))
+    log.insert("owner_context_ms",field(rep.ctx,"elapsed_ms"))
+    log.insert("memo_hits",value(rep.hits))
+    log.insert("memo_misses",value(rep.misses))
+    log.insert("include_chat",value(rep.chat))
+    log.insert("all_sections",value(rep.all))
+    log.insert("use_memo",value(rep.opts.memo))
+    log.insert("errors",value(r.errors))
+    if r.errors.len() > 0 { log.insert("outcome",value("partial")) }
+    let ids = field(rep.unread,"ids")
+    if ids.is_array() {
+        log.insert("notices",value(ids.len()))
+        log.insert("notice_ids",ids)
+        log.insert("notice_oldest_seconds",field(rep.unread,"oldest"))
+        let ingested = field(rep.unread,"ingested")
+        if ingested.len() > 0 { log.insert("ingested_notice_ids",ingested) }
+    }
+}
+
+priv fn merged_lines(rep: Report, mut lines: Vec<str>) {
+    let contexts = field(rep.ctx,"merged")
+    for i in 0u64..rep.merged.len() {
+        let pr = rep.merged[i]
+        let summary = fallback(flat(news(pr)),"Does not say what is new: ${flat(text(pr,"title"))}")
+        let body = if rep.compact { short(summary,160) } else { summary }
+        lines.push("- $body (${pr_link(pr)})")
+        if at(contexts,i).as_str() is .Some(s) { lines.push(s) }
+    }
+}
+
+pub fn render(rep: Report, r: Readers, mut log: Map<str,std.json.Value>) -> Vec<str> needs { std.sys.Clock } {
+    let lines: Vec<str> = [heading(rep)]
+    if rep.opts.arg.is_empty() { lines.push("No start time supplied. If the last full update was earlier, rerun with --since.") }
+    if rep.compact { lines.push("Short results for three days. Read linked threads for full results. Chat covers the last six hours.") }
+    lines.push("Finished work from ${utc(rep.since)}.")
+    let since = if time(text(rep.talk,"since")) is .Some(t) { "${clock(t,false)}, ${ago(rep.now-t)} ago" } else { "none found" }
+    lines.push("")
+    lines.push("Chat material from: $since. Judge from the chat what the owner has read or reacted to.")
+    let known = !r.errors.contains("open_items") && !r.errors.contains("gate_table")
+    let count = if !known { "not known" } else if r.errors.contains("threads") { "at least ${rep.needs.len()}" } else { "${rep.needs.len()}" }
+    lines.push("")
+    lines.push("# Waits for the owner: $count")
+    for need in rep.needs { lines.push(""); add(mut lines,need_lines(need,rep.now,false)) }
+    let unread = if rep.ctx.get_view("unread").is_some() { field(rep.ctx,"unread") } else { field(rep.unread,"lines") }
+    if unread.len() > 0 {
+        lines.push("")
+        lines.push("# Unread results and answers")
+        add(mut lines,strings(unread))
+    }
+    if rep.chat {
+        lines.push("")
+        lines.push("# Said in this chat since then")
+        for msg in array(field(rep.talk,"said")) {
+            let who = if flag(msg,"owner") { "The owner" } else { "You" }
+            lines.push("")
+            lines.push("$who, ${clock(time(text(msg,"at")) ?? rep.now,false)}:")
+            for line in text(msg,"text").lines() { lines.push(std.text.trim_end("> $line")) }
+        }
+    }
+    if rep.all {
+        lines.push("")
+        lines.push("# Merged since the start of finished work (merged does not mean installed)")
+        if r.errors.contains("merged") { lines.push("Not known.") }
+        else if rep.merged.is_empty() { lines.push("Nothing.") }
+        else { merged_lines(rep,mut lines) }
+    }
+    lines.push("")
+    lines.push("# Open changes")
+    if r.errors.contains("opened") { lines.push("Not known.") }
+    else if (rep.data.lookup("opened") ?? std.json.Value.Null).len() == 0 { lines.push("Nothing.") }
+    section_lines(rep,mut lines)
+    if !rep.omitted.is_empty() {
+        lines.push("")
+        lines.push("Omitted by default (pass --with-chat, --chat-for <ITEM>, or --all-sections to read): ${std.text.join(rep.omitted,"; ")}.")
+    }
+    if r.errors.len() > 0 {
+        let names = error_names()
+        let failed: Vec<str> = []
+        for key in names.keys_view() {
+            if r.errors.contains(key) { failed.push(names.lookup(key) ?? continue) }
+        }
+        lines.push("")
+        lines.push("Could not be read: ${std.text.join(failed,", ")}.")
+    }
+    let news = strings(field(rep.unread,"body"))
+    if !news.is_empty() { lines.push(""); lines.push("# Saved news for catch-up"); add(mut lines,news) }
+    lines.push("")
+    lines.push("End of the material.")
+    log_report(rep,r,known,mut log)
+    lines
+}

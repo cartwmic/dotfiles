@@ -31,6 +31,10 @@ def read(request):
     for key in ("now", "closed_since", "since", "until"):
         if key in kwargs:
             kwargs[key] = fs.parse_time(kwargs[key])
+    if name == "resolve_endings":
+        queries = kwargs.pop("queries")
+        resolve = fs.build_ending_resolver(**kwargs)
+        return [resolve(keys, text) for keys, text in queries]
     if name == "build_in_flight":
         kwargs["pr_keys_map"] = {tuple(ref): keys for ref, keys in kwargs["pr_keys_map"]}
     allowed = {*times, "coordinator_thread_id", "load_steward_ids", "read_board_handoffs",

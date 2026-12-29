@@ -278,12 +278,15 @@ class FleetCase(unittest.TestCase):
                     FLEET_VIEW_HQ_ROOT="/home/u/.local/share/coordinator-workspace", FLEET_VIEW_OPEN_ITEMS=str(self.bin / "open-items"),
                     FLEET_VIEW_UNREAD_SYNC="0", GATE_MOVERS_PATH=str(self.dir / "gate-movers.json"), **extra)
 
-    def run_view(self, *args, **env):
+    def invoke(self, *args, env, input=None):
         if native := os.environ.get("FLEET_VIEW_TEST_NATIVE"):
-            settings = {**self.env(), **env, "FLEET_VIEW_SCRIPT": str(SCRIPT)}
+            settings = {**env, "FLEET_VIEW_SCRIPT": str(SCRIPT)}
             settings.setdefault("FLEET_VIEW_SOURCES", str(Path(__file__).with_name("fleet_sources_fixture.py")))
-            return subprocess.run([native, *args], capture_output=True, text=True, env=settings)
-        return inproc.run(SCRIPT, *args, env={**self.env(), **env}, isolated=False)
+            return subprocess.run([native, *args], input=input, capture_output=True, text=True, env=settings)
+        return inproc.run(SCRIPT, *args, input=input, env=env, isolated=False)
+
+    def run_view(self, *args, **env):
+        return self.invoke(*args, env={**self.env(), **env})
 
     def view(self, *args, **env):
         """What a call prints, without the two spaces that keep a line break; the call must succeed."""
@@ -457,7 +460,7 @@ class CheckIn(FleetCase):
 
     def test_with_no_folder_named_the_state_and_the_log_are_under_the_users_state_folder(self):
         env = {key: value for key, value in self.env(HOME=str(self.dir / "home")).items() if key not in ("FLEET_VIEW_STATE", "FLEET_VIEW_LOG", "XDG_STATE_HOME")}
-        self.assertEqual(inproc.run(SCRIPT, env=env, isolated=False).returncode, 0)
+        self.assertEqual(self.invoke(env=env).returncode, 0)
         folder = self.dir / "home/.local/state/agent-ops"
         self.assertEqual(sorted(path.name for path in folder.iterdir()), ["check-ins", "fleet.jsonl"])
 
@@ -1712,8 +1715,8 @@ class InFlightCLI(FleetCase):
         self.assertIsNotNone(m_tag, fresh)
 
         # Save memo via real fleet-view cache-put --batch, then verify [CACHED] hit keeps BOTH newest and older endings!
-        put = inproc.run(
-            SCRIPT, "cache-put", "--batch",
+        put = self.invoke(
+            "cache-put", "--batch",
             input=f"=== {m_tag.group(1)}@{m_tag.group(2)} ===\nCatch-up endings wired on 8 December.\n",
             env=self.env(**env),
         )
