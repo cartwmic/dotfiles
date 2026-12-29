@@ -271,6 +271,8 @@ def check_owner_message(mid):
 
 
 def do_send(call, args):
+    if args.choice in ("approve", "override") and args.owner_message is None:
+        return usage(call, "For approval, supply --owner-message with the original messageId from Main")
     if args.owner_message is not None and not args.owner_message.strip():
         return usage(call, "--owner-message needs the message id, not an empty value")
     if args.owner_message is not None:

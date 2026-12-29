@@ -123,8 +123,8 @@ class Base(unittest.TestCase):
 
 
 class Answer(Base):
-    def send(self, *extra, stdin="", env=None, real=False):
-        return self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1", "--choice", "pick", *extra],
+    def send(self, *extra, choice="pick", stdin="", env=None, real=False):
+        return self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1", "--choice", choice, *extra],
                             stdin=stdin, env=env, real=real)
 
     def test_list_prints_each_card_with_its_choices_descriptions_reasons_other_and_links(self):
@@ -228,18 +228,35 @@ class Answer(Base):
                      role="user", created_at="2026-01-01T00:00:00Z",
                      payload_json=json.dumps({"createdBy": by, "creationSource": "web", "text": "Yes"}))
 
+    def test_approval_requires_its_message_before_sending(self):
+        for choice in ("approve", "override"):
+            r = self.send(choice=choice, env=self.replies("Delivered."), real=True)
+            self.assertIn("--owner-message", r.stderr)
+            self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.calls.exists())
+
     def test_bad_owner_message_never_signals_and_corrected_id_works(self):
         self.owner_message("m1")
         self.owner_message("m2", thread="elsewhere")
         for mid in ("m1 | 2026-12-26T03:07:53.707Z", "missing", "m2"):
-            r = self.send("--owner-message", mid, env=self.replies("Delivered."), real=True)
+            r = self.send("--owner-message", mid, choice="approve", env=self.replies("Delivered."), real=True)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("--owner-message", r.stderr)
             self.assertFalse(self.calls.exists())
             self.assertEqual(self.last()["outcome"], "input-refused")
             self.assertIn("--owner-message", self.last()["error"])
-        self.assertEqual(self.send("--owner-message", "m1", env=self.replies("Delivered."), real=True).returncode, 0)
+        self.assertEqual(self.send("--owner-message", "m1", choice="approve", env=self.replies("Delivered."), real=True).returncode, 0)
         self.assertEqual(len(self.t3_calls()), 1)
+        signal = json.loads(self.t3_calls()[0]["argv"][-1])
+        home = self.tmp / ".t3"
+        question = dict(key="k", decision="Accept?", choices=["approve", "reject"])
+        t3_store.add(home, "workflow_runs", run_id="run-1", workflow="decision", status="completed",
+                     input_json=json.dumps(question), result_json=json.dumps(dict(key="k", choice="approve", outcome="answered")))
+        t3_store.add(home, "workflow_steps", run_id="run-1", name="decision", status="completed",
+                     result_json=json.dumps(dict(signal, answeredBy="Main", answeredAt="2026-01-02T00:00:00Z")))
+        script = REPO / "dot_local/share/agent-harness/workflow_clients/land-evidence.py"
+        result = subprocess.run([sys.executable, str(script), "card", "run-1"], env=self.env, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout)["answeredBy"], "Main")
 
     def test_the_log_names_the_owners_assistant_and_t3_gets_the_full_message_id(self):
         spoken, typed = "message:mcp:client%3Amade-up-sign-in:thread-send:m1", "0f0f0f0f-0000-4000-8000-000000000001"
