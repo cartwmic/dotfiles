@@ -304,7 +304,6 @@ def reason(jobs, volumes, replicas, here, backup):
 
 class World:
     """What the night reaches outside itself."""
-    accepted = ""
     host = os.uname().nodename.split(".")[0]
     now, sleep = staticmethod(time.time), staticmethod(time.sleep)
     began = time.time()
@@ -361,9 +360,6 @@ class World:
     def machines(self, config):
         return json.loads((config / "t3-nightly.json").read_text())["machines"]
 
-    def files(self, config):
-        """The personal machines get our set-up from `land` and `agent-host-sync`."""
-
     def notice(self, text):
         pass
 
@@ -377,6 +373,9 @@ class World:
 
 class Mac(World):
     """The work computer. launchd starts a missed night when the Mac wakes, so the job looks at the clock."""
+    accepted = ""
+    report = None
+
     def not_now(self):
         at = time.localtime(self.now())
         return None if at.tm_hour == 3 else "it is not between 03:00 and 04:00"
@@ -389,9 +388,6 @@ class Mac(World):
     def too_late(self):
         """The Mac may have slept during the copy or the download. T3 does not restart in the working day."""
         return "it was 05:00 or later before the install" if time.localtime(self.now()).tm_hour >= 5 else None
-
-    def files(self, config):
-        files(self, config)
 
     def approved(self, config):
         return True, None   # schedule-approvals.yaml is on the personal machines only
@@ -502,6 +498,21 @@ def night(world, machines):
     return "\n".join(["The nightly update of %s:" % date, *told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
 
 
+def deliver(world):
+    """One try to tell what lies in the file; why it failed, or None. The file goes only when T3 has the message, so it outlives a restart of this computer."""
+    unsent = LOGS / "t3-nightly.unsent"
+    try:
+        error = world.tell(unsent.read_text()) if unsent.exists() else None
+        if not error:
+            unsent.unlink(missing_ok=True)
+    except Exception as broken:   # nothing about a message may stop a night
+        error = "%s: %s" % (type(broken).__name__, broken)
+    if error and not SAID:   # once a run
+        SAID.append(error)
+        print("t3-nightly: T3 did not take the message (%s); it waits in %s" % (error, unsent), flush=True)
+    return error
+
+
 def queued():
     """The last held paths and the message still awaiting delivery. Older queues contain only message text."""
     try:
@@ -524,12 +535,6 @@ def save_queue(held, pending):
     temp.replace(queue)
 
 
-def keep(world, told, held=None):
-    previous, pending = queued()
-    save_queue(previous if held is None else held, pending + told + "\n\n")
-    world.notice(told)
-
-
 def update_files():
     """`dotfiles-update` as an agent there runs it, in a login shell: its exit code, its output, and the line it wrote in its own log."""
     own = HOME / ".local/state/dotfiles-update/log.jsonl"
@@ -543,7 +548,7 @@ def update_files():
 
 def files(world, config):
     """The normal update of our set-up. It leaves a file that was changed there alone. The same files are told once, not every night; a failure is told each night."""
-    line, told, began = entry(world, "files", result="done"), [], world.now()
+    line, began = entry(world, "files", result="done"), world.now()
     off = config / "dotfiles-nightly.off"
     if off.exists() or not 3 <= time.localtime(began).tm_hour < 5:
         return log({**line, "result": "skipped", "why": "%s is there" % off if off.exists() else "it is not between 03:00 and 05:00"})
@@ -555,33 +560,41 @@ def files(world, config):
             line["held"] = sorted(row["path"] for row in done["held"])
         if line.get("held"):
             line["result"] = "held"
-            if line["held"] != queued()[0]:
-                told.append("These files were changed on this computer, so the nightly update of our set-up left them as they are: %s. The installation steps wait until each one is settled. That is the owner's decision: "
-                            "ask, and then run `dotfiles-update --take-source PATH` (it saves the copy here first)." % ", ".join(line["held"]))
         if code != 0 and not (code == 3 and line.get("held")):
             raise Failed(": ".join([done["error"], *failed]) if done.get("error") else (said.strip().splitlines() or ["no answer"])[-1][:300])
     except Exception as error:
         line.update(result="failed", why=str(error) if isinstance(error, Failed) else "%s: %s" % (type(error).__name__, error))
-        told.append("The nightly update of our set-up failed: %s. It is tried again the next night. Whole output: ~/Library/Logs/t3-nightly.log" % line["why"])
     line["minutes"] = round((world.now() - began) / 60, 1)
-    if told:
-        keep(world, "\n".join([*told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]), line.get("held"))
-    elif line.get("held") == []:
-        previous, pending = queued()
-        if previous:
-            save_queue([], pending)
     log(line)
+    return line
+
+
+def work_notice(told, line, previous):
+    messages = []
+    held = line.get("held", previous)
+    if held and held != previous:
+        messages.append("These files were changed on this computer, so the nightly update of our set-up left them as they are: %s. The installation steps wait until each one is settled. That is the owner's decision: "
+                        "ask, and then run `dotfiles-update --take-source PATH` (it saves the copy here first)." % ", ".join(held))
+    if line.get("result") == "failed":
+        messages.append("The nightly update of our set-up failed: %s. It is tried again the next night. Whole output: ~/Library/Logs/t3-nightly.log" % line["why"])
+    if messages:
+        messages.append("Log: ~/.local/state/agent-ops/t3-nightly.jsonl")
+    if told:
+        messages.insert(0, told)
+    return held, "\n".join(messages)
 
 
 def delivery_failure(world, error, final=False):
     queue = LOGS / "t3-nightly.unsent"
     if world.accepted:
         return f"T3 accepted the message but could not record delivery in {queue} ({error})"
+    if world.report:
+        return f"Nightly update could not save its report in {queue} ({error})"
     verb = "stays" if final else "waits"
     return f"T3 did not take the message ({error}); it {verb} in {queue}"
 
 
-def deliver(world):
+def deliver_work(world):
     """Retry a failed local save without resending accepted text. New notices can follow it in the same queue."""
     try:
         held, pending = queued()
@@ -589,6 +602,15 @@ def deliver(world):
             pending = pending.removeprefix(world.accepted)
             save_queue(held, pending)
             world.accepted = ""
+        if world.report:
+            current, text = work_notice(*world.report, held)
+            if text or current != held:
+                pending += text + "\n\n" if text else ""
+                save_queue(current, pending)
+                held = current
+            world.report = None
+            if text:
+                world.notice(text)
         if not pending:
             return None
         error = world.tell(pending)
@@ -622,10 +644,12 @@ def start_mac_session():
 def main(argv, world=None):
     if argv[:1] == ["there"]:
         return print(json.dumps({"look": look, "renew": renew, "copy": copy, "update": update, "install": install, "programs": programs}[argv[1]](*argv[2:])))
-    world, config = world or (Mac() if argv == ["mac"] else World()), HOME / ".config/agent-harness"
+    work = argv == ["mac"]
+    world, config = world or (Mac() if work else World()), HOME / ".config/agent-harness"
     LOGS.mkdir(parents=True, exist_ok=True)
     until = world.now() + world.patience()
-    deliver(world)   # what an earlier night could not tell; it never holds up this one
+    send = deliver_work if work else deliver
+    send(world)
     if (config / "t3-nightly.off").exists():
         return print("t3-nightly: off (%s is there)" % (config / "t3-nightly.off"))
     approved, why = world.approved(config)
@@ -649,12 +673,17 @@ def main(argv, world=None):
             except Exception as error:
                 release_error = f"Release check failed ({type(error).__name__}). It will retry next night."
                 log(entry(world, "releases", result="failed", why=release_error))
-        if told:
-            keep(world, told)
-        world.files(config)
-    while error := deliver(world):   # without the lock: this computer's own T3 may be the one that is down
+        if work:
+            world.report = told, files(world, config) or {}
+        elif told:
+            with open(LOGS / "t3-nightly.unsent", "a") as unsent:
+                unsent.write(told + "\n\n")
+            world.notice(told)
+    while error := send(world):
         if world.now() > until:
-            sys.exit("t3-nightly: " + delivery_failure(world, error, final=True))
+            if work:
+                sys.exit("t3-nightly: " + delivery_failure(world, error, final=True))
+            sys.exit("t3-nightly: T3 did not take the message (%s); it stays in %s" % (error, LOGS / "t3-nightly.unsent"))
         world.sleep(60)
 
 

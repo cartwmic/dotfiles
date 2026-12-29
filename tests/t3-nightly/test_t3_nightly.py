@@ -251,6 +251,16 @@ class Nights(Case):
         self.assertEqual(self.slept, [15] * 120)   # the 30 minutes
         self.assertFalse((self.job.LOGS / "t3-nightly.unsent").exists())
 
+    def test_personal_warnings_append_to_the_existing_plain_text_queue(self):
+        queue = self.job.LOGS / "t3-nightly.unsent"
+        self.put(queue, "previous night\n")
+        with queue.open() as original:
+            with self.assertRaises(SystemExit):
+                self.night({"agent-host": "refused"}, takes=lambda now: "offline")
+            self.assertEqual(original.read(), queue.read_text())
+        self.assertTrue(queue.read_text().startswith("previous night\nThe nightly update"))
+        self.assertIn("T3 refused the update", queue.read_text())
+
     def test_a_message_that_cannot_be_sent_never_holds_up_an_update(self):
         unsent = self.job.LOGS / "t3-nightly.unsent"
         self.put(unsent, "from the night before\n")
@@ -403,6 +413,16 @@ class Nights(Case):
 
 
 class Checks(Case):
+    def test_a_failure_without_a_file_list_keeps_the_previous_hold(self):
+        previous = ["~/a"]
+        held, text = self.job.work_notice("app failed", {"result": "failed", "why": "pull failed"}, previous)
+        self.assertEqual(held, previous)
+        self.assertIn("app failed", text)
+        self.assertIn("pull failed", text)
+        self.assertNotIn("~/a", text)
+        self.assertEqual(self.job.work_notice(None, {"held": []}, previous), ([], ""))
+
+
     def test_a_backup_or_a_volume_with_its_only_whole_copy_here_says_no(self):
         def replica(node="other", **spec):
             return {"metadata": {}, "spec": {"volumeName": "v1", "nodeID": node, "healthyAt": "x", **spec}, "status": {"currentState": "running"}}
@@ -1017,7 +1037,7 @@ exit %d
         self.update_of_our_files("~/a", code=3)
         self.put(self.home / "bin/osascript", '#!/bin/sh\nkill -KILL "$PPID"\n')
         self.assertNotEqual(self.run_files_night().returncode, 0)
-        self.assertEqual((self.files(), self.left("told")), ([], ""))
+        self.assertEqual(([row["result"] for row in self.files()], self.left("told")), (["held"], ""))
         self.put(self.home / "bin/osascript", "#!/bin/sh\nexit 0\n")
         self.assertEqual(self.run_files_night().returncode, 0)
         self.assertEqual(self.left("told").count("left them as they are: ~/a."), 1)
@@ -1056,13 +1076,28 @@ mkdir -p "$HOME/.local/state/agent-ops/t3-nightly.unsent.new"
             history.chmod(0o600)
         self.assertEqual((self.left("updates"), self.left("told").count("left them as they are: ~/a.")), ("0\n0\n", 1))
 
-    def test_the_hold_is_remembered_only_after_the_message_is_queued(self):
+    def test_recovering_warning_storage_does_not_repeat_the_update(self):
         self.update_of_our_files("~/a", code=3)
-        queue = self.job.LOGS / "t3-nightly.unsent"
-        queue.mkdir()
-        with self.assertRaises(IsADirectoryError):
+        blocked = self.job.LOGS / "t3-nightly.unsent.new"
+        blocked.mkdir(parents=True)
+        mac = self.job.Mac()
+        mac.now = lambda: time.mktime((2026, 12, 24, 4, 0, 0, 0, 0, -1))
+        mac.sleep = lambda seconds: blocked.rmdir()
+        self.put(self.tool, '#!/bin/sh\ncat >> "$HOME/told"\n')
+        self.job.main(["mac"], mac)
+        self.assertEqual((self.left("updates"), self.left("told").count("left them as they are: ~/a.")), ("0\n", 1))
+
+    def test_warning_storage_failure_cannot_skip_either_update_or_its_log(self):
+        self.brings = OLD
+        self.update_of_our_files("~/a", code=3)
+        blocked = self.job.LOGS / "t3-nightly.unsent.new"
+        blocked.mkdir(parents=True)
+        with self.assertRaisesRegex(SystemExit, "could not save"):
             self.night()
-        queue.rmdir()
+        self.assertEqual([(r["machine"], r["result"]) for r in self.lines()],
+                         [("work-computer", "failed"), ("files", "held")])
+        self.assertEqual(self.left("updates"), "0\n")
+        blocked.rmdir()
         self.night()
         self.assertEqual(self.left("told").count("left them as they are: ~/a."), 1)
 
