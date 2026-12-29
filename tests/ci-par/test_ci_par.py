@@ -444,7 +444,8 @@ class LinuxPoolsTest(unittest.TestCase):
         self.assertEqual(many_pools[6], [*mod.DEDICATED[6], "s9"])
         self.assertEqual(many_pools[9], [*mod.DEDICATED[9], "s0", "s3", "s6"])
         self.assertEqual(many_pools[10], ["s1", "s4", "s7"])
-        self.assertEqual(many_pools[11], ["s2", "s5", "s8"])
+        self.assertEqual(many_pools[11], ["s2", "s8"])
+        self.assertEqual(many_pools[4], [*mod.DEDICATED[4], "s5"])
         self.assertEqual(len(mod.WORKFLOW_LEGS), 4)
         self.assertCountEqual(mod.WORKFLOW_LEGS.values(), list(range(1, len(mod.WORKFLOW_LEGS) + 1)))
         self.assertEqual(set(mod.WORKFLOW_BASE_LOADS), set(mod.WORKFLOW_LEGS.values()))
@@ -560,6 +561,8 @@ class LinuxPoolsTest(unittest.TestCase):
         pools = mod.linux_pools(args.suites, flagged)
         self.assertCountEqual([s for group in pools.values() for s in group], ordinary)
         self.assertTrue(all(pools[n] for n in pools if n != 1))
+        self.assertIn("tests/kgate-split", pools[4])
+        self.assertIn("tests/harness-parity", pools[11])
         self.assertIn("tests/shx", pools[3])
         self.assertIn("tests/agent-desktop", pools[7])
         # A test that looks for mise skips without it, and only the leg of MISE_SUITES has it.
@@ -761,6 +764,23 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         args = ["--per-test", "sp_pt", "--split", "2", "sp_split", "--shards", "2", "sp_shards",
                 self.mod.SHARD_DIR, "ord1", "ord2", "ord3", "ord4", *self.pinned]
         return self._run_ci_par(args, {"CI_POOL_SHARD": f"{n}/{self.mod.LINUX_LEGS}", "LEG_TAG": str(n), **env})
+
+    def test_hosted_parity_runs_each_case_once_with_parallel_hooks(self):
+        parity = "tests/harness-parity"
+        self._write_suite(parity, "test_hooks.py", """\
+            import os, unittest
+            class Hooks(unittest.TestCase):
+                def setUp(self):
+                    self.assertEqual(os.environ["KGATE_PARITY_WORKERS"], "2")
+                    with open(os.environ["MARKS"], "a") as marks:
+                        print(self.id(), file=marks)
+                def test_first(self): pass
+                def test_second(self): pass
+        """)
+        args = [self.mod.SHARD_DIR, *self.pinned, "ord1", "ord2", parity]
+        rc, output = self._run_ci_par(args, {"CI_POOL_SHARD": "11/11", "CI_PAR_JOBS": "2", "KGATE_WIDE_POOL": ""})
+        self.assertEqual(rc, 0, output)
+        self.assertCountEqual(self.marks.read_text().splitlines(), ["test_hooks.Hooks.test_first", "test_hooks.Hooks.test_second"])
 
     def test_matrix_runs_all_test_groups_exactly_once_including_failed_only_reruns(self):
         for n in range(1, self.mod.LINUX_LEGS + 1):

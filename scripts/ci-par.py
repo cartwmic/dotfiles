@@ -508,13 +508,12 @@ def linux_pools(specs, flagged=(), dedicated=DEDICATED, sharded=SHARDED, workflo
     pools = {n: list(dedicated.get(n, ())) for n in range(1, LINUX_LEGS + 1)}
     pinned = {s for group in pools.values() for s in group}
     rest = [s for s in specs if s not in pinned and s != SHARD_DIR]
-    # Deal the heaviest 6 ordinary suites across 9/10/11 first, then share the rest across 9/10/11/6:
-    # with tests/plane-shared moved off leg 6 into POOLED_SHARDS, leg 6 has room to lighten legs 9/10/11.
-    order = (9, 10, 11)
+    # In run 52510442186 harness-parity alone took 152s on leg 11. Give the
+    # sixth suite (kgate-split, 47s) to leg 4 without shifting later suites.
+    first = (9, 10, 11, 9, 10, 4)
     shared = (9, 10, 11, 6)
-    heavy_first = 2 * len(order)
     for i, spec in enumerate(rest):
-        target = order[i % len(order)] if i < heavy_first else shared[(i - heavy_first) % len(shared)]
+        target = first[i] if i < len(first) else shared[(i - len(first)) % len(shared)]
         pools[target].append(spec)
     if sorted(s for group in pools.values() for s in group) != sorted(set(specs) - {SHARD_DIR}):
         raise ValueError("Linux pool assignment does not cover the suite list exactly once")
@@ -889,7 +888,7 @@ def main():
         print(f"Linux shard {pool_shard}: {args.suites}, split {args.split}", flush=True)
     wf_exc = None
     try:
-        pool_rc = _run_pool(args, change)
+        pool_rc = _run_pool(args, change, hosted=bool(pool_shard))
     finally:
         if wf_exec is not None:
             wf_exec.shutdown(wait=True)
@@ -906,7 +905,7 @@ def main():
 FOCUSED_SUITES = ("tests/git-credential", "tests/distilling-requirements", "tests/words-check", "tests/pr-open")
 
 
-def _run_pool(args, change):
+def _run_pool(args, change, hosted):
     start = time.monotonic()
     wide = os.environ.pop("KGATE_WIDE_POOL", "") == "1"
     unpack = args.folder or (wide and not change)
@@ -939,7 +938,7 @@ def _run_pool(args, change):
         full_idfiles[job_name] = path
         change_spec_ids[job_name] = job_ids
 
-    parallel_parity = wide and "tests/harness-parity" in args.suites
+    parallel_parity = (wide or hosted) and "tests/harness-parity" in args.suites
     if parallel_parity:
         os.environ["KGATE_PARITY_WORKERS"] = str(SUITE_PROCESSES)
 
