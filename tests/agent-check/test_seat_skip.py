@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import sqlite3
 import sys
 import tempfile
 import threading
@@ -18,31 +17,37 @@ sys.path.insert(0, str(REPO / "tests/support"))
 sys.path.insert(0, str(REPO / "dot_local/share/agent-harness"))
 
 import inproc  # noqa: E402
+import t3_store  # noqa: E402
 from test_agent_check import CLI, _StubHandler  # noqa: E402
 from agent_check.adapters.storage import stop_seat_skip  # noqa: E402
 
 
 def _make_t3_db(t3_home: Path) -> Path:
-    db = t3_home / "userdata/statev2.sqlite"
-    db.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db) as conn:
-        conn.execute(
-            "CREATE TABLE orchestration_v2_projection_threads "
-            "(thread_id TEXT PRIMARY KEY, payload_json TEXT)"
-        )
-        conn.execute(
-            "CREATE TABLE orchestration_v2_projection_messages "
-            "(message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT)"
-        )
-        conn.execute(
-            "CREATE TABLE orchestration_v2_projection_provider_threads "
-            "(provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, driver TEXT, provider_instance_id TEXT, updated_at TEXT, payload_json TEXT)"
-        )
-    return db
+    t3_store.add(t3_home, "orchestration_v2_projection_threads", thread_id="__seed__", payload_json="{}")
+    t3_store.add(
+        t3_home,
+        "orchestration_v2_projection_messages",
+        message_id="__seed__",
+        thread_id="__seed__",
+        role="user",
+        created_at="2026-12-29T00:00:00Z",
+        payload_json="{}",
+    )
+    t3_store.add(
+        t3_home,
+        "orchestration_v2_projection_provider_threads",
+        provider_thread_id="__seed__",
+        thread_id="__seed__",
+        driver="codex",
+        provider_instance_id="codex",
+        updated_at="2026-12-29T00:00:00Z",
+        payload_json="{}",
+    )
+    return t3_home
 
 
 def _add_provider_thread(
-    db: Path,
+    t3_home: Path,
     tid: str,
     native_id: str,
     *,
@@ -50,37 +55,33 @@ def _add_provider_thread(
     provider_instance_id: str = "codex",
     updated_at: str = "2026-12-29T00:00:00Z",
 ) -> None:
-    with sqlite3.connect(db) as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_provider_threads "
-            "(provider_thread_id, thread_id, driver, provider_instance_id, updated_at, payload_json) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                f"pt-{tid}-{native_id}",
-                tid,
-                driver,
-                provider_instance_id,
-                updated_at,
-                json.dumps({"nativeThreadRef": {"nativeId": native_id}}),
-            ),
-        )
+    t3_store.add(
+        t3_home,
+        "orchestration_v2_projection_provider_threads",
+        provider_thread_id=f"pt-{tid}-{native_id}",
+        thread_id=tid,
+        driver=driver,
+        provider_instance_id=provider_instance_id,
+        updated_at=updated_at,
+        payload_json=json.dumps({"nativeThreadRef": {"nativeId": native_id}}),
+    )
 
 
-def _add_thread(db: Path, tid: str, *, payload: dict, first_user_text: str = "", scheduled: bool = False) -> None:
-    with sqlite3.connect(db) as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_threads (thread_id, payload_json) VALUES (?, ?)",
-            (tid, json.dumps(payload)),
+def _add_thread(t3_home: Path, tid: str, *, payload: dict, first_user_text: str = "", scheduled: bool = False) -> None:
+    t3_store.add(t3_home, "orchestration_v2_projection_threads", thread_id=tid, payload_json=json.dumps(payload))
+    if first_user_text:
+        msg_payload = {"text": first_user_text}
+        if scheduled:
+            msg_payload["scheduledTaskId"] = "sched-1"
+        t3_store.add(
+            t3_home,
+            "orchestration_v2_projection_messages",
+            message_id=f"m-{tid}",
+            thread_id=tid,
+            role="user",
+            created_at="2026-12-29T00:00:00Z",
+            payload_json=json.dumps(msg_payload),
         )
-        if first_user_text:
-            msg_payload = {"text": first_user_text}
-            if scheduled:
-                msg_payload["scheduledTaskId"] = "sched-1"
-            conn.execute(
-                "INSERT OR REPLACE INTO orchestration_v2_projection_messages "
-                "(message_id, thread_id, role, created_at, payload_json) VALUES (?, ?, 'user', '2026-12-29T00:00:00Z', ?)",
-                (f"m-{tid}", tid, json.dumps(msg_payload)),
-            )
 
 
 class StopSeatSkipTests(unittest.TestCase):
