@@ -1534,7 +1534,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 datetime(2026, 12, 26, 0, 0, tzinfo=timezone.utc),
                 datetime(2026, 12, 27, 6, 0, tzinfo=timezone.utc),
             )
-            m_joined = "\n".join(text for text, _ in m_lines)
+            m_joined = "\n".join(text for text, _, _ in m_lines)
             self.assertIn("Covered by answer.", m_joined)
             self.assertIn("Different PR on same board.", m_joined)
 

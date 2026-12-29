@@ -1031,6 +1031,19 @@ def _fmt_what_frees_plan(plan_name, paces_by_plan):
     return "%s%s; frees when next eligible pace check releases it (top-ranked after cooldown)" % (plan_name, detail)
 
 
+def pr_group(repo, number):
+    return "pr:%s#%s" % (repo, number)
+
+
+def run_group(run):
+    repo = run.get("repo")
+    prs = [p for p in run.get("prs") or [] if p]
+    if repo and prs:
+        return pr_group(repo, prs[0])
+    rid = run.get("runId") or run.get("run") or run.get("workflow")
+    return "wf:" + str(rid) if rid else ""
+
+
 def build_in_flight(
     *,
     db,
@@ -1233,7 +1246,7 @@ def build_in_flight(
                         bks.append(k)
             reviewer_name = step_name.removeprefix("review-") if step_name.startswith("review-") else (step_name or "reviewer")
             pr_label = "%s#%s" % (repo.split("/")[-1], prs[0]) if (repo and prs) else ""
-            gk = bks[0] if bks else ("pr:%s#%s" % (repo, prs[0]) if (repo and prs) else "thread:" + tid)
+            gk = bks[0] if bks else (pr_group(repo, prs[0]) if (repo and prs) else "thread:" + tid)
             role = "reviewer (%s)" % reviewer_name if wf == "review" else "%s (%s)" % (wf, reviewer_name)
             _add_running(gk, bks, title or pr_label, role, last_at, rt.get("link") or "")
             continue
@@ -1242,7 +1255,7 @@ def build_in_flight(
         if tid.startswith("workflow:") and rev_m:
             repo, pnum, rev_who = rev_m.group(1), int(rev_m.group(2)), (rev_m.group(3) or "reviewer")
             bks = keys_for_pr(repo, pnum)
-            gk = bks[0] if bks else "pr:%s#%d" % (repo, pnum)
+            gk = bks[0] if bks else pr_group(repo, pnum)
             _add_running(gk, bks, title, "reviewer (%s)" % rev_who, last_at, rt.get("link") or "")
             continue
 
@@ -1311,7 +1324,7 @@ def build_in_flight(
                 if k not in bks:
                     bks.append(k)
         pr_short = ", ".join("%s#%s" % (repo.split("/")[-1], p) for p in prs) if (repo and prs) else str(run.get("title") or wf)
-        gk = bks[0] if bks else ("pr:%s#%s" % (repo, prs[0]) if (repo and prs) else "wf:" + str(run.get("runId") or wf))
+        gk = bks[0] if bks else run_group(run)
         if wf == "review":
             for pnum in prs:
                 active_review_prs.add((repo, pnum))
@@ -1355,7 +1368,7 @@ def build_in_flight(
                 continue
             repo, num = pr.get("repository") or "", pr.get("number")
             pr_bks = keys_for_pr(repo, num) or bks
-            pr_gk = pr_bks[0] if pr_bks else ("pr:%s#%s" % (repo, num) if (repo and num) else gk)
+            pr_gk = pr_bks[0] if pr_bks else (pr_group(repo, num) if (repo and num) else gk)
             pr_short = "%s#%s" % (repo.split("/")[-1] if repo else "PR", num)
             failed = watch.get("failedChecks") or []
             pending = bool(watch.get("checksPending"))

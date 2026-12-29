@@ -364,6 +364,10 @@ def pr_link(pr):
     return link("%s #%s" % (pr["repository"]["name"], pr["number"]), "https://github.com/%s/pull/%s" % (pr["repository"]["nameWithOwner"], pr["number"]))
 
 
+def change_subject(pr):
+    return fs.pr_group(pr["repository"]["nameWithOwner"], pr["number"])
+
+
 def pr_item(pr):
     return "%s (%s)" % (flat(pr_field(pr.get("body"), "New for you") or pr["title"]), pr_link(pr))
 
@@ -451,7 +455,7 @@ def gather_view(data, now, compact=False, results_since=None):
             change = (run["repo"], run["prs"][0])
             if change in merged or (run.get("needsOpenChange") and change not in opened):
                 continue
-        failures.append(flat("%s %s" % (run["endedAt"] or "", run_name(run))))
+        failures.append(run)
     lost = [undelivered_row(d) for d in db["decisions_ended"] if d["outcome"] == "off-undelivered"]
     chat = [d for d in db["decisions_ended"] if d["outcome"] == "off"]
     answered = [d for d in db["decisions_ended"] if d["outcome"] not in ("off", "off-undelivered")]
@@ -461,7 +465,7 @@ def gather_view(data, now, compact=False, results_since=None):
         "Active jobs": [run_name(run) for run in jobs],
         "Failed or interrupted helpers": [flat(f) for f in db.get("failures", [])],
         "Uncertain": [flat(f) for f in db.get("uncertain", [])],
-        "Failed or incomplete jobs": failures,
+        "Failed or incomplete jobs": [flat("%s %s" % (run["endedAt"] or "", run_name(run))) for run in failures],
         "Closed threads": threads["closed"],
         "Waiting on purpose": threads["held"],
         "Idle or interrupted": threads["idle"],
@@ -472,7 +476,8 @@ def gather_view(data, now, compact=False, results_since=None):
         "Alerts": [flat("%s: %s. %s" % (a["workflow"], a["outcome"], a["detail"])) for a in data["alerts"]],
         "Notes from the Coordinator": data["notes"],
     }
-    return {"needs": [dict(need, n=n) for n, need in enumerate(needs, 1)], "groups": groups}
+    job_groups = {"Active jobs": jobs, "Failed or incomplete jobs": failures, "Refused merges": data["refused"]}
+    return {"needs": [dict(need, n=n) for n, need in enumerate(needs, 1)], "groups": groups, "job_groups": job_groups}
 
 
 def need_head(need, now):
@@ -529,7 +534,7 @@ def merged_rows(merged, since, now, compact=False, pr_keys=None):
         if pr["title"].startswith("Land #") or closed is None or not since <= closed <= now or said.lower().rstrip(".") in ("nothing new", "nothing yet"):
             continue
         summary = flat(said) or "Does not say what is new: " + flat(pr["title"])
-        out.append(("%s (%s)" % (one_line(summary, 160) if compact else summary, pr_link(pr)), pr_keys_of(pr, pr_keys)))
+        out.append(("%s (%s)" % (one_line(summary, 160) if compact else summary, pr_link(pr)), pr_keys_of(pr, pr_keys), pr))
     return out
 
 
@@ -1392,32 +1397,45 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         if lead:
             lead_items.setdefault(lead, []).append(key)
 
-    def bullet(label, text, keys=None, *, kind="other", optional="", contexts=()):
+    thread_titles = {t["threadId"]: t["title"] for t in data["db"]["threads"] + data["db"]["closed_leads"]}
+
+    def bullet(label, text, keys=None, *, kind="other", optional="", contexts=(), subject="", title="", line_only=False):
         thread = ic.THREAD_LINK_RE.search(text) if ic else None
         if keys is None and ctx_bundle is not None:
             contexts = ctx_bundle["context_for_text"](text)
             keys = [str(c["key"]) for c in contexts if c.get("key")]
             if not keys:  # a lead whose title names no board item: the board says whose it is
                 keys = lead_items.get(thread[1], []) if thread else []
-        pieces.append({"kind": kind, "id": "thread:" + thread[1] if thread and kind == "progress" else "", "keys": keys or [], "contexts": contexts, "lines": ["- %s: %s" % (label, text)],
+        if not subject and thread and kind == "progress":
+            subject = "thread:" + thread[1]
+            title = thread_titles.get(thread[1]) or label
+        pieces.append({"kind": kind, "id": subject, "title": title, "line_only": line_only,
+                       "keys": keys or [], "contexts": contexts, "lines": ["- %s: %s" % (label, text)],
                        "facts": ic.TICKING_AGE_RE.sub("", text) if ic is not None else text, "optional": optional})
 
     pr_keys = (ctx_bundle or {}).get("pr_keys") or {}
     for pr in data["opened"]:
-        bullet("Draft change" if pr["isDraft"] else "Open change", pr_item(pr), pr_keys_of(pr, pr_keys) if ctx_bundle else [])
+        bullet("Draft change" if pr["isDraft"] else "Open change", pr_item(pr), pr_keys_of(pr, pr_keys) if ctx_bundle else [],
+               subject=change_subject(pr), title=pr["title"])
     if effective_all:
-        for text, keys in merged_rows(data["merged"], since, now, compact, pr_keys):
-            bullet("Merged (does not mean installed)", text, keys)
+        for text, keys, pr in merged_rows(data["merged"], since, now, compact, pr_keys):
+            bullet("Merged (does not mean installed)", text, keys, subject=change_subject(pr), title=pr["title"])
     for title, items in groups.items():
         lead_words = title in LEAD_WORDS
         shown = effective_all or lead_words or title in DEFAULT_RUNNING_GROUPS
         for place, value in enumerate(items):
             if not shown:
                 continue
+            if title in view["job_groups"]:
+                job = view["job_groups"][title][place]
+                if compact and title == "Failed or incomplete jobs":
+                    value = one_line(value, 180)
+                bullet(GROUP_LABELS[title], value, subject=fs.run_group(job), title=job.get("title") or GROUP_LABELS[title])
+                continue
             if title == "Notes from the Coordinator" and ctx_bundle is not None:
                 bullet("Note from the Coordinator", ctx_bundle["note_cleaned"][place], ctx_bundle["note_keys"][place], contexts=ctx_bundle["note_contexts"][place])
                 continue
-            if compact and title in ("Failed or interrupted helpers", "Failed or incomplete jobs"):
+            if compact and title == "Failed or interrupted helpers":
                 value = one_line(value, 180)
             bullet("Lead's last words, raw and unchecked (%s)" % title.lower() if lead_words else GROUP_LABELS.get(title, title), value,
                    kind="progress" if lead_words else "other",
@@ -1425,9 +1443,11 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
 
     for line in (data["held"] or "").splitlines():
         if line.strip():
-            keys = [key for tid in ic.THREAD_ID_BACKTICK_RE.findall(line)
-                    for key in ctx_bundle["thread_keys"].get(tid) or lead_items.get(tid, [])] if ctx_bundle else []
-            bullet("Held", line.removeprefix("- "), keys or None, kind="next")
+            tids = ic.THREAD_ID_BACKTICK_RE.findall(line) if ic else []
+            thread_keys = (ctx_bundle or {}).get("thread_keys", {})
+            keys = [key for tid in tids for key in thread_keys.get(tid) or lead_items.get(tid, [])]
+            bullet("Held", line.removeprefix("- "), keys or None, kind="next", line_only=True,
+                   subject="thread:" + tids[0] if tids else "", title=thread_titles.get(tids[0], "Held thread") if tids else "")
 
     if ic is not None:
         subject_lines, memo_stats = ic.render_subjects(pieces, ctx_bundle, memo_entries=memo_entries if use_memo else None)

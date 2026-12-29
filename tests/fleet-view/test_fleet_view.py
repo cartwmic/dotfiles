@@ -785,6 +785,8 @@ sys.exit(0)
         self.assertIn("Digging. Planting next.", text)
         self.assertIn("Correction: two leaks. Idle: waiting for rain", text)
         self.assertIn("Walls finished. Paused.", text)
+        self.assertIn("# Shed [WRITE NEW", text)
+        self.assertNotIn("#  [WRITE NEW", text)
 
     def test_broken_runs_show_their_state_even_with_an_older_wait_reason(self):
         self.say("19:59", "status?", "owner")
@@ -825,7 +827,8 @@ sys.exit(0)
                      asked={"repo": "someone/garden", "pr": 2}, result={"outcome": "reviewed"})
         self.gh["opened"]["stdout"] = json.dumps([open_pr(1), open_pr(2)])
         text = self.view("--since", hours_ago(2), HOME=self.home())
-        self.assertIn("garden #1 incomplete", text)
+        change = next(b for b in text.split("\n# ") if "github.com/someone/garden/pull/1)" in b)
+        self.assertIn("garden #1 incomplete", change)
         self.assertNotIn("garden #2 incomplete", text)
         self.assertNotIn("garden #3 incomplete", text)
 
@@ -1522,6 +1525,45 @@ class Allowances(FleetCase):
 
 class InFlightCLI(FleetCase):
     """End-to-end fleet-view check-in puts each job in flight in its subject's block and degrades gracefully on pace-check failure."""
+
+    def test_unlinked_change_and_held_lead_share_their_running_blocks(self):
+        self.gh["opened"]["stdout"] = json.dumps([open_pr(42, "Replace pump", draft=False)])
+        self.add_run("review-pump", "review", "someone/garden#42", asked={"repo": "someone/garden", "prs": [42]})
+        (self.dir / "actions.jsonl").write_text(json.dumps({
+            "stage": "result", "ts": hours_ago(1), "action": "land", "outcome": "refused",
+            "repo": "someone/garden", "prs": [42], "failed_stage": "review", "reason": "Still under review.",
+        }) + "\n")
+        self.add_thread("mcp:running-lead", "Check drains", "Inspecting pipes", run_status="running")
+        self.state_md.write_text("## Held threads (today)\n- `mcp:running-lead` until tomorrow\n")
+        out = self.view()
+        blocks = out.split("\n# ")
+        change = next(b for b in blocks if "Open change: Replace pump" in b)
+        self.assertIn("WRITE NEW", change)
+        self.assertIn("waiting on review of garden#42", change)
+        self.assertIn("Active job:", change)
+        self.assertIn("Refused merge:", change)
+        lead = next(b for b in blocks if "Inspecting pipes" in b)
+        self.assertIn("Running now: lead", lead)
+        self.assertIn("until tomorrow", lead)
+        self.assertEqual(out.count("until tomorrow"), 1)
+        tags = [re.search(r"=== (work:[^ ]+) ===", b)[1] for b in (change, lead)]
+        saved = inproc.run(SCRIPT, "cache-put", "--batch", input="".join(
+            f"=== {tag} ===\n{summary}\n" for tag, summary in zip(tags, ("Pump review pending.", "Drains on hold."))
+        ), env=self.env())
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        again = self.view()
+        self.assertEqual(again.count("Pump review pending."), 1)
+        self.assertEqual(again.count("Drains on hold."), 1)
+        self.assertNotIn("Open change: Replace pump", again)
+        self.assertNotIn("until tomorrow", again)
+
+    def test_coordinator_hold_only_is_one_final_line(self):
+        self.add_thread("mcp:waiting-lead", "Repair gate (AGENT-800)", "Idle: waiting for reply")
+        self.state_md.write_text("## Held threads (today)\n- `mcp:waiting-lead` until Friday\n")
+        out = self.view()
+        before, waiting = out.split("# Only waiting, nothing new (1)")
+        self.assertNotIn("AGENT-800", before)
+        self.assertEqual(sum("AGENT-800" in line and "until Friday" in line for line in waiting.splitlines()), 1)
 
     def test_cli_renders_in_flight_and_never_marks_idle_open_chat_working(self):
         con = make_db(self.db)
