@@ -272,12 +272,12 @@ const opMode = path.join(tmpRoot, 'op-mode');
 const KUBECONFIG_SENTINEL = 'KUBECONFIG-SECRET-SENTINEL-9f3a';
 // `kubectl --kubeconfig F -n NS get KIND,pods -o json`: answers from k8s/NS.json, fails when k8s/NS.fail exists, and records the namespace, the kubeconfig's file mode and whether it holds the secret.
 function k8sDoc(kind, name, o = {}) {
-  const { desired = 1, ready = 1, ageMin = 600, podReady = true, phase = 'Running', restarts = 0, lastTerminatedMinAgo = null, waiting = null, noWorkload = false, jobPod = false, matchLabels = { app: name } } = o;
+  const { desired = 1, ready = 1, ageMin = 600, podReady = true, readySinceMin = null, phase = 'Running', restarts = 0, lastTerminatedMinAgo = null, waiting = null, noWorkload = false, jobPod = false, matchLabels = { app: name } } = o;
   const items = [];
   if (!noWorkload) items.push({ kind, metadata: { name }, spec: { replicas: desired, selector: matchLabels === null ? {} : { matchLabels } }, status: { readyReplicas: ready } });
   items.push({
     kind: 'Pod', metadata: { name: `${name}-0`, labels: { app: name }, creationTimestamp: minsAgo(ageMin) },
-    status: { phase, conditions: [{ type: 'Ready', status: podReady ? 'True' : 'False' }], containerStatuses: [{ name: 'main', ready: podReady, restartCount: restarts, state: waiting ? { waiting: { reason: waiting } } : { running: {} }, lastState: lastTerminatedMinAgo === null ? {} : { terminated: { finishedAt: minsAgo(lastTerminatedMinAgo) } } }] },
+    status: { phase, conditions: [{ type: 'Ready', status: podReady ? 'True' : 'False', ...(readySinceMin === null ? {} : { lastTransitionTime: minsAgo(readySinceMin) }) }], containerStatuses: [{ name: 'main', ready: podReady, restartCount: restarts, state: waiting ? { waiting: { reason: waiting } } : { running: {} }, lastState: lastTerminatedMinAgo === null ? {} : { terminated: { finishedAt: minsAgo(lastTerminatedMinAgo) } } }] },
   });
   if (jobPod) items.push({ kind: 'Pod', metadata: { name: `${name}-backup-1`, labels: { 'job-name': 'backup' }, creationTimestamp: minsAgo(900) }, status: { phase: 'Succeeded', conditions: [{ type: 'Ready', status: 'False' }], containerStatuses: [{ name: 'b', ready: false, restartCount: 0 }] } });
   return { items };
@@ -2764,6 +2764,22 @@ const k8sFault = async (what, i, opts, expectDetail, n = 1) => {
   setK8s(2, { restarts: 2, lastTerminatedMinAgo: 2 });
   await stillQuiet('old restarts, a rollout in progress and two restarts are all healthy');
   if (!newestScan().stewards.includes('homelab-steward=0/1 rolling-out')) fail(`the rollout is not shown: ${newestScan().stewards}`);
+  // the nightly restart ends the container inside an old pod: quiet for five minutes, then an alarm; a crash loop at once, also when the pod is Ready for a moment
+  fresh12();
+  setK8s(1, { ready: 0, podReady: false, readySinceMin: 1, restarts: 1, lastTerminatedMinAgo: 1 });
+  await stillQuiet('a restart inside an old pod');
+  await k8sFault('an old pod that is not Ready for longer than a restart takes', 1, { ready: 0, podReady: false, readySinceMin: 6 }, 'homelab-steward: homelab-steward-0 is Running, not Ready', 2);
+  await k8sFault('a crash loop that is Ready for a moment', 1, { readySinceMin: 0.5, restarts: 3, lastTerminatedMinAgo: 1 }, 'homelab-steward: restart storm');
+  await k8sFault('a crash loop that is Ready for a moment, while the workload still counts 0', 1, { ready: 0, readySinceMin: 0.5, restarts: 3, lastTerminatedMinAgo: 1 }, 'homelab-steward: restart storm');
+  // an outage, a recovery two minutes before the look, and a second outage: the second one is told too
+  fresh12();
+  setK8s(1, { ready: 0, podReady: false, readySinceMin: 8 });
+  alerted12('the first outage', await runAsync(WD, {}));
+  setK8s(1, { readySinceMin: 2 });
+  await stillQuiet('it is Ready again');
+  same(alertedNow().stewards, {}, 'a steward that is Ready again is forgotten at once');
+  setK8s(1, { ready: 0, podReady: false, readySinceMin: 6 });
+  alerted12('the second outage', await runAsync(WD, {}));
   // a fault clears and alerts again; a fault in two stewards is two alerts
   fresh12();
   setK8s(0, { ready: 0, podReady: false }); setK8s(2, { desired: 2, ready: 1 });

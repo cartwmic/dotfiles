@@ -136,14 +136,14 @@ export function stewardState(spec: K8sStewardSpec, json: unknown, now: number): 
     : [];
   const readyOf = (p: Record<string, any>) => (p.status?.conditions ?? []).find((c: Record<string, any>) => c.type === "Ready");
   // Kubernetes records when a pod last became Ready or stopped being it, for a new pod and for a container that restarts inside an old one.
-  const rolling = pods.some((p) => now - Date.parse(String(readyOf(p)?.lastTransitionTime ?? p.metadata?.creationTimestamp ?? "")) < K8S_RESTART_MS);
+  const changing = (p: Record<string, any>) => now - Date.parse(String(readyOf(p)?.lastTransitionTime ?? p.metadata?.creationTimestamp ?? "")) < K8S_RESTART_MS;
   let restarts = 0;
   let storm = "";
   const notReady: string[] = [];
   for (const p of pods) {
     const cs: Record<string, any>[] = p.status?.containerStatuses ?? [];
     const readyCond = readyOf(p)?.status === "True";
-    if (!rolling && (p.status?.phase !== "Running" || !readyCond || cs.some((c) => !c.ready))) notReady.push(`${p.metadata?.name} is ${p.status?.phase ?? "unknown"}${readyCond ? "" : ", not Ready"}`);
+    if (!changing(p) && (p.status?.phase !== "Running" || !readyCond || cs.some((c) => !c.ready))) notReady.push(`${p.metadata?.name} is ${p.status?.phase ?? "unknown"}${readyCond ? "" : ", not Ready"}`);
     for (const c of cs) {
       restarts += Number(c.restartCount ?? 0);
       const term = c.lastState?.terminated;
@@ -153,6 +153,8 @@ export function stewardState(spec: K8sStewardSpec, json: unknown, now: number): 
       if (c.state?.waiting?.reason === "CrashLoopBackOff" || (!healthyRun && Number(c.restartCount ?? 0) >= K8S_STORM_RESTARTS && now - last < K8S_STORM_WINDOW_MS)) storm ||= `${p.metadata?.name}/${c.name} restarted ${c.restartCount} times (last ${Number.isFinite(last) ? Math.round((now - last) / 60_000) + " min ago" : "unknown"})`;
     }
   }
+  // One pod that changes does not excuse another that is down, and a workload that is whole again has recovered: its next outage is a new one.
+  const rolling = notReady.length === 0 && pods.some(changing) && !(ready >= desired && pods.every((p) => readyOf(p)?.status === "True"));
   if (wantedEntries.length === 0) {
     faults.set(`${spec.name}|bad-selector`, `${spec.name}: ${spec.kind} ${spec.workload} has no selector.matchLabels`);
   } else if (desired > 0 && ready > 0 && pods.length === 0) {
