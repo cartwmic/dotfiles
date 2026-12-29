@@ -3,13 +3,31 @@ namespace rg
 
 pub const FLOOR_DATE: str = "2026-12-22"
 pub const FLOOR_UTC: str = "2026-12-22T00:00:00"
+pub const GH_LIST_LIMIT: u64 = 1000u64
 
 pub struct MergedPr {
     pub number: u64,
     pub title: str,
     pub merged_at: str,
     pub body: str,
-    pub has_gh_review: bool,
+    pub earliest_gh_review_at: Option<str>,
+}
+
+pub struct ChatReview {
+    pub title: str,
+    pub completed_at: str,
+}
+
+pub fn record_review(mut map: Map<u64, str>, pr_num: u64, ts: str) {
+    match map.lookup(pr_num) {
+        .None => { map.insert(pr_num, ts.clone()) }
+        .Some(prev) => {
+            if prev.is_empty() { return }
+            if ts.is_empty() || ts < prev {
+                map.insert(pr_num, ts.clone())
+            }
+        }
+    }
 }
 
 @derive(std.Json)
@@ -123,12 +141,12 @@ pub fn extract_integrated_prs(body: str) -> Vec<u64> {
     out
 }
 
-/// Extract PR numbers for `repo` mentioned in review chat titles (e.g. `Review homelab 1235`, `Review cartwmic/dotfiles#3104`).
-pub fn extract_chat_reviewed_prs(repo: str, titles: [str]) -> Set<u64> {
-    let out = Set.new<u64>()
+/// Extract PR numbers for `repo` mentioned in completed review chat titles, keeping earliest completion time per PR.
+pub fn extract_chat_reviewed_prs(repo: str, chats: [ChatReview]) -> Map<u64, str> {
+    let out = Map.new<u64, str>()
     let aliases = repo_aliases(repo)
-    for title in titles {
-        let lower = ascii_lower(title)
+    for chat in chats {
+        let lower = ascii_lower(chat.title)
         if !has_word(lower, "review") && !has_word(lower, "reviewed") { continue }
         let bv = std.bytes.of_str(lower)
         let b = bv.view_of()
@@ -153,7 +171,7 @@ pub fn extract_chat_reviewed_prs(repo: str, titles: [str]) -> Set<u64> {
                     }
                     if num_start < b.len() {
                         if parse_leading_u64(b, num_start) is .Some((n, _)) {
-                            if n > 0u64 { out.insert(n) }
+                            if n > 0u64 { record_review(mut out, n, chat.completed_at) }
                         }
                     }
                 }
@@ -194,7 +212,7 @@ priv fn parse_pr_object(mut elem: std.json.Cursor) -> Option<MergedPr> fails { s
     let title = ""
     let merged_at = ""
     let body = ""
-    let has_gh_review = false
+    let earliest_gh_review_at: Option<str> = .None
     while true {
         let .Some(f) = elem.next_field()? else { break }
         let k = f.key_str()?
@@ -218,16 +236,36 @@ priv fn parse_pr_object(mut elem: std.json.Cursor) -> Option<MergedPr> fails { s
         } else if k == "reviews" {
             match f.value.kind()? {
                 .Array => {
-                    if f.value.next_elem()?.is_some() {
-                        has_gh_review = true
+                    while true {
+                        let .Some(rev) = f.value.next_elem()? else { break }
+                        let submitted = ""
+                        if rev.kind()? is .Object {
+                            while true {
+                                let .Some(rf) = rev.next_field()? else { break }
+                                if rf.key_str()? == "submittedAt" {
+                                    if rf.value.kind()? is .Str {
+                                        let raw = rf.value.as_str()?
+                                        submitted = try { common.utc_time(raw)? } catch { common.BadTime { .. } => raw }
+                                    }
+                                }
+                            }
+                        }
+                        match earliest_gh_review_at {
+                            .None => { earliest_gh_review_at = .Some(submitted) }
+                            .Some(prev) => {
+                                if !prev.is_empty() && (submitted.is_empty() || submitted < prev) {
+                                    earliest_gh_review_at = .Some(submitted)
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}
             }
         }
     }
-    if number > 0u64 && !merged_at.is_empty() {
-        .Some(MergedPr { number, title, merged_at, body, has_gh_review })
+    if number > 0u64 {
+        .Some(MergedPr { number, title, merged_at, body, earliest_gh_review_at })
     } else {
         .None
     }
@@ -255,18 +293,34 @@ pub fn parse_gh_prs(json_text: str) -> Vec<MergedPr> fails { std.json.Bad, std.M
     while true {
         let .Some(elem) = root.next_elem()? else { break }
         if parse_pr_object(mut elem)? is .Some(pr) {
-            out.push(move pr)
+            if !pr.merged_at.is_empty() {
+                out.push(move pr)
+            }
         }
     }
     out
 }
 
 pub fn in_window(ts: str, since_utc: str, until_utc: Option<str>) -> bool {
-    if ts < since_utc { return false }
+    if ts.is_empty() || ts < since_utc { return false }
     if until_utc is .Some(u) {
         if ts >= u { return false }
     }
     true
+}
+
+priv fn ts_before_or_at(review_ts: str, merged_at: str) -> bool {
+    review_ts.is_empty() || merged_at.is_empty() || review_ts <= merged_at
+}
+
+priv fn is_reviewed_before(pr_num: u64, gh_rev: Option<str>, merged_at: str, reviewed: Map<u64, str>) -> bool {
+    if gh_rev is .Some(ts) {
+        if ts_before_or_at(ts, merged_at) { return true }
+    }
+    if reviewed.lookup(pr_num) is .Some(ts) {
+        if ts_before_or_at(ts, merged_at) { return true }
+    }
+    false
 }
 
 /// Return bundle child PR numbers referenced by bundles in the window that are not present in `prs`.
@@ -288,7 +342,7 @@ pub fn missing_bundle_children(prs: [MergedPr], since_utc: str, until_utc: Optio
     missing
 }
 
-pub fn find_gaps(repo: str, prs: [MergedPr], reviewed: Set<u64>, since_utc: str, until_utc: Option<str>) -> RepoReport {
+pub fn find_gaps(repo: str, prs: [MergedPr], reviewed: Map<u64, str>, since_utc: str, until_utc: Option<str>) -> RepoReport {
     let eff_since = clamp_since(since_utc)
     let by_num = Map.new<u64, u64>()
     for i in 0u64..prs.len() {
@@ -296,6 +350,7 @@ pub fn find_gaps(repo: str, prs: [MergedPr], reviewed: Set<u64>, since_utc: str,
     }
 
     let bundle_of = Map.new<u64, u64>()
+    let bundle_merged_at = Map.new<u64, str>()
     let bundle_nums = Set.new<u64>()
     let bundle_children: Vec<(u64, u64)> = []
     let bundles = 0u64
@@ -307,6 +362,7 @@ pub fn find_gaps(repo: str, prs: [MergedPr], reviewed: Set<u64>, since_utc: str,
         if !integrated.is_empty() {
             bundles = bundles + 1u64
             bundle_nums.insert(pr.number)
+            bundle_merged_at.insert(pr.number, pr.merged_at.clone())
             for child in integrated.view_of() {
                 if bundle_of.lookup(child).is_none() {
                     bundle_of.insert(child, pr.number)
@@ -328,7 +384,7 @@ pub fn find_gaps(repo: str, prs: [MergedPr], reviewed: Set<u64>, since_utc: str,
         if checked.contains(pr.number) { continue }
         checked.insert(pr.number)
         merged = merged + 1u64
-        if pr.has_gh_review || reviewed.contains(pr.number) {
+        if is_reviewed_before(pr.number, pr.earliest_gh_review_at, pr.merged_at, reviewed) {
             reviewed_count = reviewed_count + 1u64
         } else {
             gaps.push(GapItem {
@@ -343,31 +399,35 @@ pub fn find_gaps(repo: str, prs: [MergedPr], reviewed: Set<u64>, since_utc: str,
     for pair in bundle_children.view_of() {
         let child_num = pair.0
         let bundle_num = pair.1
+        if bundle_nums.contains(child_num) { continue }
         if checked.contains(child_num) { continue }
         checked.insert(child_num)
+        let parent_merged = bundle_merged_at.lookup(bundle_num) ?? ""
         if by_num.lookup(child_num) is .Some(idx) {
             let child = prs[idx]
-            if !in_window(child.merged_at, eff_since, until_utc) { continue }
+            let eff_merged = if child.merged_at.is_empty() { parent_merged.clone() } else { child.merged_at.clone() }
+            if !in_window(eff_merged, eff_since, until_utc) { continue }
             merged = merged + 1u64
-            if child.has_gh_review || reviewed.contains(child_num) {
+            if is_reviewed_before(child.number, child.earliest_gh_review_at, eff_merged, reviewed) {
                 reviewed_count = reviewed_count + 1u64
             } else {
                 gaps.push(GapItem {
                     number: child.number,
                     title: child.title.clone(),
-                    merged_at: child.merged_at.clone(),
+                    merged_at: eff_merged,
                     from_bundle: .Some(bundle_num),
                 })
             }
         } else {
+            if !in_window(parent_merged, eff_since, until_utc) { continue }
             merged = merged + 1u64
-            if reviewed.contains(child_num) {
+            if is_reviewed_before(child_num, .None, parent_merged, reviewed) {
                 reviewed_count = reviewed_count + 1u64
             } else {
                 gaps.push(GapItem {
                     number: child_num,
                     title: "(from bundle #${bundle_num})",
-                    merged_at: "",
+                    merged_at: parent_merged,
                     from_bundle: .Some(bundle_num),
                 })
             }

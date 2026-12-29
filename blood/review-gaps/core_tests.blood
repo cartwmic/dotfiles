@@ -16,27 +16,27 @@ test "extract_integrated_prs follows land bundles" {
 }
 
 test "extract_chat_reviewed_prs requires review word boundary and repo ownership" {
-    let titles: Vec<str> = [
-        "Review cartwmic/cartwmic-homelab-v2#1203",
-        "Review homelab 1235",
-        "Review homelab #1354",
-        "Preview dotfiles #3002",
-        "Review other/dotfiles#3003",
-        "Unrelated homelab 9999 deploy",
-        "Review cartwmic/dotfiles#3104",
+    let chats: Vec<ChatReview> = [
+        ChatReview { title: "Review cartwmic/cartwmic-homelab-v2#1203", completed_at: "2026-12-24T10:00:00" },
+        ChatReview { title: "Review homelab 1235", completed_at: "2026-12-24T10:00:00" },
+        ChatReview { title: "Review homelab #1354", completed_at: "2026-12-24T10:00:00" },
+        ChatReview { title: "Preview dotfiles #3002", completed_at: "2026-12-24T10:00:00" },
+        ChatReview { title: "Review other/dotfiles#3003", completed_at: "2026-12-24T10:00:00" },
+        ChatReview { title: "Unrelated homelab 9999 deploy", completed_at: "2026-12-24T10:00:00" },
+        ChatReview { title: "Review cartwmic/dotfiles#3104", completed_at: "2026-12-24T10:00:00" },
     ]
-    let hl = extract_chat_reviewed_prs("cartwmic/cartwmic-homelab-v2", titles.view_of())
-    assert hl.contains(1203u64)
-    assert hl.contains(1235u64)
-    assert hl.contains(1354u64)
-    assert !hl.contains(9999u64)
-    assert !hl.contains(3104u64)
+    let hl = extract_chat_reviewed_prs("cartwmic/cartwmic-homelab-v2", chats.view_of())
+    assert hl.lookup(1203u64).is_some()
+    assert hl.lookup(1235u64).is_some()
+    assert hl.lookup(1354u64).is_some()
+    assert hl.lookup(9999u64).is_none()
+    assert hl.lookup(3104u64).is_none()
 
-    let df = extract_chat_reviewed_prs("cartwmic/dotfiles", titles.view_of())
-    assert df.contains(3104u64)
-    assert !df.contains(3002u64)
-    assert !df.contains(3003u64)
-    assert !df.contains(1203u64)
+    let df = extract_chat_reviewed_prs("cartwmic/dotfiles", chats.view_of())
+    assert df.lookup(3104u64).is_some()
+    assert df.lookup(3002u64).is_none()
+    assert df.lookup(3003u64).is_none()
+    assert df.lookup(1203u64).is_none()
 }
 
 test "trace folder matching and review result files" {
@@ -49,31 +49,35 @@ test "trace folder matching and review result files" {
     assert !has_trace_review_files(["body.src.md", "pr-record.md"])
 }
 
-test "find_gaps follows bundles, preserves from_bundle, and respects until" {
+test "find_gaps follows bundles, preserves from_bundle, respects until, rejects post-merge reviews, and handles null child mergedAt" {
     let prs: Vec<MergedPr> = [
-        MergedPr { number: 3106u64, title: "Land #3092, #3104, #3105", merged_at: "2026-12-28T11:59:59", body: "Integrates #3092 at aaaa\nIntegrates #3104 at bbbb\nIntegrates #3105 at cccc", has_gh_review: false },
-        MergedPr { number: 3092u64, title: "Reviewed change", merged_at: "2026-12-28T11:59:59", body: "", has_gh_review: false },
-        MergedPr { number: 3104u64, title: "Unreviewed change", merged_at: "2026-12-28T11:59:59", body: "", has_gh_review: false },
-        MergedPr { number: 3105u64, title: "After until boundary", merged_at: "2026-12-28T12:00:01", body: "", has_gh_review: false },
-        MergedPr { number: 3000u64, title: "Reviewed on GitHub", merged_at: "2026-12-25T10:00:00", body: "", has_gh_review: true },
-        MergedPr { number: 2500u64, title: "Old change before Dec 22", merged_at: "2026-12-21T23:59:59", body: "", has_gh_review: false },
+        MergedPr { number: 3106u64, title: "Land #3092, #3104, #3105, #3107", merged_at: "2026-12-28T11:59:59", body: "Integrates #3092 at aaaa\nIntegrates #3104 at bbbb\nIntegrates #3105 at cccc\nIntegrates #3107 at dddd", earliest_gh_review_at: .None },
+        MergedPr { number: 3092u64, title: "Reviewed change", merged_at: "2026-12-28T11:59:59", body: "", earliest_gh_review_at: .None },
+        MergedPr { number: 3104u64, title: "Unreviewed change", merged_at: "2026-12-28T11:59:59", body: "", earliest_gh_review_at: .None },
+        MergedPr { number: 3105u64, title: "After until boundary", merged_at: "2026-12-28T12:00:01", body: "", earliest_gh_review_at: .None },
+        MergedPr { number: 3107u64, title: "Null mergedAt child reviewed on GH", merged_at: "", body: "", earliest_gh_review_at: .Some("2026-12-28T11:00:00") },
+        MergedPr { number: 3000u64, title: "Reviewed on GitHub before merge", merged_at: "2026-12-25T10:00:00", body: "", earliest_gh_review_at: .Some("2026-12-25T09:00:00") },
+        MergedPr { number: 3001u64, title: "Reviewed on GitHub AFTER merge", merged_at: "2026-12-25T10:00:00", body: "", earliest_gh_review_at: .Some("2026-12-26T09:00:00") },
+        MergedPr { number: 2500u64, title: "Old change before Dec 22", merged_at: "2026-12-21T23:59:59", body: "", earliest_gh_review_at: .None },
     ]
-    let reviewed = Set.new<u64>()
-    reviewed.insert(3092u64)
+    let reviewed = Map.new<u64, str>()
+    reviewed.insert(3092u64, "2026-12-28T11:00:00")
     let rep = find_gaps("cartwmic/dotfiles", prs.view_of(), reviewed, "2026-12-10T00:00:00", .Some("2026-12-28T12:00:00"))
     assert rep.since == "2026-12-22T00:00:00"
     assert rep.bundles == 1u64
-    assert rep.merged == 3u64
-    assert rep.reviewed == 2u64
-    assert rep.gaps.len() == 1u64
+    assert rep.merged == 5u64
+    assert rep.reviewed == 3u64
+    assert rep.gaps.len() == 2u64
     assert rep.gaps[0u64].number == 3104u64
     assert rep.gaps[0u64].from_bundle == .Some(3106u64)
+    assert rep.gaps[1u64].number == 3001u64
+    assert rep.gaps[1u64].from_bundle == .None
 }
 
 test "missing_bundle_children identifies bundle PRs absent from list" {
     let prs: Vec<MergedPr> = [
-        MergedPr { number: 3106u64, title: "Land #3092, #2999", merged_at: "2026-12-28T12:00:00", body: "Integrates #3092 at aaaa\nIntegrates #2999 at bbbb", has_gh_review: false },
-        MergedPr { number: 3092u64, title: "Present", merged_at: "2026-12-28T12:00:00", body: "", has_gh_review: true },
+        MergedPr { number: 3106u64, title: "Land #3092, #2999", merged_at: "2026-12-28T12:00:00", body: "Integrates #3092 at aaaa\nIntegrates #2999 at bbbb", earliest_gh_review_at: .None },
+        MergedPr { number: 3092u64, title: "Present", merged_at: "2026-12-28T12:00:00", body: "", earliest_gh_review_at: .Some("2026-12-28T11:00:00") },
     ]
     let miss = missing_bundle_children(prs.view_of(), "2026-12-22T00:00:00", .None)
     assert miss.len() == 1u64

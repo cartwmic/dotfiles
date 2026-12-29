@@ -75,7 +75,7 @@ schedules:
     hosts: [agent-host]
     approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
     approved_at: "2026-12-04"
-    notes: "Off 2026-12-28: agent-host cannot read omarchy's review stores; replaced by the review-gaps Blood command on omarchy (called Mondays by the daily board look)."
+    notes: "Off 2026-12-28: agent-host cannot read omarchy's review stores; replaced by the review-gaps Blood command on omarchy (Coordinator adds it to AGENT-631 once live)."
   steward-obligations:
     kind: t3-workflow
     schedule: "every 60 minutes"

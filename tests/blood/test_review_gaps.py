@@ -84,6 +84,8 @@ class ReviewGapsTests(unittest.TestCase):
             workflow="review",
             input_json=json.dumps({"repo": "cartwmic/dotfiles", "pr": 3003}),
             result_json=json.dumps({"outcome": "reviewed"}),
+            ended_at="2026-12-28T11:00:00Z",
+            updated_at="2026-12-28T11:00:00Z",
         )
         t3_store.add(
             t3_home,
@@ -92,6 +94,8 @@ class ReviewGapsTests(unittest.TestCase):
             workflow="review",
             input_json=json.dumps({"repo": "cartwmic/dotfiles", "pr": 3002}),
             result_json=json.dumps({"outcome": "incomplete"}),
+            ended_at="2026-12-27T11:00:00Z",
+            updated_at="2026-12-27T11:00:00Z",
         )
         # Workflow child thread of an incomplete review run must NOT mark #3002 reviewed
         t3_store.add(
@@ -108,6 +112,14 @@ class ReviewGapsTests(unittest.TestCase):
             thread_id="workflow:wf-incomplete",
             role="assistant",
         )
+        t3_store.add(
+            t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="run-wf-inc",
+            thread_id="workflow:wf-incomplete",
+            status="completed",
+            completed_at="2026-12-27T10:05:00Z",
+        )
         # Unfinished non-workflow chat (no assistant reply) must NOT mark #3002 reviewed
         t3_store.add(
             t3_home,
@@ -116,6 +128,29 @@ class ReviewGapsTests(unittest.TestCase):
             title="Review dotfiles #3002",
             created_at="2026-12-27T11:00:00Z",
         )
+        # Interrupted non-workflow chat with an assistant progress message must NOT mark #3007 reviewed
+        t3_store.add(
+            t3_home,
+            "orchestration_v2_projection_threads",
+            thread_id="mcp:interrupted-review",
+            title="Review dotfiles #3007",
+            created_at="2026-12-26T10:00:00Z",
+        )
+        t3_store.add(
+            t3_home,
+            "orchestration_v2_projection_messages",
+            message_id="m-int",
+            thread_id="mcp:interrupted-review",
+            role="assistant",
+        )
+        t3_store.add(
+            t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="run-int",
+            thread_id="mcp:interrupted-review",
+            status="interrupted",
+            completed_at="2026-12-26T10:01:00Z",
+        )
         # Completed non-workflow chat review from BEFORE Dec 22 (still counts for a PR merged after Dec 22)
         t3_store.add(
             t3_home,
@@ -123,6 +158,14 @@ class ReviewGapsTests(unittest.TestCase):
             thread_id="mcp:chat-1",
             title="Review dotfiles #3004",
             created_at="2026-12-20T10:00:00Z",
+        )
+        t3_store.add(
+            t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="run-chat-1",
+            thread_id="mcp:chat-1",
+            status="completed",
+            completed_at="2026-12-20T10:05:00Z",
         )
 
     def test_end_to_end_wal_scripted_gh_bundles_traces_chats_and_floor(self):
@@ -154,16 +197,18 @@ class ReviewGapsTests(unittest.TestCase):
                         "cartwmic/dotfiles": [
                             {
                                 "number": 3010,
-                                "title": "Land #3001, #3003, #3006",
+                                "title": "Land #3001, #3003, #3006, #3009",
                                 "mergedAt": "2026-12-28T11:59:00Z",
-                                "body": "Integrates #3001 at aaaa\nIntegrates #3003 at bbbb\nIntegrates #3006 at cccc",
+                                "body": "Integrates #3001 at aaaa\nIntegrates #3003 at bbbb\nIntegrates #3006 at cccc\nIntegrates #3009 at dddd",
                                 "reviews": [],
                             },
                             {"number": 3001, "title": "Trace reviewed", "mergedAt": "2026-12-28T11:59:00Z", "body": "", "reviews": []},
                             {"number": 3002, "title": "Missing real review", "mergedAt": "2026-12-27T12:00:00Z", "body": "", "reviews": []},
                             {"number": 3003, "title": "Workflow reviewed", "mergedAt": "2026-12-28T11:59:00Z", "body": "", "reviews": []},
                             {"number": 3004, "title": "Pre-Dec-22 chat reviewed", "mergedAt": "2026-12-26T12:00:00Z", "body": "", "reviews": []},
-                            {"number": 3005, "title": "GitHub reviewed", "mergedAt": "2026-12-25T12:00:00Z", "body": "", "reviews": [{"state": "APPROVED"}]},
+                            {"number": 3005, "title": "GitHub reviewed", "mergedAt": "2026-12-25T12:00:00Z", "body": "", "reviews": [{"state": "APPROVED", "submittedAt": "2026-12-25T11:00:00Z"}]},
+                            {"number": 3007, "title": "Interrupted chat only", "mergedAt": "2026-12-26T12:00:00Z", "body": "", "reviews": []},
+                            {"number": 3008, "title": "Reviewed after merge", "mergedAt": "2026-12-26T12:00:00Z", "body": "", "reviews": [{"state": "APPROVED", "submittedAt": "2026-12-27T09:00:00Z"}]},
                             {"number": 2500, "title": "Before Dec 22", "mergedAt": "2026-12-21T23:59:59Z", "body": "", "reviews": []},
                         ]
                     },
@@ -174,7 +219,14 @@ class ReviewGapsTests(unittest.TestCase):
                             "mergedAt": "2026-12-28T11:59:00Z",
                             "body": "",
                             "reviews": [],
-                        }
+                        },
+                        "cartwmic/dotfiles#3009": {
+                            "number": 3009,
+                            "title": "Null mergedAt reviewed child",
+                            "mergedAt": None,
+                            "body": "",
+                            "reviews": [{"state": "APPROVED", "submittedAt": "2026-12-28T11:00:00Z"}],
+                        },
                     },
                 )
 
@@ -201,20 +253,68 @@ class ReviewGapsTests(unittest.TestCase):
                 rep = json.loads(res_json.stdout)[0]
                 self.assertEqual(rep["since"], "2026-12-22T00:00:00")
                 self.assertEqual(rep["bundles"], 1)
-                self.assertEqual(rep["merged"], 6)
-                self.assertEqual(rep["reviewed"], 4)
-                self.assertEqual([(g["number"], g.get("from_bundle")) for g in rep["gaps"]], [(3006, 3010), (3002, None)])
+                self.assertEqual(rep["merged"], 9)
+                self.assertEqual(rep["reviewed"], 5)
+                self.assertEqual(
+                    [(g["number"], g.get("from_bundle")) for g in rep["gaps"]],
+                    [(3008, None), (3007, None), (3006, 3010), (3002, None)],
+                )
 
                 res_txt = subprocess.run(base_cmd, env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(res_txt.returncode, 0, res_txt.stderr)
                 self.assertIn("#3006 (2026-12-28) [via #3010]: Unlisted bundle child", res_txt.stdout)
                 self.assertIn("#3002 (2026-12-27): Missing real review", res_txt.stdout)
+                self.assertIn("#3007 (2026-12-26): Interrupted chat only", res_txt.stdout)
+                self.assertIn("#3008 (2026-12-26): Reviewed after merge", res_txt.stdout)
 
                 log_file = root / "state/review-gaps/log.jsonl"
                 row = json.loads(log_file.read_text().splitlines()[-1])
                 self.assertEqual(row["outcome"], "ok")
                 self.assertEqual(row["repos"], ["cartwmic/dotfiles"])
-                self.assertEqual(row["gap_prs"], ["cartwmic/dotfiles#3006", "cartwmic/dotfiles#3002"])
+                self.assertEqual(
+                    row["gap_prs"],
+                    ["cartwmic/dotfiles#3008", "cartwmic/dotfiles#3007", "cartwmic/dotfiles#3006", "cartwmic/dotfiles#3002"],
+                )
+
+    def test_fails_closed_when_gh_list_reaches_limit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t3_home = root / "t3"
+            self._populate_store(t3_home)
+            db = t3_home / "userdata" / "statev2.sqlite"
+            traces = root / "traces"
+            traces.mkdir()
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            many = [
+                {"number": 4000 + i, "title": f"PR {i}", "mergedAt": "2026-12-28T10:00:00Z", "body": "", "reviews": []}
+                for i in range(1000)
+            ]
+            _write_fake_gh(bin_dir, {"cartwmic/dotfiles": many}, {})
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "XDG_STATE_HOME": str(root / "state"),
+            }
+            res = subprocess.run(
+                [
+                    str(self.binary),
+                    "--repo",
+                    "cartwmic/dotfiles",
+                    "--since",
+                    "2026-12-22",
+                    "--db",
+                    str(db),
+                    "--traces-dir",
+                    str(traces),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("reached limit 1000", res.stderr)
 
     def test_fails_closed_when_db_or_traces_dir_is_missing(self):
         with tempfile.TemporaryDirectory() as td:
