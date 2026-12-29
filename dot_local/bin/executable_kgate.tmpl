@@ -2343,12 +2343,12 @@ def add_git_dir(tar, path, arcname, keep):
                 add_git_dir(tar, os.path.join(path, name), arcname + "/" + name, keep)
 
 
-def archive(wt, common, files, extra, history=True, skipped=(), made=None):
-    """The tar stream (bytes) of the worktree files, its .git and the shared git folder (not with history=False: a kubectl cluster rebuilds a one-commit repo in the pod), plus extra {name: bytes}.
+def archive(wt, common, files, extra, history=True, skipped=(), made=None, output=None):
+    """The tar stream (written to output or returned as bytes) of the worktree files, its .git and the shared git folder (not with history=False: a kubectl cluster rebuilds a one-commit repo in the pod), plus extra {name: bytes}.
     With history, each skipped submodule gets an empty directory, so the shipped .git and the tree agree (git status is clean in the pod), and its repository under modules/ stays out.
     The shared git folder also leaves out rr-cache, the reflogs and the metadata of the other linked worktrees (see `lean`): about 190 of the 279 MB of a coordinator worktree's folder.
     `made`: what goes in the place of the git folder's own files (git_folder); of those only SHIPPED_GIT goes then."""
-    buf = io.BytesIO()
+    buf = io.BytesIO() if output is None else output
     root = lambda tarinfo: (setattr(tarinfo, "uid", 0), setattr(tarinfo, "gid", 0),
                             setattr(tarinfo, "uname", ""), setattr(tarinfo, "gname", ""), tarinfo)[-1]
 
@@ -2392,7 +2392,8 @@ def archive(wt, common, files, extra, history=True, skipped=(), made=None):
             info = tarfile.TarInfo(name)
             info.size, info.mode, info.mtime = len(data), 0o644, int(time.time())
             tar.addfile(info, io.BytesIO(data))
-    return buf.getvalue()
+    if output is None:
+        return buf.getvalue()
 
 
 {{- $coord_off := eq (includeTemplate "coordinator_hook_off" .) "true" }}
@@ -3737,13 +3738,13 @@ class Job:
             self.rec["service_cpu_usec"] = value
             self.note("cpu mssql %d usec" % value)
 
-    def execute(self, tar_bytes):
+    def execute(self, snapshot):
         """One exec: unpack, verify, run. Returns (markers, transport exit)."""
         script = self.cluster.exec_script(self.id)
         read, write = os.pipe()
         proc = self.cluster.popen(["exec", "-i", self.pod] + self.job_container() + ["--", "sh", "-c", script], stdin=subprocess.PIPE, stdout=write)
         os.close(write)
-        feeder = threading.Thread(target=lambda: self._send(proc, tar_bytes), daemon=True)
+        feeder = threading.Thread(target=lambda: self._send(proc, snapshot), daemon=True)
         feeder.start()
         markers = Markers(self.id)
         self.cut = False
@@ -3784,11 +3785,12 @@ class Job:
                 proc.terminate()
 
     @staticmethod
-    def _send(proc, data):
+    def _send(proc, snapshot):
         try:
-            proc.stdin.write(data)
-            proc.stdin.close()
-        except (BrokenPipeError, OSError):
+            with proc.stdin:
+                snapshot.seek(0)
+                shutil.copyfileobj(snapshot, proc.stdin)
+        except OSError:
             pass
 
     def fetch_out(self):
@@ -3866,6 +3868,10 @@ class Job:
     # -- the whole job
 
     def run(self):
+        with tempfile.TemporaryFile(dir=self.state) as snapshot:
+            return self.run_snapshot(snapshot)
+
+    def run_snapshot(self, snapshot):
         o = self.o
         skipped = []
         wt, common, files = worktree(os.getcwd(), skipped)
@@ -3948,8 +3954,8 @@ class Job:
                        "cache/%s/files.nul" % self.id: b"".join(os.fsencode(f) + b"\0" for f in files)}
         else:
             shipped = {"tmp/%s/job.json" % self.id: json.dumps(job).encode(), "tmp/%s/kgate.py" % self.id: open(os.path.realpath(__file__), "rb").read()}
-        tar_bytes = archive(wt, common, files, shipped, history=self.cluster.kind != "kubectl", skipped=skipped, made=git_folder(wt, common) if self.unknown else None)
-        self.note("%s %s tree %s, %d files, %.1f MB" % (self.rec["repo"], (self.rec["head"] or "no HEAD")[:12], tree[:12], len(files), len(tar_bytes) / 1e6))
+        archive(wt, common, files, shipped, output=snapshot, history=self.cluster.kind != "kubectl", skipped=skipped, made=git_folder(wt, common) if self.unknown else None)
+        self.note("%s %s tree %s, %d files, %.1f MB" % (self.rec["repo"], (self.rec["head"] or "no HEAD")[:12], tree[:12], len(files), snapshot.tell() / 1e6))
         self.wait_for_brake()
         self.reachable()
         self.check_nodes(pool_labels)
@@ -4014,7 +4020,7 @@ class Job:
         del secret_env, pull
         while True:
             try:
-                return self.attempt(manifests, cold, tar_bytes)
+                return self.attempt(manifests, cold, snapshot)
             except Lost as lost:
                 self.lost_after_start = self.rec["ran"]
                 message = str(lost) + (". " + LOST_ADVICE if self.lost_after_start else "")
@@ -4034,7 +4040,7 @@ class Job:
                 manifests, cold = self.rerun(why, make)
                 self.rec["cache"] = "pvc" if cold else "none"   # the record names the cache of the pod that ends the job: the rerun pod starts with the claim again
 
-    def attempt(self, manifests, cold, tar_bytes):
+    def attempt(self, manifests, cold, snapshot):
         """One pod: create it, run CMD in it, read what it reported. Returns CMD's exit code; raises Lost when the pod went before CMD reported its end."""
         self.t_pod = time.time()
         self.pod_t0 = self.pod_t0 or self.t_pod
@@ -4045,7 +4051,7 @@ class Job:
         self.rec["pod_start_s"] = round(time.time() - self.t_pod, 1)
         self.note("pod running on %s" % self.rec["node"])
         self.register()  # again, now that the node is known (kgate cancel --list shows it)
-        seen, transport = self.execute(tar_bytes)
+        seen, transport = self.execute(snapshot)
         self.seen = seen
         restarted = self.sidecar == "dind" and "running" in seen and self.docker_ended(seen)   # a job whose CMD never started has no daemon death to report
         if self.sidecar and not restarted:   # after a restart the cgroup is the new container's, and its peak says nothing about the job
@@ -4676,9 +4682,9 @@ class TestJob(Job):
     given = False   # a pod may have been given the test: set before it is, and never cleared
     lost = False    # the job ended because the pod's answer did not arrive
 
-    def execute(self, tar_bytes):
+    def execute(self, snapshot):
         self.given = True
-        return super().execute(tar_bytes)
+        return super().execute(snapshot)
 
     def run(self):
         try:

@@ -6281,7 +6281,24 @@ class BrakeHomelab(OnThreads, unittest.TestCase):
     folder is empty or missing. It does not know what a reason is: the tests use made-up names."""
     for _name in ("kgate_popen", "launcher", "records", "calls", "op_env", "profile"):
         locals()[_name] = getattr(Black, _name)
-    REAL = {"test_a_stop_while_paused_ends_the_job_with_no_pod"}   # a signal
+    REAL = {"test_a_stop_while_paused_ends_the_job_with_no_pod", "test_waiting_keeps_the_submitted_tree_without_holding_it_in_ram"}
+
+    @unittest.skipUnless(Path("/proc/self/status").exists(), "Linux resident memory accounting")
+    def test_waiting_keeps_the_submitted_tree_without_holding_it_in_ram(self):
+        folder = self.brake(lag="held")
+        payload = self.repo / "payload"
+        with payload.open("wb") as f:
+            f.truncate(64 * 1024 * 1024)
+        proc = self.start("--", "cat", "tracked.txt", env=self.env())
+        self.read_until(proc, "paused: ")
+        status = Path(f"/proc/{proc.pid}/status").read_text()
+        resident_kib = int(re.search(r"^VmRSS:\s+(\d+)", status, re.M)[1])
+        self.assertLess(resident_kib * 1024, payload.stat().st_size)
+        (self.repo / "tracked.txt").write_text("edited after submission\n")
+        (folder / "lag").unlink()
+        out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("tracked and changed", out)
 
     def brake(self, **reasons):
         folder = self.tmp / "coordinator" / "brake"
