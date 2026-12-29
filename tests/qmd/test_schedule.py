@@ -605,7 +605,12 @@ exec /usr/bin/perl "$@"
             p.send_signal(signal.SIGTERM)
         p.communicate(timeout=20)
         self.assertEqual(p.returncode, 143)
-        self.assertEqual((self.fake / "signals").read_text(), "term\n")
+        signals = (self.fake / "signals").read_text()
+        if group:
+            # Group SIGTERM reaches the child directly and the runner also forwards TERM to it.
+            self.assertIn(signals.splitlines(), (["term"], ["term", "term"]))
+        else:
+            self.assertEqual(signals, "term\n")
         self.assertIn("end rc=143", self.day)
         self.assertEqual(list(self.logs.glob(".run.*")), [], "the temporary files are removed")
 
