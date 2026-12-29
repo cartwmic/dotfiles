@@ -161,9 +161,9 @@ schedules:
     schedule: "daily 03:00 (local time there, after T3's own update)"
     enabled: true
     hosts: [work-computer]
-    approved_by: "michael (29 December 2026, on the question how approved set-up changes reach the work computer, choices once, nightly or not now: 'nightly')"
+    approved_by: "michael (29 December 2026, on the question how approved set-up changes reach the work computer, choices once, nightly or not now: 'Twelve nightly.')"
     approved_at: "2026-12-29"
-    notes: "The normal update of the set-up on the work computer (`dotfiles-update`) as the last step of its nightly job (docs/t3-nightly.md, The work computer). No model call. A file changed there is left alone and told once. Off, on that computer: touch ~/.config/agent-harness/dotfiles-nightly.off."
+    notes: "The normal update of the set-up on the work computer (`dotfiles-update`) as the last step of its nightly job (docs/t3-nightly.md, The work computer). No model call. Files edited there stay untouched. The regular night message names them when the recorded list changes. Off, on that computer: touch ~/.config/agent-harness/dotfiles-nightly.off."
   pve-pool01-replicate:
     kind: systemd-timer
     schedule: "daily 04:15 PST"

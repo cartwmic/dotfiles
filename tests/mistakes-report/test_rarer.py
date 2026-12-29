@@ -355,6 +355,8 @@ class AgentsTest(unittest.TestCase):
         def daily(day, **extra):
             return dict(dict(utc=at(day), workflow="agent-cases", run=str(day), stage="result", why="daily",
                              agents=["lead"], moved=[loss], chance=1), **extra)
+        repeated = dict(loss, before=6, beforeTotal=6, now=1, nowTotal=3)
+        self.assertIn("Worse: lead, board (m) 6/6 → 1/3", page(None, "", agents([daily(2, moved=[repeated])])))
         # The run of day 5 was stopped: it has answers and no result.
         rows = [daily(10, moved=[gain]), daily(2), daily(1, moved=[gain], chance=0),
                 daily(3, why="command", repair=True, moved=[gain]), daily(4, why="command"),
@@ -362,11 +364,11 @@ class AgentsTest(unittest.TestCase):
         text = page(None, "", agents(rows))
         self.assertIn("This week: 1 changed agent tested, 2 right, 2 wrong, $1.00 without the grading", text)
         self.assertIn("Since the start: 1 changed agent tested, 3 right, 3 wrong, $1.50", text)
-        self.assertEqual(text.count("Worse: lead, board (m) 3 → 0"), 2)
+        self.assertEqual(text.count("Worse: lead, board (m) 3/3 → 0/3"), 2)
         # Each morning is a comparison of its own, also with the same text as an earlier one.
-        self.assertIn("Better: lead, quiet (m) 1 → 3, lead, quiet (m) 1 → 3.", text)
-        self.assertIn("2 differed by one answer, which can be chance", text)
-        self.assertIn("Repairs tried by hand: 1. Better: lead, quiet (m) 1 → 3", text)
+        self.assertIn("Better: lead, quiet (m) 1/3 → 3/3, lead, quiet (m) 1/3 → 3/3.", text)
+        self.assertIn("2 smaller differences could be chance", text)
+        self.assertIn("Repairs tried by hand: 1. Better: lead, quiet (m) 1/3 → 3/3", text)
         self.assertIn("Do the tests tell us anything useful? Not measured", page(None, "", agents(rows, [daily(5, moved=[{}])])))
         self.assertIn("No daily test has run yet", page(None, "", agents([dict(utc=at(1), workflow="agent-cases", stage="result", why="review", pr=7)])))
 

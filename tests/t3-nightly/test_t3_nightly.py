@@ -413,15 +413,15 @@ class Nights(Case):
 
 
 class Checks(Case):
-    def test_a_failure_without_a_file_list_keeps_the_previous_hold(self):
+    def test_settings_notices_name_only_changed_holds_and_every_failure(self):
         previous = ["~/a"]
-        held, text = self.job.work_notice("app failed", {"result": "failed", "why": "pull failed"}, previous)
-        self.assertEqual(held, previous)
-        self.assertIn("app failed", text)
-        self.assertIn("pull failed", text)
-        self.assertNotIn("~/a", text)
-        self.assertEqual(self.job.work_notice(None, {"held": []}, previous), ([], ""))
-
+        failure = {"result": "failed", "why": "pull failed"}
+        self.assertEqual(self.job.work_notice({"held": previous}, previous), [])
+        self.assertEqual(self.job.work_notice({"held": []}, previous), [])
+        self.assertIn("~/b", self.job.work_notice({"held": ["~/b"]}, previous)[0])
+        warning, = self.job.work_notice(failure, previous)
+        self.assertIn("pull failed", warning)
+        self.assertNotIn("~/a", warning)
 
     def test_a_backup_or_a_volume_with_its_only_whole_copy_here_says_no(self):
         def replica(node="other", **spec):
@@ -1042,64 +1042,28 @@ exit %d
         self.assertEqual(self.run_files_night().returncode, 0)
         self.assertEqual(self.left("told").count("left them as they are: ~/a."), 1)
 
-    def test_after_acceptance_only_the_local_save_retries(self):
-        self.update_of_our_files("~/a", code=3)
-        self.put(self.tool, """#!/bin/sh
-cat >> "$HOME/told"
-mkdir -p "$HOME/.local/state/agent-ops/t3-nightly.unsent.new"
-""")
-        mac = self.job.Mac()
-        mac.now = lambda: time.mktime((2026, 12, 24, 4, 0, 0, 0, 0, -1))
-        waits = []
-        def recover(seconds):
-            waits.append(seconds)
-            if len(waits) == 2:
-                (self.job.LOGS / "t3-nightly.unsent.new").rmdir()
-            self.assertLessEqual(len(waits), 2)
-        mac.sleep = recover
-        with contextlib.redirect_stdout(io.StringIO()) as journal:
-            self.job.main(["mac"], mac)
-        self.assertEqual(waits, [60, 60])
-        self.assertIn("T3 accepted", journal.getvalue())
-        self.assertEqual(self.run_files_night().returncode, 0)
-        self.assertEqual(self.left("told").count("left them as they are: ~/a."), 1)
-
-    def test_an_unreadable_history_does_not_repeat_the_hold(self):
-        self.update_of_our_files("~/a", code=3)
-        self.assertEqual(self.run_files_night().returncode, 0)
-        history = self.job.LOGS / "t3-nightly.jsonl"
-        history.rename(history.with_suffix(".old"))
-        history.touch(mode=0o200)
-        try:
-            self.assertEqual(self.run_files_night().returncode, 0)
-        finally:
-            history.chmod(0o600)
-        self.assertEqual((self.left("updates"), self.left("told").count("left them as they are: ~/a.")), ("0\n0\n", 1))
-
-    def test_recovering_warning_storage_does_not_repeat_the_update(self):
-        self.update_of_our_files("~/a", code=3)
-        blocked = self.job.LOGS / "t3-nightly.unsent.new"
-        blocked.mkdir(parents=True)
-        mac = self.job.Mac()
-        mac.now = lambda: time.mktime((2026, 12, 24, 4, 0, 0, 0, 0, -1))
-        mac.sleep = lambda seconds: blocked.rmdir()
-        self.put(self.tool, '#!/bin/sh\ncat >> "$HOME/told"\n')
-        self.job.main(["mac"], mac)
-        self.assertEqual((self.left("updates"), self.left("told").count("left them as they are: ~/a.")), ("0\n", 1))
-
-    def test_warning_storage_failure_cannot_skip_either_update_or_its_log(self):
+    def test_both_failures_wait_in_the_same_plain_text_message(self):
         self.brings = OLD
+        self.update_of_our_files("~/a", code=1, more={"error": "refresh failed"})
+        with self.assertRaisesRegex(SystemExit, "T3 did not take"):
+            self.night(up_after=10 ** 9)
+        pending = (self.job.LOGS / "t3-nightly.unsent").read_text()
+        self.assertTrue(pending.startswith("The nightly update of "))
+        for part in ("It stopped at work-computer", "left them as they are: ~/a.", "set-up failed: refresh failed.", "Log:"):
+            self.assertEqual(pending.count(part), 1)
+        self.brings = NEW
         self.update_of_our_files("~/a", code=3)
-        blocked = self.job.LOGS / "t3-nightly.unsent.new"
-        blocked.mkdir(parents=True)
-        with self.assertRaisesRegex(SystemExit, "could not save"):
-            self.night()
-        self.assertEqual([(r["machine"], r["result"]) for r in self.lines()],
-                         [("work-computer", "failed"), ("files", "held")])
-        self.assertEqual(self.left("updates"), "0\n")
-        blocked.rmdir()
         self.night()
-        self.assertEqual(self.left("told").count("left them as they are: ~/a."), 1)
+        self.assertEqual(self.left("told").strip(), pending.strip())
+        self.assertFalse((self.job.LOGS / "t3-nightly.unsent").exists())
+
+    def test_a_missing_history_never_silences_a_new_warning(self):
+        self.update_of_our_files("~/a", code=3)
+        self.night()
+        (self.job.LOGS / "t3-nightly.jsonl").unlink()
+        self.update_of_our_files("~/b", code=3)
+        self.night()
+        self.assertIn("left them as they are: ~/b.", self.left("told"))
 
     def test_a_failed_refresh_still_names_held_files_and_a_failed_script_is_named(self):
         self.update_of_our_files("~/a", code=1, more={"error": "external refresh failed"})

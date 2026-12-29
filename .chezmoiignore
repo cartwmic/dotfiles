@@ -448,6 +448,7 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 # agent-host-sync (docs/agent-host-sync.md): makes the agent host follow this computer. Only on omarchy, like the shared Plane copy above: not on a Mac, the work profile or the agent host itself.
 .local/bin/agent-host-sync
 .config/agent-harness/agent-host-follow
+.config/agent-harness/mini-follow
 {{- end }}
 
 {{- if not (includeTemplate "plane_shared" . | fromJson).host }}

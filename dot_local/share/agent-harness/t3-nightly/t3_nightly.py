@@ -6,7 +6,7 @@ new version with its own record at `committed`. T3 makes the copy and goes back 
 is too old for the new build is left out, and told, and the others go on. Guide: docs/t3-nightly.md.
 
     python3 -I - there look|renew|copy|update VERSION|install TOKEN|programs     the half that runs on the machine itself; this file is sent to it over standard input
-    t3_nightly.py mac                                   the same night on the work computer, for its own T3, and then the normal update of our set-up there (local.t3-nightly.plist)
+    t3_nightly.py mac                                   the same night on the work computer, for its own T3 and then its settings (local.t3-nightly.plist)
 """
 import base64
 import contextlib
@@ -373,9 +373,6 @@ class World:
 
 class Mac(World):
     """The work computer. launchd starts a missed night when the Mac wakes, so the job looks at the clock."""
-    accepted = ""
-    report = None
-
     def not_now(self):
         at = time.localtime(self.now())
         return None if at.tm_hour == 3 else "it is not between 03:00 and 04:00"
@@ -473,66 +470,16 @@ def entry(world, machine, **more):
     return {"run": RUN, "utc": dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "machine": machine, **more}
 
 
-def night(world, machines):
-    """All machines, one after the other. What the Coordinator has to know, or nothing."""
-    told, newest, date = [], None, dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%-d %B %Y")   # it may be read a day later
-    for row in [row for row in machines if row["on"]]:
-        line = entry(world, row["name"], result="done")
-        try:
-            why = world.not_now()
-            if why:
-                line.update(result="skipped", why=why)
-            else:
-                newest = newest or world.newest()
-                visit(world, row, newest, line)
-        except LeftOut as error:
-            line.update(result="left out", why=str(error))
-            told.append("%s was left out: %s The night went on with the others." % (row["name"], line["why"]))
-        except Exception as error:
-            line.update(result="failed", why=str(error) if isinstance(error, Failed) else "%s: %s" % (type(error).__name__, error))
-            told.append("It stopped at %s: %s.%s" % (row["name"], line["why"], "" if "app" in row else " Nothing more was updated that night."))
-        told += ["%s could not be updated on %s: %s." % (p["program"], row["name"], p["why"]) for p in line.get("programs", []) if p["result"] == "failed"]
-        log(line)
-        if line["result"] not in ("done", "left out"):
-            break
-    return "\n".join(["The nightly update of %s:" % date, *told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
-
-
-def deliver(world):
-    """One try to tell what lies in the file; why it failed, or None. The file goes only when T3 has the message, so it outlives a restart of this computer."""
-    unsent = LOGS / "t3-nightly.unsent"
-    try:
-        error = world.tell(unsent.read_text()) if unsent.exists() else None
-        if not error:
-            unsent.unlink(missing_ok=True)
-    except Exception as broken:   # nothing about a message may stop a night
-        error = "%s: %s" % (type(broken).__name__, broken)
-    if error and not SAID:   # once a run
-        SAID.append(error)
-        print("t3-nightly: T3 did not take the message (%s); it waits in %s" % (error, unsent), flush=True)
-    return error
-
-
-def queued():
-    """The last held paths and the message still awaiting delivery. Older queues contain only message text."""
-    try:
-        text = (LOGS / "t3-nightly.unsent").read_text()
-    except FileNotFoundError:
-        return [], ""
-    if text.startswith('{"held":'):
-        state = json.loads(text)
-        return state["held"], state["pending"]
-    return [], text
-
-
-def save_queue(held, pending):
-    queue = LOGS / "t3-nightly.unsent"
-    if not held and not pending:
-        queue.unlink(missing_ok=True)
-        return
-    temp = queue.with_suffix(".unsent.new")
-    temp.write_text(json.dumps({"held": held, "pending": pending}) if held else pending)
-    temp.replace(queue)
+def last_held_files():
+    held = []
+    with contextlib.suppress(OSError):
+        with open(LOGS / "t3-nightly.jsonl", errors="replace") as history:
+            for row in history:
+                with contextlib.suppress(json.JSONDecodeError):
+                    line = json.loads(row)
+                    if isinstance(line, dict) and line.get("machine") == "files" and "held" in line:
+                        held = line["held"]
+    return held
 
 
 def update_files():
@@ -569,7 +516,7 @@ def files(world, config):
     return line
 
 
-def work_notice(told, line, previous):
+def work_notice(line, previous):
     messages = []
     held = line.get("held", previous)
     if held and held != previous:
@@ -577,52 +524,51 @@ def work_notice(told, line, previous):
                         "ask, and then run `dotfiles-update --take-source PATH` (it saves the copy here first)." % ", ".join(held))
     if line.get("result") == "failed":
         messages.append("The nightly update of our set-up failed: %s. It is tried again the next night. Whole output: ~/Library/Logs/t3-nightly.log" % line["why"])
-    if messages:
-        messages.append("Log: ~/.local/state/agent-ops/t3-nightly.jsonl")
-    if told:
-        messages.insert(0, told)
-    return held, "\n".join(messages)
+    return messages
 
 
-def delivery_failure(world, error, final=False):
-    queue = LOGS / "t3-nightly.unsent"
-    if world.accepted:
-        return f"T3 accepted the message but could not record delivery in {queue} ({error})"
-    if world.report:
-        return f"Nightly update could not save its report in {queue} ({error})"
-    verb = "stays" if final else "waits"
-    return f"T3 did not take the message ({error}); it {verb} in {queue}"
+def night(world, machines, work_config=None):
+    """All machines, one after the other. What the Coordinator has to know, or nothing."""
+    told, newest, date = [], None, dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%-d %B %Y")   # it may be read a day later
+    for row in [row for row in machines if row["on"]]:
+        line = entry(world, row["name"], result="done")
+        try:
+            why = world.not_now()
+            if why:
+                line.update(result="skipped", why=why)
+            else:
+                newest = newest or world.newest()
+                visit(world, row, newest, line)
+        except LeftOut as error:
+            line.update(result="left out", why=str(error))
+            told.append("%s was left out: %s The night went on with the others." % (row["name"], line["why"]))
+        except Exception as error:
+            line.update(result="failed", why=str(error) if isinstance(error, Failed) else "%s: %s" % (type(error).__name__, error))
+            told.append("It stopped at %s: %s.%s" % (row["name"], line["why"], "" if work_config else " Nothing more was updated that night."))
+        told += ["%s could not be updated on %s: %s." % (p["program"], row["name"], p["why"]) for p in line.get("programs", []) if p["result"] == "failed"]
+        log(line)
+        if line["result"] not in ("done", "left out"):
+            break
+    if work_config is not None:
+        previous = last_held_files()
+        result = files(world, work_config)
+        if result:
+            told.extend(work_notice(result, previous))
+    return "\n".join(["The nightly update of %s:" % date, *told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
 
 
-def deliver_work(world):
-    """Retry a failed local save without resending accepted text. New notices can follow it in the same queue."""
+def deliver(world):
+    """One try to tell what lies in the file; why it failed, or None. The file goes only when T3 has the message, so it outlives a restart of this computer."""
+    unsent = LOGS / "t3-nightly.unsent"
     try:
-        held, pending = queued()
-        if world.accepted:
-            pending = pending.removeprefix(world.accepted)
-            save_queue(held, pending)
-            world.accepted = ""
-        if world.report:
-            current, text = work_notice(*world.report, held)
-            if text or current != held:
-                pending += text + "\n\n" if text else ""
-                save_queue(current, pending)
-                held = current
-            world.report = None
-            if text:
-                world.notice(text)
-        if not pending:
-            return None
-        error = world.tell(pending)
+        error = world.tell(unsent.read_text()) if unsent.exists() else None
         if not error:
-            world.accepted = pending
-            save_queue(held, "")
-            world.accepted = ""
-    except Exception as broken:
+            unsent.unlink(missing_ok=True)
+    except Exception as broken:   # nothing about a message may stop a night
         error = "%s: %s" % (type(broken).__name__, broken)
-    if error and not SAID:
+    if error and not SAID:   # once a run
         SAID.append(error)
-        print("t3-nightly: " + delivery_failure(world, error), flush=True)
+        print("t3-nightly: T3 did not take the message (%s); it waits in %s" % (error, unsent), flush=True)
     return error
 
 
@@ -644,12 +590,10 @@ def start_mac_session():
 def main(argv, world=None):
     if argv[:1] == ["there"]:
         return print(json.dumps({"look": look, "renew": renew, "copy": copy, "update": update, "install": install, "programs": programs}[argv[1]](*argv[2:])))
-    work = argv == ["mac"]
-    world, config = world or (Mac() if work else World()), HOME / ".config/agent-harness"
+    world, config = world or (Mac() if argv == ["mac"] else World()), HOME / ".config/agent-harness"
     LOGS.mkdir(parents=True, exist_ok=True)
     until = world.now() + world.patience()
-    send = deliver_work if work else deliver
-    send(world)
+    deliver(world)   # what an earlier night could not tell; it never holds up this one
     if (config / "t3-nightly.off").exists():
         return print("t3-nightly: off (%s is there)" % (config / "t3-nightly.off"))
     approved, why = world.approved(config)
@@ -664,7 +608,7 @@ def main(argv, world=None):
                 if not left:
                     return log(entry(world, "all", result="skipped", why="another job holds t3-nightly.lock"))
                 world.sleep(60)
-        told = night(world, world.machines(config))
+        told = night(world, world.machines(config), config if argv == ["mac"] else None)
         if not argv:
             try:
                 jobs = world.release_jobs()
@@ -673,16 +617,12 @@ def main(argv, world=None):
             except Exception as error:
                 release_error = f"Release check failed ({type(error).__name__}). It will retry next night."
                 log(entry(world, "releases", result="failed", why=release_error))
-        if work:
-            world.report = told, files(world, config) or {}
-        elif told:
-            with open(LOGS / "t3-nightly.unsent", "a") as unsent:
+        if told:
+            with open(LOGS / "t3-nightly.unsent", "a") as unsent:   # behind what still waits there
                 unsent.write(told + "\n\n")
             world.notice(told)
-    while error := send(world):
+    while error := deliver(world):   # without the lock: this computer's own T3 may be the one that is down
         if world.now() > until:
-            if work:
-                sys.exit("t3-nightly: " + delivery_failure(world, error, final=True))
             sys.exit("t3-nightly: T3 did not take the message (%s); it stays in %s" % (error, LOGS / "t3-nightly.unsent"))
         world.sleep(60)
 

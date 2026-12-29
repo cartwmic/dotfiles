@@ -104,8 +104,8 @@ workflow("agent-cases", {
     log("result", outcome, Date.now(), { problems, ...(notice && { summary: notice }), ...result, ...(p.base ? { repair: true } : { held: heldNow(entries, rows) }) });
     let alert = "";
     if (p.why === "daily") {
-      for (const move of result.moved) if (move.now < move.before) {
-        alert += `Worse: ${move.agent}, ${move.case}, ${move.model}: ${move.before} → ${move.now} right out of 3.\n`;
+      for (const move of result.moved) if (move.now * move.beforeTotal < move.before * move.nowTotal) {
+        alert += `Worse: ${move.agent}, ${move.case}, ${move.model}: ${move.before}/${move.beforeTotal} → ${move.now}/${move.nowTotal} right.\n`;
       }
       for (const entry of entries) {
         if (!credit && !complete(entry, rows)) alert += `Incomplete: ${entry.agent}, ${entry.id}, ${entry.label}: ${shown(tally(current(entry, rows), entry.now))}. The next morning asks again.\n`;
