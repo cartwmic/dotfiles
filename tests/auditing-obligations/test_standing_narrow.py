@@ -435,6 +435,18 @@ class PureNarrowCoreTest(unittest.TestCase):
             self.assertEqual(verdict["verdict"], "UNVERIFIED")
             self.assertIn("not found", verdict["evidence"])
 
+    def test_correction_requires_the_exact_promise_quote_and_time(self):
+        row = make_reg_row("P", "I will fix exports", "exports", rtype="promise")
+        row["ref"] = "correction m3 promise m1"
+        original = {"message_id": "m1", "thread_id": "main", "time": row["time"], "text": row["words"]}
+        correction = dict(original, message_id="m3", time="2030-05-01T10:12:00Z", text="Exports failed")
+        for change in ({"words": "I will fix imports"}, {"time": "2030-05-01T09:11:00Z"}):
+            with self.subTest(change=change):
+                plan = sn.build_narrow_plan([{**row, **change}], [], [], [original, correction], {},
+                                            "2030-05-01T11:00:00Z", thread_of={"P": "main"})
+                self.assertEqual(plan["to_check"], [])
+                self.assertEqual(plan["cached_verdicts"][0]["verdict"], "UNVERIFIED")
+
     def test_standing_promise_reopens_on_new_reply_with_or_without_register(self):
         end = "2030-05-01T10:00:00.000Z"
         row = make_reg_row("P", "ask before restoring", "ask before restoring", rtype="promise")
@@ -647,6 +659,52 @@ class RealCallerJourneyTest(unittest.TestCase):
         )
         os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
         return str(script)
+
+    def test_unmatched_correction_gets_a_new_read_after_a_later_report(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
+        (self.t3 / "workflows").mkdir(exist_ok=True)
+        (self.t3 / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "t-main"')
+
+        def run(*args):
+            result = stand(*args, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        def window(day):
+            return Path(json.loads(run("inputs", "--now", f"2030-05-0{day}T11:00:00Z",
+                                       "--run-id", str(day), "--t3-home", str(self.t3)))["out"])
+
+        when = "2030-05-01T10:12:00.000Z"
+        self.add_msg(when, "Correction: exports still fail", role="assistant", by="agent")
+        self.add_msg("2030-05-01T10:15:00.000Z", "Exports fixed elsewhere", "t-other", "assistant", "agent")
+        out = window(1)
+        row = make_reg_row("P", "Correction: exports still fail", "fix exports", when, "promise", str(out / "threads/t-main.json"))
+        row["ref"] = "correction m1 promise not-found"
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        run("prepare", "--out", str(out), "--t3-home", str(self.t3))
+        run("merge-verdicts", "--out", str(out))
+        run("settle", "--out", str(out), "--now", "2030-05-01T11:00:00Z")
+        finding, = tsv_rows(out / "NEW.tsv")
+        self.assertIn("not found", finding["evidence"])
+        run("ack", "--run-id", "1")
+
+        report = "2030-05-02T10:10:00.000Z"
+        self.add_msg(report, "The export fix I promised now works. I downloaded the file.", role="assistant", by="agent")
+        out = window(2)
+        run("carry", "--out", str(out))
+        shutil.copyfile(out / "carry.tsv", out / "OBLIGATIONS.tsv")
+        prepared = json.loads(run("prepare", "--out", str(out), "--t3-home", str(self.t3)))
+        self.assertEqual(prepared["to_check"], 1)
+        request = (out / "narrow/requests" / (finding["id"] + ".md")).read_text()
+        self.assertIn("Earlier promise not found", request)
+        self.assertIn("downloaded", run("replies", "--out", str(out), finding["id"], "--all"))
+        judged = {"id": finding["id"], "verdict": "DONE", "reply_at": report, "evidence": "Downloaded the promised export"}
+        (out / "narrow/judged.jsonl").write_text(json.dumps(judged) + "\n")
+        run("merge-verdicts", "--out", str(out))
+        run("settle", "--out", str(out), "--now", "2030-05-02T11:00:00Z")
+        self.assertIn(report, (out / "VERDICTS.tsv").read_text())
+        self.assertEqual(tsv_rows(out / "NEW.tsv"), [])
+        self.assertNotIn(finding["id"], (STATE / "standing/open.tsv").read_text())
 
     def test_correction_an_hour_after_delivery(self):
         self.check_corrected_delivery("2030-05-01T10:12:00.000Z", "2030-05-01T11:00:00Z")

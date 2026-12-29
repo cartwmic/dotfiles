@@ -527,9 +527,12 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             pair = re.fullmatch(r"correction (\S+) promise (\S+)", row["ref"])
             messages = {a.get("message_id"): a for a in answers if a["thread_id"] == row_thread}
             correction = messages.get(pair[1]) if pair else None
-            original = messages.get(pair[2]) if pair else None
-            if (not original or not correction or original["time"] != row["time"] or original["time"] >= correction["time"]
-                    or normalize_space(row["words"]) not in normalize_space(original["text"])):
+            unmatched = pair and pair[2] == "not-found"
+            source = correction if unmatched else (messages.get(pair[2]) if pair else None)
+            if (not source or not correction or source["time"] != row["time"]
+                    or normalize_space(row["words"]) not in normalize_space(source["text"])
+                    or (not unmatched and source["time"] >= correction["time"])
+                    or (unmatched and not later_replies(answers, row_thread, correction["time"]))):
                 cached_verdicts.append({"id": row["id"], "verdict": "UNVERIFIED", "probe": "", "probed_at": "",
                                         "evidence": row["ref"] + ": earlier promise not found"})
                 return
@@ -784,6 +787,9 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
         if item.get("correction"):
             correction = item["correction"]
             block.extend(["", row["ref"], correction["time"], correction["text"]])
+            if row["ref"].endswith(" promise not-found"):
+                block.append("Earlier promise not found. Check later replies for the exact commitment and its outcome. "
+                             "Keep UNVERIFIED if the connection is unclear.")
         if closed_lines:
             block.extend([
                 "",
