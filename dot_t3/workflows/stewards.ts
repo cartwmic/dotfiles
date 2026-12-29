@@ -71,10 +71,11 @@ function settledThisRun(skill: string, runId: string): boolean {
 }
 // How long a run waits for that row once the audit submitted its result, and how often it looks. STEWARD_SETTLE_WAIT_MS and STEWARD_SETTLE_POLL_MS replace them (the tests).
 const settleWaitMs = () => Number(process.env.STEWARD_SETTLE_WAIT_MS || 120 * 60_000);
-async function waitForSettle(skill: string, runId: string, until: number): Promise<boolean> {
+async function waitForSettle(skill: string, runId: string, until: number, finished?: Promise<void>): Promise<boolean> {
   while (!settledThisRun(skill, runId)) {
     if (!runId || Date.now() >= until) return false;
-    await timers.setTimeout(Number(process.env.STEWARD_SETTLE_POLL_MS || 30_000));
+    const delay = timers.setTimeout(Number(process.env.STEWARD_SETTLE_POLL_MS || 30_000), true, { ref: !finished });
+    if (!await (finished ? Promise.race([delay, finished]) : delay)) return false;
   }
   return true;
 }
@@ -1252,10 +1253,44 @@ for (const spec of STEWARDS) {
         }
       }
       let freshRes: { outcome: string; reason?: unknown; thread?: { threadId?: string } } | undefined;
+      let earlyReport: { ok: boolean; text: string } | undefined;
+      let earlyDelivery: { outcome: string; summary: string } | undefined;
       if (!res) {
-        const started = yield* agent.try(loaded.threadId ? "run-steward-new-thread" : "run-steward", fresh);
-        freshRes = started;
-        if (started.outcome === "done") res = started;
+        const startReader = () => agent.try(loaded.threadId ? "run-steward-new-thread" : "run-steward", fresh);
+        const skill = spec.ack?.skill;
+        if (skill && checkText.includes("standing.py capture")) {
+          let finish!: () => void;
+          const finished = new Promise<void>(resolve => { finish = resolve; });
+          const [started, ready] = yield* Effect.all([
+            Effect.gen(function* () {
+              const result = yield* startReader();
+              finish();
+              return result;
+            }),
+            Effect.gen(function* () {
+              const settled = yield* step(
+                "settled-during-reader",
+                { returns: Schema.Struct({ ok: Schema.Boolean }) },
+                Effect.gen(function* () {
+                  const ok = yield* Effect.promise(() => waitForSettle(skill, String(runExtra.run_id), Date.now() + settleWaitMs(), finished));
+                  return { ok };
+                }),
+              );
+              if (!settled.ok) return undefined;
+              const report = yield* readSettledReport(skill);
+              const delivery = report.ok && report.text !== ALL_CLEAR ? yield* tellFinding(report.text) : undefined;
+              return { report, delivery };
+            }),
+          ], { concurrency: "unbounded" });
+          freshRes = started;
+          if (started.outcome === "done") res = started;
+          earlyReport = ready?.report;
+          earlyDelivery = ready?.delivery;
+        } else {
+          const started = yield* startReader();
+          freshRes = started;
+          if (started.outcome === "done") res = started;
+        }
       }
 
       const threadId = String((res ?? freshRes)?.thread?.threadId ?? "");
@@ -1279,7 +1314,7 @@ for (const spec of STEWARDS) {
             return { ok: true };
           }),
         );
-        if (!threadId || !(yield* settledAnyway())) {
+        if (!earlyReport && (!threadId || !(yield* settledAnyway()))) {
           yield* logCost(threadId);
           return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
         }
@@ -1294,38 +1329,41 @@ for (const spec of STEWARDS) {
       // The deadline has its own journaled step, so a restart during the wait does not start it again.
       if (spec.ack) {
         const ack = spec.ack;
-        const settleRunId = String(runExtra.run_id ?? "");
-        const deadline = yield* step(
-          "settle-deadline",
-          { returns: Schema.Struct({ until: Schema.Number }) },
-          Effect.gen(function* () {
-            return { until: Date.now() + settleWaitMs() };
-          }),
-        );
-        const settled = yield* step(
-          "check-settled",
-          { returns: Schema.Struct({ ok: Schema.Boolean }) },
-          Effect.gen(function* () {
-            const ok = yield* Effect.promise(() => waitForSettle(ack.skill, settleRunId, deadline.until));
-            if (!ok) appendWorkflowLog(spec.name, "incomplete", "standing.py settle did not complete for this run; nothing was sent", { ...runExtra, threadId });
-            return { ok };
-          }),
-        );
         yield* logCost(threadId);
-        if (!settled.ok) return yield* end({ outcome: "incomplete", summary: "the audit did not finish (no standing.py settle for this run); no findings were sent" });
-        const report = yield* step(
-          "read-report",
-          { returns: Schema.Struct({ ok: Schema.Boolean, text: Schema.String }) },
-          Effect.gen(function* () {
-            const got = yield* Effect.promise(() => settledReport(ack.skill, settleRunId).then(
-              (text) => ({ ok: true, text }),
-              (err) => ({ ok: false, text: `the audit settled but its findings could not be read: ${String((err as Error).message ?? err)}`.slice(0, 240) }),
-            ));
-            if (!got.ok) appendWorkflowLog(spec.name, "report-failed", got.text, { ...runExtra, threadId });
-            return got;
-          }),
-        );
-        if (!report.ok) return yield* end({ outcome: "report-failed", summary: report.text });
+        if (earlyDelivery) {
+          yield* saveCorrections();
+          return earlyDelivery;
+        }
+        let report = earlyReport;
+        if (!report) {
+          const settleRunId = String(runExtra.run_id ?? "");
+          const deadline = yield* step(
+            "settle-deadline",
+            { returns: Schema.Struct({ until: Schema.Number }) },
+            Effect.gen(function* () {
+              return { until: Date.now() + settleWaitMs() };
+            }),
+          );
+          const settled = yield* step(
+            "check-settled",
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              const ok = yield* Effect.promise(() => waitForSettle(ack.skill, settleRunId, deadline.until));
+              if (!ok) appendWorkflowLog(spec.name, "incomplete", "standing.py settle did not complete for this run; nothing was sent", { ...runExtra, threadId });
+              return { ok };
+            }),
+          );
+          if (!settled.ok) return yield* end({ outcome: "incomplete", summary: "the audit did not finish (no standing.py settle for this run); no findings were sent" });
+          report = yield* readSettledReport(ack.skill);
+        }
+        if (!report.ok) {
+          const summary = report.text;
+          yield* step("log-report-failed", { returns: Schema.Boolean }, Effect.gen(function* () {
+            appendWorkflowLog(spec.name, "report-failed", summary, { ...runExtra, threadId });
+            return true;
+          }));
+          return yield* end({ outcome: "report-failed", summary });
+        }
         reply = report.text;
         status = reply === ALL_CLEAR ? "healthy" : "finding";
       }
@@ -1366,6 +1404,20 @@ for (const spec of STEWARDS) {
       );
       yield* saveCorrections();
       return { outcome: "healthy", summary: summaryOf(reply) };
+
+      function* readSettledReport(skill: string) {
+        return yield* step(
+          "read-report",
+          { returns: Schema.Struct({ ok: Schema.Boolean, text: Schema.String }) },
+          Effect.gen(function* () {
+            const got = yield* Effect.promise(() => settledReport(skill, String(runExtra.run_id)).then(
+              (text) => ({ ok: true, text }),
+              (err) => ({ ok: false, text: `the audit settled but its findings could not be read: ${String((err as Error).message ?? err)}`.slice(0, 240) }),
+            ));
+            return got;
+          }),
+        );
+      }
 
       function* saveCorrections() {
         if (!spec.ack || !checkText.includes("standing.py capture")) return;

@@ -605,6 +605,23 @@ setReport([{ ...ROW, reason: '' }], { files: { 'runs/RUNID/NOT-READ.txt': null }
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a finding without a reason is sent');
 if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sentText().includes(' Not read: not known. ') || !sentText().endsWith(ONE.replace(' new,', ' reason not known,'))) fail(`the message says what is not known: ${sentText()}`);
+{
+  clearAll();
+  setStanding({ ...woke, text: [woke.text, ...correctionTasks].join('\n') });
+  setReport([ROW]);
+  setSettle('none');
+  script.together = true;
+  script.reply = async () => {
+    lateSettle();
+    const deadline = Date.now() + 5000;
+    while (!ackCalls().length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    same([sends().length, ackCalls().length], [1, 1], 'reminder sent and acknowledged while correction reader is busy');
+    return 'SETTLED';
+  };
+  try { r = await runAsync(NAME, {}); } finally { script.together = false; }
+  same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'reader completion does not resend');
+  script.reply = () => 'SETTLED';
+}
 // the whole path with the real script: the turn runs the real settle on the list an earlier run left, the run sends what that settle marked, and the real ack clears it
 {
   clearAll();
@@ -735,9 +752,9 @@ for (const settledMeanwhile of [true, false]) {
 script.reply = () => 'SETTLED';
 
 // a crash between the send and the ack: the replay skips the journaled send and runs only the ack
-{
+for (const input of [woke, { ...woke, text: [woke.text, ...correctionTasks].join('\n') }]) {
   clearAll();
-  setStanding(woke);
+  setStanding(input);
   setReport([ROW]);
   r = await runAsync(NAME, {});
   const journal = JSON.parse(JSON.stringify(script.journal));
