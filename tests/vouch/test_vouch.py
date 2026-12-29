@@ -711,15 +711,17 @@ class Cli(Base):
     def test_help_unknown_command_and_unknown_option(self):
         r = self.vouch("--help")
         self.assertEqual(r.returncode, 0)
-        for verb in ("check", "judge", "verify", "waive"):
+        for verb in ("verify", "waive"):
             self.assertIn(f"vouch {verb} ", r.stdout)
+        for hidden in ("check", "judge"):
+            self.assertNotIn(f"vouch {hidden} ", r.stdout)
         r = self.vouch("verify", "--help")
         self.assertEqual(r.returncode, 0)
-        self.assertNotIn("vouch check", r.stdout)
+        self.assertNotIn("vouch waive", r.stdout)
         for args in (("frob",), ("lower", "r.md", "read-only", "--by", "w", "--reason", "x"), ("add", "r.md", "--by", "w"), ("run", "precision", "r.md", "--", "true")):
             r = self.vouch(*args)
             self.assertEqual(r.returncode, 2)
-            self.assertIn(f'unknown command "{args[0]}" (commands: check, judge, verify, waive)', r.stderr)
+            self.assertIn(f'unknown command "{args[0]}" (commands: verify, waive)', r.stderr)
         self.assertEqual(self.vouch().returncode, 2)
         r = self.vouch("verify", "--nope", "x")
         self.assertEqual(r.returncode, 2)

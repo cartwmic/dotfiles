@@ -533,6 +533,61 @@ same(audits().pop().checked, 3, 'ISO from watchdog.env');
         for name, value in keys[len(old) :]:
             self.assertTrue(value.startswith("Schema.optionalKey("), f"{name} must be Schema.optionalKey(...) so an older saved run still decodes")
 
+    def test_paused_run_without_open_question_notifies_and_records_first_seen_while_open_gates_stay_removed(self):
+        run_harness("watchdog-paused-runs", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+const stalledPath = path.resolve(wfDir, '../.local/share/agent-harness/workflow_clients/stalled-items.ts');
+same(fs.existsSync(stalledPath), false, 'stalled-items.ts stays deleted');
+const scanMod = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+same('trackGatesNow' in scanMod, false, 'open-gate tracking stays removed from watchdog-scan.ts');
+same(typeof scanMod.processOpenItems, 'function', 'paused-run notifier is restored in watchdog-scan.ts');
+
+const showDir = path.join(tmpRoot, 'paused-show');
+fs.mkdirSync(showDir, { recursive: true });
+const pausedFile = path.join(tmpRoot, 'paused-list.json');
+const questionsFile = path.join(tmpRoot, 'questions-list.json');
+fs.writeFileSync(questionsFile, '[]');
+process.env.WATCHDOG_T3_PAUSED_LIST_FILE = pausedFile;
+process.env.WATCHDOG_T3_QUESTIONS_FILE = questionsFile;
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-paused', [
+  'case "$1 $2" in',
+  `  "workflow show") f='${showDir}'/"$3".json; if [ -f "$f" ]; then cat "$f"; else echo "Workflow run $3 was not found." >&2; exit 1; fi ;;`,
+  `  "thread show") echo '{"thread":{"settled":false,"archived":false}}' ;;`,
+  `  "workflow list") echo '[]' ;;`,
+  '  *) exit 9 ;;',
+  'esac',
+].join('\n'));
+
+const now = Date.now();
+process.env.WATCHDOG_NOW = String(now);
+writeJsonl(wfLog, [{ utc: new Date(now - 1000).toISOString(), workflow: 'change', run: 'ask-run', stage: 'ask-owner', outcome: 'ask-notified', ask: 'approve-plan', notified: true }]);
+fs.writeFileSync(path.join(showDir, 'run-no-q.json'), JSON.stringify({
+  run: { id: 'run-no-q', workflow: 'change', status: 'paused', endedAt: null },
+  steps: [{ name: 'agent implement', status: 'paused', attempts: 2, detail: 'Timeout contacting model' }],
+}));
+fs.writeFileSync(path.join(showDir, 'run-open-q.json'), JSON.stringify({
+  run: { id: 'run-open-q', workflow: 'change', status: 'paused', endedAt: null },
+  steps: [{ name: 'approve-plan', status: 'paused', attempts: 1, detail: 'approve-plan' }],
+}));
+fs.writeFileSync(pausedFile, JSON.stringify([
+  { runId: 'run-no-q', workflow: 'change', status: 'paused', pauses: 1, detail: 'agent implement' },
+  { runId: 'run-open-q', workflow: 'change', status: 'paused', pauses: 1, detail: 'approve-plan' },
+]));
+
+const before = sends().length;
+const { result } = await runAsync(WD, {});
+same([result.outcome, scans().pop().crashedRuns], ['healthy', 0], 'paused runs are not counted as crashedRuns');
+const items = JSON.parse(fs.readFileSync(path.join(opsDir, 'open-items.json'), 'utf8')).items;
+same(Object.keys(items), ['run-no-q:agent-implement'], 'only paused run without an open question is tracked (and no open-gate entries)');
+same(items['run-no-q:agent-implement'].kind, 'paused-run', 'tracked entry is paused-run');
+same(items['run-no-q:agent-implement'].firstSeen, new Date(now).toISOString(), 'firstSeen timestamp is recorded');
+const coordNotices = sends().slice(before).filter(s => s.args[2] === 'coord-thread' && s.stdin.includes('Run: change run-no-q'));
+same(coordNotices.length, 1, 'paused workflow run without an open question notifies Coordinator');
+same(sends().slice(before).filter(s => s.stdin.includes('run-open-q')).length, 0, 'paused run waiting on an unanswered question is not notified');
+""" + WATCHDOG_END)
+
 
 def tearDownModule():
     node_worker.close()

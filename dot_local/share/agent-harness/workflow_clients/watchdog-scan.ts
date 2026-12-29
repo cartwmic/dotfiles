@@ -119,7 +119,7 @@ const PLANE_SYNC_TAIL_BYTES = 512 * 1024;
 const ACTION_LOG_TAIL_BYTES = 512 * 1024;
 const LINK_EXPIRY_ALERT_MS = 5 * 86_400_000;
 
-const OPEN_ITEMS_TIMEOUT_MS = 10_000;
+const OPEN_ITEMS_TIMEOUT_MS = 60_000;
 
 // Reads the open decision cards from `open-items --json` for scanRequests (returns undefined when open-items is unavailable or invalid).
 async function readOpenDecisions(): Promise<DecisionRow[] | undefined> {
@@ -160,6 +160,10 @@ function commonPaths() {
     kubectlBin: process.env.WATCHDOG_KUBECTL_BIN || "kubectl",
     opBin: process.env.WATCHDOG_OP_BIN || "op",
     agentsRegister: process.env.WATCHDOG_AGENTS_REGISTER || path.join(os.homedir(), ".local/share/agent-harness/agents.json"),
+    // Paused-run open items (S1): the shared file, and two test seams for T3's paused-run list and decision-card list (a file instead of `t3 workflow ... --json`).
+    openItemsPath: path.join(path.dirname(LOG_PATH), "open-items.json"),
+    t3PausedListFile: process.env.WATCHDOG_T3_PAUSED_LIST_FILE || "",
+    t3QuestionsFile: process.env.WATCHDOG_T3_QUESTIONS_FILE || "",
   };
 }
 
@@ -2163,4 +2167,636 @@ async function tickPaceCheck(now: number): Promise<string> {
   }
 }
 
-export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, wakeOnSlotOpen, tickPaceCheck };
+// ---- Paused-run notifier (S1): track paused workflow runs without an open question, record firstSeen in open-items.json, and notify owner / Coordinator ----
+
+const OPEN_HOUR_MS = 3_600_000;
+const OPEN_LADDER = { step1h: OPEN_HOUR_MS, step4h: 4 * OPEN_HOUR_MS, step12h: 12 * OPEN_HOUR_MS, repeatAfter12h: 12 * OPEN_HOUR_MS };
+const OPEN_ENDED_STATUSES = ["completed", "failed", "cancelled", "stopped", "skipped"];
+const OPEN_STEP_MAX = 64;
+const OPEN_DETAIL_MAX = 240;
+const OPEN_LOG_ACTIONS = ["open-seen", "open-told", "open-carded", "open-cleared"];
+const OPEN_LOCK_STALE_MS = 120_000;
+const OPEN_THREAD_GONE = /no longer available|not found/i;
+
+export interface OpenItem {
+  kind: string;
+  key: string;
+  runId: string | null;
+  workflow: string | null;
+  detail: string;
+  firstSeen: string;
+  lastStep: string;
+  lastStepAt: string;
+  toldPauseCount: number;
+  owner: string;
+  carded: boolean;
+}
+
+export interface OpenCommandResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+}
+
+type OpenShowResult = { kind: "ok"; data: any } | { kind: "not-found"; detail: string } | { kind: "error"; detail: string };
+
+interface PausedRun {
+  id: string;
+  name: string;
+  pauses: number;
+  detail: string;
+}
+
+interface OpenLogInfo {
+  firstSeen: string;
+  lastStep: string;
+  lastStepAt: string;
+  carded: boolean;
+  firstSightState: "untold" | "failed" | "delivered";
+}
+
+export interface OpenDeps {
+  runCmd: (bin: string, args: string[], opts: { timeout: number; input?: string }) => Promise<OpenCommandResult>;
+  sendToThread: (threadId: string, message: string) => Promise<{ ok: boolean; detail: string }>;
+  readThreadId: () => { threadId: string; source: string };
+  appendWorkflowRow: (row: Record<string, unknown>) => void;
+  logPath: string;
+  openItemsPath: string;
+  t3Bin: string;
+  t3PausedListFile: string;
+  t3QuestionsFile: string;
+  pendingAsks: () => Map<string, number>;
+  openDisabled: boolean;
+}
+
+export interface OpenResult {
+  ok: boolean;
+  detail: string;
+  tracked: number;
+  sent: number;
+  carded: number;
+  cleared: number;
+}
+
+function ladderStep(ageMs: number): string {
+  if (ageMs < OPEN_LADDER.step1h) return "seen";
+  if (ageMs < OPEN_LADDER.step4h) return "1h";
+  if (ageMs < OPEN_LADDER.step12h) return "4h";
+  if (ageMs < OPEN_LADDER.step12h + OPEN_LADDER.repeatAfter12h) return "12h";
+  return `day-${Math.floor((ageMs - OPEN_LADDER.step12h) / OPEN_LADDER.repeatAfter12h)}`;
+}
+
+function stepRank(step: string): number {
+  if (step === "seen") return 0;
+  if (step === "1h") return 1;
+  if (step === "4h") return 2;
+  if (step === "12h") return 3;
+  const m = /^day-([1-9][0-9]*)$/.exec(String(step));
+  return m ? 3 + Number(m[1]) : -1;
+}
+
+function sanitizeStep(name: string): string {
+  const s = String(name ?? "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, OPEN_STEP_MAX).replace(/-+$/g, "");
+  return s === "" ? "paused" : s;
+}
+
+function pausedRunKey(runId: string, stepName: string): string {
+  return `${runId}:${sanitizeStep(stepName)}`;
+}
+
+function stepPartOfKey(key: string): string {
+  const at = key.lastIndexOf(":");
+  return at < 0 ? "" : key.slice(at + 1);
+}
+
+function oneLineDetail(stepName: string, errorLine: string): string {
+  const head = String(stepName ?? "").replace(/\s+/g, " ").trim();
+  const err = String(errorLine ?? "").replace(/\s+/g, " ").trim();
+  const text = err === "" ? head : `${head}: ${err}`;
+  return text.slice(0, OPEN_DETAIL_MAX);
+}
+
+function parseJsonArray(text: string, what: string): any[] {
+  const parsed = JSON.parse(String(text).trim());
+  if (!Array.isArray(parsed)) throw new Error(`${what} did not return a JSON array`);
+  return parsed;
+}
+
+function parsePausedRuns(text: string): PausedRun[] {
+  const out: PausedRun[] = [];
+  for (const r of parseJsonArray(text, "t3 workflow list --json")) {
+    if (!r || typeof r !== "object" || r.status !== "paused") continue;
+    const id = String(r.runId ?? r.id ?? "");
+    if (id === "") continue;
+    const pauses = Number.isInteger(r.pauses) && r.pauses >= 0 ? r.pauses : Number.parseInt(String(r.pauses ?? "0"), 10) || 0;
+    out.push({ id, name: String(r.workflow ?? r.name ?? "?"), pauses, detail: typeof r.detail === "string" ? r.detail : "" });
+  }
+  return out;
+}
+
+function parseDecisionCards(text: string): Map<string, { runId: string; cardKey: string }> {
+  const out = new Map<string, { runId: string; cardKey: string }>();
+  for (const q of parseJsonArray(text, "t3 workflow questions --kind decision --json")) {
+    const data = q?.request?.data ?? {};
+    const cardKey = String(data.key ?? "");
+    const item = typeof data.item === "string" ? data.item.trim() : "";
+    if (item === "") continue;
+    out.set(item, { runId: String(q.runId ?? ""), cardKey });
+  }
+  return out;
+}
+
+function reconstructFromLog(rows: Array<Record<string, unknown>>): Map<string, OpenLogInfo> {
+  const out = new Map<string, OpenLogInfo>();
+  const blank = (): OpenLogInfo => ({ firstSeen: "", lastStep: "seen", lastStepAt: "", carded: false, firstSightState: "untold" });
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const key = typeof row.key === "string" ? row.key : "";
+    if (key === "") continue;
+    const action = String(row.action ?? "");
+    const utc = String(row.utc ?? "");
+    if (action === "open-cleared") {
+      out.delete(key);
+      continue;
+    }
+    if (!OPEN_LOG_ACTIONS.includes(action)) continue;
+    const e = out.get(key) ?? blank();
+    out.set(key, e);
+    if (action === "open-seen") {
+      if (e.firstSeen === "") e.firstSeen = utc;
+    } else if (action === "open-told") {
+      const reason = String(row.reason ?? "");
+      if (row.delivered === true) {
+        if (stepRank(String(row.step)) > stepRank(e.lastStep)) {
+          e.lastStep = String(row.step);
+          e.lastStepAt = utc;
+        }
+        if (["first-sight", "ladder", "ladder+pause-count-rose", "pause-count-rose"].includes(reason)) e.firstSightState = "delivered";
+      } else if (reason === "first-sight" && e.firstSightState === "untold") {
+        e.firstSightState = "failed";
+      } else if (reason === "suppressed-card-open" && stepRank(String(row.step)) > stepRank(e.lastStep)) {
+        e.lastStep = String(row.step);
+        e.lastStepAt = utc;
+      }
+    } else if (action === "open-carded") {
+      e.carded = true;
+    }
+  }
+  for (const [key, e] of out) if (e.firstSeen === "") out.delete(key);
+  return out;
+}
+
+function toldTally(item: { lastStep: string; toldPauseCount: number; owner: string }): { owner: number; coordinator: number } {
+  const rank = stepRank(item.lastStep);
+  const toOwner = (item.toldPauseCount > 0 ? 1 : 0) + Math.max(0, rank);
+  const toCoordinator = Math.max(0, rank - 1);
+  if (item.owner === "coordinator") return { owner: 0, coordinator: toOwner };
+  return { owner: toOwner, coordinator: toCoordinator };
+}
+
+const openFirstLine = (text: string): string => String(text ?? "").trim().split("\n")[0].slice(0, 160);
+
+function classifyShowResult(res: OpenCommandResult | null | undefined): OpenShowResult {
+  if (!res) return { kind: "error", detail: "no result from t3 workflow show" };
+  const stdout = String(res.stdout ?? "");
+  const stderr = String(res.stderr ?? "");
+  if (res.code === 0 && !res.timedOut) {
+    try {
+      const data = JSON.parse(stdout.trim());
+      if (data && typeof data === "object" && !Array.isArray(data)) return { kind: "ok", data };
+    } catch {
+      // not JSON: an error below
+    }
+    return { kind: "error", detail: "t3 workflow show did not return a JSON object" };
+  }
+  if (res.code !== null && !res.timedOut && /was not found|not found/i.test(`${stderr}\n${stdout}`)) return { kind: "not-found", detail: openFirstLine(stderr || stdout) };
+  if (res.timedOut) return { kind: "error", detail: "t3 workflow show timed out" };
+  if (res.code === null) return { kind: "error", detail: "could not run t3" };
+  return { kind: "error", detail: `t3 workflow show exit ${res.code}: ${openFirstLine(stderr)}` };
+}
+
+function isPausedItemCleared(showRes: OpenShowResult, stepPart: string): { cleared: boolean; keepUnchanged?: boolean; reason?: string; error?: string } {
+  if (showRes.kind === "error") return { cleared: false, keepUnchanged: true, error: showRes.detail };
+  if (showRes.kind === "not-found") return { cleared: true, reason: "run-missing" };
+  const run = showRes.data.run ?? showRes.data;
+  const steps = Array.isArray(showRes.data.steps) ? showRes.data.steps : [];
+  if (String(run?.endedAt ?? "") !== "" || OPEN_ENDED_STATUSES.includes(String(run?.status ?? ""))) return { cleared: true, reason: "run-ended" };
+  if (steps.some((s: any) => s && sanitizeStep(String(s.name ?? "")) === stepPart && s.status === "completed")) return { cleared: true, reason: "step-completed" };
+  return { cleared: false, keepUnchanged: true };
+}
+
+function extractPausedStep(showData: any, listDetail: string): { stepName: string; attempts: number; errorLine: string; resolveThreadId: string } {
+  const steps = Array.isArray(showData?.steps) ? showData.steps : [];
+  let failed: any = undefined;
+  for (const s of steps) if (s && (s.status === "failed" || s.status === "paused")) failed = s;
+  const stepName = String(failed?.name ?? "") || String(listDetail ?? "") || "paused";
+  const attempts = Number(failed?.attempts ?? 0) || 0;
+  const errorLine = String(failed?.detail ?? "") || String(listDetail ?? "");
+  const resolve = steps.find((s: any) => s && s.name === "resolve-thread");
+  const resolveThreadId = String(resolve?.result?.threadId ?? "").trim();
+  return { stepName, attempts, errorLine, resolveThreadId };
+}
+
+const openHours = (ms: number): string => `${Math.floor(ms / OPEN_HOUR_MS)} h ${Math.floor((ms % OPEN_HOUR_MS) / 60_000)} min`;
+const openTimes = (n: number): string => (n === 1 ? "time" : "times");
+const openCommandLines = (runId: string): string => `  t3 workflow resume ${runId}\n  t3 workflow cancel ${runId}`;
+
+function firstSightMessage(item: { workflow: string | null; runId: string | null; key: string; detail: string }, attempts: number, pauses: number, pausedAgain: boolean, step: string): string {
+  const runId = item.runId ?? "";
+  const head = pausedAgain ? `Your paused run paused again (pause ${pauses}).` : "Your run is paused.";
+  return [
+    head,
+    `Run: ${item.workflow ?? "?"} ${runId}`,
+    `Step: ${step}`,
+    `Attempts: ${attempts}`,
+    `Error: ${item.detail}`,
+    "Resume it, cancel it, or say in one line why neither. Do not wait for the Coordinator:",
+    openCommandLines(runId),
+  ].join("\n");
+}
+
+function reminderMessage(
+  item: { workflow: string | null; runId: string | null; key: string; detail: string; owner: string },
+  step: string,
+  ageMs: number,
+  tally: { owner: number; coordinator: number },
+  opts: { forCoordinator: boolean; pauseRose?: { attempts: number; pauses: number; errorLine: string } },
+): string {
+  const runId = item.runId ?? "";
+  const lines = [
+    `Still open at ${step}: ${item.workflow ?? "?"} ${runId} has been paused for ${openHours(ageMs)}. Told so far (first sight and ladder steps): the owner ${tally.owner} ${openTimes(tally.owner)}, the Coordinator ${tally.coordinator} ${openTimes(tally.coordinator)}.`,
+  ];
+  if (opts.pauseRose) {
+    lines.push(`It paused again (pause ${opts.pauseRose.pauses}, attempts ${opts.pauseRose.attempts}). Error: ${opts.pauseRose.errorLine}`);
+  } else {
+    lines.push(`Error: ${item.detail}`);
+  }
+  lines.push("What clears it: resume it, cancel it, or say why neither in one line:", openCommandLines(runId));
+  if (opts.forCoordinator) {
+    if (stepRank(step) >= stepRank("12h")) lines.push("You decide: resume or cancel.");
+    lines.push(item.owner === "coordinator" ? "This run has no lead thread, so you are its owner." : "The owner has been told.");
+    lines.push(`Item: ${item.key} (paste this key into the card if you open one by hand: "item":"${item.key}").`);
+  }
+  return lines.join("\n");
+}
+
+type OpenOwnerLookup = { kind: "owner"; owner: string } | { kind: "error"; detail: string };
+
+function openOwnerOf(resolveThreadId: string, coordinatorThreadId: string, deps: Pick<OpenDeps, "runCmd" | "t3Bin">): Promise<OpenOwnerLookup> {
+  return (async (): Promise<OpenOwnerLookup> => {
+    const bare = (id: string) => id.trim().replace(/^mcp:/, "");
+    if (resolveThreadId === "" || (coordinatorThreadId !== "" && bare(resolveThreadId) === bare(coordinatorThreadId))) return { kind: "owner", owner: "coordinator" };
+    let res: OpenCommandResult;
+    try {
+      res = await deps.runCmd(deps.t3Bin, ["thread", "show", resolveThreadId, "--messages", "0", "--json"], { timeout: 5000 });
+    } catch (err) {
+      return { kind: "error", detail: openFirstLine(String((err as Error).message ?? err)) };
+    }
+    if (res.timedOut) return { kind: "error", detail: "t3 thread show timed out" };
+    if (res.code === null) return { kind: "error", detail: "could not run t3 thread show" };
+    if (res.code !== 0) {
+      if (OPEN_THREAD_GONE.test(`${res.stderr ?? ""}\n${res.stdout ?? ""}`)) return { kind: "owner", owner: "coordinator" };
+      return { kind: "error", detail: `t3 thread show exit ${res.code}: ${openFirstLine(res.stderr)}` };
+    }
+    let thread: any;
+    try {
+      const data = JSON.parse(String(res.stdout).trim());
+      thread = data && typeof data === "object" && data.thread && typeof data.thread === "object" ? data.thread : null;
+    } catch {
+      return { kind: "error", detail: "t3 thread show did not return JSON" };
+    }
+    if (!thread) return { kind: "error", detail: "t3 thread show returned no thread" };
+    if (thread.settled === true || thread.settledAt || thread.archived === true || thread.archivedAt || thread.deletedAt) return { kind: "owner", owner: "coordinator" };
+    return { kind: "owner", owner: resolveThreadId };
+  })();
+}
+
+function readOpenKeyRows(file: string, key: string): Array<Record<string, unknown>> {
+  if (!fs.existsSync(file)) return [];
+  const rows: Array<Record<string, unknown>> = [];
+  const keyText = JSON.stringify(key);
+  for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+    if (!line.includes('"open-') || !line.includes(keyText)) continue;
+    try {
+      const row = JSON.parse(line);
+      if (row && typeof row === "object") rows.push(row);
+    } catch {
+      // a damaged line is skipped
+    }
+  }
+  return rows;
+}
+
+function readOpenItemsFile(file: string): { items: Record<string, OpenItem> } {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (raw && typeof raw === "object" && raw.items && typeof raw.items === "object" && !Array.isArray(raw.items)) return { items: raw.items as Record<string, OpenItem> };
+  } catch {
+    // no file, or a damaged one: the log rebuilds what it held
+  }
+  return { items: {} };
+}
+
+function writeOpenItemsFile(file: string, nowIso: string, items: Record<string, OpenItem>): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ version: 1, updatedAt: nowIso, items }, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, file);
+}
+
+function openRow(deps: Pick<OpenDeps, "appendWorkflowRow">, action: string, outcome: string, extra: Record<string, unknown> = {}): void {
+  try {
+    deps.appendWorkflowRow({ workflow: "watchdog-hourly", run: "watchdog-hourly", stage: "open-items", action, outcome, ...extra });
+  } catch {
+    // a log that cannot be written never changes the scan
+  }
+}
+
+function openLockAgeMs(lockPath: string, nowMs: number): number {
+  try {
+    const utc = Date.parse(JSON.parse(fs.readFileSync(lockPath, "utf8")).utc);
+    if (Number.isFinite(utc)) return nowMs - utc;
+  } catch {
+    // an unreadable lock is aged by its file time below
+  }
+  try {
+    return nowMs - fs.statSync(lockPath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function takeOpenLock(lockPath: string, nowMs: number): string | null {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const stamp = new Date(nowMs).toISOString();
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeSync(fd, JSON.stringify({ utc: stamp }) + "\n");
+      } finally {
+        fs.closeSync(fd);
+      }
+      return stamp;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      if (openLockAgeMs(lockPath, nowMs) <= OPEN_LOCK_STALE_MS) return null;
+      fs.rmSync(lockPath, { force: true });
+    }
+  }
+  return null;
+}
+
+function releaseOpenLock(lockPath: string, stamp: string): void {
+  try {
+    const held = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    if (held && held.utc === stamp) fs.rmSync(lockPath, { force: true });
+  } catch {
+    // no lock, or one that cannot be read
+  }
+}
+
+function scanOpenPausedRuns(now: number, deps: OpenDeps): Promise<OpenResult> {
+  return (async (): Promise<OpenResult> => {
+    const nowIso = new Date(now).toISOString();
+    const result: OpenResult = { ok: true, detail: "", tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    const log = (action: string, outcome: string, extra: Record<string, unknown> = {}) => openRow(deps, action, outcome, { utc: nowIso, ...extra });
+    try {
+      const { items } = readOpenItemsFile(deps.openItemsPath);
+      const mine: Record<string, OpenItem> = {};
+      for (const [k, v] of Object.entries(items)) if (v && v.kind === "paused-run") mine[k] = v;
+
+      // 1. paused runs as T3 reports them (a file seam for tests, else the CLI); the strict JSON read fails soft.
+      let pausedText = "";
+      try {
+        if (deps.t3PausedListFile !== "") pausedText = fs.readFileSync(deps.t3PausedListFile, "utf8");
+        else {
+          const res = await deps.runCmd(deps.t3Bin, ["workflow", "list", "--status", "paused", "--json"], { timeout: 5000 });
+          if (res.code !== 0 || res.timedOut) throw new Error(`t3 workflow list exit ${res.code}${res.timedOut ? " (timed out)" : ""}`);
+          pausedText = res.stdout;
+        }
+      } catch (err) {
+        log("open-list-error", "skipped-transient", { detail: openFirstLine(String((err as Error).message ?? err)) });
+        result.ok = false;
+        result.detail = "paused list unavailable";
+        return result;
+      }
+      let paused: PausedRun[];
+      try {
+        paused = parsePausedRuns(pausedText);
+      } catch (err) {
+        log("open-list-error", "skipped-transient", { detail: openFirstLine(String((err as Error).message ?? err)) });
+        result.ok = false;
+        result.detail = "paused list is not JSON";
+        return result;
+      }
+      // A run waiting on an unanswered wrapper question is left out here, as the watchdog always did.
+      const pending = deps.pendingAsks();
+      paused = paused.filter((r) => (pending.get(`${r.name}|${r.detail}`) ?? 0) <= 0);
+
+      // Nothing paused and nothing tracked: a healthy tick writes nothing and asks nothing more.
+      if (paused.length === 0 && Object.keys(mine).length === 0) return result;
+
+      // 2. open decision cards that name an item (a file seam for tests, else the CLI).
+      let cards: Map<string, { runId: string; cardKey: string }>;
+      try {
+        let text = "";
+        if (deps.t3QuestionsFile !== "") text = fs.readFileSync(deps.t3QuestionsFile, "utf8");
+        else {
+          const res = await deps.runCmd(deps.t3Bin, ["workflow", "questions", "--kind", "decision", "--json"], { timeout: 5000 });
+          if (res.code !== 0 || res.timedOut) throw new Error(`t3 workflow questions exit ${res.code}${res.timedOut ? " (timed out)" : `: ${openFirstLine(res.stderr)}`}`);
+          text = res.stdout;
+        }
+        cards = parseDecisionCards(text);
+      } catch (err) {
+        log("open-questions-error", "skipped-transient", { detail: openFirstLine(String((err as Error).message ?? err)) });
+        result.ok = false;
+        result.detail = "cards unavailable";
+        return result;
+      }
+
+      const coordinatorThreadId = deps.readThreadId().threadId;
+
+      // 3. inspect every paused run first: its key, its failed step and its owner.
+      const showCache = new Map<string, OpenShowResult>();
+      const erroredRunIds = new Set<string>();
+      const live: Array<{ run: PausedRun; stepName: string; attempts: number; errorLine: string; resolveThreadId: string; key: string; showData: any }> = [];
+      const liveKeys = new Set<string>();
+      for (const run of paused) {
+        const show = classifyShowResult(await deps.runCmd(deps.t3Bin, ["workflow", "show", run.id, "--json"], { timeout: 5000 }));
+        showCache.set(run.id, show);
+        if (show.kind !== "ok") {
+          erroredRunIds.add(run.id);
+          log("open-show-error", "skipped-transient", { runId: run.id, detail: show.detail });
+          continue;
+        }
+        const step = extractPausedStep(show.data, run.detail);
+        const key = pausedRunKey(run.id, step.stepName);
+        liveKeys.add(key);
+        live.push({ run, ...step, key, showData: show.data });
+      }
+
+      // 4. tracked items that are no longer paused: cleared only when T3 shows it (run ended, run gone, step passed); an error keeps them.
+      for (const [key, item] of Object.entries(mine)) {
+        if (liveKeys.has(key)) continue;
+        if (item.runId && erroredRunIds.has(item.runId)) continue;
+        if (!item.runId) continue;
+        if (!showCache.has(item.runId)) showCache.set(item.runId, classifyShowResult(await deps.runCmd(deps.t3Bin, ["workflow", "show", item.runId, "--json"], { timeout: 5000 })));
+        const verdict = isPausedItemCleared(showCache.get(item.runId)!, stepPartOfKey(key));
+        const movedOn = !verdict.cleared && !verdict.error && live.some((e) => e.run.id === item.runId);
+        if (verdict.cleared || movedOn) {
+          const ageMs = Math.max(0, now - Date.parse(item.firstSeen));
+          delete mine[key];
+          result.cleared += 1;
+          log("open-cleared", "cleared", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, reason: verdict.reason ?? "step-moved", ageMs, carded: item.carded });
+        } else if (verdict.error) {
+          log("open-show-error", "skipped-transient", { key, runId: item.runId, detail: verdict.error });
+        }
+      }
+
+      // 5. each live paused run: state, ladder, notices.
+      for (const entry of live) {
+        try {
+          const { run, key, attempts, errorLine, resolveThreadId } = entry;
+          const looked = await openOwnerOf(resolveThreadId, coordinatorThreadId, deps);
+          const detail = oneLineDetail(entry.stepName, errorLine);
+          let item = mine[key];
+          const owner = looked.kind === "owner" ? looked.owner : item?.owner ?? resolveThreadId;
+          if (looked.kind === "error") log("open-owner-error", "skipped-transient", { key, kind: "paused-run", runId: run.id, itemWorkflow: run.name, owner, detail: looked.detail });
+          if (item) {
+            item.detail = detail;
+            if (looked.kind === "owner") item.owner = owner;
+          } else {
+            const info = reconstructFromLog(readOpenKeyRows(deps.logPath, key)).get(key);
+            if (info && info.firstSeen !== "") {
+              item = { kind: "paused-run", key, runId: run.id, workflow: run.name, detail, firstSeen: info.firstSeen, lastStep: info.lastStep, lastStepAt: info.lastStepAt || info.firstSeen, toldPauseCount: info.firstSightState === "delivered" ? Math.max(1, run.pauses) : 0, owner, carded: info.carded };
+            } else {
+              item = { kind: "paused-run", key, runId: run.id, workflow: run.name, detail, firstSeen: nowIso, lastStep: "seen", lastStepAt: nowIso, toldPauseCount: 0, owner, carded: false };
+              log("open-seen", "seen", { key, kind: "paused-run", runId: run.id, itemWorkflow: run.name, owner, ageMs: 0 });
+            }
+            mine[key] = item;
+          }
+          if (looked.kind === "error") continue;
+          const ageMs = Math.max(0, now - Date.parse(item.firstSeen));
+          const currentStep = ladderStep(ageMs);
+
+          const card = cards.get(key);
+          if (card) {
+            if (!item.carded) {
+              item.carded = true;
+              result.carded += 1;
+              log("open-carded", "carded", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, source: "external", cardKey: card.cardKey, ageMs });
+            }
+            if (stepRank(currentStep) > stepRank(item.lastStep)) {
+              log("open-told", "suppressed", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step: currentStep, to: [], reason: "suppressed-card-open", ageMs, delivered: false });
+              item.lastStep = currentStep;
+              item.lastStepAt = nowIso;
+            }
+            if (run.pauses > item.toldPauseCount) {
+              log("open-told", "suppressed", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step: item.lastStep, to: [], reason: "suppressed-card-open-pause-rise", pauses: run.pauses, ageMs, delivered: false });
+              item.toldPauseCount = run.pauses;
+            }
+            continue;
+          }
+          if (deps.openDisabled) continue;
+
+          const needsFirstSight = item.toldPauseCount === 0 && item.lastStep === "seen";
+          const stepAdvanced = stepRank(currentStep) > stepRank(item.lastStep);
+          const pauseRose = !needsFirstSight && run.pauses > item.toldPauseCount;
+
+          const roleOf = (t: { role: string }): "owner" | "coordinator" => (t.role === "coordinator" || item.owner === "coordinator" ? "coordinator" : "owner");
+          const deliver = async (targets: Array<{ role: string; threadId: string }>, build: (forCoordinator: boolean) => string, reason: string, step: string, needed = "owner"): Promise<{ reached: boolean }> => {
+            const delivered: string[] = [];
+            const deliveredRoles: string[] = [];
+            const failed: Array<{ role: string; threadId: string; detail: string }> = [];
+            let reached = false;
+            const unique = targets.filter((t, i) => targets.findIndex((u) => u.threadId === t.threadId) === i);
+            for (const t of unique) {
+              const role = roleOf(t);
+              if (t.threadId === "") {
+                failed.push({ role, threadId: "", detail: "no Coordinator thread id" });
+                continue;
+              }
+              const res = await deps.sendToThread(t.threadId, build(role === "coordinator"));
+              if (res.ok) {
+                delivered.push(t.threadId);
+                deliveredRoles.push(role);
+                if (t.role === needed || item.owner === "coordinator") reached = true;
+              } else {
+                failed.push({ role, threadId: t.threadId, detail: res.detail });
+                if (needed === "coordinator" && t.role === needed) break;
+              }
+            }
+            if (delivered.length > 0) log("open-told", "told", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step, to: delivered, toRoles: deliveredRoles, reason, ageMs, delivered: true, pauses: run.pauses });
+            if (failed.length > 0) log("open-told", "delivery-error", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step, to: [], failedTo: failed, reason, ageMs, delivered: false });
+            if (delivered.length > 0) result.sent += 1;
+            return { reached };
+          };
+          const ownerTarget = { role: "owner", threadId: item.owner === "coordinator" ? coordinatorThreadId : item.owner };
+          const coordinatorTarget = { role: "coordinator", threadId: coordinatorThreadId };
+
+          if (needsFirstSight && currentStep === "seen") {
+            const sent = await deliver([ownerTarget], () => firstSightMessage(item, attempts, run.pauses, false, entry.stepName), "first-sight", "seen");
+            if (sent.reached) {
+              item.toldPauseCount = Math.max(1, run.pauses);
+              item.lastStepAt = nowIso;
+            }
+          } else if (stepAdvanced) {
+            const decide = stepRank(currentStep) >= stepRank("12h") && coordinatorThreadId !== "";
+            const targets = stepRank(currentStep) === 1 ? [ownerTarget] : decide ? [coordinatorTarget, ownerTarget] : [ownerTarget, coordinatorTarget];
+            const tally = toldTally(item);
+            const pauseRose2 = pauseRose ? { attempts, pauses: run.pauses, errorLine } : undefined;
+            const sent = await deliver(targets, (forCoordinator) => reminderMessage(item, currentStep, ageMs, tally, { forCoordinator, pauseRose: pauseRose2 }), pauseRose ? "ladder+pause-count-rose" : "ladder", currentStep, decide ? "coordinator" : "owner");
+            if (sent.reached) {
+              item.lastStep = currentStep;
+              item.lastStepAt = nowIso;
+              item.toldPauseCount = Math.max(item.toldPauseCount, run.pauses);
+            }
+          } else if (pauseRose) {
+            const sent = await deliver([ownerTarget], () => firstSightMessage(item, attempts, run.pauses, true, entry.stepName), "pause-count-rose", item.lastStep);
+            if (sent.reached) {
+              item.toldPauseCount = run.pauses;
+              item.lastStepAt = nowIso;
+            }
+          }
+        } catch (err) {
+          log("open-entry-error", "skipped-transient", { key: entry.key, runId: entry.run.id, detail: openFirstLine(String((err as Error).message ?? err)) });
+        }
+      }
+
+      // 6. the file: paused-run items only (open-gate tracking is removed).
+      writeOpenItemsFile(deps.openItemsPath, nowIso, mine);
+      result.tracked = Object.keys(mine).length;
+      return result;
+    } catch (err) {
+      log("open-list-error", "skipped-transient", { detail: openFirstLine(String((err as Error).message ?? err)) });
+      return { ok: false, detail: openFirstLine(String((err as Error).message ?? err)), tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    }
+  })();
+}
+
+function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResult> {
+  return (async (): Promise<OpenResult> => {
+    const lockPath = path.join(path.dirname(deps.openItemsPath), "open-items.lock");
+    let stamp: string | null = null;
+    try {
+      stamp = takeOpenLock(lockPath, now);
+    } catch (err) {
+      openRow(deps, "open-lock-error", "skipped-transient", { utc: new Date(now).toISOString(), detail: openFirstLine(String((err as Error).message ?? err)) });
+      return { ok: false, detail: "open items lock unavailable", tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    }
+    if (stamp === null) {
+      openRow(deps, "open-lock-busy", "skipped-concurrent", { utc: new Date(now).toISOString(), detail: "another scan holds open-items.lock" });
+      return { ok: true, detail: "skipped: another scan is running", tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    }
+    const ownStamp = stamp;
+    try {
+      return await scanOpenPausedRuns(now, deps);
+    } finally {
+      releaseOpenLock(lockPath, ownStamp);
+    }
+  })();
+}
+
+export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, wakeOnSlotOpen, tickPaceCheck, processOpenItems };

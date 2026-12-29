@@ -86,7 +86,7 @@ def publish(args, writer):
             raise Refused("%s is not UTF-8 text" % path)
         kind = kind_for(path, args.kind)
         try:
-            sv.verify_sign_off(kind, content)
+            sv.verify_sign_off(kind, content, allow_hook_off=False)
         except sv.Deny as exc:
             raise Refused(str(exc))
         return post(args.title, kind, content, writer)

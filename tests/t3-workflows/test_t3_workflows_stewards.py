@@ -874,19 +874,22 @@ fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', ts: 
 r = await runHome('steward-retro-mistakes-report');
 same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Tuesday with stale sample');
 same(fs.readFileSync(utilityCalls, 'utf8').trim().split('\n'), ['utility-sample'], 'utility-sample runs on Tuesday when last sample >7d old');
-// Monday with a fresh utility sample: utility-sample still runs
+// Monday with a fresh utility sample: utility-sample still runs AND Monday weekly retro wakes the model
 fs.rmSync(utilityCalls, { force: true });
 day(1);
 r = await runHome('steward-retro-mistakes-report');
-same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Monday');
+same([r.result.outcome, here(r)], ['healthy', 1], 'Monday wakes the weekly retro model');
 same(fs.readFileSync(utilityCalls, 'utf8').trim().split('\n'), ['utility-sample'], 'utility-sample runs on Monday');
+const mondayBrief = r.calls.find((c) => !c.opts.environment).opts.brief;
+if (!mondayBrief.includes('Page of repeated failures: https://shartifacts.example/a/mistakes-1') || !/weekly retro/i.test(mondayBrief)) fail(`Monday brief must carry page URL and weekly retro task: ${mondayBrief}`);
 // Missing agent-check executable when due reports a clear note instead of silent success
 process.env.STEWARD_AGENT_CHECK_BIN = '/nonexistent/agent-check';
 r = await runHome('steward-retro-mistakes-report');
-same([r.result.outcome, here(r)], ['flagged', 0], 'missing agent-check binary is reported when utility-sample is due');
+same([r.result.outcome, here(r)], ['flagged', 1], 'missing agent-check binary is reported when utility-sample is due');
 if (!r.result.summary.includes('Weekly stop-hook utility sample skipped: agent-check is not installed')) fail(`missing agent-check note expected: ${r.result.summary}`);
 process.env.STEWARD_AGENT_CHECK_BIN = prevAgentCheckBin;
-if (!rowsOf('steward-retro-mistakes-report').some((x) => x.outcome === 'precheck-quiet' && x.detail === 'https://shartifacts.example/a/mistakes-1')) fail(`the page URL must be logged: ${JSON.stringify(rowsOf('steward-retro-mistakes-report'))}`);
+if (!rowsOf('steward-retro-mistakes-report').some((x) => x.outcome === 'precheck-quiet' && x.detail === 'https://shartifacts.example/a/mistakes-1')) fail(`the page URL must be logged on quiet day: ${JSON.stringify(rowsOf('steward-retro-mistakes-report'))}`);
+if (!rowsOf('steward-retro-mistakes-report').some((x) => x.outcome === 'precheck-wake' && x.detail === 'https://shartifacts.example/a/mistakes-1')) fail(`the page URL must be logged on wake day: ${JSON.stringify(rowsOf('steward-retro-mistakes-report'))}`);
 for (const [mode, what] of [['nourl', 'prints no page URL'], ['fail', 'exits non-zero']]) {
   setMistakes(mode);
   clearLog();

@@ -409,6 +409,17 @@ class Publisher(Base):
         self.assertEqual(self.server.posts, [])
         self.assertIn("sign_off", r.stderr)  # Test-edit: the refusal now names sign_off from vouch verify --json, not the pass text
 
+    def test_sign_off_refuses_unsigned_file_even_when_hook_kill_switch_is_set(self):
+        switch = self.home / ".config/agent-harness/disable-shartifact-vouch"
+        switch.parent.mkdir(parents=True, exist_ok=True)
+        switch.write_text("")
+        other = self.dir / "unvouched.md"
+        other.write_text("# not vouched\n")
+        r = self.run_publish("--title", "Phase 4 Closeout", "--sign-off", str(other))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.server.posts, [])
+        self.assertIn("sign_off", r.stderr)
+
     def test_an_exit_0_without_sign_off_publishes_nothing(self):
         other = self.dir / "other.md"
         other.write_text("# not signed off\n")

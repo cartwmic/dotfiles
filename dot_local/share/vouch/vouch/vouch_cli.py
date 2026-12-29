@@ -59,8 +59,6 @@ OPTIONS = {
 ALL_OPTIONS = ("by", "reason", "decision")
 BOOLEANS = ("json",)  # a flag that takes no value: `--json` is on, and the word after it is not its value
 USAGE = {
-    "check": "FILE [--sources FILE ...] [--root DIR] [--scope TEXT] [--json] [--by WRITER]   mechanical checks. --by starts a sign-off submission that every reviewer in the seat table must read",
-    "judge": "FILE --submission ID   record every reviewer's structured reply from stdin; print the review round, the findings and the reviewers that did not finish",
     "verify": "FILE [--json]   is the file signed off, for exactly these bytes? --json prints one JSON object (state, sign_off, failed, lacking, waive)",
     "waive": "FILE --by owner --decision ASK_ID --reason TEXT   the owner accepts the failed checks of a file; the ask must hold his own answer naming the file's SHA-256",
 }
@@ -401,7 +399,7 @@ def _run(args: List[str], program: str, stats: Dict[str, Any]) -> int:
     known = word in COMMANDS
     everything = scan(args, ALL_OPTIONS, strict=False)
     named = everything.positionals[0] if everything.positionals else None
-    if "help" in everything.flags and (named is None or named in COMMANDS):
+    if "help" in everything.flags and (named is None or named in USAGE):
         out("usage:\n" + usage_text(program, named))
         stats.update(action="help", outcome="help")
         return 0
@@ -414,7 +412,7 @@ def _run(args: List[str], program: str, stats: Dict[str, Any]) -> int:
 
     try:
         if not known:
-            names = ", ".join(COMMANDS)
+            names = ", ".join(USAGE)
             raise Usage(f"no command given (commands: {names})" if word == "" else f'unknown command "{word}" (commands: {names})')
         parsed = scan(rest, OPTIONS[word], strict=True)
         call = Call(program, parsed, out, err, stop, stats)

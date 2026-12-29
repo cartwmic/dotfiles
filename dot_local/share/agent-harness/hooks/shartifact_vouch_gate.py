@@ -196,10 +196,11 @@ def effective(tool_input):
     return title, kind, content, tool_input.get("files") or stored["files"]
 
 
-def verify_sign_off(kind, content, matched="create_artifact"):
+def verify_sign_off(kind, content, matched="create_artifact", allow_hook_off=False):
     """Single lock for final sign-off revisions (used by both the PreToolUse hook and shartifact-publish).
-    Checks the operator kill switch, refuses `file` artifacts, and verifies the vouched-file marker and SHA-256."""
-    if os.path.exists(os.path.join(os.path.expanduser("~"), ".config/agent-harness/disable-shartifact-vouch")):
+    Refuses `file` artifacts and verifies the vouched-file marker and SHA-256.
+    Only the PreToolUse hook passes allow_hook_off=True to honor the operator kill switch; shartifact-publish always verifies."""
+    if allow_hook_off and os.path.exists(os.path.join(os.path.expanduser("~"), ".config/agent-harness/disable-shartifact-vouch")):
         return "kill-switch"
     if kind == "file":
         raise refuse("a `file` artifact carries a /media/ URL and no vouched marker; publish a markdown version", matched)
@@ -227,7 +228,7 @@ def check_shartifact(tool, tool_input):
         raise refuse("attached files cannot be verified against one signed document", matched)
     if tool == UPDATE and tool_input.get("edits"):
         raise refuse("edits cannot be hash-checked against the vouched file; republish the full content", matched)
-    return matched, verify_sign_off(kind, content, matched)
+    return matched, verify_sign_off(kind, content, matched, allow_hook_off=True)
 
 
 def long_body_flag(word):

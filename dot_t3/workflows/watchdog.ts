@@ -2,11 +2,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { phoneNoticeBin } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
+import { appendWorkflowRow, phoneNoticeBin, readThreadId } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, appendWorkflowLog, checkPath, lastLineOf, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import type { DecisionRow, MergeFacts, MergeGap } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, tellCirclesLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, runText, warnAllowances, wakeOnSlotOpen, tickPaceCheck } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, tellCirclesLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, runText, warnAllowances, wakeOnSlotOpen, tickPaceCheck, processOpenItems } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 
 const { workflow, step, every } = T3;
 const SCAN_DETAIL_MAX = 4000;
@@ -136,7 +136,7 @@ function scanCandidates(now: number, cards?: DecisionRow[]) {
 }
 
 // Crash-aware watchdog (every 10 minutes). It tells the Coordinator what it finds and never asks. The scan is always logged before anything is sent.
-export { runText as runCommand, scanCandidates, scanThreadsProof };
+export { runText as runCommand, scanCandidates, scanThreadsProof, processOpenItems };
 workflow(
   "watchdog-hourly",
   {
@@ -296,18 +296,44 @@ workflow(
       );
     }
 
-    // Run phone-notice check on each complete ten-minute scan (no-op when off or unconfigured on this host).
-    if (check.completeScan && fs.existsSync(phoneNoticeBin())) {
+    // Paused runs (S1): paused workflow runs without an open question are tracked in open-items.json (with firstSeen) and told to their owner / Coordinator.
+    // Open-gate tracking is removed; only paused runs are processed here. Only a complete scan reaches this step.
+    if (check.completeScan) {
+      const p = watchdogPaths();
       yield* step(
-        "check-phone-notice",
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        "process-open-items",
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, tracked: Schema.Number, sent: Schema.Number, carded: Schema.Number, cleared: Schema.Number }) },
         Effect.gen(function* () {
-          const res = yield* Effect.promise(() =>
-            runIntentCommand(phoneNoticeBin(), ["check", "--json"], { timeout: 60_000 }),
+          return yield* Effect.promise(() =>
+            processOpenItems(watchdogNow(), {
+              runCmd: runIntentCommand,
+              sendToThread: (threadId: string, message: string) => deliverNotice("open-items", threadId, message),
+              readThreadId: () => readThreadId(),
+              appendWorkflowRow,
+              logPath: LOG_PATH,
+              openItemsPath: p.openItemsPath,
+              t3Bin: p.t3Bin,
+              t3PausedListFile: p.t3PausedListFile,
+              t3QuestionsFile: p.t3QuestionsFile,
+              pendingAsks,
+              openDisabled: watchdogCheckOff("STEWARD_WATCHDOG_OPEN"),
+            }),
           );
-          return { ok: res.code === 0 };
         }),
       );
+      // Run phone-notice check on each complete ten-minute scan (no-op when off or unconfigured on this host).
+      if (fs.existsSync(phoneNoticeBin())) {
+        yield* step(
+          "check-phone-notice",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const res = yield* Effect.promise(() =>
+              runIntentCommand(phoneNoticeBin(), ["check", "--json"], { timeout: 60_000 }),
+            );
+            return { ok: res.code === 0 };
+          }),
+        );
+      }
     }
 
     // Everything found that needs somebody goes to the Coordinator as one message. The gap between merges is one more line in it, and no fault.

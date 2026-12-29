@@ -303,7 +303,7 @@ function* readComputers(name: string, reads: NonNullable<StewardSpec["reads"]>, 
           project: c.folder,
           model: c.model,
           title: `${name}: read this computer`,
-          brief: helperBrief(c.label, program, days, reads === "day"),
+          brief: helperBrief(c.label, program, days, true),
           returns: HelperReturns,
           timeout: "10 minutes",
         });
@@ -1103,19 +1103,31 @@ for (const spec of STEWARDS) {
 
       // The model-free check, when the steward has one. Quiet: logged, no model. Failed: logged as `precheck-failed` (the watchdog alerts on it), no model. Wake: its text goes into the brief.
       let checkText = "";
+      let precheckNews = "";
+      let precheckUrl = "";
       if (spec.precheck) {
         const pre = yield* step(
           "run-precheck",
-          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.String, replay: Schema.optionalKey(Schema.Struct({ read: Schema.String, given: Schema.Array(Schema.String), failed: Schema.Array(Schema.String) })) })) }) },
+          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, news: Schema.optionalKey(Schema.String), report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.String, replay: Schema.optionalKey(Schema.Struct({ read: Schema.String, given: Schema.Array(Schema.String), failed: Schema.Array(Schema.String) })) })) }) },
           Effect.gen(function* () {
             const checked = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
-            const daily = spec.precheck!.kind === "mistakes-report" && !tryOut;
+            const isMistakes = spec.precheck!.kind === "mistakes-report";
+            const daily = isMistakes && !tryOut;
             const news = daily && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", readings.flatMap((x) => (x.counts ? Object.keys(x.counts.failed).map((log) => `${log} on ${x.name}`) : [x.name])), lastTold(spec.name)) : undefined;
-            const r = news ? { ...checked, text: news.text } : checked;
+            const shouldWakeMistakes = isMistakes && checked.status === "quiet" && (isMonday() || Boolean(news?.text) || readings.some((x) => x.mistakes.length > 0));
+            const wakeContext = shouldWakeMistakes
+              ? [`Page of repeated failures: ${checked.detail}`, news?.text ?? "", !daily ? checked.wrong ?? "" : ""].filter(Boolean).join("\n\n")
+              : "";
+            const r = shouldWakeMistakes
+              ? { ...checked, status: "wake" as const, text: wakeContext, ...(news?.text ? { news: news.text } : {}) }
+              : news
+                ? { ...checked, text: news.text }
+                : checked;
             const withRun = { ...runExtra, ...(r.runId && { run_id: r.runId }), ...(news && { told: news.told, ...(news.text && { tells: true }) }) };
             if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
             else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail, withRun);
             else if (r.status === "quiet") appendWorkflowLog(spec.name, "precheck-quiet", r.detail, withRun);
+            else if (isMistakes) appendWorkflowLog(spec.name, "precheck-wake", r.detail, withRun);
             return r;
           }),
         );
@@ -1125,6 +1137,8 @@ for (const spec of STEWARDS) {
         if (pre.status === "quiet" && ownReport?.finding && spec.precheck.kind !== "mistakes-report") return yield* tellFinding(`${ownFinding(ownReport)}\n${pre.detail}`);
         if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
         checkText = pre.status === "wake" ? pre.text : "";
+        precheckNews = pre.news ?? "";
+        precheckUrl = spec.precheck.kind === "mistakes-report" ? pre.detail : "";
         if (pre.runId) runExtra = { ...runExtra, run_id: pre.runId };
         ownReport = pre.report ?? ownReport;
         if (ownReport && pre.status === "finding") return yield* tellFinding(ownFinding(ownReport)); // nothing for a model to do
@@ -1308,7 +1322,11 @@ for (const spec of STEWARDS) {
       // The status decides, and this file's own finding stands when the model found nothing. A PR without a verdict is a finding whatever the model says of its work.
       // A finding starts with what was found and what it needs: the model's two lines, or this file's when the model has none.
       const words = BARE_ALL_CLEAR.test(reply) ? "" : reply;
-      if (status === "finding") return yield* tellFinding(words || ownFinding(ownReport));
+      if (status === "finding") {
+        const body = [precheckNews, words || ownFinding(ownReport), precheckUrl].filter(Boolean).join("\n");
+        return yield* tellFinding(body);
+      }
+      if (precheckNews) return yield* tellFinding([precheckNews, precheckUrl].filter(Boolean).join("\n"));
       if (ownReport?.finding && (status === "healthy" || ownReport.replay)) return yield* tellFinding(`${ownFinding(ownReport)}\n${words}`);
       if (ownReport) reply = [ownReport.top, reply, ownReport.rest].filter(Boolean).join("\n");
       if (status === "could-not-finish") {
