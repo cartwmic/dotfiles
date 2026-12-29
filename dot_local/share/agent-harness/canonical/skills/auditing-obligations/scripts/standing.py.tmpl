@@ -4,7 +4,8 @@
 Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py carry --out OUT
        standing.py settle --out OUT [--register F] [--verdicts F] [--empty] [--now ISO]
-{{ if eq .profile "personal" }}       standing.py candidate OWNER_MESSAGE_ID
+{{ if eq .profile "personal" }}       standing.py capture [--t3-home DIR] [--now ISO] < ANSWERS.jsonl
+       standing.py candidate OWNER_MESSAGE_ID
        standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
        standing.py merge-verdicts --out OUT [--judged F] [--now ISO]
 {{ end }}       standing.py ack --run-id ID
@@ -49,7 +50,7 @@ import subprocess  # noqa: E402
 import standing_narrow  # noqa: E402
 import thread_seats  # noqa: E402
 {{ end }}
-COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "merge-verdicts", "candidate"]{{ end }}
+COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "merge-verdicts", "capture", "candidate"]{{ end }}
 # `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
 LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
@@ -215,20 +216,15 @@ PROJECT_REPLY = f"""json_extract(t.payload_json, '$.createdBy') = 'user'
                   AND {OWNER.format(a='prior')})"""
 
 
-def has_updated_at(db, table):
-    return any(row[1] == "updated_at" for row in db.execute("PRAGMA table_info(orchestration_v2_projection_" + table + ")"))
-
-
-def reply_time(db):
-    return "COALESCE(NULLIF(m.updated_at, ''), m.created_at)" if has_updated_at(db, "messages") else "m.created_at"
-
-
 def owner_exchanges(db, t3_home, window):
     register_seats(db)
-    main = main_thread_id(t3_home)
-    completion = reply_time(db)
-    active = "AND (t.updated_at IS NULL OR t.updated_at >= :start)" if has_updated_at(db, "threads") else ""
-    sql = f"""SELECT t.thread_id, substr(t.title,1,80), m.message_id, m.created_at, m.role, json_extract(m.payload_json,'$.text')
+
+    def updated(table):
+        return any(row[1] == "updated_at" for row in db.execute("PRAGMA table_info(orchestration_v2_projection_" + table + ")"))
+
+    completion = "COALESCE(NULLIF(m.updated_at, ''), m.created_at)" if updated("messages") else "m.created_at"
+    active = "AND (t.updated_at IS NULL OR t.updated_at >= :start)" if updated("threads") else ""
+    sql = f"""SELECT t.thread_id, substr(t.title,1,80), m.created_at, m.role, json_extract(m.payload_json,'$.text')
         FROM orchestration_v2_projection_threads t CROSS JOIN orchestration_v2_projection_messages m
         WHERE t.deleted_at IS NULL {active} AND m.thread_id = t.thread_id
           AND m.created_at < :end AND m.streaming = 0 AND (
@@ -236,15 +232,11 @@ def owner_exchanges(db, t3_home, window):
             OR (m.role = 'assistant' AND {completion} >= :start AND {completion} < :end
                 AND {REAL.format(a='m')} AND (m.thread_id IN (:main, 'mcp:' || :main) OR {OWNER_ANSWER} OR ({PROJECT_REPLY}))))
         ORDER BY t.thread_id, m.created_at, m.role DESC, m.message_id"""
-    result, review = {}, {}
-    for tid, title, mid, when, role, text in db.execute(sql, {**window, "main": main}):
+    result = {}
+    for tid, title, when, role, text in db.execute(sql, {**window, "main": main_thread_id(t3_home)}):
         messages = result.setdefault((tid, title), [])
-        ref = f"message {len(messages) + 1}"
-        if role == "user" and tid.removeprefix("mcp:") == main:
-            review["main"] = tid
-            review.setdefault("corrections", {})[ref] = mid
-        messages.append({"ref": ref, "time": when, "author": "owner" if role == "user" else "answer to the owner", "text": text})
-    return result, review
+        messages.append({"ref": f"message {len(messages) + 1}", "time": when, "author": "owner" if role == "user" else "answer to the owner", "text": text})
+    return result
 
 
 def internal_promises(t3_home, candidates):
@@ -347,7 +339,7 @@ def cmd_inputs(a, stats):
     db = open_store(a.t3_home)
     try:
         window = {"start": start, "end": end, "sign_in": owner_sign_in()}
-{{ if eq .profile "personal" }}        threads, review = owner_exchanges(db, a.t3_home, window) if start < end else ({}, {})
+{{ if eq .profile "personal" }}        threads = owner_exchanges(db, a.t3_home, window) if start < end else {}
         internal = internal_promises(a.t3_home, ((r["thread"], r["time"]) for r in rows if r["type"] == "promise"))
         stats["ignored_internal_promises"] = len(internal)
         rows = [r for r in rows if r["type"] != "promise" or (r["thread"], r["time"]) not in internal]
@@ -359,18 +351,9 @@ def cmd_inputs(a, stats):
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
         comments, unread = (0, "") if threads or due or unacked or look or start >= end else page_comments(start, end)   # any run reads the pages itself
         stats["page_comments"] = comments
-{{ if eq .profile "personal" }}        review["t3_home"] = os.path.realpath(authors.t3_home(a.t3_home))
-        # Only the last committed window can request one more read. Never follow its retry.
-        run = Path(state_dir(), "runs", header.get("run_id", ""))
-        prior = read_json_dict(run / "standing-window.json")
-        if (prior.get("corrections") and prior.get("t3_home") == review["t3_home"]
-                and prior.get("end") == start and prior.get("run_id") == run.name):
-            if (run / "threads" / (safe(prior["main"]) + ".json")).is_file():
-                review["retry"] = run.name
-            else:
-                stats["missing_correction_source"] = len(prior["corrections"])
-        quiet_wake = False
-        if not threads and not comments and not due and not unacked and start < end:
+{{ if eq .profile "personal" }}        task = correction_task(db, a.t3_home, end_dt, stats)
+        quiet_wake = bool(task)
+        if not quiet_wake and not threads and not comments and not due and not unacked and start < end:
             prev_cache = read_json_dict(verdict_cache_path())
             carried = [register_row(r) for r in rows if r["state"] == "tracked"]
             has_rules = any(k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" for k, e in prev_cache.items())
@@ -386,10 +369,9 @@ def cmd_inputs(a, stats):
                         if not comments:
                             if unread:
                                 raise Refused(f"the comments on pages could not all be read, and the next check looks at this window again: {unread}")
-                            if "retry" not in review:
-                                with locked():
-                                    _, live_rows = read_ledger()
-                                    write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, live_rows)
+                            with locked():
+                                _, live_rows = read_ledger()
+                                write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, live_rows)
                             stats["cache_quiet"] = len(carried)
                             print(json.dumps({"wake": False, "text": f"all {len(carried)} carried requests unchanged in [{start}, {end}) (reused saved answers without starting a model)"}))
                             return 0
@@ -400,8 +382,8 @@ def cmd_inputs(a, stats):
             return 0
         out = os.path.join(state_dir(), "runs", run_id)
         os.makedirs(os.path.join(out, "threads"), exist_ok=True)
-        with open(os.path.join(out, "standing-window.json"), "w", encoding="utf-8"{{ if eq .profile "personal" }}, opener=lambda path, flags: os.open(path, flags, 0o600){{ end }}) as f:
-            json.dump({"start": start, "end": end, "run_id": run_id, "now": fmt(now.replace(microsecond=0)){{ if eq .profile "personal" }}, **review{{ end }}}, f)
+        with open(os.path.join(out, "standing-window.json"), "w", encoding="utf-8") as f:
+            json.dump({"start": start, "end": end, "run_id": run_id, "now": fmt(now.replace(microsecond=0))}, f)
         write_table(os.path.join(out, "OPEN-TARGETS.tsv"), ["id", "target"], rows)
         db.row_factory = sqlite3.Row
         tsv = []
@@ -419,11 +401,7 @@ def cmd_inputs(a, stats):
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
         text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
                           f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
-{{ if eq .profile "personal" }}        if "corrections" in review:
-            text += correction_task(out, review)
-        if "retry" in review:
-            text += correction_task(run, prior, f"retry-{run.name}.json")
-{{ end }}        print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
+        print(json.dumps({"wake": True, "out": out, "text": text{{ if eq .profile "personal" }} + task{{ end }}, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:
         db.close()
@@ -509,8 +487,7 @@ def cmd_settle(a, stats):
         header, ledger = read_ledger()
         if header.get("window_end") and header["window_end"] >= end:
             if header["run_id"] == run_id:
-{{ if eq .profile "personal" }}                settle_corrections(a.out, win, stats)
-{{ end }}                print("already settled")
+                print("already settled")
                 return 0
             return refuse(stats, f"a stale run folder: the ledger window already ends at {header['window_end']} (run {header['run_id']}), this folder ends at {end} (run {run_id})")
         by_id = {r["id"]: r for r in ledger}
@@ -615,8 +592,7 @@ def cmd_settle(a, stats):
         # validate first, write last: NEW.tsv, then the ledger and the window in one rename
         write_table(os.path.join(a.out, "NEW.tsv"), NEW_COLUMNS, sent)
         write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, out_rows)
-{{ if eq .profile "personal" }}        settle_corrections(a.out, win, stats)
-        pending_cache = os.path.join(a.out, "pending-verdict-cache.json")
+{{ if eq .profile "personal" }}        pending_cache = os.path.join(a.out, "pending-verdict-cache.json")
         if os.path.isfile(pending_cache):
             pruned = standing_narrow.prune_verdict_cache(read_json_dict(pending_cache), out_rows)
             write_json_atomic(verdict_cache_path(), pruned)
@@ -641,27 +617,89 @@ def read_lines(path):
 
 def correction_selection(value):
     if not isinstance(value, list) or not value or value[0] not in ("linked", "not certain"):
-        raise Refused("corrections.json needs null, [\"linked\", reply id, ...] or [\"not certain\", ...] per message")
+        raise Refused("answer needs null, [\"linked\", reply id, ...] or [\"not certain\", ...] per message")
     status, *ids = value
     if (status == "linked" and not ids) or not all(isinstance(mid, str) and mid for mid in ids):
-        raise Refused("use complete reply ids in corrections.json or mark not certain")
+        raise Refused("use complete reply ids in answer or mark not certain")
     return status, list(dict.fromkeys(ids))
 
 
-def correction_task(out, win, target="corrections.json"):
-    db_path = os.path.join(win["t3_home"], *authors.STORE)
-    return f"\nMain thread {win['main']} in {db_path}, source folder {out}. Does each listed message correct an earlier reply? Which replies? Return OUT/{target} for " + ", ".join(win["corrections"])
+def record_path(mid):
+    return Path(state_dir(), "corrections", hashlib.sha256(mid.encode()).hexdigest() + ".json")
 
 
-def correction_rows():
-    path = Path(state_dir(), "corrections.jsonl")
+def recent_messages(db, home, start, end):
+    main = main_thread_id(home)
+    return db.execute(f"""SELECT m.message_id, m.thread_id, m.created_at FROM orchestration_v2_projection_messages m
+        WHERE m.thread_id IN (:main, 'mcp:' || :main) AND m.created_at >= :start AND m.created_at < :end
+        AND {OWNER.format(a='m')} ORDER BY m.created_at, m.message_id""",
+        dict(main=main, start=start, end=end, sign_in=owner_sign_in()))
+
+
+def correction_task(db, home, now, stats):
+    home = os.path.realpath(authors.t3_home(home))
+    cutoff = fmt(now - datetime.timedelta(days=2))
+    end = fmt(now)
     try:
-        with path.open(encoding="utf-8") as f:
-            return {row["message_id"]: row for row in map(json.loads, f)}
-    except FileNotFoundError:
-        return {}
-    except (ValueError, KeyError, TypeError) as exc:
-        raise Refused("damaged corrections.jsonl left unchanged") from exc
+        # The last successful check's timestamp only bounds the expiry count.
+        source = hashlib.sha256(home.encode()).hexdigest()[:16]
+        previous = cutoff
+        for line in reversed(read_lines(runlog.log_path())):
+            if source in line:
+                with contextlib.suppress(ValueError):
+                    previous = json.loads(line).get("correction_cutoff", cutoff)
+                break
+        missing = expired = 0
+        for mid, _, at in recent_messages(db, home, min(previous, cutoff), end):
+            if not record_path(mid).is_file():
+                expired += at < cutoff
+                missing += at >= cutoff
+        stats.update(correction_store=source, correction_cutoff=cutoff, expired=expired, unrecorded=missing)
+        if missing:
+            return (f"\nMain in {os.path.join(home, *authors.STORE)}. Does each message correct an earlier reply? Which replies? "
+                    f"Use standing.py capture --t3-home {shlex.quote(home)} --now {end} --list")
+    except (OSError, sqlite3.Error, Refused, ValueError, TypeError, AttributeError) as exc:
+        stats["correction_error"] = type(exc).__name__
+    return ""
+
+
+def cmd_capture(a, stats):
+    home = os.path.realpath(authors.t3_home(a.t3_home))
+    now = parse(a.now) if a.now else utcnow()
+    stats.update(saved=0, rejected=0)
+    with contextlib.closing(open_store(home)) as db:
+        owners = {mid: tid for mid, tid, _ in recent_messages(db, home, fmt(now - datetime.timedelta(days=2)), fmt(now))}
+        if a.list:
+            print(json.dumps([mid for mid in owners if not record_path(mid).is_file()]))
+            return 0
+        for line in sys.stdin:
+            try:
+                pair = json.loads(line)
+                if not isinstance(pair, list):
+                    raise Refused("expected a message and answer")
+                mid, value = pair
+                if not isinstance(mid, str) or mid not in owners:
+                    raise Refused("not a recent owner message")
+                path = record_path(mid)
+                if path.is_file():
+                    continue
+                status, ids = ("dismissed", []) if value is None else correction_selection(value)
+                row = dict(message_id=mid, thread_id=owners[mid], t3_home=home, status=status, reply_ids=ids)
+                earlier_replies(db, row)
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8") as f:
+                    json.dump(row, f)
+                    f.flush()
+                    with contextlib.suppress(FileExistsError):
+                        os.link(f.name, path)
+                    if not path.is_file():
+                        raise Refused("record unavailable")
+                stats["saved"] += 1
+            except (OSError, Refused, ValueError, TypeError, sqlite3.Error) as exc:
+                stats["rejected"] += 1
+                stats["error"] = type(exc).__name__
+    return int(bool(stats["rejected"]))
+
 
 
 def earlier_replies(db, row):
@@ -671,7 +709,7 @@ def earlier_replies(db, row):
         dict(tid=tid, mid=row["message_id"], sign_in=owner_sign_in())).fetchone()
     if not owner:
         raise Refused("owner message unavailable")
-    completion = reply_time(db)
+    completion = "COALESCE(NULLIF(m.updated_at, ''), m.created_at)" if any(col[1] == "updated_at" for col in db.execute("PRAGMA table_info(orchestration_v2_projection_messages)")) else "m.created_at"
     replies = []
     for rid in row["reply_ids"]:
         reply = db.execute(f"""SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m
@@ -683,72 +721,16 @@ def earlier_replies(db, row):
     return replies
 
 
-def candidate_ref(mid):
-    return hashlib.sha256(mid.encode()).hexdigest()[:16]
-
-
 def cmd_candidate(a, stats):
-    stats["candidate"] = candidate_ref(a.message_id)
-    row = correction_rows().get(a.message_id)
-    if not row or row["status"] != "linked" or not row["reply_ids"]:
+    stats["candidate"] = record_path(a.message_id).stem[:16]
+    row = read_json_dict(record_path(a.message_id))
+    if row.get("message_id") != a.message_id or row.get("status") != "linked" or not row.get("reply_ids"):
         raise Refused("only linked candidates have test input")
     with contextlib.closing(open_store(row["t3_home"])) as db:
         text = "\n\n".join(earlier_replies(db, row))
     stats["replies"] = len(row["reply_ids"])
     print(json.dumps({"text": text}))
     return 0
-
-
-def save_corrections(picks, win, stats):
-    saved = correction_rows()
-    pending = {}
-    changed = {}
-    with contextlib.closing(open_store(win["t3_home"])) as db:
-        for ref, mid in win["corrections"].items():
-            if mid in saved or (ref in picks and picks[ref] is None):
-                continue
-            try:
-                status, ids = correction_selection(picks.get(ref))
-                row = dict(t3_home=win["t3_home"], thread_id=win["main"], message_id=mid, status=status, reply_ids=ids)
-                earlier_replies(db, row)
-            except Refused as exc:
-                stats.setdefault("correction_failures", {})[candidate_ref(mid)] = str(exc) if ref in picks else "missing answer"
-                pending[ref] = mid
-                continue
-            changed[mid] = row
-            stats.setdefault("candidate_sources", {})[candidate_ref(mid)] = win["run_id"]
-    if changed:
-        saved.update(changed)
-        with tempfile.NamedTemporaryFile("w", dir=state_dir(), delete=False, encoding="utf-8") as f:
-            for row in saved.values():
-                print(json.dumps(row), file=f)
-        os.replace(f.name, os.path.join(state_dir(), "corrections.jsonl"))
-        for row in changed.values():
-            stats["corrections" if row["status"] == "linked" else "uncertain"] += 1
-    return pending
-
-
-def settle_corrections(folder, win, stats):
-    stats.update(corrections=0, uncertain=0, correction_pending=0)
-    out = Path(folder)
-    work = [(out, win)] if win.get("corrections") else []
-    if win.get("retry"):
-        run = out.parent / win["retry"]
-        prior = read_json_dict(run / "standing-window.json")
-        if prior.get("corrections"):
-            work.append((run, prior))
-    for run, window in work:
-        count = "correction_pending" if run == out else "correction_dropped"
-        try:
-            answers = out / ("corrections.json" if run == out else f"retry-{run.name}.json")
-            pending = save_corrections(read_json_dict(answers), window, stats)
-            if pending != window["corrections"]:
-                # Drop resolved references only after the candidate rename succeeded.
-                write_json_atomic(run / "standing-window.json", {**window, "corrections": pending})
-            stats[count] = len(pending)
-        except (OSError, sqlite3.Error, Refused, ValueError) as exc:
-            stats["correction_error"] = type(exc).__name__
-            stats[count] = len(window["corrections"])
 
 
 def verdict_cache_path():
@@ -769,7 +751,7 @@ def read_json_dict(path):
 def write_json_atomic(path, payload):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
 
@@ -1132,7 +1114,11 @@ def cli(argv, stats):
     p.add_argument("--verdicts")
     p.add_argument("--empty", action="store_true")
     p.add_argument("--now")
-{{ if eq .profile "personal" }}    p = sub.add_parser("candidate")
+{{ if eq .profile "personal" }}    p = sub.add_parser("capture")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--t3-home")
+    p.add_argument("--now")
+    p = sub.add_parser("candidate")
     p.add_argument("message_id")
     p = sub.add_parser("prepare")
     p.add_argument("--out", required=True)
@@ -1153,7 +1139,7 @@ def cli(argv, stats):
     p.add_argument("--miss", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "candidate": cmd_candidate, "prepare": cmd_prepare, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
+        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "capture": cmd_capture, "candidate": cmd_candidate, "prepare": cmd_prepare, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
     except Refused as e:
         return refuse(stats, str(e))
     except (OSError, sqlite3.Error) as e:
