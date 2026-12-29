@@ -2,8 +2,8 @@
 """fleet-view gathers one check-in for Main and the Coordinator.
 
 The default prints numbered decisions, live work, finishes, waits, notes and recent chat.
-Use --since ISO_TIME for the last full update, with at least six hours of chat.
-Without it, reuse the saved start or cover three days of results with six hours of chat.
+Use --since ISO_TIME for the last full update, with chat starting at that instant.
+Chat otherwise starts at the previous check-in, or six hours ago on first use.
 Outside a chat the default covers the last day.
 --item N reads the numbered decision saved for this thread and its reply command.
 --gate-measures and --allowances report on gates and usage separately.
@@ -1264,6 +1264,9 @@ DEFAULT_RUNNING_GROUPS = frozenset({
 def change_evidence(db, repo, number):
     reviews = {run["status"] for run in db.get("active_runs", [])
                if run.get("workflow") == "review" and run.get("repo") == repo and number in run.get("prs", [])}
+    latest = db.get("latest_reviews", {}).get((repo, number))
+    if latest:
+        reviews = {latest["status"]}
     checks = set()
     threads = [*db.get("threads", []), *db.get("running_threads", []), *(db.get("unsettled_thread_meta") or {}).values()]
     for thread in threads:
@@ -1287,12 +1290,30 @@ def decision_terms(decision):
     asked = decision["asked"]
     response = decision.get("response") or {}
     choice = decision["choice"]
-    description = next((c.get("description") for c in asked.get("choices") or []
-                        if isinstance(c, dict) and c.get("value") == choice), None)
-    terms = asked.get("decision") or asked.get("question") or "no evidence found"
+    # Match the first choice retained by decision.ts normaliseChoices.
+    description = ""
+    if choice not in ("other", "dismissed"):
+        for n, raw in enumerate(asked.get("choices") or [], 1):
+            option = raw if isinstance(raw, dict) else {"value": raw}
+            value = str(option.get("value") or "")
+            slug = re.sub("[^a-z0-9]+", "-", value.lower()).strip("-")[:40].rstrip("-")
+            if (slug or f"choice-{n}") == choice:
+                description = " — ".join(filter(None, (value if value != choice else "", option.get("description"))))
+                break
+    intent = asked.get("intent")
+    lines = intent.get("lines") if isinstance(intent, dict) else []
+    terms = asked.get("decision") or asked.get("question") or decision.get("title") or "no evidence found"
+    if decision.get("gate"):
+        # The original goal is context, not proof that an entire plan was accepted.
+        terms = f'{decision["gate"]}: {asked.get("goal") or terms} {asked.get("ownerIntent") or ""}'
     reason = response.get("reason") if response.get("choice") == choice else None
-    return "Decision (%s): %s — %s" % (decision["endedAt"], flat(terms),
-                                        " — ".join(flat(x) for x in (choice, description, reason) if x))
+    links = [link.get("url") if isinstance(link, dict) else link for link in asked.get("links") or []]
+    extra = [line for line in lines or [] if flat(line) not in flat(terms)]
+    if decision.get("gate") and not reason:
+        extra.append("Further conditions: no evidence found")
+    parts = [terms, *extra, choice, description, reason, asked.get("prUrl"), *links]
+    return "Decision (%s, %s): %s" % (decision["endedAt"], decision["runId"][:8],
+                                       " — ".join(flat(x) for x in parts if x))
 
 
 def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sections=False, use_memo=True):
@@ -1318,10 +1339,10 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     saved = fs.utc_stamp(since) if since else None
     if main:
         try:
-            talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now, since=since)
+            talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now, since=since if start else prev_shot_utc)
         except Exception as error:
             talk_error = "statev2.sqlite: %s" % one_line(error, 200)
-    context = now - timedelta(days=3) if compact else talk["since"] or since or last_day(now)[0]
+    context = now - timedelta(days=3) if compact else since or talk["since"] or last_day(now)[0]
     since = since or context
     explicit_since = fs.parse_time(start) if start is not None else None
     unread_since = explicit_since if explicit_since is not None else (prev_shot_since or prev_shot_utc)
@@ -1372,6 +1393,10 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     unread_state_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
     if ic is not None and os.environ.get("FLEET_VIEW_OWNER_CONTEXT", "1") != "0":
         db_path = Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB)
+        decision_start = explicit_since or prev_shot_utc or since
+        if not effective_all:
+            view["recent_decision_keys"] = {k for d in data["db"].get("decision_history", [])
+                                            if fs.parse_time(d["endedAt"]) >= decision_start for k in ic.decision_keys(d)}
         ctx_bundle = ic.resolve_all_context(
             data=data,
             view=view,
@@ -1394,15 +1419,18 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         memo_entries = memo_store.get("entries") if isinstance(memo_store, dict) else {}
         if not effective_all:
             subjects = ic.CatchUpSubjects(ctx_bundle)
-            for d in data["db"]["decisions_ended"]:
-                if not d["choice"] or d["outcome"] != "answered":
-                    continue
-                asked = d["asked"]
-                intent = asked.get("intent")
-                keys = ic.extract_plane_keys(asked.get("item") or (intent.get("plane") if isinstance(intent, dict) else ""))
+            for d in data["db"].get("decision_history", []):
+                keys = ic.decision_keys(d)
+                recent = fs.parse_time(d["endedAt"]) >= decision_start
                 if len(keys) == 1:
                     state = ctx_bundle["related_state_by_key"].setdefault(keys[0], {})
                     state.setdefault("terms", []).append(decision_terms(d))
+                    subjects.record(keys, "decision", d["runId"], d.get("gate"))
+                    if recent:
+                        subjects.add(keys, "decision")
+                elif recent:
+                    subjects.add([], "decision", [decision_terms(d)])
+                    subjects.record([], "decision", d["runId"], d.get("gate"))
         for need in needs:
             need["board_keys"] = list(ctx_bundle["need_keys"].get(need["n"], []))
             n_ctxs = ctx_bundle["need_contexts"].get(need["n"], [])
@@ -1416,8 +1444,13 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                 memo_stats["hits"] += 1
                 memo_hit_ids.append(memo_id)
             else:
-                need["context_lines"] = [] if subjects and len(need["board_keys"]) == 1 else ic.format_context_block(n_ctxs, plane_err, seen_keys=seen_keys)
                 memo_stats["misses"] += 1
+                if not subjects:
+                    need["context_lines"] = ic.format_context_block(n_ctxs, plane_err, seen_keys=seen_keys)
+            if subjects:
+                need["context_lines"] = ic.format_context_block(n_ctxs, plane_err)
+                for state in rel_state.values():
+                    need["context_lines"].extend(state.get("terms", []))
     elif pre_context_error:
         errors["owner_context"] = pre_context_error
     coordinator_id, _ = fs.coordinator_thread_id(state_dir())
@@ -1448,7 +1481,10 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     )
     if subjects:
         for need in needs:
-            subjects.add(need["board_keys"], "choice", need_lines(need, now))
+            keys = need["board_keys"]
+            subjects.record(keys, "choice", need["runId"], need["n"])
+            displayed = dict(need, context_lines=[]) if len(keys) == 1 else need
+            subjects.add(keys, "choice", need_lines(displayed, now))
     if ctx_bundle is not None and ic is not None and unread_lines:
         ending_for = fs.build_ending_resolver(
             needs=needs,
@@ -1498,7 +1534,10 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             ks = ctx_bundle["pr_keys"].get((host, repo, pnum), [])
             ctxs = ctx_bundle["contexts_for"](ks)
             if subjects:
-                item_o += " " + change_evidence(data["db"], repo, pnum)
+                evidence = change_evidence(data["db"], repo, pnum)
+                item_o += " " + evidence
+                review = data["db"].get("latest_reviews", {}).get((repo, pnum), {})
+                subjects.record(ks, "change", f"{host}/{repo}#{pnum}", [review.get("run"), evidence])
             dest = subjects.add(ks, "change") if subjects else opened
             dest.extend(_render_memo_bullet(
                 "pr", item_o, ctxs, ks, stable_id="%s/%s:%s" % (host, repo, pnum), require_context_line=True,
@@ -1623,6 +1662,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     in_flight_lines = fs.format_in_flight_lines(in_flight, now, subjects=subjects)
     if subjects:
         row["subject_count"] = len(subjects.blocks)
+        row["subjects"] = {key or "other": subjects.sources.get(key, []) for key in subjects.blocks}
 
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
     merged = merged_lines(
@@ -1637,7 +1677,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     if start is None:
         lines.insert(1, "No start time supplied. If the last full update was earlier, rerun with --since.")
     if compact:
-        lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
+        lines.insert(2, "Short results for three days. Read linked threads for full results. Chat starts at the last check-in or six hours ago on first use.")
     if subjects:
         lines.append("Open changes: %s" % ("no evidence found" if "opened" in errors else len(data["opened"])))
         lines.extend(subjects.lines())

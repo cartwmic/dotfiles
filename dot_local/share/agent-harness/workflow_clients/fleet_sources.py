@@ -518,7 +518,8 @@ LAND_INTENT = re.compile(r"land-intent-([0-9a-f]{64})")
 def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator_id=None, steward_ids=frozenset(), until=None, connect=connect_ro):
     """Read leads, runs and answered decisions from statev2.sqlite in read-only mode.
 
-    Ended decisions start at cutoff, closed leads at closed_since or cutoff. Both exclude until.
+    The recent list starts at cutoff. Decision history also retains older answers and gates.
+    Closed leads start at closed_since or cutoff. All exclude until.
     `last_messages` holds the last message of each returned lead.
     An ended decision holds in `asked` what it was opened with: the question, its recommendation, choices and links, and the thread that asked.
     `unreadable_thread_ids` lists every live thread whose data could not be decoded, for the log; they are in no other list.
@@ -600,6 +601,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                     entry = ("%s / %s: %s %s" % (parents[parent], title or tid, status, message)).strip()
                     _route_helper_issue(con, tid, status, message, entry, failures, uncertain)
         active_runs, failed_runs, later = [], [], set()
+        latest_reviews = {}
         wfr_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_runs)")}
         has_wfr_updated = "updated_at" in wfr_cols
         wfr_sel = "run_id, workflow, title, status, detail, started_at, input_json, result_json, ended_at" + (", updated_at" if has_wfr_updated else "")
@@ -628,6 +630,8 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             failed = status in ("failed", "interrupted", "incomplete", "crashed")
             if wf == "review" and request.get("repo") and request.get("pr"):
                 key = (request["repo"], request["pr"])
+                if status:
+                    latest_reviews.setdefault(key, {"status": status, "run": rid})
                 if key in later and failed:
                     continue
                 if failed or status == "reviewed" or (not ended and status in ("running", "waiting")):
@@ -650,10 +654,10 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             run = {"runId": rid, "workflow": wf, "title": title or rid, "status": status,
                    "detail": detail, "startedAt": started, "updatedAt": wf_updated or started, "endedAt": ended,
                    "repo": request.get("repo"), "prs": request.get("prs") or [request.get("pr")]}
-            if wf == "review" and ended and parse_time(ended) < closed_since:
+            if wf == "review" and ended and parse_time(ended) < (closed_since if request.get("pr") else min(closed_since, cutoff)):
                 run["needsOpenChange"] = True
             (failed_runs if failed else active_runs).append(run)
-        decisions_ended = []
+        decisions_ended, decision_history = [], []
         step_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_steps)")}
         answer_column = "(SELECT s.result_json FROM workflow_steps s WHERE s.run_id = workflow_runs.run_id AND s.name = 'decision' AND s.kind = 'ask')" if "result_json" in step_cols else "NULL"
         off_cutoff = min(cutoff, closed_since or cutoff, now - timedelta(days=7))
@@ -668,13 +672,37 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             res = json_object(result_json)
             key, outcome, choice = (value if isinstance(value, str) else "" for value in map(res.get, ("key", "outcome", "choice")))
             ended = parse_time(ended_at)
-            win_start = off_cutoff if outcome == "off" else cutoff
-            if ended is not None and in_window(ended, win_start, until):
-                decisions_ended.append({"runId": rid, "response": json_object(response), "title": title or rid, "status": status, "key": key, "outcome": outcome,
-                                        "choice": choice, "endedAt": ended_at, "asked": json_object(input_json)})
+            if ended is None or not in_window(ended, None, until):
+                continue
+            entry = {"runId": rid, "response": json_object(response), "title": title or rid,
+                     "status": status, "key": key, "outcome": outcome, "choice": choice,
+                     "endedAt": ended_at, "asked": json_object(input_json)}
+            if outcome == "answered" and choice:
+                decision_history.append(entry)
+            if ended >= (off_cutoff if outcome == "off" else cutoff):
+                decisions_ended.append(entry)
+
+        # Older approvals were steps of the change itself, even while the run stayed open.
+        if "result_json" in step_cols:
+            for rid, title, raw, name, result, ended_at in con.execute("""
+                SELECT r.run_id, r.title, r.input_json, s.name, s.result_json, s.ended_at
+                FROM workflow_runs r JOIN workflow_steps s ON s.run_id = r.run_id
+                WHERE r.workflow IN ('change', 'merge-gate') AND s.kind = 'ask'
+                  AND s.name LIKE 'approve-%' AND s.result_json IS NOT NULL
+            """):
+                response = json_object(result)
+                ended_at = response.get("answeredAt") or ended_at
+                ended = parse_time(ended_at)
+                if not response.get("choice") or ended is None or not in_window(ended, None, until):
+                    continue
+                decision_history.append({"runId": rid, "response": response, "title": title,
+                                         "gate": name, "choice": response["choice"],
+                                         "endedAt": ended_at, "asked": json_object(raw)})
+
+        decision_history.sort(key=lambda d: parse_time(d["endedAt"]))
 
         # Open steps for active non-decision workflows (e.g. active reviewer agents).
-        wf_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_steps)")}
+        wf_cols = step_cols
         has_step_thread = "thread_id" in wf_cols
         has_step_ended = "ended_at" in wf_cols
         active_non_decision_ids = [r["runId"] for r in active_runs if r["workflow"] != "decision"]
@@ -800,6 +828,8 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             "unreadable_thread_ids": unreadable_ids,
             "closed_leads": closed_leads,
             "active_runs": active_runs,
+            "latest_reviews": latest_reviews,
+            "decision_history": decision_history,
             "running_threads": running_threads,
             "running_subagents": running_subagents,
             "unsettled_thread_meta": unsettled_thread_meta,
@@ -850,8 +880,8 @@ def _message_text(payload):
 
 
 def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):
-    """Keep six hours or more, without extending the window across separate check-ins."""
-    start = min(since or now, now - CATCH_UP_STRETCH)
+    """Use six hours only when no earlier check-in is known."""
+    start = since or now - CATCH_UP_STRETCH
     prefix = owner_message_prefix()
     said = []
     con = connect(db_path)

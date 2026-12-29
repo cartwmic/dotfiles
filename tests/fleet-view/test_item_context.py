@@ -846,7 +846,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     "kind": "card", "runId": "run-alpha-000001", "name": "decision",
                     "question": "AGENT-801: Approve fast catch-up?", "askedAt": "2026-12-27T02:00:00Z",
                     "recommendation": "Approve: saves 20s.", "choices": ["approve", "reject"],
-                    "links": [], "mover": "owner", "item": "AGENT-801",
+                    "links": [{"url": "https://example.org/fast"}], "mover": "owner", "item": "AGENT-801",
                 }
                 card_b = {
                     "kind": "card", "runId": "run-beta-0000002", "name": "decision",
@@ -953,6 +953,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 # Second run: 4/4 cached verbatim, AND all unacknowledged items remain listed!
                 out1 = run_fv()
                 self.assertIn("memo hits 4/4)", out1)
+                self.assertIn("https://example.org/fast", out1)
                 for k in tags:
                     self.assertIn(f"Saved finished text for {k}.", out1)
                 self.assertNotIn("[WRITE NEW", out1)
