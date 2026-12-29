@@ -28,47 +28,44 @@ class CorrectionLinks(unittest.TestCase):
         (w.t3 / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "chat";\n')
         return w
 
-    def test_interrupted_settlement_recovers_from_the_window_alone(self):
-        w = self.main_world()
-        w.msg(world.iso(w.window(0)[0]), "chat", "Earlier reply", role="assistant")
-        reply = f"m{w.n}"
-        w.chat(0, "chat")
-        owner = f"m{w.n}"
-        initial = Path(w.inputs(0)["out"])
-        win = json.loads((initial / "standing-window.json").read_text())
-        # Stop just after the ledger rename, before any correction file can be created.
-        world.standing.write_ledger(dict(window_end=win["end"], run_id=win["run_id"], settled_at=win["now"]), [])
-        w.chat(1)
-        info = w.inputs(1)
-        name = f"retry-{initial.name}.json"
-        self.assertIn(name, info["text"])
-        out = Path(info["out"])
-        (out / name).write_text(json.dumps({"message 2": ["linked", reply]}))
-        w.assertion_ok(world.stand("settle", "--out", out, "--empty"))
-        self.assertEqual(json.loads(world.stand("candidate", owner).stdout), {"text": "Earlier reply"})
-        w.chat(2)
-        self.assertNotIn(name, w.inputs(2)["text"])
-
-    def test_repeating_interrupted_settlement_uses_the_original_answer(self):
-        w = self.main_world()
-        w.msg(world.iso(w.window(0)[0]), "chat", "Original", role="assistant")
-        reply = f"m{w.n}"
-        w.chat(0, "chat")
-        owner = f"m{w.n}"
-        out = Path(w.inputs(0)["out"])
-        (out / "corrections.json").write_text(json.dumps({"message 2": ["linked", reply]}))
-        win = json.loads((out / "standing-window.json").read_text())
-        world.standing.write_ledger(dict(window_end=win["end"], run_id=win["run_id"], settled_at=win["now"]), [])
-        w.assertion_ok(world.stand("settle", "--out", out, "--empty"))
-        self.assertEqual(json.loads(world.stand("candidate", owner).stdout), {"text": "Original"})
-
-    def test_missing_reader_answer_cannot_hold_a_reminder(self):
-        w = self.main_world()
-        w.chat(0, "chat")
-        _, result, sent = w.cycle(0, new=[("send the export", None)])
-        w.assertion_ok(result)
-        self.assertEqual([r["target"] for r in sent], ["send the export"])
-        self.assertEqual(world.log_rows("standing-settle")[-1]["correction_pending"], 1)
+    def test_only_committed_messages_retry_once(self):
+        for mode in ("answered", "failed save", "invalid twice", "interrupted", "repeat"):
+            with self.subTest(mode=mode):
+                w = self.main_world()
+                w.msg(world.iso(w.window(0)[0]), "chat", "Earlier reply", role="assistant")
+                answer = {"message 2": ["linked", f"m{w.n}"], "message 3": None}
+                w.chat(0, "chat")
+                owner = f"m{w.n}"
+                w.chat(0, "chat")
+                abandoned = Path(w.inputs(0)["out"])
+                initial = Path(w.inputs(0)["out"])
+                path = world.STATE / "standing/corrections.jsonl"
+                if mode == "failed save":
+                    path.mkdir()
+                picks = {"message 2": []} if mode == "invalid twice" else answer
+                (initial / "corrections.json").write_text(json.dumps(picks))
+                if mode in ("interrupted", "repeat"):
+                    win = json.loads((initial / "standing-window.json").read_text())
+                    world.standing.write_ledger(dict(window_end=win["end"], run_id=win["run_id"], settled_at=win["now"]), [])
+                if mode != "interrupted":
+                    w.assertion_ok(world.stand("settle", "--out", initial, "--empty"))
+                if mode == "failed save":
+                    path.rmdir()
+                w.chat(1)
+                info = w.inputs(1)
+                self.assertNotIn(abandoned.name, info["text"])
+                out = Path(info["out"])
+                retry = f"retry-{initial.name}.json"
+                self.assertEqual(retry in info["text"], mode not in ("answered", "repeat"))
+                (out / retry).write_text(json.dumps(picks))
+                w.assertion_ok(world.stand("settle", "--out", out, "--empty"))
+                if mode == "invalid twice":
+                    self.assertEqual(world.log_rows("standing-settle")[-1]["correction_dropped"], 2)
+                else:
+                    self.assertEqual(len(path.read_text().splitlines()), 1)
+                    self.assertEqual(json.loads(world.stand("candidate", owner).stdout), {"text": "Earlier reply"})
+                w.chat(2)
+                self.assertNotIn("retry-", w.inputs(2)["text"])
 
     def test_invalid_targets_retry_on_an_ordinary_run_without_a_new_owner_turn(self):
         w = self.main_world()
@@ -116,9 +113,11 @@ class CorrectionLinks(unittest.TestCase):
         path = world.STATE / "standing/corrections.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("damaged")
-        _, result, sent = w.cycle(0, new=[("send the export", None)])
+        out, result, sent = w.cycle(0, new=[("send the export", None)])
         w.assertion_ok(result)
         self.assertEqual([r["target"] for r in sent], ["send the export"])
+        self.assertEqual(world.stand("settle", "--out", out).stdout.strip(), "already settled")
+        self.assertEqual(len(world.log_rows("standing-settle")), 1)
         self.assertEqual(path.read_text(), "damaged")
         self.assertIn("correction_error", world.log_rows("standing-settle")[-1])
 

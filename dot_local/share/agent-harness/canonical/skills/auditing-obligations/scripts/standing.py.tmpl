@@ -359,7 +359,17 @@ def cmd_inputs(a, stats):
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
         comments, unread = (0, "") if threads or due or unacked or look or start >= end else page_comments(start, end)   # any run reads the pages itself
         stats["page_comments"] = comments
-{{ if eq .profile "personal" }}        quiet_wake = False
+{{ if eq .profile "personal" }}        review["t3_home"] = os.path.realpath(authors.t3_home(a.t3_home))
+        # Only the last committed window can request one more read. Never follow its retry.
+        run = Path(state_dir(), "runs", header.get("run_id", ""))
+        prior = read_json_dict(run / "standing-window.json")
+        if (prior.get("corrections") and prior.get("t3_home") == review["t3_home"]
+                and prior.get("end") == start and prior.get("run_id") == run.name):
+            if (run / "threads" / (safe(prior["main"]) + ".json")).is_file():
+                review["retry"] = run.name
+            else:
+                stats["missing_correction_source"] = len(prior["corrections"])
+        quiet_wake = False
         if not threads and not comments and not due and not unacked and start < end:
             prev_cache = read_json_dict(verdict_cache_path())
             carried = [register_row(r) for r in rows if r["state"] == "tracked"]
@@ -376,9 +386,10 @@ def cmd_inputs(a, stats):
                         if not comments:
                             if unread:
                                 raise Refused(f"the comments on pages could not all be read, and the next check looks at this window again: {unread}")
-                            with locked():
-                                _, live_rows = read_ledger()
-                                write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, live_rows)
+                            if "retry" not in review:
+                                with locked():
+                                    _, live_rows = read_ledger()
+                                    write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, live_rows)
                             stats["cache_quiet"] = len(carried)
                             print(json.dumps({"wake": False, "text": f"all {len(carried)} carried requests unchanged in [{start}, {end}) (reused saved answers without starting a model)"}))
                             return 0
@@ -389,8 +400,7 @@ def cmd_inputs(a, stats):
             return 0
         out = os.path.join(state_dir(), "runs", run_id)
         os.makedirs(os.path.join(out, "threads"), exist_ok=True)
-{{ if eq .profile "personal" }}        review["t3_home"] = os.path.realpath(authors.t3_home(a.t3_home))
-{{ end }}        with open(os.path.join(out, "standing-window.json"), "w", encoding="utf-8"{{ if eq .profile "personal" }}, opener=lambda path, flags: os.open(path, flags, 0o600){{ end }}) as f:
+        with open(os.path.join(out, "standing-window.json"), "w", encoding="utf-8"{{ if eq .profile "personal" }}, opener=lambda path, flags: os.open(path, flags, 0o600){{ end }}) as f:
             json.dump({"start": start, "end": end, "run_id": run_id, "now": fmt(now.replace(microsecond=0)){{ if eq .profile "personal" }}, **review{{ end }}}, f)
         write_table(os.path.join(out, "OPEN-TARGETS.tsv"), ["id", "target"], rows)
         db.row_factory = sqlite3.Row
@@ -411,7 +421,7 @@ def cmd_inputs(a, stats):
                           f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
 {{ if eq .profile "personal" }}        if "corrections" in review:
             text += correction_task(out, review)
-        for run, prior in retry_windows(Path(out), {**review, "start": start}):
+        if "retry" in review:
             text += correction_task(run, prior, f"retry-{run.name}.json")
 {{ end }}        print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
@@ -718,38 +728,27 @@ def save_corrections(picks, win, stats):
     return pending
 
 
-def retry_windows(out, win):
-    # The input window itself is the durable queue, even if settlement stopped
-    # immediately after replacing the ledger. Only revisit earlier windows.
-    for path in out.parent.glob("*/standing-window.json"):
-        prior = read_json_dict(path)
-        if path.parent == out or not win.get("t3_home") or prior.get("t3_home") != win["t3_home"]:
-            continue
-        refs = prior.get("corrections")
-        if (isinstance(refs, dict) and refs and prior.get("main") and prior.get("run_id")
-                and isinstance(prior.get("end"), str) and prior["end"] <= win["start"]
-                and all(isinstance(mid, str) for mid in refs.values())):
-            yield path.parent, prior
-
-
 def settle_corrections(folder, win, stats):
     stats.update(corrections=0, uncertain=0, correction_pending=0)
     out = Path(folder)
     work = [(out, win)] if win.get("corrections") else []
-    for run, window in work + list(retry_windows(out, win)):
+    if win.get("retry"):
+        run = out.parent / win["retry"]
+        prior = read_json_dict(run / "standing-window.json")
+        if prior.get("corrections"):
+            work.append((run, prior))
+    for run, window in work:
+        count = "correction_pending" if run == out else "correction_dropped"
         try:
             answers = out / ("corrections.json" if run == out else f"retry-{run.name}.json")
             pending = save_corrections(read_json_dict(answers), window, stats)
             if pending != window["corrections"]:
                 # Drop resolved references only after the candidate rename succeeded.
-                path = run / "standing-window.json"
-                with tempfile.NamedTemporaryFile("w", dir=run, delete=False, encoding="utf-8") as f:
-                    json.dump({**window, "corrections": pending}, f)
-                os.replace(f.name, path)
-            stats["correction_pending"] += len(pending)
+                write_json_atomic(run / "standing-window.json", {**window, "corrections": pending})
+            stats[count] = len(pending)
         except (OSError, sqlite3.Error, Refused, ValueError) as exc:
             stats["correction_error"] = type(exc).__name__
-            stats["correction_pending"] += len(window["corrections"])
+            stats[count] = len(window["corrections"])
 
 
 def verdict_cache_path():
@@ -770,7 +769,7 @@ def read_json_dict(path):
 def write_json_atomic(path, payload):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(tmp, "w", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
 
