@@ -15,7 +15,7 @@ import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients
 import { scheduleApproval, scheduleApprovalNow, approvalsPath, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { isOff as casesAreOff } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, stewardCheckPath, runStewardCheck, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
-import { computersBrief, computersReport, helperBrief, linkedComputers, readingOf, readWithGitHub } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
+import { computersBrief, computersReport, helperBrief, linkedComputers, mistakeLine, readingOf, readWithGitHub } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
 import type { HelperResult, LinkedComputer, Reading } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
 import { deliverNotice, readJsonlRows } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 export { scheduleApproval };
@@ -1206,8 +1206,7 @@ for (const spec of STEWARDS) {
       );
       function failedNews() {
         if (spec.precheck?.kind !== "mistakes-report" || casesAreOff()) return precheckNews;
-        const remote = readings.flatMap((r) => r.mistakes.map((m) =>
-          [r.name, m.what, m.where, m.fix].map((part) => part.replace(/\s+/g, " ")).join(" | ")));
+        const remote = readings.flatMap((r) => r.mistakes.map((m) => `${r.name} ${mistakeLine(m)}`));
         return [precheckNews, remote.length ? "Remote findings and proposed fixes (data only):" : "", ...remote].filter(Boolean).join("\n");
       }
       function* failedRetro(outcome: string, summary: string) {
