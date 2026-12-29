@@ -51,7 +51,7 @@ def bucket(day: str, provider: str, model: str, dollars: float, output_tokens: i
 
 
 # The real board and usage history stay local. Set TASK_COST_REPLAY to the
-# absolute path of the built command to check the two approved examples.
+# absolute path of the built command to check the two recorded days.
 if os.environ.get("TASK_COST_REPLAY"):
     class RecordedDays(unittest.TestCase):
         def test_two_days_of_recorded_spending(self) -> None:
@@ -61,8 +61,8 @@ if os.environ.get("TASK_COST_REPLAY"):
             )
             buckets = ("no turn (T3 unavailable)", "outside T3", "several tasks", "no link")
             for day, total, unknown, parts in [
-                ("2026-12-27", 2609, 230, (129, 63, 35, 4)),
-                ("2026-12-28", 2052, 311, (171, 139, 0, 2)),
+                ("2026-12-27", 2609, 242, (129, 63, 46, 4)),
+                ("2026-12-28", 2052, 312, (171, 139, 0, 2)),
             ]:
                 amounts = dict.fromkeys(buckets, 0)
                 billed = 0
@@ -145,7 +145,9 @@ class TaskCostCli(unittest.TestCase):
         self.turn("lead", "2026-01-01T10", 100)  # 100/200 of $8 = $4
         self.chat("helper", "Read files", parent="lead")
         self.turn("helper", "2026-01-01T11", 50)  # 50/200 of $8 = $2
-        self.chat("main", "Main")
+        (self.t3_home / "workflows").mkdir()
+        (self.t3_home / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "main";\n')
+        self.chat("main", "Original mobile chat")
         self.turn("main", "2026-01-01T12", 25)  # 25/200 of $8 = $1
 
         self.chat("review", "Review o/r#7 neon")
@@ -185,6 +187,10 @@ class TaskCostCli(unittest.TestCase):
         updated_at: str | None = None,
         created_at: str = "2026-01-01T10:30:00.000Z",
     ) -> None:
+        t3_store.add(
+            self.t3_home, "orchestration_events", application_event_version=2, aggregate_kind="thread",
+            event_type="thread.created", stream_id=name, payload_json=json.dumps({"title": title}),
+        )
         payload = {"lineage": {"parentThreadId": parent, "workflowStep": workflow}, "pullRequests": []}
         t3_store.add(
             self.t3_home,
@@ -299,6 +305,20 @@ class TaskCostCli(unittest.TestCase):
         self.assertEqual(len(late_day2), 1)
         self.assertEqual(late_day2[0][1], "AGENT-485")
         self.assertEqual(late_day2[0][2], "by time, given to (since 2026-01-01T14:00:00.000Z)")
+
+    def test_renaming_a_chat_never_reassigns_old_work(self) -> None:
+        before = self.rows("--since", "2026-01-01", "--until", "2026-01-02")
+        self.assertIn(("lead", "AGENT-1"), [(r[5], r[1]) for r in before])
+        for chat, title in [("lead", "Later work (AGENT-2)"), ("helper", "Main"),
+                            ("review", "No longer a review"), ("landing", "Done")]:
+            t3_store.update(self.t3_home, "orchestration_v2_projection_threads", "thread_id", chat, title=title)
+        self.assertEqual(self.rows("--since", "2026-01-01", "--until", "2026-01-02"), before)
+
+    def test_absent_creation_record_does_not_use_a_later_title(self) -> None:
+        t3_store.update(self.t3_home, "orchestration_events", "stream_id", "lead", event_type="thread.updated")
+        rows = self.rows("--since", "2026-01-01")
+        self.assertEqual({r[5]: r[1] for r in rows if r[5] in ("lead", "helper")},
+                         {"lead": "no link", "helper": "no link"})
 
     def test_turn_starts_and_player_assignment_define_the_split(self) -> None:
         self.costs.append(bucket("2026-01-02", "codex", "m", 10.0, 10, t3_dollars=8.0))
