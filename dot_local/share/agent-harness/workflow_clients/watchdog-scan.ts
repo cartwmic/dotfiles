@@ -10,7 +10,7 @@ import { planeItemBin } from "./plane-item.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
 import { approvalsPath, scheduleApproval, scheduleApprovalNow, scheduleEntries, scheduleEntryNames, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "./schedule-approval.ts";
-import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, runStewardCheck, stewardCheckPath, lastLineOf, readLines, rowTime } from "./scheduled-runtime.ts";
+import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, runStewardCheck, stewardCheckPath, lastLineOf, rowTime } from "./scheduled-runtime.ts";
 
 // ---- watchdog-hourly: crash-aware, deterministic scan (F1.3) ----
 
@@ -322,31 +322,80 @@ export function failureKey(row: Record<string, unknown>): string {
   const what = isLostNotice(row) ? `${row.run ?? ""}|${row["ask"] ?? ""}` : row.outcome === CLEAR_STALLED ? "" : row.detail ?? "";
   return `${row.workflow ?? ""}|${row.stage ?? ""}|${row.outcome ?? ""}|${what}`;
 }
-// With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
-function scanJsonl(file: string, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): { count: number; details: string[] } {
-  let count = 0;
-  const details: string[] = [];
-  for (const line of readLines(file)) {
-    let row: Record<string, unknown>;
-    try {
-      row = JSON.parse(line);
-    } catch {
-      continue; // a half-written or foreign line is not a failure row
-    }
-    if (!row || typeof row !== "object") continue;
-    if (rowTime(row) >= cutoff && isCandidate(row)) {
-      if (once && !firstSight(once.alerted, `${once.prefix}|${row.utc}|${failureKey(row)}`, rowTime(row))) continue;
-      if (once?.repeatKey) {
-        const key = `${once.prefix}|${once.repeatKey(row)}`;
-        const seen = once.alerted.failures[key];
-        once.alerted.failures[key] = String(seen === undefined ? rowTime(row) : Math.max(Number(seen) || 0, rowTime(row)));
-        if (seen !== undefined) continue; // the same failure as one already alerted: refreshed, not counted
-      }
-      count += 1;
-      details.push(describe(row));
-    }
+function parseLogRow(line: string, required?: RegExp): Record<string, unknown> | undefined {
+  if (required && !required.test(line) && !line.includes("\\u")) return;
+  try {
+    const row = JSON.parse(line);
+    if (row && typeof row === "object" && !Array.isArray(row)) return row;
+  } catch {
+    return;
   }
-  return { count, details };
+}
+
+async function* logRows(file: string, required: RegExp): AsyncGenerator<Record<string, unknown>> {
+  const handle = await fs.promises.open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    if (!size) return;
+    let pending = "";
+    for await (const chunk of handle.createReadStream({ encoding: "utf8", end: size - 1, autoClose: false })) {
+      const lines = (pending + chunk).split("\n");
+      pending = lines.pop()!;
+      for (const line of lines) {
+        const row = parseLogRow(line, required);
+        if (row) yield row;
+      }
+    }
+    const last = parseLogRow(pending, required);
+    if (last) yield last;
+  } finally {
+    await handle.close();
+  }
+}
+
+// With `once`, a row already counted by an earlier scan (its key is in `alerted.rows`) is skipped, so the overlap between two scans does not count it twice.
+async function scanJsonl(rows: AsyncIterable<Record<string, unknown>>, cutoff: number, isCandidate: (row: Record<string, unknown>) => boolean, describe: (row: Record<string, unknown>) => string, once?: { alerted: Alerted; prefix: string; repeatKey?: (row: Record<string, unknown>) => string }): Promise<{ count: number; details: string[] }> {
+  const matches: Record<string, unknown>[] = [];
+  for await (const row of rows) {
+    if (rowTime(row) >= cutoff && isCandidate(row)) matches.push(row);
+  }
+  const details: string[] = [];
+  for (const row of matches) {
+    if (once && !firstSight(once.alerted, `${once.prefix}|${row.utc}|${failureKey(row)}`, rowTime(row))) continue;
+    if (once?.repeatKey) {
+      const key = `${once.prefix}|${once.repeatKey(row)}`;
+      const seen = once.alerted.failures[key];
+      once.alerted.failures[key] = String(seen === undefined ? rowTime(row) : Math.max(Number(seen) || 0, rowTime(row)));
+      if (seen !== undefined) continue; // the same failure as one already alerted: refreshed, not counted
+    }
+    details.push(describe(row));
+  }
+  return { count: details.length, details };
+}
+
+async function scanWorkflowFailures(rows: AsyncIterable<Record<string, unknown>>, cutoff: number, alerted: Alerted, found: Candidates): Promise<void> {
+  // The watchdog's own notice rows are left out: a notice it could not send must not become the next scan's alert, and that alert's notice another one, for ever.
+  const own = (row: Record<string, unknown>) => row.workflow === "watchdog-hourly" && (row.stage === "ask-owner" || row.action === "watchdog-delivery");
+  const r = await scanJsonl(
+    rows,
+    cutoff,
+    (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
+    (row) => {
+      // Count a lost notice only when its workflow failure survives the same two-hour suppression.
+      if (isLostNotice(row)) {
+        found.notifyFailures++;
+        const question = typeof row["ask"] === "string" ? `, question ${row["ask"]}` : "";
+        found.stuck.push(`a notice was not delivered, so nobody knows what it said: ${row.workflow ?? "?"} run ${row.run ?? "?"}${question} (${row.outcome})`);
+      }
+      // The Coordinator's own clear keeps being skipped. This row exists only to say so.
+      if (row.outcome === CLEAR_STALLED) found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
+      if (row.outcome === RECORD_UNREADABLE) found.stuck.push(`new T3 threads are refused tools on ${stewardHostname()}, because the check of what a thread may use cannot read T3's record. The reason is in ~/.local/state/agent-harness/guard.jsonl there, in the lines with record-unreadable`);
+      return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
+    },
+    { alerted, prefix: "failure", repeatKey: failureKey },
+  );
+  found.workflowFailures = r.count;
+  found.details.push(...r.details);
 }
 
 // A trace line's time in ms: T3's spans carry nanosecond timestamps; a plain ISO `utc`/`timestamp` is accepted too.
@@ -607,13 +656,8 @@ export function readJsonlRows(file: string, bytes = Infinity): Record<string, un
     if (start > 0) text = text.slice(text.indexOf("\n") + 1);
     const rows: Record<string, unknown>[] = [];
     for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const row = JSON.parse(line);
-        if (row && typeof row === "object" && !Array.isArray(row)) rows.push(row);
-      } catch {
-        // a half-written or foreign line
-      }
+      const row = parseLogRow(line);
+      if (row) rows.push(row);
     }
     return rows;
   } finally {
@@ -738,7 +782,7 @@ function newestStarts(rows: RunRow[]): Map<string, number> {
 // (`starts`; the audit can run two hours before it writes its row). A daily one is missed 40 minutes after its time. When T3's list could not be read (`starts` undefined) it is missed 26 hours after its last row.
 // An `every` one is missed 1.5 periods after its last row. A weekday- or interval-gated steward logs a skip row every day, so its period is one day. A workflow with no row at all counts from
 // the first scan that saw it approved. A miss counts once per last row (so one miss is one alert) and clears when the workflow logs again.
-function scanMissedWakes(now: number, alerted: Alerted, found: Candidates, starts?: Map<string, number>): void {
+async function scanMissedWakes(now: number, alerted: Alerted, found: Candidates, starts?: Map<string, number>): Promise<void> {
   let raw: string;
   try {
     raw = fs.readFileSync(approvalsPath(), "utf8");
@@ -755,14 +799,9 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates, start
   scanIncompleteApprovals(raw, host, entries, alerted, found);
   const last: Record<string, number> = {};
   if (fs.existsSync(LOG_PATH)) {
-    for (const line of readLines(LOG_PATH)) {
-      try {
-        const row = JSON.parse(line);
-        const at = rowTime(row);
-        if (row && typeof row.workflow === "string" && !isByWatchdog(row) && !Number.isNaN(at) && at > (last[row.workflow] ?? 0)) last[row.workflow] = at;
-      } catch {
-        // not a row
-      }
+    for await (const row of logRows(LOG_PATH, /"workflow"/)) {
+      const at = rowTime(row);
+      if (typeof row.workflow === "string" && !isByWatchdog(row) && at > (last[row.workflow] ?? 0)) last[row.workflow] = at;
     }
   }
   for (const name of Object.keys(alerted.seen)) {
@@ -880,7 +919,6 @@ export function raiseFaults(map: Record<string, string>, current: Map<string, st
 // a thread blocked on a live thread wait (an open link request, or a command or tool call T3 touched inside the window) is not stalled; a hung call that T3 keeps touching counts as live (a known gap, shown by age in the scan row);
 // only a subagent that is still "running" counts as an orphan (the 151 "idle" ones are old debris, and a parent with no open run would otherwise flag provider_native children that finished quietly);
 // a running subagent whose child thread has no open run is stale, not an orphan: a lead that reuses one builder thread leaves the row "running" for ever. Stale rows are counted in the scan line and never alert.
-// Rule C scans the whole subagents table (no index on status): about 4 seconds on this host's 18 GB database.
 const OPEN_RUN_SQL = "r.completed_at IS NULL AND r.status IN ('queued','preparing','starting','running','waiting')";
 const quietSince = (mins: number) => `strftime('%Y-%m-%dT%H:%M:%fZ','now','-${mins} minutes')`;
 const ageMin = (col: string) => `CAST((julianday('now') - julianday(replace(substr(${col},1,23),'T',' '))) * 1440 AS INTEGER)`;
@@ -902,12 +940,14 @@ ORDER BY t.updated_at;`;
 // An orphan's age and quiet cutoff run from the later of the subagent row's update and its child thread's update: the subagent row does not move while the child works.
 // With no child thread row, the subagent row's own time stands.
 const ORPHAN_LAST_TOUCH = "MAX(s.updated_at, COALESCE(ct.updated_at, s.updated_at))";
-const ORPHAN_SUBAGENTS_SQL = (mins: number) => `SELECT s.subagent_id, s.origin, s.thread_id AS parent_thread_id, s.child_thread_id, ${ageMin(ORPHAN_LAST_TOUCH)} AS age_min,
+const ORPHAN_SUBAGENTS_SQL = (mins: number) => `WITH running AS MATERIALIZED (
+  SELECT rowid AS id FROM orchestration_v2_projection_subagents WHERE status = 'running'
+)
+SELECT s.subagent_id, s.origin, s.thread_id AS parent_thread_id, s.child_thread_id, ${ageMin(ORPHAN_LAST_TOUCH)} AS age_min,
   CASE WHEN s.child_thread_id IS NULL OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs cr WHERE cr.thread_id = s.child_thread_id AND cr.completed_at IS NULL AND cr.status IN ('queued','preparing','starting','running','waiting')) THEN 1 ELSE 0 END AS child_open
-FROM orchestration_v2_projection_subagents s
+FROM running CROSS JOIN orchestration_v2_projection_subagents s ON s.rowid = running.id
 LEFT JOIN orchestration_v2_projection_threads ct ON ct.thread_id = s.child_thread_id
-WHERE s.status = 'running'
-  AND s.thread_id NOT LIKE 'workflow:%'
+WHERE s.thread_id NOT LIKE 'workflow:%'
   AND ${ORPHAN_LAST_TOUCH} < ${quietSince(mins)}
   AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = s.thread_id AND ${OPEN_RUN_SQL})
 ORDER BY ${ORPHAN_LAST_TOUCH};`;
@@ -993,7 +1033,11 @@ export function settleQueuedRelays(now: number, dbPath: string, sqliteBin: strin
   const lookAtLog = () => foldQueuedRelays(fs.existsSync(LOG_PATH) ? readJsonlRows(LOG_PATH) : []);
   return (async () => {
     let unreadable = "";
-    for (const [nonce, { row }] of lookAtLog().open) {
+    const notices: Record<string, unknown>[] = [];
+    if (fs.existsSync(LOG_PATH)) {
+      for await (const row of logRows(LOG_PATH, /"ask-owner"/)) if (row.stage === "ask-owner") notices.push(row);
+    }
+    for (const [nonce, { row }] of foldQueuedRelays(notices).open) {
       const read: RelayRead = await sqliteRows(sqliteBin, dbPath, relayReplySql(String(row.relayThreadId), nonce)).then(
         ([reply]) => ({ reply }),
         (err) => ({ readError: String((err as Error).message ?? err).split("\n")[0] }),
@@ -1008,8 +1052,9 @@ export function settleQueuedRelays(now: number, dbPath: string, sqliteBin: strin
       const settledAs = state === "read-error" ? "relay-read-error" : state === "failed" ? "notify-failed" : runOutcome === undefined ? "relay-confirmed" : "run-end-notified";
       appendWorkflowRow({ workflow, run, stage, outcome: settledAs, ...(runOutcome === undefined ? { ["ask"]: row["ask"] } : { runOutcome }), route, nonce, waitMs, ...BY_WATCHDOG, ...(detail ? { detail: detail.slice(0, 300) } : {}) });
     }
+    if (!unreadable) return;
     const queued = lookAtLog();
-    return unreadable && relayFaultDue(queued) ? { reason: unreadable, open: [...queued.open.keys()] } : undefined;
+    return relayFaultDue(queued) ? { reason: unreadable, open: [...queued.open.keys()] } : undefined;
   })();
 }
 
@@ -1179,11 +1224,11 @@ const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>) =
   ${WILL_WAKE_SQL(nowIso, helperSince)} AS excused
 FROM orchestration_v2_projection_threads t
 WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%'
-  AND json_extract(t.payload_json,'$.settledAt') IS NULL
-  AND json_extract(t.payload_json,'$.handoff.state') IS NOT 'departed'
+  AND (CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.settledAt') END) IS NULL
   AND (t.thread_id IN (${[...assigned].map(sqlQuote).join(",") || "NULL"})
-    OR (json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NULL
-      AND (SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%'));`;
+    OR ((CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.lineage.relationshipToParent') END) IS NULL
+      AND (SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%'))
+  AND json_extract(t.payload_json,'$.handoff.state') IS NOT 'departed';`;
 
 // The leads to remind and the ones the Coordinator is told about. It forgets the leads that are not open any more.
 export function dueLeads(rows: LeadRow[], marks: Record<string, LeadMark>, now: number, complete = true): { remind: LeadStop[]; tell: LeadStop[] } {
@@ -1590,7 +1635,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   // 1. agent-check errors
   try {
     if (fs.existsSync(p.agentCheckLog)) {
-      const r = scanJsonl(p.agentCheckLog, now - AGENT_CHECK_WINDOW_MS, (row) => row.outcome === "error" || row.outcome === "error-let-through", (row) => `agent-check ${row.action ?? "?"} ${row.rule ?? ""} ${row.outcome}`.replace(/\s+/g, " ").trim());
+      const r = await scanJsonl(logRows(p.agentCheckLog, /"error(?:-let-through)?"/), now - AGENT_CHECK_WINDOW_MS, (row) => row.outcome === "error" || row.outcome === "error-let-through", (row) => `agent-check ${row.action ?? "?"} ${row.rule ?? ""} ${row.outcome}`.replace(/\s+/g, " ").trim());
       // Below the threshold they are noise: counted and logged, not shown. At or above it, the first scan of an episode alerts; the scans after it, while the count stays at or above the threshold,
       // report 0 (the episode is already alerted); the key clears when the count falls back under it.
       if (r.count >= AGENT_CHECK_ERROR_THRESHOLD && alerted.agentCheck !== "") {
@@ -1624,28 +1669,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   // 2. Failures the workflows logged themselves.
   try {
     if (fs.existsSync(LOG_PATH)) {
-      // The watchdog's own notice rows are left out: a notice it could not send must not become the next scan's alert, and that alert's notice another one, for ever.
-      const own = (row: Record<string, unknown>) => row.workflow === "watchdog-hourly" && (row.stage === "ask-owner" || row.action === "watchdog-delivery");
-      const r = scanJsonl(
-        LOG_PATH,
-        cutoff,
-        (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
-        (row) => {
-          // Count a lost notice only when its workflow failure survives the same two-hour suppression.
-          if (isLostNotice(row)) {
-            found.notifyFailures++;
-            const question = typeof row["ask"] === "string" ? `, question ${row["ask"]}` : "";
-            found.stuck.push(`a notice was not delivered, so nobody knows what it said: ${row.workflow ?? "?"} run ${row.run ?? "?"}${question} (${row.outcome})`);
-          }
-          // The Coordinator's own clear keeps being skipped. This row exists only to say so.
-          if (row.outcome === CLEAR_STALLED) found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
-          if (row.outcome === RECORD_UNREADABLE) found.stuck.push(`new T3 threads are refused tools on ${stewardHostname()}, because the check of what a thread may use cannot read T3's record. The reason is in ~/.local/state/agent-harness/guard.jsonl there, in the lines with record-unreadable`);
-          return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
-        },
-        { alerted, prefix: "failure", repeatKey: failureKey },
-      );
-      found.workflowFailures = r.count;
-      found.details.push(...r.details);
+      await scanWorkflowFailures(logRows(LOG_PATH, /"outcome"/), cutoff, alerted, found);
     }
   } catch (err) {
     crash("cannot read workflows.jsonl", err);
@@ -1717,13 +1741,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   // 4. the T3 server's own trace (and its rotated files), when there is one
   try {
     for (const file of traceFilesInWindow(p.tracePath, cutoff)) {
-      for (const line of readLines(file)) {
-        let row: unknown;
-        try {
-          row = JSON.parse(line);
-        } catch {
-          continue; // a half-written or foreign line has no time, so it cannot be placed in the window
-        }
+      for await (const row of logRows(file, /"Failure"/)) {
         if (!isTraceCrash(row) || !(traceTime(row) >= cutoff)) continue;
         const key = `trace|${traceTime(row)}|${String((row as Record<string, unknown>).name ?? "")}|${String((row as Record<string, unknown>).spanId ?? "")}`;
         if (!firstSight(alerted, key, traceTime(row))) continue;
@@ -1757,7 +1775,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
 
   // 7. scheduled workflows that stopped waking
   try {
-    scanMissedWakes(now, alerted, found, starts);
+    await scanMissedWakes(now, alerted, found, starts);
   } catch (err) {
     crash("cannot check the scheduled wakes", err);
   }
@@ -2799,4 +2817,4 @@ function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResult> {
   })();
 }
 
-export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, wakeOnSlotOpen, tickPaceCheck, processOpenItems };
+export { scanWorkflowFailures, candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, ORPHAN_SUBAGENTS_SQL, LEADS_SQL, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, wakeOnSlotOpen, tickPaceCheck, processOpenItems };
