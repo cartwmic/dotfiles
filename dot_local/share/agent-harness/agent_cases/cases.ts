@@ -90,15 +90,15 @@ export function slotOf(agent: string, place: string, { id, given, right, at }: C
 const graded = (row: Row) => ["right", "wrong"].includes(row.outcome);
 
 export function tally(rows: Row[], key: string): Tally {
-  const mine = rows.filter(row => row.key === key), answered = mine.filter(graded).slice(-RUNS);
+  const mine = rows.filter(row => row.key === key), answered = mine.filter(graded);
   // A run without a grade counts only until another one took its place.
-  const rest = mine.filter(row => !graded(row)).reverse().slice(0, RUNS - answered.length);
+  const rest = mine.filter(row => !graded(row)).reverse().slice(0, Math.max(0, RUNS - answered.length));
   const count = (outcome: string, of: Row[]) => of.filter(row => row.outcome === outcome).length;
   return { right: count("right", answered), graded: answered.length, noAnswer: count("no-answer", rest), noGrade: count("no-grade", rest) };
 }
 
 export function missing(rows: Row[], key: string): number {
-  return RUNS - tally(rows, key).graded;
+  return Math.max(0, RUNS - tally(rows, key).graded);
 }
 
 export function shown({ right, graded, noAnswer, noGrade }: Tally): string {
@@ -220,7 +220,6 @@ export function heldNow(entries: Entry[], rows: Row[]): Held[] {
   return entries.filter(entry => complete(entry, rows)).map(({ agent, id, slot, label, now }) => ({ agent, case: id, slot, label, key: now }));
 }
 
-// Only what has three graded answers on both sides.
 export function changes(entries: Entry[], rows: Row[]) {
   const moved = [], agents = new Set<string>();
   let chance = 0;
@@ -228,9 +227,11 @@ export function changes(entries: Entry[], rows: Row[]) {
     if (entry.old === entry.now || missing(rows, entry.old) || !complete(entry, rows)) continue;
     const before = tally(rows, entry.old), now = tally(current(entry, rows), entry.now);
     agents.add(entry.agent);
-    const difference = Math.abs(now.right - before.right);
-    if (difference === 1) chance++;
-    if (difference >= 2) moved.push({ agent: entry.agent, case: entry.id, model: entry.label, key: entry.now, before: before.right, now: now.right });
+    const difference = Math.abs(now.right * before.graded - before.right * now.graded);
+    if (RUNS * difference >= 2 * before.graded * now.graded) {
+      moved.push({ agent: entry.agent, case: entry.id, model: entry.label, key: entry.now,
+        before: before.right, beforeTotal: before.graded, now: now.right, nowTotal: now.graded });
+    } else if (difference) chance++;
   }
   return { agents: [...agents], moved, chance };
 }

@@ -97,7 +97,7 @@ assert.equal(sends().length, 0);
 commit('o/rules', { 'lead.md': 'Say carry on' });
 const worse = await daily();
 const key = caseRows().find(r => r.run === worse.run && r.case === 'board').key;
-eq(worse.moved, [{agent:'lead', case:'board', model:'claude-sonnet-5-5 high', key, before:3, now:0}]);
+eq(worse.moved, [{agent:'lead', case:'board', model:'claude-sonnet-5-5 high', key, before:3, beforeTotal:3, now:0, nowTotal:3}]);
 assert.equal(last().thread, 'coordinator');
 has(last().text.split('\n')[0], 'lead', 'board', '3', '0');
 commit('o/rules', { 'lead.md': 'Say compare, carry on' });
@@ -105,6 +105,25 @@ assert.equal((await daily()).moved[0].now, 3);
 assert.equal(sends().length, 1);
 // Nothing changed: no entry, so the command starts nothing and nothing is told or counted again.
 eq((await planCases({ allModels: true })).entries, []);
+""")
+
+    def test_repeat_grades_count_without_more_requests_or_duplicate_warnings(self):
+        self.scenario(r"""
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+const { appendWorkflowRow } = globals.__loadHarnessFile('workflow_clients/ask-owner.ts');
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+await start({why:'daily'});
+for (const r of caseRows()) appendWorkflowRow({...r, run:'repeat'});
+eq((await planCases({})).jobs, []);
+commit('o/rules', { 'lead.md': 'Say carry on' });
+const job = (await planCases({})).jobs.find(j => j.id === 'board');
+appendWorkflowRow({...caseRows().find(r => r.case === 'board'), utc:new Date().toISOString(), key:job.key, version:job.version, run:'manual'});
+await start({why:'daily'});
+assert.equal(asked().length, 11);
+has(last().text.split('\n')[0], 'board', '6/6 → 1/3 right');
+eq((await planCases({})).jobs, []);
+assert.equal(sends().length, 1);
 """)
 
     def test_daily_compares_with_what_main_had_also_after_a_squash_and_after_a_way_back(self):
@@ -136,7 +155,7 @@ commit('o/rules', { 'lead.md': 'Say carry on and compare' });
 await daily(); await daily();
 commit('o/rules', { 'lead.md': 'Say carry on' });
 calls = asked().length;
-eq(moved(await daily()), [['board', 3, 0]]);
+eq(moved(await daily()), [['board', 6, 0]]);
 assert.equal(asked().length, calls + 6); assert.equal(sends().length, told + 2);
 eq((await planCases({ allModels: true })).entries, []);
 """)

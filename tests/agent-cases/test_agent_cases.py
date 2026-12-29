@@ -207,7 +207,7 @@ class Rules(unittest.TestCase):
     def test_the_rules(self):
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
-const { compareBuilding, gradeOf, changes, keyOf, parseList, readClaude, report, shown, tally } = require(process.argv[1]);
+const { compareBuilding, gradeOf, changes, missing, keyOf, parseList, readClaude, report, shown, tally } = require(process.argv[1]);
 const list = JSON.parse(process.argv[2]);
 const refused = (change, why) => assert.throws(() => parseList(JSON.stringify({ ...list, ...change })), why);
 const [a, b] = list.cases;
@@ -239,7 +239,15 @@ const warnRows = [
 const entry = (extra) => ({ agent: "reviewer", id: "lost-rule", control: false, label: "m medium", old: "k3", oldLabel: "m medium", now: "k1", ...extra });
 const scores = [...warnRows, row("r", "two", "right"), row("r", "two", "right"), row("r", "two", "wrong")];
 assert.deepEqual(changes([entry({}), entry({now:"two"}), entry({agent:"b", now:"missing"}), entry({agent:"c", now:"k3"})], scores),
-  {agents:["reviewer"], moved:[{agent:"reviewer", case:"lost-rule", model:"m medium", key:"k1", before:3, now:1}], chance:1});
+  {agents:["reviewer"], moved:[{agent:"reviewer", case:"lost-rule", model:"m medium", key:"k1", before:3, beforeTotal:3, now:1, nowTotal:3}], chance:1});
+const opus = [...Array(3).fill(row("first", "k3", "wrong")), ...warnRows];
+assert.equal(shown(tally(opus, "k3")), "3 of 6 right");
+assert.equal(missing(opus, "k3"), 0);
+assert.deepEqual(changes([entry({})], opus).moved, []);
+const astra = [row("first", "two", "right"), ...scores];
+assert.equal(shown(tally(astra, "two")), "3 of 4 right");
+assert.deepEqual(changes([entry({now:"two"})], astra).moved, []);
+assert.equal(says("no-grade", "no-answer", "right", "wrong", "right", "right"), "3 of 4 right");
 const warned = report([entry({})], warnRows, "r1", []);
 assert(warned.includes("Warning: reviewer, lost-rule, m medium misses a known fault more often than before (3 of 3 right before, 1 of 3 right now)."), warned);
 assert(warned.includes("This blocks nothing."), warned);
