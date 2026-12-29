@@ -948,6 +948,42 @@ class PlaneItemTests(unittest.TestCase):
         for text in ("Cancel WORK-3?", "Do not cancel WORK-3.", "Cancel WORK-30.", "21 yes.", "Cancel WORK-3. Actually wait."):
             self.assertFalse(stop(text, "WORK-3"))
 
+    def test_numbered_yes_follows_the_saved_question_and_its_recorded_answer_once(self):
+        home = Path(self.tmp.name)
+        chat = home / ".t3"
+        (chat / "workflows").mkdir(parents=True)
+        (chat / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "t"')
+        shot = home / ".local/state/agent-ops/check-ins/t.json"
+        shot.parent.mkdir(parents=True)
+        needs = []
+        for n, (item, choice, mid) in enumerate((("WORK-3", "close-both", "m0"), ("WORK-4", "close", "m1"),
+                                                 ("WORK-3", "keep", "m2"), ("WORK-3", "cancel", "m0")), 1):
+            run = f"run-{n}"
+            needs.append(dict(n=n, name="decision", runId=run))
+            t3_store.add(chat, "orchestration_v2_projection_messages", message_id=f"m{n-1}", thread_id="t",
+                         role="user", created_at=f"2026-12-25T01:0{n}:00Z",
+                         payload_json=json.dumps(dict(createdBy="user", creationSource="web", text=f"{n} yes.")))
+            question = dict(key=run, item=item, decision=f"Close {item}?", choices=["close-both", "close", "keep", "cancel"])
+            t3_store.add(chat, "workflow_runs", run_id=run, workflow="decision", status="completed",
+                         input_json=json.dumps(question), result_json=json.dumps(dict(key=run, choice=choice, outcome="answered")))
+            answer = dict(answeredBy="Main", ownerMessage=mid, choice=choice, answeredAt="2026-12-25T01:05:00Z")
+            t3_store.add(chat, "workflow_steps", run_id=run, name="decision", status="completed", result_json=json.dumps(answer))
+
+        def stop(n):
+            return self.cancel("WORK-3", "--signed-off", f"{n} yes. t3:t/m{n-1}")
+
+        shot.write_text(json.dumps(dict(utc="2026-12-25T01:06:00Z", needs=needs)))
+        self.assertEqual(stop(1).returncode, 1, "a replacement list cannot explain an earlier reply")
+        shot.write_text(json.dumps(dict(utc="2026-12-25T01:00:00Z", needs=needs)))
+        for n in (2, 3, 4):
+            self.assertEqual(stop(n).returncode, 1, n)
+        self.assertEqual(self.state["patches"], [])
+        result = stop(1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_script("transition", "WORK-3", "--state", "In Progress").returncode, 0)
+        self.assertEqual(stop(1).returncode, 1)
+        self.assertEqual(len(self.state["comments"]["item-3"]), 1)
+
     def test_reopened_item_needs_a_fresh_stop(self):
         self.store(("user", "Cancel WORK-3."), ("user", "Stop work-3!"))
         self.assertEqual(self.cancel("WORK-3", "--signed-off", "Cancel WORK-3. (t3:t/m0)").returncode, 0)

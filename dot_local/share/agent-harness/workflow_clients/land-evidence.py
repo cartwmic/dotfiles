@@ -197,6 +197,8 @@ def _build_card(db, card, question, answer):
     data = dict(id=card, key=question['key'], decision=question['decision'], choices=choices,
                 choice=answer['choice'], reason=answer.get('reason'), answeredBy='',
                 answeredAt=answer.get('answeredAt'))
+    if question.get("item"):
+        data["item"] = question["item"]
     if answer.get('answeredBy') and answer.get('answeredBySession') and db.execute("""
             SELECT 1 FROM auth_sessions WHERE session_id=? AND revoked_at IS NULL
               AND client_device_type IN ('desktop', 'mobile')""", (answer['answeredBySession'],)).fetchone():

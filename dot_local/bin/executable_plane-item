@@ -29,7 +29,7 @@ request of the item has no final report (`change closeout`). An approved request
 refused until the newest page "Failures that repeat" has seen it fall since its case (mistakes-report/README.md). The owner alone can finish one without that: `--signed-off` takes their words and the id of their message, which become a line of the comment.
 
 Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT-SEQ`, another open item, not the goal it is a part of) or the owner's stop (`--signed-off` with their words and the pointer
-`t3:<thread_id>/<message_id>` of their message, which is looked up). It becomes a comment. Whether the message means this item, nobody checks.
+`t3:<thread_id>/<message_id>` of their message, which is looked up). It becomes a comment. Use “Cancel WORK-3” or a numbered yes linked to a recorded stop for this item in the last check-in. A stop already used on this item cannot be reused.
 
 With `list PROJECT --handoffs`, pass the previous open rows keyed by item on stdin as JSON ({} at first). The list reads only the number, state and timestamps on each page. It fetches the description and comments for new or changed open items.
 `list PROJECT --comments-since YYYY-MM-DD` prints, as JSON, the items changed since that day with the fields of `list` and their whole `text` and `comments` (as in `show`), read in one pass. Comments of an item that has not changed since the last such run come from
@@ -70,6 +70,8 @@ import http.client
 import json
 import os
 import re
+import runpy
+import sqlite3
 import subprocess
 import sys
 import time
@@ -422,6 +424,38 @@ def explicit_stop(text, item_ref):
     return re.fullmatch(r"(?:please\s+)?(?:cancel|stop|drop)\s+" + re.escape(item_ref) + r"[.!]*", text.strip(), re.I) is not None
 
 
+def numbered_stop(message, item_ref):
+    numbers = set(re.findall(r"(?im)^[ \t]*([1-9][0-9]*)[.)]?[ \t]+yes[.!]?[ \t]*$", message["text"]))
+    if not numbers:
+        return False
+    clients = Path(__file__).resolve().parents[1] / "share/agent-harness/workflow_clients"
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    fleet = Path(os.environ.get("FLEET_VIEW_STATE") or state / "agent-ops")
+    try:
+        evidence = runpy.run_path(str(clients / "land-evidence.py"))
+        thread = evidence["main_thread_id"]()
+        if thread != message["thread_id"]:
+            return False
+        shot = json.loads((fleet / "check-ins" / (thread + ".json")).read_text())
+        if words_check().authors.parse(shot["utc"]) > message["at"]:
+            return False
+        store = Path.home() / ".t3/userdata/statev2.sqlite"
+        with sqlite3.connect(store.as_uri() + "?mode=ro", uri=True) as db:
+            for n, need in enumerate(shot["needs"], 1):
+                if str(n) not in numbers or need.get("n") != n or need.get("name") != "decision":
+                    continue
+                try:
+                    card = evidence["evidence"](db, "card", [need["runId"]])
+                except ValueError:
+                    continue
+                if (card.get("ownerMessage") == message["message_id"] and card.get("item") == item_ref.upper()
+                        and card["choice"] in card["choices"] and card["choice"] in ("stop", "cancel", "close", "close-both")):
+                    return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+        return False
+    return False
+
+
 def given_up(plane, project_id, item_ref, item, goes_on, signed_off):
     """The comment that a cancelled item gets: where it goes on, or the owner's stop. Refuses when neither is there."""
     if goes_on:
@@ -441,7 +475,8 @@ def given_up(plane, project_id, item_ref, item, goes_on, signed_off):
         messages, _ = check.read_t3_messages(pointers)
     except (check.CheckError, OSError, ValueError) as exc:
         raise Failure("%s is not cancelled: the owner's message could not be confirmed (%s)" % (item_ref, exc), "the owner's message was not confirmed")
-    if len(messages) != 1 or messages[0]["who"] != check.authors.OWNER or not explicit_stop(messages[0]["text"], item_ref):
+    if len(messages) != 1 or messages[0]["who"] != check.authors.OWNER or not (
+            explicit_stop(messages[0]["text"], item_ref) or numbered_stop(messages[0], item_ref)):
         raise Failure(f'{item_ref} stays open. Use --signed-off "Cancel {item_ref}. t3:<thread_id>/<message_id>" with one owner message saying that, or cancel on the board.', "no explicit stop for this item")
     for comment in plane.comments(project_id, item["id"]):
         text = plain_text(comment.get("comment_html"))
