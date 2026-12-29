@@ -88,15 +88,15 @@ class OwnerSide(unittest.TestCase):
         self.answer(6, "to the queued one", run="r-2")
         self.assertEqual([text for _, text in self.read(self.w.inputs(0))["t-main"]], ["steered into the agent's run", "queued behind it", "to the steered one", "to the queued one"])
 
-    def test_an_answer_after_the_end_of_the_window_goes_with_its_message_and_is_read_once(self):
+    def test_an_answer_after_the_end_of_the_window_is_read_once_when_complete(self):
         day = 24 * 60
         self.owner(day - 1, "late in the day", run="r-1")
         self.answer(day + 1, "answered the next day", run="r-1")
         self.owner(day + 2, "one more thing", run="r-1")
         self.answer(day + 3, "that too", run="r-1")
-        self.assertEqual([t for _, t in self.read(self.w.inputs(0))["t-main"]], ["late in the day", "answered the next day"])
+        self.assertEqual([t for _, t in self.read(self.w.inputs(0))["t-main"]], ["late in the day"])
         self.settled(0)
-        self.assertEqual([t for _, t in self.read(self.w.inputs(1))["t-main"]], ["one more thing", "that too"])
+        self.assertEqual([t for _, t in self.read(self.w.inputs(1))["t-main"]], ["answered the next day", "one more thing", "that too"])
 
     def notice(self, minutes, run, of=None, text="T3: it finished"):
         """T3's own message that a helper is done; it starts a run. T3 names the run that started the helper (`of`), or for some kinds of helper and background job no run."""
@@ -133,7 +133,7 @@ class OwnerSide(unittest.TestCase):
         self.answer(7, "here is the list", run="r-4")
         self.assertEqual(self.words(), ["sort the list", "here is the list"])
 
-    def test_an_answer_after_a_notice_is_in_the_window_of_the_message_that_started_the_helper(self):
+    def test_a_notice_in_a_later_window_keeps_the_answer_to_the_earlier_question(self):
         day = 24 * 60
         self.owner(day - 1, "late in the day", run="r-1")
         self.owner(day + 1, "one more thing", run="r-2")
@@ -141,17 +141,17 @@ class OwnerSide(unittest.TestCase):
         self.answer(day + 3, "done the next day", run="r-3")
         self.notice(day + 4, "r-4", "r-2")
         self.answer(day + 5, "that too", run="r-4")
-        self.assertEqual(self.words(0), ["late in the day", "done the next day"])
+        self.assertEqual(self.words(0), ["late in the day"])
         self.settled(0)
-        self.assertEqual(self.words(1), ["one more thing", "that too"])
+        self.assertEqual(self.words(1), ["one more thing", "done the next day", "that too"])
 
-    def test_an_answer_is_read_with_each_of_two_questions_in_the_run_that_started_the_helper(self):
+    def test_a_helper_answer_to_two_questions_is_read_once_at_completion(self):
         day = 24 * 60
         self.owner(day - 1, "sort the list", run="r-1")
         self.owner(day + 1, "in plain words please", run="r-1")
         self.notice(day + 2, "r-2", "r-1")
         self.answer(day + 3, "here is the list", run="r-2")
-        self.assertEqual(self.words(0), ["sort the list", "here is the list"])
+        self.assertEqual(self.words(0), ["sort the list"])
         self.settled(0)
         self.assertEqual(self.words(1), ["in plain words please", "here is the list"])
 
@@ -186,12 +186,51 @@ class OwnerSide(unittest.TestCase):
             self.w.msg(self.at(60, day), "t-main", f"day {day}")
         self.assertEqual(self.read(self.w.inputs(3)), {"t-main": [("owner", f"day {day}") for day in (1, 2, 3)]})
 
-    def test_helper_steward_and_workflow_threads_are_not_read(self):
+    def test_owner_decisions_in_helper_steward_and_workflow_threads_are_read(self):
+        expected = {}
         for tid, title, payload in (("t-helper", "A", {"lineage": {"relationshipToParent": "subagent"}}), ("t-delegated", "A", {"delegatedFrom": {"threadId": "t-main"}}),
                                     ("workflow:1", "A", {}), ("t-steward", "steward-daily", {})):
             self.w.thread(tid, title, json.dumps(payload))
-            self.owner(1, "please", tid)
-        self.assertEqual(self.w.inputs(0)["wake"], False)
+            self.owner(1, "ship it", tid, run=tid)
+            self.answer(2, "I will send the result.", thread=tid, run=tid)
+            self.agent(3, "internal order", tid, run="new-" + tid)
+            self.answer(4, "internal answer", thread=tid, run="new-" + tid)
+            expected[tid] = [("owner", "ship it"), ("answer to the owner", "I will send the result.")]
+        self.assertEqual(self.read(self.w.inputs(0)), expected)
+
+    def test_late_stream_and_helper_answers_wake_without_a_new_owner_message(self):
+        day = 24 * 60
+        self.owner(day - 2, "Tell me when done.", run="r-owner")
+        world.t3_store.add_column(self.w.t3, world.TABLES + "messages", "updated_at", copy_from="created_at")
+        world.t3_store.add(
+            self.w.t3, world.TABLES + "messages", message_id="m-stream", thread_id="t-main",
+            run_id="r-owner", role="assistant", created_at=self.at(day - 1), updated_at=self.at(day - 1),
+            streaming=1, payload_json=json.dumps({"createdBy": "agent", "text": "still streaming"}),
+        )
+        self.assertEqual(self.words(0), ["Tell me when done."])
+        self.settled(0)
+        world.t3_store.update(
+            self.w.t3, world.TABLES + "messages", "message_id", "m-stream",
+            streaming=0, updated_at=self.at(day + 1),
+            payload_json=json.dumps({"createdBy": "agent", "text": "I will send the report."}),
+        )
+        self.notice(day + 2, "r-named", "r-owner")
+        self.answer(day + 3, "The build is ready.", run="r-named")
+        self.notice(day + 4, "r-unnamed")
+        self.answer(day + 5, "Here is the report.", run="r-unnamed")
+        self.assertEqual(self.words(1), ["I will send the report.", "The build is ready.", "Here is the report."])
+        self.settled(1)
+        self.assertFalse(self.w.inputs(2)["wake"])
+
+    def test_only_configured_main_gets_agent_started_followups(self):
+        workflows = self.w.t3 / "workflows"
+        workflows.mkdir()
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "t-main";\n')
+        self.w.thread("mcp:other", "Main", json.dumps({"createdBy": "user"}))
+        for tid in ("t-main", "mcp:other"):
+            self.agent(1, "Report ready.", thread=tid, run="report-" + tid)
+            self.answer(2, "I will tell you if it changes.", thread=tid, run="report-" + tid)
+        self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("answer to the owner", "I will tell you if it changes.")]})
 
     def test_a_thread_archived_since_is_still_read(self):
         self.w.thread("t-old", "A", archived_at="2030-01-02")
@@ -221,11 +260,7 @@ class OwnerSide(unittest.TestCase):
         self.answer(4, "From now on I will always verify CI before merging.", thread="t-lead-active", run="r-2")
         self.agent(5, "Seat: Reviewer. Check diff.", thread="t-other-agent", run="r-3")
         self.answer(6, "Looks good.", thread="t-other-agent", run="r-3")
-        coord_file = Path(support.STATE) / "agent-ops" / "coordinator-thread-id"
-        coord_file.parent.mkdir(parents=True, exist_ok=True)
-        coord_file.write_text("t-coord-uuid\n")
-        self.addCleanup(lambda: coord_file.unlink(missing_ok=True))
-        info = self.w.inputs(0, env={"AGENT_COORDINATOR_THREAD_ID": "t-coord-uuid"})
+        info = self.w.inputs(0)
         self.assertEqual(info["wake"], False)
         self.assertIn("the owner wrote nothing", info["text"])
 
@@ -236,7 +271,7 @@ class OwnerSide(unittest.TestCase):
         self.answer(2, "I will send you the summary tonight.", thread=coord, run="r-1")
         self.agent(3, "from a lead", thread=coord, run="r-2")
         self.answer(4, "noted, I will update the lead checklist internally", thread=coord, run="r-2")
-        info = self.w.inputs(0, env={"AGENT_COORDINATOR_THREAD_ID": "t-coord-mix"})
+        info = self.w.inputs(0)
         self.assertEqual(self.read(info), {
             coord: [
                 ("owner", "what changed?"),
@@ -256,7 +291,7 @@ class OwnerSide(unittest.TestCase):
         self.answer(4, "Coordinator promise to lead: I will track the retry.", thread=coord, run="r-2")
         self.agent(5, "Seat: Lead. Do the thing.", thread=lead, run="r-3")
         self.answer(6, "Lead promise to Coordinator: I will clean up the branch.", thread=lead, run="r-3")
-        info = self.w.inputs(0, env={"AGENT_COORDINATOR_THREAD_ID": coord})
+        info = self.w.inputs(0)
         self.assertEqual(info["wake"], True)
         self.assertEqual(self.read(info), {
             main_tid: [
@@ -265,14 +300,39 @@ class OwnerSide(unittest.TestCase):
             ]
         })
 
-    def test_only_agent_created_threads_without_owner_messages_lose_carried_promises(self):
+    def test_carried_promises_in_mixed_threads_use_the_actual_answer_and_keep_unknown_sources(self):
         self.w.thread("internal", "Main", json.dumps({"createdBy": "agent"}))
         self.w.thread("mixed", "Lead", json.dumps({"createdBy": "agent"}))
         self.owner(1, "Tell me when it is ready.", thread="mixed", run="r-owner")
         self.agent(2, "Internal note", thread="internal", run="r-internal")
         self.answer(3, "I will let the lead know.", thread="internal", run="r-internal")
-        candidates = {"internal", "mixed", "t-main", "missing"}
-        self.assertEqual(world.standing.find_agent_only_threads(self.w.t3, candidates), {"internal"})
+        self.answer(2, "I will send the file.", thread="mixed", run="r-owner")
+        self.agent(4, "watch the build", thread="mixed", run="r-agent")
+        self.answer(5, "I will watch it.", thread="mixed", run="r-agent")
+        candidates = {("internal", self.at(3)), ("mixed", self.at(2)), ("mixed", self.at(5)),
+                      ("t-main", self.at(6)), ("missing", self.at(1)), ("mixed", self.at(8))}
+        self.assertEqual(world.standing.internal_promises(self.w.t3, candidates),
+                         {("internal", self.at(3)), ("mixed", self.at(5))})
+
+    def test_due_unacknowledged_and_tracked_internal_promises_cannot_wake_a_quiet_window(self):
+        self.w.thread("mixed", "Lead", json.dumps({"createdBy": "agent"}))
+        self.owner(1, "Publish the report", thread="mixed", run="r-owner")
+        self.answer(2, "I will publish it.", thread="mixed", run="r-owner")
+        self.agent(3, "call a builder", thread="mixed", run="r-internal")
+        self.answer(4, "I will call one.", thread="mixed", run="r-internal")
+        rows = []
+        for n, (state, pending) in enumerate([("open", ""), ("open", "old"), ("tracked", "")]):
+            row = dict.fromkeys(world.standing.LEDGER_COLUMNS, "")
+            row.update(id=f"F20300101-{n}", time=self.at(4), type="promise", thread="mixed", state=state, pending=pending)
+            rows.append(row)
+        header = {"window_end": world.iso(world.N0), "run_id": "old", "settled_at": world.iso(world.N0)}
+        with world.standing.locked():
+            world.standing.write_ledger(header, rows)
+        self.assertFalse(self.w.inputs(1)["wake"])
+        rows[0]["time"] = self.at(2)
+        with world.standing.locked():
+            world.standing.write_ledger(header, rows)
+        self.assertEqual(self.w.inputs(1)["counts"]["due"], 1)
 
     def test_mixed_lead_thread_keeps_owner_exchange_and_skips_later_internal_run(self):
         lead = "t-lead-mixed"

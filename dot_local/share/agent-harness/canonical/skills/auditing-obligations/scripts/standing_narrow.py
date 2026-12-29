@@ -473,14 +473,14 @@ def prune_verdict_cache(cache, ledger_rows):
     return kept
 
 
-def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cache, end_iso, thread_of=None, place_digests=None, today="", agent_only_threads=None):
+def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cache, end_iso, thread_of=None, place_digests=None, today="", internal_promises=None):
     open_by_key = open_board_map(board_items)
     closed_by_key = closed_board_map(board_items)
     prev_cache = prev_cache or {}
     cache_runs = prev_cache.get("_runs") if isinstance(prev_cache.get("_runs"), dict) else {}
     thread_of = thread_of or {}
     place_digests = place_digests or {}
-    agent_only = set(agent_only_threads or ())
+    internal = internal_promises or set()
     day_key = today or (end_iso or "")[:10]
 
     cached_verdicts = []
@@ -492,14 +492,14 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
     def evaluate_row(row, row_thread, reopened_rule=False):
         wkey = wish_key(row["words"], row["target"], row["time"], row.get("tag_id", ""))
         seen_keys.add(wkey)
-        if row.get("type") == "promise" and row_thread in agent_only:
+        if row.get("type") == "promise" and (row_thread, row["time"]) in internal:
             counts["dropped_agent_promises"] += 1
             cached_verdicts.append({
                 "id": row["id"],
                 "verdict": "DONE",
                 "probe": "standing-narrow-scope",
                 "probed_at": end_iso,
-                "evidence": "dropped by scope: internal agent-to-agent promise (not in Main or an owner thread)",
+                "evidence": "dropped by scope: internal promise between agents",
             })
             return
         cached = prev_cache.get(wkey) if wkey != "_runs" else None
@@ -625,7 +625,7 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         if not saved_row:
             continue
         saved_thread = entry.get("thread", "")
-        if saved_row.get("type") == "promise" and saved_thread in agent_only:
+        if saved_row.get("type") == "promise" and (saved_thread, saved_row["time"]) in internal:
             continue
         saved_tracked = list(entry.get("tracked_items", []))
         saved_cards = list(entry.get("tracked_cards", []))
@@ -651,7 +651,6 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             rid = f"R{rule_seq}"
         existing_ids.add(rid)
         row_copy = {**saved_row, "id": rid}
-        saved_thread = entry.get("thread", "")
         reopened_register_rows.append(row_copy)
         if saved_thread:
             reopened_threads[rid] = saved_thread

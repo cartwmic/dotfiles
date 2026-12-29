@@ -808,7 +808,7 @@ class RealCallerJourneyTest(unittest.TestCase):
         )
 
         plane_bin = self.make_fake_plane([])
-        env = {"STANDING_PLANE_ITEM_BIN": plane_bin, "AGENT_COORDINATOR_THREAD_ID": coord}
+        env = {"STANDING_PLANE_ITEM_BIN": plane_bin}
         r_in = stand("inputs", "--now", "2030-05-01T03:00:00Z", "--run-id", "4001", "--t3-home", str(self.t3), env=env)
         self.assertEqual(r_in.returncode, 0, r_in.stderr)
         info = json.loads(r_in.stdout.strip().splitlines()[-1])
@@ -902,7 +902,7 @@ class RealCallerJourneyTest(unittest.TestCase):
             "2030-05-01T03:00:00.000Z",
             thread_of={"O1": main_tid, "O2": main_tid, "O3": coord, "O4": lead},
             today="2030-05-01",
-            agent_only_threads={coord, lead},
+            internal_promises={(coord, rows[2]["time"]), (lead, rows[3]["time"]), (coord, old_rule_row["time"])},
         )
         self.assertEqual([e["id"] for e in plan["to_check"]], ["O1", "O2"])
         self.assertEqual(plan["counts"]["dropped_agent_promises"], 2)
