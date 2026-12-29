@@ -386,18 +386,30 @@ def load_steward_ids(agent_ops_dir):
     return frozenset(ids), "steward-threads.json: %d of %d entries hold no thread ID" % (bad, len(data)) if bad else None
 
 
-def _last_message_text(con, thread_id):
-    """The newest assistant message. julianday() handles offsets but stops at milliseconds, so ties go to the finer fraction, then the ID."""
-    row = con.execute(
-        """
-        SELECT json_extract(payload_json, '$.text')
-        FROM orchestration_v2_projection_messages
-        WHERE thread_id = ? AND role = 'assistant'
-        ORDER BY julianday(created_at) DESC, CAST('0' || substr(created_at, 20) AS REAL) DESC, message_id DESC
-        LIMIT 1
-        """,
-        (thread_id,),
-    ).fetchone()
+def _last_message_text(con, thread_id, since=None):
+    """The newest assistant message (optionally at or after `since`). julianday() handles offsets but stops at milliseconds, so ties go to the finer fraction, then the ID."""
+    if since:
+        row = con.execute(
+            """
+            SELECT json_extract(payload_json, '$.text')
+            FROM orchestration_v2_projection_messages
+            WHERE thread_id = ? AND role = 'assistant' AND julianday(created_at) >= julianday(?)
+            ORDER BY julianday(created_at) DESC, CAST('0' || substr(created_at, 20) AS REAL) DESC, message_id DESC
+            LIMIT 1
+            """,
+            (thread_id, since),
+        ).fetchone()
+    else:
+        row = con.execute(
+            """
+            SELECT json_extract(payload_json, '$.text')
+            FROM orchestration_v2_projection_messages
+            WHERE thread_id = ? AND role = 'assistant'
+            ORDER BY julianday(created_at) DESC, CAST('0' || substr(created_at, 20) AS REAL) DESC, message_id DESC
+            LIMIT 1
+            """,
+            (thread_id,),
+        ).fetchone()
     return str(row[0] or "") if row and row[0] is not None else ""
 
 
@@ -419,10 +431,10 @@ def _unreadable_thread_ids(con):
     )]
 
 
-def _latest_run_status(con, thread_id):
+def _latest_run(con, thread_id):
     row = con.execute(
         """
-        SELECT status
+        SELECT status, requested_at
         FROM orchestration_v2_projection_runs
         WHERE thread_id = ?
         ORDER BY ordinal DESC
@@ -430,7 +442,17 @@ def _latest_run_status(con, thread_id):
         """,
         (thread_id,),
     ).fetchone()
-    return str(row[0]) if row and row[0] else "completed"
+    return (str(row[0]) if row and row[0] else "completed", row[1] if row else None)
+
+
+def _latest_run_status(con, thread_id):
+    return _latest_run(con, thread_id)[0]
+
+
+def _route_helper_issue(con, child, status, text, entry, failures, uncertain, at=None, task=None):
+    kind = _interruption_kind(con, child, text, at, task) if status == "interrupted" else "failure"
+    if kind != "deliberate":
+        (uncertain if kind == "uncertain" else failures).append(entry)
 
 
 def _interruption_kind(con, child, result, at=None, task=None):
@@ -561,20 +583,16 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             ):
                 recorded.add(child)
                 helper = json_object(raw)
-                kind = _interruption_kind(con, child, helper.get("result"), updated, helper.get("id")) if status == "interrupted" else "failure"
-                if kind == "deliberate":
-                    continue
                 title = helper.get("title") or "helper"
                 entry = "%s / %s: %s at %s" % (parents[parent], title, status, updated)
-                (uncertain if kind == "uncertain" else failures).append(entry)
+                _route_helper_issue(con, child, status, helper.get("result"), entry, failures, uncertain, updated, helper.get("id"))
         for parent, tid, title in helpers:
-            if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted"):
-                message = _last_message_text(con, tid)
-                kind = _interruption_kind(con, tid, message) if status == "interrupted" else "failure"
-                if kind == "deliberate":
-                    continue
-                entry = ("%s / %s: %s %s" % (parents[parent], title or tid, status, message)).strip()
-                (uncertain if kind == "uncertain" else failures).append(entry)
+            if tid not in recorded and parent in parents:
+                status, requested_at = _latest_run(con, tid)
+                if status in ("failed", "interrupted"):
+                    message = _last_message_text(con, tid, since=requested_at)
+                    entry = ("%s / %s: %s %s" % (parents[parent], title or tid, status, message)).strip()
+                    _route_helper_issue(con, tid, status, message, entry, failures, uncertain)
         active_runs, failed_runs, later = [], [], set()
         wfr_cols = {row[1] for row in con.execute("PRAGMA table_info(workflow_runs)")}
         has_wfr_updated = "updated_at" in wfr_cols

@@ -1046,6 +1046,10 @@ sys.exit(0)
         self.add_thread("delib-quiet", "Deliberate quiet", parent="lead", run_status="interrupted")
         self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
             "thread_id": "delib-quiet", "run_id": "run-delib-quiet", "type": "run_interrupt_request", "status": "completed"}),))
+        # Resumed child whose older run said "Stopped with its parent." must NOT hide a later silent interruption.
+        self.add_thread("resumed", "Resumed child", "Stopped with its parent.", parent="lead", run_status="interrupted", created_at=hours_ago(3), updated_at=hours_ago(3))
+        self.con.execute("INSERT INTO fixture_rows VALUES ('run', ?)", (json.dumps({
+            "thread_id": "resumed", "run_id": "run-resumed-2", "ordinal": 2, "status": "interrupted", "requested_at": hours_ago(1)}),))
         for title, status, result in (("Silent helper", "interrupted", None), ("Empty helper", "interrupted", " "),
                                       ("Broken helper", "failed", None)):
             self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
@@ -1056,7 +1060,7 @@ sys.exit(0)
         self.assertIn("# Uncertain\n", text)
         uncertain_section = text.split("# Uncertain\n", 1)[1].split("\n\n", 1)[0]
         failed_section = text.split("# Failed or interrupted helpers\n", 1)[1].split("\n\n", 1)[0]
-        for title in ("Silent child", "Silent helper", "Empty helper"):
+        for title in ("Silent child", "Silent helper", "Empty helper", "Resumed child"):
             self.assertIn(title, uncertain_section)
             self.assertNotIn(title, failed_section)
         self.assertNotIn("Deliberate quiet", text)
