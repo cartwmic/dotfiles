@@ -1172,7 +1172,17 @@ class Installation(unittest.TestCase):
         failures = [f for f in self.check_live(fixture, 1)["failures"] if f["kind"] == "guard"]
         found = {(f["harness"], f["item"]) for f in failures}
         self.assertEqual([f["detail"].split()[3] for f in failures if f["item"] == "shartifact-vouch"], ["mcp__shartifacts__", "read"])
-        self.assertEqual(found, {("gemini", "new_check.py"), ("gemini", "refuse-pattern-kill/run_command"), ("pi", "new-extension"), ("pi", "shartifact-vouch")})
+        self.assertEqual(
+            found,
+            {
+                ("gemini", "new_check.py"),
+                ("gemini", "refuse-pattern-kill/run_command"),
+                ("gemini", "refuse-pattern-kill/grep_search"),
+                ("gemini", "refuse-pattern-kill/find_by_name"),
+                ("pi", "new-extension"),
+                ("pi", "shartifact-vouch"),
+            },
+        )
 
     def test_a_check_that_only_one_harness_has_is_missed_when_it_breaks(self):
         source = self.private_source("reminder")

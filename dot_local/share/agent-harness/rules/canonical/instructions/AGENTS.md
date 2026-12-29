@@ -63,7 +63,8 @@ Shift left when enforcing a rule or preventing a repeat mistake. Start at the to
 <!-- rule global-static tier=4 -->
 2. Static analysis: lints, types, compilers, tests, CI.
 <!-- rule global-verification tier=4 -->
-3. Verification: runtime, formal.
+3. Verification: runtime and formal checks. Show the real action and result (§12).
+   **Next tier, decision-model flags.** A model may flag missing proof for review. A flag alone cannot stop work.
 <!-- rule global-prose tier=4 -->
 4. Prose: rules, skills, AGENTS.md.
 <!-- rule global-human tier=4 -->

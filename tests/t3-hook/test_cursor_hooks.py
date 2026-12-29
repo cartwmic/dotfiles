@@ -28,7 +28,7 @@ def printing_hook(payload):
 
 
 OLDER_SRC = "process.exit(1);\n"
-GUARD = {"command": ('python3 -I' if sys.platform == "darwin" else '/usr/bin/python3 -I -B') + ' "$HOME/.cursor/hooks/shell_guard.py"', "matcher": "Shell"}
+GUARD = {"command": ('python3 -I' if sys.platform == "darwin" else '/usr/bin/python3 -I -B') + ' "$HOME/.cursor/hooks/shell_guard.py"', "matcher": "^(Shell|Grep)$"}
 # The personal profile also gets the agent-check relay (afterAgentResponse saves the reply, stop checks it); the work profile gets neither entry.
 RELAY_AFTER = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" after-response', "timeout": 10}
 RELAY_STOP = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" stop', "timeout": 30}

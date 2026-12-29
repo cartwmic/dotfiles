@@ -93,9 +93,13 @@ export function stageRows(workflow: string, stage: string): Array<Record<string,
   return rows;
 }
 
+/** What a T3 thread id looks like. A delegated task's chat has `%3A` in its id; a `%` without its two digits is an id that was cut off. */
+const THREAD_ID_SHAPE = /^(?=.{1,200}$)(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})+$/;
+export { THREAD_ID_SHAPE };
+
 /** The Coordinator thread id: the payload's `notifyThreadId`, else env AGENT_COORDINATOR_THREAD_ID, else the file `agent-ops/coordinator-thread-id`. Empty when none is set. */
 export function readThreadId(payloadThreadId?: string): { threadId: string; source: string } {
-  const ok = (v: unknown) => typeof v === "string" && /^[A-Za-z0-9._:-]{1,200}$/.test(v.trim());
+  const ok = (v: unknown) => typeof v === "string" && THREAD_ID_SHAPE.test(v.trim());
   const fromPayload = String(payloadThreadId ?? "").trim();
   if (ok(fromPayload)) return { threadId: fromPayload, source: "payload" };
   const fromEnv = String(process.env.AGENT_COORDINATOR_THREAD_ID ?? "").trim();
@@ -113,8 +117,6 @@ export function readThreadId(payloadThreadId?: string): { threadId: string; sour
 export function t3Bin(): string {
   return process.env.ASK_OWNER_T3_BIN || process.env.T3CODE_CLI_PATH || path.join(os.homedir(), ".local/bin/t3");
 }
-
-const THREAD_ID_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
 
 /** One direct send attempt: `t3 thread send <id> -`, message on stdin. `detail` is the first stderr line (cut to `max`) when it failed. */
 async function sendOnce(run: OwnerRunner, threadId: string, message: string, max: number): Promise<{ ok: boolean; detail: string; firstLine: string }> {

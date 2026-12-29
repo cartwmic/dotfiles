@@ -4,7 +4,9 @@
 Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py carry --out OUT
        standing.py settle --out OUT [--register F] [--verdicts F] [--empty] [--now ISO]
-{{ if eq .profile "personal" }}       standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
+{{ if eq .profile "personal" }}       standing.py capture [--list | --reopen DISMISSED_ID | --correct ID REPLY ...] [--t3-home DIR] [--now ISO] < ANSWERS.jsonl
+       standing.py candidate OWNER_MESSAGE_ID
+       standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
        standing.py replies --out OUT ID [--all]
        standing.py merge-verdicts --out OUT [--judged F] [--now ISO]
 {{ end }}       standing.py ack --run-id ID
@@ -32,7 +34,9 @@ import shlex
 import sqlite3
 import sys
 import time
-import urllib.request
+{{ if eq .profile "personal" }}import tempfile
+from pathlib import Path
+{{ end }}import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -47,7 +51,7 @@ import subprocess  # noqa: E402
 import standing_narrow  # noqa: E402
 import thread_seats  # noqa: E402
 {{ end }}
-COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "replies", "merge-verdicts"]{{ end }}
+COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "replies", "merge-verdicts", "capture", "candidate"]{{ end }}
 # `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
 LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
@@ -404,7 +408,7 @@ def cmd_inputs(a, stats):
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
         text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
                           f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
-        print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
+        print(json.dumps({"wake": True, "out": out, "text": text{{ if eq .profile "personal" }} + correction_task(a.t3_home, end){{ end }}, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:
         db.close()
@@ -617,6 +621,151 @@ def read_lines(path):
     except OSError:
         return []
 {{ if eq .profile "personal" }}
+
+def correction_selection(value):
+    if not isinstance(value, list) or not value or value[0] not in ("linked", "not certain"):
+        raise Refused("answer needs null, [\"linked\", reply id, ...] or [\"not certain\", ...] per message")
+    status, *ids = value
+    if (status == "linked" and not ids) or not all(isinstance(mid, str) and mid for mid in ids):
+        raise Refused("use complete reply ids in answer or mark not certain")
+    return status, list(dict.fromkeys(ids))
+
+
+def record_path(mid):
+    return Path(state_dir(), "corrections", hashlib.sha256(mid.encode()).hexdigest() + ".json")
+
+
+def correction_task(home, end):
+    home = os.path.realpath(authors.t3_home(home))
+    return (f"\nMain in {os.path.join(home, *authors.STORE)}. Does each message correct an earlier reply? Which replies? "
+            f"Use standing.py capture --t3-home {shlex.quote(home)} --now {end} --list")
+
+
+def correction_owners(db, home, end):
+    return dict(db.execute(f"""SELECT m.message_id, m.thread_id FROM orchestration_v2_projection_messages m
+        WHERE m.thread_id IN (:main, 'mcp:' || :main) AND m.created_at >= '2026-12-27T22:54:00.000Z'
+        AND m.created_at < :end AND {OWNER.format(a='m')} ORDER BY m.created_at, m.message_id""",
+        dict(main=main_thread_id(home), end=end, sign_in=owner_sign_in())))
+
+
+def save_correction(db, home, owners, mid, value, *, replace=False):
+    path = record_path(mid)
+    if not replace and path.is_file():
+        return "existing"
+    status, ids = ("dismissed", []) if value is None else correction_selection(value)
+    row = dict(message_id=mid, thread_id=owners[mid], t3_home=home, status=status, reply_ids=ids)
+    earlier_replies(db, row)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp, open(Path(tmp, "answer"), "x", encoding="utf-8") as f:
+        os.fchmod(f.fileno(), 0o600)
+        json.dump(row, f)
+        f.flush()
+        if replace:
+            with locked():
+                previous = read_json_dict(path)
+                if (previous.get("message_id") != mid or previous.get("thread_id") != owners[mid]
+                        or previous.get("t3_home") != home or previous.get("status") not in ("linked", "not certain")):
+                    raise Refused("only an existing candidate can be corrected")
+                os.replace(f.name, path)
+            return "corrected"
+        try:
+            os.link(f.name, path)
+        except FileExistsError:
+            if path.is_file():
+                return "existing"
+            raise
+    return status
+
+
+def cmd_capture(a, stats):
+    home = os.path.realpath(authors.t3_home(a.t3_home))
+    end = fmt(parse(a.now) if a.now else utcnow())
+    stats.update(outcomes={}, errors=[], linked=0, dismissed=0, uncertain=0, existing=0, rejected=0)
+    if a.run_id:
+        stats["run_id"] = a.run_id
+        if not a.run_id.isdecimal():
+            raise Refused("invalid audit run")
+        end = read_window(os.path.join(state_dir(), "runs", a.run_id))["end"]
+    with contextlib.closing(open_store(home)) as db:
+        owners = correction_owners(db, home, end)
+        if a.list:
+            missing = [mid for mid in owners if not record_path(mid).is_file()]
+            stats["unanswered"] = len(missing)
+            print(json.dumps(missing))
+            return 0
+        if a.correct:
+            mid, *ids = a.correct
+            if mid not in owners:
+                raise Refused("not an eligible owner message")
+            stats["outcomes"][record_path(mid).stem[:16]] = save_correction(
+                db, home, owners, mid, ["linked", *ids], replace=True)
+            return 0
+        if a.reopen is not None:
+            path = record_path(a.reopen)
+            with locked():
+                row = read_json_dict(path)
+                if a.reopen not in owners or row != dict(message_id=a.reopen, thread_id=owners[a.reopen],
+                        t3_home=home, status="dismissed", reply_ids=[]):
+                    raise Refused("only a dismissed Main message can be reopened")
+                path.unlink()
+            stats["outcomes"][path.stem[:16]] = "reopened"
+            return 0
+        for number, line in enumerate(sys.stdin, 1):
+            ref = None
+            if a.run_id and line.strip() == "SETTLED":
+                continue
+            try:
+                pair = json.loads(line)
+                if not isinstance(pair, list) or len(pair) != 2:
+                    raise Refused("expected a message and answer")
+                mid, value = pair
+                if not isinstance(mid, str) or mid not in owners:
+                    raise Refused("not an eligible owner message")
+                ref = record_path(mid).stem[:16]
+                status = save_correction(db, home, owners, mid, value)
+                stats["outcomes"][ref] = status
+                stats["uncertain" if status == "not certain" else status] += 1
+            except (OSError, Refused, ValueError, TypeError, sqlite3.Error) as exc:
+                stats["rejected"] += 1
+                reason = str(exc) if isinstance(exc, Refused) else type(exc).__name__
+                stats["errors"].append(dict(line=number, message=ref, reason=reason))
+                if ref:
+                    stats["outcomes"][ref] = "rejected"
+        if a.run_id:
+            stats["unanswered"] = sum(not record_path(mid).is_file() for mid in owners)
+    return int(bool(stats["rejected"] or stats.get("unanswered")))
+
+
+def earlier_replies(db, row):
+    tid = row["thread_id"]
+    owner = db.execute(f"""SELECT m.created_at FROM orchestration_v2_projection_messages m
+        WHERE m.thread_id=:tid AND m.message_id=:mid AND {OWNER.format(a="m")}""",
+        dict(tid=tid, mid=row["message_id"], sign_in=owner_sign_in())).fetchone()
+    if not owner:
+        raise Refused("owner message unavailable")
+    completion = "COALESCE(NULLIF(m.updated_at, ''), m.created_at)" if any(col[1] == "updated_at" for col in db.execute("PRAGMA table_info(orchestration_v2_projection_messages)")) else "m.created_at"
+    replies = []
+    for rid in row["reply_ids"]:
+        reply = db.execute(f"""SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m
+            WHERE m.thread_id=? AND m.message_id=? AND m.role='assistant' AND {REAL.format(a="m")}
+            AND m.created_at<? AND {completion}<?""", (tid, rid, owner[0], owner[0])).fetchone()
+        if not reply:
+            raise Refused("earlier reply missing or edited after correction")
+        replies.append(reply[0])
+    return replies
+
+
+def cmd_candidate(a, stats):
+    stats["candidate"] = record_path(a.message_id).stem[:16]
+    row = read_json_dict(record_path(a.message_id))
+    if row.get("message_id") != a.message_id or row.get("status") != "linked" or not row.get("reply_ids"):
+        raise Refused("only linked candidates have test input")
+    with contextlib.closing(open_store(row["t3_home"])) as db:
+        text = "\n\n".join(earlier_replies(db, row))
+    stats["replies"] = len(row["reply_ids"])
+    print(json.dumps({"text": text}))
+    return 0
+
 
 def verdict_cache_path():
     return os.path.join(state_dir(), "verdict-cache.json")
@@ -1022,7 +1171,17 @@ def cli(argv, stats):
     p.add_argument("--verdicts")
     p.add_argument("--empty", action="store_true")
     p.add_argument("--now")
-{{ if eq .profile "personal" }}    p = sub.add_parser("prepare")
+{{ if eq .profile "personal" }}    p = sub.add_parser("capture")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--list", action="store_true")
+    mode.add_argument("--reopen", metavar="DISMISSED_ID")
+    mode.add_argument("--correct", nargs="+", metavar="ID")
+    mode.add_argument("--run-id")
+    p.add_argument("--t3-home")
+    p.add_argument("--now")
+    p = sub.add_parser("candidate")
+    p.add_argument("message_id")
+    p = sub.add_parser("prepare")
     p.add_argument("--out", required=True)
     p.add_argument("--register")
     p.add_argument("--project", default="AGENT")
@@ -1045,7 +1204,7 @@ def cli(argv, stats):
     p.add_argument("--miss", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "prepare": cmd_prepare, "replies": cmd_replies, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
+        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "capture": cmd_capture, "candidate": cmd_candidate, "prepare": cmd_prepare, "replies": cmd_replies, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
     except Refused as e:
         return refuse(stats, str(e))
     except (OSError, sqlite3.Error) as e:
