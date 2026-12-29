@@ -26,7 +26,7 @@ BIN = ROOT / "dot_local/bin"
 SYNC = Path(os.environ.get("AGENT_HOST_SYNC_SCRIPT") or BIN / "executable_agent-host-sync")   # a red control runs these tests against another copy
 APPLY = Path(os.environ.get("DOTFILES_APPLY_SCRIPT") or BIN / "executable_dotfiles-apply")
 SECRET = "cpa_not-a-real-key"
-FILES = {".local/bin/agent-host-sync", ".config/agent-harness/agent-host-follow"}
+FILES = {".config/agent-harness/mini-follow", ".local/bin/agent-host-sync", ".config/agent-harness/agent-host-follow"}
 GIT = {"GIT_AUTHOR_NAME": "agent-host-sync tests", "GIT_AUTHOR_EMAIL": "agent-host-sync-tests@localhost", "GIT_COMMITTER_NAME": "agent-host-sync tests",
        "GIT_COMMITTER_EMAIL": "agent-host-sync-tests@localhost", "GIT_CONFIG_NOSYSTEM": "1"}
 
@@ -223,6 +223,64 @@ class World(unittest.TestCase):
     def ssh_calls(self):
         path = self.w / "ssh.log"
         return path.read_text().splitlines() if path.exists() else []
+
+
+class Mini(World):
+    def setUp(self):
+        super().setUp()
+        self.switch = self.here / ".config/agent-harness/mini-follow"
+        self.switch.write_text("on\n")
+        (self.here / ".config/agent-harness/agent-host-follow").write_text("off\n")
+
+    def install(self):
+        done = self.apply()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.wait_for("ended")
+        return [r for r in self.log() if r["action"] == "mini"]
+
+    def test_install_asks_its_own_gate_and_can_take_a_newer_commit(self):
+        change = self.source({"dot_rules": "two\n"})
+        latest = self.source({"dot_rules": "three\n"})
+        self.installed_here(change)
+        self.follow()
+        self.assertEqual(self.rules_there(), "three\n")
+        self.assertTrue((self.there / "gate-asked").exists())
+        self.assertFalse((self.there / ".local/state/agent-host/dotfiles-commit").exists())
+        self.assertIn(change, self.ssh_calls()[0])
+        self.assertEqual(next(r["installed"] for r in self.log() if r["action"] == "mini"), latest)
+
+    def test_offline_then_next_install_then_manual(self):
+        change = self.source({"dot_rules": "two\n"})
+        (self.w / "mode").write_text("down")
+        self.assertEqual(self.install()[-1]["outcome"], "failed")
+        self.assertIn("mini", (self.w / "messages").read_text())
+        (self.w / "mode").unlink()
+        self.assertEqual(self.install()[-1]["installed"], change)
+        self.switch.write_text("off\n")
+        self.source({"dot_rules": "three\n"})
+        self.install()
+        self.assertEqual(self.rules_there(), "two\n")
+
+    def test_a_build_cannot_enter_while_the_mini_is_installing(self):
+        (self.there / "at-gate").write_text('echo > "$WORLD/asked"\nread -r _ < "$WORLD/go"\n')
+        self.assertEqual(self.apply().returncode, 0)
+        self.wait_for("asked")
+        try:
+            with (self.there / ".local/state/agent-ops/mini-work.lock").open("a") as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            subprocess.run(["sh", "-c", 'echo > "$1"', "sh", str(self.w / "go")], check=True, timeout=60)
+            self.wait_for("ended")
+        self.assertEqual(next(r["outcome"] for r in self.log() if r["action"] == "mini"), "applied")
+
+    def test_edit_stops_scripts_and_is_reported(self):
+        (self.there / ".rules").write_text("my edit\n")
+        self.source({"dot_rules": "two\n", "run_onchange_after_10_mark.sh": "#!/bin/sh\ntouch ran-again\n"})
+        self.assertEqual(self.install()[-1]["outcome"], "held")
+        self.assertEqual(self.rules_there(), "my edit\n")
+        self.assertIn(".rules", (self.w / "messages").read_text())
+        self.assertFalse((self.there / "ran-again").exists())
 
 
 class Following(World):

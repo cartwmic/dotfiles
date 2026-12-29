@@ -61,3 +61,23 @@ Set `follow = false`, merge, and apply here. The agent host gets that commit too
 With that commit `~/.config/codex-system/config.toml` and Codex's mise line go away by themselves, so Codex there cannot answer any more and nothing of it grows old unseen. What stays is harmless: the installed program, `~/.codex/AGENTS.md` and `~/.codex/rules`, and T3's `codex` entry, which shows as not ready. To remove them: take the entry out in T3's settings, then `mise uninstall --all codex` and `rm ~/.codex/AGENTS.md ~/.codex/rules/agent-guard.rules` there.
 
 Tests: `tests/agent-host-sync`.
+
+## Mac mini
+
+After a successful install, the same background job also asks the personal Mac mini to run
+`dotfiles-apply --contains COMMIT`. The two updates run independently. The mini asks its
+own gate and can take a newer tested commit. It receives no seat list, settings file or
+pinned checkout. Local edits stay in place and hold back setup scripts.
+
+The mini takes an exclusive `flock` on `~/.local/state/agent-ops/mini-work.lock` before
+the installer starts and holds it through completion. Mac builds and tests must hold that
+same lock for their whole run. A busy mini waits. An offline mini retries on the next
+successful install here. No timer is involved.
+
+Read the `mini` rows in `~/.local/state/agent-ops/agent-host-sync.jsonl` here for the
+requested and installed revisions or the reason for failure. Failures and held edits go
+to the Coordinator. Check `not_told` if delivery failed. The installer records details
+in `~/.local/state/dotfiles-apply/log.jsonl` on the mini.
+
+Return to manual updates here with `echo off > ~/.config/agent-harness/mini-follow`.
+Use `on` to resume. The file is created once. Switching off leaves running jobs alone.
