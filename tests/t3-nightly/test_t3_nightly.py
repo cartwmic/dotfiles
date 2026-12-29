@@ -1004,13 +1004,11 @@ exit %d
     def test_an_update_that_loads_this_job_anew_and_so_ends_it_still_finishes_and_is_told(self):
         """What the loader does when the plist changed: launchd ends the job with its whole process group, in the middle of the update that the job started."""
         (self.home / "t3.is.up").touch()
-        self.update_of_our_files("~/a", code=3, first='kill -9 "-$(cat "$HOME/job")"; while kill -0 "$(cat "$HOME/job")" 2>/dev/null; do sleep 0.05; done')
+        self.update_of_our_files("~/a", code=3, first='kill -9 "-$(cat "$HOME/job")"')
         start = "import os, runpy, sys; from pathlib import Path; Path(os.environ['HOME'], 'job').write_text(str(os.getpid())); job = runpy.run_path(sys.argv[1]); mac = job['Mac'](); mac.now = lambda: %r; mac.files(Path('none'))"
-        job = subprocess.Popen([sys.executable, "-c", start % time.mktime((2026, 12, 24, 3, 9, 0, 0, 0, -1)), self.job.__file__], start_new_session=True)
-        self.assertEqual(job.wait(timeout=60), -signal.SIGKILL)
-        until = time.monotonic() + 60
-        while not self.left("told") and time.monotonic() < until:
-            time.sleep(0.05)
+        job = subprocess.Popen([sys.executable, "-c", start % time.mktime((2026, 12, 24, 3, 9, 0, 0, 0, -1)), self.job.__file__], stdout=subprocess.PIPE, start_new_session=True)
+        job.communicate(timeout=60)   # until the update, which writes to the same pipe, has ended too
+        self.assertEqual(job.returncode, -signal.SIGKILL)
         self.assertEqual((self.files()[-1]["held"], self.left("told").count("~/a")), (["~/a"], 1))
 
     def test_a_message_that_nobody_takes_ends_before_the_next_night(self):
