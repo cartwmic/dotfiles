@@ -290,23 +290,21 @@ class PureDomainTests(unittest.TestCase):
                     },
                 ],
             }, db, si)
-            self.assertEqual(len(store["items"]), 5, "two adds sharing message and request must both stay, and two updates to a verbatim entry must both become new entries")
-            self.assertEqual(store["items"][0]["result"], "Backup audit ready. Restore failed.")
-            self.assertEqual(store["items"][1]["result"], "Backup failed.")
+            self.assertEqual(len(store["items"]), 3, "two adds sharing message and request must both stay, while updates to a notice entry update it in place")
+            self.assertEqual(store["items"][0]["result"], "Backup failed. Certificate expired.")
+            self.assertEqual(store["items"][1]["result"], "Backup works again.")
             self.assertEqual(store["items"][2]["result"], "Certificate expired.")
-            self.assertEqual(store["items"][3]["result"], "Backup works again.")
-            self.assertEqual(store["items"][4]["result"], "Certificate expired.")
             UR.apply_ops(store, {
                 "adds": [],
                 "updates": [
                     {
-                        "id": "m-0004",
+                        "id": "m-0002",
                         "result": "Disk still full.",
                         "source_message_id": "agent-msg-1",
                         "updated_at": "2026-12-26T07:10:00Z",
                     },
                     {
-                        "id": "m-0004",
+                        "id": "m-0002",
                         "result": "Backup works again.",
                         "links": ["https://shartifacts.example.invalid/view/aud1"],
                         "source_message_id": "agent-msg-1",
@@ -314,8 +312,8 @@ class PureDomainTests(unittest.TestCase):
                     },
                 ],
             }, db, si)
-            self.assertEqual(store["items"][3]["result"], "Backup works again. Disk still full.", "same-message update already contained in unread item must keep full text while adding links")
-            self.assertEqual(store["items"][3]["links"], ["https://shartifacts.example.invalid/view/aud1"])
+            self.assertEqual(store["items"][1]["result"], "Backup works again. Disk still full.", "same-message update already contained in unread item must keep full text while adding links")
+            self.assertEqual(store["items"][1]["links"], ["https://shartifacts.example.invalid/view/aud1"])
 
 
 class JourneyAndParityTests(unittest.TestCase):
@@ -882,12 +880,14 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         self.assertNotIn("t3-cli-client-88", raw_store_text, "sign-in client ID must be scrubbed from flushed bundles")
         self.assertNotIn("AcmeCorp", raw_store_text, "private terms must be scrubbed before storing saved notices")
         saved = json.loads(raw_store_text)
-        self.assertEqual(len(saved["items"]), 7, "each waiting notice including a queued correction stays its own verbatim entry so nothing in an earlier notice is overwritten")
+        self.assertEqual(len(saved["items"]), 6, "a queued correction updates its existing notice entry in place while distinct matters stay separate")
         joined = "\n".join(it["result"] for it in saved["items"])
         self.assertIn("backup failed on volume A.", joined)
         self.assertIn("certificate expires on Friday.", joined)
-        self.assertIn("Roof audit ready on [REDACTED_PRIVATE]: https://shartifacts.example.invalid/view/r1. Backup failed.", joined)
         self.assertIn("Roof audit v2 ready: https://shartifacts.example.invalid/view/r2.", joined)
+        roof_items = [it for it in saved["items"] if "Roof audit v2 ready" in it["result"]]
+        self.assertEqual(len(roof_items), 1)
+        self.assertEqual(roof_items[0]["links"], ["https://shartifacts.example.invalid/view/r2", "https://shartifacts.example.invalid/view/r1"])
 
         st_rev = self.tmp / "flush-state-rev.json"
         env_rev = dict(env, UNREAD_RESULTS_STATE=str(st_rev))
@@ -902,7 +902,7 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         )
         self.assertEqual(r_rev2.returncode, 0, r_rev2.stderr)
         self.assertEqual(sorted(json.loads(r_rev2.stdout)["ingested_notice_ids"]), ["n-corr-part", "n-dup", "n-only", "n-same-a", "n-same-b"])
-        self.assertEqual(len(json.loads(st_rev.read_text(encoding="utf-8"))["items"]), 7, "flush-first then waiting-main.json must also produce 7 entries")
+        self.assertEqual(len(json.loads(st_rev.read_text(encoding="utf-8"))["items"]), 6, "flush-first then waiting-main.json must also produce 6 entries")
 
     def test_sync_discovers_unvisited_main_chat_persists_backfill_and_widens_ranges(self):
         add_thread(self.t3_home, "thread-brand-new-main", "proj-main", "Main", "2026-12-26T08:00:00Z")
