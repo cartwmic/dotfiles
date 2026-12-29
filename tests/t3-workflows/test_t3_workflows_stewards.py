@@ -616,8 +616,9 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
   script.together = true;
   script.reply = async () => {
     lateSettle();
-    const deadline = Date.now() + 5000;
-    while (!ackCalls().length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    for await (const event of fs.promises.watch(standingLog, { signal: AbortSignal.timeout(5000) })) {
+      if (ackCalls().length) break;
+    }
     same([sends().length, ackCalls().length], [1, 1], 'reminder sent and acknowledged while correction reader is busy');
     return 'SETTLED';
   };
