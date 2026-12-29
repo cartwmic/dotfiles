@@ -1,0 +1,11 @@
+/// review-gaps: list PRs merged without a review in a given week, reading local stores on omarchy.
+Package {
+    name: "review-gaps"
+    version: "0.1.0"
+    src: "."
+    entry: "rg.main"
+    deps: [
+        Dep { name: "common", source: .Path { path: "../common" }, caps: [.Env, .Fs, .Process, .Stdio] }
+        Dep { name: "sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true }
+    ]
+}
