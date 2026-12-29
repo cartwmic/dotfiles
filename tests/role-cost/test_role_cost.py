@@ -90,6 +90,92 @@ class RoleCost(unittest.TestCase):
         env = {"PATH": str(self.bin), "HOME": str(self.userdata.parent), "T3CODE_HOME": str(self.userdata.parent)}
         return subprocess.run([sys.executable, str(COMMAND), *(args or ("--since", DAY, "--until", DAY))], env=env, capture_output=True, text=True, timeout=30)
 
+    def tasks(self, *rows):
+        program = self.bin / "task-cost"
+        lines = ["\t".join((day, job, "title", "codex/a", "1", thread)) for day, job, thread in rows]
+        program.write_text("#!" + sys.executable + "\n" + "".join(f"print({line!r})\n" for line in lines))
+        program.chmod(0o755)
+
+    def test_breakdown_prices_saved_history_once_across_days_and_models(self):
+        first, second = "2026-12-26", "2026-12-27"
+        self.tasks((first, "JOB-12", "t2"), (second, "JOB-12", "t3"))
+        brief = "Seat: Lead\nBoard item: JOB-12"
+        for time, count in [(first + "T23:53:58Z", 248_972_805), (second + "T02:36:02Z", 37_676_807),
+                            (second + "T02:44:21Z", 7_753_465)]:
+            self.turn(brief, "codex", "codex", usage(0, count, 0, 0, "a", "b"), at=time)
+        self.turn(brief, "codex", "codex", usage(0, 0, 0, 0), at=first + "T23:55:00Z")
+        # Daily billing includes cache reads missing from the finished-turn log.
+        self.cost(dict(bucket("codex", "a", 0, 100, 0, 0, first), pricedCachedInputTokens=250_000_000),
+                  dict(bucket("codex", "a", 0, 20, 0, 0, second), pricedCachedInputTokens=50_000_000))
+        result = self.run_it("--since", first, "--until", second, "--breakdown", "--through", second + "T02:36:02Z")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual([r["day"] for r in report["rows"]], [first, second])
+        self.assertEqual(sum(r["tokens"] for r in report["rows"]), 286_649_612)
+        self.assertTrue(all(r["job"] == "JOB-12" and r["role"] == "lead" and r["kind"] == "cacheRead" for r in report["rows"]))
+        self.assertEqual((report["totalCents"], report["turns"]), (11466, 3))
+
+    def test_breakdown(self):
+        self.tasks((DAY, "JOB-12", "t2"), (DAY, "JOB-13", "t3"), (DAY, "JOB-14", "t3"))
+        root = self.userdata.parent / ".local/state/agent-ops"
+        root.mkdir(parents=True)
+        (root / "agent-check-utility.jsonl").write_text(json.dumps(
+            dict(ts=DAY + "T15:00:00+00:00", action="utility-sample", cost_usd=.005)) + "\n")
+        (root / "agent-check.jsonl").write_text("".join(
+            json.dumps(dict(utc=DAY + "T12:00:00Z", action=name, cost_usd=cost)) + "\n"
+            for name, cost in [("bench", .02), ("stop", .01), ("churn", .03)]))
+        self.turn("Seat: Lead\nBoard item: AGENT-12 (private text)", "codex", "codex", dict(usage(3, 1, 0, 0, "a"), otherUsage={"inputTokens": 40, "outputTokens": 2}))
+        self.turn("Seat: Lead\nYour job is board item AGENT-13", "codex", "codex", usage(1, 3, 0, 0, "a"))
+        self.turn("Seat: Reviewer\nRead-only independent review of owner/repo#31 at abc", "codex", "codex", usage(0, 0, 1, 0, "a"))
+        self.turn("Seat: Lead\nSee also AGENT-12", "codex", "codex", usage(0, 0, 0, 2, "a"))
+        self.turn("Seat: Lead", "codex", "codex", None)
+        self.cost(bucket("codex", "a", 8, 4, 3, 1), bucket("codex", "missing", 1, 0, 0, 0))
+        result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("private", result.stdout)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["loggedCheckUSD"], {DAY: {"live": .04, "tests": .025}})
+        rows = {(r["job"], r["role"], r["kind"]): (r["tokens"], r["cents"]) for r in report["rows"]}
+        self.assertEqual(len(rows), len(report["rows"]))
+        self.assertEqual(rows["JOB-12", "lead", "cacheRead"], (1, 100))
+        self.assertEqual(rows["several tasks", "lead", "cacheRead"], (3, 300))
+        self.assertEqual(rows["no turn", "not placed", "input"], (0, 100))
+        self.assertEqual(rows["JOB-12", "lead", "input"], (3, 600))
+        self.assertEqual(rows["no link", "reviewer", "cacheWrite"], (1, 300))
+        self.assertEqual(rows["no link", "lead", "output"], (2, 100))
+        self.assertEqual(report["unpricedHelpers"], [dict(day=DAY, job="JOB-12", role="lead", inputTokens=40, outputTokens=2)])
+        self.assertEqual(report["totalTokens"], 11)
+        self.assertEqual(report["totalCents"], 1700)
+        self.assertEqual(report["turnsWithoutTokens"], 1)
+        self.assertEqual(sum(v for _, v in rows.values()), 1700)
+        self.assertEqual(sum(n for n, _ in rows.values()), 11)
+
+    def test_breakdown_mixed_thread_keeps_its_share_and_does_not_guess(self):
+        self.tasks((DAY, "JOB-1", "t2"), (DAY, "JOB-2", "t2"))
+        for count in (3, 7):
+            self.turn("Seat: Lead", "codex", "codex", usage(0, count, 0, 0, "a"))
+        self.cost(bucket("codex", "a", 0, 1, 0, 0))
+        args = ("--since", DAY, "--until", DAY, "--breakdown", "--thread", "t2")
+        result = self.run_it(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["rows"], [dict(day=DAY, job="several tasks", role="lead", kind="cacheRead", tokens=3, cents=30)])
+        self.assertEqual(report["loggedCheckUSD"][DAY], {"tests": None, "live": None})
+        log = self.userdata.parent / ".local/state/agent-ops/agent-check.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_text("broken")
+        self.assertIn("cannot read check costs", self.run_it(*args).stderr)
+
+    def test_breakdown_rounds_each_utc_day_separately(self):
+        tomorrow = "2026-12-23"
+        self.tasks()
+        for day in (DAY, tomorrow):
+            self.turn("Seat: Lead", "codex", "codex", usage(1, 0, 0, 0, "a"), at=day + "T12:00:00Z")
+        self.cost(*(bucket("codex", "a", .016, 0, 0, 0, day) for day in (DAY, tomorrow)))
+        result = self.run_it("--since", DAY, "--until", tomorrow, "--breakdown")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([row["cents"] for row in json.loads(result.stdout)["rows"]], [2, 2])
+
     def table(self, *args):
         """{role: dollars} of a run that worked, after checking that the rows add up to the printed total and to T3's own."""
         result = self.run_it(*args)
@@ -315,6 +401,10 @@ class RoleCost(unittest.TestCase):
         self.turn("Seat: Lead", "claudeAgent", "seat-lead", None)
         self.cost(bucket("claude", "claude-a", 1, 1, 1, 1))
         self.stops("no turn", DAY)
+        self.tasks()
+        result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("no turn", result.stderr)
 
     def test_one_thread_costs_what_its_own_turns_since_a_time_cost(self):
         self.turn("Seat: Lead", "claudeAgent", "claudeAgent", dict(usage(1, 1, 1, 1, "claude-a"), otherUsage={"inputTokens": 40, "outputTokens": 2}))   # t2, 12:00
