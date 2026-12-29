@@ -231,13 +231,9 @@ class ClassifyTest(Base):
     def test_failed_publication_keeps_known_repair(self):
         import contextlib
         import io
-        from unittest import mock
         output = io.StringIO()
-        found = ([], "", {"failures": {"todo": ["repair W-7"]}})
-        with mock.patch.object(mr, "failures_section", return_value=found), mock.patch.object(
-                mr, "publish", side_effect=RuntimeError("offline")), contextlib.redirect_stdout(output):
-            with self.assertRaisesRegex(RuntimeError, "offline"):
-                self.run_at(NOW)
+        with contextlib.redirect_stdout(output), self.assertRaises(OSError):
+            mr.publish(self.url + "/unavailable", self.state, "<p>report</p>", writer=None, todo=["repair W-7"])
         self.assertEqual(output.getvalue().splitlines(), ["todo: repair W-7"])
 
     def test_main_prints_a_failure_as_one_line_and_exits_1(self):
