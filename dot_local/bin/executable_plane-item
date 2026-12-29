@@ -681,6 +681,30 @@ def add(plane, args, extra):
     return key
 
 
+def approved_jobs(plane, run, data, extra):
+    """A replay can lose the answer journal after Plane already accepted part of the list."""
+    answer_day = datetime.fromisoformat(data["answeredAt"].replace("Z", "+00:00")).astimezone().date().isoformat()
+    project = plane.project("AGENT")
+    lock = log_path().with_name("plane-item.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        saved = {r.get("external_id"): r["sequence_id"] for r in
+                 plane.pages(project, "issues", fields="sequence_id,external_source,external_id")
+                 if r.get("external_source") == "decision"}
+        for part, job in enumerate(data["jobs"], 1):
+            ref = f"{run}-{part}"
+            if ref not in saved:
+                title = job["title"].strip()
+                who = job.get("owner") or "Coordinator"
+                day = job.get("day") or answer_day
+                text = f"Approved on card {run}, part {part}.\n\nFinished when: {title}\n\nWho does it: {who}\n\nStart day: {day}"
+                item = plane.add_item(project, {"name": title, "description_html": comment_to_html(text),
+                    "start_date": day, "external_source": "decision", "external_id": ref})
+                saved[ref] = item["sequence_id"]
+            extra["parts"][str(part)] = f"AGENT-{saved[ref]}"
+
+
 def exists(plane, item_ref):
     """Reads the project and the item; Failure when either is missing. Returns `exists`."""
     plane.lookup(item_ref)
@@ -1055,6 +1079,8 @@ def parser():
     p.add_argument("--owner-has", metavar="TEXT", help="needed for Done: what the owner now has, checked against their words; it becomes a comment")
     p.add_argument("--signed-off", metavar="WORDS", help="cancels an item, or finishes a counted failure that was not measured to have fallen: the owner's words and t3:<thread_id>/<message_id>")
     p.add_argument("--goes-on", metavar="PROJECT-SEQ", help="cancels an item: the item where it goes on")
+    p = sub.add_parser("approved", help="record the new jobs of an answered decision from JSON on stdin")
+    p.add_argument("item", metavar="RUN")
     p = sub.add_parser("exists", help="exit 0 when PROJECT-SEQ is an item in Plane, 1 when it is not or Plane cannot be read")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p = sub.add_parser("show", help="print the item's title, text, state, group and comments as JSON; exit 3 when the project or item is not there")
@@ -1099,12 +1125,23 @@ def main(argv=None):
                 raise Usage("--state must name a state")
             if args.comments_since is not None and (not re.fullmatch(r"\d{4}-\d\d-\d\d", args.comments_since) or args.handoffs or args.leads or args.snapshot):
                 raise Usage("--comments-since takes a day such as 2026-12-14, without --handoffs, --leads or --snapshot")
+        elif args.command == "approved":
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.item):
+                raise Usage("expected a decision run")
         elif not ITEM.fullmatch(args.item):
             raise Usage("item must look like PROJECT-12 (the project's identifier, a dash, the sequence number), not %r" % args.item)
         if args.command == "transition" and not args.state.strip():
             raise Usage("--state must name a state")
         plane = Plane(os.environ.get("PLANE_BASE_URL", DEFAULT_BASE), os.environ.get("PLANE_WORKSPACE_SLUG", "personal"), api_key())
-        if args.command == "exists":
+        if args.command == "approved":
+            extra = {"parts": {}}
+            try:
+                approved_jobs(plane, args.item, json.load(sys.stdin), extra)
+            except (ValueError, KeyError, AttributeError, TypeError) as exc:
+                raise Usage("expected an answer time and jobs with titles, or incomplete board response") from exc
+            outcome = "recorded"
+            print(json.dumps(extra["parts"]))
+        elif args.command == "exists":
             outcome = exists(plane, args.item)
             print("%s %s" % (args.item, outcome))
         elif args.command == "show":

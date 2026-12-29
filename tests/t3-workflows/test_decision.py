@@ -653,6 +653,48 @@ same(logRows().filter((x) => x.outcome === 'dup-refused' || x.outcome === 'refus
 
 
 class Decision(unittest.TestCase):
+    def test_approved_jobs_survive_answer_replay(self):
+        # The original approval chose the current login. The larger job already
+        # had a board entry. Only its independently deliverable parts are new.
+        sys.path.insert(0, str(REPO / "tests/plane-page"))
+        from test_plane_item import PlaneItemTests
+        sys.path.pop(0)
+        board = PlaneItemTests()
+        board.setUp()
+        self.addCleanup(board.doCleanups)
+        board.state["identifier"] = "AGENT"
+        config = {k: v for k, v in board.env().items() if k.startswith("PLANE_")}
+        config["DECISION_PLANE_ITEM_BIN"] = str(REPO / "dot_local/bin/executable_plane-item")
+        scenario("approved-jobs", "Object.assign(process.env, " + json.dumps(config) + ");" + r"""
+process.env.TZ = "America/Los_Angeles";
+Date.prototype.toISOString = () => "2026-12-28T21:08:59.032Z";
+const jobs = [{title:"Run Mac tests"}, {title:"Run nightly checks", owner:"Test lead", day:"2027-01-02"}];
+const card = {item:"AGENT-1", choices:[{value:"current",jobs}, "no", "merge"]};
+fresh();
+script.threadTitles['signalling-thread']='Main';
+const run = await sim.start('k1', base(card));
+same(JSON.stringify(sim.questions("decision")).includes("nightly"),false,"metadata stays off the card");
+const answer = '{"choice":"current"}';
+await sim.signal(run.runId, "decision", "one", answer);
+same(toThread(REPLY).map(r=>r.stdin),['Decision k1: current.\n(answered by Main)'],'normal reply');
+same((await sim.signal(run.runId, "decision", "one", answer)).stdout,"Already delivered.","duplicate signal");
+// Lose the journal after the board accepted the writes, before the answer was recorded.
+await resume(recs[0], () => {script.hasRawAnswer=true; script.rawAnswer=JSON.parse(answer);});
+for (const choice of ['no','merge','dismissed']) await answerWith(JSON.stringify({choice}), card, 'Main');
+await answerWith(answer, card, 'Another lead');
+await answerPast(answer, {choices:[{value:"current",jobs,requireReason:true}]}, 'Main');
+process.env.DECISION_PLANE_ITEM_BIN = "false";
+const failed = await answerWith(answer, card, "Main");
+same(failed.lines.length, 1, "no extra reminder");
+same(failed.lines[0].includes("Board entries unconfirmed"), true, "report a failed write");
+""")
+        jobs = board.state["items"][5:]
+        self.assertEqual([j["name"] for j in jobs], ["Run Mac tests", "Run nightly checks"])
+        self.assertIn("Who does it: Coordinator", jobs[0]["description_html"])
+        self.assertIn("Who does it: Test lead", jobs[1]["description_html"])
+        self.assertEqual(jobs[0]["start_date"], "2026-12-28")
+        self.assertEqual(jobs[1]["start_date"], "2027-01-02")
+
     def test_forward_gate_routes_sends_or_fails_a_folded_card_answer_by_code(self):
         scenario("decision-forward-gate", FORWARD)
 

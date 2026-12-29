@@ -77,7 +77,7 @@ export function safeChoiceId(text: string, n: number): string {
 }
 
 /** The one choice list used for the card, `data` and answer checks: caller choices as safe ids, no duplicates, then `dismissed` and `other` (requireReason), which no caller can set. */
-export function normaliseChoices(raw: unknown): DecisionChoice[] {
+export function normaliseChoices(raw: unknown, jobs?: Map<string, unknown[]>): DecisionChoice[] {
   const out: DecisionChoice[] = [];
   const seen = new Set<string>(["dismissed", "other"]);
   const list = Array.isArray(raw) ? raw : [];
@@ -86,6 +86,7 @@ export function normaliseChoices(raw: unknown): DecisionChoice[] {
     const id = safeChoiceId(text, i + 1);
     if (seen.has(id)) return;
     seen.add(id);
+    if (Array.isArray(c?.jobs) && c.jobs.length) jobs?.set(id, c.jobs);
     const own = typeof c === "object" && c !== null && typeof c.description === "string" ? c.description.trim() : "";
     const description = id !== text ? (own ? `${text} — ${own}` : text) : own;
     const choice: DecisionChoice = { value: id };
@@ -300,7 +301,8 @@ workflow(
     const missing = String(payload.missing ?? "").replace(/\s+/g, " ").trim();
     const noAnswerOutcome = payload.timeout ? "timeout" : "withdrawn";
     const { links, dropped: droppedLinks } = usableLinks(payload.links);
-    const normChoices = normaliseChoices(payload.choices);
+    const jobsByChoice = new Map<string, unknown[]>();
+    const normChoices = normaliseChoices(payload.choices, jobsByChoice);
     const wantMain = String(payload.mainThreadId ?? "").trim();
     const mainThreadId = wantMain !== "" && THREAD_ID_SHAPE.test(wantMain) ? wantMain : MAIN_THREAD_ID;
     const row = (extra: Record<string, unknown>) => appendWorkflowRow({ workflow: "decision", run: runId, stage: "decision", key, ...extra });
@@ -398,6 +400,16 @@ workflow(
         const raw: any = answer.value;
         const j = judgeAnswer(raw, normChoices);
         const answeredBy = typeof raw === "object" && raw !== null && typeof raw.answeredBy === "string" ? raw.answeredBy : "";
+        // Jobs belong to a particular choice. Keep them out of the question and the reply.
+        const jobs = jobsByChoice.get(j.choice);
+        const owner = answeredBy === "Main" || (raw?.answeredBySession && answeredBy);
+        let text = replyText(key, j, answeredBy);
+        if (owner && j.choiceValid && !j.reasonMissing && jobs) {
+          const result = yield* Effect.promise(() => runCommand(process.env.DECISION_PLANE_ITEM_BIN || process.env.HOME + "/.local/bin/plane-item",
+            ["approved", runId], { timeout: 60_000, input: JSON.stringify({ jobs, answeredAt: raw.answeredAt }) }));
+          row({ outcome: result.code === 0 ? "jobs-recorded" : "jobs-unconfirmed", parts: result.stdout.trim(), count: jobs.length });
+          if (result.code !== 0) text = "Board entries unconfirmed. Check the approved jobs on card " + runId + " before starting.\n" + text;
+        }
         row({
           outcome: "answered",
           choice: j.choice,
@@ -408,7 +420,7 @@ workflow(
           answeredBy,
           ...(j.choiceValid ? {} : { rawChoice: j.rawChoice }),
         });
-        return { answered: true, choice: j.choice, text: replyText(key, j, answeredBy) };
+        return { answered: true, choice: j.choice, text };
       }),
     );
     if (!given.answered) return done(noAnswerOutcome, "");
