@@ -173,7 +173,10 @@ esac
 description = "Install uv (Python package installer)"
 run = '''
 if ! command -v uv >/dev/null 2>&1; then
-  curl -LsSf https://astral.sh/uv/install.sh | sh
+  installer="$(mktemp)" || exit $?
+  trap 'rm -f "$installer"' EXIT
+  curl -LsSf https://astral.sh/uv/install.sh -o "$installer" || exit $?
+  sh "$installer"
 fi
 '''
 
