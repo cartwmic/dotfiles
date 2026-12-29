@@ -669,10 +669,9 @@ def _is_graphql_read_only(query_text, op_raw=None):
             return False
         if all(kind == "query" for kind, _ in reader.ops):
             return True
-        if op_raw is None:
+        if op_raw is None or (op_raw[0] and op_raw[1].startswith("@")):
             return False
-        op_val = gh_comment_check.FileValue(op_raw[1][1:]) if op_raw[0] and op_raw[1].startswith("@") else op_raw[1]
-        return gh_comment_check._selected_query_only({"operationName": op_val}, reader)
+        return gh_comment_check._selected_query_only({"operationName": op_raw[1]}, reader)
     except Exception:
         return False
 
