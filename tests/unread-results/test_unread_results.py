@@ -290,23 +290,22 @@ class PureDomainTests(unittest.TestCase):
                     },
                 ],
             }, db, si)
-            self.assertEqual(len(store["items"]), 5, "two adds sharing message and request must both stay, and two updates to a verbatim entry must both become new entries")
-            self.assertEqual(store["items"][0]["result"], "Backup audit ready. Restore failed.")
-            self.assertEqual(store["items"][1]["result"], "Backup failed.")
+            self.assertEqual(len(store["items"]), 3, "two adds sharing message and request must both stay, while updates to a notice entry update it in place and keep prior sources")
+            self.assertEqual(store["items"][0]["result"], "Backup failed. Certificate expired.")
+            self.assertIn("Backup audit ready. Restore failed.", [s["text"] for s in store["items"][0]["sources"]])
+            self.assertEqual(store["items"][1]["result"], "Backup works again.")
             self.assertEqual(store["items"][2]["result"], "Certificate expired.")
-            self.assertEqual(store["items"][3]["result"], "Backup works again.")
-            self.assertEqual(store["items"][4]["result"], "Certificate expired.")
             UR.apply_ops(store, {
                 "adds": [],
                 "updates": [
                     {
-                        "id": "m-0004",
+                        "id": "m-0002",
                         "result": "Disk still full.",
                         "source_message_id": "agent-msg-1",
                         "updated_at": "2026-12-26T07:10:00Z",
                     },
                     {
-                        "id": "m-0004",
+                        "id": "m-0002",
                         "result": "Backup works again.",
                         "links": ["https://shartifacts.example.invalid/view/aud1"],
                         "source_message_id": "agent-msg-1",
@@ -314,8 +313,53 @@ class PureDomainTests(unittest.TestCase):
                     },
                 ],
             }, db, si)
-            self.assertEqual(store["items"][3]["result"], "Backup works again. Disk still full.", "same-message update already contained in unread item must keep full text while adding links")
-            self.assertEqual(store["items"][3]["links"], ["https://shartifacts.example.invalid/view/aud1"])
+            self.assertEqual(store["items"][1]["result"], "Backup works again. Disk still full.", "same-message update already contained in unread item must keep full text while adding links")
+            self.assertEqual(store["items"][1]["links"], ["https://shartifacts.example.invalid/view/aud1"])
+
+    def test_source_history_exact_correction_replay_and_mixed_notice_preservation(self):
+        store = UR.empty_store()
+        # 1. Single-matter notice + exact correction from same sender updates in place and keeps full history in sources[].
+        orig = "Roof audit ready: https://shartifacts.example.invalid/view/r1."
+        corr = "Roof audit v2 ready: https://shartifacts.example.invalid/view/r2. Correction. Original: " + orig
+        UR._append_verbatim_notice_item(store, "notice:q1", "2026-12-26T07:00:00Z", "lead-a", orig, "2026-12-26T07:00:00Z")
+        UR._append_verbatim_notice_item(store, "notice:b1", "2026-12-26T07:01:00Z", "lead-b", orig, "2026-12-26T07:01:00Z")
+        # Separate notice from lead-a sharing r1 link must NOT be overwritten by a correction quoting orig.
+        UR._append_verbatim_notice_item(store, "notice:q-sep", "2026-12-26T07:02:00Z", "lead-a", "Backup failed while archiving https://shartifacts.example.invalid/view/r1.", "2026-12-26T07:02:00Z")
+        hit = UR._find_exact_correction_target(store, "lead-a", corr)
+        self.assertIsNotNone(hit)
+        target, new_disp = hit
+        self.assertEqual(target["id"], "m-0001")
+        self.assertEqual(new_disp, "Roof audit v2 ready: https://shartifacts.example.invalid/view/r2.")
+        UR._update_notice_item_in_place(target, "notice:q2", "2026-12-26T07:05:00Z", "lead-a", corr, new_disp, "2026-12-26T07:05:00Z")
+        self.assertEqual(target["result"], new_disp)
+        self.assertEqual(target["links"], ["https://shartifacts.example.invalid/view/r2", "https://shartifacts.example.invalid/view/r1"])
+        self.assertEqual([s["text"] for s in target["sources"]], [orig, corr])
+        self.assertEqual(store["items"][1]["result"], orig, "other sender's identical notice must stay untouched")
+        self.assertEqual(store["items"][2]["result"], "Backup failed while archiving https://shartifacts.example.invalid/view/r1.", "separate notice sharing a link must stay untouched")
+        # 2. Full flushed-bundle replay (original FIRST, then correction) matches sources[] and creates ZERO duplicates.
+        self.assertEqual(UR._find_matching_verbatim_notice(store, "flush-1#block:1", "2026-12-26T07:00:00Z", "lead-a", orig)["id"], "m-0001")
+        self.assertEqual(UR._find_matching_verbatim_notice(store, "flush-1#block:2", "2026-12-26T07:05:00Z", "lead-a", corr)["id"], "m-0001")
+        # 3. Replacement that is a substring of the original still takes effect ("Backup not complete." -> "Complete.").
+        UR._append_verbatim_notice_item(store, "notice:s1", "2026-12-26T07:06:00Z", "lead-c", "Backup not complete.", "2026-12-26T07:06:00Z")
+        sub_corr = "Complete. Correction. Original: Backup not complete."
+        t_sub, d_sub = UR._find_exact_correction_target(store, "lead-c", sub_corr)
+        UR._update_notice_item_in_place(t_sub, "notice:s2", "2026-12-26T07:07:00Z", "lead-c", sub_corr, d_sub, "2026-12-26T07:07:00Z")
+        self.assertEqual(t_sub["result"], "Complete.")
+        self.assertEqual(len(t_sub["sources"]), 2)
+        # 4. Mixed notice stays its own entry when a correction quotes only part of it.
+        UR._append_verbatim_notice_item(store, "notice:m1", "2026-12-26T07:08:00Z", "lead-d", orig + " Backup failed.", "2026-12-26T07:08:00Z")
+        self.assertIsNone(UR._find_exact_correction_target(store, "lead-d", corr))
+        # 5. Reopening seen item on newer exact correction without URL keeps clickable link visible in older render.
+        target["status"] = "seen"
+        target["seen_at"] = "2026-12-26T07:09:00Z"
+        target["seen_version_at"] = "2026-12-26T07:05:00Z"
+        corr2 = "Roof audit approved. Correction. Original: " + new_disp
+        t2, d2 = UR._find_exact_correction_target(store, "lead-a", corr2)
+        UR._update_notice_item_in_place(t2, "notice:q3", "2026-12-26T07:10:00Z", "lead-a", corr2, d2, "2026-12-26T07:10:00Z")
+        self.assertEqual(t2["status"], "unread")
+        self.assertEqual(t2["result"], "Roof audit approved.")
+        lines, _, _ = UR.render_catchup(store, since="2026-12-26T08:00:00Z", thread="t-1")
+        self.assertIn("https://shartifacts.example.invalid/view/r2", "\n".join(lines))
 
 
 class JourneyAndParityTests(unittest.TestCase):
