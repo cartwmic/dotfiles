@@ -111,11 +111,15 @@ def role_of(db, thread, driver, instance):
     return ("no role named" if instance in (None, driver) else instance.removeprefix("seat-")), bool(row)
 
 
-def task_labels(since, until):
+def task_labels(since, until, action):
     """Reuse the task report's assignments. Its rows give dollars, not per-turn token counts."""
     try:
         result = subprocess.run(["task-cost", "--since", str(since), "--until", str(until), "--rows"],
-                                stdout=subprocess.PIPE, text=True, check=True)
+                                capture_output=True, text=True)
+        if result.stderr:
+            action["assignmentStderr"] = result.stderr
+            sys.stderr.write(result.stderr)
+        result.check_returncode()
     except (OSError, subprocess.CalledProcessError) as exc:
         raise Stop(f"cannot read task-cost rows: {exc}") from exc
     return parse_jobs(result.stdout)
@@ -435,7 +439,7 @@ def run(action):
     t3 = None
     try:
         action["step"] = "assignments"
-        jobs = task_labels(days.since, days.until) if days.breakdown else None
+        jobs = task_labels(days.since, days.until, action) if days.breakdown else None
         action["step"] = "usage"
         try:   # T3 takes a few seconds, so the database is read meanwhile
             t3 = subprocess.Popen(["t3", "usage", "cost", "--since", str(days.since), "--until", str(days.until)],

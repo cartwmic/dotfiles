@@ -164,6 +164,32 @@ for line in {lines!r}:
         self.assertEqual(amounts[(DAY, "outside T3", "not placed"), "input"], 2)
         self.assertEqual(rules["breakdown_cents"]({(group, "input"): .016}, False)[group, "input"], 2)
 
+    def test_rounding_reconciles_each_day_only_for_complete_reports(self):
+        cents = runpy.run_path(str(COMMAND))["breakdown_cents"]
+        days = ("2026-12-26", "2026-12-27")
+        shares = {((day, "JOB-1", "lead"), kind): .006 for day in days for kind in ("input", "output")}
+        for partial, expected in [(False, [1, 1]), (True, [2, 2])]:
+            rows = cents(shares, partial)
+            self.assertEqual([sum(n for (group, _), n in rows.items() if group[0] == day) for day in days], expected)
+
+    def test_assignment_diagnostics_reach_terminal_and_history(self):
+        self.tasks()
+        self.cost()
+        args = ("--breakdown", "--since", DAY, "--until", DAY)
+        program = self.bin / "task-cost"
+        history = self.userdata.parent / ".local/state/agent-ops/role-cost.jsonl"
+        for code, message in [(0, "repository unavailable"), (17, "board unavailable")]:
+            program.write_text(f"#!{sys.executable}\nimport sys\nprint({message!r}, file=sys.stderr)\nsys.exit({code})\n")
+            result = self.run_it(*args)
+            self.assertEqual(result.returncode, int(bool(code)))
+            self.assertIn(message, result.stderr)
+            event = json.loads(history.read_text().splitlines()[-1])
+            self.assertEqual(event["assignmentStderr"], message + "\n")
+            if code:
+                self.assertIn("exit status 17", event["error"])
+            else:
+                self.assertEqual(event["report"], json.loads(result.stdout))
+
     def test_outside_spending_and_action_history(self):
         self.tasks((DAY, "JOB-1", "t2"))
         self.turn("Seat: Lead", "codex", "codex", usage(10, 0, 0, 0, "a"))
