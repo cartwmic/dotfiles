@@ -508,8 +508,6 @@ def linux_pools(specs, flagged=(), dedicated=DEDICATED, sharded=SHARDED, workflo
     pools = {n: list(dedicated.get(n, ())) for n in range(1, LINUX_LEGS + 1)}
     pinned = {s for group in pools.values() for s in group}
     rest = [s for s in specs if s not in pinned and s != SHARD_DIR]
-    # In run 52510442186 harness-parity alone took 152s on leg 11. Give the
-    # sixth suite (kgate-split, 47s) to leg 4 without shifting later suites.
     first = (9, 10, 11, 9, 10, 4)
     shared = (9, 10, 11, 6)
     for i, spec in enumerate(rest):

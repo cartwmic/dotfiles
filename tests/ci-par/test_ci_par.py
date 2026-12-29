@@ -770,16 +770,17 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self._write_suite(parity, "test_hooks.py", """\
             import os, unittest
             class Hooks(unittest.TestCase):
-                def setUp(self):
+                def record(self):
                     self.assertEqual(os.environ["KGATE_PARITY_WORKERS"], "2")
                     with open(os.environ["MARKS"], "a") as marks:
                         print(self.id(), file=marks)
-                def test_first(self): pass
-                def test_second(self): pass
+                def test_first(self): self.record()
+                def test_second(self): self.record()
         """)
         args = [self.mod.SHARD_DIR, *self.pinned, "ord1", "ord2", parity]
         rc, output = self._run_ci_par(args, {"CI_POOL_SHARD": "11/11", "CI_PAR_JOBS": "2", "KGATE_WIDE_POOL": ""})
         self.assertEqual(rc, 0, output)
+        self.assertIn("tests/harness-parity: 2 ran, 0 skipped", output)
         self.assertCountEqual(self.marks.read_text().splitlines(), ["test_hooks.Hooks.test_first", "test_hooks.Hooks.test_second"])
 
     def test_matrix_runs_all_test_groups_exactly_once_including_failed_only_reruns(self):
