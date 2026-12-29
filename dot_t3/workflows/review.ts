@@ -394,7 +394,7 @@ workflow("review", {
       if (sendFirst) yield* tellFirst(seat, value!.serious, linkReason);
       else if (sendCircles) yield* tellCircles(seat, linkReason);
       if (value && !value.left && seat.instanceId === "antigravity") {
-        const cleanup = yield* attempt("settle-" + seat.name + s, "settle", () => settleReview(runCommand, answer.thread.threadId));
+        const cleanup = yield* attempt("settle-" + seat.name + s, "review", () => settleReview(runCommand, answer.thread.threadId));
         const warning = cleanup.reason || cleanup.value;
         if (warning) warnings.push(warning);
       }
