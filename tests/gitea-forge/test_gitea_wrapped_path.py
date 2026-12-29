@@ -76,6 +76,10 @@ class PureUnitTests(unittest.TestCase):
                 gitea_forge.resolve_repo("git@github-personal:cartwmic/dotfiles.git"),
                 {"forge": "github", "host": "github.com", "slug": "cartwmic/dotfiles", "repo_arg": "cartwmic/dotfiles"},
             )
+            self.assertEqual(
+                gitea_forge.resolve_repo("ssh://git@gitea.internal.cartwmic.com:2222/cartwmic/dotfiles.git")["forge"],
+                "gitea",
+            )
         finally:
             if old_host is not None:
                 os.environ["GITEA_HOST"] = old_host
@@ -389,7 +393,11 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         res_edit = self.run_cmd(["pr-open", "--edit", "47", "--repo", f"{self.host}/cartwmic/budget-steward", "--title", "docs: coordinator relay", "--body-file", str(edited)])
         self.assertEqual(res_edit.returncode, 0, res_edit.stdout + res.stderr)
         self.assertEqual(self.gitea_state.pulls[47]["title"], "docs: coordinator relay")
-        self.assertIn("Plane: AGENT-139", self.gitea_state.pulls[47]["body"])
+        self.assertEqual(self.gitea_state.pulls[47]["body"], f"Plane: AGENT-139\nIntent: {intent_sha}\n\nDEFER (AGENT-139): follow-up item\n")
+
+        bad_defer = self.tmp / "bad-defer.md"
+        bad_defer.write_text("Plane: AGENT-139\n\nDEFER (NOPE-999): missing item\n")
+        self.assertEqual(self.run_cmd(["pr-open", "--edit", "47", "--body-file", str(bad_defer)]).returncode, 1)
 
         kgate_log = self.tmp / "kgate.jsonl"
         kgate_log.write_text(json.dumps({"repo": "budget-steward", "tree": self.head_tree, "ran": True, "cmd": "npm run typecheck && npm test", "exit": 1, "id": "job-fail"}) + "\n")
@@ -398,8 +406,19 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         self.assertEqual(res_fail.returncode, 1, "failing kgate run must beat green Gitea status")
 
         kgate_log.write_text(json.dumps({"repo": "budget-steward", "tree": self.head_tree, "ran": True, "cmd": "npm run typecheck && npm test", "exit": 0, "id": "job-ok"}) + "\n")
+        self.gitea_state.reviews[47] = [{"id": 91, "state": "COMMENTED", "user": {"login": "reviewer"}, "body": "", "submitted_at": "2026-12-08T11:01:00+00:00"}]
+        self.gitea_state.review_comments[(47, 91)] = [{"id": 92, "user": {"login": "reviewer"}, "body": "Unresolved", "path": "STATE.md", "original_position": 1, "resolver": None, "created_at": "2026-12-08T11:01:00+00:00"}]
+        res_thread = self.run_cmd(["pr-body-check", f"{self.host}/cartwmic/budget-steward", "47"], extra_env={"CI_MAIN_STATUS_KGATE_LOG": str(kgate_log)})
+        self.assertEqual(res_thread.returncode, 1, "unresolved Gitea thread must fail pr-body-check")
+        self.gitea_state.review_comments[(47, 91)][0]["resolver"] = {"login": "reviewer"}
+
         res_check = self.run_cmd(["pr-body-check", f"{self.host}/cartwmic/budget-steward", "47"], extra_env={"CI_MAIN_STATUS_KGATE_LOG": str(kgate_log)})
         self.assertEqual(res_check.returncode, 0, res_check.stdout + res_check.stderr)
+
+        orig_body = self.gitea_state.pulls[47]["body"]
+        self.gitea_state.pulls[47]["body"] = "Plane: AGENT-139\n\nDEFER (NOPE-999): missing item\n"
+        self.assertEqual(self.run_cmd(["pr-body-check", f"{self.host}/cartwmic/budget-steward", "47"], extra_env={"CI_MAIN_STATUS_KGATE_LOG": str(kgate_log)}).returncode, 1)
+        self.gitea_state.pulls[47]["body"] = orig_body
 
         self.gitea_state.pulls[47]["state"] = "closed"
         self.gitea_state.pulls[47]["merged"] = False
@@ -441,6 +460,13 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         bad_proj = self.run_cmd(["issue-open", "--title", "Bad", "--body-file", str(body), "--project", "board"])
         self.assertEqual(bad_proj.returncode, 2)
 
+        self.gitea_state.private = False
+        priv_body = self.tmp / "priv.md"
+        priv_body.write_text("Plane: AGENT-139\n\nPath /Users/someone/secret.txt\n")
+        self.assertEqual(self.run_cmd(["issue-open", "--title", "Public issue", "--body-file", str(priv_body)]).returncode, 1)
+        self.assertEqual(self.run_cmd(["pr-open", "--title", "Public PR", "--body-file", str(priv_body)]).returncode, 1)
+        self.gitea_state.private = True
+
     def test_public_text_check_and_comment_sync_key_normalization(self):
         vis = self.run_cmd(["public-text-check", "--repo", f"{self.host}/cartwmic/budget-steward", "--visibility"])
         self.assertEqual((vis.returncode, vis.stdout.strip()), (0, "private"))
@@ -464,6 +490,11 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         ptc = self.run_cmd(["public-text-check", "--repo", f"{self.host}/cartwmic/budget-steward", "--pr", "47"])
         self.assertEqual(ptc.returncode, 0, ptc.stdout + ptc.stderr)
 
+        self.gitea_state.pulls[47]["body"] = "Plane: AGENT-139\n\nPath /Users/someone/secret.txt"
+        ptc_refuse = self.run_cmd(["public-text-check", "--repo", f"{self.host}/cartwmic/budget-steward", "--pr", "47"])
+        self.assertEqual(ptc_refuse.returncode, 1, "public Gitea PR with home path must be refused")
+        self.gitea_state.pulls[47]["body"] = "Plane: AGENT-139\n\nClean body."
+
         self.gitea_state.issue_comments[47] = [
             {"id": 101, "user": {"login": "cartwmic"}, "body": "Please double check this.", "created_at": "2026-12-08T11:00:00.500+00:00", "updated_at": "2026-12-08T11:00:00.500+00:00"}
         ]
@@ -475,6 +506,8 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         ]
         cs = self.run_cmd(["comment-sync", "check", "--pr", "cartwmic/budget-steward#47", "--from", "cartwmic"])
         self.assertEqual(cs.returncode, 1, cs.stdout + cs.stderr)
+        self.assertIn("issue:101  cartwmic  2026-12-08T11:00:00Z", cs.stdout)
+        self.assertIn("review:301  cartwmic  2026-12-08T11:01:00Z", cs.stdout)
         self.assertIn("resolve them on Gitea:", cs.stdout)
 
         ack = self.run_cmd(["comment-sync", "ack", "--pr", "cartwmic/budget-steward#47"])
@@ -538,6 +571,8 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         self.assertEqual(data["ghTitle"], "WIP: ready on github")
         self.assertEqual(len(self.gitea_state.posted_statuses), 1)
         self.assertEqual(self.gitea_state.posted_statuses[0][1], {"context": "land/reviewed", "state": "success"})
+        self.assertEqual(len(self.gitea_state.merges), 1)
+        self.assertTrue(self.gitea_state.pulls[47]["merged"])
         merge_sha = data["mergeSha"]
         self.assertEqual(self.gitea_state.git("rev-parse", f"{merge_sha}^1"), self.main_sha)
         self.assertEqual(self.gitea_state.git("rev-parse", f"{merge_sha}^{{tree}}"), self.head_tree)

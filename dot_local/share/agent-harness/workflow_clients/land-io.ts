@@ -164,7 +164,8 @@ export function landIo(p: { repo: string; projectPath: string }) {
   let env: ReturnType<typeof githubEnv> | undefined;
   let cachedForge: ForgeInfo | undefined;
   const run = (bin: string, args: string[], input = "", tolerate?: Tolerated) => new Promise<string>((resolve, reject) => {
-    const needsGh = bin === "gh" || path.basename(bin) === "gh";
+    const isGit = bin === "git" || path.basename(bin) === "git";
+    const needsGh = !isGit && cachedForge?.forge !== "gitea";
     if (needsGh) env ??= githubEnv(home);
     const child = execFile(bin, args, { cwd: p.projectPath, env: needsGh ? env : process.env, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
       // Never copy stderr, private comments or the command's input into the log.

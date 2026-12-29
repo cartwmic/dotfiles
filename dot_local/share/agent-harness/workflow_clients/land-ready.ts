@@ -177,13 +177,8 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
       const ended = (how: string) => runs.some((run: any) => run.name !== "ci-ok" && run.conclusion === how);
       const failed = (why: string) => Object.assign(Error(why), { red: ended("failure") || !ended("cancelled") });
       const pending: string[] = [];
+      const f = await io.forge();
       if (!required) {
-        const f = await io.forge();
-        if (f.forge === "gitea") {
-          await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
-            .catch(() => { throw failed("Gitea merge gate failed for #" + target.pr + " on " + target.head); });
-          return;
-        }
         const missing = new Set(expected);
         const results = await signals(target.head, runs);
         for (const { name, state, optional } of results) {
@@ -193,14 +188,21 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
           else if (state !== "success") throw failed("Failed " + name);
         }
         pending.push(...missing);
-        if (integration && !results.length && !expected.size) pending.push("integration CI");
-        if (!integration && !results.length) {
-          activeWorkflows ??= await hasActiveWorkflows();
-          if (activeWorkflows) pending.push("GitHub Actions checks");
+        if (f.forge === "gitea") {
+          if (!pending.length) {
+            await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
+              .catch(() => { throw failed("Gitea merge gate failed for #" + target.pr + " on " + target.head); });
+            return;
+          }
+        } else {
+          if (integration && !results.length && !expected.size) pending.push("integration CI");
+          if (!integration && !results.length) {
+            activeWorkflows ??= await hasActiveWorkflows();
+            if (activeWorkflows) pending.push("GitHub Actions checks");
+          }
         }
       }
       for (const name of required?.names ?? []) {
-        const f = await io.forge();
         if (f.forge === "gitea") {
           const results = await signals(target.head, []);
           const found = results.find(r => r.name === "commit status " + name);
@@ -217,7 +219,13 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         if (!check || check.status !== "completed") pending.push(name);
         else if (check.conclusion !== "success") throw failed("Require successful GitHub Actions " + name + " on " + target.head);
       }
-      if (!pending.length) return;
+      if (!pending.length) {
+        if (f.forge === "gitea" && required) {
+          await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
+            .catch(() => { throw failed("Gitea merge gate failed for #" + target.pr + " on " + target.head); });
+        }
+        return;
+      }
       if (Date.now() >= deadline) throw Error((wait ? "Timed out waiting for " : "Not finished yet: ") + pending.join(", ") + " on " + target.head);
       await timers.setTimeout(poll);
     }

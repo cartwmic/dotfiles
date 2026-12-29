@@ -51,11 +51,13 @@ def gitea_host():
 
 def _matches_gitea_host(host):
     target = host.lower()
+    target_name = target.split(":")[0]
     expected = gitea_host()
-    if target == expected or target == GITEA_HOST_DEFAULT:
+    expected_name = expected.split(":")[0]
+    if target == expected or target_name == expected_name or target_name == GITEA_HOST_DEFAULT:
         return True
     parsed = urllib.parse.urlparse(gitea_api())
-    return bool(parsed.netloc and target == parsed.netloc.lower())
+    return bool(parsed.netloc and (target == parsed.netloc.lower() or target_name == (parsed.hostname or "").lower()))
 
 
 def parse_remote_url(raw):

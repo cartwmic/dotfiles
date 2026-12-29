@@ -510,8 +510,10 @@ def key_of(kind, ref):
     if kind == "pr":
         found = PR_REF.fullmatch(ref)
         if found:
-            _, owner, repo, number = found.groups()
-            return "pr:%s/%s#%s" % (owner, repo, number)
+            _, forge, host, slug, number = _pr_target(ref)
+            if forge == "gitea":
+                return "pr:%s/%s#%s" % (host, slug, number)
+            return "pr:%s#%s" % (slug, number)
         return "pr:%s" % ref
     return "shartifact:%s" % ref
 
