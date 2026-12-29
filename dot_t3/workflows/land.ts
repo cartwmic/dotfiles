@@ -92,8 +92,8 @@ function clients(p: Payload) {
     for (const { pr } of new Set([...pins, target])) await about(pr, comments(pr));
     if (override) overrideTarget(await evidence("card", override.card), override.card);
     if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
-    await hold({ ...combined, pr: target.pr, pins: pins.map(item => noteOf(p.repo, item)), override });
     if (override) for (const item of pins) await checkLaterNo(item.pr, personal ? "personal" : "shared", override);
+    await hold({ ...combined, pr: target.pr, pins: pins.map(item => noteOf(p.repo, item)), override });
     let failed: Error | undefined;
     await gh("pr", "merge", String(target.pr), "--match-head-commit", target.head,
       pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : [])).catch(error => { failed = error; });

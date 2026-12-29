@@ -1096,12 +1096,26 @@ await tried('no, then every doubt fixed','merged');
 // A no without a time may be the newest answer.
 forget(); answer('risk',risk(),'reject',null); answer('again',risk({at:'2026-12-22T01:00:00Z',card:'card-again'}),'approve',later);
 await tried('no without a time, then yes',stops(id+': '));
-// A later yes that nobody can prove is not a no, unless it tries to undo an earlier no.
+// A later yes that nobody can prove is not a no, unless it tries to undo an earlier no;
+// a verified yes between an earlier no and a later unproven yes still stands.
 forget(); decision('card-risk',risk(),'approve',null,'',{answer:{answeredAt:after,answeredBy:'client',answeredBySession:'gone',ownerMessage:undefined}});
 await tried('yes, not proven','merged');
 forget(); answer('risk',risk(),'reject',after);
 decision('card-again',risk({at:'2026-12-22T01:00:00Z',card:'card-again'}),'approve',null,'',{answer:{answeredAt:later,answeredBy:'client',answeredBySession:'gone',ownerMessage:undefined}});
 await tried('no, then unproven yes',stops(id+': '));
+forget(); answer('risk',risk(),'reject',after);
+answer('verified',risk({at:'2026-12-22T01:00:00Z',card:'card-verified'}),'approve',later);
+decision('card-unproven-last',risk({at:'2026-12-22T02:00:00Z',card:'card-unproven-last'}),'approve',null,'',{answer:{answeredAt:'2026-12-19T00:06:00Z',answeredBy:'client',answeredBySession:'gone',ownerMessage:undefined}});
+await tried('no, then verified yes, then unproven yes','merged');
+// Across finding IDs (repeated fault): an unproven yes on the new ID cannot undo an earlier no on the old ID.
+forget(); answer('risk',risk(),'reject',after);
+addEntry(repo,7,()=>({type:'mark',id,mark:mark('fixed')}));
+addEntry(repo,7,now=>({type:'round',...now.rounds[0]}));
+addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(first),findings:[{key:id,where:'price.py:1',breaks:'It loses a space.',happens:'When printed.',serious:true,already:false}]}));
+const id2='2-'+first.name+'-1';
+addEntry(repo,7,()=>({type:'mark',id:id2,mark:mark('follow-up',{card:'card-repeat',at:'2026-12-22T01:00:00Z'})}));
+decision('card-repeat',R.markQuestion(readRecord(repo,7),id2,mark('follow-up',{card:'card-repeat',at:'2026-12-22T01:00:00Z'})),'approve',null,'',{answer:{answeredAt:later,answeredBy:'client',answeredBySession:'gone',ownerMessage:undefined}});
+await tried('repeated fault: no on old id, unproven yes on new id','The override does not answer this. #7: '+id2+' is '+id+' again, and the owner said no to this fault. Fix it. See change settle <pr>, or run change review <pr>.');
 // A later no whose reply step has not finished yet (decision step completed, workflow_runs still running) still stops the merge.
 forget(); const inflight=risk(); answer('risk',inflight,'reject',after);
 sql("UPDATE transcript SET event=json_set(event,'$.status','running','$.result',NULL) WHERE event->>'$.id'='card-risk'");

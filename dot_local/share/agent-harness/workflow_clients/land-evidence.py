@@ -173,9 +173,7 @@ def evidence(db, kind, args):
             data = _build_card(db, run_id, question, answer)
             if newest is None:
                 newest = data
-                if data['choice'] != 'approve' or data['answeredBy']:
-                    return data
-            elif data['choice'] != 'approve':
+            if data['choice'] != 'approve' or data['answeredBy']:
                 return data
         return newest
     if kind == "card":
