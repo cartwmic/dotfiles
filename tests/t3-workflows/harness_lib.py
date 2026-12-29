@@ -61,9 +61,7 @@ EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that a
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
 EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch", "homelab-steward-renovate")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
 EXPECTED_T3_TASKS = ("budget-steward-daily-pass", "budget-steward-weekly-report", "homelab-steward-nightly-updates", "homelab-steward-weekly-alert-review", "homelab-steward-alertmanager-webhook")   # approved scheduled tasks that run in the budget and homelab stewards' own T3 (kind t3-task; a model runs; not workflow files here)
-OMARCHY_T3_RECURRING = {
-    "t3-task-59e2f323-b96c-41ac-b6c7-75932fdf2080": "scheduled-task:59e2f323-b96c-41ac-b6c7-75932fdf2080",
-}
+OMARCHY_T3_RECURRING = {}
 EXPECTED_T3_REMINDERS = {   # one-off reminders Michael approved via Main on 2026-12-06: approvals key -> the exact task id in omarchy's own T3 (kind t3-task; the id has a colon, so it is a task_id: field, not the key)
     "t3-task-f18e801b-d996-479e-8e1a-2f562e43135e": "scheduled-task:f18e801b-d996-479e-8e1a-2f562e43135e",
     "t3-task-98d593db-9b83-48a4-b639-9b2b1d2ba989": "scheduled-task:98d593db-9b83-48a4-b639-9b2b1d2ba989",
@@ -417,6 +415,7 @@ fs.writeFileSync(mistakesMode, 'url');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('mistakes-report', `m=$(cat '${mistakesMode}')\ncase "$m" in url) echo "building"; echo "https://shartifacts.example/a/mistakes-1";; nourl) echo "done";; fail) echo "report broke" >&2; exit 1;; esac`);
 fs.mkdirSync(path.join(os.homedir(), '.local/share/chezmoi'), { recursive: true }); // where the Monday job starts the cases
 process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases', 'exit 0');
+process.env.STEWARD_AGENT_CHECK_BIN = fakeBin('agent-check', 'exit 0');
 const setMistakes = (m) => fs.writeFileSync(mistakesMode, m);
 // `t3-link-renew --json` as link-renew-daily runs it: the mode file holds its stdout (or \`exit:N\`: no output, that exit code).
 const linkMode = path.join(tmpRoot, 'link-mode');

@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { AUTO_COMPACT_WILL_RESUME_EVENT } from "../auto-compact/events.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 /** Runs a command with `input` on stdin and gives its exit status and stderr; never rejects (a spawn error or a timeout is a null status). */
@@ -70,20 +69,17 @@ export function agentCheckBin(env: NodeJS.ProcessEnv): string {
 	return env.AGENT_CHECK_BIN || join(homedir(), ".local", "bin", "agent-check");
 }
 
-type CompletedTool = { name: string; input: unknown; output?: string; startedAt?: string };
-
 /**
- * Hands the reply to `agent-check stop` the way Claude Code's Stop hook does: one JSON object on stdin (`last_assistant_message`, `session_id`, `completed_tools` and
+ * Hands the reply to `agent-check stop` the way Claude Code's Stop hook does: one JSON object on stdin (`last_assistant_message`, `session_id`, and
  * `stop_hook_active`). The CLI owns everything else: the rules, the modes and the kill switch (`agent-check mode all off` makes it exit 0 at once), the refuse-once memory,
  * its own log and its fail-open. Exit 0 lets the reply stand, exit 2 refuses it (the reason is on stderr), and anything else, or no answer, is a check that could not run.
  */
-export async function checkStop(options: { completedTools?: CompletedTool[]; env: NodeJS.ProcessEnv; text: string; sessionId: string | undefined; continued: boolean; run?: Run }): Promise<StopResult> {
+export async function checkStop(options: { env: NodeJS.ProcessEnv; text: string; sessionId: string | undefined; continued: boolean; run?: Run }): Promise<StopResult> {
 	const input = JSON.stringify({
 		hook_event_name: "Stop",
 		session_id: options.sessionId ?? "",
 		last_assistant_message: options.text,
 		stop_hook_active: options.continued,
-		completed_tools: options.completedTools,
 	});
 	const env = { ...options.env, AGENT_CHECK_HARNESS: "pi" };
 	let done: { status: number | null; stderr: string };
@@ -118,67 +114,36 @@ interface Ctx {
 	ui?: { notify?: (message: string, level?: "info" | "warning" | "error") => void };
 }
 
-export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage" | "events">, deps: { env: NodeJS.ProcessEnv; run?: Run }): void {
-	let completed: CompletedTool[] = [];
-	let startedAt = new Date().toISOString();
-	pi.on("tool_result", (event) => {
-		if (event.isError !== false) return;
-		const { toolName: name, input } = event;
-		if (name === "write" || name === "edit") completed.push({ name, input });
-		if (name === "bash" || name.endsWith("__workitem") || name.endsWith("__t3_thread_launch")) {
-			const output = event.content.filter(c => c.type === "text").map(c => c.text).join("\n");
-			completed.push(name === "bash" ? { name, input: {}, output, startedAt } : { name, input, output });
-		}
-	});
+export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps: { env: NodeJS.ProcessEnv; run?: Run }): void {
 	let refusedText: string | undefined;
-	let sentDodge = false;
 	let asking = false;
-	let resuming = false;
-	let interrupted = false;
-	pi.events.on(AUTO_COMPACT_WILL_RESUME_EVENT, () => { resuming = true; });
-	pi.on("agent_start", () => { resuming = false; });
 	pi.on("input", async (event) => {
 		if (event.streamingBehavior) return { action: "continue" as const };
-		if (!resuming && event.text !== refusedText) {
-			completed = [];
-			startedAt = new Date().toISOString();
-		}
-		if (event.source !== "extension") interrupted = resuming;
-		if (!interrupted && event.source !== "extension" && event.text !== refusedText) {
+		if (event.source !== "extension" && event.text !== refusedText) {
 			refusedText = undefined;
-			sentDodge = false;
 		}
 		return { action: "continue" as const };
 	});
 	pi.on("agent_end", async (event: { messages?: unknown }, ctx: Ctx) => {
 		const reason = lastStopReason(event.messages);
-		if (reason === "aborted" && !resuming) completed = [];
 		if (reason !== "stop" || asking) return;
-		resuming = false;
-		const env = interrupted ? { ...deps.env, AGENT_CHECK_PI_INTERRUPTED: "1" } : deps.env;
-		interrupted = false;
-		const completedTools = completed;
-		completed = [];
 		const text = lastAssistantText(event.messages);
 		if (!text.trim()) return;
 		asking = true;
 		try {
 			const startedAt = Date.now();
 			const session = ctx?.sessionManager?.getSessionId?.();
-			const result = await checkStop({ completedTools, env, text, sessionId: session, continued: refusedText !== undefined, run: deps.run });
+			const result = await checkStop({ env: deps.env, text, sessionId: session, continued: refusedText !== undefined, run: deps.run });
 			if (result.kind === "pass") return;
 			if (result.kind === "failed") {
 				logLine(deps.env, session, "check-failed", result.reason, startedAt);
 				if (ctx?.hasUI) ctx.ui?.notify?.(`agent-check could not run (${result.reason}); the reply stands.`, "warning");
 				return;
 			}
-			const retry = refusedText !== undefined;
-			if (retry && (sentDodge || !result.message.startsWith("agent-check [empty-promise /"))) {
+			if (refusedText !== undefined) {
 				logLine(deps.env, session, "after-refusal", "agent-check refused an end that already followed a refusal", startedAt);
 				return;
 			}
-			completed = completedTools;
-			sentDodge = retry;
 			refusedText = result.message;
 			pi.sendUserMessage(result.message, { deliverAs: "followUp" });
 		} finally {
@@ -189,7 +154,7 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage" | "even
 
 /**
  * Runs the personal System One checks (`agent-check stop`) when a turn ends, as Claude Code's Stop hook does. When a check refuses the reply, the refusal goes back to the
- * agent as a follow-up message and the next turn starts; only a dodged promise can trigger one more follow-up. A check that cannot run never stops the session: the end stands, one line says why,
+ * agent as a follow-up message and the next turn starts once. A check that cannot run never stops the session: the end stands, one line says why,
  * and a warning shows when there is a UI. Personal profile only (.chezmoiignore keeps it off the work machine and Termux).
  */
 export default function (pi: ExtensionAPI) {

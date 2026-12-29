@@ -44,7 +44,7 @@ The Coordinator hears about a daily run only when a case loses at least two righ
 | `allModels` | Optional: other models that get the same text. They run when that text changed, or with `--all-models`. |
 | `tools` | `none`: one answer of `claude -p` without any tools, so nothing can be changed. Claude models only, at most 4 minutes. `read`: at most 20 minutes in a copy of `repo` that ends at `at`; `{{repo}}` is its folder. A Claude model can read files and call `git diff`, `git show` and `git log`, and every other command is denied; another model runs as a T3 agent in plan mode. |
 | `at` | A full commit SHA. Needed with `read`: the commit before the repair, so that the agent cannot read the repair. |
-| `right` | One plain sentence that is true of a right answer. When it names verdicts or values, name only the right ones: with "… X is wrong" at its end the grader refused right answers. `agent-check claim-check` compares the answer with it. |
+| `right` | One plain sentence that is true of a right answer. When it names verdicts or values, name only the right ones: with "… X is wrong" at its end the grader refused right answers. `agent-cases`'s internal System One grader (`agent_cases/system1.py grade`) compares the answer with it. |
 
 For reviewers, `"render": "scripts/render-review-brief"` with this repository as `repo` prints the brief the review workflow would send. Its head comment lists what goes in `given`. The reviewer reads the diff in the copy, so `at` is the head of the reviewed change, and the change has to be one of this repository.
 
@@ -53,7 +53,7 @@ A `render` script is code of the commit it runs in, also of a pull request that 
 ## What a result means
 
 - **"2 of 3 right"**: three runs, graded one by one. **"1 of 2 right, 1 no answer"**: one run failed, ran out of time or said nothing. That is not wrong, and it does not make the agent look worse. **"no grade"**: the agent answered, and the check could not run.
-- **Grading costs.** Daily and manual runs use `claim-check --grade` with the tests key. Each answered case in `workflows.jsonl` records `grader_cost_usd` separately from the answering agent’s `cost_usd`. A missing price is null. An explicit key limit (HTTP 402 or 403) sets `tests_key_empty` and leaves the case ungraded. Account exhaustion is reported separately. An unspecified 402 means credit unavailable. Cases run in batches of six. A credit failure stops the next batch. The run reports “no grades, tests key empty” or the number already graded if credit ran out partway through.
+- **Grading costs.** Daily and manual runs use `agent-cases`'s internal System One grader (`agent_cases/system1.py grade`) with the tests key. Each answered case in `workflows.jsonl` records `grader_cost_usd` separately from the answering agent’s `cost_usd`. A missing price is null. An explicit key limit (HTTP 402 or 403) sets `tests_key_empty` and leaves the case ungraded. Account exhaustion is reported separately. An unspecified 402 means credit unavailable. Cases run in batches of six. A credit failure stops the next batch. The run reports “no grades, tests key empty” or the number already graded if credit ran out partway through.
 - **Kept results.** A case has a result for each full prompt, model with its effort, `right` and `at`. With three graded runs it is not run again. A run without an answer or a grade is made up for next time.
 - **"before"** without `--base` is what main had on the last morning with three graded answers, for the same question and the same place of the list, whatever model filled it. A seat that goes back to an earlier model is compared too. A question with new words has nothing to compare with.
 - **"Warning: ... misses a known fault more often than before"**: a non-control case got worse than before, with both scores named. It blocks nothing; check the change before landing.
@@ -79,6 +79,10 @@ A merged change is given again from the commit before it, by the runner of the p
 agent-cases compare building-alone:v1:m:low building-builder:v1:m:low    # two imported building set-ups
 agent-cases compare                                                       # prints the building set-ups that have results
 ```
+
+## Benchmarking System One rules
+
+`agent-cases bench --rule <rule> --gold <path> [--model M] [--promote] [--timeout S] [--kind delivered|plan] [--deadline S]` evaluates a System One rule against a balanced gold set (`>= 40` positives, `>= 40` negatives, `>= 90%` precision, `>= 90%` recall) using the tests key and promotes the rule to `once` when `--promote` is passed and the rule is eligible.
 
 ## What it cannot judge
 

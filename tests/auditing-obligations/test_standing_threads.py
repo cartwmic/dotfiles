@@ -47,8 +47,8 @@ class OwnerSide(unittest.TestCase):
         self.owner(3, "and here", "t-lead", run="r-b")
         self.answer(4, "here too", "t-lead", run="r-b")
         for n in range(5):
-            self.w.thread(f"t-agents-{n}", "Main" if n == 0 else f"Lead {n}", json.dumps({"createdBy": "agent"}))
-            self.agent(5, "Seat: Lead. Own the import.", f"t-agents-{n}", run=f"r-{n}")
+            self.w.thread(f"t-agents-{n}", "Main" if n == 0 else f"Builder {n}", json.dumps({"createdBy": "agent"}))
+            self.agent(5, "Seat: Builder. Own the import.", f"t-agents-{n}", run=f"r-{n}")
             self.answer(6, "on it", f"t-agents-{n}", run=f"r-{n}")
         info = self.w.inputs(0)
         self.assertEqual(self.read(info), {"t-main": [("owner", "move the export"), ("answer to the owner", "moved")], "t-lead": [("owner", "and here"), ("answer to the owner", "here too")]})
@@ -213,13 +213,13 @@ class OwnerSide(unittest.TestCase):
     def test_coordinator_replies_are_read_only_when_configured_and_ignore_incoming_messages(self):
         coord = "mcp:t-coord-uuid"
         self.w.thread(coord, "Coordinator", json.dumps({"createdBy": "agent"}))
-        self.w.thread("t-other-agent", "Lead 1", json.dumps({"createdBy": "agent"}))
+        self.w.thread("t-other-agent", "Reviewer 1", json.dumps({"createdBy": "agent"}))
         self.agent(1, "steward-obligations: unvouched leads", thread=coord, run="r-1")
         self.answer(2, "Saved the rule in memory for future launches.", thread=coord, run="r-1")
         self.agent(3, "a notice", thread=coord, run="r-2", payload={"notification": {"outcome": "completed"}})
         self.answer(4, "If I read the board again, I will split it.", thread=coord, run="r-2")
-        self.agent(5, "Seat: Lead", thread="t-other-agent", run="r-3")
-        self.answer(6, "Lead promise should stay unread.", thread="t-other-agent", run="r-3")
+        self.agent(5, "Seat: Reviewer", thread="t-other-agent", run="r-3")
+        self.answer(6, "Reviewer note should stay unread.", thread="t-other-agent", run="r-3")
         self.assertEqual(self.w.inputs(0)["wake"], False)
         coord_file = Path(support.STATE) / "agent-ops" / "coordinator-thread-id"
         coord_file.parent.mkdir(parents=True, exist_ok=True)
@@ -284,6 +284,58 @@ class OwnerSide(unittest.TestCase):
         )
         info1 = self.w.inputs(1, env={"AGENT_COORDINATOR_THREAD_ID": coord})
         self.assertEqual(self.read(info1), {coord: [("coordinator", "finished after cutoff")]})
+
+    def test_active_lead_threads_are_read_for_standing_promises_and_other_agent_seats_are_not(self):
+        self.w.thread("t-lead-active", "Lead: Change B", json.dumps({"createdBy": "agent"}))
+        self.agent(1, "Seat: Lead — Opus 4.7. Implement Change B.", thread="t-lead-active", run="r-1")
+        self.answer(2, "From now on I will always verify CI before merging.", thread="t-lead-active", run="r-1")
+        self.w.thread("t-reviewer", "Reviewer", json.dumps({"createdBy": "agent"}))
+        self.agent(3, "Seat: Reviewer. Check diff.", thread="t-reviewer", run="r-2")
+        self.answer(4, "Looks good.", thread="t-reviewer", run="r-2")
+        self.w.thread("t-steward-lead", "steward-obligations", json.dumps({"createdBy": "agent"}))
+        self.agent(5, "Seat: Lead. Audit.", thread="t-steward-lead", run="r-3")
+        self.answer(6, "SETTLED", thread="t-steward-lead", run="r-3")
+        self.w.thread("workflow:wf-lead", "Lead workflow", json.dumps({"createdBy": "agent"}))
+        self.agent(7, "Seat: Lead. Workflow.", thread="workflow:wf-lead", run="r-4")
+        self.answer(8, "Done.", thread="workflow:wf-lead", run="r-4")
+
+        info = self.w.inputs(0)
+        self.assertEqual(info["wake"], True)
+        self.assertIn("lead replies: 1", info["text"])
+        self.assertEqual(self.read(info), {
+            "t-lead-active": [("lead", "From now on I will always verify CI before merging.")]
+        })
+        out = info["out"]
+        r = support.run("adapt_inputs.py", out, *shlex.split((Path(out) / "ADAPT-ARGS.txt").read_text()))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [source] = world.tsv_rows(Path(out) / "SOURCES.tsv")
+        adapted = (Path(out) / source["file"]).read_text()
+        self.assertIn("[written by: lead]", adapted)
+        self.assertNotIn("Seat: Lead — Opus 4.7", adapted)
+
+    def test_active_lead_thread_merges_owner_messages_and_coordinator_triggered_lead_promises(self):
+        lead = "t-lead-mixed"
+        self.w.thread(lead, "Lead: Change B", json.dumps({"createdBy": "agent"}))
+        self.agent(1, "Seat: Lead — Opus 4.7. Implement Change B.", thread=lead, run="r-0")
+        self.owner(2, "Please prioritize the stop hook fix.", thread=lead, run="r-1")
+        self.answer(3, "Got it, doing the stop hook fix first.", thread=lead, run="r-1")
+        self.agent(4, "Coordinator: also watch PR #3172 checks.", thread=lead, run="r-2")
+        self.answer(5, "I will keep watching PR #3172 until checks pass and report back.", thread=lead, run="r-2")
+        self.answer(24 * 60 + 5, "Next window follow-up.", thread=lead, run="r-2")
+
+        info = self.w.inputs(0)
+        self.assertEqual(info["wake"], True)
+        self.assertIn("lead replies: 2", info["text"])
+        self.assertEqual(self.read(info), {
+            lead: [
+                ("owner", "Please prioritize the stop hook fix."),
+                ("lead", "Got it, doing the stop hook fix first."),
+                ("lead", "I will keep watching PR #3172 until checks pass and report back."),
+            ]
+        })
+        self.settled(0)
+        info1 = self.w.inputs(1)
+        self.assertEqual(self.read(info1), {lead: [("lead", "Next window follow-up.")]})
 
 
 if __name__ == "__main__":

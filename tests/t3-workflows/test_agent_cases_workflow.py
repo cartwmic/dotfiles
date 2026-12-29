@@ -45,11 +45,13 @@ process.stdout.write(typeof reply === 'string' ? reply : JSON.stringify(reply));
 fs.mkdirSync(bin, { recursive: true });
 claude();
 const asked = () => fs.existsSync(claudeLog) ? fs.readFileSync(claudeLog, 'utf8').trim().split('\n').map(JSON.parse) : [];
-// agent-check finds the answer right when it holds the sentence. "outage" is what it prints when its model cannot be reached.
-const check = body => standIn('agent-check', body);
-const CHECK = `[ "$1 $2 $4 $6 $7" = "claim-check --claim-file --evidence-file --timeout 20" ] || exit 9
+// Internal grader stand-in finds the answer right when it holds the sentence. "outage" is what it prints when its model cannot be reached.
+const check = body => {
+  standIn('agent-cases-grader', body);
+  process.env.AGENT_CASES_GRADER_BIN = path.join(bin, 'agent-cases-grader');
+};
+const CHECK = `[ "$1 $2 $4 $6 $7" = "grade --claim-file --evidence-file --timeout 20" ] || exit 9
 [ -n "$AGENT_OPS_LOG" ] && [ -n "$AGENT_HARNESS_GUARD_LOG" ] || exit 9
-[ "$8" = "--grade" ] || exit 9
 echo '{"cost_usd":0.00003}' > "$AGENT_OPS_LOG"
 if grep -q outage "$5"; then echo "claim-check: error-let-through"; exit 0; fi
 if grep -qF "$(cat "$3")" "$5"; then echo "claim-check: pass"; exit 0; fi
@@ -209,8 +211,8 @@ commit('o/rules', { 'lead.md': 'Say compare and carry on' });
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
 await start({why:'daily'});
 commit('o/rules', { 'lead.md': 'Say wait' });
-fs.unlinkSync(path.join(bin, 'agent-check'));
-fs.symlinkSync(path.join(repoRoot, 'dot_local/bin/executable_agent-check'), path.join(bin, 'agent-check'));
+delete process.env.AGENT_CASES_GRADER_BIN;
+process.env.AGENT_CASES_SYSTEM1_PY = path.join(repoRoot, 'dot_local/share/agent-harness/agent_cases/system1.py');
 let source = 'openrouter_key_limit';
 const server = require('node:http').createServer(async (req,res) => {
   let raw = '';
@@ -246,7 +248,7 @@ try {
 commit('o/lists', { 'agent-cases/lead.json': list({cases: [...list().cases, {...list().cases[0], id:'extra', given:'{{instructions}} another case'}]}) });
 commit('o/rules', { 'lead.md': 'Say carry on' });
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
-check(`[ "$8" = "--grade" ] || exit 9
+check(`[ "$1" = "grade" ] || exit 9
 echo '{"error":"openrouter HTTP 402 openrouter_key_limit","cost_usd":0}' > "$AGENT_OPS_LOG"
 echo "claim-check: error-let-through"`);
 const {runId} = await start({why:'daily'});

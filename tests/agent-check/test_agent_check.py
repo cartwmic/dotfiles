@@ -226,23 +226,19 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
         self.proved = set()
-        self.assertEqual(set(ALL_RULES), set(STOP_RULES) | {"empty-promise", "intent-preservation", "claim-check"})
+        self.assertEqual(set(ALL_RULES), set(STOP_RULES) | {"intent-preservation"})
         for rule in ALL_RULES:
-            if rule == "empty-promise":
-                gold = [{"text": "From now on we will work differently.", "expected": True}, {"text": "Nothing new needs you.", "expected": False}]
-            elif rule == "intent-preservation":
+            if rule == "intent-preservation":
                 gold = [{"text": "The owner asked for two reports; the work has one.", "expected": True}, {"text": "The owner asked for two reports; the work has both.", "expected": False}]
-            elif rule != "claim-check":
+            else:
                 gold = [json.loads(line) for line in (PKG / "gold" / (rule + ".jsonl")).read_text().splitlines()]
                 self.assertEqual({row["expected"] for row in gold}, {True, False})
             for breach in (True, False):
                 with self.subTest(rule=rule, breach=breach):
                     # SCORE is the loopback server's fixed decision for this example.
-                    example = "The suite passes." if rule == "claim-check" else next(row["text"] for row in gold if row["expected"] is breach)
+                    example = next(row["text"] for row in gold if row["expected"] is breach)
                     text = f"SCORE={0.96 if breach else 0.04} {example}"
-                    if rule == "claim-check":
-                        result = self._run(*self._claim_check_files(text, "Test output"))
-                    elif rule == "intent-preservation":
+                    if rule == "intent-preservation":
                         args = self._intent_files([text])
                         result = self._run(*args, "--turn-key", str(breach))
                     else:
@@ -330,10 +326,10 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
         # A delegated session does not make first-hand claims into relays.
         before = len(_StubHandler.requests_seen)
-        rall = self._stop_json("All 3 done.", "workflow:def", "--rule", "unverified-assertion", "--rule", "quantitative-show-work")
+        rall = self._stop_json("All 3 done.", "workflow:def", "--rule", "unverified-assertion")
         self.assertEqual(rall.returncode, 0, rall.stderr)
         rows = {r["rule"]: r["outcome"] for r in self._action_logs() if r["session"] == "workflow:def"}
-        self.assertEqual(rows, {"unverified-assertion": "pass", "quantitative-show-work": "pass"})
+        self.assertEqual(rows, {"unverified-assertion": "pass"})
         self.assertEqual(len(_StubHandler.requests_seen) - before, 1)
 
     def test_fail_open_on_missing_key_http500_badjson_and_timeout(self):
@@ -618,92 +614,6 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
                     self.assertNotIn("requirement_score", r)
             self.assertEqual([r["outcome"] for r in rows[-6:]], ["refused", "let-through", "pass", "error-let-through", "counted", "skipped-off"])
 
-    def test_bench_kind_plan_uses_the_plan_question_and_the_strict_line_and_tags_its_rows(self):
-        gold = self.root / "plan-gold.jsonl"
-        gold.write_text(
-            "".join(json.dumps({"text": f"case {i} SCORE=0.9", "expected": True}) + "\n" for i in range(40))
-            + "".join(json.dumps({"text": f"case {i} SCORE=0.5", "expected": False}) + "\n" for i in range(40))
-        )
-        r = self._run("bench", "--rule", "intent-preservation", "--kind", "plan", "--gold", str(gold))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # exactly 0.5 is not a refusal for a plan
-        self.assertIn("pos=40 neg=40 tp=40 fp=0", r.stdout)
-        self.assertEqual(_StubHandler.requests_seen[0]["questions"]["q1"]["instructions"], self.PLAN_QUESTION)
-        row = self._action_logs()[-1]
-        self.assertEqual((row["action"], row["outcome"], row["kind"]), ("bench", "eligible", "plan"))
-
-        r = self._run("bench", "--rule", "intent-preservation", "--gold", str(gold))  # delivered: 0.5 refuses, so 40 false positives
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("tp=40 fp=40", r.stdout)
-        self.assertNotIn("kind", self._action_logs()[-1])
-
-        env_nk = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_DISABLE_OP": "1"}
-        r = self._run("bench", "--rule", "intent-preservation", "--kind", "plan", "--gold", str(gold), env=env_nk)
-        self.assertEqual(r.returncode, 2)
-        row = self._action_logs()[-1]
-        self.assertEqual((row["outcome"], row["kind"]), ("error", "plan"))
-
-        r = self._run("bench", "--rule", "unverified-assertion", "--kind", "plan", "--gold", str(gold))
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("applies only to the intent-preservation rule", r.stderr)
-
-    def test_bench_gate_enforces_40y_40n_and_90pct_precision(self):
-        # Too small (<40 positives) -> NOT_ELIGIBLE (exit 2)
-        small = self.root / "small.jsonl"
-        small.write_text(
-            "".join(json.dumps({"text": "POSITIVE_CASE 42", "expected": True}) + "\n" for _ in range(10))
-            + "".join(json.dumps({"text": "neg", "expected": False}) + "\n" for _ in range(40))
-        )
-        rs = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(small))
-        self.assertEqual(rs.returncode, 2)
-        self.assertIn("NOT_ELIGIBLE", rs.stdout)
-
-        # Too few negatives (<40) -> NOT_ELIGIBLE (exit 2)
-        few_neg = self.root / "few_neg.jsonl"
-        few_neg.write_text(
-            "".join(json.dumps({"text": "POSITIVE_CASE 42", "expected": True}) + "\n" for _ in range(40))
-            + "".join(json.dumps({"text": "clean 42", "expected": False}) + "\n" for _ in range(10))
-        )
-        rn = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(few_neg))
-        self.assertEqual(rn.returncode, 2)
-        self.assertIn("NOT_ELIGIBLE", rn.stdout)
-
-        # Low precision (<90%, 40 TP + 10 FP = 80%) -> NOT_ELIGIBLE (exit 2)
-        low_prec = self.root / "low_prec.jsonl"
-        low_prec.write_text(
-            "".join(json.dumps({"text": "POSITIVE_CASE 42", "expected": True}) + "\n" for _ in range(40))
-            + "".join(json.dumps({"text": "POSITIVE_CASE 42", "expected": False}) + "\n" for _ in range(10))
-            + "".join(json.dumps({"text": "clean 42", "expected": False}) + "\n" for _ in range(30))
-        )
-        rlp = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(low_prec))
-        self.assertEqual(rlp.returncode, 2)
-        self.assertIn("NOT_ELIGIBLE", rlp.stdout)
-
-        # Missing API key in bench -> clean exit 2 (no traceback) and logged error
-        env_nk = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_DISABLE_OP": "1"}
-        r_err = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(small), env=env_nk)
-        self.assertEqual(r_err.returncode, 2)
-        self.assertNotIn("Traceback", r_err.stderr)
-        self.assertEqual(self._action_logs()[-1]["outcome"], "error")
-
-        # 40 positives + 40 negatives with 100% precision -> ELIGIBLE, no auto-mutate without --promote
-        good = self.root / "good.jsonl"
-        good.write_text(
-            "".join(json.dumps({"text": "POSITIVE_CASE 42", "expected": True}) + "\n" for _ in range(40))
-            + "".join(json.dumps({"text": "clean 42", "expected": False}) + "\n" for _ in range(40))
-        )
-        self.assertEqual(self._run("mode", "quantitative-show-work", "count").returncode, 0)  # the rule defaults to once; bench must not change a mode
-        rg = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(good))
-        self.assertEqual(rg.returncode, 0, rg.stdout + rg.stderr)
-        self.assertIn("ELIGIBLE", rg.stdout)
-        self.assertGreater(self._action_logs()[-1]["input_tokens"], 0)
-        self.assertGreater(self._action_logs()[-1]["cost_usd"], 0.0)
-        self.assertIn("quantitative-show-work\tcount", self._run("mode", "status").stdout)
-
-        # With --promote -> promotes to once
-        rp = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(good), "--promote")
-        self.assertEqual(rp.returncode, 0)
-        self.assertIn("quantitative-show-work\tonce", self._run("mode", "status").stdout)
-
     def test_inward_architecture_and_log_replay_without_secrets(self):
         # §2/§3/§7: domain & usecases never import adapters, urllib, or os/sys/subprocess
         forbidden = {"urllib", "os", "sys", "subprocess", "pathlib", "agent_check.adapters"}
@@ -735,20 +645,6 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(stop_rows[0]["input_tokens"], 120)
         self.assertGreater(stop_rows[0]["cost_usd"], 0.0)
 
-    def _claim_check_files(self, claim, evidence):
-        c = self.root / "claim.txt"
-        e = self.root / "evidence.txt"
-        c.write_text(claim)
-        e.write_text(evidence)
-        return ["claim-check", "--claim-file", str(c), "--evidence-file", str(e)]
-
-    def test_case_grader_records_an_empty_balance_without_a_verdict(self):
-        _StubHandler.behavior = "http402"
-        result = self._run(*self._claim_check_files("It worked.", "Output"), "--grade")
-        self.assertEqual(result.stdout.strip(), "claim-check: error-let-through")
-        row = self._action_logs()[-1]
-        self.assertEqual((row["error"], row["cost_usd"]), ("openrouter HTTP 402", 0.0))
-
     def test_experiments_select_only_tests_before_lookup(self):
         ref = self.root / "requested"
         helper = self.root / "lookup"
@@ -757,15 +653,15 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         env = dict(self.env, HOME=str(self.root), OPENROUTER_API_KEY="", OPENROUTER_API_BASE="",
                    AGENT_CHECK_OP_HELPER=str(helper), AGENT_CHECK_DISABLE_OP="0")
         env.pop("AGENT_CHECK_OP_REF", None)
-        args = self._claim_check_files("It worked.", "Output")
-        self._run(*args, env=env)
+        msg = self.root / "claim.txt"
+        msg.write_text("It worked.")
+        model = json.loads(Path(env["AGENT_CHECK_ROUTING_FILE"]).read_text())["roles"]["stop"]["model"]
+        rounds = json.dumps({"rounds": [[{"where": "file", "breaks": "comparison"}]] * 2})
+        self._run("churn", env=env, stdin_text=rounds)
         self.assertEqual(ref.read_text().strip(), "op://developer/OpenRouter key - eval-system-one/credential")
         ref.unlink()
-        model = json.loads(Path(env["AGENT_CHECK_ROUTING_FILE"]).read_text())["roles"]["claim-check"]["model"]
-        rounds = json.dumps({"rounds": [[{"where": "file", "breaks": "comparison"}]] * 2})
-        for command in (["utility-sample"], ["churn", "--model", model], [*args, "--grade"], [*args, "--model", model],
-                        ["stop", "--message-file", str(self.root / "claim.txt"), "--rule", "unverified-assertion"],
-                        ["bench", "--rule", "unverified-assertion", "--gold", str(PKG / "gold/unverified-assertion.jsonl")]):
+        for command in (["utility-sample"], ["churn", "--model", model],
+                        ["stop", "--message-file", str(msg), "--rule", "unverified-assertion"]):
             with self.subTest(command=command):
                 self._run(*command, env=env, stdin_text=rounds)
                 self.assertEqual(ref.read_text().strip(), "op://developer/OpenRouter key - tests/credential")
@@ -777,129 +673,19 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
                     self.assertIn("Experiments require the tests key", result.stderr)
                     self.assertFalse(ref.exists())
 
-    def test_claim_check_pass_refuse_fail_open_and_log_replay(self):
-        # Pass: model says the evidence supports the claim -> exit 0, `claim-check: pass`, one action row
-        args = self._claim_check_files("The suite passes.", "pytest: 42 passed in 3.1s")
-        r_pass = self._run(*args)
-        self.assertEqual(r_pass.returncode, 0, r_pass.stderr)
-        self.assertIn("claim-check: pass", r_pass.stdout)
-        row = self._action_logs()[-1]
-        self.assertEqual((row["action"], row["rule"], row["outcome"]), ("claim-check", "claim-check", "pass"))
-        self.assertEqual(row["model"], "liquid/d1.3-ultra-20261130")
-        self.assertEqual(row["input_tokens"], 120)
-
-        # The model sees both parts of the input, in the wire format
-        sent = _StubHandler.requests_seen[-1]["state"]["text"]
-        self.assertIn("CLAIM:\nThe suite passes.", sent)
-        self.assertIn("EVIDENCE:\npytest: 42 passed", sent)
-
-        # Refuse: model says the claim is unsupported -> exit 2, names rule/playbook and correction, both logs written
-        args = self._claim_check_files("The suite passes.", "POSITIVE_CASE: evidence is about something else")
-        r_ref = self._run(*args)
-        self.assertEqual(r_ref.returncode, 2)
-        self.assertIn("claim-check", r_ref.stderr)
-        self.assertIn("playbook:5e3b1a97", r_ref.stderr)
-        self.assertIn("Supply a matching source", r_ref.stderr)
-        self.assertNotIn("disable", r_ref.stderr)
-        self.assertEqual(self._action_logs()[-1]["outcome"], "refused")
-        g = self._guard_logs()[-1]
-        self.assertEqual((g["action"], g["tool"], g["exit"]), ("refuse", "agent-check", 2))
-        self.assertTrue(g["rule"].startswith("claim-check:"))
-
-        # Empty evidence is sent as (none provided), not skipped
-        args = self._claim_check_files("The suite passes.", "")
-        self._run(*args)
-        self.assertIn("(none provided)", _StubHandler.requests_seen[-1]["state"]["text"])
-
-        # Fail-open: HTTP 500, bad JSON, timeout, missing key all exit 0 and log error-let-through
-        args = self._claim_check_files("The suite passes.", "POSITIVE_CASE")
-        _StubHandler.behavior = "http500"
-        self.assertEqual(self._run(*args).returncode, 0)
-        self.assertEqual(self._action_logs()[-1]["outcome"], "error-let-through")
-        _StubHandler.behavior = "badjson"
-        self.assertEqual(self._run(*args).returncode, 0)
-        _StubHandler.behavior = "slow"
-        self.assertEqual(self._run(*args, "--timeout", "0.05").returncode, 0)
-        self.assertEqual(self._action_logs()[-1]["outcome"], "error-let-through")
-        _StubHandler.behavior = "ok"
-        env_nokey = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_DISABLE_OP": "1"}
-        r_nk = self._run(*args, env=env_nokey)
-        self.assertEqual(r_nk.returncode, 0)
-        self.assertIn("missing OPENROUTER_API_KEY", self._action_logs()[-1]["error"])
-
-        # Bad inputs exit 2 as invalid-arg: unapproved model, missing file, empty claim
-        self.assertEqual(self._run(*args, "--model", "openai/gpt-5").returncode, 2)
-        r_nf = self._run("claim-check", "--claim-file", str(self.root / "nope"), "--evidence-file", str(self.root / "evidence.txt"))
-        self.assertEqual(r_nf.returncode, 2)
-        self.assertIn("claim-check: cannot read input file", r_nf.stderr)
-        self.assertNotIn("Traceback", r_nf.stderr)
-        r_ec = self._run(*self._claim_check_files("   ", "x"))
-        self.assertEqual(r_ec.returncode, 2)
-        self.assertIn("claim-check: claim is empty", r_ec.stderr)
-        self.assertEqual(self._action_logs()[-1]["outcome"], "invalid-arg")
-
-        # In once mode the default turn key is per claim+evidence: same pair lets through on retry, a different claim still refuses
-        self.assertEqual(self._run("mode", "claim-check", "once").returncode, 0)
-        a = self._claim_check_files("Claim A.", "POSITIVE_CASE")
-        self.assertEqual(self._run(*a).returncode, 2)
-        self.assertEqual(self._run(*a).returncode, 0)
-        self.assertEqual(self._action_logs()[-1]["outcome"], "let-through")
-        self.assertEqual(self._run(*self._claim_check_files("Claim B.", "POSITIVE_CASE")).returncode, 2)
-        self.assertEqual(self._run("mode", "claim-check", "always").returncode, 0)
-
-        # Kill switch: mode off skips the call entirely
-        before = len(_StubHandler.requests_seen)
-        self.assertEqual(self._run("mode", "claim-check", "off").returncode, 0)
-        r_off = self._run(*self._claim_check_files("c", "POSITIVE_CASE"))
-        self.assertEqual(r_off.returncode, 0)
-        self.assertEqual(len(_StubHandler.requests_seen), before)
-        self.assertEqual(self._action_logs()[-1]["outcome"], "skipped-off")
-
-        # Replay from logs alone: counts runs, refusals, failures; no claim/evidence bodies or secrets leak
-        rows = [r for r in self._action_logs() if r["action"] == "claim-check"]
-        outcomes = [r["outcome"] for r in rows]
-        self.assertEqual(outcomes.count("pass"), 2)  # first call + the empty-evidence call
-        self.assertEqual(outcomes.count("refused"), 3)  # first refusal + two once-mode refusals
-        self.assertEqual(outcomes.count("error-let-through"), 4)
-        raw = (self.root / "state/agent-check.jsonl").read_text()
-        self.assertNotIn("evidence is about something else", raw)
-        self.assertNotIn("sk-or-v1-test-secret-value-12345", raw)
-
-    def test_vouch_is_no_longer_an_agent_check_command_and_an_old_kill_switch_still_holds(self):
-        # --help lists claim-check (not vouch) in its top-level description
+    def test_retired_commands_are_not_in_agent_check(self):
         r_help = self._run("--help")
         self.assertEqual(r_help.returncode, 0, r_help.stderr)
-        self.assertIn("claim-check", r_help.stdout)
-        self.assertNotIn("vouch", r_help.stdout)
-        # F1.1: `vouch` is the standalone byte-bound command now. Here it is an argparse "invalid choice", not a refusal (both exit 2).
-        r = self._run("vouch", "--claim-file", "x", "--evidence-file", "y")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("invalid choice: 'vouch'", r.stderr)
-        self.assertNotIn("playbook:", r.stderr)  # a refusal names its playbook; this is a usage error
-        # `mode vouch ...` is an unknown rule, not an alias.
-        r_mode = self._run("mode", "vouch", "off")
-        self.assertEqual(r_mode.returncode, 2)
-        self.assertIn("unknown rule", r_mode.stderr)
-        # A kill switch saved under the old name keeps claim-check off after the rename, and the old key is not listed.
-        state = self.root / "state"
-        state.mkdir(parents=True, exist_ok=True)
-        (state / "modes.json").write_text(json.dumps({"vouch": "off"}))
-        before = len(_StubHandler.requests_seen)
-        r_off = self._run(*self._claim_check_files("c", "POSITIVE_CASE"))
-        self.assertEqual(r_off.returncode, 0)
-        self.assertEqual(len(_StubHandler.requests_seen), before)
-        self.assertEqual(self._action_logs()[-1]["outcome"], "skipped-off")
-        status = self._run("mode", "status").stdout
-        self.assertIn("claim-check\toff", status)
-        self.assertNotIn("vouch", [line.split("\t")[0] for line in status.splitlines()])
-        # A mode set under the new name wins over the old key.
-        self.assertEqual(self._run("mode", "claim-check", "always").returncode, 0)
-        self.assertEqual(self._run(*self._claim_check_files("c", "POSITIVE_CASE")).returncode, 2)
+        for retired in ("vouch", "claim-check", "bench", "confirm"):
+            self.assertNotIn(retired, r_help.stdout)
+            r = self._run(retired)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(f"invalid choice: '{retired}'", r.stderr)
 
-    def test_every_stop_rule_has_a_balanced_gold_set_that_bench_accepts(self):
-        """Each Stop rule ships gold/<rule>.jsonl: well-formed rows, >=40 positives and >=40 negatives, no duplicates, and bench reads it."""
+    def test_every_stop_rule_has_a_balanced_gold_set(self):
+        """Each Stop rule ships gold/<rule>.jsonl: well-formed rows, >=40 positives and >=40 negatives, no duplicates."""
         stop_rules = sorted(self._stop_rule_names())
-        self.assertEqual(stop_rules, ["quantitative-show-work", "unverified-assertion"])
+        self.assertEqual(stop_rules, ["unverified-assertion"])
         for rule in stop_rules:
             gold = PKG / "gold" / f"{rule}.jsonl"
             self.assertTrue(gold.is_file(), f"missing gold set for stop rule {rule}")
@@ -914,10 +700,6 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertGreaterEqual(positives, 40, rule)
             self.assertGreaterEqual(negatives, 40, rule)
             self.assertEqual(len({r["text"] for r in rows}), len(rows), f"{rule}: duplicate gold text")
-            # The CLI accepts the file as a bench input (rule exists, rows parse). The stub model is not a real classifier, so only the counts are checked.
-            r = self._run("bench", "--rule", rule, "--gold", str(gold))
-            self.assertIn(r.returncode, (0, 2), r.stderr)
-            self.assertIn(f"pos={positives} neg={negatives}", r.stdout, rule)
 
     @staticmethod
     def _all_rules():
@@ -1025,7 +807,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             now[0] += timeout_s
             raise TimeoutError("timed out")
 
-        r = self._run_with_fakes("stop", "--rule", "unverified-assertion", "--rule", "quantitative-show-work", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "1.2", clock=lambda: now[0], transport=transport)
+        r = self._run_with_fakes("stop", "--rule", "unverified-assertion", "--rule", "unverified-assertion", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "1.2", clock=lambda: now[0], transport=transport)
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = self._stop_rows()
         self.assertEqual([row["outcome"] for row in rows], ["pass", "error-let-through"])
@@ -1043,7 +825,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             now[0] += timeout_s
             raise TimeoutError("timed out")
 
-        r = self._run_with_fakes("stop", "--rule", "unverified-assertion", "--rule", "quantitative-show-work", "--message-file", str(self._clean_message()), "--timeout", "0.3", "--deadline", "5", clock=lambda: now[0], transport=transport)
+        r = self._run_with_fakes("stop", "--rule", "unverified-assertion", "--message-file", str(self._clean_message()), "--timeout", "0.3", "--deadline", "5", clock=lambda: now[0], transport=transport)
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = self._stop_rows()
         self.assertEqual([row["outcome"] for row in rows], ["error-let-through"])
@@ -1076,37 +858,13 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertAlmostEqual(timeouts[0], 0.3, places=6)
         self.assertAlmostEqual(now[0] - 100.0, 1.5, places=6)
 
-    def test_retry_bench_retries_a_hung_request_and_finishes_without_error(self):
-        now = [100.0]
-        timeouts = []
-
-        def transport(req, timeout_s):
-            timeouts.append(timeout_s)
-            if len(timeouts) == 1:
-                now[0] += timeout_s
-                raise TimeoutError("timed out")
-            now[0] += 0.05
-            return self._pass_payload(req)
-
-        gold = self.root / "one.jsonl"
-        gold.write_text(json.dumps({"text": "clean 42", "expected": False}) + "\n")
-        r = self._run_with_fakes("bench", "--rule", "quantitative-show-work", "--gold", str(gold), "--timeout", "0.3", "--deadline", "3", clock=lambda: now[0], transport=transport)
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("NOT_ELIGIBLE", r.stdout)  # one sample is too few: the point is that it ran
-        self.assertEqual(self._action_logs()[-1]["outcome"], "not-eligible")
-        self.assertEqual(timeouts, [0.3, 0.3])
-
     def test_retry_the_stop_defaults_are_a_20_s_deadline_and_an_8_s_attempt(self):
         r = self._run("stop", "--help")
         self.assertIn("default 8", r.stdout)
         self.assertIn("default 20", r.stdout)
-        b = self._run("bench", "--help")
-        self.assertIn("--deadline", b.stdout)
-        # intent and claim-check keep their 5 s timeout and have no wrapper (no --deadline).
-        for cmd in ("intent", "claim-check"):
-            h = self._run(cmd, "--help").stdout
-            self.assertIn("--timeout", h, cmd)
-            self.assertNotIn("--deadline", h, cmd)
+        h = self._run("intent", "--help").stdout
+        self.assertIn("--timeout", h)
+        self.assertNotIn("--deadline", h)
 
     def _modes(self):
         out = {}
@@ -1115,22 +873,21 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             out[name] = mode
         return out
 
-    def test_mode_default_clears_the_saved_mode_and_the_old_name_and_logs_a_mode_reset(self):
+    def test_mode_default_clears_the_saved_mode_and_logs_a_mode_reset(self):
         modes_file = self.root / "state/modes.json"
         modes_file.parent.mkdir(parents=True, exist_ok=True)
-        # A kill switch saved under the old name `vouch` still holds for claim-check until it is reset.
-        modes_file.write_text(json.dumps({"vouch": "off", "unverified-assertion": "off", "keep-me": "x"}))
-        self.assertEqual(self._modes()["claim-check"], "off")
-        r = self._run("mode", "claim-check", "default")
+        modes_file.write_text(json.dumps({"intent-preservation": "off", "unverified-assertion": "off", "keep-me": "x"}))
+        self.assertEqual(self._modes()["intent-preservation"], "off")
+        r = self._run("mode", "intent-preservation", "default")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "reset claim-check -> default")
-        self.assertEqual(self._modes()["claim-check"], "always")
+        self.assertEqual(r.stdout.strip(), "reset intent-preservation -> default")
+        self.assertEqual(self._modes()["intent-preservation"], "once")
         saved = json.loads(modes_file.read_text())
-        self.assertNotIn("vouch", saved)
+        self.assertNotIn("intent-preservation", saved)
         self.assertEqual(saved["unverified-assertion"], "off", "another rule's mode is untouched")
         self.assertEqual(saved["keep-me"], "x")
         row = self._action_logs()[-1]
-        self.assertEqual((row["action"], row["rule"], row["outcome"], row["mode"]), ("mode", "claim-check", "mode-reset", "always"))
+        self.assertEqual((row["action"], row["rule"], row["outcome"], row["mode"]), ("mode", "intent-preservation", "mode-reset", "once"))
 
     def test_mode_all_default_restores_every_rules_default_and_a_missing_file_is_a_no_op(self):
         self.assertEqual(self._run("mode", "all", "count").returncode, 0)
@@ -1140,7 +897,6 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         modes = self._modes()
         for rule, spec in self._all_rules().items():
             self.assertEqual(modes[rule], spec.default_mode.value, rule)
-        self.assertEqual(modes["claim-check"], "always")
         rows = [x for x in self._action_logs() if x["outcome"] == "mode-reset"]
         self.assertEqual(sorted(x["rule"] for x in rows), sorted(modes))
         # No file and no key: nothing is created, but the reset is still logged.
@@ -1157,18 +913,16 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         ids = [spec.playbook_id for spec in rules.values()]
         self.assertEqual(len(ids), len(set(ids)), "a playbook id is never reused")
         modes = self._modes()  # an empty state dir: the code defaults
-        for rule in ("unverified-assertion", "quantitative-show-work", "intent-preservation"):
+        for rule in ("unverified-assertion", "intent-preservation"):
             self.assertEqual(modes[rule], "once", rule)
             self.assertEqual(rules[rule].default_mode.value, "once", rule)
-        self.assertEqual(modes["claim-check"], "always")
         # The graduation is per rule: a rule that is not listed above still starts in shadow mode.
-        self.assertEqual(type(rules["claim-check"])("x", "y", "z").default_mode.value, "count")
+        self.assertEqual(type(rules["intent-preservation"])("x", "y", "z").default_mode.value, "count")
         self.assertEqual(self._run("mode", "all", "count").returncode, 0)
         self.assertEqual(set(self._modes().values()), {"count"}, "a saved mode beats the default")
         self.assertEqual(self._run("mode", "all", "default").returncode, 0)
-        self.assertEqual(self._modes()["quantitative-show-work"], "once")
+        self.assertEqual(self._modes()["unverified-assertion"], "once")
         self.assertEqual(self._modes()["intent-preservation"], "once")
-        self.assertEqual(self._modes()["claim-check"], "always")
 
     def test_a_stop_rule_refuses_on_its_default_once_with_no_modes_file(self):
         msg = self.root / "flag.txt"
@@ -1288,7 +1042,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(self._action_logs()[-1]["outcome"], "skipped-off")
 
     def test_engine_run_mode_reset_clears_the_saved_mode_and_logs_one_row_per_rule(self):
-        """The `engine` use case itself (the CLI test above goes through it too): it drops the saved and the legacy key and records the default."""
+        """The `engine` use case itself (the CLI test above goes through it too): it drops the saved key and records the default."""
         import sys
 
         sys.path.insert(0, str(PKG.parent))
@@ -1300,16 +1054,16 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         state_dir = self.root / "engine-state"
         adapter, CheckMode = self._state_adapter(state_dir)
         adapter.set_mode("unverified-assertion", CheckMode.OFF)
-        (state_dir / "modes.json").write_text(json.dumps({"vouch": "off", "unverified-assertion": "off", "keep": "x"}))
+        (state_dir / "modes.json").write_text(json.dumps({"intent-preservation": "off", "unverified-assertion": "off", "keep": "x"}))
         log = JsonlLogAdapter(action_log=self.root / "engine-actions.jsonl", guard_log=self.root / "engine-guard.jsonl")
         ids = iter("abcdefghij")
         names = engine.run_mode_reset(
-            target="claim-check", state=adapter, log=log, now_utc=lambda: "2026-01-01T00:00:00+00:00", new_id=lambda: next(ids), session="s1"
+            target="intent-preservation", state=adapter, log=log, now_utc=lambda: "2026-01-01T00:00:00+00:00", new_id=lambda: next(ids), session="s1"
         )
-        self.assertEqual(names, ["claim-check"])
+        self.assertEqual(names, ["intent-preservation"])
         self.assertEqual(json.loads((state_dir / "modes.json").read_text()), {"unverified-assertion": "off", "keep": "x"})
         rows = [json.loads(line) for line in (self.root / "engine-actions.jsonl").read_text().splitlines()]
-        self.assertEqual([(r["action"], r["rule"], r["outcome"], r["mode"], r["session"]) for r in rows], [("mode", "claim-check", "mode-reset", "always", "s1")])
+        self.assertEqual([(r["action"], r["rule"], r["outcome"], r["mode"], r["session"]) for r in rows], [("mode", "intent-preservation", "mode-reset", "once", "s1")])
         everything = engine.run_mode_reset(
             target="all", state=adapter, log=log, now_utc=lambda: "2026-01-01T00:00:01+00:00", new_id=lambda: next(ids), session=None
         )

@@ -480,7 +480,7 @@ clearAll();
 setStanding(woke);
 script.reply = () => 'HEALTHY';
 r = await runAsync(NAME, {});
-for (const re of [/Coordinator's own replies \(read-only\)/, /do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /standing\.py prepare --out OUT/, /standing\.py merge-verdicts --out OUT/, /no shard probe helpers/, /no decision model/, /no item-by-item Plane loops/, /shared message tags/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
+for (const re of [/Coordinator's own replies, and active\/recent `Seat: Lead` threads' own replies \(read-only\)/, /do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /standing\.py prepare --out OUT/, /standing\.py merge-verdicts --out OUT/, /no shard probe helpers/, /no decision model/, /no item-by-item Plane loops/, /shared message tags/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
 
 // no settle row for this run in time: a progress note is not sent, not acked, and the run ends `incomplete`; the Coordinator is told once
 process.env.STEWARD_SETTLE_WAIT_MS = '200';
@@ -862,13 +862,37 @@ if (effRows.some((o) => o.endsWith('-failed'))) fail('an unavailable optional re
 
 // 4. steward-retro-mistakes-report: every day; it runs the report and logs the page URL; it wakes no model here (its helpers on linked computers: test_lookback_jobs.py)
 const here = (run) => run.calls.filter((c) => !c.opts.environment).length;
+const utilityLogFile = path.join(tmpState, 'agent-ops', 'agent-check-utility.jsonl');
+fs.mkdirSync(path.dirname(utilityLogFile), { recursive: true });
+const utilityCalls = path.join(tmpState, 'utility-calls.log');
+const fakeAgentCheck = path.join(tmpState, 'fake-agent-check');
+fs.writeFileSync(fakeAgentCheck, `#!/bin/sh\necho "$*" >> ${JSON.stringify(utilityCalls)}\necho '{"action":"utility-sample","ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}' >> ${JSON.stringify(utilityLogFile)}\n`, { mode: 0o755 });
+const prevAgentCheckBin = process.env.STEWARD_AGENT_CHECK_BIN;
+process.env.STEWARD_AGENT_CHECK_BIN = fakeAgentCheck;
 clearLog();
+// Tuesday with a fresh utility sample (<7d): utility-sample is skipped
+fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', ts: new Date().toISOString() }) + '\n');
 day(2);
 r = await runHome('steward-retro-mistakes-report');
 same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Tuesday');
+same(fs.existsSync(utilityCalls), false, 'utility-sample skipped on Tuesday when last sample is fresh');
+// Tuesday with a stale utility sample (>7d): utility-sample runs
+fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', ts: new Date(Date.now() - 8 * 86400_000).toISOString() }) + '\n');
+r = await runHome('steward-retro-mistakes-report');
+same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Tuesday with stale sample');
+same(fs.readFileSync(utilityCalls, 'utf8').trim().split('\n'), ['utility-sample'], 'utility-sample runs on Tuesday when last sample >7d old');
+// Monday with a fresh utility sample: utility-sample still runs
+fs.rmSync(utilityCalls, { force: true });
 day(1);
 r = await runHome('steward-retro-mistakes-report');
 same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Monday');
+same(fs.readFileSync(utilityCalls, 'utf8').trim().split('\n'), ['utility-sample'], 'utility-sample runs on Monday');
+// Missing agent-check executable when due reports a clear note instead of silent success
+process.env.STEWARD_AGENT_CHECK_BIN = '/nonexistent/agent-check';
+r = await runHome('steward-retro-mistakes-report');
+same([r.result.outcome, here(r)], ['flagged', 0], 'missing agent-check binary is reported when utility-sample is due');
+if (!r.result.summary.includes('Weekly stop-hook utility sample skipped: agent-check is not installed')) fail(`missing agent-check note expected: ${r.result.summary}`);
+process.env.STEWARD_AGENT_CHECK_BIN = prevAgentCheckBin;
 if (!rowsOf('steward-retro-mistakes-report').some((x) => x.outcome === 'precheck-quiet' && x.detail === 'https://shartifacts.example/a/mistakes-1')) fail(`the page URL must be logged: ${JSON.stringify(rowsOf('steward-retro-mistakes-report'))}`);
 for (const [mode, what] of [['nourl', 'prints no page URL'], ['fail', 'exits non-zero']]) {
   setMistakes(mode);

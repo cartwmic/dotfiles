@@ -44,6 +44,7 @@ from logged import logged  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import standing_narrow  # noqa: E402
+import thread_seats  # noqa: E402
 {{ end }}
 COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "merge-verdicts"]{{ end }}
 # `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
@@ -230,6 +231,31 @@ def coordinator_messages_sql(time_expr):
         f"WHERE m.thread_id = :thread AND {time_expr} >= :start AND {time_expr} < :end "
         f"AND m.role = 'assistant' AND {REAL.format(a='m')} ORDER BY time, message_id"
     )
+
+
+def active_lead_threads(db, time_expr, start, end, exclude):
+    rows = db.execute(
+        "SELECT t.thread_id, substr(t.title,1,80) FROM orchestration_v2_projection_threads t "
+        "WHERE t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%' "
+        "AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NULL "
+        "AND json_type(t.payload_json,'$.delegatedFrom') IS NULL "
+        "AND t.title NOT LIKE 'steward-%' "
+        f"AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id "
+        f"AND {time_expr} >= :start AND {time_expr} < :end AND m.role = 'assistant' AND {REAL.format(a='m')}) "
+        "ORDER BY t.thread_id",
+        {"start": start, "end": end},
+    ).fetchall()
+    seats = thread_seats.Seats(db)
+    return [(tid, title) for tid, title in rows if tid not in exclude and thread_seats.named_seat(seats.thread(tid).brief) == "lead"]
+
+
+def lead_messages_sql(time_expr):
+    return (
+        "SELECT m.created_at AS time, 'lead' AS author, json_extract(m.payload_json,'$.text') AS text "
+        "FROM orchestration_v2_projection_messages m "
+        f"WHERE m.thread_id = :thread AND {time_expr} >= :start AND {time_expr} < :end "
+        f"AND m.role = 'assistant' AND {REAL.format(a='m')} ORDER BY time, message_id"
+    )
 #{{ end }}
 
 def open_store(t3_home):
@@ -313,11 +339,14 @@ def cmd_inputs(a, stats):
 {{ if eq .profile "personal" }}        owner_thread_ids = {tid for tid, _ in threads}
         coord_forms = coordinator_id_forms(coordinator_thread_id())
         coord_id_set = set(coord_forms)
-        coord_time = coordinator_time_expr(db) if coord_forms and start < end else "m.created_at"
+        coord_time = coordinator_time_expr(db) if start < end else "m.created_at"
         if coord_forms and start < end and not (coord_id_set & owner_thread_ids):
             coord_row = db.execute(coordinator_thread_sql(coord_time), {"coord": coord_forms[0], "coord_alt": coord_forms[1], "start": start, "end": end}).fetchone()
             if coord_row:
                 threads.append(coord_row)
+        lead_rows = active_lead_threads(db, coord_time, start, end, coord_id_set) if start < end else []
+        lead_thread_ids = {tid for tid, _ in lead_rows}
+        threads.extend((tid, title) for tid, title in lead_rows if tid not in owner_thread_ids)
 {{ end }}        due = [r["id"] for r in rows if is_due(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]
@@ -361,15 +390,22 @@ def cmd_inputs(a, stats):
         db.row_factory = sqlite3.Row
         tsv = []
 {{ if eq .profile "personal" }}        coord_msgs = 0
+        lead_msgs = 0
         coord_msg_sql = coordinator_messages_sql(coord_time)
+        lead_msg_sql = lead_messages_sql(coord_time)
 {{ end }}        for thread_id, title in threads:
 {{ if eq .profile "personal" }}            if thread_id in coord_id_set:
                 owner_only = [dict(m) for m in db.execute(MESSAGES_SQL, {"thread": thread_id, **window}) if m["author"] == "owner"] if thread_id in owner_thread_ids else []
                 coord_only = [dict(m) for m in db.execute(coord_msg_sql, {"thread": thread_id, "start": start, "end": end})]
                 raw_msgs = sorted(owner_only + coord_only, key=lambda m: (m["time"], 0 if m["author"] == "owner" else 1))
+            elif thread_id in lead_thread_ids:
+                owner_only = [dict(m) for m in db.execute(MESSAGES_SQL, {"thread": thread_id, **window}) if m["author"] == "owner"] if thread_id in owner_thread_ids else []
+                lead_only = [dict(m) for m in db.execute(lead_msg_sql, {"thread": thread_id, "start": start, "end": end})]
+                raw_msgs = sorted(owner_only + lead_only, key=lambda m: (m["time"], 0 if m["author"] == "owner" else 1))
             else:
                 raw_msgs = [dict(m) for m in db.execute(MESSAGES_SQL, {"thread": thread_id, **window})]
             coord_msgs += sum(m["author"] == "coordinator" for m in raw_msgs)
+            lead_msgs += sum(m["author"] == "lead" for m in raw_msgs)
             messages = [{"ref": f"message {n}", **m} for n, m in enumerate(raw_msgs, 1)]
 {{ else }}            messages = [{"ref": f"message {n}", **m} for n, m in enumerate(db.execute(MESSAGES_SQL, {"thread": thread_id, **window}), 1)]
 {{ end }}            path = os.path.realpath(os.path.join(out, "threads", safe(thread_id) + ".json"))
@@ -378,12 +414,13 @@ def cmd_inputs(a, stats):
             asked = sum(m["author"] == "owner" for m in messages)
             tsv.append({"thread_id": thread_id, "title": title, "messages": asked, "answers": {{ if eq .profile "personal" }}sum(m["author"] == "answer to the owner" for m in messages){{ else }}len(messages) - asked{{ end }}, "file": path})
 {{ if eq .profile "personal" }}        stats["coordinator_replies"] = coord_msgs
+        stats["lead_replies"] = lead_msgs
 {{ end }}        write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv)
         with open(os.path.join(out, "ADAPT-ARGS.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
         text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
-                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + {{ if eq .profile "personal" }}(f"coordinator replies: {coord_msgs}; " if coord_msgs else "") + {{ end }}(f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
+                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + {{ if eq .profile "personal" }}(f"coordinator replies: {coord_msgs}; " if coord_msgs else "") + (f"lead replies: {lead_msgs}; " if lead_msgs else "") + {{ end }}(f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
         print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:

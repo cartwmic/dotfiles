@@ -59,17 +59,8 @@ These proofs check the response to a positive and negative decision. They do not
 <!-- rule check-assertions tier=3 proof=agent.unverified-assertion -->
 Stop on a flagged unsupported assertion.
 
-<!-- rule check-quantities tier=3 proof=agent.quantitative-show-work -->
-Stop on a flagged figure whose calculation is missing.
-
-<!-- rule check-empty-promises tier=3 proof=agent.empty-promise -->
-Stop on a flagged promise to work differently that has no matching open task, card, lead, pull request, or code change behind it.
-
 <!-- rule check-intent tier=3 proof=agent.intent-preservation -->
 Refuse a delivery flagged for dropped intent.
-
-<!-- rule check-claims tier=3 proof=agent.claim-check -->
-Refuse a claim flagged as unsupported by its evidence.
 
 ## Claude seat permissions
 

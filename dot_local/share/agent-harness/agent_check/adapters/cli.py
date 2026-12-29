@@ -26,28 +26,22 @@ from agent_check.adapters.storage import (
     JsonlLogAdapter,
     load_routing_config,
     prepare_serial_rollback,
+    stop_seat_skip,
     utility_evidence,
 )
-from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter
 from agent_check.domain.models import (
     APPROVED_MODELS,
-    EMPTY_PROMISE_RULE,
     STOP_RULES,
-    BENCH_KINDS,
     CheckMode,
     DEFAULT_MODEL,
     INTENT_KINDS,
     validate_model,
 )
-from agent_check.domain.routing import role_for_rule
-from agent_check.usecases.promise_check import BOARD_CACHED, BOARD_UNVERIFIED, board_choice_hash, run_empty_promise_check
 from agent_check.usecases.engine import (
-    run_bench,
     run_intent_check,
     run_mode_reset,
     run_mode_set,
     run_stop_check,
-    run_claim_check,
 )
 from agent_check.usecases.utility_sample import WINDOW_DAYS, sample_rule
 from agent_check.usecases.churn import parse_churn_input, run_churn
@@ -129,12 +123,12 @@ def _resolve_timeout(arg_timeout: Optional[float], default_ms: int) -> float:
     return float(val)
 
 
-def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool, Optional[str], Optional[list]]:
+def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool]:
     if sys.stdin.isatty():
-        return "", "", None, False, None, None
+        return "", "", None, False
     raw = sys.stdin.read().strip()
     if not raw:
-        return "", "", None, False, None, None
+        return "", "", None, False
     try:
         obj = json.loads(raw)
         if isinstance(obj, dict):
@@ -144,31 +138,16 @@ def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool, Optiona
             turn_key = str(obj.get("turn_id") or "")
             if not turn_key and text:
                 turn_key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-            tpath = obj.get("transcript_path") or obj.get("transcriptPath")
-            transcript_path = str(tpath) if isinstance(tpath, str) and tpath.strip() else None
-            return text, turn_key, stdin_session, active, transcript_path, obj.get("completed_tools")
+            return text, turn_key, stdin_session, active
     except json.JSONDecodeError:
         pass
-    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], None, False, None, None
-
-
-def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
-    samples: List[Tuple[str, bool]] = []
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        line = line.strip()
-        if not line:
-            continue
-        obj = json.loads(line)
-        if not isinstance(obj, dict) or not isinstance(obj.get("text"), str) or not isinstance(obj.get("expected"), bool):
-            raise ValueError(f"invalid gold row at line {lineno}")
-        samples.append((obj["text"], obj["expected"]))
-    return samples
+    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], None, False
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-check",
-        description="System One OpenRouter decision-model checks (stop, intent, claim-check, churn, mode, bench, utility-sample, prepare-rollback).",
+        description="System One OpenRouter decision-model checks (stop, intent, churn, pragmatism, mode, utility-sample, prepare-rollback).",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -185,13 +164,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="New mode, or 'default' to drop the saved mode so the rule's built-in default applies again.",
     )
 
-    confirm = sub.add_parser("confirm", help="Confirm a matching record from the latest stop feedback.")
-    confirm.add_argument("request")
-    confirm.add_argument("choice", help="Record number or matching open board key")
-
     p_stop = sub.add_parser("stop", help="Run Stop-hook checks on an assistant reply.")
     p_stop.add_argument("--message-file", type=Path, help="File holding the assistant reply text.")
-    p_stop.add_argument("--transcript-path", default=None, help="Optional session transcript path for turn-evidence inspection.")
     p_stop.add_argument("--rule", action="append", help="Specific stop rule(s) to run.")
     p_stop.add_argument("--model", default=None, help=f"Approved model (default from routing; {', '.join(APPROVED_MODELS)}).")
     p_stop.add_argument("--turn-key", default="", help="Idempotency key for refuse-once scoping.")
@@ -207,29 +181,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_intent.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds for each call (default {DEFAULT_TIMEOUT_S:g} from routing).")
     p_intent.add_argument("--kind", choices=INTENT_KINDS, default="delivered", help="What the third file holds: a delivered diff stat (default), a PLAN, or a spotter changed hunk.")
 
-    p_claim = sub.add_parser("claim-check", help="Check that cited evidence actually supports a claim.")
-    p_claim.add_argument("--grade", action="store_true", help="Grade an agent case with the tests key.")
-    p_claim.add_argument("--claim-file", type=Path, required=True, help="File holding the claim text.")
-    p_claim.add_argument("--evidence-file", type=Path, required=True, help="File holding the cited evidence.")
-    p_claim.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
-    p_claim.add_argument("--turn-key", default="", help="Refuse-once turn key (default: hash of claim + evidence).")
-    p_claim.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g} from routing).")
-
     pragmatism = sub.add_parser("pragmatism", help="Check intent against a cumulative diff summary on stdin. Prints clear or reassess.")
     pragmatism.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g}).")
 
     p_churn = sub.add_parser("churn", help="Say whether a review and its rechecks make progress or go round in circles (JSON on stdin); prints JSON.")
     p_churn.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
     p_churn.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g} from routing).")
-
-    p_bench = sub.add_parser("bench", help="Evaluate a rule against a >=40y/40n gold set (>=90%% precision and >=90%% recall).")
-    p_bench.add_argument("--rule", required=True, help="Rule name to benchmark.")
-    p_bench.add_argument("--gold", type=Path, required=True, help="JSONL gold set file.")
-    p_bench.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
-    p_bench.add_argument("--promote", action="store_true", help="Promote rule to 'once' if eligible.")
-    p_bench.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds for one attempt (default {STOP_TIMEOUT_S:g} from routing); one transient failure is retried.")
-    p_bench.add_argument("--kind", choices=BENCH_KINDS, default="delivered", help="plan: bench intent-preservation with the plan question and the strict > 0.5 line (the gold rows are plan-shaped).")
-    p_bench.add_argument("--deadline", type=float, default=DEFAULT_DEADLINE_S, help=f"Wall-clock seconds for each question, retries included (default {DEFAULT_DEADLINE_S:g}).")
 
     p_rollback = sub.add_parser(
         "prepare-rollback",
@@ -282,21 +239,6 @@ def main(
     session = _session_id()
 
     try:
-        if args.cmd == "confirm":
-            board_hash = "" if args.choice.isdecimal() else board_choice_hash(args.choice, LiveTurnEvidenceAdapter(), state)
-            session = state.confirm_record(args.request, args.choice, board_hash)
-            log.record_action(action_id=_new_id(), utc=_utc_now(), action="confirm", rule=EMPTY_PROMISE_RULE.name,
-                              playbook_id=EMPTY_PROMISE_RULE.playbook_id, model="", mode="", outcome="selected",
-                              confidence=None, duration_ms=int((clock() - started) * 1000), session=session,
-                              invocation_id=args.request,
-                              detail=board_hash if board_hash in (BOARD_CACHED, BOARD_UNVERIFIED) else f"record={args.choice}")
-            if board_hash == BOARD_CACHED:
-                print("The board is slow or unavailable. The local copy shows this item is open.")
-            elif board_hash == BOARD_UNVERIFIED:
-                print("The board is slow or unavailable. The local copy could not verify this item.")
-            print("Choice saved. Finish your reply.")
-            return 0
-
         if args.cmd == "mode":
             if args.target == "status":
                 for name, m in state.all_modes().items():
@@ -367,18 +309,16 @@ def main(
 
         stop_input = None
         if args.cmd == "stop":
-            completed_tools = None
+            stdin_session: Optional[str] = None
             if args.message_file:
                 text = args.message_file.read_text(encoding="utf-8")
                 turn_key = args.turn_key or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
                 stop_hook_active = False
-                transcript_path = args.transcript_path
             else:
-                text, inferred_key, stdin_session, stop_hook_active, stdin_transcript, completed_tools = _read_text_from_stop_stdin()
+                text, inferred_key, stdin_session, stop_hook_active = _read_text_from_stop_stdin()
                 if stdin_session and not session:
                     session = stdin_session
                 turn_key = args.turn_key or inferred_key or "empty"
-                transcript_path = args.transcript_path or stdin_transcript
             invocation_id = _new_id()
             if _is_stop_disabled_for_session(session):
                 log.record_action(
@@ -399,17 +339,14 @@ def main(
                 )
                 _maybe_kick_main_turn_sync()
                 return 0
-            stop_input = (text, turn_key, stop_hook_active, transcript_path, completed_tools, invocation_id)
+            stop_input = (text, turn_key, stdin_session, stop_hook_active, invocation_id)
 
-        ep_only_stop = args.cmd == "stop" and bool(args.rule) and all(r == EMPTY_PROMISE_RULE.name for r in args.rule)
-        experiment = (args.cmd in ("bench", "utility-sample") or getattr(args, "grade", False)
+        experiment = (args.cmd == "utility-sample"
                       or getattr(args, "model", None) is not None or bool(getattr(args, "message_file", None)))
         adapter_options: dict = {"experiment": experiment}
         route = None
         if args.cmd != "pragmatism":
-            role = role_for_rule(args.rule) if args.cmd == "bench" else args.cmd
-            if args.cmd == "utility-sample":
-                role = "stop"
+            role = "stop" if args.cmd == "utility-sample" else args.cmd
             routing_cfg = load_routing_config()
             route = routing_cfg.role(role).require_active()
             if routing_cfg.has_model_limits:
@@ -486,56 +423,33 @@ def main(
 
         if args.cmd == "stop":
             assert stop_input is not None
-            text, turn_key, stop_hook_active, transcript_path, completed_tools, invocation_id = stop_input
+            text, turn_key, stdin_session, stop_hook_active, invocation_id = stop_input
 
             requested_rules = list(args.rule) if args.rule else None
-            deadline_at = started + float(args.deadline)
 
             if requested_rules:
                 for name in requested_rules:
-                    if name not in STOP_RULES and name != EMPTY_PROMISE_RULE.name:
+                    if name not in STOP_RULES:
                         raise ValueError(f"unknown stop rule: {name!r}")
-                system1_rules = [r for r in requested_rules if r in STOP_RULES]
-                run_ep = EMPTY_PROMISE_RULE.name in requested_rules
+                system1_rules = requested_rules
             else:
                 system1_rules = list(STOP_RULES.keys())
-                run_ep = True
 
             if stop_hook_active:
-                if system1_rules:
-                    log.record_action(
-                        action_id=_new_id(),
-                        utc=_utc_now(),
-                        action="stop",
-                        rule="all",
-                        playbook_id="",
-                        model=args.model or "",
-                        mode="",
-                        outcome="pass-retry",
-                        confidence=None,
-                        duration_ms=0,
-                        session=session,
-                        invocation_id=invocation_id,
-                    )
-                if run_ep and (state.get_pending_promise(session or "default") is not None or ep_only_stop):
-                    ep_outcome = run_empty_promise_check(
-                        message_text=text,
-                        session=session,
-                        transcript_path=transcript_path,
-                        stop_hook_active=True,
-                        classifier=retrying_classifier, model=args.model, route=route,
-                        evidence=LiveTurnEvidenceAdapter(session=session, turn_id=turn_key, completed_tools=completed_tools, deadline_at=deadline_at, clock=clock),
-                        state=state,
-                        log=log,
-                        now_utc=_utc_now,
-                        now_ms=_ms_now,
-                        now_epoch=time.time,
-                        new_id=_new_id,
-                        invocation_id=invocation_id,
-                    )
-                    if ep_outcome.exit_code != 0:
-                        print(ep_outcome.message, file=sys.stderr)
-                        return ep_outcome.exit_code
+                log.record_action(
+                    action_id=_new_id(),
+                    utc=_utc_now(),
+                    action="stop",
+                    rule="all",
+                    playbook_id="",
+                    model=args.model or "",
+                    mode="",
+                    outcome="pass-retry",
+                    confidence=None,
+                    duration_ms=0,
+                    session=session,
+                    invocation_id=invocation_id,
+                )
                 _maybe_kick_main_turn_sync()
                 return 0
 
@@ -543,43 +457,26 @@ def main(
                 _maybe_kick_main_turn_sync()
                 return 0
 
-            outcomes = []
-            if system1_rules:
-                outcomes.extend(
-                    run_stop_check(
-                        message_text=text,
-                        model=args.model,
-                        rules=system1_rules,
-                        session=session,
-                        turn_key=turn_key,
-                        classifier=retrying_classifier(),
-                        state=state,
-                        log=log,
-                        now_utc=_utc_now,
-                        now_ms=_ms_now,
-                        new_id=_new_id,
-                        route=route,
-                        invocation_id=invocation_id,
-                    )
-                )
-            if run_ep:
-                outcomes.append(
-                    run_empty_promise_check(
-                        message_text=text,
-                        session=session,
-                        transcript_path=transcript_path,
-                        stop_hook_active=False,
-                        classifier=retrying_classifier, model=args.model, route=route,
-                        evidence=LiveTurnEvidenceAdapter(session=session, turn_id=turn_key, completed_tools=completed_tools, deadline_at=deadline_at, clock=clock),
-                        state=state,
-                        log=log,
-                        now_utc=_utc_now,
-                        now_ms=_ms_now,
-                        now_epoch=time.time,
-                        new_id=_new_id,
-                        invocation_id=invocation_id,
-                    )
-                )
+            seat_skip = None if args.message_file else stop_seat_skip(
+                os.environ.get("T3CODE_THREAD_ID"),
+                session_id=stdin_session or session,
+            )
+            outcomes = run_stop_check(
+                message_text=text,
+                model=args.model,
+                rules=system1_rules,
+                session=session,
+                turn_key=turn_key,
+                classifier=retrying_classifier(),
+                state=state,
+                log=log,
+                now_utc=_utc_now,
+                now_ms=_ms_now,
+                new_id=_new_id,
+                route=route,
+                invocation_id=invocation_id,
+                seat_skip=seat_skip,
+            )
             refused = [o for o in outcomes if o.exit_code != 0]
             for o in refused:
                 print(o.message, file=sys.stderr)
@@ -616,59 +513,6 @@ def main(
                 print("rate-limit: " + json.dumps(outcome.rate_limit, sort_keys=True, separators=(",", ":")), file=sys.stderr)
             print(f"intent-preservation: {outcome.outcome}")
             return 0
-
-        if args.cmd == "claim-check":
-            try:
-                claim = args.claim_file.read_text(encoding="utf-8")
-                evidence = args.evidence_file.read_text(encoding="utf-8")
-            except OSError as exc:
-                raise ValueError(f"claim-check: cannot read input file: {exc}") from exc
-            turn_key = args.turn_key or hashlib.sha256((claim + "\0" + evidence).encode("utf-8")).hexdigest()[:12]
-            outcome = run_claim_check(
-                claim=claim,
-                evidence=evidence,
-                model=args.model,
-                session=session,
-                turn_key=turn_key,
-                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_options),
-                state=state,
-                log=log,
-                now_utc=_utc_now,
-                now_ms=_ms_now,
-                new_id=_new_id,
-                route=route,
-            )
-            if outcome.exit_code != 0:
-                print(outcome.message, file=sys.stderr)
-                return outcome.exit_code
-            print(f"claim-check: {outcome.outcome}")
-            return 0
-
-        if args.cmd == "bench":
-            samples = _load_gold_jsonl(args.gold)
-            res = run_bench(
-                rule=args.rule,
-                model=args.model,
-                samples=samples,
-                promote=args.promote,
-                classifier=retrying_classifier(),
-                state=state,
-                log=log,
-                now_utc=_utc_now,
-                now_ms=_ms_now,
-                new_id=_new_id,
-                session=session,
-                kind=args.kind,
-                route=route,
-            )
-            status = "ELIGIBLE" if res.eligible else "NOT_ELIGIBLE"
-            print(
-                f"{status} rule={res.rule} model={res.model} "
-                f"pos={res.positives} neg={res.negatives} "
-                f"tp={res.true_positives} fp={res.false_positives} fn={res.false_negatives} "
-                f"precision={res.precision:.3f} recall={res.recall:.3f} ({res.reason})"
-            )
-            return 0 if res.eligible else 2
     except RuntimeError as exc:
         print(f"agent-check: {exc}", file=sys.stderr)
         return 2
