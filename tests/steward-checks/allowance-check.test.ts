@@ -97,6 +97,7 @@ describe("allowance-check.ts as a process", () => {
     const midnight = { resetsAt: "2026-12-30T08:00:00.000Z", keep: 10 };
     const four = { resetsAt: "2026-12-30T00:00:00.000Z", keep: 10 };
     assert.deepEqual(await read("bad", second), midnight);
+    rmSync(join(home, "state/steward-checks/allowances/announced.json"));
     assert.deepEqual(await read(beacon("0"), second), midnight);
     assert.deepEqual(await read(beacon("2"), second), four);
     assert.deepEqual(await read("bad", "bad"), four);
