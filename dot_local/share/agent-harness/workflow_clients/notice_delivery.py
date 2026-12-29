@@ -187,8 +187,12 @@ def due(previous, now, minutes):
 
 def deliver(args):
     command = args[0]
+    replace_key = ''
     if command in CHATS:
-        purpose, = args[1:]
+        if len(args) == 4 and args[2] == '--replace' and args[3].strip():
+            purpose, replace_key = args[1], args[3].strip()
+        else:
+            purpose, = args[1:]
         text = sys.stdin.read().strip()
         if not text:
             raise ValueError('Empty message')
@@ -230,6 +234,9 @@ def deliver(args):
                 if purpose == 'correction' and not unsent:
                     return True
                 entry['routine'] = True
+                if replace_key:
+                    entry['replace_key'] = replace_key
+                    pending = [item for item in pending if item.get('chat_delivered') or item.get('replace_key') != replace_key]
                 pending.append(entry)
                 save(queue, json.dumps(pending))
                 log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])

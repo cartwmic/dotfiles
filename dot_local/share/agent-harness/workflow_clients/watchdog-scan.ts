@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
 import type { RelayRead } from "./ask-owner.ts";
-import { appendWorkflowRow, bareId, deliverToThread, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, collectUpdate, deliverToThread, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
 import { planeItemBin } from "./plane-item.ts";
 import { trackGates } from "./stalled-items.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
@@ -553,16 +553,26 @@ export function faultNotice(main: string[], stuck: string[]): string {
   return [`Watchdog: ${wrong}`, `What it needs: ${needs.join("; ")}. The watchdog changed nothing.`, ...more, ...rest.map((line) => `- ${line}`)].join("\n");
 }
 
+const ROUTINE_WATCHDOG_RE = /^(Check for a lead or a named wait|nothing has merged in dotfiles since)\b/;
+
 // Sends that message. Its lines go from the state file only when it was delivered, so any other end leaves them for the next scan.
 async function tellCoordinator(main: string[], stuck: string[], gap?: MergeGap): Promise<boolean> {
   const all = gap ? [...stuck, gap.line] : stuck;
-  const sent = await deliverNotice("stuck-work", readThreadId().threadId, faultNotice(main, all), {
+  const text = faultNotice(main, all);
+  const allRoutine = main.length === 0 && all.length > 0 && all.every((line) => ROUTINE_WATCHDOG_RE.test(line));
+  const markDone = (saved: Alerted) => {
+    markTold(saved, { main, stuck });
+    if (gap) markMergeGapTold(saved, gap);
+  };
+  if (allRoutine && collectNotices() && await collectUpdate(runIntentCommand, "coordinator", text)) {
+    updateAlerted(markDone);
+    appendWorkflowLog("watchdog-hourly", "sent", "stuck-work queued", { action: "watchdog-delivery", kind: "stuck-work", route: "routine", state: "delivered", destination: readThreadId().threadId, items: all, notifyFailures: 0 });
+    return true;
+  }
+  const sent = await deliverNotice("stuck-work", readThreadId().threadId, text, {
     items: [...main, ...all],
     marker: readAlerted(commonPaths().alertedPath).untold.marker,
-    told: (saved) => {
-      markTold(saved, { main, stuck });
-      if (gap) markMergeGapTold(saved, gap);
-    },
+    told: markDone,
   });
   // Its row counts what the Coordinator was told, and the check for dropped requests holds such a lead back: so it is written now, not when the scan found the lead.
   if (sent.ok) for (const [, threadId, minutes] of all.map((line) => LEAD_LINE.exec(line) ?? [])) {
@@ -1048,6 +1058,7 @@ const KUBECONFIG_REF = "op://developer/homelab-bot/kubeconfig";
 const K8S_TIMEOUT_MS = 30_000;
 
 async function scanStewards(opBin: string, kubectlBin: string, registerPath: string, alerted: Alerted, found: Candidates, now: number): Promise<string> {
+  if (stewardHostname() !== "omarchy") return "skipped: only omarchy scans Kubernetes stewards";
   const kubectl = findOnPath(kubectlBin);
   const op = findOnPath(opBin);
   if (!kubectl || !op) return `skipped: no ${!kubectl ? "kubectl" : "op"} on this host`;

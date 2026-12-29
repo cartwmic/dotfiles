@@ -461,6 +461,68 @@ same(acks()[0], { unranked: ['t-unranked'], top_only_plans: ['codex'], room_offe
 if (!ok.coord.some((m) => m.includes('pace-check mark t-unranked --rank N'))) fail('unranked notice must include pace-check mark command');
 """)
 
+    def test_routine_program_notices_collect_while_urgent_stay_direct(self):
+        run("routine-programs", r"""
+const sender = path.join(clients, 'notice_delivery.py');
+fs.copyFileSync(path.join(repoRoot, 'dot_local/share/agent-harness/workflow_clients/notice_delivery.py'), sender);
+fs.copyFileSync(path.join(repoRoot, 'dot_local/share/agent-harness/workflow_clients/notice_usage.py'), path.join(clients, 'notice_usage.py'));
+const state = path.join(tmpState, 'agent-ops');
+fs.mkdirSync(state, { recursive: true });
+fs.writeFileSync(path.join(state, 'notice-minutes'), '20');
+const waitingCoord = path.join(state, 'waiting-coordinator.json');
+const readWaiting = () => (fs.existsSync(waitingCoord) ? JSON.parse(fs.readFileSync(waitingCoord, 'utf8')) : []);
+
+const tickFile = path.join(tmpRoot, 'pace-tick.json');
+const ackFile = path.join(tmpRoot, 'pace-ack.jsonl');
+const paceBin = fakeBin('pace-check', `
+if [ "$1 $2" = "tick --json" ]; then
+  cat '${tickFile}'
+  exit 0
+fi
+if [ "$1" = "ack-notices" ]; then
+  cat >> '${ackFile}'
+  printf '\\n' >> '${ackFile}'
+  exit 0
+fi
+exit 2
+`);
+process.env.WATCHDOG_PACE_CHECK_BIN = paceBin;
+
+// 1. Multiple room_offers combine into one queued routine entry; unranked queues; top_only_alerts stays direct.
+show({ driver: 'antigravity', used: 20, reset: 100 });
+fs.writeFileSync(tickFile, JSON.stringify({
+  released: [],
+  held: ['t-1', 't-2'],
+  top_only_alerts: ['Pace check: claudeAgent is over pace with only top-ranked work running; nothing was held.'],
+  top_only_plans: ['claudeAgent'],
+  room_offers: [
+    'Pace check: 1 chat(s) held on codex; antigravity has room if you want to move a lead.',
+    'Pace check: 2 chat(s) held on claudeAgent; antigravity has room if you want to move a lead.',
+  ],
+  room_offer_plans: ['codex->antigravity', 'claudeAgent->antigravity'],
+  unranked: [{ thread: 't-unranked', title: 'Unranked task', plan: 'codex' }],
+  flush_errors: 0,
+}));
+const r1 = await scan();
+if (!r1.coord.some((m) => m.includes('only top-ranked work running'))) fail('top_only_alerts must still go direct');
+if (r1.coord.some((m) => m.includes('has room if you want to move'))) fail('room_offers must queue, not go direct');
+if (r1.coord.some((m) => m.includes('Unranked lead(s)'))) fail('unranked must queue, not go direct');
+const q1 = readWaiting();
+const roomEntries = q1.filter((e) => e.text.includes('has room if you want to move'));
+same(roomEntries.length, 1, 'multiple room_offers combine into one queued entry');
+if (!roomEntries[0].text.includes('codex') || !roomEntries[0].text.includes('claudeAgent')) fail('combined room_offers must carry both lines');
+if (!q1.some((e) => e.text.includes('Unranked lead(s)'))) fail('unranked must be queued in waiting-coordinator.json');
+
+// 2. Non-outage watchdog reminders queue, while broken main stays direct.
+const scanMod = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+await scanMod.tellCoordinator([], ['Check for a lead or a named wait, oldest first: AGENT-757.']);
+const q2 = readWaiting();
+if (!q2.some((e) => e.text.includes('Check for a lead or a named wait'))) fail('non-outage reminder must queue');
+const beforeDirect = sends().length;
+await scanMod.tellCoordinator(['dotfiles: RED on abc123'], []);
+same(sends().length, beforeDirect + 1, 'broken main must stay direct');
+""")
+
 
 if __name__ == "__main__":
     unittest.main()

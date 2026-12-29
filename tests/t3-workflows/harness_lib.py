@@ -2487,6 +2487,7 @@ const fresh12 = () => {
   for (const k of ['STEWARD_WATCHDOG_THREADS', 'STEWARD_WATCHDOG_K8S', 'WATCHDOG_STALL_MINUTES', 'WATCHDOG_SQLITE_TIMEOUT_MS', 'WATCHDOG_AGENTS_REGISTER']) delete process.env[k];
   process.env.WATCHDOG_T3_DB = t3DbFile;
   process.env.WATCHDOG_SQLITE_BIN = 'sqlite3';
+  process.env.STEWARD_HOSTNAME = 'omarchy';
   makeT3Db(t3DbFile, healthyDbRows());
   healthyK8s();
   fs.rmSync(k8sCalls, { force: true });

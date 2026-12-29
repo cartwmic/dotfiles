@@ -41,9 +41,11 @@ async function warnAllowances(now: number, test = false): Promise<string> {
       const markFor = () => (remaining.size === 0 ? notice.mark : { ...notice.mark, pending: [...remaining], pendingText: notice.text, pendingName: notice.name });
       for (const role of roles) {
         const dest = resolveRole(role);
-        if (!test && notice.mark?.side === "in" && (role === "coordinator" || role === "main") &&
+        const isBackIn = notice.mark?.side === "in" && (role === "coordinator" || role === "main") &&
             reading.paceChanges?.some((c: { name: string; to: string; reset?: boolean }) =>
-              c.name === notice.name && c.to === "in" && !c.reset) &&
+              c.name === notice.name && c.to === "in" && !c.reset);
+        const isTooSlow = notice.mark?.side === "low" && role === "coordinator";
+        if (!test && (isBackIn || isTooSlow) &&
             collectNotices() && await collectUpdate(runCommandResult, role, notice.text)) {
           remaining.delete(role);
           const latest = readAllowanceState();
@@ -162,6 +164,13 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
     const message = resume
       ? `Resume ${resume} before starting new work.${parsed.wake_model ? " Room on " + parsed.wake_model + "." : ""} ${parsed.wake_model ? "Check the latest allowance before resuming." : "Check the lead and choose the account manually."}`
       : `Slot open (${trigger}): next ready item is ${pick.item.key} (${pick.item.title}) on ${pick.model.label} (${pick.model.name}). Run \`lead-next\` to review and launch.`;
+    const saveSlot = () => {
+      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" });
+    };
+    if (collectNotices() && await collectUpdate(runCommandResult, "coordinator", message, "slot-open")) {
+      saveSlot();
+      return row("told", "queued", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
+    }
     const sent = await deliverNotice("slot-open", coord, message, {
       items: [pick.item.key, `lead-next:${actionId}`],
       told: (saved) => { saved.slotWake = { lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" }; },
@@ -217,16 +226,18 @@ async function tickPaceCheck(now: number): Promise<string> {
     if (unranked.length > 0) {
       const lines = unranked.map((u) => `- ${u.thread} (${u.plan}): ${u.title} — run \`pace-check mark ${u.thread} --rank N\``);
       const text = `Unranked lead(s) passed pace-check:\n${lines.join("\n")}`;
-      const sent = await deliverNotice("pace-check", coord, text, { items: unranked.map((u) => u.thread) });
-      if (sent.ok) {
+      const ok = (collectNotices() && await collectUpdate(runCommandResult, "coordinator", text))
+        || (await deliverNotice("pace-check", coord, text, { items: unranked.map((u) => u.thread) })).ok;
+      if (ok) {
         for (const u of unranked) ackUnranked.push(u.thread);
       } else unsent += 1;
     }
-    for (let i = 0; i < roomOffers.length; i++) {
-      const sent = await deliverNotice("pace-check", coord, roomOffers[i]!, { items: ["pace-check-room"] });
-      if (sent.ok) {
-        const p = report.room_offer_plans?.[i];
-        if (p) ackRoomPlans.push(p);
+    if (roomOffers.length > 0) {
+      const text = roomOffers.join("\n");
+      const ok = (collectNotices() && await collectUpdate(runCommandResult, "coordinator", text, "pace-check-room"))
+        || (await deliverNotice("pace-check", coord, text, { items: ["pace-check-room"] })).ok;
+      if (ok) {
+        for (const p of report.room_offer_plans ?? []) if (p) ackRoomPlans.push(p);
       } else unsent += 1;
     }
     if (ackUnranked.length || ackTopPlans.length || ackRoomPlans.length) {

@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { harnessOfInstance, isLeadJob, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModel } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel, t3Bin } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, collectNotices, collectUpdate, makeAskOwner, readThreadId, sendToThread, setThreadModel, t3Bin } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { scheduleApproval, scheduleApprovalNow, approvalsPath, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { isOff as casesAreOff } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
@@ -364,6 +364,8 @@ interface StewardSpec {
   tryOut?: true;
   // `coordinator`: a finding is sent in a step of its own (`deliverNotice`), so that `ack` can follow it; every other steward's finding is the message of the run's end. `deliverHeader` is the line below the first two of the message (default `<name>:`).
   deliver?: "coordinator";
+  // Routine digests wait for the Coordinator's 20-minute delivery when notice collection is active.
+  routine?: true;
   // A run that finds an earlier one of this job still going starts nothing (`skipped-concurrent`): T3 has no such setting.
   oneAtATime?: true;
   // The lead's model or the `neon` reviewer's: the one with more recent burn-rate headroom from the allowance log (falling back to raw week left per hour), respecting the live 15% five-hour floor (roomiest).
@@ -732,6 +734,7 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     reads: "week",
     tryOut: true,
+    routine: true,
     // Brings the page of repeated failures up to date, logs its URL and tells the Coordinator what it says about the failures that repeat (its `todo:` lines, told only when a repair took another step). It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
     precheck: { kind: "mistakes-report", timeoutMs: 15 * 60_000 },
     task: `Read the page of repeated failures named below and report the patterns that repeat. ${SCOUT_RULE} The status is \`healthy\` if there is nothing new.`,
@@ -767,6 +770,7 @@ const STEWARDS: StewardSpec[] = [
     // standing.py inputs is the model-free check: it prints `wake: false` when the owner wrote nothing in T3 or on a page, nothing is due a re-send, nothing sent is unacknowledged and the tracked findings were judged today. When it wakes it has already written the owner's messages and their answers.
     precheck: { kind: "skill-script", skill: "auditing-obligations", script: "standing.py", args: ["inputs"], timeoutMs: 600_000 },
     deliver: "coordinator",
+    routine: true,
     deliverHeader: "steward-obligations: unvouched leads, check live state before acting.",
     ack: {
       skill: "auditing-obligations",
@@ -789,6 +793,7 @@ const STEWARDS: StewardSpec[] = [
     threadKey: "steward-board-grooming",
     trigger: daily("07:00"),
     project: SCRATCH_PROJECT,
+    routine: true,
     task:
       "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue. Before you list a GitHub issue, or a Plane item that mirrors one, read the issue's GitHub label names; if it is labelled parked, do not list it until the label is removed. " +
       `${ARCHIVED_RULE} ${SCOUT_RULE} If you keep your own notes, as before, save them with the shell in your working folder: you have no file tool. List each item with its link. ${REPLY_RULE}`,
@@ -799,6 +804,7 @@ const STEWARDS: StewardSpec[] = [
     trigger: daily("07:20"),
     minDaysSinceLastRun: 3,
     project: SCRATCH_PROJECT,
+    routine: true,
     task:
       "Review gaps, every third day: find work that is done (a merged PR or a closed Plane item) but has no review and no follow-up ask recorded, and say for each whether a review is needed or why none is. " +
       "Before calling any merged PR unreviewed, check both review stores in addition to GitHub: " +
@@ -975,7 +981,20 @@ for (const spec of STEWARDS) {
           if (tryOut || !isNoticeOutcome(result.outcome)) return result;
           const owner = yield* getOwner();
           if (owner.threadId) {
-            yield* helpers.notifyRunEnd(owner, result.outcome === "flagged" ? { ...result, message: findingMessage(`[${spec.name} · ${run.id}]`, result.summary) } : result);
+            const msg = result.outcome === "flagged" ? findingMessage(`[${spec.name} · ${run.id}]`, result.summary) : "";
+            if (spec.routine && result.outcome === "flagged" && collectNotices()) {
+              const queued = yield* step(
+                "queue-routine-end",
+                { returns: Schema.Struct({ ok: Schema.Boolean }) },
+                Effect.gen(function* () {
+                  const ok = yield* Effect.promise(() => collectUpdate(runCommandResult, "coordinator", msg));
+                  if (ok) appendWorkflowLog(spec.name, "delivered", "queued for Coordinator routine delivery", { ...runExtra, route: "routine" });
+                  return { ok };
+                }),
+              );
+              if (queued.ok) return result;
+            }
+            yield* helpers.notifyRunEnd(owner, result.outcome === "flagged" ? { ...result, message: msg } : result);
           } else {
             // Nobody to send it to. Other workflows log that as skipped; a steward opens no card that shows its result, so here it is a lost message.
             yield* step(
@@ -1351,7 +1370,15 @@ for (const spec of STEWARDS) {
                 appendWorkflowLog(spec.name, "deliver-failed", "no Coordinator thread id; nothing was sent", runExtra);
                 return { ok: false, detail: "no Coordinator thread id; nothing was sent" };
               }
-              const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, findingMessage(spec.deliverHeader ?? `${spec.name}:`, reply)));
+              const text = findingMessage(spec.deliverHeader ?? `${spec.name}:`, reply);
+              if (spec.routine && collectNotices()) {
+                const queued = yield* Effect.promise(() => collectUpdate(runCommandResult, "coordinator", text));
+                if (queued) {
+                  appendWorkflowLog(spec.name, "delivered", "queued for Coordinator routine delivery", { ...runExtra, route: "routine" });
+                  return { ok: true, detail: "" };
+                }
+              }
+              const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, text));
               if (!res.ok) {
                 appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
                 return { ok: false, detail: res.detail };
