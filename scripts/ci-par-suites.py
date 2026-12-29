@@ -32,6 +32,14 @@ import time
 import unittest   # with unittest.main and the loader and runner: what `-m unittest` imports before it runs, paid here once
 
 
+def result_type(base):
+    if not os.environ.get("CI_NIGHTLY_EVENTS"):
+        return base
+    import runpy
+    recording = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nightly_result.py"))["recording"]
+    return recording(base)
+
+
 def _preimport_stdlib():
     """Pre-import common stdlib modules before forking on multi-suite CI runs, skipped for tiny test runs."""
     import argparse  # noqa: F401
@@ -169,7 +177,7 @@ def run_listed(spec, out_path):
             super().addUnexpectedSuccess(test)
             self._record(test, "unexpected-success")
 
-    result = unittest.TextTestRunner(verbosity=2, resultclass=EventResult).run(unittest.TestLoader().loadTestsFromNames(names))
+    result = unittest.TextTestRunner(verbosity=2, resultclass=result_type(EventResult)).run(unittest.TestLoader().loadTestsFromNames(names))
     events.close()
     return 0 if result.wasSuccessful() else 1
 
@@ -209,7 +217,7 @@ def run_suite(spec, out_path, resultclass=None):
                             f.writelines(tid + "\n" for tid in test_ids(test))
                         return super().run(test)
 
-                Runner.resultclass = resultclass or Runner.resultclass
+                Runner.resultclass = result_type(resultclass or Runner.resultclass)
                 unittest.main(module=None, argv=sys.argv, testRunner=Runner)  # preserve unittest exit 5 for empty discovery
     except SystemExit as e:   # unittest's own exit: its code, as the new process would exit
         rc = e.code if isinstance(e.code, int) else 1
@@ -249,6 +257,9 @@ def main():
     done = {}
     admission = Admission(jobs)
     can_watch = hasattr(os, "pidfd_open")
+    nightly = os.environ.get("CI_NIGHTLY_EVENTS")
+    if nightly:
+        from nightly_result import command
     while pending or running:
         admission.read()
         while pending and (admission.may_start(len(running)) if can_watch else len(running) < jobs):
@@ -267,6 +278,8 @@ def main():
                 for fd in pidfds.values():   # the other children's descriptors are not this suite's
                     os.close(fd)
                 run_suite(spec, out_file(i))
+            if nightly:
+                command(pid, specs[i])
             running[pid] = (i, time.monotonic())
             if can_watch:
                 pidfds[pid] = os.pidfd_open(pid)
@@ -289,6 +302,8 @@ def main():
                     os.close(pidfds.pop(pid))
                 i, started = running.pop(pid)
                 rc = os.waitstatus_to_exitcode(status)
+                if nightly:
+                    command(pid, specs[i], rc)
                 with open(out_file(i), encoding="utf-8", errors="replace") as f:
                     out = f.read()
                 os.unlink(out_file(i))
