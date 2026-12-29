@@ -40,26 +40,22 @@ def answering_recent_coordinator_question(coord_thread):
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
     try:
         with contextlib.closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=0.5)) as conn:
-            row = conn.execute("""SELECT created_at
+            qs = conn.execute("""SELECT created_at
                 FROM orchestration_v2_projection_messages
                 WHERE thread_id IN (?,?) AND role='user' AND created_at>=?
                   AND json_extract(payload_json, '$.senderThreadId') IN (?,?)
                   AND instr(COALESCE(json_extract(payload_json, '$.text'), ''), '?') > 0
-                ORDER BY created_at DESC LIMIT 1""",
-                (sender, 'mcp:' + sender, cutoff, bare_coord, 'mcp:' + bare_coord)).fetchone()
-            if not row:
+                ORDER BY created_at ASC""",
+                (sender, 'mcp:' + sender, cutoff, bare_coord, 'mcp:' + bare_coord)).fetchall()
+            if not qs:
                 return False
-            replied = conn.execute("""SELECT 1 FROM orchestration_v2_projection_messages
+            replies = conn.execute("""SELECT json_extract(payload_json, '$.text')
+                FROM orchestration_v2_projection_messages
                 WHERE thread_id IN (?,?) AND role='user' AND created_at>?
-                  AND json_extract(payload_json, '$.senderThreadId') IN (?,?)
-                  AND NOT (
-                    lower(ltrim(COALESCE(json_extract(payload_json, '$.text'), ''))) LIKE 'urgent%'
-                    OR lower(ltrim(COALESCE(json_extract(payload_json, '$.text'), ''))) LIKE 'stop%'
-                    OR lower(ltrim(COALESCE(json_extract(payload_json, '$.text'), ''))) LIKE '[alert-steward]%'
-                    OR lower(ltrim(COALESCE(json_extract(payload_json, '$.text'), ''))) LIKE '[automatic,%'
-                  ) LIMIT 1""",
-                (bare_coord, 'mcp:' + bare_coord, row[0], sender, 'mcp:' + sender)).fetchone()
-            return replied is None
+                  AND json_extract(payload_json, '$.senderThreadId') IN (?,?)""",
+                (bare_coord, 'mcp:' + bare_coord, qs[0][0], sender, 'mcp:' + sender)).fetchall()
+            ordinary_replies = sum(1 for (t,) in replies if not IMMEDIATE_RE.match((t or '').lstrip()))
+            return ordinary_replies < len(qs)
     except (sqlite3.Error, OSError, ValueError):
         return False
 

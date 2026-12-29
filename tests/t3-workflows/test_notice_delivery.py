@@ -296,21 +296,33 @@ sys.exit(int(first))
         five_min_ago = (now - timedelta(minutes=5)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
         two_hours_ago = (now - timedelta(hours=2)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
         with sqlite3.connect(db) as conn:
-            # Question from Coordinator 10 min ago, followed by a context note without '?' 8 min ago,
-            # plus an unrelated URGENT warning from the lead 7 min ago -> the actual answer still passes immediately.
+            # Two questions from Coordinator in the last hour, plus a non-question context note and
+            # unrelated immediate sends (URGENT, BLOCKED) -> both ordinary answers pass immediately, third bundles.
+            nine_min_ago = (now - timedelta(minutes=9)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
             eight_min_ago = (now - timedelta(minutes=8)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
             seven_min_ago = (now - timedelta(minutes=7)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+            six_min_ago = (now - timedelta(minutes=6)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
             conn.execute('INSERT INTO received VALUES(?,?,?)',
                          ('mcp:lead-1', ten_min_ago, json.dumps({'senderThreadId': 'mcp:coord', 'text': 'Can this wait until tomorrow?'})))
+            conn.execute('INSERT INTO received VALUES(?,?,?)',
+                         ('mcp:lead-1', nine_min_ago, json.dumps({'senderThreadId': 'mcp:coord', 'text': 'And did tests pass?'})))
             conn.execute('INSERT INTO received VALUES(?,?,?)',
                          ('mcp:lead-1', eight_min_ago, json.dumps({'senderThreadId': 'mcp:coord', 'text': 'Context: no hurry.'})))
             conn.execute('INSERT INTO received VALUES(?,?,?)',
                          ('mcp:coord', seven_min_ago, json.dumps({'senderThreadId': 'mcp:lead-1', 'text': 'URGENT: disk full.'})))
+            conn.execute('INSERT INTO received VALUES(?,?,?)',
+                         ('mcp:coord', six_min_ago, json.dumps({'senderThreadId': 'mcp:lead-1', 'text': 'BLOCKED: waiting on key.'})))
         self.assertIsNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Yes, it can wait.'}))
-        # Once the reply is recorded in history, a later unrelated update from lead-1 bundles again.
         with sqlite3.connect(db) as conn:
             conn.execute('INSERT INTO received VALUES(?,?,?)',
                          ('mcp:coord', five_min_ago, json.dumps({'senderThreadId': 'mcp:lead-1', 'text': 'Yes, it can wait.'})))
+        # Second answer to second question still passes immediately.
+        self.assertIsNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Tests passed.'}))
+        four_min_ago = (now - timedelta(minutes=4)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        with sqlite3.connect(db) as conn:
+            conn.execute('INSERT INTO received VALUES(?,?,?)',
+                         ('mcp:coord', four_min_ago, json.dumps({'senderThreadId': 'mcp:lead-1', 'text': 'Tests passed.'})))
+        # Once both questions are answered, a later unrelated update from lead-1 bundles again.
         self.assertIsNotNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Status update: PR is green.'}))
         # Non-question Coordinator assignment (no '?') or question older than 1 hour still bundles.
         with sqlite3.connect(db) as conn:
@@ -321,14 +333,15 @@ sys.exit(int(first))
         self.assertIsNotNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Started.'}, {'T3CODE_THREAD_ID': 'mcp:lead-2'}))
         self.assertIsNotNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Late reply.'}, {'T3CODE_THREAD_ID': 'mcp:lead-3'}))
 
-        # Scheduled tick (not only manual flush) delivers all 4 bundled messages cleanly in order.
+        # Scheduled tick delivers all 4 bundled messages together in one single send to coord.
         (self.state/'notice-hour').write_text(datetime.now(timezone.utc).isoformat())
         self.send('tick')
         delivered = self.deliveries()
-        self.assertIn('Card opened, resting for decisions.', delivered)
-        self.assertIn('Status update: PR is green.', delivered)
-        self.assertIn('Started.', delivered)
-        self.assertIn('Late reply.', delivered)
+        self.assertEqual(delivered.count('coord'), 1)
+        self.assertEqual(
+            [m for m in delivered if m and m != 'coord' and not m.startswith('Agent update from ')],
+            ['Card opened, resting for decisions.', 'Status update: PR is green.', 'Started.', 'Late reply.'],
+        )
 
 
 if __name__ == "__main__":
