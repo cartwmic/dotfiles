@@ -389,7 +389,7 @@ AGENT_TESTS = (
 def score_inventory():
     def table(rows):
         body = "".join(
-            "<tr><th>%s</th><td>%s</td><td>Evaluation lead · not yet scored against your answers</td><td>%s</td></tr>"
+            "<tr><td><strong>%s</strong></td><td>%s</td><td>Evaluation lead · not yet scored against your answers</td><td>%s</td></tr>"
             % (escape(name), escape(action), escape(need)) for name, action, need in rows)
         return ('<div class="wrap"><table><tr><th>Check</th><th>What it covers</th>'
                 '<th>Who scores it and where it stands</th><th>Examples the lead needs</th></tr>'
