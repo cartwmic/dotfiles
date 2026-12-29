@@ -26,25 +26,44 @@ GUARD_LIMIT_S = 25  # longer than the classifier's own 15 s, for one that is slo
 def decide(raw):
     data = json.loads(raw)
     call = data.get("toolCall") if isinstance(data, dict) else None
-    if not isinstance(call, dict) or call.get("name") != "run_command":
+    if not isinstance(call, dict):
         return {"decision": ALLOW}
+    name = call.get("name")
     args = call.get("args")
-    command = args.get("CommandLine") if isinstance(args, dict) else None
-    if not isinstance(command, str) or not command.strip():
+    if name == "run_command":
+        command = args.get("CommandLine") if isinstance(args, dict) else None
+        if not isinstance(command, str) or not command.strip():
+            return {"decision": ALLOW}
+        payload = {"tool_name": "run_command", "tool_input": {"command": command}}
+    elif name == "grep_search":
+        if not isinstance(args, dict):
+            return {"decision": ALLOW}
+        tool_input = {"path": args["SearchPath"]} if "SearchPath" in args else {}
+        payload = {"tool_name": "Grep", "tool_input": tool_input}
+    elif name == "find_by_name":
+        if not isinstance(args, dict):
+            return {"decision": ALLOW}
+        tool_input = {}
+        if "SearchDirectory" in args:
+            tool_input["path"] = args["SearchDirectory"]
+        if "Pattern" in args:
+            tool_input["pattern"] = args["Pattern"]
+        payload = {"tool_name": "Glob", "tool_input": tool_input}
+    else:
         return {"decision": ALLOW}
     here = os.path.dirname(os.path.abspath(__file__))
     script = os.path.join(here, "refuse_pattern_kill.py")
     if not os.path.isfile(script):
         return {"decision": ALLOW}  # python exits 2 for a file it cannot open, which would read as a refusal
-    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) and os.path.isdir(data["cwd"]) else None
-    payload = {"tool_name": "run_command", "tool_input": {"command": command}}
-    if cwd:
-        payload["cwd"] = cwd
+    raw_cwd = data.get("cwd") if isinstance(data.get("cwd"), str) and data.get("cwd") else None
+    run_cwd = raw_cwd if raw_cwd and os.path.isdir(raw_cwd) else None
+    if raw_cwd:
+        payload["cwd"] = raw_cwd
     if isinstance(data.get("conversationId"), str):
         payload["session_id"] = data["conversationId"]
     try:
         py_flags = ["-I", "-B"] if sys.dont_write_bytecode else ["-I"]
-        result = subprocess.run([sys.executable, *py_flags, script], input=json.dumps(payload), capture_output=True, text=True, timeout=GUARD_LIMIT_S, cwd=cwd)
+        result = subprocess.run([sys.executable, *py_flags, script], input=json.dumps(payload), capture_output=True, text=True, timeout=GUARD_LIMIT_S, cwd=run_cwd)
     except subprocess.TimeoutExpired:
         return {"decision": "deny", "reason": runpy.run_path(os.path.join(here, "guard_deadline.py"))["expired"]("shell command check", GUARD_LIMIT_S, "antigravity")}
     if result.returncode == 2:

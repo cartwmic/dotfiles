@@ -48,6 +48,7 @@ LONG_BODY_FLAGS = ("--data", "--data-raw", "--data-binary", "--data-urlencode", 
 BODY_SHORT = "dFT"  # curl short options whose value is a request body or an uploaded file
 VALUE_SHORT = "AbcCDeEHKmoPQrtuUwxyYz"  # the other short options that take a value (their value is not a URL)
 REVISION_FIELDS = ("title", "content", "edits", "kind", "files", "description", "icon", "tags", "capabilities")
+PATCH_WRITE_HEADER = re.compile(r"^\*\*\* (?:Add File|Update File|Move to): (.+)$")
 
 
 class Unreadable(Exception):
@@ -283,6 +284,16 @@ def kill_switch_path(path):
     return isinstance(path, str) and os.path.basename(path.rstrip("/")) == "disable-shartifact-vouch"
 
 
+def patch_targets_kill_switch(patch):
+    if not isinstance(patch, str):
+        return False
+    for line in patch.splitlines():
+        match = PATCH_WRITE_HEADER.match(line.rstrip("\r"))
+        if match and kill_switch_path(match.group(1).strip()):
+            return True
+    return False
+
+
 def decide(data):
     """Returns (rule, matched, denial or None, reason) or None when the call is not one of this hook's."""
     tool, tool_input = data.get("tool_name"), data.get("tool_input") or {}
@@ -297,7 +308,12 @@ def decide(data):
             why = "the vouch kill switch is the operator's: an agent does not create it"
             return "shartifact-vouch", "kill-switch write", "shartifact-vouch gate: %s." % why, why
         return None
-    if tool == "Bash":
+    if tool == "apply_patch":
+        if patch_targets_kill_switch(tool_input.get("command")):
+            why = "the vouch kill switch is the operator's: an agent does not create it"
+            return "shartifact-vouch", "kill-switch write", "shartifact-vouch gate: %s." % why, why
+        return None
+    if tool in ("Bash", "Monitor"):
         command = str((tool_input or {}).get("command", ""))
         if not LOOKS_GUARDED.search(command):
             return None
@@ -339,10 +355,10 @@ def main():
             print(guard_deadline.expired(CHECK, timeout_s(), "check"), file=sys.stderr)
             return 2
     except Exception as exc:  # a bug while deciding must not let a publish through
-        command = str((data.get("tool_input") or {}).get("command", "")) if tool == "Bash" else ""
-        if tool == "Bash" and not LOOKS_GUARDED.search(command):
+        command = str((data.get("tool_input") or {}).get("command", "")) if tool in ("Bash", "Monitor") else ""
+        if tool in ("Bash", "Monitor") and not LOOKS_GUARDED.search(command):
             return 0
-        if tool not in (CREATE, UPDATE, PLANE_PAGE, "Bash", "Write", "Edit", "NotebookEdit"):
+        if tool not in (CREATE, UPDATE, PLANE_PAGE, "Bash", "Monitor", "Write", "Edit", "NotebookEdit", "apply_patch"):
             return 0
         reason = "failed while checking (%s)" % type(exc).__name__
         log("deny", "shartifact-vouch", tool, cwd, "crash", reason)

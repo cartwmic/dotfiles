@@ -36,7 +36,7 @@ else
 fi
 
 echo "== 3. the installed guard command, fed recorded payloads"
-cmd=$(jq -r '[.hooks.preToolUse[]? | select(.matcher == "Shell" and ((.command // "") | contains("shell_guard.py")))] | .[0].command // empty' "$hooks" 2>/dev/null || true)
+cmd=$(jq -r '[.hooks.preToolUse[]? | select(((.matcher // "") | contains("Shell")) and ((.command // "") | contains("shell_guard.py")))] | .[0].command // empty' "$hooks" 2>/dev/null || true)
 if [ -z "$cmd" ]; then
   fail "no Shell guard entry in $hooks"
 else

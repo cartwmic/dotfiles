@@ -25,15 +25,31 @@ def deny(reason):
 
 def decide(raw):
     data = json.loads(raw)
-    if not isinstance(data, dict) or data.get("tool_name") != "Shell":
+    if not isinstance(data, dict):
+        return None
+    tool = data.get("tool_name")
+    if tool not in ("Shell", "Grep"):
         return None
     tool_input = data.get("tool_input")
-    cwd = tool_input.get("cwd") if isinstance(tool_input, dict) else None
+    if not isinstance(tool_input, dict):
+        return None
+    cwd = tool_input.get("cwd") if isinstance(tool_input.get("cwd"), str) else data.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
+        cwd = None
+    payload_text = raw
+    if tool == "Grep":
+        mapped = dict(tool_input)
+        if "path" not in mapped and "file_path" in mapped:
+            mapped["path"] = mapped["file_path"]
+        forwarded = dict(data, tool_input=mapped)
+        if cwd:
+            forwarded["cwd"] = cwd
+        payload_text = json.dumps(forwarded)
     script = os.path.join(os.environ.get("HOME") or os.path.expanduser("~"), ".local/share/agent-harness/hooks/refuse_pattern_kill.py")
     if not os.path.isfile(script):
         return None  # python exits 2 for a file it cannot open, which would read as a refusal
     try:
-        result = subprocess.run([sys.executable, "-I", script], input=raw, capture_output=True, text=True, timeout=GUARD_LIMIT_S,
+        result = subprocess.run([sys.executable, "-I", script], input=payload_text, capture_output=True, text=True, timeout=GUARD_LIMIT_S,
                                 cwd=cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None)
     except subprocess.TimeoutExpired:
         return deny(runpy.run_path(os.path.join(os.path.dirname(script), "guard_deadline.py"))["expired"]("shell command check", GUARD_LIMIT_S, "cursor"))

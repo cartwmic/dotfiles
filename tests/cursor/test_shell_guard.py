@@ -41,7 +41,7 @@ def guard_command(profile):
     script = access.chezmoi(profile, "execute-template", stdin=HOOKS_TMPL.read_text())
     out = subprocess.run(["sh", "-c", script], input="", capture_output=True, text=True, timeout=30, check=True).stdout
     guards = [h for h in json.loads(out)["hooks"]["preToolUse"] if "shell_guard.py" in h["command"]]
-    assert len(guards) == 1 and guards[0]["matcher"] == "Shell", guards
+    assert len(guards) == 1 and guards[0]["matcher"] == "^(Shell|Grep)$", guards
     return guards[0]["command"]
 
 
@@ -145,6 +145,21 @@ class CursorShellGuard(unittest.TestCase):
             self.assertPasses("personal", shell("pkill -f x"), home=home)
         finally:
             shutil.rmtree(home, ignore_errors=True)
+
+    def test_grep_over_home_is_denied_and_grep_inside_project_passes(self):
+        project = self.home / "proj"
+        project.mkdir(exist_ok=True)
+        for profile in PROFILES:
+            for label, payload in (
+                ("file_path at home", json.dumps({"hook_event_name": "preToolUse", "tool_name": "Grep", "tool_input": {"pattern": "foo", "file_path": str(self.home)}, "cwd": str(project)})),
+                ("path at home", json.dumps({"hook_event_name": "preToolUse", "tool_name": "Grep", "tool_input": {"pattern": "foo", "path": str(self.home)}, "cwd": str(project)})),
+                ("no path with home cwd", json.dumps({"hook_event_name": "preToolUse", "tool_name": "Grep", "tool_input": {"pattern": "foo"}, "cwd": str(self.home)})),
+            ):
+                with self.subTest(profile=profile, case=label):
+                    self.assertDenied(profile, payload, "refused")
+            with self.subTest(profile=profile, case="file_path in project"):
+                ok_payload = json.dumps({"hook_event_name": "preToolUse", "tool_name": "Grep", "tool_input": {"pattern": "foo", "file_path": str(project)}, "cwd": str(project)})
+                self.assertPasses(profile, ok_payload)
 
 
 if __name__ == "__main__":

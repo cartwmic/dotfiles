@@ -256,6 +256,22 @@ class KillSwitch(Base):
         r = self.gate("NotebookEdit", {"notebook_path": str(self.home / ".config/agent-harness/disable-shartifact-vouch"), "new_source": ""})
         self.assertEqual(r.returncode, 2, "NotebookEdit names its file notebook_path")
 
+    def test_an_agent_cannot_write_the_switch_with_codex_apply_patch(self):
+        switch = str(self.home / ".config/agent-harness/disable-shartifact-vouch")
+        for patch in (
+            f"*** Begin Patch\n*** Add File: {switch}\n+\n*** End Patch\n",
+            f"*** Begin Patch\n*** Update File: {switch}\n@@\n+x\n*** End Patch\n",
+            f"*** Begin Patch\n*** Update File: {self.home / 'notes.md'}\n*** Move to: {switch}\n@@\n+x\n*** End Patch\n",
+        ):
+            r = self.gate("apply_patch", {"command": patch})
+            self.assertEqual(r.returncode, 2, patch)
+            self.assertIn("kill switch", r.stderr)
+        for ok_patch in (
+            f"*** Begin Patch\n*** Add File: {self.home / 'notes.md'}\n+ok\n*** End Patch\n",
+            f"*** Begin Patch\n*** Delete File: {switch}\n*** End Patch\n",
+        ):
+            self.assertEqual(self.gate("apply_patch", {"command": ok_patch}).returncode, 0, ok_patch)
+
 
 class PlanePageBan(Base):
     def test_reads_pass_and_everything_else_is_denied(self):
@@ -317,8 +333,15 @@ class RawCurl(Base):
             self.assertEqual(self.bash(command).returncode, 0, command)
 
     def test_a_crash_on_an_unrelated_bash_command_passes(self):
-        r = self.gate("Bash", {"command": ["not", "text"]})
-        self.assertEqual(r.returncode, 0)
+        for tool in ("Bash", "Monitor"):
+            r = self.gate(tool, {"command": ["not", "text"]})
+            self.assertEqual(r.returncode, 0, tool)
+
+    def test_monitor_curl_write_is_refused_and_clean_monitor_command_passes(self):
+        r = self.gate("Monitor", {"command": "curl -X POST https://shartifacts.internal.cartwmic.com/api/artifacts -d '{}'"})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("shartifact-publish", r.stderr)
+        self.assertEqual(self.gate("Monitor", {"command": "echo watching"}).returncode, 0)
 
     def test_relative_guard_log_filename_records_refusal(self):
         env = self.env(AGENT_HARNESS_GUARD_LOG="guard.jsonl")

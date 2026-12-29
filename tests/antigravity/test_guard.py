@@ -63,7 +63,7 @@ class AntigravityGuard(unittest.TestCase):
     def test_the_hook_entry_is_agys_shape(self):
         self.assertEqual(self.entry["enabled"], True)
         group = self.entry["PreToolUse"][0]
-        self.assertEqual(group["matcher"], "run_command")
+        self.assertEqual(group["matcher"], "^(run_command|grep_search|find_by_name)$")
         self.assertEqual(group["hooks"][0]["type"], "command")
         self.assertIn("antigravity_guard.py", self.command)
 
@@ -164,6 +164,22 @@ class AntigravityGuard(unittest.TestCase):
         self.assertEqual(render_hooks(first), first)
         self.assertEqual(json.loads(render_hooks("{}"))[NAME], self.entry)
         self.assertEqual(json.loads(render_hooks("   \n"))[NAME], self.entry)
+
+    def test_grep_search_and_find_by_name_over_home_are_denied_and_project_searches_pass(self):
+        project = self.home / "proj"
+        project.mkdir(exist_ok=True)
+        for tool, bad_args, good_args in (
+            ("grep_search", {"Query": "foo", "SearchPath": str(self.home)}, {"Query": "foo", "SearchPath": str(project)}),
+            ("find_by_name", {"SearchDirectory": str(self.home), "Pattern": "*"}, {"SearchDirectory": str(project), "Pattern": "*"}),
+            ("find_by_name", {"SearchDirectory": str(project), "Pattern": f"{self.home}/**/*.py"}, {"SearchDirectory": str(project), "Pattern": "*.py"}),
+        ):
+            bad_raw = json.dumps({"hookEventName": "PreToolUse", "toolCall": {"id": "toolu_03", "name": tool, "args": bad_args}, "cwd": str(project)})
+            good_raw = json.dumps({"hookEventName": "PreToolUse", "toolCall": {"id": "toolu_04", "name": tool, "args": good_args}, "cwd": str(project)})
+            with self.subTest(tool=tool, bad=bad_args):
+                out = self.guard(bad_raw)
+                self.assertEqual(out["decision"], "deny", out)
+                self.assertIn("refused", out["reason"].lower())
+                self.assertEqual(self.guard(good_raw), {"decision": "allow"})
 
 
 if __name__ == "__main__":
