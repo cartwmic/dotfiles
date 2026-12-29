@@ -215,6 +215,21 @@ pub fn same_reset(a_ms: i64, b_ms: i64) -> bool {
     diff < HOUR_MS
 }
 
+pub fn detect_allowance_refill(
+    prev_used_pct: f64,
+    prev_resets_at_ms: i64,
+    cur_used_pct: f64,
+    cur_resets_at_ms: i64,
+) -> Option<str> {
+    if cur_used_pct + 1.0 < prev_used_pct {
+        return .Some("used_pct dropped from $prev_used_pct to $cur_used_pct")
+    }
+    if prev_resets_at_ms > 0 && cur_resets_at_ms > prev_resets_at_ms && !same_reset(prev_resets_at_ms, cur_resets_at_ms) {
+        return .Some("resets_at advanced from $prev_resets_at_ms to $cur_resets_at_ms")
+    }
+    .None
+}
+
 pub fn compute_plan_pace(
     plan: str,
     samples: [AllowanceSample],

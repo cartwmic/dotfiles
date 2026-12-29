@@ -392,3 +392,12 @@ test "past expected reset date and reserve are completely ignored" {
     assert a.allowed_pts_per_h == b.allowed_pts_per_h
     assert a.hours_to_reset == b.hours_to_reset
 }
+
+test "detect_allowance_refill triggers on used_pct drop or reset advance" {
+    let r0: i64 = 10_000_000_000
+    assert detect_allowance_refill(42.0, r0, 44.0, r0).is_none()
+    assert detect_allowance_refill(42.0, r0, 41.5, r0).is_none()
+    assert detect_allowance_refill(42.0, r0, 3.0, r0).is_some()
+    assert detect_allowance_refill(42.0, r0, 42.0, r0 + 7 * DAY_MS).is_some()
+    assert detect_allowance_refill(42.0, r0, 42.0, r0 + 120_000).is_none()
+}

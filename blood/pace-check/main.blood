@@ -2196,8 +2196,142 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
     0
 }
 
+@derive(std.Json)
+priv struct UsageWindow {
+    pub id: str = ""
+    pub kind: str = ""
+    pub usedPercent: f64 = 0.0
+    pub resetsAt: str = ""
+}
+
+@derive(std.Json)
+priv struct UsageLimitsBlock {
+    pub windows: Vec<UsageWindow> = []
+}
+
+@derive(std.Json)
+priv struct UsageAccount {
+    pub driver: str = ""
+    pub plan: str = ""
+    pub limits: UsageLimitsBlock = UsageLimitsBlock {}
+}
+
+@derive(std.Json)
+priv struct UsageLimitsResp {
+    pub accounts: Vec<UsageAccount> = []
+}
+
+@derive(std.Json)
+priv struct PushWatchState {
+    pub plan: str
+    pub used_pct: f64
+    pub resets_at_ms: i64
+    pub started_at: str
+    pub last_checked_at: str
+}
+
+priv fn read_live_usage(paths: Paths, plan: str) -> Option<(f64, i64)> needs { std.sys.Process } {
+    let cmd = std.sys.command(paths.t3_bin)
+    for a in ["usage", "limits"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    let res = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return .None, std.sys.Nonzero { .. } => return .None }
+    if res.timed_out { return .None }
+    let resp_opt: Option<UsageLimitsResp> = try { .Some(std.json.decode<UsageLimitsResp>(res.stdout)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(resp) = resp_opt else { return .None }
+    for acc in resp.accounts {
+        if acc.plan.contains("Free") { continue }
+        let acc_plan = normalize_plan(acc.driver, "")
+        if acc_plan != plan { continue }
+        for w in acc.limits.windows {
+            if w.kind == "weekly" || w.id == "primary" || w.id == "seven_day" {
+                let rms = parse_iso_ms(w.resetsAt) ?? 0
+                return .Some((w.usedPercent, rms))
+            }
+        }
+    }
+    .None
+}
+
+priv fn cmd_push_watch(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+    if args.len() < 2u64 || args[1] == "-h" || args[1] == "--help" {
+        let _ = try { std.sys.Stdio.write_out("usage: pace-check push-watch <plan> [--interval-secs N] [--once]\n")?; true } catch { std.sys.IoError { .. } => false }
+        return if args.len() >= 2u64 { 0 } else { 2 }
+    }
+    let plan = canonical_plan_arg(args[1])
+    let interval_secs: u64 = 120u64
+    let once = false
+    let i: u64 = 2u64
+    while i < args.len() {
+        if args[i] == "--once" {
+            once = true
+            i += 1u64
+        } else if args[i] == "--interval-secs" && i + 1u64 < args.len() {
+            interval_secs = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 120u64, std.Overflow { .. } => 120u64 }
+            if interval_secs < 5u64 { interval_secs = 5u64 }
+            i += 2u64
+        } else {
+            std.sys.Stdio.eprintln("pace-check push-watch: unknown argument ${args[i]}")
+            return 2
+        }
+    }
+    let state_file = std.path.join(paths.state_dir, "push-watch-$plan.json")
+    loop {
+        let cur_now = now_timestamp()
+        let utc = std.time.format_rfc3339(cur_now)
+        if read_queue_strict(paths) is .Ok(q) {
+            if is_plan_stopped(q, plan).is_some() {
+                let _ = try { std.sys.Fs.remove(state_file)?; true } catch { std.sys.IoError { .. } => false }
+                let row = simple_log(utc, "push-watch", "already-stopped", timer.elapsed_ms())
+                row.plan = .Some(plan.clone())
+                append_log(paths, row)
+                return 0
+            }
+        }
+        if read_live_usage(paths, plan) is .Some((cur_used, cur_resets_ms)) {
+            let prev_opt: Option<PushWatchState> = match read_opt(state_file) {
+                .Some(raw) => try { .Some(std.json.decode<PushWatchState>(raw)?) } catch { std.json.Bad { .. } => .None }
+                .None => .None
+            }
+            if prev_opt is .Some(prev) {
+                if detect_allowance_refill(prev.used_pct, prev.resets_at_ms, cur_used, cur_resets_ms) is .Some(refill_reason) {
+                    let row = simple_log(utc.clone(), "push-watch", "auto-stopped", timer.elapsed_ms())
+                    row.plan = .Some(plan.clone())
+                    row.detail = .Some(refill_reason.clone())
+                    append_log(paths, row)
+                    let _ = try { std.sys.Fs.remove(state_file)?; true } catch { std.sys.IoError { .. } => false }
+                    let stop_args: Vec<str> = ["stop", plan.clone(), "--reason", "owner advance order: allowance refilled ($refill_reason)"]
+                    return cmd_stop(paths, stop_args, cur_now, timer)
+                }
+                let next_used = if cur_used > prev.used_pct { cur_used } else { prev.used_pct }
+                let _ = write_json_atomic(state_file, PushWatchState {
+                    plan: plan.clone(), used_pct: next_used, resets_at_ms: cur_resets_ms,
+                    started_at: prev.started_at, last_checked_at: utc.clone(),
+                })
+            } else {
+                let _ = write_json_atomic(state_file, PushWatchState {
+                    plan: plan.clone(), used_pct: cur_used, resets_at_ms: cur_resets_ms,
+                    started_at: utc.clone(), last_checked_at: utc.clone(),
+                })
+            }
+            let row = simple_log(utc, "push-watch", "ok", timer.elapsed_ms())
+            row.plan = .Some(plan.clone())
+            row.detail = .Some("used_pct=$cur_used resets_at_ms=$cur_resets_ms")
+            append_log(paths, row)
+        } else {
+            let row = simple_log(utc, "push-watch", "usage-unavailable", timer.elapsed_ms())
+            row.plan = .Some(plan.clone())
+            append_log(paths, row)
+        }
+        if once { return 0 }
+        let scmd = std.sys.command("sleep")
+        std.sys.arg(mut scmd, "$interval_secs")
+        let _ = try { std.sys.Process.run(scmd)?; true } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
+    }
+    0
+}
+
 priv fn usage_text() -> str {
-    "usage: pace-check <command> [args]\n\ncommands:\n  hook claude|codex|antigravity   run as a turn-start hook (reads stdin JSON)\n  stop <plan> [--reason TEXT]     stop all runs of a plan across hosts and hold until released\n  release-next <plan>             unhold a plan and release only its highest-ranked held chat\n  unhold <plan>                   alias for release-next <plan>\n  mark <thread> --rank <N> [--top]\n  unmark <thread>\n  release <thread> [--message TEXT]\n  list [--json]\n  tick [--json]\n  ack-notices                     mark delivered notices reported (reads stdin JSON)\n  off                             switch off and release at most 1 highest-ranked chat per plan\n  on                              switch on\n"
+    "usage: pace-check <command> [args]\n\ncommands:\n  hook claude|codex|antigravity   run as a turn-start hook (reads stdin JSON)\n  stop <plan> [--reason TEXT]     stop all runs of a plan across hosts and hold until released\n  release-next <plan>             unhold a plan and release only its highest-ranked held chat\n  unhold <plan>                   alias for release-next <plan>\n  push-watch <plan> [--interval-secs N] [--once]   watch allowance meter and carry out advance stop order on refill\n  mark <thread> --rank <N> [--top]\n  unmark <thread>\n  release <thread> [--message TEXT]\n  list [--json]\n  tick [--json]\n  ack-notices                     mark delivered notices reported (reads stdin JSON)\n  off                             switch off and release at most 1 highest-ranked chat per plan\n  on                              switch on\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -2220,6 +2354,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
         if cmd == "stop" { return cmd_stop(paths, args, now, timer) }
         if cmd == "release-next" || cmd == "unhold" { return cmd_release_next(paths, args, now, timer) }
+        if cmd == "push-watch" { return cmd_push_watch(paths, args, now, timer) }
         if cmd == "mark" { return cmd_mark(paths, args, now, timer) }
         if cmd == "unmark" { return cmd_unmark(paths, args, now, timer) }
         if cmd == "release" { return cmd_release(paths, args, now) }
