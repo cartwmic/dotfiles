@@ -77,6 +77,11 @@ class FakePlane(BaseHTTPRequestHandler):
         if parsed.path == BASE + PROJECT + "/issues/" and method == "GET":
             query = urllib.parse.parse_qs(parsed.query)
             everyone, size = state["items"], state["page_size"]
+            if "external_id" in query:
+                for item in everyone:
+                    if all(item.get(k) == query[k][0] for k in ("external_id", "external_source")):
+                        return self.reply(200, item)
+                return self.reply(404, {})
             start = int((query.get("cursor") or ["0"])[0])
             more = start + size < len(everyone)
             page = everyone[start:start + size]
@@ -86,10 +91,13 @@ class FakePlane(BaseHTTPRequestHandler):
             return self.reply(200, {"results": page, "next_cursor": str(start + size), "next_page_results": more})
         if parsed.path == BASE + PROJECT + "/issues/" and method == "POST":
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            if state.get("fail_once_at") == len(state["items"]):
+                del state["fail_once_at"]
+                return self.reply(503, {})
             if state.get("reject_add"):
                 return self.reply(403, {})
             new = len(state["items"]) + 1
-            state["items"].append({"id": "item-%d" % new, "sequence_id": new, "state": "s-todo", **body})
+            state["items"].append({"id": "item-%d" % new, "sequence_id": new, "state": state.get("default_state", "s-todo"), **body})
             return self.reply(201, state["items"][-1])
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/comments/"):
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].split("/")[0]

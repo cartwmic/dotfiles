@@ -662,7 +662,7 @@ class Decision(unittest.TestCase):
         board = PlaneItemTests()
         board.setUp()
         self.addCleanup(board.doCleanups)
-        board.state["identifier"] = "AGENT"
+        board.state.update(identifier="AGENT", default_state="s-backlog", fail_once_at=6)
         config = {k: v for k, v in board.env().items() if k.startswith("PLANE_")}
         config["DECISION_PLANE_ITEM_BIN"] = str(REPO / "dot_local/bin/executable_plane-item")
         scenario("approved-jobs", "Object.assign(process.env, " + json.dumps(config) + ");" + r"""
@@ -676,6 +676,8 @@ const run = await sim.start('k1', base(card));
 same(JSON.stringify(sim.questions("decision")).includes("nightly"),false,"metadata stays off the card");
 const answer = '{"choice":"current"}';
 await sim.signal(run.runId, "decision", "one", answer);
+const first = JSON.parse(fs.readFileSync(process.env.PLANE_ITEM_LOG, 'utf8').trim().split('\n').at(-1));
+same(first.parts, {"1":"AGENT-6","2":"AGENT-7"}, "both entries on the first answer despite a temporary failure");
 same(toThread(REPLY).map(r=>r.stdin),['Decision k1: current.\n(answered by Main)'],'normal reply');
 same((await sim.signal(run.runId, "decision", "one", answer)).stdout,"Already delivered.","duplicate signal");
 // Lose the journal after the board accepted the writes, before the answer was recorded.
@@ -690,6 +692,7 @@ same(failed.lines[0].includes("Board entries unconfirmed"), true, "report a fail
 """)
         jobs = board.state["items"][5:]
         self.assertEqual([j["name"] for j in jobs], ["Run Mac tests", "Run nightly checks"])
+        self.assertEqual([j["state"] for j in jobs], ["s-todo", "s-todo"])
         self.assertIn("Who does it: Coordinator", jobs[0]["description_html"])
         self.assertIn("Who does it: Test lead", jobs[1]["description_html"])
         self.assertEqual(jobs[0]["start_date"], "2026-12-28")
