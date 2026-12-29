@@ -49,13 +49,16 @@ def next_line(program: str, name: str, positionals: Sequence[str]) -> str:
             "name": "NAME",
             "file": target,
             "writer": "WRITER_THREAD_ID",
-            "project": "PROJECT_ID",
+            "project": "mcp:PROJECT_ID",
             "bar": "shared",
             "scope": "SCOPE",
             "sources": ["/abs/path/to/SOURCE"],
-            "brief": "BRIEF",
+            "instructions": "REVIEW_INSTRUCTIONS",
         }
-        return f"t3 workflow start vouch --key NAME --input {shell_word(json.dumps(payload))}"
+        return (
+            f"t3 workflow start vouch --key NAME-v1 --input {shell_word(json.dumps(payload))}\n"
+            f"  (replace mcp:PROJECT_ID with the id from t3_project_list, sources with your evidence paths, and bump --key on each edit)"
+        )
     return f"{program} {NEXT[name].format(file=file_word(positionals[0]) if positionals else 'FILE')}"
 
 
@@ -67,7 +70,7 @@ OPTIONS = {
     "verify": ("json",),
     "waive": ("by", "decision", "reason"),
 }
-ALL_OPTIONS = ("by", "reason", "decision")
+ALL_OPTIONS = ("by", "reason", "decision", "sources", "scope", "root", "submission")
 BOOLEANS = ("json",)  # a flag that takes no value: `--json` is on, and the word after it is not its value
 USAGE = {
     "check": "FILE [--sources PATH...] [--scope TEXT] [--json]   run mechanical evidence checks only (read-only); for sign-off run the vouch workflow",

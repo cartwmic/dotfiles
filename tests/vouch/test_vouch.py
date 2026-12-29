@@ -751,10 +751,11 @@ class Cli(Base):
         ro = self.vouch("check", f, "--json")
         self.assertEqual(ro.returncode, 0, ro.stderr)
         self.assertFalse((self.work / ".vouch/records.jsonl").exists())
-        for args in (("check", f, "--by", "alice", "--json"), ("judge", f, "--submission", "sub1")):
+        for args in (("check", f, "--by", "alice", "--json"), ("check", "--scope", "my scope", f, "--by", "alice"), ("judge", f, "--submission", "sub1")):
             r = self.vouch(*args)
             self.assertEqual(r.returncode, 2, args)
-            self.assertIn("t3 workflow start vouch --key NAME --input", r.stderr)
+            self.assertIn("t3 workflow start vouch --key NAME-v1 --input", r.stderr)
+            self.assertIn(os.path.abspath(f), r.stderr)
         self.assertFalse((self.work / ".vouch/records.jsonl").exists())
         # With VOUCH_WORKFLOW_INTERNAL=1 (as dot_t3/workflows/vouch.ts sets), check --by and judge succeed
         receipt = self.submit(f)
@@ -766,7 +767,7 @@ class Cli(Base):
         p = self.write("-odd name.md")
         r = self.vouch("verify", "./-odd name.md")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("not recorded\nNext: t3 workflow start vouch --key NAME --input", r.stderr)
+        self.assertIn("not recorded\nNext: t3 workflow start vouch --key NAME-v1 --input", r.stderr)
         self.assertIn(os.path.abspath(p), r.stderr)
 
     def test_every_next_command_can_be_pasted(self):
@@ -775,20 +776,22 @@ class Cli(Base):
             line = vouch_cli.next_line("vouch", verb, ["-odd name.md"]).splitlines()[0]
             _, word, *rest = shlex.split(line)
             self.assertEqual(vouch_cli.scan(rest, vouch_cli.OPTIONS[word], strict=True).positionals, ["./-odd name.md"], line)
-        required_keys = {"name", "file", "writer", "project", "bar", "scope", "sources", "brief"}
+        required_keys = {"name", "file", "writer", "project", "bar", "scope", "sources", "instructions"}
         for verb in vouch_cli.INTERNAL_COMMANDS:
             line = vouch_cli.next_line("vouch", verb, [p]).splitlines()[0]
             parts = shlex.split(line)
-            self.assertEqual(parts[:7], ["t3", "workflow", "start", "vouch", "--key", "NAME", "--input"], line)
+            self.assertEqual(parts[:7], ["t3", "workflow", "start", "vouch", "--key", "NAME-v1", "--input"], line)
             payload = json.loads(parts[7])
             self.assertEqual(set(payload.keys()), required_keys)
             self.assertEqual(payload["file"], os.path.abspath(p))
+            self.assertTrue(payload["project"].startswith("mcp:"))
         [line] = [x for x in self.vouch("verify", "./-odd name.md").stderr.splitlines() if x.startswith("Next: ")]
         parts = shlex.split(line[len("Next: "):])
-        self.assertEqual(parts[:7], ["t3", "workflow", "start", "vouch", "--key", "NAME", "--input"])
+        self.assertEqual(parts[:7], ["t3", "workflow", "start", "vouch", "--key", "NAME-v1", "--input"])
         payload = json.loads(parts[7])
         self.assertEqual(set(payload.keys()), required_keys)
         self.assertEqual(payload["file"], os.path.abspath(p))
+        self.assertTrue(payload["project"].startswith("mcp:"))
 
     def test_verify_json_answers_when_the_page_or_its_records_cannot_be_read(self):
         gone, page = str(self.work / "gone.md"), self.write("r.md")
