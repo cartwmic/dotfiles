@@ -220,17 +220,18 @@ def py_inline_loop(code, col):
 
 def py_indirect_pauses(text):
     if "Event" not in text and not ("sleep" in text and " as " in text):
-        return {}
+        return [], []
     try:
         tree = ast.parse(textwrap.dedent(text))
     except SyntaxError:
-        return {}
-    pauses = {}
+        return [], []
+    pauses, children = [], []
 
     def visit(node, names):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+                             ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             names = names.copy()
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
                     names.pop(a.arg, None)
                 if node.args.vararg:
@@ -248,20 +249,24 @@ def py_indirect_pauses(text):
                 if item.name == "threading":
                     names[item.asname or item.name] = "threading"
         if isinstance(node, ast.JoinedStr):
-            joined = "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "0" for v in node.values)
-            if py_indirect_pauses(joined):
-                pauses[node.lineno - 1] = node.col_offset
+            joined = "".join(
+                v.value if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                else "0" + "\n" * max(0, getattr(v, "end_lineno", v.lineno) - v.lineno)
+                for v in node.values
+            )
+            if "Event" in joined or ("sleep" in joined and " as " in joined):
+                children.append((node.lineno, getattr(node, "end_lineno", node.lineno), joined))
             for v in node.values:
                 if isinstance(v, ast.FormattedValue):
                     visit(v.value, names)
             return
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if py_indirect_pauses(node.value):
-                pauses[node.lineno - 1] = node.col_offset
+            if "Event" in node.value or ("sleep" in node.value and " as " in node.value):
+                children.append((node.lineno, getattr(node, "end_lineno", node.lineno), node.value))
         if isinstance(node, ast.Call):
             fn = node.func
             if isinstance(fn, ast.Name) and fn.id != "sleep" and names.get(fn.id) == "sleep":
-                pauses[node.lineno - 1] = node.col_offset
+                pauses.append((node.lineno - 1, node.col_offset))
             if isinstance(fn, ast.Attribute) and fn.attr == "wait" and isinstance(fn.value, ast.Call):
                 ctor = fn.value.func
                 direct = isinstance(ctor, ast.Name) and names.get(ctor.id) == "Event"
@@ -270,52 +275,16 @@ def py_indirect_pauses(text):
                 has_timeout = (any(not (isinstance(a, ast.Constant) and a.value is None) for a in node.args)
                                or any(kw.arg is None or (kw.arg == "timeout" and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)) for kw in node.keywords))
                 if (direct or qualified) and has_timeout:
-                    pauses[node.lineno - 1] = node.col_offset
+                    pauses.append((node.lineno - 1, node.col_offset))
         for child in ast.iter_child_nodes(node):
             visit(child, names)
 
     visit(tree, {})
-    return pauses
+    return pauses, children
 
 
-def py_text_findings(text):
-    lines = text.splitlines()
-    norm, indent, blank_line, in_doc = py_prepare(lines)
-    out, pauses, bounded = [], [], {}
-    indirect = py_indirect_pauses(text)
-    for i in range(len(lines)):
-        if blank_line[i] or in_doc[i]:
-            continue
-        code = PY_COMMENT.sub("", norm[i]) if " #" in norm[i] else norm[i]
-        if i in indirect and not real_clock_marked(lines, i + 1, "py"):
-            pauses.append((i, indirect[i]))
-        if "leep" in code or "Timer(" in code or "setTimeout" in code:
-            if not real_clock_marked(lines, i + 1, "py"):
-                # Embedded commands need their own reason, including polls inside a shell loop.
-                for _ in SH_SLEEP.finditer(code.replace("\\n", "\n")):
-                    out.append((i + 1, "fixed-sleep"))
-                if not code.lstrip().startswith(("def ", "async def ")):
-                    pauses.extend((i, m.start()) for m in PY_SLEEP.finditer(code))
-        elif i not in indirect and PY_TIMED.search(code) and ("timeout" in code or "select" in code or ".wait(" in code):
-            if not real_clock_marked(lines, i + 1, "py"):
-                pauses.append((i, -1))
-        if "assert" in code:
-            if PY_WAIT_ASSERT.search(code) or PY_RAISES_TIMEOUT.search(code):
-                out.append((i + 1, "timeout-passes"))
-            if PY_ASSERT_CMP.search(code) and PY_ELAPSED.search(PY_STRING.sub('""', code)):
-                out.append((i + 1, "elapsed-assert"))
-        if "except" in code:
-            m = PY_EXCEPT.match(code)
-            if m:
-                body = [m.group(1).strip()] if m.group(1).strip() else []
-                for j in range(i + 1, min(len(lines), i + 12)):
-                    if blank_line[j]:
-                        continue
-                    if indent[j] <= indent[i]:
-                        break
-                    body.append(PY_COMMENT.sub("", norm[j]).strip())
-                if body and all(PY_SWALLOW.match(b) for b in body):
-                    out.append((i + 1, "timeout-passes"))
+def py_eval_pauses(pauses, lines, norm, indent, blank_line):
+    out, bounded = [], {}
     for i, col in pauses:
         one = py_inline_loop(norm[i], col) if col != -1 else None
         if one:
@@ -339,6 +308,81 @@ def py_text_findings(text):
             out.append((loop + 1, "deadline-wait"))
         elif not py_is_loud(loop, last, norm, indent, blank_line):
             out.append((loop + 1, "quiet-deadline"))
+    return out
+
+
+def py_indirect_child_findings(src):
+    dedented = textwrap.dedent(src)
+    lines = dedented.splitlines()
+    if not lines:
+        return []
+    norm, indent, blank_line, in_doc = py_prepare(lines)
+    indirect, children = py_indirect_pauses(dedented)
+    pauses = [
+        (i, col) for i, col in indirect
+        if i < len(lines) and not blank_line[i] and not in_doc[i] and not real_clock_marked(lines, i + 1, "py")
+    ]
+    out = py_eval_pauses(pauses, lines, norm, indent, blank_line)
+    for start_line, end_line, nested in children:
+        if start_line - 1 < len(in_doc) and in_doc[start_line - 1]:
+            continue
+        for child_line, kind in py_indirect_child_findings(nested):
+            parent_line = start_line if end_line == start_line else min(start_line + child_line - 1, end_line)
+            if kind == "fixed-sleep" and real_clock_marked(lines, parent_line, "py"):
+                continue
+            out.append((parent_line, kind))
+    return out
+
+
+def py_text_findings(text):
+    lines = text.splitlines()
+    norm, indent, blank_line, in_doc = py_prepare(lines)
+    out, pauses = [], []
+    indirect, children = py_indirect_pauses(text)
+    indirect_lines = {i for i, _ in indirect}
+    for i, col in indirect:
+        if i < len(lines) and not blank_line[i] and not in_doc[i] and not real_clock_marked(lines, i + 1, "py"):
+            pauses.append((i, col))
+    for start_line, end_line, child_src in children:
+        if start_line - 1 < len(in_doc) and in_doc[start_line - 1]:
+            continue
+        for child_line, kind in py_indirect_child_findings(child_src):
+            parent_line = start_line if end_line == start_line else min(start_line + child_line - 1, end_line)
+            if kind == "fixed-sleep" and real_clock_marked(lines, parent_line, "py"):
+                continue
+            out.append((parent_line, kind))
+    for i in range(len(lines)):
+        if blank_line[i] or in_doc[i]:
+            continue
+        code = PY_COMMENT.sub("", norm[i]) if " #" in norm[i] else norm[i]
+        if "leep" in code or "Timer(" in code or "setTimeout" in code:
+            if not real_clock_marked(lines, i + 1, "py"):
+                # Embedded commands need their own reason, including polls inside a shell loop.
+                for _ in SH_SLEEP.finditer(code.replace("\\n", "\n")):
+                    out.append((i + 1, "fixed-sleep"))
+                if not code.lstrip().startswith(("def ", "async def ")):
+                    pauses.extend((i, m.start()) for m in PY_SLEEP.finditer(code))
+        elif i not in indirect_lines and PY_TIMED.search(code) and ("timeout" in code or "select" in code or ".wait(" in code):
+            if not real_clock_marked(lines, i + 1, "py"):
+                pauses.append((i, -1))
+        if "assert" in code:
+            if PY_WAIT_ASSERT.search(code) or PY_RAISES_TIMEOUT.search(code):
+                out.append((i + 1, "timeout-passes"))
+            if PY_ASSERT_CMP.search(code) and PY_ELAPSED.search(PY_STRING.sub('""', code)):
+                out.append((i + 1, "elapsed-assert"))
+        if "except" in code:
+            m = PY_EXCEPT.match(code)
+            if m:
+                body = [m.group(1).strip()] if m.group(1).strip() else []
+                for j in range(i + 1, min(len(lines), i + 12)):
+                    if blank_line[j]:
+                        continue
+                    if indent[j] <= indent[i]:
+                        break
+                    body.append(PY_COMMENT.sub("", norm[j]).strip())
+                if body and all(PY_SWALLOW.match(b) for b in body):
+                    out.append((i + 1, "timeout-passes"))
+    out.extend(py_eval_pauses(pauses, lines, norm, indent, blank_line))
     return out
 
 

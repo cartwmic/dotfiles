@@ -64,4 +64,13 @@ def outer_imports():
     def shadowed_event(Event, pause):
         Event().wait(2)
         pause(2)
-    return shadowed_event
+    delays = [pause for pause in [1, 2] if pause > 0]
+    pause(2)  # EXPECT: fixed-sleep
+    run(["python3", "-c", """
+        from time import sleep as pause
+        pause(2)  # real-clock: intentional wait
+        pause(2)  # EXPECT: fixed-sleep
+        while not ready():
+            pause(0.1)
+    """])
+    return shadowed_event, delays
