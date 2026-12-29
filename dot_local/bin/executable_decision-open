@@ -28,7 +28,7 @@ Opening a card never withdraws other open cards that share the same `item`: two 
 
 Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
 1 cli-error (fail closed: t3 failed, board item pointers/page could not be read, or the run is paused or in a status this does not know), 2 already-ended (the key was used
-before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main: use gate-park --recommend, or --separate),
+before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main; pass --separate for a different question),
 64 usage-error, refused-question (no recommendation, or the first sentence of decision is over 120 characters), or refused-missing-words (fresh reader found missing owner content; repair or pass --send-with-missing).
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
 agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON or owner text. open-items is OPEN_ITEMS_BIN,
@@ -357,13 +357,9 @@ def do_open(call, separate=False, send_with_missing=False):
             append_row({"workflow": "decision-open", "run": None, "stage": "decision-open", "outcome": "dup-check-error", "item": item, "detail": detail})
         elif gate is not None:
             run_of_gate = gate.rpartition(":")[0] or None
-            recommendation = payload.get("recommendation") if isinstance(payload.get("recommendation"), str) else ""
-            by = payload.get("replyThreadId") if isinstance(payload.get("replyThreadId"), str) else ""
             append_row({"workflow": "decision-open", "run": run_of_gate, "stage": "decision-open", "outcome": "dup-refused",
                         "item": item, "gate": gate, "rule": rule})
-            append_row({"workflow": "gate-park", "run": run_of_gate, "stage": "gate-park", "outcome": "gate-recommended",
-                        "gate": gate, "text": recommendation, "by": by, "source": "decision-refused"})
-            print("Not opened: this gate already has its line in Main: %s. Add a recommendation with gate-park GATE --recommend TEXT --by YOU, or for a different question pass --separate." % gate,
+            print("Not opened: this gate already has its line in Main: %s. For a different question pass --separate." % gate,
                   file=sys.stderr)
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
     plane_item = normalize_plane_item(item)
@@ -425,7 +421,7 @@ Exit codes:
   0  ok (card open) or off (inbox off; question sent to Main)
   1  cli-error (fail closed; stop and tell Main)
   2  already-ended (key used before; bump n and open a new card)
-  3  refused-duplicate (open owner gate; use gate-park --recommend, or --separate)
+  3  refused-duplicate (open owner gate; pass --separate for a different question)
   64 usage-error; or the card has no recommendation, its first sentence is over 120 characters, or the fresh reader found missing owner content (repair or pass --send-with-missing)
 """
 

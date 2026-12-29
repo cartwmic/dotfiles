@@ -144,7 +144,7 @@ class SeatRules(unittest.TestCase):
             self.assertIn(path, block + "\n", f"{path.strip()} must be in the personal-only ignore block")
 
     def test_the_coordinator_points_to_decision_clis_and_avoids_duplicating_lead_rules(self):
-        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "`URGENT:`", "on exit 1, stop and tell Main", '"urgent": true', "Follow `lead.md` for", "which decision answers count"))
+        self.need("coordinator", ("decision-open", "decision-answer", "--help", "`URGENT:`", "on exit 1, stop and tell Main", '"urgent": true', "Follow `lead.md` for", "which decision answers count"))
         for gone in ("coordinator ask open", "t3 workflow store list", "DECISION_INPUT_END", "DECISION_NOTE_END", "<short-name>-<yyyymmdd>-<n>", "planRecord", "plan-record"):
             self.assertNotIn(gone, rules("coordinator"), "CLI heredoc manuals and retired plan-record belong out of coordinator.md")
         for seat in ("lead", "reviewer", "computer"):
@@ -194,7 +194,7 @@ class SeatRules(unittest.TestCase):
 
     def test_a_lead_forwards_run_owner_gates_to_the_coordinator(self):
         self.need("lead", ("When a run of yours waits on the owner, send the Coordinator its run id, gate, question, choices, links and your recommendation", "never answer the gate yourself"))
-        self.need("coordinator", ("leads forward owner gates here", "`gate-park --recommend`, never a card"))
+        self.need("coordinator", ("leads forward owner gates here",))
 
     def test_a_lead_clears_its_own_paused_run_without_waiting_for_the_coordinator(self):
         self.need("lead", ("If told a run is paused, resume it, cancel it, or say in one line why neither.",))

@@ -303,7 +303,7 @@ function* readComputers(name: string, reads: NonNullable<StewardSpec["reads"]>, 
           project: c.folder,
           model: c.model,
           title: `${name}: read this computer`,
-          brief: helperBrief(c.label, program, days, reads === "day"),
+          brief: helperBrief(c.label, program, days, true),
           returns: HelperReturns,
           timeout: "10 minutes",
         });
@@ -711,33 +711,24 @@ const STEWARDS: StewardSpec[] = [
       `Say which account, when it runs out against when it resets, and which work to cut or defer to close the gap. ${SCOUT_RULE} The status is \`healthy\` only if the numbers below show no real gap.`,
   },
   {
-    name: "steward-retro",
-    threadKey: "steward-retro",
-    trigger: daily("17:30"),
-    timeout: "20 minutes",
-    project: SCRATCH_PROJECT,
-    reads: "day",
-    tryOut: true,
-    task:
-      "Daily retro of today's agent work: find recurring mistakes and friction (the same correction twice, repeated review findings, failed or stalled runs) " +
-      "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. " +
-      "Also read the closing notes of finished work: the rows with stage `closeout` in ~/.local/state/agent-harness/agent-reports.jsonl whose message does not end in `: none`. Report such a note only when another note or a failure in the logs says the same, and name both. " +
-      "The brief also has the counts, and the mistakes that repeat, of the other computers over the same time. Look for patterns there and across the computers too: many failed runs, jobs or landings on one of them are a pattern. Name the computer with every number that is not from this one. " +
-      "This workflow adds to your reply which computers were read and what is missing there: do not write that yourself. Name each pattern with evidence and a suggested fix; with none, the status is `healthy`.",
-    mondayTask:
-      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The address of the page of repeated failures is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too.",
-  },
-  {
     name: "steward-retro-mistakes-report",
     threadKey: "steward-retro-mistakes-report",
     trigger: daily("07:30"),
+    timeout: "20 minutes",
     project: SCRATCH_PROJECT,
     reads: "week",
     tryOut: true,
     routine: true,
-    // Brings the page of repeated failures up to date, logs its URL and tells the Coordinator what it says about the failures that repeat (its `todo:` lines, told only when a repair took another step). It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
+    // Single daily look-back: brings the page of repeated failures up to date, logs its URL and tells the Coordinator what changed (its `todo:` lines, told only when a repair took another step).
+    // Wakes the model every day for daily retro synthesis (recurring mistakes, closeout notes and cross-computer friction, plus Monday weekly retro, folded in from the retired steward-retro).
     precheck: { kind: "mistakes-report", timeoutMs: 15 * 60_000 },
-    task: `Read the page of repeated failures named below and report the patterns that repeat. ${SCOUT_RULE} The status is \`healthy\` if there is nothing new.`,
+    task:
+      "Daily look-back of repeated failures and agent work friction: read the page of repeated failures named below, plus ~/.local/state/agent-ops/*.jsonl, all local session records since the last completed review (including work after yesterday's morning run and any gap after a failed run), and ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. " +
+      "Also read the closing notes of finished work: the rows with stage `closeout` in ~/.local/state/agent-harness/agent-reports.jsonl whose message does not end in `: none`. Report such a note only when another note or a failure in the logs says the same, and name both. " +
+      "The brief also has the counts, and the mistakes that repeat, of the other computers over the same time. Look for patterns there and across the computers too: many failed runs, jobs or landings on one of them are a pattern. Name the computer with every number that is not from this one. " +
+      "This workflow adds to your reply which computers were read and what is missing there: do not write that yourself. Name each pattern with evidence and a suggested fix; with none, the status is `healthy`.",
+    mondayTask:
+      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's, including patterns on the page of repeated failures.",
   },
   {
     name: "steward-retro-intent-replay",
@@ -836,11 +827,11 @@ async function startAgentCases(): Promise<string> {
   return r.code === 0 ? "" : `Some agents' cases have no result: ${lastLineOf(r.stderr) || `agent-cases exited ${r.code}`}`;
 }
 
-// What the Coordinator was last told of the daily page: the step of every repair, and what was wrong with the page. A row with `tells` counts only once its message was sent.
+// What the Coordinator was last told of the daily page: the step of every repair, and what was wrong with the page. A row with `tells` counts only once the finding message carrying that news was sent (never a run-failure notice).
 type Told = { state: Record<string, string | null>; untried: string; notRead: string[] };
 const SENT = ["run-end-notified", "relay-queued-timeout", "delivered"]; // the second one is on its way, and the watchdog follows it up
 function lastTold(name: string): Told {
-  let told: Told = { state: {}, untried: "", notRead: [] }, pending: Told | undefined;
+  let told: Told = { state: {}, untried: "", notRead: [] }, pending: Told | undefined, pendingRun: unknown;
   for (const line of fs.existsSync(LOG_PATH) ? readLines(LOG_PATH) : []) {
     if (!line.includes(`"${name}"`)) continue;
     let row: Record<string, unknown>;
@@ -848,8 +839,20 @@ function lastTold(name: string): Told {
     if (row.workflow !== name) continue;
     if (row.told) {
       pending = row.told as Told;
-      if (!row.tells) told = pending;
-    } else if (pending && SENT.includes(String(row.outcome))) told = pending;
+      pendingRun = row.run;
+      if (!row.tells) {
+        told = pending;
+        pending = undefined;
+        pendingRun = undefined;
+      }
+    } else if (pending && (!pendingRun || !row.run || row.run === pendingRun)) {
+      const outcome = String(row.outcome);
+      if (outcome === "delivered" || (SENT.includes(outcome) && row.runOutcome === "flagged")) {
+        told = pending;
+        pending = undefined;
+        pendingRun = undefined;
+      }
+    }
   }
   return told;
 }
@@ -1110,30 +1113,43 @@ for (const spec of STEWARDS) {
         runExtra = { read: [stewardHostname()], not_read: [] }; // it starts no helper: GitHub has the pull requests from every computer
       }
 
-      // The model-free check, when the steward has one. Quiet: logged, no model. Failed: logged as `precheck-failed` (the watchdog alerts on it), no model. Wake: its text goes into the brief.
+      // The model-free check, when the steward has one. Quiet: logged, no model (except `mistakes-report`, which wakes every day so local retro and closeout notes are never skipped). Failed: logged as `precheck-failed` (the watchdog alerts on it); `mistakes-report` still wakes the daily retro with the failure note in `Check output:`. Wake: its text goes into the brief.
       let checkText = "";
+      let precheckNews = "";
+      let precheckUrl = "";
       if (spec.precheck) {
         const pre = yield* step(
           "run-precheck",
-          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.String, replay: Schema.optionalKey(Schema.Struct({ read: Schema.String, given: Schema.Array(Schema.String), failed: Schema.Array(Schema.String) })) })) }) },
+          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, news: Schema.optionalKey(Schema.String), url: Schema.optionalKey(Schema.String), report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.String, replay: Schema.optionalKey(Schema.Struct({ read: Schema.String, given: Schema.Array(Schema.String), failed: Schema.Array(Schema.String) })) })) }) },
           Effect.gen(function* () {
             const checked = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
-            const daily = spec.precheck!.kind === "mistakes-report" && !tryOut;
+            const isMistakes = spec.precheck!.kind === "mistakes-report";
+            const daily = isMistakes && !tryOut;
             const news = daily && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", readings.flatMap((x) => (x.counts ? Object.keys(x.counts.failed).map((log) => `${log} on ${x.name}`) : [x.name])), lastTold(spec.name)) : undefined;
-            const r = news ? { ...checked, text: news.text } : checked;
+            const wakeMistakes = isMistakes && (checked.status === "quiet" || (daily && checked.status === "failed"));
+            const wakeContext = wakeMistakes
+              ? checked.status === "failed"
+                ? `Page of repeated failures failed: ${checked.detail}`
+                : [`Page of repeated failures: ${checked.detail}`, news?.text ?? "", !daily ? checked.wrong ?? "" : ""].filter(Boolean).join("\n\n")
+              : "";
+            const r = wakeMistakes
+              ? { ...checked, status: "wake" as const, text: wakeContext, ...(news?.text ? { news: news.text } : {}), ...(checked.status === "quiet" ? { url: checked.detail } : {}) }
+              : checked;
             const withRun = { ...runExtra, ...(r.runId && { run_id: r.runId }), ...(news && { told: news.told, ...(news.text && { tells: true }) }) };
-            if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
+            if (checked.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", checked.detail, withRun);
             else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail, withRun);
             else if (r.status === "quiet") appendWorkflowLog(spec.name, "precheck-quiet", r.detail, withRun);
+            else if (isMistakes) appendWorkflowLog(spec.name, "precheck-wake", r.detail, withRun);
             return r;
           }),
         );
         if (pre.status === "failed") return yield* noPage({ outcome: "precheck-failed", summary: pre.detail });
         // A quiet check with something about the computers to tell: its own row (above) has its detail, and the finding says it too.
-        if (pre.status === "quiet" && spec.precheck.kind === "mistakes-report" && pre.text) return yield* tellFinding([pre.text, pre.detail].filter(Boolean).join("\n"));
-        if (pre.status === "quiet" && ownReport?.finding && spec.precheck.kind !== "mistakes-report") return yield* tellFinding(`${ownFinding(ownReport)}\n${pre.detail}`);
+        if (pre.status === "quiet" && ownReport?.finding) return yield* tellFinding(`${ownFinding(ownReport)}\n${pre.detail}`);
         if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
         checkText = pre.status === "wake" ? pre.text : "";
+        precheckNews = pre.news ?? "";
+        precheckUrl = pre.url ?? "";
         if (pre.runId) runExtra = { ...runExtra, run_id: pre.runId };
         ownReport = pre.report ?? ownReport;
         if (ownReport && pre.status === "finding") return yield* tellFinding(ownFinding(ownReport)); // nothing for a model to do
@@ -1183,7 +1199,7 @@ for (const spec of STEWARDS) {
       const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${seat} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
       // Scout is a model setting with no role file, so the brief itself carries the standing rules of a daily read.
       const dailyRule = seatTitle === "Scout" ? "This is one thread, continued on every run: read your earlier turns first and report only what changed. Give the source of every number.\n" : "";
-      const findingRule = spec.name === "steward-retro" ? RETRO_FINDING_RULE : FINDING_RULE;
+      const findingRule = spec.name === "steward-retro-mistakes-report" ? RETRO_FINDING_RULE : FINDING_RULE;
       const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${spec.ack ? "" : ` ${findingRule}`}${tryOut ? `\n\n${tryOutRule(seat === "scout")}` : ""}\n\n${RESULT_RULE}\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
       const fresh = { project: spec.project, model: seatModel, title: tryOut ? `${spec.name} (try-out)` : spec.name, brief, returns: StewardResult, quiet, timeout: turnTimeout };
 
@@ -1317,8 +1333,15 @@ for (const spec of STEWARDS) {
       // The status decides, and this file's own finding stands when the model found nothing. A PR without a verdict is a finding whatever the model says of its work.
       // A finding starts with what was found and what it needs: the model's two lines, or this file's when the model has none.
       const words = BARE_ALL_CLEAR.test(reply) ? "" : reply;
-      if (status === "finding") return yield* tellFinding(words || ownFinding(ownReport));
-      if (ownReport?.finding && (status === "healthy" || ownReport.replay)) return yield* tellFinding(`${ownFinding(ownReport)}\n${words}`);
+      if (status === "finding") {
+        const body = [precheckNews, words || ownFinding(ownReport), precheckUrl].filter(Boolean).join("\n");
+        return yield* tellFinding(body);
+      }
+      if (precheckNews) {
+        const incompleteNote = status === "could-not-finish" && words ? `Daily retro did not finish: ${words}` : "";
+        return yield* tellFinding([precheckNews, incompleteNote, precheckUrl].filter(Boolean).join("\n"));
+      }
+      if (ownReport?.finding && spec.precheck?.kind !== "mistakes-report" && (status === "healthy" || ownReport.replay)) return yield* tellFinding(`${ownFinding(ownReport)}\n${words}`);
       if (ownReport) reply = [ownReport.top, reply, ownReport.rest].filter(Boolean).join("\n");
       if (status === "could-not-finish") {
         yield* step(

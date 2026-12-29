@@ -491,6 +491,10 @@ bin/herdr-jump
 .pi/agent/extensions/browse-only
 {{ if eq .profile "personal" -}}
 .local/share/agent-harness/hooks/browse_only_antigravity.py
+# Retired 2026-12-29 (AGENT-766): watchdog open-gates tracking/nudging (stalled-items.ts), gate-park, and standalone allowance-warning.ts (inlined into watchdog-scan.ts).
+.local/bin/gate-park
+.local/share/agent-harness/workflow_clients/stalled-items.ts
+.local/share/agent-harness/workflow_clients/allowance-warning.ts
 {{ end -}}
 
 # Retired 2026-12-29: dead scripts (disposition-check, decisions-scan, decision-measures, qmd-search-check) and repo-settings-check (folded into scripts/main-audit.py repo-settings). Prune once every machine has applied.

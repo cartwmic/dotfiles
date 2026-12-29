@@ -1,4 +1,4 @@
-// The one way a T3 workflow asks the owner, and the one workflow writer of workflows.jsonl (gate-park also appends rows). Personal profile only, like the workflows that import it.
+// The one way a T3 workflow asks the owner, and the one workflow writer of workflows.jsonl. Personal profile only, like the workflows that import it.
 //
 // Every workflow ask, run-end and stop reaches the Coordinator thread FIRST: `askOwner` sends a short notice to the Coordinator's thread (`t3 thread send <id> -`, the message on stdin),
 // then opens the ask card, then logs the answer. Native T3 asks do not reach the Coordinator thread by themselves, so without this the owner is the only one who ever sees a card.
@@ -58,7 +58,7 @@ export function workflowLogPath(): string {
   return path.join(stateDir(), "workflows.jsonl");
 }
 
-/** The one workflow writer of workflows.jsonl (gate-park also appends rows): `{ utc, ...row }`, one JSON object per line. The row names its own workflow, run, stage (or action) and outcome. */
+/** The one workflow writer of workflows.jsonl: `{ utc, ...row }`, one JSON object per line. The row names its own workflow, run, stage (or action) and outcome. */
 export function appendWorkflowRow(row: Record<string, unknown>): void {
   const file = workflowLogPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -483,7 +483,7 @@ export function stripPrivateReasons(text: string): string {
 /**
  * The text of an ask notice: what is asked, the links, which workflow run it belongs to and the choices.
  * An owner gate (mover "owner", or null: no table row or no table, which counts as owner) gets the same content on one line
- * (newlines flattened), then the gate-park command for a recommendation. An agent or card mover, and a caller that passes
+ * (newlines flattened). An agent or card mover, and a caller that passes
  * no mover (`mover` undefined), keep the multi-line notice.
  */
 export function askNoticeText(workflow: string, run: string, name: string, opts: { title?: string; links?: Array<{ label: string; url: string }>; choices?: unknown; mover?: string | null }): string {
@@ -496,7 +496,6 @@ export function askNoticeText(workflow: string, run: string, name: string, opts:
       title,
       ...links,
       `Choices: ${choicesText(opts.choices) || "(none)"}`,
-      `Add your recommendation: gate-park '${name}' --by <you> --recommend '…' (if the name is ambiguous, take the key from gate-park --list).`,
     ]
       .filter(Boolean)
       .join(" ")

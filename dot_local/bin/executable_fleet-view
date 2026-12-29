@@ -1063,11 +1063,10 @@ def log_row(row):
         pass
 
 
-# The B1, B2 and B5 outcomes that gate tracking, gate-park, decision-open and decision-close write to workflows.jsonl (none ends in -failed, so the watchdog
-# does not count them). open-cleared and open-carded are left out: paused runs write them too, so a count would not be about gates.
-WORKFLOW_OUTCOMES = ("gate-recommended", "gate-park-refused", "gate-park-error", "gate-park-usage", "dup-refused", "dup-check-error",
-                     "card-closed", "card-close-none", "card-close-error", "card-close-usage",
-                     "gate-track-miss", "gates-untracked", "gates-table-missing", "gate-duplicate", "owner-lookup-error")
+# The outcomes that decision-open and decision-close write to workflows.jsonl (none ends in -failed, so the watchdog
+# does not count them).
+WORKFLOW_OUTCOMES = ("dup-refused", "dup-check-error",
+                     "card-closed", "card-close-none", "card-close-error", "card-close-usage")
 
 
 def workflow_rows_24h(now):
