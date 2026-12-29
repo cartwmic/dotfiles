@@ -24,8 +24,12 @@ without_secrets() {
     -e '/-----BEGIN .*PRIVATE KEY/,/-----END .*PRIVATE KEY/d' \
     -e 's/([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]["'\'']?[[:space:]]*[:=]).*/\1 [redacted]/' \
     -e 's/([Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)[A-Za-z0-9._~+\/=-]+/\1[redacted]/g' \
-    -e 's/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\/@[:space:]]+@/\1[redacted]@/g' \
-    -e "s/(proxy[^']*)'.*'/\1[redacted]/" \
+    -e 's/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\/[:space:]]+@/\1[redacted]@/g' \
+    -e "s/([Pp][Rr][Oo][Xx][Yy][^']*)'.*'/\1[redacted]/" \
+    -e 's/([Pp][Rr][Oo][Xx][Yy][^"]*)".*"/\1[redacted]/' \
+    -e 's/([A-Za-z0-9_-]*[Pp][Rr][Oo][Xx][Yy][A-Za-z0-9_-]*[[:space:]]*=[[:space:]]*).*/\1[redacted]/' \
+    -e 's/(--[A-Za-z0-9_-]*[Pp][Rr][Oo][Xx][Yy][A-Za-z0-9_-]*[[:space:]]+)[^[:space:]]+/\1[redacted]/g' \
+    -e 's/([Pp][Rr][Oo][Xx][Yy][[:space:]:=]+)[^[:space:]]*:.*@/\1[redacted]@/' \
     -e 's/(https?:\/\/[^?[:space:]]*\?)[^[:space:]]*/\1[redacted]/g' \
     -e "s/(${name}[\"']?[[:space:]]*[:=][[:space:]]*)$value/\1[redacted]/g" \
     -e "s/(--${name}[[:space:]]+)$value/\1[redacted]/g" \

@@ -98,6 +98,11 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     if (waiting.length) throw Error(waiting.join(" "));
     return loaded;
   })());
+  // Re-check local review/decision records for a later "no" immediately before `gh pr merge` (no GitHub calls).
+  const checkLaterNo = (pr: number, bar: Loaded["bar"], override: NonNullable<Override>): Promise<void> => about(pr, (async () => {
+    const open = await reviewOpen({ pr, bar } as Loaded, override);
+    if (open.length) throw Error("The override does not answer this. #" + pr + ": " + open.join("; ") + ". See change settle <pr>, or run change review <pr>.");
+  })());
   const protection = async (personal: boolean): Promise<Protection> => {
     if (p.repo.toLowerCase() === "cartwmic/dotfiles") return { names: ["ci-ok"], strict: true };
     const endpoint = "repos/" + p.repo + "/branches/main/protection/required_status_checks";
@@ -246,5 +251,5 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     }
     return { pins, left };
   };
-  return { ...io, comments, admit, protection, ci, compose, look };
+  return { ...io, comments, admit, checkLaterNo, protection, ci, compose, look };
 }
