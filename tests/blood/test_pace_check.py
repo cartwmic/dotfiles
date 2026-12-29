@@ -120,6 +120,9 @@ class PaceCheckCli(unittest.TestCase):
             "    with open(os.path.join(os.environ['PACE_CHECK_STATE_DIR'], 'queue.json')) as queue:\n"
             "        assert json.load(queue)['stopped_plans'][0]['plan'] == 'codex'\n"
             "    assert wait and args[2] == 'coord-thread-1'\n"
+            "    if os.environ.get('FAIL_FIRST_TURN') and not os.path.exists(log_path):\n"
+            "        open(log_path, 'a').write(json.dumps({'thread': args[2], 'body': body}) + '\\n')\n"
+            "        sys.exit(1)\n"
             "    if os.environ.get('COORD_STOP'):\n"
             "        import subprocess\n"
             "        if os.environ.get('BUSY_TURN'):\n"
@@ -852,7 +855,7 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(json.loads(h_low.stdout)["decision"], "block")
 
     def test_refill_requires_completed_stop(self) -> None:
-        _write_fake_bin(self.dir / "sleep", 'if test "$1" = 120; then touch "$HOME/waited"; else test "$1" = 300; fi')
+        _write_fake_bin(self.dir / "sleep", 'test "$1" = 120 && touch "$HOME/waited"')
         env = {"PATH": str(self.dir) + os.pathsep + os.environ["PATH"]}
         result = self.run_cli("push-watch", "codex", extra_env=env)
         self.assertNotEqual(result.returncode, 0, "accepted message alone is not a stop")
@@ -869,6 +872,15 @@ class PaceCheckCli(unittest.TestCase):
         blocked = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": "Continue"}),
                                extra_env={"T3CODE_THREAD_ID": "watch-lead"})
         self.assertEqual(json.loads(blocked.stdout)["decision"], "block")
+
+    def test_failed_coordinator_turn_gets_one_immediate_reminder(self) -> None:
+        _write_fake_bin(self.dir / "sleep", 'test "$1" = 120')
+        result = self.run_cli("push-watch", "codex", extra_env={
+            "PATH": str(self.dir) + os.pathsep + os.environ["PATH"], "FAIL_FIRST_TURN": "1",
+        })
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(self.sends_log.read_text().splitlines()), 2)
+        self.assertIn("stop-unconfirmed", (self.state_dir / "log.jsonl").read_text())
 
     def test_refill_without_coordinator_still_holds(self) -> None:
         self.assertEqual(self.run_cli("push-watch", "--help").returncode, 0)

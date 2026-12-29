@@ -2044,20 +2044,17 @@ priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 nee
                 append_log(paths, row)
                 let body = "URGENT: STOP $plan. Weekly allowance refilled ($previous% to $used%). Local hold saved=$saved. Run `pace-check stop $plan` now."
                 let (sent, err) = if coord.is_empty() { (false, "Missing Coordinator thread") } else { send_t3_message(paths, coord, body, true) }
-                if sent && !completed_stop(paths, plan, ts_ms(now)) {
-                    let elapsed = timer.elapsed_ms() - row.duration_ms
-                    if elapsed < 300_000u64 && !wait_seconds("${(300_999u64 - elapsed) / 1000u64}") { return 1 }
-                    if !completed_stop(paths, plan, ts_ms(now)) && read_queue_strict(paths) is .Ok(q)
-                        && is_plan_stopped(q, plan) is .Some(hold) && hold.stopped_at == row.utc {
-                        let (ok, why) = send_t3_message(paths, coord, body, true)
-                        sent = ok
-                        err = why
-                    }
+                let stopped = completed_stop(paths, plan, ts_ms(now))
+                if !stopped && saved && !coord.is_empty() && read_queue_strict(paths) is .Ok(q)
+                    && is_plan_stopped(q, plan) is .Some(hold) && hold.stopped_at == row.utc {
+                    let (ok, why) = send_t3_message(paths, coord, body, true)
+                    sent = ok
+                    err = why
+                    stopped = completed_stop(paths, plan, ts_ms(now))
                 }
                 row.duration_ms = timer.elapsed_ms()
                 row.utc = std.time.format_rfc3339(now_timestamp())
-                let stopped = sent && completed_stop(paths, plan, ts_ms(now))
-                row.outcome = if !saved { "hold-failed" } else if !sent { "wake-failed" } else if !stopped { "stop-unconfirmed" } else { "refill" }
+                row.outcome = if !saved { "hold-failed" } else if stopped { "refill" } else if !sent { "wake-failed" } else { "stop-unconfirmed" }
                 if !sent { row.error = .Some(err) }
                 append_log(paths, row)
                 if saved && stopped { return 0 }
