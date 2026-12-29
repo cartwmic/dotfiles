@@ -18,7 +18,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-from sqlite_fixture import add_message, add_thread, add_workflow, make_db
+from sqlite_fixture import add_message, add_thread, add_workflow, make_db, pr_obj
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -1533,8 +1533,10 @@ class InFlightCLI(FleetCase):
             "stage": "result", "ts": hours_ago(1), "action": "land", "outcome": "refused",
             "repo": "someone/garden", "prs": [42], "failed_stage": "review", "reason": "Still under review.",
         }) + "\n")
+        self.add_thread("mcp:pump-lead", "Pump repair", "Fitting impeller", run_status="running",
+                        prs=[pr_obj("someone/garden", 42), pr_obj("someone/garden", 41, state="merged")])
         self.add_thread("mcp:running-lead", "Check drains", "Inspecting pipes", run_status="running")
-        self.state_md.write_text("## Held threads (today)\n- `mcp:running-lead` until tomorrow\n")
+        self.state_md.write_text("## Held threads (today)\n- `mcp:running-lead` until tomorrow\n- `mcp:pump-lead` awaiting inspection\n")
         out = self.view()
         blocks = out.split("\n# ")
         change = next(b for b in blocks if "Open change: Replace pump" in b)
@@ -1542,6 +1544,9 @@ class InFlightCLI(FleetCase):
         self.assertIn("waiting on review of garden#42", change)
         self.assertIn("Active job:", change)
         self.assertIn("Refused merge:", change)
+        self.assertIn("Fitting impeller", change)
+        self.assertIn("Running now: lead", change)
+        self.assertIn("awaiting inspection", change)
         lead = next(b for b in blocks if "Inspecting pipes" in b)
         self.assertIn("Running now: lead", lead)
         self.assertIn("until tomorrow", lead)
@@ -1556,6 +1561,13 @@ class InFlightCLI(FleetCase):
         self.assertEqual(again.count("Drains on hold."), 1)
         self.assertNotIn("Open change: Replace pump", again)
         self.assertNotIn("until tomorrow", again)
+        self.assertNotIn("Fitting impeller", again)
+        self.assertNotIn("awaiting inspection", again)
+        self.gh["opened"]["stdout"] = json.dumps([open_pr(42, "Replace pump", draft=True)])
+        changed = self.view()
+        self.assertIn("Draft change: Replace pump", changed)
+        self.assertNotIn("Pump review pending.", changed)
+        self.assertEqual(changed.count("Drains on hold."), 1)
 
     def test_coordinator_hold_only_is_one_final_line(self):
         self.add_thread("mcp:waiting-lead", "Repair gate (AGENT-800)", "Idle: waiting for reply")

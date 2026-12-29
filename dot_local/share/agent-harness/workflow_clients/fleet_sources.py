@@ -1075,30 +1075,22 @@ def build_in_flight(
     # Index lead threads, running threads, and unsettled thread metadata (including non-lead helpers)
     threads_by_id = {}
     pr_to_thread_ids = {}
-    for tid, meta in (db.get("unsettled_thread_meta") or {}).items():
-        if tid and isinstance(meta, dict):
-            threads_by_id[tid] = meta
-            for pr in meta.get("pullRequests") or []:
-                repo, num = pr.get("repository"), pr.get("number")
-                if repo and num and tid not in pr_to_thread_ids.get((repo, num), []):
-                    pr_to_thread_ids.setdefault((repo, num), []).append(tid)
-    for t in db.get("threads") or []:
-        tid = t.get("threadId")
-        if tid:
-            threads_by_id[tid] = t
-            for pr in t.get("pullRequests") or []:
-                repo, num = pr.get("repository"), pr.get("number")
-                if repo and num:
-                    pr_to_thread_ids.setdefault((repo, num), []).append(tid)
-    for rt in db.get("running_threads") or []:
-        tid = rt.get("threadId")
-        if tid:
-            if tid not in threads_by_id:
-                threads_by_id[tid] = rt
-            for pr in rt.get("pullRequests") or []:
-                repo, num = pr.get("repository"), pr.get("number")
-                if repo and num and tid not in pr_to_thread_ids.get((repo, num), []):
-                    pr_to_thread_ids.setdefault((repo, num), []).append(tid)
+    open_by_thread = {}
+    records = [(t.get("threadId"), t) for t in db.get("running_threads") or ()]
+    records.extend((db.get("unsettled_thread_meta") or {}).items())
+    records.extend((t.get("threadId"), t) for t in db.get("threads") or ())
+    for tid, thread in records:
+        if not tid or not isinstance(thread, dict):
+            continue
+        threads_by_id[tid] = thread
+        for pr in thread.get("pullRequests") or ():
+            repo, num = pr.get("repository"), pr.get("number")
+            if not repo or not num:
+                continue
+            pr_to_thread_ids.setdefault((repo, num), {})[tid] = None
+            if pr.get("state") == "open":
+                open_by_thread.setdefault(tid, set()).add(pr_group(repo, num))
+    linked_changes = {"thread:" + tid: next(iter(changes)) for tid, changes in open_by_thread.items() if len(changes) == 1}
 
     # Reverse map: thread_id -> active board keys from handoffs (`Given to:` / non-resting `lead`),
     # keeping resting `Waits for:` keys as a fallback only when a thread has no other board key.
@@ -1458,6 +1450,7 @@ def build_in_flight(
     )
     waiting_list = sorted(waiting_groups.values(), key=lambda e: e["title"].lower())
     return {
+        "linked_changes": linked_changes,
         "running": running_list,
         "waiting": waiting_list,
         "held": held_items,

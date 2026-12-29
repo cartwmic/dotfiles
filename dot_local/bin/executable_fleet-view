@@ -1409,9 +1409,10 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         if not subject and thread and kind == "progress":
             subject = "thread:" + thread[1]
             title = thread_titles.get(thread[1]) or label
+        line = "- %s: %s" % (label, text)
         pieces.append({"kind": kind, "id": subject, "title": title, "line_only": line_only,
-                       "keys": keys or [], "contexts": contexts, "lines": ["- %s: %s" % (label, text)],
-                       "facts": ic.TICKING_AGE_RE.sub("", text) if ic is not None else text, "optional": optional})
+                       "keys": keys or [], "contexts": contexts, "lines": [line],
+                       "facts": ic.TICKING_AGE_RE.sub("", line) if ic is not None else line, "optional": optional})
 
     pr_keys = (ctx_bundle or {}).get("pr_keys") or {}
     for pr in data["opened"]:
@@ -1448,6 +1449,11 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             keys = [key for tid in tids for key in thread_keys.get(tid) or lead_items.get(tid, [])]
             bullet("Held", line.removeprefix("- "), keys or None, kind="next", line_only=True,
                    subject="thread:" + tids[0] if tids else "", title=thread_titles.get(tids[0], "Held thread") if tids else "")
+
+    for piece in pieces:
+        linked = in_flight["linked_changes"].get(piece.get("id"))
+        if linked:
+            piece["id"] = linked
 
     if ic is not None:
         subject_lines, memo_stats = ic.render_subjects(pieces, ctx_bundle, memo_entries=memo_entries if use_memo else None)
