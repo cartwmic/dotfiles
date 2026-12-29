@@ -427,6 +427,8 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                 return {"command": bad_kill}, {"command": good_cmd}, ("pkill", "refused in agent sessions")
             if tool == "run_command":
                 return {"CommandLine": bad_kill}, {"CommandLine": good_cmd}, ("pkill", "refused in agent sessions")
+            if tool == "Grep" and harness == "cursor":
+                return {"pattern": "foo", "file_path": str(self.home)}, {"pattern": "foo", "file_path": small_dir}, ("home", "refused")
             if tool in ("Grep", "Glob"):
                 return {"pattern": "foo", "path": str(self.home)}, {"pattern": "foo", "path": small_dir}, ("home", "refused")
             if tool == "grep_search":

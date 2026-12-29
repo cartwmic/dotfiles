@@ -50,6 +50,7 @@ fit, as shown in step 2.
    branch. Add a `--check` and a `--repo` for each other repo the work
    touches.
 3. Change, `try`, repeat. Review the whole diff yourself. Then the report.
+   For independent ideas with slow checks, see [step 4](#4-climb) first.
 
 Skip the card, helpers, and holdout when the goal is this small. Use the
 rest of this file when the goal is big, slow, or noisy.
@@ -328,7 +329,16 @@ start if a guard already fails, and saves the check as a kit for next time.
 
 ## 4. Climb
 
-Run independent experiments in parallel, each in its own worktree. Do not wait for one experiment to merge before starting another.
+Use ordinary `try` steps by default. For independent ideas, estimate the whole
+round from recent runs. Include editing, setup, queues, guards, retries and
+one check of the combined winners. Compare with what ordinary steps actually
+need. If the last step already verifies the final tree, count it once.
+
+Run [ideas side by side](references/helpers.md#side-by-side) only when they
+can save at least a third of the round with at most a quarter more CPU time.
+Use the longest concurrent job for elapsed time and add every job for CPU.
+Count extra agent work against the available allowance. If costs are unknown,
+files or state overlap, or checks cannot be reproduced, stay sequential.
 
 Use one `try` per idea or combination:
 
