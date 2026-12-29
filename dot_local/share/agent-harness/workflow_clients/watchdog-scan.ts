@@ -1,4 +1,3 @@
-import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -79,7 +78,8 @@ export interface Candidates {
   requestAlerts?: number;
   // A new gap between merges (see mergeGapLine). Not a candidate: nothing stopped.
   mergeGap?: MergeGap;
-  // The leads that stopped without an alarm and get a reminder after the scan (see scanLeads). Not a candidate.
+  automatic?: Record<string, ReadyJob>;
+  // Only leads outside automatic dispatch still need the separate reminder.
   leadsToRemind: LeadStop[];
   circlesToTell: CircleAlert[];
   // Whether dotfiles-apply has registered install waiters for the watchdog to check/deliver. Not a candidate.
@@ -433,13 +433,10 @@ interface Alerted {
   untold: Untold;
   // The allowance warning: when it last read, in ms, and the warnings already sent. Optional, so a state file from before it still loads.
   allowances?: AllowanceState;
-  // The slot-open wake: newest settled lead timestamp, last allowance scan ms, per-model weekly room polarity from `lead-next`, and last woke pick key.
-  slotWake?: SlotWakeState;
   // AGENT-506: app-t3code.slice cgroup memory.events `high` counter state across 10-minute scans.
   memoryLimit?: MemoryLimitState;
 }
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
-export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastModelRoom: Record<string, boolean>; lastPickKey: string; pendingTrigger: string }
 export interface MemoryLimitState { lastHigh: number | null; streak: number; lastEnded?: number | null; boot?: string; guaranteeOff?: boolean }
 
 function readAlerted(file: string): Alerted {
@@ -464,7 +461,7 @@ function readAlerted(file: string): Alerted {
           guaranteeOff: raw.memoryLimit.guaranteeOff === true,
         }
       : undefined;
-    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), handoffs: raw.handoffs, requests: map(raw.requests), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), circles: map(raw.circles), leads: leadMarks(raw.leads)};
+    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), handoffs: raw.handoffs, requests: map(raw.requests), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), circles: map(raw.circles), leads: leadMarks(raw.leads)};
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -490,24 +487,6 @@ export function readAllowanceState(): AllowanceState {
 export function saveAllowanceState(state: AllowanceState): void {
   updateAlerted((saved) => { saved.allowances = state; });
 }
-export function readSlotWakeState(): SlotWakeState {
-  const raw = readAlerted(commonPaths().alertedPath).slotWake;
-  const room: Record<string, boolean> = {};
-  if (raw?.lastModelRoom && typeof raw.lastModelRoom === "object" && !Array.isArray(raw.lastModelRoom)) {
-    for (const [k, v] of Object.entries(raw.lastModelRoom)) if (typeof v === "boolean") room[k] = v;
-  }
-  return {
-    lastSettledAt: typeof raw?.lastSettledAt === "string" ? raw.lastSettledAt : "",
-    lastAllowanceAt: Number(raw?.lastAllowanceAt) || 0,
-    lastModelRoom: room,
-    lastPickKey: typeof raw?.lastPickKey === "string" ? raw.lastPickKey : "",
-    pendingTrigger: typeof raw?.pendingTrigger === "string" ? raw.pendingTrigger : "",
-  };
-}
-export function saveSlotWakeState(state: SlotWakeState): void {
-  updateAlerted((saved) => { saved.slotWake = state; });
-}
-
 // Reads the state file, changes it and writes it back.
 function updateAlerted(change: (saved: Alerted) => void): void {
   const file = commonPaths().alertedPath;
@@ -1159,6 +1138,7 @@ function leadMarks(v: unknown): Record<string, LeadMark> {
 const WILL_WAKE_SQL = (nowIso: string, helperSince: string) => `(COALESCE(json_extract(t.payload_json,'$.snoozedUntil') > ${sqlQuote(nowIso)}, 0)
   OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL} AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL))
   OR EXISTS (SELECT 1 FROM json_each(t.payload_json,'$.pullRequests') pr WHERE json_type(pr.value,'$.watch') = 'object' AND COALESCE(json_extract(pr.value,'$.snapshot.state'),'open') = 'open')
+  OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests q WHERE q.thread_id = t.thread_id AND q.status = 'pending')
   OR EXISTS (SELECT 1 FROM scheduled_tasks s WHERE s.thread_id = t.thread_id AND s.enabled = 1)
   OR EXISTS (SELECT 1 FROM workflow_runs w WHERE w.ended_at IS NULL AND t.thread_id IN (json_extract(w.input_json,'$.replyThreadId'), json_extract(w.input_json,'$.notifyThreadId')))
   OR EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s WHERE s.thread_id = t.thread_id AND s.status = 'running'
@@ -1279,18 +1259,24 @@ async function deliverInstallWakes(): Promise<boolean> {
 }
 
 // Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails.
-interface Handoff { key: string; created_at: string; updated_at: string; request: boolean; handoff: string; lead?: string; card?: string; words?: string }
+export interface ReadyJob { updated_at: string; lead: string; wake: string; brief?: string; rank: number }
+interface Handoff { prepared?: boolean; later?: boolean; paused?: boolean; ordered?: boolean; wake_id?: string; key: string; created_at: string; updated_at: string; request: boolean; handoff: string; lead?: string; card?: string; words?: string }
 interface DecisionRef { item?: string; runId?: string }
 export interface DecisionRow extends DecisionRef { kind: string; folded_cards?: DecisionRef[] }
 
-export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title" | "thread_id">[], cards: DecisionRow[], now: number, reasons: Record<string, string> = {}): string[] {
-  const threads = new Set(leads.map(row => row.thread_id));
+function leadTitles(leads: Pick<LeadRow, "title" | "thread_id">[]) {
   const titles = new Map<string, string>();
   for (const lead of leads) {
     for (const [group] of lead.title.matchAll(/\bAGENT-\d+\b(?:,\s*\d+\b)*/gi)) {
       for (const [id] of group.matchAll(/\d+/g)) titles.set("AGENT-" + id, lead.thread_id);
     }
   }
+  return titles;
+}
+
+export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title" | "thread_id">[], cards: DecisionRow[], now: number, reasons: Record<string, string> = {}): string[] {
+  const threads = new Set(leads.map(row => row.thread_id));
+  const titles = leadTitles(leads);
   const decisions = cards.flatMap(row => row.kind === "card" ? [row] : row.folded_cards ?? []);
   const waiting = new Map(decisions.map(d => [d.item?.match(/\bAGENT-\d+\b/i)?.[0].toUpperCase(), d]));
   const open = new Map(board.map(row => [row.key, row]));
@@ -1363,13 +1349,31 @@ function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, found: Ca
   appendWorkflowLog("watchdog-hourly", "ok", "", { action: "watchdog-requests", changed, gaps, fresh, covered, duration_ms: Date.now() - started });
 }
 
-async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>, assigned?: Set<string>): Promise<LeadRow[]> {
+async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>, board?: Handoff[]): Promise<LeadRow[]> {
+  const assigned = board && new Set(board.flatMap(row => row.lead ? [row.lead] : []));
   const excluded = nonLeadThreads();
   const candidates = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString(), assigned ?? new Set()))) as unknown as LeadRow[];
   const rows = candidates.filter(r => !excluded.has(bareId(r.thread_id)));
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
   const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || r.child || held.has(r.thread_id) || live(r) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
+  const managed = new Set<string>();
+  if (board?.length && stewardHostname() === "omarchy" && !watchdogCheckOff("STEWARD_WATCHDOG_SLOT_WAKE") && !watchdogCheckOff("STEWARD_WATCHDOG_ALLOWANCES")) {
+    const resting = new Map(rows.filter(r => !r.child && !r.pinned && r.ended && !held.has(r.thread_id) && !live(r)).map(r => [r.thread_id, r]));
+    const paused = new Set(board.filter(r => r.paused || r.later).map(r => r.lead).filter(Boolean));
+    const titles = leadTitles(rows);
+    found.automatic = {};
+    for (const job of board) {
+      if (!/^AGENT-\d+$/.test(job.key)) continue;
+      const lead = job.lead ?? "";
+      if (!lead && titles.has(job.key)) continue;
+      const file = path.join(os.homedir(), ".local/share/coordinator-workspace/google-leads/briefs", job.key.slice(6) + ".md");
+      const brief = fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() ? file : undefined;
+      if (lead && (paused.has(lead) || job.prepared || brief)) managed.add(lead);
+      if (job.paused || job.later || paused.has(lead) || (!job.prepared && !brief) || (lead && !resting.has(lead))) continue;
+      found.automatic[job.key] = { updated_at: job.updated_at, lead, wake: job.wake_id || job.updated_at, brief, rank: job.ordered ? 1 : 4 };
+    }
+  }
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: managed.has(r.thread_id) || r.pinned || r.child || held.has(r.thread_id) || live(r) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
@@ -1784,17 +1788,18 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
       boardError(err);
       return null;
     });
-    const assigned = snapshot === null ? undefined : new Set(snapshot?.board.flatMap(row => row.lead ? [row.lead] : []) ?? []);
     try {
-      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, allHeld, installWaiters, assigned);
+      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, allHeld, installWaiters, snapshot === null ? undefined : snapshot?.board ?? []);
       if (snapshot) {
         try {
           scanRequests(now, leads, alerted, found, snapshot.board, snapshot.started, cards);
         } catch (err) {
+          delete found.automatic;
           boardError(err);
         }
       }
     } catch (err) {
+      delete found.automatic;
       crash("cannot read which leads have an alarm", err);
     }
   }
@@ -1922,13 +1927,11 @@ function candidateCountOf(c: Candidates): number {
     + c.linksExpiring + c.missedWakes + c.mistakesPageStale + c.churnAlerts + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + c.memoryLimitAlerts + (c.carriedOver ?? 0) + (c.requestAlerts ?? 0);
 }
 
-// ---- Watchdog allowances, slot-open wake, and pace-check tick (consolidated into watchdog-hourly) ----
-const ALLOWANCE_HOUR_MS = 3_600_000;
+// ---- Watchdog allowances and pace-check tick (consolidated into watchdog-hourly) ----
 const ALLOWANCE_CHECK_TIMEOUT_MS = 120_000;
-const SLOT_WAKE_LOOKBACK_MS = 12 * 60_000;
 
 // `test` sends one message marked as a test, whatever the numbers. It remembers nothing, so it hides no real warning.
-async function warnAllowances(now: number, test = false): Promise<string> {
+async function warnAllowances(now: number, test = false, automatic?: Candidates["automatic"]): Promise<string> {
   const script = stewardCheckPath("allowance-check.ts");
   if (stewardHostname() !== "omarchy" || !fs.existsSync(script)) return "not here";
   const row = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => {
@@ -1939,7 +1942,7 @@ async function warnAllowances(now: number, test = false): Promise<string> {
     const state = readAllowanceState();
     if (!test) saveAllowanceState({ ...state, checkedAt: now });
     if (watchdogCheckOff("STEWARD_WATCHDOG_ALLOWANCES")) return row("off", "STEWARD_WATCHDOG_ALLOWANCES=0");
-    const run = await runStewardCheck(script, ["--t3", watchdogPaths("").t3Bin], { timeout: ALLOWANCE_CHECK_TIMEOUT_MS, input: JSON.stringify({ now, marks: state.marks, test, balance: !test }) });
+    const run = await runStewardCheck(script, ["--t3", watchdogPaths("").t3Bin], { timeout: ALLOWANCE_CHECK_TIMEOUT_MS, input: JSON.stringify({ now, marks: state.marks, test, balance: !test, automatic: test ? undefined : automatic }) });
     if (run.code !== 0) return row("unavailable", run.timedOut ? "the check timed out" : `the check exited ${run.code}: ${lastLineOf(run.stderr)}`);
     const { notices, marks, ...reading } = JSON.parse(lastLineOf(run.stdout));
     if (!test) saveAllowanceState({ checkedAt: now, marks });
@@ -1987,114 +1990,8 @@ async function warnAllowances(now: number, test = false): Promise<string> {
   }
 }
 
-const NEWEST_SETTLED_SQL = `SELECT json_extract(t.payload_json, '$.settledAt') AS settled_at
-FROM orchestration_v2_projection_threads t
-WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json)
-  AND json_extract(t.payload_json, '$.createdBy') = 'agent'
-  AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
-  AND json_extract(t.payload_json, '$.settledAt') IS NOT NULL
-  AND (SELECT json_extract(m.payload_json, '$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%'
-ORDER BY julianday(json_extract(t.payload_json, '$.settledAt')) DESC LIMIT 1;`;
-
-// Ten-minute slot-open wake (AGENT-647): detects a settled lead thread (`Seat: Lead%`) or a model's weekly headroom flipping non-positive -> positive on an hourly look (using `lead-next --json`'s own `models` list; zero room math here).
-async function wakeOnSlotOpen(now: number): Promise<string> {
-  const bin = process.env.WATCHDOG_LEAD_NEXT_BIN || path.join(os.homedir(), ".local/share/blood/bin/lead-next");
-  if (stewardHostname() !== "omarchy" || !fs.existsSync(bin)) return "not here";
-  const row = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => {
-    appendWorkflowLog("watchdog-hourly", outcome, detail, { action: "slot-open", ...(settleQueryErr ? { settle_query_error: settleQueryErr } : {}), ...extra });
-    return outcome;
-  };
-  let settleQueryErr = "";
-  try {
-    if (watchdogCheckOff("STEWARD_WATCHDOG_SLOT_WAKE")) return row("off", "STEWARD_WATCHDOG_SLOT_WAKE=0");
-    const state = readSlotWakeState();
-    const { t3Db, sqliteBin } = watchdogPaths("");
-    let newestSettled = "";
-    if (fs.existsSync(t3Db)) {
-      try {
-        const rows = JSON.parse((await runText(sqliteBin, ["-readonly", "-json", t3Db, NEWEST_SETTLED_SQL], { timeout: 10_000 })).trim() || "[]");
-        if (Array.isArray(rows) && typeof rows[0]?.settled_at === "string" && Number.isFinite(Date.parse(rows[0].settled_at))) newestSettled = rows[0].settled_at;
-      } catch (err) {
-        settleQueryErr = lastLineOf(String((err as Error).message ?? err));
-      }
-    }
-    const settledTrigger = newestSettled !== "" && Date.parse(newestSettled) > Date.parse(state.lastSettledAt || new Date(now - SLOT_WAKE_LOOKBACK_MS).toISOString());
-    const allowanceAt = readAllowanceState().checkedAt;
-    // The headroom is looked at once an hour, though it is read every ten minutes: near zero it can change sign with every reading.
-    const scanTrigger = state.lastAllowanceAt ? allowanceAt - state.lastAllowanceAt >= ALLOWANCE_HOUR_MS : allowanceAt > now - SLOT_WAKE_LOOKBACK_MS;
-    const nextSettled = newestSettled || state.lastSettledAt;
-    const nextAllowanceAt = scanTrigger ? allowanceAt : state.lastAllowanceAt;
-    if (!settledTrigger && !scanTrigger && !state.pendingTrigger) {
-      if (nextSettled !== state.lastSettledAt || nextAllowanceAt !== state.lastAllowanceAt) saveSlotWakeState({ ...state, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt });
-      return settleQueryErr ? row("unavailable", `settled-lead query failed: ${settleQueryErr}`) : "quiet";
-    }
-    const started = Date.now();
-    const runActionId = crypto.randomUUID();
-    const res = await runCommandResult(bin, ["--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath(), LEAD_NEXT_ACTION_ID: runActionId } });
-    const leadNextMs = Date.now() - started;
-    if (res.code !== 0) return row("unavailable", res.timedOut ? "lead-next timed out" : `lead-next exited ${res.code}: ${lastLineOf(res.stderr)}`, { lead_next_ms: leadNextMs, lead_next_action_id: runActionId });
-    const parsed = JSON.parse(res.stdout.trim()) ?? {};
-    const actionId = typeof parsed.actionId === "string" && parsed.actionId ? parsed.actionId : runActionId;
-    const nextRoom: Record<string, boolean> = { ...state.lastModelRoom };
-    const byProvider = new Map<string, boolean>();
-    if (Array.isArray(parsed.models)) {
-      for (const m of parsed.models) {
-        const provider = typeof m?.instanceId === "string" && m.instanceId ? (m.instanceId === "antigravity" && /^(claude|gpt)-/.test(m.model) ? m.instanceId + "/Claude and GPT" : m.instanceId) : "";
-        if (!provider || typeof m?.headroomPerHour !== "number" || !Number.isFinite(m.headroomPerHour)) continue;
-        byProvider.set(provider, (byProvider.get(provider) ?? false) || m.headroomPerHour > 0);
-      }
-    }
-    const gained: string[] = [];
-    for (const [provider, positive] of byProvider) {
-      if (positive && state.lastModelRoom[provider] === false) gained.push(provider);
-      nextRoom[provider] = positive;
-    }
-    gained.sort();
-    const roomTrigger = gained.length > 0;
-    const freshTrigger = [settledTrigger ? "lead-settled" : "", roomTrigger ? `room-returned:${gained.join(",")}` : ""].filter(Boolean).join("+");
-    const resume = typeof parsed.wake === "string" ? parsed.wake : "";
-    const trigger = freshTrigger || state.pendingTrigger || (resume ? "resume-ready" : "");
-    if (!trigger) {
-      const lastPickKey = state.lastPickKey.startsWith("resume|") ? "" : state.lastPickKey;
-      saveSlotWakeState({ ...state, lastPickKey, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom });
-      return row("quiet", "scan checked, no model gained weekly room", { lead_next_ms: leadNextMs, lead_next_action_id: actionId });
-    }
-    const pick = resume ? { item: { key: resume }, model: { name: parsed.wake_model || "resume" } } : parsed.pick;
-    if (!pick?.item?.key || !pick?.model?.name) {
-      const waitingCount = Array.isArray(parsed.waiting) ? parsed.waiting.length : 0;
-      const keepPending = waitingCount > 0 || parsed.paused?.length ? trigger : "";
-      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: "", pendingTrigger: keepPending });
-      return row("quiet", keepPending ? "edge fired, no ready pick (kept pending)" : "edge fired, no waiting items", { trigger, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
-    }
-    const wakeCause = settledTrigger ? `settled:${nextSettled}` : roomTrigger ? `room:${nextAllowanceAt}:${gained.join(",")}` : `pending:${nextAllowanceAt}:${state.pendingTrigger}`;
-    const pickKey = resume ? `resume|${resume}|${parsed.wake_id || pick.model.name}` : `${pick.item.key}|${pick.model.name}|${wakeCause}`;
-    if (state.lastPickKey === pickKey) {
-      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" });
-      return row("quiet", "already woke for this pick", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
-    }
-    const coord = readThreadId().threadId;
-    const message = resume
-      ? `Resume ${resume} before starting new work.${parsed.wake_model ? " Room on " + parsed.wake_model + "." : ""} ${parsed.wake_model ? "Check the latest allowance before resuming." : "Check the lead and choose the account manually."}`
-      : `Slot open (${trigger}): next ready item is ${pick.item.key} (${pick.item.title}) on ${pick.model.label} (${pick.model.name}). Run \`lead-next\` to review and launch.`;
-    const saveSlot = () => {
-      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" });
-    };
-    if (collectNotices() && await collectUpdate(runCommandResult, "coordinator", message, "slot-open")) {
-      saveSlot();
-      return row("told", "queued", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
-    }
-    const sent = await deliverNotice("slot-open", coord, message, {
-      items: [pick.item.key, `lead-next:${actionId}`],
-      told: (saved) => { saved.slotWake = { lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" }; },
-    });
-    return row(sent.ok ? "told" : "not-sent", sent.ok ? "" : sent.detail, { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
-  } catch (err) {
-    return row("unavailable", String((err as Error).message ?? err).split("\n")[0]);
-  }
-}
-
 // Ten-minute turn-start pace-check tick (AGENT-713): releases eligible held chats (or flushes remaining held chats while pace-check.off is present),
-// delivers Coordinator notices (top-only over-pace alerts, unranked leads, room offers), and acknowledges ONLY delivered notices so failed sends retry.
+// delivers Coordinator notices (top-only over-pace alerts and unranked leads), and acknowledges delivered alerts and retires obsolete room offers.
 async function tickPaceCheck(now: number): Promise<string> {
   const bin = process.env.WATCHDOG_PACE_CHECK_BIN || path.join(os.homedir(), ".local/share/blood/bin/pace-check");
   if (stewardHostname() !== "omarchy" || !fs.existsSync(bin)) return "not here";
@@ -2110,7 +2007,6 @@ async function tickPaceCheck(now: number): Promise<string> {
       released?: string[];
       held?: string[];
       top_only_alerts?: string[];
-      room_offers?: string[];
       unranked?: { thread: string; title: string; plan: string }[];
       unranked_threads?: string[];
       top_only_plans?: string[];
@@ -2120,7 +2016,7 @@ async function tickPaceCheck(now: number): Promise<string> {
     const released = Array.isArray(report.released) ? report.released : [];
     const held = Array.isArray(report.held) ? report.held : [];
     const topAlerts = Array.isArray(report.top_only_alerts) ? report.top_only_alerts : [];
-    const roomOffers = Array.isArray(report.room_offers) ? report.room_offers : [];
+
     const unranked = Array.isArray(report.unranked) ? report.unranked : [];
     const coord = readThreadId().threadId;
     let unsent = 0;
@@ -2144,14 +2040,7 @@ async function tickPaceCheck(now: number): Promise<string> {
         for (const u of unranked) ackUnranked.push(u.thread);
       } else unsent += 1;
     }
-    if (roomOffers.length > 0) {
-      const text = roomOffers.join("; ");
-      const ok = (collectNotices() && await collectUpdate(runCommandResult, "coordinator", text))
-        || (await deliverNotice("pace-check", coord, text, { items: ["pace-check-room"] })).ok;
-      if (ok) {
-        for (const p of report.room_offer_plans ?? []) if (p) ackRoomPlans.push(p);
-      } else unsent += 1;
-    }
+    for (const plan of report.room_offer_plans ?? []) if (plan) ackRoomPlans.push(plan);
     if (ackUnranked.length || ackTopPlans.length || ackRoomPlans.length) {
       await runCommandResult(bin, ["ack-notices"], {
         timeout: 15_000,
@@ -2160,8 +2049,8 @@ async function tickPaceCheck(now: number): Promise<string> {
       });
     }
     const flushErrors = typeof report.flush_errors === "number" ? report.flush_errors : 0;
-    const outcome = unsent > 0 || flushErrors > 0 ? "not-sent" : (topAlerts.length + unranked.length + roomOffers.length) > 0 ? "told" : released.length > 0 ? "released" : "ok";
-    return row(outcome, "", { released, heldCount: held.length, topAlerts: topAlerts.length, unrankedCount: unranked.length, roomOffers: roomOffers.length, flushErrors, checkedAt: new Date(now).toISOString() });
+    const outcome = unsent > 0 || flushErrors > 0 ? "not-sent" : (topAlerts.length + unranked.length) > 0 ? "told" : released.length > 0 ? "released" : "ok";
+    return row(outcome, "", { released, heldCount: held.length, topAlerts: topAlerts.length, unrankedCount: unranked.length, roomOffers: ackRoomPlans.length, flushErrors, checkedAt: new Date(now).toISOString() });
   } catch (err) {
     return row("unavailable", String((err as Error).message ?? err).split("\n")[0]);
   }
@@ -2799,4 +2688,4 @@ function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResult> {
   })();
 }
 
-export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, wakeOnSlotOpen, tickPaceCheck, processOpenItems };
+export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, WILL_WAKE_SQL, LEAD_WAIT_MS, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, warnAllowances, tickPaceCheck, processOpenItems };

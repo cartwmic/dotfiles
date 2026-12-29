@@ -135,6 +135,21 @@ class FakePlane(BaseHTTPRequestHandler):
 
 
 class WaitTests(unittest.TestCase):
+    def test_automatic_work_needs_owner_words_and_respects_a_pause_until_lifted(self):
+        read = runpy.run_path(str(SCRIPT))["handoff_fields"]
+        body = "<p>Fix this</p><p>Said: t3:thread/message</p><p>Finished when: it works</p>"
+        comments = []
+        def note(line):
+            comments.append({"id": str(len(comments)), "comment_html": line})
+            return read(body, comments)
+        self.assertFalse(read("<p>Finished when: it works</p>", [])["prepared"])
+        self.assertTrue(read(body, [])["prepared"])
+        self.assertTrue(note("Now: owner's choice, Tuesday, on the board page.")["ordered"])
+        self.assertTrue(note("Paused by Michael until he says go.")["paused"])
+        self.assertTrue(note("Given to: mcp:active")["paused"])
+        self.assertFalse(note("Resumed by Michael")["paused"])
+        self.assertFalse(note("Later: owner's choice, Tuesday, on the board page.")["ordered"])
+
     def test_older_fields_before_clarification(self):
         read = runpy.run_path(str(SCRIPT))["handoff_fields"]
         before = "<p>Waits for Michael: answer (card 12345678)</p><p>Finished when: checked</p><p>Given to: mcp:active</p>"
@@ -413,6 +428,34 @@ class PlaneItemTests(unittest.TestCase):
             self.assertEqual(added.returncode, 0, added.stderr)
         rows = json.loads(self.run_script("list", "WORK", "--leads", "--json").stdout)
         self.assertEqual([r["handoff"] for r in rows[-3:]], ["Given to: mcp:active"] * 3)
+
+    def test_ready_queue_excludes_pauses_and_stale_leads_from_manual_starts(self):
+        self.state["items"][0]["state"] = "s-prog"
+        self.state["comments"]["item-1"] = [
+            {"id":"a", "created_at":"1", "comment_html":"Given to: mcp:cleanup"},
+            {"id":"b", "created_at":"2", "comment_html":"Waits for: answer, until card " + "a"*32}]
+        self.state["comments"]["item-3"] = [{"id":"c", "created_at":"3", "comment_html":"Paused by Michael"}]
+        def keys(**env):
+            result = self.run_script("list", "WORK", "--state", "Todo", "--json", "--leads", LEAD_NEXT_JOB_KIND="lead", **env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return [r["key"] for r in json.loads(result.stdout) if not r["waits_for_owner"]]
+        self.assertEqual(keys(), ["WORK-2", "WORK-4", "WORK-5"])
+        jobs = {f"WORK-{i}": {"updated_at":"", "brief":"brief.md", "lead":"mcp:cleanup" if i==1 else ""} for i in (1,2,3)}
+        self.assertEqual(keys(LEAD_NEXT_AUTOMATIC=json.dumps(jobs)), ["WORK-1","WORK-2"])
+        jobs["WORK-1"]["updated_at"] = "old"
+        self.assertEqual(keys(LEAD_NEXT_AUTOMATIC=json.dumps(jobs)), ["WORK-2"])
+
+    def test_only_ranked_prepared_backlog_can_start(self):
+        self.state["states"] = [*STATES, {"id": "back", "name": "Backlog", "group": "backlog"}]
+        self.state["items"] = items(4, "back")
+        jobs = {f"WORK-{i}": {"updated_at": "", "lead": "", "brief": "brief.md"} for i in range(1, 5)}
+        del jobs["WORK-3"]["brief"]
+        for n in (1, 3):
+            self.state["comments"][f"item-{n}"] = [{"id":"a", "created_at":"1", "comment_html":"Now: owner's choice, today, on the board page."}]
+        self.state["items"][3]["labels"] = [{"name": "2 · Trust"}]
+        result = self.run_script("list", "WORK", "--state", "Todo", "--json", "--leads", LEAD_NEXT_AUTOMATIC=json.dumps(jobs))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r["key"] for r in json.loads(result.stdout)], ["WORK-1", "WORK-4"])
 
     def test_quoted_comment_does_not_change_the_wake(self):
         self.state["comments"]["item-1"] = [

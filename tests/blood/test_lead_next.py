@@ -312,9 +312,10 @@ t3_store.add(home / '.t3', 'orchestration_v2_projection_messages',
 case "$1 $2" in
   "usage limits") cat "$HOME/limits" ;;
   "thread show") echo '{"thread":{"projectId":"example","providerInstanceId":"claudeAgent","model":"example"}}' ;;
+  "thread send") cat >> "$HOME/resumed"; exit 0 ;;
   "thread start")
     test "$3" = example && test "$4" = - && test "$6/$8" = "${EXPECTED_MODEL:-codex/gpt-6.3-astra}" || exit 7
-    grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
+    test -n "$SCAN" || grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
     tail -1 "$HOME/agent-ops/workflows.jsonl" | grep -q '"outcome":"estimate"' || exit 8
     cat > "$HOME/received"
     if test -f "$HOME/accepted"; then python3 "$HOME/accept.py" || exit 13; exit 130; fi
@@ -363,6 +364,48 @@ esac""")
         self.assertEqual(marks[-1], ["mark", "new", "--rank", "4", "--top", "--clear-item", "JOB-1"])
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
+        def automatic(jobs):
+            payload = dict(now=int(now.timestamp()*1000),marks={},balance=True,automatic=jobs)
+            result = subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
+                input=json.dumps(payload), env={**os.environ, **env, "SCAN":"1", "AGENT_COORDINATOR_THREAD_ID":"parent",
+                "LEAD_NEXT_PLANE_BIN":str(self.plane_bin), "LEAD_NEXT_OPEN_ITEMS_BIN":str(self.open_items_bin),
+                "PACE_CHECK_BIN":str(scan_pace),"RESET_BEACON_URL":"","CODEX_RESETS_URL":""}, text=True,capture_output=True,check=True)
+            return json.loads(result.stdout)["balance"]
+        scan_pace = _write_fake_bin(self.dir/"scan-pace", """echo '{"off":false,"paces":[{"plan":"claudeAgent","over_pace":false},{"plan":"codex","over_pace":false}]}'""")
+        saved_plane = self.plane_file.read_text()
+        saved_history = (meters/"history.jsonl").read_text()
+        saved_limits = (self.dir/"limits").read_text()
+        self.plane_file.write_text(json.dumps([dict(key=f"AGENT-{n}",group="ready",sort_order=n,created_at=at(-100)) for n in [2,1]]))
+        (self.dir/"limits").write_text(json.dumps(dict(accounts=[accounts[0],dict(accounts[1],limits=dict(checkedAt=at(0),windows=[dict(kind="weekly",label="Weekly",usedPercent=10,resetsAt=at(48*60))]))])))
+        jobs = {f"AGENT-{n}": dict(updated_at=at(-10), lead="", wake="turn", rank=2) for n in [1,2]}
+        self.assertEqual(automatic(jobs), "Started new")
+        self.assertIn("Board item: AGENT-1", (self.dir/"received").read_text())
+        (self.dir/"received").unlink()
+        automatic(jobs)
+        self.assertFalse((self.dir/"received").exists())
+        (meters/"dispatch.json").unlink()
+        self._add_thread("resting", "claudeAgent", at(-120))
+        t3_store.add_column(self.t3_home, "orchestration_v2_projection_runs", "ordinal")
+        t3_store.add_column(self.t3_home, "orchestration_v2_projection_messages", "run_id")
+        t3_store.add_column(self.t3_home, "workflow_runs", "ended_at")
+        t3_store.add(self.t3_home, "orchestration_v2_projection_runtime_requests", thread_id="question", status="pending")
+        t3_store.add(self.t3_home, "scheduled_tasks", thread_id="cleanup", enabled=1)
+        t3_store.add(self.t3_home, "orchestration_v2_projection_subagents", thread_id="other", status="completed", child_thread_id=None, updated_at=at(-1))
+        t3_store.add(self.t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id="other", payload_json="{}")
+        for blocked in ("cleanup", "question"):
+            self._add_thread(blocked, "claudeAgent", at(-120))
+            jobs["AGENT-1"]["lead"] = blocked
+            self.assertIn("already has a wake", automatic(jobs))
+        self.assertFalse((self.dir/"resumed").exists())
+        jobs["AGENT-1"]["lead"] = "resting"
+        self.assertEqual(automatic(jobs), "Resumed AGENT-1")
+        automatic(jobs)
+        self.assertEqual((self.dir/"resumed").read_text().count("AGENT-1"), 1)
+        self.assertFalse((self.dir/"received").exists())
+        (meters/"dispatch.json").unlink()
+        self.plane_file.write_text(saved_plane)
+        (meters/"history.jsonl").write_text(saved_history)
+        (self.dir/"limits").write_text(saved_limits)
         # An exhausted (100% used) account or one that cannot cover the job's estimated cost still waits at start.
         exhausted = json.loads(json.dumps(accounts[1]))
         exhausted["limits"]["windows"][0]["usedPercent"] = 100

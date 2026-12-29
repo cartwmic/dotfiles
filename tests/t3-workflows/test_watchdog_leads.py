@@ -76,6 +76,20 @@ same(reasons, {'AGENT-7':'open card: open','AGENT-8':'lead title: running'}, 'sp
 same(unclaimedRequests([linked('A','card open')], [], [], T0), ['A'], 'answered card');
 """)
 
+    def test_prepared_or_paused_leads_get_no_separate_reminder(self):
+        scenario("ready-lead", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const board = [
+  {key:'AGENT-41',lead:'assigned',prepared:true},
+  {key:'AGENT-42',lead:'paused',paused:true}
+].map(row=>({...row,handoff:'Given to: '+row.lead,request:true,created_at:at(-100),updated_at:at(0)}));
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+chats = {assigned:lead(),paused:lead()};
+same(await who(60), [], 'no competing alarm reminder');
+same(await who(120), [], 'no competing escalation');
+""")
+
     def test_board_assignment_covers_a_prefaced_lead_and_reminds_it_until_settled(self):
         scenario("prefaced-lead", r"""
 await begin();
