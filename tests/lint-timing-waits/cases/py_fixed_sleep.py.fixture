@@ -44,6 +44,19 @@ def indirect_waits(ready):
     from time import sleep as pause
     pause(2)  # EXPECT: fixed-sleep
     threading.Event().wait(2)  # EXPECT: fixed-sleep
+    threading.Event().wait(None)
+    threading.Event().wait(timeout=None)
     threading.Event().wait(timeout=2)  # real-clock: model a slow reply
     ready.wait(2)
     pause(1)  # real-clock: exercise timer expiry
+    run(["python3", "-c", "from time import sleep as pause; pause(2)"])  # EXPECT: fixed-sleep
+    run(["python3", "-c", "import threading; threading.Event().wait(2)"])  # EXPECT: fixed-sleep
+
+
+def outer_imports():
+    from threading import Event
+    from time import sleep as pause
+    def shadowed_event(Event, pause):
+        Event().wait(2)
+        pause(2)
+    return shadowed_event

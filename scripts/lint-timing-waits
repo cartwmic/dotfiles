@@ -229,6 +229,15 @@ def py_indirect_pauses(text):
     def visit(node, names):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names = names.copy()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                    names.pop(a.arg, None)
+                if node.args.vararg:
+                    names.pop(node.args.vararg.arg, None)
+                if node.args.kwarg:
+                    names.pop(node.args.kwarg.arg, None)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.pop(node.id, None)
         if isinstance(node, ast.ImportFrom) and not node.level:
             for item in node.names:
                 if (node.module, item.name) in {("time", "sleep"), ("asyncio", "sleep"), ("threading", "Event")}:
@@ -237,6 +246,9 @@ def py_indirect_pauses(text):
             for item in node.names:
                 if item.name == "threading":
                     names[item.asname or item.name] = "threading"
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if py_indirect_pauses(node.value):
+                pauses[node.lineno - 1] = node.col_offset
         if isinstance(node, ast.Call):
             fn = node.func
             if isinstance(fn, ast.Name) and fn.id != "sleep" and names.get(fn.id) == "sleep":
@@ -246,7 +258,9 @@ def py_indirect_pauses(text):
                 direct = isinstance(ctor, ast.Name) and names.get(ctor.id) == "Event"
                 qualified = (isinstance(ctor, ast.Attribute) and ctor.attr == "Event"
                              and isinstance(ctor.value, ast.Name) and names.get(ctor.value.id) == "threading")
-                if (direct or qualified) and (node.args or node.keywords):
+                has_timeout = (any(not (isinstance(a, ast.Constant) and a.value is None) for a in node.args)
+                               or any(kw.arg == "timeout" and not (isinstance(kw.value, ast.Constant) and kw.value.value is None) for kw in node.keywords))
+                if (direct or qualified) and has_timeout:
                     pauses[node.lineno - 1] = node.col_offset
         for child in ast.iter_child_nodes(node):
             visit(child, names)
