@@ -82,7 +82,7 @@ under `dot_termux/`, `bin/`, `private_dot_ssh/`, and `dot_bash_profile`. Load th
 [Termux guide](./termux/README.md) for the complete mapping and bootstrap traps,
 then verify mapping with the `termux` profile.
 
-Every brief and design for a dotfiles feature targets both the personal and axon-work-computer profiles, or says in one line why one is left out. An agent from the personal side may act on the work machine (including applying dotfiles there) only with Michael's confirmation for that action; a confirmation covers only the action it names. Anything new an employer might care about is asked before it is built.
+Every brief and design for a dotfiles feature targets both the personal and axon-work-computer profiles, or says in one line why one is left out. An agent from the personal side may act on the work machine (including applying dotfiles there) only with Michael's confirmation for that action; a confirmation covers only the action it names. Anything new an employer might care about, or that touches work logins or data, is asked before it is built, and stays out of the work profile until the owner says yes: what lands there is installed the next night, and nobody looks at it again ([docs/t3-nightly.md](./docs/t3-nightly.md), "The work computer").
 [docs/profiles.md](./docs/profiles.md) lists every path that lands on one
 desktop profile and why; `tests/profiles` fails when a gate has no row.
 Edit the standing instructions, seat playbooks and design principles in [the rulebook](./dot_local/share/agent-harness/rules/). Run `python3 scripts/rules.py render` and commit the outputs too. Use `python3 scripts/rules.py check` for breach proofs and `python3 scripts/rules.py report` for tiers, gaps and profile coverage.

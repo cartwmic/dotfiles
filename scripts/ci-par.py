@@ -433,7 +433,7 @@ WORKFLOW_BASE_LOADS = {1: 14.0, 2: 5.0, 3: 162.0, 4: 78.0}
 PACKAGE_LEG = 7   # the one leg where ci.yml installs zsh, lsof, rsync, sshd and bwrap. A call on another leg fails it (scripts/ci-package-stand-ins.sh)
 UNLOCK_SUITE = "tests/omarchy-remote-unlock"
 PACKAGE_SUITES = ("tests/agent-desktop", "tests/agent-browser", "tests/agent-docker", "tests/agent-host", "tests/agent-scratch", "tests/le-verify-clean",
-                  UNLOCK_SUITE, "tests/ssh-probe", "tests/worktree-reap", "tests/zshenv-op-token")
+                  UNLOCK_SUITE, "tests/ssh-probe", "tests/t3-nightly", "tests/worktree-reap", "tests/zshenv-op-token")
 # Tests that skip without mise; scripts/ci-linux.sh installs it on the leg that has them. The Mac job runs the rest of tests/mise.
 MISE_SUITES = ("tests/mise:test_install_rust.py", "tests/mise:test_install_pi_mise_copy.py", "tests/mise:test_setup_record_real_mise.py", "tests/agent-kit-switch", "tests/antigravity", "tests/container-mode")
 BROWSER_DIR = "tests/running-a-design-trial"

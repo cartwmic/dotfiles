@@ -1,4 +1,4 @@
-# Approved recurring schedules for personal hosts. Five kinds: `t3-workflow` (~/.t3/workflows/), `systemd-user-timer` (a user timer under ~/.config/systemd/user/), `systemd-timer` (a system timer on another host, e.g. pve), `k8s-cronjob` (a CronJob in the homelab cluster), and `t3-task` (a scheduled task in a steward pod's own T3; a model runs).
+# Approved recurring schedules for personal hosts, and one of the work computer. Six kinds: `launchd` (a LaunchAgent of the work computer, which has no copy of this file: its row is a record and switches nothing), `t3-workflow` (~/.t3/workflows/), `systemd-user-timer` (a user timer under ~/.config/systemd/user/), `systemd-timer` (a system timer on another host, e.g. pve), `k8s-cronjob` (a CronJob in the homelab cluster), and `t3-task` (a scheduled task in a steward pod's own T3; a model runs).
 # Set `enabled: false` on any entry to pause it immediately without editing workflow code. A durable pause is this file in the repo, then `dotfiles-apply`: every pod start re-applies it.
 # `hosts:` pins an entry to the machines it may run on (hostname, or STEWARD_HOSTNAME), so two personal hosts never run one steward twice.
 # The link renewal and most stewards run on the agent-host pod ([agent-host]; the pod sets STEWARD_HOSTNAME=agent-host). Three stewards run on omarchy, because what they read is written there:
@@ -156,6 +156,14 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-24"
     notes: "Approved with 'Build it'. Has T3 update itself and the agent programs on the machines that are on in t3-nightly.json, one at a time (t3-nightly.timer; t3-nightly/t3_nightly.py; no model call; docs/t3-nightly.md). T3 on this computer restarts on nights with a new build, after the agent host and the stewards. Off: touch ~/.config/agent-harness/t3-nightly.off."
+  work-computer-files-nightly:
+    kind: launchd
+    schedule: "daily 03:00 (local time there, after T3's own update)"
+    enabled: true
+    hosts: [work-computer]
+    approved_by: "michael (29 December 2026, on the question how approved set-up changes reach the work computer, choices once, nightly or not now: 'Twelve nightly.')"
+    approved_at: "2026-12-29"
+    notes: "The normal update of the set-up on the work computer (`dotfiles-update`) as the last step of its nightly job (docs/t3-nightly.md, The work computer). No model call. Files edited there stay untouched. The regular night message names them when the recorded list changes. Off, on that computer: touch ~/.config/agent-harness/dotfiles-nightly.off."
   pve-pool01-replicate:
     kind: systemd-timer
     schedule: "daily 04:15 PST"
