@@ -7,6 +7,7 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
 {{ if eq .profile "personal" }}       standing.py capture [--list | --reopen DISMISSED_ID | --correct ID REPLY ...] [--t3-home DIR] [--now ISO] < ANSWERS.jsonl
        standing.py candidate OWNER_MESSAGE_ID
        standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
+       standing.py earlier --out OUT SOURCE NUMBER TERM [--before ID]
        standing.py replies --out OUT ID [--all]
        standing.py merge-verdicts --out OUT [--judged F] [--now ISO]
 {{ end }}       standing.py ack --run-id ID
@@ -51,7 +52,7 @@ import subprocess  # noqa: E402
 import standing_narrow  # noqa: E402
 import thread_seats  # noqa: E402
 {{ end }}
-COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "replies", "merge-verdicts", "capture", "candidate"]{{ end }}
+COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "earlier", "replies", "merge-verdicts", "capture", "candidate"]{{ end }}
 # `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
 LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
@@ -232,7 +233,7 @@ def owner_exchanges(db, t3_home, window):
     register_seats(db)
     completion = completion_time(db)
     active = "AND (t.updated_at IS NULL OR t.updated_at >= :start)" if has_update_time(db, "threads") else ""
-    sql = f"""SELECT t.thread_id, substr(t.title,1,80), m.created_at, m.role, json_extract(m.payload_json,'$.text')
+    sql = f"""SELECT t.thread_id, substr(t.title,1,80), m.message_id, m.created_at, m.role, json_extract(m.payload_json,'$.text')
         FROM orchestration_v2_projection_threads t CROSS JOIN orchestration_v2_projection_messages m
         WHERE t.deleted_at IS NULL {active} AND m.thread_id = t.thread_id
           AND m.created_at < :end AND m.streaming = 0 AND (
@@ -241,9 +242,9 @@ def owner_exchanges(db, t3_home, window):
                 AND {REAL.format(a='m')} AND {OWNER_VISIBLE}))
         ORDER BY t.thread_id, m.created_at, m.role DESC, m.message_id"""
     result = {}
-    for tid, title, when, role, text in db.execute(sql, {**window, "main": main_thread_id(t3_home)}):
+    for tid, title, mid, when, role, text in db.execute(sql, {**window, "main": main_thread_id(t3_home)}):
         messages = result.setdefault((tid, title), [])
-        messages.append({"ref": f"message {len(messages) + 1}", "time": when, "author": "owner" if role == "user" else "answer to the owner", "text": text})
+        messages.append({"message_id": mid, "ref": f"message {len(messages) + 1}", "time": when, "author": "owner" if role == "user" else "answer to the owner", "text": text})
     return result
 
 
@@ -856,34 +857,38 @@ def load_waiting_cards(t3_home, end_iso):
     return cards
 
 
-def load_direct_answers(t3_home, threads, min_time, end_iso):
+def load_direct_answers(t3_home, threads, min_time, end_iso, term=None):
     valid_threads = sorted({t for t in threads if t and t != "-"})
     if not valid_threads:
         return []
     since_iso = fmt((parse(min_time) - datetime.timedelta(hours=1)).replace(microsecond=0)) if min_time else fmt(parse(end_iso) - datetime.timedelta(days=30))
+    if term is not None:
+        since_iso = ""
     db = open_store(t3_home)
     answers = []
     try:
         register_seats(db)
-        sql = f"""SELECT m.created_at, m.role, json_extract(m.payload_json,'$.text'),
+        sql = f"""SELECT m.message_id, m.created_at, m.role, json_extract(m.payload_json,'$.text'),
             COALESCE((SELECT o.run_id FROM orchestration_v2_projection_messages o WHERE {PERSONAL_OWNER_COND}
                       ORDER BY o.created_at DESC, o.message_id DESC LIMIT 1), m.run_id)
             FROM orchestration_v2_projection_messages m JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
-            WHERE m.thread_id = :thread AND t.deleted_at IS NULL AND m.created_at >= :start AND m.created_at < :end AND (
+            WHERE m.thread_id = :thread AND t.deleted_at IS NULL AND m.created_at >= :start AND m.created_at < :end
+            AND (:term IS NULL OR (m.role = 'assistant' AND instr(lower(json_extract(m.payload_json,'$.text')),lower(:term))))
+            AND (
                 (m.role = 'assistant' AND {completion_time(db)} < :end AND {REAL.format(a='m')} AND {OWNER_VISIBLE})
                 OR ({OWNER.format(a='m')}))
             ORDER BY m.created_at, m.role DESC, m.message_id"""
-        window = {"start": since_iso, "end": end_iso, "sign_in": owner_sign_in(), "main": main_thread_id(t3_home)}
+        window = {"term": term, "start": since_iso, "end": end_iso, "sign_in": owner_sign_in(), "main": main_thread_id(t3_home)}
         for tid in valid_threads:
             rows = db.execute(sql, {"thread": tid, **window}).fetchall()
             run_times = {}
-            for created_at, author, _, owner_run in rows:
+            for _, created_at, author, _, owner_run in rows:
                 if author == "user" and owner_run:
                     run_times.setdefault(owner_run, set()).add(created_at[:19])
-            for created_at, author, text, owner_run in rows:
+            for mid, created_at, author, text, owner_run in rows:
                 if author == "assistant":
                     answers.append({
-                        "thread_id": tid,
+                        "message_id": mid, "thread_id": tid,
                         "time": created_at,
                         "run_id": owner_run or "",
                         "run_times": sorted(run_times.get(owner_run, ())),
@@ -892,6 +897,27 @@ def load_direct_answers(t3_home, threads, min_time, end_iso):
     finally:
         db.close()
     return answers
+
+
+def cmd_earlier(a, stats):
+    tid = make_resolver(a.out)(a.source)
+    thread = next((r for r in read_tsv(os.path.join(a.out, "THREADS.tsv")) if r["thread_id"] == tid), None)
+    if not thread or not a.term.strip():
+        raise Refused("give the current thread source and a search term")
+    messages = read_json_dict(thread["file"]).get("messages", [])
+    correction = next((m for m in messages if m["ref"] == f"message {a.number}" and m["author"] == "answer to the owner"), None)
+    if not correction:
+        raise Refused("choose the message number of an answer to the owner")
+    earlier = load_direct_answers(a.t3_home, [tid], None, correction["time"], a.term)
+    if a.before:
+        index = next((i for i, m in enumerate(earlier) if m["message_id"] == a.before), None)
+        if index is None:
+            raise Refused("use a message id returned for the same search")
+        earlier = earlier[:index]
+    hit = earlier[-1] if earlier else None
+    stats.update(run_id=read_window(a.out)["run_id"], replies=int(bool(hit)), characters=len(hit["text"]) if hit else 0)
+    print(json.dumps({"correction": correction["message_id"], "earlier": hit or "not found", "more": len(earlier) > 1}))
+    return 0
 
 
 def read_place_digests(paths):
@@ -1187,6 +1213,13 @@ def cli(argv, stats):
     p.add_argument("--project", default="AGENT")
     p.add_argument("--t3-home")
     p.add_argument("--allow-empty", action="store_true")
+    p = sub.add_parser("earlier")
+    p.add_argument("--out", required=True)
+    p.add_argument("--t3-home")
+    p.add_argument("source")
+    p.add_argument("number", type=int)
+    p.add_argument("term")
+    p.add_argument("--before")
     p = sub.add_parser("replies")
     p.add_argument("--out", required=True)
     p.add_argument("id")
@@ -1204,7 +1237,7 @@ def cli(argv, stats):
     p.add_argument("--miss", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "capture": cmd_capture, "candidate": cmd_candidate, "prepare": cmd_prepare, "replies": cmd_replies, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
+        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "capture": cmd_capture, "candidate": cmd_candidate, "prepare": cmd_prepare, "earlier": cmd_earlier, "replies": cmd_replies, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
     except Refused as e:
         return refuse(stats, str(e))
     except (OSError, sqlite3.Error) as e:

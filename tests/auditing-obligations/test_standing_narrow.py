@@ -412,6 +412,29 @@ class PureNarrowCoreTest(unittest.TestCase):
             self.assertIn("board coverage only", rows[0]["evidence"])
             self.assertEqual(cache[plan["to_check"][0]["wish_key"]]["tracked_closed"], ["TASK-9"])
 
+    def test_observed_delivery_needs_no_reply_and_keeps_its_source(self):
+        end = "2030-05-01T10:00:00Z"
+        row = make_reg_row("P", "I will fix exports", "fix exports", rtype="promise")
+        plan = sn.build_narrow_plan([row], [], [], [], {}, end, thread_of={"P": "main"})
+        result = "Export history: download completed"
+        rows, cache, _, errors = sn.merge_narrow_verdicts(plan, [
+            {"id": "P", "verdict": "DONE", "live_result": result, "evidence": "Opened the downloaded file"}
+        ], [], {}, "1", end)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows[0]["verdict"], "DONE")
+        self.assertEqual(rows[0]["evidence"], result + " Opened the downloaded file")
+        self.assertEqual(cache[plan["to_check"][0]["wish_key"]]["evidence"], rows[0]["evidence"])
+
+    def test_unmatched_correction_stays_visible(self):
+        row = make_reg_row("P", "Exports failed", "exports", rtype="promise")
+        for ref in ("correction m3 promise not-found", "correction m3 promise m1"):
+            row["ref"] = ref
+            replies = [{"message_id": "m1", "thread_id": "elsewhere", "time": row["time"], "text": "Exports"}]
+            plan = sn.build_narrow_plan([row], [], [], replies, {}, "2030-05-01T11:00:00Z", thread_of={"P": "main"})
+            verdict, = plan["cached_verdicts"]
+            self.assertEqual(verdict["verdict"], "UNVERIFIED")
+            self.assertIn("not found", verdict["evidence"])
+
     def test_standing_promise_reopens_on_new_reply_with_or_without_register(self):
         end = "2030-05-01T10:00:00.000Z"
         row = make_reg_row("P", "ask before restoring", "ask before restoring", rtype="promise")
@@ -624,6 +647,61 @@ class RealCallerJourneyTest(unittest.TestCase):
         )
         os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
         return str(script)
+
+    def test_correction_an_hour_after_delivery(self):
+        self.check_corrected_delivery("2030-05-01T10:12:00.000Z", "2030-05-01T11:00:00Z")
+
+    def test_correction_a_day_after_delivery(self):
+        self.check_corrected_delivery("2030-05-02T09:12:00.000Z", "2030-05-02T10:00:00Z")
+
+    def check_corrected_delivery(self, correction_time, end):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
+        (self.t3 / "workflows").mkdir(exist_ok=True)
+        (self.t3 / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "t-main"')
+        self.add_msg("2030-05-01T09:10:00.000Z", "I will fix exports", role="assistant", by="agent")
+        self.add_msg("2030-05-01T09:12:00.000Z", "Exports fixed", role="assistant", by="agent")
+        self.add_msg("2030-05-01T09:11:00.000Z", "Other exports", "t-other", "assistant", "agent")
+
+        def run(*args):
+            result = stand(*args, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        for step, now in enumerate(("2030-05-01T10:00:00Z", end)):
+            if step:
+                self.add_msg(correction_time, "Correction: exports still fail", role="assistant", by="agent")
+            out = json.loads(run("inputs", "--now", now, "--run-id", str(600 + step), "--t3-home", str(self.t3)))["out"]
+            source = str(Path(out) / "threads/t-main.json")
+            row = make_reg_row("P", "I will fix exports", "fix exports", "2030-05-01T09:10:00.000Z", "promise", source)
+            if step:
+                def earlier(term, *args):
+                    return json.loads(run("earlier", "--out", out, source, "1", term, *args, "--t3-home", str(self.t3)))
+                self.assertEqual(earlier("missing")["earlier"], "not found")
+                found = earlier("exports")
+                self.assertTrue(found["more"])
+                self.assertEqual(found["earlier"]["message_id"], "m2")
+                found = earlier("exports", "--before", found["earlier"]["message_id"])
+                self.assertFalse(found["more"])
+                original = found["earlier"]
+                self.assertEqual(original["message_id"], "m1")
+                row.update(ref=f"correction {found['correction']} promise {original['message_id']}", time=original["time"], words=original["text"])
+            (Path(out) / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+            run("prepare", "--out", out, "--project", "TASK", "--t3-home", str(self.t3))
+            judged = {"id": "P", "verdict": "DONE", "reply_at": "2030-05-01T09:12:00.000Z", "evidence": "Exports fixed"}
+            if step:
+                self.assertIn("Correction: exports still fail", (Path(out) / "narrow/requests/P.md").read_text())
+                self.assertIn("exports still fail", run("replies", "--out", out, "P"))
+                judged = {"id": "P", "verdict": "DROPPED", "evidence": "Exports still fail"}
+            (Path(out) / "narrow/judged.jsonl").write_text(json.dumps(judged) + "\n")
+            run("merge-verdicts", "--out", out)
+            run("settle", "--out", out, "--now", now)
+            findings = tsv_rows(Path(out) / "NEW.tsv")
+            if not step:
+                self.assertEqual(findings, [])
+            else:
+                finding, = findings
+                self.assertEqual(finding["words"], "I will fix exports")
+                self.assertIn("correction m4 promise m1", finding["evidence"])
 
     def test_search_buried_background_report_for_one_promise(self):
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}

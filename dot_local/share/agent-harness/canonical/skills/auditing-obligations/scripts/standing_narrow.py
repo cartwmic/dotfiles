@@ -522,6 +522,17 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
     def evaluate_row(row, row_thread, reopened_rule=False):
         wkey = wish_key(row["words"], row["target"], row["time"], row.get("tag_id", ""))
         seen_keys.add(wkey)
+        correction = None
+        if row["type"] == "promise" and row.get("ref", "").startswith("correction "):
+            pair = re.fullmatch(r"correction (\S+) promise (\S+)", row["ref"])
+            messages = {a.get("message_id"): a for a in answers if a["thread_id"] == row_thread}
+            correction = messages.get(pair[1]) if pair else None
+            original = messages.get(pair[2]) if pair else None
+            if (not original or not correction or original["time"] != row["time"] or original["time"] >= correction["time"]
+                    or normalize_space(row["words"]) not in normalize_space(original["text"])):
+                cached_verdicts.append({"id": row["id"], "verdict": "UNVERIFIED", "probe": "", "probed_at": "",
+                                        "evidence": row["ref"] + ": earlier promise not found"})
+                return
         if row.get("type") == "promise" and (row_thread, row["time"]) in internal:
             counts["dropped_agent_promises"] += 1
             cached_verdicts.append({
@@ -632,6 +643,7 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             "finish_fingerprint": fl_fp,
             "matched_card": matched_card,
             "direct_answers": picked_ans,
+            "correction": correction,
             "cache_relevant_answer": relevant_ans,
             "place_path": place_path,
             "prior_verdict": cached.get("verdict", "") if cached else "",
@@ -769,6 +781,9 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
             "== WHAT MATCHED BOARD TASKS PROMISE (Finished when only, no comments) ==",
             "\n\n".join(finish_lines) if finish_lines else "(none)",
         ]
+        if item.get("correction"):
+            correction = item["correction"]
+            block.extend(["", row["ref"], correction["time"], correction["text"]])
         if closed_lines:
             block.extend([
                 "",
@@ -922,6 +937,8 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
                 nv = "GATED" if tracked_items or bound_card_fp else "UNVERIFIED"
                 label = "board coverage only" if tracked_items or tracked_closed else "delivery unverified"
                 judged["evidence"] = label + ": " + judged["evidence"]
+        if promise and entry.get("correction"):
+            judged["evidence"] = entry["row"]["ref"] + ": " + judged["evidence"]
         tally[nv] += 1
         fl_fp = finish_lines_fingerprint(tracked_items, open_by_key)
         closed_fp = closed_refs_fingerprint(tracked_closed, closed_by_key)
