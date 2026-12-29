@@ -98,7 +98,7 @@ def route(args):
             return (
                 f"Saved and delivered together every {minutes} minutes (do not resend, unless it is urgent: "
                 "then send it again starting with URGENT:, BLOCKED:, CORRECTION:, FOR MICHAEL:, STOP:, or ANSWER:, "
-                "or send it with mode steer)."
+                "or send it with mode steer). Programs without that tool can use notice_delivery.py coordinator now."
             )
         if args["threadId"] != target:
             continue
