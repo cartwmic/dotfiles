@@ -143,6 +143,8 @@ class InstructionProfileTests(unittest.TestCase):
                         self.assertIn("`change intent FILE`", text)
                         self.assertIn("`change intent FILE --ask`", text)
                         self.assertNotIn("a Loop Engine run's intent", text)
+                    else:
+                        self.assertNotIn("change intent FILE", text)
                     if want:
                         self.assertEqual(text.count(want), 1)
                         self.assertNotIn(not_want, text)
