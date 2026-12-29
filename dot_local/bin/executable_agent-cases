@@ -22,7 +22,7 @@ agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME
     puts finished building jobs into the same log, each set-up as building-SET-UP
 agent-cases bench --rule RULE --gold FILE [--model M] [--promote] [--timeout S] [--kind delivered|plan] [--deadline S]
     evaluates a System One rule against a >=40y/40n gold set (>=90% precision and >=90% recall)
-agent-cases capture --message-id ID [--thread ID] [--db PATH] [--sign-in PATH] [--candidates PATH]
+agent-cases capture --message-id ID [--reply-id ID ...] [--thread ID] [--db PATH] [--sign-in PATH] [--candidates PATH]
     saves one pointer-only private candidate row for an authenticated owner correction (deduped by message_id)
 agent-cases candidates [--candidates PATH]
     lists stored pointer-only correction candidates (IDs and timestamps only, no private text)
@@ -52,18 +52,15 @@ async function main() {
     const py = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
     const sub = process.argv[2];
     const action_id = randomUUID();
-    const res = spawnSync(py, ["-I", path.join(root, "workflow_clients/correction_candidates.py"), ...process.argv.slice(2)], { encoding: "utf8" });
-    if (res.stdout) process.stdout.write(res.stdout);
+    const res = spawnSync(py, ["-I", path.join(root, "workflow_clients/correction_candidates.py"), ...process.argv.slice(2)], {
+      stdio: ["inherit", "inherit", "pipe", "pipe"], encoding: "utf8",
+      env: { ...process.env, CANDIDATE_STATUS_FD: "3" },
+    });
     if (res.stderr) process.stderr.write(res.stderr);
     process.exitCode = res.status ?? 2;
-    if (res.status === 0 && sub === "capture") {
-      try {
-        const parsed = JSON.parse(res.stdout || "{}");
-        return { outcome: parsed.created ? "captured" : "existing", action_id };
-      } catch {}
-    }
-    const reason = (res.stderr || "").split("\n")[0].slice(0, 120);
-    return { outcome: res.status === 0 ? sub : sub + "-failed", action_id, ...(res.status !== 0 && reason ? { reason } : {}) };
+    const reason = res.stderr?.match(/^error \(([a-z_]+)\)/)?.[1] || res.error?.code || "command_failed";
+    if (res.status !== 0) return { outcome: sub + "-failed", action_id, reason };
+    return { outcome: res.output[3] || sub, action_id };
   }
   const text = { type: "string" }, flag = { type: "boolean" };
   const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, daily: flag, faults: text, version: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });

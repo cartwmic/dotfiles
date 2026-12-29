@@ -120,7 +120,7 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
       "open_question": false
     }
   ],
-  "corrections": ["optional exact message_id of any OWNER/OWNER_VOICE message correcting MAIN (disputing a claim or fact, calling out an empty promise, or correcting how MAIN understood or followed a request/format/instruction); leave [] if none"]
+  "corrections": [{"message_id": "exact correcting OWNER or OWNER_VOICE id", "reply_ids": ["exact earlier MAIN id being corrected"]}]
 }
 
 Rules:
@@ -131,7 +131,7 @@ Rules:
 5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs.
 6. Messages labeled COORDINATOR carry results sent to Main by agents. Check every part of each COORDINATOR message independently — even if it ends with "No action needed" and even if MAIN's reply omitted or ignored part of it.
 7. If <board_items> is present, set "board_items" to matching key(s) ONLY when the question, quote, decision number, or result clearly belongs to that item; leave [] when unsure (never guess). Never invent an answer: when an owner question has no answer in <messages>, write "Waiting — no answer yet." and set "open_question": true.
-8. For "corrections", include ONLY exact message_id(s) of OWNER or OWNER_VOICE messages that correct MAIN — whether disputing a claim or fact, calling out an empty promise, or correcting how MAIN understood or followed a request, format, or instruction (yes/no by listing the id; never copy passages, never include ordinary approvals/questions, and never include MAIN or COORDINATOR messages).
+8. For "corrections", select only OWNER or OWNER_VOICE messages in <messages> disputing a MAIN claim or fact, calling out an empty promise, or correcting how MAIN understood or followed a request, format, or instruction. Omit ordinary approvals and questions. For each correction identify ONLY the earlier MAIN replies it addresses, including paraphrases across intervening topics. Use ids from <messages> or <earlier_replies>. Never assume the latest reply is the target. Use empty reply_ids when uncertain. Never copy text. Earlier replies are context only, never adds or updates. Return corrections: [] if none.
 """
 
 
@@ -1443,7 +1443,7 @@ def invoke_model(model: str, effort: str, prompt: str, timeout: float = 90.0) ->
         outer = json.loads(proc.stdout)
     except ValueError as exc:
         raise Failure(f"model runner output was not JSON: {exc}", 1) from exc
-    if isinstance(outer, dict) and ("adds" in outer or "updates" in outer or "clears" in outer):
+    if isinstance(outer, dict) and ("adds" in outer or "updates" in outer or "corrections" in outer or "clears" in outer):
         return outer, float(outer.get("cost_usd") or 0.0)
     raw = str(outer.get("result") or "").strip() if isinstance(outer, dict) else ""
     cost = float(outer.get("total_cost_usd") or 0.0) if isinstance(outer, dict) else 0.0
@@ -1824,7 +1824,41 @@ def default_fresh_since() -> str:
     return (base - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def chunk_messages(msgs: list[dict], max_chars: int = 18000) -> list[list[dict]]:
+CHUNK_CHARS = 18000
+
+
+def correction_context(db_path, ch, prefix, extra_terms):
+    lines, ids = [], {}
+    for tid in {m["thread_id"] for m in ch if m["speaker"] in ("OWNER", "OWNER_VOICE")}:
+        start = min(m["at"] for m in ch if m["thread_id"] == tid)
+        remaining = CHUNK_CHARS
+        con = _cc.open_db_ro(db_path)
+        try:
+            rows = con.execute(
+                "SELECT message_id, payload_json FROM orchestration_v2_projection_messages "
+                "WHERE thread_id=? AND role='assistant' AND created_at<? ORDER BY created_at DESC",
+                (tid, start),
+            )
+            for mid, raw in rows:
+                try:
+                    body = json.loads(raw or "{}").get("text")
+                except (ValueError, AttributeError):
+                    continue
+                if not body:
+                    continue
+                sid = scrub_text(mid, prefix, extra_terms)
+                line = f"MAIN id={sid}\n" + scrub_text(body, prefix, extra_terms)
+                lines.append(line[:remaining])
+                ids[sid] = mid
+                remaining -= len(line)
+                if remaining <= 0:
+                    break
+        finally:
+            con.close()
+    return "\n".join(reversed(lines)), ids
+
+
+def chunk_messages(msgs: list[dict], max_chars: int = CHUNK_CHARS) -> list[list[dict]]:
     grouped: list[list[dict]] = []
     cur_group: list[dict] = []
     cur_key: tuple[str, str] | None = None
@@ -2215,7 +2249,7 @@ def run_sync(
             }
 
         model, effort = load_scout_model()
-        chunks = chunk_messages(msgs, 18000)
+        chunks = chunk_messages(msgs)
 
         totals: dict[str, object] = {
             "messages": len(flushed_bundles), "added": len(det_added_ids), "updated": 0, "cleared": 0,
@@ -2230,6 +2264,11 @@ def run_sync(
         board_section = f"<board_items>\n{board_block}\n</board_items>\n\n" if board_block else ""
 
         def _invoke_pass1(snap_items: list[dict], ch: list[dict]) -> tuple[dict, float]:
+            try:
+                context, prior_ids = correction_context(db_path, ch, prefix, extra_terms)
+            except (sqlite3.Error, _cc.CandidateIOError) as exc:
+                raise Failure("cannot read earlier replies for correction capture", 1) from exc
+            id_map.update(prior_ids)
             cite_notes = annotate_chunk_citations(ch, db_path, prefix, extra_terms)
             formatted_parts = []
             for m in ch:
@@ -2239,6 +2278,7 @@ def run_sync(
             prompt = (
                 "<state>\n" + build_bounded_state(snap_items, ch, prefix, extra_terms) + "\n</state>\n\n"
                 + board_section
+                + "<earlier_replies>\n" + context + "\n</earlier_replies>\n"
                 + "<messages>\n" + formatted + "\n</messages>\n\n"
                 "Return the single JSON object with adds, updates, and corrections."
             )
@@ -2321,9 +2361,10 @@ def run_sync(
                         try:
                             cap_res = _cc.capture_batch(
                                 list(norm_ops["corrections"]),
+                                reply_map=norm_ops["corrections"],
                                 db_path=db_path,
                                 sign_in_path=sign_in_path,
-                                candidates_path=_cc.resolve_candidates_path(state_path=state_path),
+                                candidates_path=_cc.resolve_candidates_path(state_path=None if state_path == resolve_state_path(None) else state_path),
                                 source="auto",
                             )
                         except _cc.CandidateIOError as exc:
@@ -2436,15 +2477,18 @@ def normalize_chunk_ops(raw_ops: dict, by_sid: dict[str, dict], id_map: dict[str
             "source_message_id": id_map.get(sid, sid),
             "updated_at": sm["at"] if sm else ch[-1]["at"],
         })
-    corrections = []
-    seen_corr: set[str] = set()
-    for cid in raw_ops.get("corrections") or []:
-        if not isinstance(cid, str) or not cid.strip():
+    corrections = {}
+    for selection in raw_ops.get("corrections") or []:
+        item = selection if isinstance(selection, dict) else {"message_id": selection}
+        cid = item.get("message_id")
+        if not isinstance(cid, str) or cid not in by_sid:
             continue
-        raw_cid = id_map.get(cid.strip(), cid.strip())
-        if raw_cid not in seen_corr:
-            seen_corr.add(raw_cid)
-            corrections.append(raw_cid)
+        targets = item.get("reply_ids")
+        if not isinstance(targets, list):
+            targets = []
+        corrections[id_map.get(cid, cid)] = tuple(
+            id_map[rid] for rid in targets if isinstance(rid, str) and rid in id_map
+        )
     return {"adds": adds, "updates": updates, "corrections": corrections}
 
 

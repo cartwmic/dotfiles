@@ -34,7 +34,7 @@ class CandidateError(Exception):
 
 
 class CandidateRejected(CandidateError):
-    """Permanent validation rejection (e.g. non-owner message, missing message, no prior reply)."""
+    """Permanent validation rejection (e.g. non-owner message, missing message)."""
 
     def __init__(self, message: str, reason: str):
         super().__init__(message, code=2, reason=reason)
@@ -109,7 +109,7 @@ def _candidates_lock(path: Path):
             os.close(fd)
 
 
-def _open_db_ro(db_path: Path) -> sqlite3.Connection:
+def open_db_ro(db_path: Path) -> sqlite3.Connection:
     if not db_path.is_file():
         raise CandidateIOError(f"T3 database missing at {db_path}", "db_missing")
     uri = db_path.resolve().as_uri() + "?mode=ro"
@@ -137,105 +137,23 @@ def _is_owner_row(message_id: str, role: str, payload_raw: str | None, prefix: s
     return is_owner, text
 
 
-def extract_cited_reply_ids(con: sqlite3.Connection, owner_created_at: str, raw_text: str) -> list[tuple[str, str]]:
-    """Return [(created_at, message_id)] for explicit t3-citation targets strictly before owner_created_at.
-
-    Supports both same-thread and cross-thread citations (e.g. quoting an earlier Main chat).
-    """
-    found: dict[str, str] = {}
-    for match in CITE_TARGET_RE.finditer(raw_text or ""):
-        cited_thread = urllib.parse.unquote(match.group(1))
-        encoded_mid = match.group(2)
-        once = urllib.parse.unquote(encoded_mid)
-        twice = urllib.parse.unquote(once)
-        candidates = [once] if twice == once else [once, twice]
-        for cid in candidates:
-            row = con.execute(
-                "SELECT message_id, thread_id, created_at, role FROM orchestration_v2_projection_messages "
-                "WHERE message_id = ?",
-                (cid,),
-            ).fetchone()
-            if not row:
-                continue
-            row_mid, row_tid, row_ts, row_role = str(row[0]), str(row[1] or ""), str(row[2] or ""), str(row[3] or "")
-            if cited_thread and row_tid and row_tid != cited_thread:
-                continue
-            if row_role == "assistant" and row_ts < owner_created_at:
-                found[row_mid] = row_ts
-                break
-    return sorted(((ts, mid) for mid, ts in found.items()), key=lambda x: (x[0], x[1]))
-
-
-def _find_prev_owner_timestamp(
-    con: sqlite3.Connection,
-    thread_id: str,
-    owner_created_at: str,
-    sign_in_prefix: str | None,
-) -> str:
-    """Find the most recent authenticated owner message strictly before owner_created_at (no arbitrary row cap)."""
-    cur = con.execute(
-        "SELECT message_id, role, created_at, payload_json FROM orchestration_v2_projection_messages "
-        "WHERE thread_id = ? AND role = 'user' AND created_at < ? "
-        "ORDER BY created_at DESC",
-        (thread_id, owner_created_at),
-    )
-    for umid, urole, uts, upayload in cur:
-        ok, _ = _is_owner_row(str(umid), str(urole), upayload, sign_in_prefix)
-        if ok:
-            return str(uts or "")
-    return ""
-
-
-def resolve_reply_ids(
-    con: sqlite3.Connection,
-    thread_id: str,
-    owner_created_at: str,
-    raw_text: str,
-    sign_in_prefix: str | None,
-) -> list[str]:
-    """Resolve prior assistant reply_ids for an authenticated owner correction.
-
-    1. When explicit t3-citation:// targets resolve to valid prior assistant replies (same or earlier thread),
-       return ONLY those cited replies so unrelated later intervening replies do not pollute earlier evidence.
-    2. Otherwise, return all intervening assistant replies since the previous authenticated owner message
-       in the same thread (falling back to the single nearest preceding assistant reply if none exist).
-    """
-    cited = extract_cited_reply_ids(con, owner_created_at, raw_text)
-    if cited:
-        return [mid for _, mid in cited]
-
-    resolved: dict[str, str] = {}
-    prev_owner_at = _find_prev_owner_timestamp(con, thread_id, owner_created_at, sign_in_prefix)
-
-    if prev_owner_at:
-        intervening = con.execute(
-            "SELECT message_id, created_at FROM orchestration_v2_projection_messages "
-            "WHERE thread_id = ? AND role = 'assistant' AND created_at > ? AND created_at < ? "
-            "ORDER BY created_at ASC, message_id ASC",
-            (thread_id, prev_owner_at, owner_created_at),
-        ).fetchall()
-    else:
-        intervening = con.execute(
-            "SELECT message_id, created_at FROM orchestration_v2_projection_messages "
-            "WHERE thread_id = ? AND role = 'assistant' AND created_at < ? "
-            "ORDER BY created_at DESC, message_id DESC LIMIT 1",
-            (thread_id, owner_created_at),
-        ).fetchall()
-
-    for amid, ats in intervening:
-        resolved[str(amid)] = str(ats or "")
-
-    if not resolved:
-        nearest = con.execute(
-            "SELECT message_id, created_at FROM orchestration_v2_projection_messages "
-            "WHERE thread_id = ? AND role = 'assistant' AND created_at < ? "
-            "ORDER BY created_at DESC, message_id DESC LIMIT 1",
-            (thread_id, owner_created_at),
+def reply_targets(con, thread_id, created_at, text, selected):
+    citations = {}
+    for match in CITE_TARGET_RE.finditer(text):
+        thread, mid = map(urllib.parse.unquote, match.groups())
+        citations[mid] = thread
+    if citations:
+        return citations
+    targets = {}
+    for mid in selected:
+        row = con.execute(
+            "SELECT 1 FROM orchestration_v2_projection_messages WHERE message_id=? AND thread_id=? "
+            "AND role='assistant' AND created_at<>'' AND created_at<?",
+            (mid, thread_id, created_at),
         ).fetchone()
-        if nearest:
-            resolved[str(nearest[0])] = str(nearest[1] or "")
-
-    return [mid for mid, _ in sorted(resolved.items(), key=lambda kv: (kv[1], kv[0]))]
+        if row:
+            targets[mid] = thread_id
+    return targets
 
 
 def _load_rows_unlocked(path: Path) -> dict[str, dict]:
@@ -287,13 +205,14 @@ def capture_candidate(
     candidates_path: Path | None = None,
     expected_thread: str = "",
     source: str = "manual",
+    reply_ids: tuple[str, ...] = (),
 ) -> dict:
     """Authenticate an owner correction message and upsert one pointer-only row keyed by message_id."""
     if not message_id or not message_id.strip():
         raise CandidateRejected("message_id is required", "empty_id")
     safe_id = scrub_id(message_id)
     prefix = read_sign_in_prefix(sign_in_path)
-    con = _open_db_ro(db_path)
+    con = open_db_ro(db_path)
     try:
         try:
             row = con.execute(
@@ -315,11 +234,11 @@ def capture_candidate(
         if not created_at:
             raise CandidateRejected(f"message {safe_id} has no created_at timestamp", "missing_timestamp")
         try:
-            reply_ids = resolve_reply_ids(con, thread_id, created_at, text, prefix)
+            targets = reply_targets(con, thread_id, created_at, text, reply_ids)
         except sqlite3.Error as exc:
             raise CandidateIOError(f"cannot resolve replies in T3 database {db_path}: {exc}", "db_error") from exc
-        if not reply_ids:
-            raise CandidateRejected(f"message {safe_id} has no prior assistant reply", "no_prior_reply")
+        if source == "manual" and reply_ids and set(reply_ids) != set(targets):
+            raise CandidateRejected("Specify an earlier assistant reply in this thread", "invalid_reply")
     finally:
         con.close()
 
@@ -327,34 +246,19 @@ def capture_candidate(
     now_ts = now_utc_str()
     with _candidates_lock(store_path):
         rows = _load_rows_unlocked(store_path)
-        existing = rows.get(message_id)
-        if existing is not None:
-            merged_replies = list(existing.get("reply_ids") or [])
-            for rid in reply_ids:
-                if rid not in merged_replies:
-                    merged_replies.append(rid)
-            existing_sources = list(existing.get("sources") or [])
-            if source not in existing_sources:
-                existing_sources.append(source)
-            rec = {
-                "message_id": message_id,
-                "thread_id": existing.get("thread_id") or thread_id,
-                "reply_ids": merged_replies,
-                "created_at": existing.get("created_at") or created_at,
-                "captured_at": existing.get("captured_at") or now_ts,
-                "sources": sorted(existing_sources),
-            }
-            created = False
-        else:
-            rec = {
-                "message_id": message_id,
-                "thread_id": thread_id,
-                "reply_ids": reply_ids,
-                "created_at": created_at,
-                "captured_at": now_ts,
-                "sources": [source],
-            }
-            created = True
+        existing = rows.get(message_id, {})
+        created = not existing
+        if existing and (not targets or (source == "auto" and existing.get("reply_ids"))):
+            targets = existing.get("reply_threads") or {mid: thread_id for mid in existing["reply_ids"]}
+        rec = {
+            "message_id": message_id,
+            "thread_id": thread_id,
+            "reply_ids": list(targets),
+            "reply_threads": targets,
+            "created_at": created_at,
+            "captured_at": existing.get("captured_at", now_ts),
+            "sources": sorted(set(existing.get("sources", [])) | {source}),
+        }
         rows[message_id] = rec
         _write_rows_unlocked(store_path, rows)
 
@@ -363,6 +267,7 @@ def capture_candidate(
 
 def capture_batch(
     message_ids: list[str],
+    reply_map: dict[str, tuple[str, ...]] | None = None,
     *,
     db_path: Path = DEFAULT_DB,
     sign_in_path: Path = DEFAULT_SIGN_IN,
@@ -372,7 +277,7 @@ def capture_batch(
 ) -> dict:
     """Capture multiple owner correction IDs.
 
-    Permanent validation rejections (non-owner, not found, no prior reply) are counted by reason.
+    Permanent validation rejections (non-owner, not found) are counted by reason.
     Transient storage/DB errors (CandidateIOError) propagate so sync never advances cursors past lost work.
     """
     captured = 0
@@ -392,6 +297,7 @@ def capture_batch(
                 candidates_path=candidates_path,
                 expected_thread=expected_thread,
                 source=source,
+                reply_ids=(reply_map or {}).get(mid, ()),
             )
             if res["created"]:
                 captured += 1
@@ -435,7 +341,7 @@ def lookup_candidate(
     if rec is None:
         raise CandidateRejected(f"candidate {scrub_id(message_id)} not found in {store_path}", "candidate_not_found")
 
-    con = _open_db_ro(db_path)
+    con = open_db_ro(db_path)
     try:
         cols = {str(r[1]) for r in con.execute("PRAGMA table_info(orchestration_v2_projection_messages)").fetchall()}
         has_updated_at = "updated_at" in cols
@@ -455,8 +361,8 @@ def lookup_candidate(
         select_cols = "message_id, role, created_at, updated_at, payload_json" if has_updated_at else "message_id, role, created_at, NULL, payload_json"
         for rid in rec.get("reply_ids") or []:
             rrow = con.execute(
-                f"SELECT {select_cols} FROM orchestration_v2_projection_messages WHERE message_id = ?",
-                (rid,),
+                f"SELECT {select_cols} FROM orchestration_v2_projection_messages WHERE message_id = ? AND thread_id = ?",
+                (rid, rec.get("reply_threads", {}).get(rid, rec["thread_id"])),
             ).fetchone()
             if rrow is None:
                 missing_reply_ids.append(rid)
@@ -468,7 +374,8 @@ def lookup_candidate(
                 str(rrow[3] or ""),
                 rrow[4],
             )
-            if r_role != "assistant" or r_created_at >= owner_created_at:
+            if r_role != "assistant" or not r_created_at or r_created_at >= owner_created_at:
+                missing_reply_ids.append(rid)
                 continue
             if r_updated_at and r_updated_at >= owner_created_at:
                 post_correction_edited_reply_ids.append(r_mid)
@@ -490,6 +397,7 @@ def lookup_candidate(
         "owner_created_at": owner_created_at,
         "owner_text": owner_text,
         "earlier_replies": earlier_replies,
+        "needs_reply": not bool(rec.get("reply_ids")),
         "missing_reply_ids": missing_reply_ids,
         "post_correction_edited_reply_ids": post_correction_edited_reply_ids,
         "captured_at": rec.get("captured_at") or "",
@@ -504,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cap = sub.add_parser("capture", help="Capture an authenticated owner correction as a pointer-only candidate.")
     p_cap.add_argument("--message-id", required=True)
     p_cap.add_argument("--thread", default="")
+    p_cap.add_argument("--reply-id", action="append", default=[])
     p_cap.add_argument("--db", default=str(DEFAULT_DB))
     p_cap.add_argument("--sign-in", default=str(DEFAULT_SIGN_IN))
     p_cap.add_argument("--candidates", default=None)
@@ -526,7 +435,10 @@ def main(argv: list[str] | None = None) -> int:
                 candidates_path=resolve_candidates_path(args.candidates),
                 expected_thread=args.thread,
                 source="manual",
+                reply_ids=tuple(args.reply_id),
             )
+            if os.environ.get("CANDIDATE_STATUS_FD") == "3":
+                os.write(3, b"captured" if res["created"] else b"existing")
             sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
             return 0
         if args.cmd == "candidates":
