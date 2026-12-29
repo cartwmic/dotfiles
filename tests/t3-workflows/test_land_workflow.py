@@ -1475,9 +1475,9 @@ assert.equal(await early(again=>again?{findings:[note({serious:true})]}:{rows:[]
 cli('brief');
 const form=path.join(dir,'closeouts',record.sha256+'.json');
 const out=JSON.parse(fs.readFileSync(form));
-out.asked[0].words='private question';
+out.asked[0].words='private fixture ask 721';
 out.seconds=52;
-out.observations.personal={kind:'use',version:head,action:'private question',result:'private answer'};
+out.observations.personal={kind:'use',version:head,action:'private fixture ask 721',result:'private fixture value 947'};
 out.asked[0].evidence=['personal'];
 out.observations.use={kind:'use',version:head,action:'Opened the saved price',result:'Both spaces remained'};
 out.lines[0].evidence=['use'];
@@ -1491,7 +1491,7 @@ for(const {brief} of seen.agents){
  assert(brief.includes('Both spaces remained'));
  assert(brief.includes('Different from this head: '+base));
  assert(brief.includes('OPEN until installation is observed'));
- assert(!brief.includes('private question') && !brief.includes('private answer'));
+ assert(!brief.includes('private fixture ask 721') && !brief.includes('private fixture value 947'));
 }
 assert(log().some(row=>row.stage==='evidence'&&row.report_seconds===52&&row.pending===1&&row.other_versions===1));
 """)
