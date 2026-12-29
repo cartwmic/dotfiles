@@ -1203,6 +1203,10 @@ def _run_pool(args, change):
     totals = {}
     for _, _, output, _, group in results:
         r, k = counts(output)
+        if k and os.environ.get("CI_NIGHTLY_EVENTS"):
+            for line in output.splitlines():
+                if " ... skipped 'not run here," in line:
+                    print(line)
         t = totals.setdefault(group, [0, 0])
         t[0] += r
         t[1] += k
