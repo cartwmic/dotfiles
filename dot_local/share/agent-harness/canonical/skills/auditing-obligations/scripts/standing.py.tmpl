@@ -411,7 +411,7 @@ def cmd_inputs(a, stats):
                           f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
 {{ if eq .profile "personal" }}        if "corrections" in review:
             text += correction_task(out, review)
-        for run, prior in retry_windows(Path(out), review):
+        for run, prior in retry_windows(Path(out), {**review, "start": start}):
             text += correction_task(run, prior, f"retry-{run.name}.json")
 {{ end }}        print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
@@ -499,7 +499,8 @@ def cmd_settle(a, stats):
         header, ledger = read_ledger()
         if header.get("window_end") and header["window_end"] >= end:
             if header["run_id"] == run_id:
-                print("already settled")
+{{ if eq .profile "personal" }}                settle_corrections(a.out, win, stats)
+{{ end }}                print("already settled")
                 return 0
             return refuse(stats, f"a stale run folder: the ledger window already ends at {header['window_end']} (run {header['run_id']}), this folder ends at {end} (run {run_id})")
         by_id = {r["id"]: r for r in ledger}
@@ -639,7 +640,7 @@ def correction_selection(value):
 
 def correction_task(out, win, target="corrections.json"):
     db_path = os.path.join(win["t3_home"], *authors.STORE)
-    return f"\nMain thread {win['main']} in {db_path}, source folder {out}: return OUT/{target} for " + ", ".join(win["corrections"])
+    return f"\nMain thread {win['main']} in {db_path}, source folder {out}. Does each listed message correct an earlier reply? Which replies? Return OUT/{target} for " + ", ".join(win["corrections"])
 
 
 def correction_rows():
@@ -672,7 +673,12 @@ def earlier_replies(db, row):
     return replies
 
 
+def candidate_ref(mid):
+    return hashlib.sha256(mid.encode()).hexdigest()[:16]
+
+
 def cmd_candidate(a, stats):
+    stats["candidate"] = candidate_ref(a.message_id)
     row = correction_rows().get(a.message_id)
     if not row or row["status"] != "linked" or not row["reply_ids"]:
         raise Refused("only linked candidates have test input")
@@ -695,10 +701,12 @@ def save_corrections(picks, win, stats):
                 status, ids = correction_selection(picks.get(ref))
                 row = dict(t3_home=win["t3_home"], thread_id=win["main"], message_id=mid, status=status, reply_ids=ids)
                 earlier_replies(db, row)
-            except Refused:
-                pending[ref] = True
+            except Refused as exc:
+                stats.setdefault("correction_failures", {})[candidate_ref(mid)] = str(exc) if ref in picks else "missing answer"
+                pending[ref] = mid
                 continue
             changed[mid] = row
+            stats.setdefault("candidate_sources", {})[candidate_ref(mid)] = win["run_id"]
     if changed:
         saved.update(changed)
         with tempfile.NamedTemporaryFile("w", dir=state_dir(), delete=False, encoding="utf-8") as f:
@@ -711,15 +719,17 @@ def save_corrections(picks, win, stats):
 
 
 def retry_windows(out, win):
-    for marker in out.parent.glob("*/corrections.pending"):
-        prior = read_json_dict(marker.parent / "standing-window.json")
-        if marker.parent == out or not win.get("t3_home") or prior.get("t3_home") != win["t3_home"]:
+    # The input window itself is the durable queue, even if settlement stopped
+    # immediately after replacing the ledger. Only revisit earlier windows.
+    for path in out.parent.glob("*/standing-window.json"):
+        prior = read_json_dict(path)
+        if path.parent == out or not win.get("t3_home") or prior.get("t3_home") != win["t3_home"]:
             continue
         refs = prior.get("corrections")
-        if isinstance(refs, dict) and refs and prior.get("main"):
-            pending = read_json_dict(marker) or refs
-            prior["corrections"] = {ref: mid for ref, mid in refs.items() if ref in pending}
-            yield marker.parent, prior
+        if (isinstance(refs, dict) and refs and prior.get("main") and prior.get("run_id")
+                and isinstance(prior.get("end"), str) and prior["end"] <= win["start"]
+                and all(isinstance(mid, str) for mid in refs.values())):
+            yield path.parent, prior
 
 
 def settle_corrections(folder, win, stats):
@@ -727,15 +737,15 @@ def settle_corrections(folder, win, stats):
     out = Path(folder)
     work = [(out, win)] if win.get("corrections") else []
     for run, window in work + list(retry_windows(out, win)):
-        marker = run / "corrections.pending"
         try:
-            marker.touch(mode=0o600)
             answers = out / ("corrections.json" if run == out else f"retry-{run.name}.json")
             pending = save_corrections(read_json_dict(answers), window, stats)
-            if pending:
-                write_json_atomic(marker, pending)
-            else:
-                marker.unlink()
+            if pending != window["corrections"]:
+                # Drop resolved references only after the candidate rename succeeded.
+                path = run / "standing-window.json"
+                with tempfile.NamedTemporaryFile("w", dir=run, delete=False, encoding="utf-8") as f:
+                    json.dump({**window, "corrections": pending}, f)
+                os.replace(f.name, path)
             stats["correction_pending"] += len(pending)
         except (OSError, sqlite3.Error, Refused, ValueError) as exc:
             stats["correction_error"] = type(exc).__name__

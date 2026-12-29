@@ -28,6 +28,40 @@ class CorrectionLinks(unittest.TestCase):
         (w.t3 / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "chat";\n')
         return w
 
+    def test_interrupted_settlement_recovers_from_the_window_alone(self):
+        w = self.main_world()
+        w.msg(world.iso(w.window(0)[0]), "chat", "Earlier reply", role="assistant")
+        reply = f"m{w.n}"
+        w.chat(0, "chat")
+        owner = f"m{w.n}"
+        initial = Path(w.inputs(0)["out"])
+        win = json.loads((initial / "standing-window.json").read_text())
+        # Stop just after the ledger rename, before any correction file can be created.
+        world.standing.write_ledger(dict(window_end=win["end"], run_id=win["run_id"], settled_at=win["now"]), [])
+        w.chat(1)
+        info = w.inputs(1)
+        name = f"retry-{initial.name}.json"
+        self.assertIn(name, info["text"])
+        out = Path(info["out"])
+        (out / name).write_text(json.dumps({"message 2": ["linked", reply]}))
+        w.assertion_ok(world.stand("settle", "--out", out, "--empty"))
+        self.assertEqual(json.loads(world.stand("candidate", owner).stdout), {"text": "Earlier reply"})
+        w.chat(2)
+        self.assertNotIn(name, w.inputs(2)["text"])
+
+    def test_repeating_interrupted_settlement_uses_the_original_answer(self):
+        w = self.main_world()
+        w.msg(world.iso(w.window(0)[0]), "chat", "Original", role="assistant")
+        reply = f"m{w.n}"
+        w.chat(0, "chat")
+        owner = f"m{w.n}"
+        out = Path(w.inputs(0)["out"])
+        (out / "corrections.json").write_text(json.dumps({"message 2": ["linked", reply]}))
+        win = json.loads((out / "standing-window.json").read_text())
+        world.standing.write_ledger(dict(window_end=win["end"], run_id=win["run_id"], settled_at=win["now"]), [])
+        w.assertion_ok(world.stand("settle", "--out", out, "--empty"))
+        self.assertEqual(json.loads(world.stand("candidate", owner).stdout), {"text": "Original"})
+
     def test_missing_reader_answer_cannot_hold_a_reminder(self):
         w = self.main_world()
         w.chat(0, "chat")
@@ -58,7 +92,9 @@ class CorrectionLinks(unittest.TestCase):
         initial = Path(w.inputs(0)["out"])
         (initial / "corrections.json").write_text(json.dumps({"message 2": ["linked", edited], "message 3": ["not certain", valid]}))
         w.assertion_ok(world.stand("settle", "--out", initial, "--empty"))
-        self.assertTrue((initial / "corrections.pending").exists())
+        self.assertEqual(json.loads((initial / "standing-window.json").read_text())["corrections"], {"message 2": owner})
+        tag = world.standing.candidate_ref(owner)
+        self.assertIn("edited", world.log_rows("standing-settle")[-1]["correction_failures"][tag])
         self.assertFalse(world.stand("candidate", owner).stdout)
         w.chat(1)
         info = w.inputs(1)
@@ -68,9 +104,11 @@ class CorrectionLinks(unittest.TestCase):
         out = Path(info["out"])
         (out / name).write_text(json.dumps({"message 2": ["linked", valid], "message 3": ["linked", valid]}))
         w.assertion_ok(world.stand("settle", "--out", out, "--empty"))
-        self.assertFalse((initial / "corrections.pending").exists())
+        self.assertFalse(json.loads((initial / "standing-window.json").read_text())["corrections"])
+        self.assertEqual(world.log_rows("standing-settle")[-1]["candidate_sources"][tag], initial.name)
         self.assertNotEqual(world.stand("candidate", known).returncode, 0)
         self.assertEqual(json.loads(world.stand("candidate", owner).stdout), {"text": "private"})
+        self.assertEqual(world.log_rows("standing-candidate")[-1]["candidate"], tag)
 
     def test_damaged_candidate_file_cannot_hold_a_reminder(self):
         w = self.main_world()
@@ -111,6 +149,7 @@ class CorrectionLinks(unittest.TestCase):
             return world.stand("settle", "--out", out, "--empty", env={"T3CODE_HOME": str(w.t3 / "wrong")})
 
         self.assertIn("corrections.json", info["text"])
+        self.assertRegex(info["text"], r"(?i)correct.*earlier repl.*which")
         # Stand in only for the reader. Use the supplied source, history and refs.
         thread, store = re.search(r"Main thread (.+?) in (.+?), source folder", info["text"]).groups()
         w.assertion_ok(support.run("adapt_inputs.py", out, *shlex.split((out / "ADAPT-ARGS.txt").read_text())))

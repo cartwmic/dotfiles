@@ -469,9 +469,13 @@ same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'late answer findin
 
 // the brief tells the steward to wait for its helpers: a progress note is not a finding; to prepare one sequential board copy and judge each uncached request alone with no decision model or shard probe helpers; and to join no rows itself
 clearAll();
-setStanding(woke);
+const correctionTasks = ['Does message 8 correct an earlier reply? Which replies? Return OUT/corrections.json',
+                         'Does message 9 correct an earlier reply? Which replies? Return OUT/retry-123.json'];
+setStanding({ ...woke, text: [woke.text, ...correctionTasks].join('\n') });
 script.reply = () => 'HEALTHY';
 r = await runAsync(NAME, {});
+if (!/3\. Run adapt_inputs[\s\S]*?Main corrections[\s\S]*?4\. Run /.test(r.calls[0].opts.brief)) fail('extraction must include the Main corrections task');
+for (const task of correctionTasks) if (!r.calls[0].opts.brief.includes(task)) fail('reader lost task: ' + task);
 for (const re of [/the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests/, /do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /standing\.py prepare --out OUT/, /standing\.py merge-verdicts --out OUT/, /no shard probe helpers/, /no decision model/, /no item-by-item Plane loops/, /shared message tags/, /OUT\/corrections\.json/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
 
 // no settle row for this run in time: a progress note is not sent, not acked, and the run ends `incomplete`; the Coordinator is told once
