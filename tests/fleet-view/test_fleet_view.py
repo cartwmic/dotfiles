@@ -489,6 +489,35 @@ class CatchUp(FleetCase):
     def material(self):
         return self.view(HOME=self.home())
 
+    def test_catch_up_pace_keeps_separate_accounts_and_limits(self):
+        rows = [dict(kind=kind, driver=driver, scope=scope, readingAt=NOW, left=left) for driver, kind, scope, left in (
+            ("codex", "weekly", "", 11), ("codex", "weekly", "", 22), ("codex", "monthly", "", 33),
+            ("claudeAgent", "weekly", "Fable", 44), ("cursor", "monthly", "", 55))]
+        table = "\n".join(fleet_view.pace_table({"allowances": rows}, THEN))
+        for name, left in (("Codex 1", 11), ("Codex 2", 22), ("Codex monthly", 33),
+                           ("Claude Fable", 44), ("Cursor monthly", 55)):
+            self.assertIn(f"| {name} | {left}% |", table)
+
+    def test_catch_up_pace_repeated_reading_and_expired_target(self):
+        old = dict(driver="codex", kind="weekly", readingAt=hours_ago(1.1), left=25, mayUsePerHour=1,
+                   recent=dict(perHour=9, minutes=40, lastsUntil="2026-12-08T22:00:00Z"))
+        claude = dict(driver="claudeAgent", kind="weekly", readingAt=NOW, left=40, expected=dict(keep=4, resetsAt=NOW))
+        table = "\n".join(fleet_view.pace_table(dict(utc=NOW, allowances=[old, claude]), THEN))
+        self.assertNotIn("9 (40 min)", table)
+        self.assertIn("Dec 8 10:54 am", table)
+        self.assertIn("Target ended | — | — | too few readings to say", table)
+
+    def test_catch_up_pace_records_source_and_keeps_missing_plans(self):
+        path = self.state / "workflows.jsonl"
+        for outcome in ("missing", "unavailable", "unreadable"):
+            if outcome == "unavailable":
+                path.write_text(json.dumps(dict(action="allowances", utc=NOW, outcome=outcome)) + "\n")
+            if outcome == "unreadable":
+                path.write_bytes(b"\xff")
+            self.assertIn("| Claude | — | — | — | — | — | too few readings to say", self.material())
+            self.assertEqual(self.rows()[-1]["pace_outcome"], outcome)
+            self.assertEqual(self.rows()[-1]["pace_scan"], NOW if outcome == "unavailable" else None)
+
     def test_catch_up_pace(self):
         weekly = dict(kind="weekly", scope="", readingAt=NOW, resetsAt="2026-12-10T20:00:00Z",
                       left=20, perHour=99, mayUsePerHour=0.42, state="ok")
@@ -505,6 +534,7 @@ class CatchUp(FleetCase):
         self.assertIn("| Google | 20% | Dec 10 12:00 pm | Renewal | 0 (60 min) | 0.42 | Dec 10 12:00 pm |", report)
         self.assertIn("| Claude on Google's plan | —", report)
         self.assertEqual(report.count("| Claude |"), 1)
+        self.assertEqual(self.rows()[-1]["pace_scan"], NOW)
         self.assertIn("Pacific", report)
         rows[2]["expected"]["resetsAt"] = NOW
         rows[3]["recent"] = "bad data"

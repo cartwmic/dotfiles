@@ -94,6 +94,35 @@ const queued=JSON.parse(fs.readFileSync(path.join(state,'waiting-coordinator.jso
 same(queued.map(n=>n.text.includes('back in its range')),[true],'the recovery waits');
 """)
 
+    def test_catch_up_uses_saved_scan_for_earlier_target_and_first_reading(self):
+        run("catch-up", r"""
+const file = path.join(process.env.XDG_STATE_HOME, 'steward-checks', 'allowances', 'expected.json');
+fs.mkdirSync(path.dirname(file), { recursive: true });
+fs.writeFileSync(file, JSON.stringify({ codex: { resetsAt: at(12), keep: 4 } }));
+hour = 7.25;
+show({driver:'codex', used:74, reset:160});
+await scan();
+hour = 8;
+show({driver:'codex', used:80, reset:160}, {driver:'claudeAgent', used:60, reset:160});
+await scan();
+const report = execFileSync('python3', ['-c', `
+import shutil, sys
+sys.path.insert(0, "tests/fleet-view")
+from test_fleet_view import CatchUp
+case = CatchUp()
+try:
+    case.setUp()
+    shutil.copyfile(sys.argv[1], case.state / "workflows.jsonl")
+    print(case.view(HOME=case.home(), FLEET_VIEW_NOW=sys.argv[2]))
+finally:
+    case.doCleanups()
+`, path.join(tmpState, 'agent-ops', 'workflows.jsonl'), at(hour)], {cwd:repoRoot, encoding:'utf8'});
+same(report.split('\n').some(line=>line.startsWith('| Codex | 20% |') &&
+  line.includes('4% by Dec 20 4:00 pm | 8 (45 min) | 4 | Dec 20 2:00 pm |')),true,report);
+same(report.split('\n').some(line=>line.startsWith('| Claude | 40% |') &&
+  line.includes('too few readings to say')),true,report);
+""")
+
     def test_an_expected_reset_and_the_part_to_keep_change_the_allowed_pace(self):
         run("expected", r"""
 const file = path.join(process.env.XDG_STATE_HOME, 'steward-checks', 'allowances', 'expected.json');

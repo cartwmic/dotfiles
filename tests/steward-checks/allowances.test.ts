@@ -164,6 +164,7 @@ describe("which reading is used", () => {
       for (const driver of ["claudeAgent", "codex", "cursor", "antigravity"]) {
         const reading = t3(account(driver, [{ used: 100, ...window }], over));
         const r = run(reading);
+        assert.deepEqual(r.allowances.map(a => [a.driver, a.kind, a.readingAt]), [[driver, "weekly", over.checkedAt]]);
         assert.deepEqual([texts(r), r.keep], [[], []]);
         assert.deepEqual(r.allowances.map((a) => [a.state, a.why, a.perHour, a.mayUsePerHour, a.headroomPerHour]), [["not known", why, null, null, null]]);
         assert.equal(needsHub(reading, NOW), driver === "claudeAgent" || driver === "codex", driver);

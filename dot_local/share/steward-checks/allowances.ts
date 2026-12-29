@@ -92,7 +92,6 @@ export interface Judged {
   headroomPerHour?: number | null;
   /** Hours spanned by the two readings behind `perHour`; null when `perHour` is null. */
   basisHours?: number | null;
-  /** Catch-up display only. Stop at the reserve or the target time, whichever comes first. */
   recent?: { perHour: number; minutes: number; lastsUntil: string | null };
   /** Five-hour session share left for the same account (matching weekly scope); null when absent. */
   sessionLeft?: number | null;
@@ -572,7 +571,8 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
   const nullRates = { perDay: null, perHour: null, mayUsePerHour: null, headroomPerHour: null } as const;
   const unknown: Judged[] = [
     ...(t3 === undefined ? [{ name: "what only T3 shows", state: "not known" as const, why: "T3 could not be read", ...nullRates }] : []),
-    ...fromT3Now.filter((a) => !known.has(a.key)).map((a): Judged => ({ name: `${ownerOf(a, fromT3Now)} ${[a.kind, a.scope, "allowance"].filter(Boolean).join(" ")}`, state: "not known", why: outdated(a, now, repeatAt), ...nullRates })),
+    ...fromT3Now.filter((a) => !known.has(a.key)).map((a): Judged => ({ name: `${ownerOf(a, fromT3Now)} ${[a.kind, a.scope, "allowance"].filter(Boolean).join(" ")}`, driver: a.driver, kind: a.kind, scope: a.scope,
+      readingAt: new Date(a.at).toISOString(), state: "not known", why: outdated(a, now, repeatAt), ...nullRates })),
     ...(t3?.unread ?? []).filter((u) => !hub.some((h) => h.driver === u.driver)).map((u): Judged => ({ name: u.provider, state: "not known", why: "T3 has no reading", ...nullRates })),
   ];
   const least = [...speaks].sort((x, y) => x.log.left! - y.log.left!)[0];
