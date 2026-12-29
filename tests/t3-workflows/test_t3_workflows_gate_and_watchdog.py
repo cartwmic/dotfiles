@@ -33,6 +33,53 @@ same([asks.length, sends().length - before], [0, 0], 'no cards and no Coordinato
 same(wdRows().filter(r => r.action === 'watchdog-delivery').length, 0, 'no attempted delivery');
 """ + WATCHDOG_END)
 
+    def test_late_errors_split_lines_and_rotated_traces(self):
+        run_harness("watchdog-stream", WATCHDOG_SETUP + r"""
+reset();
+const wide = '🦊'.repeat(20000);
+writeJsonl(acLog, [{utc: iso(1000), action: wide, outcome: 'error'}, {utc: iso(3 * HOUR), outcome: 'error'}]);
+fs.appendFileSync(acLog, JSON.stringify({utc: iso(2000), outcome: 'error-let-through'}).replace('error', '\\u0065rror'));
+const defect = span(defectFailure, 1000, {attributes: {wide}}).replace('Failure', '\\u0046ailure');
+fs.writeFileSync(tracePath, span(okExit, 1000) + defect.slice(0, -4));
+await runAsync(WD, {});
+same([scans().at(-1).agentCheckErrors, scans().at(-1).traceErrors], [2, 0], 'late error, incomplete trace');
+fs.appendFileSync(tracePath, defect.slice(-4));
+fs.renameSync(tracePath, tracePath + '.1');
+fs.writeFileSync(tracePath, span(okExit, 1000));
+await runAsync(WD, {});
+same(scans().at(-1).traceErrors, 1, 'completed rotated defect');
+await runAsync(WD, {});
+same(scans().at(-1).traceErrors, 0, 'one notice');
+""" + WATCHDOG_END)
+
+    def test_inactive_history_does_not_cost_a_full_table_read(self):
+        run_harness("watchdog-pages", WATCHDOG_SETUP + r"""
+const {ORPHAN_SUBAGENTS_SQL, LEADS_SQL} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const file = t3MadeDb();
+const sql = (text) => execFileSync('sqlite3', ['-bail', file], {input:text, encoding:'utf8'});
+const helpers = 'orchestration_v2_projection_subagents', threads = 'orchestration_v2_projection_threads';
+const queries = [ORPHAN_SUBAGENTS_SQL(30), LEADS_SQL(iso(0), iso(60000), new Set())];
+const original = queries.map(sql);
+sql(`
+WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<80)
+INSERT INTO ${helpers}(subagent_id,thread_id,parent_node_id,provider,origin,status,updated_at,payload_json)
+SELECT 'done-'||n,'old-'||n,'p','provider','app_owned','completed','then',json_object('output',hex(zeroblob(2500))) FROM ids;
+INSERT INTO ${threads}(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+SELECT subagent_id,'p','old','provider','default','default','then','then',json_object('settledAt','then','output',hex(zeroblob(2500))) FROM ${helpers} WHERE subagent_id LIKE 'done-%';`);
+const misses = query => {
+  const result = sql('.stats on\n' + query);
+  const match = /Page cache misses:\s+(\d+)/.exec(result);
+  if (!match) fail(result);
+  return Number(match[1]);
+};
+for (const [i,table] of [helpers, threads].entries()) {
+  same(sql(queries[i]), original[i], table + ' same reminders');
+  const scan = misses('SELECT sum(length(payload_json)) FROM ' + table + ' NOT INDEXED;');
+  const actual = misses(queries[i]);
+  if (actual >= scan) fail(table + ' read ' + actual + ' pages vs ' + scan + ' for the whole table');
+}
+""" + WATCHDOG_END)
+
     def test_raise_faults_reports_only_new_or_rearmed_keys(self):
         run_harness("watchdog-raise-faults", r"""
 const {raiseFaults} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
