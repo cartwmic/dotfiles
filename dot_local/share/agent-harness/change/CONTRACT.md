@@ -56,18 +56,19 @@ contains one or more shartifacts page URLs. The reader's model comes from
 items skip the reader. If the reader fails or takes over 60 seconds, the card
 still opens and the log records `outcome: "reader-error"`. The first failure
 adds nothing. A refused request keeps a random `retryRef` in its file until it opens.
-Preserve it when editing the request. Start a different request with a new
-file, even when reusing a filename. Cards with linked pages use their unique card key even when the links change.
-Only a digest of the reference goes in the log. If a reference is missing,
-match the command, item, messages and exact request text. If only the text
-differs, warn that the check failed without attributing another request’s gap.
+Preserve it when editing the request. Cards with linked pages use their unique
+card key. A matching reference survives changes to text, links and messages.
+Old logs without references require the same command, item, messages and text.
+If a rewrite loses the reference, the same filename and source message can also
+mean a new question. In that case warn only that the check failed. Store only
+digests of the reference and origin, and record whether a warning was returned.
 A failed retry after a refusal (including a proposed repair) shows
 “Missing: The earlier check found a gap. We couldn’t check this retry.”
 
 What the reader finds goes to the author first (no card opens) so the author
 can repair the text and run again. If the author intentionally leaves something
 out and re-runs with `--send-with-missing` after seeing a refusal for that
-exact text and message set (`(item, text_sha256, pointers_sha256)`), the reader
+same item, text, messages and reference (when both known), the reader
 runs again and, if something is still missing, the card carries one short
 `Missing:` line (at most 120 characters) without changing `recommendation`
 (and folded gate cards preserve it in `open-items`/`fleet-view`, and

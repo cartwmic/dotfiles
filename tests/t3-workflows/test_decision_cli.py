@@ -790,9 +790,10 @@ class WordsCheckOnTheCard(Base):
         # Loss refuses on first run, opens no card, prints finding, keeps owner words out of actions.jsonl.
         self.calls.unlink()
         loss_lines = ["1. Keep it small."]
-        r1, _, before = self.request(lines=loss_lines, examples=["You open the shop page."])
+        r1, refused_file, before = self.request(lines=loss_lines, examples=["You open the shop page."])
         self.assertEqual((r1.returncode, self.starts()), (1, []), r1.stdout)
         self.assertIn("Drops the off switch.", r1.stderr)
+        retry_ref = json.loads(refused_file.read_text())["retryRef"]
         self.assertNotIn("add an off switch", (Path(self.env["XDG_STATE_HOME"]) / "coordinator/actions.jsonl").read_text(encoding="utf-8"))
 
         # Author repairs the refused file and re-runs without --send-with-missing -> opens 1 clean card with no missing field.
@@ -805,7 +806,7 @@ class WordsCheckOnTheCard(Base):
 
         # Re-run with --send-with-missing after prior refusal opens card with one short Missing line.
         self.calls.unlink()
-        r2, _, _ = self.request(lines=loss_lines, examples=["You open the shop page."], send_with_missing=True)
+        r2, _, _ = self.request(lines=loss_lines, examples=["You open the shop page."], retryRef=retry_ref, send_with_missing=True)
         self.assertEqual(r2.returncode, 0, r2.stderr)
         sent2 = self.sent()
         self.assertEqual(sent2["recommendation"], self.ADVICE)
@@ -820,8 +821,12 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(other.returncode, 0, other.stderr)
         self.assertNotIn("missing", self.sent())
         self.calls.unlink()
-        self.request(filename="intent.json")
+        self.request(filename="intent.json", source="new-source")
         self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        rewritten, _, _ = self.request(lines=["1. Restore the off switch."])
+        self.assertEqual(rewritten.returncode, 0, rewritten.stderr)
+        self.assertEqual(self.sent()["missing"], "We couldn’t check this request against your original instructions.")
         self.calls.unlink()
         retry, _, _ = self.request(lines=["1. Restore the off switch."], retryRef=retry_ref)
         self.assertEqual(retry.returncode, 0, retry.stderr)

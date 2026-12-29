@@ -99,6 +99,9 @@ class PureWordsCheckTests(unittest.TestCase):
         self.assertFalse(words_check.has_prior_refusal(rows, "WORK-1", "aaa", "p1"))
         rows.append({"outcome": "refused", "loss": True, "item": "work-1", "text_sha256": "aaa", "pointers_sha256": "p1"})
         self.assertTrue(words_check.has_prior_refusal(rows, "WORK-1", "aaa", "p1"))
+        rows[-1]["request_sha256"] = "q1"
+        self.assertFalse(words_check.has_prior_refusal(rows, "WORK-1", "aaa", "p1", "q2"))
+        self.assertTrue(words_check.has_prior_refusal(rows, "WORK-1", "aaa", "p1", "q1"))
 
 
 class FakeBackend(http.server.BaseHTTPRequestHandler):
@@ -292,7 +295,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
         def failed(candidate):
             return json.loads(self.run_check(*args, stdin_text=candidate, WORDS_CHECK_REQUEST="new",
                                              WORDS_CHECK_RUNNER="/bin/false").stdout)["missing"]
-        self.assertEqual(failed("Another question."), "We couldn’t check this request against your original instructions.")
+        self.assertEqual(failed("Another question."), "")
         self.assertEqual(failed(text), "The earlier check found a gap. We couldn’t check this retry.")
 
     def test_interleaved_questions_keep_separate_retry_warnings(self):
@@ -400,7 +403,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
 
     def test_new_owner_message_invalidates_prior_refusal_for_send_with_missing(self):
         bad_text = "1. Log cost per run."
-        first = self.run_check("--item", "WORK-1", "--caller", "test-p1", "--text-stdin", stdin_text=bad_text)
+        first = self.run_check("--item", "WORK-1", "--caller", "test-p1", "--text-stdin", stdin_text=bad_text, WORDS_CHECK_REQUEST="q")
         self.assertEqual(first.returncode, 1)
         # Attach a follow-up owner message on Plane: prior refusal no longer covers the new message set.
         make_t3_db(self.t3_home, [("msg-4", "thread-1", "user", "2030-01-01T10:15:00.000Z", {"createdBy": "user", "text": "Also add a timer."})])
@@ -408,6 +411,10 @@ class WordsCheckJourneyTests(unittest.TestCase):
         stale = self.run_check("--item", "WORK-1", "--caller", "test-p2", "--send-with-missing", "--text-stdin", stdin_text=bad_text)
         self.assertEqual(stale.returncode, 1)
         self.assertEqual(self.log_rows()[-1]["outcome"], "refused-unseen")
+        retry = self.run_check("--item", "WORK-1", "--caller", "test-p1", "--text-stdin", stdin_text="Edited",
+                               WORDS_CHECK_REQUEST="q", WORDS_CHECK_RUNNER="/bin/false")
+        self.assertEqual(json.loads(retry.stdout)["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+        self.assertTrue(self.log_rows()[-1]["warning_shown"])
         # Viewing the new refusal unlocks --send-with-missing for the updated message set.
         second = self.run_check("--item", "WORK-1", "--caller", "test-p3", "--text-stdin", stdin_text=bad_text)
         self.assertEqual(second.returncode, 1)
