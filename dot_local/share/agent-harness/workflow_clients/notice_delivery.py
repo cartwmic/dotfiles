@@ -19,7 +19,7 @@ STATE = state_dir()
 INTERVAL = STATE/'notice-minutes'
 CHATS = ('main', 'coordinator')
 IMMEDIATE_RE = re.compile(
-    r'^(urgent|blocked|for michael|stop|correction|answer)\b|\[alert-steward\]|\[automatic,',
+    r'^(urgent|blocked|for michael|stop|correction|answer)\b|^ready for review:|\[alert-steward\]|\[automatic,',
     re.IGNORECASE,
 )
 
