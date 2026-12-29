@@ -150,12 +150,6 @@ pub fn is_explicit_stop_order(prompt: str) -> bool {
     false
 }
 
-pub fn is_coordinator_or_stop_order(sender_thread: str, coord_id: str, prompt: str) -> bool {
-    if is_explicit_stop_order(prompt) { return true }
-    if !coord_id.is_empty() && sender_thread == coord_id { return true }
-    false
-}
-
 pub fn is_owner_card_answer(prompt: str) -> bool {
     let lines = prompt.lines()
     let last = ""
@@ -207,6 +201,16 @@ pub fn strip_t3_wrapper(prompt: str) -> str {
         let rest = std.text.strip_prefix(s, prefix) ?? s
         return rest.trim()
     }
+    if s.starts_with("[T3 Code: the agent in T3 thread ") {
+        let end_marker = "sent this message, not the user.]"
+        let stripped: Option<str> = try {
+            let idx = s.find(end_marker)?
+            .Some(s[idx + end_marker.len()..s.len()].trim())
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if stripped is .Some(after) { return after }
+    }
     s
 }
 
@@ -221,26 +225,45 @@ pub fn same_reset(a_ms: i64, b_ms: i64) -> bool {
     diff < HOUR_MS
 }
 
+priv fn expected_applies(exp: ExpectedReset, sorted: [AllowanceSample], resets_at_ms: i64, now_ms: i64) -> bool {
+    let in_week = exp.resets_at_ms > now_ms && exp.resets_at_ms < resets_at_ms && exp.resets_at_ms > resets_at_ms - 7 * DAY_MS
+    if !in_week { return false }
+    let since = if exp.since_ms > 0 { exp.since_ms } else { exp.resets_at_ms }
+    let peak: f64 = 0.0
+    let renewed = false
+    for s in sorted {
+        if s.at_ms < since {
+            peak = s.used_pct
+        } else {
+            if peak > s.used_pct + 1.0 { renewed = true }
+            if s.used_pct > peak { peak = s.used_pct }
+        }
+    }
+    !renewed
+}
+
 pub fn compute_plan_pace(
     plan: str,
     samples: [AllowanceSample],
-    expected: Option<ExpectedReset>,
+    expected: [ExpectedReset],
     turns: [TurnSpan],
     now_ms: i64,
 ) -> Option<PlanPace> {
     if samples.len() == 0 { return .None }
-    let cutoff_ms = now_ms - 3 * DAY_MS
-    let sorted: Vec<AllowanceSample> = []
-    for s in samples {
-        if s.at_ms >= cutoff_ms { sorted.push(s.clone()) }
-    }
-    if sorted.is_empty() {
-        for s in samples { sorted.push(s.clone()) }
-    }
-    sorted.sort_by { a, b =>
+    let all_sorted: Vec<AllowanceSample> = []
+    for s in samples { all_sorted.push(s.clone()) }
+    all_sorted.sort_by { a, b =>
         if a.at_ms < b.at_ms { std.Ordering.Less }
         else if a.at_ms > b.at_ms { std.Ordering.Greater }
         else { std.Ordering.Equal }
+    }
+    let cutoff_ms = now_ms - 3 * DAY_MS
+    let sorted: Vec<AllowanceSample> = []
+    for s in all_sorted {
+        if s.at_ms >= cutoff_ms { sorted.push(s.clone()) }
+    }
+    if sorted.is_empty() {
+        for s in all_sorted { sorted.push(s.clone()) }
     }
     let plan_turns: Vec<TurnSpan> = []
     for t in turns {
@@ -250,24 +273,11 @@ pub fn compute_plan_pace(
     let raw_left = std.num.max(0.0, 100.0 - latest.used_pct)
     let resets_at_ms = latest.resets_at_ms
     let effective_left = raw_left
-    if expected is .Some(exp) {
-        let in_week = exp.resets_at_ms > now_ms && exp.resets_at_ms < resets_at_ms && exp.resets_at_ms > resets_at_ms - 7 * DAY_MS
-        if in_week {
-            let since = if exp.since_ms > 0 { exp.since_ms } else { exp.resets_at_ms }
-            let peak: f64 = 0.0
-            let renewed = false
-            for s in sorted {
-                if s.at_ms < since {
-                    peak = s.used_pct
-                } else {
-                    if peak > s.used_pct + 1.0 { renewed = true }
-                    if s.used_pct > peak { peak = s.used_pct }
-                }
-            }
-            if !renewed {
-                effective_left = std.num.max(0.0, raw_left - exp.keep)
-                if exp.resets_at_ms > now_ms { resets_at_ms = exp.resets_at_ms }
-            }
+    for exp in expected {
+        if expected_applies(exp, all_sorted.view_of(), resets_at_ms, now_ms) {
+            effective_left = std.num.max(0.0, raw_left - exp.keep)
+            resets_at_ms = exp.resets_at_ms
+            break
         }
     }
     let hours_to_reset = std.num.max(1.0 / 60.0, (resets_at_ms - now_ms).to_f64() / 3_600_000.0)

@@ -682,6 +682,42 @@ class PaceCheckCli(unittest.TestCase):
             self.assertEqual(res.returncode, 0)
             self.assertEqual(json.loads(res.stdout)["decision"], "block")
 
+    def test_manual_reset_overrides_beacon(self) -> None:
+        self._write_history([
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-codex", "usedPercent": 30, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+
+        def codex():
+            result = self.run_cli("list", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return next(p for p in json.loads(result.stdout)["paces"] if p["plan"] == "codex")
+
+        (self.allow_dir / "announced.json").write_text(json.dumps({
+            "announcedAt": "2026-12-28T05:00:00.000Z", "resetsAt": "2026-12-28T10:00:00.000Z",
+        }))
+        self.assertAlmostEqual(codex()["hours_to_reset"], 4)
+        (self.allow_dir / "expected.json").write_text(json.dumps({
+            "codex": {"resetsAt": "2026-12-28T16:00:00Z", "keep": 15},
+        }))
+        self.assertAlmostEqual(codex()["hours_to_reset"], 10)
+        # A stale manual entry from the previous week falls back to the active announced deadline.
+        (self.allow_dir / "expected.json").write_text(json.dumps({
+            "codex": {"resetsAt": "2026-12-20T16:00:00Z", "keep": 15},
+        }))
+        self.assertAlmostEqual(codex()["hours_to_reset"], 4)
+        # A same-week manual entry that refilled 4 days ago (outside the 3-day pace window) falls back to announced.
+        self._write_history([
+            {"at": "2026-12-23T12:00:00Z", "account": "acc-codex", "usedPercent": 60, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-24T12:00:00Z", "account": "acc-codex", "usedPercent": 10, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-codex", "usedPercent": 30, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+        exp_file = self.allow_dir / "expected.json"
+        exp_file.write_text(json.dumps({
+            "codex": {"resetsAt": "2026-12-24T10:00:00Z", "keep": 15},
+        }))
+        os.utime(exp_file, (1798027200, 1798027200))  # 2026-12-23T12:00:00Z
+        self.assertAlmostEqual(codex()["hours_to_reset"], 4)
+
     def test_top_mark_releases_immediately_and_queue_held_release_and_install_slot_work(self) -> None:
         # Replays the 2026-12-28 17:49-18:24 UTC faults:
         # 1) A held chat marked --top releases at once and never holds further messages on an old queue entry.
@@ -790,6 +826,131 @@ class PaceCheckCli(unittest.TestCase):
             extra_env={"T3CODE_THREAD_ID": "t-low-wait"},
         )
         self.assertEqual(json.loads(h_low.stdout)["decision"], "block")
+
+    def test_stop_release_next_off_and_explicit_stop_order_cli(self) -> None:
+        # 1) Set up Coordinator, two Codex leads (rank 1 and rank 5), and two Antigravity leads (rank 1 and rank 5).
+        self._add_thread("t-coord", "antigravity", "gemini-4-neon", "Coordinator", seat="Coordinator")
+        self._add_thread("t-cx-hi", "codex", "gpt-6.3-astra", "Codex high")
+        self._add_thread("t-cx-lo", "codex", "gpt-6.3-astra", "Codex low")
+        self._add_thread("t-ag-top", "antigravity", "gemini-4-neon", "Agy top")
+        self._add_thread("t-ag-hi", "antigravity", "gemini-4-neon", "Agy high")
+        self._add_thread("t-ag-lo", "antigravity", "gemini-4-neon", "Agy low")
+        self._write_history([
+            {"at": "2026-12-28T02:00:00Z", "account": "acc-codex", "usedPercent": 10, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-codex", "usedPercent": 11, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T02:00:00Z", "account": "acc-agy", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-agy", "usedPercent": 55, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+        self._add_run("r-ag-0", "t-ag-top", "antigravity", "gemini-4-neon", "2026-12-28T04:00:00Z", "2026-12-28T06:00:00Z")
+        self._add_run("r-ag-1", "t-ag-hi", "antigravity", "gemini-4-neon", "2026-12-28T04:00:00Z", "2026-12-28T06:00:00Z")
+        self._add_run("r-ag-2", "t-ag-lo", "antigravity", "gemini-4-neon", "2026-12-28T04:00:00Z", "2026-12-28T06:00:00Z")
+        self.assertEqual(self.run_cli("mark", "t-cx-hi", "--rank", "1").returncode, 0)
+        self.assertEqual(self.run_cli("mark", "t-cx-lo", "--rank", "5").returncode, 0)
+        self.assertEqual(self.run_cli("mark", "t-ag-top", "--rank", "1").returncode, 0)
+        self.assertEqual(self.run_cli("mark", "t-ag-hi", "--rank", "2").returncode, 0)
+        self.assertEqual(self.run_cli("mark", "t-ag-lo", "--rank", "5").returncode, 0)
+
+        # 2) `stop codex` without T3_ACP_MCP_NODE fails closed (exit 1) while STILL persisting stopped_plans.
+        stop_no_mcp = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": ""})
+        self.assertEqual(stop_no_mcp.returncode, 1)
+        q_stopped = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        self.assertEqual([sp["plan"] for sp in q_stopped["stopped_plans"]], ["codex"])
+
+        # 3) Fake T3_ACP_MCP_NODE with pagination on t3_thread_list and t3_queue.
+        mcp_log = self.dir / "mcp-calls.jsonl"
+        mcp_script = self.dir / "fake_mcp.py"
+        mcp_script.write_text(
+            "import json, sys\n"
+            f"log_path = {json.dumps(str(mcp_log))}\n"
+            "args = sys.argv[1:]\n"
+            "idx = args.index('acp-mcp-call')\n"
+            "tool = args[idx + 1]\n"
+            "payload = json.loads(args[idx + 2])\n"
+            "open(log_path, 'a').write(json.dumps({'tool': tool, 'payload': payload}) + '\\n')\n"
+            "if tool == 't3_environment_links':\n"
+            "    print(json.dumps({'structuredContent': {'links': [{'environmentId': 'env-skip', 'label': 'skip-host', 'status': 'reachable'}]}}))\n"
+            "elif tool == 't3_thread_list':\n"
+            "    cur = payload.get('cursor')\n"
+            "    if not cur:\n"
+            "        print(json.dumps({'structuredContent': {'threads': [{'threadId': 't-cx-hi', 'providerInstanceId': 'codex', 'model': 'gpt-6.3-astra'}], 'nextCursor': 1}}))\n"
+            "    else:\n"
+            "        print(json.dumps({'structuredContent': {'threads': [{'threadId': 't-cx-lo', 'providerInstanceId': 'codex', 'model': 'gpt-6.3-astra'}]}}))\n"
+            "elif tool == 't3_queue':\n"
+            "    if payload.get('action') == 'list':\n"
+            "        cur = payload.get('cursor')\n"
+            "        if not cur:\n"
+            "            print(json.dumps({'structuredContent': {'items': [{'queuedRunId': 'q1'}], 'nextCursor': 1}}))\n"
+            "        else:\n"
+            "            print(json.dumps({'structuredContent': {'items': [{'queuedRunId': 'q2'}]}}))\n"
+            "    else:\n"
+            "        print(json.dumps({'structuredContent': {'ok': True}}))\n"
+            "else:\n"
+            "    print(json.dumps({'structuredContent': {'ok': True}}))\n",
+            encoding="utf-8",
+        )
+        fake_mcp = _write_fake_bin(self.dir / "fake-mcp", f'exec "{sys.executable}" "{mcp_script}" "$@"')
+        stop_ok = self.run_cli(
+            "stop", "codex", "--reason", "test stop",
+            extra_env={
+                "T3_ACP_MCP_NODE": str(fake_mcp),
+                "T3_ACP_MCP_ENTRYPOINT": "",
+                "PACE_CHECK_SKIP_ENVS": "skip-host",
+            },
+        )
+        self.assertEqual(stop_ok.returncode, 0, stop_ok.stderr)
+        self.assertIn("Stopped codex", stop_ok.stdout)
+        self.assertIn("threads=2 queues=4", stop_ok.stdout)
+        calls = [json.loads(line) for line in mcp_log.read_text(encoding="utf-8").splitlines()]
+        interrupted = [c["payload"]["threadId"] for c in calls if c["tool"] == "t3_thread_interrupt" and c["payload"].get("stop") is True]
+        self.assertEqual(interrupted, ["t-cx-hi", "t-cx-lo"])
+
+        # 4) While codex is stopped: ordinary turns AND routine Coordinator tasks are blocked; explicit stop order passes.
+        h_cx_hi = self.run_cli(
+            "hook", "codex",
+            stdin=json.dumps({"prompt": "ordinary task"}),
+            extra_env={"T3CODE_THREAD_ID": "t-cx-hi"},
+        )
+        self.assertEqual(json.loads(h_cx_hi.stdout)["decision"], "block")
+        h_cx_lo = self.run_cli(
+            "hook", "codex",
+            stdin=json.dumps({"prompt": '[T3 Code: the agent in T3 thread "t-coord" sent this message, not the user.]\n\nBuild feature X'}),
+            extra_env={"T3CODE_THREAD_ID": "t-cx-lo"},
+        )
+        self.assertEqual(json.loads(h_cx_lo.stdout)["decision"], "block")
+        h_stop_order = self.run_cli(
+            "hook", "codex",
+            stdin=json.dumps({"prompt": '[T3 Code: the agent in T3 thread "t-coord" sent this message, not the user.]\n\nPlease stop codex immediately'}),
+            extra_env={"T3CODE_THREAD_ID": "t-cx-hi"},
+        )
+        self.assertEqual(h_stop_order.stdout, "")
+
+        # 5) While codex is stopped, `release` refuses (exit 1) and `mark --top` sends nothing.
+        self.assertEqual(self.run_cli("release", "t-cx-hi").returncode, 1)
+        mark_top = self.run_cli("mark", "t-cx-hi", "--rank", "1", "--top")
+        self.assertEqual(mark_top.returncode, 0)
+        self.assertIn("is stopped", mark_top.stderr)
+        self.assertFalse(self.sends_log.exists())
+
+        # 6) Hold two Antigravity chats (lowest first), then run `pace-check off`:
+        #    codex (stopped) stays untouched, and antigravity releases ONLY rank 2 (t-ag-hi), leaving t-ag-lo queued.
+        h_ag_lo = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "ag low work"}), extra_env={"T3CODE_THREAD_ID": "t-ag-lo"})
+        h_ag_hi = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "ag high work"}), extra_env={"T3CODE_THREAD_ID": "t-ag-hi"})
+        self.assertEqual(json.loads(h_ag_lo.stdout)["terminationBehavior"], "terminate")
+        self.assertEqual(json.loads(h_ag_hi.stdout)["terminationBehavior"], "terminate")
+        off_res = self.run_cli("off", now="2026-12-28T06:05:00Z")
+        self.assertEqual(off_res.returncode, 0, off_res.stderr)
+        sends_after_off = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([s["thread"] for s in sends_after_off], ["t-ag-hi"])
+        self.assertEqual(self.run_cli("on").returncode, 0)
+
+        # 7) `release-next codex` clears stopped_plans and releases ONLY t-cx-hi (rank 1), leaving t-cx-lo queued.
+        rel_next = self.run_cli("release-next", "codex", now="2026-12-28T06:06:00Z")
+        self.assertEqual(rel_next.returncode, 0, rel_next.stderr)
+        self.assertIn("t-cx-hi", rel_next.stdout)
+        q_final = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
+        self.assertEqual(q_final["stopped_plans"], [])
+        sends_final = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([s["thread"] for s in sends_final], ["t-ag-hi", "t-cx-hi"])
 
 
 if __name__ == "__main__":

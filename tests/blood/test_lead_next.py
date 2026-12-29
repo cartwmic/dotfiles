@@ -623,7 +623,7 @@ fi
         def scan(minutes=0):
             r=subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
                              input=json.dumps(dict(now=int(now.timestamp()*1000)+minutes*60000,marks={},balance=True)),
-                             env={**os.environ,**env},text=True,capture_output=True,check=True)
+                             env={**os.environ,**env,"RESET_BEACON_URL":"data:application/json,{}"},text=True,capture_output=True,check=True)
             return json.loads(r.stdout)["balance"]
         self.assertEqual(scan(), "Recorded job costs")
         # A settled lead has a paid source turn and a flat destination.

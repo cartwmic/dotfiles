@@ -32,7 +32,8 @@ test "short window pace detects over pace and self corrects after reset" {
         TurnSpan { thread: "t1", plan: "codex", start_ms: base - 4 * HOUR_MS, end_ms: base, running: false },
         TurnSpan { thread: "t2", plan: "codex", start_ms: base - 2 * HOUR_MS, end_ms: base, running: true },
     ]
-    let .Some(p) = compute_plan_pace("codex", samples.view_of(), .None, turns.view_of(), base) else {
+    let empty_exp: Vec<ExpectedReset> = []
+    let .Some(p) = compute_plan_pace("codex", samples.view_of(), empty_exp.view_of(), turns.view_of(), base) else {
         assert false
         return
     }
@@ -49,7 +50,7 @@ test "short window pace detects over pace and self corrects after reset" {
         TurnSpan { thread: "t1", plan: "codex", start_ms: base - 6 * HOUR_MS, end_ms: base - 9_000_000, running: false },
         TurnSpan { thread: "t2", plan: "codex", start_ms: base - 10 * 60_000, end_ms: base, running: false },
     ]
-    let .Some(p2) = compute_plan_pace("codex", after_reset.view_of(), .None, light_turns.view_of(), base) else {
+    let .Some(p2) = compute_plan_pace("codex", after_reset.view_of(), empty_exp.view_of(), light_turns.view_of(), base) else {
         assert false
         return
     }
@@ -66,7 +67,8 @@ test "refilled plan after quiet stretch reports under pace so held chats release
         AllowanceSample { at_ms: base, account: "acc1", used_pct: 0.0, resets_at_ms: reset2 },
     ]
     let turns: Vec<TurnSpan> = []
-    let .Some(p) = compute_plan_pace("codex", samples.view_of(), .None, turns.view_of(), base) else {
+    let empty_exp: Vec<ExpectedReset> = []
+    let .Some(p) = compute_plan_pace("codex", samples.view_of(), empty_exp.view_of(), turns.view_of(), base) else {
         assert false
         return
     }
@@ -86,7 +88,8 @@ test "last hour before reset uses real remaining time without a 1-hour floor" {
     let turns: Vec<TurnSpan> = [
         TurnSpan { thread: "t1", plan: "codex", start_ms: base - 2 * HOUR_MS, end_ms: base, running: false },
     ]
-    let .Some(p) = compute_plan_pace("codex", samples.view_of(), .None, turns.view_of(), base) else {
+    let empty_exp: Vec<ExpectedReset> = []
+    let .Some(p) = compute_plan_pace("codex", samples.view_of(), empty_exp.view_of(), turns.view_of(), base) else {
         assert false
         return
     }
@@ -106,12 +109,39 @@ test "expected early reset adjusts horizon and cushion" {
         TurnSpan { thread: "t1", plan: "codex", start_ms: base - 2 * HOUR_MS, end_ms: base, running: false },
     ]
     let exp = ExpectedReset { resets_at_ms: early_reset, keep: 10.0, since_ms: base - 3 * HOUR_MS }
-    let .Some(p) = compute_plan_pace("codex", samples.view_of(), .Some(exp), turns.view_of(), base) else {
+    let exps: Vec<ExpectedReset> = [exp]
+    let .Some(p) = compute_plan_pace("codex", samples.view_of(), exps.view_of(), turns.view_of(), base) else {
         assert false
         return
     }
     assert p.hours_to_reset < 13.0
     assert !p.over_pace
+
+    // A stale manual entry from last week falls through to an active announced entry.
+    let stale_manual = ExpectedReset { resets_at_ms: official_reset - 8 * DAY_MS, keep: 15.0, since_ms: base - 9 * DAY_MS }
+    let fallback_exps: Vec<ExpectedReset> = [stale_manual, exp]
+    let .Some(p2) = compute_plan_pace("codex", samples.view_of(), fallback_exps.view_of(), turns.view_of(), base) else {
+        assert false
+        return
+    }
+    assert p2.hours_to_reset < 13.0
+    assert !p2.over_pace
+
+    // A same-week manual entry that refilled 4 days ago (outside the 3-day pace window) falls through to announced.
+    let week_samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: base - 5 * DAY_MS, account: "acc1", used_pct: 60.0, resets_at_ms: official_reset },
+        AllowanceSample { at_ms: base - 4 * DAY_MS, account: "acc1", used_pct: 10.0, resets_at_ms: official_reset },
+        AllowanceSample { at_ms: base - 2 * HOUR_MS, account: "acc1", used_pct: 50.0, resets_at_ms: official_reset },
+        AllowanceSample { at_ms: base, account: "acc1", used_pct: 54.0, resets_at_ms: official_reset },
+    ]
+    let refilled_manual = ExpectedReset { resets_at_ms: base - 4 * DAY_MS, keep: 15.0, since_ms: base - 5 * DAY_MS }
+    let refill_exps: Vec<ExpectedReset> = [refilled_manual, exp]
+    let .Some(p3) = compute_plan_pace("codex", week_samples.view_of(), refill_exps.view_of(), turns.view_of(), base) else {
+        assert false
+        return
+    }
+    assert p3.hours_to_reset < 13.0
+    assert !p3.over_pace
 }
 
 test "decide turn holds lowest ranked first and excludes settled threads from active check" {
@@ -347,10 +377,11 @@ test "coordinator and stop orders always pass a hold" {
     assert is_explicit_stop_order("Yes\n(answered by Main)")
     assert !is_explicit_stop_order("URGENT: start a new build")
     assert !is_explicit_stop_order("Continue the routine build")
-    assert is_coordinator_or_stop_order("coord-1", "coord-1", "Continue the routine build")
-    assert is_coordinator_or_stop_order("other", "coord-1", "stop codex")
-    assert !is_coordinator_or_stop_order("other", "coord-1", "URGENT: start a new build")
-    assert !is_coordinator_or_stop_order("other", "coord-1", "Continue the routine build")
+    assert is_explicit_stop_order("stop codex")
+    assert is_explicit_stop_order("Please stop now")
+    assert is_explicit_stop_order("[T3 Code: the agent in T3 thread \"coord-1\" sent this message, not the user.]\n\nPlease stop codex immediately")
+    assert !is_explicit_stop_order("URGENT: start a new build")
+    assert !is_explicit_stop_order("Continue the routine build")
     assert canonical_plan_arg("gemini") == "antigravity"
     assert canonical_plan_arg("claude") == "claudeAgent"
     assert canonical_plan_arg("codex") == "codex"
@@ -388,7 +419,8 @@ test "post-reset 2h window clamps to actual reset time and keeps work before del
         TurnSpan { thread: "old", plan: "codex", start_ms: t0, end_ms: reset_at - 60_000, running: false, thread_active: true },
         TurnSpan { thread: "new", plan: "codex", start_ms: reset_at, end_ms: reset_at + 300_000, running: false, thread_active: true },
     ]
-    let p = compute_plan_pace("codex", samples.view_of(), .None, turns.view_of(), now_ms)
+    let empty_exp: Vec<ExpectedReset> = []
+    let p = compute_plan_pace("codex", samples.view_of(), empty_exp.view_of(), turns.view_of(), now_ms)
     let .Some(pace) = p else { assert false; return }
     assert pace.short_agent_h_per_h > 0.0
     assert pace.short_agent_h_per_h < 0.6
@@ -406,9 +438,10 @@ test "past expected reset date and reserve are completely ignored" {
     let turns: Vec<TurnSpan> = [
         TurnSpan { thread: "a", plan: "codex", start_ms: t0, end_ms: now_ms, running: false, thread_active: true },
     ]
-    let exp = ExpectedReset { resets_at_ms: past_expected, keep: 50.0, since_ms: t0 }
-    let p_with = compute_plan_pace("codex", samples.view_of(), .Some(exp), turns.view_of(), now_ms)
-    let p_none = compute_plan_pace("codex", samples.view_of(), .None, turns.view_of(), now_ms)
+    let exp_list: Vec<ExpectedReset> = [ExpectedReset { resets_at_ms: past_expected, keep: 50.0, since_ms: t0 }]
+    let empty_exp: Vec<ExpectedReset> = []
+    let p_with = compute_plan_pace("codex", samples.view_of(), exp_list.view_of(), turns.view_of(), now_ms)
+    let p_none = compute_plan_pace("codex", samples.view_of(), empty_exp.view_of(), turns.view_of(), now_ms)
     let .Some(a) = p_with else { assert false; return }
     let .Some(b) = p_none else { assert false; return }
     assert a.allowed_pts_per_h == b.allowed_pts_per_h
