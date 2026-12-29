@@ -44,8 +44,18 @@ NEXT = {
 def next_line(program: str, name: str, positionals: Sequence[str]) -> str:
     """What to type next, with the file that was typed. The first line is the whole command; what is not to be typed goes on a line below it."""
     if name in INTERNAL_COMMANDS:
-        target = positionals[0] if positionals else "FILE"
-        return f"t3 workflow start vouch --input {shell_word(json.dumps({'file': target}))}"
+        target = os.path.abspath(positionals[0]) if positionals else "/abs/path/to/FILE"
+        payload = {
+            "name": "NAME",
+            "file": target,
+            "writer": "WRITER_THREAD_ID",
+            "project": "PROJECT_ID",
+            "bar": "shared",
+            "scope": "SCOPE",
+            "sources": ["/abs/path/to/SOURCE"],
+            "brief": "BRIEF",
+        }
+        return f"t3 workflow start vouch --key NAME --input {shell_word(json.dumps(payload))}"
     return f"{program} {NEXT[name].format(file=file_word(positionals[0]) if positionals else 'FILE')}"
 
 
@@ -60,6 +70,7 @@ OPTIONS = {
 ALL_OPTIONS = ("by", "reason", "decision")
 BOOLEANS = ("json",)  # a flag that takes no value: `--json` is on, and the word after it is not its value
 USAGE = {
+    "check": "FILE [--sources PATH...] [--scope TEXT] [--json]   run mechanical evidence checks only (read-only); for sign-off run the vouch workflow",
     "verify": "FILE [--json]   is the file signed off, for exactly these bytes? --json prints one JSON object (state, sign_off, failed, lacking, waive)",
     "waive": "FILE --by owner --decision ASK_ID --reason TEXT   the owner accepts the failed checks of a file; the ask must hold his own answer naming the file's SHA-256",
 }
@@ -415,10 +426,11 @@ def _run(args: List[str], program: str, stats: Dict[str, Any]) -> int:
         if not known:
             names = ", ".join(USAGE)
             raise Usage(f"no command given (commands: {names})" if word == "" else f'unknown command "{word}" (commands: {names})')
-        if word in INTERNAL_COMMANDS and os.environ.get("VOUCH_WORKFLOW_INTERNAL") != "1":
-            names = ", ".join(USAGE)
-            raise Usage(f'"{word}" is internal to the vouch workflow; run `t3 workflow start vouch ...` instead (public commands: {names})')
         parsed = scan(rest, OPTIONS[word], strict=True)
+        is_internal = word == "judge" or (word == "check" and "by" in parsed.values)
+        if is_internal and os.environ.get("VOUCH_WORKFLOW_INTERNAL") != "1":
+            names = ", ".join(USAGE)
+            raise Usage(f'"{word}" submission/judgment is internal to the vouch workflow; run `t3 workflow start vouch ...` instead (public commands: {names})')
         call = Call(program, parsed, out, err, stop, stats)
         stats["action"] = word
         return COMMANDS[word](call)
