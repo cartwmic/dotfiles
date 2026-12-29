@@ -277,7 +277,7 @@ if (disabled.result.outcome !== 'skipped-disabled' || disabled.calls.length !== 
 
 // as shipped, the two old Claude checks start nothing on their own host (test_t3_workflows.py checks that every other row is still on)
 fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
-for (const st of ['steward-token-efficiency', 'steward-token-burn-rate']) {
+for (const st of ['steward-token-efficiency', 'steward-token-burn-rate', 'steward-board-gaps']) {
   const shipped = await runAsync(st, {});
   if (shipped.result.outcome !== 'skipped-disabled' || shipped.calls.length !== 0) fail(`${st} must ship switched off: ${JSON.stringify(shipped)}`);
 }
@@ -1619,7 +1619,7 @@ class T3WorkflowsTests(unittest.TestCase):
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING)))
         # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md), and the two old Claude checks (docs/allowance-warning.md)
-        off = ("agent-events", "steward-token-efficiency", "steward-token-burn-rate")
+        off = ("agent-events", "steward-token-efficiency", "steward-token-burn-rate", "steward-board-gaps")
         self.assertEqual(text.count("    enabled: false\n"), len(off))
         self.assertEqual(text.count("    enabled: true\n"), len(names) - len(off))
         blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}
