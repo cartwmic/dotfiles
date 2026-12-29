@@ -255,8 +255,9 @@ class PaceCheckCli(unittest.TestCase):
             {"at": "2026-12-28T02:00:00Z", "account": "acc-codex", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
             {"at": "2026-12-28T06:00:00Z", "account": "acc-codex", "usedPercent": 52, "resetsAt": "2026-12-30T06:00:00Z"},
         ] * 2250)
-        self._add_run("recent", "burst", "codex", "gpt-6.3-astra", "2026-12-28T04:00:00Z", "2026-12-28T04:00:01Z")
-        t3_store.repeat_run(self.t3_home, "recent", 11080)
+        for index in range(11_081):
+            self._add_run(f"recent-{index}", "burst", "codex", "gpt-6.3-astra",
+                          "2026-12-28T04:00:00Z", "2026-12-28T04:00:01Z")
         self.assertEqual(self.run_cli("mark", "burst", "--rank", "5").returncode, 0)
         gate = Barrier(count)
 
