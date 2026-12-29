@@ -1342,6 +1342,34 @@ def split_flushed_bundle(full_text: str) -> list[tuple[int, str, str, str]]:
     return blocks
 
 
+DIRECT_AGENT_UPDATE_RE = re.compile(r"^\s*Agent update from ([^\n]+?):\s*\n(.+)$", re.S)
+
+
+def split_direct_correction(full_text: str, created_at: str) -> list[tuple[int, str, str, str]]:
+    m = DIRECT_AGENT_UPDATE_RE.match(full_text or "")
+    if not m:
+        return []
+    body = flat(m.group(2))
+    if not body or not CORRECTION_ORIGINAL_RE.search(body):
+        return []
+    sender = flat(m.group(1) or "agent")
+    ts = _norm_iso_utc(created_at)
+    return [(1, ts, sender, body)]
+
+
+def _same_notice_ts(ts1: str, ts2: str, max_skew_s: float = 60.0) -> bool:
+    if not ts1 or not ts2:
+        return False
+    if ts1 == ts2:
+        return True
+    try:
+        d1 = datetime.fromisoformat(ts1.replace("Z", "+00:00"))
+        d2 = datetime.fromisoformat(ts2.replace("Z", "+00:00"))
+        return abs((d1 - d2).total_seconds()) <= max_skew_s
+    except ValueError:
+        return False
+
+
 def compact_alnum(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
 
@@ -1644,7 +1672,7 @@ def read_messages_range(
         else:
             continue
         if speaker == "COORDINATOR":
-            blocks = split_flushed_bundle(raw_text)
+            blocks = split_flushed_bundle(raw_text) or split_direct_correction(raw_text, str(created_at or ""))
             if blocks:
                 flushed_bundles.append({
                     "raw_id": mid,
@@ -1720,14 +1748,15 @@ def _find_matching_verbatim_notice(store: dict, source_id: str, ts: str, sender:
         all_sids = [smid, *(str(s.get("source_id") or "") for s in sources)]
         other_is_queue = any(sid.startswith("notice:") for sid in all_sids)
         other_is_block = any("#block:" in sid for sid in all_sids)
-        if not ((is_queue and other_is_block) or (not is_queue and other_is_queue)):
+        is_corr = bool(CORRECTION_ORIGINAL_RE.search(clean_body))
+        if not ((is_queue and other_is_block) or (not is_queue and (other_is_queue or (other_is_block and is_corr)))):
             continue
         if flat(it.get("request") or "").lower() != want_req:
             continue
-        if ts and (it.get("asked_at") == ts or it.get("updated_at") == ts) and flat(it.get("result") or "").lower() == low:
+        if (_same_notice_ts(ts, str(it.get("asked_at") or "")) or _same_notice_ts(ts, str(it.get("updated_at") or ""))) and flat(it.get("result") or "").lower() == low:
             return it
         for s in sources:
-            if ts and s.get("ts") == ts and flat(s.get("text") or "").lower() == low:
+            if _same_notice_ts(ts, str(s.get("ts") or "")) and flat(s.get("text") or "").lower() == low:
                 return it
     return None
 

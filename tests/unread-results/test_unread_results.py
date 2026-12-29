@@ -365,6 +365,26 @@ class PureDomainTests(unittest.TestCase):
         UR._append_verbatim_notice_item(store, "notice:m1", "2026-12-26T07:08:00Z", "lead-d", orig + " Backup failed.", "2026-12-26T07:08:00Z")
         self.assertIsNone(UR._find_exact_correction_target(store, "lead-d", corr))
 
+    def test_direct_chat_correction_routes_to_exact_matcher_and_dedups_queue_and_bundle(self):
+        orig = "Roof audit ready: https://shartifacts.example.invalid/view/r1."
+        corr = "Roof audit v2 ready: https://shartifacts.example.invalid/view/r2. Correction. Original: " + orig
+        direct_msg = "Agent update from lead-a:\nRoof audit v2 ready: https://shartifacts.example.invalid/view/r2.\nCorrection. Original: " + orig
+        blocks = UR.split_direct_correction(direct_msg, "2026-12-26T07:05:02Z")
+        self.assertEqual(blocks, [(1, "2026-12-26T07:05:02Z", "lead-a", corr)])
+        self.assertEqual(UR.split_direct_correction("Agent update from lead-a:\nOrdinary update.", "2026-12-26T07:05:02Z"), [])
+        store = UR.empty_store()
+        UR._append_verbatim_notice_item(store, "notice:q1", "2026-12-26T07:00:00Z", "lead-a", orig, "2026-12-26T07:00:00Z")
+        added, updated = UR.ingest_flushed_bundles_deterministic(
+            store, [{"raw_id": "direct-1", "at": "2026-12-26T07:05:02Z", "blocks": blocks}], "2026-12-26T07:05:02Z",
+            extra_terms=[],
+        )
+        self.assertEqual(added, [])
+        self.assertEqual(updated, ["m-0001"])
+        self.assertEqual(store["items"][0]["result"], "Roof audit v2 ready: https://shartifacts.example.invalid/view/r2.")
+        # Queued copy and later flushed-bundle copy with slight timestamp skew both deduplicate with zero new items.
+        self.assertEqual(UR._find_matching_verbatim_notice(store, "notice:q2", "2026-12-26T07:05:00Z", "lead-a", corr)["id"], "m-0001")
+        self.assertEqual(UR._find_matching_verbatim_notice(store, "flush-2#block:1", "2026-12-26T07:05:00Z", "lead-a", corr)["id"], "m-0001")
+
 
 class JourneyAndParityTests(unittest.TestCase):
     blood_bin: Path | None = None
