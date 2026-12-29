@@ -1,0 +1,115 @@
+namespace fleet
+
+pub struct Readers {
+    pub coordinator: std.json.Value
+    pub stewards: std.json.Value
+    pub now: i64
+    pub cutoff: str
+    pub until: str
+    pub errors: Map<str,str> = Map.new()
+}
+
+pub fn readers(now: i64) -> Readers needs { std.sys.Env,std.sys.Process } fails { Problem } {
+    let coord = source("coordinator_thread_id",[value(state_dir())],Map.new())?
+    let stewards = source("load_steward_ids",[value(state_dir())],Map.new())?
+    let r = Readers { coordinator: at(coord,0), stewards: at(stewards,0), now, cutoff: utc(now-86400000000000), until: utc(now+1000) }
+    let errors: Vec<str> = []
+    for pair in [coord,stewards] { if at(pair,1).as_str() is .Some(msg) && !msg.is_empty() { errors.push(msg) } }
+    if !errors.is_empty() { r.errors.insert("standing",std.text.join(errors,"; ")) }
+    r
+}
+
+pub fn database(mut r: Readers, since: std.json.Value) -> std.json.Value needs { std.sys.Env,std.sys.Process } {
+    let kw = Map.new<str,std.json.Value>()
+    kw.insert("coordinator_id",r.coordinator.clone())
+    kw.insert("steward_ids",r.stewards.clone())
+    kw.insert("until",value(r.until))
+    kw.insert("closed_since",since.clone())
+    let db = try { source("read_threads_db",[value(db_path()),value(utc(r.now)),value(r.cutoff)],kw)? } catch {
+        Problem { msg,.. } => {
+            r.errors.insert("threads","statev2.sqlite: ${short(msg,200)}")
+            std.json.Value.parse(r#"{"threads":[],"closed_leads":[],"active_runs":[],"running_threads":[],"running_subagents":[],"decisions_ended":[],"last_messages":{},"threads_error":null,"elapsed_ms":null}"#) ?? .Null
+        }
+    }
+    if !text(db,"threads_error").is_empty() { r.errors.insert("some_threads",text(db,"threads_error")) }
+    db
+}
+
+pub fn paused_runs(mut r: Readers) -> Map<str, std.json.Value> needs { std.sys.Env,std.sys.Fs } {
+    try { paused_items(read_state("open-items.json")?)? } catch {
+        Problem { msg,.. } => { r.errors.insert("paused_since",msg); Map.new() }
+    }
+}
+
+pub fn error_names() -> Map<str,str> {
+    let names = Map.new<str,str>()
+    names.insert("open_items","questions and requests")
+    names.insert("gate_table","who must answer each question")
+    names.insert("merged","finished changes")
+    names.insert("opened","changes being built")
+    names.insert("threads","threads and jobs")
+    names.insert("some_threads","some threads")
+    names.insert("standing","which threads are the standing agents'")
+    names.insert("actions","refused merges")
+    names.insert("workflows","alerts")
+    names.insert("notes","notes from the Coordinator")
+    names.insert("paused_since","how long jobs were paused")
+    names.insert("talk","what was said in this chat")
+    names.insert("unread_results","unread reports and answers")
+    names.insert("plane_context","owner ask context from Plane")
+    names.insert("owner_context","owner ask context")
+    names.insert("pace_check","allowance holds")
+    names.insert("handoffs","board wait lines")
+    names
+}
+
+pub fn pair(mut r: Readers, key: str, name: str, args: Vec<std.json.Value>, kw: Map<str, std.json.Value>) -> std.json.Value needs { std.sys.Env,std.sys.Process } {
+    let result = try { source(name,args,kw)? } catch {
+        Problem { msg,.. } => { r.errors.insert(key.clone(),msg); return .Null }
+    }
+    if at(result,1).as_str() is .Some(msg) && !msg.is_empty() { r.errors.insert(key.clone(),msg) }
+    at(result,0)
+}
+
+pub fn changes(mut r: Readers, key: str, query: Vec<str>) -> std.json.Value needs { std.sys.Process } {
+    let args: Vec<str> = ["search","prs","--owner","@me","--limit","1000"]
+    add(mut args,query)
+    let result = try { response(run("gh",args,"")?,"gh")? } catch {
+        Problem { msg,.. } => { r.errors.insert(key.clone(),"gh: ${short(msg,200)}"); return value(Vec.new<str>()) }
+    }
+    if !result.is_array() || result.len() >= 1000 {
+        r.errors.insert(key.clone(),if result.is_array() { "gh: more than 1000 pull requests" } else { "gh: printed no list" })
+        return value(Vec.new<str>())
+    }
+    result
+}
+
+pub fn gather(mut r: Readers, since: i64, db: std.json.Value, read: Entries) -> Map<str, std.json.Value> needs { std.sys.Env,std.sys.Process } {
+    let data = Map.new<str,std.json.Value>()
+    data.insert("db",db.clone())
+    data.insert("entries",value(read.rows))
+    if !read.error.is_empty() { r.errors.insert("open_items",read.error.clone()) }
+    else if !read.missing.is_empty() { r.errors.insert("gate_table","missing: ${read.missing}") }
+    data.insert("merged",changes(mut r,"merged",["--merged","--merged-at",">=${stamp(since)}","--json","number,title,repository,body,closedAt"]))
+    data.insert("opened",changes(mut r,"opened",["--state","open","--archived=false","--json","number,title,repository,body,isDraft"]))
+    data.insert("pace_check",pair(mut r,"pace_check","read_pace_check",[],Map.new()))
+    data.insert("handoffs",pair(mut r,"handoffs","read_board_handoffs",[value(state_dir())],Map.new()))
+    let coord = env("FLEET_VIEW_COORDINATOR_DIR","${common.state_dir()}/coordinator")
+    let kw = Map.new<str,std.json.Value>()
+    kw.insert("until",value(r.until))
+    let cutoff = value(r.cutoff)
+    let until = value(r.until)
+    let actions = pair(mut r,"actions","read_actions",[value("$coord/actions.jsonl"),cutoff.clone()],kw)
+    data.insert("refused",field(actions,"refused"))
+    data.insert("alerts",pair(mut r,"workflows","read_workflow_alerts",[value("${state_dir()}/workflows.jsonl"),cutoff,until],Map.new()))
+    let md = env("FLEET_VIEW_STATE_MD","${env("HOME","")}/.local/share/coordinator-workspace/STATE.md")
+    let notes = try { source("read_state_fyis",[value(md)],Map.new())? } catch {
+        Problem { msg,.. } => { r.errors.insert("notes",msg); std.json.Value.Null }
+    }
+    if !notes.is_null() && (!text(notes,"error").is_empty() || !flag(notes,"heading_found")) {
+        r.errors.insert("notes",fallback(text(notes,"error"),"STATE.md has no heading for the notes"))
+    }
+    data.insert("notes",field(notes,"fyis"))
+    data.insert("held",field(notes,"held"))
+    data
+}

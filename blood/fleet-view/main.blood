@@ -1,0 +1,96 @@
+namespace fleet
+
+priv fn cache(opts: Options, now: i64, mut log: Map<str, std.json.Value>) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let input = Map.new<str,std.json.Value>()
+    input.insert("now",value(utc(now)))
+    input.insert("batch",value(opts.batch))
+    if !opts.batch {
+        if opts.keys.len() != 2 { fail Problem { msg: "cache-put requires `<KEY> <HASH> --text <TEXT>` or `--batch`" } }
+        input.insert("key",value(opts.keys[0]))
+        input.insert("hash",value(opts.keys[1]))
+    }
+    let body = if opts.body is .Some(s) && !opts.batch { s.trim() } else {
+        let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? fail Problem { msg: "cannot read stdin" }
+        (raw.to_str() ?? fail Problem { msg: "invalid UTF-8" }).trim()
+    }
+    if body.is_empty() && !opts.batch { fail Problem { msg: "cache-put text cannot be empty" } }
+    input.insert("body",value(body))
+    let saved = adapter("cache",input)?
+    log.insert("saved",field(saved,"saved"))
+    log.insert("keys",field(saved,"keys"))
+    let n = number(saved,"saved")
+    let suffix = if n == 1 { "" } else { "s" }
+    "Saved $n memoized catch-up item$suffix.\n"
+}
+
+priv fn chat(query: str, now: i64, mut log: Map<str, std.json.Value>) -> str needs { std.sys.Env,std.sys.Process } fails { Problem } {
+    let input = Map.new<str,std.json.Value>()
+    input.insert("query",value(query))
+    input.insert("now",value(utc(now)))
+    let result = adapter("chat",input)?
+    log.insert("query",value(query))
+    if !text(result,"error").is_empty() {
+        let errors = Map.new<str,str>()
+        errors.insert("chat_for",text(result,"error"))
+        log.insert("errors",value(errors))
+        log.insert("outcome",value("error"))
+    }
+    markdown(strings(field(result,"lines")))
+}
+
+pub fn execute(opts: Options, thread: str, now: i64, mut log: Map<str, std.json.Value>) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio,std.sys.Clock } fails { Problem } {
+    match opts.action {
+        "allowances" => allowances(read_state("workflows.jsonl")?,now,mut log)?
+        "gate-measures" => gate_report(now,mut log)?
+        "cache-put" => cache(opts,now,mut log)?
+        "chat-for" => chat(opts.arg,now,mut log)?
+        "item" => {
+            let raw = read_state("check-ins/$thread.json") ?? ""
+            item(std.json.Value.parse(raw) ?? .Null,std.num.parse_i64(opts.arg) ?? 0,now,mut log)?
+        }
+        _ => check_in(opts,thread,now,mut log)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio,std.sys.Clock } {
+    let start = common.start_run("fleet-view")
+    let log = Map.new<str,std.json.Value>()
+    let wall = std.sys.Clock.wall().ns
+    log.insert("utc",value(stamp(wall)))
+    log.insert("id",value(start.action_id))
+    log.insert("action",value("check-in"))
+    log.insert("native",value(true))
+    let parsed = false
+    let code = try {
+        let opts = options(std.os.args())?
+        if opts.action == "help" { std.sys.Stdio.write_out(help()) ?? return 1; return 0 }
+        parsed = true
+        let thread = asking_thread(env("T3CODE_THREAD_ID",""))
+        log.insert("thread",value(thread))
+        log.insert("action",value(opts.action))
+        let fixed_time = env("FLEET_VIEW_NOW","")
+        let now = if fixed_time.is_empty() { wall } else { time(fixed_time) ?? fail Problem { msg: "invalid FLEET_VIEW_NOW" } }
+        log.insert("utc",value(utc(now)))
+        log.insert("outcome",value("ok"))
+        log.insert("errors",value(Map.new<str,str>()))
+        let output = execute(opts,thread,now,mut log)?
+        if !output.is_empty() { std.sys.Stdio.write_out(output) ?? fail Problem { msg: "cannot write output" } }
+        if log.lookup("outcome") is .Some(outcome) && (outcome.as_str() ?? "") == "error" { 1u8 }
+        else if opts.action == "gate-measures" && (log.lookup("outcome") ?? std.json.Value.Null).as_str() == .Some("partial") { 1u8 }
+        else { 0u8 }
+    } catch {
+        Problem { msg, code } => {
+            let error = if msg.starts_with("unrecognized arguments:") { "unrecognized arguments" } else { short(msg,300) }
+            if !log.contains("error") { log.insert("error",value(error)) }
+            log.insert("outcome",value(if code == 2 { "usage-error" } else { "failed" }))
+            if !parsed {
+                let usage = help().split("\n\n")[0].clone()
+                std.sys.Stdio.eprintln("$usage\nfleet-view: error: $msg")
+            } else { std.sys.Stdio.eprintln("fleet-view: $msg") }
+            code
+        }
+    }
+    log.insert("duration_ms",value(start.timer.elapsed_ms()))
+    append_log(log) ?? std.sys.Stdio.eprintln("fleet-view: could not append fleet.jsonl")
+    code
+}

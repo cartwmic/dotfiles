@@ -1,0 +1,142 @@
+namespace fleet
+
+@derive(std.Json)
+pub struct Section { pub section: str, pub body: str, pub index: u64 }
+
+pub fn prepare_sections(mut rep: Report) {
+    let messages = field(rep.talk,"said").len()
+    if !rep.chat && messages > 0 { rep.omitted.push("Said in this chat ($messages messages; use --with-chat or --chat-for <ITEM>)") }
+    if !rep.all { rep.omitted.push("Merged PR list (${rep.merged.len()}; use --all-sections)") }
+    for pr in array(rep.data.lookup("opened") ?? std.json.Value.Null) {
+        let prefix = if flag(pr,"isDraft") { "Draft" } else { "Open" }
+        let body = "$prefix: ${flat(fallback(news(pr),text(pr,"title")))} (${pr_link(pr)})"
+        let index = rep.sections.len()
+        rep.sections.push(Section { section: "pr", body, index })
+    }
+    for title in rep.groups.keys_view() {
+        let items = rep.groups.lookup(title) ?? continue
+        if items.is_empty() { continue }
+        if !rep.all && (title == "Closed threads" || title == "Waiting on purpose" || title == "Idle or interrupted" || title == "Decisions closed" || title == "Alerts") {
+            rep.omitted.push("$title (${items.len()})")
+            continue
+        }
+        for i in 0u64..items.len() {
+            let body = if rep.compact && title.starts_with("Failed or ") { short(items[i],180) } else { items[i].clone() }
+            rep.sections.push(Section { section: title.clone(), body, index: i })
+        }
+    }
+    let held = (rep.data.lookup("held") ?? std.json.Value.Null).as_str() ?? ""
+    if !held.is_empty() { rep.sections.push(Section { section: "held", body: held, index: 0 }) }
+}
+
+pub fn resolve(mut rep: Report, mut r: Readers) needs { std.sys.Env,std.sys.Process,std.sys.Fs } fails { Problem } {
+    let thread = if rep.main_thread { value(rep.thread) } else { std.json.Value.Null }
+    let context_errors: Vec<str> = []
+    if !text(rep.unread,"cache_error").is_empty() { context_errors.push(text(rep.unread,"cache_error")) }
+    if env("FLEET_VIEW_OWNER_CONTEXT","1") != "0" {
+        let args = Map.new<str,std.json.Value>()
+        let view = Map.new<str,std.json.Value>()
+        view.insert("needs",value(rep.needs))
+        view.insert("groups",value(rep.groups))
+        args.insert("view",value(view))
+        args.insert("data",value(rep.data))
+        args.insert("now",value(utc(rep.now)))
+        args.insert("main_thread",thread.clone())
+        args.insert("memo",value(rep.opts.memo))
+        args.insert("sections",value(rep.sections))
+        args.insert("merged",if rep.all { value(rep.merged) } else { value(Vec.new<str>()) })
+        args.insert("unread",field(rep.unread,"lines"))
+        rep.ctx = adapter("context",args)?
+        if !text(rep.ctx,"plane_error").is_empty() { r.errors.insert("plane_context",text(rep.ctx,"plane_error")) }
+        if !text(rep.ctx,"context_error").is_empty() { context_errors.push(text(rep.ctx,"context_error")) }
+        rep.hits = number(rep.ctx,"unread_hits")
+        rep.misses = number(rep.ctx,"unread_misses")
+        for key in ["needs","sections"] {
+            for item in array(field(rep.ctx,key)) {
+                if text(item,"cached_text").is_empty() { rep.misses += 1 } else { rep.hits += 1 }
+            }
+        }
+        let updated: Vec<std.json.Value> = []
+        let extra = field(rep.ctx,"needs")
+        for i in 0u64..rep.needs.len() {
+            let o = object(rep.needs[i])
+            let meta = at(extra,i)
+            for key in ["board_keys","memo_tag","context_lines"] { o.insert(key.clone(),field(meta,key)) }
+            if !text(meta,"cached_text").is_empty() { o.insert("cached_text",field(meta,"cached_text")) }
+            updated.push(value(o))
+        }
+        rep.needs = updated
+    }
+    if !context_errors.is_empty() { r.errors.insert("owner_context",std.text.join(context_errors,"; ")) }
+    let cached = std.json.Value.parse(read_state("plane-context-cache.json") ?? "") ?? .Null
+    let plane = object(field(cached,"items"))
+    let live = object(field(rep.ctx,"plane_items"))
+    for k in live.keys_view() { plane.insert(k.clone(),live.lookup(k) ?? .Null) }
+    let kwargs = Map.new<str,std.json.Value>()
+    kwargs.insert("db",rep.data.lookup("db") ?? .Null)
+    kwargs.insert("now",value(utc(rep.now)))
+    kwargs.insert("opened_prs",rep.data.lookup("opened") ?? .Null)
+    kwargs.insert("pace_data",rep.data.lookup("pace_check") ?? .Null)
+    kwargs.insert("handoffs",rep.data.lookup("handoffs") ?? .Null)
+    kwargs.insert("plane_items",value(plane))
+    kwargs.insert("pr_keys_map",if rep.ctx.is_null() { value(Vec.new<str>()) } else { field(rep.ctx,"pr_keys") })
+    kwargs.insert("main_thread_id",thread)
+    kwargs.insert("coordinator_id",r.coordinator.clone())
+    kwargs.insert("steward_ids",r.stewards.clone())
+    rep.flight = source("build_in_flight",[],kwargs)?
+    rep.flight_lines = strings(source("format_in_flight_lines",[rep.flight.clone(),value(utc(rep.now))],Map.new())?)
+}
+
+pub fn section_lines(rep: Report, mut lines: Vec<str>) {
+    let meta = field(rep.ctx,"sections")
+    let flight = false
+    for i in 0u64..rep.sections.len() {
+        let item = rep.sections[i]
+        let title = item.section
+        let held = title == "held"
+        if title != "pr" && !flight { add(mut lines,rep.flight_lines); flight = true }
+        if title != "pr" && item.index == 0 {
+            lines.push("")
+            if !held { lines.push("# $title") }
+        }
+        let ctx = at(meta,i)
+        let tag = text(ctx,"memo_tag")
+        let cached = text(ctx,"cached_text")
+        let body = fallback(text(ctx,"cleaned"),item.body)
+        let label = if tag.is_empty() { "" } else if cached.is_empty() { " [WRITE NEW — save as === $tag ===]" } else { " [CACHED — unchanged, paste verbatim; key=$tag]" }
+        if held {
+            lines.push("# Held threads$label")
+            lines.push(fallback(cached,body))
+        } else if !cached.is_empty() { lines.push("-$label $cached") }
+        else { lines.push("- $body$label") }
+        if flag(ctx,"has_context") || !(title.starts_with("Failed or ") || title == "Decisions closed" || title == "Alerts") {
+            add(mut lines,strings(field(ctx,"context_lines")))
+        }
+    }
+    if !flight { add(mut lines,rep.flight_lines) }
+}
+
+priv fn age(v: std.json.Value) -> str {
+    let n = v.as_f64() ?? return "age unknown"
+    let secs = std.num.max(0,n.to_i64())
+    if secs < 90 { "${secs}s ago" } else if secs < 7200 { "${secs/60}m ago" } else { "${secs/3600}h ago" }
+}
+
+pub fn heading(rep: Report) -> str {
+    let parts: Vec<str> = []
+    if rep.main_thread {
+        let line = "unread list synced ${age(field(rep.unread,"age"))}"
+        let n = number(rep.unread,"pending")
+        if n > 0 {
+            let plural = if n == 1 { "" } else { "s" }
+            line.push(" (sorting $n new message$plural in background)")
+        } else if flag(rep.unread,"locked") { line.push(" (background sort in progress)") }
+        parts.push(line)
+    }
+    if !rep.ctx.is_null() { parts.push("Plane cache ${age(field(rep.ctx,"cache_age_seconds"))}") }
+    let total = rep.hits+rep.misses
+    if total > 0 { parts.push("memo hits ${rep.hits}/$total") }
+    let head = "# Material for one check-in. Write from it, do not post it."
+    if !parts.is_empty() { head.push(" (Data: ${std.text.join(parts,"; ")})") }
+    head
+}

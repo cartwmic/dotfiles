@@ -1,0 +1,177 @@
+namespace fleet
+
+priv fn strip_key(q: str, key: str) -> str {
+    if !key.is_empty() { return std.text.strip_prefix(q,"$key: ") ?? q.clone() }
+    let parts = q.split(": ")
+    if parts.len() < 2 || parts[0].is_empty() { return q.clone() }
+    for c in std.bytes.of_str(parts[0]) {
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95) { return q.clone() }
+    }
+    q[parts[0].len()+2..q.len()].trim()
+}
+
+priv fn request_of(q: str, row: std.json.Value) -> std.json.Value {
+    let raw = field(row,"intent")
+    if !raw.is_object() {
+        if !q.starts_with("land-intent-") || !q.contains(": Approve this intent? ") { return .Null }
+        let body = q.split(": Approve this intent? ")[1].trim()
+        for i in 0u64..body.len() {
+            if body.byte(i) != 125 { continue }
+            let doc = std.json.Value.parse(body[0..i+1]) ?? continue
+            if doc.is_object() { raw = doc; break }
+        }
+    }
+    if !raw.is_object() { return .Null }
+    let result = Map.new<str,std.json.Value>()
+    result.insert("repo",value(flat(text(raw,"repo"))))
+    for key in ["lines","exclusions","examples","exceptions"] {
+        let lines: Vec<str> = []
+        for s in strings(field(raw,key)) { lines.push(flat(s)) }
+        result.insert(key.clone(),value(lines))
+    }
+    value(result)
+}
+
+pub fn undelivered(d: std.json.Value) -> std.json.Value {
+    let asked = field(d,"asked")
+    let row = object(asked)
+    let key = fallback(text(d,"key"),"question")
+    row.insert("kind",value("card"))
+    row.insert("runId",field(d,"runId"))
+    row.insert("askedAt",field(d,"endedAt"))
+    row.insert("reply_to",value(text(asked,"replyThreadId")))
+    row.insert("question",value("$key: ${fallback(text(asked,"decision"),text(d,"title"))}"))
+    row.insert("card_key",value(key))
+    value(row)
+}
+
+priv fn question(row: std.json.Value, folded: bool) -> str {
+    let q = strip_key(text(row,"question").trim(),text(row,"card_key").trim())
+    let missing = flat(text(row,"missing"))
+    if !missing.is_empty() { q = std.text.strip_suffix(q," Missing: $missing") ?? q.clone() }
+    if folded {
+        let bits = q.split(" Recommendation: ")
+        if bits.len() > 1 { return std.text.join(bits.slice(0,bits.len()-1)," Recommendation: ").trim() }
+    }
+    std.text.strip_suffix(q," Recommendation: ${text(row,"recommendation").trim()}") ?? q
+}
+
+priv fn prepare(row: std.json.Value, mut candidates: Vec<str>) -> Map<str, std.json.Value> {
+    let o = Map.new<str,std.json.Value>()
+    let q = text(row,"question").trim()
+    let rec = text(row,"recommendation").trim()
+    let missing = flat(text(row,"missing"))
+    let card = text(row,"kind") == "card"
+    let req = if card { request_of(q,row) } else { std.json.Value.Null }
+    let request = req.is_object() || (card && q.starts_with("land-intent-") && q.contains(": Approve this intent? "))
+    if request {
+        candidates.push(at(field(req,"lines"),0).as_str() ?? "")
+    } else if card {
+        q = question(row,false)
+        candidates.push(q.clone())
+    } else {
+        candidates.push(q.split("\n")[0].clone())
+        let extra: Vec<str> = []
+        let absent: Vec<str> = []
+        for folded in array(field(row,"folded_cards")) {
+            let body = question(folded,true)
+            if !body.is_empty() {
+                candidates.push(body.clone())
+                if !q.contains(body) { extra.push(body) }
+            }
+            let miss = flat(text(folded,"missing"))
+            if !miss.is_empty() && !absent.contains(miss) { absent.push(miss) }
+        }
+        if !q.is_empty() && !extra.is_empty() { q.push("\n") }
+        q.push(std.text.join(extra,"\n"))
+        if missing.is_empty() { missing = std.text.join(absent,"; ") }
+    }
+    let also: Vec<str> = []
+    for a in array(field(row,"also_recommended")) {
+        if !text(a,"text").is_empty() { also.push(flat(text(a,"text"))) }
+    }
+    let links: Vec<str> = []
+    for link in array(field(row,"links")) {
+        let url = text(link,"url")
+        if url.is_empty() { continue }
+        let label = flat(text(link,"label"))
+        links.push(if label.is_empty() { url } else { "$label: $url" })
+    }
+    let choices: Vec<std.json.Value> = []
+    for c in array(field(row,"choices")) {
+        if c.is_object() { choices.push(c.clone()) }
+        else { let choice = Map.new<str,std.json.Value>(); choice.insert("value",c.clone()); choices.push(value(choice)) }
+    }
+    o.insert("kind",value(if request { "request" } else { "question" }))
+    o.insert("request",req)
+    o.insert("question",value(q))
+    o.insert("missing",value(missing))
+    o.insert("recommendation",value(rec))
+    o.insert("also",value(also))
+    o.insert("links",value(links))
+    o.insert("choices",value(choices))
+    o.insert("name",value(fallback(text(row,"name"),"decision")))
+    for key in ["runId","askedAt","reply_to"] { o.insert(key.clone(),field(row,key)) }
+    candidates.push(rec)
+    o
+}
+
+pub struct Need { pub key: str, pub fields: Map<str, std.json.Value> }
+
+pub fn needs(rows: Vec<std.json.Value>) -> Vec<std.json.Value> needs { std.sys.Process,std.sys.Env } fails { Problem } {
+    if rows.is_empty() { return [] }
+    let lines: Vec<str> = []
+    let offsets: Vec<u64> = [0]
+    let prepared: Vec<Map<str, std.json.Value>> = []
+    for row in rows {
+        prepared.push(prepare(row,mut lines))
+        offsets.push(lines.len())
+    }
+    let payload = Map.new<str,std.json.Value>()
+    payload.insert("lines",value(lines))
+    let sentences = adapter("sentences",payload)?
+    let items: Vec<Need> = []
+    for i in 0u64..prepared.len() {
+        let first = offsets[i]
+        let end = offsets[i+1]-1
+        let chosen = if end > first+1 { first+1 } else { first }
+        for j in first..end {
+            if at(at(sentences,j),1).as_bool() ?? false { chosen = j; break }
+        }
+        let o = prepared[i].clone()
+        let rec = at(at(sentences,end),0).as_str() ?? ""
+        if lines[end].starts_with("Check the numbered lines") {
+            let extra = std.text.strip_prefix(lines[end],rec) ?? ""
+            if !extra.trim().is_empty() {
+                let also: Vec<str> = [extra.trim()]
+                add(mut also,strings(o.lookup("also") ?? std.json.Value.Null))
+                o.insert("also",value(also))
+            }
+            rec = ""
+            o.insert("recommendation",value(""))
+        }
+        let plain = !rec.is_empty() && (at(at(sentences,chosen),1).as_bool() ?? false) && (at(at(sentences,end),1).as_bool() ?? false)
+        let rank = if plain { "0" } else { "1" }
+        let missing = if rec.is_empty() { "1" } else { "0" }
+        let key = "$rank${(o.lookup("kind") ?? std.json.Value.Null).as_str() ?? ""}$missing${text(rows[i],"askedAt")}"
+        o.insert("text",at(at(sentences,chosen),0))
+        o.insert("rec",value(rec))
+        items.push(Need { key, fields: o })
+    }
+    items.sort_by() { a,b => std.text.cmp(a.key,b.key) }
+    let list: Vec<std.json.Value> = []
+    for entry in items {
+        let fields = entry.fields.clone()
+        fields.insert("n",value(list.len()+1))
+        list.push(value(fields))
+    }
+    list
+}
+
+test "card instructions and missing facts are separate from the question" {
+    let row = std.json.Value.parse(r#"{"kind":"card","question":"garden: Plant now? Recommendation: Yes. Missing: Rain","missing":"Rain","recommendation":"Yes."}"#)?
+    let candidates: Vec<str> = []
+    let record = prepare(row,mut candidates)
+    assert candidates == ["Plant now?","Yes."]
+    assert text(value(record),"missing") == "Rain"
+}

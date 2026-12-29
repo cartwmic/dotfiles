@@ -1,0 +1,153 @@
+namespace fleet
+
+pub fn link(label: str, url: str) -> str {
+    let safe = flat(label).replace("[","(").replace("]",")")
+    if url.is_empty() { safe } else { "[$safe]($url)" }
+}
+
+pub fn pr_link(pr: std.json.Value) -> str {
+    let repo = field(pr,"repository")
+    let n = number(pr,"number")
+    link("${text(repo,"name")} #$n","https://github.com/${text(repo,"nameWithOwner")}/pull/$n")
+}
+
+pub fn news(pr: std.json.Value) -> str {
+    for line in text(pr,"body").lines() {
+        if std.text.ascii_lower_str(line).starts_with("new for you:") { return line[12..line.len()].trim() }
+    }
+    ""
+}
+
+pub fn merged_changes(prs: std.json.Value, since: i64, now: i64) -> Vec<std.json.Value> {
+    let list: Vec<std.json.Value> = []
+    for pr in array(prs) {
+        let closed = time(text(pr,"closedAt")) ?? continue
+        let said = std.text.trim_matches(std.text.ascii_lower_str(news(pr)),".")
+        if closed >= since && closed <= now && !text(pr,"title").starts_with("Land #") && said != "nothing new" && said != "nothing yet" {
+            list.push(pr.clone())
+        }
+    }
+    list.sort_by() { a,b => std.text.cmp(text(b,"closedAt"),text(a,"closedAt")) }
+    list
+}
+
+priv fn has_change(list: std.json.Value, repo: str, n: std.json.Value, before: Option<i64>) -> bool {
+    for pr in array(list) {
+        if before is .Some(t) && (time(text(pr,"closedAt")) ?? std.i64.MAX) > t { continue }
+        if text(field(pr,"repository"),"nameWithOwner") == repo && field(pr,"number").encode() == n.encode() { return true }
+    }
+    false
+}
+
+priv fn sent(d: std.json.Value) -> str {
+    let asked = field(d,"asked")
+    let question = flat(fallback(text(asked,"decision"),fallback(text(d,"title"),"Question sent in chat")))
+    let meta: Vec<str> = []
+    let rec = flat(text(asked,"recommendation"))
+    if !rec.is_empty() { meta.push("→ $rec") }
+    let choices: Vec<str> = []
+    for choice in array(field(asked,"choices")) {
+        let s = flat(choice.as_str() ?? text(choice,"value"))
+        if !s.is_empty() { choices.push(s) }
+    }
+    if !choices.is_empty() { meta.push("choices: ${std.text.join(choices,", ")}") }
+    let thread = flat(text(asked,"replyThreadId"))
+    if !thread.is_empty() { meta.push("reply via t3_thread_send to $thread") }
+    if meta.is_empty() { question } else { "$question (${std.text.join(meta,"; ")})" }
+}
+
+pub fn groups(data: Map<str, std.json.Value>, db: std.json.Value, rows: Summary, compact: bool, since: i64, now: i64) -> Map<str,Vec<str>> needs { std.sys.Clock,std.sys.Env,std.sys.Process } fails { Problem } {
+    let working: Vec<str> = []
+    let closed: Vec<str> = []
+    let held: Vec<str> = []
+    let idle: Vec<str> = []
+    let messages = field(db,"last_messages")
+    for k in ["threads","closed_leads"] {
+        for thread in array(field(db,k)) {
+            let title = link(text(thread,"title"),text(thread,"link"))
+            let msg = text(messages,text(thread,"threadId")).trim()
+            let detail = flat(msg)
+            let state = text(thread,"status")
+            let failed = state == "failed" || state == "interrupted" || state == "cancelled"
+            let settled = time(text(thread,"settledAt"))
+            if settled is .Some(t) {
+                if t < since && state != "failed" && state != "interrupted" { continue }
+                if compact { detail = short(detail,160) }
+                if failed { detail = "last run $state. $detail" }
+                detail = "${clock(t,false)} $detail"
+            } else if failed { detail = flat("$state $detail") }
+            let item = if detail.is_empty() { title } else { "$title: $detail" }
+            if settled.is_some() { closed.push(item) }
+            else if state == "running" || state == "starting" || state == "preparing" { working.push(item) }
+            else {
+                let waiting = false
+                for line in msg.lines() {
+                    if line.starts_with("Idle:") && !line[5..line.len()].trim().is_empty() { waiting = true }
+                }
+                if !failed && waiting { held.push(item) } else { idle.push(item) }
+            }
+        }
+    }
+    let helpers: Vec<str> = []
+    for s in strings(field(db,"failures")) { helpers.push(flat(s)) }
+    let failures: Vec<str> = []
+    for job in array(field(db,"failed_runs")) {
+        if text(job,"workflow") == "review" {
+            let repo = text(job,"repo")
+            let n = at(field(job,"prs"),0)
+            if has_change(data.lookup("merged") ?? std.json.Value.Null,repo,n,.Some(now)) || (flag(job,"needsOpenChange") && !has_change(data.lookup("opened") ?? std.json.Value.Null,repo,n,.None)) { continue }
+        }
+        failures.push(flat("${text(job,"endedAt")} ${run_name(job)}"))
+    }
+    let chat: Vec<str> = []
+    let answered: Vec<str> = []
+    for d in array(field(db,"decisions_ended")) {
+        let outcome = text(d,"outcome")
+        if outcome == "off" { chat.push(sent(d)); continue }
+        if outcome == "off-undelivered" { continue }
+        let key = fallback(text(d,"key"),flat(text(d,"title")))
+        if key.starts_with("land-intent-") && key.len() == 76 && key.is_char_boundary(20) { key = "request ${key[12..20]}" }
+        answered.push("$key: ${fallback(text(d,"choice"),fallback(outcome,text(d,"status")))}")
+    }
+    let refused: Vec<str> = []
+    let reasons: Vec<str> = []
+    for rec in array(data.lookup("refused") ?? std.json.Value.Null) {
+        let numbers: Vec<str> = []
+        for n in array(field(rec,"prs")) { numbers.push("#${n.encode()}") }
+        refused.push("${text(rec,"repo")} ${std.text.join(numbers,", ")}, at the step ${fallback(text(rec,"failed_stage"),"land")}:")
+        reasons.push(text(rec,"reason"))
+    }
+    let refusals: Vec<str> = []
+    if !reasons.is_empty() {
+        let input = Map.new<str,std.json.Value>()
+        input.insert("lines",value(reasons))
+        let sentences = adapter("sentences",input)?
+        for i in 0u64..refused.len() { refusals.push(flat("${refused[i]} ${fallback(at(at(sentences,i),0).as_str() ?? "","no reason given")}")) }
+    }
+    let alerts: Vec<str> = []
+    for a in array(data.lookup("alerts") ?? std.json.Value.Null) {
+        alerts.push(flat("${text(a,"workflow")}: ${text(a,"outcome")}. ${text(a,"detail")}"))
+    }
+    let out = Map.new<str,Vec<str>>()
+    out.insert("Working",working)
+    out.insert("Active jobs",rows.jobs.clone())
+    out.insert("Failed or interrupted helpers",helpers)
+    out.insert("Failed or incomplete jobs",failures)
+    out.insert("Closed threads",closed)
+    out.insert("Waiting on purpose",held)
+    out.insert("Idle or interrupted",idle)
+    out.insert("Questions for agents and paused jobs",rows.waiting.clone())
+    out.insert("Questions sent in chat",chat)
+    out.insert("Decisions closed",answered)
+    out.insert("Refused merges",refusals)
+    out.insert("Alerts",alerts)
+    out.insert("Notes from the Coordinator",strings(data.lookup("notes") ?? std.json.Value.Null))
+    out
+}
+
+test "a merged change must fall inside the window and describe a change" {
+    let prs = std.json.Value.parse(r#"[{"closedAt":"1970-01-01T00:00:00Z","body":"New for you: Better"},{"closedAt":"1970-01-01T00:00:00Z","body":"New for you: Nothing yet."}]"#)?
+    let shown = merged_changes(prs,0,0)
+    assert shown.len() == 1 && news(shown[0]) == "Better"
+    assert link("a [b]","url") == "[a (b)](url)"
+}

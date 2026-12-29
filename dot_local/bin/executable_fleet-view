@@ -1875,5 +1875,166 @@ def main(argv=None):
         return finish(1, outcome="failed", error=str(error)[:300])
 
 
+def context_batch(payload, now):
+    state = state_dir()
+    unread_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state / "unread-results.json")
+    bundle = ic.resolve_all_context(
+        data=payload["data"], view=payload["view"], now=now, state_dir=state,
+        db_path=Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB),
+        unread_state_path=unread_path, main_thread_id=payload["main_thread"],
+        plane_prefetched=ic.fetch_plane_index(state / "plane-context-cache.json"),
+    )
+    use_memo = payload["memo"]
+    store, memo_error = ic.load_memo_store(state) if use_memo else ({"entries": {}}, None)
+    seen = set()
+    hits = []
+    plane_error = bundle.get("plane_error")
+    result = {k: bundle.get(k) for k in ("plane_error", "plane_items", "elapsed_ms", "cache_age_seconds")}
+    result.update(pr_keys=list(bundle["pr_keys"].items()), needs=[], sections=[], merged=[])
+    entries = store.get("entries") or {}
+
+    def lookup(keys, contexts, make_key, *args, block=False, **kw):
+        key, digest = make_key(*args, contexts, plane_error=bundle.get("plane_global_error"),
+                               related_state=ic.related_state_for_keys(bundle, keys), **kw)
+        entry = entries.get(key) or {}
+        cached = str(entry.get("text") or "").strip() if entry.get("hash") == digest else ""
+        lines = []
+        if cached:
+            hits.append(key)
+        elif block:
+            lines = ic.format_context_block(contexts, plane_error, seen_keys=seen)
+        else:
+            lines = [ic.format_context_inline(contexts, plane_error, seen_keys=seen)]
+        return dict(memo_tag=f"{key}@{digest}", cached_text=cached, context_lines=lines, board_keys=keys, has_context=bool(contexts))
+
+    for need in payload["view"]["needs"]:
+        n = need["n"]
+        keys = list(bundle["need_keys"].get(n, []))
+        need["board_keys"] = keys
+        result["needs"].append(lookup(keys, bundle["need_contexts"].get(n, []), ic.build_need_memo_key_and_hash, need, block=True))
+    stats = {}
+    if payload["unread"]:
+        result["unread"], _, _, stats = ic.consolidate_unread_lines(
+            payload["unread"], bundle, seen_keys=seen, memo_store=store, use_memo=use_memo)
+        hits.extend(stats.get("hit_ids") or [])
+    result["unread_hits"] = stats.get("hits", 0)
+    result["unread_misses"] = stats.get("misses", 0)
+
+    def pr_context(pr):
+        ref = (ic._pr_host_of(pr), pr["repository"]["nameWithOwner"], pr["number"])
+        keys = bundle["pr_keys"].get(ref, [])
+        return keys, bundle["contexts_for"](keys), "%s/%s:%s" % ref
+
+    for section in payload["sections"]:
+        name, text = section["section"], section["body"]
+        if name == "Notes from the Coordinator":
+            i = section["index"]
+            keys = (bundle.get("note_keys") or [[] for _ in bundle["note_cleaned"]])[i]
+            clean = bundle["note_cleaned"][i]
+            note = lookup(keys, bundle["note_contexts"][i], ic.build_note_memo_key_and_hash, clean)
+            result["sections"].append(dict(note, cleaned=clean))
+            continue
+        if name == "pr":
+            keys, contexts, stable = pr_context(payload["data"]["opened"][section["index"]])
+        else:
+            contexts = bundle.get("held_contexts") or [] if name == "held" else bundle["context_for_text"](text)
+            keys = [c["key"] for c in contexts if c.get("key")]
+            stable = "threads" if name == "held" else (ic.THREAD_LINK_RE.findall(text) or [""])[0]
+        result["sections"].append(lookup(keys, contexts, ic.build_section_item_memo_key_and_hash, name, text, stable_id=stable))
+    for pr in payload["merged"]:
+        result["merged"].append(ic.format_context_inline(pr_context(pr)[1], plane_error, seen_keys=seen))
+    touch = ic.touch_memo_hits(state, hits, now=now) if hits else None
+    result["context_error"] = "; ".join(filter(None, (bundle.get("context_error"), memo_error, touch)))
+    return result
+
+
+def native_io(operation):
+    import notice_delivery as notices
+    request = json.load(sys.stdin)
+    thread = asking_thread()
+    now = fs.parse_time(request.get("now"))
+    state = state_dir()
+    try:
+        if operation == "context":
+            result = context_batch(request, now)
+        elif operation == "sentences":
+            result = [[first_sentence(s), is_plain(first_sentence(s))] for s in request["lines"]]
+        elif operation == "chat":
+            errors = []
+            lines = ic.format_chat_for_query(request["query"], db_path=Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB),
+                                             main_thread_id=thread, state_dir=state, now=now, errors_out=errors)
+            result = dict(lines=lines, error="; ".join(errors))
+        elif operation == "cache":
+            updates = ic.parse_memo_batch(request["body"]) if request["batch"] else {request["key"]: (request["hash"], request["body"])}
+            saved, err = ic.save_memo_entries(state, updates, thread=thread, now=now)
+            if err:
+                raise Failure(err)
+            result = dict(saved=saved, keys=sorted(updates))
+        elif operation == "unread":
+            queue, news = read_saved_news_snapshot(thread)
+            previous = request.get("previous")
+            cache_err = ic.save_active_decisions_to_cache(state / "plane-context-cache.json", previous, None) if previous else None
+            lines, error, ingested, _, ctx, locked, pending = read_unread_results(
+                thread, fs.parse_time(request["since"]), now, explicit_since=fs.parse_time(request["explicit"]),
+                notices_file=queue if news else None, check_in_id=request["id"], save_shown=request["save"])
+            path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state / "unread-results.json")
+            result = dict(lines=lines, error=error, locked=locked, pending=pending, cache_error=cache_err,
+                          snapshot=str(ctx[3]) if ctx else None, age=_unread_sync_age_seconds(path, now))
+            if queue is not None:
+                remaining = [entry for entry in news if str(entry["id"]) not in ingested]
+                result.update(body=notices.body(remaining).splitlines() if remaining else [],
+                              ingested=sorted({str(entry["id"]) for entry in news} & ingested),
+                              ids=[entry["id"] for entry in remaining],
+                              oldest=round(now.timestamp() - min(entry["at"] for entry in remaining), 3) if remaining else None)
+        elif operation == "commit":
+            shot = request["shot"]
+            snapshot = request["snapshot"]
+            name = None
+            try:
+                name, dest = stage_shot(shot)
+                row = {}
+                if snapshot:
+                    path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state / "unread-results.json")
+                    env = dict(os.environ, UNREAD_RESULTS_STATE=str(path), UNREAD_RESULTS_NOW=fs.utc_stamp(now))
+                    commit_unread_shown((unread_results_bin(), thread, path, Path(snapshot), shot["id"], env), row)
+                if row.get("errors"):
+                    result = row
+                else:
+                    os.replace(name, dest)
+                    name = None
+                    err = ic.save_active_decisions_to_cache(state / "plane-context-cache.json", shot, None) if request["main"] else None
+                    result = dict(cache_error=err)
+            finally:
+                for tmp in (name, snapshot):
+                    if tmp:
+                        Path(tmp).unlink(missing_ok=True)
+        elif operation == "retire":
+            queue = state / "waiting-main.json"
+            ids = set(request["ids"])
+            result = []
+            with (state / "notice.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if queue.exists():
+                    remaining = [entry for entry in json.loads(queue.read_text()) if str(entry["id"]) not in ids]
+                    if remaining:
+                        notices.save(queue, json.dumps(remaining))
+                    else:
+                        queue.unlink()
+                    result = sorted(ids)
+        else:
+            raise Failure("unknown private operation")
+        json.dump(result, sys.stdout)
+    except (Failure, OSError, ValueError, KeyError) as error:
+        sys.exit(str(error))
+
+
 if __name__ == "__main__":
+    script = Path(__file__).resolve()
+    if script.name == "fleet-view" or os.environ.get("FLEET_VIEW_DISPATCH"):
+        dispatch = os.environ.get("BLOOD_EXEC") or str(script.with_name("blood-exec"))
+        os.environ["FLEET_VIEW_SCRIPT"] = str(script)
+        os.environ.setdefault("FLEET_VIEW_OPEN_ITEMS", open_items_bin())
+        os.execv(dispatch, [dispatch, "fleet-view", sys.executable, "-I", "-c",
+                            "import runpy,sys;p=sys.argv.pop(1);sys.exit(runpy.run_path(p)['main']())",
+                            str(script), "--", *sys.argv[1:]])
     sys.exit(main())

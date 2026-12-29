@@ -1,0 +1,112 @@
+namespace fleet
+
+pub struct Report {
+    pub now: i64
+    pub thread: str
+    pub main_thread: bool
+    pub compact: bool
+    pub since: i64
+    pub saved: std.json.Value
+    pub all: bool
+    pub chat: bool
+    pub opts: Options
+    pub talk: std.json.Value
+    pub unread: std.json.Value
+    pub data: Map<str, std.json.Value>
+    pub needs: Vec<std.json.Value>
+    pub groups: Map<str,Vec<str>>
+    pub merged: Vec<std.json.Value>
+    pub sections: Vec<Section> = []
+    pub omitted: Vec<str> = []
+    pub ctx: std.json.Value = .Null
+    pub flight: std.json.Value = .Null
+    pub flight_lines: Vec<str> = []
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+}
+
+priv fn instant(t: Option<i64>) -> std.json.Value { if t is .Some(n) { value(utc(n)) } else { .Null } }
+
+pub fn check_in(opts: Options, thread: str, now: i64, mut log: Map<str, std.json.Value>) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio,std.sys.Clock } fails { Problem } {
+    let explicit = time(opts.arg)
+    if !opts.arg.is_empty() && (explicit ?? std.i64.MAX) > now { fail Problem { msg: "--since needs a past ISO date or timestamp" } }
+    let r = readers(now)?
+    let main_thread = thread != "cli" && thread != (r.coordinator.as_str() ?? "")
+    let previous = if main_thread { std.json.Value.parse(read_state("check-ins/$thread.json") ?? "") ?? .Null } else { std.json.Value.Null }
+    let saved = explicit
+    if saved.is_none() { saved = time(text(previous,"since")) }
+    let compact = main_thread && saved.is_none()
+    let talk: std.json.Value = .Null
+    if main_thread {
+        let kw = Map.new<str,std.json.Value>()
+        kw.insert("since",instant(saved))
+        talk = try { source("read_talk",[value(db_path()),value(thread),value(utc(now))],kw)? } catch {
+            Problem { msg,.. } => { r.errors.insert("talk","statev2.sqlite: ${short(msg,200)}"); std.json.Value.Null }
+        }
+    }
+    let context = if compact { now-259200000000000 } else { time(text(talk,"since")) ?? (saved ?? now-86400000000000) }
+    let since = saved ?? context
+    let save = opts.save && env("FLEET_VIEW_SAVE_SHOWN","1") != "0"
+    let unread: std.json.Value = .Null
+    if main_thread {
+        let input = Map.new<str,std.json.Value>()
+        input.insert("now",value(utc(now)))
+        input.insert("since",if saved.is_some() { instant(saved) } else { field(previous,"utc") })
+        input.insert("explicit",instant(explicit))
+        input.insert("id",log.lookup("id") ?? .Null)
+        input.insert("previous",previous)
+        input.insert("save",value(save))
+        unread = adapter("unread",input)?
+        if !text(unread,"error").is_empty() { r.errors.insert("unread_results",text(unread,"error")) }
+    }
+    let db = database(mut r,value(utc(context)))
+    let read = entries()
+    let data = gather(mut r,context,db,read)
+    let rows = summary(read,field(db,"active_runs"),paused_runs(mut r),now)
+    for d in array(field(db,"decisions_ended")) {
+        if text(d,"outcome") == "off-undelivered" { rows.needs.push(undelivered(d)) }
+    }
+    let grouped = groups(data,db,rows,compact,since,now)?
+    let merged = merged_changes(data.lookup("merged") ?? std.json.Value.Null,since,now)
+    let report = Report { now, thread: thread.clone(), main_thread, compact, since, saved: instant(saved),
+        all: opts.all || !main_thread, chat: opts.chat || opts.all || !main_thread, opts: opts.clone(),
+        talk, unread, data, needs: needs(rows.needs)?, groups: grouped, merged }
+    prepare_sections(mut report)
+    resolve(mut report,mut r)?
+    let lines = render(report,r,mut log)
+    if save {
+        let shot = Map.new<str,std.json.Value>()
+        shot.insert("id",log.lookup("id") ?? .Null)
+        shot.insert("utc",value(utc(now)))
+        shot.insert("since",report.saved.clone())
+        shot.insert("needs",value(report.needs))
+        let input = Map.new<str,std.json.Value>()
+        input.insert("now",value(utc(now)))
+        input.insert("main",value(main_thread))
+        input.insert("snapshot",field(report.unread,"snapshot"))
+        input.insert("shot",value(shot))
+        let result = adapter("commit",input)?
+        let error = text(field(result,"errors"),"unread_save_shown")
+        if !error.is_empty() {
+            r.errors.insert("unread_save_shown",error.clone())
+            log.insert("errors",value(r.errors))
+            log.insert("outcome",value("partial"))
+            std.sys.Stdio.eprintln("fleet-view: $error")
+            return ""
+        }
+        if !text(result,"cache_error").is_empty() {
+            r.errors.insert("owner_context",text(result,"cache_error"))
+            log.insert("errors",value(r.errors))
+        }
+    }
+    let output = markdown(lines)
+    log.insert("chars",value(chars(output)))
+    std.sys.Stdio.write_out(output) ?? fail Problem { msg: "cannot write output" }
+    let ingested = field(report.unread,"ingested")
+    if ingested.len() > 0 && (r.errors.len() == 0 || (r.errors.len() == 1 && r.errors.contains("unread_results"))) {
+        let input = Map.new<str,std.json.Value>()
+        input.insert("ids",ingested)
+        log.insert("retired_notice_ids",adapter("retire",input)?)
+    }
+    ""
+}

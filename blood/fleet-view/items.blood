@@ -1,0 +1,106 @@
+namespace fleet
+
+pub fn unnumber(line: str) -> str {
+    let i = 0u64
+    while i < line.len() && line.byte(i) >= 48 && line.byte(i) <= 57 { i += 1 }
+    if i == 0 || i == line.len() || line.byte(i) != 46 { return line.clone() }
+    if i+1 < line.len() && line.byte(i+1) >= 48 && line.byte(i+1) <= 57 { return line.clone() }
+    std.text.trim_start(line[i+1..line.len()])
+}
+
+pub fn need_lines(need: std.json.Value, now: i64, expand: bool) -> Vec<str> {
+    let n = number(need,"n")
+    let age = if time(text(need,"askedAt")) is .Some(t) { "${ago(now-t)} old" } else { "" }
+    let tag = text(need,"memo_tag")
+    let cached = text(need,"cached_text")
+    if !expand && !cached.is_empty() {
+        let suffix = if age.is_empty() { "" } else { "; $age" }
+        return ["**$n. [CACHED — unchanged, paste verbatim$suffix; key=$tag]**",cached.trim(),"(Current card #$n; to answer: fleet-view --item $n)"]
+    }
+    let kind = if text(need,"kind") == "request" { "Request" } else { "Question" }
+    let suffix = if age.is_empty() { "" } else { ", $age" }
+    let label = if expand || tag.is_empty() { "" } else { " [WRITE NEW — save as === $tag ===]" }
+    let lines: Vec<str> = ["**$n. $kind$suffix**$label"]
+    let request = field(need,"request")
+    if request.is_object() {
+        let i = 0u64
+        for line in strings(field(request,"lines")) { i += 1; lines.push("$i. ${unnumber(line)}") }
+        for k in ["exclusions","examples"] {
+            let list = strings(field(request,k))
+            if list.is_empty() { continue }
+            lines.push("")
+            lines.push(if k == "examples" { "Examples:" } else { "Not included:" })
+            for line in list { lines.push("- $line") }
+        }
+        let repo = text(request,"repo")
+        if !repo.is_empty() { lines.push(""); lines.push("Repository: $repo") }
+        let exceptions = strings(field(request,"exceptions"))
+        if !exceptions.is_empty() { lines.push("Needs your yes for: ${std.text.join(exceptions,", ")}") }
+    } else {
+        for line in fallback(text(need,"question"),"It has no text.").lines() { lines.push(std.text.trim_end(line)) }
+    }
+    lines.push("")
+    lines.push("→ ${fallback(flat(text(need,"recommendation")),"No recommendation yet.")}")
+    let missing = text(need,"missing")
+    if !missing.is_empty() { lines.push("Missing: $missing") }
+    for more in strings(field(need,"also")) { lines.push("Also: $more") }
+    add(mut lines,strings(field(need,"links")))
+    let context = strings(field(need,"context_lines"))
+    if !context.is_empty() { lines.push(""); add(mut lines,context) }
+    let choices = array(field(need,"choices"))
+    if !choices.is_empty() { lines.push(""); lines.push("Answers:") }
+    for c in choices {
+        let line = "- ${text(c,"value")}"
+        if !text(c,"description").is_empty() { line.push(": ${flat(text(c,"description"))}") }
+        if flag(c,"requireReason") { line.push(" (needs a reason)") }
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn quote(s: str) -> str { "'${s.replace("'","'\\''")}'" }
+
+pub fn item(shot: std.json.Value, n: i64, now: i64, mut log: Map<str, std.json.Value>) -> str needs { std.sys.Clock } fails { Problem } {
+    if !shot.is_object() { fail Problem { msg: "no check-in was shown in this thread yet: run fleet-view first (FileNotFoundError)" } }
+    log.insert("check_in",field(shot,"id"))
+    let list = field(shot,"needs")
+    if n < 1 || n.to_u64() > list.len() {
+        log.insert("error",value("no such item"))
+        let msg = if list.len() == 0 { "nothing waited for an answer in the check-in shown in this thread." }
+            else { "the check-in shown in this thread has the items 1 to ${list.len()}." }
+        fail Problem { msg, code: 2 }
+    }
+    let need = at(list,n.to_u64()-1)
+    let id = text(need,"runId")
+    let lines = need_lines(need,now,true)
+    lines.push("")
+    if !field(need,"reply_to").is_null() {
+        let who = fallback(text(need,"reply_to"),"the Coordinator, who finds out who asked")
+        lines.push("This question could not reach you, so no command takes its answer. Send the answer with t3_thread_send to $who.")
+    } else {
+        let when = clock(time(text(shot,"utc")) ?? now,true)
+        lines.push("From the check-in of $when. To answer it, with <n> 1 for the first try and <choice> copied from the answers above:")
+        lines.push("")
+        lines.push("    decision-answer send --run ${quote(id)} --wait ${quote(text(need,"name"))} --id ans-$id-<n> --choice '<choice>'")
+    }
+    log.insert("item",value(id))
+    markdown(lines)
+}
+
+test "expand the source question and retain the choices when answering a memoized need" {
+    let need = std.json.Value.parse(r#"{"n":2,"kind":"question","question":"Which?","choices":[{"value":"A","requireReason":true}],"cached_text":"Earlier"}"#)?
+    assert need_lines(need,0,false)[1] == "Earlier"
+    assert markdown(need_lines(need,0,true)).ends_with("- A (needs a reason)\n")
+    assert quote("it's") == "'it'\\''s'"
+    assert unnumber("1.5 days") == "1.5 days"
+    assert unnumber("2. Water") == "Water"
+}
+
+pub fn clock(ns: i64, short_time: bool) -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns }
+    let dt = std.time.local(ts) ?? std.time.utc(ts)
+    let months = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+    let hh = if dt.hour < 10 { "0${dt.hour}" } else { "${dt.hour}" }
+    let mm = if dt.minute < 10 { "0${dt.minute}" } else { "${dt.minute}" }
+    if short_time { "$hh:$mm" } else { "${dt.date.day} ${months[dt.date.month.to_u64()-1]} $hh:$mm" }
+}

@@ -1,0 +1,119 @@
+namespace fleet
+
+pub fn workflows(raw: str, now: i64, mut log: Map<str, std.json.Value>, mut lines: Vec<str>) {
+    let counts = Map.new<str,u64>()
+    for key in ["gate-recommended","gate-park-refused","gate-park-error","gate-park-usage","dup-refused","dup-check-error","card-closed","card-close-none","card-close-error","card-close-usage","gate-track-miss","gates-untracked","gates-table-missing","gate-duplicate","owner-lookup-error"] {
+        counts.insert(key.clone(),0)
+    }
+    let cleared = 0u64
+    let ages: Vec<f64> = []
+    for line in raw.lines() {
+        let row = std.json.Value.parse(line) ?? continue
+        let when = time(text(row,"utc")) ?? continue
+        if when > now || when < now-86400000000000 { continue }
+        let key = text(row,"outcome")
+        if counts.contains(key) {
+            let n = counts.lookup(key) ?? 0
+            counts.insert(key,n+1)
+        } else if key == "open-cleared" && text(row,"kind") == "gate" {
+            cleared += 1
+            if field(row,"ageMs").as_f64() is .Some(n) { ages.push(n) }
+        }
+    }
+    let seen: Vec<str> = []
+    for k in counts.keys_view() {
+        let n = counts.lookup(k) ?? 0
+        if n > 0 { seen.push("$k $n") }
+    }
+    lines.push("Gate and card rows in workflows.jsonl, last 24 h: ${fallback(std.text.join(seen,", "),"none")}")
+    let detail = ""
+    let median: std.json.Value = .Null
+    if !ages.is_empty() {
+        ages.sort_by() { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let n = ages.len()
+        let middle = (ages[(n-1)/2]+ages[n/2])/2.0
+        median = value(middle)
+        detail = " (median age ${fixed(middle/3600000.0,10)} h)"
+    }
+    lines.push("Gates cleared from open-items, last 24 h: $cleared$detail")
+    log.insert("workflow_rows_24h",value(counts))
+    log.insert("gates_cleared_24h",value(cleared))
+    log.insert("gates_cleared_median_age_ms",median)
+}
+
+priv fn measures() -> std.json.Value needs { std.sys.Env,std.sys.Process } fails { Problem } {
+    let out = open_items(["--measures","--json"],"")?
+    let code = status(out)
+    let doc = std.json.Value.parse(out.stdout) ?? .Null
+    if (code == 0 || code == 2) && doc.is_object() { return doc }
+    fail Problem { msg: "open-items --measures exit $code: ${short(fallback(out.stderr,out.stdout),200)}" }
+}
+
+pub fn gate_report(now: i64, mut log: Map<str, std.json.Value>) -> str needs { std.sys.Env,std.sys.Process,std.sys.Fs } fails { Problem } {
+    let r = readers(now)?
+    let db = database(mut r,.Null)
+    if r.errors.lookup("threads") is .Some(error) { fail Problem { msg: "T3 could not be read: $error" } }
+    let paused = paused_runs(mut r)
+    let read = entries()
+    match_cards(mut read)
+    let result = summary(read,field(db,"active_runs"),paused,now)
+    let failures: Vec<str> = []
+    let m = try { measures()? } catch { Problem { msg,.. } => { failures.push(msg); std.json.Value.Null } }
+    let p = field(m,"primary")
+    let unmapped = field(m,"unmapped")
+    let total = number(unmapped,"log_rows")+number(unmapped,"open_gates_without_row")
+    let dups = number(m,"duplicates")
+    let good = read.error.is_empty()
+    let missing = flag(p,"table_missing") || !read.missing.is_empty()
+    let lines: Vec<str> = []
+    if m.is_null() {
+        lines.push("Owner gates Main's list misses: unknown: ${failures[0]}")
+        lines.push("Unmapped: unknown")
+        lines.push("Duplicate lines (open-items): unknown")
+    } else {
+        let hours = fixed(field(p,"max_age_h").as_f64() ?? 0.0,10)
+        lines.push("Owner gates Main's list misses: ${number(p,"missed_count")} (oldest $hours h)")
+        lines.push("Unmapped: $total")
+        lines.push("Duplicate lines (open-items): $dups")
+    }
+    let known = good || !m.is_null()
+    let table = if !known { "unknown" } else if missing { "yes" } else { "no" }
+    lines.push("Gate table missing: $table")
+    let top = if good { "${result.duplicates}" } else { "unknown: ${read.error}" }
+    lines.push("Fleet view top block duplicates: $top")
+    if !good { failures.push(read.error.clone()) }
+    log.insert("gate_missed",field(p,"missed_count"))
+    log.insert("gate_missed_max_age_h",field(p,"max_age_h"))
+    log.insert("gate_unmapped",if m.is_null() { .Null } else { value(total) })
+    log.insert("gate_duplicates",if good && !m.is_null() { value(dups+result.duplicates) } else { .Null })
+    log.insert("gate_duplicates_top_block",if good { value(result.duplicates) } else { .Null })
+    log.insert("needs_you_dupes",if good { value(result.shared) } else { .Null })
+    log.insert("gate_table_missing",if known { value(missing) } else { .Null })
+    log.insert("gate_measures_error",if failures.is_empty() { .Null } else { value(std.text.join(failures,"; ")) })
+    log.insert("gate_fold_errors",value(read.fold_errors))
+    log.insert("db_ms",field(db,"elapsed_ms"))
+    try { workflows(read_state("workflows.jsonl")?,now,mut log,mut lines) } catch {
+        Problem { msg,.. } => {
+            r.errors.insert("workflows",msg)
+            for k in ["workflow_rows_24h","gates_cleared_24h","gates_cleared_median_age_ms"] { log.insert(k.clone(),.Null) }
+            lines.push("Gate and card rows in workflows.jsonl, last 24 h: unknown")
+            lines.push("Gates cleared from open-items, last 24 h: unknown")
+        }
+    }
+    let names = error_names()
+    for key in r.errors.keys_view() {
+        lines.push("(Could not be read: ${names.lookup(key) ?? key.clone()}. ${short(r.errors.lookup(key) ?? "",300)})")
+    }
+    if !failures.is_empty() || r.errors.len() > 0 || read.fold_errors > 0 { log.insert("outcome",value("partial")) }
+    log.insert("errors",value(r.errors))
+    "${std.text.join(lines,"\n")}\n"
+}
+
+test "clearance median excludes missing ages and future rows" {
+    let log = Map.new<str,std.json.Value>()
+    let lines: Vec<str> = []
+    workflows(r#"{"utc":"1970-01-01T00:00:00Z","kind":"gate","outcome":"open-cleared","ageMs":3600000}
+{"utc":"1970-01-01T00:00:00Z","kind":"gate","outcome":"open-cleared"}
+{"utc":"1970-01-01T00:00:01Z","kind":"gate","outcome":"open-cleared","ageMs":0}"#,0,mut log,mut lines)
+    assert lines[1].ends_with("2 (median age 1.0 h)")
+}

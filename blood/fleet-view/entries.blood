@@ -1,0 +1,190 @@
+namespace fleet
+
+pub struct Entries {
+    pub rows: Vec<std.json.Value> = []
+    pub folds: Map<str,str> = Map.new()
+    pub missing: str = ""
+    pub error: str = ""
+    pub fold_errors: u64 = 0
+}
+
+pub fn open_items(args: Vec<str>, input: str) -> std.sys.Output needs { std.sys.Env,std.sys.Process } fails { Problem } {
+    run(env("FLEET_VIEW_OPEN_ITEMS","open-items"),args,input)?
+}
+
+pub fn entries() -> Entries needs { std.sys.Env,std.sys.Process } {
+    let out = open_items(["--json"],"") ?? return Entries { error: "open-items --json could not run" }
+    let code = status(out)
+    if code != 0 && code != 2 { return Entries { error: "open-items --json exit $code: ${short(fallback(out.stderr,out.stdout),200)}" } }
+    let doc = std.json.Value.parse(out.stdout) ?? .Null
+    if !doc.is_array() { return Entries { error: "open-items --json printed no list" } }
+    let result = Entries {}
+    if code == 2 {
+        let parts = out.stderr.split("Gate table missing: ")
+        result.missing = if parts.len() > 1 { parts[1].trim() } else { env("GATE_MOVERS_PATH","${env("HOME","")}/.local/share/agent-harness/workflow_clients/gate-movers.json") }
+    }
+    for entry in array(doc) {
+        if !entry.is_object() { continue }
+        result.rows.push(entry.clone())
+        if text(entry,"kind") != "gate" { continue }
+        for card in array(field(entry,"folded_cards")) {
+            let id = card.as_str() ?? text(card,"runId")
+            if !id.is_empty() && !result.folds.contains(id) { result.folds.insert(id,text(entry,"key")) }
+        }
+    }
+    result
+}
+
+pub fn match_cards(mut read: Entries) needs { std.sys.Env,std.sys.Process } {
+    if !read.missing.is_empty() { return }
+    for row in read.rows {
+        let id = text(row,"runId")
+        if text(row,"kind") != "card" || id.is_empty() || read.folds.contains(id) { continue }
+        let found = try { response(open_items(["--match"],row.encode())?,"open-items")? } catch { _ => std.json.Value.Null }
+        if found.is_null() { read.fold_errors += 1; continue }
+        let gate = text(found,"gate")
+        if !gate.is_empty() { read.folds.insert(id,gate) }
+    }
+}
+
+pub fn paused_items(raw: str) -> Map<str, std.json.Value> fails { Problem } {
+    let oldest = Map.new<str,std.json.Value>()
+    if raw.trim().is_empty() { return oldest }
+    let doc = std.json.Value.parse(raw) ?? fail Problem { msg: "invalid JSON" }
+    if !doc.is_object() { fail Problem { msg: "root is not an object" } }
+    let version = field(doc,"version")
+    if !version.is_null() && (version.as_f64() ?? 0.0) != 1.0 { fail Problem { msg: "unsupported version" } }
+    if doc.get_view("items").is_none() { return oldest }
+    if !field(doc,"items").is_object() { fail Problem { msg: "items is not an object" } }
+    let items = object(field(doc,"items"))
+    let keys: Vec<str> = []
+    for key in items.keys_view() { keys.push(key.clone()) }
+    keys.sort()
+    for key in keys {
+        let row = items.lookup(key) ?? continue
+        let kind = text(row,"kind")
+        if kind.trim().is_empty() { fail Problem { msg: "bad item ${short(key,40)}" } }
+        if !field(row,"key").is_null() && field(row,"key").as_str() != .Some(key.clone()) { fail Problem { msg: "key mismatch in item ${short(key,40)}" } }
+        if !field(row,"runId").is_null() && !field(row,"runId").is_str() { fail Problem { msg: "bad runId in item ${short(key,40)}" } }
+        let id = text(row,"runId")
+        if kind != "paused-run" || id.is_empty() { continue }
+        if oldest.get_view(id) is .Some(old) && (time(text(old,"firstSeen")) ?? std.i64.MAX) <= (time(text(row,"firstSeen")) ?? std.i64.MAX) { continue }
+        let item = object(row)
+        item.insert("key",value(key))
+        oldest.insert(id,value(item))
+    }
+    oldest
+}
+
+pub fn run_name(row: std.json.Value) -> str {
+    let title = text(row,"title")
+    let prs = array(field(row,"prs"))
+    if field(row,"repo").is_str() && !prs.is_empty() {
+        let s = "${text(row,"workflow")} ${text(row,"repo")}"
+        let valid = true
+        for pr in prs {
+            if pr.as_i64().is_none() { valid = false; break }
+            s.push(" #${pr.encode()}")
+        }
+        if valid { title = s }
+    }
+    flat("$title ${text(row,"status")} ${text(row,"detail")}")
+}
+
+pub struct Summary {
+    pub needs: Vec<std.json.Value> = []
+    pub waiting: Vec<str> = []
+    pub jobs: Vec<str> = []
+    pub duplicates: u64 = 0
+    pub shared: u64 = 0
+}
+
+priv fn owner(row: std.json.Value) -> bool {
+    let mover = text(row,"mover")
+    mover == "owner" || mover == "unknown" || field(row,"mover").is_null()
+}
+
+priv fn wait_line(s: str, id: str, when: Option<i64>, now: i64) -> str {
+    let age = if when is .Some(t) { "${ago(now-t)} old" } else { "age not known" }
+    "${fallback(flat(s),"No text")}, $age ($id)"
+}
+
+priv fn bump(mut counts: Map<str,u64>, id: str) {
+    let n = counts.lookup(id) ?? 0
+    counts.insert(id.clone(),n+1)
+}
+
+pub fn summary(read: Entries, runs: std.json.Value, paused: Map<str, std.json.Value>, now: i64) -> Summary {
+    let result = Summary {}
+    let gates = Set.new<str>()
+    let cards = Set.new<str>()
+    let all_runs = Set.new<str>()
+    let keys = Set.new<str>()
+    let handles = Set.new<str>()
+    for row in read.rows {
+        let id = text(row,"runId")
+        all_runs.insert(id.clone())
+        if text(row,"kind") == "gate" {
+            gates.insert(id.clone())
+            if owner(row) { keys.insert(text(row,"key")); handles.insert("$id:${text(row,"name")}") }
+        } else if text(row,"kind") == "card" { cards.insert(text(row,"item")) }
+    }
+    let counts = Map.new<str,u64>()
+    let need_counts = Map.new<str,u64>()
+    let identities: Vec<Vec<str>> = []
+    for row in read.rows {
+        let id = text(row,"runId")
+        let kind = text(row,"kind")
+        let ids: Vec<str> = []
+        if kind == "card" {
+            if keys.contains(read.folds.lookup(id) ?? "") { continue }
+            ids.push("card $id")
+        } else if kind == "gate" {
+            let name = "$id:${text(row,"name")}"
+            if !owner(row) {
+                result.waiting.push(wait_line(text(row,"question"),name,time(text(row,"askedAt")),now))
+                bump(mut counts,name)
+                continue
+            }
+            ids.push(name)
+            for card in read.folds.keys_view() {
+                if read.folds.lookup(card) == .Some(text(row,"key")) { ids.push("card $card") }
+            }
+        } else { continue }
+        result.needs.push(row.clone())
+        for handle in ids { bump(mut counts,handle) }
+        let item = text(row,"item").trim()
+        if kind == "card" && handles.contains(item) { ids.push(item) }
+        for handle in ids { bump(mut need_counts,handle) }
+        identities.push(ids)
+    }
+    for run in array(runs) {
+        let id = text(run,"runId")
+        if text(run,"status") != "paused" {
+            if text(run,"workflow") != "decision" && !all_runs.contains(id) { result.jobs.push(run_name(run)) }
+            continue
+        }
+        let item = paused.lookup(id) ?? std.json.Value.Null
+        if gates.contains(id) || (!item.is_null() && cards.contains(text(item,"key"))) { continue }
+        let started = time(text(item,"firstSeen"))
+        if started.is_none() { started = time(text(run,"startedAt")) }
+        result.waiting.push(wait_line(run_name(run),id,started,now))
+        bump(mut counts,id)
+    }
+    for id in counts.keys_view() { if (counts.lookup(id) ?? 0) > 1 { result.duplicates += 1 } }
+    for ids in identities {
+        for id in ids { if (need_counts.lookup(id) ?? 0) > 1 { result.shared += 1; break } }
+    }
+    result
+}
+
+test "fold an owner card and suppress its paused job" {
+    let read = Entries {}
+    read.rows = array(std.json.Value.parse(r#"[{"kind":"gate","key":"r:g","name":"g","runId":"r"},{"kind":"card","runId":"c","item":"p"}]"#)?)
+    read.folds.insert("c","r:g")
+    let runs = std.json.Value.parse(r#"[{"runId":"p","status":"paused"}]"#)?
+    let items = paused_items(r#"{"items":{"p":{"kind":"paused-run","runId":"p"}}}"#)?
+    let view = summary(read,runs,items,0)
+    assert view.needs.len() == 1 && view.waiting.is_empty() && view.shared == 0
+    assert (try paused_items(r#"{"items":{"p":{"kind":"paused-run","key":"q"}}}"#)).is_err()
+}

@@ -279,6 +279,10 @@ class FleetCase(unittest.TestCase):
                     FLEET_VIEW_UNREAD_SYNC="0", GATE_MOVERS_PATH=str(self.dir / "gate-movers.json"), **extra)
 
     def run_view(self, *args, **env):
+        if native := os.environ.get("FLEET_VIEW_TEST_NATIVE"):
+            settings = {**self.env(), **env, "FLEET_VIEW_SCRIPT": str(SCRIPT)}
+            settings.setdefault("FLEET_VIEW_SOURCES", str(Path(__file__).with_name("fleet_sources_fixture.py")))
+            return subprocess.run([native, *args], capture_output=True, text=True, env=settings)
         return inproc.run(SCRIPT, *args, env={**self.env(), **env}, isolated=False)
 
     def view(self, *args, **env):
