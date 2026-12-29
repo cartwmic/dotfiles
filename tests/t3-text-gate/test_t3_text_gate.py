@@ -428,6 +428,31 @@ class Starts(Gate):
             for text in ["Seat: Reviewer", "Help me now\nSeat: Lead", "Seat: Leader"]:
                 self.assertEqual(set(self.call(harness, "delegate_task", {"task": text})), {None})
 
+    def test_delegates_launch_gate_decision_to_lead_next_check_launch(self):
+        picker = self.home / ".local/share/blood/bin/lead-next"
+        picker.parent.mkdir(parents=True, exist_ok=True)
+        seen = self.home / "seen-check-launch.json"
+        picker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if sys.argv[1:2] != ['--check-launch'] or len(sys.argv) != 3: sys.exit(2)\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            f"open({str(seen)!r}, 'w').write(json.dumps([sys.argv[2], payload]))\n"
+            "if 'BLOCK' in json.dumps(payload):\n"
+            "    print('Use lead-next --start JOB-7 BRIEF_FILE --rank N')\n",
+            encoding="utf-8",
+        )
+        picker.chmod(0o755)
+        history = self.home / ".local/state/steward-checks/allowances/history.jsonl"
+        history.parent.mkdir(parents=True, exist_ok=True)
+        history.write_text('{"at":"2026-12-25T06:58:00Z","account":"example"}\n', encoding="utf-8")
+        path_with_picker = "%s:%s:%s" % (picker.parent, self.home / "bin", os.environ["PATH"])
+        (refusal,) = self.call("claude", "t3_thread_launch", {"message": "BLOCK JOB-7"}, PATH=path_with_picker)
+        self.assertEqual(refusal.strip(), "Use lead-next --start JOB-7 BRIEF_FILE --rank N")
+        self.assertEqual(json.loads(seen.read_text()), ["t3_thread_launch", {"message": "BLOCK JOB-7"}])
+        self.assertEqual((self.rows()[-1]["action"], self.rows()[-1]["rule"], self.rows()[-1]["tool"]), ("refuse", "lead-next", "t3_thread_launch"))
+        self.assertEqual(self.call("claude", "t3_thread_launch", {"message": "ALLOW"}, PATH=path_with_picker), [None])
+
 
 class Untouched(Gate):
     def test_another_tool_and_a_call_with_no_text_pass_with_nothing_run_or_logged(self):
@@ -979,12 +1004,8 @@ class Functions(unittest.TestCase):
     UNKNOWN = "unknown.invalid/unknown"
     NOT_TEXT, NOT_COMMENTS, NOT_JSON = "a text field does not hold text", "comments is not a list of comments", "the hook payload is not a complete JSON tool call"
 
-    def test_only_automatic_leads_and_explicit_players_use_the_picker(self):
-        start = self.gate.start_reason
-        self.assertIn("lead-next --start JOB-3 BRIEF_FILE", start("t3_thread_launch", {"message":"Seat: Lead\nJOB-3"}))
-        self.assertIsNone(start("delegate_task", {"task":"Seat: Lead\nJOB-3"}))
-        self.assertIn("lead-next --player JOB-3 BRIEF_FILE", start("delegate_task", {"task":"Seat: Fresh Player\nJOB-3"}))
-        self.assertIn("lead-next --player JOB-3 BRIEF_FILE", start("create_threads", {"threads":[{"prompt":"Seat: Test Player\nJOB-3"}]}))
+    def test_launch_gate_is_owned_by_lead_next_not_t3_text_gate(self):
+        self.assertFalse(hasattr(self.gate, "start_reason"))
 
     @classmethod
     def setUpClass(cls):
