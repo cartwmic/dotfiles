@@ -267,6 +267,14 @@ sys.exit(int(first))
         res = subprocess.run([sys.executable, '-IB', '-c', code], env=env, text=True, capture_output=True, check=True)
         return json.loads(res.stdout)
 
+    def test_review_heading_reaches_coordinator_without_waiting(self):
+        for text in ('ready for review: #1372', 'Ready for review: first draft'):
+            self.assertIsNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': text}))
+        status = 'Status: ready for review: first draft'
+        self.assertIsNotNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': status}))
+        queued = json.loads((self.state/'waiting-coordinator.json').read_text())
+        self.assertEqual([entry['text'] for entry in queued], [status])
+
     def test_coordinator_route_bundles_routine_and_passes_alarms_main_and_answers(self):
         # 1. Ordinary unprefixed lead send lands directly in waiting-coordinator.json with plain notice naming ANSWER:.
         reply = self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Card opened, resting for decisions.'})
