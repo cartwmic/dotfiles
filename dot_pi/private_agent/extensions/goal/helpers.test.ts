@@ -2,7 +2,9 @@
 //   goal-loop.bound-the-loop-with-a-turn-budget
 //   goal-loop.evaluate-each-turn-once
 //   goal-loop.pluggable-command-judge
-import { describe, expect, test } from "bun:test";
+import { describe, expect } from "bun:test";
+import { nightlyTest } from "../../../../scripts/nightly-bun.ts";
+const test = nightlyTest(import.meta.path.split("/").slice(-2).join("/"));
 import {
 	commandVerdict,
 	decideAfterEvaluation,
