@@ -1040,18 +1040,30 @@ sys.exit(0)
         self.assertIn("failed Connection lost.", text)
         self.assertNotIn("Remote reader", text)
 
-    def test_silent_interruptions_are_omitted_but_failures_remain(self):
+    def test_silent_interruptions_appear_in_uncertain_group_while_deliberate_stops_stay_omitted(self):
         self.add_thread("lead", "Garden", "Planting.")
         self.add_thread("quiet", "Silent child", parent="lead", run_status="interrupted")
+        self.add_thread("delib-quiet", "Deliberate quiet", parent="lead", run_status="interrupted")
+        self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
+            "thread_id": "delib-quiet", "run_id": "run-delib-quiet", "type": "run_interrupt_request", "status": "completed"}),))
+        # Resumed child whose older run posted "Stopped with its parent." AFTER run 2 was queued (overlapping runs) must NOT hide run 2's silent interruption.
+        self.add_thread("resumed", "Resumed child", "Stopped with its parent.", parent="lead", run_status="interrupted", created_at=hours_ago(3), updated_at=hours_ago(1))
+        self.con.execute("INSERT INTO fixture_rows VALUES ('run', ?)", (json.dumps({
+            "thread_id": "resumed", "run_id": "run-resumed-2", "ordinal": 2, "status": "interrupted", "requested_at": hours_ago(2)}),))
         for title, status, result in (("Silent helper", "interrupted", None), ("Empty helper", "interrupted", " "),
                                       ("Broken helper", "failed", None)):
             self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
                 "thread_id": "lead", "status": status, "updated_at": hours_ago(2),
                 "payload_json": json.dumps({"title": title, "result": result})}),))
         text = self.material()
-        self.assertIn("Broken helper: failed", text)
-        for title in ("Silent child", "Silent helper", "Empty helper"):
-            self.assertNotIn(title, text)
+        self.assertIn("# Failed or interrupted helpers\n- Garden / Broken helper: failed", text)
+        self.assertIn("# Uncertain\n", text)
+        uncertain_section = text.split("# Uncertain\n", 1)[1].split("\n\n", 1)[0]
+        failed_section = text.split("# Failed or interrupted helpers\n", 1)[1].split("\n\n", 1)[0]
+        for title in ("Silent child", "Silent helper", "Empty helper", "Resumed child"):
+            self.assertIn(title, uncertain_section)
+            self.assertNotIn(title, failed_section)
+        self.assertNotIn("Deliberate quiet", text)
 
     def test_a_partial_reply_does_not_hide_other_results(self):
         self.say("07:00", "status?", "owner")
