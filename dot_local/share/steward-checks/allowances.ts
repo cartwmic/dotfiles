@@ -221,8 +221,8 @@ function rangeOf({ a, history, end, keep, was }: { a: Allowance; history: readon
   if (jump && jump.points >= JUMP.points && tooFast(jump)) return as("too fast", jump);
   if (!short) return { side: was, perHour: null, hours: null, mayUse };
   if (was !== "too fast" && tooSlow) return as("too slow", long);
-  // Back only at the allowed pace itself, not at the edge of the range, where whole points would send it to and fro.
-  const isBack = was === "too fast" ? short.perHour <= mayUse : was === "too slow" ? short.perHour >= mayUse : true;
+  // Back only at the allowed pace itself (or, for "too slow", once the long window's projected leftover drops below half the entry threshold), not at the edge of the range, where whole points would send it to and fro.
+  const isBack = was === "too fast" ? short.perHour <= mayUse : was === "too slow" ? short.perHour >= mayUse || (long !== null && rest - long.perHour * hoursToEnd < LEAST_LEFT_OVER / 2) : true;
   return as(isBack ? "in" : was, short);
 }
 
