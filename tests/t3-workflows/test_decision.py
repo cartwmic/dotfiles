@@ -288,6 +288,7 @@ const notified = logRows().filter((x) => x.stage === 'ask-owner');
 same(notified.map((x) => [x.outcome, x.ask, x.notified, x.notifyOff]), [['ask-notified', 'decision', false, true]], 'the wrapper row the watchdog counts as a wait is still written, with no notify-skipped or notify-failed beside it');
 const r = await sim.signal(q.runId, q.name, `ans-${q.runId}-1`, '{"choice":"pick","reason":"because"}');
 same([r.code, r.stdout], [0, 'Delivered.'], 'signal');
+same(script.journal.reply.release, true, 'a delivered answer releases its board waits');
 const lines = toThread(REPLY).map((c) => c.stdin);
 if (lines.length !== 1 || lines[0] !== 'Decision k1: pick. because' + BY) fail(`the reply thread got ${JSON.stringify(lines)}`);
 same(toThread('coord-thread').length, 1, 'the Coordinator is told once: when the card opens, not again on the answer');
@@ -340,6 +341,7 @@ for (const [text, raw, reason] of bad) {
   if (lines[0] !== want) fail(`choice not on the card: the reply for ${text} is ${JSON.stringify(lines[0])}, wanted ${JSON.stringify(want)}`);
   if (/^Decision k1: (yse|PICK)\./.test(lines[0])) fail(`the reply passes on a bad choice as a real one: ${lines[0]}`);
   same(result, { outcome: 'answered', key: 'k1', choice: 'other' }, `${text}: result`);
+  same(script.journal.reply.release, false, 'an unlisted answer does not free work');
 }
 // a bare JSON string that IS a listed choice is read as that choice
 {

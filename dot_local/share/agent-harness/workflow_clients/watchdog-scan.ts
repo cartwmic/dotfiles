@@ -1187,8 +1187,8 @@ const THREAD_ID_RE = /^[A-Za-z0-9:_.-]+$/;
 const LEAD_LINE = /^lead (\S+) ".*" has been idle for (\d+) min with an open chat, and set no alarm/;
 const leadLine = ({ threadId, minutes }: LeadStop, title = ""): string => `lead ${threadId} "${title}" has been idle for ${minutes} min with an open chat, and set no alarm after a reminder`;
 interface LeadMark { stop: string; remindedAt: number; told: boolean }
-interface LeadStop { threadId: string; stop: string; minutes: number }
-interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; excused: number }
+interface LeadStop { threadId: string; stop: string; minutes: number; repeat?: number }
+interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; excused: number; repeat?: number }
 
 function leadMarks(v: unknown): Record<string, LeadMark> {
   const out: Record<string, LeadMark> = {};
@@ -1203,9 +1203,11 @@ function leadMarks(v: unknown): Record<string, LeadMark> {
 // ends without a notice, the lead is reminded then.
 const WILL_WAKE_SQL = (nowIso: string, helperSince: string) => `(COALESCE(json_extract(t.payload_json,'$.snoozedUntil') > ${sqlQuote(nowIso)}, 0)
   OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL} AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL))
-  OR EXISTS (SELECT 1 FROM json_each(t.payload_json,'$.pullRequests') pr WHERE json_type(pr.value,'$.watch') = 'object' AND COALESCE(json_extract(pr.value,'$.snapshot.state'),'open') = 'open')
+  OR EXISTS (SELECT 1 FROM json_each(t.payload_json,'$.pullRequests') pr WHERE json_type(pr.value,'$.watch') = 'object' AND COALESCE(json_extract(pr.value,'$.snapshot.state'),'open') = 'open'
+    AND COALESCE(json_extract(pr.value,'$.watch.checksPending'), json_extract(pr.value,'$.snapshot.checksState') = 'pending', 1))
   OR EXISTS (SELECT 1 FROM scheduled_tasks s WHERE s.thread_id = t.thread_id AND s.enabled = 1)
-  OR EXISTS (SELECT 1 FROM workflow_runs w WHERE w.ended_at IS NULL AND t.thread_id IN (json_extract(w.input_json,'$.replyThreadId'), json_extract(w.input_json,'$.notifyThreadId')))
+  OR EXISTS (SELECT 1 FROM workflow_runs w WHERE w.ended_at IS NULL AND t.thread_id IN (json_extract(w.input_json,'$.replyThreadId'), json_extract(w.input_json,'$.notifyThreadId'))
+    AND NOT EXISTS (SELECT 1 FROM workflow_steps a WHERE a.run_id = w.run_id AND a.name = 'log-answered' AND a.status = 'completed'))
   OR EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s WHERE s.thread_id = t.thread_id AND s.status = 'running'
     AND (EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = s.child_thread_id AND ${OPEN_RUN_SQL}) OR (s.child_thread_id IS NULL AND s.updated_at >= ${sqlQuote(helperSince)})))
   OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.ordinal = 1 AND ${OPEN_RUN_SQL}
@@ -1216,11 +1218,35 @@ function nonLeadThreads() {
   return new Set([bareId(MAIN_THREAD_ID), bareId(readThreadId().threadId)]);
 }
 
+const finishedRepeatSql = (nowIso: string) => `SELECT json_extract(pr.value,'$.number')
+  FROM json_each(t.payload_json,'$.pullRequests') pr
+  WHERE COALESCE(json_extract(t.payload_json,'$.snoozedUntil') > ${sqlQuote(nowIso)}, 0) = 0
+    AND json_extract(pr.value,'$.snapshot.state') = 'open'
+    AND json_extract(pr.value,'$.snapshot.checksState') = 'passing'
+    AND json_extract(pr.value,'$.watch.checksPending') = 0
+    AND json_array_length(pr.value,'$.watch.passedChecks') > 0
+    AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL})
+    AND EXISTS (
+      SELECT 1 FROM orchestration_events e
+      WHERE e.application_event_version = 2 AND e.aggregate_kind = 'thread' AND e.stream_id = t.thread_id
+        AND e.sequence > COALESCE((SELECT MAX(sequence) FROM orchestration_events INDEXED BY orchestration_events_v2_run_updated_idx
+          WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = t.thread_id AND event_type = 'run.updated'), 0)
+        AND e.event_type = 'thread.pull-request-link-updated'
+        AND json_extract(e.payload_json,'$.number') = json_extract(pr.value,'$.number')
+        AND json_extract(e.payload_json,'$.repository') = json_extract(pr.value,'$.repository')
+        AND json_extract(e.payload_json,'$.host') = json_extract(pr.value,'$.host')
+        AND json_extract(e.payload_json,'$.watch.startedAt') = json_extract(pr.value,'$.watch.startedAt')
+        AND json_extract(e.payload_json,'$.watch.headSha') = json_extract(pr.value,'$.watch.headSha')
+        AND json_extract(e.payload_json,'$.watch.checksPending') = 1
+        AND json_array_length(e.payload_json,'$.watch.passedChecks') > 0)
+  LIMIT 1`;
+
 const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>) => `SELECT t.thread_id, t.title AS title,
   (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
   (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
   json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL AS pinned,
   json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT NULL AS child,
+  (${finishedRepeatSql(nowIso)}) AS repeat,
   ${WILL_WAKE_SQL(nowIso, helperSince)} AS excused
 FROM orchestration_v2_projection_threads t
 WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%'
@@ -1237,10 +1263,14 @@ export function dueLeads(rows: LeadRow[], marks: Record<string, LeadMark>, now: 
     for (const id of Object.keys(marks)) if (!open.has(id)) delete marks[id];
   }
   const due: { remind: LeadStop[]; tell: LeadStop[] } = { remind: [], tell: [] };
-  for (const { thread_id: threadId, stop, ended, excused } of rows) {
+  for (const { thread_id: threadId, stop, ended, excused, repeat } of rows) {
     const at = Date.parse(ended);
     if (excused || !at) continue;
     const mark = marks[threadId]?.stop === stop ? marks[threadId] : undefined;
+    if (repeat) {
+      if (!mark) due.remind.push({ threadId, stop, repeat, minutes: Math.floor((now - at) / 60_000) });
+      continue;
+    }
     if (mark?.told || now - Math.max(at, mark?.remindedAt ?? 0) < LEAD_WAIT_MS) continue;
     due[mark ? "tell" : "remind"].push({ threadId, stop, minutes: Math.floor((now - at) / 60_000) });
   }
@@ -1414,7 +1444,7 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
   const rows = candidates.filter(r => !excluded.has(bareId(r.thread_id)));
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
   const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || r.child || held.has(r.thread_id) || live(r) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || r.child || held.has(r.thread_id) || (!r.repeat && live(r)) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
@@ -1500,17 +1530,18 @@ async function tellCirclesLeads(alerts: readonly CircleAlert[]): Promise<number>
   return sent;
 }
 
-const LEAD_REMINDER = "Watchdog: you stopped with an open chat, and nothing will wake you: no watched pull request, open card, running helper, timer, install alarm or running job. If you wait for something, look whether it is already done and set an alarm for it if not (`watch_pull_request`, `dotfiles-apply --wake-when-installed`, or a one-off `schedule_task`); if you owe nothing, settle this thread.";
+const LEAD_REMINDER = "Watchdog: you stopped with an open chat, and nothing will wake you: no pending checks, open card, running helper, timer, install alarm or running job. If you wait for something, look whether it is already done and set an alarm for it if not (`watch_pull_request`, `dotfiles-apply --wake-when-installed`, or a one-off `schedule_task`); if you owe nothing, settle this thread.";
 
 // One reminder for each. The marker is the same for the same stop, so one that T3 took without saying so is found in T3's record at the next scan, and is not sent twice.
 async function remindLeads(now: number, leads: readonly LeadStop[]): Promise<number> {
   let sent = 0;
-  for (const { threadId, stop, minutes } of leads) {
+  for (const { threadId, stop, minutes, repeat } of leads) {
     const marker = LEAD_MARKER + Date.parse(stop).toString(36);
-    const { ok } = await deliverNotice("no-alarm", threadId, LEAD_REMINDER, { marker, told: (saved) => { saved.leads[threadId] = { stop, remindedAt: now, told: false }; } });
+    const message = repeat ? `Watchdog: the repeated checks on #${repeat} passed. Check the result and continue the job.` : LEAD_REMINDER;
+    const { ok } = await deliverNotice("no-alarm", threadId, message, { marker, told: (saved) => { saved.leads[threadId] = { stop, remindedAt: now, told: false }; } });
     if (!ok) continue; // its `watchdog-delivery` row says why, and the next scan tries again
     sent += 1;
-    appendWorkflowLog("watchdog-hourly", "reminded", "", { action: "watchdog-lead", threadId, minutes });
+    appendWorkflowLog("watchdog-hourly", "reminded", "", { action: "watchdog-lead", threadId, minutes, repeat });
   }
   return sent;
 }

@@ -661,6 +661,22 @@ fi
         with self.subTest("expiry"):
             self.assertEqual([w["key"] for w in r["waiting"]], ["JOB-7","JOB-8"])
 
+    def test_empty_ready_list_reports_backlog_without_picking_it(self):
+        self._write_allowances("2026-12-25T06:58:00Z", [
+            dict(driver="claudeAgent", key="kc", kind="weekly", state="ok", left=80, headroomPerHour=0.5)])
+        self.open_items_file.write_text(json.dumps([dict(kind="card", item="JOB-3")]))
+        items = [dict(key=f"JOB-{i}", group="backlog", state="Backlog") for i in range(1, 6)]
+        items[1]["handoff"] = "Waits for: delivery: drive, until 2027-01-01"
+        items[3]["start_date"] = "2027-01-01"
+        items[4]["handoff"] = "Given to: mcp:assigned"
+        self.plane_file.write_text(json.dumps(items))
+        report = json.loads(self.run_cli("--json").stdout)
+        self.assertIsNone(report["pick"])
+        self.assertEqual(report["waiting"], [])
+        self.assertIn("Backlog: 5 items, 1 with no recorded block", report["summary"])
+        self.assertIn("Backlog: 5 items, 1 with no recorded block", self.run_cli().stdout)
+        self.assertEqual(len(json.loads(self.run_cli("--json", "--state", "Backlog").stdout)["waiting"]), 2)
+
     def test_wait_end_and_lead_replacement(self):
         self._add_thread("old", "codex", "2026-12-23T02:00:00Z", "2026-12-24T02:00:00Z", title="JOB-3")
         self._add_thread("new", "codex", "2026-12-24T01:00:00Z", title="JOB-4")

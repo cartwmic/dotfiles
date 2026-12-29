@@ -408,6 +408,41 @@ same(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).filter((k) => k.star
 
 
 class Alarms(unittest.TestCase):
+    def test_repeated_pass_wakes_once_despite_an_unrelated_card(self):
+        scenario("repeat-pass", r"""
+await begin();
+const link = (checksPending, headSha = 'a', passedChecks = ['build']) => ({
+  number: 17, repository: 'org/project', host: 'github.com',
+  snapshot: {state: 'open', checksState: checksPending ? 'pending' : 'passing'},
+  watch: {startedAt: at(-45), until: 'merged', checksPending, headSha, passedChecks}
+});
+const watching = pr => lead({payload: {pullRequests: [pr]}});
+chats = {repeat: watching(link(false)), push: watching(link(false, 'b')), first: watching(link(false)), pending: watching(link(true))};
+more = {
+  workflowRuns: Object.keys(chats).map(replyThreadId => ({input: {replyThreadId}})),
+  watchEvents: Object.keys(chats).flatMap(thread => [
+    {thread, time: at(2), link: link(true, 'a', thread === 'first' ? [] : ['build'])},
+    {thread, time: at(8), link: chats[thread].payload.pullRequests[0]}
+  ])
+};
+const sent = await look(10);
+same(sent.map(([id]) => id), ['repeat'], 'first scan after a repeated pass');
+same(sent[0][1].includes('#17'), true, 'name the finished repeat');
+same(await who(20), [], 'same completion is not sent twice');
+""")
+
+    def test_spent_checks_and_delivered_answer_are_not_alarms(self):
+        scenario("spent-alarms", r"""
+await begin();
+chats = {
+  passed: lead({payload: {pullRequests: [{watch: {until: 'merged', checksPending: false}, snapshot: {state: 'open', checksState: 'passing'}}]}}),
+  answered: lead(),
+  active: lead()
+};
+more = {workflowRuns: [{input: {replyThreadId: 'answered'}}, {input: {replyThreadId: 'active'}}], answered: ['wr0']};
+same((await who(45)).sort(), ['answered', 'passed'], 'only a live alarm excuses a stopped lead');
+""")
+
     def test_each_kind_of_alarm_silences_and_a_spent_one_does_not(self):
         scenario("lead-alarms", r"""
 await begin();

@@ -41,6 +41,8 @@ pub struct LogRow {
     pub pick_model: Option<str>
     pub reading_utc: Option<str>
     pub running_count: u64 = 0
+    pub backlog_total: u64 = 0
+    pub backlog_available: u64 = 0
     pub paused_count: u64 = 0
     pub finished_count: u64 = 0
     pub pause: Option<str> = .None
@@ -259,6 +261,8 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
 
     let query: Vec<str> = ["list", cli.project.clone(), "--state", cli.state.clone(), "--json"]
     if !player { query.push("--leads") }
+    let show_backlog = !player && std.text.ascii_lower_str(cli.state) == "todo"
+    if show_backlog { query.push("--include-backlog") }
     let plane_json = run_cmd(env_or("LEAD_NEXT_PLANE_BIN", std.path.join(home, ".local/bin/plane-item")), query, false)?
     let items = try { std.json.decode<Vec<QueueItem>>(plane_json)? } catch { e => fail RunError { detail: "plane-item JSON: ${e.format()}" } }
 
@@ -326,9 +330,13 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
     }
     let local_dt = try { std.time.local(now_ts)? } catch { std.sys.IoError { .. } => std.time.utc(now_ts) }
     let today = std.time.format_date(local_dt.date)
-    let queue = current_waits(items, cards, std.time.format_date(std.time.utc(now_ts).date), now_ts.ns)
+    let eligible = current_waits(items, cards, std.time.format_date(std.time.utc(now_ts).date), now_ts.ns)
+    let queue = eligible.filter { item => !show_backlog || item.group != "backlog" }
     let report = pick_next(queue, rotation, allowances, owner_waits, net_new, today, now_ts.ns, reading_utc)
     if !player { plan_jobs(mut report, queue, accounts, owner_waits, today) }
+    if show_backlog && report.waiting.is_empty() && report.wake.is_none() {
+        describe_backlog(mut report, items, eligible, owner_waits, today)
+    }
     report
 }
 
@@ -471,7 +479,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
                 .Some(rs)
             } else { .None }
             let logged_waits: Option<Vec<str>> = if rep.owner_waits.is_empty() { .None } else { .Some(rep.owner_waits.clone()) }
-            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome, pick_item: item_key, pick_model: model_name, reading_utc: rep.reading_utc.clone(), running_count: rep.running.len(), paused_count: rep.paused.len(), finished_count: rep.finished, pause: rep.pause.clone(), wake: rep.wake.clone(), move_first: rep.move_first.clone(), wake_model: rep.wake_model.clone(), waiting_count: rep.waiting.len(), owner_wait_count: rep.owner_wait_count, owner_waits: logged_waits, duration_ms: timer.elapsed_ms(), wait_reasons: reasons, error: .None })
+            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome, pick_item: item_key, pick_model: model_name, reading_utc: rep.reading_utc.clone(), running_count: rep.running.len(), backlog_total: rep.backlog_total, backlog_available: rep.backlog_available, paused_count: rep.paused.len(), finished_count: rep.finished, pause: rep.pause.clone(), wake: rep.wake.clone(), move_first: rep.move_first.clone(), wake_model: rep.wake_model.clone(), waiting_count: rep.waiting.len(), owner_wait_count: rep.owner_wait_count, owner_waits: logged_waits, duration_ms: timer.elapsed_ms(), wait_reasons: reasons, error: .None })
             let text = if cli.as_json { "${std.json.encode(rep)}\n" } else { format_table(rep) }
             try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
         },

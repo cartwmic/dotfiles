@@ -180,6 +180,9 @@ const T3_SCHEMA = `
 CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, updated_at TEXT NOT NULL, archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL DEFAULT '{}', provider_instance_id TEXT);
 CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, completed_at TEXT, ordinal INTEGER, requested_at TEXT);
 CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT, role TEXT NOT NULL, streaming INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL);
+CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY, stream_id TEXT, application_event_version INTEGER, aggregate_kind TEXT, event_type TEXT, occurred_at TEXT, payload_json TEXT);
+CREATE INDEX orchestration_events_v2_run_updated_idx ON orchestration_events(stream_id, sequence) WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND event_type = 'run.updated';
+CREATE TABLE workflow_steps (run_id TEXT, name TEXT, status TEXT);
 CREATE TABLE scheduled_tasks (task_id TEXT PRIMARY KEY, thread_id TEXT, enabled INTEGER NOT NULL);
 CREATE TABLE workflow_runs (run_id TEXT PRIMARY KEY, input_json TEXT, ended_at TEXT);
 CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
@@ -232,6 +235,8 @@ function makeT3Db(file, rows = {}) {
   // messages {id, thread, role, at (ms since epoch), createdBy, text, streaming, extra (payload fields)}; tasks {thread, enabled}
   for (const m of rows.messages || []) sql.push(`INSERT INTO orchestration_v2_projection_messages VALUES (${sqlq(m.id)}, ${sqlq(m.thread)}, NULL, NULL, ${sqlq(m.role || 'assistant')}, ${m.streaming ? 1 : 0}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(JSON.stringify({ createdBy: m.createdBy ?? 'agent', text: m.text ?? 'a message', ...(m.extra || {}) }))});`);
   for (const [i, k] of (rows.tasks || []).entries()) sql.push(`INSERT INTO scheduled_tasks VALUES ('task${i}', ${sqlq(k.thread)}, ${k.enabled === false ? 0 : 1});`);
+  for (const e of rows.watchEvents ?? []) sql.push(`INSERT INTO orchestration_events VALUES (NULL, ${sqlq(e.thread)}, 2, 'thread', 'thread.pull-request-link-updated', ${sqlq(e.time)}, ${sqlq(JSON.stringify(e.link))});`);
+  for (const id of rows.answered ?? []) sql.push(`INSERT INTO workflow_steps VALUES (${sqlq(id)}, 'log-answered', 'completed');`);
   // workflowRuns {input, ended}
   for (const [i, w] of (rows.workflowRuns || []).entries()) sql.push(`INSERT INTO workflow_runs VALUES ('wr${i}', ${sqlq(JSON.stringify(w.input))}, ${sqlq(w.ended ? minsAgo(1) : null)});`);
   for (const [i, q] of (rows.requests || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('rq${i}', ${sqlq(q.thread)}, ${sqlq(q.status)});`);

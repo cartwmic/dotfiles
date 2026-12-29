@@ -11,6 +11,7 @@ import os
 import runpy
 import subprocess
 import sys
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -1105,6 +1106,34 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(rows[1]["lead"], "mcp:active")
         self.assertEqual(rows[1]["handoff"], wait)
         self.assertEqual(rows[1]["wake_id"], "7")
+
+    def test_delivered_card_releases_its_waiters_without_comments(self):
+        self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]
+        self.state["items"] = items(6)
+        self.state["items"][0]["state"] = "s-prog"
+        self.state["items"][5]["state"] = "s-back"
+        for n, card in enumerate("aabcda", 1):
+            prefix = "" if n == 5 else "Given to: mcp:original<br>"
+            self.state["comments"][f"item-{n}"] = [dict(id=str(n), created_at="1", comment_html=prefix + "Waits for: answer, until card " + card * 32)]
+        before = json.dumps(self.state["comments"])
+        path = Path(self.tmp.name) / ".t3/userdata/statev2.sqlite"
+        path.parent.mkdir(parents=True)
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE workflow_steps (run_id TEXT, name TEXT, status TEXT, result_json TEXT)")
+            for card in "abcd":
+                db.execute("INSERT INTO workflow_steps VALUES (?, 'reply', 'completed', ?)", (card*32, json.dumps(dict(ok=card != "b", release=card != "c"))))
+        result = self.run_script("list", "WORK", "--state", "Todo", "--leads", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)
+        self.assertEqual([r["handoff"] for r in rows[:2]], ["Given to: mcp:original"] * 2)
+        self.assertEqual(rows[1]["group"], "started")
+        self.assertTrue(rows[2]["handoff"].endswith("b"*32))
+        self.assertTrue(rows[3]["handoff"].endswith("c"*32))
+        self.assertEqual(rows[4]["handoff"], "")
+        self.assertEqual(len(rows), 5)
+        summary = self.run_script("list", "WORK", "--state", "Todo", "--leads", "--include-backlog", "--json")
+        self.assertEqual(json.loads(summary.stdout)[-1]["group"], "backlog")
+        self.assertEqual(json.dumps(self.state["comments"]), before)
 
     def test_lead_dependency_on_another_board(self):
         self.state["comments"]["item-1"] = [{"id":"1", "created_at":"1", "comment_html":"Waits for: build, until OTH-12"}]

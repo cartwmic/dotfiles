@@ -70,6 +70,7 @@ import http.client
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -87,7 +88,7 @@ PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
 NO_REQUEST = "Request: none"
-HANDOFF_READER = 4
+HANDOFF_READER = 5
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
@@ -801,6 +802,31 @@ def handoff_fields(description, comments):
     return {"request": request, "handoff": last_handoff(written), "card": card, "words": words, "lead": lead, "wake_id": wake_id}
 
 
+def release_answers(rows):
+    waits = [(row, row["handoff"].rsplit(" ", 1)[-1]) for row in rows if wait_kind(row["handoff"]) == "card"]
+    db = Path.home() / ".t3/userdata/statev2.sqlite"
+    if not waits or not db.is_file():
+        return rows
+    try:
+        conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+        try:
+            cards = sorted({card for _, card in waits})
+            args = ",".join("?" for _ in cards)
+            delivered = {row[0] for row in conn.execute(f"""
+                SELECT run_id FROM workflow_steps WHERE run_id IN ({args}) AND name = 'reply'
+                AND status = 'completed' AND json_extract(result_json, '$.ok') = 1
+                AND json_extract(result_json, '$.release') = 1""", cards)}
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise Failure(f"cannot read decision deliveries: {exc}") from exc
+    for row, card in waits:
+        if card in delivered:
+            row["handoff"] = "Given to: " + row["lead"] if row["lead"] else ""
+            row["released"] = card
+    return rows
+
+
 def read_handoffs(plane, project_id, rows, prior, entries=None):
     def read(row):
         cached = prior.get(row["key"], {})
@@ -816,7 +842,8 @@ def read_handoffs(plane, project_id, rows, prior, entries=None):
                 "updated_at": row["updated_at"], "created_at": row["created_at"]}
 
     with ThreadPoolExecutor(5) as pool:
-        return list(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
+        out = list(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
+    return release_answers(out)
 
 
 def snapshot_items(rows, entries):
@@ -862,7 +889,7 @@ def with_comments(plane, project_id, rows, entries, since):
     return [row for _, _, row in done]
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False, snapshot=False, comments_since=None):
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
@@ -877,7 +904,7 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
     rows = []
     for entry in sorted(entries, key=lambda e: (e.get("sequence_id") is None, e.get("sequence_id") or 0)):
         state = state_by_id.get(entry.get("state"), {})
-        if wanted_state is not None and entry.get("state") != wanted_state and not (leads and state.get("group") in ("started", "completed")):
+        if wanted_state is not None and entry.get("state") != wanted_state and not (leads and state.get("group") in ("started", "completed")) and not (include_backlog and state.get("group") == "backlog"):
             continue
         if leads and state.get("group") == "completed":
             rows.append({"key": "%s-%s" % (project.upper(), entry["sequence_id"]), "group": "completed"})
@@ -915,6 +942,10 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
         for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key), strict=True):
             row["handoff"] = info["handoff"]
             row["lead"] = info.get("lead", "")
+            if info.get("released"):
+                row["released"] = info["released"]
+                if row["group"] == "unstarted" and row["lead"]:
+                    row["group"] = "started"
             row["wake_id"] = info.get("wake_id") or row["updated_at"]
             dependency = row["handoff"].rpartition(", until ")[2]
             if wait_kind(row["handoff"]) == "item" and not dependency.startswith(project.upper() + "-"):
@@ -1115,6 +1146,7 @@ def parser():
     p.add_argument("--state", help='filter to one state name (case-insensitive), for example "Todo"')
     p.add_argument("--json", action="store_true", help="print items as a JSON array")
     p.add_argument("--leads", action="store_true", help="include started jobs with their handoffs and completed keys")
+    p.add_argument("--include-backlog", action="store_true", help="include backlog rows for the lead summary")
     p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
     p.add_argument("--snapshot", action="store_true", help="return open items with descriptions and no comments as JSON in one pass")
     p.add_argument("--comments-since", metavar="DAY", help="return the items changed since YYYY-MM-DD with their text and comments as JSON in one pass")
@@ -1148,6 +1180,8 @@ def main(argv=None):
         elif args.command == "list":
             if not re.fullmatch(PROJECT, args.item):
                 raise Usage("project must be an identifier such as WORK, not %r" % args.item)
+            if args.include_backlog and not args.leads:
+                raise Usage("--include-backlog needs --leads")
             if args.state is not None and not args.state.strip():
                 raise Usage("--state must name a state")
             if args.comments_since is not None and (not re.fullmatch(r"\d{4}-\d\d-\d\d", args.comments_since) or args.handoffs or args.leads or args.snapshot):
@@ -1179,9 +1213,10 @@ def main(argv=None):
                 args.json = True
             if args.snapshot or args.comments_since:
                 args.json = True
-            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, snapshot=args.snapshot, comments_since=args.comments_since)
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
+            extra["released"] = [row["key"] for row in rows if row.get("released")]
             if args.json:
                 print(json.dumps(rows))
             else:
