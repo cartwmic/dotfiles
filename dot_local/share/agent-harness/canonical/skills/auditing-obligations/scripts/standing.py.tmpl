@@ -5,6 +5,7 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py carry --out OUT
        standing.py settle --out OUT [--register F] [--verdicts F] [--empty] [--now ISO]
 {{ if eq .profile "personal" }}       standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
+       standing.py replies --out OUT ID [--all]
        standing.py merge-verdicts --out OUT [--judged F] [--now ISO]
 {{ end }}       standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
@@ -46,7 +47,7 @@ import subprocess  # noqa: E402
 import standing_narrow  # noqa: E402
 import thread_seats  # noqa: E402
 {{ end }}
-COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "merge-verdicts"]{{ end }}
+COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "replies", "merge-verdicts"]{{ end }}
 # `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
 LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
@@ -212,21 +213,28 @@ PROJECT_REPLY = f"""json_extract(t.payload_json, '$.createdBy') = 'user'
                   AND {OWNER.format(a='prior')})"""
 
 
+OWNER_VISIBLE = f"(m.thread_id IN (:main, 'mcp:' || :main) OR {OWNER_ANSWER} OR ({PROJECT_REPLY}))"
+
+
+def has_update_time(db, table):
+    return any(row[1] == "updated_at" for row in db.execute("PRAGMA table_info(orchestration_v2_projection_" + table + ")"))
+
+
+def completion_time(db):
+    return "COALESCE(NULLIF(m.updated_at, ''), m.created_at)" if has_update_time(db, "messages") else "m.created_at"
+
+
 def owner_exchanges(db, t3_home, window):
     register_seats(db)
-
-    def updated(table):
-        return any(row[1] == "updated_at" for row in db.execute("PRAGMA table_info(orchestration_v2_projection_" + table + ")"))
-
-    completion = "COALESCE(NULLIF(m.updated_at, ''), m.created_at)" if updated("messages") else "m.created_at"
-    active = "AND (t.updated_at IS NULL OR t.updated_at >= :start)" if updated("threads") else ""
+    completion = completion_time(db)
+    active = "AND (t.updated_at IS NULL OR t.updated_at >= :start)" if has_update_time(db, "threads") else ""
     sql = f"""SELECT t.thread_id, substr(t.title,1,80), m.created_at, m.role, json_extract(m.payload_json,'$.text')
         FROM orchestration_v2_projection_threads t CROSS JOIN orchestration_v2_projection_messages m
         WHERE t.deleted_at IS NULL {active} AND m.thread_id = t.thread_id
           AND m.created_at < :end AND m.streaming = 0 AND (
             (m.created_at >= :start AND {OWNER.format(a='m')})
             OR (m.role = 'assistant' AND {completion} >= :start AND {completion} < :end
-                AND {REAL.format(a='m')} AND (m.thread_id IN (:main, 'mcp:' || :main) OR {OWNER_ANSWER} OR ({PROJECT_REPLY}))))
+                AND {REAL.format(a='m')} AND {OWNER_VISIBLE}))
         ORDER BY t.thread_id, m.created_at, m.role DESC, m.message_id"""
     result = {}
     for tid, title, when, role, text in db.execute(sql, {**window, "main": main_thread_id(t3_home)}):
@@ -706,22 +714,25 @@ def load_direct_answers(t3_home, threads, min_time, end_iso):
     since_iso = fmt((parse(min_time) - datetime.timedelta(hours=1)).replace(microsecond=0)) if min_time else fmt(parse(end_iso) - datetime.timedelta(days=30))
     db = open_store(t3_home)
     answers = []
-    sql = f"""SELECT time, author, text, owner_run FROM (
-      SELECT m.message_id, m.created_at AS time, CASE m.role WHEN 'user' THEN 'owner' ELSE 'answer to the owner' END AS author, json_extract(m.payload_json,'$.text') AS text,
-        (SELECT max(o.created_at) FROM orchestration_v2_projection_messages o WHERE {PERSONAL_OWNER_COND}) AS asked,
-        (SELECT o.run_id FROM orchestration_v2_projection_messages o WHERE {PERSONAL_OWNER_COND} ORDER BY o.created_at DESC, o.message_id DESC LIMIT 1) AS owner_run
-      FROM orchestration_v2_projection_messages m WHERE m.thread_id = :thread AND m.created_at >= :start AND (m.role = 'assistant' AND {REAL.format(a='m')} OR {OWNER.format(a='m')})
-    ) WHERE asked >= :start AND asked < :end ORDER BY time, author DESC, message_id"""
     try:
-        window = {"start": since_iso, "end": end_iso, "sign_in": owner_sign_in()}
+        register_seats(db)
+        sql = f"""SELECT m.created_at, m.role, json_extract(m.payload_json,'$.text'),
+            COALESCE((SELECT o.run_id FROM orchestration_v2_projection_messages o WHERE {PERSONAL_OWNER_COND}
+                      ORDER BY o.created_at DESC, o.message_id DESC LIMIT 1), m.run_id)
+            FROM orchestration_v2_projection_messages m JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
+            WHERE m.thread_id = :thread AND t.deleted_at IS NULL AND m.created_at >= :start AND m.created_at < :end AND (
+                (m.role = 'assistant' AND {completion_time(db)} < :end AND {REAL.format(a='m')} AND {OWNER_VISIBLE})
+                OR ({OWNER.format(a='m')}))
+            ORDER BY m.created_at, m.role DESC, m.message_id"""
+        window = {"start": since_iso, "end": end_iso, "sign_in": owner_sign_in(), "main": main_thread_id(t3_home)}
         for tid in valid_threads:
             rows = db.execute(sql, {"thread": tid, **window}).fetchall()
             run_times = {}
             for created_at, author, _, owner_run in rows:
-                if author == "owner" and owner_run:
+                if author == "user" and owner_run:
                     run_times.setdefault(owner_run, set()).add(created_at[:19])
             for created_at, author, text, owner_run in rows:
-                if author == "answer to the owner" and created_at <= end_iso:
+                if author == "assistant":
                     answers.append({
                         "thread_id": tid,
                         "time": created_at,
@@ -878,6 +889,21 @@ def cmd_prepare(a, stats):
     return 0
 
 
+def cmd_replies(a, stats):
+    plan = read_json_dict(os.path.join(a.out, "narrow-plan.json"))
+    if "answers" not in plan or plan.get("run_id") != read_window(a.out)["run_id"]:
+        raise Refused("no current reply snapshot, run prepare before judging")
+    entry = next((e for e in plan["to_check"] if e["id"] == a.id and e["row"]["type"] == "promise"), None)
+    if not entry:
+        raise Refused("choose a promise from the current task")
+    replies = standing_narrow.promise_replies(entry, plan["answers"], a.all)
+    stats.update(run_id=plan["run_id"], request_id=a.id, full=a.all, replies=len(replies),
+                 characters=sum(len(r["text"]) for r in replies))
+    for reply in replies:
+        print(json.dumps({"time": reply["time"], "text": reply["text"]}, ensure_ascii=False))
+    return 0
+
+
 def cmd_merge_verdicts(a, stats):
     try:
         win = read_window(a.out)
@@ -997,6 +1023,10 @@ def cli(argv, stats):
     p.add_argument("--project", default="AGENT")
     p.add_argument("--t3-home")
     p.add_argument("--allow-empty", action="store_true")
+    p = sub.add_parser("replies")
+    p.add_argument("--out", required=True)
+    p.add_argument("id")
+    p.add_argument("--all", action="store_true")
     p = sub.add_parser("merge-verdicts")
     p.add_argument("--out", required=True)
     p.add_argument("--judged")
@@ -1010,7 +1040,7 @@ def cli(argv, stats):
     p.add_argument("--miss", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "prepare": cmd_prepare, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
+        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "prepare": cmd_prepare, "replies": cmd_replies, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
     except Refused as e:
         return refuse(stats, str(e))
     except (OSError, sqlite3.Error) as e:

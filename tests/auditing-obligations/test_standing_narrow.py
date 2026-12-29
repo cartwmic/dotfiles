@@ -396,6 +396,28 @@ class PureNarrowCoreTest(unittest.TestCase):
         bundle = sn.render_narrow_bundle(plan["to_check"], board, "/tmp/narrow", "1", "2030-05-01T10:00:00.000Z")
         self.assertIn("TASK-9 | state: Done (completed)", bundle["request_files"]["O1"])
 
+    def test_promise_cache_rechecks_edits_behind_unchanged_excerpts(self):
+        row = make_reg_row("A", "Check export readiness", "export readiness", rtype="promise")
+        end = "2030-05-01T10:00:00.000Z"
+        answers = [{"thread_id": "here", "time": f"2030-05-01T09:{minute}:00.000Z", "text": text}
+                   for minute, text in [(10, "The promise"), (11, "Export blocked"), (12, "Export readiness plan"), (13, "Export readiness schedule")]]
+
+        def prepare(cache):
+            return sn.build_narrow_plan([row], [], [], answers, cache, end, thread_of={"A": "here"})
+
+        first = prepare({})
+        entry = first["to_check"][0]
+        self.assertEqual(len(sn.promise_replies(entry, first["answers"], True)), 3)
+        self.assertEqual(sn.promise_replies(entry, first["answers"])[0]["text"], "Export blocked")
+        _, cache, _, problems = sn.merge_narrow_verdicts(first, [
+            {"id": "A", "verdict": "DROPPED", "item": "", "evidence": "Export is still blocked."}
+        ], [], {}, "1", end)
+        self.assertEqual(problems, [])
+        self.assertEqual(prepare(cache)["counts"]["cache_hits"], 1)
+        answers[1]["text"] = "Export delivered"
+        changed = prepare(cache)["to_check"][0]
+        self.assertEqual(entry["direct_answers"], changed["direct_answers"])
+
     def test_direct_answers_stay_in_request_thread_and_handle_short_requests_and_terse_replies(self):
         answers = [
             {"thread_id": "t-other", "time": "2030-05-01T09:15:00Z", "text": "The invoice was sent today."},
@@ -571,6 +593,40 @@ class RealCallerJourneyTest(unittest.TestCase):
         )
         os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
         return str(script)
+
+    def test_search_buried_background_report_for_one_promise(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
+        (self.t3 / "workflows").mkdir(exist_ok=True)
+        (self.t3 / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "t-main"')
+        self.add_msg("2030-05-01T09:00:00.000Z", "Check readiness", run="ask")
+        def reply(minute, text, thread="t-main"):
+            self.add_msg(f"2030-05-01T09:{minute}:00.000Z", text, thread, "assistant", "agent")
+        reply("10", "I will check export readiness.")
+        reply("11", "Export " + "details " * 150 + "correction: still blocked")
+        reply("12", "Export readiness plan")
+        reply("13", "Export readiness schedule")
+        reply("14", "Export delivered elsewhere", "t-other")
+        reply("15", "Sunny outside")
+        result = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "1000", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = Path(json.loads(result.stdout.strip().splitlines()[-1])["out"])
+        row = make_reg_row("O1", "I will check export readiness", "export readiness", "2030-05-01T09:10:00Z", "promise", str(out / "threads/t-main.json"))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        short = (out / "narrow/requests/O1.md").read_text()
+        self.assertIn("Export readiness schedule", short)
+        self.assertNotIn("still blocked", short)
+        found = stand("replies", "--out", str(out), "O1", env=env)
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertIn("correction: still blocked", found.stdout)
+        for excluded in ("elsewhere", "Sunny", "I will"):
+            self.assertNotIn(excluded, found.stdout)
+        self.assertIn("Sunny", stand("replies", "--out", str(out), "O1", "--all", env=env).stdout)
+        self.assertNotEqual(stand("replies", "--out", str(out), "O2", env=env).returncode, 0)
+        task = (out / "narrow/TASK.md").read_text()
+        self.assertIn("board coverage only", task)
+        self.assertIn("replies --out", task)
 
     def test_end_to_end_owner_run_answers_crash_safe_cache_quiet_rule_reopen_and_logging(self):
         rule_file = self.bin_dir / "backup-rule.md"
