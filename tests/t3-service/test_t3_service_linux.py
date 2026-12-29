@@ -178,8 +178,8 @@ class AgentFence(unittest.TestCase):
     DROPIN = ROOT / "dot_config/systemd/user/app-t3code.slice.d/40-agent-fence.conf"
 
     def test_it_sets_exactly_the_default_memory_and_core_limits_and_a_low_cpu_weight(self):
-        # The ceiling needs both: with MemoryMax alone the agents' memory goes to swap, which is compressed RAM here, and nothing is ended (seen 2026-12-08 and 2026-12-28).
-        self.assertCountEqual(parse(self.DROPIN), [("Slice", "MemoryHigh", "12G"), ("Slice", "CPUQuota", "400%"), ("Slice", "CPUWeight", "10"), ("Slice", "MemoryMax", "16G"), ("Slice", "MemorySwapMax", "4G")])
+        # The ceiling needs both: with MemoryMax alone the agents' memory goes to swap, which is compressed RAM here, and nothing is ended (seen 2026-12-08).
+        self.assertCountEqual(parse(self.DROPIN), [("Slice", "MemoryHigh", "12G"), ("Slice", "CPUQuota", "400%"), ("Slice", "CPUWeight", "10"), ("Slice", "MemoryMax", "14G"), ("Slice", "MemorySwapMax", "4G")])
 
     def test_its_name_sorts_before_the_values_a_person_saves(self):
         self.assertLess(self.DROPIN.name, "50-MemoryHigh.conf")   # `agent-limits` saves with set-property, which writes 50-*.conf; the later name wins at each reload

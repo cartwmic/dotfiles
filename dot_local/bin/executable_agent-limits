@@ -2,7 +2,7 @@
 """agent-limits: show or change the two limits that all agent sessions on this computer share, and the mark that protects two groups when memory is short.
 
   agent-limits              show both: what the kernel uses now, what is saved, and a warning if they differ
-  agent-limits memory 14G   memory for all agent sessions together, in whole gigabytes
+  agent-limits memory 13G   memory for all agent sessions together, in whole gigabytes
   agent-limits cores 4      processor cores for all agent sessions together, or: agent-limits cores off
   agent-limits defaults     forget what was set on this computer and go back to the repo's defaults
   agent-limits mark on      ask systemd-oomd to end another group before T3's server or the shared Codex process, or: agent-limits mark off
@@ -158,7 +158,7 @@ def wanted_by(what, text, ram_bytes, cpus):
         match = re.fullmatch(r"([0-9]{1,9})G", text.upper())
         if not match or not MEMORY_FLOOR_G <= int(match[1]) <= top:
             raise Refused("memory must be whole gigabytes from %dG to %dG; got %r. Nothing changed. For example: agent-limits memory %dG"
-                          % (MEMORY_FLOOR_G, top, text[:20], min(14, top)))
+                          % (MEMORY_FLOOR_G, top, text[:20], min(13, top)))
         return "%dG" % int(match[1]), int(match[1]) * GIB
     if text == "off":
         return "", None
@@ -429,7 +429,7 @@ def main(argv):
                 lines, problems = run_mark({"on": True, "off": False}.get(argv[-1]), row)
             code = 1 if problems else 0
         elif argv and argv != ["defaults"] and (len(argv) != 2 or action not in KEYS):
-            raise Refused("use: agent-limits [memory 14G | cores 4 | cores off | defaults | mark on | mark off | mark | --help]. Nothing changed.")
+            raise Refused("use: agent-limits [memory 13G | cores 4 | cores off | defaults | mark on | mark off | mark | --help]. Nothing changed.")
         else:
             wanted = {action: wanted_by(*argv, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"), os.cpu_count())} if len(argv) == 2 else {}
             with one_at_a_time():
