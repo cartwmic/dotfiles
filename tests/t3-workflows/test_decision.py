@@ -653,6 +653,133 @@ same(logRows().filter((x) => x.outcome === 'dup-refused' || x.outcome === 'refus
 
 
 class Decision(unittest.TestCase):
+    def approval_board(self):
+        sys.path.insert(0, str(REPO / "tests/plane-page"))
+        from test_plane_item import PlaneItemTests
+        sys.path.pop(0)
+        board = PlaneItemTests()
+        board.setUp()
+        self.addCleanup(board.doCleanups)
+        board.state.update(identifier="AGENT", default_state="s-backlog", fail_once_at=6)
+        config = {k: v for k, v in board.env().items() if k.startswith("PLANE_")}
+        config["DECISION_PLANE_ITEM_BIN"] = str(REPO / "dot_local/bin/executable_plane-item")
+        return board, "Object.assign(process.env, " + json.dumps(config) + ");" + r"""
+fs.copyFileSync(path.join(repoRoot, 'dot_local/share/agent-harness/workflow_clients/land-evidence.py'), path.join(clients, 'land-evidence.py'));
+const home = path.join(scratchHome, '.t3');
+for (const folder of ['userdata','workflows']) fs.mkdirSync(path.join(home, folder), {recursive:true});
+fs.copyFileSync(path.join(repoRoot,'dot_t3/workflows/decision.ts'),path.join(home,'workflows/decision.ts'));
+const db = path.join(home,'userdata/statev2.sqlite');
+makeT3Db(db, {messages:[{id:"original",thread:MAIN,role:"user",at:Date.parse("2026-01-01T12:00:00Z"),
+  createdBy:"user",text:"yes",extra:{creationSource:"web"}}]});
+execFileSync('sqlite3', [db, "CREATE VIEW auth_sessions AS SELECT 'app-session' session_id, 'desktop' client_device_type, NULL revoked_at"]);
+"""
+
+    def test_approved_jobs_manual_recovery(self):
+        board, setup = self.approval_board()
+        board.state["fail_from"] = 6
+        scenario("approved-manual", setup + r"""
+const card = {choices:[{value:"yes", jobs:[{title:"Run Mac tests"}, {title:"Run nightly checks"}]}, "no"]};
+const reply = await answerWith('{"choice":"yes","ownerMessage":"original"}', card, "Main");
+same(reply.lines.length,1,"only the usual reply");
+same(reply.lines[0].includes("Board entries unconfirmed"),true,"a lasting outage is visible");
+const [,run,choice,answeredAt] = /Coordinator for recording: (.*), (.*), (.*)\.\n/.exec(reply.lines[0]);
+same(run,reply.runId,"the reply identifies the saved request");
+const jobs = recs.find(r=>r.id===run).payload.choices.find(c=>c.value===choice).jobs;
+fs.writeFileSync(process.env.PLANE_ITEM_LOG+".handoff",JSON.stringify({run,jobs,answeredAt}));
+""")
+        self.assertEqual(len(board.state["items"]), 6)
+        del board.state["fail_from"]
+        self.assertEqual(board.rows()[-1]["outcome"], "failed")
+        data = json.loads(Path(str(board.log)+".handoff").read_text())
+        run = data.pop("run")
+        for _ in range(2):
+            result = subprocess.run([str(REPO / "dot_local/bin/executable_plane-item"), "approved", run],
+                                    input=json.dumps(data), text=True, env=board.env(), capture_output=True, check=True)
+            self.assertEqual(json.loads(result.stdout), {"1":"AGENT-6","2":"AGENT-7"})
+        self.assertEqual(len(board.state["items"]), 7)
+
+    def test_approved_jobs_generated_and_chat(self):
+        board, setup = self.approval_board()
+        del board.state["fail_once_at"]
+        intent = REPO / "dot_local/share/agent-harness/change/intent.ts"
+        generated = subprocess.check_output(["node", "--experimental-strip-types", "--input-type=module", "-e", f"""
+import {{question}} from '{intent.as_uri()}';
+const request = {{repo:"example/test",source:"request",plane:"Plane: AGENT-1",design:"design: skipped One change with one undo",
+ lines:["1. Run checks each night.","2. Start a separate job to run Mac tests."],examples:["One nightly run."],
+ exceptions:[],exclusions:[],recommendation:"Yes, both jobs check releases."}};
+const q = question({{...request,jobs:[{{title:"Run Mac tests"}}]}});
+if (q.key === question(request).key) throw Error("Adding a job reused a previous approval");
+console.log(JSON.stringify(q));
+"""], text=True)
+        scenario("approved-generated", setup + "const generated = " + generated + r""";
+for (const [answer,title] of [[{choice:"approve"},"Main"], [{choice:"approve",ownerMessage:"missing"},"Main"],
+    [{choice:"approve",answeredBySession:"invalid"},"T3 Code client"]]) {
+  const unverified = await answerWith(JSON.stringify(answer), generated, title);
+  same(unverified.rows.some(r=>r.outcome==="jobs-recorded"),false,"no jobs without owner evidence");
+}
+await answerWith('{"choice":"approve","ownerMessage":"original"}', generated, "Main");
+fresh();
+script.store.set("decision-inbox", "off");
+const card = base({choices:[{value:"yes",jobs:[{title:"Run nightly checks"}]},"no"]});
+const off = await sim.start("k1",card);
+same(off.ended,true,"chat only");
+const prompt = toThread(MAIN)[0].stdin;
+const forwarded = prompt.replace("<choice>","yes").replace("<original answer timestamp with time zone>","2026-12-29T07:59:59Z");
+const [,choice,run,answeredAt] = /Decision k1: (\w+)\. .*\nJobs on (.*): (.*)\n\(answered by Main\)/.exec(forwarded);
+same(run,off.runId,"chat identifies the saved request");
+process.env.TZ = "America/Los_Angeles";
+const lastBoardRun = () => JSON.parse(fs.readFileSync(process.env.PLANE_ITEM_LOG,"utf8").trim().split("\n").at(-1)).item;
+if (lastBoardRun() === off.runId) fail("the chat question recorded work before an answer");
+const jobs = recs.find(r=>r.id===run).payload.choices.find(c=>c.value===choice).jobs;
+for (let n=0;n<2;n++) require("node:child_process").execFileSync(process.env.DECISION_PLANE_ITEM_BIN, ["approved",run],
+ {input:JSON.stringify({jobs,answeredAt})});
+""")
+        self.assertEqual([j["name"] for j in board.state["items"][5:]], ["Run Mac tests", "Run nightly checks"])
+        self.assertEqual(board.state["items"][6]["start_date"], "2026-12-28")
+
+    def test_approved_jobs_survive_answer_replay(self):
+        board, setup = self.approval_board()
+        scenario("approved-jobs", setup + r"""
+process.env.TZ = "America/Los_Angeles";
+Date.prototype.toISOString = () => "2026-12-28T21:08:59.032Z";
+const jobs = [{title:"Run Mac tests"}, {title:"Run nightly checks", owner:"Test lead", day:"2027-01-02"}];
+const card = {item:"AGENT-1", choices:[{value:"current",jobs}, "no", "merge"]};
+fresh();
+script.threadTitles['signalling-thread']='Main';
+const run = await sim.start('k1', base(card));
+same(JSON.stringify(sim.questions("decision")).includes("nightly"),false,"metadata stays off the card");
+const answer = '{"choice":"current","ownerMessage":"original"}';
+await sim.signal(run.runId, "decision", "one", answer);
+const first = JSON.parse(fs.readFileSync(process.env.PLANE_ITEM_LOG, 'utf8').trim().split('\n').at(-1));
+const queue = JSON.parse(require("node:child_process").execFileSync(process.env.DECISION_PLANE_ITEM_BIN,
+  ["list", "AGENT", "--state", "Todo", "--json"], {encoding:"utf8"}));
+same(queue.slice(5).map(j=>[j.title,j.start_date,j.waits_for_owner]),
+  [["Run Mac tests","2026-12-28",false],["Run nightly checks","2027-01-02",false]], "picker input before any replay");
+same(first.parts, {"1":"AGENT-6","2":"AGENT-7"}, "both entries on the first answer despite a temporary failure");
+same(toThread(REPLY).map(r=>r.stdin),['Decision k1: current.\n(answered by Main)'],'normal reply');
+same((await sim.signal(run.runId, "decision", "one", answer)).stdout,"Already delivered.","duplicate signal");
+// Lose the journal after the board accepted the writes, before the answer was recorded.
+await resume(recs[0], () => {script.hasRawAnswer=true; script.rawAnswer=JSON.parse(answer);});
+for (const choice of ['no','merge','dismissed']) {
+  const result = await answerWith(JSON.stringify({choice,ownerMessage:"original"}), card, 'Main');
+  same(result.rows.filter(r=>r.outcome.startsWith('jobs-')), [], 'no write for verified '+choice);
+}
+await answerWith(answer, card, 'Another lead');
+const missing = await answerPast(answer, {choices:[{value:"current",jobs,requireReason:true}]}, 'Main');
+same(missing.rows.filter(r=>r.outcome.startsWith('jobs-')), [], 'no write without a required reason');
+process.env.DECISION_PLANE_ITEM_BIN = "false";
+const failed = await answerWith(JSON.stringify({choice:"current",answeredBySession:"app-session"}), card, "T3 Code client");
+same(failed.lines.length, 1, "no extra reminder");
+same(failed.lines[0].includes("Board entries unconfirmed"), true, "report a failed write");
+""")
+        jobs = board.state["items"][5:]
+        self.assertEqual([j["name"] for j in jobs], ["Run Mac tests", "Run nightly checks"])
+        self.assertEqual([j["state"] for j in jobs], ["s-todo", "s-todo"])
+        self.assertIn("Who does it: Coordinator", jobs[0]["description_html"])
+        self.assertIn("Who does it: Test lead", jobs[1]["description_html"])
+        self.assertEqual(jobs[0]["start_date"], "2026-12-28")
+        self.assertEqual(jobs[1]["start_date"], "2027-01-02")
+
     def test_forward_gate_routes_sends_or_fails_a_folded_card_answer_by_code(self):
         scenario("decision-forward-gate", FORWARD)
 
@@ -670,6 +797,10 @@ class Decision(unittest.TestCase):
 
     def test_a_reason_with_quotes_a_backslash_and_a_newline_arrives_intact(self):
         scenario("decision-hostile", r"""
+const dataDir = path.join(scratchHome, '.t3/userdata');
+fs.mkdirSync(dataDir, {recursive:true});
+execFileSync('sqlite3', [path.join(dataDir,'statev2.sqlite'), `CREATE TABLE workflow_runs(run_id, workflow, input_json);
+INSERT INTO workflow_runs VALUES ('run-x','decision','{"choices":["pick","other"]}')`]);
 const value = answerValue('other', OUT_NOTE);
 same(JSON.parse(value), { choice: 'other', reason: OUT_NOTE }, 'jq built the value');
 const { rows, lines } = await answerWith(value);
