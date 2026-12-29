@@ -936,8 +936,9 @@ def _run_pool(args, change, hosted):
         full_idfiles[job_name] = path
         change_spec_ids[job_name] = job_ids
 
-    parallel_parity = (wide or hosted) and "tests/harness-parity" in args.suites
-    if parallel_parity:
+    grouped_suites = {"tests/leak-guard", "tests/agent-kill-guard", "tests/suite-receipt"} if hosted else set()
+    if (wide or hosted) and "tests/harness-parity" in args.suites:
+        grouped_suites.add("tests/harness-parity")
         os.environ["KGATE_PARITY_WORKERS"] = str(SUITE_PROCESSES)
 
     def split_suite(spec, n, wanted_parts):
@@ -945,7 +946,7 @@ def _run_pool(args, change, hosted):
             failures.append((spec, 0.0, "named more than once"))
             return
         try:
-            if args.folder or (parallel_parity and spec == "tests/harness-parity"):
+            if args.folder or spec in grouped_suites:
                 ids, parts = folder_parts(spec, n)
             else:
                 ids = list_tests(spec)
@@ -984,7 +985,7 @@ def _run_pool(args, change, hosted):
                         if "#" in name:
                             write_full_idfile(name, job_ids)
             expanded += measured[spec]
-        elif args.folder or (parallel_parity and spec == "tests/harness-parity"):
+        elif args.folder or spec in grouped_suites:
             split_suite(spec, SUITE_PROCESSES, range(1, SUITE_PROCESSES + 1))
         elif not change and spec in args.pooled_parts:
             split_suite(spec, *args.pooled_parts[spec])
