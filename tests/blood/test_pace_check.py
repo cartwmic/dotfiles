@@ -110,6 +110,11 @@ class PaceCheckCli(unittest.TestCase):
             "        w.update(usedPercent=42,resetsAt='2027-01-01T00:00:00Z' if first else '2027-01-08T00:00:00Z')\n"
             "    print(json.dumps({'accounts':[{'driver':'codex','limits':{'windows':[w]}}]}))\n"
             "    sys.exit(0)\n"
+            "question = os.path.join(os.environ['HOME'], 'question')\n"
+            "if args == ['thread','show','coord-thread-1','--json','--messages','0']:\n"
+            "    pending = os.path.exists(question)\n"
+            "    print(json.dumps({'thread':{'pendingRequestCount':int(pending),'status':'waiting' if pending else 'completed'}}))\n"
+            "    sys.exit(0)\n"
             "wait = args[-1:] == ['--wait']\n"
             "if wait: args.pop()\n"
             "if len(args) != 4 or args[0] != 'thread' or args[1] != 'send' or args[3] != '-':\n"
@@ -120,6 +125,7 @@ class PaceCheckCli(unittest.TestCase):
             "    with open(os.path.join(os.environ['PACE_CHECK_STATE_DIR'], 'queue.json')) as queue:\n"
             "        assert json.load(queue)['stopped_plans'][0]['plan'] == 'codex'\n"
             "    assert wait and args[2] == 'coord-thread-1'\n"
+            "    assert not os.path.exists(question), 'stop consumed as an answer'\n"
             "    if os.environ.get('COORD_STOP'):\n"
             "        import subprocess\n"
             "        assert '`pace-check stop codex`' in body\n"
@@ -1114,8 +1120,10 @@ class PaceCheckCli(unittest.TestCase):
         sends_final = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([s["thread"] for s in sends_final], ["t-ag-hi", "t-cx-new"])
 
-        _write_fake_bin(fake_bin_dir / "sleep", 'test "$1" = 120 && touch "$HOME/waited"')
+        _write_fake_bin(fake_bin_dir / "sleep", 'if test "$1" = 120; then touch "$HOME/waited"; else mv "$HOME/question" "$HOME/answered"; fi')
         for signal in ("", "reset"):
+            if signal:
+                (self.dir / "question").touch()
             with self.subTest(signal=signal):
                 Path(str(self.sends_log) + ".sample").unlink(missing_ok=True)
                 (self.dir / "waited").unlink(missing_ok=True)
