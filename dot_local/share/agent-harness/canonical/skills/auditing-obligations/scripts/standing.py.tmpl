@@ -787,20 +787,26 @@ def earliest_request_time(reg, end_iso):
     return fmt(min(valid).replace(microsecond=0)) if valid else fmt(parse(end_iso) - datetime.timedelta(days=30))
 
 
-def plan_sources(t3_home, rows, thread_map, prev_cache):
+def plan_sources(t3_home, rows, thread_map, prev_cache, end):
     sources = [(thread_map.get(r["id"]), r) for r in rows]
     sources.extend((e.get("thread"), e.get("row") or {}) for k, e in prev_cache.items()
                    if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE")
     internal = internal_promises(t3_home, ((tid, r.get("time", "")) for tid, r in sources if r.get("type") == "promise"))
-    return {tid for tid, _ in sources}, internal
+    requests = {}
+    for tid, row in sources:
+        if tid and tid != "-" and (tid, row.get("time")) not in internal:
+            requests.setdefault(tid, []).append(row)
+    answers = []
+    for tid, entries in requests.items():
+        answers.extend(load_direct_answers(t3_home, [tid], earliest_request_time(entries, end), end))
+    return answers, internal
 
 
 def quiet_board_check(carried, thread_map, prev_cache, t3_home, end_iso, today):
     try:
         board_items = fetch_board_snapshot("AGENT")
         open_cards = load_waiting_cards(t3_home, end_iso)
-        _, internal = plan_sources(t3_home, carried, thread_map, prev_cache)
-        answers = load_direct_answers(t3_home, thread_map.values(), earliest_request_time(carried, end_iso), end_iso) if carried else []
+        answers, internal = plan_sources(t3_home, carried, thread_map, prev_cache, end_iso)
     except (Refused, OSError, sqlite3.Error, ValueError):
         return None
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
@@ -826,8 +832,7 @@ def cmd_prepare(a, stats):
     open_cards = load_waiting_cards(a.t3_home, end)
     thread_map = resolve_row_threads(a.out, reg)
     prev_cache = read_json_dict(verdict_cache_path())
-    all_threads, internal = plan_sources(a.t3_home, reg, thread_map, prev_cache)
-    answers = load_direct_answers(a.t3_home, all_threads, earliest_request_time(reg, end), end)
+    answers, internal = plan_sources(a.t3_home, reg, thread_map, prev_cache, end)
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
     plan = standing_narrow.build_narrow_plan(
         reg,

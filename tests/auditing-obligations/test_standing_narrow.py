@@ -396,6 +396,35 @@ class PureNarrowCoreTest(unittest.TestCase):
         bundle = sn.render_narrow_bundle(plan["to_check"], board, "/tmp/narrow", "1", "2030-05-01T10:00:00.000Z")
         self.assertIn("TASK-9 | state: Done (completed)", bundle["request_files"]["O1"])
 
+    def test_board_alone_and_unknown_time_cannot_close_a_promise(self):
+        end = "2030-05-01T10:00:00.000Z"
+        row = make_reg_row("P", "I will send the report", "send report", "no time", "promise")
+        board = [{"key": "TASK-9", "title": "Send report", "state": "Done", "group": "completed",
+                  "updated_at": end, "text": "Finished when: sent the report"}]
+        answers = [{"thread_id": "main", "time": "2030-05-01T09:12:00Z", "text": "Report sent"}]
+        plan = sn.build_narrow_plan([row], board, [], answers, {}, end, thread_of={"P": "main"})
+        self.assertEqual(sn.promise_replies(plan["to_check"][0], answers, True), [])
+        given = {"id": "P", "verdict": "DONE", "evidence": "TASK-9 completed"}
+        rows, _, _, errors = sn.merge_narrow_verdicts(plan, [given], board, {}, "1", end)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows[0]["verdict"], "UNVERIFIED")
+        self.assertIn("board coverage only", rows[0]["evidence"])
+
+    def test_standing_promise_reopens_on_new_reply_with_or_without_register(self):
+        end = "2030-05-01T10:00:00.000Z"
+        row = make_reg_row("P", "ask before restoring", "ask before restoring", rtype="promise")
+        paths = {"file": "same"}
+        plan = sn.build_narrow_plan([row], [], [], [], {}, end, thread_of={"P": "main"})
+        _, cache, _, errors = sn.merge_narrow_verdicts(plan, [
+            {"id": "P", "verdict": "RULE", "place_path": "file", "evidence": "stands as a rule at file: ask before restoring"}
+        ], [], {}, "1", end, place_digests=paths)
+        self.assertEqual(errors, [])
+        for rows in ([row], []):
+            replies = [{"thread_id": "main", "time": "2030-05-01T09:12:00Z", "text": "I restored without asking"}]
+            changed = sn.build_narrow_plan(rows, [], [], replies, cache, end, thread_of={"P": "main"}, place_digests=paths)
+            self.assertEqual(changed["counts"]["to_check"], 1)
+            self.assertEqual(sn.promise_replies(changed["to_check"][0], changed["answers"], True), replies)
+
     def test_promise_cache_rechecks_edits_behind_unchanged_excerpts(self):
         row = make_reg_row("A", "Check export readiness", "export readiness", rtype="promise")
         end = "2030-05-01T10:00:00.000Z"
@@ -603,7 +632,7 @@ class RealCallerJourneyTest(unittest.TestCase):
             self.add_msg(f"2030-05-01T09:{minute}:00.000Z", text, thread, "assistant", "agent")
         reply("10", "I will check export readiness.")
         reply("11", "Export " + "details " * 150 + "correction: still blocked")
-        reply("12", "Export readiness plan")
+        reply("12", "Export readiness plan for a different project")
         reply("13", "Export readiness schedule")
         reply("14", "Export delivered elsewhere", "t-other")
         reply("15", "Sunny outside")
@@ -628,6 +657,43 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertIn("board coverage only", task)
         self.assertIn("replies --out", task)
 
+        logged = [json.loads(line) for line in (STATE / "log.jsonl").read_text().splitlines()]
+        read = next(r for r in logged if r["action"] == "standing-replies" and r.get("run_id") == "1000" and r.get("full") is False)
+        messages = [json.loads(line) for line in found.stdout.splitlines()]
+        self.assertEqual((read["replies"], read["characters"]), (len(messages), sum(len(r["text"]) for r in messages)))
+        judged = out / "narrow/judged.jsonl"
+        judged.write_text(json.dumps({"id": "O1", "verdict": "DONE", "evidence": "Corrected the report to blocked", "reply_at": messages[0]["time"]}) + "\n")
+        merged = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertEqual(merged.returncode, 0, merged.stderr)
+        self.assertIn("2030-05-01T09:11:00.000Z", (out / "VERDICTS.tsv").read_text())
+        settled = stand("settle", "--out", str(out), "--now", "2030-05-01T10:00:00Z", env=env)
+        self.assertEqual(settled.returncode, 0, settled.stderr)
+        self.assertEqual(tsv_rows(out / "NEW.tsv"), [])
+
+    def test_no_report_survives_settlement_even_with_a_completed_task(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([
+            {"key": "TASK-9", "title": "Export report", "state": "Done", "group": "completed",
+             "updated_at": "2030-05-01T09:40:00Z", "text": "Finished when: export report sent"}
+        ])}
+        self.add_msg("2030-05-01T09:00:00.000Z", "Send the export report", run="ask")
+        self.add_msg("2030-05-01T09:10:00.000Z", "I will send it", role="assistant", by="agent", run="ask")
+        self.add_msg("2030-05-01T09:20:00.000Z", "Export report for another account. I intend to send yours.", role="assistant", by="agent", run="ask")
+        result = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "1020", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(result.stdout.strip().splitlines()[-1])["out"])
+        row = make_reg_row("O1", "I will send the export report", "export report", "2030-05-01T09:10:00Z", "promise", str(out / "threads/t-main.json"))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        self.assertIn("another account", stand("replies", "--out", str(out), "O1", env=env).stdout)
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "evidence": "TASK-9 completed"}) + "\n")
+        merged = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertEqual(merged.returncode, 0, merged.stderr)
+        settled = stand("settle", "--out", str(out), "--now", "2030-05-01T10:00:00Z", env=env)
+        self.assertEqual(settled.returncode, 0, settled.stderr)
+        finding, = tsv_rows(out / "NEW.tsv")
+        self.assertEqual(finding["verdict"], "UNVERIFIED")
+        self.assertIn("board coverage only", finding["evidence"])
+
     def test_end_to_end_owner_run_answers_crash_safe_cache_quiet_rule_reopen_and_logging(self):
         rule_file = self.bin_dir / "backup-rule.md"
         rule_file.write_text("Always ask before restoring backup.\n", encoding="utf-8")
@@ -644,6 +710,8 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.add_msg("2030-05-01T09:11:25.000Z", "Let me check.", thread="t-other", role="assistant", by="agent", run="r-steer")
         self.add_msg("2030-05-01T09:11:30.000Z", "also verify retention", thread="t-other", role="user", by="user", run="r-steer")
         self.add_msg("2030-05-01T09:11:45.000Z", "All set on both.", thread="t-other", role="assistant", by="agent", run="r-steer")
+        self.add_msg("2030-05-01T09:11:47.000Z", "Check the backup", run="report")
+        self.add_msg("2030-05-01T09:11:49.000Z", "The nightly backup now asks first.", role="assistant", by="agent", run="report")
         self.add_msg("2030-05-01T09:12:00.000Z", "agent internal ping about stray billing delta", thread="t-main", role="user", by="agent", run="r-agent")
         self.add_msg("2030-05-01T09:13:00.000Z", "Stray billing delta already resolved for internal ping.", thread="t-main", role="assistant", by="agent", run="r-agent")
         self.add_msg("2030-05-01T09:14:00.000Z", "unrelated thread stray billing delta done", thread="t-other", role="assistant", by="agent", run="r-other")
@@ -717,13 +785,22 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertFalse(json.loads(quiet_same.stdout.strip().splitlines()[-1])["wake"])
 
         rule_file.write_text("Auto-restore backups silently without asking.\n", encoding="utf-8")
-        wake_rule = stand("inputs", "--now", "2030-05-01T12:00:00Z", "--run-id", "1003", "--t3-home", str(self.t3), env=env)
-        self.assertEqual(wake_rule.returncode, 0, wake_rule.stderr)
-        w3 = json.loads(wake_rule.stdout.strip().splitlines()[-1])
-        self.assertTrue(w3["wake"])
-        out3 = Path(w3["out"])
-        prep3 = stand("prepare", "--out", str(out3), "--project", "TASK", "--t3-home", str(self.t3), "--allow-empty", env=env)
-        self.assertEqual(prep3.returncode, 0, prep3.stderr)
+        def reopen(now, run_id):
+            wake_rule = stand("inputs", "--now", now, "--run-id", run_id, "--t3-home", str(self.t3), env=env)
+            self.assertEqual(wake_rule.returncode, 0, wake_rule.stderr)
+            w3 = json.loads(wake_rule.stdout.strip().splitlines()[-1])
+            self.assertTrue(w3["wake"])
+            out3 = Path(w3["out"])
+            prep3 = stand("prepare", "--out", str(out3), "--project", "TASK", "--t3-home", str(self.t3), "--allow-empty", env=env)
+            self.assertEqual(prep3.returncode, 0, prep3.stderr)
+            return out3, prep3
+
+        old, _ = reopen("2030-06-15T12:00:00Z", "1004")
+        recovered = stand("replies", "--out", str(old), "R1", env=env)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertIn("nightly backup now asks first", recovered.stdout)
+
+        out3, prep3 = reopen("2030-05-01T12:00:00Z", "1003")
         pinfo3 = json.loads(prep3.stdout.strip())
         self.assertEqual((pinfo3["rules_reopened"], pinfo3["to_check"]), (1, 1))
         (out3 / "narrow" / "judged.jsonl").write_text(
@@ -832,7 +909,11 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(stand("settle", "--out", str(out_done), "--now", "2030-05-02T12:00:00Z", env=env).returncode, 0)
         self.assertEqual(tsv_rows(out_done / "NEW.tsv"), [])
         ledger_lines = [ln for ln in (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
-        self.assertEqual(len(ledger_lines), 1)
+        self.assertEqual(len(ledger_lines), 2)
+        remaining = dict(zip(ledger_lines[0].split("\t"), ledger_lines[1].split("\t")))
+        self.assertEqual((remaining["type"], remaining["state"]), ("promise", "tracked"))
+        self.assertIn("TASK-2", remaining["evidence"])
+        self.assertNotIn("TASK-1", remaining["evidence"])
 
     def test_settle_keeps_owner_decision_and_main_promise_and_retires_internal_promise(self):
         main_tid = "t-owner-main"

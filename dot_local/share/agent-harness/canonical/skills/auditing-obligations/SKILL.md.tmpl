@@ -49,7 +49,7 @@ An audit asks one question of every obligation: is it true in the world now? Scr
 
 - **The question.** It takes the place of the `DONE` and `GATED` rules of the probe prompt. Give it to every probing helper word for word, and judge by it yourself:
 
-  {{ if eq .profile "personal" }}> For every row ask one thing: is it answered, live, or on the board? One yes is `DONE`. A passed test, a green check or a merge is none of the three. Judge each row on its own words, also when another row sounds alike: what was asked, promised or planned later is a row of its own.
+  {{ if eq .profile "personal" }}> For every row ask one thing: is it answered, live, or on the board? For promises, check for delivery first. Search complete replies with `standing.py replies --out OUT ID` when excerpts leave doubt. Give the delivery timestamp or live result. A task alone is board coverage only and keeps the promise tracked. For other rows one yes is `DONE`. A passed test, a green check or a merge is none of the three. Judge each row on its own words, also when another row sounds alike: what was asked, promised or planned later is a row of its own.
   >
   > Take the three in this order and stop at the first yes. The row is then `DONE`, also when the work has not begun or is not finished.
   >

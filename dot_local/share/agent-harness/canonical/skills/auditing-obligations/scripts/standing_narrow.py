@@ -370,12 +370,22 @@ def match_open_card(words, target, open_cards, matched_items=()):
     return best_text
 
 
+def instant(value):
+    try:
+        return authors.parse(value) if value else None
+    except ValueError:
+        return None
+
+
 def later_replies(answers, thread, when):
-    if not thread or thread == "-":
+    start = instant(when)
+    if not thread or thread == "-" or not start:
         return []
-    start = authors.parse(when) if when else None
-    return [a for a in answers if a.get("thread_id") == thread
-            and (start is None or authors.parse(a["time"]) > start)]
+    return [a for a in answers if a.get("thread_id") == thread and authors.parse(a["time"]) > start]
+
+
+def reply_digest(later):
+    return sha256_hex(repr([(a["time"], a["text"]) for a in later]))
 
 
 def promise_replies(entry, answers, include_all=False):
@@ -387,15 +397,7 @@ def promise_replies(entry, answers, include_all=False):
     return [a for a in later if terms.intersection(tokenize(a["text"]))]
 
 
-def request_answers(row, thread, answers, item):
-    picked, mark = match_direct_answers(row["words"], row["target"], row["time"], answers, item, thread)
-    if row["type"] == "promise":
-        later = later_replies(answers, thread, row["time"])
-        mark = sha256_hex(repr([(a["time"], a["text"]) for a in later]))
-    return picked, mark
-
-
-def match_direct_answers(words, target, time_str, answers, primary_item, thread_id=""):
+def match_direct_answers(words, target, time_str, answers, primary_item, thread_id="", promise=False):
     if not thread_id or thread_id == "-":
         return [], ""
     thread_answers = [a for a in answers if a.get("thread_id") == thread_id]
@@ -449,6 +451,8 @@ def match_direct_answers(words, target, time_str, answers, primary_item, thread_
         f"[{msg.get('time', '')} answer to the owner]\n{best_paragraphs(msg.get('text') or '', q_tokens, 900)}"
         for msg in chosen
     ]
+    if promise:
+        return picked, reply_digest(later)
     cache_parts = []
     if own_last is not None:
         cache_parts.append(f"{own_last.get('time', '')}:{best_paragraphs(own_last.get('text') or '', q_tokens, 600)}")
@@ -573,7 +577,7 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         fresh_card = new_matching_card(row["words"], row["target"], open_cards, run_snap.get("card_ids"), matched_items=tracked_items or picked_items) if (cached and watch_other_open) else ""
         card_mark_val = bound_card_fp + ("\n++\n" + fresh_card if fresh_card else "")
         answer_item = tracked_items[0] if (cached and tracked_items) else ("" if cached else primary_item)
-        picked_ans, relevant_ans = request_answers(row, row_thread, answers, answer_item)
+        picked_ans, relevant_ans = match_direct_answers(row["words"], row["target"], row["time"], answers, answer_item, row_thread, row["type"] == "promise")
         place_path = cached.get("place_path", "") if cached else ""
         p_digest = place_digests.get(place_path, "") if place_path else ""
         day_salt = gated_day_salt(cached.get("verdict", ""), tracked_items, bound_card_fp, day_key) if cached else ""
@@ -591,11 +595,11 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         )
 
         if cached and not reopened_rule:
-            if cached.get("verdict") == "RULE" and cached.get("rule_mark") == rmark:
+            if cached.get("verdict") == "RULE" and cached.get("rule_mark") == rmark and (row["type"] != "promise" or cached.get("reply_mark") == relevant_ans):
                 counts["rule_settled"] += 1
                 cached_verdicts.append({
                     "id": row["id"],
-                    "verdict": "DONE",
+                    "verdict": cached.get("ledger_verdict", "DONE"),
                     "probe": "standing-narrow-cache",
                     "probed_at": end_iso,
                     "evidence": cached["evidence"],
@@ -658,7 +662,11 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         run_snap = cache_run_snapshot(entry, cache_runs)
         place_path = entry.get("place_path", "")
         p_digest = place_digests.get(place_path, "") if place_path else ""
-        if compute_rule_mark(
+        changed = False
+        if saved_row["type"] == "promise":
+            later = later_replies(answers, saved_thread, saved_row["time"])
+            changed = entry.get("reply_mark") != (reply_digest(later) if later else "")
+        if not changed and compute_rule_mark(
             saved_row["words"],
             saved_row["target"],
             board_items,
@@ -688,7 +696,7 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
     promise_threads = {e["thread"] for e in to_check if e["row"]["type"] == "promise"}
     plan_answers = []
     if check_threads:
-        min_t = min((e["row"].get("time", "") for e in to_check), default="")
+        min_t = min(filter(None, (instant(e["row"].get("time")) for e in to_check)), default=None)
         q_sets = [set(tokenize(f"{e['row']['words']} {e['row']['target']}")) for e in to_check]
         req_secs = {(e["row"].get("time", "") or "")[:19] for e in to_check}
         req_runs = set()
@@ -702,8 +710,8 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             if a.get("thread_id") not in check_threads:
                 continue
             text = a.get("text") or ""
-            in_run = (bool(a.get("run_id")) and a["run_id"] in req_runs) or (not a.get("run_id") and (a.get("time") or "") > min_t)
-            if not in_run and min_t and authors.parse(a["time"]) <= authors.parse(min_t):
+            in_run = (bool(a.get("run_id")) and a["run_id"] in req_runs) or (not a.get("run_id") and (not min_t or authors.parse(a["time"]) > min_t))
+            if not in_run and min_t and authors.parse(a["time"]) <= min_t:
                 continue
             if a["thread_id"] in promise_threads:
                 plan_answers.append(a)
@@ -802,6 +810,7 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
         "",
         f"VERDICT RULES (strictly as of {end_iso}):",
         "- RULE: A standing rule or conditional guardrail with no end date when it already stands at an observable place (an open board task key in `item`, a waiting card named by id in `evidence`, or a live rule file path in `place_path`) AND no active board task's Finished when bypasses or contradicts it. A note in chat or agent memory alone is never an observable place or backing for a standing rule or promise. Evidence must start with 'stands as a rule at <PLACE>:'.",
+        "- PROMISE overrides both DONE and RULE. For DONE cite an exact later reply timestamp in reply_at and say what it delivered in evidence, or name the observed live result and its source in live_result. Check the full reply against the promise. A plan, reworded intention, similar words or unrelated result never counts. A claimed correction outweighs an earlier readiness claim only for the same work. Board coverage only, even completed, cannot deliver a promise. Use GATED for active work, UNVERIFIED for missing proof. A standing promise needs a live rule file for RULE, otherwise keep tracking it.",
         "- DONE: Every material part the owner would notice is done, answered directly to the owner in chat, withdrawn/superseded by the owner, stands completely in an active open board task's Finished when line, or stands completely in the Finished when line of a board task completed (Done) after the request was made (unless the request asks to reopen or add new work after it closed). Completing a task whose Finished when omitted a material part (such as a previously INCOMPLETE task) does not cover the omitted part. A partial reply or promise to look later is not DONE unless every remaining open part stands in an open board task's Finished when line or an open card.",
         "- GATED: Every material part is clearly looked after and waiting on a future date/condition, an open card (name its card id in `evidence`), or open work whose Finished when line itself covers every material part and condition.",
         "- INCOMPLETE: An open board task quotes or tracks the request/promise, but its Finished when line leaves out or contradicts a material part or condition the owner would notice. A note in a board comment or chat reply does not fix an incomplete Finished when line.",
@@ -809,7 +818,7 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
         "- UNVERIFIED: Cannot tell from the record whether a material part is covered.",
         "",
         f"Write {len(to_check)} JSON lines (one per ID in order: {', '.join(ids)}) to {judged_path}:",
-        '{"id":"<exact id>","verdict":"RULE|DONE|GATED|INCOMPLETE|DROPPED|UNVERIFIED","item":"PROJ-NNN or empty string","place_path":"optional live rule file path for RULE","evidence":"at most 45 words naming exact item/card/file/timestamp"}',
+        '{"id":"<exact id>","verdict":"RULE|DONE|GATED|INCOMPLETE|DROPPED|UNVERIFIED","item":"PROJ-NNN or empty string","place_path":"optional live rule file path for RULE","reply_at":"for a delivered promise, exact reply time","live_result":"or observed result with source","evidence":"at most 45 words naming exact item/card/file/timestamp"}',
         "",
     ])
     return {"request_files": request_files, "task_md": task_md, "board_files": board_files, "ids": ids}
@@ -841,7 +850,7 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
         if not evidence:
             problems.append(f"{rid}: empty evidence")
             continue
-        judged_by_id[rid] = {"id": rid, "verdict": verdict, "item": item, "place_path": place_path, "evidence": evidence}
+        judged_by_id[rid] = {"reply_at": rec.get("reply_at"), "live_result": rec.get("live_result"), "id": rid, "verdict": verdict, "item": item, "place_path": place_path, "evidence": evidence}
 
     expected_ids = {r["id"] for r in plan["to_check"]}
     for rid in sorted(expected_ids - set(judged_by_id)):
@@ -899,12 +908,25 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
                 problems.append(f"{rid}: RULE evidence must start with 'stands as a rule at <PLACE>:'")
                 continue
 
+        promise = entry["row"]["type"] == "promise"
+        if promise and nv == "DONE":
+            reply = judged["reply_at"]
+            live = judged["live_result"]
+            if reply and any(a["time"] == reply for a in promise_replies(entry, plan_answers or [], True)):
+                judged["evidence"] = reply + " " + judged["evidence"]
+            elif isinstance(live, str) and live.strip():
+                judged["evidence"] = live.strip() + " " + judged["evidence"]
+            else:
+                nv = "GATED" if tracked_items or bound_card_fp else "UNVERIFIED"
+                label = "board coverage only" if tracked_items or tracked_closed else "delivery unverified"
+                judged["evidence"] = label + ": " + judged["evidence"]
         tally[nv] += 1
         fl_fp = finish_lines_fingerprint(tracked_items, open_by_key)
         closed_fp = closed_refs_fingerprint(tracked_closed, closed_by_key)
         new_primary = tracked_items[0] if tracked_items else ""
-        if plan_answers is not None:
-            _, relevant_ans = request_answers(entry["row"], entry.get("thread", ""), plan_answers, new_primary)
+        if plan_answers is not None and not promise:
+            row = entry["row"]
+            _, relevant_ans = match_direct_answers(row["words"], row["target"], row["time"], plan_answers, new_primary, entry.get("thread", ""))
         else:
             relevant_ans = entry["cache_relevant_answer"]
         cmark = content_mark(
@@ -918,7 +940,13 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
         )
         rmark = rule_mark(fl_fp, bound_card_fp, p_digest)
 
+        ledger_v = TO_LEDGER_VERDICT[nv]
+        if promise and nv == "RULE" and not p_digest:
+            ledger_v = "GATED"
+            judged["evidence"] = "coverage only: " + judged["evidence"]
         updated_cache[entry["wish_key"]] = {
+            "ledger_verdict": ledger_v,
+            "reply_mark": relevant_ans if promise else "",
             "primary_item": new_primary,
             "tracked_items": tracked_items,
             "tracked_closed": tracked_closed,
@@ -933,7 +961,6 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
             "row": entry["row"],
         }
 
-        ledger_v = TO_LEDGER_VERDICT[nv]
         verdict_rows.append({
             "id": rid,
             "verdict": ledger_v,
