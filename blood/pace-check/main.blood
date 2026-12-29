@@ -2038,15 +2038,17 @@ priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 nee
         if sample is .Some((used, next_reset)) {
             row.detail = .Some("watch=$started used=$used reset=$next_reset")
             if weekly_refilled(previous, used, reset, next_reset) {
-                let saved = save_stop(paths, plan, "allowance refilled", now, timer) == 0
+                // A partial stop refreshes stopped_at. Carry the refill identity through that attempt.
+                let reason = "refill-$started"
+                let saved = save_stop(paths, plan, reason, now, timer) == 0
                 let coord = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
                 row.outcome = if saved { "awaiting-stop" } else { "hold-failed" }
                 append_log(paths, row)
-                let body = "URGENT: STOP $plan. Weekly allowance refilled ($previous% to $used%). Local hold saved=$saved. Run `pace-check stop $plan` now."
+                let body = "URGENT: STOP $plan. Weekly allowance refilled ($previous% to $used%). Local hold saved=$saved. Run `pace-check stop $plan --reason $reason` now."
                 let (sent, err) = if coord.is_empty() { (false, "Missing Coordinator thread") } else { send_t3_message(paths, coord, body, true) }
                 let stopped = completed_stop(paths, plan, ts_ms(now))
                 if !stopped && saved && !coord.is_empty() && read_queue_strict(paths) is .Ok(q)
-                    && is_plan_stopped(q, plan) is .Some(hold) && hold.stopped_at == row.utc {
+                    && is_plan_stopped(q, plan) is .Some(hold) && hold.reason == reason {
                     let (ok, why) = send_t3_message(paths, coord, body, true)
                     sent = ok
                     err = why

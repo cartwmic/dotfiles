@@ -118,7 +118,12 @@ class PaceCheckCli(unittest.TestCase):
             "body = sys.stdin.read()\n"
             "if body.startswith('URGENT: STOP codex'):\n"
             "    with open(os.path.join(os.environ['PACE_CHECK_STATE_DIR'], 'queue.json')) as queue:\n"
-            "        assert json.load(queue)['stopped_plans'][0]['plan'] == 'codex'\n"
+            "        state = json.load(queue)\n"
+            "        assert state['stopped_plans'][0]['plan'] == 'codex'\n"
+            "    if os.environ.get('CHANGE_HOLD'):\n"
+            "        state['stopped_plans'][0]['reason'] = 'manual'\n"
+            "        if os.environ['CHANGE_HOLD'] == 'release': state['stopped_plans'] = []\n"
+            "        with open(queue.name, 'w') as out: json.dump(state, out)\n"
             "    assert wait and args[2] == 'coord-thread-1'\n"
             "    if os.environ.get('FAIL_FIRST_TURN') and not os.path.exists(log_path):\n"
             "        open(log_path, 'a').write(json.dumps({'thread': args[2], 'body': body}) + '\\n')\n"
@@ -131,8 +136,11 @@ class PaceCheckCli(unittest.TestCase):
             "                assert any(h['plan'] == 'codex' for h in json.loads(snapshot)['stopped_plans'])\n"
             "                assert json.load(open(os.environ['BUSY_TURN']))['local_threads']\n"
             "                assert 'stop-unconfirmed' not in open(os.path.join(os.environ['PACE_CHECK_STATE_DIR'], 'log.jsonl')).read()\n"
-            "        assert '`pace-check stop codex`' in body\n"
-            "        subprocess.run([os.environ['COORD_STOP'], 'stop', 'codex'], check=True)\n"
+            "        command = body.split('`')[1].split()\n"
+            "        assert command[:3] == ['pace-check', 'stop', 'codex']\n"
+            "        os.environ['PACE_CHECK_NOW'] = os.environ['PACE_CHECK_NOW'].replace(':00Z', ':05Z')\n"
+            "        open(log_path, 'a').write(json.dumps({'thread': args[2], 'body': body}) + '\\n')\n"
+            "        sys.exit(subprocess.call([os.environ['COORD_STOP'], *command[1:]]))\n"
             "if os.path.exists(fail_flag):\n"
             "    sys.stderr.write('simulated t3 delivery outage\\n')\n"
             "    sys.exit(1)\n"
@@ -882,6 +890,18 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(len(self.sends_log.read_text().splitlines()), 2)
         self.assertIn("stop-unconfirmed", (self.state_dir / "log.jsonl").read_text())
 
+    def test_release_or_replacement_cancels_refill_reminder(self) -> None:
+        _write_fake_bin(self.dir / "sleep", 'test "$1" = 120')
+        for action in ("release", "replace"):
+            with self.subTest(action=action):
+                self.sends_log.unlink(missing_ok=True)
+                Path(str(self.sends_log) + ".sample").unlink(missing_ok=True)
+                result = self.run_cli("push-watch", "codex", extra_env={
+                    "PATH": str(self.dir) + os.pathsep + os.environ["PATH"], "CHANGE_HOLD": action,
+                })
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(len(self.sends_log.read_text().splitlines()), 1)
+
     def test_refill_without_coordinator_still_holds(self) -> None:
         self.assertEqual(self.run_cli("push-watch", "--help").returncode, 0)
         _write_fake_bin(self.dir / "sleep", 'test "$1" = 120')
@@ -994,6 +1014,9 @@ class PaceCheckCli(unittest.TestCase):
             "elif tool == 't3_thread_interrupt':\n"
             "    tid = payload['threadId']\n"
             "    if st.get('refuse_thread') == tid:\n"
+            "        if st.get('refuse_once'):\n"
+            "            st['refuse_thread'] = ''\n"
+            "            open(state_path, 'w').write(json.dumps(st))\n"
             "        print(json.dumps({'isError': True, 'content': [{'type': 'text', 'text': 'refused'}]}))\n"
             "    else:\n"
             "        if eid:\n"
@@ -1134,22 +1157,24 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual([s["thread"] for s in sends_final], ["t-ag-hi", "t-cx-new"])
 
         _write_fake_bin(fake_bin_dir / "sleep", 'test "$1" = 120 && touch "$HOME/waited"')
-        for signal in ("", "reset"):
+        for minute, signal in enumerate(("partial", "", "reset"), 10):
             with self.subTest(signal=signal):
+                self.sends_log.unlink(missing_ok=True)
                 Path(str(self.sends_log) + ".sample").unlink(missing_ok=True)
                 (self.dir / "waited").unlink(missing_ok=True)
                 mcp_state.write_text(json.dumps({
                     "local_threads": [{"threadId": "t-cx-hi", "providerInstanceId": "codex", "model": "gpt-6.3-astra"}],
-                    "remote_threads": {}, "queues": {"t-cx-hi": ["pending"]}, "refuse_thread": "",
+                    "remote_threads": {}, "queues": {"t-cx-hi": ["pending"]},
+                    "refuse_thread": "t-cx-hi" if signal == "partial" else "", "refuse_once": True,
                 }))
-                watch = self.run_cli("push-watch", "codex", now="2026-12-28T06:10:00Z", extra_env={
+                watch = self.run_cli("push-watch", "codex", now=f"2026-12-28T06:{minute}:00Z", extra_env={
                     "T3_ACP_MCP_NODE": str(fake_mcp), "T3_ACP_MCP_ENTRYPOINT": "",
                     "PATH": f"{fake_bin_dir}:{os.environ['PATH']}", "XDG_STATE_HOME": str(xdg_state),
                     "COORD_STOP": str(self._binary), "RESET_ONLY": signal, "BUSY_TURN": str(mcp_state) if signal else "",
                 })
                 self.assertEqual(watch.returncode, 0, watch.stderr)
                 self.assertTrue((self.dir / "waited").exists())
-                self.assertEqual(len(self.sends_log.read_text().splitlines()), 3 if not signal else 4)
+                self.assertEqual(len(self.sends_log.read_text().splitlines()), 2 if signal == "partial" else 1)
                 state = json.loads(mcp_state.read_text())
                 self.assertEqual(state["local_threads"], [])
                 self.assertEqual(state["queues"]["t-cx-hi"], [])
