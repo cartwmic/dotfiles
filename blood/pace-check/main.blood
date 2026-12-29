@@ -2038,7 +2038,6 @@ priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 nee
         if sample is .Some((used, next_reset)) {
             row.detail = .Some("watch=$started used=$used reset=$next_reset")
             if weekly_refilled(previous, used, reset, next_reset) {
-                // A partial stop refreshes stopped_at. Carry the refill identity through that attempt.
                 let reason = "refill-$started"
                 let saved = save_stop(paths, plan, reason, now, timer) == 0
                 let coord = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())

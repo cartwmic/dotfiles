@@ -116,6 +116,11 @@ class PaceCheckCli(unittest.TestCase):
             "    sys.stderr.write('Unrecognized flag or bad args: ' + repr(args) + '\\n')\n"
             "    sys.exit(2)\n"
             "body = sys.stdin.read()\n"
+            "if os.path.exists(fail_flag):\n"
+            "    sys.stderr.write('simulated t3 delivery outage\\n')\n"
+            "    sys.exit(1)\n"
+            "first_delivery = not os.path.exists(log_path)\n"
+            "open(log_path, 'a').write(json.dumps({'thread': args[2], 'body': body}) + '\\n')\n"
             "if body.startswith('URGENT: STOP codex'):\n"
             "    with open(os.path.join(os.environ['PACE_CHECK_STATE_DIR'], 'queue.json')) as queue:\n"
             "        state = json.load(queue)\n"
@@ -125,8 +130,7 @@ class PaceCheckCli(unittest.TestCase):
             "        if os.environ['CHANGE_HOLD'] == 'release': state['stopped_plans'] = []\n"
             "        with open(queue.name, 'w') as out: json.dump(state, out)\n"
             "    assert wait and args[2] == 'coord-thread-1'\n"
-            "    if os.environ.get('FAIL_FIRST_TURN') and not os.path.exists(log_path):\n"
-            "        open(log_path, 'a').write(json.dumps({'thread': args[2], 'body': body}) + '\\n')\n"
+            "    if os.environ.get('FAIL_FIRST_TURN') and first_delivery:\n"
             "        sys.exit(1)\n"
             "    if os.environ.get('COORD_STOP'):\n"
             "        import subprocess\n"
@@ -139,12 +143,7 @@ class PaceCheckCli(unittest.TestCase):
             "        command = body.split('`')[1].split()\n"
             "        assert command[:3] == ['pace-check', 'stop', 'codex']\n"
             "        os.environ['PACE_CHECK_NOW'] = os.environ['PACE_CHECK_NOW'].replace(':00Z', ':05Z')\n"
-            "        open(log_path, 'a').write(json.dumps({'thread': args[2], 'body': body}) + '\\n')\n"
-            "        sys.exit(subprocess.call([os.environ['COORD_STOP'], *command[1:]]))\n"
-            "if os.path.exists(fail_flag):\n"
-            "    sys.stderr.write('simulated t3 delivery outage\\n')\n"
-            "    sys.exit(1)\n"
-            "open(log_path, 'a').write(json.dumps({'thread': args[2], 'body': body}) + '\\n')\n",
+            "        sys.exit(subprocess.call([os.environ['COORD_STOP'], *command[1:]]))\n",
             encoding="utf-8",
         )
         self.fake_t3 = _write_fake_bin(self.dir / "fake-t3", f'exec "{sys.executable}" "{t3_script}" "$@"')
@@ -901,6 +900,8 @@ class PaceCheckCli(unittest.TestCase):
                 })
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(len(self.sends_log.read_text().splitlines()), 1)
+                last = (self.state_dir / "log.jsonl").read_text().splitlines()[-1]
+                self.assertEqual(json.loads(last)["outcome"], "stop-unconfirmed")
 
     def test_refill_without_coordinator_still_holds(self) -> None:
         self.assertEqual(self.run_cli("push-watch", "--help").returncode, 0)
