@@ -417,7 +417,8 @@ fs.writeFileSync(mistakesMode, 'url');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('mistakes-report', `m=$(cat '${mistakesMode}')\ncase "$m" in url) echo "building"; echo "https://shartifacts.example/a/mistakes-1";; nourl) echo "done";; fail) echo "report broke" >&2; exit 1;; esac`);
 fs.mkdirSync(path.join(os.homedir(), '.local/share/chezmoi'), { recursive: true }); // where the Monday job starts the cases
 process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases', 'exit 0');
-process.env.STEWARD_AGENT_CHECK_BIN = fakeBin('agent-check', 'exit 0');
+process.env.STEWARD_AGENT_CHECK_BIN = fakeBin('agent-check', `mkdir -p "${tmpState}/agent-ops"
+echo '{"action":"utility-sample","rule":"unverified-assertion","errors":0,"outcome":"ok","action_id":"'$$'","ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}' >> "${tmpState}/agent-ops/agent-check-utility.jsonl"`);
 const setMistakes = (m) => fs.writeFileSync(mistakesMode, m);
 // `t3-link-renew --json` as link-renew-daily runs it: the mode file holds its stdout (or \`exit:N\`: no output, that exit code).
 const linkMode = path.join(tmpRoot, 'link-mode');

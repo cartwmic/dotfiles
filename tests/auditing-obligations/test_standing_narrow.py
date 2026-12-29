@@ -706,6 +706,51 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(tsv_rows(out / "NEW.tsv"), [])
         self.assertNotIn(finding["id"], (STATE / "standing/open.tsv").read_text())
 
+    def test_standalone_promise_delivery_and_correction(self):
+        self.add_msg("2030-05-01T09:06:00Z", "Another thread")
+        home = self.t3 / "home"
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([]), "HOME": str(home)}
+        path = home / ".gemini/antigravity/brain/agy/.system_generated/logs/transcript.jsonl"
+        path.parent.mkdir(parents=True)
+
+        def run(*args):
+            result = stand(*args, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        def append(n, time, text):
+            with path.open("a") as stream:
+                print(json.dumps(dict(step_index=n, created_at=time, type="PLANNER_RESPONSE",
+                                      source="USER_EXPLICIT" if n == 1 else "MODEL", content=text)), file=stream)
+            stamp = datetime.datetime.fromisoformat(time.replace("Z", "+00:00")).timestamp()
+            os.utime(path, (stamp, stamp))
+
+        append(1, "2030-05-01T09:09:00Z", "mcp: why did exports fail?")
+        append(2, "2030-05-01T09:10:00Z", "I will fix exports")
+        append(3, "2030-05-01T09:12:00Z", "Exports fixed")
+        out = Path(json.loads(run("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "600", "--t3-home", str(self.t3)))["out"])
+        source, = (out / "threads").glob("standalone-*.json")
+        row = make_reg_row("P", "I will fix exports", "fix exports", "2030-05-01T09:10:00Z", "promise", str(source))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        run("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3))
+        self.assertIn("Exports fixed", (out / "narrow/requests/P.md").read_text())
+        self.assertIn("Exports fixed", run("replies", "--out", str(out), "P", "--all"))
+        judged = {"id": "P", "verdict": "DONE", "reply_at": "2030-05-01T09:12:00.000Z", "evidence": "Exports fixed"}
+        (out / "narrow/judged.jsonl").write_text(json.dumps(judged) + "\n")
+        run("merge-verdicts", "--out", str(out))
+        run("settle", "--out", str(out), "--now", "2030-05-01T10:00:00Z")
+        append(4, "2030-05-02T09:15:00Z", "Correction: exports still fail")
+        out = Path(json.loads(run("inputs", "--now", "2030-05-02T10:00:00Z", "--run-id", "601", "--t3-home", str(self.t3)))["out"])
+        source, = (out / "threads").glob("standalone-*.json")
+        found = json.loads(run("earlier", "--out", str(out), str(source), "4", "will fix", "--t3-home", str(self.t3)))
+        self.assertEqual(found["earlier"]["text"], "I will fix exports")
+        self.assertNotEqual(found["correction"], found["earlier"]["message_id"])
+        row.update(source=str(source), ref=f"correction {found['correction']} promise {found['earlier']['message_id']}",
+                   time=found["earlier"]["time"])
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        run("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3))
+        self.assertIn("Correction: exports still fail", (out / "narrow/requests/P.md").read_text())
+
     def test_correction_an_hour_after_delivery(self):
         self.check_corrected_delivery("2030-05-01T10:12:00.000Z", "2030-05-01T11:00:00Z")
 

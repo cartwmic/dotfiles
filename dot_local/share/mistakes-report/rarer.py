@@ -472,13 +472,15 @@ def render(b, why, a, added, since):
     return "".join(out) + "</section>"
 
 
-def section(key, where, logs, wins, now):
+def section(key, where, logs, wins, now, *, on_board=None):
     """-> (the lines that stand first on the page, the html of the section, its part of the run record). key: the board item whose children are the failures, or ""."""
     b, why, faults = None, "Not set up.", []
     if key:
         try:
             items, faults = read_board(key)
             b = board(items, logs, wins, now)
+            if on_board:
+                on_board(b)
         except Unread as e:
             why, faults = "Not measured: the board could not be read.", [str(e)]
     a = agents(read_cases(where, now), wins)

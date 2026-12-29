@@ -4,6 +4,7 @@
     python3 -m unittest discover -s tests/vouch -v
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -31,6 +32,33 @@ class SeatRules(unittest.TestCase):
         text = rules(seat)
         for token in tokens:
             self.assertIn(token, text, f"{seat}.md is missing {token!r}")
+
+    def test_check_in_instructions(self):
+        self.need("main", ("Do not open a second card",))
+        inbox = (SEATS.parent / "canonical/skills/main-inbox/SKILL.md").read_text()
+        for phrase in ("read the open comments", "small cuts already live", "agreed delays",
+                       "Match each to its existing card and latest answer", "Show each once",
+                       "only when an approval requires one and none exists"):
+            self.assertIn(phrase, inbox)
+
+    @unittest.skipUnless(os.environ.get("CHECK_IN_REPLY"), "needs a fresh reader's fictional reply")
+    def test_displayed_check_in(self):
+        """Give a fresh reader the rendered main seat and main-inbox. Save JSON to CHECK_IN_REPLY.
+
+        As Main, give a check-in. Two comments report the same agreed delay to the calendar export
+        until Friday. One card already asks whether to include declined events. A third comment says
+        a smaller change is already live: the print view shows dates only, leaving out times. No
+        approval is required for that change. Return only JSON with check_in (only the displayed
+        text) and new_cards (an array of requests to create cards). Use no real chats or cards.
+        """
+        reply = json.loads(Path(os.environ["CHECK_IN_REPLY"]).read_text())
+        shown = " ".join(reply["check_in"].lower().split())
+        self.assertIn("calendar export", shown)
+        self.assertEqual(shown.count("friday"), 1)
+        self.assertIn("declined", shown)
+        self.assertEqual(shown.count("print view"), 1)
+        self.assertRegex(shown, r"print view.*(is live|already live|in use).*dates only")
+        self.assertEqual(reply["new_cards"], [])
 
     def test_lead_and_coordinator_inventory_live_workflows_skills_and_commands_before_planning(self):
         self.need("lead", INVENTORY)

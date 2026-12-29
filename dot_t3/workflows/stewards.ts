@@ -103,7 +103,9 @@ function countBy(words: string[]): string {
 const ALL_CLEAR = "HEALTHY";
 // The message for the rows a settled run has to send, or ALL_CLEAR when there are none. Like every finding it starts with what was found and what it needs; the counts and the rows follow. `first_seen` is the day the finding was found. `notRead` is what the audit could not read; undefined means that is not known, which is not the same as none.
 export function findingsMessage(send: LedgerRow[], notRead: string[] | undefined, ledgerFile: string): string {
-  if (!send.length) return ALL_CLEAR;
+  if (!send.length) return notRead?.length
+    ? ["The audit could not read every source. Check what was missed.", ...notRead].join("\n")
+    : ALL_CLEAR;
   // What the Coordinator was told on an earlier day stands in one line each, with the day it was found.
   const standing = send.filter((r) => r.reason === "standing");
   const news = send.filter((r) => r.reason !== "standing");
@@ -770,7 +772,7 @@ const STEWARDS: StewardSpec[] = [
     },
     task:
       "Audit, every hour, of what the owner asked and was promised, with the auditing-obligations skill (its scripts are in ~/.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/; read its SKILL.md, step list and `Standing audits` section first). " +
-      "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests, one file per thread, with ADAPT-ARGS.txt, THREADS.tsv and NOT-READ.txt, into OUT. For the register read no other thread and no session record as a source. " +
+      "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests, one file per thread, with ADAPT-ARGS.txt, THREADS.tsv and NOT-READ.txt, into OUT. Include the supplied standalone exchanges with uncertain authorship as the skill directs. Read no additional threads or raw session files for the register. Keep unread entries in NOT-READ.txt. " +
       "1. Save, as JSON per references/inputs.md into OUT/extra/, the owner's shartifacts comments that changed in the window (the `comments` key alone, not the page). Pull requests and Plane items are no source. Name anything you could not fetch in OUT/NOT-READ.txt. " +
       "2. Run `python3 -I <skill>/scripts/standing.py carry --out OUT`. " +
       "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/ when there are inputs. Keep wish-finding small and replaceable (shared message tags will replace it later): extract owner asks and agent promises from OUT/sources/ with one read-only small-model helper per file (or do it yourself when there is one short file), giving every helper `What is a request` in `Standing audits`, word for word. When a reply corrects a delivery report, you or your helper may use `standing.py earlier --out OUT SOURCE NUMBER TERM` now to find the original promise in the same conversation, including Main. Follow the skill for both message ids or a missing match. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing). Join, drop or reword no row yourself, by hand or with a script. When there is nothing to extract, merge carry.tsv alone; when both are empty, continue to step 4 with `--allow-empty` so changed standing rules are still checked. " +
@@ -870,21 +872,28 @@ function newsOf(r: PrecheckResult, finding: string, notRead: string[], before: T
   };
 }
 
-// Run `agent-check utility-sample` on Mondays or when the last recorded sample is older than 7 days (or missing).
-export function shouldRunUtilitySample(now: Date, utilityLogPath: string): boolean {
-  if (now.getDay() === 1) return true;
-  if (!fs.existsSync(utilityLogPath)) return true;
-  let latest = -Infinity;
-  for (const line of readLines(utilityLogPath)) {
+// The sampler writes one row for the sole stop rule, tagged with the run ID.
+function latestSample(file: string) {
+  let latest: { id: string; time: number } | undefined;
+  if (!fs.existsSync(file)) return latest;
+  for (const line of readLines(file)) {
+    if (!line.trim()) continue;
+    latest = undefined;
     try {
       const row = JSON.parse(line);
-      const t = Date.parse(String(row?.ts ?? ""));
-      if (Number.isFinite(t) && t > latest) latest = t;
+      const time = Date.parse(row.ts);
+      if (row.action === "utility-sample" && row.rule === "unverified-assertion" && typeof row.action_id === "string" && row.action_id &&
+          Number.isFinite(time) && row.errors === 0 && ["ok", "no-sample"].includes(row.outcome)) latest = { id: row.action_id, time };
     } catch {
-      // ignore malformed line
+      // An incomplete last record cannot prove the sample ran.
     }
   }
-  return !Number.isFinite(latest) || now.getTime() - latest > 7 * DAY_MS;
+  return latest;
+}
+
+export function shouldRunUtilitySample(now: Date, utilityLogPath: string): boolean {
+  const latest = latestSample(utilityLogPath);
+  return now.getDay() === 1 || !latest || now.getTime() - latest.time > 7 * DAY_MS;
 }
 
 async function maybeRunUtilitySample(now: Date): Promise<string> {
@@ -892,8 +901,13 @@ async function maybeRunUtilitySample(now: Date): Promise<string> {
   if (!shouldRunUtilitySample(now, utilityLog)) return "";
   const bin = process.env.STEWARD_AGENT_CHECK_BIN || path.join(os.homedir(), ".local/bin/agent-check");
   if (!fs.existsSync(bin)) return `Weekly stop-hook utility sample skipped: agent-check is not installed (${bin})`;
+  const prior = latestSample(utilityLog)?.id;
   const r = await runCommandResult(bin, ["utility-sample"], { timeout: 10 * 60_000, env: { ...process.env, PATH: checkPath() } });
-  return r.code === 0 ? "" : `Weekly stop-hook utility sample failed: ${lastLineOf(r.stderr) || `agent-check exited ${r.code}`}`;
+  if (r.code === 0) {
+    const latest = latestSample(utilityLog);
+    return latest && latest.id !== prior ? "" : "Weekly stop-hook utility sample incomplete: no new result";
+  }
+  return `Weekly stop-hook utility sample failed: ${lastLineOf(r.stderr) || `agent-check exited ${r.code}`}`;
 }
 
 // `computers`: which computers were read, for a report that says it at its top. `readings`: their numbers, for its tables.
@@ -913,14 +927,15 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
     const own = path.join(tryOutDir(), "mistakes-report");
     if (tryOut && fs.existsSync(skillStateDir("mistakes-report"))) fs.cpSync(skillStateDir("mistakes-report"), own, { recursive: true }); // it compares with the saved weeks
     const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts }))), ...(tryOut ? ["--no-publish", "--state-dir", own] : [])], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
-    if (r.code !== 0) return fail(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
+    const todo = off ? [] : r.stdout.split("\n").filter((line) => line.startsWith("todo: ")).map((line) => line.slice(6));
+    const repeat = todo.length ? `Failures that repeat: ${todo.join(" ")}\nIt needs you to finish, repeat or start repairs as your playbook says, without asking the owner.` : "";
+    const pageFailed = (message: string) => ({ ...fail(message), wrong: [repeat, untried].filter(Boolean).join("\n") });
+    if (r.code !== 0) return pageFailed(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
     const url = lastLineOf(r.stdout);
     const page = path.join(own, "page.html");
     if (tryOut) return url === `page written to ${page}` ? { status: "quiet", text: "", detail: page, runId } : fail("mistakes-report did not say that it only wrote the page");
-    if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
-    const todo = off ? [] : r.stdout.split("\n").filter((line) => line.startsWith("todo: ")).map((line) => line.slice(6));
+    if (!/^https?:\/\/\S+$/.test(url)) return pageFailed("mistakes-report printed no page URL (its last line was not one)");
     const steps = r.stdout.split("\n").find((line) => line.startsWith("state: ")); // none when the board could not be read
-    const repeat = todo.length ? `Failures that repeat: ${todo.join(" ")}\nIt needs you to finish, repeat or start repairs as your playbook says, without asking the owner.` : "";
     return { status: "quiet", text: repeat, wrong: untried, detail: url, runId, ...(steps && !off && { state: JSON.parse(steps.slice(7)) }) };
   }
   if (pre.kind === "skill-script") {
@@ -1127,14 +1142,15 @@ for (const spec of STEWARDS) {
             const isMistakes = spec.precheck!.kind === "mistakes-report";
             const daily = isMistakes && !tryOut;
             const news = daily && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", readings.flatMap((x) => (x.counts ? Object.keys(x.counts.failed).map((log) => `${log} on ${x.name}`) : [x.name])), lastTold(spec.name)) : undefined;
+            const known = news?.text || (daily && checked.status === "failed" ? [checked.wrong, ownReport?.finding].filter(Boolean).join("\n") : "");
             const wakeMistakes = isMistakes && (checked.status === "quiet" || (daily && checked.status === "failed"));
             const wakeContext = wakeMistakes
               ? checked.status === "failed"
-                ? `Page of repeated failures failed: ${checked.detail}`
+                ? [`Page of repeated failures failed: ${checked.detail}`, known].filter(Boolean).join("\n")
                 : [`Page of repeated failures: ${checked.detail}`, news?.text ?? "", !daily ? checked.wrong ?? "" : ""].filter(Boolean).join("\n\n")
               : "";
             const r = wakeMistakes
-              ? { ...checked, status: "wake" as const, text: wakeContext, ...(news?.text ? { news: news.text } : {}), ...(checked.status === "quiet" ? { url: checked.detail } : {}) }
+              ? { ...checked, status: "wake" as const, text: wakeContext, ...(known ? { news: known } : {}), ...(checked.status === "quiet" ? { url: checked.detail } : {}) }
               : checked;
             const withRun = { ...runExtra, ...(r.runId && { run_id: r.runId }), ...(news && { told: news.told, ...(news.text && { tells: true }) }) };
             if (checked.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", checked.detail, withRun);
@@ -1188,8 +1204,12 @@ for (const spec of STEWARDS) {
           }
         }),
       );
+      function* failedRetro(outcome: string, summary: string) {
+        if (!precheckNews) return yield* end({ outcome, summary });
+        return yield* tellFinding([precheckNews, "Daily retro did not finish: " + summary, precheckUrl].filter(Boolean).join("\n"));
+      }
       if (!loaded.ok) {
-        return yield* end({ outcome: "config-failed", summary: loaded.detail });
+        return yield* failedRetro("config-failed", loaded.detail);
       }
       const seatModel = JSON.parse(loaded.scoutJson);
       const seatTitle = seat === "lead" ? "Lead" : "Scout";
@@ -1238,7 +1258,7 @@ for (const spec of STEWARDS) {
           );
           if (!(yield* settledAnyway())) {
             yield* logCost(loaded.threadId);
-            return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+            return yield* failedRetro("failed", reason.slice(0, 500));
           }
           res = { value: NO_RESULT, thread: reused.thread };
         } else {
@@ -1316,7 +1336,7 @@ for (const spec of STEWARDS) {
         );
         if (!earlyReport && (!threadId || !(yield* settledAnyway()))) {
           yield* logCost(threadId);
-          return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+          return yield* failedRetro("failed", reason.slice(0, 500));
         }
         res = { value: NO_RESULT, thread: freshRes?.thread };
       }
