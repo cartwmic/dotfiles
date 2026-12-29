@@ -231,9 +231,12 @@ class ClassifyTest(Base):
     def test_failed_publication_keeps_known_repair(self):
         import contextlib
         import io
+        from urllib.error import HTTPError
         output = io.StringIO()
-        with contextlib.redirect_stdout(output), self.assertRaises(OSError):
+        with contextlib.redirect_stdout(output), self.assertRaises(HTTPError) as failure:
             mr.publish(self.url + "/unavailable", self.state, "<p>report</p>", writer=None, todo=["repair W-7"])
+        failure.exception.close()
+        self.assertEqual(failure.exception.code, 503)
         self.assertEqual(output.getvalue().splitlines(), ["todo: repair W-7"])
 
     def test_main_prints_a_failure_as_one_line_and_exits_1(self):
