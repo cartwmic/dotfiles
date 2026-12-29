@@ -19,11 +19,11 @@ pub struct ChatReview {
 }
 
 pub fn record_review(mut map: Map<u64, str>, pr_num: u64, ts: str) {
+    if ts.is_empty() { return }
     match map.lookup(pr_num) {
         .None => { map.insert(pr_num, ts.clone()) }
         .Some(prev) => {
-            if prev.is_empty() { return }
-            if ts.is_empty() || ts < prev {
+            if ts < prev {
                 map.insert(pr_num, ts.clone())
             }
         }
@@ -182,14 +182,46 @@ pub fn extract_chat_reviewed_prs(repo: str, chats: [ChatReview]) -> Map<u64, str
     out
 }
 
-/// Check whether an agent-traces review directory listing holds an actual review result.
-pub fn has_trace_review_files(entries: [str]) -> bool {
-    for name in entries {
-        if name == "findings.jsonl" || name == "report.json" || name.starts_with("round-") {
-            return true
+/// Parse `findings.jsonl` from an agent-traces review folder and return the earliest review timestamp (`event` == `round` or `finding`, ignoring `escape` and undated rows).
+pub fn parse_trace_findings_earliest(text: str) -> Option<str> {
+    let earliest: Option<str> = .None
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let bv = std.bytes.of_str(line)
+        let cur = std.json.Cursor.new(bv.view_of())
+        let kind = try { cur.kind()? } catch { std.json.Bad { .. } => continue }
+        if !(kind is .Object) { continue }
+        let ev = ""
+        let at = ""
+        let ok = true
+        while true {
+            let next = try { cur.next_field()? } catch { std.json.Bad { .. } => { ok = false; break } }
+            let .Some(f) = next else { break }
+            let k = try { f.key_str()? } catch { std.json.Bad { .. } => { ok = false; break } }
+            if k == "event" {
+                let fk = try { f.value.kind()? } catch { std.json.Bad { .. } => { ok = false; break } }
+                if fk is .Str {
+                    ev = try { f.value.as_str()? } catch { std.json.Bad { .. } => "" }
+                }
+            } else if k == "at" {
+                let fk = try { f.value.kind()? } catch { std.json.Bad { .. } => { ok = false; break } }
+                if fk is .Str {
+                    let raw = try { f.value.as_str()? } catch { std.json.Bad { .. } => "" }
+                    if !raw.is_empty() {
+                        at = try { common.utc_time(raw)? } catch { common.BadTime { .. } => "" }
+                    }
+                }
+            }
+        }
+        if !ok || at.is_empty() { continue }
+        if ev != "round" && ev != "finding" { continue }
+        match earliest {
+            .None => { earliest = .Some(at) }
+            .Some(prev) => { if at < prev { earliest = .Some(at) } }
         }
     }
-    false
+    earliest
 }
 
 /// Parse the folder name `<repo>#<N>` for `repo`, returning `N` when it matches `short_repo` or `owner-short_repo`.
@@ -250,11 +282,13 @@ priv fn parse_pr_object(mut elem: std.json.Cursor) -> Option<MergedPr> fails { s
                                 }
                             }
                         }
-                        match earliest_gh_review_at {
-                            .None => { earliest_gh_review_at = .Some(submitted) }
-                            .Some(prev) => {
-                                if !prev.is_empty() && (submitted.is_empty() || submitted < prev) {
-                                    earliest_gh_review_at = .Some(submitted)
+                        if !submitted.is_empty() {
+                            match earliest_gh_review_at {
+                                .None => { earliest_gh_review_at = .Some(submitted) }
+                                .Some(prev) => {
+                                    if submitted < prev {
+                                        earliest_gh_review_at = .Some(submitted)
+                                    }
                                 }
                             }
                         }
@@ -310,7 +344,7 @@ pub fn in_window(ts: str, since_utc: str, until_utc: Option<str>) -> bool {
 }
 
 priv fn ts_before_or_at(review_ts: str, merged_at: str) -> bool {
-    review_ts.is_empty() || merged_at.is_empty() || review_ts <= merged_at
+    !review_ts.is_empty() && !merged_at.is_empty() && review_ts <= merged_at
 }
 
 priv fn is_reviewed_before(pr_num: u64, gh_rev: Option<str>, merged_at: str, reviewed: Map<u64, str>) -> bool {

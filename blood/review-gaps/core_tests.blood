@@ -39,14 +39,13 @@ test "extract_chat_reviewed_prs requires review word boundary and repo ownership
     assert df.lookup(1203u64).is_none()
 }
 
-test "trace folder matching and review result files" {
+test "trace folder matching and findings.jsonl review timestamps" {
     assert match_trace_folder("cartwmic/dotfiles", "dotfiles#3083") == .Some(3083u64)
     assert match_trace_folder("cartwmic/cartwmic-homelab-v2", "cartwmic-homelab-v2#997") == .Some(997u64)
     assert match_trace_folder("cartwmic/dotfiles", "homelab#997") == .None
-    assert has_trace_review_files(["body.src.md", "findings.jsonl"])
-    assert has_trace_review_files(["report.json"])
-    assert has_trace_review_files(["round-1"])
-    assert !has_trace_review_files(["body.src.md", "pr-record.md"])
+    assert parse_trace_findings_earliest("{\"event\":\"round\",\"at\":\"2026-12-28T10:00:00Z\"}\n{\"event\":\"escape\",\"at\":\"2026-12-27T09:00:00Z\"}\n") == .Some("2026-12-28T10:00:00")
+    assert parse_trace_findings_earliest("{\"event\":\"escape\",\"at\":\"2026-12-27T23:44:49Z\",\"item\":\"dotfiles#2122\"}\n") == .None
+    assert parse_trace_findings_earliest("{}\n") == .None
 }
 
 test "find_gaps follows bundles, preserves from_bundle, respects until, rejects post-merge reviews, and handles null child mergedAt" {

@@ -184,10 +184,16 @@ class ReviewGapsTests(unittest.TestCase):
             ):
                 traces = root / "traces"
                 (traces / "dotfiles#3001").mkdir(parents=True)
-                (traces / "dotfiles#3001" / "findings.jsonl").write_text("{}\n")
+                (traces / "dotfiles#3001" / "findings.jsonl").write_text(
+                    json.dumps({"event": "round", "at": "2026-12-28T11:00:00Z", "round": 1}) + "\n"
+                )
+                # Escape-only findings.jsonl (like post-merge escape logged by land-io) must NOT mark #3002 reviewed
                 (traces / "dotfiles#3002").mkdir(parents=True)
                 (traces / "dotfiles#3002" / "body.src.md").write_text("draft\n")
                 (traces / "dotfiles#3002" / "pr-record.md").write_text("record\n")
+                (traces / "dotfiles#3002" / "findings.jsonl").write_text(
+                    json.dumps({"event": "escape", "at": "2026-12-27T23:44:49Z", "item": "dotfiles#3002"}) + "\n"
+                )
 
                 bin_dir = root / "bin"
                 bin_dir.mkdir()
