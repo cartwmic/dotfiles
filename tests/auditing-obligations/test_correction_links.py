@@ -152,3 +152,7 @@ class CorrectionLinks(unittest.TestCase):
         settled = world.log_rows("standing-settle")[-1]
         self.assertEqual((settled["corrections"], settled["uncertain"]), (1, 1))
         self.assertNotIn("both still pending", str(support.log_lines()))
+
+
+if __name__ == "__main__":
+    unittest.main()
