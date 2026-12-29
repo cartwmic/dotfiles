@@ -206,28 +206,20 @@ def has_prior_refusal(rows, item, digest, p_digest, request=None):
     )
 
 
-def retry_warning(rows, current, explicit):
-    confirmed = "The earlier check found a gap. We couldn’t check this retry."
-    if explicit:
-        return confirmed
+def retry_warning(rows, current):
+    request = current.get("request_sha256")
+    if not request:
+        return ""
+    sender = current["caller"].partition(":")[0]
     for row in reversed(rows):
-        if row.get("item") != current["item"]:
+        if row.get("item") != current["item"] or row.get("request_sha256") != request:
             continue
-        if str(row.get("caller", "")).partition(":")[0] != current["caller"].partition(":")[0]:
+        if str(row.get("caller", "")).partition(":")[0] != sender:
             continue
-        if row.get("outcome") not in ("refused", "clean", "sent_with_missing"):
-            continue
-        if row.get("request_sha256") and current.get("request_sha256"):
-            if row["request_sha256"] != current["request_sha256"]:
-                # A rewritten file can lose its reference. Its origin alone cannot prove a retry.
-                if (current.get("new_reference") and current.get("origin_sha256")
-                        and current["origin_sha256"] == row.get("origin_sha256")):
-                    return "We couldn’t check this request against your original instructions." if row["outcome"] == "refused" else ""
-                continue
-        elif (row.get("pointers_sha256") != current["pointers_sha256"]
-              or row.get("text_sha256") != current["text_sha256"]):
-            continue
-        return confirmed if row["outcome"] == "refused" else ""
+        if row.get("outcome") == "refused":
+            return "The earlier check found a gap. We couldn’t check this retry."
+        if row.get("outcome") in ("clean", "sent_with_missing"):
+            break
     return ""
 
 
@@ -505,9 +497,6 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         rec["pointers_sha256"] = p_digest
         if request := os.environ.get("WORDS_CHECK_REQUEST"):
             rec["request_sha256"] = text_digest(request)
-        if caller.startswith("change-intent:") and (origin := os.environ.get("WORDS_CHECK_ORIGIN")):
-            rec["origin_sha256"] = text_digest(origin)
-            rec["new_reference"] = os.environ.get("WORDS_CHECK_NEW") == "1"
         if send_with_missing and not has_prior_refusal(read_log_rows(), item_key, digest, p_digest, rec.get("request_sha256")):
             print(
                 "words-check: --send-with-missing requires seeing the reader's finding on this exact text and message set first. "
@@ -542,7 +531,7 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         return finish(1, "refused", loss=True, cost_usd=cost, seconds=reader_s)
     except ReaderError as exc:
         print("words-check: %s (card still opens)" % mask_sign_in(str(exc)), file=sys.stderr)
-        warning = retry_warning(read_log_rows(), rec, send_with_missing)
+        warning = retry_warning(read_log_rows(), rec)
         return finish(0, "reader-error", {"status": "reader_error", "missing": warning}, error=exc.code, warning_shown=bool(warning))
     except CheckError as exc:
         print("words-check: %s" % mask_sign_in(str(exc)), file=sys.stderr)

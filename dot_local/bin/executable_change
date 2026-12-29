@@ -138,9 +138,7 @@ function checkWords(record, sendWithMissing, file) {
   const args = ["-IB", script, "--item", itemKey, "--caller", "change-intent:" + change_id, "--text-stdin"];
   if (sendWithMissing) args.push("--send-with-missing");
   const request = record.retryRef || randomUUID();
-  const env = { ...process.env, WORDS_CHECK_REQUEST: request,
-    WORDS_CHECK_ORIGIN: JSON.stringify([path.resolve(file), record.source]),
-    WORDS_CHECK_NEW: record.retryRef ? "" : "1" };
+  const env = { ...process.env, WORDS_CHECK_REQUEST: request };
   const { status, stdout, stderr, error } = spawnSync("python3", args, { env, input: intentText(record), encoding: "utf8", timeout: 180_000 });
   if (status === 0) {
     let parsed;

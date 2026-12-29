@@ -58,10 +58,9 @@ still opens and the log records `outcome: "reader-error"`. The first failure
 adds nothing. A refused request keeps a random `retryRef` in its file until it opens.
 Preserve it when editing the request. Cards with linked pages use their unique
 card key. A matching reference survives changes to text, links and messages.
-Old logs without references require the same command, item, messages and text.
-If a rewrite loses the reference, the same filename and source message can also
-mean a new question. In that case warn only that the check failed. Store only
-digests of the reference and origin, and record whether a warning was returned.
+Treat a rewritten request without its reference as a new question, even if
+the file, source and text match. An older log without a reference cannot
+identify a retry. Log only the reference digest and whether a warning was returned.
 A failed retry after a refusal (including a proposed repair) shows
 “Missing: The earlier check found a gap. We couldn’t check this retry.”
 

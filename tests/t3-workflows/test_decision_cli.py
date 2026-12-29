@@ -826,7 +826,7 @@ class WordsCheckOnTheCard(Base):
         self.calls.unlink()
         rewritten, _, _ = self.request(lines=["1. Restore the off switch."])
         self.assertEqual(rewritten.returncode, 0, rewritten.stderr)
-        self.assertEqual(self.sent()["missing"], "We couldn’t check this request against your original instructions.")
+        self.assertNotIn("missing", self.sent())
         self.calls.unlink()
         retry, _, _ = self.request(lines=["1. Restore the off switch."], retryRef=retry_ref)
         self.assertEqual(retry.returncode, 0, retry.stderr)

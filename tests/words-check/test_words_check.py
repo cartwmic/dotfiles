@@ -296,7 +296,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
             return json.loads(self.run_check(*args, stdin_text=candidate, WORDS_CHECK_REQUEST="new",
                                              WORDS_CHECK_RUNNER="/bin/false").stdout)["missing"]
         self.assertEqual(failed("Another question."), "")
-        self.assertEqual(failed(text), "The earlier check found a gap. We couldn’t check this retry.")
+        self.assertEqual(failed(text), "")
 
     def test_interleaved_questions_keep_separate_retry_warnings(self):
         def page(name, runner=None):
