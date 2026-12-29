@@ -406,9 +406,9 @@ const savedThread = () => JSON.parse(fs.readFileSync(process.env.STEWARD_THREADS
 const ackCalls = () => standingCalls().filter((c) => c.startsWith('ack '));
 script.answer = () => 'ack';
 
-{
+for (const damaged of [false, true]) {
   clearAll();
-  const home = path.join(tmpRoot, 'chat-store');
+  const home = path.join(tmpRoot, 'chat-store-' + damaged);
   const previous = process.env.T3CODE_HOME;
   process.env.T3CODE_HOME = home;
   process.env.STEWARD_SKILLS_DIR = path.dirname(path.dirname(realStanding));
@@ -431,11 +431,14 @@ for mid, role, minutes, text in [('answer','assistant',3,'The file was sent.'), 
   script.reply = (_, opts) => {
     const out = opts.brief.match(/^OUT: (.+)$/m)[1];
     standing('settle', '--out', out, '--empty');
+    if (damaged) fs.writeFileSync(path.join(out, '../../open.tsv'), 'damaged ledger');
     same(JSON.parse(standing('capture', '--list')), ['owner'], 'the reader gets the correction');
     return '["owner",["linked","answer"]]';
   };
   const audit = await runAsync(NAME, {});
-  same([audit.result.outcome, audit.calls.length, sends().length], ['healthy', 1, 0], 'one ordinary reader, no notification');
+  same([audit.result.outcome, audit.calls.length, sends().length], damaged ? ['report-failed', 1, 1] : ['healthy', 1, 0], 'one reader and only a report failure notifies');
+  const saves = fs.readFileSync(settleLog, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.action === 'standing-capture' && row.run_id);
+  same(saves.map(row => row.linked), [1], 'one save even when the settled report cannot be read');
   same(JSON.parse(standing('candidate', 'owner')), { text: 'The file was sent.' }, 'workflow saved the earlier reply');
   same(JSON.parse(standing('capture', '--list')), [], 'answered once');
   same(fs.readdirSync(path.join(tmpState, 'auditing-obligations', 'standing', 'corrections')).length, 1, 'one candidate');

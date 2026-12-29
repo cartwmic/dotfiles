@@ -1330,10 +1330,6 @@ for (const spec of STEWARDS) {
       if (spec.ack) {
         const ack = spec.ack;
         yield* logCost(threadId);
-        if (earlyDelivery) {
-          yield* saveCorrections();
-          return earlyDelivery;
-        }
         let report = earlyReport;
         if (!report) {
           const settleRunId = String(runExtra.run_id ?? "");
@@ -1356,16 +1352,21 @@ for (const spec of STEWARDS) {
           if (!settled.ok) return yield* end({ outcome: "incomplete", summary: "the audit did not finish (no standing.py settle for this run); no findings were sent" });
           report = yield* readSettledReport(ack.skill);
         }
+        let delivery = earlyDelivery;
         if (!report.ok) {
           const summary = report.text;
           yield* step("log-report-failed", { returns: Schema.Boolean }, Effect.gen(function* () {
             appendWorkflowLog(spec.name, "report-failed", summary, { ...runExtra, threadId });
             return true;
           }));
-          return yield* end({ outcome: "report-failed", summary });
+          delivery = yield* end({ outcome: "report-failed", summary });
+        } else if (!delivery && report.text !== ALL_CLEAR) {
+          delivery = yield* tellFinding(report.text);
         }
-        reply = report.text;
-        status = reply === ALL_CLEAR ? "healthy" : "finding";
+        yield* saveCorrections();
+        if (delivery) return delivery;
+        reply = ALL_CLEAR;
+        status = "healthy";
       }
       if (ownReport?.replay) ({ report: ownReport, reply } = withVerdicts(ownReport, reply));
       // The status decides, and this file's own finding stands when the model found nothing. A PR without a verdict is a finding whatever the model says of its work.
@@ -1373,9 +1374,7 @@ for (const spec of STEWARDS) {
       const words = BARE_ALL_CLEAR.test(reply) ? "" : reply;
       if (status === "finding") {
         const body = [precheckNews, words || ownFinding(ownReport), precheckUrl].filter(Boolean).join("\n");
-        const delivered = yield* tellFinding(body);
-        yield* saveCorrections();
-        return delivered;
+        return yield* tellFinding(body);
       }
       if (precheckNews) {
         const incompleteNote = status === "could-not-finish" && words ? `Daily retro did not finish: ${words}` : "";
@@ -1402,7 +1401,6 @@ for (const spec of STEWARDS) {
           return { ok: true };
         }),
       );
-      yield* saveCorrections();
       return { outcome: "healthy", summary: summaryOf(reply) };
 
       function* readSettledReport(skill: string) {
