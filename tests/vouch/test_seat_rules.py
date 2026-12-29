@@ -75,7 +75,7 @@ class SeatRules(unittest.TestCase):
         self.need("main", ("read the open comments", "include every open case, even small cuts already live", "Keep unanswered cases for next time"))
 
     def test_less_proof_waits_even_if_the_reviewer_calls_it_minor(self):
-        self.need("lead", ("weakens safety or proof", "even when the reviewer called it minor",
+        self.need("lead", ("Review those findings together against the original request", "weakens safety or proof", "even when the reviewer called it minor",
                            "Do not land until the owner agrees or the original proof is supplied"))
         self.need("coordinator", ("Check proposed cuts against the original request",))
 
