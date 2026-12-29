@@ -297,6 +297,9 @@ def main():
                     os.close(pidfds.pop(pid))
                 i, started = running.pop(pid)
                 rc = os.waitstatus_to_exitcode(status)
+                if rc and specs[i] and (journal := os.environ.get("CI_NIGHTLY_EVENTS")):
+                    with open(journal, "a", encoding="utf8") as stream:
+                        stream.write(json.dumps([pid, specs[i], {"exit": rc}]) + "\n")
                 with open(out_file(i), encoding="utf-8", errors="replace") as f:
                     out = f.read()
                 os.unlink(out_file(i))

@@ -311,7 +311,7 @@ def pipe_holders(inode):
     return sorted(set(found))
 
 
-def run(cmd, cwd):
+def run(cmd, cwd, job=None):
     """Run cmd and return (rc, output, secs). A job's output ends only when every process holding its pipe exits, so a test that
     leaves a background process behind holds the pass open with no CPU in use. When the pipe outlives the job by over 2 s, name the
     holders in HELD, so the stall is visible instead of silent."""
@@ -325,6 +325,9 @@ def run(cmd, cwd):
     reader.start()
     p.wait()
     exited = time.monotonic()
+    if p.returncode and job and (journal := os.environ.get("CI_NIGHTLY_EVENTS")):
+        with open(journal, "a", encoding="utf8") as stream:
+            stream.write(json.dumps([p.pid, job, {"exit": p.returncode}]) + "\n")
     reader.join(2)
     if reader.is_alive():
         holders = pipe_holders(inode)
@@ -988,7 +991,7 @@ def _run_pool(args, change):
 
         def submit(name, cmd, cwd, kind, group):
             pool = tests_pool if kind == "fork" else suites_pool if kind == "suites" else suite_pool
-            fut = pool.submit(run, cmd, cwd or os.getcwd())
+            fut = pool.submit(run, cmd, cwd or os.getcwd(), name)
             pending[fut] = (name, group, kind)
             return fut
 

@@ -376,6 +376,10 @@ nightly_import=
 if [ -n "${CI_NIGHTLY_EVENTS:-}" ]; then nightly_import=--import=./scripts/nightly-node.mjs; fi
 node_tests() {
   set -e
+  if [ -n "${CI_NIGHTLY_EVENTS:-}" ]; then
+    nightly_step="install Bun"
+    trap 'rc=$?; if [ "$rc" -ne 0 ]; then printf "[0,\"node-and-bun-tests\",\"%s (exit %s)\"]\n" "$nightly_step" "$rc" >> "$CI_NIGHTLY_EVENTS"; fi' EXIT
+  fi
   if [ -n "$node_compile_cache" ] && mkdir -p "$node_compile_cache" 2>/dev/null; then NODE_COMPILE_CACHE=$node_compile_cache; export NODE_COMPILE_CACHE; fi
   if [ -n "$bun_dir" ]; then
     if [ -n "$bun_cache" ] && [ -x "$bun_cache/bun" ]; then
@@ -393,6 +397,7 @@ node_tests() {
     export PATH
   fi
   if [ -n "$sdk_dir" ]; then
+    nightly_step="install Pi SDK"
     # Two installs, not one: in one command npm keeps a single pi-tui at the top, and review-ui.test.mjs reads the copy nested under pi-coding-agent.
     npm install -g --prefix "$sdk_dir" --ignore-scripts --no-audit --no-fund "@earendil-works/pi-coding-agent@$pi_sdk_version"
     npm install -g --prefix "$sdk_dir" --ignore-scripts --no-audit --no-fund "@earendil-works/pi-tui@$pi_sdk_version"
@@ -417,6 +422,7 @@ node_tests() {
   # Every test file is run here or named, with the reason it cannot run, in scripts/ci-not-run.txt: tests/ci-coverage fails on one that is neither.
   # A Pi extension is TypeScript: node 22.6 or newer runs it by stripping the types (CI's setup-node step gives it).
   # The extensions that import bun:test, run by bun.
+  nightly_step="run Bun tests"
   bun test \
     dot_pi/private_agent/extensions/auto-compact/index.test.ts \
     dot_pi/private_agent/extensions/goal/helpers.test.ts
@@ -424,6 +430,7 @@ node_tests() {
   # top-level hooks, and the guard's own test. The second runs
   # every other extension test file in one process, which saves a node start and the test runner's start per file (about half the CPU of the node tests).
   # scripts/node-test-leak-guard.mjs fails the test after one that leaves the environment, a global, a timer or the like changed, in any order of files.
+  nightly_step="run Node tests"
   iso_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node-isolated.XXXXXX")
   node ${nightly_import:+"$nightly_import"} --experimental-strip-types --disable-warning=ExperimentalWarning --test \
     tests/node-no-leak/leak-guard.test.mjs \

@@ -1922,24 +1922,34 @@ def nightly_command(argv, cwd, env, as_user, emit):
                     expired = True
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
-        active, failed = {}, {}
+        active, failed, exits, errors = {}, {}, {}, set()
         for line in journal:
             try:
                 pid, name, step = json.loads(line)
                 if not isinstance(pid, int) or not isinstance(name, str):
                     continue
-                if step is None:
+                if isinstance(step, dict) and isinstance(step.get("exit"), int):
+                    exits[pid] = (name, step["exit"])
+                elif step is None:
                     active.pop((pid, name), None)
                 elif isinstance(step, str) and step.startswith("running "):
                     active[pid, name] = step
                 elif isinstance(step, str):
                     failed[name] = step
+                    errors.add(pid)
             except (ValueError, TypeError):
                 continue
         cases = {name: step for (_, name), step in active.items()}
         cases.update(failed)
-        if cases:
+        errors.update(pid for pid, _ in active)
+        if exits or cases:
             emit("\n")
+        for pid, (job, code) in exits.items():
+            if pid not in errors:
+                cases.setdefault(job, f"worker exited {code} before reporting a failure")
+            emit("nightly job: " + json.dumps(job) + "\n")
+        if any(name.startswith(("Node ", "Bun ")) for name in cases):
+            cases.pop("node-and-bun-tests", None)
         for case in cases.items():
             emit("nightly case: " + json.dumps(case) + "\n")
         if expired:

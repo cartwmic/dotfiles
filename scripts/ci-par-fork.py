@@ -111,6 +111,9 @@ def main():
         if pid in running:
             i, started = running.pop(pid)
             rc = os.waitstatus_to_exitcode(status)
+            if rc and groups[i][0] and (journal := os.environ.get("CI_NIGHTLY_EVENTS")):
+                with open(journal, "a", encoding="utf8") as stream:
+                    stream.write(json.dumps([pid, groups[i][0], {"exit": rc}]) + "\n")
             with open(os.path.join(outdir, str(i)), encoding="utf-8", errors="replace") as f:
                 out = f.read()
             os.unlink(os.path.join(outdir, str(i)))

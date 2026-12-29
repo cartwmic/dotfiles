@@ -7774,6 +7774,25 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.assertEqual(cases, {"first / test_retired.T.test_stop": "test_stop (test_retired.py:3)",
                                      "second / test_retired.T.test_stop": "running test_stop"})
 
+    @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
+    def test_nightly_preserves_separate_setup_and_worker_failures_in_one_directory(self):
+        import runpy
+        parse = runpy.run_path(str(ROOT / "dot_local/bin/executable_plane-item"))["nightly_failures"]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "jobs"
+            folder.mkdir()
+            (folder / "test_setup.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n"
+                "    @classmethod\n    def setUpClass(cls): raise RuntimeError()\n    def test_case(self): pass\n")
+            (folder / "test_exit.py").write_text("import os; os._exit(9)\n")
+            lines = []
+            env = dict(os.environ, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 60))
+            cmd = [sys.executable, str(ROOT / "scripts/ci-par-suites.py"), "2", "jobs:test_setup.py", "jobs:test_exit.py"]
+            self.assertEqual(K.nightly_command(cmd, tmp, env, {"stdout": subprocess.DEVNULL}, lines.append), 1)
+            cases = parse(lines + ["FAIL jobs:test_setup.py (exit 1, 0s)", "FAIL jobs:test_exit.py (exit 9, 0s)"])
+            self.assertEqual(cases, {"setUpClass (test_setup.T)": "setUpClass (test_setup.py:4)",
+                                     "jobs:test_exit.py": "worker exited 9 before reporting a failure"})
+
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("node"), "Linux Node runner")
     def test_nightly_keeps_the_failed_callback_and_the_blocked_one(self):
         with tempfile.TemporaryDirectory() as tmp:

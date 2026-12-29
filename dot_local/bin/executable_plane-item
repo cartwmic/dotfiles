@@ -966,7 +966,7 @@ def comment(plane, item_ref, text, extra):
 
 
 def nightly_failures(lines):
-    cases, suites = {}, {}
+    cases, suites, covered = {}, {}, set()
     for line in lines:
         if line.startswith("nightly case: "):
             try:
@@ -975,15 +975,21 @@ def nightly_failures(lines):
                     cases[name] = step
             except (ValueError, TypeError):
                 continue
+        elif line.startswith("nightly job: "):
+            try:
+                covered.add(json.loads(line.split(": ", 1)[1]))
+            except (ValueError, TypeError):
+                continue
         elif line.startswith("FAIL ") and len(line.split()) > 1:
-            suites[line.split()[1].rstrip(":")] = "suite failed"
-    covered = {name.partition(" / ")[0] for name in cases if " / " in name}
+            suite = re.split(r" \((?:exit |[0-9])", line[5:], maxsplit=1)[0].strip().rstrip(":")
+            suites[suite] = "suite failed"
+    covered.update(name.partition(" / ")[0] for name in cases if " / " in name)
     if any(name.startswith(("Node ", "Bun ")) for name in cases):
         covered.add("node-and-bun-tests")
     if any(name.startswith("Terminal ") for name in cases):
         covered.add("pi-terminal")
     for suite, step in suites.items():
-        if suite.partition(":")[0] not in covered:
+        if suite not in covered:
             cases.setdefault(suite, step)
     return cases or {"Linux check": "no further test output recorded"}
 
