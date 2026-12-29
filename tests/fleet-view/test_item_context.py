@@ -1866,6 +1866,63 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             self.assertNotEqual(b1["related_state_by_key"]["AGENT-811"]["open_prs"], b2["related_state_by_key"]["AGENT-811"]["open_prs"])
             self.assertNotEqual(b1["related_state_by_key"]["AGENT-811"]["threads"], b2["related_state_by_key"]["AGENT-811"]["threads"])
 
+    def test_consolidate_unread_lines_preserves_earlier_sources_and_invalidates_memo(self):
+        it_new = {
+            "id": "m-0002", "status": "unread", "kind": "doc", "subject": "Saved news",
+            "title": "Roof audit v2 ready.", "request": "Saved update from lead-a",
+            "result": "Roof audit v2 ready: https://shartifacts.example.invalid/view/r2.",
+            "links": ["https://shartifacts.example.invalid/view/r2", "https://shartifacts.example.invalid/view/r1"],
+            "source_message_id": "notice:q2", "asked_message_id": "notice:q1",
+            "asked_at": "2026-12-26T07:00:00Z", "updated_at": "2026-12-26T07:10:00Z",
+            "sources": [
+                {"source_id": "notice:q1", "ts": "2026-12-26T07:00:00Z", "sender": "lead-a", "text": "Roof audit ready. Backup failed.", "links": ["https://shartifacts.example.invalid/view/r1"]},
+                {"source_id": "notice:q2", "ts": "2026-12-26T07:10:00Z", "sender": "lead-a", "text": "Roof audit v2 ready: https://shartifacts.example.invalid/view/r2.", "links": ["https://shartifacts.example.invalid/view/r2"]},
+            ],
+        }
+        it_old = {
+            "id": "m-0001", "status": "unread", "kind": "answer", "subject": "Saved news",
+            "title": "Cache cleared.", "request": "Saved update from lead-a",
+            "result": "Cache cleared.", "links": [],
+            "source_message_id": "notice:q0b", "asked_message_id": "notice:q0a",
+            "asked_at": "2026-12-26T06:00:00Z", "updated_at": "2026-12-26T06:05:00Z",
+            "sources": [
+                {"source_id": "notice:q0a", "ts": "2026-12-26T06:00:00Z", "sender": "lead-a", "text": "Cache full. Disk warning.", "links": []},
+                {"source_id": "notice:q0b", "ts": "2026-12-26T06:05:00Z", "sender": "lead-a", "text": "Cache cleared.", "links": []},
+            ],
+        }
+        unread_lines = [
+            "1. [m-0002] Roof audit v2 ready. — Saved update from lead-a",
+            "   Roof audit v2 ready: https://shartifacts.example.invalid/view/r2.",
+            "   Earlier: Roof audit ready. Backup failed.",
+            "2. [m-0001] Cache cleared. — Saved update from lead-a",
+            "   Cache cleared.",
+            "   Earlier: Cache full. Disk warning.",
+        ]
+        ctx_bundle = {
+            "unread_items": [it_new, it_old],
+            "unread_by_id": {"m-0002": it_new, "m-0001": it_old},
+            "unread_resolved_keys": {"m-0002": ["AGENT-900"], "m-0001": ["AGENT-900"]},
+            "links_map": {}, "board_contexts": {}, "t3_messages": {},
+            "next_asst_by_msg": {}, "looked_up_mids": set(), "related_state_by_key": {},
+            "plane_error": None, "plane_global_error": None,
+        }
+        lines1, _, _, _ = ic.consolidate_unread_lines(unread_lines, ctx_bundle, use_memo=True, memo_store={"version": 1, "entries": {}})
+        joined1 = "\n".join(lines1)
+        self.assertIn("Earlier: Roof audit ready. Backup failed.", joined1)
+        self.assertIn("  Earlier: Cache full. Disk warning.", joined1)
+        import re as _re
+        m1 = _re.search(r"save as === (.+?)@([0-9a-f]+) ===", joined1)
+        self.assertIsNotNone(m1, joined1)
+        memo_key, h1 = m1.group(1), m1.group(2)
+        it_new_v2 = dict(it_new, sources=it_new["sources"] + [{"source_id": "notice:q3", "ts": "2026-12-26T07:11:00Z", "sender": "lead-a", "text": "Extra alert.", "links": []}])
+        ctx_bundle2 = dict(ctx_bundle, unread_items=[it_new_v2, it_old], unread_by_id={"m-0002": it_new_v2, "m-0001": it_old})
+        lines2, _, _, stats2 = ic.consolidate_unread_lines(
+            unread_lines, ctx_bundle2, use_memo=True,
+            memo_store={"version": 1, "entries": {memo_key: {"hash": h1, "text": "cached summary"}}},
+        )
+        self.assertEqual(stats2["hits"], 0, "adding an earlier source must invalidate the memo cache")
+        self.assertIn("Earlier: Extra alert.", "\n".join(lines2))
+
 
 if __name__ == "__main__":
     unittest.main()

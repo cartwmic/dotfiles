@@ -302,6 +302,24 @@ class PureDomainTests(unittest.TestCase):
                 UR._find_matching_verbatim_notice(store, "flush-9#block:1", "2026-12-26T07:00:00Z", "lead", "Backup audit ready. Restore failed.")["id"],
                 "m-0001",
             )
+            UR.apply_ops(store, {
+                "adds": [],
+                "updates": [
+                    {
+                        "id": "m-0001",
+                        "result": "Backup fixed.",
+                        "source_message_id": "agent-msg-3",
+                        "updated_at": "2026-12-26T07:30:00Z",
+                    },
+                ],
+            }, db, si)
+            self.assertEqual(store["items"][0]["result"], "Backup fixed.")
+            c2, _, _ = UR.render_catchup(store, since="2026-12-26T08:00:00Z", thread="t-1")
+            s2, _, _ = UR.render_show(store, subject=None, show_all=True, show_seen=False)
+            self.assertIn("   Earlier: Backup failed. Certificate expired.", c2)
+            self.assertIn("   Earlier: Backup audit ready. Restore failed.", c2)
+            self.assertIn("   Earlier: Backup failed. Certificate expired.", s2)
+            self.assertIn("   Earlier: Backup audit ready. Restore failed.", s2)
             self.assertEqual(store["items"][1]["result"], "Backup works again.")
             self.assertEqual(store["items"][2]["result"], "Certificate expired.")
             UR.apply_ops(store, {

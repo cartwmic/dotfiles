@@ -1617,7 +1617,7 @@ CORRECTION_ORIGINAL_RE = re.compile(r"\bCorrection\.\s+Original:\s*(.+)$", re.I)
 
 
 def _record_source_entry(it: dict, source_id: str, ts: str, sender: str, text: str, links: list[str]) -> None:
-    """Append a full-text source entry to it['sources'] if not already recorded."""
+    """Append a full-text source entry to it['sources'], merging distinct text from the same source_id."""
     sources = it.setdefault("sources", [])
     clean = flat(text)
     if not clean:
@@ -1625,6 +1625,13 @@ def _record_source_entry(it: dict, source_id: str, ts: str, sender: str, text: s
     clean_low = clean.lower()
     for s in sources:
         if source_id and s.get("source_id") == source_id:
+            existing = flat(s.get("text") or "")
+            if existing.lower() == clean_low:
+                return
+            if clean_low not in existing.lower():
+                s["text"] = clean if existing.lower() in clean_low else f"{existing} {clean}"
+            if links:
+                s["links"] = prepend_unique_links(list(s.get("links") or []), links)
             return
         if ts and s.get("ts") == ts and flat(s.get("text") or "").lower() == clean_low:
             return

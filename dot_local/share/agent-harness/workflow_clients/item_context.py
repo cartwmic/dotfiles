@@ -3418,11 +3418,30 @@ def _saved_news_shared_prefixes(items: list[dict]) -> dict[str, str]:
 
 
 def _is_verbatim_news(it: dict) -> bool:
-    return (
+    if (
         str(it.get("kind") or "") == "news"
         or str(it.get("subject") or "") == "Saved news"
         or str(it.get("asked_message_id") or "").startswith("notice:")
-    )
+        or str(it.get("source_message_id") or "").startswith("notice:")
+        or "#block:" in str(it.get("source_message_id") or "")
+    ):
+        return True
+    for s in it.get("sources") or []:
+        sid = str(s.get("source_id") or "")
+        if sid.startswith("notice:") or "#block:" in sid:
+            return True
+    return False
+
+
+def _earlier_sources(it: dict) -> list[str]:
+    cur = flat(it.get("result"))
+    out: list[str] = []
+    for s in reversed(it.get("sources") or []):
+        txt = flat(s.get("text"))
+        if not txt or txt == cur or txt in out:
+            continue
+        out.append(txt)
+    return out
 
 
 def consolidate_unread_lines(
@@ -3657,6 +3676,7 @@ def consolidate_unread_lines(
                 "title": flat(it.get("title")),
                 "request": flat(it.get("request")),
                 "result": flat(it.get("result")),
+                "earlier_sources": _earlier_sources(it),
                 "links": list(it.get("links") or []),
                 "owner_message_id": am,
                 "owner_message_date": owner_date_i,
@@ -3718,6 +3738,8 @@ def consolidate_unread_lines(
             else ""
         )
         out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {newest_title}{req_bit} — {newest_res}{newest_tag}")
+        for prev in _earlier_sources(newest):
+            out.append(f"Earlier: {prev}")
         if newest_ending_display:
             out.append(f"Ending: {newest_ending_display}")
         if all_links:
@@ -3742,6 +3764,8 @@ def consolidate_unread_lines(
                 old_end_disp = item_endings.get(oid, ("", ""))[0]
                 end_bit = f" — Ending: {old_end_disp}" if old_end_disp else ""
                 out.append(f"- {onum}[{oid}] ({odate}) {otitle}{oreq_bit}: {ores}{olinks}{otag}{end_bit}")
+                for prev in _earlier_sources(old_it):
+                    out.append(f"  Earlier: {prev}")
                 if not ctxs:
                     old_am = str(old_it.get("asked_message_id") or "")
                     if old_am and old_am != newest_am:
