@@ -8,9 +8,9 @@ T3's `otherUsage` (helper work inside a turn) names no model. The breakdown show
 A thread's role is the `Seat:` line at the top of its first user message, else the T3 instance it ran on.
 
 role-cost --breakdown: JSON rows by UTC day, job, role and token kind with counts and estimated cents, followed by helper usage, missing turn counts and unpriced records.
-Jobs come from task-cost. If the chat worked on several jobs that day, keep its usage together as "several tasks".
+Jobs come from task-cost. Time-dependent, mixed and missing assignments stay under "job unknown" because paid rows cannot identify individual turns.
 Daily check costs are separate logged dollars, never added to T3 estimates. Missing test or live rows mean unknown.
-Tests are logged benchmarks, claim grading and utility samples. Live checks are stop, churn, intent and pragmatism.
+Tests are logged benchmarks, claim grading and utility samples. Live checks include stop, churn, intent, pragmatism, triage, quiet and vouch.
 These are partial figures by action. Standalone experiments may not log their spending or distinguish overrides.
 With --thread ID, restrict the breakdown to that chat. Check spending and unpriced record counts are system-wide.
 Filtered estimates round each row independently. Full reports reconcile to each UTC day.
@@ -30,6 +30,8 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
+import uuid
 
 PROVIDERS = {"claudeAgent": "claude"}   # T3's cost and T3's database use the same name for every other provider
 KINDS = ("input", "cacheRead", "cacheWrite", "output")
@@ -86,7 +88,7 @@ def read_cost(t3, units=None):
             costs[key][kind] += dollars * parts[kind] / sum(parts.values())   # the kinds are rounded, the row's own cost is not
         if units is not None:
             totals = row.get("totals") or {}
-            units[key].update(input=totals.get("uncachedInputTokens", 0),
+            units[key].update(cap=max(0, min(dollars, row.get("t3CostUsd", dollars))), input=totals.get("uncachedInputTokens", 0),
                               cacheRead=row.get("pricedCachedInputTokens", totals.get("cachedInputTokens", 0)),
                               cacheWrite=totals.get("cacheCreationTokens", 0),
                               output=totals.get("outputTokens", 0))
@@ -115,45 +117,63 @@ def task_labels(since, until):
                                 stdout=subprocess.PIPE, text=True, check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise Stop(f"cannot read task-cost rows: {exc}") from exc
+    return parse_jobs(result.stdout)
+
+
+def parse_jobs(rows):
     jobs = {}
-    for line in result.stdout.splitlines():
+    for line in rows.splitlines():
         fields = line.split("\t")
         if len(fields) != 6:
             raise Stop("task-cost returned an unexpected row")
-        day, job, _, _, _, thread = fields
+        day, job, how, _, _, thread = fields
         key = day, thread
-        jobs[key] = job if jobs.get(key, job) == job else "several tasks"
+        if job in ("no link", "several tasks") or how.startswith("by time,") or how in ("message", "given to", "given to+message"):
+            job = "job unknown"
+        jobs[key] = job if jobs.get(key, job) == job else "job unknown"
     return jobs
 
 
-def check_spend(since, until, through):
-    """Keep logged expenses separate from the estimated price of T3 use."""
+def ops_dir():
     state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    folder = os.environ.get("AGENT_OPS_STATE_DIR") or os.path.join(state, "agent-ops")
+    return os.environ.get("AGENT_OPS_STATE_DIR") or os.path.join(state, "agent-ops")
+
+
+def check_spend(since, until, through, warnings):
+    folder = ops_dir()
     path = os.environ.get("AGENT_OPS_LOG") or os.path.join(folder, "agent-check.jsonl")
     days = {str(since + datetime.timedelta(days=i)): {"tests": None, "live": None}
             for i in range((until - since).days + 1)}
     actions = {"bench": "tests", "claim-check": "tests", "utility-sample": "tests",
-               "stop": "live", "churn": "live", "intent": "live", "pragmatism": "live"}
+               "stop": "live", "churn": "live", "intent": "live", "pragmatism": "live",
+               "triage": "live", "quiet": "live", "vouch": "live"}
     utility = os.path.join(os.path.dirname(path), "agent-check-utility.jsonl")
     for source, timestamp in ((path, "utc"), (utility, "ts")):
+        incomplete = False
         try:
-            with open(source) as log:
+            with open(source, "rb") as log:
                 for line in log:
-                    event = json.loads(line)
-                    kind = actions.get(event["action"])
-                    if not kind or event.get("cost_usd") is None:
-                        continue
-                    stamp = datetime.datetime.fromisoformat(event[timestamp])
-                    if stamp.tzinfo is None:
-                        raise ValueError("check time has no zone")
-                    day = str(stamp.astimezone(datetime.timezone.utc).date())
-                    if day in days and (not through or stamp <= through):
-                        days[day][kind] = round((days[day][kind] or 0) + event["cost_usd"], 10)
+                    try:
+                        event = json.loads(line)
+                        kind = actions.get(event["action"])
+                        if not kind or event.get("cost_usd") is None:
+                            continue
+                        stamp = datetime.datetime.fromisoformat(event[timestamp])
+                        if stamp.tzinfo is None:
+                            raise ValueError("check time has no zone")
+                        day = str(stamp.astimezone(datetime.timezone.utc).date())
+                        if day in days and (not through or stamp <= through):
+                            days[day][kind] = round((days[day][kind] or 0) + event["cost_usd"], 10)
+                    except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+                        incomplete = True
         except FileNotFoundError:
             continue
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise Stop(f"cannot read check costs: {exc}") from exc
+        except OSError:
+            incomplete = True
+        if incomplete:
+            warning = f"partial check log: {os.path.basename(source)}"
+            warnings.append(warning)
+            print(warning, file=sys.stderr)
     return days
 
 
@@ -185,7 +205,7 @@ def read_turns(since, until, one=None, detail=None, through=None):
                 if thread not in roles:
                     roles[thread], has_message = role_of(db, thread, driver, instance)
                     found = found or has_message
-                group = (day, detail["jobs"].get((day, thread), "no link"), roles[thread])
+                group = (day, detail["jobs"].get((day, thread), "job unknown"), roles[thread])
                 helpers = (usage or {}).get("otherUsage") or {}
                 if helpers.get("inputTokens") or helpers.get("outputTokens"):
                     detail["helpers"][group].update(helpers)
@@ -204,7 +224,6 @@ def read_turns(since, until, one=None, detail=None, through=None):
                 for kind, amount in counts.items():
                     if amount:
                         detail["tokens"][(group, kind)] += amount
-            # Excluded turns still contribute to the daily price denominator.
             if detail is not None:
                 role = None if excluded else group
             else:
@@ -234,26 +253,48 @@ def share(costs, tokens, units=None, partial=False):
             if name in (None, model):
                 for role, counts in roles.items():
                     weights[role].update(counts)
+        if units is not None:
+            dollars.update(bucket_share(day, kinds, weights, units[day, provider, model],
+                                        tokens.get((day, provider), {}).get(None, {}), partial))
+            continue
         for kind, cost in kinds.items():
             everyone = sum(counts[kind] for counts in weights.values())
-            if units is not None:
-                recorded = everyone
-                billed = units[day, provider, model][kind]
-                # A filtered report can use the list rate even if the database
-                # has more tokens than the bill. Unnamed turns span models.
-                unknown = tokens.get((day, provider), {}).get(None, {})
-                if partial and not any(c[kind] for c in unknown.values()):
-                    everyone = billed or recorded
-                else:
-                    everyone = max(recorded, billed)
-                if not partial and (not everyone or everyone > recorded):
-                    missing = 1 - recorded / everyone if everyone else 1
-                    dollars[((day, "no turn", "not placed"), kind)] += cost * missing
-            elif not everyone:
+            if not everyone:
                 dollars["not placed"] += cost
-            for role, counts in weights.items():
-                if everyone and role is not None:
-                    dollars[(role, kind) if units is not None else role] += cost * counts[kind] / everyone
+            else:
+                for role, counts in weights.items():
+                    dollars[role] += cost * counts[kind] / everyone
+    return dollars
+
+
+def bucket_share(day, kinds, weights, units, unnamed, partial):
+    """Keep named turns within the chat portion of the bill. Apportion residual costs by token type."""
+    dollars = collections.Counter()
+    for kind, cost in kinds.items():
+        recorded = sum(counts[kind] for counts in weights.values())
+        billed = units[kind]
+        divisor = max(recorded, billed)
+        if partial and billed and not any(c[kind] for c in unnamed.values()):
+            divisor = billed
+        if divisor:
+            for group, counts in weights.items():
+                if group is not None:
+                    dollars[group, kind] += cost * counts[kind] / divisor
+    placed = sum(dollars.values())
+    cap = units["cap"]
+    if placed > cap:
+        for key in dollars:
+            dollars[key] *= cap / placed
+    if not partial:
+        remaining = collections.Counter(kinds)
+        for (_, kind), amount in dollars.items():
+            remaining[kind] -= amount
+        residual = sum(remaining.values())
+        if residual > 0:
+            outside = min(1, max(0, (sum(kinds.values()) - cap) / residual))
+            for kind, cost in remaining.items():
+                dollars[(day, "outside T3", "not placed"), kind] += cost * outside
+                dollars[(day, "no turn", "not placed"), kind] += cost * (1 - outside)
     return dollars
 
 
@@ -316,7 +357,7 @@ def today():
     return datetime.datetime.now(datetime.timezone.utc).date()
 
 
-def main():
+def run(action):
     parser = argparse.ArgumentParser(prog="role-cost", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name, text in (("--since", "first UTC day"), ("--until", "last UTC day")):
         parser.add_argument(name, metavar="DAY", type=datetime.date.fromisoformat, default=today(), help=text + ", YYYY-MM-DD (default: today)")
@@ -324,7 +365,11 @@ def main():
     parser.add_argument("--thread", metavar="ID", help="only this thread, as one line of JSON")
     parser.add_argument("--after", metavar="TIME", type=datetime.datetime.fromisoformat, help="with --thread: only turns that finished at or after TIME")
     parser.add_argument("--through", metavar="TIME", type=datetime.datetime.fromisoformat, help="with --breakdown: include turns completed by TIME, with zone")
+    action["step"] = "arguments"
+    action["options"] = [name for name in ("--since", "--until", "--thread", "--through", "--after") if name in sys.argv]
     days = parser.parse_args()
+    action.update(since=str(days.since), until=str(days.until), through=days.through and days.through.isoformat(),
+                  filtered=bool(days.thread))
     if days.through:
         if not days.breakdown or not days.through.tzinfo:
             parser.error("--through needs --breakdown and a time with its zone")
@@ -343,7 +388,9 @@ def main():
         parser.error("--since %s is after --until %s" % (days.since, days.until))
     t3 = None
     try:
+        action["step"] = "assignments"
         jobs = task_labels(days.since, days.until) if days.breakdown else None
+        action["step"] = "usage"
         try:   # T3 takes a few seconds, so the database is read meanwhile
             t3 = subprocess.Popen(["t3", "usage", "cost", "--since", str(days.since), "--until", str(days.until)],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -354,7 +401,7 @@ def main():
         if days.breakdown:
             units = collections.defaultdict(collections.Counter)
             total, costs, unpriced = read_cost(t3, units)
-            missing = {day for day, _, _ in costs} - {day for day, _ in turns[0]}
+            missing = {key[0] for key, unit in units.items() if unit["cap"]} - {day for day, _ in turns[0]}
             if missing:
                 raise Stop("T3 has a cost but no turn with a token count for " + ", ".join(sorted(missing)))
             partial = bool(days.through or days.thread)
@@ -368,20 +415,49 @@ def main():
                 (day, job, role), kind = key
                 if counts[key] or cents.get(key):
                     rows.append(dict(day=day, job=job, role=role, kind=kind, tokens=counts[key], cents=cents.get(key, 0)))
-            print(json.dumps(dict(rows=rows, loggedCheckUSD=check_spend(days.since, days.until, days.through), totalTokens=sum(counts.values()), totalCents=sum(cents.values()),
-                                  unpricedHelpers=helpers, turns=turns[1], turnsWithoutTokens=turns[2], unpricedRecords=unpriced)))
+            warnings = []
+            checks = check_spend(days.since, days.until, days.through, warnings)
+            action["report"] = dict(rows=rows, loggedCheckUSD=checks, warnings=warnings, totalTokens=sum(counts.values()),
+                                    totalCents=sum(cents.values()), unpricedHelpers=helpers, turns=turns[1],
+                                    turnsWithoutTokens=turns[2], unpricedRecords=unpriced)
+            print(json.dumps(action["report"]))
+            action["step"] = "printed"
         elif one:
             dollars = round(share(read_cost(t3)[1], turns[0])["this"], 2)
             print(json.dumps({"dollarsWithoutHelpers": dollars, **{key: one[key] for key in ("turns", "helperTokens", "turnsWithoutTokens")}}))
         else:
             report(days.since, days.until, *read_cost(t3), *turns)
     except Stop as stop:
+        action["error"] = str(stop).split(":")[0]
         print("role-cost: %s." % stop, file=sys.stderr)
         return 1
     finally:
         if t3 and t3.poll() is None:
             t3.kill()
     return 0
+
+
+def main():
+    if "--breakdown" not in sys.argv:
+        return run({})
+    start = time.monotonic()
+    action = dict(action="breakdown", action_id=uuid.uuid4().hex,
+                  utc=datetime.datetime.now(datetime.timezone.utc).isoformat(), exit=1)
+    try:
+        action["exit"] = run(action)
+        return action["exit"]
+    except SystemExit as exc:
+        action["exit"] = exc.code
+        raise
+    finally:
+        action["duration_ms"] = round((time.monotonic() - start) * 1000)
+        try:
+            os.makedirs(ops_dir(), mode=0o700, exist_ok=True)
+            path = os.path.join(ops_dir(), "role-cost.jsonl")
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a") as log:
+                log.write(json.dumps(action) + "\n")
+        except OSError as exc:
+            print(f"role-cost: cannot log breakdown: {exc}", file=sys.stderr)
 
 
 if __name__ == "__main__":
