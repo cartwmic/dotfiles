@@ -186,7 +186,7 @@ workflow(
         if (!watchdogApproval.ok) {
           appendWorkflowLog("watchdog-hourly", "skipped-disabled", approvalSkipDetail(watchdogApproval.reason, stewardHostname()));
           // An incomplete approval of the watchdog itself is alerted (once), because no other workflow watches it.
-          const own = watchdogApproval.reason === "approval-incomplete" ? scanOwnIncompleteApproval() : undefined;
+          const own = watchdogApproval.reason === "approval-incomplete" ? yield* Effect.promise(scanOwnIncompleteApproval) : undefined;
           if (own && candidateCountOf(own) > 0) {
             return { enabled: true, errorsLastHour: 0, candidateCount: candidateCountOf(own), details: [...own.main, ...own.details].join("\n"), main: own.main, stuck: own.stuck };
           }
