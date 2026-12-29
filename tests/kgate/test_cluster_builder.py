@@ -39,9 +39,6 @@ class ClusterBuilder(T.Black):
             waiting.setblocking(False)
             waiting.connect_ex(("127.0.0.1", cls.silent))
 
-    def launcher(self):   # the job's own look at the network rule waits a twentieth of a second for each silent answer, not a whole one
-        return T.stub_launcher(self.tmp, "kgate_launch.py", T.PLAIN_LAUNCH.replace("sys.exit(", "K.RULE_WAIT_S, K.RULE_TRY_S = 0.5, 0.05\nsys.exit("))
-
     def setUp(self):
         super().setUp()
         self.seen = self.tmp / "seen"
@@ -50,7 +47,7 @@ class ClusterBuilder(T.Black):
         self.stand_in("seat-models", "cat <<'S'\n%s\nS" % SEAT)
         self.stand_in("claude", "echo '9.8.7 (Claude Code)'")
         self.stand_in("run-and-wake", 'shift; "$@"; code=$?; ls . >/dev/null && echo "woken in $(/bin/pwd)"; exit $code')   # like the real one it goes on in its folder after the command, to send the message
-        self.stand_in("kgate", 'exec %s "$@"' % shlex.join(map(str, self.launcher())))
+        self.stand_in("kgate", 'exec %s "$@"' % shlex.join(map(str, self.launcher(**T.NETWORK_TIMING))))
         self.helper()
 
     def stand_in(self, name, text):
@@ -186,11 +183,18 @@ exit 124
         self.refused(self.command("run", str(self.repo), "9.8.7", "m", "high"), "no task .* that still waits to run")
         self.assertTrue((self.repo / "untracked.txt").exists())
 
-    def test_without_the_network_rule_nothing_starts_and_the_end_says_why(self):
-        done, end = self.start(FAKE_NO_BUILDER_RULE="1")
+    def network_refusal(self, reason, **env):
+        done, end = self.start(**env)
         self.assertEqual((done.returncode, end["exit"], end["files"]), (69, 69, 0), done.stdout)
-        self.assertIn("the network rule for helpers that build was not found", end["trouble"])
+        self.assertIn(reason, end["trouble"])
         self.assertFalse(self.seen.exists())
+        return end
+
+    def test_an_answer_from_home_stops_the_helper_even_with_the_rule_present(self):
+        self.network_refusal("may reach the home network", KGATE_KUBELET="127.0.0.1:%d" % self.names)
+
+    def test_without_the_network_rule_nothing_starts_and_the_end_says_why(self):
+        end = self.network_refusal("the network rule for helpers that build was not found", FAKE_NO_BUILDER_RULE="1")
         self.assertRegex(self.command("status").stdout, "0 tasks ran, 0 judged, 0 usable\n.*did not start: it ended with exit code 69")   # it says nothing about helpers
         self.refused(self.command("mark", end["id"], "usable", "x"), "did not start, so there is nothing to judge")
 

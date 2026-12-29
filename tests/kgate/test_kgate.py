@@ -1107,11 +1107,16 @@ def _with_fakes_in_process(text):
     return text[:line_start] + _IN_PROCESS_HOOK % (str(Path(__file__).resolve().parent / "inproc.py"), digests) + text[line_start:]
 
 
-PLAIN_LAUNCH = ("import importlib.machinery, importlib.util, sys\n"
-                "loader = importlib.machinery.SourceFileLoader('kg', sys.argv[1])\n"
-                "K = importlib.util.module_from_spec(importlib.util.spec_from_loader('kg', loader))\n"
-                "loader.exec_module(K)\n"
-                "sys.exit(K.main(sys.argv[2:]))\n")
+LOAD_CLIENT = ("import importlib.machinery, importlib.util, sys\n"
+               "loader = importlib.machinery.SourceFileLoader('kg', sys.argv[1])\n"
+               "K = importlib.util.module_from_spec(importlib.util.spec_from_loader('kg', loader))\n"
+               "loader.exec_module(K)\n")
+RUN_CLIENT = "sys.exit(K.main(sys.argv[2:]))\n"
+PLAIN_LAUNCH = LOAD_CLIENT + RUN_CLIENT
+SETTINGS_LAUNCH = (LOAD_CLIENT + "import json\n"
+                   "for key, value in json.loads(sys.argv.pop(2)).items():\n"
+                   "    setattr(K, key, value)\n" + RUN_CLIENT)
+NETWORK_TIMING = dict(RULE_WAIT_S=0.5, RULE_TRY_S=0.05)
 
 
 def stub_launcher(tmp, name, text):
@@ -1221,8 +1226,8 @@ class Black(unittest.TestCase):
         if getattr(self, "INPROC", True) and not getattr(self, "second_client", False):
             # The client and the fake ssh run in this process, on an injected clock (tests/kgate/inproc.py). The module reads KGATE_SSH at import: each call loads it anew.
             command = self.launcher()
-            stub = Path(command[1]).read_text() if len(command) == 3 else None
-            return inproc.run_client(SCRIPT, stub, args, self.repo, e, in_process_fakes(self), self.clock)
+            stub = Path(command[1]).read_text() if len(command) >= 3 else None
+            return inproc.run_client(SCRIPT, stub, [*command[3:], *args], self.repo, e, in_process_fakes(self), self.clock)
         return subprocess.run([*self.launcher(), *args], cwd=self.repo, env=e, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, timeout=120)
 
@@ -1231,8 +1236,9 @@ class Black(unittest.TestCase):
     INPROC = True
     second_client = False
 
-    def launcher(self):
-        # A stub that changes nothing, so a client started as its own process has its fakes answered in that process too (_with_fakes_in_process)
+    def launcher(self, **settings):
+        if settings:
+            return [*stub_launcher(self.tmp, "configured_launch.py", SETTINGS_LAUNCH), json.dumps(settings)]
         return stub_launcher(self.tmp, "kgate_launch.py", PLAIN_LAUNCH)
 
     def kgate_popen(self, *args, host="fake", env=None):
