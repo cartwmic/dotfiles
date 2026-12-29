@@ -131,6 +131,14 @@ class Rules(unittest.TestCase):
         self.assertEqual(win([("user.control", {"50-m.conf": saved}), ("user", {"50-m.conf": old})])["MemoryHigh"], ("14G", "user.control/50-m.conf"))
         self.assertEqual(win([("user.control", {"50-m.conf": "[Slice]\n"}), ("user", {"50-m.conf": old})]), {})
 
+    def test_the_ceiling_is_shown_and_a_limit_that_reaches_it_is_warned_about(self):
+        for limit, ceiling, shown, warned in ((14, (16, 4), True, False), (16, (16, 4), True, True), (None, (16, 4), True, True), (14, (None, None), False, False)):
+            with self.subTest(limit=limit, ceiling=ceiling):
+                seen = view((limit and limit * GIB, 4.0))._replace(ceiling=tuple(g and g * GIB for g in ceiling))
+                text = "\n".join(self.m.report(seen, 8))
+                self.assertEqual("ceiling 16G of memory and 4G of swap" in text, shown)
+                self.assertEqual("not below the ceiling of 16G" in text, warned)
+
     def test_values_read_the_same_from_systemd_and_from_the_kernel(self):
         m = self.m
         self.assertEqual({m.read_memory(t) for t in ("16G", "16384M", "17179869184")}, {16 * GIB})
@@ -354,6 +362,12 @@ class Scratch(unittest.TestCase):
 class Command(Scratch):
     def writes(self):
         return [line for line in self.calls.read_text().splitlines() if " set-property " in line]
+
+    def test_the_ceiling_comes_from_the_kernels_files(self):
+        self.assertNotIn("ceiling", self.run_it())
+        (self.group / "memory.max").write_text("%d\n" % (16 * GIB))
+        (self.group / "memory.swap.max").write_text("%d\n" % (4 * GIB))
+        self.assertIn("  ceiling 16G of memory and 4G of swap", self.run_it())
 
     # Changes.
 

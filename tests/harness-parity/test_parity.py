@@ -155,7 +155,7 @@ class Core(unittest.TestCase):
         self.assertIs(hp.TOOLS, pt.TOOLS)
         self.assertIs(hp.NOT_GUARDS, pt.NOT_GUARDS)
         self.assertEqual(pt.HARNESSES, tuple(pt.TOOLS))
-        non_stop = {ac_models.INTENT_RULE.name, ac_models.CLAIM_CHECK_RULE.name}
+        non_stop = {ac_models.INTENT_RULE.name}
         discovered_stop = set(ac_models.STOP_RULES) | {
             val.name for val in ac_models.__dict__.values()
             if isinstance(val, ac_models.RuleSpec) and val.name not in non_stop
@@ -198,15 +198,15 @@ class Core(unittest.TestCase):
 
     def test_gap_policy_requires_open_board_item_except_the_five_accepted_gaps(self):
         self.assertEqual(len(pt.ACCEPTED_GAPS), 5)
-        bad_no_item = {"codex": {"agent-check/empty-promise@standalone": pt.Gap(reason="missing item")}}
+        bad_no_item = {"codex": {"agent-check/unverified-assertion@standalone": pt.Gap(reason="missing item")}}
         self.assertEqual([p["kind"] for p in pt.validate_gaps(bad_no_item)], ["gap-policy"])
-        bad_card = {"codex": {"agent-check/empty-promise@standalone": pt.Gap(reason="wrong card", card=pt.ACCEPTED_CARD)}}
+        bad_card = {"codex": {"agent-check/unverified-assertion@standalone": pt.Gap(reason="wrong card", card=pt.ACCEPTED_CARD)}}
         self.assertEqual([p["kind"] for p in pt.validate_gaps(bad_card)], ["gap-policy"])
         bad_behavior_key = {"codex": {"nonexistent-check@standalone": pt.Gap(reason="typo", item="AGENT-724")}}
         self.assertEqual([p["kind"] for p in pt.validate_gaps(bad_behavior_key)], ["gap-policy"])
         bad_mode_key = {"codex": {"caller-limits@standalone": pt.Gap(reason="wrong mode", item="AGENT-724")}}
         self.assertEqual([p["kind"] for p in pt.validate_gaps(bad_mode_key)], ["gap-policy"])
-        valid_gap = {"codex": {"agent-check/empty-promise@standalone": pt.Gap(reason="open", item="AGENT-724")}}
+        valid_gap = {"codex": {"agent-check/unverified-assertion@standalone": pt.Gap(reason="open", item="AGENT-724")}}
         self.assertEqual(pt.validate_gaps(valid_gap, item_states={"AGENT-724": "open"}), [])
         self.assertEqual([p["kind"] for p in pt.validate_gaps(valid_gap, item_states={"AGENT-724": "closed"})], ["gap-item-closed"])
         self.assertEqual([p["kind"] for p in pt.validate_gaps(valid_gap, item_states={"AGENT-724": "missing"})], ["gap-item-missing"])
@@ -1580,7 +1580,7 @@ class Installation(unittest.TestCase):
                 table_path.write_text(
                     table_text.replace(
                         '"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD),',
-                        f'"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD),\n        "agent-check/empty-promise@t3": Gap(reason="synthetic test gap", item="{target}"),',
+                        f'"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD),\n        "agent-check/unverified-assertion@t3": Gap(reason="synthetic test gap", item="{target}"),',
                         1,
                     ),
                     encoding="utf-8",

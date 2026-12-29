@@ -30,6 +30,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from blood_toolchain import BLOOD_CLI, require_compiler
+
 REPO = Path(__file__).resolve().parents[2]
 BLOOD_EXEC = REPO / "dot_local/bin/executable_blood-exec"
 MAIN_THREAD = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
@@ -43,19 +45,7 @@ def _load_module(name: str, path: Path):
     return mod
 
 
-BLOOD_CLI = _load_module("blood_cli_parity", REPO / "scripts/blood.py")
 BLOOD_CHANGED = _load_module("blood_changed_parity", REPO / "scripts/blood-changed.py")
-DM_TESTS = _load_module("dm_tests_parity", REPO / "tests/blood/test_decision_measures.py")
-
-
-def _find_blood() -> str | None:
-    env_bin = os.environ.get("BLOOD_BIN")
-    if env_bin and os.access(env_bin, os.X_OK):
-        return env_bin
-    cand = Path.home() / ".local/bin/blood"
-    if cand.is_file() and os.access(cand, os.X_OK):
-        return str(cand)
-    return shutil.which("blood")
 
 
 def _make_probe(path: Path, tag: str) -> None:
@@ -68,7 +58,7 @@ class BloodWrapperEnforcementTests(unittest.TestCase):
     def test_every_blood_wrapper_dispatches_via_blood_exec_and_triggers_ci(self) -> None:
         entry_pkgs = [p.name for p in BLOOD_CLI.find_packages(REPO) if BLOOD_CLI.has_entry(p)]
         wrapped = [name for name in entry_pkgs if (REPO / f"dot_local/bin/executable_{name}").exists()]
-        self.assertIn("decision-measures", wrapped)
+        self.assertIn("design-matrix", wrapped)
 
         with tempfile.TemporaryDirectory(prefix="blood-wrap-enforce-") as td:
             tmp = Path(td)
@@ -128,17 +118,12 @@ class BloodPythonParityTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        blood_bin = _find_blood()
-        cc_ok, _, cc_detail = BLOOD_CLI.check_clang()
-        if not blood_bin or not cc_ok:
-            if os.environ.get("BLOOD_BIN"):
-                raise RuntimeError(f"BLOOD_BIN is set but blood or clang 16+ is unusable ({blood_bin=}, {cc_detail})")
-            raise unittest.SkipTest(f"blood toolchain or clang 16+ unavailable ({blood_bin=}, {cc_detail})")
+        blood_bin = require_compiler()
 
         cls._build_dir = tempfile.TemporaryDirectory(prefix="blood-parity-bins-")
         root = Path(cls._build_dir.name)
         cls._bins = {}
-        for name in ("decision-measures", "repo-facts", "shx-waiting", "test-changed", "unread-results"):
+        for name in ("repo-facts", "shx-waiting", "test-changed", "unread-results"):
             pkg = REPO / "blood" / name
             if not BLOOD_CLI.fetch_locked_deps(blood_bin, pkg):
                 cls._build_dir.cleanup()
@@ -288,159 +273,6 @@ class BloodPythonParityTests(unittest.TestCase):
             env={**os.environ, "UNREAD_RESULTS_BIN": str(self._bins["unread-results"])},
             check=True, timeout=300,
         )
-
-    def test_decision_measures_matches_python_direct_and_via_wrapper(self) -> None:
-        py_script = REPO / "scripts/decision-measures.py"
-        with tempfile.TemporaryDirectory(prefix="dm-parity-") as td:
-            tmp = Path(td)
-            log = tmp / "workflows.jsonl"
-            db = tmp / "statev2.sqlite"
-            rows = [
-                {"utc": "2026-12-21T23:00:00Z", "workflow": "decision", "stage": "decision", "run": "r0", "key": "k0", "outcome": "answered", "choice": "yes", "waitMs": 500, "answeredBy": "Main", "choiceValid": True},
-                {"utc": "2026-12-22T09:00:00Z", "workflow": "decision", "stage": "decision", "run": "r1", "key": "k1", "outcome": "answered", "choice": "yes", "waitMs": 1200, "answeredBy": "Main", "choiceValid": True},
-                {"utc": "2026-12-22T09:05:00Z", "workflow": "decision", "stage": "decision", "run": "r2", "key": "k2", "outcome": "answered", "choice": "other", "waitMs": 2400, "answeredBy": "page", "choiceValid": True},
-                {"utc": "2026-12-22T09:10:00Z", "workflow": "decision", "stage": "decision", "run": "r3", "key": "k3", "outcome": "answered", "choice": "dismissed", "waitMs": 800, "answeredBy": "Main", "choiceValid": True},
-                {"utc": "2026-12-22T09:14:00Z", "workflow": "decision", "stage": "decision", "run": "r4", "key": "k4", "outcome": "opened", "postedIn": "nowhere"},
-                {"utc": "2026-12-22T09:15:00Z", "workflow": "decision", "stage": "decision", "run": "r4", "key": "k4", "outcome": "answered", "choice": "bad", "waitMs": 500, "answeredBy": "Main", "choiceValid": False},
-                {"utc": "2026-12-22T09:19:00Z", "workflow": "decision", "stage": "decision", "run": "r5", "key": "k5", "outcome": "answered", "choice": "yes", "waitMs": 900, "answeredBy": "Main", "choiceValid": True},
-                {"utc": "2026-12-22T09:20:00Z", "workflow": "decision", "stage": "decision", "run": "r5", "key": "k5", "outcome": "reply-unconfirmed", "thread": "t-found", "detail": "timeout", "told": ["coordinator"]},
-                {"utc": "2026-12-22T09:24:00Z", "workflow": "decision", "stage": "decision", "run": "r6", "key": "k6", "outcome": "answered", "choice": "yes", "waitMs": 900, "answeredBy": "Main", "choiceValid": True},
-                {"utc": "2026-12-22T09:25:00Z", "workflow": "decision", "stage": "decision", "run": "r6", "key": "k6", "outcome": "reply-unconfirmed", "thread": "t-lost", "detail": "timeout", "told": ["coordinator"]},
-                {"utc": "2026-12-22T09:30:00Z", "workflow": "decision", "stage": "decision", "run": "r7", "key": "proof-cli-1", "outcome": "answered", "choice": "yes", "waitMs": 10},
-            ]
-            log.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-
-            DM_TESTS.write_fixture_db(
-                db,
-                [
-                    (MAIN_THREAD, "user", "2026-12-22T10:00:00Z", "Coordinator: status update"),
-                    (MAIN_THREAD, "user", "2026-12-22T11:00:00Z", "Coordinator: URGENT: check disk"),
-                    (MAIN_THREAD, "user", "2026-12-23T12:00:00Z", "URGENT: server reboot"),
-                    ("t-found", "user", "2026-12-22T09:21:00Z", "Decision k5: approved."),
-                    ("t-lost", "user", "2026-12-22T09:26:00Z", "Unrelated chatter"),
-                ],
-            )
-
-            log80 = tmp / "log80.jsonl"
-            log80.write_text(
-                "\n".join(
-                    json.dumps(
-                        {
-                            "utc": f"2026-12-22T09:{i // 60:02d}:{i % 60:02d}Z",
-                            "workflow": "decision",
-                            "stage": "decision",
-                            "run": f"r80-{i}",
-                            "key": f"k80-{i}",
-                            "outcome": "answered",
-                            "choice": "dismissed" if i == 0 else "yes",
-                            "waitMs": 100,
-                            "answeredBy": "Main",
-                            "choiceValid": True,
-                        }
-                    )
-                    for i in range(80)
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-
-            bad_log = tmp / "bad-utf8.jsonl"
-            bad_log.write_bytes(b"\xff\xfe\xfd\n")
-            bad_schema_db = tmp / "bad-schema.sqlite"
-            DM_TESTS.write_fixture_db(bad_schema_db, [(MAIN_THREAD, "user", "2026-12-22T10:00:00Z", "x")], table="wrong_table")
-
-            cases = [
-                ("help", ["--help"], True),
-                ("help-short", ["-h"], False),
-                ("full-wrapper", ["--log", str(log), "--db", str(db)], True),
-                ("since-date", ["--log", str(log), "--db", str(db), "--since", "2026-12-22T09:10:00Z"], False),
-                ("since-compact", ["--log", str(log), "--db", str(db), "--since", "20261222"], True),
-                ("since-hour", ["--log", str(log), "--db", str(db), "--since", "2026-12-22T09"], False),
-                ("since-hour-tz", ["--log", str(log), "--db", str(db), "--since", "2026-12-22T10+01"], False),
-                ("since-comma-frac", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T09:00:00,5Z"], False),
-                ("since-nanos", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T09:00:00.123456789Z"], False),
-                ("since-compact-tz", ["--log", str(log), "--db", "/dev/null", "--since", "20261222T100000+0100"], False),
-                ("since-lower-z", ["--log", str(log), "--db", "/dev/null", "--since", "20261222T1030z"], False),
-                # Exotic Python fromisoformat forms handled directly by the Blood binary via python3 fallback.
-                ("since-underscore-sep", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22_10:30"], False),
-                ("since-week-date", ["--log", str(log), "--db", "/dev/null", "--since", "2026W522"], False),
-                ("since-hour-24", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T24:00:00Z"], False),
-                ("since-year-9999", ["--log", str(log), "--db", "/dev/null", "--since", "9999-12-31T00:00:00Z"], False),
-                ("since-submin-tz", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T10:15:30+01:00:00"], False),
-                ("since-submin-compact-tz", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T10:15:30+010030"], False),
-                ("first-2", ["--log", str(log), "--db", str(db), "--first=2"], False),
-                ("first-neg1", ["--log", str(log), "--db", str(db), "--first", "-1"], True),
-                ("first-neg99", ["--log", str(log), "--db", str(db), "--first", "-99"], False),
-                ("first-zero", ["--log", str(log), "--db", str(db), "--first", "0"], False),
-                ("share-1-of-80", ["--log", str(log80), "--db", "/dev/null"], True),
-                ("no-db-devnull", ["--log", str(log), "--db", "/dev/null"], True),
-                ("rel-missing-db", ["--log", str(log), "--db", "./missing.sqlite"], False),
-                ("dir-paths", ["--log", str(tmp), "--db", str(tmp)], False),
-                ("bad-log-utf8", ["--log", str(bad_log), "--db", "/dev/null"], False),
-                ("bad-schema-db", ["--log", str(log), "--db", str(bad_schema_db)], False),
-                ("bad-since", ["--log", str(log), "--db", str(db), "--since", "not-a-date"], False),
-                ("missing-opt-val", ["--log", "--db=foo"], False),
-            ]
-            for label, argv, via_wrapper in cases:
-                with self.subTest(case=label):
-                    r_bl, _ = self._run_pair(
-                        "decision-measures",
-                        py_script,
-                        argv,
-                        tmp,
-                        label,
-                        via_wrapper=via_wrapper,
-                        expect_log_rel="decision-measures/log.jsonl",
-                    )
-                    if label == "full-wrapper":
-                        parsed = json.loads(r_bl.stdout)
-                        self.assertEqual(len(parsed["m8_lost_answers"]), 1)
-                        self.assertEqual(parsed["m8_lost_answers"][0]["key"], "k6")
-                        self.assertEqual(parsed["m9_coordinator_not_told"], ["k4"])
-                    elif label == "share-1-of-80":
-                        self.assertEqual(json.loads(r_bl.stdout)["m7_dismissed_share"], 0.013)
-                    elif label in ("since-compact", "since-hour", "since-hour-tz"):
-                        self.assertEqual(json.loads(r_bl.stdout)["answered"], 6)
-                    elif label == "since-nanos":
-                        self.assertEqual(r_bl.returncode, 0)
-                        self.assertEqual(json.loads(r_bl.stdout)["answered"], 6)
-                    elif label in ("since-underscore-sep", "since-week-date", "since-hour-24", "since-year-9999", "since-submin-tz", "since-submin-compact-tz"):
-                        self.assertEqual(r_bl.returncode, 0)
-                    elif label == "first-neg1":
-                        parsed = json.loads(r_bl.stdout)
-                        self.assertEqual(parsed["window"], 6)
-                        self.assertEqual(parsed["m6_bad_signals_of_window"], 1)
-
-            # Paired /dev/full test: both Blood and Python must exit 1 (not Python's 120) and log write_stdout.
-            devfull = Path("/dev/full")
-            if devfull.exists():
-                for mode, argv in (("report-devfull", ["--log", str(log), "--db", "/dev/null"]), ("help-devfull", ["--help"])):
-                    st_bl = tmp / f"st-bl-{mode}"
-                    st_py = tmp / f"st-py-{mode}"
-                    with open(devfull, "wb") as sink_bl, open(devfull, "wb") as sink_py:
-                        r_bl = subprocess.run([str(self._bins["decision-measures"]), *argv], stdout=sink_bl, stderr=subprocess.PIPE, text=True, timeout=30, env={**os.environ, "XDG_STATE_HOME": str(st_bl)})
-                        r_py = subprocess.run([sys.executable, str(py_script), *argv], stdout=sink_py, stderr=subprocess.PIPE, text=True, timeout=30, env={**os.environ, "XDG_STATE_HOME": str(st_py)})
-                    self.assertEqual((r_bl.returncode, r_py.returncode), (1, 1), (mode, r_bl.stderr, r_py.stderr))
-                    bl_row = json.loads((st_bl / "decision-measures/log.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-                    py_row = json.loads((st_py / "decision-measures/log.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-                    self.assertEqual((bl_row["outcome"], bl_row["operation"]), ("failed", "write_stdout"), mode)
-                    self.assertEqual((py_row["outcome"], py_row["operation"]), ("failed", "write_stdout"), mode)
-
-            # Isolated python3 -I check: a poisoned datetime.py in cwd must not affect exotic --since parsing.
-            poison_dir = tmp / "poison-cwd"
-            poison_dir.mkdir()
-            (poison_dir / "datetime.py").write_text('raise RuntimeError("cwd shadowed stdlib datetime")\n', encoding="utf-8")
-            st_iso = tmp / "st-iso"
-            r_iso = subprocess.run(
-                [str(self._bins["decision-measures"]), "--log", str(log), "--db", "/dev/null", "--since", "2026W522"],
-                cwd=poison_dir,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                env={**os.environ, "XDG_STATE_HOME": str(st_iso)},
-            )
-            self.assertEqual(r_iso.returncode, 0, r_iso.stderr)
-            self.assertEqual(json.loads(r_iso.stdout)["answered"], 6)
 
 
 if __name__ == "__main__":

@@ -68,6 +68,17 @@ def changed_files(base, cwd=ROOT):
     return sorted({p for p in tracked + untracked if p and "__pycache__" not in p})
 
 
+def runner_tokens(line):
+    """Read the ordinary command when the overnight recorder is optional."""
+    if line.startswith("${CI_NIGHTLY_EVENTS:+"):
+        line = line.partition("}")[2]
+    try:
+        tokens = shlex.split(line.split("||", 1)[0].split("&")[0], comments=True)
+    except ValueError:
+        return []
+    return [] if "--nightly-run" in tokens else tokens
+
+
 def ci_commands(runner_text):
     """(suites, apart) read from every test command of ci-linux.sh. suites: {folder: all ci-par arguments} for what the ci-par pool runs (the per-test and split folders
     carry their flags). apart: {folder: how} for what only ci-linux.sh runs: the sharded kgate call and the node and bun test files."""
@@ -76,10 +87,7 @@ def ci_commands(runner_text):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        try:
-            tokens = shlex.split(line.split("||", 1)[0].split("&")[0], comments=True)
-        except ValueError:
-            continue
+        tokens = runner_tokens(line)
         if "scripts/ci-par.py" in tokens:
             args, per_test, shards, split = tokens[tokens.index("scripts/ci-par.py") + 1:], False, False, None
             pool = not ci_par_seen   # the first ci-par call is the pool; a later one runs its suites apart from it
@@ -302,10 +310,7 @@ def ci_par_groups(runner_text):
         line = line.strip()
         if not line or line.startswith("#") or found:
             continue
-        try:
-            tokens = shlex.split(line.split("||", 1)[0].split("&")[0], comments=True)
-        except ValueError:
-            continue
+        tokens = runner_tokens(line)
         if "scripts/ci-par.py" not in tokens:
             continue
         found = True

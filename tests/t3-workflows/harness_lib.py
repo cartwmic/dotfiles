@@ -47,23 +47,20 @@ EXPECTED_STEWARDS = {
 }
 LINK_RENEW = {"link-renew-daily": {"kind": "daily", "t": "05:15"}}
 
-# the three look-back jobs: on omarchy since 2026-12-23, where the work and its logs are (test_lookback_jobs.py)
+# the two look-back jobs: on omarchy since 2026-12-23, where the work and its logs are (test_lookback_jobs.py)
 LOOKBACK_JOBS = {
-    "steward-retro": {"kind": "daily", "t": "17:30"},
     "steward-retro-mistakes-report": {"kind": "daily", "t": "07:30"},
     "steward-retro-intent-replay": {"kind": "daily", "t": "08:00"},
 }
 # stewards pinned to omarchy (the T3 database, the session records and the logs are there), not to agent-host: a scenario starts them with runHome or under STEWARD_HOSTNAME=omarchy
 OMARCHY_STEWARDS = {"steward-obligations": {"kind": "every", "i": "1 hour"}, **LOOKBACK_JOBS}
 EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly", "coordinator-clear")   # coordinator-clear: S5, every 12 hours, omarchy only (ask 1515, 2026-12-09)
-EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "main-audit", "t3-nightly")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
+EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "main-audit", "nightly-full-check", "t3-nightly")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
 EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch", "homelab-steward-renovate")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
 EXPECTED_T3_TASKS = ("budget-steward-daily-pass", "budget-steward-weekly-report", "homelab-steward-nightly-updates", "homelab-steward-weekly-alert-review", "homelab-steward-alertmanager-webhook")   # approved scheduled tasks that run in the budget and homelab stewards' own T3 (kind t3-task; a model runs; not workflow files here)
-OMARCHY_T3_RECURRING = {
-    "t3-task-59e2f323-b96c-41ac-b6c7-75932fdf2080": "scheduled-task:59e2f323-b96c-41ac-b6c7-75932fdf2080",
-}
+OMARCHY_T3_RECURRING = {}
 EXPECTED_T3_REMINDERS = {   # one-off reminders Michael approved via Main on 2026-12-06: approvals key -> the exact task id in omarchy's own T3 (kind t3-task; the id has a colon, so it is a task_id: field, not the key)
     "t3-task-f18e801b-d996-479e-8e1a-2f562e43135e": "scheduled-task:f18e801b-d996-479e-8e1a-2f562e43135e",
     "t3-task-98d593db-9b83-48a4-b639-9b2b1d2ba989": "scheduled-task:98d593db-9b83-48a4-b639-9b2b1d2ba989",
@@ -91,7 +88,7 @@ fs.mkdirSync(path.join(tmpCfg, 'agent-harness'), { recursive: true });
 fs.mkdirSync(tmpState, { recursive: true });
 // the two old Claude checks ship switched off, and many scenarios drive the shared steward code through them: the copy the runs read turns the two on.
 const runtimeApprovalsPath = path.join(tmpRoot, 'approvals-for-runs.yaml');
-fs.writeFileSync(runtimeApprovalsPath, fs.readFileSync(approvalsPath, 'utf8').replace(/(\n  steward-(?:token-efficiency|token-burn-rate):\n(?:    .*\n)*?    enabled: )false/g, '$1true'));
+fs.writeFileSync(runtimeApprovalsPath, fs.readFileSync(approvalsPath, 'utf8').replace(/(\n  steward-(?:token-efficiency|token-burn-rate|board-gaps):\n(?:    .*\n)*?    enabled: )false/g, '$1true'));
 fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 process.env.XDG_CONFIG_HOME = tmpCfg;
 process.env.XDG_STATE_HOME = tmpState;
@@ -417,6 +414,7 @@ fs.writeFileSync(mistakesMode, 'url');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('mistakes-report', `m=$(cat '${mistakesMode}')\ncase "$m" in url) echo "building"; echo "https://shartifacts.example/a/mistakes-1";; nourl) echo "done";; fail) echo "report broke" >&2; exit 1;; esac`);
 fs.mkdirSync(path.join(os.homedir(), '.local/share/chezmoi'), { recursive: true }); // where the Monday job starts the cases
 process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases', 'exit 0');
+process.env.STEWARD_AGENT_CHECK_BIN = fakeBin('agent-check', 'exit 0');
 const setMistakes = (m) => fs.writeFileSync(mistakesMode, m);
 // `t3-link-renew --json` as link-renew-daily runs it: the mode file holds its stdout (or \`exit:N\`: no output, that exit code).
 const linkMode = path.join(tmpRoot, 'link-mode');
@@ -2487,6 +2485,7 @@ const fresh12 = () => {
   for (const k of ['STEWARD_WATCHDOG_THREADS', 'STEWARD_WATCHDOG_K8S', 'WATCHDOG_STALL_MINUTES', 'WATCHDOG_SQLITE_TIMEOUT_MS', 'WATCHDOG_AGENTS_REGISTER']) delete process.env[k];
   process.env.WATCHDOG_T3_DB = t3DbFile;
   process.env.WATCHDOG_SQLITE_BIN = 'sqlite3';
+  process.env.STEWARD_HOSTNAME = 'omarchy';
   makeT3Db(t3DbFile, healthyDbRows());
   healthyK8s();
   fs.rmSync(k8sCalls, { force: true });
@@ -2523,6 +2522,11 @@ fresh12();
   for (const l of kube) { const [, mode, file, secret] = l.split(' '); same([mode, secret], ['600', '1'], `the kubeconfig is 0600 and holds the secret while kubectl reads it (${l})`); if (fs.existsSync(file) || fs.existsSync(path.dirname(file))) fail(`the kubeconfig was left behind: ${file}`); }
   same(calls(opCalls), ['read op://developer/homelab-bot/kubeconfig', 'read op://developer/homelab-bot/kubeconfig'].slice(0, 1), 'op was asked for the view-only kubeconfig once');
   for (const f of [wfLog, alertedFile]) if (fs.existsSync(f) && fs.readFileSync(f, 'utf8').includes(KUBECONFIG_SENTINEL)) fail(`the kubeconfig reached ${f}`);
+  // Non-omarchy host skips Kubernetes stewards so two computers do not both alert on one restart storm.
+  process.env.STEWARD_HOSTNAME = 'agent-host';
+  await runAsync(WD, {});
+  if (!newestScan().stewards.includes('skipped: only omarchy scans Kubernetes stewards')) fail(`expected non-omarchy skip, got: ${newestScan().stewards}`);
+  process.env.STEWARD_HOSTNAME = 'omarchy';
 }
 
 // 12b. A stalled thread: alerted once, remembered, cleared when its run ends, alerted again on the next stall.
@@ -2869,131 +2873,6 @@ fresh12();
   if (!logRows().filter((r) => r.action === 'watchdog-scan-proof').pop().threads.startsWith('refused')) fail('the refusal is not in the row');
   same(fs.existsSync('/var/tmp-not-here'), false, 'nothing was written outside the temp folder');
 }
-
-// 13. Open items through the real watchdog (S1, watchdog.ts, processOpenItems): a paused run is tracked and told to its lead at first sight, in the scan that finds it, and is
-// not counted as a crashed run; `STEWARD_WATCHDOG_OPEN=0` in watchdog.env stops the message and keeps the item, and taking it out sends the first sight; a run that resumes and
-// runs keeps its first sight, and a re-pause on the same step is told to the lead without a second first sight. `t3` is a stand-in that answers `workflow show` from a file per run.
-fresh12();
-{
-  const wdShowDir = path.join(tmpRoot, 'wd-show');
-  fs.mkdirSync(wdShowDir, { recursive: true });
-  process.env.WATCHDOG_T3_LIST_FILE = '';
-  process.env.WATCHDOG_T3_BIN = fakeBin('t3-open', [
-    'case "$1 $2" in',
-    `  "workflow show") f='${wdShowDir}'/"$3".json; if [ -f "$f" ]; then cat "$f"; else echo "Workflow run $3 was not found." >&2; exit 1; fi ;;`,
-    `  "thread show") echo '{"thread":{"settled":false,"archived":false}}' ;;`,
-    `  "workflow list") echo '${jsonList(['paused', 'change'])}' ;;`,
-    '  *) exit 9 ;;',
-    'esac',
-  ].join('\n'));
-  const pausedFile = path.join(tmpRoot, 'wd-paused.json');
-  process.env.WATCHDOG_T3_PAUSED_LIST_FILE = pausedFile;
-  const setRuns = (rows) => {
-    for (const [id, status] of rows) {
-      const step = { name: 'agent implement', status: status === 'paused' ? 'paused' : 'running', attempts: 3, detail: 'Missing key' };
-      fs.writeFileSync(path.join(wdShowDir, `${id}.json`), JSON.stringify({ run: { id, workflow: 'change', status, endedAt: null }, steps: [{ name: 'resolve-thread', status: 'completed', result: { threadId: 'lead-wd' } }, step] }));
-    }
-    fs.writeFileSync(pausedFile, JSON.stringify(rows.filter((r) => r[1] === 'paused').map(([id, , pauses]) => ({ runId: id, workflow: 'change', status: 'paused', pauses, detail: '' }))));
-  };
-  const leadSends = () => sends().filter((x) => x.args[2] === 'lead-wd');
-  const itemsNow = () => JSON.parse(fs.readFileSync(path.join(opsDir, 'open-items.json'), 'utf8')).items;
-
-  setRuns([['wd-open-1', 'paused', 1]]);
-  const first = await runAsync(WD, {});
-  same([first.result.outcome, first.result.candidateCount], ['healthy', 0], 'a paused run is not a watchdog candidate (no crashedRuns)');
-  const firstSent = leadSends();
-  same(firstSent.length, 1, 'the first sight goes to the lead thread in the same scan');
-  if (!firstSent[0].stdin.includes('Your run is paused.') || !firstSent[0].stdin.includes('t3 workflow resume wd-open-1')) fail(`the first sight lacks its text: ${firstSent[0].stdin}`);
-  same(itemsNow()['wd-open-1:agent-implement'].owner, 'lead-wd', 'the item is tracked for the lead');
-
-  // The way back, read by the real watchdog from watchdog.env: nothing is sent for a new paused run while it is off, and the list still takes the run.
-  fs.writeFileSync(envFile, 'STEWARD_WATCHDOG_OPEN=0\n');
-  setRuns([['wd-open-1', 'paused', 1], ['wd-open-2', 'paused', 1]]);
-  const before2 = leadSends().length;
-  const off = await runAsync(WD, {});
-  same([off.result.outcome, off.result.candidateCount], ['healthy', 0], 'the switch does not change the watchdog result');
-  same(leadSends().length - before2, 0, 'watchdog.env STEWARD_WATCHDOG_OPEN=0 still sent a message');
-  same(itemsNow()['wd-open-2:agent-implement'].toldPauseCount, 0, 'the list did not take the new run while the switch was off');
-  fs.rmSync(envFile, { force: true });
-  const on = await runAsync(WD, {});
-  same(on.result.candidateCount, 0, 'the watchdog is healthy with the switch back on');
-  const sentOn = leadSends().slice(before2);
-  same(sentOn.length, 1, 'taking the switch out sends the first sight of the new run, once');
-  if (!sentOn[0].stdin.includes('Run: change wd-open-2')) fail(`the first sight is not for the new run: ${sentOn[0].stdin}`);
-
-  // A resumed run that is running keeps its clock and gets no message; when it pauses again on the same step, the lead is told it paused again, and the first sight is not repeated.
-  const firstSeen = itemsNow()['wd-open-1:agent-implement'].firstSeen;
-  setRuns([['wd-open-1', 'running', 1]]);
-  const beforeRun = leadSends().length;
-  await runAsync(WD, {});
-  same(leadSends().length - beforeRun, 0, 'a resumed run that is running was sent about');
-  same(itemsNow()['wd-open-1:agent-implement'].firstSeen, firstSeen, 'a resumed run that is running lost its first sight');
-  setRuns([['wd-open-1', 'paused', 2]]);
-  await runAsync(WD, {});
-  const again = leadSends().slice(beforeRun);
-  same(again.length, 1, 'a re-pause on the same step is told to the lead once');
-  if (!again[0].stdin.includes('Your paused run paused again (pause 2).')) fail(`the re-pause message lacks its text: ${again[0].stdin}`);
-  same(itemsNow()['wd-open-1:agent-implement'].firstSeen, firstSeen, 'a resume-and-fail reset the clock');
-  fs.rmSync(envFile, { force: true });
-}
-
-
-// 14. The wrapper's ask rows through the real pendingAsks (watchdog-scan.ts), read from the real workflows.jsonl. A paused run that waits on an unanswered ask is a gate (S2): it is left out of
-// the open items, nothing is sent about it, and no item is written. Once the ask is answered, the same run is tracked and its first sight goes to its lead. A paused run on another
-// ask name is never left out, whatever the unanswered ask is.
-fresh12();
-{
-  const askShowDir = path.join(tmpRoot, 'ask-show');
-  fs.mkdirSync(askShowDir, { recursive: true });
-  process.env.WATCHDOG_T3_LIST_FILE = '';
-  process.env.WATCHDOG_T3_BIN = fakeBin('t3-ask', [
-    'case "$1 $2" in',
-    `  "workflow show") f='${askShowDir}'/"$3".json; if [ -f "$f" ]; then cat "$f"; else echo "Workflow run $3 was not found." >&2; exit 1; fi ;;`,
-    `  "thread show") echo '{"thread":{"settled":false,"archived":false}}' ;;`,
-    `  "workflow list") echo '[]' ;;`,
-    '  *) exit 9 ;;',
-    'esac',
-  ].join('\n'));
-  const askPausedFile = path.join(tmpRoot, 'ask-paused.json');
-  process.env.WATCHDOG_T3_PAUSED_LIST_FILE = askPausedFile;
-  // A paused run: its detail is the ask it waits on (T3's list detail), its lead is lead-ask.
-  const setPaused = (...rows) => {
-    for (const [id, ask] of rows) {
-      fs.writeFileSync(path.join(askShowDir, `${id}.json`), JSON.stringify({ run: { id, workflow: 'change', status: 'paused', endedAt: null }, steps: [{ name: 'resolve-thread', status: 'completed', result: { threadId: 'lead-ask' } }, { name: 'agent implement', status: 'paused', attempts: 1, detail: 'Missing key' }] }));
-    }
-    fs.writeFileSync(askPausedFile, JSON.stringify(rows.map(([id, ask]) => ({ runId: id, workflow: 'change', status: 'paused', pauses: 1, detail: ask }))));
-  };
-  const askRow = (outcome, ask) => ({ utc: iso(1000), workflow: 'change', run: 'ask-run', stage: 'ask-owner', outcome, ask, notified: outcome === 'ask-notified' });
-  const itemsAsk = () => JSON.parse(fs.readFileSync(path.join(opsDir, 'open-items.json'), 'utf8')).items;
-  const leadSendsAsk = (runId) => sends().filter((x) => x.args[2] === 'lead-ask' && x.stdin.includes(`Run: change ${runId}`));
-
-  // 1. ask-p waits on an unanswered approve-plan; ask-m is paused on approve-merge, which nobody asked
-  writeJsonl(wfLog, [askRow('ask-notified', 'approve-plan')]);
-  setPaused(['ask-p', 'approve-plan'], ['ask-m', 'approve-merge']);
-  const s1 = await runAsync(WD, {});
-  same([s1.result.outcome, scans().slice(-1)[0].crashedRuns], ['healthy', 0], 'paused runs are never crashed runs');
-  same(Object.keys(itemsAsk()), ['ask-m:agent-implement'], 'the run waiting on an unanswered question is left out; the other paused run is tracked');
-  same(leadSendsAsk('ask-p').length, 0, 'the run waiting on an unanswered question was sent about');
-  same(leadSendsAsk('ask-m').length, 1, 'the run on another question is told at first sight, once');
-
-  // 2. the question is answered: ask-p is no longer excused, so it is tracked and its first sight goes to the lead
-  writeJsonl(wfLog, [askRow('ask-notified', 'approve-plan'), askRow('ask-answered', 'approve-plan')]);
-  const s2 = await runAsync(WD, {});
-  same([s2.result.outcome, scans().slice(-1)[0].crashedRuns], ['healthy', 0], 'answered: still no crashed run');
-  same(Object.keys(itemsAsk()).sort(), ['ask-m:agent-implement', 'ask-p:agent-implement'], 'answered: the run is tracked');
-  same(leadSendsAsk('ask-p').length, 1, 'answered: the first sight goes to the lead once');
-  same(leadSendsAsk('ask-m').length, 1, 'answered: the other run is not told again');
-
-  // 3. nobody answered in time: the wait is over too, under its own name
-  writeJsonl(wfLog, [askRow('ask-notified', 'plan-blockers-o1')]);
-  setPaused(['ask-t', 'plan-blockers-o1']);
-  await runAsync(WD, {});
-  same(Object.keys(itemsAsk()).includes('ask-t:agent-implement'), false, 'still waiting: left out');
-  writeJsonl(wfLog, [askRow('ask-notified', 'plan-blockers-o1'), askRow('ask-timeout', 'plan-blockers-o1')]);
-  await runAsync(WD, {});
-  same(Object.keys(itemsAsk()).includes('ask-t:agent-implement'), true, 'ended unanswered: the run is tracked');
-}
-
 """
 
 WATCHDOG_END = r"""

@@ -97,6 +97,34 @@ if [ -n "${CLAUDECODE-}${T3CODE_THREAD_ID-}" ] && [ -d "$HOME/.local/share/agent
   esac
 fi
 
+{{ if eq .profile "personal" -}}
+# Agent shells only, Linux: when memory runs out, the kernel ends the process with the highest kill score. T3 starts every chat at 300; a command an agent runs (a build, a test, a job) gets
+# 1000 here, and so does all it starts, so the command goes before the chat, and before the one Codex process that all Codex chats share. The kernel adds the memory a process uses to its score, so
+# a chat goes first only when it uses over 70% of the group's ceiling more than any command. Raising the score needs no rights. Not for a person's shell.
+# The outermost shell also says at its end when the kernel ended a process of its group meanwhile: a test runner whose child was ended reports an ordinary failure. (run-and-wake says it for its jobs.)
+if [ -n "${CLAUDECODE-}${T3CODE_THREAD_ID-}${CODEX_THREAD_ID-}" ] && [ -w /proc/self/oom_score_adj ]; then
+  { echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null
+  if [ -z "${AGENT_MEMORY_WATCH-}" ]; then
+    export AGENT_MEMORY_WATCH=1
+    _agent_memory_kills() {
+      local group events
+      { read -r group < /proc/self/cgroup && events="$(<"${AGENT_CGROUP_ROOT:-/sys/fs/cgroup}${group#0::}/memory.events")"; } 2>/dev/null
+      events="${events##*oom_kill }"
+      REPLY="${events%%[^0-9]*}"
+    }
+    _agent_memory_kills
+    typeset -g _agent_memory_before="${REPLY:-0}"
+    TRAPEXIT() {
+      local code=$? REPLY
+      _agent_memory_kills
+      [ "${REPLY:-0}" -gt "$_agent_memory_before" ] &&
+        print -u2 "memory ran out while this ran: Linux ended $((REPLY - _agent_memory_before)) process(es) of this chat's group. A failure here may not be a normal result: run it again, on the cluster if it is big."
+      return $code
+    }
+  fi
+fi
+
+{{ end -}}
 # Agent shells only: docker without Docker Desktop's credential helper. `credsStore: desktop` in ~/.docker/config.json makes every docker
 # command run docker-credential-desktop, and from an agent's shell that helper makes macOS ask "access data from other apps" for the agent app,
 # over and over (2026-11-10: eight hung helpers, two hours). DOCKER_CONFIG points the docker CLI at ~/.config/agent-docker, a config with no

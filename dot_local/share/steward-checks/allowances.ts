@@ -221,8 +221,8 @@ function rangeOf({ a, history, end, keep, was }: { a: Allowance; history: readon
   if (jump && jump.points >= JUMP.points && tooFast(jump)) return as("too fast", jump);
   if (!short) return { side: was, perHour: null, hours: null, mayUse };
   if (was !== "too fast" && tooSlow) return as("too slow", long);
-  // Back only at the allowed pace itself, not at the edge of the range, where whole points would send it to and fro.
-  const isBack = was === "too fast" ? short.perHour <= mayUse : was === "too slow" ? short.perHour >= mayUse : true;
+  // Back only at the allowed pace itself (or, for "too slow", once the long window's projected leftover drops below half the entry threshold), not at the edge of the range, where whole points would send it to and fro.
+  const isBack = was === "too fast" ? short.perHour <= mayUse : was === "too slow" ? short.perHour >= mayUse || (long !== null && rest - long.perHour * hoursToEnd < LEAST_LEFT_OVER / 2) : true;
   return as(isBack ? "in" : was, short);
 }
 
@@ -288,7 +288,92 @@ function paceText({ name, range, end, early, left, a }: { name: string; range?: 
   return `${name} is used too slowly: ${rates}. There is room for about ${shift} points an hour more. At this pace ${over}% is left over; ${reset}.`;
 }
 
+// Through the end of tomorrow in Pacific time, including the day clocks go back.
+const TWO_PACIFIC_DAYS = 49 * HOUR_MS;
+export type Announcement = { announcedAt: string; resetsAt: string };
+
+export function validAnnouncement(a: Announcement | undefined, now: number): a is Announcement {
+  const start = timestamp(a?.announcedAt);
+  const end = timestamp(a?.resetsAt);
+  return start <= now && end > start && end <= start + TWO_PACIFIC_DAYS;
+}
+
+function timestamp(value: unknown): number {
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)) return NaN;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value ? ms : NaN;
+}
+
+const pacific = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+
+const pacificParts = (ms: number) => Object.fromEntries(pacific.formatToParts(ms).map(p => [p.type, Number(p.value)]));
+
+// A delayed refill from today cannot fulfill tomorrow's reset. Midnight closes the preceding day.
+export function refillSince(post: Announcement): number {
+  const ms = Date.parse(post.resetsAt) - 1;
+  const p = pacificParts(ms);
+  const utc = Date.UTC(p.year!, p.month! - 1, p.day!);
+  return Math.max(Date.parse(post.announcedAt), utc + (pacificParts(utc + 7 * HOUR_MS).hour === 0 ? 7 : 8) * HOUR_MS);
+}
+
+// Treat the post's calendar day as Pacific even when UTC is already a day ahead.
+function deadline(text: string, posted: number): number {
+  if (!/\breset\b/i.test(text) || /\?|\b(?:maybe|may|might|could|possibly|perhaps|rumou?red|unconfirmed|probably|hope to|not going to|cancelled|canceled|delayed|no reset|next week|day after tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.test(text)) return NaN;
+  if (/\b(?:UTC|GMT|[ECM][DS]?T|won['’]t|will not|not land|instead of|or \d+|on (?:\d+|[A-Za-z]+ \d+))\b/i.test(text)) return NaN;
+  const times = [...text.matchAll(/\b\d+(?::\d+)?\s*[ap]m\b|\b(?:EOD|midnight)\b/gi)];
+  const match = /\b(?:by|before|around|at|landing)\s+(?:(1[0-2]|[1-9])(?::([0-5]\d))?\s*([ap])m\s+P[DS]?T|EOD|midnight)\b/i.exec(text);
+  const dayOnly = /^(?:@\w+\s+)*(?:(?:we(?:'ll| will)|global|another|codex)\s+)?reset(?: again)? tomorrow[.!]*$/i.test(text.trim()) ||
+    /^tomorrow,? we (?:will )?reset(?: again)?[.!]*$/i.test(text.trim());
+  if (!dayOnly && (times.length !== 1 || !match)) return NaN;
+  const [, hour, minute, half] = match ?? [];
+  const tomorrow = /\btomorrow\b/i.test(text);
+  if (tomorrow && /\btoday\b/i.test(text)) return NaN;
+  const day = pacificParts(posted);
+  const h = hour ? Number(hour) % 12 + (half!.toLowerCase() === "p" ? 12 : 0) : 0;
+  const m = Number(minute ?? 0);
+  const local = Date.UTC(day.year!, day.month! - 1, day.day! + Number(tomorrow) + Number(!hour), h, m);
+  const matches = [7, 8].map(offset => local + offset * HOUR_MS).filter(ms => {
+    const p = pacificParts(ms);
+    return Date.UTC(p.year!, p.month! - 1, p.day!, p.hour!, p.minute!) === local;
+  });
+  return matches.length === 1 ? matches[0]! : NaN;
+}
+
+function scheduledPost(announcedAt: unknown, targetAt: unknown, text: unknown, now: number): Announcement | undefined {
+  if (typeof announcedAt !== "string" || typeof text !== "string") return;
+  const posted = timestamp(announcedAt);
+  const target = timestamp(targetAt);
+  if (!(posted <= now && target > posted && target <= posted + TWO_PACIFIC_DAYS)) return;
+  const end = deadline(text, posted);
+  if (end > now) return { announcedAt, resetsAt: new Date(end).toISOString() };
+}
+
+export function codexReset(feed: unknown, now: number): Announcement | undefined {
+  const row = (feed as { scheduled?: Record<string, unknown> } | null)?.scheduled;
+  if (row?.reset_type !== "regular" || typeof row.tweet_url !== "string" ||
+      !/^https:\/\/x\.com\/thsottiaux\/status\/\d+$/.test(row.tweet_url) ||
+      typeof row.text !== "string" || /\b(?:only|banked|business|enterprise|pro|plus|free|team|model)\b/i.test(row.text)) return;
+  return scheduledPost(row.announced_at, row.scheduled_for, row.text, now);
+}
+
+export function announcedReset(feed: unknown, now: number): Announcement | undefined {
+  const items = (feed as { items?: unknown[] } | null)?.items;
+  if (!Array.isArray(items)) return;
+  let latest: Announcement | undefined;
+  for (const row of items) {
+    if (!row || row.scope !== "all" || row.eventKind !== "scheduled" || row.status !== "active" ||
+        row.kind !== "special_global" || row.evidenceClass !== "named_public_source" || row.supersededBy ||
+        typeof row.summaryFull !== "string") continue;
+    const post = scheduledPost(row.announcedAt, row.targetAt, row.summaryFull, now);
+    if (post && (!latest || post.announcedAt > latest.announcedAt)) latest = post;
+  }
+  return latest;
+}
+
 export interface JudgeInput {
+  announcement?: Announcement;
   now: number;
   t3: T3Reading;
   /** The hub's allowances; undefined when it was not asked or could not be read. */
@@ -302,7 +387,7 @@ export interface JudgeInput {
 }
 export interface JudgeResult { allowances: Judged[]; notices: Notice[]; marks: Marks; keep: HistoryLine[]; paceChanges: PaceChange[]; ended: Ended[] }
 
-export function judge({ now, t3, hub = [], history, marks, expected = {}, expectedSince, test = false }: JudgeInput): JudgeResult {
+export function judge({ now, t3, hub = [], history, marks, expected = {}, expectedSince, announcement, test = false }: JudgeInput): JudgeResult {
   const seen = new Set(history.map((h) => `${h.account} ${Date.parse(h.at)}`));
   const latestAt = new Map<string, number>();
   for (const h of history) {
@@ -329,30 +414,27 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
     const rest = Math.max(0, 100 - a.usedPercent);
     const left = rest === 0 ? 0 : Math.max(1, Math.round(rest)); // for the text: 0% only when nothing is left
     const resetMs = a.resetsAt === null ? null : Date.parse(a.resetsAt);
-    const plan = a.kind === "weekly" && a.scope === "" ? expected[a.driver] : undefined;
-    // A promise changes the spending horizon, never the identity of a measured week.
-    // If it passes without a renewal, protect the cushion through the old week.
-    const promised = plan && Date.parse(plan.resetsAt);
-    const inWeek = promised !== undefined && resetMs !== null && promised < resetMs && promised > resetMs - 7 * 24 * HOUR_MS;
-    // The last reading before the plan was saved is its baseline.
-    // An earlier refill belongs to the old plan, even on the same deadline.
-    let renewed = false;
-    if (inWeek) {
-      const since = expectedSince ?? promised;
+    const wholeWeek = a.kind === "weekly" && a.scope === "";
+    const manual = wholeWeek ? expected[a.driver] : undefined;
+    const post = wholeWeek && a.driver === "codex" ? announcement : undefined;
+    function applies(date: string, since = Date.parse(date)) {
+      const promised = Date.parse(date);
+      if (resetMs === null || !(promised < resetMs && promised > resetMs - 7 * 24 * HOUR_MS)) return false;
       let peak = 0;
       for (const h of history) {
         if (h.account !== a.key || h.usedPercent == null || Date.parse(h.at) > a.at) continue;
         if (Date.parse(h.at) < since) peak = h.usedPercent;
         else {
-          if (peak > h.usedPercent + RESET_FALL) renewed = true;
+          if (peak > h.usedPercent + RESET_FALL) return false;
           peak = Math.max(peak, h.usedPercent);
         }
       }
-      renewed ||= a.at >= since && peak > a.usedPercent + RESET_FALL;
+      return a.at < since || peak <= a.usedPercent + RESET_FALL;
     }
-    const current = inWeek && !renewed;
-    const early = current && promised > now ? plan : undefined;
-    const held = current ? plan!.keep : 0;
+    const plan = manual && applies(manual.resetsAt, expectedSince) ? manual
+      : post && applies(post.resetsAt, refillSince(post)) ? { resetsAt: post.resetsAt, keep: 10 } : undefined;
+    const early = plan && Date.parse(plan.resetsAt) > now ? plan : undefined;
+    const held = plan?.keep ?? 0;
     const end = early ? Date.parse(early.resetsAt) : resetMs;
     const mayUse = end !== null && end > a.at ? Math.max(0, rest - held) / ((end - a.at) / HOUR_MS) : null;
     const headroom = mayUse !== null && burn.rate !== null ? mayUse - burn.rate : null;

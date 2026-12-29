@@ -48,6 +48,11 @@ import time
 
 TEST_PROCESSES = 16
 
+nightly = os.environ.get("CI_NIGHTLY_EVENTS")
+if nightly:
+    import runpy
+    command = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nightly_result.py"))["command"]
+
 
 def read(path):
     with open(path) as f:
@@ -161,7 +166,6 @@ MEASURED_SECONDS = {
         "test_coordinator_clear.py": 10.909,
         "test_decision.py": 23.389,
         "test_decision_cli.py": 26.62,
-        "test_decision_measures.py": 0.82,
         "test_gate_park.py": 6.461,
         "test_gate_tracking.py": 0.212,
         "test_land_workflow.py": 93.6,  # hosted linux-2 on PR 2056, before splitting
@@ -311,18 +315,24 @@ def pipe_holders(inode):
     return sorted(set(found))
 
 
-def run(cmd, cwd):
+def run(cmd, cwd, job=None):
     """Run cmd and return (rc, output, secs). A job's output ends only when every process holding its pipe exits, so a test that
     leaves a background process behind holds the pass open with no CPU in use. When the pipe outlives the job by over 2 s, name the
     holders in HELD, so the stall is visible instead of silent."""
     start = time.monotonic()
+    if os.environ.get("CI_NIGHTLY_EVENTS") and cmd[1:3] == ["-m", "unittest"]:
+        cmd = [cmd[0], os.path.join(os.path.dirname(os.path.abspath(__file__)), "nightly_result.py"), *cmd[3:]]
     p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if nightly:
+        command(p.pid, job)
     inode = os.fstat(p.stdout.fileno()).st_ino
     chunks = []
     reader = threading.Thread(target=lambda: chunks.append(p.stdout.read()), daemon=True)
     reader.start()
     p.wait()
     exited = time.monotonic()
+    if nightly:
+        command(p.pid, job, p.returncode)
     reader.join(2)
     if reader.is_alive():
         holders = pipe_holders(inode)
@@ -365,7 +375,6 @@ SHARD_JOB_SECONDS = {
     "test_count_days.py": 0.5,
     "test_decision.py": 26.1,
     "test_decision_cli.py": 13.6,
-    "test_decision_measures.py": 0.9,
     "test_gate_park.py": 2.9,
     "test_gate_tracking.py": 0.3,
     "test_land_workflow.py#CausedBy": 0.4,
@@ -776,7 +785,28 @@ def flagged_suites(args):
     return [*args.per_test, *(spec for _, spec in args.split), *(d for _, d in args.shards)]
 
 
+def nightly_run(job, args):
+    if job == "tests/kgate":
+        commands = [([sys.executable, "-m", "unittest", "-v", tid], job) for tid in args]
+    elif args[0] == "node" and "--test" in args and "--test-isolation=none" not in args:
+        first = args.index("--test") + 1
+        commands = [(args[:first - 1] + ["--test-isolation=none", "--test", path], os.getcwd()) for path in args[first:]]
+    else:
+        commands = [(args, os.getcwd())]
+    with cf.ThreadPoolExecutor() as pool:
+        results = [pool.submit(run, cmd, cwd, job) for cmd, cwd in commands]
+        status = 0
+        for result in results:
+            code, output, _ = result.result()
+            sys.stdout.write(output)
+            if code:
+                status = code if code > 0 else 128 - code
+        return status
+
+
 def main():
+    if sys.argv[1:2] == ["--nightly-run"] and os.environ.get("CI_NIGHTLY_EVENTS"):
+        return nightly_run(sys.argv[2], sys.argv[3:])
     # Taken before any child starts, so no child (or nested ci-par run) inherits a shard name. Unsharded runs set none, so they pop nothing.
     pool_shard = os.environ.pop("CI_POOL_SHARD", "")
     if any(a.startswith("--change-shard") for a in sys.argv[1:]):   # the two-pod change check: exactly one of two argument lists, and no shard environment
@@ -986,7 +1016,7 @@ def _run_pool(args, change):
 
         def submit(name, cmd, cwd, kind, group):
             pool = tests_pool if kind == "fork" else suites_pool if kind == "suites" else suite_pool
-            fut = pool.submit(run, cmd, cwd or os.getcwd())
+            fut = pool.submit(run, cmd, cwd or os.getcwd(), name)
             pending[fut] = (name, group, kind)
             return fut
 
@@ -1173,6 +1203,10 @@ def _run_pool(args, change):
     totals = {}
     for _, _, output, _, group in results:
         r, k = counts(output)
+        if k and os.environ.get("CI_NIGHTLY_EVENTS"):
+            for line in output.splitlines():
+                if " ... skipped 'not run here," in line:
+                    print(line)
         t = totals.setdefault(group, [0, 0])
         t[0] += r
         t[1] += k

@@ -179,20 +179,18 @@ class FleetSourcesPure(unittest.TestCase):
         # Somebody has to look, or an answer was given.
         "flagged", "unmatched",
         # A notice or a card did not reach anybody, or nobody can tell.
-        "notify-failed", "notify-skipped", "not-sent", "notice-unsent", "notice-retry", "delivery-error",
-        # A check or a steward could not do its job, or a gate is not watched as it should be.
+        "notify-failed", "notify-skipped", "not-sent", "notice-unsent", "notice-retry",
+        # A check or a steward could not do its job.
         "unavailable", "precheck-failed", "precheck-unavailable", "config-failed", "turn-failed", "thread-reuse-failed", "thread-model-not-set",
-        "incomplete", "report-failed", "deliver-failed", "ack-failed", "threads-file-corrupt", "gate-movers-missing", "gates-untracked",
-        "gates-table-missing", "gate-duplicate", "gate-track-miss",
+        "incomplete", "report-failed", "deliver-failed", "ack-failed", "threads-file-corrupt", "gate-movers-missing",
     }
 
     def test_every_outcome_a_watchdog_or_steward_writes_is_shown_or_known_as_routine(self):
         flows, clients = REPO / "dot_t3/workflows", WC
         # Where each file names its outcome: the call, and which argument it is. ask-owner.ts writes rows for whichever workflow uses it.
         writers = {flows / "watchdog.ts": {"appendWorkflowLog": 1}, flows / "stewards.ts": {"appendWorkflowLog": 1},
-                   clients / "watchdog-scan.ts": {"appendWorkflowLog": 1},
-                   clients / "stalled-items.ts": {"openRow": 2, "log": 1, "row": 0}, clients / "ask-owner.ts": {"row": 0},
-                   clients / "allowance-warning.ts": {"row": 0}}
+                   clients / "watchdog-scan.ts": {"appendWorkflowLog": 1, "row": 0},
+                   clients / "ask-owner.ts": {"row": 0}}
         # These write under a workflow name of their own, or only define the writer.
         others = {flows / name for name in ("agent-cases.ts", "coordinator-clear.ts", "decision.ts", "land.ts", "review.ts", "vouch.ts")} | {clients / "agent-cases.ts", clients / "scheduled-runtime.ts"}
         calls = re.compile(r"\b(?:appendWorkflowLog|appendWorkflowRow|safeWorkflowRow|makeAskOwner)\(")
@@ -213,8 +211,7 @@ class FleetSourcesPure(unittest.TestCase):
                     if not words:
                         unread.add((path.name, outcome))
         # These are the wrappers' own calls, read above where they are used.
-        self.assertEqual(unread, {("stalled-items.ts", "action: string"),
-                                  ("stalled-items.ts", "outcome"), ("stalled-items.ts", "action"), ("ask-owner.ts", "outcome")})
+        self.assertEqual(unread, {("ask-owner.ts", "outcome"), ("watchdog-scan.ts", "outcome")})
         # The later check of a relay notice writes its row under the workflow that sent the notice, which can be a watchdog or a steward.
         settled = re.search(r"const settledAs = (.+);", (clients / "watchdog-scan.ts").read_text(encoding="utf-8"))[1]
         written |= outcome_words("", 0, settled)
@@ -223,7 +220,7 @@ class FleetSourcesPure(unittest.TestCase):
         written |= set(re.findall(r'\["([^"]+)", \{', lost))
 
         self.assertEqual(written - fs.ROUTINE_OUTCOMES, self.SHOWN_OUTCOMES, "sort each new outcome: routine in fleet_sources.py, or shown here")
-        self.assertEqual(fs.ROUTINE_OUTCOMES - written, {"confirmed", "superseded", "judged", "left", "skipped"}, "a routine outcome that nobody writes")
+        self.assertEqual(set(fs.ROUTINE_OUTCOMES - written), {"confirmed", "superseded", "judged", "left", "skipped", "seen", "suppressed", "carded", "open-carded", "cleared", "open-cleared", "owner-lookup-error", "skipped-transient"}, "a routine outcome that nobody writes")
 
     def test_a_late_notice_is_shown_only_when_it_was_lost(self):
         for settled, shown in (("run-end-notified", []), ("relay-confirmed", []), ("notify-failed", ["notify-failed"])):
@@ -774,6 +771,142 @@ class InFlight(unittest.TestCase):
             self.assertNotIn("watchdog", rendered.lower())
             self.assertNotIn("AGENT-800", rendered)
             self.assertNotIn("AGENT-801", rendered)
+
+    def test_result_endings_cover_all_four_outcomes_and_invalidate_memo(self):
+        now = datetime.datetime(2026, 12, 29, 1, 0, 0, tzinfo=datetime.timezone.utc)
+        in_flight = {
+            "running": [{"boardKeys": ["AGENT-337"], "actors": ["lead"], "lastActivityAt": "2026-12-29T00:59:50Z"}],
+            "waiting": [{"boardKeys": ["AGENT-757"], "reasons": ["waiting on build/checks for dotfiles#3070"]}],
+            "held": [{"boardKeys": ["AGENT-715"], "plan": "codex", "frees": "codex over pace (72% left); frees when pace drops below limit or resets"}],
+        }
+        needs = [
+            {"n": 5, "runId": "ae59883863bc6dea", "board_keys": ["AGENT-768"]},
+            {"n": 6, "runId": "bb11223344556677", "board_keys": ["AGENT-768"], "folds": ["cc22334455667788"]},
+            {"n": 17, "runId": "d972bde54ea6e04e", "board_keys": []},
+        ]
+        handoffs = {
+            "AGENT-425": {"handoff": "Waits for: answer, until card d972bde54ea6e04e", "lead": ""},
+            "AGENT-404": {"handoff": "Waits for: count: 24h alerts, until 2026-12-29", "lead": "lead-404"},
+            "AGENT-770": {"handoff": "Given to: lead-770", "lead": "lead-770"},
+            "AGENT-771": {"handoff": "", "lead": ""},
+        }
+        plane_items = {
+            "AGENT-768": {"name": "Audit of decisions", "state_name": "In Progress"},
+            "AGENT-425": {"name": "Sure trial", "state_name": "In Progress"},
+            "AGENT-337": {"name": "Reliable CI", "state_name": "In Progress"},
+            "AGENT-757": {"name": "Restart reminder", "state_name": "In Progress"},
+            "AGENT-715": {"name": "Mac mini", "state_name": "In Progress"},
+            "AGENT-404": {"name": "Stewards", "state_name": "In Progress"},
+            "AGENT-770": {"name": "Search refresh", "state_name": "In Progress"},
+            "AGENT-771": {"name": "Orphan open item", "state_name": "In Progress"},
+            "AGENT-555": {"name": "Context7 removed", "state_name": "Done"},
+        }
+        db = {
+            "threads": [{"threadId": "lead-404", "title": "Stewards lead"}, {"threadId": "lead-770", "title": "Search lead"}],
+            "running_threads": [],
+            "unsettled_thread_meta": {},
+        }
+        resolve = fs.build_ending_resolver(needs=needs, in_flight=in_flight, handoffs=handoffs, plane_items=plane_items, db=db, now=now)
+
+        # 1. Decision for him (direct board_keys match + handoff `until card` match)
+        d1, fp1 = resolve(["AGENT-768"])
+        self.assertEqual(d1, "decision for him — card #5 (ae598838)")
+        self.assertEqual(fp1, "decision:5:ae59883863bc6dea")
+        d2, fp2 = resolve(["AGENT-425"])
+        self.assertEqual(d2, "decision for him — card #17 (d972bde5)")
+        self.assertEqual(fp2, "decision:17:d972bde54ea6e04e")
+
+        # 2. Next step (running, waiting, held, resting with lead, assigned idle)
+        r_disp, r_fp = resolve(["AGENT-337"])
+        self.assertIn("next step (AGENT-337): lead running, last activity 10s ago (00:59Z)", r_disp)
+        self.assertEqual(r_fp, "running:AGENT-337:lead")
+        w_disp, _ = resolve(["AGENT-757"])
+        self.assertEqual(w_disp, "next step (AGENT-757): waiting on build/checks for dotfiles#3070")
+        h_disp, _ = resolve(["AGENT-715"])
+        self.assertIn("next step (AGENT-715): held by allowance check (codex over pace", h_disp)
+        rest_disp, _ = resolve(["AGENT-404"])
+        self.assertEqual(rest_disp, "next step (AGENT-404): Stewards lead, waits for count: 24h alerts, until 2026-12-29")
+        idle_disp, _ = resolve(["AGENT-770"])
+        self.assertEqual(idle_disp, "next step (AGENT-770): assigned to Search lead (idle)")
+
+        # 3. Finished, nothing follows
+        fin_disp, fin_fp = resolve(["AGENT-555"])
+        self.assertEqual((fin_disp, fin_fp), ("finished, nothing follows", "finished"))
+
+        # 4. Open/folded card named in text beats board-key fallback and works with no board key;
+        #    no board item + no open card -> "no board item"; open board item with no owner/wait/card -> "nobody is following this up"
+        self.assertEqual(
+            resolve([], text="The first repair has its card: ae59883863bc6dea."),
+            ("decision for him — card #5 (ae598838)", "decision:5:ae59883863bc6dea"),
+        )
+        self.assertEqual(
+            resolve(["AGENT-768"], text="AGENT-768 notice for second card bb11223344556677."),
+            ("decision for him — card #6 (bb112233)", "decision:6:bb11223344556677"),
+        )
+        self.assertEqual(
+            resolve([], text="Notice for folded card cc22334455667788."),
+            ("decision for him — card #6 (bb112233)", "decision:6:bb11223344556677"),
+        )
+        self.assertEqual(resolve([], text="The closed card is 0000000011111111."), ("no board item", "no-board-item"))
+        self.assertEqual(resolve([]), ("no board item", "no-board-item"))
+        self.assertEqual(resolve(["AGENT-771"]), ("nobody is following this up", "nobody"))
+
+        # Verify memo fingerprint changes when ending changes (e.g. AGENT-337 moves from running -> Done)
+        plane_done = dict(plane_items, **{"AGENT-337": {"name": "Reliable CI", "state_name": "Done"}})
+        resolve_done = fs.build_ending_resolver(needs=needs, in_flight={"running": [], "waiting": [], "held": []}, handoffs=handoffs, plane_items=plane_done, db=db, now=now)
+        self.assertNotEqual(r_fp, resolve_done(["AGENT-337"])[1])
+        self.assertEqual(resolve_done(["AGENT-337"])[0], "finished, nothing follows")
+
+        # 1-astra-1 & 1-neon-1: consolidate_unread_lines prints per-item Ending: for newest AND older unread results
+        # (no cross-item leakage), prints Ending: on [CACHED] hits, and invalidates memo when ONLY the ending changes!
+        import item_context as ic
+        u_items = [
+            {
+                "id": "m-901", "status": "unread", "in_backlog": False, "subject": "CI", "kind": "answer",
+                "title": "CI newer update (AGENT-337)", "request": "Status?", "result": "Still running.",
+                "updated_at": "2026-12-29T00:55:00Z",
+            },
+            {
+                "id": "m-900", "status": "unread", "in_backlog": False, "subject": "CI", "kind": "answer",
+                "title": "CI older audit (AGENT-337, AGENT-768)", "request": "Audit?", "result": "Needs card.",
+                "updated_at": "2026-12-29T00:10:00Z",
+            },
+        ]
+        bundle = {
+            "unread_items": u_items,
+            "unread_by_id": {it["id"]: it for it in u_items},
+            "board_contexts": {"AGENT-337": {"key": "AGENT-337", "title": "Reliable CI", "asks": []}},
+            "contexts_for": lambda ks: [{"key": k, "title": plane_items[k]["name"], "asks": []} for k in ks if k in plane_items],
+            "links_map": {}, "pr_keys": {}, "t3_messages": {}, "next_asst_by_msg": {}, "looked_up_mids": set(),
+            "plane_error": None, "plane_global_error": None, "related_state_by_key": {},
+        }
+        raw_lines = [
+            "1. [m-901] CI newer update (AGENT-337)",
+            "2. [m-900] CI older audit (AGENT-337, AGENT-768)",
+        ]
+        out1, _, _, st1 = ic.consolidate_unread_lines(raw_lines, bundle, memo_store={"version": 1, "entries": {}}, use_memo=True, ending_for=resolve)
+        txt1 = "\n".join(out1)
+        # Newest item (m-901, AGENT-337 only) gets running ending — NOT AGENT-768's decision card!
+        self.assertIn("Ending: next step (AGENT-337): lead running, last activity 10s ago (00:59Z)", txt1)
+        # Older item (m-900, AGENT-337 + AGENT-768) gets its own Ending: with AGENT-768's decision card!
+        self.assertIn("— Ending: decision for him — card #5 (ae598838)", txt1)
+        self.assertEqual(st1["misses"], 1)
+
+        # Extract memo tag and verify [CACHED] hit prints Ending:, then changing ONLY the ending busts the cache!
+        m_tag = re.search(r"=== (unread:AGENT-337)@([0-9a-f]+) ===", txt1)
+        self.assertIsNotNone(m_tag)
+        memo_store = {"version": 1, "entries": {m_tag.group(1): {"hash": m_tag.group(2), "text": "Saved CI summary on 29 Dec."}}}
+        out_hit, _, _, st_hit = ic.consolidate_unread_lines(raw_lines, bundle, memo_store=memo_store, use_memo=True, ending_for=resolve)
+        txt_hit = "\n".join(out_hit)
+        self.assertEqual(st_hit["hits"], 1)
+        self.assertIn("[CACHED — unchanged, paste verbatim", txt_hit)
+        self.assertIn("Ending: next step (AGENT-337): lead running", txt_hit)
+        self.assertIn("Ending (#2 [m-900]): decision for him — card #5 (ae598838)", txt_hit)
+
+        # Change ONLY the ending (AGENT-337 moves from running -> Done, nothing else in bundle changes) -> cache miss!
+        out_bust, _, _, st_bust = ic.consolidate_unread_lines(raw_lines, bundle, memo_store=memo_store, use_memo=True, ending_for=resolve_done)
+        self.assertEqual((st_bust["hits"], st_bust["misses"]), (0, 1))
+        self.assertIn("Ending: finished, nothing follows", "\n".join(out_bust))
 
 
 

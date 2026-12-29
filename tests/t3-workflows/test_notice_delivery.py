@@ -254,6 +254,82 @@ sys.exit(int(first))
         self.send('flush')
         self.assertEqual(self.deliveries(), ['main-chat', 'keep until unread store confirms'])
 
+    def _route_in_subproc(self, args, extra_env=None):
+        env = dict(os.environ, HOME=str(self.home), T3CODE_THREAD_ID='mcp:lead-1',
+                   AGENT_COORDINATOR_THREAD_ID='mcp:coord', XDG_STATE_HOME=str(self.home),
+                   ASK_OWNER_T3_DB=str(self.home/'.t3/userdata/statev2.sqlite'))
+        if extra_env:
+            env.update(extra_env)
+        code = (
+            f"import json, sys; sys.path.insert(0, {json.dumps(str(HOOK.parent))}); "
+            f"import notice_delivery; print(json.dumps(notice_delivery.route({json.dumps(args)})))"
+        )
+        res = subprocess.run([sys.executable, '-IB', '-c', code], env=env, text=True, capture_output=True, check=True)
+        return json.loads(res.stdout)
+
+    def test_coordinator_route_bundles_routine_and_passes_alarms_main_and_answers(self):
+        # 1. Ordinary unprefixed lead send lands directly in waiting-coordinator.json with plain notice naming ANSWER:.
+        reply = self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Card opened, resting for decisions.'})
+        self.assertIsNotNone(reply)
+        self.assertIn('do not resend, unless it is urgent', reply)
+        self.assertIn('URGENT:', reply)
+        self.assertIn('ANSWER:', reply)
+        queued = json.loads((self.state/'waiting-coordinator.json').read_text())
+        self.assertEqual([item['text'] for item in queued], ['Card opened, resting for decisions.'])
+
+        # 2. Real alarms, urgent orders, Main, and ANSWER: replies never land in the bundle.
+        for args, env in [
+            ({'threadId': 'mcp:coord', 'message': "[Automatic, Homelab Lead's storage alarm, no model] STOP"}, None),
+            ({'threadId': 'mcp:coord', 'message': 'Urgent, this computer is overloaded again.'}, None),
+            ({'threadId': 'mcp:coord', 'message': '[alert-steward] EtcdNodeCpuBusy on omarchy, worsening.'}, None),
+            ({'threadId': 'mcp:coord', 'message': 'Stop codex now'}, None),
+            ({'threadId': 'mcp:coord', 'message': 'Agent 772 urgent order', 'mode': 'steer'}, None),
+            ({'threadId': 'mcp:coord', 'message': 'Correction to a number I gave you at 23:38.'}, None),
+            ({'threadId': 'mcp:coord', 'message': 'ANSWER: yes, it can wait.'}, None),
+            ({'threadId': 'mcp:coord', 'message': 'Michael, verbatim: go ahead.'}, {'T3CODE_THREAD_ID': 'main-chat'}),
+        ]:
+            self.assertIsNone(self._route_in_subproc(args, env), f"Expected immediate pass for {args}")
+        self.assertEqual(len(json.loads((self.state/'waiting-coordinator.json').read_text())), 1)
+
+        # 3. A second ordinary update also queues, and scheduled tick delivers both together in one send to coord.
+        self.assertIsNotNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Status update: PR is green.'}))
+        (self.state/'notice-hour').write_text(datetime.now(timezone.utc).isoformat())
+        self.send('tick')
+        delivered = self.deliveries()
+        self.assertEqual(delivered.count('coord'), 1)
+        self.assertEqual(
+            [m for m in delivered if m and m != 'coord' and not m.startswith('Agent update from ')],
+            ['Card opened, resting for decisions.', 'Status update: PR is green.'],
+        )
+
+    def test_replace_key_keeps_only_newest_unsent_entry(self):
+        self.send('coordinator', 'routine', text='keep unrelated update')
+        self.send('coordinator', 'routine', '--replace', 'slot-open', text='Resume AGENT-684. Room on lead.')
+        self.send('coordinator', 'routine', '--replace', 'slot-open', text='Resume AGENT-684. Room on google-opus.')
+        self.send('coordinator', 'routine', '--replace', 'slot-open', text='Resume AGENT-684. Check manually.')
+        pending = json.loads((self.state/'waiting-coordinator.json').read_text())
+        self.assertEqual([item['text'] for item in pending], ['keep unrelated update', 'Resume AGENT-684. Check manually.'])
+        self.send('flush')
+        delivered = self.deliveries()
+        self.assertIn('keep unrelated update', delivered)
+        self.assertIn('Resume AGENT-684. Check manually.', delivered)
+        self.assertNotIn('Resume AGENT-684. Room on lead.', delivered)
+        self.assertNotIn('Resume AGENT-684. Room on google-opus.', delivered)
+
+        # An entry belonging to an attempted (unconfirmed) bundle is preserved until history lookup, then deduplicated on retry.
+        self.history()
+        self.send('coordinator', 'routine', '--replace', 'slot-open', text='Resume AGENT-700 (in-flight).')
+        (self.home/'fail').touch()
+        self.send('flush', ok=False)
+        (self.home/'fail').unlink()
+        self.send('coordinator', 'routine', '--replace', 'slot-open', text='Resume AGENT-700 (newer).')
+        pending2 = json.loads((self.state/'waiting-coordinator.json').read_text())
+        self.assertEqual([item['text'] for item in pending2], ['Resume AGENT-700 (in-flight).', 'Resume AGENT-700 (newer).'])
+        self.send('flush')
+        delivered2 = self.deliveries()
+        self.assertIn('Resume AGENT-700 (newer).', delivered2)
+        self.assertNotIn('Resume AGENT-700 (in-flight).', delivered2)
+
 
 if __name__ == "__main__":
     unittest.main()

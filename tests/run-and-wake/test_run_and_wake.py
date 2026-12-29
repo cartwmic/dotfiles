@@ -692,6 +692,30 @@ class RunAndWake(unittest.TestCase):
         self.assertEqual([records[-1]["target"], records[-1]["result"]], ["t3", "sent"])
         self.assertEqual([s["argv"][2] for s in self.t3_sends()], [THREAD])
 
+    def test_a_job_whose_processes_linux_ended_for_memory_says_so(self):
+        spec = importlib.machinery.SourceFileLoader("run_and_wake_mod", str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("run_and_wake_mod", spec))
+        spec.exec_module(mod)
+        own, group = self.root / "own-cgroup", self.root / "cgroup/user.slice/job.scope"
+        group.mkdir(parents=True)
+        own.write_text("0::/user.slice/job.scope\n")
+        read = lambda: mod.ended_for_memory(str(own), str(self.root / "cgroup"))
+        self.assertEqual(read(), 0, "no such file")
+        for text, want in (("low 0\nhigh 9\nmax 4\noom 2\noom_kill 0\noom_group_kill 0\n", 0), ("oom 2\noom_kill 3\noom_group_kill 0\n", 3), ("oom_kill x\n", 0)):
+            (group / "memory.events").write_text(text)
+            self.assertEqual(read(), want, text)
+        said = mod.status_of({"exit": 1, "signal": None, "ended_for_memory": 3})
+        self.assertIn("exit 1 (memory ran out: Linux ended 3 of its processes", said)
+        self.assertEqual(mod.status_of({"exit": 1, "signal": None}), "exit 1")
+
+    def test_a_wait_says_that_memory_ran_out(self):
+        result = self.launch("--", "true")
+        job = self.job_id(result)
+        self.replay(job)
+        lines = self.log.read_text().splitlines()
+        self.log.write_text("".join(json.dumps({**r, "ended_for_memory": 2} if r["event"] == "end" and r["job"] == job else r) + "\n" for r in map(json.loads, lines)))
+        self.assertIn("memory ran out: Linux ended 2 of its processes", self.launch("--wait", job).stdout)
+
     # --- a job outlives the systemd scope of the session that started it (T3 stops a Claude session's scope, killing its cgroup) ---
     def scope_env(self):
         (self.root / "systemd-scope").mkdir()
@@ -1551,7 +1575,30 @@ class RunAndWake(unittest.TestCase):
         self.assertEqual(len(sends), 1)
         self.assertIn("job did NOT finish: its watcher is gone and sent no result", sends[0])
         self.assertNotIn("job finished", sends[0])
+        self.assertNotIn("Memory ran out", sends[0])
         self.assertEqual([e["event"] for e in self.records_of(job)], ["start", "end", "wake"], "its own end stays as written; no second end")
+
+    def test_a_watcher_that_died_after_a_memory_death_still_passes_that_on(self):
+        job = "20261122T150000Z-bbbbbb"
+        self.seed(job, None, end={"exit": 1, "signal": None, "ended_for_memory": 2})
+        self.log.write_text(self.log.read_text().replace('"pid": 4242', f'"pid": {2**22 + 7}'))
+        self.unheld_lock(job)
+        self.sweep_by_launching()
+        send, = [s["stdin"] for s in self.t3_sends() if f"k:{job}]" in s["stdin"]]
+        self.assertIn("Memory ran out while it ran: Linux ended 2 of its processes", send)
+
+    @LINUX_BOOT
+    def test_the_job_keeps_its_kill_score_and_the_watcher_takes_the_chats(self):
+        raise_it = "import os,sys;open('/proc/self/oom_score_adj','w').write('1000');os.execv(sys.argv[1],sys.argv[1:])"
+        # real-clock: the job polls a kernel file that another process writes; there is no event for it
+        result = subprocess.run([sys.executable, "-c", raise_it, sys.executable, str(SCRIPT), "--", "sh", "-c", "i=0; until [ $(cat /proc/$PPID/oom_score_adj) -le 300 ] || [ $i -ge 30 ]; do i=$((i+1)); sleep 0.1; done; cat /proc/self/oom_score_adj /proc/$PPID/oom_score_adj > scores"],
+                                env=self.env, cwd=self.root, text=True, capture_output=True, timeout=20)
+        self.replay(self.job_id(result))
+        job, watcher = map(int, (self.root / "scores").read_text().split())
+        self.assertEqual(job, 1000)
+        if watcher == 1000:
+            self.skipTest("this machine lets nobody lower a kill score")
+        self.assertEqual(watcher, 300)
 
     @LINUX_BOOT
     def test_a_shutdown_cut_job_with_a_clean_exit_gets_recovers_text_from_the_sweep_and_not_a_result(self):

@@ -8,8 +8,6 @@ from typing import Callable, Dict, List, Optional, Protocol, Sequence, Set, Tupl
 
 from agent_check.domain.models import (
     ALL_RULES,
-    BENCH_KINDS,
-    BenchResult,
     CheckMode,
     DecisionVerdict,
     INTENT_KINDS,
@@ -17,17 +15,16 @@ from agent_check.domain.models import (
     INTENT_SPOTTER_CRITERIA_FALSE,
     INTENT_SPOTTER_CRITERIA_TRUE,
     INTENT_SPOTTER_QUESTION,
+    LEGACY_MODE_KEYS,
     ManyVerdict,
     OverLimitError,
     QuestionSpec,
     REQ_BATCH,
     RuleSpec,
     STOP_RULES,
-    CLAIM_CHECK_RULE,
     refusal_guidance,
     stop_claims,
     stop_skip,
-    evaluate_bench,
     plan_state_text,
     quote_text,
     requirement_question,
@@ -39,7 +36,6 @@ from agent_check.domain.routing import (
     QuestionRoute,
     RoleRoute,
     default_routing_config,
-    role_for_rule,
     score_is_positive,
 )
 
@@ -639,6 +635,7 @@ def run_stop_check(
     new_id: Callable[[], str],
     route: Optional[RoleRoute] = None,
     invocation_id: Optional[str] = None,
+    seat_skip: Optional[str] = None,
 ) -> List[CheckOutcome]:
     validate_model(model)
     active_route = (route or default_routing_config().role("stop")).require_active()
@@ -654,7 +651,7 @@ def run_stop_check(
     for idx, name in enumerate(target_names):
         spec = STOP_RULES[name]
         mode = state.get_mode(spec.name, spec.default_mode)
-        skip = "skipped-off" if mode == CheckMode.OFF else stop_skip(name, claims)
+        skip = "skipped-off" if mode == CheckMode.OFF else (seat_skip or stop_skip(name, claims))
         slot_info.append((spec, mode, skip))
         if skip is None:
             active_indices.append(idx)
@@ -898,45 +895,6 @@ def run_intent_check(
     )
 
 
-def run_claim_check(
-    *,
-    claim: str,
-    evidence: str,
-    model: str,
-    session: Optional[str],
-    turn_key: str,
-    classifier: ClassifierPort,
-    state: StatePort,
-    log: LogPort,
-    now_utc: Callable[[], str],
-    now_ms: Callable[[], int],
-    new_id: Callable[[], str],
-    route: Optional[RoleRoute] = None,
-) -> CheckOutcome:
-    """Ask whether EVIDENCE actually supports CLAIM. Refuses (exit 2) only when the model says it does not."""
-    validate_model(model)
-    active_route = (route or default_routing_config().role("claim-check")).require_active()
-    if not claim.strip():
-        raise ValueError("claim-check: claim is empty")
-    combined = f"CLAIM:\n{claim}\n\nEVIDENCE:\n{evidence if evidence.strip() else '(none provided)'}"
-    return _evaluate_rule(
-        spec=CLAIM_CHECK_RULE,
-        text=combined,
-        model=model,
-        session=session,
-        turn_key=turn_key,
-        classifier=classifier,
-        state=state,
-        log=log,
-        now_utc=now_utc,
-        now_ms=now_ms,
-        new_id=new_id,
-        action_name="claim-check",
-        route=active_route,
-        question_id="claim-check",
-    )
-
-
 def run_mode_set(
     *,
     target: str,
@@ -1000,93 +958,8 @@ def run_mode_reset(
             duration_ms=0,
             session=session,
         )
+    if target == "all":
+        for legacy_rule in LEGACY_MODE_KEYS:
+            if legacy_rule not in ALL_RULES:
+                state.clear_mode(legacy_rule)
     return names
-
-
-def run_bench(
-    *,
-    rule: str,
-    model: str,
-    samples: Sequence[Tuple[str, bool]],
-    promote: bool,
-    classifier: ClassifierPort,
-    state: StatePort,
-    log: LogPort,
-    now_utc: Callable[[], str],
-    now_ms: Callable[[], int],
-    new_id: Callable[[], str],
-    session: Optional[str],
-    kind: str = "delivered",
-    route: Optional[RoleRoute] = None,
-) -> BenchResult:
-    validate_model(model)
-    if rule not in ALL_RULES:
-        raise ValueError(f"unknown rule: {rule!r}")
-    if kind not in BENCH_KINDS:
-        raise ValueError(f"unknown bench kind: {kind!r} (expected one of {', '.join(BENCH_KINDS)})")
-    if kind == "plan" and rule != INTENT_RULE.name:
-        raise ValueError(f"--kind plan applies only to the {INTENT_RULE.name} rule, not {rule!r}")
-    active_route = (route or default_routing_config().role(role_for_rule(rule))).require_active()
-    spec = ALL_RULES[rule]
-    if rule in STOP_RULES:
-        qid = rule
-    elif rule == INTENT_RULE.name:
-        qid = "plan" if kind == "plan" else "delivered"
-    else:
-        qid = CLAIM_CHECK_RULE.name
-    q_spec = active_route.question_spec(qid, spec_id="q1")
-    strict_gt = kind == "plan"
-    tag: Dict[str, object] = {"kind": "plan"} if kind == "plan" else {}
-    t0 = now_ms()
-    pairs: List[Tuple[bool, bool]] = []
-    usage = BatchUsage()
-    try:
-        for text, expected in samples:
-            if rule in STOP_RULES and stop_skip(rule, stop_claims(text)):
-                pairs.append((expected, False))
-                continue
-            verdict = classifier.classify(model, q_spec, text)
-            usage.absorb(verdict, classifier)
-            pairs.append((expected, score_is_positive(verdict.confidence, active_route, strict_gt=strict_gt)))
-    except Exception as exc:
-        usage.absorb(exc, classifier)
-        err = scrub_secrets(str(exc))[:240]
-        log.record_action(
-            action_id=new_id(),
-            utc=now_utc(),
-            action="bench",
-            rule=rule,
-            playbook_id=spec.playbook_id,
-            model=model,
-            mode=state.get_mode(rule, spec.default_mode).value,
-            outcome="error",
-            confidence=None,
-            duration_ms=now_ms() - t0,
-            session=session,
-            error=err,
-            **usage.log_kwargs(),
-            **tag,
-        )
-        raise RuntimeError(err) from exc
-
-    res = evaluate_bench(rule=rule, model=model, pairs=pairs)
-    promoted = False
-    if promote and res.eligible:
-        state.set_mode(rule, CheckMode.ONCE)
-        promoted = True
-    log.record_action(
-        action_id=new_id(),
-        utc=now_utc(),
-        action="bench",
-        rule=rule,
-        playbook_id=spec.playbook_id,
-        model=model,
-        mode=CheckMode.ONCE.value if promoted else state.get_mode(rule, spec.default_mode).value,
-        outcome="promoted" if promoted else ("eligible" if res.eligible else "not-eligible"),
-        confidence=res.precision,
-        duration_ms=now_ms() - t0,
-        session=session,
-        **usage.log_kwargs(),
-        **tag,
-    )
-    return res

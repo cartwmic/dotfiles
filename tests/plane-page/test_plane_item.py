@@ -203,6 +203,44 @@ class PlaneItemTests(unittest.TestCase):
     def rows(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
+    def test_nightly_timeout_without_a_summary_names_the_unfinished_test(self):
+        parse = runpy.run_path(str(SCRIPT))["nightly_failures"]
+        lines = ['nightly case: ["test_a.T.test_busy", "running test_busy"]\n', "kgate: interrupted (SIGTERM)\n"]
+        self.assertEqual(list(parse(lines)), ["test_a.T.test_busy"])
+        self.assertEqual(parse(["FAIL setup (exit 1, 4s)"]), {"setup": "suite failed"})
+
+    def test_nightly_disconnect_reports_only_what_reached_the_log(self):
+        parse = runpy.run_path(str(SCRIPT))["nightly_failures"]
+        lines = ["kgate[kgate-123-45]: running [scripts/ci-linux.sh]", "kgate: connection lost"]
+        self.assertEqual(parse(lines), {"Linux check": "no further test output recorded"})
+        lines.insert(1, 'nightly case: ["suite / test_file.T.test_bad", "running test_bad"]')
+        self.assertEqual(parse(lines), {"suite / test_file.T.test_bad": "running test_bad"})
+
+    def test_nightly_keeps_unrelated_failures_alongside_named_cases(self):
+        parse = runpy.run_path(str(SCRIPT))["nightly_failures"]
+        lines = ["FAIL tests/retired (exit 1, 1.0s)", "FAIL vouch-pass-string (exit 1, 1.0s)",
+                 "FAIL node-and-bun-tests (exit 1, 1.0s)", "FAIL pi-terminal (exit 1, 1.0s)",
+                 "FAIL tests/other (exit 1, 1.0s)"]
+        cases = ["tests/retired / test_retired.T.test_stop", "Node first", "Terminal second"]
+        lines.extend("nightly case: " + json.dumps([case, "last step"]) for case in cases)
+        self.assertCountEqual(parse(lines), [*cases, "vouch-pass-string", "tests/other"])
+
+    def test_nightly_failure_repeats_on_the_same_item(self):
+        log = Path(self.tmp.name) / "run.log"
+        prefix = "tests/workflows / test_land.Land.test_stop_" + "x" * 184
+        names = [prefix + suffix for suffix in ("a", "b")]
+        log.write_text("FAIL tests/workflows (exit 1, 20s)\nERROR: test_stop (test_land.Land.test_stop)\n" +
+                       "".join("nightly case: " + json.dumps([name, "land: waiting for full-ci"]) + "\n" for name in names))
+        for revision in ("a", "b"):
+            result = self.run_script("nightly", "WORK", "--log", str(log), "--revision", revision * 40)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.state["items"]), 7)
+        for index, name in enumerate(names, 6):
+            item = self.state["items"][index - 1]
+            self.assertEqual(item["name"], "Nightly Linux failure in " + name)
+            self.assertIn("waiting for full-ci", item["description_html"])
+            self.assertIn("b" * 40, self.state["comments"][f"item-{index}"][0]["comment_html"])
+
     def test_one_direct_read_and_legacy_fallback(self):
         self.assertEqual(self.run_script("exists", "work-5").returncode, 0)
         self.assertEqual(self.state["requests"], [("GET", "/api/v1/workspaces/personal/work-items/WORK-5/")])
@@ -1108,6 +1146,30 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(second["WORK-4"], first["WORK-4"])
         self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [BASE + PROJECT + "/issues/item-5/comments/"])
         self.assertNotIn("please compare", self.log.read_text())
+
+    def test_comments_since_gives_changed_items_whole_and_keeps_what_did_not_change(self):
+        self.state["items"] = items(3)
+        for row, day in zip(self.state["items"], ("2026-01-01", "2026-01-05", "2026-01-06")):
+            row.update(state="s-done", updated_at=day + "T01:00:00Z", description_html="<p>Given to: early</p>")
+        self.state["comments"]["item-2"] = [{"id": "c1", "created_at": "2026-01-05T01:00:00Z", "comment_html": "<p>Given to: chat-1</p>"}]
+
+        def read():
+            self.state["requests"].clear()
+            r = self.run_script("list", "WORK", "--comments-since", "2026-01-05")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout), [url for _, url in self.state["requests"] if "/comments/" in url]
+
+        rows, asked = read()
+        self.assertEqual([r["key"] for r in rows], ["WORK-2", "WORK-3"], "done items count, older ones do not")
+        shown = json.loads(self.run_script("show", "WORK-2").stdout)
+        self.assertEqual((rows[0]["text"], rows[0]["comments"]), (shown["text"], shown["comments"]))
+        self.assertEqual(len(asked), 2)
+        self.assertEqual(read(), (rows, []), "nothing changed, so no comment is read again")
+        self.state["items"][1]["updated_at"] = "2026-01-07T01:00:00Z"
+        self.state["comments"]["item-2"].append({"id": "c2", "created_at": "2026-01-07T01:00:00Z", "comment_html": "<p>Given to: chat-2</p>"})
+        rows, asked = read()
+        self.assertEqual((len(rows[0]["comments"]), len(asked)), (2, 1))
+        self.assertEqual(self.run_script("list", "WORK", "--comments-since", "5 January").returncode, 2)
 
     def test_snapshot_reads_open_item_descriptions_in_one_pass_without_comments(self):
         self.state["items"] = items(3)

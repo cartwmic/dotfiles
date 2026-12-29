@@ -154,7 +154,7 @@ class RelayTests(unittest.TestCase):
         item("now", 4, "assistant_message", REPLY)
         self.relay("stop", self.stop_payload(conv="another"))
         self.assertEqual(self.calls(), [])
-        out, _ = self.relay("stop", self.stop_payload(), STUB_MODE="refuse-promise")
+        out, _ = self.relay("stop", self.stop_payload(), STUB_MODE="refuse")
         self.assertIn("followup_message", out)
         self.assertEqual(self.calls()[0]["stdin"]["last_assistant_message"], REPLY)
         self.assert_reply_in_no_log()
@@ -172,24 +172,11 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(self.adapter_rows(), [])
         self.assert_reply_in_no_log()
 
-    def test_a_quantitative_refusal_is_relayed_as_a_followup_message(self):
-        """The relay keys on the rule names it knows: a refusal from a rule it does not list would be a bad-exit miss and the owner would never see it."""
-        self.after()
-        out, _ = self.relay("stop", self.stop_payload(), STUB_MODE="refuse-quantitative")
-        self.assertEqual(list(out), ["followup_message"])
-        self.assertIn("agent-check [quantitative-show-work / playbook:8c62d5fa]", out["followup_message"])
-        self.assertEqual(self.adapter_rows(), [])
-
     def test_a_pass_is_an_empty_answer(self):
         self.after()
         out, _ = self.relay("stop", self.stop_payload())
         self.assertEqual(out, {})
         self.assertEqual(len(self.calls()), 1)
-
-    def test_promise_refusal_reaches_cursor(self):
-        self.after()
-        out, _ = self.relay("stop", self.stop_payload(), STUB_MODE="refuse-promise")
-        self.assertIn("follow through now", out["followup_message"])
 
     def test_a_second_loop_checks_available_reply_without_waiting(self):
         self.after()

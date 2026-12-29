@@ -1,0 +1,312 @@
+/// The report from the records already read: every step between T3's rows and the printed lines, with no reading in it.
+namespace taskcost
+
+/// The records could not be used as they are.
+pub struct Stop {
+    pub detail: str,
+    pub code: u8,
+}
+
+pub struct Read {
+    pub turns: Vec<Turn>,
+    pub spans: Vec<Span>,
+    pub no_count: u64,
+}
+
+/// The finished text, and whether its lines miss T3's total.
+pub struct Written {
+    pub text: str,
+    pub off: bool,
+}
+
+pub fn f64_of(s: str) -> f64 {
+    if s.is_empty() { return 0.0 }
+    std.num.parse_f64(s) ?? 0.0
+}
+
+pub fn u64_of(s: str) -> u64 {
+    if s.is_empty() { return 0u64 }
+    std.num.parse_u64(s) ?? 0u64
+}
+
+/// Dollars with two decimals, rounded to the cent.
+pub fn money(x: f64) -> str {
+    let neg = x < 0.0
+    let c = ((if neg { 0.0 - x } else { x }) * 100.0 + 0.5).to_u64()
+    let cents = c % 100u64
+    let pad = if cents < 10u64 { "0" } else { "" }
+    let whole = "${c / 100u64}"
+    let grouped = ""
+    let n = whole.len()
+    for i in 0u64..n {
+        if i > 0u64 && (n - i) % 3u64 == 0u64 { grouped.push(",") }
+        grouped.push(whole[i..(i + 1u64)])
+    }
+    let r = if neg { "-$" } else { "$" }
+    r.push(grouped)
+    r.push(".${pad}${cents}")
+    r
+}
+
+pub fn pct(part: f64, whole: f64) -> str {
+    if whole <= 0.0 { return "0%" }
+    let p = (part * 1000.0 / whole + 0.5).to_u64()
+    "${p / 10u64}.${p % 10u64}%"
+}
+
+/// One indented line: a name, dollars, share.
+priv fn line(name: str, d: f64, total: f64) -> str {
+    "  ${name}${std.text.repeat(" ", std.num.max(28u64, name.len() + 1u64) - name.len())}${money(d)}  ${pct(d, total)}\n"
+}
+
+priv fn add_link(mut links: Map<str, Vec<Link>>, thread: str, item: str, how: str) {
+    let v = links.lookup(thread) ?? []
+    for l in v.view_of() { if l.item == item && l.how == how { return } }
+    v.push(Link { item: item.clone(), how: how.clone() })
+    links.insert(thread.clone(), v)
+}
+
+priv fn add_event(mut events: Map<str, Vec<Event>>, thread: str, at: str, until: str, item: str, how: str) {
+    let v = events.lookup(thread) ?? []
+    v.push(Event { at: at.clone(), until: until.clone(), item: item.clone(), how: how.clone() })
+    events.insert(thread.clone(), v)
+}
+
+priv fn bump(mut m: Map<str, f64>, k: str, d: f64) {
+    let b = m.lookup(k) ?? 0.0
+    m.insert(k.clone(), b + d)
+}
+
+pub struct Chats {
+    pub parents: Map<str, str>,
+    pub links: Map<str, Vec<Link>>,
+    pub prs: Map<str, Vec<str>>,
+    pub seen: Set<str>,
+    pub created: Map<str, str>,
+    pub shared: Set<str>,
+    pub checks: Set<str>,
+    pub reviews: Map<str, Vec<str>>,
+}
+
+pub struct Span {
+    pub start: str,
+    pub end: str,
+}
+
+/// Reads rows of THREAD_COLS: parent, keys in the title, linked pull requests.
+pub fn take(mut c: Chats, cols: Vec<str>) {
+    let k = 0u64
+    while k + 6u64 <= cols.len() {
+        let th = cols[k].clone()
+        if c.seen.insert(th.clone()) {
+            if cols[k + 2u64] == "Main" || cols[k + 2u64] == "Coordinator" { let _ = c.shared.insert(th.clone()) }
+            if cols[k + 5u64] == "1" && is_check(cols[k + 2u64]) { let _ = c.checks.insert(th.clone()) }
+            let pr = reviewed(cols[k + 2u64])
+            if !pr.is_empty() {
+                let v = c.reviews.lookup(pr) ?? []
+                v.push(th.clone())
+                c.reviews.insert(pr, v)
+            }
+            c.created.insert(th.clone(), cols[k + 4u64].clone())
+            if !cols[k + 1u64].is_empty() { c.parents.insert(th.clone(), cols[k + 1u64].clone()) }
+            for key in item_keys(cols[k + 2u64]) { add_link(mut c.links, th, key, "title") }
+            if !cols[k + 3u64].is_empty() {
+                for pr in cols[k + 3u64].split(" ") {
+                    let v = c.prs.lookup(pr) ?? []
+                    v.push(th.clone())
+                    c.prs.insert(pr.clone(), v)
+                }
+            }
+        }
+        k = k + 6u64
+    }
+}
+
+/// Reads rows of COST_ROWS; their costs must add up to T3's total.
+/// Purely outside buckets (`t3CostUsd == 0`) go straight to `outside`; mixed buckets keep exact per-kind rates and cap placed dollars at `t3CostUsd`.
+pub fn cost_rows(flat: [str], total: f64) -> Vec<CostRow> fails { Stop } {
+    let costs: Vec<CostRow> = []
+    let added = 0.0
+    let i = 0u64
+    while i + 13u64 <= flat.len() {
+        let dollars = f64_of(flat[i + 3u64])
+        let parts: Vec<f64> = [f64_of(flat[i + 4u64]), f64_of(flat[i + 5u64]), f64_of(flat[i + 6u64]), f64_of(flat[i + 7u64])]
+        let sum = parts[0u64] + parts[1u64] + parts[2u64] + parts[3u64]
+        if dollars > 0.0 {
+            if sum <= 0.0 { fail Stop { detail: "t3 usage cost has a row with a cost and no kinds of cost", code: 1u8 } }
+            let raw_t3 = f64_of(flat[i + 12u64])
+            let t3_dollars = if raw_t3 <= 0.0 { 0.0 } else if raw_t3 > dollars { dollars } else { raw_t3 }
+            if t3_dollars <= 0.0 {
+                costs.push(CostRow { day: flat[i].clone(), provider: flat[i + 1u64].clone(), model: flat[i + 2u64].clone(), kinds: [0.0, 0.0, 0.0, 0.0], tokens: [0u64, 0u64, 0u64, 0u64], t3_cap: 0.0, outside: dollars })
+            } else {
+                // The kinds are rounded; the row's own cost is not.
+                let kinds: Vec<f64> = [parts[0u64] * dollars / sum, parts[1u64] * dollars / sum, parts[2u64] * dollars / sum, parts[3u64] * dollars / sum]
+                let tokens: Vec<u64> = [u64_of(flat[i + 8u64]), u64_of(flat[i + 9u64]), u64_of(flat[i + 10u64]), u64_of(flat[i + 11u64])]
+                costs.push(CostRow { day: flat[i].clone(), provider: flat[i + 1u64].clone(), model: flat[i + 2u64].clone(), kinds: kinds, tokens: tokens, t3_cap: t3_dollars, outside: 0.0 })
+            }
+            added = added + dollars
+        }
+        i = i + 13u64
+    }
+    let diff = added - total
+    if diff > 0.005 || diff < -0.005 {
+        fail Stop { detail: "the rows of t3 usage cost add up to ${money(added)}, its total is ${money(total)}", code: 1u8 }
+    }
+    costs
+}
+
+/// Reads rows of TURNS.
+pub fn turn_rows(tflat: [str]) -> Read {
+    let turns: Vec<Turn> = []
+    let spans: Vec<Span> = []
+    let no_count = 0u64
+    let j = 0u64
+    while j + 11u64 <= tflat.len() {
+        if tflat[j + 8u64] == "1" {
+            no_count = no_count + 1u64
+        } else {
+            let all_in = u64_of(tflat[j + 4u64])
+            let cached = u64_of(tflat[j + 5u64])
+            let written = u64_of(tflat[j + 6u64])
+            let fresh = if all_in > cached + written { all_in - cached - written } else { 0u64 }
+            turns.push(Turn { thread: tflat[j].clone(), day: tflat[j + 1u64].clone(), provider: cost_provider(tflat[j + 2u64]), model: tflat[j + 3u64].clone(), tokens: [fresh, cached, written, u64_of(tflat[j + 7u64])] })
+            spans.push(Span { start: tflat[j + 9u64].clone(), end: tflat[j + 10u64].clone() })
+        }
+        j = j + 11u64
+    }
+    Read { turns: turns, spans: spans, no_count: no_count }
+}
+
+/// Reads number and text of a repository's pull requests: their "Plane:" lines tie the chats linked to them.
+pub fn take_pulls(mut c: Chats, repo: str, pflat: [str]) {
+    let k = 0u64
+    while k + 2u64 <= pflat.len() {
+        let key = "${repo}#${pflat[k]}"
+        let chats = c.prs.lookup(key) ?? []
+        let reviews = c.reviews.lookup(key) ?? []
+        if !chats.is_empty() || !reviews.is_empty() {
+            for item in keys_on_lines(pflat[k + 1u64], "Plane:") {
+                for th in chats.view_of() { add_link(mut c.links, th, item, "pull request") }
+                for th in reviews.view_of() { if !chats.contains(th) { add_link(mut c.links, th, item, "review title") } }
+            }
+        }
+        k = k + 2u64
+    }
+}
+
+/// Reads rows of GIVEN_ROWS.
+pub fn take_given(mut c: Chats, mut events: Map<str, Vec<Event>>, given: [str]) {
+    let k = 0u64
+    while k + 4u64 <= given.len() {
+        for th in given_to(given[k + 2u64]) {
+            if given[k + 1u64].is_empty() { add_link(mut c.links, th, given[k], "given to") } else { add_event(mut events, th, given[k + 1u64], given[k + 3u64], given[k], "given to") }
+        }
+        k = k + 4u64
+    }
+}
+
+/// Reads rows of MESSAGES and puts all events in order of time, so it comes after `take_given`.
+pub fn take_messages(mut events: Map<str, Vec<Event>>, mflat: [str]) {
+    let g = 0u64
+    while g + 5u64 <= mflat.len() {
+        if subject(mflat[g + 2u64], mflat[g + 3u64] == "1") is .Some(e) { add_event(mut events, mflat[g], mflat[g + 1u64], mflat[g + 4u64], e.item, e.how) }
+        g = g + 5u64
+    }
+    for th in events.keys() {
+        let v: Vec<Event> = (events.lookup(th) ?? []).clone()
+        v.sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } }
+        events.insert(th.clone(), v)
+    }
+}
+
+/// Places every turn, shares the cost, and writes the report or its rows.
+pub fn written(since: str, until: str, rows: bool, total: f64, unpriced: str, costs: [CostRow], move read: Read, move c: Chats, move events: Map<str, Vec<Event>>) -> Written {
+    let text = ""
+    let turns = read.turns
+    let spans = read.spans
+    let no_count = read.no_count
+
+    // Place every turn, then share the cost over chat and place together.
+    let seen = c.seen.len()
+    let book = Book { links: c.links, events: events, parents: c.parents, created: c.created, shared: c.shared, checks: c.checks }
+    let placed: Map<str, Placed> = Map.new()
+    let chat_of: Map<str, str> = Map.new()
+    for t in 0u64..turns.len() {
+        let th = turns[t].thread.clone()
+        let p = place(th, spans[t].start, spans[t].end, book)
+        let key = "${th}\t${p.bucket}\t${p.how}"
+        turns[t].thread = key.clone()
+        chat_of.insert(key.clone(), th)
+        placed.insert(key, p)
+    }
+    let shares = share(merged(costs).view_of(), turns.view_of())
+    let by_task: Map<str, f64> = Map.new()
+    let by_how: Map<str, f64> = Map.new()
+    let by_why: Map<str, f64> = Map.new()
+    let task_models: Map<str, Vec<str>> = Map.new()
+    let sum = 0.0
+    for s in shares.view_of() {
+        let pl = if s.thread.is_empty() {
+            Placed { bucket: "no turn", how: "none" }
+        } else { placed.lookup(s.thread) ?? Placed { bucket: "no turn", how: "none" } }
+        sum = sum + s.dollars
+        bump(mut by_task, pl.bucket, s.dollars)
+        let kind = if is_rest(pl.bucket) { pl.bucket.clone() } else {
+            let paren = pl.how.find(" (") catch { _ => pl.how.len() }
+            pl.how[0u64..paren].clone()
+        }
+        bump(mut by_how, kind, s.dollars)
+        if pl.bucket == "several tasks" {
+            let why = pl.how.replace("parent chat (", "")
+            let colon = why.find(":") catch { _ => why.len() }
+            bump(mut by_why, why[0u64..colon].clone(), s.dollars)
+        }
+        let m = "${s.provider}/${s.model}"
+        let ms = task_models.lookup(pl.bucket) ?? []
+        if !ms.contains(m) { ms.push(m.clone()) }
+        task_models.insert(pl.bucket.clone(), ms)
+        if rows {
+            let micro = (s.dollars * 1000000.0 + 0.5).to_u64()
+            text.push("${s.day}\t${pl.bucket}\t${pl.how}\t${m}\t${micro}\t${chat_of.lookup(s.thread) ?? ""}\n")
+        }
+    }
+    let off = sum - total
+    let wrong = off > 0.01 || off < -0.01
+    if rows { return Written { text: text, off: wrong } }
+
+    let period = if since == until { since.clone() } else { "${since} to ${until}" }
+    text.push("Cost per task, ${period} (UTC), API-equivalent dollars from t3 usage cost\n\n")
+    text.push("T3's total            ${money(total)}\n")
+    text.push("Sum of the lines      ${money(sum)}\n\n")
+    let on_task = 0.0
+    by_how.for_each { how, d => if !is_rest(how) { on_task = on_task + d } }
+    text.push("On one task           ${money(on_task)}  ${pct(on_task, total)}\n")
+    by_how.for_each { how, d => if !is_rest(how) { text.push(line(how, d, total)) } }
+    for group in ["Shared", "Cannot be told"] {
+        let names: Vec<str> = if group == "Shared" { ["all tasks", "checks"] } else { ["several tasks", "no link", "no turn"] }
+        let d = 0.0
+        for how in names.view_of() { d = d + (by_how.lookup(how) ?? 0.0) }
+        text.push("${group}${std.text.repeat(" ", 22u64 - group.len())}${money(d)}  ${pct(d, total)}\n")
+        for how in names.view_of() { text.push(line(how, by_how.lookup(how) ?? 0.0, total)) }
+    }
+    if !by_why.is_empty() { text.push("Why several tasks stay together:\n") }
+    by_why.for_each { why, d => text.push(line(why, d, total)) }
+    text.push("\nChats ${seen}, turns with tokens ${turns.len()}, turns without a token count ${no_count}.\n")
+    text.push("T3 had no price for ${unpriced} records; what they cost is not in these figures.\n\n")
+    let tasks = 0u64
+    by_task.for_each { k, _d => if !is_rest(k) { tasks = tasks + 1u64 } }
+    text.push("Tasks with cost: ${tasks}, dearest first:\n")
+    let keys: Vec<str> = []
+    by_task.for_each { k, _d => if !is_rest(k) { keys.push(k.clone()) } }
+    keys.sort_by { a, b =>
+        let da = by_task.lookup(a) ?? 0.0
+        let db2 = by_task.lookup(b) ?? 0.0
+        if da > db2 { Ordering.Less } else if da < db2 { Ordering.Greater } else { Ordering.Equal }
+    }
+    for k in keys.view_of() {
+        let d = by_task.lookup(k) ?? 0.0
+        let ms = task_models.lookup(k) ?? []
+        text.push("  ${k}${std.text.repeat(" ", std.num.max(16u64, k.len() + 1u64) - k.len())}${money(d)}  ${std.text.join(ms, ", ")}\n")
+    }
+    Written { text: text, off: wrong }
+}

@@ -85,7 +85,7 @@ class RawMerge(unittest.TestCase):
         context = ctx(origins={"/work": "git@github.com:cartwmic/dotfiles.git"}, requires_land_review=protected.__eq__)
         for raw in ("gh pr merge 7", "gh pr merge 7 --admin", self.GATED, "gh api -X PUT repos/cartwmic/dotfiles/pulls/7/merge"):
             name, message, _ = bash_rules.refusal(raw, context)
-            self.assertEqual(name, "raw_merge")
+            self.assertEqual(name, "merge")
             self.assertIn("refused in agent sessions", message)
             self.assertIn("Use land, which merges every change that is ready", message)
             self.assertIn("land --override <card-id>", message)
@@ -97,11 +97,11 @@ class RawMerge(unittest.TestCase):
                     "GH_REPO=cartwmic/dotfiles gh pr merge 7", "gh pr merge 7 -R https://github.com/cartwmic/dotfiles",
                     "gh pr merge 7 -R https://github.com/cartwmic/dotfiles.git", "gh pr merge 7 --repo HTTPS://GITHUB.COM/cartwmic/dotfiles/",
                     "GH_REPO=https://github.com/cartwmic/dotfiles gh pr merge 7"):
-            self.assertEqual(bash_rules.refusal(raw, elsewhere)[0], "raw_merge")
+            self.assertEqual(bash_rules.refusal(raw, elsewhere)[0], "merge")
 
         self.assertIsNone(bash_rules.check(self.GATED + " -R https://example.org/cartwmic/dotfiles", context))
         for flag in ("--help=false", "--disable-auto=false", "--help --help=false", "--disable-auto --disable-auto=false"):
-            self.assertEqual(bash_rules.refusal(self.GATED + " " + flag, context)[0], "raw_merge")
+            self.assertEqual(bash_rules.refusal(self.GATED + " " + flag, context)[0], "merge")
 
     def test_no_lookup_for_reads_or_explicit_switches(self):
         def unexpected(repo):
@@ -111,7 +111,7 @@ class RawMerge(unittest.TestCase):
         for flag in ("--help", "-h", "--disable-auto", "--help=false --help", "--disable-auto=true"):
             self.assertEqual(bash_rules.refusal("gh pr merge " + flag, ctx(**kw))[0], "merge")
             self.assertIsNone(check(self.GATED + " " + flag, **kw))
-        self.assertEqual(bash_rules.refusal(self.GATED, ctx(env={"LAND_RAW_MERGE": "1"}, **kw))[0], "raw_merge")
+        self.assertEqual(bash_rules.refusal(self.GATED, ctx(env={"LAND_RAW_MERGE": "1"}, **kw))[0], "merge")
         self.assertIsNone(check(self.GATED, env={"LAND_RAW_MERGE": "0"}, **kw))
         self.assertIsNone(check(self.GATED, profile="axon-work-computer", **kw))
 
@@ -839,7 +839,7 @@ class IssueBody(unittest.TestCase):
 
     def test_the_refusal_writes_a_reason_for_the_guard_log(self):
         found = bash_rules.refusal("gh issue create --title t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
-        self.assertEqual(found[0], "issue_body")
+        self.assertEqual(found[0], "pr_body")
         self.assertEqual(found[1].log, {"reason": "issue created without issue-open", "effects": "body issue-create title"})
         self.assertEqual(found[2], "gh issue create")
         api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=SECRETVALUE", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
@@ -957,16 +957,16 @@ class StatusWrite(unittest.TestCase):
             self.assertIsNone(check("gh api -X POST repos/o/r/statuses/0123abc -f state=success", profile=profile))
 
     def test_only_the_status_effect_is_acted_on_so_the_rest_of_the_surface_table_stays_off(self):
-        """status_write_rule acts on the STATUS effect of gh_surface's verdict only. The other verdicts (a merge by `gh api`, a PR-text write, an issue delete) belong to the merge, PR-body and issue-body rules, so this rule does not refuse them."""
+        """The status-write branch of merge_rule acts on the STATUS effect of gh_surface's verdict only. The other verdicts (a merge by `gh api`, a PR-text write, an issue delete) are never tagged with the status-write reason."""
         for text in ("gh api -X PUT repos/o/r/pulls/5/merge -f merge_method=squash", "gh api -X POST repos/o/r/merges -f base=main -f head=t", "gh api -X POST repos/o/r/git/refs -f ref=refs/heads/x -f sha=y",
                      "gh issue delete 5", "gh pr revert 5", "gh api -X PATCH repos/o/r/issues/5 -f state=closed"):
             with self.subTest(text=text):
                 found = bash_rules.refusal(text, bash_rules.Context(**dict(ctx(profile="personal")._asdict(), platform="linux")))
-                self.assertNotEqual(found[0] if found else None, "status_write")
+                self.assertNotEqual(getattr(found[1], "log", None) if found else None, {"reason": "a commit status written by an agent"})
 
     def test_the_refusal_writes_a_reason_for_the_guard_log_and_never_the_field_values(self):
         found = bash_rules.refusal("gh api -X POST repos/o/r/statuses/0123abc -f state=success -f description=SECRETVALUE", bash_rules.Context(**dict(ctx(profile="personal")._asdict(), platform="linux")))
-        self.assertEqual(found[0], "status_write")
+        self.assertEqual(found[0], "merge")
         self.assertEqual(found[1].log, {"reason": "a commit status written by an agent"})
         self.assertNotIn("SECRETVALUE", json.dumps(found[1].log) + found[2])
 
@@ -1009,7 +1009,7 @@ class StatusWriteRealHook(unittest.TestCase):
         self.log.unlink(missing_ok=True)
         self.run_hook("personal", "gh api repos/o/r/statuses/abc -f state=success")
         lines = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual([l["rule"] for l in lines], ["status_write"])
+        self.assertEqual([l["rule"] for l in lines], ["merge"])
 
 
 class IssueBodyRealHook(unittest.TestCase):
@@ -1051,7 +1051,7 @@ class IssueBodyRealHook(unittest.TestCase):
         self.log.unlink(missing_ok=True)
         self.run_hook("gh issue create --title t")
         lines = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual([(l["rule"], l["matched"]) for l in lines], [("issue_body", "gh issue create")])
+        self.assertEqual([(l["rule"], l["matched"]) for l in lines], [("pr_body", "gh issue create")])
 
     @unittest.skipIf(PERSONAL_RENDER, "the personal render asks for no checkout")
     def test_it_passes_while_the_checkout_has_no_claims_command(self):
@@ -1560,7 +1560,7 @@ class Heavy(unittest.TestCase):
     def test_the_rule_is_named_in_the_refusal_record(self):
         full = bash_rules.Context(**dict(ctx(container=True)._asdict(), platform="linux"))
         self.assertEqual(bash_rules.refusal("npm test", full)[0], "heavy")
-        self.assertEqual(bash_rules.refusal("docker run x", full)[0], "docker")
+        self.assertEqual(bash_rules.refusal("docker run x", full)[0], "heavy")
         self.assertIsNone(bash_rules.refusal("git status", full))
         self.assertEqual(bash_rules.refusal("npx vitest run", full)[2], "npx vitest")   # the matched name, for the guard log
         self.assertIsNone(bash_rules.refusal("docker run x", full)[2])
@@ -1606,7 +1606,7 @@ class DocumentedSingleTestRuns(unittest.TestCase):
     def test_every_test_file_can_be_run_directly(self):
         silent = []
         for name in self.tracked(".py"):
-            if re.fullmatch(r"tests/[^/]+/test_[^/]+\.py", name) and not re.search(r"if __name__ == [\"']__main__[\"']", (ROOT / name).read_text(errors="replace")):
+            if re.fullmatch(r"tests/[^/]+/test_[^/]+\.py", name) and (ROOT / name).is_file() and not re.search(r"if __name__ == [\"']__main__[\"']", (ROOT / name).read_text(errors="replace")):
                 silent.append(name)
         self.assertEqual(silent, [], "run directly (the form the refusal's hint gives) these files run no test: add `if __name__ == \"__main__\": unittest.main()`")
 

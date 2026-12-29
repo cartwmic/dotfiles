@@ -317,11 +317,13 @@ export function askedBefore({ findings, marks }: ReviewRecord): { id: string; be
   });
 }
 
-// The findings that repeat a fault the owner said no to, by his newest answer about it under any ID. No answer is not a no.
-export function refusedBefore(record: ReviewRecord, answer: (key: string) => Promise<{ choice: string; answeredAt: string } | null>) {
+// The findings that repeat a fault the owner said no to, by his newest answer about it under any ID. No answer is not a no,
+// and an unproven "approve" (empty answeredBy) never overrides an earlier refusal.
+export function refusedBefore(record: ReviewRecord, answer: (key: string) => Promise<{ choice: string; answeredAt: string; answeredBy?: string } | null>) {
   return Promise.all(askedBefore(record).map(async ({ id, before }) => {
     const cards = await Promise.all([id, ...before].map(async from => ({ from, card: await answer(markKey(record, from)) })));
-    const [last] = cards.flatMap(({ from, card }) => card ? { from, ...card } : []).toSorted((a, b) => Date.parse(b.answeredAt) - Date.parse(a.answeredAt));
+    const ordered = cards.flatMap(({ from, card }) => card ? { from, ...card } : []).toSorted((a, b) => Date.parse(b.answeredAt) - Date.parse(a.answeredAt));
+    const last = ordered.find(card => card.choice !== "approve" || card.answeredBy !== "");
     return last && last.choice !== "approve" && last.from !== id ? [{ id, before: last.from, answeredAt: last.answeredAt }] : [];
   })).then(found => found.flat());
 }

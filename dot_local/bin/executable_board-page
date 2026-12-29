@@ -546,14 +546,12 @@ def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
         expected_sha = str(prev.get("content_sha") or base_sha) if prev else base_sha
         group = prev.get("new_group", base.get("group")) if prev else base.get("group")
 
-        reopening = False
         patch, new_group, new_prio = {}, group, expected_prio
         if group not in OPEN_GROUPS:
             if (
                 prev and prev.get("choice") == "drop" and choice in ("now", "later")
                 and base.get("group") in OPEN_GROUPS and base.get("state")
             ):
-                reopening = True
                 patch["state_name"] = base["state"]
                 new_group = base["group"]
             else:
@@ -568,7 +566,7 @@ def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
                 patch["priority"] = "low"
                 new_prio = "low"
         elif choice == "now":
-            if new_group == "started" and not reopening:
+            if new_group == "started" and not prev:
                 skipped.append({"key": key, "choice": choice, "reason": "already-started"})
                 continue
             if expected_prio in ("low", "none"):
@@ -1228,6 +1226,11 @@ def cmd_apply(args, progress):
     for row in plan["skipped"]:
         print("SKIP %s (%s): %s" % (row["key"], row["choice"], row["reason"]))
 
+    if plan["readonly"]:
+        print("Outside Plane (not changed upstream):")
+        for row in plan["readonly"]:
+            print("  %s %s (%s)" % (row["key"], row["choice"], row["tracker"]))
+
     if plan["actions"]:
         base, ws, key = _plane_config()
         pl = PlaneClient(base, ws, key)
@@ -1322,10 +1325,6 @@ def cmd_apply(args, progress):
                     upstream_untouched.append(act["key"])
                 break
 
-    if plan["readonly"]:
-        print("Outside Plane (not changed upstream):")
-        for row in plan["readonly"]:
-            print("  %s %s (%s)" % (row["key"], row["choice"], row["tracker"]))
     if upstream_untouched:
         print("Plane mirrors cancelled (upstream GitHub/TickTick untouched): " + ", ".join(upstream_untouched))
     if plan["ignored"]:

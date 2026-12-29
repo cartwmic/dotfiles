@@ -41,7 +41,121 @@ def tree_hashes(root: Path) -> dict[str, str]:
     }
 
 
+class NightlyTimerTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "desktop timer uses GNU date")
+    def test_nightly_disables_the_timer_and_skips_the_worker_without_an_early_catch(self):
+        compiler = os.environ.get("BLOOD_BIN") or shutil.which("blood")
+        if not compiler or not (os.environ.get("BLOOD_CC") or shutil.which("clang")):
+            self.skipTest("needs the desktop Blood toolchain")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "nightly"
+            subprocess.run([compiler, "--db", root / "db", "build", "--release", "-o", binary],
+                           cwd=ROOT / "scripts/nightly-full-check", check=True, timeout=180)
+            repo = root / "repo"
+            def git(*args):
+                subprocess.run(["git", "-C", repo, *args], check=True)
+            repo.mkdir()
+            git("init", "-q", "-b", "main")
+            git("-c", "user.email=t@t", "-c", "user.name=test", "commit", "-qm", "base", "--allow-empty")
+            git("remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            exe(root / "date", """case "$1" in
+"+%F %H:%M") echo "$TODAY $SLOT";;
+"+%H:%M") if test -f "$HOME/finished"; then echo 03:00; else echo "$SLOT"; fi;;
+*) exec /usr/bin/date "$@";;
+esac""")
+            exe(root / "kgate", '''echo "$TODAY $SLOT" >>"$HOME/calls"
+if [ "$OUTCOME" = stop ]; then kill -TERM "$SCHEDULER"; exit 143; fi
+if [ "$OUTCOME" = long ]; then touch "$HOME/finished"; exit 1; fi
+if [ "$OUTCOME" = busy ]; then echo backup >&2; exit 75; fi
+exit "$OUTCOME"''')
+            exe(root / "plane-item", 'echo reported >>"$HOME/calls"')
+            exe(root / "systemctl", 'echo "$@" >>"$HOME/calls"')
+            def run(day, slot="02:35", outcome="busy", expected=0):
+                env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY=day, SLOT=slot, OUTCOME=outcome)
+                result = subprocess.run([binary], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                return result.stderr
+            run("2027-01-03", "00:15")
+            self.assertFalse((root / "calls").exists())
+            for slot in ("02:25", "02:35", "02:45"):
+                run("2027-01-03", slot, "0")
+            self.assertIn("not run: backup", run("2027-01-04", "02:25"))
+            run("2027-01-04", "02:35", "1", expected=1)
+            run("2027-01-04", "02:45", "0")
+            state = root / ".local/state/nightly-full-check"
+            self.assertEqual((state / "until").read_text(), "2027-01-17")
+            (state / "confirmed").write_text("early catch: AGENT-N")
+            run("2027-01-17")
+            self.assertEqual((root / "calls").read_text().splitlines(),
+                             ["2027-01-03 02:25", "2027-01-03 02:35", "2027-01-03 02:45",
+                              "2027-01-04 02:25", "2027-01-04 02:35", "reported", "2027-01-04 02:45", "--user disable --now nightly-full-check.timer"])
+            (state / "confirmed").write_text("early catch: AGENT-123")
+            run("2027-01-17")
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-17 02:35")
+            for code in ("124", "143"):
+                run("2027-01-18", outcome=code, expected=1)
+                self.assertEqual((root / "calls").read_text().splitlines()[-2:], ["2027-01-18 02:35", "reported"])
+            env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY="2027-01-19", SLOT="02:25", OUTCOME="stop")
+            stopped = subprocess.run(["sh", "-c", 'export SCHEDULER=$$; exec "$1"', "test", binary],
+                                     cwd=repo, env=env, capture_output=True, timeout=60)
+            self.assertEqual(stopped.returncode, -15, stopped.stderr)
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-19 02:25")
+            log = run("2027-01-20", "02:25", "long", expected=1)
+            self.assertIn("not run: 02:35", log)
+            self.assertIn("not run: 02:45", log)
+            self.assertNotIn("not run: 02:25", log)
+
+
 class PinAndChangedTests(unittest.TestCase):
+    def test_compiler_rejects_old_home_and_explicit_versions(self):
+        from blood_toolchain import BLOOD_CLI
+        pin = BLOOD_CLI.read_pin(PINS, "blood", BLOOD_CLI.host_platform())
+        if not pin:
+            self.skipTest("no compiler pin for this platform")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            old = exe(home / ".local/bin/blood", "echo 'blood 0.0.22 (old)'")
+            clang = exe(home / "clang", "echo 'clang version 16.0.0'")
+            env = dict(os.environ, HOME=tmp, PATH=str(old.parent), BLOOD_BIN="", BLOOD_CC=str(clang))
+
+            def select():
+                return subprocess.run(
+                    [sys.executable, "-B", "-c", "from blood_toolchain import compiler; print(compiler())"],
+                    cwd=ROOT / "tests/blood", env=env, text=True, capture_output=True, timeout=30)
+
+            result = select()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "None")
+            current = exe(home / "bin/blood", f"echo 'blood {pin[0].removeprefix('v')} (current)'")
+            env["PATH"] = str(current.parent)
+            self.assertEqual(select().stdout.strip(), str(current))
+            env["BLOOD_BIN"] = str(old)
+            result = select()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("BLOOD_BIN requires", result.stderr)
+
+    def test_no_compiler_and_newer_source_reports_each_review_gaps_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in ("scripts", "tests/blood", "tests/support"):
+                (root / directory).mkdir(parents=True)
+            for name in ("scripts/ci-tool-pins.txt", "scripts/blood.py", "tests/support/t3_store.py",
+                         "tests/blood/blood_toolchain.py", "tests/blood/test_review_gaps.py"):
+                shutil.copyfile(ROOT / name, root / name)
+            shutil.copytree(ROOT / "blood", root / "blood", ignore=shutil.ignore_patterns(".blood"))
+            with (root / "blood/review-gaps/main.blood").open("a") as source:
+                source.write("\n// changed since release\n")
+            result = subprocess.run(
+                [sys.executable, "-B", ROOT / "scripts/ci-par.py", "tests/blood"],
+                cwd=root, env=dict(os.environ, BLOOD_BIN="", BLOOD_CC=str(root / "no-clang"),
+                                   CI_NIGHTLY_EVENTS=str(root / "events"), CI_PAR_JOBS="1"),
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(result.stdout.count("skipped 'not run here, no compiler"), 3, result.stdout)
+            self.assertIn("tests/blood: 3 ran, 3 skipped", result.stdout)
+
     def test_workspace_covers_every_package_checked_by_ci(self):
         root = ROOT / "blood"
         manifest = (root / "workspace.blood").read_text()
@@ -180,11 +294,9 @@ class PinAndChangedTests(unittest.TestCase):
             "scripts/blood.py",
             "scripts/blood-changed.py",
             "scripts/ci-install-tool.sh",
-            "scripts/decision-measures.py",
             "run_onchange_after_68_blood.sh.tmpl",
             "dot_config/mise/conf.d/blood-bin.toml",
             "dot_local/bin/executable_blood-exec",
-            "dot_local/bin/executable_decision-measures",
             "dot_local/bin/executable_design-matrix",
             "tests/designing-the-smallest-version/test_rust_edges.py",
             "dot_local/share/agent-harness/canonical/skills/deriving-readable-docs/scripts/surfaces.py",
@@ -199,7 +311,6 @@ class PinAndChangedTests(unittest.TestCase):
                 self.assertTrue(BLOOD_CHANGED.paths_touch_blood([path]))
         for pin_line in (
             "+blood   v0.0.23 linux-amd64 anomalyco/blood ...\n",
-            "+decision-measures blood-bins-abc linux-amd64 cartwmic/dotfiles ...\n",
             "+design-matrix blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
             "+lead-next blood-bins-abc darwin-arm64 cartwmic/dotfiles ...\n",
             "+repo-facts blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
@@ -255,7 +366,7 @@ class ProfileGateAndRenderTests(unittest.TestCase):
             with self.subTest(label=label):
                 m = self.managed(profile, data)
                 self.assertNotIn(".config/mise/conf.d/blood-bin.toml", m)
-                for name in ("decision-measures", "design-matrix", "lead-next"):
+                for name in ("design-matrix", "lead-next"):
                     self.assertNotIn(".local/bin/" + name, m)
                 if label == "work":
                     for target in ("68_blood.sh", ".local/bin/blood-exec", ".local/bin/repo-facts", ".local/share/blood/expected.txt"):
@@ -500,13 +611,13 @@ exit 2
         self.assertTrue(installed.exists())
         self.assertIn("leaving", r3.stderr)
 
-    def test_missing_clang_names_decision_measures_skipped_and_installed_command_runs_python(self):
-        # Keep blood/decision-measures present while Clang is missing; blood.py must warn naming
-        # decision-measures, log skipped=["decision-measures"], exit 0, and leave ~/.local/bin/decision-measures
+    def test_missing_clang_names_unread_results_skipped_and_installed_command_runs_python(self):
+        # Keep blood/unread-results present while Clang is missing; blood.py must warn naming
+        # unread-results, log skipped=["unread-results"], exit 0, and leave ~/.local/bin/unread-results
         # working via blood-exec -> Python.
-        (self.src / "blood/decision-measures").mkdir(parents=True)
-        (self.src / "blood/decision-measures/package.blood").write_text(
-            'Package {\n    name: "decision_measures"\n    entry: "dm.main"\n}\n',
+        (self.src / "blood/unread-results").mkdir(parents=True)
+        (self.src / "blood/unread-results/package.blood").write_text(
+            'Package {\n    name: "unread_results"\n    entry: "ur.main"\n}\n',
             encoding="utf-8",
         )
         r = subprocess.run(
@@ -517,52 +628,50 @@ exit 2
             timeout=60,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("decision-measures", r.stderr)
+        self.assertIn("unread-results", r.stderr)
         self.assertIn("Python fallback commands stay in place", r.stderr)
         rows = [json.loads(line) for line in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-        dm_rows = [row for row in rows if row.get("package") == "decision-measures"]
-        self.assertEqual(len(dm_rows), 1)
-        self.assertEqual(dm_rows[0]["outcome"], "prebuilt-stale")
-        self.assertFalse((self.home / ".local/share/blood/bin/decision-measures").exists())
-        self.assertFalse((self.home / ".local/share/blood/bin/.native/decision-measures").exists())
+        ur_rows = [row for row in rows if row.get("package") == "unread-results"]
+        self.assertEqual(len(ur_rows), 1)
+        self.assertEqual(ur_rows[0]["outcome"], "prebuilt-stale")
+        self.assertFalse((self.home / ".local/share/blood/bin/unread-results").exists())
+        self.assertFalse((self.home / ".local/share/blood/bin/.native/unread-results").exists())
 
         local_bin = self.home / ".local/bin"
         local_bin.mkdir(parents=True, exist_ok=True)
-        for src_name, dst_name in (("executable_blood-exec", "blood-exec"), ("executable_decision-measures", "decision-measures")):
+        for src_name, dst_name in (("executable_blood-exec", "blood-exec"), ("executable_unread-results", "unread-results")):
             dst = local_bin / dst_name
             shutil.copy2(ROOT / "dot_local/bin" / src_name, dst)
             dst.chmod(0o755)
-        log = self.tmp / "empty.jsonl"
-        log.write_text("", encoding="utf-8")
         run_env = {
             "HOME": str(self.home),
             "PATH": f"{local_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
             "TMPDIR": str(self.tmp),
-            "XDG_STATE_HOME": str(self.tmp / "dm-state"),
-            "CHEZMOI_SOURCE_DIR": str(ROOT),
+            "XDG_STATE_HOME": str(self.tmp / "ur-state"),
+            "UNREAD_RESULTS_PY": str(ROOT / "dot_local/share/agent-harness/workflow_clients/unread_results.py"),
         }
         r_cmd = subprocess.run(
-            ["/bin/bash", "-c", f'decision-measures --log "{log}" --db /dev/null'],
+            ["/bin/bash", "-c", "unread-results --help"],
             env=run_env,
             capture_output=True,
             text=True,
             timeout=30,
         )
         self.assertEqual(r_cmd.returncode, 0, r_cmd.stderr)
-        self.assertEqual(json.loads(r_cmd.stdout)["answered"], 0)
+        self.assertIn("unread-results:", r_cmd.stdout)
 
     def test_losing_clang_after_source_update_drops_stale_wrapped_binary_keeps_lead_next_and_survives_bash_hash(self):
-        # 1. Add wrapped decision-measures (with dot_local/bin/executable_decision-measures)
+        # 1. Add wrapped unread-results (with dot_local/bin/executable_unread-results)
         #    and standalone Blood-only lead-next (no wrapper).
-        pkg_dm = self.src / "blood/decision-measures"
-        pkg_dm.mkdir(parents=True)
-        (pkg_dm / "package.blood").write_text(
-            'Package {\n    name: "decision_measures"\n    entry: "dm.main"\n}\n',
+        pkg_ur = self.src / "blood/unread-results"
+        pkg_ur.mkdir(parents=True)
+        (pkg_ur / "package.blood").write_text(
+            'Package {\n    name: "unread_results"\n    entry: "ur.main"\n}\n',
             encoding="utf-8",
         )
-        (pkg_dm / "main.blood").write_text("// v1\n", encoding="utf-8")
+        (pkg_ur / "main.blood").write_text("// v1\n", encoding="utf-8")
         (self.src / "dot_local/bin").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / "dot_local/bin/executable_decision-measures", self.src / "dot_local/bin/executable_decision-measures")
+        shutil.copy2(ROOT / "dot_local/bin/executable_unread-results", self.src / "dot_local/bin/executable_unread-results")
 
         pkg_ln = self.src / "blood/lead-next"
         pkg_ln.mkdir(parents=True)
@@ -580,15 +689,15 @@ exit 2
             timeout=60,
         )
         self.assertEqual(r1.returncode, 0, r1.stderr)
-        # Wrapped decision-measures installs into bin/.native (off PATH); standalone lead-next stays in bin (on PATH).
-        dm_native = self.home / ".local/share/blood/bin/.native/decision-measures"
-        dm_stamp = self.home / ".local/share/blood/bin/.native/.decision-measures.stamp"
+        # Wrapped unread-results installs into bin/.native (off PATH); standalone lead-next stays in bin (on PATH).
+        ur_native = self.home / ".local/share/blood/bin/.native/unread-results"
+        ur_stamp = self.home / ".local/share/blood/bin/.native/.unread-results.stamp"
         ln_bin = self.home / ".local/share/blood/bin/lead-next"
-        self.assertTrue(dm_native.is_file())
-        self.assertTrue(dm_stamp.is_file())
-        self.assertFalse((self.home / ".local/share/blood/bin/decision-measures").exists())
+        self.assertTrue(ur_native.is_file())
+        self.assertTrue(ur_stamp.is_file())
+        self.assertFalse((self.home / ".local/share/blood/bin/unread-results").exists())
         self.assertTrue(ln_bin.is_file())
-        v1_hash = dm_stamp.read_text(encoding="utf-8").strip()
+        v1_hash = ur_stamp.read_text(encoding="utf-8").strip()
 
         # Simulate legacy installed.json record (missing src_sha256) for lead-next so we prove upgrade without Clang keeps it.
         inst_file = self.tmp / "state/blood/installed.json"
@@ -598,27 +707,25 @@ exit 2
 
         local_bin = self.home / ".local/bin"
         local_bin.mkdir(parents=True, exist_ok=True)
-        for src_name, dst_name in (("executable_blood-exec", "blood-exec"), ("executable_decision-measures", "decision-measures")):
+        for src_name, dst_name in (("executable_blood-exec", "blood-exec"), ("executable_unread-results", "unread-results")):
             dst = local_bin / dst_name
             shutil.copy2(ROOT / "dot_local/bin" / src_name, dst)
             dst.chmod(0o755)
         expected_file = self.home / ".local/share/blood/expected.txt"
-        expected_file.write_text(f"{v1_hash} decision-measures\n", encoding="utf-8")
+        expected_file.write_text(f"{v1_hash} unread-results\n", encoding="utf-8")
 
-        log = self.tmp / "empty.jsonl"
-        log.write_text("", encoding="utf-8")
         # Put ~/.local/share/blood/bin AHEAD of ~/.local/bin (zsh/T3/blood-bin.toml order) in ONE long-lived Bash shell.
         blood_first_env = {
             "HOME": str(self.home),
             "PATH": f"{ln_bin.parent}:{local_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
             "TMPDIR": str(self.tmp),
-            "XDG_STATE_HOME": str(self.tmp / "dm-state"),
-            "CHEZMOI_SOURCE_DIR": str(ROOT),
+            "XDG_STATE_HOME": str(self.tmp / "ur-state"),
+            "UNREAD_RESULTS_PY": str(ROOT / "dot_local/share/agent-harness/workflow_clients/unread_results.py"),
         }
 
         # 2. Update both package sources to v2, lose Clang, and verify in ONE open Bash process (no hash -r):
         #    first call hits Blood v1, second call (after expected.txt update before blood.py) hits Python,
-        #    third call (after blood.py drops stale decision-measures) STILL hits Python, and lead-next stays alive!
+        #    third call (after blood.py drops stale unread-results) STILL hits Python, and lead-next stays alive!
         import importlib.util
 
         spec = importlib.util.spec_from_file_location("blood_cli_mod", BLOOD_SCRIPT)
@@ -626,31 +733,32 @@ exit 2
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
-        (pkg_dm / "main.blood").write_text("// v2\n", encoding="utf-8")
+        (pkg_ur / "main.blood").write_text("// v2\n", encoding="utf-8")
         (pkg_ln / "main.blood").write_text("// lead-next v2\n", encoding="utf-8")
-        v2_hash = mod.expected_source_hashes(self.src)["decision-measures"]
+        v2_hash = mod.expected_source_hashes(self.src)["unread-results"]
         self.assertNotEqual(v1_hash, v2_hash)
 
         # Open ONE interactive-style bash process (hash enabled by default) and step through v1 -> stale -> cleaned.
         no_clang_env = self.env(cc=self.tmp / "no-clang")
         script = f"""
 set -e
-v1=$(decision-measures)
+v1=$(unread-results)
 printf "V1=%s\\n" "$v1"
-printf "%s decision-measures\\n" "{v2_hash}" > "{expected_file}"
-v2_pre=$(decision-measures --log "{log}" --db /dev/null | {sys.executable} -c 'import json,sys; print(json.load(sys.stdin)["answered"])')
+printf "%s unread-results\\n" "{v2_hash}" > "{expected_file}"
+v2_pre=$(unread-results --help | head -n 1)
 printf "V2_PRE=%s\\n" "$v2_pre"
 BLOOD_BIN="{no_clang_env['BLOOD_BIN']}" BLOOD_CC="{no_clang_env['BLOOD_CC']}" XDG_STATE_HOME="{no_clang_env['XDG_STATE_HOME']}" XDG_CACHE_HOME="{no_clang_env['XDG_CACHE_HOME']}" {sys.executable} "{BLOOD_SCRIPT}" build "{self.src}" >/dev/null 2>&1
-v2_post=$(decision-measures --log "{log}" --db /dev/null | {sys.executable} -c 'import json,sys; print(json.load(sys.stdin)["answered"])')
+v2_post=$(unread-results --help | head -n 1)
 printf "V2_POST=%s\\n" "$v2_post"
 ln_out=$(lead-next)
 printf "LN=%s\\n" "$ln_out"
 """
         r_shell = subprocess.run(["/bin/bash", "-c", script], env=blood_first_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_shell.returncode, 0, r_shell.stderr)
-        self.assertEqual(r_shell.stdout.splitlines(), ["V1=blood-smoke ok", "V2_PRE=0", "V2_POST=0", "LN=blood-smoke ok"])
-        self.assertFalse(dm_native.exists())
-        self.assertFalse(dm_stamp.exists())
+        ur_hdr = "unread-results: keep unread reports, pages, files and direct-question answers until seen."
+        self.assertEqual(r_shell.stdout.splitlines(), ["V1=blood-smoke ok", f"V2_PRE={ur_hdr}", f"V2_POST={ur_hdr}", "LN=blood-smoke ok"])
+        self.assertFalse(ur_native.exists())
+        self.assertFalse(ur_stamp.exists())
         self.assertTrue(ln_bin.is_file())
 
     def test_only_changed_packages_and_dependents_need_new_binaries(self):
@@ -658,7 +766,7 @@ printf "LN=%s\\n" "$ln_out"
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         tree = self.tmp / "workspace"
-        for name in ("common", "components", "sqlite", "decision-measures", "design-matrix", "repo-facts", "lead-next"):
+        for name in ("common", "components", "sqlite", "unread-results", "design-matrix", "repo-facts", "lead-next"):
             shutil.copytree(ROOT / "blood" / name, tree / "blood" / name, ignore=shutil.ignore_patterns(".blood"))
         for name in ("workspace.blood", "package.lock"):
             shutil.copyfile(ROOT / "blood" / name, tree / "blood" / name)
@@ -671,8 +779,8 @@ printf "LN=%s\\n" "$ln_out"
         lock.write_text(original_lock)
         for path, changed in (
             ("workspace.blood", set()),
-            ("sqlite/shim.c", {"decision-measures"}),
-            ("common/process.blood", {"decision-measures", "design-matrix", "repo-facts"}),
+            ("sqlite/shim.c", {"unread-results"}),
+            ("common/process.blood", {"unread-results", "design-matrix", "repo-facts"}),
             ("lead-next/package.blood", {"lead-next"}),
         ):
             with self.subTest(path=path):
@@ -697,21 +805,21 @@ printf "LN=%s\\n" "$ln_out"
         if not plat:
             self.skipTest("unsupported test platform")
 
-        # Prepare source tree with wrapped decision-measures, standalone lead-next, and real ci-install-tool.sh.
+        # Prepare source tree with wrapped design-matrix, standalone lead-next, and real ci-install-tool.sh.
         shutil.rmtree(self.src / "blood/my tool")
         (self.src / "scripts").mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / "scripts/ci-install-tool.sh", self.src / "scripts/ci-install-tool.sh")
         (self.src / "dot_local/bin").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / "dot_local/bin/executable_decision-measures", self.src / "dot_local/bin/executable_decision-measures")
+        shutil.copy2(ROOT / "dot_local/bin/executable_design-matrix", self.src / "dot_local/bin/executable_design-matrix")
 
-        for pkg_name, entry in (("decision-measures", "dm.main"), ("lead-next", "leadnext.main")):
+        for pkg_name, entry in (("design-matrix", "dmat.main"), ("lead-next", "leadnext.main")):
             p = self.src / "blood" / pkg_name
             p.mkdir(parents=True)
             (p / "package.blood").write_text(f'Package {{\n    name: "{pkg_name.replace("-", "_")}"\n    entry: "{entry}"\n}}\n', encoding="utf-8")
             (p / "main.blood").write_text(f"// {pkg_name}\n", encoding="utf-8")
 
         hashes = mod.expected_source_hashes(self.src)
-        dm_hash, ln_hash = hashes["decision-measures"], hashes["lead-next"]
+        dm_hash, ln_hash = hashes["design-matrix"], hashes["lead-next"]
         tag = "blood-bins-test12345678"
 
         # Package real fake binaries into tarballs served by a local HTTP server.
@@ -722,9 +830,9 @@ printf "LN=%s\\n" "$ln_out"
         ln_bin_src = exe(self.tmp / "prebuilt-ln", 'if [ "${1:-}" = "--help" ]; then echo "PREBUILT-LN-HELP"; exit 0; fi; echo "PREBUILT-LN-RUN"')
         bad_bin_src = exe(self.tmp / "prebuilt-bad", 'exit 127')
 
-        dm_tar = f"decision-measures-{dm_hash[:12]}-{plat}.tar.gz"
+        dm_tar = f"design-matrix-{dm_hash[:12]}-{plat}.tar.gz"
         ln_tar = f"lead-next-{ln_hash[:12]}-{plat}.tar.gz"
-        mod._write_deterministic_tar_gz(rel_dir / dm_tar, "decision-measures", dm_bin_src)
+        mod._write_deterministic_tar_gz(rel_dir / dm_tar, "design-matrix", dm_bin_src)
         mod._write_deterministic_tar_gz(rel_dir / ln_tar, "lead-next", ln_bin_src)
         dm_sha = mod.sha256_file(rel_dir / dm_tar)
         ln_sha = mod.sha256_file(rel_dir / ln_tar)
@@ -744,7 +852,7 @@ printf "LN=%s\\n" "$ln_out"
 
         pins = self.src / "scripts/ci-tool-pins.txt"
         pins.write_text(
-            f"decision-measures {tag} {plat} cartwmic/dotfiles {dm_tar} {dm_sha} decision-measures\n"
+            f"design-matrix {tag} {plat} cartwmic/dotfiles {dm_tar} {dm_sha} design-matrix\n"
             f"lead-next {tag} {plat} cartwmic/dotfiles {ln_tar} {ln_sha} lead-next\n",
             encoding="utf-8",
         )
@@ -752,13 +860,13 @@ printf "LN=%s\\n" "$ln_out"
         # Install wrappers + expected.txt into fake HOME.
         local_bin = self.home / ".local/bin"
         local_bin.mkdir(parents=True, exist_ok=True)
-        for src_name, dst_name in (("executable_blood-exec", "blood-exec"), ("executable_decision-measures", "decision-measures")):
+        for src_name, dst_name in (("executable_blood-exec", "blood-exec"), ("executable_design-matrix", "design-matrix")):
             dst = local_bin / dst_name
             shutil.copy2(ROOT / "dot_local/bin" / src_name, dst)
             dst.chmod(0o755)
         expected_file = self.home / ".local/share/blood/expected.txt"
         expected_file.parent.mkdir(parents=True, exist_ok=True)
-        expected_file.write_text(f"{dm_hash} decision-measures\n{ln_hash} lead-next\n", encoding="utf-8")
+        expected_file.write_text(f"{dm_hash} design-matrix\n{ln_hash} lead-next\n", encoding="utf-8")
 
         base_env = {
             **self.env(cc=self.tmp / "no-clang"),
@@ -771,7 +879,7 @@ printf "LN=%s\\n" "$ln_out"
         r_ok = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertFalse((self.home / ".local/bin/blood").exists(), "must not download blood compiler when Clang is missing")
-        self.assertTrue((self.home / ".local/share/blood/bin/.native/decision-measures").is_file())
+        self.assertTrue((self.home / ".local/share/blood/bin/.native/design-matrix").is_file())
         self.assertTrue((self.home / ".local/share/blood/bin/lead-next").is_file())
 
         log_rows = [json.loads(l) for l in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -779,7 +887,7 @@ printf "LN=%s\\n" "$ln_out"
         pkg_rows = [r for r in log_rows if r["action"] == "blood_apply_package"]
         self.assertEqual(len(summary_rows), 1)
         self.assertEqual(summary_rows[-1]["outcome"], "prebuilt-ok")
-        self.assertEqual(summary_rows[-1]["packages"], {"decision-measures": "prebuilt-ok", "lead-next": "prebuilt-ok"})
+        self.assertEqual(summary_rows[-1]["packages"], {"design-matrix": "prebuilt-ok", "lead-next": "prebuilt-ok"})
         self.assertEqual({r["apply_id"] for r in pkg_rows}, {summary_rows[-1]["id"]})
 
         run_env = {
@@ -787,9 +895,9 @@ printf "LN=%s\\n" "$ln_out"
             "PATH": f"{local_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
             "TMPDIR": str(self.tmp),
             "XDG_STATE_HOME": str(self.tmp / "dm-state"),
-            "CHEZMOI_SOURCE_DIR": str(ROOT),
+            "DESIGN_MATRIX_SCRIPT": str(ROOT / "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/design_matrix.py"),
         }
-        r_run = subprocess.run(["/bin/bash", "-c", "decision-measures"], env=run_env, capture_output=True, text=True, timeout=30)
+        r_run = subprocess.run(["/bin/bash", "-c", "design-matrix"], env=run_env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r_run.returncode, 0, r_run.stderr)
         self.assertEqual(r_run.stdout.strip(), "PREBUILT-DM-RUN")
 
@@ -816,59 +924,57 @@ printf "LN=%s\\n" "$ln_out"
                                 env=base_env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("installed.json", failed.stderr)
-        self.assertFalse((self.home / ".local/share/blood/bin/.native/.decision-measures.stamp").exists())
+        self.assertFalse((self.home / ".local/share/blood/bin/.native/.design-matrix.stamp").exists())
         record.rmdir()
         subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, check=True, timeout=60)
 
         # 2. Failed pin refresh for unchanged sources drops existing wrapped binary so Python runs (3-astra-3),
         # while already-current lead-next is reused without re-downloading (4-opus-2).
         pins.write_text(
-            f"decision-measures {tag} {plat} cartwmic/dotfiles {dm_tar} {'0' * 64} decision-measures\n"
+            f"design-matrix {tag} {plat} cartwmic/dotfiles {dm_tar} {'0' * 64} design-matrix\n"
             f"lead-next {tag} {plat} cartwmic/dotfiles {ln_tar} {ln_sha} lead-next\n",
             encoding="utf-8",
         )
         r_fail = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_fail.returncode, 0, r_fail.stderr)
-        self.assertFalse((self.home / ".local/share/blood/bin/.native/decision-measures").exists(), "failed prebuilt refresh must remove old wrapped binary")
+        self.assertFalse((self.home / ".local/share/blood/bin/.native/design-matrix").exists(), "failed prebuilt refresh must remove old wrapped binary")
         self.assertTrue((self.home / ".local/share/blood/bin/lead-next").is_file())
         all_rows = [json.loads(l) for l in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()]
         summary_rows = [r for r in all_rows if r["action"] == "blood_apply"]
         self.assertEqual(summary_rows[-1]["outcome"], "prebuilt-failed")
-        self.assertEqual(summary_rows[-1]["packages"], {"decision-measures": "prebuilt-failed", "lead-next": "prebuilt-ok"})
+        self.assertEqual(summary_rows[-1]["packages"], {"design-matrix": "prebuilt-failed", "lead-next": "prebuilt-ok"})
         ln_pkg_rows = [r for r in all_rows if r["action"] == "blood_apply_package" and r["apply_id"] == summary_rows[-1]["id"] and r["package"] == "lead-next"]
         self.assertTrue(ln_pkg_rows[-1].get("reused"), "already-current package must be reused without re-downloading")
 
-        empty_log = self.tmp / "empty.jsonl"
-        empty_log.write_text("", encoding="utf-8")
-        r_rb = subprocess.run(["/bin/bash", "-c", f'decision-measures --log "{empty_log}" --db /dev/null'], env=run_env, capture_output=True, text=True, timeout=30)
+        r_rb = subprocess.run(["/bin/bash", "-c", "design-matrix --help"], env=run_env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r_rb.returncode, 0, r_rb.stderr)
-        self.assertEqual(json.loads(r_rb.stdout)["answered"], 0)
+        self.assertIn("design_matrix.py", r_rb.stdout)
 
         # 2b. Legacy bin/<name> (no install_dir in installed.json) is checksum-verified and removed on failed first upgrade (4-astra-1),
         # and a locally replaced bin/.native/<name> (different checksum) is preserved while its stamp is unlinked (4-astra-2).
-        legacy_dm = self.home / ".local/share/blood/bin/decision-measures"
+        legacy_dm = self.home / ".local/share/blood/bin/design-matrix"
         legacy_dm.write_bytes(b"#!/bin/sh\necho LEGACY-DM\n")
         legacy_dm.chmod(0o755)
         legacy_sha = mod.sha256_file(legacy_dm)
         inst_json = self.tmp / "state/blood/installed.json"
         inst_data = json.loads(inst_json.read_text(encoding="utf-8"))
-        inst_data["decision-measures"] = {"bin_sha256": legacy_sha, "src_sha256": dm_hash}
+        inst_data["design-matrix"] = {"bin_sha256": legacy_sha, "src_sha256": dm_hash}
         inst_json.write_text(json.dumps(inst_data), encoding="utf-8")
         r_leg = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_leg.returncode, 0, r_leg.stderr)
-        self.assertFalse(legacy_dm.exists(), "verified legacy bin/decision-measures must be removed on failed first upgrade")
+        self.assertFalse(legacy_dm.exists(), "verified legacy bin/design-matrix must be removed on failed first upgrade")
 
-        local_dm = self.home / ".local/share/blood/bin/.native/decision-measures"
+        local_dm = self.home / ".local/share/blood/bin/.native/design-matrix"
         local_dm.write_bytes(b"#!/bin/sh\necho LOCAL-BUILD\n")
         local_dm.chmod(0o755)
-        (self.home / ".local/share/blood/bin/.native/.decision-measures.stamp").write_text(f"{dm_hash}\n", encoding="utf-8")
+        (self.home / ".local/share/blood/bin/.native/.design-matrix.stamp").write_text(f"{dm_hash}\n", encoding="utf-8")
         inst_data = json.loads(inst_json.read_text(encoding="utf-8"))
-        inst_data["decision-measures"] = {"bin_sha256": "a" * 64, "install_dir": "native", "src_sha256": dm_hash}
+        inst_data["design-matrix"] = {"bin_sha256": "a" * 64, "install_dir": "native", "src_sha256": dm_hash}
         inst_json.write_text(json.dumps(inst_data), encoding="utf-8")
         r_loc = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_loc.returncode, 0, r_loc.stderr)
         self.assertTrue(local_dm.is_file(), "locally replaced executable with differing checksum must be preserved")
-        self.assertFalse((self.home / ".local/share/blood/bin/.native/.decision-measures.stamp").exists(), "stamp must be removed so blood-exec falls back to Python")
+        self.assertFalse((self.home / ".local/share/blood/bin/.native/.design-matrix.stamp").exists(), "stamp must be removed so blood-exec falls back to Python")
         local_dm.unlink()
 
         # 3. prebuilt-stale alone (no checksum mismatch) logs single blood_apply prebuilt-stale.
@@ -880,36 +986,36 @@ printf "LN=%s\\n" "$ln_out"
         self.assertEqual(r_stale.returncode, 0, r_stale.stderr)
         summary_rows = [json.loads(l) for l in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines() if json.loads(l)["action"] == "blood_apply"]
         self.assertEqual(summary_rows[-1]["outcome"], "prebuilt-stale")
-        self.assertEqual(summary_rows[-1]["packages"]["decision-measures"], "prebuilt-stale")
+        self.assertEqual(summary_rows[-1]["packages"]["design-matrix"], "prebuilt-stale")
 
         # 4. prebuilt-unsupported alone (--help exits non-zero, simulating old glibc/musl) refuses install.
-        mod._write_deterministic_tar_gz(rel_dir / dm_tar, "decision-measures", bad_bin_src)
+        mod._write_deterministic_tar_gz(rel_dir / dm_tar, "design-matrix", bad_bin_src)
         bad_sha = mod.sha256_file(rel_dir / dm_tar)
         pins.write_text(
-            f"decision-measures {tag} {plat} cartwmic/dotfiles {dm_tar} {bad_sha} decision-measures\n"
+            f"design-matrix {tag} {plat} cartwmic/dotfiles {dm_tar} {bad_sha} design-matrix\n"
             f"lead-next {tag} {plat} cartwmic/dotfiles {ln_tar} {ln_sha} lead-next\n",
             encoding="utf-8",
         )
         r_unsup = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_unsup.returncode, 0, r_unsup.stderr)
-        self.assertFalse((self.home / ".local/share/blood/bin/.native/decision-measures").exists())
+        self.assertFalse((self.home / ".local/share/blood/bin/.native/design-matrix").exists())
         summary_rows = [json.loads(l) for l in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines() if json.loads(l)["action"] == "blood_apply"]
         self.assertEqual(summary_rows[-1]["outcome"], "prebuilt-unsupported")
-        self.assertEqual(summary_rows[-1]["packages"]["decision-measures"], "prebuilt-unsupported")
+        self.assertEqual(summary_rows[-1]["packages"]["design-matrix"], "prebuilt-unsupported")
 
         # 5. Re-install clean binaries and verify one-command rollback rm -rf ~/.local/share/blood/bin switches back to Python.
-        mod._write_deterministic_tar_gz(rel_dir / dm_tar, "decision-measures", dm_bin_src)
+        mod._write_deterministic_tar_gz(rel_dir / dm_tar, "design-matrix", dm_bin_src)
         pins.write_text(
-            f"decision-measures {tag} {plat} cartwmic/dotfiles {dm_tar} {dm_sha} decision-measures\n"
+            f"design-matrix {tag} {plat} cartwmic/dotfiles {dm_tar} {dm_sha} design-matrix\n"
             f"lead-next {tag} {plat} cartwmic/dotfiles {ln_tar} {ln_sha} lead-next\n",
             encoding="utf-8",
         )
         r_recover = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_recover.returncode, 0, r_recover.stderr)
         shutil.rmtree(self.home / ".local/share/blood/bin")
-        r_rb2 = subprocess.run(["/bin/bash", "-c", f'decision-measures --log "{empty_log}" --db /dev/null'], env=run_env, capture_output=True, text=True, timeout=30)
+        r_rb2 = subprocess.run(["/bin/bash", "-c", "design-matrix --help"], env=run_env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r_rb2.returncode, 0, r_rb2.stderr)
-        self.assertEqual(json.loads(r_rb2.stdout)["answered"], 0)
+        self.assertIn("design_matrix.py", r_rb2.stdout)
 
     @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
     def test_container_hook_offline_failure_and_dotfiles_apply_retry_leave_chezmoi_clean(self):
@@ -938,11 +1044,11 @@ printf "LN=%s\\n" "$ln_out"
         shutil.copy2(ROOT / "run_onchange_after_68_blood.sh.tmpl", cm_src / "run_onchange_after_68_blood.sh.tmpl")
         shutil.copy2(ROOT / "scripts/blood.py", cm_src / "scripts/blood.py")
         shutil.copy2(ROOT / "scripts/ci-install-tool.sh", cm_src / "scripts/ci-install-tool.sh")
-        for f in ("executable_blood-exec", "executable_decision-measures", "executable_design-matrix"):
+        for f in ("executable_blood-exec", "executable_unread-results", "executable_design-matrix"):
             shutil.copy2(ROOT / "dot_local/bin" / f, cm_src / "dot_local/bin" / f)
         (cm_src / "dot_hello").write_text("v1\n", encoding="utf-8")
 
-        for pkg_name, entry in (("decision-measures", "dm.main"), ("design-matrix", "dmat.main")):
+        for pkg_name, entry in (("unread-results", "ur.main"), ("design-matrix", "dmat.main")):
             p = cm_src / "blood" / pkg_name
             p.mkdir(parents=True)
             (p / "package.blood").write_text(f'Package {{\n    name: "{pkg_name.replace("-", "_")}"\n    entry: "{entry}"\n}}\n', encoding="utf-8")
@@ -953,14 +1059,14 @@ printf "LN=%s\\n" "$ln_out"
         web_root = self.tmp / "pod-web"
         rel_dir = web_root / "cartwmic/dotfiles/releases/download" / tag
         rel_dir.mkdir(parents=True)
-        dm_src = exe(self.tmp / "pod-dm", 'if [ "${1:-}" = "--help" ]; then echo "POD-DM-HELP"; exit 0; fi; echo "POD-DM-BLOOD"')
+        ur_src = exe(self.tmp / "pod-ur", 'if [ "${1:-}" = "--help" ]; then echo "POD-UR-HELP"; exit 0; fi; echo "POD-UR-BLOOD"')
         dmat_src = exe(self.tmp / "pod-dmat", 'if [ "${1:-}" = "--help" ]; then echo "POD-DMAT-HELP"; exit 0; fi; echo "POD-DMAT-BLOOD"')
-        dm_tar = f"decision-measures-{hashes['decision-measures'][:12]}-{plat}.tar.gz"
+        ur_tar = f"unread-results-{hashes['unread-results'][:12]}-{plat}.tar.gz"
         dmat_tar = f"design-matrix-{hashes['design-matrix'][:12]}-{plat}.tar.gz"
-        mod._write_deterministic_tar_gz(rel_dir / dm_tar, "decision-measures", dm_src)
+        mod._write_deterministic_tar_gz(rel_dir / ur_tar, "unread-results", ur_src)
         mod._write_deterministic_tar_gz(rel_dir / dmat_tar, "design-matrix", dmat_src)
         (cm_src / "scripts/ci-tool-pins.txt").write_text(
-            f"decision-measures {tag} {plat} cartwmic/dotfiles {dm_tar} {mod.sha256_file(rel_dir / dm_tar)} decision-measures\n"
+            f"unread-results {tag} {plat} cartwmic/dotfiles {ur_tar} {mod.sha256_file(rel_dir / ur_tar)} unread-results\n"
             f"design-matrix {tag} {plat} cartwmic/dotfiles {dmat_tar} {mod.sha256_file(rel_dir / dmat_tar)} design-matrix\n",
             encoding="utf-8",
         )
@@ -1047,14 +1153,15 @@ printf "LN=%s\\n" "$ln_out"
             return ph, ps, env, cm_cmd
 
         def check_wrappers(ph: Path, env: dict, expect_blood: bool):
-            w_env = {**env, "PATH": f"{ph / '.local/bin'}:{Path(sys.executable).parent}:/usr/bin:/bin", "XDG_STATE_HOME": str(self.tmp / f"wrap-{ph.name}")}
+            w_env = {**env, "PATH": f"{ph / '.local/bin'}:{Path(sys.executable).parent}:/usr/bin:/bin", "XDG_STATE_HOME": str(self.tmp / f"wrap-{ph.name}"),
+                     "UNREAD_RESULTS_PY": str(ROOT / "dot_local/share/agent-harness/workflow_clients/unread_results.py")}
             if expect_blood:
-                self.assertEqual(subprocess.run(["/bin/bash", "-c", "decision-measures"], env=w_env, capture_output=True, text=True, timeout=30).stdout.strip(), "POD-DM-BLOOD")
+                self.assertEqual(subprocess.run(["/bin/bash", "-c", "unread-results"], env=w_env, capture_output=True, text=True, timeout=30).stdout.strip(), "POD-UR-BLOOD")
                 self.assertEqual(subprocess.run(["/bin/bash", "-c", "design-matrix"], env=w_env, capture_output=True, text=True, timeout=30).stdout.strip(), "POD-DMAT-BLOOD")
             else:
-                r_dm = subprocess.run(["/bin/bash", "-c", f'decision-measures --log "{empty_log}" --db /dev/null'], env=w_env, capture_output=True, text=True, timeout=30)
-                self.assertEqual(r_dm.returncode, 0, r_dm.stderr)
-                self.assertEqual(json.loads(r_dm.stdout)["answered"], 0)
+                r_ur = subprocess.run(["/bin/bash", "-c", "unread-results --help"], env=w_env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(r_ur.returncode, 0, r_ur.stderr)
+                self.assertIn("unread-results:", r_ur.stdout)
                 r_dmat = subprocess.run(["/bin/bash", "-c", "design-matrix --help"], env=w_env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(r_dmat.returncode, 0, r_dmat.stderr)
                 self.assertIn("design_matrix.py", r_dmat.stdout)

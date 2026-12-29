@@ -31,24 +31,10 @@
       ]
     },
     {
-      "name": "steward-retro",
-      "host": "omarchy",
-      "brain": "thread:steward-retro",
-      "seat": "scout",
-      "owner_repo": "cartwmic/dotfiles",
-      "triggers": [
-        {
-          "trigger": "workflow:steward-retro",
-          "schedule": "daily 17:30",
-          "approval_row": "steward-retro"
-        }
-      ]
-    },
-    {
       "name": "steward-retro-mistakes-report",
       "host": "omarchy",
       "brain": "thread:steward-retro-mistakes-report",
-      "seat": "none",
+      "seat": "scout",
       "owner_repo": "cartwmic/dotfiles",
       "triggers": [
         {
@@ -57,7 +43,7 @@
           "approval_row": "steward-retro-mistakes-report"
         }
       ],
-      "note": "Seat none: its precheck (mistakes-report) is model-free, so it has no thread and no seat of its own. The helpers it starts on the linked computers run the scout model."
+      "note": "Runs mistakes-report as its daily precheck, then wakes its own scout thread every day for daily retro synthesis (plus Monday weekly retro). The helpers it starts on the linked computers also run the scout model."
     },
     {
       "name": "steward-retro-lead",
@@ -298,6 +284,11 @@
     },
     {
       "kind": "approval-row",
+      "id": "nightly-full-check",
+      "reason": "The desktop timer repeats Linux checks on idle processors without starting a model."
+    },
+    {
+      "kind": "approval-row",
       "id": "t3-nightly",
       "reason": "Systemd user timer; updates T3 and the agent programs on the listed machines every night; the row says no model call."
     },
@@ -345,11 +336,6 @@
       "kind": "approval-row",
       "id": "t3-task-98d593db-9b83-48a4-b639-9b2b1d2ba989",
       "reason": "One-off T3 reminder for Michael on omarchy; a reminder, not a durable agent."
-    },
-    {
-      "kind": "approval-row",
-      "id": "t3-task-59e2f323-b96c-41ac-b6c7-75932fdf2080",
-      "reason": "Weekly Stop-hook utility check on omarchy (agent-check utility-sample); runs a model call without a durable thread or pod of its own."
     },
     {
       "kind": "lead-type",

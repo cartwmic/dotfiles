@@ -3,12 +3,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, phoneNoticeBin, readThreadId } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { gateSendsOn, processOpenItems } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, appendWorkflowLog, checkPath, lastLineOf, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import type { DecisionRow, MergeFacts, MergeGap } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, tellCirclesLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval, runText } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { warnAllowances, wakeOnSlotOpen, tickPaceCheck } from "../../.local/share/agent-harness/workflow_clients/allowance-warning.ts";
+import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, tellCirclesLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, readOpenDecisions, scanOwnIncompleteApproval, runText, warnAllowances, wakeOnSlotOpen, tickPaceCheck, processOpenItems } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 
 const { workflow, step, every } = T3;
 const SCAN_DETAIL_MAX = 4000;
@@ -177,8 +175,8 @@ workflow(
           // Whether dotfiles-apply has registered install waiters for the watchdog to check/deliver. Optional, so older runs replay.
           hasInstallWaiters: Schema.optionalKey(Schema.Boolean),
           proof: Schema.optionalKey(Schema.Boolean),
-          // Added with gate tracking (B1): optional, so a run journaled before it replays with `gates` undefined, which callers read as { ran: false }.
-          gates: Schema.optionalKey(Schema.Struct({ ran: Schema.Boolean, ok: Schema.Boolean, trackedAt: Schema.String, waitingThreads: Schema.Array(Schema.String) })),
+          // Set on a complete scan (omitted on incomplete-approval and proof runs), so follow-up steps like phone-notice run only on full scans.
+          completeScan: Schema.optionalKey(Schema.Boolean),
         }),
       },
       Effect.gen(function* () {
@@ -186,7 +184,7 @@ workflow(
         if (!watchdogApproval.ok) {
           appendWorkflowLog("watchdog-hourly", "skipped-disabled", approvalSkipDetail(watchdogApproval.reason, stewardHostname()));
           // An incomplete approval of the watchdog itself is alerted (once), because no other workflow watches it.
-          const own = watchdogApproval.reason === "approval-incomplete" ? scanOwnIncompleteApproval() : undefined;
+          const own = watchdogApproval.reason === "approval-incomplete" ? yield* Effect.promise(scanOwnIncompleteApproval) : undefined;
           if (own && candidateCountOf(own) > 0) {
             return { enabled: true, errorsLastHour: 0, candidateCount: candidateCountOf(own), details: [...own.main, ...own.details].join("\n"), main: own.main, stuck: own.stuck };
           }
@@ -198,13 +196,12 @@ workflow(
           appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, threadCheckFailures: proofFound.threadCheckFailures, threadCheckStreak: proofFound.threadCheckStreak, orphanSubagents: proofFound.orphanSubagents, candidateCount: proofCount  }, SCAN_DETAIL_MAX);
           return { enabled: true, errorsLastHour: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), proof: true };
         }
-        // Gate tracking (B1) runs after the proof return above, so a proof run never touches the real open-items.json.
         const notices = path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/notice_delivery.py");
         if (fs.existsSync(notices)) {
           const result = yield* Effect.promise(() => runCommandResult("python3", ["-IB", notices, "tick"], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } }));
           if (result.code !== 0) appendWorkflowLog("watchdog-hourly", "notice-retry", "Check chat delivery and hourly usage", { action: "notice-check" });
         }
-        const { gates: gatesTracked, decisions } = yield* Effect.promise(() => trackGatesNow());
+        const decisions = yield* Effect.promise(() => readOpenDecisions());
         const found = yield* Effect.promise(() => scanCandidates(watchdogNow(), decisions));
         const candidateCount = candidateCountOf(found);
         const details = [...found.main.map((fault) => fault.split("\n")[0]), ...found.details];
@@ -229,6 +226,7 @@ workflow(
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
           ...(found.memoryLimitHits !== undefined ? { memoryLimitHits: found.memoryLimitHits, memoryLimitStreak: found.memoryLimitStreak } : {}),
+          ...(found.memoryEnded !== undefined ? { memoryEnded: found.memoryEnded } : {}),
           mainAlerts: found.main.length,
           sourceErrors: found.sourceErrors,
           ongoingSourceErrors: found.ongoingSourceErrors ?? 0,
@@ -254,7 +252,7 @@ workflow(
           leadsToRemind: found.leadsToRemind,
           ...(found.circlesToTell.length ? { circlesToTell: found.circlesToTell } : {}),
           ...(found.hasInstallWaiters ? { hasInstallWaiters: true } : {}),
-          gates: gatesTracked,
+          completeScan: true,
         };
       }),
     );
@@ -298,9 +296,9 @@ workflow(
       );
     }
 
-    // Open items (S1): paused runs are told to their owner, and to the Coordinator as they get older, here, outside the candidate count. Only a complete scan reaches this step (the incomplete-approval
-    // branch above leaves `gates` out). processOpenItems never throws; a failure is a row and a result, so this step cannot pause the watchdog.
-    if (check.gates !== undefined) {
+    // Paused runs (S1): paused workflow runs without an open question are tracked in open-items.json (with firstSeen) and told to their owner / Coordinator.
+    // Open-gate tracking is removed; only paused runs are processed here. Only a complete scan reaches this step.
+    if (check.completeScan) {
       const p = watchdogPaths();
       yield* step(
         "process-open-items",
@@ -319,12 +317,11 @@ workflow(
               t3QuestionsFile: p.t3QuestionsFile,
               pendingAsks,
               openDisabled: watchdogCheckOff("STEWARD_WATCHDOG_OPEN"),
-              gatesOn: gateSendsOn(process.env.STEWARD_WATCHDOG_GATES, watchdogEnvFile().STEWARD_WATCHDOG_GATES),
             }),
           );
         }),
       );
-      // Run phone-notice check on each ten-minute scan (no-op when off or unconfigured on this host).
+      // Run phone-notice check on each complete ten-minute scan (no-op when off or unconfigured on this host).
       if (fs.existsSync(phoneNoticeBin())) {
         yield* step(
           "check-phone-notice",

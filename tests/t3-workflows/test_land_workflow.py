@@ -108,7 +108,7 @@ CREATE TABLE transcript(kind TEXT, event TEXT);
 CREATE VIEW projection_projects AS SELECT 'p' project_id, '${alias}' workspace_root, NULL deleted_at;
 CREATE VIEW auth_sessions AS SELECT 'device' session_id, 'mobile' client_device_type, NULL revoked_at
  UNION ALL SELECT 'desktop-device','desktop',NULL;
-CREATE VIEW workflow_runs AS SELECT event->>'$.id' run_id, 'decision' workflow, 'completed' status,
+CREATE VIEW workflow_runs AS SELECT event->>'$.id' run_id, 'decision' workflow, coalesce(event->>'$.status','completed') status,
  event->>'$.request' input_json,event->>'$.result' result_json FROM transcript WHERE kind='decision'
  UNION ALL SELECT event->>'$.id','review','completed',event->>'$.request',NULL FROM transcript WHERE kind='review';
 CREATE VIEW workflow_steps AS SELECT event->>'$.id' run_id,coalesce(event->>'$.name','decision') name,kind,
@@ -1096,9 +1096,30 @@ await tried('no, then every doubt fixed','merged');
 // A no without a time may be the newest answer.
 forget(); answer('risk',risk(),'reject',null); answer('again',risk({at:'2026-12-22T01:00:00Z',card:'card-again'}),'approve',later);
 await tried('no without a time, then yes',stops(id+': '));
-// A later yes that nobody can prove is not a no.
+// A later yes that nobody can prove is not a no, unless it tries to undo an earlier no;
+// a verified yes between an earlier no and a later unproven yes still stands.
 forget(); decision('card-risk',risk(),'approve',null,'',{answer:{answeredAt:after,answeredBy:'client',answeredBySession:'gone',ownerMessage:undefined}});
 await tried('yes, not proven','merged');
+forget(); answer('risk',risk(),'reject',after);
+decision('card-again',risk({at:'2026-12-22T01:00:00Z',card:'card-again'}),'approve',null,'',{answer:{answeredAt:later,answeredBy:'client',answeredBySession:'gone',ownerMessage:undefined}});
+await tried('no, then unproven yes',stops(id+': '));
+forget(); answer('risk',risk(),'reject',after);
+answer('verified',risk({at:'2026-12-22T01:00:00Z',card:'card-verified'}),'approve',later);
+decision('card-unproven-last',risk({at:'2026-12-22T02:00:00Z',card:'card-unproven-last'}),'approve',null,'',{answer:{answeredAt:'2026-12-19T00:06:00Z',answeredBy:'client',answeredBySession:'gone',ownerMessage:undefined}});
+await tried('no, then verified yes, then unproven yes','merged');
+// Across finding IDs (repeated fault): an unproven yes on the new ID cannot undo an earlier no on the old ID.
+forget(); answer('risk',risk(),'reject',after);
+addEntry(repo,7,()=>({type:'mark',id,mark:mark('fixed')}));
+addEntry(repo,7,now=>({type:'round',...now.rounds[0]}));
+addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(first),findings:[{key:id,where:'price.py:1',breaks:'It loses a space.',happens:'When printed.',serious:true,already:false}]}));
+const id2='2-'+first.name+'-1';
+addEntry(repo,7,()=>({type:'mark',id:id2,mark:mark('follow-up',{card:'card-repeat',at:'2026-12-22T01:00:00Z'})}));
+decision('card-repeat',R.markQuestion(readRecord(repo,7),id2,mark('follow-up',{card:'card-repeat',at:'2026-12-22T01:00:00Z'})),'approve',null,'',{answer:{answeredAt:later,answeredBy:'client',answeredBySession:'gone',ownerMessage:undefined}});
+await tried('repeated fault: no on old id, unproven yes on new id','The override does not answer this. #7: '+id2+' is '+id+' again, and the owner said no to this fault. Fix it. See change settle <pr>, or run change review <pr>.');
+// A later no whose reply step has not finished yet (decision step completed, workflow_runs still running) still stops the merge.
+forget(); const inflight=risk(); answer('risk',inflight,'reject',after);
+sql("UPDATE transcript SET event=json_set(event,'$.status','running','$.result',NULL) WHERE event->>'$.id'='card-risk'");
+await tried('no, still being delivered',stops(id+': '));
 // Fixed after the no. The answer about another finding, 1-<name>-10, is not this one's.
 forget(); const asked=risk(); answer('risk',asked,'reject',after);
 addEntry(repo,7,()=>({type:'mark',id,mark:mark('fixed')})); await tried('no, then fixed','merged');
@@ -4113,7 +4134,8 @@ const again='This change was reviewed before.', only='Judge only the fixes: this
 const claim='The author says this PR covers', hint='Look at price.py.', last='Last time you said it does not fit:';
 const fixed=[{id:'1-astra-1',...found,serious:true},{id:'1-astra-2',...found,where:'other:2',breaks:'It is slow.'}];
 const full=sent({},[hint]);
-has(full,'stop the main use, if you cannot tell, or if the fault was there before this change');
+has(full,'owner-calls.md','Report every unexplained cut to a claimed line, including small ones','Never quote private answers');
+has(full,'weaken safety or agreed proof, remove an outcome the owner would notice','stop the main use, if you cannot tell, or if the fault was there before this change');
 has(full,'happens (what somebody does in normal use so that it occurs)','Empty means dropped','stand-ins','a thing we do not have','a reply nobody has seen');
 has(full,'Seat: Reviewer Astra','Bar: cartwmic/scratch = shared','#7 at h1.','git -C "/a repo" diff f1 h1','line-2: 2. Two.','exclusion-1: None.',
  'principle-1, principle-2: the numbered sections of /rules.md','what would break for a user','one for every key above','Hints from a small model. They may be wrong.\n'+hint);

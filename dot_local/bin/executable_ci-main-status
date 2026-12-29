@@ -264,7 +264,7 @@ main red). The line is a warning: it never changes the exit code, it is also pri
 hidden-red log line (below) carries the line as "pin_lag" (null when none) and, when the issue could not be read, the reason as "pin_lag_error".
 --merge-gate REPO also prints one stdout line "repo-settings: <repo> differs (N), open <age> (<issue url>)" or "repo-settings: <repo> could not be read at the last pin bump,
 open <age> (<issue url>)" while an issue labelled repo-settings on cartwmic/dotfiles, titled "Repo settings: <repo> differs (N)" or "Repo settings: <repo> could not be
-read at the last pin bump", is open for the repo (the pin bump opens it when repo-settings-check finds a difference or a value it cannot read). It is a warning like pin-lag:
+read at the last pin bump", is open for the repo (the pin bump opens it when `main-audit.py repo-settings` finds a difference or a value it cannot read). It is a warning like pin-lag:
 it never changes the exit code, and the log line carries it as "repo_settings" and, when the issues could not be read, "repo_settings_error".
 Every call of a repo with a "since" appends one JSON line to ${XDG_STATE_HOME:-~/.local/state}/ci-main-status/hidden-red.jsonl
 (CI_MAIN_STATUS_HIDDEN_LOG overrides it; so do CI_MAIN_STATUS_GITEA_LOG and CI_MAIN_STATUS_THREADS_LOG for theirs; one helper appends

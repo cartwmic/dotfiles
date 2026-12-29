@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""open-items: the open decision cards and owner gates as data, for the other commands (fleet-view, gate-park, decision-open, the watchdog).
+"""open-items: the open decision cards and owner gates as data, for the other commands (fleet-view, decision-open, the watchdog).
 
     open-items --json
         Prints one JSON array, one object per open question (cards, and every gate including agent gates): key (runId:name), kind (card or gate), mover,

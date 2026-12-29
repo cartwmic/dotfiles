@@ -35,9 +35,6 @@ CHECK_MODES = {
     "caller-limits": ("t3",),
     "role-reminder": ("t3",),
     "agent-check/unverified-assertion": MODES,
-    "agent-check/quantitative-show-work": MODES,
-    "agent-check/empty-promise": MODES,
-    "agent-check/empty-promise-backed": ("t3",),
     "agent-check/cursor-reply-handoff": ("t3",),
 }
 
@@ -45,7 +42,7 @@ BEHAVIORAL_CHECKS = tuple(CHECK_MODES)
 STOP_RULES = tuple(
     key.removeprefix("agent-check/")
     for key in CHECK_MODES
-    if key.startswith("agent-check/") and key not in ("agent-check/empty-promise-backed", "agent-check/cursor-reply-handoff")
+    if key.startswith("agent-check/") and key != "agent-check/cursor-reply-handoff"
 )
 T3_TEXT_CHECKS = tuple(
     key.removeprefix("t3-text-gate/")
@@ -134,10 +131,6 @@ LACKS = {
         "role-reminder": Gap(
             reason="Cursor's hook for a shortened history shows the user a message; its text never reaches the agent.",
             card=ACCEPTED_CARD,
-        ),
-        "agent-check/empty-promise@standalone": Gap(
-            reason="Standalone Cursor only counts empty promises until same-turn edits can be verified.",
-            item="AGENT-724",
         ),
     },
     "gemini": {

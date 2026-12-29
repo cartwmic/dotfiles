@@ -154,6 +154,8 @@ bin/**
 .local/bin/fleet-view
 # unread-results: persistent unread reports, pages, files and direct-question answers for Main's catch-up (personal only).
 .local/bin/unread-results
+# task-cost: cost per board task from T3 records (personal only).
+.local/bin/task-cost
 # homelab-chat-live-check: it runs against the shared Claude set-up of the machine that hosts the homelab chat. A copy installed earlier on the work computer is left as it is.
 .local/bin/homelab-chat-live-check
 # homelab_chat_allowlist.py: what the homelab chat may do. Only personal hosts run the chat. The copy installed earlier on the work computer is left as it is.
@@ -238,8 +240,6 @@ bin/**
 .local/bin/open-items
 # phone-notice: ntfy phone notice when owner questions wait in Main (personal only; reads open-items).
 .local/bin/phone-notice
-# gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
-.local/bin/gate-park
 # cluster-builder: hands a task to a helper in a throwaway container on the cluster (personal only: the work computer has no such cluster; docs/cluster-builder.md).
 .local/bin/cluster-builder
 # agent-cases: tries an agent's instructions on situations it once got wrong (personal only, like the T3 workflows and seat models it uses; docs/agent-cases.md).
@@ -499,6 +499,9 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 # t3-nightly (the nightly update of T3 and the agent programs, docs/t3-nightly.md): the script, its settings, its timer units and the loader. It runs on the personal desktop and reaches the pods from there.
 .config/agent-harness/t3-nightly.json
 .local/share/agent-harness/t3-nightly/release_jobs.py
+.config/systemd/user/nightly-full-check.service
+.config/systemd/user/nightly-full-check.timer
+98_nightly_full_check.sh
 .config/systemd/user/t3-nightly.service
 .config/systemd/user/t3-nightly.timer
 98_t3_nightly_systemd.sh
@@ -574,7 +577,6 @@ Library/**
 .local/bin/qmd-refresh-scheduled
 .local/bin/qmd
 .local/bin/qmd-search-stats
-.local/bin/qmd-search-check
 {{- end }}
 
 {{- if or (ne .profile "personal") (not (dig "antigravity" "enabled" true .)) }}
@@ -602,7 +604,6 @@ Library/**
 .local/share/agentsview
 .local/share/agentsview/**
 .config/mise/conf.d/blood-bin.toml
-.local/bin/decision-measures
 .local/bin/design-matrix
 {{- end }}
 {{- if not (or (eq .profile "personal") (and (eq .profile "axon-work-computer") (eq .chezmoi.os "darwin"))) }}
@@ -793,6 +794,8 @@ Library/Preferences/pnpm/**
 # T3 Code as a systemd user service (personal Linux): the PATH drop-in for the unit T3 writes itself, the default memory and CPU limits for the agents' parent slice and the command that shows and changes them (agent-limits), the 6G memory ceiling drop-ins for the per-thread Claude and ACP agent scopes, the drop-in that marks the shared Codex scope for systemd-oomd (the one for T3's server is in t3code.service.d), and the script that installs T3 and that unit.
 .config/systemd/user/t3code.service.d
 .config/systemd/user/t3code.service.d/**
+.config/systemd/user/app.slice.d
+.config/systemd/user/app.slice.d/**
 .config/systemd/user/app-t3code.slice.d
 .config/systemd/user/app-t3code.slice.d/**
 .local/bin/agent-limits
@@ -913,7 +916,6 @@ Library/Preferences/pnpm/**
 .local/bin/qmd-refresh
 .local/bin/qmd-refresh-scheduled
 .local/bin/qmd-search-stats
-.local/bin/qmd-search-check
 .local/share/agentsview
 .local/share/agentsview/**
 {{- if not (dig "sshHosts" "kgate" "" .) }}

@@ -1,25 +1,64 @@
+import json
 import runpy
+import subprocess
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SKILL = ROOT / "dot_local/share/agent-harness/canonical/skills/council/SKILL.md"
+SKILL_TMPL = ROOT / "dot_local/share/agent-harness/canonical/skills/council/SKILL.md.tmpl"
 # Keep the leak checks in sync with triage.
 FORBIDDEN_PATTERNS = runpy.run_path(str(ROOT / "tests/triaging-automated-review/test_skill.py"))["FORBIDDEN_PATTERNS"]
+
+
+def render_skill(profile: str) -> str:
+    res = subprocess.run(
+        [
+            "chezmoi",
+            "execute-template",
+            "--override-data",
+            json.dumps({"profile": profile}),
+        ],
+        input=SKILL_TMPL.read_text(),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    return res.stdout
 
 
 class SkillTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.text = SKILL.read_text()
+        cls.personal = render_skill("personal")
+        cls.work = render_skill("axon-work-computer")
 
-    def test_plain_skill_and_front_matter(self):
-        self.assertFalse(SKILL.with_name("SKILL.md.tmpl").exists())
-        self.assertRegex(self.text, rf"^---\nname: {SKILL.parent.name}\ndescription: Use when [^\n]+\n---\n")
+    def test_template_renders_valid_front_matter_on_both_profiles(self):
+        self.assertFalse(SKILL_TMPL.with_name("SKILL.md").exists())
+        for text in (self.personal, self.work):
+            self.assertRegex(text, rf"^---\nname: {SKILL_TMPL.parent.name}\ndescription: Use when [^\n]+\n---\n")
 
     def test_no_work_profile_content(self):
-        for pattern, what in FORBIDDEN_PATTERNS:
-            self.assertNotRegex(self.text, pattern, what)
+        for text in (self.personal, self.work):
+            for pattern, what in FORBIDDEN_PATTERNS:
+                self.assertNotRegex(text, pattern, what)
+
+    def test_personal_requires_all_three_companies_and_leaves_work_unchanged(self):
+        first_lines = "\n".join(self.personal.splitlines()[:16])
+        for phrase in (
+            "Claude",
+            "Codex",
+            "Gemini",
+            "own blind seat",
+            "quote his exact words in the brief",
+            "do not start without it: tell the Coordinator",
+            "seat-models",
+            "Code reviews are separate",
+            "not yet enforced",
+        ):
+            self.assertIn(phrase, first_lines)
+        self.assertNotIn("Coordinator", self.work)
+        self.assertNotIn("Claude, Codex and Gemini", self.work)
+        self.assertIn("seat-models show", self.work)
 
 
 if __name__ == "__main__":

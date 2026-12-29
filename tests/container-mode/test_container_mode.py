@@ -112,7 +112,7 @@ class ContainerHome(Scratch):
 
     def test_blood_wrappers_and_manifest_are_in_the_pod(self):
         self.assertLessEqual(
-            {".local/bin/blood-exec", ".local/bin/decision-measures", ".local/bin/design-matrix", ".local/share/blood/expected.txt"},
+            {".local/bin/blood-exec", ".local/bin/design-matrix", ".local/share/blood/expected.txt"},
             self.managed,
         )
 

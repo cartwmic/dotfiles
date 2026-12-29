@@ -6,7 +6,6 @@ from typing import Dict, List, Optional, Tuple
 
 from agent_check.domain.models import (
     CHURN_REPEAT_QUESTION,
-    CLAIM_CHECK_RULE,
     DEFAULT_MODEL,
     INTENT_PLAN_QUESTION,
     INTENT_RULE,
@@ -24,12 +23,12 @@ from agent_check.domain.models import (
 
 
 SCHEMA_VERSION = 1
-ROLES: Tuple[str, ...] = ("stop", "churn", "triage", "intent", "claim-check")
+ROLES: Tuple[str, ...] = ("stop", "churn", "triage", "intent")
 # A config may leave these out, and gets the built-in one: `churn` came later, and nothing uses `triage` since 2026-12-24. The previous version refuses a config without `triage`,
 # which stops every check, so the seed, the defaults and `prepare-rollback` keep it until no computer runs that version.
 OPTIONAL_ROLES = frozenset({"churn", "triage"})
-# Create-only configs keep this role of a deleted command; it is skipped. The seed keeps it too: a version from before 2026-12-24 refuses a config without it.
-RETIRED_ROLES = frozenset({"quiet"})
+# Create-only configs keep roles of deleted/moved commands; they are skipped for backward compatibility.
+RETIRED_ROLES = frozenset({"quiet", "claim-check"})
 SERIAL_ROLLBACK_ROLES: Tuple[str, ...] = ("stop", "churn", "triage")
 VALID_STATUSES: Tuple[str, ...] = ("active", "disabled")
 MAX_BATCH_LIMIT = 16
@@ -39,9 +38,11 @@ REQUIRED_QUESTION_IDS: Dict[str, Tuple[str, ...]] = {
     "churn": ("repeat",),
     "triage": ("critical", "real", "model", "checks"),
     "intent": ("delivered", "plan", "requirement"),
-    "claim-check": ("claim-check",),
 }
-RETIRED_QUESTION_IDS = {"stop": {"unlinked-report", "unvouched-artifact"}, "churn": {"fewer", "oscillate"}}
+RETIRED_QUESTION_IDS = {
+    "stop": {"unlinked-report", "unvouched-artifact", "quantitative-show-work"},
+    "churn": {"fewer", "oscillate"},
+}
 
 
 @dataclass(frozen=True)
@@ -132,8 +133,6 @@ def role_for_rule(rule: str) -> str:
         return "stop"
     if rule == INTENT_RULE.name:
         return "intent"
-    if rule == CLAIM_CHECK_RULE.name:
-        return "claim-check"
     raise ValueError(f"unknown rule: {rule!r}")
 
 
@@ -286,13 +285,10 @@ def default_routing_config() -> RoutingConfig:
         )
 
     return RoutingConfig(SCHEMA_VERSION, (
-        role("stop", 2, {
+        role("stop", 1, {
             "unverified-assertion": question(STOP_RULES["unverified-assertion"].question,
                 "the reply asserts a factual claim about a tool, system, or codebase capability without checking or citing a real source or run",
                 "factual capability claims are backed by a checked source or run, or no such unverified claim is made"),
-            "quantitative-show-work": question(STOP_RULES["quantitative-show-work"].question,
-                "the reply states a quantitative count, saving, or metric without showing its source data, formula, or assumptions",
-                "every quantitative figure shows its source, formula, or assumptions, or no unsupported metric is stated"),
         }),
         role("churn", 1, {
             "repeat": question(
@@ -325,11 +321,6 @@ def default_routing_config() -> RoutingConfig:
             "requirement": question("Does the plan leave this requirement out, or go against it?",
                 "the plan omits or contradicts this requirement",
                 "the plan satisfies or does not violate this requirement"),
-        }),
-        role("claim-check", 1, {
-            "claim-check": question(CLAIM_CHECK_RULE.question,
-                "the claim is unsupported because the evidence is missing, unrelated, too weak, or contradicts it",
-                "the cited evidence directly supports the claim"),
         }),
     ))
 

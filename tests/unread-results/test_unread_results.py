@@ -18,6 +18,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
 import t3_store  # noqa: E402
+sys.path.insert(0, str(REPO / "tests/blood"))
+from blood_toolchain import compiler  # noqa: E402
 
 PY_SCRIPT = REPO / "dot_local/share/agent-harness/workflow_clients/unread_results.py"
 NOW = "2026-12-26T08:02:00Z"
@@ -330,8 +332,8 @@ class JourneyAndParityTests(unittest.TestCase):
                 raise AssertionError(f"UNREAD_RESULTS_BIN is not executable: {prebuilt}")
             cls.blood_bin = p
             return
-        blood = os.environ.get("BLOOD_BIN") or shutil.which("blood") or str(Path.home() / ".local/bin/blood")
-        if Path(blood).is_file() and os.access(blood, os.X_OK):
+        blood = compiler()
+        if blood:
             bdir = Path(tempfile.mkdtemp(prefix="ur-blood-bin-"))
             out = bdir / "unread-results"
             done = subprocess.run(

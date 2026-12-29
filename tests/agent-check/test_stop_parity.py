@@ -199,7 +199,6 @@ class FourHarnessParity(unittest.TestCase):
 
     def test_the_same_reply_twice_in_a_conversation_is_refused_once_per_turn_key(self):
         # Refuse-once is keyed on session, rule and turn key: the reply that follows the refusal (same text, same conversation) goes through on the CLI path.
-        self.cli("mode", "empty-promise", "off")
         stdin = json.dumps({"session_id": "same", "last_assistant_message": POSITIVE})
         first = self.sh(self.claude_entry["command"], stdin)
         second = self.sh(self.claude_entry["command"], stdin)

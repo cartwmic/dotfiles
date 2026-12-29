@@ -13,29 +13,17 @@ Keep personal cluster commands on the homelab context.
 <!-- rule detach-agent-volume tier=3 proof=bash.rollout -->
 Use the agent host restart helper so the volume detaches first.
 
-<!-- rule protected-merge tier=3 proof=bash.raw_merge -->
-Use Land where the personal merge policy requires it.
-
 <!-- rule chain-merge-checks tier=3 proof=bash.merge -->
-Chain both merge checks before a direct merge.
+Use Land where the personal merge policy requires it, chain both merge checks before a direct merge, and never write commit statuses from an agent session.
 
 <!-- rule check-pr-body tier=3 proof=bash.pr_body -->
-Submit pull request text through the checked file route.
-
-<!-- rule source-issues tier=3 proof=bash.issue_body -->
-Open an issue with `issue-open`. It reads the text for private details. The hook refuses the direct route on every personal machine, and on the work computer while it has its coordinator checkout.
-
-<!-- rule protect-commit-status tier=3 proof=bash.status_write -->
-Agents cannot write commit statuses.
+Submit pull request text through `pr-open` and open issues with `issue-open` (refused directly on every personal machine, and on the work computer while it has its coordinator checkout).
 
 <!-- rule check-public-comment tier=3 proof=bash.public_comment -->
 On the work computer, check comment text before posting to a repository of unknown or public visibility. On personal machines, the `gh` wrapper checks it at posting time.
 
-<!-- rule remote-containers tier=3 proof=bash.docker -->
-Run container workloads off the personal Linux desktop.
-
 <!-- rule route-heavy-tests tier=3 proof=bash.heavy -->
-Send heavy suites from personal Linux to the cluster.
+Send heavy suites and container workloads from personal Linux to the cluster.
 
 <!-- rule preserve-stash tier=3 proof=bash.stash -->
 Leave the shared stash list unchanged.
@@ -71,17 +59,8 @@ These proofs check the response to a positive and negative decision. They do not
 <!-- rule check-assertions tier=3 proof=agent.unverified-assertion -->
 Stop on a flagged unsupported assertion.
 
-<!-- rule check-quantities tier=3 proof=agent.quantitative-show-work -->
-Stop on a flagged figure whose calculation is missing.
-
-<!-- rule check-empty-promises tier=3 proof=agent.empty-promise -->
-Stop on a flagged promise to work differently that has no matching open task, card, lead, pull request, or code change behind it.
-
 <!-- rule check-intent tier=3 proof=agent.intent-preservation -->
 Refuse a delivery flagged for dropped intent.
-
-<!-- rule check-claims tier=3 proof=agent.claim-check -->
-Refuse a claim flagged as unsupported by its evidence.
 
 ## Claude seat permissions
 

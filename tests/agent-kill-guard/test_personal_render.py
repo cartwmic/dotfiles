@@ -99,12 +99,6 @@ class PersonalRender(unittest.TestCase):
             '    "`claims ran --expect-exit N -- <cmd>` (N is the exit the command must give: 0 for a pass, 1 for a control that must fail) or `claims read <repo>:<path>:<a>-<b>` print `{{claim:ID}}`; where nothing can be observed, `claims said <text>` or `claims none <reason>` print one that shows as unsourced. "',
         '         "read", "kill", "brew", "apt", "apt-get", "dnf", "pacman", "pip", "pip3", "ledger", "pr-open", "pr-body-check", "public-text-check"}  # programs whose arguments are text, not a command to run: a searcher\'s name among them is not a search':
             '         "read", "kill", "brew", "apt", "apt-get", "dnf", "pacman", "pip", "pip3", "claims", "ledger", "pr-open", "pr-body-check", "public-text-check"}  # programs whose arguments are text, not a command to run: a searcher\'s name among them is not a search',
-        '    """ISSUE_OPEN, from gh_surface\'s verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`, which':
-            '    """ISSUE_OPEN, from gh_surface\'s verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`. It waits until',
-        '    checks the title and the body for private details."""':
-            '    the coordinator checkout holds the claims command; the refusals of the table (an issue\'s text, `gh issue delete`) do not wait, since they name no tool to install."""',
-        '    if ctx.profile not in GATE_PROFILES:':
-            '    if ctx.profile not in GATE_PROFILES or not _issue_open_armed(ctx):',
     }
 
     def test_every_line_of_the_personal_render_is_in_the_work_render(self):
@@ -163,7 +157,7 @@ class PersonalRender(unittest.TestCase):
                 ("kube", "kubectl --context example-context get pods", {}),
                 ("rollout", "kubectl rollout restart deployment/agent-host -n agent-host", {}),
                 ("merge", "gh pr merge 5 --squash", {}),
-                ("raw_merge", "gh pr merge 5 --squash", {"raw": True}),
+                ("merge", "gh pr merge 5 --squash", {"raw": True}),
                 ("merge", "ci-main-status --merge-gate cartwmic/dotfiles && pr-body-check cartwmic/dotfiles 5 && gh pr merge 6 --match-head-commit abc1234", {}),
                 ("merge", "ci-main-status --merge-gate cartwmic/dotfiles --pr 4 && pr-body-check cartwmic/dotfiles 6 && gh pr merge 6 --match-head-commit abc1234", {}),
                 ("merge", "gh pr merge 5 -R cartwmic/cartwmic-homelab-v2", {}),
@@ -174,9 +168,9 @@ class PersonalRender(unittest.TestCase):
                 ("pr_body", "gh api -X PATCH repos/cartwmic/dotfiles/pulls/5 -f title=x", {}),
                 ("pr_body", "gh api -X PATCH repos/cartwmic/dotfiles/issues/5 -f title=x", {}),
                 ("pr_body", "pr-body-check --body-file /tmp/pr-body.md --title T && gh pr create --title T --body-file /tmp/pr-body.md", {}),
-                ("issue_body", "gh issue create --title x --body y", {}),
-                ("status_write", "gh api -X POST repos/cartwmic/dotfiles/statuses/abc1234 -f state=success -f context=merge-gate/passed", {}),
-                ("docker", "docker run --rm alpine true", {}),
+                ("pr_body", "gh issue create --title x --body y", {}),
+                ("merge", "gh api -X POST repos/cartwmic/dotfiles/statuses/abc1234 -f state=success -f context=merge-gate/passed", {}),
+                ("heavy", "docker run --rm alpine true", {}),
                 ("heavy", "npm test", {"container": True}),
                 ("heavy", "npm test", {"container": False}),
                 ("stash", "git stash push -m x", {}),
@@ -204,7 +198,7 @@ class PersonalRender(unittest.TestCase):
                     self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))
 
             active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.live_git_rule)]
-            self.assertEqual(len(active), 15)
+            self.assertEqual(len(active), 11)
             self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
             self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())
 
