@@ -364,6 +364,9 @@ fs.writeFileSync(standingStandIn, `import sys
 sys.path.insert(0, ${JSON.stringify(realStanding)})
 import standing
 open(${JSON.stringify(standingLog)}, 'a').write(' '.join(sys.argv[1:]) + '\\n')
+if sys.argv[1] == 'capture':
+    import runpy
+    runpy.run_path(standing.__file__, run_name='__main__')
 if sys.argv[1] == 'ack':
     sys.exit(standing.cli(sys.argv[1:], {}) if open(${JSON.stringify(standingAck)}).read() == 'ok' else 7)
 mode = open(${JSON.stringify(standingMode)}).read()
