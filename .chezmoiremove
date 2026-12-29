@@ -492,3 +492,12 @@ bin/herdr-jump
 {{ if eq .profile "personal" -}}
 .local/share/agent-harness/hooks/browse_only_antigravity.py
 {{ end -}}
+
+# Retired 2026-12-29: dead scripts (disposition-check, decisions-scan, decision-measures, qmd-search-check) and repo-settings-check (folded into scripts/main-audit.py repo-settings). Prune once every machine has applied.
+.local/share/agent-harness/bin/disposition-check
+.local/bin/decisions-scan
+.local/bin/qmd-search-check
+.local/bin/repo-settings-check
+{{ if eq .profile "personal" -}}
+.local/bin/decision-measures
+{{ end -}}

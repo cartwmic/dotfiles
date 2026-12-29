@@ -524,7 +524,7 @@ class PrOpen(Base):
         self.assertEqual(self.limited("--limit", "New.", "--next", "Later.").returncode, 0)
         self.assertEqual(self.posted.read_text(), "What.\n\n## Known limits\n\n- Limit: New.\n  Next: Later.\n\n- An old one.\n\n## Proven\nran it.\n")
 
-    # -- the body is posted as written, and a copy is kept beside the PR's agent record for disposition-check --------------------------------
+    # -- the body is posted as written, and a copy is kept beside the PR's agent record --------------------------------
 
     def src_file(self, number):
         return self.dir / "srcs" / "cartwmic" / ("scratch#%s.src.md" % number)

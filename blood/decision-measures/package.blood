@@ -1,9 +1,0 @@
-/// decision-measures: M1 to M9 of the decision inbox, rewritten in Blood.
-Package {
-    name: "decision_measures"
-    version: "0.1.0"
-    src: "."
-    entry: "dm.main"
-    deps: [Dep { name: "common", source: .Path { path: "../common" }, caps: [.Env, .Fs, .Process, .Stdio] }
-        Dep { name: "sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true }]
-}
