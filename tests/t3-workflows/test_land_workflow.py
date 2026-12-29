@@ -1,8 +1,33 @@
 """Run the native land definition in the repository workflow harness with isolated Git, T3 and service fixtures."""
 from pathlib import Path
+import json
+import subprocess
 import unittest
 
 from harness_lib import run_harness
+
+READ_REPLY = r"""IFS= read -r out && IFS= read -r err && IFS= read -r rc || exit 1
+printf '%b' "$out"
+printf '%b' "$err" >&2
+exit "${rc:-1}"
+"""
+
+
+class BackendReply(unittest.TestCase):
+    def test_complete_reply_preserves_both_streams_and_a_cut_reply_fails(self):
+        from land_backend import reply
+
+        out = " \t\n\\c\\n\\0\n☃\x007\n\n"
+        err = "stderr without a final newline"
+        for data, status, stdout, stderr in [
+            (reply(out, err, 3), 3, out, err),
+            (reply("", "", 0), 0, "", ""),
+            (reply(out, err, 0)[:-1], 1, "", ""),
+        ]:
+            with self.subTest(data=data):
+                result = subprocess.run(["sh", "-c", READ_REPLY], input=data.encode(), capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (status, stdout.encode(), stderr.encode()))
+
 
 SETUP = r"""
 runScenario(async () => {
@@ -57,12 +82,8 @@ mkfifo "$r" || exit 1
   if [ "\${0##*/}" = plane-item ] && [ "\${1:-}" = comment ]; then cat; fi
 } > "$q"
 printf '%s\\n' "$id" > "$d/req"
-IFS= read -r rc < "$r"
-[ -s "$d/o.$id" ] && cat "$d/o.$id"
-[ -s "$d/e.$id" ] && cat "$d/e.$id" >&2
-rm -f "$q" "$r" "$d/o.$id" "$d/e.$id"
-exit "\${rc:-1}"
-`;
+exec < "$r" || exit 1
+` + """ + json.dumps(READ_REPLY) + r""";
 const writeClient = to => { fs.mkdirSync(path.dirname(to), {recursive:true}); fs.writeFileSync(to, backendClient); fs.chmodSync(to, 0o755); };
 writeClient(path.join(ghDirForLand,'gh'));
 for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
