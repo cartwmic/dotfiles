@@ -1,4 +1,4 @@
-namespace fleet
+namespace fleetview
 
 priv fn log_report(rep: Report, r: Readers, known: bool, mut log: Map<str,std.json.Value>) {
     let groups = Map.new<str,u64>()

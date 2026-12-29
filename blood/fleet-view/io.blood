@@ -1,4 +1,4 @@
-namespace fleet
+namespace fleetview
 
 pub fn env(key: str, alt: str) -> str needs { std.sys.Env } {
     fallback(std.sys.Env.var(key) ?? "",alt)

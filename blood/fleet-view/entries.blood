@@ -1,4 +1,4 @@
-namespace fleet
+namespace fleetview
 
 pub struct Entries {
     pub rows: Vec<std.json.Value> = []

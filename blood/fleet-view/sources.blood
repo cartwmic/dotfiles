@@ -1,4 +1,4 @@
-namespace fleet
+namespace fleetview
 
 pub struct Readers {
     pub coordinator: std.json.Value

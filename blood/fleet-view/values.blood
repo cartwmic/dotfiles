@@ -1,4 +1,4 @@
-namespace fleet
+namespace fleetview
 
 pub struct Problem { pub msg: str, pub code: u8 = 1 }
 

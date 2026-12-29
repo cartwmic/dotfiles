@@ -1,4 +1,4 @@
-namespace fleet
+namespace fleetview
 
 pub struct Options {
     pub action: str = "check-in"

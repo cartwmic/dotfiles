@@ -1,4 +1,4 @@
-namespace fleet
+namespace fleetview
 
 pub fn link(label: str, url: str) -> str {
     let safe = flat(label).replace("[","(").replace("]",")")

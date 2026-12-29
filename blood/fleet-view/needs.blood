@@ -1,4 +1,4 @@
-namespace fleet
+namespace fleetview
 
 priv fn strip_key(q: str, key: str) -> str {
     if !key.is_empty() { return std.text.strip_prefix(q,"$key: ") ?? q.clone() }

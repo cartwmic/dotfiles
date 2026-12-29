@@ -1,4 +1,4 @@
-namespace fleet
+namespace fleetview
 
 pub fn unnumber(line: str) -> str {
     let i = 0u64
@@ -100,7 +100,7 @@ pub fn clock(ns: i64, short_time: bool) -> str needs { std.sys.Clock } {
     let ts = std.time.Timestamp { ns }
     let dt = std.time.local(ts) ?? std.time.utc(ts)
     let months = ["January","February","March","April","May","June","July","August","September","October","November","December"]
-    let hh = if dt.hour < 10 { "0${dt.hour}" } else { "${dt.hour}" }
-    let mm = if dt.minute < 10 { "0${dt.minute}" } else { "${dt.minute}" }
+    let hh = if dt.time.hour < 10 { "0${dt.time.hour}" } else { "${dt.time.hour}" }
+    let mm = if dt.time.minute < 10 { "0${dt.time.minute}" } else { "${dt.time.minute}" }
     if short_time { "$hh:$mm" } else { "${dt.date.day} ${months[dt.date.month.to_u64()-1]} $hh:$mm" }
 }

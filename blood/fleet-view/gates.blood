@@ -1,4 +1,4 @@
-namespace fleet
+namespace fleetview
 
 pub fn workflows(raw: str, now: i64, mut log: Map<str, std.json.Value>, mut lines: Vec<str>) {
     let counts = Map.new<str,u64>()

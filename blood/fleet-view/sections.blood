@@ -1,4 +1,4 @@
-namespace fleet
+namespace fleetview
 
 @derive(std.Json)
 pub struct Section { pub section: str, pub body: str, pub index: u64 }

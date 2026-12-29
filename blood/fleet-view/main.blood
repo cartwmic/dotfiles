@@ -1,4 +1,4 @@
-namespace fleet
+namespace fleetview
 
 priv fn cache(opts: Options, now: i64, mut log: Map<str, std.json.Value>) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Problem } {
     let input = Map.new<str,std.json.Value>()
