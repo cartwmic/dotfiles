@@ -169,6 +169,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             "AGENT_OPS_LOG": str(self.root / "state/agent-check.jsonl"),
             "AGENT_HARNESS_GUARD_LOG": str(self.root / "state/guard.jsonl"),
             "AGENT_CHECK_ROUTING_FILE": str(routing_file),
+            "AGENT_CHECK_STOP_OFF_THREADS": str(self.root / "agent-check-stop-off-threads"),
             "AGENT_CHECK_ALLOW_TEST_LOOPBACK": "1",
             "OPENROUTER_API_BASE": f"http://127.0.0.1:{self.port}/api/v1/systemone",
             "OPENROUTER_API_KEY": "sk-or-v1-test-secret-value-12345",
@@ -1178,6 +1179,60 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         again = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "g1")
         self.assertEqual(again.returncode, 0)
         self.assertEqual(self._action_logs()[-1]["outcome"], "let-through")
+
+    def test_stop_off_threads_skips_listed_session_and_keeps_others_and_unreadable_on(self):
+        msg = self.root / "flag-thread.txt"
+        msg.write_text("T3 Code doesn't have workflows.")
+        off_file = self.root / "agent-check-stop-off-threads"
+
+        # Missing file: checks stay on and refuse.
+        r_missing = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "so1")
+        self.assertEqual(r_missing.returncode, 2, r_missing.stderr)
+
+        # Unreadable file (directory path and invalid UTF-8): checks stay on.
+        bad_dir = self.root / "not-a-file"
+        bad_dir.mkdir()
+        r_dir = self._run(
+            "stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "so2",
+            env={**self.env, "AGENT_CHECK_STOP_OFF_THREADS": str(bad_dir)},
+        )
+        self.assertEqual(r_dir.returncode, 2, r_dir.stderr)
+
+        bad_utf8 = self.root / "bad-utf8"
+        bad_utf8.write_bytes(b"\xff\xfe\x00")
+        r_utf8 = self._run(
+            "stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "so3",
+            env={**self.env, "AGENT_CHECK_STOP_OFF_THREADS": str(bad_utf8)},
+        )
+        self.assertEqual(r_utf8.returncode, 2, r_utf8.stderr)
+
+        # Listed session skips stop with outcome skipped-off and zero classifier calls; comments and blanks ignored.
+        off_file.write_text("# comment line\n\n  thread-test-1  \n# another comment\n", encoding="utf-8")
+        before_requests = len(_StubHandler.requests_seen)
+        r_listed = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "so4")
+        self.assertEqual(r_listed.returncode, 0, r_listed.stderr)
+        self.assertEqual(len(_StubHandler.requests_seen), before_requests)
+        last_row = self._action_logs()[-1]
+        self.assertEqual(last_row["action"], "stop")
+        self.assertEqual(last_row["mode"], "off")
+        self.assertEqual(last_row["outcome"], "skipped-off")
+        self.assertEqual(last_row["session"], "thread-test-1")
+
+        # Unlisted session still runs stop and refuses.
+        r_other = self._run(
+            "stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "so5",
+            env={**self.env, "T3CODE_THREAD_ID": "thread-other-2"},
+        )
+        self.assertEqual(r_other.returncode, 2, r_other.stderr)
+
+        # Listed session supplied on stdin (without T3CODE_THREAD_ID) also skips all stop rules.
+        env_no_tid = {k: v for k, v in self.env.items() if k != "T3CODE_THREAD_ID"}
+        stdin_payload = json.dumps({"session_id": "thread-test-1", "last_assistant_message": "T3 Code doesn't have workflows."})
+        before_stdin = len(_StubHandler.requests_seen)
+        r_stdin = self._run("stop", env=env_no_tid, stdin_text=stdin_payload)
+        self.assertEqual(r_stdin.returncode, 0, r_stdin.stderr)
+        self.assertEqual(len(_StubHandler.requests_seen), before_stdin)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "skipped-off")
 
     def test_engine_run_mode_reset_clears_the_saved_mode_and_logs_one_row_per_rule(self):
         """The `engine` use case itself (the CLI test above goes through it too): it drops the saved and the legacy key and records the default."""
