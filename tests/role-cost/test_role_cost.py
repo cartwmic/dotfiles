@@ -193,6 +193,23 @@ for line in {lines!r}:
         self.assertIn("exit 17", events[3]["error"])
         self.assertEqual(events[0]["report"]["rows"], rows)
 
+    def test_old_reports_accept_shortened_options(self):
+        self.turn("Seat: Lead", "codex", "codex", usage(10, 0, 0, 0, "a"))
+        self.cost(bucket("codex", "a", 5, 0, 0, 0))
+        after = DAY + "T00:00:00Z"
+        for short, full in [
+            (["--si", DAY, "--un", DAY], ["--since", DAY, "--until", DAY]),
+            (["--thre", "t2", "--af", after], ["--thread", "t2", "--after", after]),
+            (["--t=t2", "--a=" + after], ["--thread", "t2", "--after", after]),
+        ]:
+            with self.subTest(short=short):
+                expected = self.run_it(*full)
+                self.assertEqual(expected.returncode, 0, expected.stderr)
+                actual = self.run_it(*short)
+                self.assertEqual(actual.returncode, 0, actual.stderr)
+                self.assertEqual(actual.stdout, expected.stdout)
+        self.assertFalse((self.userdata.parent / ".local/state/agent-ops/role-cost.jsonl").exists())
+
     def test_shortened_options_are_refused_and_logged_once(self):
         self.tasks()
         self.cost()
