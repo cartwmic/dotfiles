@@ -4,6 +4,15 @@ description: Use when the owner asks for a multi-seat council on any subject, in
 ---
 
 # Council
+{{- if eq .profile "personal" }}
+
+Always run one own blind seat each for Claude, Codex and Gemini (all three
+companies), unless Michael's own words explicitly ask for fewer; when he asks
+for fewer, quote his exact words in the brief. If any of the three cannot run
+(allowance, sign-in or hold), do not start without it: tell the Coordinator
+instead. Code reviews are separate and keep their own two-or-more company rule.
+These lines are instructions only and are not yet enforced by a program or hook.
+{{- end }}
 
 Run `seat-models show` to find the configured seats and models.
 If `seat-models` is missing, ask the owner which models to use.
