@@ -1,6 +1,12 @@
 """Single table of checks, tools, modes and gaps across all five agent programs."""
+import argparse
 from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
 import re
+import subprocess
+import sys
 
 MODES = ("t3", "standalone")
 ACCEPTED_CARD = "4c28954e"
@@ -173,16 +179,16 @@ def board_items(lacks=LACKS):
     return {gap.item for entries in lacks.values() for gap in entries.values() if isinstance(gap, Gap) and gap.item}
 
 
-def validate_gaps(lacks=LACKS, *, item_states=None):
+def validate_gaps(lacks=LACKS, *, item_states=None, tools=TOOLS, check_modes=CHECK_MODES):
     problems = []
     for harness, entries in sorted(lacks.items()):
-        if harness not in TOOLS:
+        if harness not in tools:
             problems.append(dict(kind="gap-policy", harness=harness, item="*", detail="unknown harness in LACKS"))
             continue
         for key, gap in sorted(entries.items()):
             if is_behavioral_key(key):
                 check, _, mode = key.partition("@")
-                if check not in CHECK_MODES or mode not in CHECK_MODES[check]:
+                if check not in check_modes or mode not in check_modes[check]:
                     problems.append(dict(kind="gap-policy", harness=harness, item=key, detail="behavioral gap key does not match any check@mode in CHECK_MODES"))
                     continue
             if not isinstance(gap, Gap) or not isinstance(gap.reason, str) or not gap.reason.strip():
@@ -206,3 +212,111 @@ def validate_gaps(lacks=LACKS, *, item_states=None):
                 else:
                     problems.append(dict(kind="gap-item-unknown", harness=harness, item=key, detail=f"board item {gap.item} state not known: no answer from Plane"))
     return problems
+
+
+PARITY_TABLE_REPO_PATH = "dot_local/share/agent-harness/hooks/parity_table.py"
+
+
+def check_board_items(keys, *, plane_bin=None, timeout_s=90):
+    """Query Plane for each board item key. Returns {key: 'open'|'closed'|'missing'|'not known'}."""
+    binary = plane_bin or os.environ.get("PLANE_ITEM_BIN") or "plane-item"
+    results = {}
+    for key in sorted(keys):
+        try:
+            done = subprocess.run([binary, "show", key, "--no-comments"], capture_output=True, text=True, timeout=timeout_s)
+        except (OSError, subprocess.SubprocessError):
+            results[key] = "not known"
+            continue
+        if done.returncode == 3:
+            results[key] = "missing"
+            continue
+        if done.returncode != 0:
+            results[key] = "not known"
+            continue
+        try:
+            group = json.loads(done.stdout).get("group")
+        except (ValueError, AttributeError):
+            results[key] = "not known"
+            continue
+        if group in OPEN_GROUPS:
+            results[key] = "open"
+        elif group in CLOSED_GROUPS:
+            results[key] = "closed"
+        else:
+            results[key] = "not known"
+    return results
+
+
+def check_table_source_board_items(source_text, *, plane_bin=None, timeout_s=90):
+    """Load a parity_table.py source string and verify all referenced gap board items in Plane."""
+    ns = {}
+    try:
+        exec(compile(source_text, "parity_table.py", "exec"), ns)
+    except Exception as exc:
+        return {}, [dict(kind="gap-policy", harness="*", item="parity_table.py", detail=f"could not load parity_table.py: {type(exc).__name__}: {exc}")]
+    raw_lacks = ns.get("LACKS")
+    if not isinstance(raw_lacks, dict):
+        return {}, [dict(kind="gap-policy", harness="*", item="LACKS", detail="parity_table.py does not define a LACKS dict")]
+    gap_cls = ns.get("Gap")
+    candidate_lacks = {}
+    for harness, entries in raw_lacks.items():
+        if not isinstance(entries, dict):
+            return {}, [dict(kind="gap-policy", harness=str(harness), item="*", detail="LACKS harness entry must be a dict")]
+        candidate_lacks[harness] = {
+            key: Gap(reason=gap.reason, item=gap.item, card=gap.card)
+            if isinstance(gap_cls, type) and isinstance(gap, gap_cls) else gap
+            for key, gap in entries.items()
+        }
+    keys = board_items(candidate_lacks)
+    item_states = check_board_items(keys, plane_bin=plane_bin, timeout_s=timeout_s) if keys else {}
+    candidate_tools = ns.get("TOOLS") if isinstance(ns.get("TOOLS"), dict) else TOOLS
+    candidate_check_modes = ns.get("CHECK_MODES") if isinstance(ns.get("CHECK_MODES"), dict) else CHECK_MODES
+    return item_states, validate_gaps(candidate_lacks, item_states=item_states, tools=candidate_tools, check_modes=candidate_check_modes)
+
+
+def _read_git_table(git_dir, ref, repo_path):
+    verify = subprocess.run(["git", "-C", str(git_dir), "rev-parse", "--verify", f"{ref}^{{commit}}"], capture_output=True, text=True)
+    if verify.returncode != 0:
+        return None, f"invalid git ref {ref!r} in {git_dir}"
+    exists = subprocess.run(["git", "-C", str(git_dir), "cat-file", "-e", f"{ref}:{repo_path}"], capture_output=True, text=True)
+    if exists.returncode != 0:
+        return None, None
+    shown = subprocess.run(["git", "-C", str(git_dir), "show", f"{ref}:{repo_path}"], capture_output=True, text=True)
+    if shown.returncode != 0:
+        return None, f"could not read {ref}:{repo_path}"
+    return shown.stdout, None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Verify board items named as gap exceptions in parity_table.py.")
+    parser.add_argument("--check-board-items", action="store_true", required=True)
+    parser.add_argument("--git-dir", type=Path)
+    parser.add_argument("--ref")
+    parser.add_argument("--repo-path", default=PARITY_TABLE_REPO_PATH)
+    parser.add_argument("--file")
+    args = parser.parse_args(argv)
+
+    if args.file is not None:
+        try:
+            source_text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"parity_table.py: could not read {args.file}: {exc}", file=sys.stderr)
+            return 1
+    elif args.git_dir is not None and args.ref is not None:
+        source_text, err = _read_git_table(args.git_dir, args.ref, args.repo_path)
+        if err:
+            print(f"parity_table.py: {err}", file=sys.stderr)
+            return 1
+        if source_text is None:
+            return 0
+    else:
+        parser.error("provide either --file PATH or both --git-dir DIR and --ref SHA")
+
+    _, problems = check_table_source_board_items(source_text)
+    for problem in problems:
+        print(f"parity_table.py: {problem['harness']}/{problem['item']} ({problem['kind']}): {problem['detail']}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -133,6 +133,12 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                 out_buf.write("cartwmic/dotfiles\n")
                 raise _Done(0)
             if prog_name == "plane-item" and args[:1] == ["show"]:
+                snap = json.loads((cwd / "snapshot").read_text()) if (cwd / "snapshot").exists() else {}
+                item_cfg = (snap.get("plane_items") or {}).get(args[1])
+                if isinstance(item_cfg, dict):
+                    if item_cfg.get("exit"):
+                        raise _Done(int(item_cfg["exit"]))
+                    emit({"key": args[1], "title": args[1], "group": item_cfg.get("group", "started"), "messages": [], "off_t3": True, "comments": []})
                 emit({"key": args[1], "title": args[1], "messages": [], "off_t3": True, "comments": []})
             data = json.loads((cwd / "snapshot").read_text())
             if prog_name == "gh":

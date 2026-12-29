@@ -1649,6 +1649,60 @@ print(json.dumps({{"group": "started"}}))
                     self.assertIn(("guard", "pi", expected_item), [(f["kind"], f["harness"], f["item"]) for f in row["failures"]])
                     extra.unlink()
 
+    def test_parity_table_cli_check_board_items_git_ref_and_file(self):
+        table_script = REPO / "dot_local/share/agent-harness/hooks/parity_table.py"
+        base_source = table_script.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stub = write_program(tmp_path / "plane-item", """#!/usr/bin/env python3
+import json, sys
+key = sys.argv[2]
+if key == "AGENT-901":
+    print(json.dumps({"group": "started"}))
+elif key == "AGENT-902":
+    print(json.dumps({"group": "completed"}))
+elif key == "AGENT-903":
+    sys.exit(3)
+else:
+    sys.exit(1)
+""")
+            env = {**os.environ, "PLANE_ITEM_BIN": str(stub)}
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            git = lambda *args: subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "-qm", "no-table")
+            no_table_sha = git("rev-parse", "HEAD")
+
+            # Repo without parity_table.py passes cleanly; invalid git ref fails closed.
+            res = subprocess.run([sys.executable, "-IB", str(table_script), "--check-board-items", "--git-dir", str(repo), "--ref", no_table_sha], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            bad_ref = subprocess.run([sys.executable, "-IB", str(table_script), "--check-board-items", "--git-dir", str(repo), "--ref", "deadbeef"], env=env, capture_output=True, text=True)
+            self.assertEqual(bad_ref.returncode, 1)
+
+            table_rel = Path(pt.PARITY_TABLE_REPO_PATH)
+            (repo / table_rel).parent.mkdir(parents=True, exist_ok=True)
+            for key, expected_rc, expected_text in (
+                ("AGENT-901", 0, ""),
+                ("AGENT-902", 1, "gap-item-closed"),
+                ("AGENT-903", 1, "gap-item-missing"),
+                ("AGENT-904", 1, "gap-item-unknown"),
+            ):
+                with self.subTest(key=key):
+                    patched = base_source.replace('"claude": {},', f'"claude": {{"shartifact-vouch/Monitor": Gap(reason="test", item="{key}")}},', 1)
+                    (repo / table_rel).write_text(patched, encoding="utf-8")
+                    git("add", str(table_rel))
+                    git("commit", "-qm", key)
+                    sha = git("rev-parse", "HEAD")
+                    run = subprocess.run([sys.executable, "-IB", str(table_script), "--check-board-items", "--git-dir", str(repo), "--ref", sha], env=env, capture_output=True, text=True)
+                    self.assertEqual(run.returncode, expected_rc, run.stderr)
+                    if expected_text:
+                        self.assertIn(expected_text, run.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
