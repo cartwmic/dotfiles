@@ -82,6 +82,8 @@ class PureUnitTests(unittest.TestCase):
             self.assertEqual(gitea_forge.gitea_api(ssh_gitea["host"]), "https://gitea.internal.cartwmic.com/api/v1")
             with self.assertRaises(ValueError):
                 gitea_forge.resolve_repo("git.example.org/cartwmic/dotfiles")
+            with self.assertRaises(ValueError):
+                gitea_forge.resolve_repo("ssh://git@git.example.org/cartwmic/dotfiles.git")
         finally:
             if old_host is not None:
                 os.environ["GITEA_HOST"] = old_host
@@ -493,10 +495,12 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         self.assertEqual(ptc.returncode, 0, ptc.stdout + ptc.stderr)
 
         self.gitea_state.pulls[47]["body"] = "Plane: AGENT-139\n\nPath /Users/someone/secret.txt"
+        kgate_ok = self.tmp / "kgate-pub.jsonl"
+        kgate_ok.write_text(json.dumps({"repo": "budget-steward", "tree": self.head_tree, "ran": True, "cmd": "npm run typecheck && npm test", "exit": 0, "id": "job-pub"}) + "\n")
         ptc_refuse = self.run_cmd(["public-text-check", "--repo", f"{self.host}/cartwmic/budget-steward", "--pr", "47"])
         self.assertEqual(ptc_refuse.returncode, 1, "public Gitea PR with home path must be refused")
-        pbc_pub_refuse = self.run_cmd(["pr-body-check", f"{self.host}/cartwmic/budget-steward", "47"])
-        self.assertEqual(pbc_pub_refuse.returncode, 1, "pr-body-check must refuse private details on public Gitea PR")
+        pbc_pub_refuse = self.run_cmd(["pr-body-check", f"{self.host}/cartwmic/budget-steward", "47"], extra_env={"CI_MAIN_STATUS_KGATE_LOG": str(kgate_ok)})
+        self.assertEqual(pbc_pub_refuse.returncode, 1, "pr-body-check must refuse private details on public Gitea PR even with green kgate")
         self.gitea_state.pulls[47]["body"] = "Plane: AGENT-139\n\nClean body."
 
         self.gitea_state.issue_comments[47] = [
@@ -540,8 +544,20 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
             "head": {"ref": "docs/coordinator-relay-route", "sha": self.head_sha, "repo": {"full_name": "cartwmic/budget-steward"}},
             "base": {"ref": "main", "sha": self.main_sha},
         }
+        self.gitea_state.statuses[self.head_sha] = [{"context": "land/reviewed", "status": "success"}]
+        empty_kgate = self.tmp / "empty-kgate.jsonl"
+        empty_kgate.write_text("")
+        res_reviewed_only = self.run_cmd(
+            ["ci-main-status", "--merge-gate", f"{self.host}/cartwmic/budget-steward", "--pr", "47"],
+            extra_env={"CI_MAIN_STATUS_KGATE_LOG": str(empty_kgate)},
+        )
+        self.assertEqual(res_reviewed_only.returncode, 1, "land/reviewed status alone must not pass Gitea merge gate")
+        self.gitea_state.statuses.pop(self.head_sha, None)
+
         kgate_log = self.tmp / "kgate.jsonl"
         kgate_log.write_text(json.dumps({"repo": "budget-steward", "tree": self.head_tree, "ran": True, "cmd": "npm run typecheck && npm test", "exit": 0, "id": "job-land"}) + "\n")
+        self.gitea_state.reviews[47] = [{"id": 501, "state": "COMMENTED", "user": {"login": "other"}, "body": "", "submitted_at": "2026-12-08T11:01:00+00:00"}]
+        self.gitea_state.review_comments[(47, 501)] = [{"id": 502, "user": {"login": "other"}, "body": "Open thread", "path": "STATE.md", "original_position": 1, "resolver": None, "created_at": "2026-12-08T11:01:00+00:00"}]
         (self.home / ".local/bin").mkdir(parents=True, exist_ok=True)
         for name, src in (("ci-main-status", CI_MAIN_STATUS), ("comment-sync", COMMENT_SYNC), ("public-text-check", PUBLIC_TEXT_CHECK)):
             shutil.copy2(src, self.home / ".local/bin" / name)
@@ -551,6 +567,29 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         (wf_root / ".local/share").mkdir(parents=True)
         shutil.copy2(ROOT / "dot_t3/workflows/land.ts", wf_root / ".t3/workflows/land.ts")
         (wf_root / ".local/share/agent-harness").symlink_to(ROOT / "dot_local/share/agent-harness")
+        node_script = (
+            "globalThis.T3 = { workflow() {}, step() {} };\n"
+            "globalThis.Effect = { fn: f => f, gen: f => f, promise: f => f() };\n"
+            "globalThis.Schema = { Struct: x => x, Array: x => x, String: 's', Number: 'n', Boolean: 'b', optionalKey: x => x };\n"
+            "const { clients } = await import(" + json.dumps(str(wf_root / ".t3/workflows/land.ts")) + ");\n"
+            "const io = clients({ repo: 'cartwmic/budget-steward', project: 'p', projectPath: process.cwd(), prs: [47], heads: [], override: '', change_id: 'cid' });\n"
+            "const f = await io.forge();\n"
+            "const cur = await io.current();\n"
+            "const pin = await io.pin(47);\n"
+            "const base = await io.fetchAll([pin]);\n"
+            "const prot = await io.protection(true);\n"
+            "let premergeThreadRefused = false;\n"
+            "try { await io.premerge(pin, { base, head: pin.head, tree: '' }, [pin], null, true, prot); } catch (e) { premergeThreadRefused = /Unresolved review threads/i.test(String(e?.message || e)); }\n"
+            "console.log(JSON.stringify({ premergeThreadRefused }));\n"
+        )
+        res_pre = self.run_cmd(
+            ["node", "--experimental-strip-types", "--input-type=module", "-e", node_script],
+            extra_env={"CI_MAIN_STATUS_KGATE_LOG": str(kgate_log)},
+        )
+        self.assertEqual(res_pre.returncode, 0, res_pre.stdout + res_pre.stderr)
+        self.assertTrue(json.loads(res_pre.stdout)["premergeThreadRefused"], "land.ts premerge must refuse unresolved Gitea thread")
+        self.gitea_state.review_comments[(47, 501)][0]["resolver"] = {"login": "other"}
+
         node_script = (
             "globalThis.T3 = { workflow() {}, step() {} };\n"
             "globalThis.Effect = { fn: f => f, gen: f => f, promise: f => f() };\n"
@@ -614,6 +653,22 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("Left out: #47:", res.stdout)
         self.assertIn("Nothing is ready to merge.", res.stdout)
+
+        (self.home / ".config/agent-harness").mkdir(parents=True, exist_ok=True)
+        seats_dest = self.home / ".local/share/agent-harness/seats"
+        if not seats_dest.exists():
+            seats_dest.symlink_to(ROOT / "dot_local/share/agent-harness/seats")
+        mod = subprocess.run(
+            ["chezmoi", "execute-template", "--source", str(ROOT), "--override-data", '{"profile":"personal"}'],
+            input=(ROOT / "dot_config/private_agent-harness/modify_seat-models.json.tmpl").read_text(),
+            capture_output=True, text=True, check=True,
+        ).stdout
+        seed = subprocess.run(["sh", "-c", mod], input="", capture_output=True, text=True, check=True).stdout
+        seed = subprocess.run(["sh", "-c", mod], input=seed, capture_output=True, text=True, check=True).stdout
+        (self.home / ".config/agent-harness/seat-models.json").write_text(seed)
+        res_settle = self.run_cmd(["node", str(change_bin), "settle", "47"])
+        self.assertEqual(res_settle.returncode, 1)
+        self.assertIn("There is no review of #47", res_settle.stderr)
 
 
 if __name__ == "__main__":

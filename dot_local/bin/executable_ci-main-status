@@ -2221,11 +2221,30 @@ def gitea_evidence(name, spec, sha, rec):
     if not isinstance(status, dict) or not isinstance(status.get("total_count"), int):
         raise Unreadable(f"Gitea commit status of {sha[:7]} is malformed; failing closed")
     found = []   # (verdict, label)
-    rec["evidence"] = {"gitea_status": status.get("state") if status["total_count"] > 0 else None, "kgate_job": None}
-    if status["total_count"] > 0 and status.get("state") == "success":
+    raw_statuses = status.get("statuses") if isinstance(status.get("statuses"), list) else None
+    if raw_statuses is not None:
+        latest = {}
+        for item in raw_statuses:
+            if not isinstance(item, dict):
+                continue
+            ctx = item.get("context") or ""
+            if ctx == "land/reviewed" or ctx in latest:
+                continue
+            latest[ctx] = item.get("status") or item.get("state") or ""
+        states = set(latest.values())
+        if states & {"failure", "error"}:
+            eff_state = "failure" if "failure" in states else "error"
+        elif states and states == {"success"}:
+            eff_state = "success"
+        else:
+            eff_state = None
+    else:
+        eff_state = status.get("state") if status["total_count"] > 0 else None
+    rec["evidence"] = {"gitea_status": eff_state, "kgate_job": None}
+    if eff_state == "success":
         found.append(("pass", "Gitea commit status success"))
-    elif status["total_count"] > 0 and status.get("state") in ("failure", "error"):
-        found.append(("fail", f"Gitea commit status {status['state']}"))
+    elif eff_state in ("failure", "error"):
+        found.append(("fail", f"Gitea commit status {eff_state}"))
     kg = kgate_verdict(spec["kgate"], tree)
     if kg:
         rec["evidence"]["kgate_job"] = kg[1]

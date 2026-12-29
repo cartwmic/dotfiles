@@ -188,7 +188,8 @@ export function landIo(p: { repo: string; projectPath: string }) {
   const git = (...args: string[]) => run("git", args).then(s => s.trimEnd());
   const forge = async (): Promise<ForgeInfo> => {
     if (cachedForge) return cachedForge;
-    const raw = await git("config", "--get", "remote.origin.url").catch(() => "");
+    const expanded = await git("remote", "get-url", "origin").catch(() => "");
+    const raw = (expanded && /:\/\/|@[^:/]+:/.test(expanded) ? expanded : "") || await git("config", "--get", "remote.origin.url").catch(() => "");
     const norm = raw ? normalizeRemote(raw) : "";
     const host = norm.split("/")[0] || "github.com";
     const apiHost = (() => {

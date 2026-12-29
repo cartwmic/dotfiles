@@ -189,9 +189,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         }
         pending.push(...missing);
         if (f.forge === "gitea") {
-          if (integration && !results.length && !expected.size && Date.now() < deadline) {
-            pending.push("integration CI");
-          } else if (!pending.length) {
+          if (!pending.length) {
             let gateOut = "";
             const ok = await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
               .then(() => true, err => { gateOut = String(err?.message || err); return false; });
@@ -227,7 +225,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
       if (!pending.length) {
         if (f.forge === "gitea" && required) {
           await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
-            .catch(() => { throw failed("Gitea merge gate failed for #" + target.pr + " on " + target.head); });
+            .catch(err => { throw Object.assign(Error("Gitea merge gate failed for #" + target.pr + " on " + target.head + ": " + String(err?.message || err)), { red: false }); });
         }
         return;
       }
