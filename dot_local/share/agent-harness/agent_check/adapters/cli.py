@@ -90,6 +90,32 @@ def _session_id() -> Optional[str]:
     return None
 
 
+def _stop_off_threads_path() -> Path:
+    override = os.environ.get("AGENT_CHECK_STOP_OFF_THREADS")
+    if override:
+        return Path(override)
+    return Path.home() / ".config/agent-harness/agent-check-stop-off-threads"
+
+
+def _is_stop_disabled_for_session(session: Optional[str]) -> bool:
+    """Return True only when `session` appears in the local stop-off-threads file.
+
+    Missing or unreadable files keep all Stop checks on.
+    """
+    target = (session or "").strip()
+    if not target:
+        return False
+    try:
+        raw = _stop_off_threads_path().read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    for line in raw.splitlines():
+        entry = line.strip()
+        if entry and not entry.startswith("#") and entry == target:
+            return True
+    return False
+
+
 def _resolve_timeout(arg_timeout: Optional[float], default_ms: int) -> float:
     val = (default_ms / 1000.0) if arg_timeout is None else arg_timeout
     if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
@@ -281,6 +307,40 @@ def main(
             print(str(rollback_path))
             return 0
 
+        stop_input = None
+        if args.cmd == "stop":
+            stdin_session: Optional[str] = None
+            if args.message_file:
+                text = args.message_file.read_text(encoding="utf-8")
+                turn_key = args.turn_key or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+                stop_hook_active = False
+            else:
+                text, inferred_key, stdin_session, stop_hook_active = _read_text_from_stop_stdin()
+                if stdin_session and not session:
+                    session = stdin_session
+                turn_key = args.turn_key or inferred_key or "empty"
+            invocation_id = _new_id()
+            if _is_stop_disabled_for_session(session):
+                log.record_action(
+                    action_id=_new_id(),
+                    utc=_utc_now(),
+                    action="stop",
+                    rule="all",
+                    playbook_id="",
+                    model="",
+                    mode="off",
+                    outcome="skipped-off",
+                    confidence=None,
+                    duration_ms=0,
+                    session=session,
+                    invocation_id=invocation_id,
+                    attempts=0,
+                    retries=0,
+                )
+                _maybe_kick_main_turn_sync()
+                return 0
+            stop_input = (text, turn_key, stdin_session, stop_hook_active, invocation_id)
+
         experiment = (args.cmd == "utility-sample"
                       or getattr(args, "model", None) is not None or bool(getattr(args, "message_file", None)))
         adapter_options: dict = {"experiment": experiment}
@@ -362,19 +422,10 @@ def main(
             )
 
         if args.cmd == "stop":
-            stdin_session: Optional[str] = None
-            if args.message_file:
-                text = args.message_file.read_text(encoding="utf-8")
-                turn_key = args.turn_key or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-                stop_hook_active = False
-            else:
-                text, inferred_key, stdin_session, stop_hook_active = _read_text_from_stop_stdin()
-                if stdin_session and not session:
-                    session = stdin_session
-                turn_key = args.turn_key or inferred_key or "empty"
+            assert stop_input is not None
+            text, turn_key, stdin_session, stop_hook_active, invocation_id = stop_input
 
             requested_rules = list(args.rule) if args.rule else None
-            invocation_id = _new_id()
 
             if requested_rules:
                 for name in requested_rules:

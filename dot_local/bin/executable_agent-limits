@@ -2,14 +2,16 @@
 """agent-limits: show or change the two limits that all agent sessions on this computer share, and the mark that protects two groups when memory is short.
 
   agent-limits              show both: what the kernel uses now, what is saved, and a warning if they differ
-  agent-limits memory 16G   memory for all agent sessions together, in whole gigabytes
+  agent-limits memory 13G   memory for all agent sessions together, in whole gigabytes
   agent-limits cores 4      processor cores for all agent sessions together, or: agent-limits cores off
   agent-limits defaults     forget what was set on this computer and go back to the repo's defaults
   agent-limits mark on      ask systemd-oomd to end another group before T3's server or the shared Codex process, or: agent-limits mark off
   agent-limits mark         show whether those two have the mark
 
-A limit works at once, restarts nothing, and survives a reload, a T3 start, dotfiles-apply and a reboot. The limits only slow agents down; they
-never end a process themselves. But slowed memory counts as memory pressure, and under long pressure systemd-oomd may end a session.
+A limit works at once, restarts nothing, and survives a reload, a T3 start, dotfiles-apply and a reboot. These two limits only slow agents down;
+they never end a process themselves. But slowed memory counts as memory pressure, and under long pressure systemd-oomd may end a session.
+Above them is a ceiling, set in the defaults file only and shown here: when the agents need more memory and swap than it gives, Linux ends one of their
+processes, first a command an agent started (a build, a test), before a chat or the shared Codex process.
 
 How: `systemctl --user set-property` applies the value and saves it in ~/.config/systemd/user.control/app-t3code.slice.d/50-*.conf, which chezmoi does
 not manage. The defaults are in ~/.config/systemd/user/app-t3code.slice.d/40-agent-fence.conf; systemd reads files by name and the later one wins.
@@ -62,6 +64,7 @@ class View(NamedTuple):
     used: Optional[int]     # bytes
     folders: list           # the drop-ins, as `winning` takes them: lasting, temporary (under /run, gone after a reboot), lasting, temporary
     others: list            # [(file, systemd name)] for each of the two limits set in a file that systemd uses for this group but that is not in those folders
+    ceiling: tuple = (None, None)   # bytes of memory and of swap at which Linux ends one of the agents' processes; None for no ceiling
 
     @property
     def saved(self):   # what a reboot brings
@@ -155,7 +158,7 @@ def wanted_by(what, text, ram_bytes, cpus):
         match = re.fullmatch(r"([0-9]{1,9})G", text.upper())
         if not match or not MEMORY_FLOOR_G <= int(match[1]) <= top:
             raise Refused("memory must be whole gigabytes from %dG to %dG; got %r. Nothing changed. For example: agent-limits memory %dG"
-                          % (MEMORY_FLOOR_G, top, text[:20], min(16, top)))
+                          % (MEMORY_FLOOR_G, top, text[:20], min(13, top)))
         return "%dG" % int(match[1]), int(match[1]) * GIB
     if text == "off":
         return "", None
@@ -199,6 +202,11 @@ def report(view, cpus):
                             % (what, shown(then), file_of(view.at_reload, what), shown(saved)))
         elif view.live and view.live[what] not in (saved, UNKNOWN) and KEYS[what] not in [key for _, key in view.others]:
             warnings.append("warning: %s is %s now, but becomes %s at the next reload or reboot (%s)." % (what, now, shown(saved), file_of(view.saved, what)))
+    memory, swap = view.ceiling
+    if memory is not None and swap is not None:
+        lines.append("  ceiling %s of memory and %s of swap: beyond both, Linux ends one of the agents' processes, commands before chats" % (words("memory", memory), words("memory", swap)))
+    if view.live and memory is not None and isinstance(view.live["memory"], (int, type(None))) and (view.live["memory"] or memory) >= memory:
+        warnings.append("warning: the memory limit is not below the ceiling of %s, so nothing slows the agents before Linux ends one of their processes." % words("memory", memory))
     return lines + warnings + ["warning: %s also sets %s and may win at a reload; it is not counted here." % other for other in view.others]
 
 
@@ -293,11 +301,13 @@ def observe():
     """Ask systemd first, then read the kernel's files: systemd answers only after it has applied an earlier set-property, so the numbers are never the old ones."""
     shown = dict(line.partition("=")[::2] for line in systemctl("show", SLICE, "--property=ControlGroup,DropInPaths").splitlines())
     live = used = None
+    ceiling = (None, None)
     group = "/sys/fs/cgroup" + shown.get("ControlGroup", "")
     if shown.get("ControlGroup") and os.path.isdir(group):
         high, cpu, current = (read_file(os.path.join(group, name)) for name in ("memory.high", "cpu.max", "memory.current"))
         live = {"memory": UNKNOWN if high is None else read_memory(high.strip()), "cores": UNKNOWN if cpu is None else read_cpu_max(cpu)}
         used = None if current is None else int(current)
+        ceiling = tuple(read_memory((read_file(os.path.join(group, name)) or "max").strip()) for name in ("memory.max", "memory.swap.max"))
     # systemd's own order, strongest first (`systemd-analyze --user unit-paths`)
     paths = [folder("user.control"), folder("user.control", runtime=True), folder("user"), folder("user", runtime=True)]
     texts = [(path, {name: read_file(os.path.join(path, name)) or "" for name in (os.listdir(path) if os.path.isdir(path) else ()) if name.endswith(".conf")})
@@ -305,7 +315,7 @@ def observe():
     known = {os.path.realpath(path) for path in paths}
     others = [(path, key) for path in shown.get("DropInPaths", "").split() if os.path.realpath(os.path.dirname(path)) not in known
               for key in settings_in(read_file(path) or "")]
-    return View(live, used, texts, others)
+    return View(live, used, texts, others, ceiling)
 
 
 def has_mark(path):
@@ -419,7 +429,7 @@ def main(argv):
                 lines, problems = run_mark({"on": True, "off": False}.get(argv[-1]), row)
             code = 1 if problems else 0
         elif argv and argv != ["defaults"] and (len(argv) != 2 or action not in KEYS):
-            raise Refused("use: agent-limits [memory 16G | cores 4 | cores off | defaults | mark on | mark off | mark | --help]. Nothing changed.")
+            raise Refused("use: agent-limits [memory 13G | cores 4 | cores off | defaults | mark on | mark off | mark | --help]. Nothing changed.")
         else:
             wanted = {action: wanted_by(*argv, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"), os.cpu_count())} if len(argv) == 2 else {}
             with one_at_a_time():

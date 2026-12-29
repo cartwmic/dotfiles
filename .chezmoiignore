@@ -576,7 +576,6 @@ Library/**
 .local/bin/qmd-refresh-scheduled
 .local/bin/qmd
 .local/bin/qmd-search-stats
-.local/bin/qmd-search-check
 {{- end }}
 
 {{- if or (ne .profile "personal") (not (dig "antigravity" "enabled" true .)) }}
@@ -604,7 +603,6 @@ Library/**
 .local/share/agentsview
 .local/share/agentsview/**
 .config/mise/conf.d/blood-bin.toml
-.local/bin/decision-measures
 .local/bin/design-matrix
 {{- end }}
 {{- if not (or (eq .profile "personal") (and (eq .profile "axon-work-computer") (eq .chezmoi.os "darwin"))) }}
@@ -795,6 +793,8 @@ Library/Preferences/pnpm/**
 # T3 Code as a systemd user service (personal Linux): the PATH drop-in for the unit T3 writes itself, the default memory and CPU limits for the agents' parent slice and the command that shows and changes them (agent-limits), the 6G memory ceiling drop-ins for the per-thread Claude and ACP agent scopes, the drop-in that marks the shared Codex scope for systemd-oomd (the one for T3's server is in t3code.service.d), and the script that installs T3 and that unit.
 .config/systemd/user/t3code.service.d
 .config/systemd/user/t3code.service.d/**
+.config/systemd/user/app.slice.d
+.config/systemd/user/app.slice.d/**
 .config/systemd/user/app-t3code.slice.d
 .config/systemd/user/app-t3code.slice.d/**
 .local/bin/agent-limits
@@ -915,7 +915,6 @@ Library/Preferences/pnpm/**
 .local/bin/qmd-refresh
 .local/bin/qmd-refresh-scheduled
 .local/bin/qmd-search-stats
-.local/bin/qmd-search-check
 .local/share/agentsview
 .local/share/agentsview/**
 {{- if not (dig "sshHosts" "kgate" "" .) }}

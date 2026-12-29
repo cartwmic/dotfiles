@@ -13,29 +13,17 @@ Keep personal cluster commands on the homelab context.
 <!-- rule detach-agent-volume tier=3 proof=bash.rollout -->
 Use the agent host restart helper so the volume detaches first.
 
-<!-- rule protected-merge tier=3 proof=bash.raw_merge -->
-Use Land where the personal merge policy requires it.
-
 <!-- rule chain-merge-checks tier=3 proof=bash.merge -->
-Chain both merge checks before a direct merge.
+Use Land where the personal merge policy requires it, chain both merge checks before a direct merge, and never write commit statuses from an agent session.
 
 <!-- rule check-pr-body tier=3 proof=bash.pr_body -->
-Submit pull request text through the checked file route.
-
-<!-- rule source-issues tier=3 proof=bash.issue_body -->
-Open an issue with `issue-open`. It reads the text for private details. The hook refuses the direct route on every personal machine, and on the work computer while it has its coordinator checkout.
-
-<!-- rule protect-commit-status tier=3 proof=bash.status_write -->
-Agents cannot write commit statuses.
+Submit pull request text through `pr-open` and open issues with `issue-open` (refused directly on every personal machine, and on the work computer while it has its coordinator checkout).
 
 <!-- rule check-public-comment tier=3 proof=bash.public_comment -->
 On the work computer, check comment text before posting to a repository of unknown or public visibility. On personal machines, the `gh` wrapper checks it at posting time.
 
-<!-- rule remote-containers tier=3 proof=bash.docker -->
-Run container workloads off the personal Linux desktop.
-
 <!-- rule route-heavy-tests tier=3 proof=bash.heavy -->
-Send heavy suites from personal Linux to the cluster.
+Send heavy suites and container workloads from personal Linux to the cluster.
 
 <!-- rule preserve-stash tier=3 proof=bash.stash -->
 Leave the shared stash list unchanged.

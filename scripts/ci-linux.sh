@@ -566,7 +566,6 @@ python3 scripts/ci-par.py \
   tests/pr-open \
   tests/container-mode \
   tests/agent-events \
-  tests/disposition-check \
   tests/lead-turn-end \
   termux/tests \
   tests/rules \
@@ -630,8 +629,6 @@ python3 scripts/ci-par.py \
   tests/coordinator-helper-gate \
   tests/public-text-check \
   tests/t3-text-gate \
-  tests/repo-settings-check \
-  tests/decisions-scan \
   tests/words-check \
   tests/recap-proof \
   tests/role-cost \

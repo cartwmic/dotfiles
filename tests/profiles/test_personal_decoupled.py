@@ -225,14 +225,6 @@ class Tripwire(unittest.TestCase):
         self.assertNotIn("ledger", why.lower())
         self.assertEqual(self.tripped(), "")
 
-    def test_decisions_scan_personal_hint_names_no_ledger(self):
-        module = load_script("decisions_scan", REPO / "dot_local/bin/executable_decisions-scan")
-        with mock.patch.dict(os.environ, {"HOME": str(self.home), "AGENT_HARNESS_PROFILE": PERSONAL}):
-            self.assertTrue(module.is_personal())
-        with mock.patch.dict(os.environ, {"HOME": str(self.home), "AGENT_HARNESS_PROFILE": "axon-work-computer"}):
-            self.assertFalse(module.is_personal())
-        self.assertEqual(self.tripped(), "")
-
     def test_the_personal_kgate_render_has_no_brake_folder_and_never_reads_the_coordinators(self):
         (self.home / ".local/share/coordinator/brake").mkdir(parents=True)
         (self.home / ".local/share/coordinator/brake/lag").write_text("held\n")

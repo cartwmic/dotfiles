@@ -101,12 +101,9 @@ PERSONAL_GATES = {".local/bin/comment-sync", ".local/bin/land", ".local/bin/shar
 # Registered name -> (breach, allowed command). Commands are hook inputs only.
 GATED = "ci-main-status --merge-gate acme/app && pr-body-check acme/app 12 && gh pr merge 12 -R acme/app"
 SAMPLES = {
-    "raw_merge": (GATED, "land 12"),
     "merge": ("gh pr merge 12 -R acme/app", GATED),
     "pr_body": ("gh pr create --title t --body 'x'", "pr-open --title t --body-file body"),
-    "issue_body": ("gh issue create --title t --body 'x'", "issue-open --title t --body-file body"),
     "shartifacts_link": ("gh api repos/acme/app/issues/5/comments -f body='see https://shartifacts.internal.cartwmic.com/a/1'", "gh issue list"),
-    "status_write": ("gh api -X POST repos/acme/app/statuses/0123abc -f state=success -f context=merge-gate/passed", "gh api repos/acme/app/commits/0123abc/status"),
     "public_comment": ("gh pr comment 12 --body 'x'", "gh pr view 12"),
     "home_search": ("find ~ -name x", "find ~/src -name x"),
     "heredoc": ("cat <<EOF\n`date`\nEOF", "cat <<'EOF'\n`date`\nEOF"),
@@ -115,7 +112,6 @@ SAMPLES = {
     "heavy": ("npm test", "run-and-wake -- kgate -- npm test"),
     "kube": ("kubectl --context example-context get pods", "kubectl get pods"),
     "rollout": ("kubectl rollout restart deploy/agent-host -n agent-host", "kubectl get deploy/agent-host"),
-    "docker": ("docker run alpine", "docker ps"),
     "stash": ("git stash pop", "git stash list"),
     "bash_engine": ("loop-engine append lead-demo-1 --record-id r --kind note", "loop-engine status lead-demo-1"),
     "shartifact_switch": ("touch ~/.config/agent-harness/disable-shartifact-vouch", "cat ~/.config/agent-harness/disable-shartifact-vouch"),
@@ -171,7 +167,7 @@ if json.load(sys.stdin)["value"] == "git tag":
     def probe(name, command, expected):
         log.unlink(missing_ok=True)
         env = {"HOME": str(home), "PATH": "", "AGENT_HARNESS_GUARD_LOG": str(log),
-               "AGENT_HARNESS_CONTAINER": "false", "LAND_RAW_MERGE": "1" if name == "raw_merge" else "0"}
+               "AGENT_HARNESS_CONTAINER": "false", "LAND_RAW_MERGE": "0"}
         if profile == WORK:
             env["AGENT_HARNESS_DOOR"] = str(door)
         command = command.replace("~/coordinator-work", str(checkout)).replace("~/", str(home) + "/")
@@ -190,8 +186,8 @@ if json.load(sys.stdin)["value"] == "git tag":
     coverage = {}
     for name, (bad, good) in samples.items():
         inactive = (name in missing or (profile == PERSONAL and name in {"shartifacts_link", "live_git"})
-                    or (profile == WORK and name in {"raw_merge", "kube", "rollout", "docker", "heavy"}))
-        linux_only = profile == PERSONAL and name in {"docker", "heavy"}
+                    or (profile == WORK and name in {"kube", "rollout", "heavy"}))
+        linux_only = profile == PERSONAL and name == "heavy"
         if linux_only and not sys.platform.startswith("linux"):
             # The host CLI must allow it here. Exercise the Linux branch through the same dispatcher.
             probe(name, bad, None)

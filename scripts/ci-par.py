@@ -161,7 +161,6 @@ MEASURED_SECONDS = {
         "test_coordinator_clear.py": 10.909,
         "test_decision.py": 23.389,
         "test_decision_cli.py": 26.62,
-        "test_decision_measures.py": 0.82,
         "test_gate_park.py": 6.461,
         "test_gate_tracking.py": 0.212,
         "test_land_workflow.py": 93.6,  # hosted linux-2 on PR 2056, before splitting
@@ -365,7 +364,6 @@ SHARD_JOB_SECONDS = {
     "test_count_days.py": 0.5,
     "test_decision.py": 26.1,
     "test_decision_cli.py": 13.6,
-    "test_decision_measures.py": 0.9,
     "test_gate_park.py": 2.9,
     "test_gate_tracking.py": 0.3,
     "test_land_workflow.py#CausedBy": 0.4,

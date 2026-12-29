@@ -74,6 +74,8 @@ Stop rules and `intent-preservation` start in `once` mode. A first flag refuses 
 
 Modes: `off` | `count` | `once` | `always`. One-command kill switch: `agent-check mode all off` or `agent-check mode <rule> off`.
 
+Per-chat Stop skip: an optional local file `~/.config/agent-harness/agent-check-stop-off-threads` (overridable with `AGENT_CHECK_STOP_OFF_THREADS` for tests; one thread id per line, blank lines and `#` comments ignored; kept local and never committed to the repository) switches off `agent-check stop` for one chat the owner names, logging `outcome: "skipped-off"` and exiting `0` while keeping pre-tool guards on and all other chats checked. Missing or unreadable files keep all checks on. One-command undo: remove the line from that local file.
+
 **Rollback** of the graduation: one rule `agent-check mode intent-preservation count` (or any rule name); all of them `agent-check mode all count`. **Re-graduate**: `agent-check mode all default`. Roll back `intent-preservation` first if refusals are often wrong.
 
 `agent-check mode <rule>|all default` drops the saved mode so the built-in default applies again, and logs one `action: "mode"`, `outcome: "mode-reset"` row per rule with that default as its `mode`. A missing file or key is a no-op that still logs. `mode status` shows the mode in effect.
