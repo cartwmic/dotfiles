@@ -97,12 +97,14 @@ if [ -n "${CLAUDECODE-}${T3CODE_THREAD_ID-}" ] && [ -d "$HOME/.local/share/agent
   esac
 fi
 
+{{ if eq .profile "personal" -}}
 # Agent shells only, Linux: when memory runs out, the kernel ends the process with the highest kill score. T3 starts every chat at 300; a command an agent runs (a build, a test, a job) gets
 # 600 here, and so does all it starts, so the command goes before the chat, and before the one Codex process that all Codex chats share. Raising the score needs no rights. Not for a person's shell.
 if [ -n "${CLAUDECODE-}${T3CODE_THREAD_ID-}${CODEX_THREAD_ID-}" ] && [ -w /proc/self/oom_score_adj ] && [ "$(</proc/self/oom_score_adj)" -lt 600 ]; then
   { echo 600 > /proc/self/oom_score_adj; } 2>/dev/null
 fi
 
+{{ end -}}
 # Agent shells only: docker without Docker Desktop's credential helper. `credsStore: desktop` in ~/.docker/config.json makes every docker
 # command run docker-credential-desktop, and from an agent's shell that helper makes macOS ask "access data from other apps" for the agent app,
 # over and over (2026-11-10: eight hung helpers, two hours). DOCKER_CONFIG points the docker CLI at ~/.config/agent-docker, a config with no
