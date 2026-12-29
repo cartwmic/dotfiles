@@ -44,6 +44,7 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 
 KINDS = ("fixed-sleep", "deadline-wait", "quiet-deadline", "timeout-passes", "elapsed-assert")
 SKIP_DIRS = {".git", "node_modules", "climb-holdout", ".hill-climb", "fixtures", "__pycache__"}
@@ -221,7 +222,7 @@ def py_indirect_pauses(text):
     if "Event" not in text and not ("sleep" in text and " as " in text):
         return {}
     try:
-        tree = ast.parse(text)
+        tree = ast.parse(textwrap.dedent(text))
     except SyntaxError:
         return {}
     pauses = {}
@@ -246,6 +247,11 @@ def py_indirect_pauses(text):
             for item in node.names:
                 if item.name == "threading":
                     names[item.asname or item.name] = "threading"
+        if isinstance(node, ast.JoinedStr):
+            joined = "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "0" for v in node.values)
+            if py_indirect_pauses(joined):
+                pauses[node.lineno - 1] = node.col_offset
+            return
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             if py_indirect_pauses(node.value):
                 pauses[node.lineno - 1] = node.col_offset
@@ -259,7 +265,7 @@ def py_indirect_pauses(text):
                 qualified = (isinstance(ctor, ast.Attribute) and ctor.attr == "Event"
                              and isinstance(ctor.value, ast.Name) and names.get(ctor.value.id) == "threading")
                 has_timeout = (any(not (isinstance(a, ast.Constant) and a.value is None) for a in node.args)
-                               or any(kw.arg == "timeout" and not (isinstance(kw.value, ast.Constant) and kw.value.value is None) for kw in node.keywords))
+                               or any(kw.arg is None or (kw.arg == "timeout" and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)) for kw in node.keywords))
                 if (direct or qualified) and has_timeout:
                     pauses[node.lineno - 1] = node.col_offset
         for child in ast.iter_child_nodes(node):

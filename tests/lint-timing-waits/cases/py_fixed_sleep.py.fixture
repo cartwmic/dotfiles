@@ -51,6 +51,10 @@ def indirect_waits(ready):
     pause(1)  # real-clock: exercise timer expiry
     run(["python3", "-c", "from time import sleep as pause; pause(2)"])  # EXPECT: fixed-sleep
     run(["python3", "-c", "import threading; threading.Event().wait(2)"])  # EXPECT: fixed-sleep
+    run(["python3", "-c", f"from time import sleep as pause; pause({seconds})"])  # EXPECT: fixed-sleep
+    run(["python3", "-c", f"import threading; threading.Event().wait({seconds})"])  # EXPECT: fixed-sleep
+    run(["python3", "-c", textwrap.dedent("\n        from time import sleep as pause\n        pause(2)\n    ")])  # EXPECT: fixed-sleep
+    threading.Event().wait(**{"timeout": 2})  # EXPECT: fixed-sleep
 
 
 def outer_imports():
