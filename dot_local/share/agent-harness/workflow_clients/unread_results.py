@@ -1954,8 +1954,16 @@ def ingest_flushed_bundles_deterministic(
             sender = flat(scrub_text(blk_sender, sign_in_prefix, extra_terms))
             matched = _find_matching_verbatim_notice(store, src_id, ts, sender, clean_body)
             if matched is not None:
-                if is_direct and consumed_raw_ids is not None:
-                    consumed_raw_ids.add(fb["raw_id"])
+                if is_direct:
+                    m_sources = matched.get("sources") or []
+                    if len(m_sources) >= 2:
+                        if consumed_raw_ids is not None:
+                            consumed_raw_ids.add(fb["raw_id"])
+                    elif CORRECTION_ORIGINAL_RE.search(flat(matched.get("result") or "")):
+                        # Standalone queued copy of a correction whose original was not a saved notice:
+                        # drop the placeholder so the direct copy reaches the model without leaving a duplicate.
+                        store["items"] = [x for x in store.get("items") or [] if x is not matched]
+                        updated_ids.append(matched["id"])
                 continue
             hit = _find_exact_correction_target(store, sender, clean_body)
             if hit is not None:

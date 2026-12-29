@@ -386,16 +386,19 @@ class PureDomainTests(unittest.TestCase):
         # Queued copy and later flushed-bundle copy with slight timestamp skew both deduplicate with zero new items.
         self.assertEqual(UR._find_matching_verbatim_notice(store, "notice:q2", "2026-12-26T07:05:00Z", "lead-a", corr)["id"], "m-0001")
         self.assertEqual(UR._find_matching_verbatim_notice(store, "flush-2#block:1", "2026-12-26T07:05:00Z", "lead-a", corr)["id"], "m-0001")
-        # Unmatched direct correction (e.g. correcting an urgent/model-managed message) is left unconsumed for the model.
-        unmatched_blocks = UR.split_direct_correction("Agent update from lead-z:\nFixed.\nCorrection. Original: Urgent alert.", "2026-12-26T07:06:00Z")
+        # Unmatched direct correction (e.g. correcting an urgent/model-managed message) is left unconsumed for the model,
+        # and if a queued copy was temporarily stored as a standalone entry, it is removed so no duplicate remains.
+        urgent_corr = "Fixed. Correction. Original: Urgent alert."
+        UR._append_verbatim_notice_item(store, "notice:q-urg", "2026-12-26T07:06:00Z", "lead-z", urgent_corr, "2026-12-26T07:06:00Z")
+        unmatched_blocks = UR.split_direct_correction("Agent update from lead-z:\nFixed.\nCorrection. Original: Urgent alert.", "2026-12-26T07:06:01Z")
         consumed2: set[str] = set()
         added2, updated2 = UR.ingest_flushed_bundles_deterministic(
-            store, [{"raw_id": "direct-urgent", "at": "2026-12-26T07:06:00Z", "blocks": unmatched_blocks, "is_direct_correction": True}],
+            store, [{"raw_id": "direct-urgent", "at": "2026-12-26T07:06:01Z", "blocks": unmatched_blocks, "is_direct_correction": True}],
             extra_terms=[], consumed_raw_ids=consumed2,
         )
         self.assertEqual(added2, [])
-        self.assertEqual(updated2, [])
         self.assertEqual(consumed2, set())
+        self.assertEqual([it["id"] for it in store["items"]], ["m-0001"])
 
 
 class JourneyAndParityTests(unittest.TestCase):
