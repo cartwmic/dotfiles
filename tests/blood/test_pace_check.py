@@ -419,14 +419,39 @@ class PaceCheckCli(unittest.TestCase):
         self.assertLess(body_low.index("step A"), body_low.index("step B"))
 
         queue = self.state_dir / "queue.json"
-        pending = json.loads(queue.read_text())
-        self.stop_during_read("t-low", body_low, pending)
-        self.assertEqual(json.loads(queue.read_text())["held"], pending["held"])
-        blocked = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": body_low}),
-                               extra_env={"T3CODE_THREAD_ID": "t-low"})
-        self.assertEqual(json.loads(blocked.stdout)["decision"], "block")
-        self.assertEqual(json.loads(queue.read_text())["held"], pending["held"])
-        queue.write_text(json.dumps(pending))
+        for attempt in range(2):
+            pending = json.loads(queue.read_text())
+            message_id = f"m-low-{attempt}"
+            t3_store.add(
+                self.t3_home, "orchestration_v2_projection_messages",
+                message_id=message_id, thread_id="t-low", role="user",
+                created_at="2026-12-28T08:40:01Z", payload_json=json.dumps({"text": body_low}),
+            )
+            t3_store.add(
+                self.t3_home, "orchestration_v2_projection_runs",
+                run_id=f"r-low-{attempt}", thread_id="t-low", provider_instance_id="codex",
+                requested_at="2026-12-28T08:40:01Z", completed_at="2026-12-28T08:40:02Z",
+                status="completed", payload_json=json.dumps({
+                    "startedAt": "2026-12-28T08:40:01Z", "userMessageId": message_id,
+                }),
+            )
+            if attempt == 0:
+                self.stop_during_read("t-low", body_low, pending)
+            else:
+                pending["stopped_plans"] = [{"plan": "codex", "stopped_at": "2026-12-28T08:40:01Z"}]
+                queue.write_text(json.dumps(pending))
+                blocked = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": body_low}),
+                                       extra_env={"T3CODE_THREAD_ID": "t-low"})
+                self.assertEqual(json.loads(blocked.stdout)["decision"], "block")
+            retry = self.run_cli("release-next", "codex", now=f"2026-12-28T08:40:0{3 + attempt}Z")
+            self.assertIn("t-low", retry.stdout, retry.stderr)
+            resent = json.loads(self.sends_log.read_text().splitlines()[-1])
+            self.assertEqual(resent["thread"], "t-low")
+            self.assertNotEqual(resent["body"], body_low)
+            body_low = resent["body"]
+            for text in ("step A", "step B", "[pace-check-release:"):
+                self.assertEqual(body_low.count(text), 1, body_low)
+            self.assertLess(body_low.index("step A"), body_low.index("step B"))
 
         # Exact released message passes and consumes its nonce token.
         h_rel = self.run_cli("hook", "codex", now="2026-12-28T08:40:05Z", stdin=json.dumps({"prompt": body_low}), extra_env={"T3CODE_THREAD_ID": "t-low"})
