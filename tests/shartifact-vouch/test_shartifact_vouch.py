@@ -377,11 +377,12 @@ class Publisher(Base):
         seats = self.home / ".config/agent-harness/seat-models.json"
         seats.parent.mkdir(parents=True, exist_ok=True)
         seats.write_text(json.dumps(dict(reviewers=reviewers)))
-        receipt = json.loads(subprocess.check_output([binary, "check", self.doc, "--json", "--by", "author"], env=self.env()))
+        internal_env = {**self.env(), "VOUCH_WORKFLOW_INTERNAL": "1"}
+        receipt = json.loads(subprocess.check_output([binary, "check", self.doc, "--json", "--by", "author"], env=internal_env))
         answers = {r["name"]: dict(model=r["model"], tries=[dict(reader=r["name"], reply=dict(
             file_sha256=receipt["sha256"], unread=[], findings=[]))]) for r in reviewers}
         subprocess.run([binary, "judge", self.doc, "--submission", receipt["submission"]],
-                       text=True, input=json.dumps(answers), env=self.env(), check=True)
+                       text=True, input=json.dumps(answers), env=internal_env, check=True)
         published = self.run_publish("--title", "Notes", "--sign-off", str(self.doc))
         self.assertEqual(published.returncode, 0, published.stderr)
         self.assertEqual(self.gate(CREATE, self.server.posts[0]).returncode, 0)

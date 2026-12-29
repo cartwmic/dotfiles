@@ -34,10 +34,8 @@ def file_word(path: str) -> str:
     return shell_word("./" + path if path.startswith("-") else path)
 
 
-CHECK_AGAIN = "check {file} --json\nThen resubmit to the vouch workflow."
+INTERNAL_COMMANDS = ("check", "judge")
 NEXT = {
-    "check": CHECK_AGAIN,
-    "judge": CHECK_AGAIN,
     "verify": "verify {file}",
     "waive": "waive {file} --by owner --decision ASK_ID --reason TEXT",
 }
@@ -45,6 +43,9 @@ NEXT = {
 
 def next_line(program: str, name: str, positionals: Sequence[str]) -> str:
     """What to type next, with the file that was typed. The first line is the whole command; what is not to be typed goes on a line below it."""
+    if name in INTERNAL_COMMANDS:
+        target = positionals[0] if positionals else "FILE"
+        return f"t3 workflow start vouch --input {shell_word(json.dumps({'file': target}))}"
     return f"{program} {NEXT[name].format(file=file_word(positionals[0]) if positionals else 'FILE')}"
 
 
@@ -397,10 +398,10 @@ def _run(args: List[str], program: str, stats: Dict[str, Any]) -> int:
     word = args[0] if args else ""
     rest = args[1:]
     known = word in COMMANDS
-    everything = scan(args, ALL_OPTIONS, strict=False)
-    named = everything.positionals[0] if everything.positionals else None
-    if "help" in everything.flags and (named is None or named in USAGE):
-        out("usage:\n" + usage_text(program, named))
+    before_dash = args[:args.index("--")] if "--" in args else args
+    if "--help" in before_dash or "-h" in before_dash:
+        named = next((a for a in before_dash if not a.startswith("-")), None)
+        out("usage:\n" + usage_text(program, named if named in USAGE else None))
         stats.update(action="help", outcome="help")
         return 0
     lenient = scan(rest if known else [], ALL_OPTIONS, strict=False)
@@ -414,6 +415,9 @@ def _run(args: List[str], program: str, stats: Dict[str, Any]) -> int:
         if not known:
             names = ", ".join(USAGE)
             raise Usage(f"no command given (commands: {names})" if word == "" else f'unknown command "{word}" (commands: {names})')
+        if word in INTERNAL_COMMANDS and os.environ.get("VOUCH_WORKFLOW_INTERNAL") != "1":
+            names = ", ".join(USAGE)
+            raise Usage(f'"{word}" is internal to the vouch workflow; run `t3 workflow start vouch ...` instead (public commands: {names})')
         parsed = scan(rest, OPTIONS[word], strict=True)
         call = Call(program, parsed, out, err, stop, stats)
         stats["action"] = word

@@ -40,8 +40,9 @@ class Base(unittest.TestCase):
         self.work = self.tmp / "work"
         self.work.mkdir()
 
-    def vouch(self, *args, cwd=None):
-        return inproc.run(VOUCH, *args, env=self.env, cwd=cwd or self.work, timeout=60, isolated=False)
+    def vouch(self, *args, cwd=None, internal=False):
+        env = {**self.env, "VOUCH_WORKFLOW_INTERNAL": "1"} if internal else {k: v for k, v in self.env.items() if k != "VOUCH_WORKFLOW_INTERNAL"}
+        return inproc.run(VOUCH, *args, env=env, cwd=cwd or self.work, timeout=60, isolated=False)
 
     def write(self, name, text="a report\n"):
         path = self.work / name
@@ -62,7 +63,7 @@ class Base(unittest.TestCase):
 
     def submit(self, f, *more, writer="alice", reviewers=REVIEWERS):
         self.seat_table(json.dumps(dict(reviewers=reviewers)))
-        return json.loads(self.vouch("check", f, "--by", writer, "--json", *more).stdout)
+        return json.loads(self.vouch("check", f, "--by", writer, "--json", *more, internal=True).stdout)
 
     def reviewed(self, writer="writer"):
         f = self.write("r.md")
@@ -78,7 +79,7 @@ class Base(unittest.TestCase):
             model, reader, tries = (said.pop(k, d) for k, d in (("model", model), ("reader", "thread-" + name), ("tries", None)))
             sent[name] = dict(model=model, tries=tries or [dict(reader=reader, reply=said)])
         return inproc.run(VOUCH, "judge", f, "--submission", receipt["submission"], input=json.dumps(sent),
-                          env=self.env, cwd=self.work, isolated=False)
+                          env={**self.env, "VOUCH_WORKFLOW_INTERNAL": "1"}, cwd=self.work, isolated=False)
 
     def old_page(self):
         """A page signed off by an earlier release, with the records that release wrote."""
@@ -101,7 +102,7 @@ class Mechanical(Base):
         args = ["check", file, "--json"]
         if sources:
             args += ["--sources", *sources]
-        r = subprocess.run([VOUCH, *args], cwd=self.work, env=self.env, text=True, capture_output=True, timeout=2)
+        r = subprocess.run([VOUCH, *args], cwd=self.work, env={**self.env, "VOUCH_WORKFLOW_INTERNAL": "1"}, text=True, capture_output=True, timeout=2)
         self.assertEqual(r.returncode, 0 if ok else 1, r.stderr)
         return json.loads(r.stdout)
 
@@ -481,12 +482,12 @@ class Reviews(Base):
 
     def test_a_submission_needs_every_configured_reviewer_and_a_caller_cannot_name_fewer(self):
         f = self.write("r.md")
-        self.assertEqual(self.vouch("check", f, "--by", "alice").returncode, 1, "no seat table")
+        self.assertEqual(self.vouch("check", f, "--by", "alice", internal=True).returncode, 1, "no seat table")
         self.seat_table(json.dumps(dict(reviewers=[])))
-        self.assertEqual(self.vouch("check", f, "--by", "alice").returncode, 1, "no reviewer in the seat table")
+        self.assertEqual(self.vouch("check", f, "--by", "alice", internal=True).returncode, 1, "no reviewer in the seat table")
         self.assertFalse((self.work / ".vouch/records.jsonl").exists())
         receipt = self.submit(f)
-        self.assertEqual(self.vouch("check", f, "--by", "alice", "--reviewers", json.dumps(REVIEWERS[:1])).returncode, 2)
+        self.assertEqual(self.vouch("check", f, "--by", "alice", "--reviewers", json.dumps(REVIEWERS[:1]), internal=True).returncode, 2)
         self.assertNotEqual(self.judge(f, dict(receipt, reviewers=REVIEWERS[:1])).returncode, 0, "one reviewer replied, three are configured")
         self.assertFalse(self.signed_off(f))
         self.assertEqual(self.submit(f, writer="opus")["reviewers"], REVIEWERS, "a reviewer's seat may have written the page")
@@ -542,7 +543,7 @@ class Reviews(Base):
             replies = self.write("replies.json", json.dumps({r["name"]: dict(model=r["model"], tries=[dict(
                 reader=r["name"], reply=dict(RISK, file_sha256=receipt["sha256"], unread=[]))]) for r in REVIEWERS}))
             with open(replies) as said:
-                review = subprocess.Popen([VOUCH, "judge", f, "--submission", receipt["submission"]], env=self.env, stdin=said, stdout=subprocess.PIPE, text=True)
+                review = subprocess.Popen([VOUCH, "judge", f, "--submission", receipt["submission"]], env={**self.env, "VOUCH_WORKFLOW_INTERNAL": "1"}, stdin=said, stdout=subprocess.PIPE, text=True)
             self.addCleanup(review.kill)
             return review
         real = os.rename(facts, facts + ".real") or facts + ".real"
@@ -601,7 +602,7 @@ class Reviews(Base):
     def test_a_page_is_recorded_once_with_its_writer(self):
         f = self.write("r.md")
         self.seat_table(json.dumps(dict(reviewers=REVIEWERS)))
-        self.assertEqual(self.vouch("check", f, "--by", " ").returncode, 2, "a page needs a writer")
+        self.assertEqual(self.vouch("check", f, "--by", " ", internal=True).returncode, 2, "a page needs a writer")
         self.submit(f)
         self.submit(f)
         content, *checks = self.records()
@@ -656,7 +657,7 @@ class OldRecords(Base):
         f = self.write("r.md")
         self.old(f, self.LOWER)
         self.assertEqual(self.refused(f), ("failed", [], ["recall", "precision", "mechanical"]))
-        self.assertIn("Not passed; not run: recall, precision, mechanical\nNext: vouch check", self.vouch("verify", f).stderr)
+        self.assertIn("Not passed; not run: recall, precision, mechanical\nNext: t3 workflow start vouch", self.vouch("verify", f).stderr)
 
     def test_a_passed_shell_check_does_not_count(self):
         for level in ("sign-off", "answer", "mystery"):
@@ -709,15 +710,29 @@ class LogFile(Base):
 
 class Cli(Base):
     def test_help_unknown_command_and_unknown_option(self):
-        r = self.vouch("--help")
-        self.assertEqual(r.returncode, 0)
-        for verb in ("verify", "waive"):
-            self.assertIn(f"vouch {verb} ", r.stdout)
-        for hidden in ("check", "judge"):
-            self.assertNotIn(f"vouch {hidden} ", r.stdout)
+        for flag in ("--help", "-h"):
+            r = self.vouch(flag)
+            self.assertEqual(r.returncode, 0)
+            for verb in ("verify", "waive"):
+                self.assertIn(f"vouch {verb} ", r.stdout)
+            for hidden in ("check", "judge"):
+                self.assertNotIn(f"vouch {hidden} ", r.stdout)
         r = self.vouch("verify", "--help")
         self.assertEqual(r.returncode, 0)
         self.assertNotIn("vouch waive", r.stdout)
+        # 2-astra-4: --help/-h before dispatch prints help and exits 0 without writing records or reading stdin
+        f = self.write("help-check.md")
+        self.seat_table(json.dumps(dict(reviewers=REVIEWERS)))
+        for args in (
+            ("check", f, "--by", "alice", "--help"),
+            ("check", f, "--by", "alice", "-h"),
+            ("judge", f, "--submission", "abc", "--help"),
+            ("judge", f, "--submission", "abc", "-h"),
+        ):
+            r = self.vouch(*args, internal=True)
+            self.assertEqual(r.returncode, 0, args)
+            self.assertIn("vouch verify ", r.stdout)
+        self.assertFalse((self.work / ".vouch/records.jsonl").exists(), "--help must never write review records")
         for args in (("frob",), ("lower", "r.md", "read-only", "--by", "w", "--reason", "x"), ("add", "r.md", "--by", "w"), ("run", "precision", "r.md", "--", "true")):
             r = self.vouch(*args)
             self.assertEqual(r.returncode, 2)
@@ -729,21 +744,43 @@ class Cli(Base):
         self.assertEqual(self.vouch("verify").returncode, 2)
         self.assertEqual(self.vouch("verify", "a", "b").returncode, 2)
 
+    def test_internal_commands_require_workflow_env(self):
+        # 2-astra-3: direct CLI calls to `check` and `judge` without VOUCH_WORKFLOW_INTERNAL=1 are refused (exit 2)
+        f = self.write("direct.md")
+        self.seat_table(json.dumps(dict(reviewers=REVIEWERS)))
+        for args in (("check", f, "--by", "alice", "--json"), ("judge", f, "--submission", "sub1")):
+            r = self.vouch(*args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn("t3 workflow start vouch", r.stderr)
+        self.assertFalse((self.work / ".vouch/records.jsonl").exists())
+        # With VOUCH_WORKFLOW_INTERNAL=1 (as dot_t3/workflows/vouch.ts sets), check and judge succeed
+        receipt = self.submit(f)
+        self.assertEqual(receipt["verdict"], "pass")
+        self.assertEqual(self.judge(f, receipt).returncode, 0)
+        self.assertTrue(self.signed_off(f))
+
     def test_next_line_reuses_what_was_typed(self):
         self.write("-odd name.md")
         r = self.vouch("verify", "./-odd name.md")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("not recorded\nNext: vouch check './-odd name.md' --json\n", r.stderr)
+        self.assertIn("not recorded\nNext: t3 workflow start vouch --input", r.stderr)
+        self.assertIn("./-odd name.md", r.stderr)
 
     def test_every_next_command_can_be_pasted(self):
         self.write("-odd name.md")
-        for verb in vouch_cli.COMMANDS:
+        for verb in vouch_cli.USAGE:
             line = vouch_cli.next_line("vouch", verb, ["-odd name.md"]).splitlines()[0]
             _, word, *rest = shlex.split(line)
             self.assertEqual(vouch_cli.scan(rest, vouch_cli.OPTIONS[word], strict=True).positionals, ["./-odd name.md"], line)
+        for verb in vouch_cli.INTERNAL_COMMANDS:
+            line = vouch_cli.next_line("vouch", verb, ["-odd name.md"]).splitlines()[0]
+            parts = shlex.split(line)
+            self.assertEqual(parts[:5], ["t3", "workflow", "start", "vouch", "--input"], line)
+            self.assertEqual(json.loads(parts[5]), {"file": "-odd name.md"})
         [line] = [x for x in self.vouch("verify", "./-odd name.md").stderr.splitlines() if x.startswith("Next: ")]
-        r = self.vouch(*shlex.split(line)[2:])
-        self.assertEqual((r.returncode, json.loads(r.stdout)["verdict"]), (0, "pass"), r.stderr)
+        parts = shlex.split(line[len("Next: "):])
+        self.assertEqual(parts[:5], ["t3", "workflow", "start", "vouch", "--input"])
+        self.assertEqual(json.loads(parts[5]), {"file": "./-odd name.md"})
 
     def test_verify_json_answers_when_the_page_or_its_records_cannot_be_read(self):
         gone, page = str(self.work / "gone.md"), self.write("r.md")

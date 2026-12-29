@@ -272,12 +272,12 @@ for (const { opts } of r.calls.filter((c) => c.opts.environment)) if (!opts.brie
 if (!r.model.opts.brief.includes(`Page of repeated failures: ${URL_LINE}`) || !r.model.opts.brief.includes('weekly retro') || !r.model.opts.brief.includes('pattern 1')) fail(`Monday brief must include page URL, weekly retro and remote mistakes: ${r.model.opts.brief}`);
 same([r.others.map((o) => Object.keys(o)), r.others[0].counts.refused], [THREE.map(() => ['name', 'counts']), { merge: 2 }], 'the numbers for the tables, and no words of a helper');
 same(r.rows.filter((x) => x.outcome === 'precheck-wake').map((x) => [x.outcome, x.detail, x.read, x.not_read]), [['precheck-wake', URL_LINE, ['omarchy', ...THREE], []]], 'precheck-wake row logs page URL and computers');
-// Tuesday with no news and no remote mistakes: genuinely quiet (no model wake)
+// Tuesday with no news and no remote mistakes: STILL wakes the daily retro model (local session corrections and closeout notes are never skipped)
 day(2);
 answer({});
 r = await report();
-same([r.outcome, r.summary, r.messages, Boolean(r.model)], ['precheck-quiet', URL_LINE, 0, false], 'Tuesday with no news or remote mistakes stays quiet');
-// Tuesday with remote mistakes: wakes the model for daily retro synthesis
+same([r.outcome, r.messages, Boolean(r.model), r.model.opts.brief.includes(`Page of repeated failures: ${URL_LINE}`), r.model.opts.brief.includes('weekly retro')], ['healthy', 0, true, true, false], 'Tuesday with no news or remote mistakes still wakes daily retro');
+// Tuesday with remote mistakes: wakes the model for daily retro synthesis with remote mistakes in brief
 answer({ 'read-agent-host': (o) => computerRead(o, { refused: { merge: 2 }, missing: ['landings'] }, mistakes) });
 r = await report();
 same([r.outcome, Boolean(r.model), r.model.opts.brief.includes(`Page of repeated failures: ${URL_LINE}`), r.model.opts.brief.includes('weekly retro')], ['healthy', true, true, false], 'Tuesday with remote mistakes wakes daily retro (without Monday weekly task)');
@@ -303,7 +303,7 @@ process.env.STEWARD_AGENT_CASES_BIN = goodCases;
 day(2);
 fs.writeFileSync(path.join(tmpState, 'agent-ops', 'agent-cases-off'), '');
 r = await report();
-same([r.outcome, r.summary, r.messages, fs.readFileSync(casesRan, 'utf8')], ['precheck-quiet', URL_LINE, 0, 'run --all-models --daily\n'.repeat(5)], 'switched off on a non-Monday: the page alone');
+same([r.outcome, r.messages, Boolean(r.model), fs.readFileSync(casesRan, 'utf8')], ['healthy', 0, true, 'run --all-models --daily\n'.repeat(5)], 'switched off on a non-Monday: no cases run, daily retro still wakes');
 fs.rmSync(path.join(tmpState, 'agent-ops', 'agent-cases-off'));
 process.env.STEWARD_MISTAKES_REPORT_BIN = plainBin;
 script.fails = (name) => (name === 'read-homelab-steward' ? 'it is off' : null);
@@ -311,10 +311,10 @@ r = await report();
 same([r.outcome, r.summary.split('\n').slice(0, 4), r.messages, r.others[2]], ['flagged', ['This look back is not complete: homelab-steward could not be read.', NEEDS, 'Read: omarchy (this computer), agent-host, budget-steward. Not read: homelab-steward (it is off).', URL_LINE], 1, { name: 'homelab-steward', notRead: 'it is off' }], 'one not read: a finding, with the page');
 same(r.rows.map((x) => [x.outcome, x.not_read]).slice(0, 2), [['precheck-wake', ['homelab-steward']], ['flagged', ['homelab-steward']]], 'the row with the page address stays');
 r = await report(true);
-same([r.outcome, r.messages, r.rows.at(-1).not_read], ['precheck-quiet', 0, ['homelab-steward']], 'the same the next day: its row has it, and nobody is told again');
+same([r.outcome, r.messages, r.rows.at(-1).not_read], ['healthy', 0, ['homelab-steward']], 'the same the next day: its row has it, and nobody is told again');
 script.fails = () => null;
 r = await report(true);
-same([r.outcome, r.messages], ['precheck-quiet', 0], 'all read again');
+same([r.outcome, r.messages], ['healthy', 0], 'all read again');
 script.fails = (name) => (name === 'read-homelab-steward' ? 'it is off' : null);
 same((await report(true)).messages, 1, 'and told anew when it happens again');
 script.fails = () => null;
@@ -361,9 +361,30 @@ script.fails = () => null;
 process.env.STEWARD_AGENT_CASES_BIN = goodCases;
 const broken = async (items) => { process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-down', `echo "${items} items got no class (signed out)" >&2; exit 1`); return report(true); };
 const down = [await broken(130), await broken(190)];
-same(down.map((x) => [x.outcome, x.messages]), [['precheck-failed', 0], ['precheck-failed', 0]], 'a day without a page is only logged: the watchdog tells once after two days');
+same(down.map((x) => [x.outcome, x.messages, Boolean(x.model), x.model.opts.brief.includes('Page of repeated failures failed:')]), [['healthy', 0, true, true], ['healthy', 0, true, true]], 'a day without a page logs precheck-failed and still wakes daily retro with the error note');
+if (!down[1].rows.some((x) => x.outcome === 'precheck-failed')) fail('precheck-failed row must still be logged for the watchdog');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-daily', `'${plainBin}' "$@" >/dev/null\ncat '${said}'\necho ${URL_LINE}`);
 same(await page(ready), 0, 'it works again, and nothing else changed');
+
+// 2-astra-2: when the model fails/times out after pending news, lastTold must NOT be committed on the run-failure notice so the news is delivered on the next run
+const nextNews = { ...ready, 'W-3': 'started' };
+script.fails = (name) => (name.startsWith('run-steward') ? 'turn timed out' : null);
+fs.writeFileSync(said, `todo: repair W-3\nstate: ${JSON.stringify(nextNews)}\n`);
+const failedRun = await report(true);
+same([failedRun.outcome, failedRun.messages], ['failed', 1], 'model failure sends only the run-failure notice');
+if (sends().at(-1).stdin.includes('repair W-3')) fail('run-failure notice must not pretend to deliver pending news');
+script.fails = () => null;
+const recoveredRun = await report(true);
+same([recoveredRun.outcome, recoveredRun.messages, recoveredRun.summary.includes('repair W-3')], ['flagged', 1, true], 'next run still delivers the uncommitted pending news');
+same(await page(nextNews), 0, 'once delivered as flagged, the same news is not sent a second time');
+
+// could-not-finish with pending news preserves the model explanation alongside the news
+const incompleteNews = { ...nextNews, 'W-4': 'live' };
+script.reply = () => ({ status: 'could-not-finish', text: 'local logs locked' });
+fs.writeFileSync(said, `todo: repair W-4\nstate: ${JSON.stringify(incompleteNews)}\n`);
+const partialRun = await report(true);
+same([partialRun.outcome, partialRun.messages, partialRun.summary.includes('repair W-4'), partialRun.summary.includes('local logs locked')], ['flagged', 1, true, true], 'could-not-finish preserves its explanation alongside pending news');
+script.reply = () => allClear();
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -393,7 +414,8 @@ const tryOut = async (name, reply, input = { tryOut: true }) => {
   const r = await run(name, input, reply);
   same([read(realLog), asks.length, sends().length], ['', 0, 0], `${name}: no row in the real log, no card, no message (${r.outcome})`);
   same(read(threads), '{"steward-retro-lead":"lead"}', `${name}: the saved threads stay`);
-  if (r.rows.length !== 1 || r.rows[0].outcome !== (r.outcome === 'failed' ? 'turn-failed' : r.outcome) || r.rows[0].workflow !== name) fail(`${name}: one row in its own log: ${JSON.stringify([r.outcome, r.rows])}`);
+  const wantOutcome = r.outcome === 'failed' ? 'turn-failed' : r.outcome;
+  if (!r.rows.length || r.rows.at(-1).outcome !== wantOutcome || r.rows.some((row) => row.workflow !== name)) fail(`${name}: rows in its own log: ${JSON.stringify([r.outcome, r.rows])}`);
   if (r.model && (r.model.thread || !r.model.title.includes('try-out') || !r.model.brief.includes('This is a try-out'))) fail(`${name}: a new thread that knows it: ${JSON.stringify(r.model).slice(0, 400)}`);
   return r;
 };
@@ -415,7 +437,7 @@ const page = path.join(own, 'mistakes-report', 'page.html');
 const args = path.join(tmpRoot, 'report-args');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('try-report', `echo "$*" > '${args}'\nfor last; do :; done\nls "$last/snapshots" >> '${args}'\necho page > "$last/page.html"\necho "page written to $last/page.html"`);
 r = await tryOut(REPORT);
-same([r.outcome, r.rows[0].detail, read(page)], ['precheck-quiet', page, 'page\n'], 'the row names the page file');
+same([r.outcome, r.rows[0].outcome, r.rows[0].detail, read(page)], ['healthy', 'precheck-wake', page, 'page\n'], 'the row names the page file and the try-out wakes the daily retro model');
 if (!read(args).endsWith(` --no-publish --state-dir ${path.dirname(page)}\nweek.json\n`)) fail(`not published, and it has the saved weeks: ${read(args)}`);
 same(fs.readdirSync(realState), ['snapshots'], 'the real folder stays as it is');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('published', 'echo https://shartifacts.example/a/1');
@@ -451,7 +473,7 @@ for (const w of registered.filter((x) => x.name.startsWith('steward-'))) same('_
 // the schedule, and a start by hand with no input, are the real run as before: also right after a try-out
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('published-real', 'echo https://shartifacts.example/a/real');
 for (const payload of [{ scheduledAt: '2026-12-23T07:30:00Z' }, {}]) {
-  same((await run(REPORT, payload)).outcome, 'precheck-quiet', 'and the page comes every day');
+  same((await run(REPORT, payload)).outcome, 'healthy', 'and the page + daily retro run every day');
 }
 console.log(JSON.stringify({ ok: true }));
 });
@@ -477,7 +499,7 @@ const argsFile = path.join(tmpRoot, 'helper-report-args.json');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-helper', `python3 -c 'import json, sys; json.dump(sys.argv[1:], open("${argsFile}", "w"))' "$@"\necho https://shartifacts.example/a/helper`);
 const { result } = await runAsync('steward-retro-mistakes-report', {});
 const [, computersArg, , othersArg] = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
-if (result.outcome !== 'precheck-quiet' || !computersArg.includes('Not read: none.') || !othersArg.includes('"refused":{"merge":1}') || othersArg.includes('PRIVATE')) fail(JSON.stringify([result, computersArg, othersArg]));
+if (result.outcome !== 'healthy' || !computersArg.includes('Not read: none.') || !othersArg.includes('"refused":{"merge":1}') || othersArg.includes('PRIVATE')) fail(JSON.stringify([result, computersArg, othersArg]));
 console.log(JSON.stringify({ ok: true }));
 });
 """

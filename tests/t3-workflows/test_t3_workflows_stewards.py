@@ -853,7 +853,7 @@ const effRows = outcomesOf('steward-token-efficiency');
 if (!effRows.includes('precheck-unavailable')) fail(`unavailable reading not logged: ${JSON.stringify(effRows)}`);
 if (effRows.some((o) => o.endsWith('-failed'))) fail('an unavailable optional reading must not look like a failed run to the watchdog');
 
-// 4. steward-retro-mistakes-report: every day; it runs the report and logs the page URL; it wakes no model here (its helpers on linked computers: test_lookback_jobs.py)
+// 4. steward-retro-mistakes-report: every day; it runs the report, logs the page URL, and wakes the model every day (its helpers on linked computers: test_lookback_jobs.py)
 const here = (run) => run.calls.filter((c) => !c.opts.environment).length;
 const utilityLogFile = path.join(tmpState, 'agent-ops', 'agent-check-utility.jsonl');
 fs.mkdirSync(path.dirname(utilityLogFile), { recursive: true });
@@ -863,16 +863,16 @@ fs.writeFileSync(fakeAgentCheck, `#!/bin/sh\necho "$*" >> ${JSON.stringify(utili
 const prevAgentCheckBin = process.env.STEWARD_AGENT_CHECK_BIN;
 process.env.STEWARD_AGENT_CHECK_BIN = fakeAgentCheck;
 clearLog();
-// Tuesday with a fresh utility sample (<7d): utility-sample is skipped
+// Tuesday with a fresh utility sample (<7d): utility-sample is skipped, daily retro still wakes
 fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', ts: new Date().toISOString() }) + '\n');
 day(2);
 r = await runHome('steward-retro-mistakes-report');
-same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Tuesday');
+same([r.result.outcome, here(r)], ['healthy', 1], 'daily retro wakes on a Tuesday even with no page news');
 same(fs.existsSync(utilityCalls), false, 'utility-sample skipped on Tuesday when last sample is fresh');
-// Tuesday with a stale utility sample (>7d): utility-sample runs
+// Tuesday with a stale utility sample (>7d): utility-sample runs and daily retro wakes
 fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', ts: new Date(Date.now() - 8 * 86400_000).toISOString() }) + '\n');
 r = await runHome('steward-retro-mistakes-report');
-same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Tuesday with stale sample');
+same([r.result.outcome, here(r)], ['healthy', 1], 'daily retro wakes on a Tuesday with stale sample');
 same(fs.readFileSync(utilityCalls, 'utf8').trim().split('\n'), ['utility-sample'], 'utility-sample runs on Tuesday when last sample >7d old');
 // Monday with a fresh utility sample: utility-sample still runs AND Monday weekly retro wakes the model
 fs.rmSync(utilityCalls, { force: true });
@@ -888,13 +888,13 @@ r = await runHome('steward-retro-mistakes-report');
 same([r.result.outcome, here(r)], ['flagged', 1], 'missing agent-check binary is reported when utility-sample is due');
 if (!r.result.summary.includes('Weekly stop-hook utility sample skipped: agent-check is not installed')) fail(`missing agent-check note expected: ${r.result.summary}`);
 process.env.STEWARD_AGENT_CHECK_BIN = prevAgentCheckBin;
-if (!rowsOf('steward-retro-mistakes-report').some((x) => x.outcome === 'precheck-quiet' && x.detail === 'https://shartifacts.example/a/mistakes-1')) fail(`the page URL must be logged on quiet day: ${JSON.stringify(rowsOf('steward-retro-mistakes-report'))}`);
 if (!rowsOf('steward-retro-mistakes-report').some((x) => x.outcome === 'precheck-wake' && x.detail === 'https://shartifacts.example/a/mistakes-1')) fail(`the page URL must be logged on wake day: ${JSON.stringify(rowsOf('steward-retro-mistakes-report'))}`);
 for (const [mode, what] of [['nourl', 'prints no page URL'], ['fail', 'exits non-zero']]) {
   setMistakes(mode);
   clearLog();
   r = await runHome('steward-retro-mistakes-report');
-  same([r.result.outcome, here(r)], ['precheck-failed', 0], `mistakes report ${what}`);
+  same([r.result.outcome, here(r)], ['healthy', 1], `mistakes report ${what}: still wakes daily retro`);
+  if (!r.calls.find((c) => !c.opts.environment).opts.brief.includes('Page of repeated failures failed:')) fail(`mistakes report ${what}: failure note missing from brief`);
   if (!outcomesOf('steward-retro-mistakes-report').includes('precheck-failed')) fail(`mistakes report ${what}: not logged`);
 }
 setMistakes('url');
@@ -902,7 +902,8 @@ const realBin = process.env.STEWARD_MISTAKES_REPORT_BIN;
 process.env.STEWARD_MISTAKES_REPORT_BIN = '/nonexistent/mistakes-report';
 clearLog();
 r = await runHome('steward-retro-mistakes-report');
-same(r.result.outcome, 'precheck-failed', 'mistakes-report not installed');
+same([r.result.outcome, here(r)], ['healthy', 1], 'mistakes-report not installed still wakes daily retro');
+if (!outcomesOf('steward-retro-mistakes-report').includes('precheck-failed')) fail('mistakes-report not installed: precheck-failed not logged');
 process.env.STEWARD_MISTAKES_REPORT_BIN = realBin;
 Date.prototype.getDay = realGetDay;
 

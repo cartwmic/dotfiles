@@ -24,7 +24,6 @@ one row: action "error", rule "t3-text-gate", reason "did not run".
 """
 import datetime
 import shutil
-import re
 import importlib
 import json
 import os
@@ -63,23 +62,6 @@ def has_local_reading():
     except (OSError, UnicodeError):
         pass
     return False
-
-
-def start_reason(tool, args):
-    manual = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "steward-checks/allowances/manual")
-    if os.path.exists(manual):
-        return None
-    briefs = [row.get("prompt") for row in args.get("threads", []) if isinstance(row, dict)] if tool == "create_threads" else [args.get("task" if tool == "delegate_task" else "message")]
-    for brief in briefs:
-        if not isinstance(brief, str):
-            continue
-        seat = re.match(r"^Seat: (Lead|(?:Fresh |Test )?Player)\b", brief, re.I)
-        if not seat or (tool == "delegate_task" and seat[1].lower() == "lead"):
-            continue
-        flag = "--start" if seat[1].lower() == "lead" else "--player"
-        item = re.search(r"\b[A-Z][A-Z0-9]*-[0-9]+\b", brief)
-        return "Save the brief in a file and run lead-next %s %s BRIEF_FILE --rank N (add --top for active owner requests). For an immediate request, use the ordinary direct call without the automatic job seat line." % (flag, item[0] if item else "ITEM")
-    return None
 
 
 # tool: the fields that hold text other people will read. `comments[].body` is the body of each entry of `comments`.
@@ -205,19 +187,23 @@ def decide(harness, raw):
     if call is None:
         return None
     if call.tool in STARTS:
-        reason = start_reason(call.tool, call.args)
-        if reason:
-            picker = os.path.expanduser("~/.local/share/blood/bin/lead-next")
-            command = shutil.which("lead-next")
-            try:
-                if not command or not os.path.samefile(command, picker) or not has_local_reading():
-                    return None
-                usage = subprocess.check_output([picker, "--help"], timeout=5, stderr=subprocess.DEVNULL)
-            except (OSError, subprocess.SubprocessError):
+        picker = os.path.expanduser("~/.local/share/blood/bin/lead-next")
+        command = shutil.which("lead-next")
+        try:
+            if not command or not os.path.samefile(command, picker) or not has_local_reading():
                 return None
-            if b"--start" not in usage or b"--player" not in usage:
-                return None
-            vouch_adapter.log_row({"action": "refuse", "rule": "lead-next", "tool": call.tool, "harness": harness})
+            out = subprocess.check_output(
+                [picker, "--check-launch", call.tool],
+                input=json.dumps(call.args).encode("utf-8"),
+                timeout=5,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        reason = out.decode("utf-8", "replace").strip()
+        if not reason:
+            return None
+        vouch_adapter.log_row({"action": "refuse", "rule": "lead-next", "tool": call.tool, "harness": harness})
         return reason
     if call.tool == "t3_thread_send":
         folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workflow_clients")

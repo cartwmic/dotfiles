@@ -253,7 +253,13 @@ class TestShape(Case):
         self.agent("steward-board-grooming")["seat"] = "seat-scout"
         self.fails("agents[steward-board-grooming].seat: 'seat-scout' is not a key of seats.json")
 
+    def test_steward_retro_mistakes_report_uses_scout_seat(self):
+        row = self.agent("steward-retro-mistakes-report")
+        self.assertEqual(row["seat"], "scout")
+        self.assertEqual(row["brain"], "thread:steward-retro-mistakes-report")
+
     def test_seat_none_needs_a_note(self):
+        self.agent("steward-retro-mistakes-report")["seat"] = "none"
         del self.agent("steward-retro-mistakes-report")["note"]
         self.fails("agents[steward-retro-mistakes-report].seat: none needs a row note")
 
