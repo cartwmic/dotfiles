@@ -329,6 +329,7 @@ class ScoreInventoryTest(unittest.TestCase):
             with self.subTest(name=name):
                 rows = [line for line in html.split("</tr>") if "<strong>" + name + "</strong>" in line]
                 self.assertEqual(len(rows), 1)
+                self.assertIn(f'<th scope="row"><strong>{name}</strong></th>', rows[0])
                 self.assertIn("Evaluation lead · not yet scored against your answers", rows[0])
                 self.assertRegex(rows[0], r"<td>[^<]+</td>$")
                 if name in tests:

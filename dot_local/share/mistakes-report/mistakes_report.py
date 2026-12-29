@@ -339,6 +339,7 @@ th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px sol
 th{font-size:12px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);font-weight:500}
 td.n{white-space:nowrap;font-variant-numeric:tabular-nums;text-align:right}
 td strong{color:var(--ink)}
+th[scope=row]{font:inherit;letter-spacing:normal;text-transform:none;color:var(--ink)}
 .small{font-size:13px;color:var(--muted)}
 .ex{margin:4px 0 0}
 """
@@ -389,7 +390,7 @@ AGENT_TESTS = (
 def score_inventory():
     def table(rows):
         body = "".join(
-            "<tr><td><strong>%s</strong></td><td>%s</td><td>Evaluation lead · not yet scored against your answers</td><td>%s</td></tr>"
+            "<tr><th scope=\"row\"><strong>%s</strong></th><td>%s</td><td>Evaluation lead · not yet scored against your answers</td><td>%s</td></tr>"
             % (escape(name), escape(action), escape(need)) for name, action, need in rows)
         return ('<div class="wrap"><table><tr><th>Check</th><th>What it covers</th>'
                 '<th>Who scores it and where it stands</th><th>Examples the lead needs</th></tr>'
