@@ -115,6 +115,7 @@ script.reply=name=>name==='fallback-neon'?pass(risk):pass();
 const {result,calls}=await submit();
 same(calls.at(-1).name,'fallback-neon','Google stepped in');
 same(result.outcome,'blocked','the finding still blocks');
+same(stepNames.filter(s=>['record','settle-neon','verify'].includes(s)),['record','settle-neon','verify'],'release before sign-off');
 same(t3Calls().filter(c=>c.args[1]==='settle').length,1,'settled the replacement');
 """)
 
