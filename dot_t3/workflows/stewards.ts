@@ -271,7 +271,7 @@ const HelperReturns = Schema.Struct({
   status: Schema.Literals(["read", "not-read"]),
   json: Schema.String,
   check: Schema.String,
-  mistakes: Schema.Array(Schema.Struct({ what: Schema.String, count: Schema.Number, where: Schema.String, fix: Schema.String })),
+  mistakes: Schema.Array(Schema.Struct({ what: Schema.String, count: Schema.Number, recent: Schema.optionalKey(Schema.Boolean), where: Schema.String, fix: Schema.String })),
   why: Schema.String,
 });
 // The list says which computers; T3 starts one helper on each, side by side, and stops it at the time limit. One that cannot be reached is an answer here, not a stopped run. A list or a settings file that cannot be read gives `failed`.
@@ -1186,8 +1186,12 @@ for (const spec of STEWARDS) {
           }
         }),
       );
+      function* failedRetro(outcome: string, summary: string) {
+        if (!precheckNews) return yield* end({ outcome, summary });
+        return yield* tellFinding([precheckNews, "Daily retro did not finish: " + summary, precheckUrl].filter(Boolean).join("\n"));
+      }
       if (!loaded.ok) {
-        return yield* end({ outcome: "config-failed", summary: loaded.detail });
+        return yield* failedRetro("config-failed", loaded.detail);
       }
       const seatModel = JSON.parse(loaded.scoutJson);
       const seatTitle = seat === "lead" ? "Lead" : "Scout";
@@ -1236,7 +1240,7 @@ for (const spec of STEWARDS) {
           );
           if (!(yield* settledAnyway())) {
             yield* logCost(loaded.threadId);
-            return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+            return yield* failedRetro("failed", reason.slice(0, 500));
           }
           res = { value: NO_RESULT, thread: reused.thread };
         } else {
@@ -1280,7 +1284,7 @@ for (const spec of STEWARDS) {
         );
         if (!threadId || !(yield* settledAnyway())) {
           yield* logCost(threadId);
-          return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+          return yield* failedRetro("failed", reason.slice(0, 500));
         }
         res = { value: NO_RESULT, thread: freshRes?.thread };
       }

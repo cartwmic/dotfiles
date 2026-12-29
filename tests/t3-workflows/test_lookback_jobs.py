@@ -246,7 +246,7 @@ const NEEDS = 'It needs you to find out why, and to get the missing part checked
 const answer = (answers) => { script.computer = (name, opts) => (answers[name] ?? computerRead)(opts); };
 const THREE = ['agent-host', 'budget-steward', 'homelab-steward'];
 const ALL_READ = 'Read: omarchy (this computer), agent-host, budget-steward, homelab-steward. Not read: none.';
-const mistakes = Array.from({ length: 8 }, (_, i) => ({ what: `pattern ${i + 1}`, count: 9 - i, where: 'guard.jsonl', fix: 'do\nthis' }));
+const mistakes = Array.from({ length: 8 }, (_, i) => ({ what: `pattern ${i + 1}`, count: 9 - i, recent: i === 6, where: 'guard.jsonl', fix: 'do\nthis' }));
 
 // the page of repeated failures + daily/Monday retro synthesis: the helpers read 7-day counts AND repeated mistakes; Monday or news/remote-mistakes wakes the model with the page URL, while a quiet non-Monday stays precheck-quiet
 fs.writeFileSync(cfg, shipped);
@@ -267,6 +267,7 @@ const report = async (keep) => {
 answer({ 'read-agent-host': (o) => computerRead(o, { refused: { merge: 2 }, missing: ['landings'] }, mistakes) });
 let r = await report();
 same([r.outcome, r.messages, r.computers, Boolean(r.model)], ['healthy', 0, ALL_READ, true], 'Monday wakes the model with the page and remote readings');
+if (!r.model.opts.brief.includes('pattern 7') || r.model.opts.brief.includes('pattern 6')) fail('six older repeats hid a new repeat');
 same(r.calls.filter((c) => c.opts.environment).map((c) => c.name), THREE.map((n) => `read-${n}`), 'three linked computer helpers');
 for (const { opts } of r.calls.filter((c) => c.opts.environment)) if (!opts.brief.includes('count_days.py 7`') || !opts.brief.includes('mistakes that repeat') || opts.brief.includes('Leave `mistakes` empty')) fail(`counts of 7 days AND repeated mistakes: ${opts.brief.slice(0, 1500)}`);
 if (!r.model.opts.brief.includes(`Page of repeated failures: ${URL_LINE}`) || !r.model.opts.brief.includes('weekly retro') || !r.model.opts.brief.includes('pattern 1')) fail(`Monday brief must include page URL, weekly retro and remote mistakes: ${r.model.opts.brief}`);
@@ -366,16 +367,16 @@ if (!down[1].rows.some((x) => x.outcome === 'precheck-failed')) fail('precheck-f
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-daily', `'${plainBin}' "$@" >/dev/null\ncat '${said}'\necho ${URL_LINE}`);
 same(await page(ready), 0, 'it works again, and nothing else changed');
 
-// 2-astra-2: when the model fails/times out after pending news, lastTold must NOT be committed on the run-failure notice so the news is delivered on the next run
+
 const nextNews = { ...ready, 'W-3': 'started' };
 script.fails = (name) => (name.startsWith('run-steward') ? 'turn timed out' : null);
 fs.writeFileSync(said, `todo: repair W-3\nstate: ${JSON.stringify(nextNews)}\n`);
 const failedRun = await report(true);
-same([failedRun.outcome, failedRun.messages], ['failed', 1], 'model failure sends only the run-failure notice');
-if (sends().at(-1).stdin.includes('repair W-3')) fail('run-failure notice must not pretend to deliver pending news');
+same([failedRun.outcome, failedRun.messages], ['flagged', 1], 'pending news goes out despite a failed turn');
+if (!sends().at(-1).stdin.includes('repair W-3') || !sends().at(-1).stdin.includes('turn timed out')) fail('tell both the news and the failure');
 script.fails = () => null;
 const recoveredRun = await report(true);
-same([recoveredRun.outcome, recoveredRun.messages, recoveredRun.summary.includes('repair W-3')], ['flagged', 1, true], 'next run still delivers the uncommitted pending news');
+same([recoveredRun.outcome, recoveredRun.messages], ['healthy', 0], 'the prior message already contained the repair');
 same(await page(nextNews), 0, 'once delivered as flagged, the same news is not sent a second time');
 
 // could-not-finish with pending news preserves the model explanation alongside the news

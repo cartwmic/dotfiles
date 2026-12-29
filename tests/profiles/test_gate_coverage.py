@@ -100,7 +100,12 @@ PERSONAL_GATES = {".local/bin/comment-sync", ".local/bin/land", ".local/bin/shar
 
 # Registered name -> (breach, allowed command). Commands are hook inputs only.
 GATED = "ci-main-status --merge-gate acme/app && pr-body-check acme/app 12 && gh pr merge 12 -R acme/app"
+EXTRA_ACTIONS = {"raw_merge": "merge", "status_write": "merge", "docker": "heavy", "issue_body": "pr_body"}
 SAMPLES = {
+    "raw_merge": (GATED, "land 12"),
+    "issue_body": ("gh issue create --title t --body 'x'", "issue-open --title t --body-file body"),
+    "status_write": ("gh api -X POST repos/acme/app/statuses/0123abc -f state=success -f context=merge-gate/passed", "gh api repos/acme/app/commits/0123abc/status"),
+    "docker": ("docker run alpine", "docker ps"),
     "merge": ("gh pr merge 12 -R acme/app", GATED),
     "pr_body": ("gh pr create --title t --body 'x'", "pr-open --title t --body-file body"),
     "shartifacts_link": ("gh api repos/acme/app/issues/5/comments -f body='see https://shartifacts.internal.cartwmic.com/a/1'", "gh issue list"),
@@ -159,15 +164,16 @@ if json.load(sys.stdin)["value"] == "git tag":
         sys.path.pop(0)
     names = [rule.__name__.removesuffix("_rule") for rule in bash_rules.RULES]
     missing = {"bash_engine", "door", "public_comment"} if profile == PERSONAL else {"shartifact_switch"}
-    if sorted(names) != sorted(samples.keys() - missing):
-        raise ValueError(f"{profile}: RULES and breach samples differ: {sorted(set(names) ^ (samples.keys() - missing))}")
+    registered = samples.keys() - missing - EXTRA_ACTIONS.keys()
+    if sorted(names) != sorted(registered):
+        raise ValueError(f"{profile}: RULES and breach samples differ: {sorted(set(names) ^ registered)}")
 
     log = home / "guard.jsonl"
 
     def probe(name, command, expected):
         log.unlink(missing_ok=True)
         env = {"HOME": str(home), "PATH": "", "AGENT_HARNESS_GUARD_LOG": str(log),
-               "AGENT_HARNESS_CONTAINER": "false", "LAND_RAW_MERGE": "0"}
+               "AGENT_HARNESS_CONTAINER": "false", "LAND_RAW_MERGE": "1" if name == "raw_merge" else "0"}
         if profile == WORK:
             env["AGENT_HARNESS_DOOR"] = str(door)
         command = command.replace("~/coordinator-work", str(checkout)).replace("~/", str(home) + "/")
@@ -185,18 +191,19 @@ if json.load(sys.stdin)["value"] == "git tag":
 
     coverage = {}
     for name, (bad, good) in samples.items():
+        rule = EXTRA_ACTIONS.get(name, name)
         inactive = (name in missing or (profile == PERSONAL and name in {"shartifacts_link", "live_git"})
-                    or (profile == WORK and name in {"kube", "rollout", "heavy"}))
-        linux_only = profile == PERSONAL and name == "heavy"
+                    or (profile == WORK and name in {"kube", "rollout", "heavy", "docker", "raw_merge"}))
+        linux_only = profile == PERSONAL and rule == "heavy"
         if linux_only and not sys.platform.startswith("linux"):
             # The host CLI must allow it here. Exercise the Linux branch through the same dispatcher.
             probe(name, bad, None)
             ctx = bash_rules.Context(env={"HOME": str(home)}, profile=profile, platform="linux", cwd=str(home))
             refusal = bash_rules.refusal(bad, ctx)
-            if not refusal or refusal[0] != name or bash_rules.refusal(good, ctx):
+            if not refusal or refusal[0] != rule or bash_rules.refusal(good, ctx):
                 raise ValueError(f"{profile}/{name}: wrong Linux verdict")
         else:
-            probe(name, bad, None if inactive else name)
+            probe(name, bad, None if inactive else rule)
             probe(name, good, None)
         if not inactive:
             coverage[name] = "Linux" if linux_only else "yes"

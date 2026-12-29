@@ -45,6 +45,11 @@ class _StubHandler(BaseHTTPRequestHandler):
             return
         text = body["state"]["text"]
         noul = 0.95 if "UNSUPPORTED" in text or "POSITIVE" in text else 0.05
+        if "BOUNDARY" in text:
+            noul = 0.5
+        if type(self).behavior == "timeout" and len(type(self).requests_seen) == 1:
+            threading.Event().wait(0.5)
+            return
         resp = {
             "model": body["model"],
             "answers": {k: {"type": "noul", "noul": noul} for k in body["questions"]},
@@ -200,6 +205,28 @@ class System1CLITests(unittest.TestCase):
         self.assertEqual(q1["criteria"]["true"], "custom unsupported criterion")
         self.assertEqual(q1["criteria"]["false"], "custom supported criterion")
 
+    def test_plan_question_and_score_boundary(self):
+        gold = self.root / "boundary.jsonl"
+        gold.write_text(json.dumps({"text": "BOUNDARY", "expected": False}) + "\n")
+        for kind, fp in (("plan", 0), ("delivered", 1)):
+            result = subprocess.run([str(AGENT_CASES_CLI), "bench", "--rule", "intent-preservation",
+                                     "--kind", kind, "--gold", str(gold)], env=self.env, capture_output=True, text=True)
+            self.assertIn(f"fp={fp}", result.stdout, result.stderr)
+            prompt = _StubHandler.requests_seen[-1]["questions"]["q1"]["instructions"]
+            self.assertEqual("Does the plan leave out" in prompt, kind == "plan")
+            row = json.loads(Path(self.env["AGENT_OPS_LOG"]).read_text().splitlines()[-1])
+            self.assertEqual(row.get("kind", "delivered"), kind)
+
+    def test_bench_recovers_from_one_timeout(self):
+        _StubHandler.behavior = "timeout"
+        gold = self.root / "timeout.jsonl"
+        gold.write_text(json.dumps({"text": "POSITIVE", "expected": True}) + "\n")
+        result = subprocess.run([str(AGENT_CASES_CLI), "bench", "--rule", "intent-preservation", "--gold", str(gold),
+                                 "--timeout", "0.3", "--deadline", "3", "--promote"], env=self.env, capture_output=True, text=True)
+        self.assertIn("tp=1", result.stdout, result.stderr)
+        self.assertIn("promoted=unavailable", result.stdout)
+        self.assertEqual(len(_StubHandler.requests_seen), 2)
+
     def test_agent_cases_bench_cli_evaluates_gold_set_and_promotes(self):
         gold = self.root / "gold.jsonl"
         rows = [json.dumps({"text": f"POSITIVE claim {i}", "expected": True}) for i in range(40)] + [
@@ -214,6 +241,18 @@ class System1CLITests(unittest.TestCase):
         self.assertIn("ELIGIBLE rule=unverified-assertion", res.stdout)
         modes = json.loads((self.root / "state/agent-ops/modes.json").read_text(encoding="utf-8"))
         self.assertEqual(modes["unverified-assertion"], "once")
+
+    def test_eligible_score_cannot_claim_a_failed_mode_write(self):
+        gold = self.root / "gold.jsonl"
+        gold.write_text("".join(json.dumps({"text": word, "expected": positive}) + "\n"
+                                for word, positive in (("POSITIVE", True), ("clean", False)) for _ in range(40)))
+        (Path(self.env["AGENT_OPS_STATE_DIR"]) / "modes.json").mkdir(parents=True)
+        result = subprocess.run([str(AGENT_CASES_CLI), "bench", "--rule", "claim-check", "--gold", str(gold), "--promote"],
+                                env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("promotion unavailable", result.stderr)
+        self.assertNotIn("promoted=once", result.stdout)
+        self.assertEqual(json.loads(Path(self.env["AGENT_OPS_LOG"]).read_text().splitlines()[-1])["outcome"], "error")
 
     def test_claim_check_saved_off_mode_and_legacy_vouch_off_skip_model_and_bench_promotes(self):
         claim = self.root / "claim-mode.txt"
@@ -247,6 +286,7 @@ class System1CLITests(unittest.TestCase):
         self.assertIn("ELIGIBLE rule=claim-check", res.stdout)
         modes = json.loads(modes_path.read_text(encoding="utf-8"))
         self.assertEqual(modes["claim-check"], "once")
+        self.assertIn("promoted=once", res.stdout)
 
         # Once mode: recognizes pre-update 12-hex seen-refusals.json key and lets identical repeat through
         import hashlib

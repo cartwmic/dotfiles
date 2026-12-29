@@ -428,6 +428,31 @@ class Starts(Gate):
             for text in ["Seat: Reviewer", "Help me now\nSeat: Lead", "Seat: Leader"]:
                 self.assertEqual(set(self.call(harness, "delegate_task", {"task": text})), {None})
 
+    def test_installed_launch_check_and_picker(self):
+        binary = Path(os.environ.get("LEAD_NEXT_BINARY", Path.home() / ".local/share/blood/bin/lead-next"))
+        if not binary.is_file():
+            self.skipTest("lead-next is not installed")
+        picker = self.home / ".local/share/blood/bin/lead-next"
+        picker.parent.mkdir(parents=True)
+        shutil.copy(binary, picker)
+        history = self.home / ".local/state/steward-checks/allowances/history.jsonl"
+        history.parent.mkdir(parents=True)
+        history.write_text('{"at":"2026-12-25T06:58:00Z","account":"example"}\n')
+        self.force_subprocess = True
+        def launch(tool, field, seat):
+            return self.call("claude", tool, {field: f"Seat: {seat} — model\nJOB-3 private brief"}, PATH=f"{picker.parent}:{os.environ['PATH']}")[0]
+        self.assertIn("--start JOB-3", launch("t3_thread_launch", "message", "Lead"))
+        self.assertIn("--player JOB-3", launch("delegate_task", "task", "Test player"))
+        self.assertIsNone(launch("delegate_task", "task", "Lead"))
+        history.with_name("manual").touch()
+        self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
+        history.with_name("manual").unlink()
+        picker.write_bytes(b"invalid executable")
+        self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
+        rows = self.rows()
+        self.assertNotIn("private brief", json.dumps(rows))
+        self.assertEqual([r.get("reason") for r in rows], ["redirect", "redirect", "permitted", "manual", "check failed"])
+
     def test_delegates_launch_gate_decision_to_lead_next_check_launch(self):
         picker = self.home / ".local/share/blood/bin/lead-next"
         picker.parent.mkdir(parents=True, exist_ok=True)

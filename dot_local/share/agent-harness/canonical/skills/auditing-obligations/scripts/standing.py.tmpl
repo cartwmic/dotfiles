@@ -9,8 +9,8 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
 {{ end }}       standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
 inputs  gives the window [start, end) (end is now, start is the last settled end, or 24 hours before now when there is none) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
-        owner's messages and the answers to them, nothing else (MESSAGES_SQL). The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
-        "wake": false (and nothing written) when the owner wrote nothing in T3 or on a shartifacts page, no finding is due for its line of the day, nothing sent is unacknowledged and the tracked ones were already judged today. When nothing starts a run and a page could not be read, it exits 1: that is no quiet hour.
+        owner's messages and the answers to them, {{ if eq .profile "personal" }}plus standalone conversations labelled for attribution.{{ else }}nothing else (MESSAGES_SQL).{{ end }} The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
+        "wake": false (and nothing written) when the owner wrote nothing in T3{{ if eq .profile "personal" }}, no standalone exchanges were found, and nothing was written on{{ else }} or on{{ end }} a shartifacts page, no finding is due for its line of the day, nothing sent is unacknowledged and the tracked ones were already judged today. When nothing starts a run and a page could not be read, it exits 1: that is no quiet hour.
 carry   writes OUT/carry.tsv: the findings this run judges again (tracked ones; open ones when their line of the day is due or was not delivered) as register rows, to be merged with the extract output by merge_obligations.py.
 settle  reads OUT/OBLIGATIONS.tsv and OUT/VERDICTS.tsv, writes OUT/NEW.tsv (what to send), rewrites the ledger and moves the window end, all or nothing. Twice is the same as once.
 ack     the message was delivered: clears the `pending` mark of that run.
@@ -43,6 +43,9 @@ from logged import logged  # noqa: E402
 {{ if eq .profile "personal" }}import hashlib  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
+import cut_window
+import readers
+from pathlib import Path
 import standing_narrow  # noqa: E402
 import thread_seats  # noqa: E402
 {{ end }}
@@ -212,6 +215,84 @@ PROJECT_REPLY = f"""json_extract(t.payload_json, '$.createdBy') = 'user'
                   AND {OWNER.format(a='prior')})"""
 
 
+def standalone_sessions(start, stats):
+    home = Path.home()
+    patterns = {
+        "claude": [".claude/projects/*/*.jsonl"],
+        "codex": [".codex/sessions/*/*/*/rollout-*.jsonl"],
+        "pi": [".pi/agent/sessions/*/*.jsonl"],
+        "cursor": [root + "/projects/*/agent-transcripts/" + pattern
+                   for root in (".cursor", "Library/Application Support/Cursor") for pattern in ("*.jsonl", "*/*.jsonl")],
+        "antigravity": [".gemini/" + app + "/brain/*/.system_generated/logs/transcript*.jsonl"
+                        for app in ("antigravity", "antigravity-ide", "antigravity-cli")],
+    }
+    for kind, globs in patterns.items():
+        for pattern in globs:
+            for path in home.glob(pattern):
+                if path.is_symlink() or not path.is_file() or path.stat().st_mtime < start.timestamp():
+                    continue
+                native = path.stem
+                if kind == "antigravity":
+                    full = path.with_name("transcript_full.jsonl")
+                    if path != full and (full.exists() or path.name != "transcript.jsonl"):
+                        continue
+                    native = path.parents[2].name
+                if kind in ("codex", "pi"):
+                    with path.open("rb") as source:
+                        try:
+                            header = json.loads(source.readline() or b"{}")
+                        except ValueError:
+                            header = None
+                    meta = header.get("payload") if kind == "codex" and isinstance(header, dict) else header
+                    if not isinstance(meta, dict) or not isinstance(meta.get("id"), str):
+                        stats["unread_entries"] += 1
+                        continue
+                    origin = meta.get("source")
+                    if isinstance(origin, dict) and "subagent" in origin:
+                        continue
+                    native = meta["id"]
+                yield kind, native, path
+
+
+def standalone_exchanges(db, window, stats):
+    start, end = parse(window["start"]), parse(window["end"])
+    linked = set()
+    if db.execute("PRAGMA table_info(orchestration_v2_projection_provider_threads)").fetchone():
+        linked.update(row[0] for row in db.execute(
+            "SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') "
+            "FROM orchestration_v2_projection_provider_threads WHERE json_valid(payload_json)"))
+    internal = re.compile("|".join(cut_window.AGENT))
+    sessions = {}
+    stats.update(standalone=0, unread_entries=0, untimed_entries=0)
+    for kind, native, path in standalone_sessions(start, stats):
+        if native in linked:
+            continue
+        messages = []
+        personal = False
+        for entry in readers.by_kind(kind).read(path):
+            if entry.kind == "refused":
+                stats["unread_entries"] += 1
+            if entry.kind not in ("user", "agent"):
+                continue
+            if entry.kind == "user":
+                personal = not (entry.marked or internal.match(entry.text) or thread_seats.named_seat(entry.text.lstrip().partition("\n")[0]))
+            if not personal:
+                continue
+            when = entry.time
+            if when is None:
+                stats["untimed_entries"] += 1
+                when = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+            if start <= when < end:
+                messages.append({"ref": f"line {entry.line}" + (" (file time)" if entry.time is None else ""),
+                                 "time": fmt(when), "author": "cannot tell" if entry.kind == "user" else "answer to possible owner",
+                                 "text": entry.text})
+        if messages:
+            tid = "standalone-" + kind + "-" + hashlib.sha256(native.encode()).hexdigest()[:32]
+            sessions[tid, kind + " standalone"] = messages
+    stats["standalone"] = len(sessions)
+    return sessions
+
+
 def owner_exchanges(db, t3_home, window):
     register_seats(db)
 
@@ -336,6 +417,8 @@ def cmd_inputs(a, stats):
     try:
         window = {"start": start, "end": end, "sign_in": owner_sign_in()}
 {{ if eq .profile "personal" }}        threads = owner_exchanges(db, a.t3_home, window) if start < end else {}
+        if start < end:
+            threads.update(standalone_exchanges(db, window, stats))
         internal = internal_promises(a.t3_home, ((r["thread"], r["time"]) for r in rows if r["type"] == "promise"))
         stats["ignored_internal_promises"] = len(internal)
         rows = [r for r in rows if r["type"] != "promise" or (r["thread"], r["time"]) not in internal]
@@ -388,14 +471,15 @@ def cmd_inputs(a, stats):
 {{ end }}            path = os.path.realpath(os.path.join(out, "threads", safe(thread_id) + ".json"))
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({"thread_id": thread_id, "title": title, "messages": messages}, f, ensure_ascii=False, indent=1)
-            asked = sum(m["author"] == "owner" for m in messages)
+            asked = sum(m["author"] {{ if eq .profile "personal" }}in ("owner", "cannot tell"){{ else }}== "owner"{{ end }} for m in messages)
             tsv.append({"thread_id": thread_id, "title": title, "messages": asked, "answers": len(messages) - asked, "file": path})
         write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv)
         with open(os.path.join(out, "ADAPT-ARGS.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
-        text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
-                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
+{{ if eq .profile "personal" }}        label = "owner or possible owner messages" if stats.get("standalone") else "messages of the owner"
+{{ end }}        text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
+                          f"{{ if eq .profile "personal" }}{label}{{ else }}messages of the owner{{ end }}: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
         print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:

@@ -15,7 +15,7 @@ from agent_check.domain.models import (
     INTENT_SPOTTER_CRITERIA_FALSE,
     INTENT_SPOTTER_CRITERIA_TRUE,
     INTENT_SPOTTER_QUESTION,
-    LEGACY_MODE_KEYS,
+    CLAIM_CHECK_RULE,
     ManyVerdict,
     OverLimitError,
     QuestionSpec,
@@ -78,7 +78,7 @@ class StatePort(Protocol):
     def set_mode(self, rule: str, mode: CheckMode) -> None:
         ...
 
-    def clear_mode(self, rule: str) -> None:
+    def clear_mode(self, rule: str) -> bool:
         """Forget any saved mode for `rule` (and the one saved under its old name), so its code default applies again."""
         ...
 
@@ -942,24 +942,27 @@ def run_mode_reset(
     for name in names:
         if name not in ALL_RULES:
             raise ValueError(f"unknown rule: {name!r}")
+    specs = [ALL_RULES[name] for name in names]
+    if target == "all":
+        specs.append(CLAIM_CHECK_RULE)
     utc = now_utc()
-    for name in names:
-        state.clear_mode(name)
+    for spec in specs:
+        changed = state.clear_mode(spec.name)
+        if spec.name not in names:
+            if not changed:
+                continue
+            names.append(spec.name)
         log.record_action(
             action_id=new_id(),
             utc=utc,
             action="mode",
-            rule=name,
-            playbook_id=ALL_RULES[name].playbook_id if name in ALL_RULES else "",
+            rule=spec.name,
+            playbook_id=spec.playbook_id,
             model="",
-            mode=ALL_RULES[name].default_mode.value,
+            mode=spec.default_mode.value,
             outcome="mode-reset",
             confidence=None,
             duration_ms=0,
             session=session,
         )
-    if target == "all":
-        for legacy_rule in LEGACY_MODE_KEYS:
-            if legacy_rule not in ALL_RULES:
-                state.clear_mode(legacy_rule)
     return names

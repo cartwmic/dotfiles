@@ -497,6 +497,15 @@ class GuardrailTest(unittest.TestCase):
     def setUp(self):
         self.p, self.html = section(full_logs())
 
+    def test_combined_guards_report_the_action_refused(self):
+        rows = [{**refuse(at(2), "merge"), "reason": "a commit status written by an agent"},
+                {**refuse(at(2), "merge"), "reason": "raw merge outside land"},
+                {**refuse(at(2), "pr_body"), "effects": "body issue-create title"},
+                {**refuse(at(2), "heavy"), "matched": "docker run"}]
+        report, html = section({"guard": rows})
+        self.assertEqual({r["name"] for r in report["guardrails"]}, {"status_write", "raw_merge", "issue_body", "docker"})
+        self.assertNotIn(SECRET, html)
+
     def test_code_guardrails(self):
         self.assertEqual([rail(self.p, "apply")["caught"][w]["value"] for w in ("this", "last")], [1, 1])
         self.assertEqual(counts(self.p, "apply"), (1, None, 1))

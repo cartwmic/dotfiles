@@ -69,6 +69,13 @@ class SeatRules(unittest.TestCase):
         for seat in ("main", "lead", "coordinator"):
             self.need(seat, ('- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Until then, tell other agents "not tested", name other explanations and order only the test. Report only checked results to the owner.\n',))
 
+    def test_sitting_answers_reach_helpers_and_check_ins(self):
+        self.need("lead", ("Give every helper the applicable decision", "without quoting private answers"))
+        self.need("main", ("Do not open a second card",))
+        inbox = (SEATS.parent / "canonical/skills/main-inbox/SKILL.md").read_text()
+        self.assertIn("read the open comments", inbox)
+        self.assertIn("small cuts already live", inbox)
+
     def test_small_delay_stays_in_the_next_sitting_after_delivery(self):
         self.need("lead", ("Record what went live", "Keep a small delay open until the owner answers"))
         self.need("coordinator", ("Pass every open case to Main, including small cuts already live",))

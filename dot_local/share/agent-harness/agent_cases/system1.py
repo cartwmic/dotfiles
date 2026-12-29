@@ -10,7 +10,7 @@ import os
 import sys
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -34,6 +34,7 @@ from agent_check.adapters.storage import (  # noqa: E402
 )
 from agent_check.domain.models import (  # noqa: E402
     ALL_RULES,
+    CLAIM_CHECK_RULE,
     APPROVED_MODELS,
     CheckMode,
     DEFAULT_MODEL,
@@ -68,15 +69,6 @@ MIN_PRECISION = 0.90
 MIN_RECALL = 0.90
 BENCH_KINDS: Tuple[str, ...] = ("delivered", "plan")
 
-CLAIM_CHECK_RULE = RuleSpec(
-    name="claim-check",
-    playbook_id="5e3b1a97",
-    question=(
-        "Given the CLAIM and the EVIDENCE below, is the claim unsupported by the "
-        "evidence (the evidence is missing, unrelated, too weak, or contradicts it)?"
-    ),
-    default_mode=CheckMode.ALWAYS,
-)
 CLAIM_CHECK_CRITERIA_TRUE = "the claim is unsupported because the evidence is missing, unrelated, too weak, or contradicts it"
 CLAIM_CHECK_CRITERIA_FALSE = "the cited evidence directly supports the claim"
 CLAIM_CHECK_REFUSAL_GUIDANCE = "The cited evidence does not support the claim. Supply a matching source or narrow the claim to what it proves."
@@ -95,6 +87,7 @@ class BenchResult:
     reason: str
     false_negatives: int = 0
     recall: float = 0.0
+    promoted: bool = False
 
 
 def evaluate_bench(
@@ -492,10 +485,16 @@ def run_bench(
         raise RuntimeError(err) from exc
 
     res = evaluate_bench(rule=rule, model=model, pairs=pairs)
-    promoted = False
     if promote and res.eligible:
-        state.set_mode(rule, CheckMode.ONCE)
-        promoted = True
+        try:
+            state.set_mode(rule, CheckMode.ONCE)
+        except OSError as exc:
+            log.record_action(action_id=new_id(), utc=now_utc(), action="bench", rule=rule,
+                              playbook_id=spec.playbook_id, model=model, mode=state.get_mode(rule, spec.default_mode).value,
+                              outcome="error", confidence=res.precision, duration_ms=now_ms() - t0, session=session,
+                              error="promotion unavailable", **usage.log_kwargs(), **tag)
+            raise RuntimeError("promotion unavailable: could not save the mode") from exc
+        res = replace(res, promoted=True)
     log.record_action(
         action_id=new_id(),
         utc=now_utc(),
@@ -503,8 +502,8 @@ def run_bench(
         rule=rule,
         playbook_id=spec.playbook_id,
         model=model,
-        mode=CheckMode.ONCE.value if promoted else state.get_mode(rule, spec.default_mode).value,
-        outcome="promoted" if promoted else ("eligible" if res.eligible else "not-eligible"),
+        mode=CheckMode.ONCE.value if res.promoted else state.get_mode(rule, spec.default_mode).value,
+        outcome="promoted" if res.promoted else ("eligible" if res.eligible else "not-eligible"),
         confidence=res.precision,
         duration_ms=now_ms() - t0,
         session=session,
@@ -657,12 +656,13 @@ def main(
                 kind=args.kind,
                 route=route,
             )
+            promotion = "once" if res.promoted else "unavailable" if args.promote else "not-requested"
             status = "ELIGIBLE" if res.eligible else "NOT_ELIGIBLE"
             print(
                 f"{status} rule={res.rule} model={res.model} "
                 f"pos={res.positives} neg={res.negatives} "
                 f"tp={res.true_positives} fp={res.false_positives} fn={res.false_negatives} "
-                f"precision={res.precision:.3f} recall={res.recall:.3f} ({res.reason})"
+                f"precision={res.precision:.3f} recall={res.recall:.3f} ({res.reason}) promoted={promotion}"
             )
             return 0 if res.eligible else 2
     except RuntimeError as exc:
