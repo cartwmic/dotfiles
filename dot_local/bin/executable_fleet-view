@@ -519,6 +519,7 @@ def answer_lines(need, shot):
                 % (need["reply_to"] or "the Coordinator, who finds out who asked")]
     asked = fs.parse_time(shot["utc"]).astimezone().strftime("%H:%M")
     return ["", "From the check-in of %s. To answer it, with <n> 1 for the first try and <choice> copied from the answers above:" % asked, "",
+            "For an approval or override on a decision card, append --owner-message '<messageId>' from the owner's reply in Main.",
             "    decision-answer send --run %s --wait %s --id ans-%s-<n> --choice '<choice>'" % (quote_shell(need["runId"]), quote_shell(need["name"]), need["runId"])]
 
 
