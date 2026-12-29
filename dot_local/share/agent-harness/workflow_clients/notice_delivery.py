@@ -119,6 +119,13 @@ def log(action, outcome, **fields):
                               action=action, outcome=outcome, **fields), separators=(',', ':')), file=stream)
 
 
+def log_receipt(*args, **fields):
+    try:
+        log(*args, **fields)
+    except OSError as exc:
+        print(f'Notice log unavailable ({type(exc).__name__}). Do not retry for a log failure.', file=sys.stderr)
+
+
 def body(entries):
     def render(entry):
         when = datetime.fromtimestamp(entry['at'], timezone.utc).isoformat(timespec='seconds')
@@ -213,7 +220,7 @@ def send(chat, purpose, entries):
     elif urgent and mode in ('queued', 'cli-queue'):
         outcome = 'queued'
         print('queued, not read yet', file=sys.stderr)
-    log('notice', outcome, error=error, chat=chat, purpose=purpose, delivery_mode=mode,
+    log_receipt('notice', outcome, error=error, chat=chat, purpose=purpose, delivery_mode=mode,
         steer_error=reason, count=len(entries), ids=[entry['id'] for entry in entries],
         oldest_seconds=round(started-entries[0]['at'], 3), duration_ms=round(1000*(time.time()-started)))
     return outcome in ('sent', 'queued')
@@ -232,12 +239,16 @@ def due(previous, now, minutes):
 
 def deliver(args):
     command = args[0]
-    replace_key = ''
+    replace_key = purpose = ''
+    entry = None
     if command in CHATS:
         if len(args) == 4 and args[2] == '--replace' and args[3].strip():
             purpose, replace_key = args[1], args[3].strip()
         else:
             purpose, = args[1:]
+        save_only = args == ['main', 'save-correction']
+        if save_only:
+            purpose = 'correction'
         if purpose not in ('routine', 'now', 'correction'):
             raise ValueError('Use routine, now or correction')
         text = sys.stdin.read().strip()
@@ -248,12 +259,22 @@ def deliver(args):
             quote = 'Correction. Original: ' + original.strip() if original.strip() else 'Correction (original not given).'
             text = revised.rstrip() + '\n' + quote
         entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
-        if purpose != 'routine':
+        if not save_only and purpose != 'routine':
             sent = send(command, purpose, [entry])
             if not sent or command != 'main' or purpose != 'correction':
                 return sent
     elif args not in (['10'], ['20'], ['catch-up'], ['direct'], ['flush'], ['tick']):
-        raise ValueError('Use main|coordinator routine|correction|now with text on stdin, or catch-up|20|10|direct|flush|tick')
+        raise ValueError('Use main|coordinator routine|correction|now with text on stdin, main save-correction, or catch-up|20|10|direct|flush|tick')
+    try:
+        return collect(command, purpose, entry, replace_key)
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        if purpose != 'correction':
+            raise
+        print(f'Correction save failed ({type(exc).__name__}). Retry only main save-correction with the same input; do not resend.', file=sys.stderr)
+        return False
+
+
+def collect(command, purpose, entry, replace_key):
     with (STATE/'notice.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if command in ('10','20','catch-up'):
@@ -288,7 +309,7 @@ def deliver(args):
                                if i <= last_att or item.get('chat_delivered') or item.get('replace_key') != replace_key]
                 pending.append(entry)
                 save(queue, json.dumps(pending))
-                log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
+                log_receipt('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
                 return True
             pending = unconfirmed(chat, pending)
             if pending is None:
@@ -360,6 +381,8 @@ def main(args):
     if args == ['tick'] and not INTERVAL.exists():
         return 0
     ok = deliver(args)
+    if args[:2] in (['main', 'save-correction'], ['main', 'correction']):
+        return 0 if ok else 1
     if args == ['tick'] and INTERVAL.exists():
         measure()
     if not ok:

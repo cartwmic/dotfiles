@@ -96,6 +96,46 @@ class Delivery(unittest.TestCase):
         saved = json.loads((self.state/'waiting-main.json').read_text())
         self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
 
+    def test_native_correction_save_never_sends(self):
+        self.send('catch-up')
+        self.send('main', 'save-correction', text='no news')
+        self.assertFalse((self.state/'waiting-main.json').exists())
+        self.send('main', 'routine', text='old')
+        self.send('main', 'save-correction', text='new\nOriginal: old')
+        self.assertEqual(self.deliveries(), [])
+        saved = json.loads((self.state/'waiting-main.json').read_text())
+        self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
+        self.send('direct')
+        self.calls.write_text('')
+        self.send('main', 'save-correction', text='direct')
+        self.assertEqual(self.deliveries(), [])
+
+    def test_failed_log_does_not_prevent_save_after_delivery(self):
+        self.send('main', 'routine', text='old')
+        log = self.state/'workflows.jsonl'
+        log.unlink()
+        log.mkdir()
+        result = self.send('main', 'correction', text='new')
+        self.assertIn('Notice log unavailable', result.stderr)
+        self.assertEqual(self.deliveries(), ['main-chat', 'new', 'Correction (original not given).'])
+        saved = json.loads((self.state/'waiting-main.json').read_text())
+        self.assertEqual(len(saved), 2)
+
+    def test_failed_correction_save_retries_only_storage(self):
+        self.send('main', 'routine', text='old')
+        blocked = self.state/'waiting-main.tmp'
+        blocked.mkdir()
+        text = 'new\nOriginal: old'
+        for action in ('correction', 'save-correction'):
+            failed = self.send('main', action, text=text, ok=False)
+            self.assertIn('main save-correction', failed.stderr)
+            self.assertIn('do not resend', failed.stderr)
+        blocked.rmdir()
+        self.send('main', 'save-correction', text=text)
+        self.assertEqual(self.deliveries(), ['main-chat', 'new', 'Correction. Original: old'])
+        saved = json.loads((self.state/'waiting-main.json').read_text())
+        self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
+
     def test_main_correction_reaches_bridge_before_routine_lock(self):
         import fcntl
         import socket
