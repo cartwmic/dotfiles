@@ -257,6 +257,13 @@ def deliver(args):
                 else:
                     queue.unlink(missing_ok=True)
                 continue
+            # After history confirms an earlier attempt was not delivered, keep only the newest entry per replace_key before retrying.
+            last_for_key = {item['replace_key']: i for i, item in enumerate(pending)
+                            if not item.get('chat_delivered') and item.get('replace_key')}
+            if last_for_key:
+                pending = [item for i, item in enumerate(pending)
+                           if item.get('chat_delivered') or not item.get('replace_key') or last_for_key[item['replace_key']] == i]
+                to_send = [item for item in pending if not item.get('chat_delivered')]
             to_send[-1].setdefault('attempted', datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z'))
             save(queue, json.dumps(pending))
             if send(chat, 'bundle', to_send):

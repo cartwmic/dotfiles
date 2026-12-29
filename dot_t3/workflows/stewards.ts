@@ -793,7 +793,6 @@ const STEWARDS: StewardSpec[] = [
     threadKey: "steward-board-grooming",
     trigger: daily("07:00"),
     project: SCRATCH_PROJECT,
-    routine: true,
     task:
       "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue. Before you list a GitHub issue, or a Plane item that mirrors one, read the issue's GitHub label names; if it is labelled parked, do not list it until the label is removed. " +
       `${ARCHIVED_RULE} ${SCOUT_RULE} If you keep your own notes, as before, save them with the shell in your working folder: you have no file tool. List each item with its link. ${REPLY_RULE}`,
@@ -804,7 +803,6 @@ const STEWARDS: StewardSpec[] = [
     trigger: daily("07:20"),
     minDaysSinceLastRun: 3,
     project: SCRATCH_PROJECT,
-    routine: true,
     task:
       "Review gaps, every third day: find work that is done (a merged PR or a closed Plane item) but has no review and no follow-up ask recorded, and say for each whether a review is needed or why none is. " +
       "Before calling any merged PR unreviewed, check both review stores in addition to GitHub: " +
@@ -994,7 +992,7 @@ for (const spec of STEWARDS) {
               );
               if (queued.ok) return result;
             }
-            yield* helpers.notifyRunEnd(owner, result.outcome === "flagged" ? { ...result, message: msg, ...(spec.routine ? { routine: true } : {}) } : result);
+            yield* helpers.notifyRunEnd(owner, result.outcome === "flagged" ? { ...result, message: msg } : result);
           } else {
             // Nobody to send it to. Other workflows log that as skipped; a steward opens no card that shows its result, so here it is a lost message.
             yield* step(
