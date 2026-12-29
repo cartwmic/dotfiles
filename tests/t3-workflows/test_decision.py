@@ -1141,7 +1141,7 @@ same([calls().filter((c) => !isNewCard(c)).map((c) => c.id), besides('coord-thre
 same(toThread(MAIN).length, 0, 'nothing in Main');
 same(sim.result(s.runId).outcome, 'answered', 'the run still ends answered');
 // ids t3 itself uses are fine
-for (const ok of ['mcp:ab-12', 'a.b_c-1', 'x'.repeat(200)]) {
+for (const ok of ['thread:delegated-task:command%3Amcp%3Aab-12%3Adelegate-task%3Acd-34', 'mcp:ab-12', 'a.b_c-1', 'x'.repeat(200)]) {
   fresh();
   const t = await sim.start('k1', base({ replyThreadId: ok }));
   await sim.signal(t.runId, 'decision', 'a-1', '{"choice":"pick"}');
