@@ -360,7 +360,7 @@ class Refusals(Gate):
                     if allowed:
                         self.assertIsNone(refusal)
                     else:
-                        self.assertIn("20-minute bundle (do not resend)", refusal)
+                        self.assertIn("do not resend, unless it is urgent", refusal)
                         self.assertIn("URGENT:", refusal)
         queued = json.loads((state/"waiting-coordinator.json").read_text())
         self.assertGreaterEqual(len(queued), 2)

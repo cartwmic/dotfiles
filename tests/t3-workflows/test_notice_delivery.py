@@ -272,7 +272,7 @@ sys.exit(int(first))
         # 1. Ordinary unprefixed lead send lands directly in waiting-coordinator.json with plain notice.
         reply = self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Card opened, resting for decisions.'})
         self.assertIsNotNone(reply)
-        self.assertIn('20-minute bundle (do not resend)', reply)
+        self.assertIn('do not resend, unless it is urgent', reply)
         self.assertIn('URGENT:', reply)
         queued = json.loads((self.state/'waiting-coordinator.json').read_text())
         self.assertEqual([item['text'] for item in queued], ['Card opened, resting for decisions.'])
@@ -296,9 +296,16 @@ sys.exit(int(first))
         five_min_ago = (now - timedelta(minutes=5)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
         two_hours_ago = (now - timedelta(hours=2)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
         with sqlite3.connect(db) as conn:
-            # Question from Coordinator 10 min ago -> first reply passes immediately.
+            # Question from Coordinator 10 min ago, followed by a context note without '?' 8 min ago,
+            # plus an unrelated URGENT warning from the lead 7 min ago -> the actual answer still passes immediately.
+            eight_min_ago = (now - timedelta(minutes=8)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+            seven_min_ago = (now - timedelta(minutes=7)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
             conn.execute('INSERT INTO received VALUES(?,?,?)',
                          ('mcp:lead-1', ten_min_ago, json.dumps({'senderThreadId': 'mcp:coord', 'text': 'Can this wait until tomorrow?'})))
+            conn.execute('INSERT INTO received VALUES(?,?,?)',
+                         ('mcp:lead-1', eight_min_ago, json.dumps({'senderThreadId': 'mcp:coord', 'text': 'Context: no hurry.'})))
+            conn.execute('INSERT INTO received VALUES(?,?,?)',
+                         ('mcp:coord', seven_min_ago, json.dumps({'senderThreadId': 'mcp:lead-1', 'text': 'URGENT: disk full.'})))
         self.assertIsNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Yes, it can wait.'}))
         # Once the reply is recorded in history, a later unrelated update from lead-1 bundles again.
         with sqlite3.connect(db) as conn:
@@ -314,8 +321,9 @@ sys.exit(int(first))
         self.assertIsNotNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Started.'}, {'T3CODE_THREAD_ID': 'mcp:lead-2'}))
         self.assertIsNotNone(self._route_in_subproc({'threadId': 'mcp:coord', 'message': 'Late reply.'}, {'T3CODE_THREAD_ID': 'mcp:lead-3'}))
 
-        # Flush delivers all 4 bundled messages cleanly in order.
-        self.send('flush')
+        # Scheduled tick (not only manual flush) delivers all 4 bundled messages cleanly in order.
+        (self.state/'notice-hour').write_text(datetime.now(timezone.utc).isoformat())
+        self.send('tick')
         delivered = self.deliveries()
         self.assertIn('Card opened, resting for decisions.', delivered)
         self.assertIn('Status update: PR is green.', delivered)

@@ -40,17 +40,24 @@ def answering_recent_coordinator_question(coord_thread):
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
     try:
         with contextlib.closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=0.5)) as conn:
-            row = conn.execute("""SELECT created_at, json_extract(payload_json, '$.text')
+            row = conn.execute("""SELECT created_at
                 FROM orchestration_v2_projection_messages
                 WHERE thread_id IN (?,?) AND role='user' AND created_at>=?
                   AND json_extract(payload_json, '$.senderThreadId') IN (?,?)
+                  AND instr(COALESCE(json_extract(payload_json, '$.text'), ''), '?') > 0
                 ORDER BY created_at DESC LIMIT 1""",
                 (sender, 'mcp:' + sender, cutoff, bare_coord, 'mcp:' + bare_coord)).fetchone()
-            if not row or '?' not in (row[1] or ''):
+            if not row:
                 return False
             replied = conn.execute("""SELECT 1 FROM orchestration_v2_projection_messages
                 WHERE thread_id IN (?,?) AND role='user' AND created_at>?
-                  AND json_extract(payload_json, '$.senderThreadId') IN (?,?) LIMIT 1""",
+                  AND json_extract(payload_json, '$.senderThreadId') IN (?,?)
+                  AND NOT (
+                    lower(ltrim(COALESCE(json_extract(payload_json, '$.text'), ''))) LIKE 'urgent%'
+                    OR lower(ltrim(COALESCE(json_extract(payload_json, '$.text'), ''))) LIKE 'stop%'
+                    OR lower(ltrim(COALESCE(json_extract(payload_json, '$.text'), ''))) LIKE '[alert-steward]%'
+                    OR lower(ltrim(COALESCE(json_extract(payload_json, '$.text'), ''))) LIKE '[automatic,%'
+                  ) LIMIT 1""",
                 (bare_coord, 'mcp:' + bare_coord, row[0], sender, 'mcp:' + sender)).fetchone()
             return replied is None
     except (sqlite3.Error, OSError, ValueError):
@@ -93,18 +100,19 @@ def interval():
 
 
 def route(args):
-    if not interval():
+    minutes = interval()
+    if not minutes:
         return None
     for chat in CHATS:
         try:
             target = destination(chat)
         except (OSError, ValueError):
             continue
-        if _bare(args.get("threadId")) != _bare(target):
-            continue
         purpose = str(args.get("clientRequestId", "")).partition("-")[0]
-        msg = str(args.get("message", "")).strip()
         if chat == "coordinator":
+            if _bare(args.get("threadId")) != _bare(target):
+                continue
+            msg = str(args.get("message", "")).strip()
             if not msg:
                 return None
             try:
@@ -115,7 +123,7 @@ def route(args):
             if (
                 args.get("freshContext") is True
                 or args.get("mode") == "steer"
-                or purpose in ("now", "urgent", "correction", "coordinator")
+                or purpose in ("now", "urgent", "correction")
                 or bool(IMMEDIATE_RE.match(msg))
                 or (main_thread and sender == main_thread)
                 or answering_recent_coordinator_question(target)
@@ -125,12 +133,13 @@ def route(args):
             enqueue("coordinator", msg, purpose=purpose or "routine")
             log("notice-route", "queued", chat=chat, purpose=purpose or "default")
             return (
-                "Saved to the Coordinator's next 20-minute bundle (do not resend). "
-                "To send at once instead—only for danger, a question blocking your work, a correction, "
-                "or a result Michael is waiting for—start the message with URGENT:, BLOCKED:, CORRECTION:, "
-                "or FOR MICHAEL:, or pipe it to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py coordinator now."
+                f"Saved and delivered together every {minutes} minutes (do not resend, unless it is urgent: "
+                "then send it again starting with URGENT:, BLOCKED:, CORRECTION:, FOR MICHAEL:, or STOP:, "
+                "or pipe it to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py coordinator now)."
             )
-        if args.get("freshContext") is True or purpose != "routine" or msg.startswith("URGENT:"):
+        if args["threadId"] != target:
+            continue
+        if args.get("freshContext") is True or purpose != "routine" or str(args["message"]).startswith("URGENT:"):
             log("notice-route", "immediate", chat=chat)
             return None
         log("notice-route", "redirect", chat=chat, purpose=purpose)
