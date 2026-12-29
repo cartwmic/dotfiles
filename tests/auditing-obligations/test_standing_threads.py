@@ -55,6 +55,7 @@ class OwnerSide(unittest.TestCase):
         self.assertEqual(info["counts"]["threads"], 2)
 
     def test_a_message_an_agent_or_a_tool_sent_into_the_thread_and_its_answer_are_not_read(self):
+        self.agent(0, "Seat: Lead", run="brief")
         self.agent(1, "the build is done", run="r-1")
         self.answer(2, "noted, the build is done", run="r-1")
         self.owner(3, "what is open?", run="r-2")
@@ -124,6 +125,7 @@ class OwnerSide(unittest.TestCase):
         self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("owner", "sort the list")]})
 
     def test_what_a_helper_of_an_agents_run_brings_is_not_read_and_the_owners_own_helper_is(self):
+        self.agent(0, "Seat: Lead", run="brief")
         self.owner(1, "sort the list", run="r-1")
         self.agent(2, "please build it", run="r-2")
         self.answer(3, "a helper builds it", run="r-2")
@@ -156,6 +158,7 @@ class OwnerSide(unittest.TestCase):
         self.assertEqual(self.words(1), ["in plain words please", "here is the list"])
 
     def test_an_answer_is_read_when_the_notice_lands_in_a_run_that_an_agent_started(self):
+        self.agent(0, "Seat: Lead", run="brief")
         self.owner(1, "sort the list", run="r-1")
         self.agent(2, "is the build done?", run="r-2")
         self.answer(3, "yes, it is", run="r-2")
@@ -166,6 +169,7 @@ class OwnerSide(unittest.TestCase):
         self.assertEqual(self.words(), ["sort the list", "here is the list", "and its summary"])
 
     def test_a_notice_that_names_no_run_is_not_counted_when_an_agent_wrote_after_the_owner(self):
+        self.agent(0, "Seat: Lead", run="brief")
         self.owner(1, "sort the list", run="r-1")
         self.agent(2, "please watch the build", run="r-2")
         self.notice(3, "r-3")
@@ -221,6 +225,19 @@ class OwnerSide(unittest.TestCase):
         self.assertEqual(self.words(1), ["I will send the report.", "The build is ready.", "Here is the report."])
         self.settled(1)
         self.assertFalse(self.w.inputs(2)["wake"])
+
+    def test_project_followup_after_an_earlier_request_survives(self):
+        self.owner(1, "Send the export when ready.", run="ask")
+        self.agent(2, "Export ready.", run="report")
+        self.answer(3, "I will tell you if it changes.", run="report")
+        self.assertEqual(self.words(), ["Send the export when ready.", "I will tell you if it changes."])
+
+    def test_internal_reply_in_owner_created_seat_stays_out_of_the_ledger(self):
+        self.owner(1, "Seat: Coordinator. Manage the export.", run="ask")
+        self.agent(2, "From the lead: report status.", run="internal")
+        self.answer(3, "I will tell the lead.", run="internal")
+        saved = {("t-main", self.at(3))}
+        self.assertEqual(world.standing.internal_promises(self.w.t3, saved), saved)
 
     def test_only_configured_main_gets_agent_started_followups(self):
         workflows = self.w.t3 / "workflows"

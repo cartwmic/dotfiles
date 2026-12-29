@@ -44,6 +44,7 @@ from logged import logged  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import standing_narrow  # noqa: E402
+import thread_seats  # noqa: E402
 {{ end }}
 COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "merge-verdicts"]{{ end }}
 # `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
@@ -196,7 +197,24 @@ def main_thread_id(t3_home):
     return match[1].removeprefix("mcp:")
 
 
+def register_seats(db):
+    seats = thread_seats.Seats(db)
+    db.create_function("internal_seat", 1, lambda tid: thread_seats.named_seat(
+        seats.thread(tid).brief) in ("lead", "coordinator"))
+
+
+# Read uncertain follow-ups in a personal conversation. Missing a promise
+# costs the owner a reminder. Extra chatter costs the reader another look.
+PROJECT_REPLY = f"""json_extract(t.payload_json, '$.createdBy') = 'user'
+    AND NOT internal_seat(t.thread_id)
+    AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages prior
+                WHERE prior.thread_id = t.thread_id AND prior.created_at <= m.created_at
+                  AND {OWNER.format(a='prior')})"""
+
+
 def owner_exchanges(db, t3_home, window):
+    register_seats(db)
+
     def updated(table):
         return any(row[1] == "updated_at" for row in db.execute("PRAGMA table_info(orchestration_v2_projection_" + table + ")"))
 
@@ -208,7 +226,7 @@ def owner_exchanges(db, t3_home, window):
           AND m.created_at < :end AND m.streaming = 0 AND (
             (m.created_at >= :start AND {OWNER.format(a='m')})
             OR (m.role = 'assistant' AND {completion} >= :start AND {completion} < :end
-                AND {REAL.format(a='m')} AND (m.thread_id IN (:main, 'mcp:' || :main) OR {OWNER_ANSWER})))
+                AND {REAL.format(a='m')} AND (m.thread_id IN (:main, 'mcp:' || :main) OR {OWNER_ANSWER} OR ({PROJECT_REPLY}))))
         ORDER BY t.thread_id, m.created_at, m.role DESC, m.message_id"""
     result = {}
     for tid, title, when, role, text in db.execute(sql, {**window, "main": main_thread_id(t3_home)}):
@@ -225,7 +243,7 @@ def internal_promises(t3_home, candidates):
     sql = f"""WITH candidates(tid, at) AS (
         SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(:candidates))
         SELECT tid, at FROM candidates JOIN orchestration_v2_projection_threads t ON t.thread_id = tid
-        WHERE json_extract(t.payload_json, '$.createdBy') = 'agent'
+        WHERE (json_extract(t.payload_json, '$.createdBy') = 'agent' OR internal_seat(t.thread_id))
         AND (NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m
                          WHERE m.thread_id = tid AND {OWNER.format(a="m")})
              OR (SELECT MAX({OWNER_ANSWER}) FROM orchestration_v2_projection_messages m
@@ -233,6 +251,7 @@ def internal_promises(t3_home, candidates):
                    AND julianday(m.created_at) = julianday(at) AND {REAL.format(a='m')}) = 0)"""
     db = open_store(t3_home)
     try:
+        register_seats(db)
         params = {"candidates": json.dumps(candidates), "sign_in": owner_sign_in()}
         return set(db.execute(sql, params))
     finally:
