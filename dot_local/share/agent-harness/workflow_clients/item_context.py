@@ -198,10 +198,6 @@ def _norm_full(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
 
 
-def _norm_q(text: str) -> str:
-    return _norm_full(text)[:120]
-
-
 def is_owner_question(text: str) -> bool:
     """True when the owner's own words ask a question (ignoring quoted assistant text and URL query strings)."""
     raw = flat(RE_QUOTE_STRIP.sub("", str(text or "")))
@@ -408,7 +404,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
     """Extract ordered owner ask blocks (`Said:` and `Michael, <date>...: "..."`) and `Elsewhere: ... => answered:` notes."""
     asks: list[dict] = []
     answered: list[dict] = []
-    seen_blocks: set[tuple[tuple[tuple[str, str], ...], str]] = set()
+    seen_blocks: set[tuple[tuple[tuple[str, str], ...], str, str, str]] = set()
     has_legacy_quotes = False
 
     def process_lines(lines: list[str], from_comment: bool = False) -> None:
@@ -430,7 +426,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                     m_u = UUID_RE.search(val)
                     if m_u:
                         ptrs = [("", m_u.group(1))]
-                cand_lines = [clean_owner_text(x) for x in pending if clean_owner_text(x)]
+                cand_lines = [line_text for x in pending if (line_text := clean_owner_text_full(x))]
                 if in_agent_section and len(cand_lines) > 1 and not any(x.startswith("[on:") for x in cand_lines):
                     excerpt = cand_lines[-1]
                 else:
@@ -439,7 +435,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                 pending.clear()
                 in_agent_section = False
                 d_hint_s = fmt_date(val)
-                sig = (tuple(ptrs), d_hint_s if not ptrs else "", "", _norm_q(excerpt))
+                sig = (tuple(ptrs), d_hint_s if not ptrs else "", "", excerpt)
                 if sig in seen_blocks:
                     continue
                 seen_blocks.add(sig)
@@ -474,7 +470,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                     for p in sptrs:
                         if p in attached_ptrs:
                             continue
-                        sig = ((p,), "")
+                        sig = ((p,), "", "", "")
                         if sig not in seen_blocks and not any(p in blk["ptrs"] for blk in asks):
                             seen_blocks.add(sig)
                             asks.append({
@@ -494,7 +490,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                 if segs:
                     for s_i, m_seg in enumerate(segs):
                         meta = m_seg.group(1).strip()
-                        quote = clean_owner_text(m_seg.group(2))
+                        quote = clean_owner_text_full(m_seg.group(2))
                         on_hint = flat(m_seg.group(3) or "")
                         ptrs = extract_t3_ptrs(meta)
                         if not ptrs:
@@ -502,7 +498,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                             if m_u:
                                 ptrs = [("", m_u.group(1))]
                         d_hint = fmt_date(meta)
-                        sig = (tuple(ptrs), d_hint if not ptrs else "", on_hint.lower() if not ptrs else "", _norm_q(quote))
+                        sig = (tuple(ptrs), d_hint if not ptrs else "", on_hint, quote)
                         if sig not in seen_blocks:
                             seen_blocks.add(sig)
                             has_legacy_quotes = True
@@ -521,11 +517,11 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                         next_start = segs[s_i + 1].start() if s_i + 1 < len(segs) else len(line)
                         between = line[m_seg.end() : next_start]
                         for m_and in SHARED_SRC_AND_QUOTE_RE.finditer(between):
-                            q_and = clean_owner_text(m_and.group(1))
+                            q_and = clean_owner_text_full(m_and.group(1))
                             h_and = flat(m_and.group(2) or "")
                             if not q_and:
                                 continue
-                            sig_a = (tuple(ptrs), d_hint if not ptrs else "", h_and.lower() if not ptrs else "", _norm_q(q_and))
+                            sig_a = (tuple(ptrs), d_hint if not ptrs else "", h_and, q_and)
                             if sig_a not in seen_blocks:
                                 seen_blocks.add(sig_a)
                                 asks.append({
@@ -545,7 +541,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
             m_legacy = LEGACY_OWNER_QUOTE_RE.match(line)
             if m_legacy and not from_comment:
                 meta = m_legacy.group(1).strip()
-                quote = clean_owner_text(m_legacy.group(2))
+                quote = clean_owner_text_full(m_legacy.group(2))
                 ptrs = extract_t3_ptrs(meta)
                 if not ptrs:
                     m_u = UUID_RE.search(meta)
@@ -555,7 +551,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                 prev_year_m = re.search(r"\b(20\d{2})\b", meta)
                 prev_year = prev_year_m.group(1) if prev_year_m else ""
                 reply_hint1 = _extract_legacy_reply_hint(meta)
-                sig = (tuple(ptrs), meta.lower() if not ptrs else "", reply_hint1.lower(), _norm_q(quote))
+                sig = (tuple(ptrs), meta.lower() if not ptrs else "", reply_hint1.lower(), quote)
                 if sig not in seen_blocks:
                     seen_blocks.add(sig)
                     has_legacy_quotes = True
@@ -573,7 +569,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                 # Also capture additional dated/timed quotes on the same line (e.g. `. 07:18Z, on ...: "..."`)
                 for m_tail in LEGACY_TAIL_QUOTE_RE.finditer(line[m_legacy.end():]):
                     meta2 = m_tail.group(1).strip()
-                    quote2 = clean_owner_text(m_tail.group(2))
+                    quote2 = clean_owner_text_full(m_tail.group(2))
                     if not quote2:
                         continue
                     has_time = bool(re.search(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*Z?\b", meta2, re.I))
@@ -598,7 +594,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                     if d_hint2:
                         prev_date_hint = d_hint2
                     reply_hint2 = _extract_legacy_reply_hint(meta2)
-                    sig2 = (tuple(ptrs2), eff_meta2.lower() if not ptrs2 else "", reply_hint2.lower(), _norm_q(quote2))
+                    sig2 = (tuple(ptrs2), eff_meta2.lower() if not ptrs2 else "", reply_hint2.lower(), quote2)
                     if sig2 not in seen_blocks:
                         seen_blocks.add(sig2)
                         asks.append({
@@ -777,14 +773,22 @@ def _extract_quote_before_excerpt(raw_t3_text: str, excerpt: str, board_title: s
         chosen = cites[0]
     qs = urllib.parse.parse_qs(chosen.group(3))
     qtxt = _strip_md_emphasis((qs.get("text") or [""])[0])
-    return clip(qtxt, 180) if qtxt else ""
+    return qtxt
+
+
+NUMBERED_ITEM = re.compile(r"^(?:#{1,4}[ \t]+)?(?:[-*][ \t]+)?(?:\*\*)?(\d+)\.(?:\*\*)?[ \t]+", re.M)
 
 
 def _extract_numbered_item_from_text(asst_text: str, num: int) -> str:
-    m = re.search(rf"(?:^|\n)(?:#{{1,4}}\s+|\*\*|[-*]\s+\*\*)?{num}\.\s+([^\n]+)", asst_text or "")
-    if not m:
-        return ""
-    return clip(_strip_md_emphasis(m.group(1)), 180)
+    for match in NUMBERED_ITEM.finditer(asst_text):
+        if int(match[1]) != num:
+            continue
+        body = asst_text[match.end():]
+        boundary = re.search(r"^#{1,4}[ \t]+", body, re.M)
+        following = NUMBERED_ITEM.search(body)
+        end = min((m.start() for m in (following, boundary) if m), default=len(body))
+        return _strip_md_emphasis(body[:end])
+    return ""
 
 
 def resolve_reply_target(
@@ -799,7 +803,7 @@ def resolve_reply_target(
         return ""
     hint = flat(ask_rec.get("reply_hint") or "")
     if hint:
-        return clip(hint, 180)
+        return hint
     mid = ask_rec.get("msg_id") or ""
     row = t3_messages.get(mid) if mid else None
     raw_t3 = str((row or {}).get("text") or "")
@@ -967,7 +971,7 @@ def build_board_context(
                 d_lbl = fmt_date(ts)
                 if d_lbl:
                     ptr_dates_ordered.append((ts, d_lbl))
-                rtxt = clean_owner_text(str(row.get("text") or ""))
+                rtxt = clean_owner_text_full(str(row.get("text") or ""))
                 if rtxt:
                     raw_t3_texts.append(rtxt)
                 if not best_ts or (ts and ts < best_ts):
@@ -1088,7 +1092,7 @@ def build_board_context(
             cands = linked_ur_by_mid.get(mid) or []
             if not cands:
                 continue
-            full_t3 = clean_owner_text(str((t3_messages.get(mid) or {}).get("text") or ""))
+            full_t3 = clean_owner_text_full(str((t3_messages.get(mid) or {}).get("text") or ""))
             is_partial_excerpt = _is_multi_part_excerpt(full_t3, ask_full)
             if asks_per_mid.get(mid, 0) > 1 or len(cands) > 1 or is_partial_excerpt:
                 for it in cands:
@@ -1128,7 +1132,7 @@ def build_board_context(
             cands = [it for it in (linked_ur_by_mid.get(mid) or []) if str(it.get("id") or "") not in seen_ur_ids]
             if not cands:
                 continue
-            full_t3 = clean_owner_text(str((t3_messages.get(mid) or {}).get("text") or ""))
+            full_t3 = clean_owner_text_full(str((t3_messages.get(mid) or {}).get("text") or ""))
             is_partial_excerpt = _is_multi_part_excerpt(full_t3, ask_full)
             # Only attach directly when this is the sole ask on this board for `mid`, there is a single tagged candidate, AND it is not a partial excerpt of a multi-question message
             if asks_per_mid.get(mid, 0) == 1 and len(cands) == 1 and not is_partial_excerpt:
@@ -1140,9 +1144,9 @@ def build_board_context(
                     return None, None, True, str(chosen.get("updated_at") or "")
                 return clip(res, 420), res, False, None
         # Exact normalized equality ONLY for Plane `Elsewhere: <part> => answered: <words>`
-        ask_norm = _norm_full(ask_full)
+        ask_norm = flat(ask_full)
         for ans in plane_answered:
-            if _norm_full(ans["part"]) == ask_norm and ask_norm:
+            if flat(ans["part"]) == ask_norm and ask_norm:
                 full_a = flat(ans["answer"])
                 return clip(full_a, 420), full_a, False, None
         return None, None, True, None
@@ -1161,7 +1165,7 @@ def build_board_context(
         is_question = is_owner_question(ask["full_text"])
         ans_text, full_ans_text, is_open, open_ts = _find_linked_answer(a_idx, ask) if is_question else (None, None, False, None)
         if is_question:
-            q_key = (ask.get("msg_id") or "", _norm_q(ask["full_text"]))
+            q_key = (ask.get("msg_id") or "", ask["full_text"])
             if q_key not in seen_qa_keys:
                 seen_qa_keys.add(q_key)
                 mid_q = ask.get("msg_id") or ""
@@ -1200,16 +1204,15 @@ def build_board_context(
         res = flat(it.get("result"))
         lrec = links_map.get(uid) or {}
         is_open = is_unanswered_result(res, bool(lrec.get("open_question")))
-        if first_ask and am and am in (first_ask.get("ptrs") or []):
-            if (not is_open and first_ask.get("answer") == clip(res, 420)) or _norm_q(req) == _norm_q(first_ask["full_text"]):
-                continue
-        q_key = (am, _norm_q(req))
+        raw_q = req or flat(it.get("title"))
+        if first_ask and am and am in (first_ask.get("ptrs") or []) and raw_q == first_ask["full_text"]:
+            continue
+        q_key = (am, raw_q)
         if q_key in seen_qa_keys:
             continue
         seen_qa_keys.add(q_key)
         seen_ur_ids.add(uid)
         asked_at = str(it.get("asked_at") or "")
-        raw_q = req or flat(it.get("title"))
         q_txt = clip(raw_q, 600)
         open_ts = str(it.get("updated_at") or "") if is_open else None
         if is_open:

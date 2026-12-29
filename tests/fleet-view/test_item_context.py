@@ -819,14 +819,32 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
     (--with-chat / --chat-for / --all-sections / freshness line), and deferred #2976 fixes."""
 
     def test_context_keeps_conditions_beyond_the_short_summary(self):
-        ask = {"text": "A short preview", "full_text": "a" * 1501 + " only on weekends",
-               "answer": "Yes", "full_answer": "b" * 450 + " after the backup"}
-        followup = {"question": "When?", "full_question": "c" * 1501 + " before noon?",
-                    "answer": "Later", "full_answer": "d" * 450 + " only after lunch"}
-        ctx = {"key": "AGENT-801", "first_ask": ask, "qa": [followup]}
+        prefix = "Can we " + "keep the complete wording and " * 55
+        first, second = prefix + "run only on weekends?", prefix + "start before noon?"
+        backup, lunch = "b" * 450 + " after the backup", "d" * 450 + " only after lunch"
+        description = "".join(f"<p>{q}</p><p>Said: t3:main/m-1</p>" for q in (first, second, second))
+        description += f"<p>Elsewhere: {first} => answered: {backup}</p><p>Elsewhere: {second} => answered: {lunch}</p>"
+        ctx = ic.build_board_context("AGENT-801", {"description_html": description},
+                                     {"m-1": {"text": first + " " + second, "is_owner": True,
+                                              "created_at": "2026-12-26T17:04:16Z"}}, [], {})
         for rendered in ("\n".join(ic.format_context_block([ctx])), ic.format_context_inline([ctx])):
-            for fact in ("only on weekends", "after the backup", "before noon?", "only after lunch"):
-                self.assertIn(fact, rendered)
+            for q, answer in ((first, backup), (second, lunch)):
+                self.assertEqual(rendered.count(f'"{q}" -> {answer}'), 1)
+                self.assertEqual(rendered.count(q), 1)
+
+    def test_numbered_reply_keeps_entire_proposal_without_the_next_item(self):
+        question = "Keep " + "all the details " * 15 + "only until Friday?"
+        condition = "Only after saving a copy."
+        for start, end in (("**4. ", "**"), ("**4.** ", ""), ("4. ", ""), ("## 4. ", ""), ("- **4. ", "**")):
+            proposal = f"{start}{question}{end}\n\n**{condition}**\n{start.replace('4', '5')}Other choice{end}"
+            ctx = ic.build_board_context(
+                "AGENT-801", {"description_html": "<p>4 yes</p><p>Said: t3:main/m-1</p>"},
+                {"m-1": {"text": "4 yes", "is_owner": True, "created_at": "2026-12-26T17:04:16Z"}},
+                [], {}, prev_asst_by_msg={"m-1": [proposal]},
+            )
+            for rendered in ("\n".join(ic.format_context_block([ctx])), ic.format_context_inline([ctx])):
+                self.assertIn(f'"{question} {condition}"', rendered)
+                self.assertNotIn("Other choice", rendered)
 
     def test_memoization_single_fact_invalidation_and_card_renumbering(self):
         """Approved line 1 proof: mutate each fact once (ask, answer, recommendation, request lines,
