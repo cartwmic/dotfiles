@@ -1146,6 +1146,14 @@ for (const ok of ['thread:delegated-task:command%3Amcp%3Aab-12%3Adelegate-task%3
   const t = await sim.start('k1', base({ replyThreadId: ok }));
   await sim.signal(t.runId, 'decision', 'a-1', '{"choice":"pick"}');
   same(toThread(ok).length, 1, `a reply to ${ok.slice(0, 12)}`);
+  same(calls().filter((c) => !isNewCard(c)).map((c) => [c.id, c.stdin.trimEnd()]), [[ok, 'Decision k1: pick.' + BY]], `the answer goes once to ${ok.slice(0, 12)}, and nothing goes to any other thread`);
+}
+// a % that starts no %XX code is an address that was cut off
+for (const cut of ['%', 'thread:delegated-task:command%', 'thread:delegated-task:command%3', 'command%zzmcp']) {
+  fresh();
+  const t = await sim.start('k1', base({ replyThreadId: cut }));
+  await sim.signal(t.runId, 'decision', 'a-1', '{"choice":"pick"}');
+  same([calls().filter((c) => !isNewCard(c)).map((c) => c.id), decRows().map((x) => x.detail).pop()], [['coord-thread'], 'bad reply thread id'], `${cut} is cut off`);
 }
 fresh();
 const long = await sim.start('k1', base({ replyThreadId: 'x'.repeat(201) }));

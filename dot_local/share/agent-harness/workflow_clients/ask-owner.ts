@@ -93,8 +93,8 @@ export function stageRows(workflow: string, stage: string): Array<Record<string,
   return rows;
 }
 
-/** What a T3 thread id looks like. A delegated task's chat has `%3A` in its id. */
-const THREAD_ID_SHAPE = /^[A-Za-z0-9._:%-]{1,200}$/;
+/** What a T3 thread id looks like. A delegated task's chat has `%3A` in its id; a `%` without its two digits is an id that was cut off. */
+const THREAD_ID_SHAPE = /^(?=.{1,200}$)(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})+$/;
 export { THREAD_ID_SHAPE };
 
 /** The Coordinator thread id: the payload's `notifyThreadId`, else env AGENT_COORDINATOR_THREAD_ID, else the file `agent-ops/coordinator-thread-id`. Empty when none is set. */
