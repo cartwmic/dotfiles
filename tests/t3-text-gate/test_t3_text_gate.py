@@ -470,6 +470,26 @@ class Starts(Gate):
             self.assertEqual(job["target"]["options"]["effort"], "low")
         self.assertTrue(re.search(installed("claude")[0][0], "Agent"))
 
+    def test_a_new_chat_gets_the_job_its_title_names(self):
+        """The cost reports take a chat's job from its own Job line. A lead the Coordinator started by hand had none until the board comment came."""
+        state = self.home / ".local/state/agent-ops"
+        state.mkdir(parents=True, exist_ok=True)
+        name = "mcp__t3-code__t3_thread_launch"
+        def message(title, text, harness="claude", caller="parent"):
+            (state / "coordinator-thread-id").write_text(caller + "\n")
+            result = self.updated(harness, name, {"title": title, "message": text})
+            return result and result["message"]
+        for harness in ("claude", "codex"):
+            self.assertEqual(message("Pace fits (AGENT-713)", "Seat: Builder — x\nGo", harness), "Seat: Builder — x\nJob: AGENT-713\nGo")
+        self.assertEqual(message("Pace fits (AGENT-713)", "Do it"), "Seat: Lead\nJob: AGENT-713\nDo it")
+        self.assertEqual(message("Pace fits (AGENT-713)", "Do it", caller="somebody-else"), "Job: AGENT-713\nDo it")
+        for title, text in [("Backlog (AGENT-718, 703)", "Seat: Lead\nGo"), ("Two (AGENT-7/8)", "Seat: Lead\nGo"), ("AGENT-7 and AGENT-8", "Seat: Lead\nGo"), ("No item", "Seat: Lead\nGo"),
+                            ("One (AGENT-7)", "Seat: Lead\nJob: AGENT-9\nGo"), ("One (AGENT-7)", "Seat: Lead\nBoard item: AGENT-9\nGo")]:
+            self.assertIsNone(message(title, text), (title, text))
+        batch = self.updated("claude", "mcp__t3-code__create_threads", {"threads": [{"title": "One (AGENT-7)", "prompt": "Seat: Lead\nGo"}, {"title": "None", "prompt": "Seat: Lead\nGo"}]})
+        self.assertEqual([row["prompt"] for row in batch["threads"]], ["Seat: Lead\nJob: AGENT-7\nGo", "Seat: Lead\nGo"])
+        self.assertIsNone(self.updated("claude", "mcp__t3-code__delegate_task", {"title": "Read (AGENT-7)", "task": "read"}), "T3 keeps a helper's parent")
+
     def test_batch_and_remote_choices(self):
         t3 = self.home / "bin/t3"
         t3.write_text("""#!/bin/sh

@@ -4612,7 +4612,7 @@ const full=sent({},[hint]);
 has(full,'owner-calls.md','Report every unexplained cut to a claimed line, including small ones','Never quote private answers');
 has(full,'weaken safety or agreed proof, remove an outcome the owner would notice','stop the main use, if you cannot tell, or if the fault was there before this change');
 has(full,'happens (what somebody does in normal use so that it occurs)','Empty means dropped','stand-ins','a thing we do not have','a reply nobody has seen');
-has(full,'Seat: Reviewer Astra','Bar: cartwmic/scratch = shared','#7 at h1.','git -C "/a repo" diff f1 h1','line-2: 2. Two.','exclusion-1: None.',
+has(full,'Seat: Reviewer Astra\nJob: '+intent.plane.slice(7)+'\nBar: cartwmic/scratch = shared','#7 at h1.','git -C "/a repo" diff f1 h1','line-2: 2. Two.','exclusion-1: None.',
  'principle-1, principle-2: the numbered sections of /rules.md','what would break for a user','one for every key above','Hints from a small model. They may be wrong.\n'+hint);
 lacks(full,again,claim,last,'the ID of a listed finding');
 lacks(sent(),'Hints');
@@ -4639,8 +4639,8 @@ lacks(fixes,'Hints',hint,'one for every key above',whole);
 has(sent({kind:'fixes'}),again+' '+only+'.');
 const conflict=sent({kind:'fixes',fixed,conflict:true});
 has(conflict,again+' Main was merged in since then '+whole+' and the findings below'); lacks(conflict,only);
-// The owner's sentences come right after the two header lines, on every read.
-const starts=(job,ask)=>{ const text=sent(job,[],[],['You see the price.']), top='Seat: Reviewer Astra\nBar: cartwmic/scratch = shared\nWhat the owner will be able to do. '+ask+':\nYou see the price.\n';
+// The owner's sentences come right after the three header lines, on every read.
+const starts=(job,ask)=>{ const text=sent(job,[],[],['You see the price.']), top='Seat: Reviewer Astra\nJob: '+intent.plane.slice(7)+'\nBar: cartwmic/scratch = shared\nWhat the owner will be able to do. '+ask+':\nYou see the price.\n';
  assert(text.startsWith(top),'the brief does not start with the sentences:\n'+text); lacks(sent(job),'What the owner will be able to do'); };
 for(const job of [{},{kind:'fixes',conflict:true}]) starts(job,'Report a sentence this PR should deliver that has no test proving it');
 starts({kind:'fixes'},'Judge the fixes against it');

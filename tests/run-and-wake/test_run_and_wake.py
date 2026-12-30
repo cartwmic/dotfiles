@@ -376,7 +376,8 @@ class RunAndWake(unittest.TestCase):
         self.assertTrue(text.startswith(f"[run-and-wake k:{job}] job finished: exit 7 after 2s: "), text)
         self.assertIn(shlex.join(cmd), text)
         self.assertIn(f"Output: {start['output']}", text)
-        self.assertNotIn("\n", text, "one line")
+        self.assertRegex(text, r"\A[^\n]+\nJob: as %s at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\nSeat: as %s\Z" % (THREAD, THREAD),
+                         "one line, then what the thread worked on when it started the job, for the cost reports")
 
     def test_exit_statuses_reach_the_session(self):
         cases = [(["true"], "exit 0", {"exit": 0, "signal": None}),
