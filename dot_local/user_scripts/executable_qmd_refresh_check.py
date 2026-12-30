@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks for the Linux qmd-refresh timer (docs/qmd.md "Linux timer"). Python standard library only.
+"""Checks for the personal qmd-refresh schedules (Linux timer and personal macOS launchd loader; docs/qmd.md). Python standard library only.
 
     qmd_refresh_check.py enabled        exit 0 only when the approval row allows this host to run the timer
     qmd_refresh_check.py collections    exit 0 only when every qmd collection has at least one file

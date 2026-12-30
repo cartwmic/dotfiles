@@ -118,15 +118,37 @@ class CoverageTest(unittest.TestCase):
         print("\nprofiles: %d of %d rows say %r" % (n, len(self.rows), NEEDED), file=sys.stderr)
 
     def test_render_diff_includes_scripts_files_in_templates(self):
+        import shutil
         import tempfile
-        from render_diff import HEAD, home_for, render
+        from render_diff import HEAD, home_for, render, target_state
+        import source_tree
         tmpl = (HEAD / "run_onchange_after_47_install-gh-wrapper.sh.tmpl").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = Path(tmp) / "chezmoi.yaml"
+            root = Path(tmp)
+            cfg = root / "chezmoi.yaml"
             cfg.write_text("{}\n")
-            out = render(HEAD, tmpl, "axon-work-computer", "darwin", home_for("darwin"), cfg)
-        self.assertIn("gh_policy.py", out)
-        self.assertNotIn(str(HEAD), out)
+            base_out = render(HEAD, tmpl, "axon-work-computer", "darwin", home_for("darwin"), cfg)
+            self.assertIn("gh_policy.py", base_out)
+            self.assertNotIn(str(HEAD), base_out)
+
+            # Copy source_tree and edit a file under scripts/gh-wrapper-lib/ to prove both render() and strict target_state() detect the change.
+            src_a = source_tree.source_for(HEAD)
+            src_b = root / "src_b"
+            shutil.copytree(src_a, src_b, symlinks=True)
+            target_py = src_b / "scripts/gh-wrapper-lib/gh_policy.py"
+            target_py.write_text(target_py.read_text(encoding="utf-8") + "\n# render-diff-probe\n", encoding="utf-8")
+
+            edited_out = render(src_b, tmpl, "axon-work-computer", "darwin", home_for("darwin"), cfg)
+            self.assertNotEqual(base_out, edited_out)
+            self.assertNotIn(str(src_b), edited_out)
+
+            state_a = target_state(src_a, "darwin", "axon-work-computer", cfg, root)
+            state_b = target_state(src_b, "darwin", "axon-work-computer", cfg, root)
+            key = "47_install-gh-wrapper.sh"
+            self.assertIn(key, state_a)
+            self.assertIn(key, state_b)
+            self.assertNotEqual(state_a[key], state_b[key])
+            self.assertNotIn(str(src_b).encode("utf-8"), state_b[key][1])
 
 
 if __name__ == "__main__":

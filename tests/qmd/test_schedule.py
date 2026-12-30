@@ -211,7 +211,9 @@ case $1 in
     [ -f "$FAKE/loaded" ] || exit 113 ;;
   bootout) [ -f "$FAKE/loaded" ] || exit 3; [ -z "${FAKE_BOOTOUT_STUCK:-}" ] || exit 5
     if [ -n "${FAKE_TEARDOWN:-}" ]; then echo "$FAKE_TEARDOWN" > "$FAKE/teardown"; else rm -f "$FAKE/loaded"; fi ;;
-  bootstrap) [ ! -f "$FAKE/teardown" ] || exit 5; [ "${FAKE_BOOTSTRAP_RC:-0}" = 0 ] || exit "$FAKE_BOOTSTRAP_RC"; [ ! -f "$FAKE/loaded" ] || exit 5; : > "$FAKE/loaded" ;;
+  disable) : > "$FAKE/disabled" ;;
+  enable) rm -f "$FAKE/disabled" ;;
+  bootstrap) [ ! -f "$FAKE/disabled" ] || exit 125; [ ! -f "$FAKE/teardown" ] || exit 5; [ "${FAKE_BOOTSTRAP_RC:-0}" = 0 ] || exit "$FAKE_BOOTSTRAP_RC"; [ ! -f "$FAKE/loaded" ] || exit 5; : > "$FAKE/loaded" ;;
   *) exit 64 ;;
 esac
 """
@@ -268,7 +270,7 @@ class LoaderTest(unittest.TestCase):
     def test_enabled_loads_the_plist(self):
         p, calls, plist, h, _ = self.run_loader()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual(calls, ["print", "bootstrap"])
+        self.assertEqual(calls, ["print", "enable", "bootstrap"])
         self.assertTrue(self.loaded)
         self.assertTrue((h / "Library/Logs/qmd-refresh").is_dir(), "launchd needs the log directory before it starts the job")
         self.assertIn("every 60 minutes", p.stdout)
@@ -277,7 +279,7 @@ class LoaderTest(unittest.TestCase):
         uid = os.getuid()
         p, calls, plist, h, _ = self.run_loader(loaded=True)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual(calls, ["print", "bootout", "print", "bootstrap"])
+        self.assertEqual(calls, ["print", "bootout", "print", "enable", "bootstrap"])
         self.assertTrue(self.loaded)
         calls = (h.parent / "fake/calls").read_text().splitlines()
         self.assertIn("launchctl bootout gui/%d/local.qmd-refresh" % uid, calls)
@@ -311,7 +313,7 @@ class LoaderTest(unittest.TestCase):
         # launchd keeps the job for 3 more prints after the bootout and refuses a bootstrap meanwhile.
         p, calls, _, _, _ = self.run_loader(loaded=True, FAKE_TEARDOWN="3")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual(calls, ["print", "bootout", "print", "print", "print", "print", "bootstrap"])
+        self.assertEqual(calls, ["print", "bootout", "print", "print", "print", "print", "enable", "bootstrap"])
         self.assertTrue(self.loaded)
 
     def test_enabled_without_the_plist_fails_the_apply(self):
@@ -321,13 +323,15 @@ class LoaderTest(unittest.TestCase):
         self.assertNotIn("bootstrap", calls)
 
     def test_unapproved_host_leaves_job_unloaded_and_never_bootstraps(self):
-        # Personal Mac not listed in schedule-approvals.yaml (or missing the file) unloads if loaded and never bootstraps.
+        # Personal Mac not listed in schedule-approvals.yaml (or missing the file) unloads, disables so login will not reload it, and never bootstraps.
         for approvals, loaded in ((APPROVED_YAML, True), (None, False)):
-            p, calls, _, _, _ = self.run_loader(loaded=loaded, approvals=approvals, STEWARD_HOSTNAME="unapproved-mac")
+            p, calls, _, h, _ = self.run_loader(loaded=loaded, approvals=approvals, STEWARD_HOSTNAME="unapproved-mac")
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertNotIn("bootstrap", calls)
+            self.assertIn("disable", calls)
+            self.assertTrue((h.parent / "fake/disabled").exists())
             self.assertFalse(self.loaded)
-            self.assertIn("left unloaded", p.stdout)
+            self.assertIn("disabled and left unloaded", p.stdout)
 
     def test_missing_check_script_fails_apply_and_never_bootstraps(self):
         p, calls, _, _, _ = self.run_loader(install_check=False)
