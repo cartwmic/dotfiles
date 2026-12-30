@@ -2683,7 +2683,6 @@ assert.throws(()=>cli('intent','intent.json','--ask'),/Take out small to ask the
 assert.throws(()=>small({exceptions:['spend']}),/exceptions is not small/);
 assert.throws(()=>small({small:{reason:'It repairs one of our own tests.',repaired:' '}}),/one line in small\.repaired/);
 small();
-// The sentence comes from the request, whatever the PR says.
 data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256)+'\nNew for you: nothing  new';
 const seen=await review();
 assert.equal(seen.outcome,'reviewed',JSON.stringify(seen.summary));
@@ -2691,7 +2690,6 @@ for (const {brief} of seen.agents) {
  assert.match(brief,/The owner was not asked\. The lead says this is a small repair .*"It repairs one of our own tests\.".*Afterwards he reads only this: "Repaired the price test\."/);
  assert.doesNotMatch(brief,/Treat it as approved/);
 }
-// One reviewer who objects is enough, and his answer decides.
 reviewed(7,doubted([first,'declined']));
 await reject('',/Await owner decision fits,/,[7],'',{change:null});
 const ask=JSON.parse(fs.readFileSync(file('decision')));
@@ -2699,7 +2697,6 @@ assert.match(ask.decision,/^Merge change 7 although a reviewer objects\? You wer
 decision('fits',ask,'reject','no');
 await reject('',/answered owner card/,[7],'',{change:null});
 sql("DELETE FROM transcript WHERE event->>'$.id'='fits'");
-// Each way out lands it, and saves what was repaired for his next catch-up. Without that setting Main gets it at once.
 const ops=path.join(tmpState,'agent-ops'), news=path.join(ops,'waiting-main.json'); fs.mkdirSync(ops,{recursive:true});
 const lands=async()=>{
  fs.rmSync(news,{force:true});
@@ -2708,7 +2705,6 @@ const lands=async()=>{
  assert.match(JSON.parse(fs.readFileSync(news)).map(item=>item.text).join(),/\nSmall repair: Repaired the price test\.$/);
  return got;
 };
-// Nobody objects, and nobody is asked.
 fs.rmSync(file('decision'),{force:true}); reviewed(7);
 const told=await land('',[7],'',{change:null});
 same(told.sends.map(s=>s.thread),['coord-thread',mainThread]);
@@ -2716,7 +2712,6 @@ assert.match(told.sends[1].body,/^(?!.*Merged)[^]*Small repair: Repaired the pri
 assert.equal(fs.existsSync(file('decision')),false);
 fs.writeFileSync(path.join(ops,'notice-minutes'),'catch-up');
 await lands();
-// He reads it in an ordinary catch-up.
 const catchUp=execFileSync('python3',['-c',`
 import shutil, sys
 from pathlib import Path
@@ -2734,20 +2729,17 @@ finally:
     case.doCleanups()
 `,news],{cwd:repoRoot,encoding:'utf8'});
 assert.match(catchUp,/# Unread results and answers[^]*Small repair: Repaired the price test\./);
-// When it cannot be saved, Main gets it at once.
 fs.rmSync(news); fs.mkdirSync(news); reviewed(7);
 const direct=await land('',[7],'',{change:null});
 same(direct.sends.map(s=>s.thread),[mainThread]);
 assert.match(direct.sends[0].body,/^(?!.*Merged)[^]*Small repair: Repaired the price test\.$/);
 assert.match(JSON.stringify(direct),/Could not save the merge for main/);
-// Ordinary work is not sent to Main then.
 const ownText=data[7].body; data[7].body=pin(data[7].head).body; reviewed(7);
 const ordinary=await land('',[7],'',{change:null});
 same(ordinary.sends.map(s=>s.thread),[]);
 assert.match(JSON.stringify(ordinary),/Could not save the merge for main/);
 data[7].body=ownText;
 fs.rmdirSync(news);
-// A reviewer objects, the lead changes the work, and the same reviewer reads it again and takes the objection back.
 fs.rmSync(recordDir(7),{recursive:true,force:true});
 says=name=>name===first.name?{fits:false,fitsReason:'He would notice it.'}:{};
 await review();
@@ -2760,7 +2752,6 @@ says=()=>({});
 const again=await review();
 assert.match(again.agents.find(c=>c.name==='review-'+first.name).brief,/Last time you said it does not fit: He would notice it\./);
 await lands();
-// The owner says yes to it.
 reviewed(7,doubted([first,'declined'])); decision('fits',ask,'approve','yes');
 const yes=await land('',[7],'',{change:null});
 assert.equal(yes.outcome,'merged',JSON.stringify(yes.summary));
@@ -2778,7 +2769,6 @@ fs.writeFileSync(path.join(dir,'intents',request.sha256+'.json'),JSON.stringify(
 data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256);
 reviewed(7);
 await reject('',/approved intent/,[7],'',{change:null});
-// Work that needs no card at all has nothing to mark as small.
 bars.shared_paths=[]; fs.writeFileSync(process.env.BARS_PATH,JSON.stringify(bars));
 await reject('',/Work here needs no card/,[7],'',{change:null});
 """, repo="cartwmic/other")
