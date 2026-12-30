@@ -1667,7 +1667,7 @@ class FleetFilesTest(unittest.TestCase):
         self.assertIn("in another harness they use its cheapest read-only helper, or read directly if it has none", text)
         self.assertIn("Wait for a pull request's checks with T3's pull request watch. For a GitHub run without a pull request, or as a helper, use `run-and-wake -- gh run watch <id> --exit-status`. Wait for long jobs with `run-and-wake`. To wait for something else, use a loop with `sleep`, in the background if your program can.", text)
         self.assertIn("Builders read the files they edit and reviewers the diffs they judge.", text)
-        advisor = "Advisor tool. If you have it, call it once per session, early, before you commit to an approach. This replaces the tool's own advice to call it again before declaring done"
+        advisor = "Advisor tool. If you have it, call it only when you are stuck. This replaces the tool's own advice to call it before you start and before declaring done"
         for profile, there in (("axon-work-computer", True), ("personal", False)):
             self.assertEqual(advisor in fleet_chezmoi(profile, "cat", "~/.claude/CLAUDE.md"), there, profile)
 
