@@ -329,9 +329,12 @@ class CompleteTest(Base):
         for name in ("tt:fresh", "list:" + P2["name"]):
             self.plane.projects["TT"].labels.append({"id": "lb-" + name, "name": name})
         self.run_sync()
-        self.assertEqual({l["ticktick_id"]: l["result"] for l in self.lines()[-2:]}, {"a": "completed", "b": "completed"}, "the labels exist now")
-        self.assertLessEqual({"tt:known", "tt:fresh"}, self.plane.label_names("TT", "a", "ticktick"), "and are on the ticket before the task goes")
-        self.assertIn("list:" + P2["name"], self.plane.label_names("TT", "b", "ticktick"))
+        self.assertEqual({l["ticktick_id"]: l["result"] for l in self.lines()[-2:]}, {"a": "complete_failed:ticket-lacks-label", "b": "complete_failed:ticket-lacks-label"})
+        self.assertEqual((len(posts(self.tick)), self.undone(), self.undone("p2")), (before, ["a"], ["b"]), "the tickets still lack them")
+        self.tasks([task("a", "A again", "p1", tags=["known", "fresh"])], [task("b", "B", "p2")])
+        self.run_sync()
+        self.assertEqual({l["ticktick_id"]: l["result"] for l in self.lines()[-2:]}, {"a": "completed", "b": "complete_failed:ticket-lacks-label"})
+        self.assertLessEqual({"tt:known", "tt:fresh"}, self.plane.label_names("TT", "a", "ticktick"))
 
     def test_a_bad_path_id_is_a_logged_failure_not_a_failed_sync(self):
         self.tasks([task("..", "Odd", "p1")])

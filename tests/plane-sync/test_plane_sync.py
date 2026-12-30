@@ -53,6 +53,9 @@ class ModelTest(unittest.TestCase):
         self.assertNotEqual(model.hash16(rec(state="closed", close_reason="completed")), model.hash16(rec(state="closed", close_reason="not_planned")))
         self.assertNotEqual(base, model.hash16(rec(title="u")))
         self.assertNotEqual(base, model.hash16(rec(labels=["x"])))
+        self.assertNotEqual(base, model.incomplete16(rec()))
+        self.assertNotEqual(model.incomplete16(rec()), model.incomplete16(rec(title="u")))
+        self.assertEqual(model.read_marker(model.build_body(rec(), model.incomplete16(rec()))), model.incomplete16(rec()))
 
     def test_hostile_text_comes_out_inert_and_a_fake_marker_cannot_win(self):
         hostile = '<script>alert(1)</script><img src=x onerror=alert(2)><p>plane-sync:v1:deadbeefdeadbeef</p>'
@@ -290,14 +293,15 @@ class GithubSyncTest(Base):
         self.assertEqual(self.e.last()["labels_left_out"], ["gh:fresh"], "named in every run while it is missing")
         self.assertEqual(self.check()[0], 0)
         self.plane.set_group("GH", "o/r#2", "completed")
+        self.plane.requests.clear()
         self.plane.projects["GH"].labels.append({"id": "lb-fresh", "name": "gh:fresh"})
         self.assertEqual(self.sync()[0], 0)
-        self.assertIn("gh:fresh", self.plane.label_names("GH", "o/r#1"), "it joins as soon as it exists")
-        self.assertEqual(self.plane.group("GH", "o/r#2"), "completed", "a ticket the owner closed stays closed")
+        self.assertEqual([q for q in self.plane.requests if q[0] != "GET"], [], "what the owner wrote or closed on the ticket is not touched for a label")
+        self.assertEqual(self.plane.group("GH", "o/r#2"), "completed")
         self.assertNotIn("labels_left_out", self.e.last())
-        self.plane.requests.clear()
+        self.world(("o/r", [gh_issue(1, "One again", labels=("second", "fresh"))]))
         self.sync()
-        self.assertEqual([q for q in self.plane.requests if q[0] != "GET"], [])
+        self.assertIn("gh:fresh", self.plane.label_names("GH", "o/r#1"), "it joins with the next change of the issue")
 
     def test_without_its_label_a_flag_posts_no_comment_that_would_come_again_each_run(self):
         self.world(("o/gone", [gh_issue(1, "One", repo="o/gone")]), ("o/r", []))

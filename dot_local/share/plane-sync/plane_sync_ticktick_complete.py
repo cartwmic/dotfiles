@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 
 import plane_sync_runlog as runlog
-from plane_sync_model import SRC_LABELS, desired_labels, hash16, read_marker
+from plane_sync_model import SRC_LABELS, desired_labels, hash16, incomplete16, read_marker
 from plane_sync_plane import BudgetStop, Failure, quote
 from plane_sync_ticktick import TIMEOUT_SECONDS, TickTickHttp, base
 
@@ -74,6 +74,8 @@ def read_back(plane, project, rec):
         return None, "complete_failed:readback-mismatch"
     if item.get("archived_at"):
         return None, "complete_failed:plane-hidden"
+    if read_marker(item.get("description_html")) == incomplete16(rec):
+        return None, "complete_failed:ticket-lacks-label"
     if read_marker(item.get("description_html")) != hash16(rec):
         return None, "complete_failed:readback-mismatch"
     return item, None

@@ -148,8 +148,6 @@ def build_plan(adapter, scope, items, project, counts):
         target = plane_group(rec)
         if marker is None and group in DONE_GROUPS and target == "open":
             acts.append(Act("rewrite_marker", 3, item, rec, key=k))   # a Done item whose marker is gone: the owner closed it, so write the marker back and keep it Done
-        elif marker == incomplete16(rec) and group in OPEN_GROUPS and not project.lacks(desired_labels(rec)):
-            acts.append(Act("update", 3, item, rec, key=k))   # its missing labels exist now
         elif marker in (hash16(rec), incomplete16(rec)):
             if group in OPEN_GROUPS and flagged:
                 acts.append(Act("unvanish", 3, item, rec, key=k))
