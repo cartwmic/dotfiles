@@ -2049,6 +2049,12 @@ class InFlightCLI(FleetCase):
         self.assertIn("After your answer: Pump repair lead (AGENT-801)", r_ok.stdout)
         self.assertIn("Missing: Need cost note", r_ok.stdout)
         self.assertIn("Also: Also check logs", r_ok.stdout)
+        self.assertNotIn("Owner context (", r_ok.stdout)
+        # replyThreadId fallback (3-astra-5): resolves owner from thread_titles when card has no board item
+        self.assertEqual(
+            fleet_view.resolve_need_owner({"item": "", "reply_thread_id": "lead-801"}, {}, {"lead-801": "Pump repair lead (AGENT-801)"}, {}),
+            "Pump repair lead (AGENT-801)",
+        )
         r_retired = self.run_view("--card", "1", **extra_env)
         self.assertEqual(r_retired.returncode, 2)
         self.assertIn("no open question with fixed number 1", r_retired.stderr)

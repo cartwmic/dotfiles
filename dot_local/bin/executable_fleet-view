@@ -388,6 +388,7 @@ def need_of(row, paragraphs=None):
         "choices": [c if isinstance(c, dict) else {"value": c} for c in row.get("choices") or []],
         "runId": row["runId"], "folds": folded_ids, "is_gate": row.get("kind") != "card", "name": row.get("name") or "decision", "askedAt": row.get("askedAt"),
         "reply_to": row.get("reply_to"),
+        **({"reply_thread_id": row["replyThreadId"]} if isinstance(row.get("replyThreadId"), str) and row["replyThreadId"].strip() else {}),
     }
 
 
@@ -567,33 +568,35 @@ def _plane_description_lines(pe):
 
 
 def resolve_need_owner(need, handoffs_map, thread_titles, plane_items_map):
-    """Return a plain human-readable follow-up owner for the card's own explicit item key, or 'not recorded'."""
+    """Return a plain human-readable follow-up owner for the card's own explicit item key or reply thread, or 'not recorded'."""
     handoffs_map = handoffs_map if isinstance(handoffs_map, dict) else {}
     thread_titles = thread_titles if isinstance(thread_titles, dict) else {}
     plane_items_map = plane_items_map if isinstance(plane_items_map, dict) else {}
     bk = _item_key_from_card(need)
-    if not bk:
-        return "not recorded"
-    h = handoffs_map.get(bk) if isinstance(handoffs_map.get(bk), dict) else {}
-    tid = str(h.get("lead") or "").strip()
-    if tid and tid in thread_titles and not _RAW_ID_RE.match(thread_titles[tid]):
-        return thread_titles[tid]
-    ho = str(h.get("handoff") or "").strip()
-    if ho.startswith("Given to:"):
-        who = ho.removeprefix("Given to:").strip().rstrip(".")
-        if who in thread_titles and not _RAW_ID_RE.match(thread_titles[who]):
-            return thread_titles[who]
-        if who and not _RAW_ID_RE.match(who):
-            return who
-    pe = plane_items_map.get(bk) if isinstance(plane_items_map.get(bk), dict) else {}
-    for ln in _plane_description_lines(pe):
-        m_who = re.match(r"(?i)^Who does it:\s*(.+)$", ln)
-        if m_who:
-            who = flat(m_who.group(1))
+    if bk:
+        h = handoffs_map.get(bk) if isinstance(handoffs_map.get(bk), dict) else {}
+        tid = str(h.get("lead") or "").strip()
+        if tid and tid in thread_titles and not _RAW_ID_RE.match(thread_titles[tid]):
+            return thread_titles[tid]
+        ho = str(h.get("handoff") or "").strip()
+        if ho.startswith("Given to:"):
+            who = ho.removeprefix("Given to:").strip().rstrip(".")
             if who in thread_titles and not _RAW_ID_RE.match(thread_titles[who]):
                 return thread_titles[who]
             if who and not _RAW_ID_RE.match(who):
                 return who
+        pe = plane_items_map.get(bk) if isinstance(plane_items_map.get(bk), dict) else {}
+        for ln in _plane_description_lines(pe):
+            m_who = re.match(r"(?i)^Who does it:\s*(.+)$", ln)
+            if m_who:
+                who = flat(m_who.group(1))
+                if who in thread_titles and not _RAW_ID_RE.match(thread_titles[who]):
+                    return thread_titles[who]
+                if who and not _RAW_ID_RE.match(who):
+                    return who
+    reply_tid = str(need.get("reply_thread_id") or "").strip()
+    if reply_tid and reply_tid in thread_titles and not _RAW_ID_RE.match(thread_titles[reply_tid]):
+        return thread_titles[reply_tid]
     return "not recorded"
 
 
@@ -1840,10 +1843,13 @@ def item(now, row, n):
 
 
 def card_cmd(now, row, n):
-    """Print one open question finished (story, choices, advice, owner) under its fixed number, using the enriched check-in renderer."""
+    """Print one open question finished (story, choices, advice, owner) under its fixed number, ready to paste without writer-only notes."""
     if card_story is None:
         raise Failure("card_story module unavailable")
     data = gather(now, now - timedelta(days=3))
+    open_err = (data.get("errors") or {}).get("open")
+    if open_err:
+        raise Failure("Could not read open questions: %s" % open_err)
     try:
         paragraphs = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
         if not isinstance(paragraphs, dict):
@@ -1883,19 +1889,9 @@ def card_cmd(now, row, n):
                 plane_items_map[k]["description_html"] = v["description_html"]
     except (OSError, ValueError):
         pass
-    if ic is not None and os.environ.get("FLEET_VIEW_OWNER_CONTEXT", "1") != "0":
-        db_path = Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB)
-        unread_state_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
-        ctx_bundle = ic.resolve_all_context(
-            data=data, view=view, now=now, state_dir=state_dir(), db_path=db_path,
-            unread_state_path=unread_state_path, main_thread_id=row.get("thread"),
-            plane_prefetched=data.get("plane_prefetched"),
-        )
-        n_ctxs = ctx_bundle["need_contexts"].get(target["n"], [])
-        ctx_lines = ic.format_context_block(n_ctxs, ctx_bundle.get("plane_error"), seen_keys=set()) if n_ctxs else []
-        if ctx_lines:
-            target["context_lines"] = ctx_lines
     target["owner"] = resolve_need_owner(target, data.get("handoffs"), thread_titles, plane_items_map)
+    # Omit writer-only Owner context block from paste-ready --card N output so Main pastes it clean.
+    target.pop("context_lines", None)
     print_lines(need_lines(target, now, expand_cached=True))
     row.update(outcome="ok", item=target["runId"])
     return 0
