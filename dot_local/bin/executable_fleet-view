@@ -1741,12 +1741,12 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             raise
         replaced = False
         try:
-            os.replace(staged_name, staged_path)
-            replaced = True
             commit_unread_shown(unread_save_ctx, row)
             if "unread_save_shown" in (row.get("errors") or {}):
                 row["outcome"] = "partial"
                 return 1
+            os.replace(staged_name, staged_path)
+            replaced = True
             if main and ic is not None:
                 post_cache_err = ic.save_active_decisions_to_cache(
                     state_dir() / "plane-context-cache.json", current_shot, None
