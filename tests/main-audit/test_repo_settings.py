@@ -35,6 +35,8 @@ GH_FAKE = textwrap.dedent('''\
     path = next((a for a in args if a.startswith("repos/")), "")
     if args[1:2] == ["graphql"]:
         out({"data": {"repository": {"isSecurityPolicyEnabled": live["security_policy"]}}})
+    if path == "repos/example/retired":
+        out({"archived": True})
     if path.endswith("/private-vulnerability-reporting"):
         out(live["private_vulnerability_reporting"])
     if path.endswith("/vulnerability-alerts"):
@@ -168,6 +170,19 @@ class RepoSettingsSubcommand(unittest.TestCase):
         code, lines, err = self.run_check(AS_EXPECTED, repo=None)
         self.assertEqual((code, len(lines), [l for l in lines if not l.startswith("ok: ")]), (0, len(ONE_DIFFERENCE), []), err)
         self.assertEqual(self.log()[-1]["repo"], REPO)
+
+    def test_archived_repo_is_silent_and_next_active_repo_still_reports_drift(self):
+        self.expected.write_text('["example/retired"]\nlabels = ["old"]\n' + EXPECTED)
+        live = changed(x=ONE_DIFFERENCE["allow_merge_commit"])
+        code, lines, err = self.run_check(live, repo="example/retired")
+        self.assertEqual((code, lines, err), (0, [], ""))
+        self.assertEqual(self.log()[-1]["skipped"], "archived")
+        code, lines, err = self.run_check(live, repo=None)
+        self.assertEqual(code, 1, err)
+        self.assertEqual([line for line in lines if not line.startswith("ok: ")],
+                         ["differs: allow_merge_commit: expected false, read true"])
+        retired, active = self.log()[-2:]
+        self.assertEqual((retired["skipped"], active["repo"], active["differences"]), ("archived", REPO, 1))
 
     def test_one_changed_value_exits_1_and_names_that_value_with_what_was_expected_and_read(self):
         for key, edit in ONE_DIFFERENCE.items():

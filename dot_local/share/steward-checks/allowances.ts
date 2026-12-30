@@ -93,6 +93,7 @@ export interface Judged {
   headroomPerHour?: number | null;
   /** Hours spanned by the two readings behind `perHour`; null when `perHour` is null. */
   basisHours?: number | null;
+  recent?: { perHour: number; minutes: number; lastsUntil: string | null; aboveTarget?: boolean };
   /** Five-hour session share left for the same account (matching weekly scope); null when absent. */
   sessionLeft?: number | null;
   sessionResetsAt?: string | null;
@@ -466,6 +467,15 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
       ...(early ? { expected: early } : held ? { heldBack: held } : {}),
       runsOutAt: burn.runOutAt, resetsAt: a.resetsAt, readingAt: new Date(a.at).toISOString(), ageMinutes: Math.round((now - a.at) / 60_000), source: a.source,
     };
+    if (recent.basis && recent.rate !== null) {
+      const usable = Math.max(0, rest - held);
+      const until = usable === 0 ? a.at : recent.rate > 0 ? a.at + usable / recent.rate * HOUR_MS : Infinity;
+      log.recent = {
+        ...(early && end !== null && until > end ? { aboveTarget: true } : {}),
+        perHour: recent.rate, minutes: Math.round(recent.basis.hours * 60),
+        lastsUntil: end === null ? null : new Date(Math.min(end, until)).toISOString(),
+      };
+    }
     const name = `${owner}'s ${thing}`.replace(/^one /, "One ");
     const amount = `${name} has ${left}% left${a.resetsAt === null ? "" : ` and resets on ${day(a.resetsAt)}`}.`;
     const text = rest === 0 ? `${name} is used up. It comes back on ${day(a.resetsAt ?? now)}.`
@@ -566,7 +576,8 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
   const nullRates = { perDay: null, perHour: null, mayUsePerHour: null, headroomPerHour: null } as const;
   const unknown: Judged[] = [
     ...(t3 === undefined ? [{ name: "what only T3 shows", state: "not known" as const, why: "T3 could not be read", ...nullRates }] : []),
-    ...fromT3Now.filter((a) => !known.has(a.key)).map((a): Judged => ({ name: `${ownerOf(a, fromT3Now)} ${[a.kind, a.scope, "allowance"].filter(Boolean).join(" ")}`, state: "not known", why: outdated(a, now, repeatAt), ...nullRates })),
+    ...fromT3Now.filter((a) => !known.has(a.key)).map((a): Judged => ({ name: `${ownerOf(a, fromT3Now)} ${[a.kind, a.scope, "allowance"].filter(Boolean).join(" ")}`, driver: a.driver, kind: a.kind, scope: a.scope,
+      readingAt: new Date(a.at).toISOString(), state: "not known", why: outdated(a, now, repeatAt), ...nullRates })),
     ...(t3?.unread ?? []).filter((u) => !hub.some((h) => h.driver === u.driver)).map((u): Judged => ({ name: u.provider, state: "not known", why: "T3 has no reading", ...nullRates })),
   ];
   const least = [...speaks].sort((x, y) => x.log.left! - y.log.left!)[0];

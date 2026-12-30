@@ -177,24 +177,30 @@ def _build_card(db, card, question, answer):
     data = dict(id=card, key=question['key'], decision=question['decision'], choices=choices,
                 choice=answer['choice'], reason=answer.get('reason'), answeredBy='',
                 answeredAt=answer.get('answeredAt'))
+    if question.get("item"):
+        data["item"] = question["item"]
     if answer.get('answeredBy') and answer.get('answeredBySession') and db.execute("""
             SELECT 1 FROM auth_sessions WHERE session_id=? AND revoked_at IS NULL
               AND client_device_type IN ('desktop', 'mobile')""", (answer['answeredBySession'],)).fetchone():
         data['answeredBy'] = 'owner'
     elif (answer.get('answeredBy') == 'Main' and isinstance(answer.get('ownerMessage'), str)
           and answer['ownerMessage'].strip()):
-        message = db.execute("""
-          SELECT json_extract(payload_json, '$.text') FROM orchestration_v2_projection_messages
-          WHERE message_id=? AND thread_id=? AND role='user'
-            AND (? OR (json_extract(payload_json, '$.createdBy')='user'
-                       AND json_extract(payload_json, '$.creationSource') IN ('mobile','web')))
-            AND json_type(payload_json, '$.text')='text'
-            AND julianday(created_at)<julianday(?)
-          """, (answer['ownerMessage'], main_thread_id(), from_owner_sign_in(answer['ownerMessage']),
-                answer['answeredAt'])).fetchone()
-        if message and isinstance(message[0], str) and message[0].strip():
-            data.update(answeredBy='Main', ownerMessage=answer['ownerMessage'], messageText=message[0])
+        message = owner_message(db, answer['ownerMessage'], answer['answeredAt'])
+        if message:
+            data.update(answeredBy='Main', ownerMessage=answer['ownerMessage'], messageText=message)
     return data
+
+
+def owner_message(db, mid, before):
+    message = db.execute("""
+      SELECT json_extract(payload_json, '$.text') FROM orchestration_v2_projection_messages
+      WHERE message_id=? AND thread_id=? AND role='user'
+        AND (? OR (json_extract(payload_json, '$.createdBy')='user'
+                   AND json_extract(payload_json, '$.creationSource') IN ('mobile','web')))
+        AND json_type(payload_json, '$.text')='text'
+        AND julianday(created_at)<julianday(?)
+      """, (mid, main_thread_id(), from_owner_sign_in(mid), before)).fetchone()
+    return message[0] if message and isinstance(message[0], str) and message[0].strip() else None
 
 
 if __name__ == "__main__":

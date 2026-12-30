@@ -89,10 +89,13 @@ class ChangeCloseout(unittest.TestCase):
         self.change("intent")
         self.assertIn(str(self.form()), self.change("closeout"))
         out = self.read(self.form())
-        out["asked"] = [{"words": "let me text for a refund", "proof": "Sent a text, got the refund", "not_done": ""}]
-        out["lines"][0]["proof"] = "Sent a text, got the refund"
+        head = self.head()
+        out["observations"]["refund"] = dict(kind="use", version=head, action="Sent a text", result="Got the refund")
+        out["asked"][0]["words"] = "let me text for a refund"
+        for row in out["asked"] + out["lines"] + out["examples"]:
+            row["evidence"] = ["refund"]
         for row, name in zip(out["examples"], ("test_text", "test_date")):
-            row.update(test="test_refund.py::" + name, proof="Read the reply")
+            row["test"] = dict(version=head, command=name, result="one passed")
         out["friction"] = "the refund sandbox was down"
         self.save(self.form(), out)
         return out
@@ -169,7 +172,7 @@ class ChangeCloseout(unittest.TestCase):
         self.land()
         for source in ("owner-1", "owner-2"):
             out = self.closed_intent(source)
-            out["lines"][0].update(proof="", not_done="Moved to AGENT-2")
+            out["lines"][0].update(evidence=[], not_done="Moved to AGENT-2")
             self.save(self.form(), out)
             report = self.change("closeout")
             self.assertIn("Done: let me text for a refund", report)
@@ -277,28 +280,79 @@ class ChangeCloseout(unittest.TestCase):
         self.git("remote", "set-url", "origin", "git@github.com:Cartwmic/scratch.git")
         self.assertIn("Not done: 0", self.change("closeout"))
 
-    def test_a_named_test_must_be_on_main_and_no_test_is_reported_as_proven(self):
-        out = self.closed_intent()
-        self.assertIn("git cat-file failed: fatal: invalid object name 'origin/main'", self.change("closeout", ok=False))
-        self.assertIn("test_refund.py::test_text: git cat-file failed: fatal: invalid object name", self.rows("coordinator/actions.jsonl")[-1]["reason"])
-        self.land()
-        (self.repo / "later.py").write_text("")  # here, but not on main
-        for test, message in (("later.py::test_text", "later.py::test_text: git cat-file failed: fatal: path 'later.py' exists on disk, but not in 'origin/main'"), (str(self.repo / "later.py") + "::test_text", "::test_text: git cat-file failed"), ("tests::test_a.py", "tests::test_a.py: git cat-file failed"),
-                              ("test_refund.py::test_removed", "test_refund.py::test_removed: that name is not in the file on origin/main")):
-            out["examples"][1]["test"] = test
-            self.save(self.form(), out)
-            self.assertIn(message, self.change("closeout", ok=False))
-            row = self.rows("coordinator/actions.jsonl")[-1]  # the log alone says which request and what happened
-            self.assertIn(message, row["reason"])
-            self.assertEqual(row["sha256"], out["intent"])
-        self.assertEqual(self.friction(), [])
-        out["examples"][1]["test"] = "test_refund.py::test_date"
+    def test_earlier_reports_are_preserved_and_missing_versions_refused(self):
+        self.intent()
+        self.change("intent")
+        self.form().parent.mkdir(parents=True, exist_ok=True)
+        self.save(self.form(), {"lines": [{"proof": "earlier report"}]})
+        before = self.form().read_bytes()
+        other = Path(str(self.form()) + ".new.json")
+        self.assertIn(str(other), self.change("brief"))
+        self.assertEqual(self.form().read_bytes(), before)
+        self.assertEqual(self.read(other)["observations"], {})
+        out = self.closed_intent("other-request")
+        tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=self.repo, text=True).strip()
+        for target, version, reason in ((out["observations"]["refund"], "0" * 40, "git cat-file failed"),
+                                        (out["examples"][0]["test"], tree, "Expected commit")):
+            with self.subTest(version=version):
+                target["version"] = version
+                self.save(self.form(), out)
+                error = self.change("closeout", ok=False)
+                row = self.rows("coordinator/actions.jsonl")[-1]
+                self.assertEqual(row["sha256"], out["intent"])
+                for detail in (reason, str(self.form()), "other-request", "Reread", version):
+                    self.assertIn(detail, error)
+                    self.assertIn(detail, row["reason"])
+                self.assertEqual(self.friction(), [])
+            target["version"] = self.head()
+
+    def test_existing_report_errors_point_back_to_the_form_and_source(self):
+        self.intent()
+        self.change("intent")
+        self.change("brief")
+        for content in (self.form().read_text(), "{"):
+            self.form().write_text(content)
+            error = self.change("closeout", ok=False)
+            self.assertIn(str(self.form()), error)
+            self.assertIn("owner-1", error)
+            self.assertIn("Reread", error)
+
+    def test_review_starts_the_report_and_installation_stays_open(self):
+        self.intent()
+        self.change("intent")
+        self.assertIn(str(self.form()), self.change("brief"))
+        out = self.read(self.form())
+        head = self.head()
+        out["observations"] = {
+            "read": dict(kind="instructions", version=head, reader="fresh support agent",
+                         materials="full guide and example reply", action="Find when a refund arrives", result="Found the date"),
+            "live": dict(kind="installation", version="", action="Reopen the saved date", result=""),
+        }
+        for row in out["asked"] + out["lines"] + out["examples"]:
+            row["evidence"] = ["read", "live"]
+        out["asked"][0]["words"] = "Tell me the date"
+        for row in out["examples"]:
+            row["test"] = dict(command="test_refund", result="two passed", version=head)
+        out["friction"] = "none"
+        self.save(self.form(), out)
+        self.change("brief")
+        self.assertEqual(out, self.read(self.form()))
+        self.assertIn("installation", self.change("closeout"))
+        self.assertEqual([], self.friction())
+        out["observations"]["live"]["version"] = head
+        out["observations"]["live"]["result"] = "The saved date was still Friday"
         self.save(self.form(), out)
         report = self.change("closeout")
-        self.assertIn("Read the reply\n  Test named, not run: test_refund.py::test_date\n  Found at line 2: def test_date(): ...", report)
-        self.assertEqual(report.splitlines()[-2:], ["Not done: 0. Tests named, not run: 2",
+        self.assertEqual(report.count("The saved date was still Friday"), 1)
+        self.assertIn("two passed", report)
+        self.assertEqual(self.rows("coordinator/actions.jsonl")[-1]["tests"], 2)
+        self.assertEqual(report.splitlines()[-2:], ["Not done: 0. Test results reported separately: 2",
             "When the owner has everything they asked for, finish the item: plane-item transition AGENT-1 --state Done --group completed --owner-has '<what the owner now has, checked against their words>'"])
-        self.assertEqual(self.rows("coordinator/actions.jsonl")[-1]["not_run"], 2)
+        self.assertIn("full guide and example reply", report)
+        self.assertEqual(len(self.friction()), 1)
+
+    def head(self):
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
 
     def test_a_closeout_that_logs_nothing_stays_open(self):
         out = self.closed_intent()
