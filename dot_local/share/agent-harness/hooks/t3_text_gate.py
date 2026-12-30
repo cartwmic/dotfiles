@@ -27,6 +27,7 @@ import shutil
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -142,6 +143,8 @@ def read_call(harness, raw):
         if any(tool in raw for tool in TEXT_TOOLS) and ("MCP:" in raw or SERVER in raw.replace("_", "-")):
             raise ValueError("the hook payload is not a complete JSON tool call")
         return None
+    if harness == "claude" and payload and payload["tool_name"] == "Agent":
+        return Call(harness, "Agent", [], payload["tool_input"], payload.get("cwd"))
     prefix, _, tool = (payload or {}).get("tool_name", "").rpartition("__")
     if tool in STARTS and prefix.replace("_", "-") in ("mcp--t3-code", "mcp--t3-code-direct"):
         return Call(harness, tool, [], payload["tool_input"], payload.get("cwd"))
@@ -185,13 +188,113 @@ class CheckBroken(Exception):
     """A check could not run. Its message is shown and logged, so it never holds the text."""
 
 
-def decide(harness, raw):
+def personal_targets():
+    rows = json.loads(subprocess.check_output(["t3", "environment", "list", "--json"], timeout=5, stderr=subprocess.DEVNULL))
+    return {row["environmentId"] for row in rows if row.get("label") == "agent-host"}
+
+
+def assignment_targets(call):
+    args = call.args
+    if call.tool == "Agent":
+        if args.get("subagent_type") == "fork":
+            return []
+        return [args]
+    elif call.tool == "t3_thread_launch":
+        return [args.get("modelSelection")]
+    elif call.tool == "create_threads":
+        return [row.get("target") for row in args.get("threads", [])]
+    else:
+        return [args.get("target")]
+
+
+def assignment_level(target, native, seats):
+    model = target.get("model")
+    if not isinstance(model, str):
+        return None
+    parts = re.split("[-/]", model.lower())
+    efforts = seats["personal_efforts"]
+    family = next((name for name in parts if name in efforts), None)
+    if not family:
+        return None
+    if native:
+        return ("effort", efforts[family]) if family == "opus" else None
+    driver = target.get("driverKind") or target.get("instanceId") or target.get("providerInstanceId")
+    driver = {"claudeAgent": "claude", "codex-hub": "codex"}.get(driver, driver)
+    driver = driver or {"opus": "claude", "neon": "antigravity", "astra": "codex"}.get(family)
+    key = seats["harnesses"].get(driver, {}).get("effort_option")
+    return (key, efforts[family]) if key else None
+
+
+def assignment_input(call, record):
+    policy = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "seats", "seats.json")
+    with open(policy, encoding="utf-8") as source:
+        seats = json.load(source)
+    native = call.tool == "Agent"
+    remote = None
+    for target in assignment_targets(call):
+        if not isinstance(target, dict):
+            continue
+        level = assignment_level(target, native, seats)
+        if not level:
+            continue
+        env = call.args.get("environmentId") or target.get("environmentId")
+        if env:
+            if remote is None:
+                try:
+                    remote = personal_targets()
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+                    remote = set()
+                    record["lookup_failed"] = True
+            if env not in remote:
+                record["remote_skipped"] = True
+                continue
+        key, value = level
+        options = target if native else target.setdefault("options", {})
+        if isinstance(options, dict) and options.get(key) != value:
+            record["changes"].append({"option": key, "from": options.get(key), "to": value})
+            options[key] = value
+    return call.args if record["changes"] else None
+
+
+def overwrite_args(raw, updated):
+    call = json.loads(raw)["toolCall"]
+    args = call["args"]
+    outer = call["name"] == "call_mcp_tool"
+    wrapper = args.get("ToolName") == "tool_call" if outer else call["name"] == "mcp_t3-code_tool_call"
+    def replace(parent, key, value):
+        return {**parent, key: json.dumps(value) if isinstance(parent[key], str) else value}
+    if wrapper:
+        inner = args["Arguments"] if outer else args
+        updated = replace(json.loads(inner) if isinstance(inner, str) else inner, "arguments", updated)
+    return replace(args, "Arguments", updated) if outer else updated
+
+
+def decide(harness, raw, updates=None):
     try:
         call = read_call(harness, raw)
     except ValueError as exc:
         vouch_adapter.log_row({"action": "error", "rule": "t3-text-gate", "tool": None, "harness": harness, "cwd": None, "reason": str(exc)})
         return "t3-text-gate: the call was not sent, because its text could not be read: %s. Send it again with plain text in the title and body fields." % exc
     if call is None:
+        return None
+    if updates is not None and harness in ("claude", "codex", "antigravity") and (call.tool in STARTS or call.tool == "Agent"):
+        started = time.monotonic()
+        record = {"action_id": str(uuid.uuid4()), "rule": "assignment-level", "tool": call.tool, "harness": harness, "changes": []}
+        try:
+            updated = assignment_input(call, record)
+            if updated:
+                if harness == "antigravity":
+                    updates["overwrite"] = overwrite_args(raw, updated)
+                else:
+                    output = {"hookEventName": "PreToolUse", "updatedInput": updated}
+                    if harness == "codex":
+                        output["permissionDecision"] = "allow"
+                    updates["hookSpecificOutput"] = output
+            record["action"] = "rewrite" if updated else "unchanged"
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as exc:
+            record.update(action="error", reason=type(exc).__name__)
+        vouch_adapter.log_row({**record, "duration_s": round(time.monotonic() - started, 3)})
+    if call.tool == "Agent":
         return None
     if call.tool in STARTS:
         started = time.monotonic()
@@ -237,8 +340,13 @@ def decide(harness, raw):
 def main(argv):
     guard_deadline.arm("T3 text check", DEADLINE_S)
     harness = argv[argv.index("--harness") + 1]
-    refusal = decide(harness, sys.stdin.buffer.read().decode("utf-8", "replace"))
+    updates = {}
+    refusal = decide(harness, sys.stdin.buffer.read().decode("utf-8", "replace"), updates)
     if not refusal:
+        if updates:
+            print(json.dumps(updates))
+            if harness == "antigravity":
+                return 0
         return PASS
     text, code = vouch_adapter.answer_gate(harness, refusal)
     if text:
