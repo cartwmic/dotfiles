@@ -820,7 +820,7 @@ priv fn format_attachments_note(t3_db_path: str, attachments_json: str) -> str n
 priv fn lookup_thread_meta(paths: Paths, thread_id: str) -> ThreadMeta needs { std.sys.Fs, sqlite.SqlShim } {
     let fallback = ThreadMeta { title: "", driver: "", model: "", is_scheduled: false }
     if thread_id.is_empty() || !file_exists(paths.t3_db) { return fallback }
-    let sql = "SELECT COALESCE(json_extract(t.payload_json, '$.title'), ''), COALESCE(json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId'), ''), COALESCE(json_extract(t.payload_json, '$.modelSelection.model'), ''), CASE WHEN json_extract(t.payload_json, '$.workflowRun') IS NOT NULL OR json_extract(t.payload_json, '$.scheduledTaskId') IS NOT NULL THEN '1' ELSE '0' END FROM orchestration_v2_projection_threads t WHERE t.thread_id = ?1 AND json_valid(t.payload_json) LIMIT 1"
+    let sql = "SELECT COALESCE(json_extract(t.payload_json, '$.title'), ''), COALESCE(json_extract(t.payload_json, '$.modelSelection.instanceId'), json_extract(t.payload_json, '$.providerInstanceId'), ''), COALESCE(json_extract(t.payload_json, '$.modelSelection.model'), ''), CASE WHEN json_extract(t.payload_json, '$.workflowRun') IS NOT NULL OR json_extract(t.payload_json, '$.scheduledTaskId') IS NOT NULL THEN '1' ELSE '0' END FROM orchestration_v2_projection_threads t WHERE t.thread_id = ?1 AND json_valid(t.payload_json) LIMIT 1"
     let rows = try { sqlite.query(db_uri(paths.t3_db), sql, thread_id, "", 1, 4)? } catch { sqlite.DbErr { .. } => return fallback }
     if rows.len() < 4u64 { return fallback }
     ThreadMeta {
@@ -1323,7 +1323,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     let plan = if !meta.driver.is_empty() { normalize_plan(meta.driver, meta.model) } else { harness_to_default_plan(harness) }
 
     let ag_step_id = ""
-    if !thread_id.is_empty() && (thread_id == main_id || thread_id == coord_id || meta.title == "Main" || meta.title == "Coordinator") {
+    if !thread_id.is_empty() && (thread_id == main_id || thread_id == coord_id) {
         let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
         return 0
     }
@@ -2118,7 +2118,7 @@ priv struct McpThreadListResp {
 }
 
 // An offset into a changing list can skip work. Require one complete snapshot.
-priv fn bridge_chats(plan: str, exempt: [str], include_queued: bool) -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Process } {
+priv fn bridge_chats(plan: str, exempt: [str]) -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Process } {
     let args = "{\"allProjects\":true,\"includeSubagents\":true,\"statuses\":[\"running\",\"queued\",\"starting\",\"preparing\",\"waiting\"],\"limit\":2147483647}"
     let .Some(raw) = acp_mcp_call("t3_thread_list", args) else { return .Err("cannot list local chats") }
     let reply = try { std.json.decode<McpThreadListResp>(raw)? } catch { std.json.Bad { .. } => return .Err("invalid local chat list") }
@@ -2128,7 +2128,6 @@ priv fn bridge_chats(plan: str, exempt: [str], include_queued: bool) -> Result<V
     for item in page.threads {
         let id = item.threadId
         if id.is_empty() || item.providerInstanceId.is_empty() { return .Err("incomplete local chat identity") }
-        if !include_queued && item.status == "queued" { continue }
         if !str_in(exempt, id) && normalize_plan(item.providerInstanceId, item.model) == plan && !ids.contains(id) {
             ids.push(id.clone())
         }
@@ -2401,7 +2400,7 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
             }
         }
     } else {
-        let matched_tids = match bridge_chats(plan, exempt_threads.view_of(), true) {
+        let matched_tids = match bridge_chats(plan, exempt_threads.view_of()) {
             .Ok(ids) => { hosts_ok += 1u64; ids }
             .Err(err) => { failed_hosts += 1u64; failed_ids.push(err); [] }
         }
@@ -2423,7 +2422,7 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     loop {
         let pending: Vec<str> = []
         if !env_or("T3_ACP_MCP_NODE", "").is_empty() {
-            match bridge_chats(plan, exempt_threads.view_of(), true) {
+            match bridge_chats(plan, exempt_threads.view_of()) {
                 .Ok(ids) => { pending = ids }
                 .Err(err) => {
                     failed_hosts += 1u64
@@ -2488,26 +2487,50 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
     let utc = std.time.format_rfc3339(now)
     let now_ms = ts_ms(now)
     let exempt: Vec<str> = []
-    let main_id = env_or("PACE_CHECK_MAIN_THREAD_ID", "")
+    let main_id = configured_main_thread()
     if !main_id.is_empty() { exempt.push(main_id) }
-    let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", "")
+    let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
     if !coord_id.is_empty() { exempt.push(coord_id) }
-    if (try { std.sys.Fs.exists(paths.t3_db)? } catch { std.sys.IoError { .. } => false }) {
-        if query_active_runs_for_plan(paths, plan, exempt.view_of()) is .Ok(runs) {
-            let queued_ids: Vec<str> = []
-            for run in runs {
-                if (run.status == "queued" || run.status == "starting" || run.status == "preparing") && !queued_ids.contains(run.thread_id) {
-                    queued_ids.push(run.thread_id.clone())
+    if file_exists(paths.t3_db) {
+        let has_runs_table: Option<bool> = try {
+            let rows = sqlite.query(db_uri(paths.t3_db), "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_projection_runs'", "", "", 0, 1)?
+            .Some(!rows.is_empty())
+        } catch { sqlite.DbErr { .. } => .None }
+        let .Some(has_runs) = has_runs_table else {
+            let row = simple_log(utc, "release-next", "db-read-failed", timer.elapsed_ms())
+            row.plan = .Some(plan.clone())
+            row.error = .Some("cannot inspect queued T3 runs")
+            append_log(paths, row)
+            std.sys.Stdio.eprintln("pace-check release-next: cannot inspect queued T3 runs in ${paths.t3_db}")
+            return 1
+        }
+        if has_runs {
+            match query_active_runs_for_plan(paths, plan, exempt.view_of()) {
+                .Err(err) => {
+                    let row = simple_log(utc, "release-next", "db-read-failed", timer.elapsed_ms())
+                    row.plan = .Some(plan.clone())
+                    row.error = .Some(err.clone())
+                    append_log(paths, row)
+                    std.sys.Stdio.eprintln("pace-check release-next: $err")
+                    return 1
                 }
-            }
-            if !queued_ids.is_empty() {
-                let joined = std.text.join(queued_ids, ",")
-                let row = simple_log(utc, "release-next", "pending-queued", timer.elapsed_ms())
-                row.plan = .Some(plan.clone())
-                row.error = .Some("queued T3 runs still draining: $joined")
-                append_log(paths, row)
-                std.sys.Stdio.eprintln("pace-check release-next: $plan still has queued T3 runs waiting to save ($joined); retry shortly")
-                return 1
+                .Ok(runs) => {
+                    let queued_ids: Vec<str> = []
+                    for run in runs {
+                        if (run.status == "queued" || run.status == "starting" || run.status == "preparing") && !queued_ids.contains(run.thread_id) {
+                            queued_ids.push(run.thread_id.clone())
+                        }
+                    }
+                    if !queued_ids.is_empty() {
+                        let joined = std.text.join(queued_ids, ",")
+                        let row = simple_log(utc, "release-next", "pending-queued", timer.elapsed_ms())
+                        row.plan = .Some(plan.clone())
+                        row.error = .Some("queued T3 runs still draining: $joined")
+                        append_log(paths, row)
+                        std.sys.Stdio.eprintln("pace-check release-next: $plan still has queued T3 runs waiting to save ($joined); retry shortly")
+                        return 1
+                    }
+                }
             }
         }
     }

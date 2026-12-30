@@ -333,6 +333,69 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(self.run_cli("off").returncode, 0)
         self.assertIn("queued for waiting", self.sends_log.read_text().splitlines()[-1])
 
+    def test_release_next_exempts_file_configured_protected_chats_and_blocks_title_spoof(self):
+        self.protected_chats()
+        # Coordinator has a queued run on codex; release-next with file-configured IDs (no env vars) must still release.
+        self._add_run("coord-q", "coord-thread-1", "codex", "gpt", "2026-12-28T05:56:00Z", None)
+        t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "coord-q", status="queued")
+        coord_file = self.dir / "coordinator-thread-id"
+        coord_file.write_text("coord-thread-1\n", encoding="utf-8")
+        # Old chat titled "Coordinator" (different thread ID) must NOT bypass a plan stop or manual hold.
+        self._add_thread("old-coord", "codex", "gpt", "Coordinator", seat="Lead")
+        self.assertEqual(self.run_cli("mark", "old-coord", "--rank", "1").returncode, 0)
+        bridge = _write_fake_bin(self.dir / "bridge", """echo '{"structuredContent":{"threads":[]}}'""")
+        self.assertEqual(self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": ""}).returncode, 0)
+        old_hook = self.run_cli("hook", "codex", stdin='{"prompt":"old coord work"}', extra_env={"T3CODE_THREAD_ID": "old-coord"})
+        self.assertEqual(json.loads(old_hook.stdout)["decision"], "block")
+        # Release-next with empty env vars relies on coord_file and decision.ts / default main ID, ignoring coord-q.
+        rel = self.run_cli("release-next", "codex", extra_env={
+            "AGENT_COORDINATOR_THREAD_ID": "", "PACE_CHECK_COORD_FILE": str(coord_file),
+        })
+        self.assertEqual(rel.returncode, 0, rel.stderr)
+        self.assertIn("old-coord", rel.stdout)
+
+        # Moved held chat: hold A on gemini (rank 1) and B on codex (rank 2), move A to codex, then release-next gemini & off.
+        self.state_dir = self.dir / "state-moved-off"
+        self.sends_log.unlink(missing_ok=True)
+        self._add_thread("moved-a", "antigravity", "gemini-4-neon", "Moved A")
+        self._add_thread("stay-b", "codex", "gpt-6.3-astra", "Stay B")
+        self.run_cli("mark", "moved-a", "--rank", "1")
+        self.run_cli("mark", "stay-b", "--rank", "2")
+        self.state_dir.mkdir(exist_ok=True)
+        (self.state_dir / "queue.json").write_text(json.dumps({
+            "held": [
+                {"thread": "moved-a", "plan": "antigravity", "harness": "antigravity", "held_since": "2026-12-28T05:50:00Z",
+                 "held_since_ms": 1798437000000, "pending_nonce": "", "pending_max_seq": 0, "pending_sent_ms": 0,
+                 "messages": [{"seq": 1, "ts": "2026-12-28T05:50:00Z", "sender": "agent", "prompt": "from a", "source_id": ""}]},
+                {"thread": "stay-b", "plan": "codex", "harness": "codex", "held_since": "2026-12-28T05:51:00Z",
+                 "held_since_ms": 1798437060000, "pending_nonce": "", "pending_max_seq": 0, "pending_sent_ms": 0,
+                 "messages": [{"seq": 2, "ts": "2026-12-28T05:51:00Z", "sender": "agent", "prompt": "from b", "source_id": ""}]},
+            ],
+            "stopped_plans": [{"plan": "antigravity", "stopped_at": "2026-12-28T05:55:00Z", "reason": "test", "threads": []}],
+            "held_threads": [], "next_seq": 3,
+        }), encoding="utf-8")
+        # Move moved-a from antigravity to codex in T3 DB while held.
+        t3_store.update(self.t3_home, "orchestration_v2_projection_threads", "thread_id", "moved-a",
+                        payload_json=json.dumps({"title": "Moved A", "createdBy": "agent", "providerInstanceId": "codex",
+                                                 "modelSelection": {"instanceId": "codex", "model": "gpt-6.3-astra"},
+                                                 "lineage": {"parentThreadId": None}, "settledAt": None}))
+        # Releasing gemini must NOT release moved-a (it is now on codex).
+        rel_gem = self.run_cli("release-next", "gemini")
+        self.assertEqual(rel_gem.returncode, 0, rel_gem.stderr)
+        self.assertIn("no eligible chat", rel_gem.stdout)
+        self.assertFalse(self.sends_log.exists())
+        # Turning pacing off must release ONLY moved-a (1 chat on codex, not both moved-a and stay-b).
+        off = self.run_cli("off")
+        self.assertEqual(off.returncode, 0, off.stderr)
+        sent_threads = [json.loads(line)["thread"] for line in self.sends_log.read_text().splitlines()]
+        self.assertEqual(sent_threads, ["moved-a"])
+
+        # Corrupt T3 DB causes release-next to fail closed with db-read-failed instead of silently skipping.
+        self.t3_db.write_text("not sqlite", encoding="utf-8")
+        bad_db = self.run_cli("release-next", "codex")
+        self.assertEqual(bad_db.returncode, 1, bad_db.stdout)
+        self.assertEqual(json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"], "db-read-failed")
+
     def protected_chats(self):
         # Populate the runs table even when no eligible chat is running.
         self._add_run("main-run", "main-thread-1", "codex", "gpt", "2026-12-28T05:55:00Z", None)
@@ -1587,7 +1650,7 @@ print(json.dumps({'structuredContent': out}))
 
         # 3) Stateful fake T3_ACP_MCP_NODE covering:
         #    - complete snapshots before and after interrupts
-        #    - local lead + local delegated helper (`t3_thread_interrupt` with `stop=false`, `task_cancel` only on fallback)
+        #    - local lead + local delegated helper (`t3_thread_interrupt` with `stop=false`, never `task_cancel`)
         #    - waiting `run-and-wake` scope stopped via `systemctl --user stop`
 
         mcp_state = self.dir / "mcp-state.json"
@@ -1615,14 +1678,6 @@ print(json.dumps({'structuredContent': out}))
             "    assert 'cursor' not in payload\n"
             "    out = {'threads': st['local_threads']}\n"
             "    print(json.dumps({'structuredContent': out}))\n"
-            "elif tool == 'task_cancel':\n"
-            "    if st.get('refuse_cancel'):\n"
-            "        print(json.dumps({'isError': True, 'content': [{'type': 'text', 'text': 'cancellation refused'}]}))\n"
-            "    else:\n"
-            "        tid = payload['taskId'].replace('node:delegated-task:', 'thread:delegated-task:')\n"
-            "        st['local_threads'] = [t for t in st['local_threads'] if t['threadId'] != tid]\n"
-            "        open(state_path, 'w').write(json.dumps(st))\n"
-            "        print(json.dumps({'structuredContent': {'ok': True}}))\n"
             "elif tool == 't3_thread_interrupt':\n"
             "    tid = payload['threadId']\n"
             "    if st.get('refuse_thread') == tid:\n"
@@ -1698,7 +1753,6 @@ print(json.dumps({'structuredContent': out}))
         mcp_log.unlink(missing_ok=True)
         mcp_state.write_text(json.dumps({
             "local_threads": [{"threadId": helper, "providerInstanceId": "codex"}],
-            "refuse_cancel": True,
         }))
         helper_ok = self.run_cli("stop", "codex", extra_env={
             "T3_ACP_MCP_NODE": str(fake_mcp), "T3_ACP_MCP_ENTRYPOINT": "",
@@ -1709,7 +1763,6 @@ print(json.dumps({'structuredContent': out}))
         mcp_state.write_text(json.dumps({
             "local_threads": [{"threadId": helper, "providerInstanceId": "codex"}],
             "refuse_thread": helper,
-            "refuse_cancel": False,
         }))
         helper_refused = self.run_cli("stop", "codex", extra_env={
             "T3_ACP_MCP_NODE": str(fake_mcp), "T3_ACP_MCP_ENTRYPOINT": "",
