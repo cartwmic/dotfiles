@@ -125,7 +125,7 @@ class World:
         if r.returncode != 0:
             raise AssertionError(f"exit {r.returncode}: {r.stderr}")
 
-    def cycle(self, k, new=(), verdicts=None, now=None, settle_args=(), merge_carry=True, chat=True, ack=True):
+    def cycle(self, k, new=(), verdicts=None, now=None, settle_args=(), merge_carry=True, chat=True, ack=True, ack_now=None):
         """One whole run: inputs, carry, a register of the carried rows plus `new` (target, source[, words[, time]]) rows, a verdict by time, words or target, settle. Returns (out, settle result, NEW rows)."""
         if chat:
             self.chat(k)
@@ -142,10 +142,11 @@ class World:
         if m.returncode != 0:
             return out, m, []
         self.verdicts(out, verdicts or {})
-        s = stand("settle", "--out", out, "--now", self.day(k) if now is None else now, *settle_args)
+        settle_now = self.day(k) if now is None else now
+        s = stand("settle", "--out", out, "--now", settle_now, *settle_args)
         new_rows = tsv_rows(Path(out) / "NEW.tsv") if (Path(out) / "NEW.tsv").exists() and s.returncode == 0 else []
         if ack and s.returncode == 0 and new_rows:
-            self.assertion_ok(stand("ack", "--run-id", json.loads((Path(out) / "standing-window.json").read_text())["run_id"]))
+            self.assertion_ok(stand("ack", "--run-id", json.loads((Path(out) / "standing-window.json").read_text())["run_id"], "--now", settle_now if ack_now is None else ack_now))
         return out, s, new_rows
 
     def verdicts(self, out, by_target, default="DROPPED"):
@@ -364,14 +365,18 @@ class T(unittest.TestCase):
 
     def test_a_finding_told_shortly_before_midnight_is_not_repeated_an_hour_later(self):
         w, late = self.w, -30 / 1440
-        _, s, new = w.cycle(late - 10 / 1440, new=[("late finding", None)], now=w.day(late))
+        _, s, new = w.cycle(late - 10 / 1440, new=[("late finding", None)], now=w.day(late - 1 / 1440), ack_now=w.day(late))
         self.assertEqual((s.returncode, [r["reason"] for r in new]), (0, ["new"]))
         self.assertFalse(w.inputs(late + 1 / 24)["wake"], "00:30 next day must not repeat a finding told an hour earlier")
-        self.assertFalse(w.inputs(late + 7 / 24 + 50 / 1440)["wake"], "07:20 next day is 7h50m after send even though 8h after start")
-        self.assertTrue(w.inputs(late + 8 / 24)["wake"], "07:30 next day is due again 8 hours after send")
+        self.assertFalse(w.inputs(late + 7 / 24 + 59 / 1440)["wake"], "07:29 next day is 7h59m after delivery even though 8h after settlement")
+        self.assertTrue(w.inputs(late + 8 / 24)["wake"], "07:30 next day is due again 8 hours after delivery")
         _, s2, new2 = w.cycle(late + 8 / 24, chat=False)
         self.assertEqual((s2.returncode, [r["reason"] for r in new2]), (0, ["standing"]))
         self.assertFalse(w.inputs(late + 9 / 24)["wake"], "08:30 same day must not repeat again")
+        w2 = World()
+        _, s3, new3 = w2.cycle(-5 / 1440, new=[("midnight crossing", None)], now=w2.day(-2 / 86400), ack_now=w2.day(2 / 86400))
+        self.assertEqual((s3.returncode, [r["reason"] for r in new3]), (0, ["new"]))
+        self.assertFalse(w2.inputs(8 / 24 + 1 / 1440)["wake"], "settled at 23:59:58 and delivered at 00:00:02 must not repeat on the delivery day")
         midnight = N0.astimezone().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(datetime.timezone.utc)
         sent_late = midnight - datetime.timedelta(minutes=30)
         self.assertFalse(standing.is_due({"state": "open", "last_sent": iso(sent_late)}, sent_late + datetime.timedelta(hours=7, minutes=59, seconds=59)))
