@@ -16,6 +16,7 @@ import json
 import os
 import re
 import select
+import sqlite3
 import shutil
 import signal
 import subprocess
@@ -163,6 +164,8 @@ class Gate(unittest.TestCase):
         shutil.copy(HOOKS / "antigravity_payload.py", self.hooks / "antigravity_payload.py")  # how Antigravity's calls are read
         (self.hooks.parent / "public-text-classes.json").write_text(public_text_table.render())
         (self.hooks.parent / "seats").mkdir(exist_ok=True)
+        shutil.copy(HOOKS / "caller_limits.py", self.hooks)
+        shutil.copy(ROOT / "dot_local/share/agent-harness/agents.json", self.hooks.parent)
         shutil.copy(ROOT / "dot_local/share/agent-harness/seats/seats.json", self.hooks.parent / "seats")
         self.lib = self.home / ".local/share/gh-wrapper/lib"
         shutil.copytree(ROOT / "scripts/gh-wrapper-lib", self.lib, ignore=shutil.ignore_patterns("__pycache__"))
@@ -434,9 +437,15 @@ class Starts(Gate):
     def updated(self, harness, tool, args):
         payload = payload_of(harness, tool, args, str(self.work))
         env = dict(os.environ, HOME=str(self.home), PATH=f"{self.home}/bin:{os.environ['PATH']}")
+        env.update(T3CODE_THREAD_ID="parent", T3CODE_HOME=str(self.home / ".t3"), AGENT_HARNESS_GUARD_LOG=str(self.home / "assignments"))
         run = self._run_hook_real(harness, json.dumps(payload), env)
-        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.returncode, 10 if harness == "pi" else 0, run.stderr)
         data = json.loads(run.stdout or "{}")
+        if harness == "pi":
+            return data.get("input")
+        if harness == "cursor":
+            self.assertNotIn("permission", data)
+            return data.get("updated_input")
         if harness == "antigravity":
             self.assertNotIn("decision", data)
             return data.get("overwrite")
@@ -480,6 +489,38 @@ echo '[{"label":"agent-host","environmentId":"personal"},{"label":"office","envi
         self.assertEqual(result[0], targets[0])
         self.assertEqual(result[1]["target"]["options"], {"reasoningEffort": "medium"})
         self.assertEqual(result[2:], targets[2:])
+
+    def test_inherited_models_and_batch_records(self):
+        state = self.home / ".t3/userdata"
+        state.mkdir(parents=True)
+        parent = {"model": "claude-opus-5-5", "instanceId": "claudeAgent", "options": [{"id": "effort", "value": "high"}, {"id": "other", "value": True}]}
+        with sqlite3.connect(state / "statev2.sqlite") as db:
+            db.execute("CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,payload_json)")
+            db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('parent',1,?)", (json.dumps({"modelSelection": parent}),))
+        run = lambda tool, args: self.updated("claude", "mcp__t3-code__" + tool, args)
+        self.assertEqual(run("t3_thread_launch", {})["modelSelection"], {**parent, "options": {"effort": "low", "other": True}})
+        self.assertEqual(run("delegate_task", {})["target"], {"options": {"effort": "low"}})
+        self.assertEqual(self.updated("claude", "Agent", {"effort": "high"}), {"effort": "low"})
+        batch = [{}, {"target": {"model": "gemini-4-neon", "options": []}}, {"target": {"options": {"effort": "high"}}}]
+        result = run("create_threads", {"threads": batch})
+        self.assertEqual([r["target"]["options"] for r in result["threads"]], [{"effort": "low"}, {"thought_level": "medium"}, {"effort": "low"}])
+        start, levels = [json.loads(line) for line in (self.home / "assignments").read_text().splitlines()[-2:]]
+        self.assertEqual(start["action_id"], levels["action_id"])
+        self.assertEqual([(c["index"], c["model"], c["from"], c["to"]) for c in levels["changes"]],
+                         [(0, parent["model"], None, "low"), (1, "gemini-4-neon", None, "medium"), (2, parent["model"], "high", "low")])
+
+    def test_pi_and_cursor_start_shapes(self):
+        for harness in ("pi", "cursor"):
+            for instance in ("claude-hub", "cursor"):
+                pick = {"providerInstanceId": instance, "model": "claude-opus-5-5", "options": {"effort": "high"}}
+                for tool, args in shell_names(harness, "delegate_task", {"target": pick}):
+                    result = self.updated(harness, tool, args)
+                    if tool == "CallDynamicTool":
+                        self.assertEqual(result["namespace"], args["namespace"])
+                        result = result["arguments"]
+                        if isinstance(result, str):
+                            result = json.loads(result)
+                    self.assertEqual(result["target"], {**pick, "options": {"effort": "low"}})
 
     def test_direct_choice_and_fork_are_unchanged(self):
         pick = {"instanceId": "claudeAgent", "model": "claude-opus-5-5", "options": {"effort": "high"}}

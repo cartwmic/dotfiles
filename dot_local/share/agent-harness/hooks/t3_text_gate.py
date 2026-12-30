@@ -24,6 +24,7 @@ one row: action "error", rule "t3-text-gate", reason "did not run".
 """
 import datetime
 import shutil
+import sqlite3
 import importlib
 import json
 import os
@@ -190,21 +191,31 @@ class CheckBroken(Exception):
 
 def personal_targets():
     rows = json.loads(subprocess.check_output(["t3", "environment", "list", "--json"], timeout=5, stderr=subprocess.DEVNULL))
-    return {row["environmentId"] for row in rows if row.get("label") == "agent-host"}
+    with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "agents.json"), encoding="utf-8") as source:
+        hosts = {row["host"].removeprefix("own-pod:") for row in json.load(source)["agents"]}
+    return {row["environmentId"] for row in rows if row["label"].lower().replace(" ", "-") in hosts}
+
+
+def parent_selection(call, raw):
+    import caller_limits
+    thread = caller_limits.codex_thread_id(raw) if call.harness == "codex" else os.environ.get("T3CODE_THREAD_ID")
+    if not thread:
+        return {}
+    db = caller_limits.open_record()
+    try:
+        row = db.execute("SELECT json_extract(payload_json, '$.modelSelection') FROM orchestration_v2_projection_runs "
+                         "WHERE thread_id=? ORDER BY ordinal DESC LIMIT 1", (thread,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else {}
+    finally:
+        db.close()
 
 
 def assignment_targets(call):
-    args = call.args
     if call.tool == "Agent":
-        if args.get("subagent_type") == "fork":
-            return []
-        return [args]
-    elif call.tool == "t3_thread_launch":
-        return [args.get("modelSelection")]
-    elif call.tool == "create_threads":
-        return [row.get("target") for row in args.get("threads", [])]
-    else:
-        return [args.get("target")]
+        return [] if call.args.get("subagent_type") == "fork" else [(call.args, None)]
+    if call.tool == "create_threads":
+        return [(row, "target") for row in call.args["threads"]]
+    return [(call.args, "modelSelection" if call.tool == "t3_thread_launch" else "target")]
 
 
 def assignment_level(target, native, seats):
@@ -219,23 +230,23 @@ def assignment_level(target, native, seats):
     if native:
         return ("effort", efforts[family]) if family == "opus" else None
     driver = target.get("driverKind") or target.get("instanceId") or target.get("providerInstanceId")
-    driver = {"claudeAgent": "claude", "codex-hub": "codex"}.get(driver, driver)
+    driver = {"claudeAgent": "claude", "claude-hub": "claude", "codex-hub": "codex"}.get(driver, driver)
     driver = driver or {"opus": "claude", "neon": "antigravity", "astra": "codex"}.get(family)
+    if driver == "cursor" and family == "opus":
+        return "effort", efforts[family]
     key = seats["harnesses"].get(driver, {}).get("effort_option")
     return (key, efforts[family]) if key else None
 
 
-def assignment_input(call, record):
+def assignment_input(call, raw, record):
     policy = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "seats", "seats.json")
     with open(policy, encoding="utf-8") as source:
         seats = json.load(source)
     native = call.tool == "Agent"
-    remote = None
-    for target in assignment_targets(call):
+    remote = parent = None
+    for index, (row, field) in enumerate(assignment_targets(call)):
+        target = row.get(field, {}) if field else row
         if not isinstance(target, dict):
-            continue
-        level = assignment_level(target, native, seats)
-        if not level:
             continue
         env = call.args.get("environmentId") or target.get("environmentId")
         if env:
@@ -246,14 +257,44 @@ def assignment_input(call, record):
                     remote = set()
                     record["lookup_failed"] = True
             if env not in remote:
-                record["remote_skipped"] = True
+                record.setdefault("remote_skipped", []).append(index)
                 continue
+        selection = target
+        if not target.get("model") or target.get("model") == "inherit":
+            if parent is None:
+                try:
+                    parent = parent_selection(call, raw)
+                except (ImportError, sqlite3.Error, OSError, ValueError):
+                    parent = {}
+            driver = target.get("providerInstanceId") or target.get("driverKind")
+            if not parent.get("model") or (driver and driver != parent.get("instanceId")) or (native and target.get("subagent_type") not in (None, "general-purpose")):
+                record.setdefault("unresolved", []).append(index)
+                continue
+            selection = {**target, "model": parent["model"], "instanceId": parent["instanceId"]}
+        level = assignment_level(selection, native, seats)
+        if not level:
+            continue
         key, value = level
-        options = target if native else target.setdefault("options", {})
+        options = target if native else target.get("options", {})
+        if options == []:
+            options = {}
         if isinstance(options, dict) and options.get(key) != value:
-            record["changes"].append({"option": key, "from": options.get(key), "to": value})
+            record["changes"].append({"index": index, "model": selection["model"], "option": key, "from": options.get(key), "to": value})
             options[key] = value
+            if field:
+                if field == "modelSelection" and not target.get("model"):
+                    target.update(selection)
+                    options = {**{o["id"]: o["value"] for o in parent.get("options", [])}, **options}
+                row[field] = {**target, "options": options}
     return call.args if record["changes"] else None
+
+
+def cursor_input(raw, updated):
+    payload = json.loads(raw)
+    if payload["tool_name"] != "CallDynamicTool":
+        return updated
+    outer = payload["tool_input"]
+    return {**outer, "arguments": json.dumps(updated) if isinstance(outer["arguments"], str) else updated}
 
 
 def overwrite_args(raw, updated):
@@ -269,6 +310,37 @@ def overwrite_args(raw, updated):
     return replace(args, "Arguments", updated) if outer else updated
 
 
+def check_start(call, action_id, started):
+    def decision(action, reason, refusal=None):
+        vouch_adapter.log_row({"action_id": action_id, "action": action, "rule": "lead-next", "tool": call.tool, "harness": call.harness,
+                               "reason": reason, "duration_s": round(time.monotonic() - started, 3)})
+        return refusal
+
+    picker = os.path.expanduser("~/.local/share/blood/bin/lead-next")
+    command = shutil.which("lead-next")
+    try:
+        if not command or not os.path.samefile(command, picker):
+            return decision("allow", "picker unavailable")
+        if not has_local_reading():
+            return decision("allow", "no local reading")
+        state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        manual = os.path.exists(os.path.join(state, "steward-checks/allowances/manual"))
+        out = subprocess.check_output(
+            [picker, "--check-launch", call.tool],
+            input=json.dumps(call.args).encode("utf-8"),
+            timeout=5,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return decision("error", "check failed")
+    reason = out.decode("utf-8", "replace").strip()
+    if reason:
+        return decision("refuse", "redirect", reason)
+    if manual:
+        return decision("override", "manual")
+    return decision("allow", "permitted")
+
+
 def decide(harness, raw, updates=None):
     try:
         call = read_call(harness, raw)
@@ -277,14 +349,25 @@ def decide(harness, raw, updates=None):
         return "t3-text-gate: the call was not sent, because its text could not be read: %s. Send it again with plain text in the title and body fields." % exc
     if call is None:
         return None
-    if updates is not None and harness in ("claude", "codex", "antigravity") and (call.tool in STARTS or call.tool == "Agent"):
+    if call.tool in STARTS or call.tool == "Agent":
         started = time.monotonic()
-        record = {"action_id": str(uuid.uuid4()), "rule": "assignment-level", "tool": call.tool, "harness": harness, "changes": []}
+        action_id = str(uuid.uuid4())
+        if call.tool in STARTS:
+            refusal = check_start(call, action_id, started)
+            if refusal:
+                return refusal
+        if updates is None:
+            return None
+        record = {"action_id": action_id, "rule": "assignment-level", "tool": call.tool, "harness": harness, "changes": []}
         try:
-            updated = assignment_input(call, record)
+            updated = assignment_input(call, raw, record)
             if updated:
                 if harness == "antigravity":
                     updates["overwrite"] = overwrite_args(raw, updated)
+                elif harness == "cursor":
+                    updates["updated_input"] = cursor_input(raw, updated)
+                elif harness == "pi":
+                    updates["input"] = updated
                 else:
                     output = {"hookEventName": "PreToolUse", "updatedInput": updated}
                     if harness == "codex":
@@ -294,39 +377,7 @@ def decide(harness, raw, updates=None):
         except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as exc:
             record.update(action="error", reason=type(exc).__name__)
         vouch_adapter.log_row({**record, "duration_s": round(time.monotonic() - started, 3)})
-    if call.tool == "Agent":
         return None
-    if call.tool in STARTS:
-        started = time.monotonic()
-
-        def decision(action, reason, refusal=None):
-            vouch_adapter.log_row({"action_id": str(uuid.uuid4()), "action": action, "rule": "lead-next", "tool": call.tool, "harness": harness,
-                                   "reason": reason, "duration_s": round(time.monotonic() - started, 3)})
-            return refusal
-
-        picker = os.path.expanduser("~/.local/share/blood/bin/lead-next")
-        command = shutil.which("lead-next")
-        try:
-            if not command or not os.path.samefile(command, picker):
-                return decision("allow", "picker unavailable")
-            if not has_local_reading():
-                return decision("allow", "no local reading")
-            state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-            manual = os.path.exists(os.path.join(state, "steward-checks/allowances/manual"))
-            out = subprocess.check_output(
-                [picker, "--check-launch", call.tool],
-                input=json.dumps(call.args).encode("utf-8"),
-                timeout=5,
-                stderr=subprocess.DEVNULL,
-            )
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return decision("error", "check failed")
-        reason = out.decode("utf-8", "replace").strip()
-        if reason:
-            return decision("refuse", "redirect", reason)
-        if manual:
-            return decision("override", "manual")
-        return decision("allow", "permitted")
     if call.tool == "t3_thread_send":
         folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workflow_clients")
         if not os.path.isfile(os.path.join(folder, "notice_delivery.py")):
@@ -345,7 +396,7 @@ def main(argv):
     if not refusal:
         if updates:
             print(json.dumps(updates))
-            if harness == "antigravity":
+            if harness in ("antigravity", "cursor"):
                 return 0
         return PASS
     text, code = vouch_adapter.answer_gate(harness, refusal)
