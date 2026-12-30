@@ -6,8 +6,7 @@ set -eu
 
 bin="${GITEA_CLI_BIN:-$HOME/.local/share/gitea-cli/gt}"
 if [ ! -x "$bin" ]; then
-  echo "gt: binary not found at $bin (run ~/.local/user_scripts/install_gitea_cli.sh)" >&2
-  exit 127
+  exec agent-refuse gt binary-missing 127 "binary not found at $bin (run ~/.local/user_scripts/install_gitea_cli.sh)"
 fi
 
 if [ -z "${GITEA_CLI_HOST:-}" ]; then

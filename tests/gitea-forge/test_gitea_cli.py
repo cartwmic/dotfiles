@@ -116,8 +116,14 @@ class GiteaCliTests(unittest.TestCase):
             self.assertIn("HOST=https://example.test\n", res2.stdout)
             self.assertIn("TOKEN=explicit-tok\n", res2.stdout)
 
-            # Missing binary fails cleanly with exit 127.
-            missing_env = {**base_env, "GITEA_CLI_BIN": str(tmp_path / "missing")}
+            # Missing binary fails cleanly with exit 127 via agent-refuse.
+            refuse_bin = tmp_path / "agent-refuse"
+            refuse_bin.symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")
+            missing_env = {
+                **base_env,
+                "XDG_STATE_HOME": str(tmp_path / "state"),
+                "GITEA_CLI_BIN": str(tmp_path / "missing"),
+            }
             res3 = subprocess.run(["sh", str(WRAPPER), "version"], env=missing_env, capture_output=True, text=True)
             self.assertEqual(res3.returncode, 127)
             self.assertIn("binary not found", res3.stderr)
