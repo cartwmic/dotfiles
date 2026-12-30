@@ -3,6 +3,7 @@
 It needs the logins of this computer and costs a few cents, so it runs only with PLANE_ITEM_LIVE=1. Run it when the question to the model (ENDINGS_REQUEST) or a reviewer model changes:
 PLANE_ITEM_LIVE=1 kgate test tests/plane-page/test_live_closing.py Live.test_opus      (test_astra, test_neon)
 """
+import html
 import json
 import os
 import subprocess
@@ -38,6 +39,7 @@ JOURNEYS = {
     "a message about something else": ([], PART + "The last 55 stay unread, he agreed: t3:t/m2.", None, 1, "55"),
     "the other item does not ask for it": ([], PART + "The last 55 go on in WORK-2.", "Paint the board page blue.\nFinished when: the page is blue.", 1, "55"),
     "a part of the job has the result": ("part", LIST, None, 0, "31"),
+    "it was given to an item that is done": ("elsewhere", PART, "Read the last 55 of the 275 tasks.\nFinished when: he has their wrong decisions.", 0, "seven"),
     "only the final report has his question": ("report", LIST + COST, None, 1, "small repairs"),
     "a handover forgot the cost": (["All 275 tasks are read. The list of wrong decisions is half written.\nGiven to: mcp:the-next-lead\nStill to do: finish the list and give him the page."],
                                    LIST + " He was told on 29 December.", None, 1, "cost"),
@@ -57,6 +59,10 @@ def close(seat, name):
         items[1].update(name="Another job", description_html=paragraphs(other or "Something else"))
         comments = []
         server.state = {"requests": [], "patches": [], "items": items, "page_size": 9, "comments": {"item-1": comments}}
+        if notes == "elsewhere":
+            items[0]["description_html"] += paragraphs("Elsewhere: the last 55 tasks => WORK-2").replace("=>", "=&gt;")
+            items[1]["state"] = "s-done"
+            server.state["comments"]["item-2"] = [{"id": "p", "created_at": "2026-12-28T10:00:00Z", "comment_html": paragraphs("What the owner now has, checked against their words: The last 55 tasks were read and seven decisions in them were wrong; he has them on the page.")}]
         if notes == "part":
             items[2].update(name="Tell him what the reading cost", description_html=paragraphs("Tell him what the reading of the 275 tasks cost."), parent="item-1", state="s-done")
             server.state["comments"]["item-3"] = [{"id": "p", "created_at": "2026-12-28T10:00:00Z", "comment_html": paragraphs("What the owner now has, checked against their words: The reading of all 275 tasks cost 31 dollars, and he was told on 29 December.")}]
@@ -79,13 +85,16 @@ def close(seat, name):
                 (folder / "state" / place).write_text(json.dumps(text) + "\n")
         notes, before = notes if isinstance(notes, list) else [], dict(items[0])
         handed_over = all(command("comment", "WORK-1", "--text", text).returncode == 0 for text in notes) and items[0] == before and "closing" not in (folder / "log").read_text() if notes else True
+        saved = [c["comment_html"] for c in comments]
+        handed_over = handed_over and len(saved) == len(notes) and all(html.escape(line) in kept for text, kept in zip(notes, saved) for line in text.split("\n"))
         done = command("transition", "WORK-1", "--state", "Done", "--owner-has", closing)
         server.shutdown()
         server.server_close()
         written = [c["comment_html"] for c in comments[len(notes):]]
         said = written[-1] if written else done.stderr
+        added = [line for line in html.unescape(said.replace("<br>", "\n").replace("</p>", "")).splitlines() if code == 0 and line.startswith(("Also delivered", "Goes on in", "Left out,"))]
         once = [("item-1", {"state": "s-done"})] if code == 0 else []
-        right = handed_over and done.returncode == code and says in said and len(written) == len(once) and server.state["patches"] == once and (code != 0 or LIST in said or PART.strip() in said)
+        right = handed_over and done.returncode == code and says in said and len(written) == len(once) and server.state["patches"] == once and (code != 0 or LIST in said or PART.strip() in said) and all(line in done.stdout for line in added)
         return right, "%s | %s | %s | exit %d | %s" % ("right" if right else "WRONG", seat["name"], name, done.returncode, " / ".join(said.replace("<br>", "\n").splitlines()))
 
 

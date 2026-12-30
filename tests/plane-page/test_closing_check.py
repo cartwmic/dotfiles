@@ -74,7 +74,7 @@ class ClosingTests(unittest.TestCase):
         self.assertIn("55 tasks were left unread on purpose", asked["closing_text"])
         row = self.rows()[-1]
         self.assertEqual((row["outcome"], row["error"], row["closing"], row["closing_missing"]), ("failed", "things without an ending", "missing", 1))
-        self.assertNotIn("275", self.log.read_text(), "the log holds no text of the item")
+        self.assertNotIn("unread", self.log.read_text(), "the log holds no text of the item")
         self.stays_open(self.close("The report is there. 55 tasks were left unread on purpose."), "55 of 275")
 
     def test_a_job_where_everything_has_a_result_closes_at_the_first_try(self):
@@ -129,18 +129,19 @@ class ClosingTests(unittest.TestCase):
         self.assertEqual(self.closing().splitlines()[1:], ["Also delivered: the price: 3 dollars", "Goes on in WORK-2: the last 55 tasks", "Left out, the owner agreed (t3:t/m0): the drafts"])
 
     def test_a_part_given_away_when_the_words_were_filed_is_followed_to_its_end(self):
-        self.state["items"][0]["description_html"] = "<p>Read all 275.<br>Elsewhere: the last 55 tasks =&gt; WORK-2</p>"
-        self.reviewers.answer(moved("the last 55 tasks", "WORK-2"))
-        self.state["items"][1]["state"] = "s-gone"
-        self.stays_open(self.close("220 read."), "WORK-2 is not another open item")
-        self.state["items"][1]["state"] = "s-done"
-        self.state["comments"]["item-2"] = [{"id": "z", "created_at": "2026-12-06T10:00:00Z", "comment_html": "<p>What the owner now has, checked against their words: the last 55, 5 wrong</p>"}]
-        result = self.close("220 read.")
+        self.state["items"][0]["description_html"] = "<p>Read all of them.<br>Elsewhere: the drafts =&gt; WORK-2</p>"
+        for state, says in (("s-gone", "WORK-2 is not another open item"), ("s-done", "WORK-2 is done: say what it delivered of this")):
+            self.state["items"][1]["state"] = state
+            self.reviewers.answer(moved("the drafts", "WORK-2"))
+            self.stays_open(self.close("The rest is read."), says)
+        self.state["comments"]["item-2"] = [{"id": "z", "created_at": "2026-12-06T10:00:00Z", "comment_html": "<p>What the owner now has, checked against their words: five drafts were wrong</p>"}]
+        self.reviewers.answer({**NOTHING, "noted": [{"part": "the drafts", "result": "five were wrong"}]})
+        result = self.close("The rest is read.")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("5 wrong", self.reviewers.asked()["other_tasks"]["WORK-2"]["closed_with"])
-        self.assertEqual(self.closing().splitlines()[1:], ["Was given to WORK-2, which is done: the last 55 tasks"])
-        self.assertIn("Was given to WORK-2, which is done: the last 55 tasks", result.stdout, "the closing agent sends it up")
-        self.assertNotIn("55", self.log.read_text())
+        self.assertIn("five drafts were wrong", self.reviewers.asked()["other_tasks"]["WORK-2"]["closed_with"])
+        self.assertEqual(self.closing().splitlines()[1:], ["Also delivered: the drafts: five were wrong"])
+        self.assertIn("Also delivered: the drafts: five were wrong", result.stdout, "the closing agent sends it up")
+        self.assertNotIn("drafts", self.log.read_text(), "the log holds no text of the item")
 
     def test_every_spelling_of_the_key_is_the_same_item(self):
         self.request("r1", ["1. Every task is read, or goes on in work-3."])
