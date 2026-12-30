@@ -36,10 +36,13 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     }
     const baseStory = extractStory(item.intent as unknown as Record<string, unknown>);
     const fallbackWhat = item.intent.small?.repaired || item.intent.background || item.intent.lines?.[0] || item.title;
+    const fallbackHisWords = baseStory.his_words
+      || (/(?:t3-citation|t3-thread):\/\/\S+/i.test(item.intent.source || "") ? item.intent.source : "")
+      || ("Origin not found in the records, looked in approved intent " + item.intent.sha256.slice(0, 8));
     const story: CardStory = {
       what: baseStory.what || fallbackWhat,
       happened: new Date().toISOString().slice(0, 10) + " PR #" + pr + " (" + item.title.replace(/\s+/g, " ") + "): " + happenedDetail,
-      his_words: baseStory.his_words || "he has not said anything on this",
+      his_words: fallbackHisWords,
       today: todayDetail,
     };
     const problem = storyProblem(story as unknown as Record<string, unknown>, false);

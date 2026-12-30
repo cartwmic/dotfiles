@@ -17,7 +17,7 @@ const ORIGIN_NOT_FOUND_RE = /^origin not found in the records,\s*looked in\s+\S/
 const FILLER_PATTERNS = [
   /^(?:\d{4}-\d{2}-\d{2}\s+)?(?:the\s+)?review(?:\s+of\s+change\s+\d+(?:\s+in\s+\S+)?)?\s+left\s+(?:one|\d+)\s+issues?\s+unresolved\.?(?:\s+the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?)?$/i,
   /^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?$/i,
-  /^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+release\s+check\s+for\s+change\s+\d+\s+needs\s+your\s+decision(?:\s+because\s+[^.]{0,80})?\.?$/i,
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+release\s+check\s+for\s+change\s+\d+\s+needs\s+your\s+decision\.?$/i,
   /^(?:\d{4}-\d{2}-\d{2}\s+)?check\s+the\s+numbered\s+lines(?:\s+and\s+exclusions)?(?:\s+against\s+the\s+original\s+request)?\.?$/i,
   /^(?:tbd|todo|n\/?a|none|see above|as before|same as before|unknown)\.?$/i,
 ];
@@ -79,6 +79,7 @@ export function storyProblem(input: Record<string, unknown> | undefined | null, 
       return `story field "${field}" is generic filler and does not tell the story: "${story[field].slice(0, 120)}". Write the real plain-English facts for this item.`;
     }
   }
+  if (!/\b\d{4}-\d{2}-\d{2}\b/.test(story.happened)) return 'story field "happened" must include a real YYYY-MM-DD date saying when it happened.';
   const badDate = invalidCalendarDate(story.happened);
   if (badDate) return `story field "happened" has an invalid calendar date "${badDate}". Use a real YYYY-MM-DD date.`;
   if (!hisWordsOk(story.his_words)) {

@@ -183,12 +183,7 @@ function checkWords(record, sendWithMissing, file) {
 }
 /** Opens a card. The answer goes to the thread that asked. Without one the Coordinator gets it. */
 function askCard(ask) {
-  const { saveCardStory } = require(root + "/workflow_clients/land-io.ts");
-  const id = workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
-  if (ask.background) {
-    try { saveCardStory(id, ask.background); } catch { /* non-fatal: card is open */ }
-  }
-  return id;
+  return workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
 }
 /** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is.
  * Before opening a new card, a fresh reader compares the request against the board item's T3 owner messages; what it finds goes to the author first to repair,

@@ -328,13 +328,20 @@ workflow(
     const wantReply = String(payload.replyThreadId ?? "").trim();
     const replyBad = wantReply !== "" && !THREAD_ID_SHAPE.test(wantReply);
     const replyThreadId = replyBad ? "" : wantReply || thread.threadId;
+    const noticeBackground = payload.background || (payload.story && typeof payload.story === "object"
+      ? (["what", "happened", "his_words", "today"] as const)
+          .map(k => typeof (payload.story as Record<string, unknown>)[k] === "string" ? String((payload.story as Record<string, unknown>)[k]).replace(/\s+/g, " ").trim() : "")
+          .filter(Boolean)
+          .map(s => /[.?!\"'”’)]$/.test(s) ? s : s + ".")
+          .join(" ")
+      : "");
 
     if (sw.off) {
       const sent = yield* step(
         "off-notice",
         { returns: Schema.Struct({ delivered: Schema.Boolean, detail: Schema.String }) },
         Effect.gen(function* () {
-          const text = offNoticeText({ key, decision, recommendation: payload.recommendation, ...(payload.background ? { background: payload.background } : {}), ...(missing !== "" ? { missing } : {}), replyThreadId, links, choices: normChoices });
+          const text = offNoticeText({ key, decision, recommendation: payload.recommendation, ...(noticeBackground ? { background: noticeBackground } : {}), ...(missing !== "" ? { missing } : {}), replyThreadId, links, choices: normChoices });
           const res = yield* Effect.promise(() => deliverToThread(runCommand, mainThreadId, text, false, job));
           const delivered = res.state === "delivered";
           row({ outcome: "off", delivered, detail: res.detail });
@@ -358,7 +365,7 @@ workflow(
           return { startedAtMs: Date.now() };
         }
         // A restart runs this step again, so each thread is searched for its own message before it is sent there. When the record cannot be read it is sent: a card shown twice is better than one not shown.
-        const about = { key, runId, decision, recommendation: payload.recommendation, ...(payload.background ? { background: payload.background } : {}), ...(missing !== "" ? { missing } : {}), links, choices: normChoices };
+        const about = { key, runId, decision, recommendation: payload.recommendation, ...(noticeBackground ? { background: noticeBackground } : {}), ...(missing !== "" ? { missing } : {}), links, choices: normChoices };
         const toCoordinator = thread.threadId === "" ? { state: "absent", detail: "no Coordinator thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, thread.threadId, newCardText(about), false, job));
         let postedIn = "coordinator";
         if (toCoordinator.state !== "delivered") {

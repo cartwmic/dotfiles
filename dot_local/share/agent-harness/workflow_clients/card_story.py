@@ -30,7 +30,7 @@ ORIGIN_NOT_FOUND_RE = re.compile(r"^origin not found in the records,\s*looked in
 FILLER_PATTERNS = (
     re.compile(r"^(?:\d{4}-\d{2}-\d{2}\s+)?(?:the\s+)?review(?:\s+of\s+change\s+\d+(?:\s+in\s+\S+)?)?\s+left\s+(?:one|\d+)\s+issues?\s+unresolved\.?(?:\s+the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?)?$", re.I),
     re.compile(r"^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?$", re.I),
-    re.compile(r"^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+release\s+check\s+for\s+change\s+\d+\s+needs\s+your\s+decision(?:\s+because\s+[^.]{0,80})?\.?$", re.I),
+    re.compile(r"^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+release\s+check\s+for\s+change\s+\d+\s+needs\s+your\s+decision\.?$", re.I),
     re.compile(r"^(?:\d{4}-\d{2}-\d{2}\s+)?check\s+the\s+numbered\s+lines(?:\s+and\s+exclusions)?(?:\s+against\s+the\s+original\s+request)?\.?$", re.I),
     re.compile(r"^(?:tbd|todo|n/?a|none|see above|as before|same as before|unknown)\.?$", re.I),
 )
@@ -104,6 +104,8 @@ def story_problem(payload: dict, *, require_choices: bool = True) -> str | None:
                 f'story field "{field}" is generic filler and does not tell the story: '
                 f'"{story[field][:120]}". Write the real plain-English facts for this item.'
             )
+    if not ISO_DATE_RE.search(story["happened"]):
+        return 'story field "happened" must include a real YYYY-MM-DD date saying when it happened.'
     bad_date = _invalid_calendar_date(story["happened"])
     if bad_date:
         return f'story field "happened" has an invalid calendar date "{bad_date}". Use a real YYYY-MM-DD date.'

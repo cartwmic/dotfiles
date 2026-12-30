@@ -364,7 +364,7 @@ def do_open(call, separate=False, send_with_missing=False):
                 print(f"Could not save the draft. Keep your original input. {error}", file=sys.stderr)
         return call.finish(EXIT_USAGE, "refused-question")
     story_obj = card_story.extract_story(payload)
-    story_text = card_story.format_story(story_obj)
+    payload["story"] = story_obj
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
 
     if not separate:
@@ -406,13 +406,11 @@ def do_open(call, separate=False, send_with_missing=False):
         append_row({"workflow": "decision-open", "run": call.rec["run_id"], "stage": "decision-open", "outcome": "dup-override",
                     "card": call.rec["run_id"], "item": item})
     if outcome == "ok":
-        if call.rec["run_id"] and story_text:
+        if call.rec["run_id"] and card_story.numbers_path(state_dir()).exists():
             try:
-                card_story.save_card_story(state_dir(), call.rec["run_id"], story_text)
-                if card_story.numbers_path(state_dir()).exists():
-                    card_story.assign_card_numbers(state_dir(), [call.rec["run_id"]], prune=False)
+                card_story.assign_card_numbers(state_dir(), [call.rec["run_id"]], prune=False)
             except OSError as error:
-                print("%s: could not save card story (%s); card is still open" % (PROG, error), file=sys.stderr)
+                print("%s: could not update card number (%s); card is still open" % (PROG, error), file=sys.stderr)
         print("Card open: run %s." % call.rec["run_id"])
     elif outcome == "off":
         print("The decision inbox is off: decision sent the question to Main.")

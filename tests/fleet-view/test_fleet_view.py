@@ -1966,16 +1966,20 @@ class InFlightCLI(FleetCase):
         self.assertIn("generic filler", cs.story_problem(dict(valid, happened=filler_3388)))
         factual_with_phrase = "2026-12-30 The review left one issue unresolved: the backup script deletes older archives when two runs overlap."
         self.assertIsNone(cs.story_problem(dict(valid, happened=factual_with_phrase)))
-        # Invalid calendar date refused; Origin not found with search accepted
+        # Invalid calendar date and missing YYYY-MM-DD date refused; specific release-check cause accepted; Origin not found with search accepted
         self.assertIn("invalid calendar date", cs.story_problem(dict(valid, happened="2026-02-30 Impossible date.")))
+        self.assertIn("YYYY-MM-DD", cs.story_problem(dict(valid, happened="Yesterday the backup failed.")))
+        self.assertIsNone(cs.story_problem(dict(valid, happened="2026-12-30 The release check for change 7 needs your decision because the backup failed.")))
         self.assertIsNone(cs.story_problem(dict(valid, his_words="Origin not found in the records, looked in Main chat and Plane.")))
-        # Persistent fixed numbers survive an earlier card being answered
+        # Persistent fixed numbers survive an earlier card being answered and are NOT pruned on partial fetch errors
         tmp_st = Path(tempfile.mkdtemp(prefix="card-nums-"))
         self.addCleanup(shutil.rmtree, tmp_st, True)
         n1 = cs.assign_card_numbers(tmp_st, ["run-a", "run-b"])
         self.assertEqual(n1, {"run-a": 1, "run-b": 2})
         n2 = cs.assign_card_numbers(tmp_st, ["run-b", "run-c"])
         self.assertEqual(n2, {"run-b": 2, "run-c": 3})
+        n_err = cs.assign_card_numbers(tmp_st, [], prune=False)
+        self.assertEqual(n_err, {"run-b": 2, "run-c": 3})
         # Structured story on a card and gate keep live question visible, mark [VERBATIM], and suppress WRITE NEW
         story_text = "Nightly backup\n\nNightly backup copies app data to S3. 2026-12-30 Collided with tests. he has not said anything on this. Still finishes late."
         cs.save_card_story(tmp_st, "run-b", story_text)

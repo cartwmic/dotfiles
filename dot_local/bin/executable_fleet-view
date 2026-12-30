@@ -532,7 +532,11 @@ def gather_view(data, now, compact=False, results_since=None):
         "Notes from the Coordinator": data["notes"],
     }
     if card_story is not None and card_story.numbers_path(state_dir()).exists():
-        num_map = card_story.assign_card_numbers(state_dir(), [n.get("runId") or "" for n in needs if n.get("runId")])
+        errs = data.get("errors") if isinstance(data.get("errors"), dict) else {}
+        partial = any(errs.get(k) for k in ("open", "open_items", "gate_table", "threads"))
+        num_map = card_story.assign_card_numbers(
+            state_dir(), [n.get("runId") or "" for n in needs if n.get("runId")], prune=not partial
+        )
         numbered = []
         fallback_n = max(num_map.values(), default=0)
         for need in needs:
@@ -1871,10 +1875,26 @@ def card_cmd(now, row, n):
     try:
         cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
         for k, v in (cached_plane.get("items") or {}).items():
-            if isinstance(v, dict) and k not in plane_items_map:
+            if not isinstance(v, dict):
+                continue
+            if k not in plane_items_map:
                 plane_items_map[k] = dict(v)
+            elif not plane_items_map[k].get("description_html") and v.get("description_html"):
+                plane_items_map[k]["description_html"] = v["description_html"]
     except (OSError, ValueError):
         pass
+    if ic is not None and os.environ.get("FLEET_VIEW_OWNER_CONTEXT", "1") != "0":
+        db_path = Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB)
+        unread_state_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
+        ctx_bundle = ic.resolve_all_context(
+            data=data, view=view, now=now, state_dir=state_dir(), db_path=db_path,
+            unread_state_path=unread_state_path, main_thread_id=row.get("thread"),
+            plane_prefetched=data.get("plane_prefetched"),
+        )
+        n_ctxs = ctx_bundle["need_contexts"].get(target["n"], [])
+        ctx_lines = ic.format_owner_context(n_ctxs) if n_ctxs else []
+        if ctx_lines:
+            target["context_lines"] = ctx_lines
     target["owner"] = resolve_need_owner(target, data.get("handoffs"), thread_titles, plane_items_map)
     print_lines(need_lines(target, now, expand_cached=True))
     row.update(outcome="ok", item=target["runId"])
