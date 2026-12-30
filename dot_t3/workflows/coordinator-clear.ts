@@ -562,7 +562,7 @@ workflow(
         const st = yield* Effect.promise(() => readThreadState(threadId, READ_MESSAGES));
         if (st.ok) {
           state = st.state;
-          landed = freshRunId(st.state, freshMessage.split("\n")[0], check.runCount);
+          landed = freshRunId(st.state, freshMessage, check.runCount);
           if (landed) break;
         }
         if (i < polls - 1) yield* Effect.promise(() => timers.setTimeout(VERIFY_POLL_MS));

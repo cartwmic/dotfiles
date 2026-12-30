@@ -343,7 +343,7 @@ const calls=()=>fs.readFileSync(file('calls'),'utf8').split('\n').filter(Boolean
 const mainThread='a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
 const appendRow=row=>fs.appendFileSync(path.join(dir,'actions.jsonl'),JSON.stringify(row)+'\n');
 const plane=()=>fs.existsSync(file('plane'))?fs.readFileSync(file('plane'),'utf8').trim().split('\n').map(JSON.parse):[];
-const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin}));
+const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin,...(s.full&&{full:s.full})}));
 // `change` edits the finished review land finds. Only plain land starts a run with several PRs. null leaves the record that is there.
 async function land(fault='',prs=[7],override='',{change=r=>r,...extra}={}){
  landStep('starting land for '+prs);
@@ -669,6 +669,7 @@ openThread('settled-lead',{payload:JSON.stringify({settledAt:'2026-12-26T00:00:0
 const closedSerious=await land('',[7],'',{notifyThreadId:'lead-thread',change:r=>withFinding({serious:true,already:true})({...r,rounds:r.rounds.map(x=>({...x,run:'closed-review'}))})});
 same(closedSerious.sends.map(s=>s.thread),['coord-thread']);
 assert.match(closedSerious.sends[0].body,/It loses a space/);
+assert.match(closedSerious.sends[0].full,/\nJob: AGENT-467\nSeat: as coord-thread$/);
 const earlier=r=>{
  const old=withFinding({serious:true,already:true})({...r,rounds:[{...r.rounds[0],head:base,run:'closed-review'}]});
  return reviewers().reduce((record,seat)=>R.addReview(record,2,answerOf(seat),[]),R.newRound(old,{...r.rounds[0],run:'closed-review'}));

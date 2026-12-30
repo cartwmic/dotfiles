@@ -135,11 +135,12 @@ def body(entries):
 
 
 def job_lines(target, entries):
-    """The turn goes on with the one sender's job, else with what the chat worked on."""
-    senders = {entry['sender'] for entry in entries}
-    known = len(senders) == 1 and ' ' not in entries[0]['sender']
-    when = datetime.fromtimestamp(entries[0]['at'] if known else time.time(), timezone.utc)
-    return '\nJob: as %s at %s\nSeat: as %s' % (entries[0]['sender'] if known else target, when.isoformat(timespec='milliseconds').replace('+00:00', 'Z'), target)
+    """What each update is about: the item its sender named, else what the sending chat worked on then. Updates about several jobs name each."""
+    def job(entry):
+        sender = target if ' ' in entry['sender'] else entry['sender']
+        when = datetime.fromtimestamp(entry['at'], timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        return entry.get('job') or 'as %s at %s' % (sender, when)
+    return '\nJob: %s\nSeat: as %s' % (', '.join(dict.fromkeys(map(job, entries))), target)
 
 
 def unconfirmed(chat, pending):
@@ -262,6 +263,9 @@ def deliver(args):
     command = args[0]
     replace_key = purpose = ''
     entry = None
+    job = args.pop() if len(args) > 3 and args[-2] == '--job' else ''
+    if job:
+        args.pop()
     if command in CHATS:
         if len(args) == 4 and args[2] == '--replace' and args[3].strip():
             purpose, replace_key = args[1], args[3].strip()
@@ -278,6 +282,8 @@ def deliver(args):
         if purpose == 'correction':
             text = format_correction(text)
         entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
+        if job:
+            entry['job'] = job
         if not save_only and purpose != 'routine':
             sent = send(command, purpose, [entry])
             if not sent or command != 'main' or purpose != 'correction':

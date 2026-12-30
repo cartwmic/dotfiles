@@ -762,7 +762,7 @@ const withoutJob = (c) => {
   if (!c.args.includes('send') || c.args.includes('--wait')) return c;
   const found = /^(?:Job: .+\nSeat: as \S+\n)|\nJob: .+\nSeat: as \S+\s*$/.exec(c.stdin);
   if (!found) throw new Error('a message without its job and seat: ' + c.stdin);
-  return c.args.includes('coord-thread') || c.args.includes('a6ef7baf-c273-4a3e-91f8-535cef4d7aaf') ? { ...c, stdin: c.stdin.replace(found[0], '') } : c;
+  return c.args.includes('coord-thread') || c.args.includes('a6ef7baf-c273-4a3e-91f8-535cef4d7aaf') ? { ...c, full: c.stdin, stdin: c.stdin.replace(found[0], '') } : c;
 };
 const sends = () => t3Calls().filter((c) => !isConfigure(c) && c.args[1] !== 'settle').map(withoutJob);
 const configures = () => t3Calls().filter(isConfigure).map((c) => c.args);

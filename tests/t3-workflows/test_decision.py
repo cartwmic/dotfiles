@@ -1114,7 +1114,7 @@ same([sim.questions('decision').length, script.openCards.length], [0, 1], 'no ne
 
     def test_seeded_fault_skipping_the_reply_step_fails_the_happy_path(self):
         src = workflow_source("decision.ts")
-        anchor = "yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered, /^[A-Z]{2,}-\\d+$/.test(itemKey) ? itemKey : jobAt(replyThreadId, opened.startedAtMs)));"
+        anchor = "yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered, job ?? jobAt(replyThreadId, opened.startedAtMs)));"
         self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
         mutant = src.replace(anchor, '{ state: "delivered", detail: "" };')
         scenario("decision-seeded-real-reply", HAPPY)

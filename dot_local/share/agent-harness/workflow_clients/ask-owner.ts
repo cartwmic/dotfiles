@@ -45,9 +45,9 @@ export function collectNotices(): boolean {
   return ["10", "20", "catch-up"].includes(noticeSetting());
 }
 
-export function collectUpdate(run: OwnerRunner, chat: string, input: string, replaceKey?: string): Promise<boolean> {
+export function collectUpdate(run: OwnerRunner, chat: string, input: string, replaceKey?: string, job?: string): Promise<boolean> {
   const script = path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/notice_delivery.py");
-  const args = ["-IB", script, chat, "routine", ...(replaceKey ? ["--replace", replaceKey] : [])];
+  const args = ["-IB", script, chat, "routine", ...(replaceKey ? ["--replace", replaceKey] : []), ...(job ? ["--job", job] : [])];
   return run("python3", args, { input, timeout: 35_000 }).then(result => result.code === 0);
 }
 

@@ -247,7 +247,7 @@ runScenario(async () => {
       if (n === 'send-fresh-context') {
         if (c.helper === 'skipped') return { status: 'skipped', detail: 'new turn or busy during helper startup' };
         if (c.helper === 'sent-not-landed') return { status: 'sent', detail: 'sent' };
-        const fresh = opts.brief.split('\n').find((l) => l.includes('Fresh start after the scheduled context clear'));
+        const fresh = /.*Fresh start after the scheduled context clear.*\nJob: checks\nSeat: Coordinator/.exec(opts.brief)[0];
         runs += 1;
         msgs.push({ role: 'user', runId: `run-${runs}`, text: fresh });
         setStates([snap()]);

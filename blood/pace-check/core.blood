@@ -635,7 +635,6 @@ pub fn release_marker(nonce: str) -> str {
     "[pace-check-release:$nonce]"
 }
 
-/// The job and seat of the turn a wake starts: it goes on with what the chat worked on then.
 pub fn job_lines(thread: str, at: str) -> str {
     "Job: as $thread at $at\nSeat: as $thread"
 }

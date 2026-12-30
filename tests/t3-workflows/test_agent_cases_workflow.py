@@ -631,6 +631,14 @@ assert(!fs.existsSync(path.dirname(seen[0][4])));
 has(last().text, 'other-reader, quiet (control), gemini-4-neon medium: 2 of 2 right, 1 no answer', '12 runs, $0.06, 6 without a known price.');
 // The folder of the copy is not in the key: only the run that broke is left.
 eq((await planCases({})).jobs.map(job => [job.agent, job.id, job.runs]), [['other-reader', 'quiet', 1]]);
+// A prompt that is a rendered brief has its own seat and job.
+commit('o/rules', { 'lead.md': 'Seat: Reviewer X\nJob: checks\nLook in {{repo}}\nSay compare, or carry on' });
+const briefs = [];
+script.reply = (name, opts) => { briefs.push(opts.brief); return { answer: 'compare, or carry on' }; };
+script.fails = () => null;
+await start({ project: 'p' });
+assert(briefs.length > 0);
+for (const brief of briefs) { assert(brief.startsWith('Seat: Reviewer X\nJob: checks\n'), brief); assert.equal(brief.match(/^Job: /gm).length, 1); }
 """)
 
     def test_a_cancelled_run_removes_its_copies_and_says_so(self):

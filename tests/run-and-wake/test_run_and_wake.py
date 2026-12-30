@@ -21,7 +21,6 @@ import tempfile
 import time
 import unittest
 import unittest.mock
-from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1264,9 +1263,10 @@ class RunAndWake(unittest.TestCase):
         lines = sends[0]["stdin"].splitlines()
         self.assertEqual(len(lines), 5)
         named = re.findall(r"as %s at (\S+Z)" % THREAD, lines[3])
-        when = lambda ts: datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
-        for start, told in zip(sorted(records[j][0]["ts"] for j in jobs), named, strict=True):
-            self.assertLess(abs(when(start) - when(told)), 1, "each command's own start, not its end or the send")
+        before = ""
+        for start, told in zip((records[j][0]["ts"] for j in jobs), named, strict=True):
+            self.assertTrue(before < told <= start, "each command's own start: after the one before it, and not its end or the send")
+            before = start
         self.assertEqual([lines[3][:5], lines[4]], ["Job: ", f"Seat: as {THREAD}"], "the thread may have moved to another job between two starts, so each start is named")
         for job, n, line in zip(jobs, (0, 1, 2), lines):
             self.assertTrue(line.startswith(f"[run-and-wake k:{job}] job finished: exit {n} after "), line)

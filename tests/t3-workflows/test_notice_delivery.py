@@ -73,7 +73,7 @@ class Delivery(unittest.TestCase):
 
     def deliveries(self):
         return re.sub(r'Earlier update \(.*?\). Later corrections take precedence. ', '',
-                      re.sub(r'\nJob: as \S+ at \S+Z\nSeat: as \S+(?=\n|$)', '', self.calls.read_text())).replace('Agent update from source:\n','').splitlines()
+                      re.sub(r'\nJob: .+\nSeat: as \S+(?=\n|$)', '', self.calls.read_text())).replace('Agent update from source:\n','').splitlines()
 
     def history(self):
         data = self.home/'.t3/userdata'
@@ -224,6 +224,9 @@ print('{"structuredContent":{"delivery":"steered"}}')
         self.send('flush')
         self.send('flush')
         self.assertEqual(self.deliveries(), ['main-chat', 'first', '', 'second'])
+        named = re.findall(r'as source at (\S+Z)', self.calls.read_text().splitlines()[-2])
+        self.assertEqual(len(named), 2, 'the source may have changed its job between the two updates')
+        self.assertLess(named[0], named[1])
 
     def test_correction_reports_missing_quote_and_never_waits(self):
         self.send('main','correction',text='Revised to four')
