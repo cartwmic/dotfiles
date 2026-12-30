@@ -27,15 +27,17 @@ LIST = "He has the page with the list: all 275 tasks were read, 43 decisions wer
 COST = " The reading cost 31 dollars; he was told both on 29 December."
 PART = "He has the page with the list: 220 of the 275 tasks were read, 38 decisions were wrong, each with its reason. The reading cost 25 dollars. "
 CHAT = [("agent", "220 of the 275 tasks are read. The last 55 are small repairs. May they stay unread?"), ("user", "yes, leave those 55 unread"), ("user", "what is the weather tomorrow?")]
-# what happens: (earlier notes, closing text, text of the other open item, exit code, what the closing comment or the refusal has to say)
+# what happens: (earlier notes, each written with `plane-item comment`, or where else something stands; closing text; text of the other open item; exit code, what the closing comment or the refusal has to say)
 JOURNEYS = {
     "everything has a result": ([], LIST + COST, None, 0, "all 275 tasks were read"),
     "he agreed to leave it out": ([], PART + "The last 55 stay unread, he agreed: t3:t/m1.", None, 0, "Left out, the owner agreed (t3:t/m1)"),
     "it goes on in another item": ([], PART + "The last 55 go on in work-2.", "Read the last 55 of the 275 tasks and add the wrong decisions to the list.\nFinished when: all 275 are in the list.", 0, "Goes on in WORK-2"),
-    "only a note has the result": (["The reading of all 275 tasks cost 31 dollars, and he was told the cost on 29 December."], LIST, None, 0, "Also delivered"),
+    "only a note has the result": (["The reading of all 275 tasks cost 31 dollars, and he was told the cost on 29 December."], LIST, None, 0, "31"),
     "an agent's reason": ([], PART + "The last 55 were left unread on purpose: they are small repairs and add little.", None, 1, "55"),
     "a message about something else": ([], PART + "The last 55 stay unread, he agreed: t3:t/m2.", None, 1, "55"),
     "the other item does not ask for it": ([], PART + "The last 55 go on in WORK-2.", "Paint the board page blue.\nFinished when: the page is blue.", 1, "55"),
+    "a part of the job has the result": ("part", LIST, None, 0, "31"),
+    "only the final report has his question": ("report", LIST + COST, None, 1, "small repairs"),
     "a handover forgot the cost": (["All 275 tasks are read. The list of wrong decisions is half written.\nGiven to: mcp:the-next-lead\nStill to do: finish the list and give him the page."],
                                    LIST + " He was told on 29 December.", None, 1, "cost"),
 }
@@ -52,8 +54,11 @@ def close(seat, name):
         items = board.items(3)
         items[0].update(name="Which decisions should not have been made alone", description_html=paragraphs(TASK), state="s-prog")
         items[1].update(name="Another job", description_html=paragraphs(other or "Something else"))
-        comments = [{"id": "n%d" % n, "comment_html": paragraphs(text), "created_at": "2026-12-28T10:%02d:00Z" % n} for n, text in enumerate(notes)]
+        comments = []
         server.state = {"requests": [], "patches": [], "items": items, "page_size": 9, "comments": {"item-1": comments}}
+        if notes == "part":
+            items[2].update(name="Tell him what the reading cost", description_html=paragraphs("Tell him what the reading of the 275 tasks cost."), parent="item-1", state="s-done")
+            server.state["comments"]["item-3"] = [{"id": "p", "created_at": "2026-12-28T10:00:00Z", "comment_html": paragraphs("What the owner now has, checked against their words: The reading of all 275 tasks cost 31 dollars, and he was told on 29 December.")}]
         threading.Thread(target=server.serve_forever, daemon=True).start()
         for n, (by, text) in enumerate(CHAT):
             t3_store.add(folder / ".t3", "orchestration_v2_projection_messages", message_id="m%d" % n, thread_id="t", role="assistant" if by == "agent" else "user",
@@ -61,12 +66,25 @@ def close(seat, name):
         (folder / "seats.json").write_text(json.dumps({"reviewers": [seat]}))
         env = {**os.environ, "PLANE_BASE_URL": "http://127.0.0.1:%d" % server.server_address[1], "PLANE_API_KEY": board.KEY, "PLANE_WORKSPACE_SLUG": "personal", "PLANE_ITEM_LOG": str(folder / "log"),
                "T3CODE_HOME": str(folder / ".t3"), "XDG_STATE_HOME": str(folder / "state"), "SEAT_MODELS_PATH": str(folder / "seats.json")}
-        done = subprocess.run([sys.executable, "-B", str(board.SCRIPT), "transition", "WORK-1", "--state", "Done", "--owner-has", closing], env=env, capture_output=True, text=True)
+        def command(*args):
+            return subprocess.run([sys.executable, "-B", str(board.SCRIPT), *args], env=env, capture_output=True, text=True)
+        if notes == "report":
+            for place, text in (("coordinator/intents/r.json", {"plane": "Plane: WORK-1", "repo": "a/b", "lines": ["1. Every task is read and the wrong decisions are on one page."]}),
+                                ("coordinator/closeouts/r.json", {"observations": {"page": {"kind": "use", "action": "Opened the page", "result": "43 wrong decisions"}},
+                                                                  "asked": [{"words": "also tell me how many of them were small repairs", "evidence": [], "not_done": "not counted"}],
+                                                                  "lines": [{"line": "1. Every task is read and the wrong decisions are on one page.", "evidence": ["page"], "not_done": ""}]}),
+                                ("agent-ops/workflows.jsonl", {"key": "land-intent-r", "choice": "approve"}), ("agent-harness/agent-reports.jsonl", {"stage": "closeout", "run": "r"})):
+                (folder / "state" / place).parent.mkdir(parents=True, exist_ok=True)
+                (folder / "state" / place).write_text(json.dumps(text) + "\n")
+        notes, before = notes if isinstance(notes, list) else [], dict(items[0])
+        handed_over = all(command("comment", "WORK-1", "--text", text).returncode == 0 for text in notes) and items[0] == before and "closing" not in (folder / "log").read_text() if notes else True
+        done = command("transition", "WORK-1", "--state", "Done", "--owner-has", closing)
         server.shutdown()
         server.server_close()
         written = [c["comment_html"] for c in comments[len(notes):]]
         said = written[-1] if written else done.stderr
-        right = done.returncode == code and says in said and bool(written) == bool(server.state["patches"]) == (code == 0)
+        once = [("item-1", {"state": "s-done"})] if code == 0 else []
+        right = handed_over and done.returncode == code and says in said and len(written) == len(once) and server.state["patches"] == once and (code != 0 or LIST in said or PART.strip() in said)
         return right, "%s | %s | %s | exit %d | %s" % ("right" if right else "WRONG", seat["name"], name, done.returncode, " / ".join(said.replace("<br>", "\n").splitlines()))
 
 

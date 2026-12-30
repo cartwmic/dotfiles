@@ -128,6 +128,20 @@ class ClosingTests(unittest.TestCase):
         self.assertEqual(self.close("220 read. The rest goes on in work-2 and the drafts were left out.").returncode, 0)
         self.assertEqual(self.closing().splitlines()[1:], ["Also delivered: the price: 3 dollars", "Goes on in WORK-2: the last 55 tasks", "Left out, the owner agreed (t3:t/m0): the drafts"])
 
+    def test_a_part_given_away_when_the_words_were_filed_is_followed_to_its_end(self):
+        self.state["items"][0]["description_html"] = "<p>Read all 275.<br>Elsewhere: the last 55 tasks =&gt; WORK-2</p>"
+        self.reviewers.answer(moved("the last 55 tasks", "WORK-2"))
+        self.state["items"][1]["state"] = "s-gone"
+        self.stays_open(self.close("220 read."), "WORK-2 is not another open item")
+        self.state["items"][1]["state"] = "s-done"
+        self.state["comments"]["item-2"] = [{"id": "z", "created_at": "2026-12-06T10:00:00Z", "comment_html": "<p>What the owner now has, checked against their words: the last 55, 5 wrong</p>"}]
+        result = self.close("220 read.")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("5 wrong", self.reviewers.asked()["other_tasks"]["WORK-2"]["closed_with"])
+        self.assertEqual(self.closing().splitlines()[1:], ["Was given to WORK-2, which is done: the last 55 tasks"])
+        self.assertIn("Was given to WORK-2, which is done: the last 55 tasks", result.stdout, "the closing agent sends it up")
+        self.assertNotIn("55", self.log.read_text())
+
     def test_every_spelling_of_the_key_is_the_same_item(self):
         self.request("r1", ["1. Every task is read, or goes on in work-3."])
         for spelling in ("WORK-1", "work-1", "WORK-01"):
@@ -140,18 +154,19 @@ class ClosingTests(unittest.TestCase):
         self.state["items"][0]["state"], self.state["patches"][:] = "s-todo", []
         self.assertEqual((self.close(item="WORK-01").returncode, self.state["patches"]), (1, []), "an approved request without a report holds it too")
 
-    def test_whatever_the_final_report_leaves_open_reaches_the_reader(self):
+    def test_the_whole_final_report_reaches_the_reader(self):
         self.request("r1", ["1. " + "long " * 60 + "END"])
         report = Path(self.tmp.name) / ".local/state/coordinator/closeouts/r1.json"
         rows = {"asked": [{"words": "his words", "not_done": "not seen"}], "lines": [{"line": "1. " + "long " * 60 + "END", "not_done": "later"}],
-                "examples": [{"example": "an example", "evidence": ["live"], "not_done": ""}], "observations": {"live": {"kind": "installation", "result": "", "action": "See it at night"}}}
+                "examples": [{"example": "an example", "evidence": ["live"], "not_done": ""}], "observations": {"live": {"kind": "installation", "result": "", "action": "See it at night"}, "tried": {"kind": "use", "result": "It took 3 seconds", "action": "Tried it"}}}
+        rows["asked"].append({"words": "how long does it take?", "evidence": ["tried"], "not_done": ""})
         report.write_text(json.dumps(rows))
         self.assertEqual(self.close().returncode, 0)
-        self.assertEqual(self.reviewers.asked()["reports_not_done"], ["his words -> NOT DONE: not seen", "1. " + "long " * 60 + "END -> NOT DONE: later", "an example -> STILL TO BE SEEN: See it at night"])
+        self.assertEqual(self.reviewers.asked()["final_reports"], ["The owner: his words -> NOT DONE: not seen", "The owner: how long does it take? -> SEEN: It took 3 seconds", "1. " + "long " * 60 + "END -> NOT DONE: later", "an example -> STILL TO BE SEEN: See it at night"])
         self.state["items"][0]["state"] = "s-todo"
         report.with_name("r1.json.new.json").write_text(json.dumps({"lines": [{"line": "new form", "not_done": "x"}]}))
         self.assertEqual(self.close().returncode, 0)
-        self.assertEqual(self.reviewers.asked()["reports_not_done"], ["new form -> NOT DONE: x"], "the report in the new form replaces the old one")
+        self.assertEqual(self.reviewers.asked()["final_reports"], ["new form -> NOT DONE: x"], "the report in the new form replaces the old one")
         report.with_name("r1.json.new.json").write_text("{")
         self.state["items"][0]["state"], self.state["patches"][:] = "s-todo", []
         result = self.close()
@@ -159,7 +174,7 @@ class ClosingTests(unittest.TestCase):
         for file in (report, report.with_name("r1.json.new.json")):
             file.unlink()
         self.assertEqual(self.close().returncode, 0)
-        self.assertIn("not on this computer", self.reviewers.asked()["reports_not_done"][0])
+        self.assertIn("not on this computer", self.reviewers.asked()["final_reports"][0])
 
     def test_the_reader_gets_the_approved_lines_and_what_the_reports_call_not_done(self):
         self.request("r1", ["1. Every task is read."], not_done="55 are kept for WORK-2")
@@ -167,7 +182,7 @@ class ClosingTests(unittest.TestCase):
         self.run_script("comment", "WORK-1", "--text", "First part is live.")
         self.assertEqual(self.close().returncode, 0)
         asked = self.reviewers.asked()
-        self.assertEqual((asked["approved_requests"], asked["reports_not_done"]), ([{"lines": ["1. Every task is read."], "not_part_of_it": []}], ["1. Every task is read. -> NOT DONE: 55 are kept for WORK-2"]))
+        self.assertEqual((asked["approved_requests"], asked["final_reports"]), ([{"lines": ["1. Every task is read."], "not_part_of_it": []}], ["1. Every task is read. -> NOT DONE: 55 are kept for WORK-2"]))
         self.assertIn("First part is live.", asked["earlier_notes"][0])
         self.assertEqual(list(asked["other_tasks"]), ["WORK-2"], "a task that only a report names is there too")
 
