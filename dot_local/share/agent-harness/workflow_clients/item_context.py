@@ -3704,17 +3704,9 @@ def consolidate_unread_lines(
         prefix = "" if newest_res.startswith(newest_title) and not req_bit else f"{newest_title}{req_bit} — "
         def _last_call_line(it_d: dict) -> str | None:
             import unread_results as _ur
-            is_doc_d = _ur.is_doc_item(it_d)
-            is_open_d = _ur.is_open_work(it_d) or _is_open_item(it_d)
-            parts: list[str] = []
-            ml = _ur.item_meta_line(it_d)
-            if ml:
-                parts.append(ml)
-            if (not is_doc_d) and (not is_open_d) and (int(it_d.get("shown_count") or 0) >= 1 or bool(it_d.get("kept_until_next"))):
-                uid_d = str(it_d.get("id") or "")
-                keep_tok = f"keep {num_by_id[uid_d]}" if uid_d in num_by_id else f"keep --id {uid_d}"
-                parts.append(f'**LAST TIME SHOWN — say "{keep_tok}" to hold it for next time, otherwise it leaves the list (still findable with "bring back")**')
-            return " · ".join(parts) if parts else None
+            uid_d = str(it_d.get("id") or "")
+            keep_tok = f"keep {num_by_id[uid_d]}" if uid_d in num_by_id else f"keep --id {uid_d}"
+            return _ur.item_last_call_line(it_d, keep_tok)
 
         out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {prefix}{newest_res}{newest_tag}")
         lc_newest = _last_call_line(newest)
@@ -3765,6 +3757,11 @@ def consolidate_unread_lines(
     if footer_lines:
         out.extend(footer_lines)
     memo_stats["expanded_ids"] = list(ordered_active_ids)
+    memo_stats["display_groups"] = {
+        str(groups[gk]["title"]): [str(x.get("id") or "") for x in groups[gk]["items"] if x.get("id")]
+        for gk in group_order
+        if groups[gk].get("title")
+    }
     return out, covered_pr_refs, covered_board_keys, memo_stats
 
 

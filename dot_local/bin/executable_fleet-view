@@ -926,6 +926,20 @@ def read_unread_results(thread, since, now, explicit_since=None, notices_file=No
     if not env.get("UNREAD_RESULTS_PY") and fallback_py.is_file():
         env["UNREAD_RESULTS_PY"] = str(fallback_py)
     sync_error = None
+    confirm_failed = False
+    t3_db = Path(os.environ.get("FLEET_VIEW_T3_DB") or Path.home() / ".t3/userdata/statev2.sqlite")
+    if save_shown and t3_db.is_file():
+        confirm_argv = [cmd, "confirm-shown", "--thread", thread, "--db", str(t3_db), "--state", str(state_file)]
+        if check_in_id:
+            confirm_argv += ["--check-in-id", str(check_in_id)]
+        try:
+            c_rc, c_out, c_err = _run_unread_with_pgkill(confirm_argv, env, 15)
+            if c_rc != 0:
+                confirm_failed = True
+                sync_error = "unread-results confirm-shown exit %s: %s" % (c_rc, one_line(c_err or c_out, 180))
+        except (OSError, subprocess.TimeoutExpired) as error:
+            confirm_failed = True
+            sync_error = "unread-results confirm-shown: %s" % one_line(error, 180)
     ingested = set()
     pending_notices = set()
     sync_locked = False
@@ -995,22 +1009,13 @@ def read_unread_results(thread, since, now, explicit_since=None, notices_file=No
                         sync_error = "unread-results sync returned unreadable output"
             except (OSError, subprocess.TimeoutExpired) as error:
                 sync_error = "unread-results sync: %s" % one_line(error, 180)
-    t3_db = Path(os.environ.get("FLEET_VIEW_T3_DB") or Path.home() / ".t3/userdata/statev2.sqlite")
-    if save_shown and t3_db.is_file():
-        confirm_argv = [cmd, "confirm-shown", "--thread", thread, "--db", str(t3_db), "--state", str(state_file)]
-        if check_in_id:
-            confirm_argv += ["--check-in-id", str(check_in_id)]
-        try:
-            _run_unread_with_pgkill(confirm_argv, env, 15)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
     render_argv = [cmd, "render", "--thread", thread, "--state", str(state_file)]
     if check_in_id:
         render_argv += ["--check-in-id", str(check_in_id)]
     if since is not None:
         render_argv += ["--since", fs.utc_stamp(since)]
     snap_path = None
-    if save_shown:
+    if save_shown and not confirm_failed:
         state_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd, raw_snap = tempfile.mkstemp(dir=state_file.parent, prefix=".unread-shot-", suffix=".json")
         os.close(fd)
@@ -1535,14 +1540,18 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         memo_stats["misses"] += u_stats["misses"]
         memo_hit_ids.extend(u_stats.get("hit_ids") or [])
         expanded_unread_ids = u_stats.get("expanded_ids") or []
-        if unread_save_ctx is not None and expanded_unread_ids:
+        display_groups = u_stats.get("display_groups") or {}
+        if unread_save_ctx is not None and (expanded_unread_ids or display_groups):
             try:
                 snap_p = unread_save_ctx[3]
                 snap_obj = json.loads(snap_p.read_text(encoding="utf-8"))
-                snap_obj["expanded_ids"] = list(expanded_unread_ids)
+                if expanded_unread_ids:
+                    snap_obj["expanded_ids"] = list(expanded_unread_ids)
+                if display_groups:
+                    snap_obj["display_groups"] = dict(display_groups)
                 snap_p.write_text(json.dumps(snap_obj, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                sys.stderr.write("fleet-view: warning: could not update unread snapshot: %s\n" % one_line(exc, 160))
 
     # Render `# Open changes`, every visible group (including Coordinator notes IN DISPLAY ORDER, 2-astra-17), and `# Held threads` with memo keys!
     def _render_memo_bullet(section_name, bullet_text, ctxs, board_ks, *, stable_id="", require_context_line=False):

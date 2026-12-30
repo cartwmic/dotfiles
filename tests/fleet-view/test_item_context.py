@@ -1294,9 +1294,11 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             self.assertIn("Architecture page", out3)
             self.assertIn("Plug in patch cable", out3)
 
-            # Cutover archive banner renders through fleet-view, stays when unposted, retires after finished Main reply with URL
+            # Cutover archive banner renders through fleet-view, stays when unposted, retires after finished Main reply with archive banner wording
             ur_cmd = [sys.executable, str(ROOT / "dot_local/share/agent-harness/workflow_clients/unread_results.py")]
-            r_cut = subprocess.run([ur_cmd[0], ur_cmd[1], "cutover", "--id", "cut-fv", "--url", "https://shartifacts.example.invalid/view/fv-arch", "--keep-doc-since", "2026-12-27T08:00:00Z", "--state", str(ur_path), "--log", str(state_dir / "unread-results.jsonl")], capture_output=True, text=True, env=env, check=False)
+            fv_page = state_dir / "fv-archive.md"
+            fv_page.write_text("# Archive\n- [m-0001] (2026-12-30T05:05:00Z) Server fan check\n", encoding="utf-8")
+            r_cut = subprocess.run([ur_cmd[0], ur_cmd[1], "cutover", "--id", "cut-fv", "--url", "https://shartifacts.example.invalid/view/fv-arch", "--page-file", str(fv_page), "--state", str(ur_path), "--log", str(state_dir / "unread-results.jsonl")], capture_output=True, text=True, env=env, check=False)
             self.assertEqual(r_cut.returncode, 0, r_cut.stderr)
             out_cut1 = run_fv("--since", "2026-12-30T04:00:00Z", now_iso="2026-12-30T06:25:00Z")
             self.assertIn("LAST TIME SHOWN:", out_cut1)
@@ -1304,8 +1306,8 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             # Interrupted before Main posts archive URL -> banner STILL appears!
             out_cut_retry = run_fv("--since", "2026-12-30T04:00:00Z", now_iso="2026-12-30T06:26:00Z")
             self.assertIn("https://shartifacts.example.invalid/view/fv-arch", out_cut_retry)
-            # Finished Main reply posts archive URL -> next catch-up retires the banner!
-            post_main_reply("m-fin-cut", "2026-12-30T06:30:00Z", "Archive: https://shartifacts.example.invalid/view/fv-arch", streaming=False)
+            # Finished Main reply posts archive URL with archive banner -> next catch-up retires the banner!
+            post_main_reply("m-fin-cut", "2026-12-30T06:30:00Z", "LAST TIME SHOWN: Permanent archive https://shartifacts.example.invalid/view/fv-arch", streaming=False)
             out_cut_done = run_fv("--since", "2026-12-30T04:00:00Z", now_iso="2026-12-30T06:35:00Z")
             self.assertNotIn("https://shartifacts.example.invalid/view/fv-arch", out_cut_done)
 

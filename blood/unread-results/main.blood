@@ -177,6 +177,11 @@ priv fn load_store(path: str) -> Store needs { std.sys.Fs } fails { DomainErr } 
                     if ld.items.lookup(store.items[i].id) is .Some(li) {
                         if li.open_question is .Some(true) {
                             store.items[i].open_work = true
+                        } else if li.open_question is .Some(false) {
+                            let k = store.items[i].kind
+                            if k != "doc" && k != "chore" && k != "unresolved" {
+                                store.items[i].open_work = false
+                            }
                         }
                     }
                 }
@@ -210,7 +215,7 @@ priv fn read_finished_assistant_replies(
     db_path: str,
     thread: str,
     since_utc: str,
-) -> Vec<str> needs { std.sys.Fs, sqlite.SqlShim } {
+) -> Vec<str> needs { std.sys.Fs, sqlite.SqlShim } fails { DomainErr } {
     let out: Vec<str> = []
     if std.text.trim(thread).is_empty() || std.text.trim(since_utc).is_empty() {
         return out
@@ -226,7 +231,7 @@ priv fn read_finished_assistant_replies(
             2,
             1,
         )?
-    } catch { _ => return out }
+    } catch { e => fail DomainErr { detail: "cannot read assistant replies from ${db_path}: ${e}", code: 1u8 } }
     for raw in rows {
         let p_opt: Option<MsgPayload> = try { .Some(std.json.decode<MsgPayload>(raw)?) } catch { _ => .None }
         if p_opt is .Some(p) {
@@ -483,16 +488,29 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), auto_cleared_ids: auto_cleared_ids_opt, check_in_id: check_in_id.clone(), cleared: cleared_opt, count: .Some(unread_cnt), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.shown_ids.clone()), item_versions: .Some(out.versions.clone()), outcome: "ok", restored: .None, selection: .None, shown: .Some(out.shown_ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "confirm-shown" {
-            let ac = if store.last_shown.lookup(thread) is .Some(prev_s) && !prev_s.utc.is_empty() {
-                let reps = read_finished_assistant_replies(db_path, thread, prev_s.utc)
-                apply_confirm_shown(mut store, thread, reps.view_of(), utc)
-            } else {
-                IdVersionsOut { ids: [], versions: Map.new(), titles: [] }
+            let ac_ids: Vec<str> = []
+            let ac_vers = Map.new<str, str>()
+            let conf_all: Vec<str> = []
+            let th_keys: Vec<str> = []
+            if store.last_shown.contains(thread) { th_keys.push(thread.clone()) }
+            for k in store.last_shown.keys() {
+                if k != thread { th_keys.push(k.clone()) }
+            }
+            for th_id in th_keys {
+                if store.last_shown.lookup(th_id) is .Some(prev_s) && !prev_s.utc.is_empty() {
+                    let reps = read_finished_assistant_replies(db_path, th_id, prev_s.utc)?
+                    let ac = apply_confirm_shown(mut store, th_id, reps.view_of(), utc)
+                    for id in ac.ids { ac_ids.push(id.clone()) }
+                    for vk in ac.versions.keys() {
+                        if ac.versions.lookup(vk) is .Some(vv) { ac_vers.insert(vk.clone(), vv.clone()) }
+                    }
+                    for cid in ac.confirmed_ids { conf_all.push(cid.clone()) }
+                }
             }
             save_store(sp, store)?
-            let cleared_opt: Option<u64> = if ac.ids.is_empty() { .None } else { .Some(ac.ids.len()) }
-            let ac_ids_opt: Option<Vec<str>> = if ac.ids.is_empty() { .None } else { .Some(ac.ids.clone()) }
-            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), auto_cleared_ids: ac_ids_opt, check_in_id: check_in_id.clone(), cleared: cleared_opt, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(ac.ids), item_versions: .Some(ac.versions), outcome: "ok", restored: .None, selection: .None, shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
+            let cleared_opt: Option<u64> = if ac_ids.is_empty() { .None } else { .Some(ac_ids.len()) }
+            let ac_ids_opt: Option<Vec<str>> = if ac_ids.is_empty() { .None } else { .Some(ac_ids.clone()) }
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), auto_cleared_ids: ac_ids_opt, check_in_id: check_in_id.clone(), cleared: cleared_opt, count: .Some(conf_all.len()), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(conf_all), item_versions: .Some(ac_vers), outcome: "ok", restored: .None, selection: .None, shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "show" {
             let sub: Option<str> = if !pos.is_empty() { .Some(pos[0u64].clone()) } else { subject_arg }
@@ -570,17 +588,18 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             let cid = if !id_tokens.is_empty() { id_tokens[0u64].clone() } else { "" }
             let u = url_arg ?? ""
             let lbl = if label_arg == "19 December backlog" { "Older finished work archive" } else { label_arg }
-            let page_ids_opt: Option<Vec<str>> = match page_file_arg {
-                .Some(pf) if !std.text.trim(pf).is_empty() => {
-                    let raw_pg = try { std.sys.Fs.read_text(pf)? } catch {
-                        std.sys.IoError { kind, .. } => fail DomainErr { detail: "cannot read cutover page ${pf}: ${kind.message()}", code: 1u8 },
-                        std.Malformed { .. } => fail DomainErr { detail: "invalid UTF-8 in cutover page ${pf}", code: 1u8 },
-                    }
-                    .Some(extract_page_item_ids(raw_pg))
-                },
-                _ => .None,
+            let .Some(pf) = page_file_arg else {
+                fail DomainErr { detail: "cutover requires --page-file PATH", code: 2u8 }
             }
-            let out = apply_cutover(mut store, cid, u, lbl, keep_doc_since_arg, before, utc, page_ids_opt)?
+            if std.text.trim(pf).is_empty() {
+                fail DomainErr { detail: "cutover requires --page-file PATH", code: 2u8 }
+            }
+            let raw_pg = try { std.sys.Fs.read_text(pf)? } catch {
+                std.sys.IoError { kind, .. } => fail DomainErr { detail: "cannot read cutover page ${pf}: ${kind.message()}", code: 1u8 },
+                std.Malformed { .. } => fail DomainErr { detail: "invalid UTF-8 in cutover page ${pf}", code: 1u8 },
+            }
+            let page_entries_opt: Option<Vec<PageEntry>> = .Some(extract_page_entries(raw_pg))
+            let out = apply_cutover(mut store, cid, u, lbl, keep_doc_since_arg, before, utc, page_entries_opt)?
             save_store(sp, store)?
             let archived = out.ids.len()
             let _ = try { std.sys.Stdio.write_out("Archived ${archived} items into cutover ${cid}.\n")? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }

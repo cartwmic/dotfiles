@@ -1585,7 +1585,12 @@ else:
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertIn("LAST TIME SHOWN", r2.stdout)
 
-            # Finished Catch-up 2 reply -> Catch-up 3 auto-clears m-0001
+            # Casual mention of last-call item WITHOUT warning does NOT auto-clear it; finished Catch-up 2 reply WITH warning DOES
+            post_reply("rep-casual-lc", "2026-12-30T01:22:00Z", "By the way, Backup ok came up earlier.", streaming=False)
+            r2_still = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-2b", "--save-shown"], state=st, log=lg, now="2026-12-30T01:23:00Z")
+            self.assertEqual(r2_still.returncode, 0, r2_still.stderr)
+            self.assertIn("LAST TIME SHOWN", r2_still.stdout)
+
             post_reply("rep-2", "2026-12-30T01:25:00Z", "1. Backup ok — LAST TIME SHOWN.", streaming=False)
             r3 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-3", "--save-shown"], state=st, log=lg, now="2026-12-30T01:30:00Z")
             self.assertEqual(r3.returncode, 0, r3.stderr)
@@ -1622,9 +1627,9 @@ else:
             self.assertEqual(ru.returncode, 0, ru.stderr)
             self.assertIn("Restored 1 item.", ru.stdout)
 
-            # --page-file refuses unknown ID and moves nothing
+            # --page-file refuses unknown ID and moves nothing; also ignores prose cross-refs
             bad_page = self.tmp / f"bad-page-{Path(runner[0]).name}.md"
-            bad_page.write_text("- [m-0001] Backup ok\n- [m-9999] Missing item\n", encoding="utf-8")
+            bad_page.write_text("Note: see [m-0004] for background.\n- [m-0001] Backup ok\n- [m-9999] Missing item\n", encoding="utf-8")
             r_bad_cut = self.run_cli(
                 runner,
                 ["cutover", "--id", "cut-bad", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(bad_page)],
@@ -1633,9 +1638,20 @@ else:
             self.assertEqual(r_bad_cut.returncode, 2)
             self.assertIn("m-9999", r_bad_cut.stderr)
 
+            # --page-file refuses stale published timestamp
+            stale_page = self.tmp / f"stale-page-{Path(runner[0]).name}.md"
+            stale_page.write_text("- [m-0001] (2026-12-20T00:00:00Z) Backup ok\n", encoding="utf-8")
+            r_stale_cut = self.run_cli(
+                runner,
+                ["cutover", "--id", "cut-stale", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(stale_page)],
+                state=st, log=lg,
+            )
+            self.assertEqual(r_stale_cut.returncode, 2)
+            self.assertIn("stale", r_stale_cut.stderr.lower())
+
             # --page-file moves EXACTLY listed IDs and merges distinct links + newest recorded author from m-0002 onto m-0003
             good_page = self.tmp / f"good-page-{Path(runner[0]).name}.md"
-            good_page.write_text("# Archive\n- [m-0001] Backup ok\n- [m-0002] Trust audit old\n", encoding="utf-8")
+            good_page.write_text("# Archive\nProse cross-ref to m-0004 must be ignored.\n- [m-0001] (2026-12-30T01:05:00Z) Backup ok\n- [m-0002] (2026-12-29T09:00:00Z) Trust audit old\n", encoding="utf-8")
             rcut = self.run_cli(
                 runner,
                 ["cutover", "--id", "cut-1", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(good_page)],
@@ -1656,20 +1672,30 @@ else:
             self.assertEqual(after_cut["m-0007"]["status"], "unread")
             self.assertEqual(after_cut["m-0006"]["kind"], "doc")
 
-            # Archive line stays across interrupted run, retires after finished reply with URL, keep --archive holds 1 extra showing
+            # Archive line stays across interrupted run AND bare URL mention, retires after finished reply with banner wording, keep --archive holds 1 extra showing
             r_after_cut = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--db", str(db_lc), "--check-in-id", "ci-5", "--save-shown"], state=st, log=lg, now="2026-12-30T02:05:00Z")
             self.assertIn("LAST TIME SHOWN:", r_after_cut.stdout)
+            post_reply("rep-cut-bare", "2026-12-30T02:05:30Z", "Looked at https://shartifacts.example.invalid/view/cut1 earlier.", streaming=False)
             r_cut_int = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--db", str(db_lc), "--check-in-id", "ci-5b", "--save-shown"], state=st, log=lg, now="2026-12-30T02:06:00Z")
             self.assertIn("LAST TIME SHOWN:", r_cut_int.stdout)
-            post_reply("rep-cut-1", "2026-12-30T02:07:00Z", "Older archive: https://shartifacts.example.invalid/view/cut1", streaming=False)
-            self.run_cli(runner, ["confirm-shown", "--thread", "thread-main", "--db", str(db_lc)], state=st, log=lg, now="2026-12-30T02:08:00Z")
+            post_reply("rep-cut-1", "2026-12-30T02:07:00Z", "LAST TIME SHOWN: Older finished work archive moved to https://shartifacts.example.invalid/view/cut1", streaming=False)
+            # Cross-thread confirm-shown from a fresh Main thread still confirms thread-main's reply!
+            self.run_cli(runner, ["confirm-shown", "--thread", "thread-main-fresh", "--db", str(db_lc)], state=st, log=lg, now="2026-12-30T02:08:00Z")
             rk_arch = self.run_cli(runner, ["keep", "--archive"], state=st, log=lg)
             self.assertEqual(rk_arch.returncode, 0, rk_arch.stderr)
             r_arch_again = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--db", str(db_lc), "--check-in-id", "ci-6", "--save-shown"], state=st, log=lg, now="2026-12-30T02:10:00Z")
             self.assertIn("LAST TIME SHOWN:", r_arch_again.stdout)
-            post_reply("rep-cut-2", "2026-12-30T02:12:00Z", "Archive again: https://shartifacts.example.invalid/view/cut1", streaming=False)
+            post_reply("rep-cut-2", "2026-12-30T02:12:00Z", "LAST TIME SHOWN: Permanent archive https://shartifacts.example.invalid/view/cut1", streaming=False)
             r_arch_gone = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--db", str(db_lc), "--check-in-id", "ci-7", "--save-shown"], state=st, log=lg, now="2026-12-30T02:15:00Z")
             self.assertNotIn("LAST TIME SHOWN:", r_arch_gone.stdout)
+
+            # Simulate an update AFTER cutover adding a new link and newer author onto m-0003, then restore-cutover MUST preserve both!
+            cur_doc = json.loads(st.read_text(encoding="utf-8"))
+            for it in cur_doc["items"]:
+                if it["id"] == "m-0003":
+                    it["links"].append("https://shartifacts.example.invalid/view/AddedLater?v=2#sec")
+                    it["author_thread"] = "mcp:newer-author-after-cutover"
+            st.write_text(json.dumps(cur_doc, indent=2) + "\n", encoding="utf-8")
 
             ru_cut = self.run_cli(runner, ["unseen", "m-0001"], state=st, log=lg)
             self.assertEqual(ru_cut.returncode, 0, ru_cut.stderr)
@@ -1681,7 +1707,8 @@ else:
             after_res = {it["id"]: it for it in json.loads(st.read_text(encoding="utf-8"))["items"]}
             self.assertEqual(after_res["m-0001"].get("background"), "Background: 2026-12-30 Backup check history.")
             self.assertNotIn("https://shartifacts.example.invalid/view/ta1-extra", after_res["m-0003"]["links"])
-            self.assertIsNone(after_res["m-0003"].get("author_thread"))
+            self.assertIn("https://shartifacts.example.invalid/view/AddedLater?v=2#sec", after_res["m-0003"]["links"])
+            self.assertEqual(after_res["m-0003"].get("author_thread"), "mcp:newer-author-after-cutover")
 
     def test_apply_ops_update_reset_reopen_chore_and_unresolved_notice(self):
         store = {
@@ -1719,9 +1746,10 @@ else:
         self.assertEqual(chore_item["kind"], "chore")
         self.assertTrue(UR.is_open_work(chore_item))
 
-        # Unresolved notice stays protected as open work, then resolves via update
-        nid = UR._append_verbatim_notice_item(store, "n-1", "2026-12-30T02:15:00Z", "mcp:lead-1", "Unresolved: backup failed on node 2.", "2026-12-30T02:15:00Z")
+        # Real verbatim Unresolved: notice (notice:unres-1) stays protected as open work, then resolves via update
+        nid = UR._append_verbatim_notice_item(store, "notice:unres-1", "2026-12-30T02:15:00Z", "mcp:lead-1", "Unresolved: backup failed on node 2.", "2026-12-30T02:15:00Z")
         unres = [it for it in store["items"] if it["id"] == nid][0]
+        self.assertTrue(UR.is_verbatim_notice_item(unres))
         self.assertEqual(unres["kind"], "unresolved")
         self.assertTrue(UR.is_open_work(unres))
         UR.apply_ops(
@@ -1730,8 +1758,46 @@ else:
             self.db,
             self.sign_in,
         )
-        self.assertEqual(unres["kind"], "answer")
+        self.assertEqual(unres["kind"], "news")
         self.assertFalse(UR.is_open_work(unres))
+
+        # Direct question with open_question=True -> update with open_question=False clears open_work
+        UR.apply_ops(
+            store,
+            {"updates": [], "adds": [{"subject": "Questions", "kind": "question", "title": "Cable length", "request": "How long is the cable?", "result": "Has not been answered yet.", "open_question": True, "source_message_id": "s5", "asked_at": "2026-12-30T02:25:00Z"}]},
+            self.db,
+            self.sign_in,
+        )
+        q_item = [it for it in store["items"] if it["title"] == "Cable length"][0]
+        self.assertTrue(UR.is_open_work(q_item))
+        UR.apply_ops(
+            store,
+            {"updates": [{"id": q_item["id"], "result": "It is 3 meters.", "open_question": False, "source_message_id": "s6", "updated_at": "2026-12-30T02:30:00Z"}], "adds": []},
+            self.db,
+            self.sign_in,
+        )
+        self.assertFalse(UR.is_open_work(q_item))
+
+        # Saved notice with Chore: prefix is protected as chore, and Saved update from mcp: yields effective_author_thread
+        cid = UR._append_verbatim_notice_item(store, "notice:chore-1", "2026-12-30T02:35:00Z", "mcp:lead-2", "Chore: reboot the router upstairs.", "2026-12-30T02:35:00Z")
+        ch_n = [it for it in store["items"] if it["id"] == cid][0]
+        self.assertEqual(ch_n["kind"], "chore")
+        self.assertTrue(UR.is_open_work(ch_n))
+        self.assertEqual(UR.effective_author_thread({"request": "Saved update from mcp:73124055-f673-4d34-b32d-76e7b74320f2"}), "mcp:73124055-f673-4d34-b32d-76e7b74320f2")
+
+        # Duplicate replay with corrected background resets shown_count and reopens
+        q_item["status"] = "auto_cleared"
+        q_item["shown_count"] = 1
+        q_item["auto_cleared_version_at"] = "2026-12-30T02:30:00Z"
+        UR.apply_ops(
+            store,
+            {"updates": [], "adds": [{"subject": "Questions", "kind": "answer", "title": "Cable length", "request": "How long is the cable?", "result": "It is 3 meters.", "background": "Background: measured with tape.", "source_message_id": "s6", "asked_at": "2026-12-30T02:25:00Z", "updated_at": "2026-12-30T02:30:00Z"}]},
+            self.db,
+            self.sign_in,
+        )
+        self.assertEqual(q_item["status"], "unread")
+        self.assertEqual(q_item["shown_count"], 0)
+        self.assertEqual(q_item.get("background"), "Background: measured with tape.")
 
 
 if __name__ == "__main__":
