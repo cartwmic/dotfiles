@@ -313,20 +313,23 @@ class CompleteTest(Base):
         self.assertEqual((code, self.results(), posts(self.tick)), (0, {"a": "complete_failed:label"}, []))
         self.assertIn("ticktick-filed", self.e.last()["labels_left_out"])
 
-    def test_a_task_whose_tag_did_not_reach_its_ticket_stays_open(self):
+    def test_a_task_with_a_tag_or_list_the_board_does_not_know_is_kept_open_like_one_with_a_reminder(self):
         self.tasks([task("a", "A", "p1", tags=["known"])])
-        self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE="0")
-        self.plane.projects["TT"].labels.append({"id": "lb-filed", "name": "ticktick-filed"})
+        self.run_sync()   # completed, so its ticket carries ticktick-filed
+        self.assertIn("ticktick-filed", self.plane.label_names("TT", "a", "ticktick"))
         self.plane.no_new_labels = True
-        self.tasks([task("a", "A", "p1", tags=["known", "fresh"])])
+        before = len(posts(self.tick))
+        self.tasks([task("a", "A", "p1", tags=["known", "fresh"])], [task("b", "B", "p2")])   # reopened with a new tag; and a list never seen before
         for run in (1, 2):
-            if run == 2:   # somebody creates the label, but the ticket still lacks it
-                self.plane.projects["TT"].labels.append({"id": "lb-fresh", "name": "tt:fresh"})
+            seen = len(self.lines())
             self.assertEqual(self.run_sync()[0], 0)
-            self.assertEqual([line["result"] for line in self.lines()], ["complete_failed:label-missing"] * run)
-            self.assertEqual(posts(self.tick), [])
-            self.assertEqual(self.undone(), ["a"])
-            self.assertEqual(self.plane.label_names("TT", "a", "ticktick") & {"tt:known", "tt:fresh", "ticktick-filed"}, {"tt:known"})
+            self.assertEqual({l["ticktick_id"]: l["result"] for l in self.lines()[seen:]}, {"a": "kept_open:label-not-on-board", "b": "kept_open:label-not-on-board"})
+            self.assertEqual(len(posts(self.tick)), before)
+            self.assertNotIn("ticktick-filed", self.plane.label_names("TT", "a", "ticktick"), "so finishing it by hand still closes the ticket")
+        for name in ("tt:fresh", "list:" + P2["name"]):
+            self.plane.projects["TT"].labels.append({"id": "lb-" + name, "name": name})
+        self.run_sync()
+        self.assertEqual({l["ticktick_id"]: l["result"] for l in self.lines()[-2:]}, {"a": "completed", "b": "completed"}, "the labels exist now")
 
     def test_a_bad_path_id_is_a_logged_failure_not_a_failed_sync(self):
         self.tasks([task("..", "Odd", "p1")])

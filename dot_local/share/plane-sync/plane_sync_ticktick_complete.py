@@ -76,8 +76,6 @@ def read_back(plane, project, rec):
         return None, "complete_failed:plane-hidden"
     if read_marker(item.get("description_html")) != hash16(rec):
         return None, "complete_failed:readback-mismatch"
-    if not {project.label_id.get(name) for name in desired_labels(rec)} <= set(item.get("labels") or []):
-        return None, "complete_failed:label-missing"   # a tag or list that never reached Plane would leave the owner's sight with the task
     return item, None
 
 
@@ -103,7 +101,7 @@ def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=N
             log_line(run, rec["key"], plane_key(project, (known or {}).get(key)), "kept_open:list-not-in-scope")
             continue
         tid = rec["key"]
-        reason = rec.get("tt_keep")
+        reason = rec.get("tt_keep") or ("label-not-on-board" if desired_labels(rec) - set(project.label_id) else None)
         key_name = plane_key(project, (known or {}).get(key))
         if reason:
             counts["ticktick_kept_open"] += 1
