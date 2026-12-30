@@ -14,6 +14,18 @@ priv fn turn(mut to: Vec<str>, chat: str, hour: str, tokens: str, driver: str, m
     row(mut to, "${chat}|${hour[0u64..10u64]}|${driver}|${model}|0|0|0|${tokens}|0|${hour}:10|${hour}:20|${chat}-${hour}")
 }
 
+priv fn fixture_turns(tflat: [str]) -> Read {
+    let turns: Vec<Turn> = []
+    let spans: Vec<Span> = []
+    let j = 0u64
+    while j + 12u64 <= tflat.len() {
+        turns.push(Turn { thread: tflat[j].clone(), day: tflat[j + 1u64].clone(), provider: cost_provider(tflat[j + 2u64]), model: tflat[j + 3u64].clone(), tokens: [0u64, 0u64, 0u64, u64_of(tflat[j + 7u64])] })
+        spans.push(Span { id: tflat[j + 11u64].clone(), start: tflat[j + 9u64].clone(), end: tflat[j + 10u64].clone() })
+        j = j + 12u64
+    }
+    Read { turns: turns, spans: spans, no_count: 0u64 }
+}
+
 priv fn chat(mut to: Vec<str>, name: str, title: str, parent: str, workflow: bool) {
     row(mut to, "${name}|${parent}|${title}||2026-01-01T10:30|${if workflow { "1" } else { "0" }}")
 }
@@ -70,7 +82,7 @@ priv fn made(since: str, until: str, rows: bool, more: bool, assignments: bool) 
         "long", "2026-01-02T11", "AGENT-3/4: do both", "0", "2026-01-03T11",
     ])
     let costs = cost_rows(flat, total)?
-    written(since, until, rows, assignments, total, "0", costs, move turn_rows(t), move c, move events)
+    written(since, until, rows, assignments, total, "0", costs, move fixture_turns(t), move c, move events)
 }
 
 test "a period shows every task with its models, reviews and helpers included, and adds up" {
