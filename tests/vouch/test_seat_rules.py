@@ -90,6 +90,17 @@ class SeatRules(unittest.TestCase):
     def test_main_keeps_its_model_its_plain_english_and_its_bounds(self):
         self.need("main", ("`seat-models get main`", "plain English", "without inferring missing permission"))
 
+    def test_lead_excludes_grok_and_seats_keep_council_and_leaving_pr_comments(self):
+        self.need("lead", ("Nothing of our work runs on Grok",))
+        src_lead = (REPO / "dot_local/share/agent-harness/rules/seats/lead.md").read_text(encoding="utf-8")
+        self.assertIn("Nothing of our work runs on Grok", src_lead)
+        data = json.loads((SEATS / "seats.json").read_text(encoding="utf-8"))
+        for seat in ("coordinator", "lead", "reviewer"):
+            self.assertIn("council", data["seats"][seat]["skills"]["keep"])
+            self.assertIn("leaving-pr-comments", data["seats"][seat]["skills"]["keep"])
+        self.assertIn("council", data["helper_settings"]["builder"]["skills"]["keep"])
+        self.assertIn("leaving-pr-comments", data["helper_settings"]["builder"]["skills"]["keep"])
+
     def test_main_never_reads_a_batch_reply_as_consent_a_card_must_give(self):
         self.need("main", ("never bypassing explicit per-card approval rules in `main-inbox`",))
 

@@ -415,11 +415,13 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 .config/systemd/user/qmd-refresh.service
 .config/systemd/user/qmd-refresh.timer
 93_qmd_refresh_systemd.sh
-.local/user_scripts/qmd_refresh_check.py
 {{- else if not $qmdOn }}
 # qmd.refresh.enabled is false: chezmoi leaves the units alone; the load script (93) stops the timer and removes them.
 .config/systemd/user/qmd-refresh.service
 .config/systemd/user/qmd-refresh.timer
+{{- end }}
+{{- if or (ne .profile "personal") (includeTemplate "container" . | fromJson).enabled }}
+.local/user_scripts/qmd_refresh_check.py
 {{- end }}
 {{- if and $qmdLinux (not $qmdOn) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/qmd-refresh.timer"))) }}
 93_qmd_refresh_systemd.sh

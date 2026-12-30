@@ -132,9 +132,11 @@ class IgnoreTest(unittest.TestCase):
         self.assertEqual(ignored("personal", data=OFF, timer_installed=False), {*UNIT_PATHS, LOADER_NAME})
 
     def test_work_termux_and_macos_get_nothing(self):
-        for profile, os_name in (("axon-work-computer", "linux"), ("termux", "linux"), ("personal", "darwin"), ("axon-work-computer", "darwin")):
+        for profile, os_name in (("axon-work-computer", "linux"), ("termux", "linux"), ("axon-work-computer", "darwin")):
             with self.subTest(profile=profile, os=os_name):
                 self.assertEqual(ignored(profile, os_name), set(ALL))
+        # Personal macOS gets qmd_refresh_check.py (used by 71_qmd_refresh_launchd.sh) but none of the Linux systemd units/loader.
+        self.assertEqual(ignored("personal", "darwin"), {*UNIT_PATHS, LOADER_NAME})
 
     @unittest.skipUnless(LINUX, "container mode is Linux only, and the container template checks the real OS")
     def test_container_mode_gets_nothing(self):
