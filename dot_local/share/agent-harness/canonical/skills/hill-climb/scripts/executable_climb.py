@@ -1358,35 +1358,22 @@ def classify_assignment(aid, a_climb, a_jobs_raw):
 
     if a_jobs and len(valid_jobs) >= 2 and intervals_overlap(valid_jobs):
         ran = "together"
-        one_with_reason = False
     elif a_jobs and len(valid_jobs) == len(a_jobs) and choice == "parallel":
         round_jobs = [pair for pair in valid_jobs if choice_ts is None or pair[0] >= choice_ts]
-        if planned_ideas and len(round_jobs) >= planned_ideas:
-            ran = "one_at_a_time"
-            choice_reasons = ["the queue ran them in turn"]
-            one_with_reason = True
-        else:
-            ran = "unknown"
-            one_with_reason = False
+        ran = "one_at_a_time" if planned_ideas and len(round_jobs) >= planned_ideas else "unknown"
     elif latest_is_step:
         ran = "unknown" if choice == "parallel" else "one_at_a_time"
-        one_with_reason = (
-            ran == "one_at_a_time"
-            and applicable_choice is not None
-            and applicable_choice.get("recommendation") == "sequential"
-            and bool(choice_reasons)
-        )
     elif a_jobs:
         ran = "one_at_a_time" if len(valid_jobs) == len(a_jobs) else "unknown"
-        one_with_reason = (
-            ran == "one_at_a_time"
-            and applicable_choice is not None
-            and applicable_choice.get("recommendation") == "sequential"
-            and bool(choice_reasons)
-        )
     else:
         ran = "unknown"
-        one_with_reason = False
+
+    one_with_reason = (
+        ran == "one_at_a_time"
+        and applicable_choice is not None
+        and applicable_choice.get("recommendation") == "sequential"
+        and bool(choice_reasons)
+    )
     return {
         "id": aid,
         "used_tool": used_tool,
@@ -1405,12 +1392,35 @@ def discover_climb_logs():
     return [str(p) for p in sorted(local_dir.glob("*/log.jsonl"))]
 
 
+def discover_action_logs(log_paths):
+    candidates = []
+    try:
+        candidates.append(climb_home_dir() / "actions.jsonl")
+    except Fail:
+        pass
+    for path in log_paths:
+        candidates.append(Path(path).resolve().parent.parent / "actions.jsonl")
+    seen = set()
+    rows_out = []
+    for cand in candidates:
+        key = str(cand.resolve()) if cand.exists() else None
+        if key and key not in seen:
+            seen.add(key)
+            rows_out.extend(load_records(cand))
+    return rows_out
+
+
 def cmd_report(args, action_id=None, started_mono=None):
     assignments = load_records(args.assignments)
     job_rows = []
     for path in args.jobs or []:
         job_rows.extend(load_records(path))
     log_paths = list(args.logs or []) or discover_climb_logs()
+    action_rows = discover_action_logs(log_paths)
+    opened_in_actions = {
+        str(r["assignment"]) for r in action_rows
+        if r.get("assignment") and r.get("command") in ("init", "try", "choose", "record-job")
+    }
     logs_by_owner = {}
     for path in log_paths:
         resolved = Path(path).resolve()
@@ -1424,8 +1434,10 @@ def cmd_report(args, action_id=None, started_mono=None):
                 owner = None
         if not owner:
             owner = next((r.get("assignment") for r in recs if r.get("assignment")), None)
-        if owner:
-            logs_by_owner.setdefault(str(owner), []).extend(recs)
+        for rec in recs:
+            rec_owner = rec.get("assignment") or owner
+            if rec_owner:
+                logs_by_owner.setdefault(str(rec_owner), []).append(rec)
 
     items = []
     excluded = 0
@@ -1436,7 +1448,10 @@ def cmd_report(args, action_id=None, started_mono=None):
         aid = str(entry["id"])
         a_climb = list(logs_by_owner.get(aid, []))
         a_jobs = [r for r in job_rows if r.get("assignment") == aid] + [r for r in a_climb if r.get("kind") == "job"]
-        items.append(classify_assignment(aid, a_climb, a_jobs))
+        result = classify_assignment(aid, a_climb, a_jobs)
+        if aid in opened_in_actions:
+            result["used_tool"] = True
+        items.append(result)
 
     summary = {
         "eligible": len(items),
@@ -1624,7 +1639,8 @@ def main(argv=None):
         print(error, file=sys.stderr)
         return 1
     handlers = {
-        "init": cmd_init, "try": cmd_try, "status": cmd_status, "holdout": cmd_holdout,
+        "init": lambda a: (cmd_init(a), log_action(action_id, "init", started_mono, "ok", climb=a.name, assignment=a.assignment)),
+        "try": cmd_try, "status": cmd_status, "holdout": cmd_holdout,
         "raise": cmd_raise, "relock": cmd_relock, "review": cmd_review, "budget": cmd_budget, "drop": cmd_drop, "list": cmd_list,
         "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse,
         "choose": lambda a: cmd_choose(a, action_id=action_id, started_mono=started_mono),

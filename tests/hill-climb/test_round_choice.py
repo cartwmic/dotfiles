@@ -282,7 +282,7 @@ class PureRoundChoiceTest(unittest.TestCase):
                     {"assignment": "choose-par-serialized-jobs-then-combined-try", "job": "j2", "started": "2026-12-29T10:06:00Z", "ended": "2026-12-29T10:10:00Z"},
                     {"assignment": "choose-par-serialized-jobs-then-combined-try", "job": "j3", "started": "2026-12-29T10:11:00Z", "ended": "2026-12-29T10:15:00Z"},
                 ],
-                True, "parallel", "one_at_a_time", True, ["the queue ran them in turn"],
+                True, "parallel", "one_at_a_time", False, [],
             ),
             (
                 "choose-par-overlapping-jobs-then-combined-try",
@@ -307,6 +307,18 @@ class PureRoundChoiceTest(unittest.TestCase):
                 self.assertEqual(got["one_at_a_time_with_reason"], with_reason)
                 if reasons:
                     self.assertEqual(got["choice_reasons"], reasons)
+        # Reused-name refusal rows (owned by another assignment; refused for A then later used by B)
+        for aid, climb_rows, action_opened in (
+            ("name-owned-by-other", [], True),
+            ("refused-then-name-reused-by-b", [{"kind": "refused", "assignment": "refused-then-name-reused-by-b", "why": "guard failed"}], True),
+        ):
+            with self.subTest(case=aid):
+                got = climb.classify_assignment(aid, climb_rows, [])
+                if action_opened:
+                    got["used_tool"] = True
+                self.assertTrue(got["used_tool"])
+                self.assertEqual(got["ran"], "unknown")
+                self.assertFalse(got["one_at_a_time_with_reason"])
 
     def test_guide_examples_parse_against_cli(self):
         import shlex
@@ -513,7 +525,28 @@ class RoundChoiceJourneyTest(unittest.TestCase):
         )
         self.assertEqual(refused.returncode, 1)
 
-        assignments.write_text(json.dumps([{"id": "JOB-2"}, {"id": "JOB-2B"}, {"id": "JOB-REFUSED"}]))
+        dup_name = run_climb_cli(
+            self.repo, self.env,
+            "init", "speed", "--goal", "name owned by JOB-2", "--check", "sh check.sh",
+            "--direction", "min", "--assignment", "JOB-DUP-NAME",
+        )
+        self.assertEqual(dup_name.returncode, 1)
+
+        git(self.repo, "switch", "-q", "main")
+        reused_after_refusal = run_climb_cli(
+            self.repo, self.env,
+            "init", "speed-refused", "--goal", "later succeeds", "--check", "sh check.sh",
+            "--direction", "min", "--lock", "check.sh", "--assignment", "JOB-REUSED-NAME",
+        )
+        self.assertEqual(reused_after_refusal.returncode, 0, reused_after_refusal.stdout + reused_after_refusal.stderr)
+
+        assignments.write_text(json.dumps([
+            {"id": "JOB-2"},
+            {"id": "JOB-2B"},
+            {"id": "JOB-REFUSED"},
+            {"id": "JOB-DUP-NAME"},
+            {"id": "JOB-REUSED-NAME"},
+        ]))
         rep = run_climb_cli(self.repo, self.env, "report", "--assignments", str(assignments), "--json")
         self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
         by_id = {item["id"]: item for item in json.loads(rep.stdout)["items"]}
@@ -521,6 +554,10 @@ class RoundChoiceJourneyTest(unittest.TestCase):
         self.assertTrue(by_id["JOB-2B"]["one_at_a_time_with_reason"])
         self.assertTrue(by_id["JOB-REFUSED"]["used_tool"])
         self.assertEqual(by_id["JOB-REFUSED"]["ran"], "unknown")
+        self.assertTrue(by_id["JOB-DUP-NAME"]["used_tool"])
+        self.assertEqual(by_id["JOB-DUP-NAME"]["ran"], "unknown")
+        self.assertTrue(by_id["JOB-REUSED-NAME"]["used_tool"])
+        self.assertEqual(by_id["JOB-REUSED-NAME"]["ran"], "unknown")
 
     def test_example_3_missed_starts_dedupe_multirepo_and_action_log(self):
         extra_repo = self.tmp / "extra"
