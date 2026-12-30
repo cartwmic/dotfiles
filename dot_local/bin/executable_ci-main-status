@@ -2143,8 +2143,8 @@ def kgate_log_path():
                 or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "kgate/log.jsonl")
 
 
-def kgate_verdict(name, tree):
-    """The newest full-suite kgate run of repo `name` on git tree `tree` (its command holds GITEA_SUITE), as ("pass" | "fail", job id), or None."""
+def kgate_verdict(name, tree, require_suite=GITEA_SUITE):
+    """The newest full-suite kgate run of repo `name` on git tree `tree` (holding every token in require_suite, if any), as ("pass" | "fail", job id), or None."""
     try:
         lines = kgate_log_path().read_text(errors="replace").splitlines()
     except OSError:
@@ -2158,7 +2158,7 @@ def kgate_verdict(name, tree):
         if not isinstance(r, dict) or r.get("repo") != name or r.get("tree") != tree or r.get("ran") is not True or r.get("cancelled"):
             continue
         cmd = r.get("cmd")
-        if not isinstance(cmd, str) or not all(w in cmd for w in GITEA_SUITE):
+        if require_suite and (not isinstance(cmd, str) or not all(w in cmd for w in require_suite)):
             continue
         code = r.get("exit")
         if isinstance(code, int) and not isinstance(code, bool):
@@ -2245,7 +2245,7 @@ def gitea_evidence(name, spec, sha, rec):
         found.append(("pass", "Gitea commit status success"))
     elif eff_state in ("failure", "error"):
         found.append(("fail", f"Gitea commit status {eff_state}"))
-    kg = kgate_verdict(spec["kgate"], tree)
+    kg = kgate_verdict(spec["kgate"], tree, require_suite=spec.get("kgate_suite", GITEA_SUITE))
     if kg:
         rec["evidence"]["kgate_job"] = kg[1]
         found.append((kg[0], f"kgate {kg[1]} exit {'0' if kg[0] == 'pass' else 'not 0'} on tree {tree[:7]}"))
@@ -2278,8 +2278,11 @@ def gitea_pr_gate(name, spec, pr, rec):
         return 0, [f"{name}: GREEN  {where}: {what}"] + lines
     if verdict == "fail":
         return 1, [f"{name}: RED  {where}: {what}"]
-    return 1, [f"{name}: RED  {where}: no evidence. It needs a Gitea commit status success or a kgate run that ran `npm run typecheck` and `npm test` "
-                f"on this exact tree and exited 0 (run `kgate -- sh -c 'npm ci && npm run typecheck && npm test'` in the PR's checkout)."]
+    suite = spec.get("kgate_suite", GITEA_SUITE)
+    if suite:
+        return 1, [f"{name}: RED  {where}: no evidence. It needs a Gitea commit status success or a kgate run that ran `npm run typecheck` and `npm test` "
+                    f"on this exact tree and exited 0 (run `kgate -- sh -c 'npm ci && npm run typecheck && npm test'` in the PR's checkout)."]
+    return 1, [f"{name}: RED  {where}: no evidence. It needs a Gitea commit status success or a passing kgate run on this exact tree."]
 
 
 def gitea_check(name, spec, tip_only, pr, gate, rec):
@@ -2808,7 +2811,7 @@ def main(argv):
                     if table_hit:
                         norm_argv.append(table_hit)
                     else:
-                        ad_hoc_gitea[resolved["slug"]] = {"gitea": resolved["slug"], "kgate": resolved["slug"].split("/", 1)[1]}
+                        ad_hoc_gitea[resolved["slug"]] = {"gitea": resolved["slug"], "kgate": resolved["slug"].split("/", 1)[1], "kgate_suite": ()}
                         norm_argv.append(resolved["slug"])
                     continue
             except ValueError:

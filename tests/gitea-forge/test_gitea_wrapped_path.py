@@ -85,6 +85,8 @@ class PureUnitTests(unittest.TestCase):
                 gitea_forge.resolve_repo("git.example.org/cartwmic/dotfiles")
             with self.assertRaises(ValueError):
                 gitea_forge.resolve_repo("ssh://git@git.example.org/cartwmic/dotfiles.git")
+            with self.assertRaises(ValueError):
+                gitea_forge.resolve_repo("git@git.example.org:cartwmic/dotfiles.git")
         finally:
             if old_host is not None:
                 os.environ["GITEA_HOST"] = old_host
@@ -275,6 +277,8 @@ def start_fake_gitea(state):
                     pull["body"] = body["body"]
                 if "title" in body:
                     pull["title"] = body["title"]
+                if "state" in body:
+                    pull["state"] = body["state"]
                 return self._send(200, pull)
             return self._send(404, {"message": f"unhandled PATCH {path}"})
 
@@ -572,6 +576,9 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         for name, src in (("ci-main-status", CI_MAIN_STATUS), ("comment-sync", COMMENT_SYNC), ("public-text-check", PUBLIC_TEXT_CHECK)):
             shutil.copy2(src, self.home / ".local/bin" / name)
             (self.home / ".local/bin" / name).chmod(0o755)
+        for wf_helper in ("land-evidence.py", "land-flag.py", "notice_delivery.py"):
+            shutil.copy2(ROOT / "dot_local/share/agent-harness/workflow_clients" / wf_helper,
+                         self.home / ".local/share/agent-harness/workflow_clients" / wf_helper)
         wf_root = self.tmp / "wfroot"
         (wf_root / ".t3/workflows").mkdir(parents=True)
         (wf_root / ".local/share").mkdir(parents=True)
@@ -621,7 +628,7 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
             "let giteaDraftRejected = false, giteaWipRejected = false;\n"
             "try { io.toPin({ number: 2, draft: true, state: 'open', title: 'Ready', body: '', base: { ref: 'main' }, head: { ref: 'b', sha: pin.head, repo: { full_name: 'cartwmic/budget-steward' } } }, true); } catch { giteaDraftRejected = true; }\n"
             "try { io.toPin({ number: 3, draft: false, state: 'open', title: 'WIP: draft', body: '', base: { ref: 'main' }, head: { ref: 'b', sha: pin.head, repo: { full_name: 'cartwmic/budget-steward' } } }, true); } catch { giteaWipRejected = true; }\n"
-            "const mergeSha = await io.merge(pin, combined, [pin], null, true, async () => {});\n"
+            "const mergeSha = await io.merge(intPin, combined, [pin], null, true, async () => {});\n"
             "console.log(JSON.stringify({ forge: f.forge, cur, base, combinedTree: combined.tree, pinHead: pin.head, ghTitle: ghPin.title, giteaDraftRejected, giteaWipRejected, mergeSha }));\n"
         )
         res = self.run_cmd(
@@ -641,7 +648,7 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         self.assertEqual(len(self.gitea_state.posted_statuses), 1)
         self.assertEqual(self.gitea_state.posted_statuses[0][1], {"context": "land/reviewed", "state": "success"})
         self.assertEqual(len(self.gitea_state.merges), 1)
-        self.assertTrue(self.gitea_state.pulls[47]["merged"])
+        self.assertEqual(self.gitea_state.pulls[47]["state"], "closed", "combined Gitea merge must close source PR #47")
         merge_sha = data["mergeSha"]
         self.assertEqual(self.gitea_state.git("rev-parse", f"{merge_sha}^1"), self.main_sha)
         self.assertEqual(self.gitea_state.git("rev-parse", f"{merge_sha}^{{tree}}"), self.head_tree)
@@ -723,6 +730,197 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         res_rev = self.run_cmd(["node", str(change_bin), "review", "47"])
         self.assertEqual(res_rev.returncode, 0, res_rev.stdout + res_rev.stderr)
         self.assertIn("Started. Read t3 workflow show run-gitea-1", res_rev.stdout)
+
+    def test_ad_hoc_non_npm_gitea_kgate_and_integration_fast_fail(self):
+        self.assertEqual(self.run_cmd(["git", "push", "-q", "origin", "HEAD:refs/heads/docs/coordinator-relay-route"]).returncode, 0)
+        self.assertEqual(self.run_cmd(["git", "config", f"url.{self.origin}.insteadOf", f"http://{self.host}/cartwmic/budget-steward.git"]).returncode, 0)
+        self.gitea_state.git("update-ref", "refs/pull/47/head", self.head_sha)
+        self.gitea_state.slug = "cartwmic/py-tool"
+        self.gitea_state.pulls[47] = {
+            "number": 47,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "title": "feat: python tool",
+            "body": "Plane: AGENT-139\n",
+            "html_url": f"http://{self.host}/cartwmic/py-tool/pulls/47",
+            "head": {"ref": "docs/coordinator-relay-route", "sha": self.head_sha, "repo": {"full_name": "cartwmic/py-tool"}},
+            "base": {"ref": "main", "sha": self.main_sha},
+        }
+        py_kgate = self.tmp / "py-kgate.jsonl"
+        py_kgate.write_text(json.dumps({"repo": "py-tool", "tree": self.head_tree, "ran": True, "cmd": "pytest -q", "exit": 0, "id": "job-py"}) + "\n")
+        res_gate = self.run_cmd(
+            ["ci-main-status", "--merge-gate", f"{self.host}/cartwmic/py-tool", "--pr", "47"],
+            extra_env={"CI_MAIN_STATUS_KGATE_LOG": str(py_kgate)},
+        )
+        self.assertEqual(res_gate.returncode, 0, res_gate.stdout + res_gate.stderr)
+        self.assertIn("GREEN", res_gate.stdout)
+
+        # Combined Gitea integration commit with no kgate receipt fails fast instead of waiting 30 minutes.
+        self.gitea_state.slug = "cartwmic/budget-steward"
+        self.gitea_state.pulls[47]["html_url"] = f"http://{self.host}/cartwmic/budget-steward/pulls/47"
+        self.gitea_state.pulls[47]["head"]["repo"]["full_name"] = "cartwmic/budget-steward"
+        empty_kgate = self.tmp / "empty-int.jsonl"
+        empty_kgate.write_text("")
+        (self.home / ".local/bin").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(CI_MAIN_STATUS, self.home / ".local/bin/ci-main-status")
+        (self.home / ".local/bin/ci-main-status").chmod(0o755)
+        wf_root = self.tmp / "wfroot-int"
+        (wf_root / ".t3/workflows").mkdir(parents=True)
+        (wf_root / ".local/share").mkdir(parents=True)
+        shutil.copy2(ROOT / "dot_t3/workflows/land.ts", wf_root / ".t3/workflows/land.ts")
+        (wf_root / ".local/share/agent-harness").symlink_to(ROOT / "dot_local/share/agent-harness")
+        node_script = (
+            "globalThis.T3 = { workflow() {}, step() {} };\n"
+            "globalThis.Effect = { fn: f => f, gen: f => f, promise: f => f() };\n"
+            "globalThis.Schema = { Struct: x => x, Array: x => x, String: 's', Number: 'n', Boolean: 'b', optionalKey: x => x };\n"
+            "const { clients } = await import(" + json.dumps(str(wf_root / ".t3/workflows/land.ts")) + ");\n"
+            "const io = clients({ repo: 'cartwmic/budget-steward', project: 'p', projectPath: process.cwd(), prs: [47], heads: [], override: '', change_id: 'cid' });\n"
+            "const pin = await io.pin(47);\n"
+            "const base = await io.fetchAll([pin]);\n"
+            "const prot = await io.protection(true);\n"
+            "const synthHead = (await io.git('commit-tree', " + json.dumps(self.head_tree) + ", '-p', base, '-m', 'Integrate')).trim();\n"
+            "const intPin = await io.integrate({ base, head: synthHead, tree: " + json.dumps(self.head_tree) + " }, [pin], 'run-ff');\n"
+            "let err = '';\n"
+            "try { await io.ci(intPin, prot, [pin], 60_000); } catch (e) { err = String(e?.message || e); }\n"
+            "await io.cleanup('run-ff', synthHead);\n"
+            "console.log(JSON.stringify({ err }));\n"
+        )
+        res_ff = self.run_cmd(
+            ["node", "--experimental-strip-types", "--input-type=module", "-e", node_script],
+            extra_env={"CI_MAIN_STATUS_KGATE_LOG": str(empty_kgate), "MERGE_GATE_GITEA_INTEGRATION_WAIT_MS": "1", "MERGE_GATE_POLL_MS": "1"},
+        )
+        self.assertEqual(res_ff.returncode, 0, res_ff.stdout + res_ff.stderr)
+        self.assertIn("rebase onto main and run kgate", json.loads(res_ff.stdout)["err"])
+
+    def test_full_land_and_review_workflows_on_gitea_without_gh(self):
+        self.assertEqual(self.run_cmd(["git", "push", "-q", "origin", "HEAD:refs/heads/docs/coordinator-relay-route"]).returncode, 0)
+        self.assertEqual(self.run_cmd(["git", "remote", "set-url", "origin", "https://gitea.internal.cartwmic.com/cartwmic/budget-steward.git"]).returncode, 0)
+        self.assertEqual(self.run_cmd(["git", "config", f"url.{self.origin}.insteadOf", "https://gitea.internal.cartwmic.com/cartwmic/budget-steward.git"]).returncode, 0)
+        self.gitea_state.git("update-ref", "refs/pull/47/head", self.head_sha)
+        intent_obj = {
+            "repo": "cartwmic/budget-steward",
+            "source": "AGENT-139",
+            "lines": ["1. Update steward state."],
+            "exclusions": [],
+            "plane": "Plane: AGENT-139",
+            "design": "design: skipped one small reversible edit.",
+            "exceptions": [],
+            "examples": ["Update state cleanly."],
+            "recommendation": "Approve.",
+        }
+        intent_sha = subprocess.run(
+            ["node", "--experimental-strip-types", "--input-type=module", "-e",
+             f"import {{ hashIntent }} from {json.dumps(str(ROOT / 'dot_local/share/agent-harness/change/intent.ts'))}; console.log(hashIntent({json.dumps(intent_obj)}));"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        intent_obj["sha256"] = intent_sha
+        intent_dir = self.state_dir / "coordinator/intents"
+        intent_dir.mkdir(parents=True, exist_ok=True)
+        (intent_dir / f"{intent_sha}.json").write_text(json.dumps(intent_obj))
+
+        self.gitea_state.pulls[47] = {
+            "number": 47,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "title": "docs: coordinator relay",
+            "body": f"Plane: AGENT-139\nIntent: {intent_sha}\nBuilder: gemini-4-neon\n",
+            "html_url": f"http://{self.host}/cartwmic/budget-steward/pulls/47",
+            "head": {"ref": "docs/coordinator-relay-route", "sha": self.head_sha, "repo": {"full_name": "cartwmic/budget-steward"}},
+            "base": {"ref": "main", "sha": self.main_sha},
+        }
+        kgate_log = self.tmp / "kgate-wf.jsonl"
+        kgate_log.write_text(json.dumps({"repo": "budget-steward", "tree": self.head_tree, "ran": True, "cmd": "npm run typecheck && npm test", "exit": 0, "id": "job-wf"}) + "\n")
+        (self.home / ".local/bin").mkdir(parents=True, exist_ok=True)
+        for name, src in (("ci-main-status", CI_MAIN_STATUS), ("comment-sync", COMMENT_SYNC), ("public-text-check", PUBLIC_TEXT_CHECK)):
+            shutil.copy2(src, self.home / ".local/bin" / name)
+            (self.home / ".local/bin" / name).chmod(0o755)
+        for wf_helper in ("land-evidence.py", "land-flag.py", "notice_delivery.py"):
+            shutil.copy2(ROOT / "dot_local/share/agent-harness/workflow_clients" / wf_helper,
+                         self.home / ".local/share/agent-harness/workflow_clients" / wf_helper)
+        (self.home / ".config/agent-harness").mkdir(parents=True, exist_ok=True)
+        mod = subprocess.run(
+            ["chezmoi", "execute-template", "--source", str(ROOT), "--override-data", '{"profile":"personal"}'],
+            input=(ROOT / "dot_config/private_agent-harness/modify_seat-models.json.tmpl").read_text(),
+            capture_output=True, text=True, check=True,
+        ).stdout
+        seed = subprocess.run(["sh", "-c", mod], input="", capture_output=True, text=True, check=True).stdout
+        seed = subprocess.run(["sh", "-c", mod], input=seed, capture_output=True, text=True, check=True).stdout
+        (self.home / ".config/agent-harness/seat-models.json").write_text(seed)
+        t3_db = self.home / ".t3/userdata/statev2.sqlite"
+        t3_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(t3_db) as db:
+            db.execute("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
+            db.execute("CREATE TABLE workflow_runs (run_id TEXT, workflow TEXT, input_json TEXT)")
+            db.execute("CREATE TABLE workflow_steps (run_id TEXT, name TEXT, kind TEXT, status TEXT, thread_id TEXT, turn_id TEXT, result_json TEXT)")
+            db.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT)")
+            db.commit()
+        seats_dest = self.home / ".local/share/agent-harness/seats"
+        if not seats_dest.exists():
+            seats_dest.symlink_to(ROOT / "dot_local/share/agent-harness/seats")
+        (self.bin / "t3").write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = workflow ] && [ \"$2\" = show ] && [ \"$3\" = run-land-wf-1 ]; then echo '{\"run\":{\"status\":\"running\",\"endedAt\":null,\"retired\":false}}'; exit 0; fi\n"
+            "if [ \"$1\" = workflow ] && [ \"$2\" = show ]; then echo '{\"run\":{\"status\":\"completed\",\"endedAt\":\"2026-12-29T00:00:00Z\",\"retired\":false}}'; exit 0; fi\n"
+            "echo '{}'\n"
+        )
+        (self.bin / "t3").chmod(0o755)
+        (self.bin / "plane-item").write_text("#!/bin/sh\nif [ \"$1\" = exists ]; then exit 0; fi\nif [ \"$1\" = show ]; then echo '{\"group\":\"started\"}'; exit 0; fi\nexit 0\n")
+        (self.bin / "plane-item").chmod(0o755)
+
+        wf_root = self.tmp / "wfroot-full"
+        (wf_root / ".t3/workflows").mkdir(parents=True)
+        (wf_root / ".local/share").mkdir(parents=True)
+        shutil.copy2(ROOT / "dot_t3/workflows/land.ts", wf_root / ".t3/workflows/land.ts")
+        (self.home / ".t3/workflows").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "dot_t3/workflows/decision.ts", self.home / ".t3/workflows/decision.ts")
+        (wf_root / ".local/share/agent-harness").symlink_to(ROOT / "dot_local/share/agent-harness")
+
+        # 1. Exercise review.ts's Gitea load + record-opening path (pin -> fetchAll -> load -> take -> addEntry) without gh.
+        # 2. Seed neon's clean review answer, then run the real land.ts T3.workflow handler end-to-end (load -> admit -> publish land/reviewed -> premerge -> merge -> confirm).
+        node_script = (
+            "let landHandler;\n"
+            "const eff = run => ({ _run: run, [Symbol.iterator]() { const s = this; return (function*() { return yield s; })(); } });\n"
+            "const runEff = async e => (e && e._run ? await e._run() : await e);\n"
+            "globalThis.T3 = {\n"
+            "  workflow(_n, _o, fn) { landHandler = fn; },\n"
+            "  step(_n, a, b) { const x = b ?? a; return eff(() => runEff(typeof x === 'function' ? x() : x)); },\n"
+            "};\n"
+            "globalThis.Effect = {\n"
+            "  promise: f => eff(() => f()),\n"
+            "  gen: f => eff(async () => { const g = f(); let v; for (;;) { const r = g.next(v); if (r.done) return r.value; v = await runEff(r.value); } }),\n"
+            "  fn: f => (...a) => globalThis.Effect.gen(() => f(...a)),\n"
+            "};\n"
+            "globalThis.Schema = { Struct: x => x, Array: x => x, String: 's', Number: 'n', Boolean: 'b', optionalKey: x => x };\n"
+            "const { landIo, addEntry } = await import(" + json.dumps(str(wf_root / ".local/share/agent-harness/workflow_clients/land-io.ts")) + ");\n"
+            "const revIo = landIo({ repo: 'cartwmic/budget-steward', projectPath: process.cwd() });\n"
+            "const rPin = await revIo.pin(47);\n"
+            "const rBase = await revIo.fetchAll([rPin]);\n"
+            "const loaded = await revIo.load(rPin, rBase, true);\n"
+            "await revIo.take(47, 'run-rev-1');\n"
+            "const { loadSeatModels } = await import(" + json.dumps(str(wf_root / ".local/share/agent-harness/seats/load-seat-models.ts")) + ");\n"
+            "const seats = loadSeatModels().reviewers;\n"
+            "addEntry('cartwmic/budget-steward', 47, () => ({ type: 'round', head: loaded.head, fork: loaded.fork, intent: loaded.intent.sha256, run: 'run-rev-1', required: seats.map(r => ({ name: r.name, model: r.model })) }));\n"
+            "for (const r of seats) addEntry('cartwmic/budget-steward', 47, () => ({ type: 'answer', round: 1, reviewer: { name: r.name, model: r.model, executedModel: r.model, kind: 'full', covered: [], skipped: [], fits: true, fitsReason: '' }, findings: [] }));\n"
+            "await import(" + json.dumps(str(wf_root / ".t3/workflows/land.ts")) + ");\n"
+            "const out = await runEff(landHandler({ repo: 'cartwmic/budget-steward', project: 'proj-gitea-1', projectPath: process.cwd(), prs: [47], heads: [loaded.head], override: '', change_id: 'cid-wf' }, { id: 'run-land-wf-1' }));\n"
+            "console.log(JSON.stringify({ loadedHead: loaded.head, intentSha: loaded.intent.sha256, out }));\n"
+        )
+        res = self.run_cmd(
+            ["node", "--experimental-strip-types", "--input-type=module", "-e", node_script],
+            extra_env={"GITEA_HOST": "gitea.internal.cartwmic.com", "CI_MAIN_STATUS_KGATE_LOG": str(kgate_log), "MERGE_GATE_WAIT_MS": "5000"},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["loadedHead"], self.head_sha)
+        self.assertEqual(data["out"]["outcome"], "merged", data)
+        self.assertEqual(len(self.gitea_state.posted_statuses), 1)
+        self.assertEqual(self.gitea_state.posted_statuses[0][1], {"context": "land/reviewed", "state": "success"})
+        self.assertTrue(self.gitea_state.pulls[47]["merged"])
+        rev_dir = self.state_dir / "coordinator/reviews/cartwmic-budget-steward-47"
+        self.assertTrue((rev_dir / "1.json").is_file())
+        self.assertTrue((rev_dir / "2.json").is_file())
 
 
 if __name__ == "__main__":

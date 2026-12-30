@@ -160,7 +160,9 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
   };
   // With no time to wait, tests that have not ended are a refusal. A `red` refusal says that they failed.
   const ci = async (target: Pin, required: Protection, pins: Pin[], wait = Number(process.env.MERGE_GATE_WAIT_MS) || 30 * 60_000) => {
-    const deadline = Date.now() + wait;
+    const started = Date.now();
+    const deadline = started + wait;
+    const giteaIntegrationDeadline = Math.min(deadline, started + (Number(process.env.MERGE_GATE_GITEA_INTEGRATION_WAIT_MS) || 30_000));
     const poll = Number(process.env.MERGE_GATE_POLL_MS) || 15_000;
     // A new integration head can look green before any jobs have registered.
     // Only the names carry over from the source PRs, never their results.
@@ -199,6 +201,9 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
             if (gate.ok) return;
             const noEvidence = /\bno evidence\b/i.test(gate.out);
             const testFailed = /\bexit not 0\b|Gitea commit status (?:failure|error)/i.test(gate.out) || results.some(r => r.state === "failure" || r.state === "error");
+            if (noEvidence && integration && !results.length && Date.now() >= giteaIntegrationDeadline) {
+              throw Object.assign(Error("No Gitea commit status or kgate receipt for combined commit " + target.head + "; rebase onto main and run kgate, or land one up-to-date PR at a time."), { red: false });
+            }
             if (noEvidence && Date.now() < deadline) {
               pending.push("Gitea merge gate");
             } else {

@@ -103,7 +103,11 @@ def origin_remote(cwd=None):
 
 
 def _is_explicit_web_host_arg(raw):
-    return bool(re.match(r"^(?:https?://|ssh://(?:[^@/\s]+@)?[^/\s]*\.[^/\s]+/|[^/@:\s]+(?:\.[^/@:\s]+|:\d+)/[^/\s]+/[^/\s]+$)", raw, re.I))
+    return bool(re.match(
+        r"^(?:https?://|ssh://(?:[^@/\s]+@)?[^/\s]*\.[^/\s]+/|[^/@:\s]+@[^/@:\s]*\.[^/@:\s]+:|[^/@:\s]+(?:\.[^/@:\s]+|:\d+)/[^/\s]+/[^/\s]+$)",
+        raw,
+        re.I,
+    ))
 
 
 def resolve_repo(spec=None, cwd=None):

@@ -122,7 +122,15 @@ export function clients(p: Payload) {
         pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : [])).catch(error => { failed = error; });
     }
     // gh or Gitea can fail after merging.
-    return confirm(target, combined).catch(error => { throw failed ?? error; });
+    const mergeSha = await confirm(target, combined).catch(error => { throw failed ?? error; });
+    if (f.forge === "gitea") {
+      for (const item of pins) {
+        if (item.pr !== target.pr) {
+          await io.giteaApi("pulls/" + item.pr, { method: "PATCH", body: { state: "closed" } }).catch(() => {});
+        }
+      }
+    }
+    return mergeSha;
   };
   const confirm = async (target: { pr: number; head: string }, combined: Combined): Promise<string> => {
     const f = await io.forge();
