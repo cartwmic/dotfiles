@@ -1437,14 +1437,16 @@ def cmd_merge_verdicts(a, stats):
 # ---- ack, close ----
 
 def cmd_ack(a, stats):
-{{ if eq .profile "personal" }}    sent_at = fmt((parse(a.now) if a.now else utcnow()).replace(microsecond=0))
+{{ if eq .profile "personal" }}    ack_now = (parse(a.now) if a.now else utcnow()).replace(microsecond=0)
+    sent_at = fmt(ack_now)
 {{ end }}    with locked():
         header, rows = read_ledger()
         n = 0
         for r in rows:
             if r["pending"] == a.run_id:
                 r["pending"] = ""
-{{ if eq .profile "personal" }}                r["last_sent"] = sent_at
+{{ if eq .profile "personal" }}                if not r["last_sent"] or len(r["last_sent"]) == 10 or parse(r["last_sent"]) <= ack_now:
+                    r["last_sent"] = sent_at
 {{ end }}                n += 1
         if n:
             write_ledger(header, rows)
