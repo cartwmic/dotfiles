@@ -334,7 +334,7 @@ test "old queue entry never holds top, unranked, or highest-ranked under-pace ch
     assert rel.len() == 1u64 && rel[0] == "t_top"
 }
 
-test "latest equal mark wins unless explicitly held" {
+test "equal ranks keep queue order unless explicitly held" {
     let ranks: Vec<RankEntry> = [
         RankEntry { thread: "first", rank: 1, top: false, since: "2026-12-30T01:47:49.399Z" },
         RankEntry { thread: "last", rank: 1, top: false, since: "2026-12-30T01:47:49.401Z" },
@@ -343,12 +343,12 @@ test "latest equal mark wins unless explicitly held" {
         HeldChat { thread: "first", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, messages: [] },
         HeldChat { thread: "last", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, messages: [] },
     ] }
-    assert pick_highest_ranked_held(q, ranks.view_of(), "codex") == .Some("last")
-    q.held_threads.push("last")
-    assert start_blocked(q, "codex", "last")
-    assert !start_blocked(q, "codex", "first")
     assert pick_highest_ranked_held(q, ranks.view_of(), "codex") == .Some("first")
-    q.stopped_plans.push(StoppedPlan { plan: "other", stopped_at: "now", threads: ["first"] })
+    q.held_threads.push("first")
+    assert start_blocked(q, "codex", "first")
+    assert !start_blocked(q, "codex", "last")
+    assert pick_highest_ranked_held(q, ranks.view_of(), "codex") == .Some("last")
+    q.stopped_plans.push(StoppedPlan { plan: "other", stopped_at: "now", threads: ["last"] })
     assert pick_one_per_plan_release(q, ranks.view_of()).is_empty()
 }
 

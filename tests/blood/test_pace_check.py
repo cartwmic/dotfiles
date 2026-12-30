@@ -218,7 +218,8 @@ class PaceCheckCli(unittest.TestCase):
         return env
 
     def test_plain_shell_gemini_holds_before_interrupt_and_preserves_queued_work(self):
-        for tid in ("busy", "waiting", "coord-thread-1", "thread:delegated-task:helper"):
+        self.protected_chats()
+        for tid in ("busy", "waiting", "caller", "thread:delegated-task:helper"):
             self._add_thread(tid, "antigravity", "gemini-4-neon", tid)
             self._add_run("run-" + tid, tid, "antigravity", "gemini-4-neon", "2026-12-28T05:55:00Z", None)
         t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "run-waiting", status="queued")
@@ -282,20 +283,17 @@ class PaceCheckCli(unittest.TestCase):
         (home / "userdata/server-runtime.json").write_text(json.dumps({"port": server.server_port}))
         cli = _write_fake_bin(self.dir / "session", 'test "$1" = auth && echo test-only')
         _write_fake_bin(self.dir / "sleep", "exit 1")
-        env = {"T3CODE_THREAD_ID": "busy", "PACE_CHECK_T3_BIN": str(cli), "PACE_CHECK_NODE_BIN": "node"}
+        env = {"T3CODE_THREAD_ID": "caller", "PACE_CHECK_T3_BIN": str(cli), "PACE_CHECK_NODE_BIN": "node"}
         pending = self.run_cli("stop", "gemini", extra_env={**env, "PATH": f"{self.dir}:{os.environ['PATH']}"})
         self.assertEqual(pending.returncode, 1, pending.stderr)
         self.assertIn("interrupt pending:busy", pending.stderr)
         self.assertIn("threads=0", pending.stderr)
         self.assertEqual(json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"], "chats-not-stopped")
-        child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"],
-                                 start_new_session=True, env=dict(os.environ, T3CODE_THREAD_ID="busy"))
-        self.addCleanup(lambda: (child.kill(), child.wait()) if child.poll() is None else None)
         from time import monotonic
         before = monotonic()
         stop = self.run_cli("stop", "gemini", extra_env=env)
         print(f"Gemini stop returned in {monotonic() - before:.3f}s")
-        self.assertEqual(child.poll(), -15)
+        self.assertIn("Programs outside T3 were not stopped", stop.stdout)
         self.assertEqual(stop.returncode, 0, stop.stderr)
         self.assertEqual(len(calls), 4)
         lead, helper = sorted(calls[-2:], key=lambda cmd: cmd["type"])
@@ -309,34 +307,83 @@ class PaceCheckCli(unittest.TestCase):
             hook = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "queued for " + tid}),
                                 extra_env={"T3CODE_THREAD_ID": tid})
             self.assertEqual(json.loads(hook.stdout)["terminationBehavior"], "terminate")
-        self.assertIn("waiting", self.run_cli("release-next", "gemini").stdout)
+        self.assertIn("busy", self.run_cli("release-next", "gemini").stdout)
         queue = json.loads((self.state_dir / "queue.json").read_text())
         self.assertEqual(queue["stopped_plans"], [])
         sent, = self.sends_log.read_text().splitlines()
-        self.assertEqual(json.loads(sent)["body"].count("queued for waiting"), 1)
+        self.assertEqual(json.loads(sent)["body"].count("queued for busy"), 1)
 
         self.assertEqual(json.loads(self.run_cli("list", "--json").stdout)["stopped_threads"], [])
         self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": json.loads(sent)["body"]}),
-                     extra_env={"T3CODE_THREAD_ID": "waiting"})
+                     extra_env={"T3CODE_THREAD_ID": "busy"})
         self.assertEqual(self.run_cli("off").returncode, 0)
-        self.assertIn("queued for busy", self.sends_log.read_text().splitlines()[-1])
+        self.assertIn("queued for waiting", self.sends_log.read_text().splitlines()[-1])
 
-    def test_signal_without_exit_is_not_a_stop(self):
-        self._add_thread("ignoring", "codex", "gpt-6.3-astra", "Busy")
-        bridge = _write_fake_bin(self.dir / "empty", """echo '{"structuredContent":{"threads":[]}}'""")
-        child = subprocess.Popen([sys.executable, "-c", "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); signal.pause()"],
-                                 start_new_session=True, stdout=subprocess.PIPE, env=dict(os.environ, T3CODE_THREAD_ID="ignoring"))
-        self.addCleanup(child.stdout.close)
-        self.addCleanup(lambda: (child.kill(), child.wait()) if child.poll() is None else None)
-        self.assertEqual(child.stdout.readline(), b"ready\n")
+    def protected_chats(self):
+        self._add_thread("main-thread-1", "codex", "gpt", "Renamed main", seat="Main")
+        self._add_thread("coord-thread-1", "codex", "gpt", "Renamed coordinator", seat="Coordinator")
+
+    def test_stop_validates_protected_chats_before_writing(self):
+        self.protected_chats()
+        self._add_thread("settled", "codex", "gpt", "Coordinator", settled_at="2026-12-28T03:00:00Z")
+        self._add_thread("archived", "codex", "gpt", "Main")
+        self._add_thread("deleted", "codex", "gpt", "Main")
+        for status in ("archived", "deleted"):
+            t3_store.update(self.t3_home, "orchestration_v2_projection_threads", "thread_id", status,
+                            **{status + "_at": "2026-12-28T03:00:00Z"})
+        bridge = _write_fake_bin(self.dir / "bridge", 'touch "$HOME/called"; exit 1')
+        for key, bad in (("PACE_CHECK_MAIN_THREAD_ID", "missing"), ("AGENT_COORDINATOR_THREAD_ID", "settled"),
+                         ("AGENT_COORDINATOR_THREAD_ID", "main-thread-1"), ("PACE_CHECK_MAIN_THREAD_ID", "archived"),
+                         ("PACE_CHECK_MAIN_THREAD_ID", "deleted")):
+            with self.subTest(bad=bad):
+                self.state_dir = self.dir / ("state-" + bad)
+                stop = self.run_cli("stop", "codex", extra_env={key: bad, "T3_ACP_MCP_NODE": str(bridge)})
+                self.assertEqual(stop.returncode, 1)
+                self.assertIn(key, stop.stderr)
+                self.assertFalse((self.dir / "called").exists())
+                self.assertFalse((self.state_dir / "queue.json").exists())
+
+    def test_stop_protects_caller(self):
+        self.protected_chats()
+        bridge = _write_fake_bin(self.dir / "bridge", """echo '{"structuredContent":{"threads":[{"threadId":"caller","providerInstanceId":"codex"}]}}'""")
+        stop = self.run_cli("stop", "codex", extra_env={"T3CODE_THREAD_ID": "caller",
+                            "T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": ""})
+        self.assertEqual(json.loads((self.state_dir / "queue.json").read_text())["stopped_plans"][0]["threads"], [])
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+
+    def test_queued_hook_finishes_saving_during_stop(self):
+        self.protected_chats()
+        tid = "queued-" + self.dir.name
+        self._add_thread(tid, "codex", "gpt", tid)
+        self._add_run("queued", tid, "codex", "gpt", "2026-12-28T05:55:00Z", None)
+        t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "queued", status="queued")
+        bridge = _write_fake_bin(self.dir / "bridge", """echo '{"structuredContent":{"threads":[]}}'""")
+        with subprocess.Popen([str(self._binary), "hook", "codex"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True, env=self.cli_env(extra_env={"T3CODE_THREAD_ID": tid})) as hook:
+            hook.stdin.write('{"prompt":"queued order"}')
+            hook.stdin.flush()
+            stop = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": ""})
+            output, _ = hook.communicate(timeout=15)
+        self.assertEqual(hook.returncode, 0)
+        self.assertEqual(json.loads(output)["decision"], "block")
+        held, = json.loads((self.state_dir / "queue.json").read_text())["held"]
+        self.assertEqual([m["prompt"] for m in held["messages"]], ["queued order"])
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+        self.assertIn("Programs outside T3 were not stopped", stop.stdout)
+
+    def test_equal_ranks_keep_queue_order(self):
+        self.protected_chats()
+        bridge = _write_fake_bin(self.dir / "bridge", """echo '{"structuredContent":{"threads":[]}}'""")
         stop = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": ""})
-        self.assertEqual(stop.returncode, 1, stop.stderr)
-        self.assertIn(f"asked to stop PID {child.pid}", stop.stderr)
-        self.assertIn("python", stop.stderr.lower())
-        self.assertIn("procs=0", stop.stderr)
-        self.assertIsNone(child.poll())
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+        for index, tid in enumerate(("first", "last")):
+            self._add_thread(tid, "codex", "gpt", tid)
+            self.run_cli("mark", tid, "--rank", "1", now=f"2026-12-28T06:00:0{index}Z")
+            self.run_cli("hook", "codex", stdin='{"prompt":"work"}', extra_env={"T3CODE_THREAD_ID": tid})
+        self.assertIn("first", self.run_cli("release-next", "codex").stdout)
 
     def test_stopped_plan_corruption_while_off(self):
+        self.protected_chats()
         bridge = _write_fake_bin(self.dir / "empty", """echo '{"structuredContent":{"threads":[]}}'""")
         self.assertEqual(self.run_cli("off").returncode, 0)
         stop = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": ""})
@@ -358,6 +405,7 @@ class PaceCheckCli(unittest.TestCase):
         self.assertIn("pace-check repair", hook())
 
     def test_stop_blocks_mid_discovery_and_refuses_instructions(self):
+        self.protected_chats()
         for tid in ("one", "two"):
             self._add_thread(tid, "antigravity", "gemini-4-neon", tid)
         bridge = self.dir / "observe.py"
@@ -489,6 +537,7 @@ class PaceCheckCli(unittest.TestCase):
                     self.assertIn("pace-check list --json", text)
 
     def test_backup_failure_does_not_reverse_primary_commit(self):
+        self.protected_chats()
         self.assertEqual(self.run_cli("hold", "fixture").returncode, 0)
         backup = self.state_dir / "queue.json.backup"
         backup.unlink()
@@ -510,6 +559,7 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(json.loads(self.run_cli("list", "--json").stdout)["stopped_plans"], [])
 
     def test_unreadable_hold_prevents_interrupt(self):
+        self.protected_chats()
         self._add_thread("fake-busy", "codex", "gpt-6.3-astra", "Busy")
         self._add_run("fake-run", "fake-busy", "codex", "gpt-6.3-astra", "2026-12-28T05:55:00Z", "2026-12-28T06:00:00Z")
         bridge = self.dir / "busy-bridge.py"
@@ -1385,6 +1435,7 @@ class PaceCheckCli(unittest.TestCase):
         self.assertIn("Missing Coordinator thread", (self.state_dir / "log.jsonl").read_text())
 
     def test_stop_release_next_off_cli(self) -> None:
+        self.protected_chats()
         # 1) Set up Coordinator, two Codex leads (rank 1 and rank 5), and two Antigravity leads (rank 1 and rank 5).
         self._add_thread("t-coord", "antigravity", "gemini-4-neon", "Coordinator", seat="Coordinator")
         self._add_thread("t-cx-hi", "codex", "gpt-6.3-astra", "Codex high")
@@ -1408,23 +1459,18 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(self.run_cli("mark", "t-ag-lo", "--rank", "5").returncode, 0)
 
         # 2) `stop codex` without T3_ACP_MCP_NODE fails closed (exit 1) while STILL persisting stopped_plans
-        #    AND still killing local detached processes carrying T3CODE_THREAD_ID for the stopped plan.
-        ext_nomcp_env = os.environ.copy()
-        ext_nomcp_env["T3CODE_THREAD_ID"] = "t-cx-lo"
-        ext_nomcp = subprocess.Popen([sys.executable, "-c", "import select; select.select([], [], [])"], env=ext_nomcp_env)
-        self.addCleanup(lambda: (ext_nomcp.kill(), ext_nomcp.wait()) if ext_nomcp.poll() is None else None)
         stop_no_mcp = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": ""})
         self.assertEqual(stop_no_mcp.returncode, 1)
         self.assertIn("chats not stopped", stop_no_mcp.stderr)
         q_stopped = json.loads((self.state_dir / "queue.json").read_text(encoding="utf-8"))
         self.assertEqual([sp["plan"] for sp in q_stopped["stopped_plans"]], ["codex"])
-        self.assertNotEqual(ext_nomcp.wait(timeout=5), None)
+        self.assertIn("Programs outside T3 were not stopped", stop_no_mcp.stderr)
 
         # 3) Stateful fake T3_ACP_MCP_NODE covering:
         #    - offset-sliced pagination with mutation on cancel/interrupt (discovery-before-mutation)
         #    - local lead + local delegated helper (`task_cancel` + `t3_thread_interrupt`)
         #    - waiting `run-and-wake` scope stopped via `systemctl --user stop`
-        #    - real detached child process tagged with T3CODE_THREAD_ID=t-cx-hi killed on Linux
+
         mcp_state = self.dir / "mcp-state.json"
         mcp_state.write_text(json.dumps({
             "local_threads": [
@@ -1492,15 +1538,11 @@ class PaceCheckCli(unittest.TestCase):
             json.dumps({"event": "start", "scope": "run-and-wake-test1.scope", "thread": "t-cx-hi"}) + "\n",
             encoding="utf-8",
         )
-        ext_env = os.environ.copy()
-        ext_env["T3CODE_THREAD_ID"] = "t-cx-hi"
-        ext_proc = subprocess.Popen([sys.executable, "-c", "import select; select.select([], [], [])"], env=ext_env)
-        self.addCleanup(lambda: (ext_proc.kill(), ext_proc.wait()) if ext_proc.poll() is None else None)
         stop_ok = self.run_cli(
             "stop", "codex", "--reason", "test stop",
             extra_env={
                 "T3_ACP_MCP_NODE": str(fake_mcp),
-                "T3CODE_THREAD_ID": "t-cx-hi",
+                "T3CODE_THREAD_ID": "operator",
                 "T3_ACP_MCP_ENTRYPOINT": "",
                 "XDG_STATE_HOME": str(xdg_state),
                 "PATH": f"{fake_bin_dir}:{os.environ.get('PATH', '')}",
@@ -1517,7 +1559,7 @@ class PaceCheckCli(unittest.TestCase):
         self.assertIn("node:delegated-task:helper-1", [c["payload"]["taskId"] for c in calls if c["tool"] == "task_cancel"])
         self.assertFalse(any(c["tool"] in ("t3_environment_links", "t3_queue") for c in calls))
         self.assertIn("run-and-wake-test1.scope", systemctl_log.read_text(encoding="utf-8"))
-        self.assertNotEqual(ext_proc.wait(timeout=5), None)
+        self.assertIn("Programs outside T3 were not stopped", stop_ok.stdout)
 
         # Tool-level JSON refusal (`isError: true` with exit 0) must fail closed (exit 1) and name the refused thread.
         mcp_state.write_text(json.dumps({

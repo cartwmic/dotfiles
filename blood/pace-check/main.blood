@@ -1960,145 +1960,6 @@ priv fn stop_plan_run_and_wake(
     (stopped_count, failed_count)
 }
 
-priv extern service ProcessTags {
-    fn next_tag(mut handle: u64, mut tag: [u8]) -> i32 = "pace_next_tag"
-}
-
-priv fn tagged_for_stop(paths: Paths, val: str, plan: str, stopped: [str], exempt: [str]) -> bool needs { std.sys.Fs, sqlite.SqlShim } {
-    if val.is_empty() || str_in(exempt, val) { return false }
-    if str_in(stopped, val) { return true }
-    let meta = lookup_thread_meta(paths, val)
-    !meta.driver.is_empty() && normalize_plan(meta.driver, meta.model) == plan
-}
-
-priv fn stop_external_thread_procs(
-    paths: Paths,
-    plan: str,
-    stopped_threads: [str],
-    exempt_threads: [str],
-    timer: std.time.Timer, deadline: u64, mut failures: Vec<str>,
-) -> (u64, u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, sqlite.SqlShim, ProcessTags } {
-    let pids: Vec<str> = []
-    let ok_cnt: u64 = 0u64
-    let fail_cnt: u64 = 0u64
-    if !file_exists("/proc/self/stat") {
-        let handle = 0u64
-        let tag: Vec<u8> = []
-        for _ in 0u64..4096u64 { tag.push(0u8) }
-        loop {
-            let pid = ProcessTags.next_tag(mut handle, mut tag.slice_mut(0u64, tag.len()))
-            if pid == 0 { break }
-            if pid < 0 {
-                fail_cnt += 1u64
-                if handle == 0u64 { break }
-                continue
-            }
-            let end = 0u64
-            while end < tag.len() && tag[end] != 0u8 { end += 1u64 }
-            let val = std.text.from_utf8_slice(tag.view_of()[0u64..end]) ?? ""
-            if tagged_for_stop(paths, val, plan, stopped_threads, exempt_threads) { pids.push("$pid") }
-        }
-    } else {
-        let self_pid = try {
-            let stat = std.sys.Fs.read_text("/proc/self/stat")?
-            let parts = stat.split(" ")
-            if !parts.is_empty() { parts[0].clone() } else { "" }
-        } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
-        let protected: Vec<str> = []
-        let ancestor = self_pid.clone()
-        while !ancestor.is_empty() && ancestor != "0" && !protected.contains(ancestor) {
-            protected.push(ancestor.clone())
-            let status = read_opt("/proc/$ancestor/status") ?? ""
-            ancestor = ""
-            for line in status.lines() {
-                if line.starts_with("PPid:") { ancestor = line[5u64..line.len()].trim(); break }
-            }
-        }
-        let entries = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => return (0u64, 1u64) }
-        for e in entries {
-            let name = e.name
-            if name.is_empty() || protected.contains(name) { continue }
-            let all_digits = true
-            let i: u64 = 0u64
-            while i < name.len() {
-                let b = name.byte(i)
-                if b < 48u8 || b > 57u8 { all_digits = false; break }
-                i += 1u64
-            }
-            if !all_digits { continue }
-            let env_bytes = try { std.sys.Fs.read("/proc/$name/environ")? } catch { std.sys.IoError { .. } => continue }
-            let matched = false
-            let start: u64 = 0u64
-            let idx: u64 = 0u64
-            while idx <= env_bytes.len() {
-                if idx == env_bytes.len() || env_bytes[idx] == 0u8 {
-                    if idx > start {
-                        let slice = env_bytes.slice(start, idx)
-                        let kv = try { std.text.from_utf8(slice)? } catch { std.Malformed { .. } => "" }
-                        if kv.starts_with("T3CODE_THREAD_ID=") {
-                            let val = kv[17u64..kv.len()]
-                            matched = tagged_for_stop(paths, val, plan, stopped_threads, exempt_threads)
-                            break
-                        }
-                    }
-                    start = idx + 1u64
-                }
-                idx += 1u64
-            }
-            if matched { pids.push(name.clone()) }
-        }
-    }
-    let asked: Vec<str> = []
-    for p in pids {
-        let kcmd = std.sys.command("kill")
-        std.sys.arg(mut kcmd, "-TERM")
-        std.sys.arg(mut kcmd, p.clone())
-        let ok = try {
-            let r = std.sys.Process.run(kcmd)?
-            match r.status { .Code { code } if code == 0 => true, _ => false }
-        } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
-        if ok { asked.push(p.clone()) } else { fail_cnt += 1u64; failures.push("TERM failed for PID $p") }
-    }
-    while !asked.is_empty() {
-        let pending: Vec<str> = []
-        let names: Vec<str> = []
-        let cmd = std.sys.command("ps")
-        let selection = "1,${std.text.join(asked.clone(), ",")}"
-        for arg in ["-p", selection, "-o", "pid=,stat=,comm="] { std.sys.arg(mut cmd, arg) }
-        std.sys.timeout(mut cmd, 1_000_000_000u64)
-        let states: Map<str, str> = Map.new()
-        let snapshot = try {
-            let r = std.sys.Process.run(cmd)?
-            if r.timed_out { "" } else { r.stdout.clone() }
-        } catch { std.sys.IoError { .. } => "", std.sys.Nonzero { .. } => "" }
-        for line in snapshot.lines() {
-            let trimmed = line.trim()
-            let fields = trimmed.split(" ")
-            if fields.len() < 2u64 { continue }
-            let key = fields[0]
-            states.insert(key.clone(), trimmed[key.len()..trimmed.len()].trim().clone())
-        }
-        let absent = if states.lookup("1").is_some() { "gone" } else { "unknown" }
-        for pid in asked {
-            let state = states.lookup(pid) ?? absent
-            if state == "gone" || state.starts_with("Z") {
-                ok_cnt += 1u64
-            } else {
-                pending.push(pid.clone())
-                names.push("asked to stop PID $pid ($state)")
-            }
-        }
-        if pending.is_empty() { break }
-        if timer.elapsed_ms() >= deadline || !wait_seconds("0.1") {
-            for name in names { failures.push(name.clone()) }
-            fail_cnt += pending.len()
-            break
-        }
-        asked = pending
-    }
-    (ok_cnt, fail_cnt)
-}
-
 @derive(std.Json)
 priv struct ServerRuntimePort {
     pub port: u64 = 0
@@ -2407,7 +2268,14 @@ priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 nee
     }
 }
 
-priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim, ProcessTags } {
+priv fn active_stop_exemption(paths: Paths, id: str) -> bool needs { std.sys.Fs, sqlite.SqlShim } {
+    if id.is_empty() || !file_exists(paths.t3_db) { return false }
+    let sql = "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL AND archived_at IS NULL AND json_valid(payload_json) AND json_extract(payload_json, '$.settledAt') IS NULL LIMIT 1"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, id, "", 1, 1)? } catch { sqlite.DbErr { .. } => return false }
+    !rows.is_empty()
+}
+
+priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
     if args.len() < 2u64 || args[1] == "-h" || args[1] == "--help" {
         let _ = try { std.sys.Stdio.write_out("usage: pace-check stop <plan> [--reason TEXT]\n")?; true } catch { std.sys.IoError { .. } => false }
         return if args.len() >= 2u64 { 0 } else { 2 }
@@ -2427,9 +2295,17 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     let utc = std.time.format_rfc3339(now)
     let main_id = configured_main_thread()
     let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
-    let exempt_threads: Vec<str> = []
-    if !main_id.is_empty() { exempt_threads.push(main_id.clone()) }
-    if !coord_id.is_empty() { exempt_threads.push(coord_id.clone()) }
+    if !active_stop_exemption(paths, main_id) {
+        std.sys.Stdio.eprintln("Nothing stopped. Check PACE_CHECK_MAIN_THREAD_ID. Cannot verify an active Main chat.")
+        return 1
+    }
+    if coord_id == main_id || !active_stop_exemption(paths, coord_id) {
+        std.sys.Stdio.eprintln("Nothing stopped. Check AGENT_COORDINATOR_THREAD_ID. Cannot verify a distinct active Coordinator chat.")
+        return 1
+    }
+    let exempt_threads: Vec<str> = [main_id, coord_id]
+    let caller = env_or("T3CODE_THREAD_ID", "")
+    if !caller.is_empty() { exempt_threads.push(caller) }
 
     let empty: Vec<str> = []
     if save_stop(paths, plan, reason, empty.view_of(), false, now, timer) != 0 { return 1 }
@@ -2529,7 +2405,6 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
 
     let (rw_stopped, rw_failed) = stop_plan_run_and_wake(paths, plan, stopped_threads.view_of(), exempt_threads.view_of(), mut failed_ids)
     let deadline = timer.elapsed_ms() + 5000u64
-    let (procs_stopped, procs_failed) = stop_external_thread_procs(paths, plan, stopped_threads.view_of(), exempt_threads.view_of(), timer, deadline, mut failed_ids)
 
     if !stopped_threads.is_empty() {
         loop {
@@ -2560,24 +2435,23 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
             }
         }
     }
-    if procs_failed > 0u64 { failed_ids.push("detached process cleanup incomplete") }
-    let total_failures = failed_hosts + failed_threads + rw_failed + procs_failed
+    let total_failures = failed_hosts + failed_threads + rw_failed
     let elapsed = timer.elapsed_ms()
     let row = simple_log(utc, "stop", if failed_hosts > 0u64 || failed_threads > 0u64 { "chats-not-stopped" } else if total_failures == 0u64 { "ok" } else { "partial" }, elapsed)
     row.plan = .Some(plan.clone())
-    row.detail = .Some("threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$rw_stopped procs=$procs_stopped hosts=$hosts_ok")
+    row.detail = .Some("threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$rw_stopped hosts=$hosts_ok")
     if total_failures > 0u64 {
         let joined_fails = std.text.join(failed_ids.clone(), ",")
-        row.error = .Some("failed: hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed procs=$procs_failed items=$joined_fails")
+        row.error = .Some("failed: hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed items=$joined_fails")
     }
     append_log(paths, row)
     if total_failures > 0u64 {
         let joined_fails = std.text.join(failed_ids.clone(), ",")
         let problem = if failed_hosts > 0u64 || failed_threads > 0u64 { "chats not stopped" } else { "local job cleanup incomplete" }
-        std.sys.Stdio.eprintln("pace-check stop: $problem for $plan in ${elapsed}ms (stopped threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$rw_stopped procs=$procs_stopped; failed hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed procs=$procs_failed items=$joined_fails). Other computers were not touched. Local hold active on this host.")
+        std.sys.Stdio.eprintln("pace-check stop: $problem for $plan in ${elapsed}ms (stopped threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$rw_stopped; failed hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed items=$joined_fails). Programs outside T3 were not stopped. Other computers were not touched. Local hold active on this host.")
         return 1
     }
-    let _ = try { std.sys.Stdio.write_out("Stopped $plan here in ${elapsed}ms (threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$rw_stopped procs=$procs_stopped hosts=$hosts_ok). Other computers were not touched. Local hold active on this host until `pace-check release-next $plan`.\n")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Stdio.write_out("Stopped $plan here in ${elapsed}ms (threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$rw_stopped hosts=$hosts_ok). Programs outside T3 were not stopped. Other computers were not touched. Local hold active on this host until `pace-check release-next $plan`.\n")?; true } catch { std.sys.IoError { .. } => false }
     0
 }
 
@@ -2902,7 +2776,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     let paths = resolve_paths()
     let now = now_timestamp()
     let cmd = args[0]
-    provide { sqlite.SqlShim, ProcessTags } {
+    provide { sqlite.SqlShim } {
         if cmd == "hook" {
             if args.len() != 2u64 {
                 std.sys.Stdio.eprintln("usage: pace-check hook claude|codex|antigravity")

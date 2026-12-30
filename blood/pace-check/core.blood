@@ -573,18 +573,14 @@ pub fn pick_highest_ranked_held(
     if plan_has_pending_release(queue.clone(), plan) { return .None }
     let best_thread = ""
     let best_rank: u64 = 18_446_744_073_709_551_615
-    let latest: i64 = 0
     for h in queue.held {
         if h.plan != plan || !h.pending_nonce.is_empty() || thread_held(queue, h.thread) { continue }
-        let rk: u64 = 999_999
-        let marked: i64 = 0
-        if find_rank(ranks, h.thread) is .Some(e) {
-            rk = e.rank
-            marked = try { std.time.parse_rfc3339(e.since)?.ns } catch { std.Malformed { .. } => 0 }
+        let rk: u64 = match find_rank(ranks, h.thread) {
+            .Some(e) => e.rank
+            .None => 999_999
         }
-        if rk < best_rank || (rk == best_rank && marked > latest) {
+        if rk < best_rank {
             best_rank = rk
-            latest = marked
             best_thread = h.thread.clone()
         }
     }
