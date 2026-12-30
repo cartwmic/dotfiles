@@ -1931,7 +1931,7 @@ def heavy_rule(walk, ctx):
         for cmd in walk.cmds:
             spelling, unknown = _docker_spelling(cmd.words)
             if spelling:
-                return DOCKER % spelling
+                return Matched(DOCKER % spelling, spelling)
             if unknown:  # the subcommand is not seen past a flag the table does not list
                 refused = Matched(UNKNOWN_FLAG % ("docker", unknown, _base(cmd.words[0])), "docker")
                 refused.log = {"reason": "flag not in FLAG_ROWS", "flag": unknown}

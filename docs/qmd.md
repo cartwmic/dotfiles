@@ -37,7 +37,7 @@ Check `qmd-refresh status` and run `qmd-refresh` to refresh manually. Work keeps
 | `qmd` on PATH | `dot_local/bin/executable_qmd` | `~/.local/bin/qmd`, a wrapper around the mise shim that also appends one line per call to the search log ([qmd on PATH](#qmd-on-path), [Search log](#search-log)) |
 | Search log stats | `dot_local/bin/executable_qmd-search-stats` | `~/.local/bin/qmd-search-stats` (manual; [Search log](#search-log)) |
 | Work-Mac off switch | `dot_local/private_state/private_agent-ops/create_search-log.off` | `~/.local/state/agent-ops/search-log.off` on `axon-work-computer` only ([Search log](#search-log)) |
-| Scheduled refresh (macOS) | `Library/LaunchAgents/local.qmd-refresh.plist.tmpl`, `dot_local/bin/executable_qmd-refresh-scheduled`, `run_onchange_after_71_qmd_refresh_launchd.sh.tmpl`, `.chezmoitemplates/qmd_refresh_minutes` | `~/Library/LaunchAgents/local.qmd-refresh.plist`, `~/.local/bin/qmd-refresh-scheduled` ([Scheduled refresh](#scheduled-refresh)) |
+| Scheduled refresh (macOS) | `Library/LaunchAgents/local.qmd-refresh.plist.tmpl`, `dot_local/bin/executable_qmd-refresh-scheduled`, `run_onchange_after_71_qmd_refresh_launchd.sh.tmpl`, `.chezmoitemplates/qmd_refresh_minutes`, `dot_local/user_scripts/executable_qmd_refresh_check.py` (personal) | `~/Library/LaunchAgents/local.qmd-refresh.plist`, `~/.local/bin/qmd-refresh-scheduled` ([Scheduled refresh](#scheduled-refresh)) |
 | Claude transcript retention | `dot_claude/modify_settings.json.tmpl` | `cleanupPeriodDays: 365` in `~/.claude/settings.json`, other keys kept ([The session corpus](#the-session-corpus-qmd-export)) |
 | Cleanup and embed switches | `dot_config/qmd/refresh.conf.tmpl`, `.chezmoitemplates/qmd_refresh_cleanup` | `~/.config/qmd/refresh.conf` (two lines: `cleanup=on` or `off`, then `embed=on` or `off`; [Embedding switch](#embedding-switch), [Daily cleanup](#daily-cleanup)) |
 
@@ -172,8 +172,7 @@ data:
 ```
 
 Both keys are optional; the defaults are `true` and `60`. Change a value and run `chezmoi apply`: the plist is rewritten and
-`run_onchange_after_71_qmd_refresh_launchd.sh` runs again (its hash covers the plist template and the setting). It does
-`launchctl bootout gui/$UID/local.qmd-refresh`, then `launchctl bootstrap gui/$UID ~/Library/LaunchAgents/local.qmd-refresh.plist`,
+`run_onchange_after_71_qmd_refresh_launchd.sh` runs again (its hash covers the plist template, the setting, and on the personal profile the approval check and `qmd-refresh` row). On personal Macs, the loader checks `~/.local/user_scripts/qmd_refresh_check.py enabled` against `~/.config/agent-harness/schedule-approvals.yaml` before calling `launchctl bootstrap`: if the host is not approved (for example, not listed in `hosts:` or `enabled: false`), it leaves `local.qmd-refresh` unloaded and exits 0 (add the host to the `qmd-refresh` row and re-apply to load it). The personal plist also checks `qmd_refresh_check.py enabled` before running `qmd-refresh-scheduled` (matching Linux's `ExecCondition`), so even if macOS auto-loads the plist at login on an unapproved personal Mac, each tick skips quietly without leaving a lasting `launchctl disable` override. On `axon-work-computer` (which has no `schedule-approvals.yaml`), it does `launchctl bootout gui/$UID/local.qmd-refresh`, then `launchctl bootstrap gui/$UID ~/Library/LaunchAgents/local.qmd-refresh.plist`,
 or, when disabled, removes the plist and loads nothing. If launchd does not end up as the setting asks (the unload or load fails;
 loading needs a GUI login session, so an apply over ssh alone fails here), the script fails the apply and chezmoi runs it again on the
 next apply. Any other value (`5`, `90.5`, `hourly`, `enabled: "yes"`) fails the render,
@@ -182,10 +181,10 @@ on TERM); the next run starts one interval after the load.
 
 | Piece | Does |
 |---|---|
-| `Library/LaunchAgents/local.qmd-refresh.plist.tmpl` | `StartInterval` = interval; `RunAtLoad` false, so an apply or a login does not start a heavy job; `PATH` with the mise shims first (qmd, node, python3) |
+| `Library/LaunchAgents/local.qmd-refresh.plist.tmpl` | `StartInterval` = interval; `RunAtLoad` false, so an apply or a login does not start a heavy job; `PATH` with the mise shims first (qmd, node, python3); on `personal`, checks `qmd_refresh_check.py enabled` before `exec`ing `qmd-refresh-scheduled` |
 | `~/.local/bin/qmd-refresh-scheduled` | what the agent runs: `qmd-refresh --wait <interval in seconds>`, and the log |
 | `.chezmoitemplates/qmd_refresh_minutes` | reads and checks the setting; used by the plist and the load script |
-| `run_onchange_after_71_qmd_refresh_launchd.sh.tmpl` | `print` (is it loaded?), bootout, then bootstrap (or remove when off). No other `launchctl` verb |
+| `run_onchange_after_71_qmd_refresh_launchd.sh.tmpl` | `print` (is it loaded?), `bootout`, then `bootstrap` (on personal Macs, only after `qmd_refresh_check.py enabled` exits 0; or remove when off). No other `launchctl` verb |
 
 **No second gate.** The agent adds no heavy-gate, `nice`, lock or launchd `Nice` of its own: `qmd-refresh` already runs its job as
 `nice -n 10 heavy-gate --wait N --` under its `flock`. heavy-gate may wait up to one interval for a quiet Mac, then gives up (75, or 76 when a disk is under heavy-gate's free-space floor or `/Volumes/Workshop` is not mounted)
@@ -235,7 +234,7 @@ twin of the launchd agent above. It uses the same chezmoi data (`qmd.refresh.ena
 |---|---|
 | `dot_config/systemd/user/qmd-refresh.timer.tmpl` | `OnActiveSec` and `OnUnitInactiveSec` = interval (so runs never pile up), `RandomizedDelaySec=120`; no `OnBootSec`, no `Persistent`, so loading or booting does not start a heavy job |
 | `dot_config/systemd/user/qmd-refresh.service.tmpl` | `Description=qmd-refresh (session export and qmd update, embed off, ...)`; `Type=oneshot`, `TimeoutStartSec` = the interval in seconds plus 4 h (heavy-gate may wait up to an interval, then the job has 4 h; not `infinity`, because an embed once spun for 50 h; at the limit systemd stops the job and the next tick resumes it), `SuccessExitStatus=75` (a skip is not a failure), no `Nice=` (qmd-refresh does its own), `CPUQuota=200%` and `CPUSchedulingPolicy=idle` (so the embed cannot starve etcd on a homelab node); `ExecCondition` first, then two `ExecStart` lines |
-| `dot_local/user_scripts/executable_qmd_refresh_check.py` | `enabled` (the `ExecCondition`) and `collections` (the second `ExecStart`) |
+| `dot_local/user_scripts/executable_qmd_refresh_check.py` | `enabled` (Linux `ExecCondition` and personal macOS launchd loader) and `collections` (Linux second `ExecStart`) |
 | `run_onchange_after_93_qmd_refresh_systemd.sh.tmpl` | daemon-reload, then the approval-row check: a row that does not allow this host leaves the timer disabled and stopped (units stay); a missing check script or a check that errors fails the apply; otherwise enable, restart, is-active (or, when off, disable, remove both units, reload). Every run, pass or fail, writes one line to `~/.local/state/qmd-refresh/qmd-refresh-loader.jsonl` (`outcome`: `loaded` \| `paused` \| `unloaded` \| `skipped` \| `stuck` \| `check-missing` \| `check-error` \| `failed`, with a `reason`) |
 
 **Three off switches**, fastest first:

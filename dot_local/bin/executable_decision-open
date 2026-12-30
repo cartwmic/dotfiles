@@ -29,12 +29,13 @@ Opening a card never withdraws other open cards that share the same `item`: two 
 Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
 1 cli-error (fail closed: t3 failed, board item pointers/page could not be read, or the run is paused or in a status this does not know), 2 already-ended (the key was used
 before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main; pass --separate for a different question),
-64 usage-error, refused-question (no recommendation, or the first sentence of decision is over 120 characters), or refused-missing-words (fresh reader found missing owner content; repair or pass --send-with-missing).
+64 usage-error, refused-question (missing background or recommendation, or the first sentence of decision is over 120 characters), or refused-missing-words (fresh reader found missing owner content; repair or pass --send-with-missing).
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
 agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON or owner text. open-items is OPEN_ITEMS_BIN,
 else the sibling open-items, else open-items on PATH.
 """
 import argparse
+import copy
 import datetime
 import json
 import os
@@ -42,6 +43,7 @@ import re
 import subprocess
 import sys
 import time
+import tempfile
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -57,7 +59,7 @@ EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_DUPLICATE, EXIT_USAGE = 0, 1, 2, 3
 PROG = "decision-open"
 ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
 OPEN_STATUSES = ("waiting", "running")
-THREAD_ID_SHAPE = re.compile(r"[A-Za-z0-9._:-]{1,200}")  # the same shape as THREAD_ID_SHAPE in decision.ts
+THREAD_ID_SHAPE = re.compile(r"(?=.{1,200}$)(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})+")  # the same shape as THREAD_ID_SHAPE in ask-owner.ts
 PLANE_KEY_ONLY = re.compile(r"^([A-Za-z][A-Za-z0-9]*-[1-9]\d*)(?:-[A-Za-z][A-Za-z0-9._-]*)?$")
 PLANE_PREFIX = re.compile(r"^plane:\s*", re.I)
 
@@ -247,6 +249,16 @@ def question_problem(payload):
     if length > LONGEST:
         return ('the first sentence of "decision" is %d characters; the limit is %d. Ask the question in a short first sentence that ends with "?" or "." '
                 'and start the next one with a capital letter, for example "decision": "Merge PR 12 into main? It adds the search page."' % (length, LONGEST))
+    background = payload.get("background")
+    if not isinstance(background, str) or not background.strip() or "\n" in background or "\r" in background:
+        return "give background as one short paragraph"
+    if not re.fullmatch(r"Origin not found in the records, looked in \w.*", background, re.I):
+        date, _, event = background.partition(" ")
+        try:
+            if datetime.date.fromisoformat(date).isoformat() != date or not event.strip():
+                raise ValueError
+        except ValueError:
+            return "start background with YYYY-MM-DD and what happened, or 'Origin not found in the records, looked in …' naming the records checked"
     return None
 
 
@@ -339,6 +351,7 @@ def do_open(call, separate=False, send_with_missing=False):
     call.rec.update(action="open", key=key)
     if "planRecord" in payload:
         return usage(call, "planRecord is retired: attach T3 message pointers to the board item (plane-item add PROJECT-SEQ --said t3:<thread>/<msg>) and pass item + shartifacts link")
+    original = copy.deepcopy(payload)
     problem = fix_choices(payload)
     reply = payload.get("replyThreadId")
     if problem is None and reply not in (None, "") and not (isinstance(reply, str) and THREAD_ID_SHAPE.fullmatch(reply.strip())):
@@ -348,6 +361,16 @@ def do_open(call, separate=False, send_with_missing=False):
     question = question_problem(payload)
     if question is not None:
         print("%s: refused: %s. Run `decision-open --help` for the input format." % (PROG, question), file=sys.stderr)
+        if "background" in question:
+            # The input came from stdin. Keep it for the author, outside shared logs.
+            folder = Path(state_dir()) / "decision-drafts"
+            try:
+                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, suffix=".json", delete=False) as draft:
+                    json.dump(original, draft, ensure_ascii=False, indent=2)
+                print(f"Draft saved at {draft.name}", file=sys.stderr)
+            except OSError as error:
+                print(f"Could not save the draft. Keep your original input. {error}", file=sys.stderr)
         return call.finish(EXIT_USAGE, "refused-question")
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
 
@@ -403,13 +426,14 @@ def do_open(call, separate=False, send_with_missing=False):
 HELP_EPILOG = """\
 stdin JSON (quoted heredoc):
   decision-open <<'DECISION_INPUT_END'
-  {"key":"<short-name>-<yyyymmdd>-<n>","decision":"<question, context, answers and consequences>","recommendation":"<advice and why>","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
+  {"key":"<short-name>-<yyyymmdd>-<n>","background":"YYYY-MM-DD <what it is, why you have it, what happened with a number, what remains unproved, and the source>","decision":"<question, context, answers and consequences>","recommendation":"<advice and why>","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
   DECISION_INPUT_END
 
 Notes:
   - key is unique forever (<short-name>-<yyyymmdd>-<n>, n starts at 1).
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
   - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
+  - Write background once as one short paragraph on one line. It is repeated unchanged in catch-ups. If the origin is unknown, write "Origin not found in the records, looked in …" and name the records checked.
   - Required: "decision" (first sentence at most 120 characters) and "recommendation" (advice and why).
   - Both appear as written. Assume no context. Say what changed and why it matters. Quote and answer the owner's questions. Explain each choice, including no, cost or risk and every step for chores.
   - Use "urgent":false only for routine cards. For a correction set "correction":true and include the earlier text in "original".

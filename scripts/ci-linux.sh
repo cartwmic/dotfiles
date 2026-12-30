@@ -593,6 +593,7 @@ python3 scripts/ci-par.py \
   tests/op-token \
   tests/chromium-wrapper \
   tests/ci-main-status-gitea \
+  tests/gitea-forge \
   tests/ci-install-tool \
   tests/blood \
   tests/mise:test_install_rust.py \

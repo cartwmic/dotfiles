@@ -353,6 +353,7 @@ class CheckIn(FleetCase):
         text = self.view("--item", "1")
         self.assertIn("**1. Question, 11 hours old**\nStart the pump tonight? It is dry.\n\n→ Yes: the tank is full.\n", text)
         self.assertIn("From the check-in of 20:00.", text)
+        self.assertIn("--owner-message '<messageId>'", text)
         self.assertEqual(self.rows()[-1]["item"], "r-pump")
         self.assertIn("    decision-answer send --run 'r-pump' --wait 'decision' --id ans-r-pump-<n> --choice '<choice>'\n", text)
         self.assertIn("--run 'r-new' ", self.view("--item", "1", T3CODE_THREAD_ID="thread-other"))
@@ -488,6 +489,74 @@ class CatchUp(FleetCase):
 
     def material(self):
         return self.view(HOME=self.home())
+
+    def test_catch_up_pace_keeps_separate_accounts_and_limits(self):
+        rows = [dict(kind=kind, driver=driver, scope=scope, readingAt=NOW, left=left) for driver, kind, scope, left in (
+            ("codex", "weekly", "", 11), ("codex", "weekly", "", 22), ("codex", "monthly", "", 33),
+            ("claudeAgent", "weekly", "Fable", 44), ("cursor", "monthly", "", 55))]
+        table = "\n".join(fleet_view.pace_table({"allowances": rows}, THEN))
+        for name, left in (("Codex 1", 11), ("Codex 2", 22), ("Codex monthly", 33),
+                           ("Claude Fable", 44), ("Cursor monthly", 55)):
+            self.assertIn(f"| {name} | {left}% |", table)
+
+    def test_catch_up_pace_repeated_reading_and_expired_target(self):
+        old = dict(driver="codex", kind="weekly", readingAt=hours_ago(1.1), left=25, mayUsePerHour=1,
+                   resetsAt="2026-12-10T20:00:00Z",
+                   recent=dict(perHour=9, minutes=40, lastsUntil="2026-12-08T22:00:00Z"))
+        claude = dict(driver="claudeAgent", kind="weekly", readingAt=NOW, left=40, expected=dict(keep=4, resetsAt=NOW))
+        table = "\n".join(fleet_view.pace_table(dict(utc=NOW, allowances=[old, claude]), THEN))
+        self.assertIn("| Codex | 25% | Dec 10 12:00 pm | Renewal | — | — | Reading at least an hour old", table)
+        self.assertNotIn("9 (40 min)", table)
+        self.assertIn("Dec 8 10:54 am", table)
+        self.assertIn("Target ended | — | — | too few readings to say", table)
+
+    def test_catch_up_pace_old_reading_without_history(self):
+        now = fleet_view.fs.parse_time("2026-12-26T03:35:00Z")
+        row = dict(driver="claudeAgent", kind="weekly", readingAt="2026-12-26T02:29:00Z", left=97)
+        for target in (None, dict(keep=4, resetsAt="2026-12-26T03:00:00Z")):
+            table = fleet_view.pace_table({"allowances": [dict(row, expected=target)]}, now)
+            claude = next(line for line in table if line.startswith("| Claude |"))
+            self.assertIn("97%", claude)
+            self.assertIn("Dec 25 6:29 pm", claude)
+            self.assertIn("Reading at least an hour old", claude)
+            self.assertIn("too few readings to say", claude)
+
+    def test_catch_up_pace_records_source_and_keeps_missing_plans(self):
+        path = self.state / "workflows.jsonl"
+        for outcome in ("missing", "unavailable", "unreadable"):
+            if outcome == "unavailable":
+                path.write_text(json.dumps(dict(action="allowances", utc=NOW, outcome=outcome)) + "\n")
+            if outcome == "unreadable":
+                path.write_bytes(b"\xff")
+            self.assertIn("| Claude | — | — | — | — | — | too few readings to say", self.material())
+            self.assertEqual(self.rows()[-1]["pace_outcome"], outcome)
+            self.assertEqual(self.rows()[-1]["pace_scan"], NOW if outcome == "unavailable" else None)
+
+    def test_catch_up_pace(self):
+        weekly = dict(kind="weekly", scope="", readingAt=NOW, resetsAt="2026-12-10T20:00:00Z",
+                      left=20, perHour=99, mayUsePerHour=0.42, state="ok")
+        rows = [dict(weekly, driver="claudeAgent"), dict(weekly, driver="claudeAgent", scope="Fable"),
+                dict(weekly, driver="codex", expected=dict(keep=4, resetsAt="2026-12-09T00:00:00Z"),
+                     mayUsePerHour=4, recent=dict(perHour=8, minutes=45, lastsUntil="2026-12-08T22:00:00Z")),
+                dict(weekly, driver="antigravity", recent=dict(perHour=0, minutes=60, lastsUntil=weekly["resetsAt"])),
+                dict(weekly, driver="antigravity", scope="Claude and GPT", readingAt=hours_ago(3))]
+        path = self.state / "workflows.jsonl"
+        path.write_text(json.dumps(dict(action="allowances", utc=NOW, allowances=rows)) + "\n")
+        report = self.material()
+        self.assertIn("| Codex | 20% | Dec 10 12:00 pm | 4% by Dec 8 4:00 pm | 8 (45 min) | 4 | Dec 8 2:00 pm |", report)
+        self.assertIn("| Claude | 20% | Dec 10 12:00 pm | Renewal | — | 0.42 | too few readings to say |", report)
+        self.assertIn("| Google | 20% | Dec 10 12:00 pm | Renewal | 0 (60 min) | 0.42 | Dec 10 12:00 pm |", report)
+        self.assertIn("| Claude on Google's plan | —", report)
+        self.assertEqual(report.count("| Claude |"), 1)
+        self.assertEqual(self.rows()[-1]["pace_scan"], NOW)
+        self.assertIn("Pacific", report)
+        rows[2]["expected"]["resetsAt"] = NOW
+        rows[3]["recent"] = "bad data"
+        path.write_text(json.dumps(dict(action="allowances", utc=NOW, allowances=rows)) + "\n"
+                        + json.dumps(dict(action="allowances", utc=NOW, isTest=True, allowances=[])) + "\n")
+        report = self.material()
+        self.assertIn("Target ended | 8 (45 min) | — | Awaiting next scan", report)
+        self.assertIn("| Google | 20% | Dec 10 12:00 pm | Renewal | — | 0.42 | too few readings to say |", report)
 
     def test_main_catch_up_preserves_news_outside_chat_and_never_expires_without_ack(self):
         workflows = Path(self.home()) / ".t3/workflows"
@@ -1477,7 +1546,7 @@ class MissingLineOnCards(unittest.TestCase):
                 "request": {
                     "title": "k1: Approve design? Recommendation: Yes: small. Missing: Drops the off switch.",
                     "kind": "decision", "choices": ["yes", "no"], "choiceDetails": [{"value": "yes"}, {"value": "no"}],
-                    "data": {"key": "k1", "decision": "Approve design?", "recommendation": "Yes: small.", "missing": "Drops the off switch."},
+                    "data": {"key": "k1", "background": "2026-12-09 Two designs arrived.", "decision": "Approve design?", "recommendation": "Yes: small.", "missing": "Drops the off switch."},
                 },
             },
             {
@@ -1486,7 +1555,7 @@ class MissingLineOnCards(unittest.TestCase):
                     "title": "k2: Approve plan? Recommendation: Yes: ready. Missing: Drops the cost log.",
                     "kind": "decision", "choices": ["yes", "no"], "choiceDetails": [{"value": "yes"}, {"value": "no"}],
                     "links": page,
-                    "data": {"key": "k2", "decision": "Approve plan?", "recommendation": "Yes: ready.", "missing": "Drops the cost log."},
+                    "data": {"key": "k2", "background": "2026-12-08 One plan arrived.", "decision": "Approve plan?", "recommendation": "Yes: ready.", "missing": "Drops the cost log."},
                 },
             },
             {
@@ -1517,6 +1586,11 @@ class MissingLineOnCards(unittest.TestCase):
             entries = json.loads(r.stdout)
         view = view_of(entries=entries)
         text = "\n".join(line for need in view["needs"] for line in fleet_view.need_lines(need, THEN))
+        for need in view["needs"]:
+            lines = fleet_view.need_lines(need, THEN)
+            expected = questions[0 if need["runId"] == "run-miss" else 1]["request"]["data"]["background"]
+            self.assertEqual(lines.count(expected), 1)
+            self.assertEqual(text.count(expected), 1)
         self.assertIn("Approve design?\n\n→ Yes: small.\nMissing: Drops the off switch.", text)
         self.assertIn("Approve plan?\n\n→ Yes: ready.\nMissing: Drops the cost log.", text)
 
@@ -1531,8 +1605,8 @@ class Allowances(FleetCase):
             {"utc": "2026-12-08T19:30:00Z", "action": "allowances", "outcome": "warned", "allowances": [
                 {"name": "Cursor monthly allowance", "state": "ok", "left": 85, "perHour": 0.2, "mayUsePerHour": 1.3, "headroomPerHour": 1.1, "resetsAt": "2026-12-27T22:17:00.000Z"},
                 {"name": "Codex weekly allowance", "state": "low", "left": 21, "perHour": 0.84, "mayUsePerHour": 0.50, "headroomPerHour": -0.34, "sessionLeft": 5, "sessionResetsAt": "2026-12-08T19:45:00.000Z", "resetsAt": "2026-12-10T22:21:00.000Z", "ageMinutes": 64},
-                {"name": "Antigravity weekly allowance", "state": "low", "left": 67, "perHour": 8.28, "mayUsePerHour": 1.59, "headroomPerHour": -6.69, "sessionLeft": 7, "sessionResetsAt": "2026-12-08T22:00:00.000Z", "resetsAt": "2026-12-10T22:04:00.000Z", "ageMinutes": 52},
-                {"name": "Claude weekly allowance", "state": "ok", "left": 45, "perHour": 1.10, "mayUsePerHour": 1.50, "headroomPerHour": 0.40, "sessionLeft": 82, "resetsAt": "2026-12-10T02:00:00.000Z", "ageMinutes": 0},
+                {"name": "Antigravity weekly allowance", "state": "low", "left": 67, "recentPace": "2.35 points in 60 minutes", "perHour": 8.28, "mayUsePerHour": 1.59, "headroomPerHour": -6.69, "sessionLeft": 7, "sessionResetsAt": "2026-12-08T22:00:00.000Z", "resetsAt": "2026-12-10T22:04:00.000Z", "ageMinutes": 52},
+                {"name": "Claude weekly allowance", "state": "ok", "left": 45, "recentPace": "1 point in 54 minutes (whole points)", "perHour": 1.10, "mayUsePerHour": 1.50, "headroomPerHour": 0.40, "sessionLeft": 82, "resetsAt": "2026-12-10T02:00:00.000Z", "ageMinutes": 0},
                 {"name": "Antigravity weekly Claude and GPT allowance", "state": "not known", "why": "the reading is 2.5 hours old"},
             ]},
             {"utc": "2026-12-08T19:45:00Z", "action": "allowances", "test": True, "outcome": "warned", "allowances": [{"name": "Claude weekly allowance", "state": "low", "left": 1}]},
@@ -1540,13 +1614,13 @@ class Allowances(FleetCase):
         done = self.run_view("--allowances")
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = done.stdout.splitlines()
-        self.assertIn("2026-12-08 19:30Z, 30m ago", lines[0])
+        self.assertIn("2026-12-08 19:30Z, 30m ago; job headroom first, in pts/h", lines[0])
         self.assertEqual([l.split(":")[0].strip() for l in lines[1:4]], [
             "Claude weekly allowance", "Antigravity weekly allowance", "Codex weekly allowance",
         ])
-        self.assertIn("headroom +0.40 pts/h (45% left, uses 1.10/h, may use 1.50/h, resets 2026-12-10 02:00Z)", lines[1])
-        self.assertIn("headroom -6.69 pts/h (67% left, uses 8.28/h, may use 1.59/h, 5h: 7% left, resets 2026-12-10 22:04Z, reading 82m old, low)", lines[2])
-        self.assertIn("headroom -0.34 pts/h (21% left, uses 0.84/h, may use 0.50/h, resets 2026-12-10 22:21Z, reading 94m old, low)", lines[3])
+        self.assertIn("+0.40 (45% left, 1 point in 54 minutes (whole points), budget 1.50/h, resets 2026-12-10 02:00Z)", lines[1])
+        self.assertIn("-6.69 (67% left, 2.35 points in 60 minutes, budget 1.59/h, 5h: 7% left, resets 2026-12-10 22:04Z, reading 82m old, low)", lines[2])
+        self.assertIn("-0.34 (21% left, no 30–60 min reading, budget 0.50/h, resets 2026-12-10 22:21Z, reading 94m old, low)", lines[3])
         self.assertIn("not known (the reading is 2.5 hours old)", done.stdout)
         (row,) = self.rows()
         self.assertEqual((row["action"], row["outcome"], row["count"], row["reading_utc"]), ("allowances", "ok", 5, "2026-12-08T19:30:00Z"))
@@ -1643,13 +1717,15 @@ class InFlightCLI(FleetCase):
                     "id": "m-901", "status": "unread", "updated_at": "2026-12-08T19:50:00Z",
                     "subject": "Catch-up endings",
                     "title": "Catch-up newer status (AGENT-736)", "request": "Status on AGENT-736",
-                    "result": "Wired endings into fleet-view.", "board_keys": ["AGENT-736"], "links": [],
+                    "result": "Wired endings into fleet-view. " + "Notes. " * 190 + "Only after a restart.",
+                    "board_keys": ["AGENT-736"], "links": ["https://example.test/new"],
                 },
                 {
                     "id": "m-900", "status": "unread", "updated_at": "2026-12-08T19:40:00Z",
                     "subject": "Catch-up endings",
                     "title": "Catch-up older check (AGENT-736)", "request": "Check AGENT-736 / AGENT-768",
-                    "result": "Waiting on card for AGENT-768.", "board_keys": ["AGENT-736", "AGENT-768"], "links": [],
+                    "result": "Waiting on card for AGENT-768. " + "Notes. " * 100 + "Only before noon.",
+                    "board_keys": ["AGENT-736", "AGENT-768"], "links": ["https://example.test/old"],
                 },
                 {
                     "id": "m-902", "status": "unread", "updated_at": "2026-12-08T19:30:00Z",
@@ -1716,10 +1792,24 @@ class InFlightCLI(FleetCase):
         self.assertEqual(put.returncode, 0, put.stderr)
         cached = self.view(**env)
         ce = _subject_endings(cached)
-        self.assertIn("[CACHED — unchanged, paste verbatim", cached)
+        self.assertIn("[CACHED — check against full item", cached)
         self.assertEqual(len(ce["Catch-up endings"]), 2, ce)
         self.assertTrue(ce["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), ce)
-        self.assertEqual(ce["Catch-up endings"][1], "Ending ([m-900]): decision for him — card #1 (ae598838)", ce)
+        for visit in (fresh, cached):
+            subject = visit.split("[m-901]", 1)[1].split("\n### ", 1)[0]
+            current, earlier = subject.split("Earlier unread in this subject", 1)
+            self.assertIn("Ending: next step (AGENT-736): lead running", current)
+            self.assertNotIn("Only before noon.", current)
+            self.assertIn("Only after a restart.", current)
+            self.assertIn("https://example.test/new", current)
+            self.assertNotIn("https://example.test/old", current)
+            older_line = next(line for line in earlier.splitlines() if "[m-900]" in line)
+            self.assertIn("Only before noon.", older_line)
+            self.assertIn("https://example.test/old", older_line)
+            self.assertNotIn("https://example.test/new", older_line)
+            self.assertNotIn("Only after a restart.", older_line)
+            self.assertTrue(older_line.rstrip().endswith("— Ending: decision for him — card #1 (ae598838)"))
+        self.assertIn("#2 [m-900]", fe["Catch-up endings"][1])
         self.assertEqual(len(ce["Held subject"]), 1, ce)
         self.assertTrue(ce["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ce)
         self.assertEqual(ce["Card notice"], ["Ending: decision for him — card #1 (ae598838)"], ce)
@@ -1734,7 +1824,7 @@ class InFlightCLI(FleetCase):
         renumbered = self.view(**env)
         re_end = _subject_endings(renumbered)
         self.assertIn("### Catch-up endings (AGENT-736, AGENT-768) — 2 unread", renumbered)
-        self.assertNotIn("[CACHED — unchanged, paste verbatim", renumbered)
+        self.assertNotIn("[CACHED — check against full item", renumbered)
         self.assertEqual(len(re_end["Catch-up endings"]), 2, re_end)
         self.assertTrue(re_end["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), re_end)
         self.assertIn("[m-900]", re_end["Catch-up endings"][1])

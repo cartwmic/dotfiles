@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import suite_receipt_fixture as SRF  # noqa: E402
 import node_worker  # noqa: E402
-from harness_lib import AGENT_CHECK_DIR, OMARCHY_T3_RECURRING, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_SYSTEMD_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, OMARCHY_STEWARDS, PLANE_CLIENT, REMOVED_STEWARDS, SKILLS_DIR, WF_DIR, run_harness, workflow_source  # noqa: E402
+from harness_lib import EXPECTED_APPROVALS, AGENT_CHECK_DIR, OMARCHY_T3_RECURRING, EXPECTED_FILES, EXPECTED_SCHEDULED, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, OMARCHY_STEWARDS, PLANE_CLIENT, REMOVED_STEWARDS, SKILLS_DIR, WF_DIR, run_harness, workflow_source  # noqa: E402
 
 
 CONTRACT = r"""
@@ -25,7 +25,7 @@ const scheduled = JSON.parse(process.argv[6]);
 const userTimers = JSON.parse(process.argv[8]);
 const t3Tasks = JSON.parse(process.argv[9]);
 const omarchySchedules = JSON.parse(process.argv[10]);
-const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : n === 'coordinator-clear' ? ['omarchy'] : ['steward-obligations', 'steward-retro-mistakes-report', 'steward-retro-intent-replay'].includes(n) ? ['omarchy'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : omarchySchedules.includes(n) ? ['omarchy'] : ['homelab-steward-nightly-updates', 'homelab-steward-weekly-alert-review', 'homelab-steward-alertmanager-webhook'].includes(n) ? ['homelab-steward'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
+const hostsOf = (n) => (n === 'work-computer-files-nightly' ? ['work-computer'] : n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : n === 'coordinator-clear' ? ['omarchy'] : ['steward-obligations', 'steward-retro-mistakes-report', 'steward-retro-intent-replay'].includes(n) ? ['omarchy'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : omarchySchedules.includes(n) ? ['omarchy'] : ['homelab-steward-nightly-updates', 'homelab-steward-weekly-alert-review', 'homelab-steward-alertmanager-webhook'].includes(n) ? ['homelab-steward'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
 // every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md) and the two old Claude checks (docs/allowance-warning.md)
 const isOn = (n) => !['agent-events', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-board-gaps'].includes(n);
 for (const name of scheduled) {
@@ -78,7 +78,7 @@ const shippedHosts = approvalsRaw.match(/^    hosts: \[[^\]]+\]\s*$/gm) || [];
 if (shippedNames.length < 1 || shippedHosts.length !== shippedNames.length) fail(`every shipped schedule needs a hosts: list: ${shippedHosts.length} of ${shippedNames.length}`);
 for (const entryName of shippedNames) {
   const want = hostsOf(entryName);
-  for (const host of ['omarchy', 'agent-host']) {
+  for (const host of ['omarchy', 'agent-host', 'work-computer']) {
     same(stewardsMod.isScheduleEnabledInText(approvalsRaw, entryName, host), isOn(entryName) && want.includes(host), `${entryName} on ${host}`);
   }
   // every shipped entry names who approved it and when: none is refused as incomplete on the host it runs on
@@ -152,7 +152,7 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_workflows_satisfy_t3_runtime_contract_and_js_schedule_parser(self):
         for name in EXPECTED_FILES:
             self.assertTrue((WF_DIR / name).is_file(), f"missing workflow file: {name}")
-        data = run_harness("contract", CONTRACT, extra=(json.dumps((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING)), json.dumps(REMOVED_STEWARDS), json.dumps(EXPECTED_USER_TIMERS), json.dumps(EXPECTED_T3_TASKS), json.dumps([*EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING, *OMARCHY_STEWARDS])))
+        data = run_harness("contract", CONTRACT, extra=(json.dumps(EXPECTED_APPROVALS), json.dumps(REMOVED_STEWARDS), json.dumps(EXPECTED_USER_TIMERS), json.dumps(EXPECTED_T3_TASKS), json.dumps([*EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING, *OMARCHY_STEWARDS])))
         for name in (*EXPECTED_SCHEDULED, "vouch", "decision", "land"):
             self.assertIn(name, data["workflows"])
         for name in REMOVED_STEWARDS:

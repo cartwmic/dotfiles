@@ -63,7 +63,8 @@ Shift left when enforcing a rule or preventing a repeat mistake. Start at the to
 <!-- rule global-static tier=4 -->
 2. Static analysis: lints, types, compilers, tests, CI.
 <!-- rule global-verification tier=4 -->
-3. Verification: runtime, formal.
+3. Verification: runtime and formal checks. Show the real action and result (§12).
+   **Next tier, decision-model flags.** A model may flag missing proof for review. A flag alone cannot stop work.
 <!-- rule global-prose tier=4 -->
 4. Prose: rules, skills, AGENTS.md.
 <!-- rule global-human tier=4 -->
@@ -78,7 +79,7 @@ This is a stopgap until I decide what to do with pstack as a whole.
 ## The bar
 
 <!-- rule global-bars tier=4 -->
-Every repo is held to one of two bars. `personal`: my own project; good enough is the standard and design-principles.md §10 applies; the lead approves a Loop Engine run's intent itself and starts the run, without my sign-off. `shared`: work I share with other people and want to be proud of; §10 does not apply; I sign off a Loop Engine run's intent before it starts. The plan follows from the bar.
+Every repo is held to one of two bars. `personal`: my own project; good enough is the standard and design-principles.md §10 applies; the lead approves the intent unless the change needs my sign-off under the escalation rules or touches a protected path. `shared`: work I share with other people and want to be proud of; §10 does not apply; I sign off the intent before work starts. The plan follows from the bar.
 
 <!-- rule global-lookup tier=4 -->
 Before you plan, change or review anything in a repo, find its bar:

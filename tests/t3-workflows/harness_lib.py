@@ -65,6 +65,7 @@ EXPECTED_T3_REMINDERS = {   # one-off reminders Michael approved via Main on 202
     "t3-task-f18e801b-d996-479e-8e1a-2f562e43135e": "scheduled-task:f18e801b-d996-479e-8e1a-2f562e43135e",
     "t3-task-98d593db-9b83-48a4-b639-9b2b1d2ba989": "scheduled-task:98d593db-9b83-48a4-b639-9b2b1d2ba989",
 }
+EXPECTED_APPROVALS = (*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING, "work-computer-files-nightly")
 REMOVED_STEWARDS = ("steward-email", "steward-backups", "steward-security", "steward-dotfiles-hygiene", "steward-alert", "steward-budget", "steward-homelab")
 SEAT_NAMES = ("main", "coordinator", "lead", "builder", "scout", "computer")
 
@@ -277,12 +278,12 @@ const opMode = path.join(tmpRoot, 'op-mode');
 const KUBECONFIG_SENTINEL = 'KUBECONFIG-SECRET-SENTINEL-9f3a';
 // `kubectl --kubeconfig F -n NS get KIND,pods -o json`: answers from k8s/NS.json, fails when k8s/NS.fail exists, and records the namespace, the kubeconfig's file mode and whether it holds the secret.
 function k8sDoc(kind, name, o = {}) {
-  const { desired = 1, ready = 1, ageMin = 600, podReady = true, phase = 'Running', restarts = 0, lastTerminatedMinAgo = null, waiting = null, noWorkload = false, jobPod = false, matchLabels = { app: name } } = o;
+  const { desired = 1, ready = 1, ageMin = 600, podReady = true, readySinceMin = null, phase = 'Running', restarts = 0, lastTerminatedMinAgo = null, waiting = null, noWorkload = false, jobPod = false, matchLabels = { app: name } } = o;
   const items = [];
   if (!noWorkload) items.push({ kind, metadata: { name }, spec: { replicas: desired, selector: matchLabels === null ? {} : { matchLabels } }, status: { readyReplicas: ready } });
   items.push({
     kind: 'Pod', metadata: { name: `${name}-0`, labels: { app: name }, creationTimestamp: minsAgo(ageMin) },
-    status: { phase, conditions: [{ type: 'Ready', status: podReady ? 'True' : 'False' }], containerStatuses: [{ name: 'main', ready: podReady, restartCount: restarts, state: waiting ? { waiting: { reason: waiting } } : { running: {} }, lastState: lastTerminatedMinAgo === null ? {} : { terminated: { finishedAt: minsAgo(lastTerminatedMinAgo) } } }] },
+    status: { phase, conditions: [{ type: 'Ready', status: podReady ? 'True' : 'False', ...(readySinceMin === null ? {} : { lastTransitionTime: minsAgo(readySinceMin) }) }], containerStatuses: [{ name: 'main', ready: podReady, restartCount: restarts, state: waiting ? { waiting: { reason: waiting } } : { running: {} }, lastState: lastTerminatedMinAgo === null ? {} : { terminated: { finishedAt: minsAgo(lastTerminatedMinAgo) } } }] },
   });
   if (jobPod) items.push({ kind: 'Pod', metadata: { name: `${name}-backup-1`, labels: { 'job-name': 'backup' }, creationTimestamp: minsAgo(900) }, status: { phase: 'Succeeded', conditions: [{ type: 'Ready', status: 'False' }], containerStatuses: [{ name: 'b', ready: false, restartCount: 0 }] } });
   return { items };
@@ -369,6 +370,9 @@ fs.writeFileSync(standingStandIn, `import sys
 sys.path.insert(0, ${JSON.stringify(realStanding)})
 import standing
 open(${JSON.stringify(standingLog)}, 'a').write(' '.join(sys.argv[1:]) + '\\n')
+if sys.argv[1] == 'capture':
+    import runpy
+    runpy.run_path(standing.__file__, run_name='__main__')
 if sys.argv[1] == 'ack':
     sys.exit(standing.cli(sys.argv[1:], {}) if open(${JSON.stringify(standingAck)}).read() == 'ok' else 7)
 mode = open(${JSON.stringify(standingMode)}).read()
@@ -419,7 +423,8 @@ fs.writeFileSync(mistakesMode, 'url');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('mistakes-report', `m=$(cat '${mistakesMode}')\ncase "$m" in url) echo "building"; echo "https://shartifacts.example/a/mistakes-1";; nourl) echo "done";; fail) echo "report broke" >&2; exit 1;; esac`);
 fs.mkdirSync(path.join(os.homedir(), '.local/share/chezmoi'), { recursive: true }); // where the Monday job starts the cases
 process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases', 'exit 0');
-process.env.STEWARD_AGENT_CHECK_BIN = fakeBin('agent-check', 'exit 0');
+process.env.STEWARD_AGENT_CHECK_BIN = fakeBin('agent-check', `mkdir -p "${tmpState}/agent-ops"
+echo '{"action":"utility-sample","rule":"unverified-assertion","sampled":1,"errors":0,"outcome":"ok","action_id":"'$$'","ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}' >> "${tmpState}/agent-ops/agent-check-utility.jsonl"`);
 const setMistakes = (m) => fs.writeFileSync(mistakesMode, m);
 // `t3-link-renew --json` as link-renew-daily runs it: the mode file holds its stdout (or \`exit:N\`: no output, that exit code).
 const linkMode = path.join(tmpRoot, 'link-mode');
@@ -752,7 +757,7 @@ process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 const t3Calls = () => (fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 // `t3 thread configure` (a steward giving its saved thread today's model) is kept apart, so a scenario that counts messages counts messages only.
 const isConfigure = (c) => c.args[1] === 'configure';
-const sends = () => t3Calls().filter((c) => !isConfigure(c));
+const sends = () => t3Calls().filter((c) => !isConfigure(c) && c.args[1] !== 'settle');
 const configures = () => t3Calls().filter(isConfigure).map((c) => c.args);
 
 const Option = {
@@ -2740,16 +2745,29 @@ fresh12();
 }
 
 // 12f. The four stewards: each fault is one alert, remembered, and cleared (so it can alert again) when it goes.
+const stewardScan = async (what, detail) => {
+  const before = sends().length;
+  if (detail) alerted12(what, await runAsync(WD, {}));
+  else await stillQuiet(what);
+  const sent = sends().slice(before);
+  same(sent.length, detail ? 1 : 0, `${what}: messages ${JSON.stringify(sent)}`);
+  if (!detail) return;
+  const [message] = sent;
+  if (!message.args.includes('coord-thread')) fail(`${what}: wrong recipient ${JSON.stringify(message.args)}`);
+  for (const line of [detail, ...script.journal['scan-recent-logs'].stuck]) {
+    if (!message.stdin.includes(line)) fail(`${what}: missing ${line} in ${message.stdin}`);
+  }
+};
 const k8sFault = async (what, i, opts, expectDetail, n = 1) => {
   fresh12();
   setK8s(i, opts);
-  alerted12(what, await runAsync(WD, {}));
+  await stewardScan(what, expectDetail);
   if (!newestScan().detail.includes(expectDetail)) fail(`${what}: the scan detail lacks ${JSON.stringify(expectDetail)}: ${newestScan().detail}`);
   same(newestScan().stewardFaults, n, `${what}: steward faults`);
   told(what, ...Array(n).fill(expectDetail.split(':')[0]));
   const keys = Object.keys(alertedNow().stewards);
   same(keys.length, n, `${what}: keys remembered ${JSON.stringify(keys)}`);
-  await stillQuiet(`${what}: the same fault does not alert twice`);
+  await stewardScan(`${what}: the same fault does not alert twice`);
 };
 {
   await k8sFault('media-steward with no ready replica', 0, { ready: 0 }, 'media-steward: 0 of 1 replicas ready');
@@ -2767,19 +2785,35 @@ const k8sFault = async (what, i, opts, expectDetail, n = 1) => {
   setK8s(0, { restarts: 9, lastTerminatedMinAgo: 3 * 60 });
   setK8s(1, { ready: 0, podReady: false, ageMin: 1 });
   setK8s(2, { restarts: 2, lastTerminatedMinAgo: 2 });
-  await stillQuiet('old restarts, a rollout in progress and two restarts are all healthy');
+  await stewardScan('old restarts, a rollout in progress and two restarts are all healthy');
   if (!newestScan().stewards.includes('homelab-steward=0/1 rolling-out')) fail(`the rollout is not shown: ${newestScan().stewards}`);
+  fresh12();
+  setK8s(1, { ready: 0, podReady: false, readySinceMin: 1, restarts: 1, lastTerminatedMinAgo: 1 });
+  await stewardScan('a restart inside an old pod');
+  await k8sFault('an old pod that is not Ready for longer than a restart takes', 1, { ready: 0, podReady: false, readySinceMin: 6 }, 'homelab-steward: homelab-steward-0 is Running, not Ready', 2);
+  await k8sFault('a replica that was never made, beside a pod that has just changed', 1, { desired: 2, readySinceMin: 1 }, 'homelab-steward: 1 of 2 replicas ready');
+  await k8sFault('a crash loop that is Ready for a moment', 1, { readySinceMin: 0.5, restarts: 3, lastTerminatedMinAgo: 1 }, 'homelab-steward: restart storm, homelab-steward-0/main restarted 3 times');
+  await k8sFault('a crash loop that is Ready for a moment, while the workload still counts 0', 1, { ready: 0, readySinceMin: 0.5, restarts: 3, lastTerminatedMinAgo: 1 }, 'homelab-steward: restart storm, homelab-steward-0/main restarted 3 times');
+  // an outage, a recovery two minutes before the look, and a second outage: the second one is told too
+  fresh12();
+  setK8s(1, { ready: 0, podReady: false, readySinceMin: 8 });
+  await stewardScan('the first outage', 'homelab-steward: 0 of 1 replicas ready');
+  setK8s(1, { readySinceMin: 2 });
+  await stewardScan('it is Ready again');
+  same(alertedNow().stewards, {}, 'a steward that is Ready again is forgotten at once');
+  setK8s(1, { ready: 0, podReady: false, readySinceMin: 6 });
+  await stewardScan('the second outage', 'homelab-steward: 0 of 1 replicas ready');
   // a fault clears and alerts again; a fault in two stewards is two alerts
   fresh12();
   setK8s(0, { ready: 0, podReady: false }); setK8s(2, { desired: 2, ready: 1 });
-  alerted12('two stewards fault', await runAsync(WD, {}));
+  await stewardScan('two stewards fault', 'media-steward: 0 of 1 replicas ready');
   same(newestScan().stewardFaults, 3, 'media-steward zero-ready and its pod, and budget-steward short: three faults');
   told('two stewards fault', 'media-steward', 'media-steward', 'budget-steward');
   healthyK8s();
-  await stillQuiet('the stewards recover');
+  await stewardScan('the stewards recover');
   same(alertedNow().stewards, {}, 'recovered stewards are forgotten');
   setK8s(0, { ready: 0, podReady: false });
-  alerted12('a recovered steward faults again', await runAsync(WD, {}));
+  await stewardScan('a recovered steward faults again', 'media-steward: 0 of 1 replicas ready');
 }
 
 // 12g. A cluster that cannot be read is one alert; a host without kubectl or op is skipped quietly; nothing of the kubeconfig is logged.

@@ -70,7 +70,7 @@ async function main() {
   if (compare && ![base, head].every(sha => /^[a-f0-9]{40}$/.test(sha))) throw Error("--base and --head take a full commit SHA: git rev-parse <name>");
   const request = { ...(compare && { repo, base, head }), ...(checkout && { checkout: path.resolve(checkout) }), ...(agent && { agent }), ...(values["all-models"] && { allModels: true }) };
   const thread = (process.env.T3CODE_THREAD_ID || "").trim();
-  const { plan, run } = values["dry-run"] ? { plan: await planCases(request), run: "" }
+  const { plan, run } = values["dry-run"] ? { plan: await planCases(request, true), run: "" }
     : await startCases({ ...request, key: values.daily ? "daily-" + new Date().toISOString().slice(0, 10) : randomUUID(), why: values.daily ? "daily" : "command", ...(!values.daily && thread && { notifyThreadId: thread }) });
   for (const line of planLines(plan.entries, plan.jobs, caseRows())) console.log(line);
   for (const problem of plan.problems) console.error("Not tried: " + problem);
@@ -81,11 +81,18 @@ async function main() {
   else if (nothing) console.log("No case was tried. Nothing was started.");
   // The page is made next and shows these results. The longest of seven runs took 15 minutes; one that takes over an hour is told, and is on the page of the next day.
   for (const end = Date.now() + 60 * 60_000; values.daily && run && !resultOf(run) && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 5_000));
-  if (values.daily && run && !resultOf(run)) {
+  const dailyResult = values.daily && run && resultOf(run);
+  const runs = plan.jobs.reduce((sum, job) => sum + job.runs, 0);
+  if (dailyResult?.summary) {
+    console.error(dailyResult.summary);
+    process.exitCode = 1;
+    return { outcome: dailyResult.outcome, started: run, daily: true, ...request, reason: dailyResult.summary, problems: plan.problems, runs };
+  }
+  if (values.daily && run && !dailyResult) {
     console.error("The tests of today still run after an hour. Their results are on the page of tomorrow");
     process.exitCode = 1;
   }
-  return { outcome: run ? "started" : nothing ? (plan.problems.length ? "failed" : "nothing") : "dry-run", ...(run && { started: run }), ...request, ...(values.daily && { daily: true }), runs: plan.jobs.reduce((sum, job) => sum + job.runs, 0), problems: plan.problems };
+  return { outcome: run ? "started" : nothing ? (plan.problems.length ? "failed" : "nothing") : "dry-run", ...(run && { started: run }), ...request, ...(values.daily && { daily: true }), runs, problems: plan.problems };
 }
 
 const start = Date.now();

@@ -42,7 +42,7 @@ REMIND_GROUP = {"matcher": "compact", "hooks": [{"type": "command", "command": R
 PACE_COMMAND = (ROOT / ".chezmoitemplates/codex_pace_check_command").read_text()
 PACE_GROUP = {"hooks": [{"type": "command", "command": PACE_COMMAND, "timeout": 15}]}
 GATE_COMMAND = (ROOT / ".chezmoitemplates/codex_vouch_command").read_text()
-GATE_GROUP = {"matcher": "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$", "hooks": [{"type": "command", "command": GATE_COMMAND, "timeout": 90, "onFailure": "block"}]}
+GATE_GROUP = {"matcher": "^(Bash|apply_patch|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$", "hooks": [{"type": "command", "command": GATE_COMMAND, "timeout": 90, "onFailure": "block"}]}
 with tempfile.TemporaryDirectory() as _home:  # the check of public text in T3's own tools (tests/t3-text-gate covers it)
     T3_TEXT_COMMAND = subprocess.run(["chezmoi", "--source", str(source_slice.source_for('{{ includeTemplate "t3_text_gate_command" . }}')), "execute-template"], input='{{ includeTemplate "t3_text_gate_command" (dict "harness" "codex") }}',
                                      capture_output=True, text=True, check=True, env=dict(os.environ, HOME=_home, XDG_CONFIG_HOME=_home)).stdout
@@ -111,6 +111,23 @@ class HooksJson(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.scripts = {"personal": render(HOOKS_TMPL, PERSONAL_HUB), "work": render(HOOKS_TMPL, WORK)}
+
+    def test_upgrading_vouch_matcher_replaces_group_in_place(self):
+        old_vouch = {
+            "matcher": "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$",
+            "hooks": GATE_GROUP["hooks"],
+        }
+        existing = json.dumps({
+            "hooks": {
+                "PreToolUse": [OURS, old_vouch, OWNER_GROUP, T3_TEXT_GROUP],
+                "Stop": [STOP_GROUP],
+                "SessionStart": [REMIND_GROUP],
+                "UserPromptSubmit": [PACE_GROUP],
+            }
+        })
+        upgraded = json.loads(modify(self.scripts["personal"], existing))
+        self.assertEqual(upgraded["hooks"]["PreToolUse"], [OURS, GATE_GROUP, OWNER_GROUP, T3_TEXT_GROUP])
+        self.assertEqual(modify(self.scripts["personal"], json.dumps(upgraded)), json.dumps(upgraded))
 
     def test_a_missing_or_empty_file_gets_only_our_group_and_both_profiles_share_one_command(self):
         for profile, script in self.scripts.items():

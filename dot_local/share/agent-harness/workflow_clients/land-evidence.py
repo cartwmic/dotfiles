@@ -122,60 +122,40 @@ def evidence(db, kind, args):
                     executed = models[0][0]
             if isinstance(executed, str) and executed.strip():
                 return dict(model=requested, executedModel=executed)
-    if kind in ("withdrawal", "duplicate"):
-        card, prefix, *expected = args
-        rows = db.execute("""
-          SELECT w.run_id, w.status, json_extract(w.input_json, '$.key'), w.result_json, s.status, s.result_json
-          FROM workflow_runs w LEFT JOIN workflow_steps s ON s.run_id=w.run_id AND s.name='decision'
-          WHERE w.workflow='decision' AND instr(json_extract(w.input_json, '$.key'), ?)=1""", (prefix,))
-        withdrawal = None
-        for run, status, key, result, step, reply in rows:
-            if status != 'completed' or step != 'completed' or not result or not reply:
-                return None
-            outcome, answer = json.loads(result), json.loads(reply)
-            if kind == "duplicate" and run != card and outcome.get("outcome") == "answered":
-                continue
-            if (outcome.get("outcome") not in ("withdrawn", "timeout") or outcome.get("key") != key
-                    or outcome.get("choice") != "" or set(answer) != {"withdrawn"}):
-                return None
-            reason = answer["withdrawn"].get("reason")
-            if not isinstance(reason, str) or not reason.strip():
-                return None
-            if run == card and (not expected or expected == [key]):
-                withdrawal = dict(card=card, reason=reason)
-        if kind == "duplicate" and withdrawal:
-            previous = evidence(db, "answer", [prefix])
-            return previous and dict(id=previous["id"], key=previous["key"])
-        return withdrawal
-    if kind == "answer":
-        # The newest answer to any card whose key starts so, or null. One without a time comes first: it may be the newest.
-        # Reads completed decision steps even while the workflow is still delivering the reply (before w.status='completed'),
-        # and never lets an unproven "approve" (empty answeredBy) shadow an earlier non-"approve" answer.
-        prefix, = args
+    if kind in ("history", "answer"):
+        # A completed step can carry a refusal before delivery finishes. Only a finished workflow can authorize release.
         rows = db.execute("""
           SELECT w.run_id, w.status, w.input_json, w.result_json, s.result_json
-          FROM workflow_runs w JOIN workflow_steps s ON s.run_id=w.run_id
-          WHERE w.workflow='decision' AND s.name='decision' AND s.status='completed'
-            AND json_type(s.result_json, '$.choice')='text' AND json_extract(s.result_json, '$.choice')!=''
-            AND (w.status!='completed' OR json_extract(w.result_json, '$.outcome')='answered')
-            AND instr(json_extract(w.input_json, '$.key'), ?)=1
-          ORDER BY julianday(json_extract(s.result_json, '$.answeredAt')) DESC NULLS FIRST""", (prefix,)).fetchall()
-        newest = None
-        for run_id, status, input_json, result_json, step_json in rows:
-            question, answer = json.loads(input_json), json.loads(step_json)
-            if status == 'completed':
-                if not result_json:
-                    continue
-                result = json.loads(result_json)
-                if (result.get('outcome') != 'answered' or result.get('choice') != answer.get('choice')
-                        or question.get('key') != result.get('key')):
-                    continue
-            data = _build_card(db, run_id, question, answer)
+          FROM workflow_runs w LEFT JOIN workflow_steps s
+            ON s.run_id=w.run_id AND s.name='decision' AND s.status='completed'
+          WHERE w.workflow='decision' AND instr(json_extract(w.input_json, '$.key'), ?)=1
+          ORDER BY julianday(json_extract(s.result_json, '$.answeredAt')) DESC NULLS FIRST""", args)
+        newest = fallback = None
+        pending, withdrawn, unopened = False, {}, []
+        for run, status, request, result, reply in rows:
+            q, out, step = json.loads(request), json.loads(result or '{}'), json.loads(reply or '{}')
+            done = status == 'completed'
+            matches = done and out.get('key') == q['key']
+            if matches and reply is None and out.get('outcome') in ('off', 'off-undelivered') and out.get('choice') == '':
+                unopened.append(run)
+                continue
+            reason = (step.get('withdrawn') or {}).get('reason')
+            if (matches and out.get('outcome') in ('withdrawn', 'timeout') and out.get('choice') == ''
+                    and set(step) == {'withdrawn'} and isinstance(reason, str) and reason.strip()):
+                withdrawn[run] = dict(key=q['key'], reason=reason)
+                continue
+            pending |= not done
+            if not isinstance(step.get('choice'), str) or not step['choice'] or (done and not (
+                    matches and out.get('outcome') == 'answered' and out.get('choice') == step['choice'])):
+                pending = True
+                continue
             if newest is None:
-                newest = data
-            if data['choice'] != 'approve' or data['answeredBy']:
-                return data
-        return newest
+                card = _build_card(db, run, q, step)
+                fallback = fallback or card
+                if card['choice'] != 'approve' or card['answeredBy']:
+                    newest = card
+        answer = newest or fallback
+        return answer if kind == 'answer' else dict(answer=answer, pending=pending, withdrawn=withdrawn, unopened=unopened)
     if kind == "card":
         card, = args
         row = db.execute("""
@@ -197,24 +177,30 @@ def _build_card(db, card, question, answer):
     data = dict(id=card, key=question['key'], decision=question['decision'], choices=choices,
                 choice=answer['choice'], reason=answer.get('reason'), answeredBy='',
                 answeredAt=answer.get('answeredAt'))
+    if question.get("item"):
+        data["item"] = question["item"]
     if answer.get('answeredBy') and answer.get('answeredBySession') and db.execute("""
             SELECT 1 FROM auth_sessions WHERE session_id=? AND revoked_at IS NULL
               AND client_device_type IN ('desktop', 'mobile')""", (answer['answeredBySession'],)).fetchone():
         data['answeredBy'] = 'owner'
     elif (answer.get('answeredBy') == 'Main' and isinstance(answer.get('ownerMessage'), str)
           and answer['ownerMessage'].strip()):
-        message = db.execute("""
-          SELECT json_extract(payload_json, '$.text') FROM orchestration_v2_projection_messages
-          WHERE message_id=? AND thread_id=? AND role='user'
-            AND (? OR (json_extract(payload_json, '$.createdBy')='user'
-                       AND json_extract(payload_json, '$.creationSource') IN ('mobile','web')))
-            AND json_type(payload_json, '$.text')='text'
-            AND julianday(created_at)<julianday(?)
-          """, (answer['ownerMessage'], main_thread_id(), from_owner_sign_in(answer['ownerMessage']),
-                answer['answeredAt'])).fetchone()
-        if message and isinstance(message[0], str) and message[0].strip():
-            data.update(answeredBy='Main', ownerMessage=answer['ownerMessage'], messageText=message[0])
+        message = owner_message(db, answer['ownerMessage'], answer['answeredAt'])
+        if message:
+            data.update(answeredBy='Main', ownerMessage=answer['ownerMessage'], messageText=message)
     return data
+
+
+def owner_message(db, mid, before):
+    message = db.execute("""
+      SELECT json_extract(payload_json, '$.text') FROM orchestration_v2_projection_messages
+      WHERE message_id=? AND thread_id=? AND role='user'
+        AND (? OR (json_extract(payload_json, '$.createdBy')='user'
+                   AND json_extract(payload_json, '$.creationSource') IN ('mobile','web')))
+        AND json_type(payload_json, '$.text')='text'
+        AND julianday(created_at)<julianday(?)
+      """, (mid, main_thread_id(), from_owner_sign_in(mid), before)).fetchone()
+    return message[0] if message and isinstance(message[0], str) and message[0].strip() else None
 
 
 if __name__ == "__main__":

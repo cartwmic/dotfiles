@@ -29,7 +29,7 @@ request of the item has no final report (`change closeout`). An approved request
 refused until the newest page "Failures that repeat" has seen it fall since its case (mistakes-report/README.md). The owner alone can finish one without that: `--signed-off` takes their words and the id of their message, which become a line of the comment.
 
 Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT-SEQ`, another open item, not the goal it is a part of) or the owner's stop (`--signed-off` with their words and the pointer
-`t3:<thread_id>/<message_id>` of their message, which is looked up). It becomes a comment. Whether the message means this item, nobody checks.
+`t3:<thread_id>/<message_id>` of their message, which is looked up). It becomes a comment. Use “Cancel WORK-3” or a numbered yes linked to a recorded stop for this item in the last check-in. A stop already used on this item cannot be reused.
 
 With `list PROJECT --handoffs`, pass the previous open rows keyed by item on stdin as JSON ({} at first). The list reads only the number, state and timestamps on each page. It fetches the description and comments for new or changed open items.
 `list PROJECT --comments-since YYYY-MM-DD` prints, as JSON, the items changed since that day with the fields of `list` and their whole `text` and `comments` (as in `show`), read in one pass. Comments of an item that has not changed since the last such run come from
@@ -70,6 +70,7 @@ import http.client
 import json
 import os
 import re
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -419,7 +420,50 @@ def check_finished(item_ref, parts, owner_has):
         raise Failure("%s is not done until you say what the owner now has. Read their words in the item, check them against what is there, and add --owner-has TEXT" % item_ref, "no --owner-has")
 
 
-def given_up(plane, item_ref, item, goes_on, signed_off):
+def explicit_stop(text, item_ref):
+    return re.fullmatch(r"(?:please\s+)?(?:cancel|stop|drop)\s+" + re.escape(item_ref) + r"[.!]*", text.strip(), re.I) is not None
+
+
+def yes_numbers(text):
+    return set(re.findall(r"(?im)^[ \t]*([1-9][0-9]*)[.),:]?[ \t]+yes[.!]?[ \t]*$", text))
+
+
+def numbered_stop(message, item_ref):
+    numbers = yes_numbers(message["text"])
+    if not numbers:
+        return False
+    clients = Path(__file__).resolve().parents[1] / "share/agent-harness/workflow_clients"
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    fleet = Path(os.environ.get("FLEET_VIEW_STATE") or state / "agent-ops")
+    try:
+        evidence = runpy.run_path(str(clients / "land-evidence.py"))
+        opener = Path(__file__).with_name(Path(__file__).name.replace("plane-item", "decision-open"))
+        normalize = runpy.run_path(str(opener))["normalize_plane_item"]
+        thread = evidence["main_thread_id"]()
+        if thread != message["thread_id"]:
+            return False
+        shot = json.loads((fleet / "check-ins" / (thread + ".json")).read_text())
+        if words_check().authors.parse(shot["utc"]) > message["at"]:
+            raise Failure(f"{item_ref} stays open. The list was replaced. Use a fresh --signed-off stop or cancel on the board.", "numbered stop list replaced")
+        store = Path.home() / ".t3/userdata/statev2.sqlite"
+        with sqlite3.connect(store.as_uri() + "?mode=ro", uri=True) as db:
+            for n, need in enumerate(shot["needs"], 1):
+                if str(n) not in numbers or need.get("n") != n or need.get("name") != "decision":
+                    continue
+                try:
+                    card = evidence["evidence"](db, "card", [need["runId"]])
+                except ValueError:
+                    continue
+                if (card.get("ownerMessage") == message["message_id"] and normalize(card.get("item")) == item_ref.upper()
+                        and card["choice"] in ("stop", "cancel", "close", "close-both", "drop")
+                        and any(c.get("value") == card["choice"] for c in need["choices"])):
+                    return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
+        raise Failure(f"{item_ref} stays open. Check access to the saved list and message store, then retry --signed-off.", "numbered stop evidence unavailable") from exc
+    raise Failure(f"{item_ref} stays open. No numbered answer matches a stop for this item. Check --signed-off or cancel on the board.", "numbered stop mismatch")
+
+
+def given_up(plane, project_id, item_ref, item, states, goes_on, signed_off):
     """The comment that a cancelled item gets: where it goes on, or the owner's stop. Refuses when neither is there."""
     if goes_on:
         project_id, other = plane.lookup(goes_on)
@@ -435,9 +479,21 @@ def given_up(plane, item_ref, item, goes_on, signed_off):
         raise Failure("%s is not cancelled: --signed-off needs the pointer of the owner's message, t3:<thread_id>/<message_id>. A stop given elsewhere the owner taps on the board" % item_ref, "--signed-off names no message")
     check = words_check()
     try:
-        check.read_t3_messages(pointers)
+        messages, _ = check.read_t3_messages(pointers)
     except (check.CheckError, OSError, ValueError) as exc:
         raise Failure("%s is not cancelled: the owner's message could not be confirmed (%s)" % (item_ref, exc), "the owner's message was not confirmed")
+    if len(messages) != 1 or messages[0]["who"] != check.authors.OWNER or not (
+            explicit_stop(messages[0]["text"], item_ref) or numbered_stop(messages[0], item_ref)):
+        raise Failure(f'{item_ref} stays open. Use --signed-off "Cancel {item_ref}. t3:<thread_id>/<message_id>" with one owner message saying that, or cancel on the board.', "no explicit stop for this item")
+    for comment in plane.comments(project_id, item["id"]):
+        text = plain_text(comment.get("comment_html"))
+        if text.startswith(SIGNED) and pointers[0] in parse_message_pointers(text):
+            raise Failure(f"{item_ref} stays open. That stop was already used. Supply a fresh --signed-off message or cancel on the board.", "stop already used")
+    cancelled = [state for state in states if state.get("group") == "cancelled"]
+    for event in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])):
+        if event.get("field") == "state" and any(event.get("old_identifier") == state["id"] or event.get("old_value") == state["name"] for state in cancelled):
+            if check.authors.parse(event["created_at"]) >= messages[0]["at"]:
+                raise Failure(f"{item_ref} reopened after that stop. Supply a fresh --signed-off message or cancel on the board.", "stop predates reopening")
     return SIGNED + " " + signed_off.strip()
 
 
@@ -480,7 +536,7 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_o
         check_quote(plane, item_ref, item, report, {} if extra is None else extra, finishing=True)
         said = plane.add_comment(project_id, item["id"], comment_to_html(report))
     if gone:
-        said = plane.add_comment(project_id, item["id"], comment_to_html(given_up(plane, item_ref, item, goes_on, signed_off)))
+        said = plane.add_comment(project_id, item["id"], comment_to_html(given_up(plane, project_id, item_ref, item, states, goes_on, signed_off)))
     try:
         plane.set_state(project_id, item["id"], state["id"])
     except Failure:
@@ -536,14 +592,17 @@ def owner_words(args):
         if given is None:
             raise Usage("supply --words for requests outside T3")
         return given, "", "supplied"
-    if given is not None and switched_off():
-        return given, "", "unverified"
     try:
         messages, _ = check.read_t3_messages(pointers)
-    except (check.CheckError, OSError, ValueError):
+    except (check.CheckError, OSError, ValueError) as exc:
+        if isinstance(exc, check.CheckError) and exc.code not in ("t3-store-missing", "t3-read-failed"):
+            raise Usage("--said needs a matching owner message in the named thread. Use --said t3:<thread_id>/<owner_message_id>")
         if given is None:
             raise Usage("cannot read the linked request; check --said or supply the owner's words with --words")
-        print("plane-item: source unavailable, using the supplied words", file=sys.stderr)
+        if not switched_off():
+            print("plane-item: source unavailable, using the supplied words", file=sys.stderr)
+        return given, "", "unverified"
+    if given is not None and switched_off():
         return given, "", "unverified"
     whole = "\n\n".join(check.readable_quotes(m["text"]) for m in messages).strip()
     before = check.readable_quotes("\n\n".join(m["context"]["text"] for m in messages if (m.get("context") or {}).get("who") == check.authors.AGENT))

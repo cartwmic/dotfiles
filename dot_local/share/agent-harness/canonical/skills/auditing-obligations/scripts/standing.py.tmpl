@@ -4,13 +4,17 @@
 Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py carry --out OUT
        standing.py settle --out OUT [--register F] [--verdicts F] [--empty] [--now ISO]
-{{ if eq .profile "personal" }}       standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
+{{ if eq .profile "personal" }}       standing.py capture [--list | --reopen DISMISSED_ID | --correct ID REPLY ...] [--t3-home DIR] [--now ISO] < ANSWERS.jsonl
+       standing.py candidate OWNER_MESSAGE_ID
+       standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
+       standing.py earlier --out OUT SOURCE NUMBER TERM [--before ID]
+       standing.py replies --out OUT ID [--all]
        standing.py merge-verdicts --out OUT [--judged F] [--now ISO]
 {{ end }}       standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
 inputs  gives the window [start, end) (end is now, start is the last settled end, or 24 hours before now when there is none) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
-        owner's messages and the answers to them, nothing else (MESSAGES_SQL). The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
-        "wake": false (and nothing written) when the owner wrote nothing in T3 or on a shartifacts page, no finding is due for its line of the day, nothing sent is unacknowledged and the tracked ones were already judged today. When nothing starts a run and a page could not be read, it exits 1: that is no quiet hour.
+        owner's messages and the answers to them, {{ if eq .profile "personal" }}plus standalone conversations labelled for attribution.{{ else }}nothing else (MESSAGES_SQL).{{ end }} The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
+        "wake": false (and nothing written) when the owner wrote nothing in T3{{ if eq .profile "personal" }}, no standalone exchanges were found, and nothing was written on{{ else }} or on{{ end }} a shartifacts page, no finding is due for its line of the day, nothing sent is unacknowledged and the tracked ones were already judged today. When nothing starts a run and a page could not be read, it exits 1: that is no quiet hour.
 carry   writes OUT/carry.tsv: the findings this run judges again (tracked ones; open ones when their line of the day is due or was not delivered) as register rows, to be merged with the extract output by merge_obligations.py.
 settle  reads OUT/OBLIGATIONS.tsv and OUT/VERDICTS.tsv, writes OUT/NEW.tsv (what to send), rewrites the ledger and moves the window end, all or nothing. Twice is the same as once.
 ack     the message was delivered: clears the `pending` mark of that run.
@@ -31,7 +35,9 @@ import shlex
 import sqlite3
 import sys
 import time
-import urllib.request
+{{ if eq .profile "personal" }}import tempfile
+from pathlib import Path
+{{ end }}import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -43,10 +49,11 @@ from logged import logged  # noqa: E402
 {{ if eq .profile "personal" }}import hashlib  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
+import readers
 import standing_narrow  # noqa: E402
 import thread_seats  # noqa: E402
 {{ end }}
-COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "merge-verdicts"]{{ end }}
+COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "earlier", "replies", "merge-verdicts", "capture", "candidate"]{{ end }}
 # `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
 LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
@@ -212,26 +219,156 @@ PROJECT_REPLY = f"""json_extract(t.payload_json, '$.createdBy') = 'user'
                   AND {OWNER.format(a='prior')})"""
 
 
+def note_unread(positions, path, line, stats):
+    # Keep only the last refused line, not the path or its contents. A run
+    # that did not settle cannot suppress the next run's warning.
+    key = "unread-" + hashlib.sha256(str(path).encode()).hexdigest()
+    if line > positions.get(key, 0):
+        stats["unread_entries"] += 1
+        positions[key] = line
+
+
+def standalone_sessions(start, stats, positions):
+    home = Path.home()
+    patterns = {
+        "claude": [".claude/projects/*/*.jsonl"],
+        "codex": [".codex/sessions/*/*/*/rollout-*.jsonl"],
+        "cursor": [root + "/projects/*/agent-transcripts/" + pattern
+                   for root in (".cursor", "Library/Application Support/Cursor") for pattern in ("*.jsonl", "*/*.jsonl")],
+    }
+    for kind, globs in patterns.items():
+        for pattern in globs:
+            for path in home.glob(pattern):
+                if path.is_symlink() or not path.is_file() or path.stat().st_mtime < start.timestamp():
+                    continue
+                native = path.stem
+                if kind == "claude":
+                    skip_claude = False
+                    with path.open("rb") as source:
+                        for _ in range(6):
+                            raw = source.readline()
+                            if not raw:
+                                break
+                            try:
+                                row = json.loads(raw)
+                            except ValueError:
+                                continue
+                            if isinstance(row, dict) and row.get("entrypoint") in ("t3-code", "sdk-cli"):
+                                skip_claude = True
+                                break
+                    if skip_claude:
+                        continue
+                if kind == "codex":
+                    with path.open("rb") as source:
+                        try:
+                            header = json.loads(source.readline() or b"{}")
+                        except ValueError:
+                            header = None
+                    meta = header.get("payload") if isinstance(header, dict) else header
+                    if not isinstance(meta, dict) or not isinstance(meta.get("id"), str):
+                        note_unread(positions, path, 1, stats)
+                        continue
+                    origin = meta.get("source")
+                    if meta.get("originator") == "T3 Code" or origin == "exec":
+                        continue
+                    if isinstance(origin, dict) and "subagent" in origin:
+                        continue
+                    native = meta["id"]
+                yield kind, native, path
+
+
+def untimed_positions(header):
+    return read_json_dict(os.path.join(state_dir(), "runs", header.get("run_id", ""), "untimed.json"))
+
+
+def standalone_exchanges(db, window, stats, positions, wanted=None):
+    start, end = parse(window["start"]), parse(window["end"])
+    linked = set()
+    if db.execute("PRAGMA table_info(orchestration_v2_projection_provider_threads)").fetchone():
+        linked.update(row[0] for row in db.execute(
+            "SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') "
+            "FROM orchestration_v2_projection_provider_threads WHERE json_valid(payload_json)"))
+    sessions = {}
+    stats.update(standalone=0, unread_entries=0, untimed_entries=0)
+    for kind, native, path in standalone_sessions(start, stats, positions):
+        if native in linked:
+            continue
+        tid = "standalone-" + kind + "-" + hashlib.sha256(native.encode()).hexdigest()[:32]
+        if wanted is not None and tid not in wanted:
+            continue
+        # Keep one file time per observed batch. Appending a correction must
+        # not move an older untimed promise into the correction's window.
+        batches = positions.get(tid, [])
+        previous = batches[-1][0] if batches else 0
+        batch_index = 0
+        last_line = previous
+        file_time = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+        messages = []
+        personal = False
+        for entry in readers.by_kind(kind).read(path):
+            if entry.kind == "refused":
+                note_unread(positions, path, entry.line, stats)
+            if entry.kind not in ("user", "agent"):
+                continue
+            if entry.kind == "user":
+                # A quoted brief or tool name is not evidence of who sent it.
+                personal = not entry.marked
+            if not personal:
+                continue
+            when = entry.time
+            if when is None:
+                stats["untimed_entries"] += 1
+                if wanted is None and entry.line <= previous:
+                    continue
+                while batch_index < len(batches) and batches[batch_index][0] < entry.line:
+                    batch_index += 1
+                when = parse(batches[batch_index][1]) if batch_index < len(batches) else file_time
+                if start <= when < end:
+                    last_line = entry.line
+            if start <= when < end:
+                # One transcript row is one message even when the reader
+                # emits several text blocks separated by tool calls.
+                if messages and messages[-1]["line"] == entry.line:
+                    messages[-1]["text"] += "\n" + entry.text
+                    continue
+                messages.append({"line": entry.line, "message_id": f"{tid}-{entry.line}", "ref": f"line {entry.line}" + (" (file time)" if entry.time is None else ""),
+                                 "time": fmt(when), "author": "cannot tell" if entry.kind == "user" else "answer to possible owner",
+                                 "text": entry.text})
+        if wanted is None and last_line > previous:
+            positions[tid] = [*batches, [last_line, fmt(file_time)]]
+        if messages:
+            sessions[tid, kind + " standalone"] = messages
+    stats["standalone"] = len(sessions)
+    return sessions
+
+
+OWNER_VISIBLE = f"(m.thread_id IN (:main, 'mcp:' || :main) OR {OWNER_ANSWER} OR ({PROJECT_REPLY}))"
+
+
+def has_update_time(db, table):
+    return any(row[1] == "updated_at" for row in db.execute("PRAGMA table_info(orchestration_v2_projection_" + table + ")"))
+
+
+def completion_time(db):
+    return "COALESCE(NULLIF(m.updated_at, ''), m.created_at)" if has_update_time(db, "messages") else "m.created_at"
+
+
 def owner_exchanges(db, t3_home, window):
     register_seats(db)
-
-    def updated(table):
-        return any(row[1] == "updated_at" for row in db.execute("PRAGMA table_info(orchestration_v2_projection_" + table + ")"))
-
-    completion = "COALESCE(NULLIF(m.updated_at, ''), m.created_at)" if updated("messages") else "m.created_at"
-    active = "AND (t.updated_at IS NULL OR t.updated_at >= :start)" if updated("threads") else ""
-    sql = f"""SELECT t.thread_id, substr(t.title,1,80), m.created_at, m.role, json_extract(m.payload_json,'$.text')
+    completion = completion_time(db)
+    active = "AND (t.updated_at IS NULL OR t.updated_at >= :start)" if has_update_time(db, "threads") else ""
+    sql = f"""SELECT t.thread_id, substr(t.title,1,80), m.message_id, m.created_at, m.role, json_extract(m.payload_json,'$.text')
         FROM orchestration_v2_projection_threads t CROSS JOIN orchestration_v2_projection_messages m
         WHERE t.deleted_at IS NULL {active} AND m.thread_id = t.thread_id
           AND m.created_at < :end AND m.streaming = 0 AND (
             (m.created_at >= :start AND {OWNER.format(a='m')})
             OR (m.role = 'assistant' AND {completion} >= :start AND {completion} < :end
-                AND {REAL.format(a='m')} AND (m.thread_id IN (:main, 'mcp:' || :main) OR {OWNER_ANSWER} OR ({PROJECT_REPLY}))))
+                AND {REAL.format(a='m')} AND {OWNER_VISIBLE}))
         ORDER BY t.thread_id, m.created_at, m.role DESC, m.message_id"""
     result = {}
-    for tid, title, when, role, text in db.execute(sql, {**window, "main": main_thread_id(t3_home)}):
+    for tid, title, mid, when, role, text in db.execute(sql, {**window, "main": main_thread_id(t3_home)}):
         messages = result.setdefault((tid, title), [])
-        messages.append({"ref": f"message {len(messages) + 1}", "time": when, "author": "owner" if role == "user" else "answer to the owner", "text": text})
+        messages.append({"message_id": mid, "ref": f"message {len(messages) + 1}", "time": when, "author": "owner" if role == "user" else "answer to the owner", "text": text})
     return result
 
 
@@ -336,6 +473,11 @@ def cmd_inputs(a, stats):
     try:
         window = {"start": start, "end": end, "sign_in": owner_sign_in()}
 {{ if eq .profile "personal" }}        threads = owner_exchanges(db, a.t3_home, window) if start < end else {}
+        # Only a settled run can advance the position in an untimed transcript.
+        positions = untimed_positions(header)
+        if start < end:
+            threads.update(standalone_exchanges(db, window, stats, positions))
+        native_unread = stats.get("unread_entries", 0)
         internal = internal_promises(a.t3_home, ((r["thread"], r["time"]) for r in rows if r["type"] == "promise"))
         stats["ignored_internal_promises"] = len(internal)
         rows = [r for r in rows if r["type"] != "promise" or (r["thread"], r["time"]) not in internal]
@@ -345,10 +487,10 @@ def cmd_inputs(a, stats):
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]
         look = tracked and day_of(parse(start)) < today   # once a day also without a message of the owner: work that has stopped makes none. `start` is when the last run looked, not when it ended, which can be after midnight
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
-        comments, unread = (0, "") if threads or due or unacked or look or start >= end else page_comments(start, end)   # any run reads the pages itself
+        comments, unread = (0, "") if threads or due or unacked or look or start >= end{{ if eq .profile "personal" }} or native_unread{{ end }} else page_comments(start, end)   # any run reads the pages itself
         stats["page_comments"] = comments
-{{ if eq .profile "personal" }}        quiet_wake = False
-        if not threads and not comments and not due and not unacked and start < end:
+{{ if eq .profile "personal" }}        quiet_wake = bool(native_unread)
+        if not native_unread and not threads and not comments and not due and not unacked and start < end:
             prev_cache = read_json_dict(verdict_cache_path())
             carried = [register_row(r) for r in rows if r["state"] == "tracked"]
             has_rules = any(k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" for k, e in prev_cache.items())
@@ -366,6 +508,8 @@ def cmd_inputs(a, stats):
                                 raise Refused(f"the comments on pages could not all be read, and the next check looks at this window again: {unread}")
                             with locked():
                                 _, live_rows = read_ledger()
+                                if positions:
+                                    write_json_atomic(os.path.join(state_dir(), "runs", run_id, "untimed.json"), positions)
                                 write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, live_rows)
                             stats["cache_quiet"] = len(carried)
                             print(json.dumps({"wake": False, "text": f"all {len(carried)} carried requests unchanged in [{start}, {end}) (reused saved answers without starting a model)"}))
@@ -388,15 +532,20 @@ def cmd_inputs(a, stats):
 {{ end }}            path = os.path.realpath(os.path.join(out, "threads", safe(thread_id) + ".json"))
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({"thread_id": thread_id, "title": title, "messages": messages}, f, ensure_ascii=False, indent=1)
-            asked = sum(m["author"] == "owner" for m in messages)
+            asked = sum(m["author"] {{ if eq .profile "personal" }}in ("owner", "cannot tell"){{ else }}== "owner"{{ end }} for m in messages)
             tsv.append({"thread_id": thread_id, "title": title, "messages": asked, "answers": len(messages) - asked, "file": path})
         write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv)
         with open(os.path.join(out, "ADAPT-ARGS.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
-        text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
-                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
-        print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
+{{ if eq .profile "personal" }}        if positions:
+            write_json_atomic(os.path.join(out, "untimed.json"), positions)
+        if native_unread:
+            Path(out, "NOT-READ.txt").write_text(f"{native_unread} unread standalone records or headers\n")
+        label = "owner or possible owner messages" if stats.get("standalone") else "messages of the owner"
+{{ end }}        text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
+                          f"{{ if eq .profile "personal" }}{label}{{ else }}messages of the owner{{ end }}: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
+        print(json.dumps({"wake": True, "out": out, "text": text{{ if eq .profile "personal" }} + (f"\n{native_unread} unread standalone records or headers" if native_unread else "") + correction_task(a.t3_home, end){{ end }}, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:
         db.close()
@@ -610,6 +759,151 @@ def read_lines(path):
         return []
 {{ if eq .profile "personal" }}
 
+def correction_selection(value):
+    if not isinstance(value, list) or not value or value[0] not in ("linked", "not certain"):
+        raise Refused("answer needs null, [\"linked\", reply id, ...] or [\"not certain\", ...] per message")
+    status, *ids = value
+    if (status == "linked" and not ids) or not all(isinstance(mid, str) and mid for mid in ids):
+        raise Refused("use complete reply ids in answer or mark not certain")
+    return status, list(dict.fromkeys(ids))
+
+
+def record_path(mid):
+    return Path(state_dir(), "corrections", hashlib.sha256(mid.encode()).hexdigest() + ".json")
+
+
+def correction_task(home, end):
+    home = os.path.realpath(authors.t3_home(home))
+    return (f"\nMain in {os.path.join(home, *authors.STORE)}. Does each message correct an earlier reply? Which replies? "
+            f"Use standing.py capture --t3-home {shlex.quote(home)} --now {end} --list")
+
+
+def correction_owners(db, home, end):
+    return dict(db.execute(f"""SELECT m.message_id, m.thread_id FROM orchestration_v2_projection_messages m
+        WHERE m.thread_id IN (:main, 'mcp:' || :main) AND m.created_at >= '2026-12-27T22:54:00.000Z'
+        AND m.created_at < :end AND {OWNER.format(a='m')} ORDER BY m.created_at, m.message_id""",
+        dict(main=main_thread_id(home), end=end, sign_in=owner_sign_in())))
+
+
+def save_correction(db, home, owners, mid, value, *, replace=False):
+    path = record_path(mid)
+    if not replace and path.is_file():
+        return "existing"
+    status, ids = ("dismissed", []) if value is None else correction_selection(value)
+    row = dict(message_id=mid, thread_id=owners[mid], t3_home=home, status=status, reply_ids=ids)
+    earlier_replies(db, row)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp, open(Path(tmp, "answer"), "x", encoding="utf-8") as f:
+        os.fchmod(f.fileno(), 0o600)
+        json.dump(row, f)
+        f.flush()
+        if replace:
+            with locked():
+                previous = read_json_dict(path)
+                if (previous.get("message_id") != mid or previous.get("thread_id") != owners[mid]
+                        or previous.get("t3_home") != home or previous.get("status") not in ("linked", "not certain")):
+                    raise Refused("only an existing candidate can be corrected")
+                os.replace(f.name, path)
+            return "corrected"
+        try:
+            os.link(f.name, path)
+        except FileExistsError:
+            if path.is_file():
+                return "existing"
+            raise
+    return status
+
+
+def cmd_capture(a, stats):
+    home = os.path.realpath(authors.t3_home(a.t3_home))
+    end = fmt(parse(a.now) if a.now else utcnow())
+    stats.update(outcomes={}, errors=[], linked=0, dismissed=0, uncertain=0, existing=0, rejected=0)
+    if a.run_id:
+        stats["run_id"] = a.run_id
+        if not a.run_id.isdecimal():
+            raise Refused("invalid audit run")
+        end = read_window(os.path.join(state_dir(), "runs", a.run_id))["end"]
+    with contextlib.closing(open_store(home)) as db:
+        owners = correction_owners(db, home, end)
+        if a.list:
+            missing = [mid for mid in owners if not record_path(mid).is_file()]
+            stats["unanswered"] = len(missing)
+            print(json.dumps(missing))
+            return 0
+        if a.correct:
+            mid, *ids = a.correct
+            if mid not in owners:
+                raise Refused("not an eligible owner message")
+            stats["outcomes"][record_path(mid).stem[:16]] = save_correction(
+                db, home, owners, mid, ["linked", *ids], replace=True)
+            return 0
+        if a.reopen is not None:
+            path = record_path(a.reopen)
+            with locked():
+                row = read_json_dict(path)
+                if a.reopen not in owners or row != dict(message_id=a.reopen, thread_id=owners[a.reopen],
+                        t3_home=home, status="dismissed", reply_ids=[]):
+                    raise Refused("only a dismissed Main message can be reopened")
+                path.unlink()
+            stats["outcomes"][path.stem[:16]] = "reopened"
+            return 0
+        for number, line in enumerate(sys.stdin, 1):
+            ref = None
+            if a.run_id and line.strip() == "SETTLED":
+                continue
+            try:
+                pair = json.loads(line)
+                if not isinstance(pair, list) or len(pair) != 2:
+                    raise Refused("expected a message and answer")
+                mid, value = pair
+                if not isinstance(mid, str) or mid not in owners:
+                    raise Refused("not an eligible owner message")
+                ref = record_path(mid).stem[:16]
+                status = save_correction(db, home, owners, mid, value)
+                stats["outcomes"][ref] = status
+                stats["uncertain" if status == "not certain" else status] += 1
+            except (OSError, Refused, ValueError, TypeError, sqlite3.Error) as exc:
+                stats["rejected"] += 1
+                reason = str(exc) if isinstance(exc, Refused) else type(exc).__name__
+                stats["errors"].append(dict(line=number, message=ref, reason=reason))
+                if ref:
+                    stats["outcomes"][ref] = "rejected"
+        if a.run_id:
+            stats["unanswered"] = sum(not record_path(mid).is_file() for mid in owners)
+    return int(bool(stats["rejected"] or stats.get("unanswered")))
+
+
+def earlier_replies(db, row):
+    tid = row["thread_id"]
+    owner = db.execute(f"""SELECT m.created_at FROM orchestration_v2_projection_messages m
+        WHERE m.thread_id=:tid AND m.message_id=:mid AND {OWNER.format(a="m")}""",
+        dict(tid=tid, mid=row["message_id"], sign_in=owner_sign_in())).fetchone()
+    if not owner:
+        raise Refused("owner message unavailable")
+    completion = "COALESCE(NULLIF(m.updated_at, ''), m.created_at)" if any(col[1] == "updated_at" for col in db.execute("PRAGMA table_info(orchestration_v2_projection_messages)")) else "m.created_at"
+    replies = []
+    for rid in row["reply_ids"]:
+        reply = db.execute(f"""SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m
+            WHERE m.thread_id=? AND m.message_id=? AND m.role='assistant' AND {REAL.format(a="m")}
+            AND m.created_at<? AND {completion}<?""", (tid, rid, owner[0], owner[0])).fetchone()
+        if not reply:
+            raise Refused("earlier reply missing or edited after correction")
+        replies.append(reply[0])
+    return replies
+
+
+def cmd_candidate(a, stats):
+    stats["candidate"] = record_path(a.message_id).stem[:16]
+    row = read_json_dict(record_path(a.message_id))
+    if row.get("message_id") != a.message_id or row.get("status") != "linked" or not row.get("reply_ids"):
+        raise Refused("only linked candidates have test input")
+    with contextlib.closing(open_store(row["t3_home"])) as db:
+        text = "\n\n".join(earlier_replies(db, row))
+    stats["replies"] = len(row["reply_ids"])
+    print(json.dumps({"text": text}))
+    return 0
+
+
 def verdict_cache_path():
     return os.path.join(state_dir(), "verdict-cache.json")
 
@@ -699,31 +993,50 @@ def load_waiting_cards(t3_home, end_iso):
     return cards
 
 
-def load_direct_answers(t3_home, threads, min_time, end_iso):
+def load_direct_answers(t3_home, threads, min_time, end_iso, term=None, out=None):
     valid_threads = sorted({t for t in threads if t and t != "-"})
     if not valid_threads:
         return []
     since_iso = fmt((parse(min_time) - datetime.timedelta(hours=1)).replace(microsecond=0)) if min_time else fmt(parse(end_iso) - datetime.timedelta(days=30))
+    if term is not None:
+        since_iso = ""
     db = open_store(t3_home)
     answers = []
-    sql = f"""SELECT time, author, text, owner_run FROM (
-      SELECT m.message_id, m.created_at AS time, CASE m.role WHEN 'user' THEN 'owner' ELSE 'answer to the owner' END AS author, json_extract(m.payload_json,'$.text') AS text,
-        (SELECT max(o.created_at) FROM orchestration_v2_projection_messages o WHERE {PERSONAL_OWNER_COND}) AS asked,
-        (SELECT o.run_id FROM orchestration_v2_projection_messages o WHERE {PERSONAL_OWNER_COND} ORDER BY o.created_at DESC, o.message_id DESC LIMIT 1) AS owner_run
-      FROM orchestration_v2_projection_messages m WHERE m.thread_id = :thread AND m.created_at >= :start AND (m.role = 'assistant' AND {REAL.format(a='m')} OR {OWNER.format(a='m')})
-    ) WHERE asked >= :start AND asked < :end ORDER BY time, author DESC, message_id"""
     try:
-        window = {"start": since_iso, "end": end_iso, "sign_in": owner_sign_in()}
+        register_seats(db)
+        sql = f"""SELECT m.message_id, m.created_at, m.role, json_extract(m.payload_json,'$.text'),
+            COALESCE((SELECT o.run_id FROM orchestration_v2_projection_messages o WHERE {PERSONAL_OWNER_COND}
+                      ORDER BY o.created_at DESC, o.message_id DESC LIMIT 1), m.run_id)
+            FROM orchestration_v2_projection_messages m JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
+            WHERE m.thread_id = :thread AND t.deleted_at IS NULL AND m.created_at >= :start AND m.created_at < :end
+            AND (:term IS NULL OR (m.role = 'assistant' AND instr(lower(json_extract(m.payload_json,'$.text')),lower(:term))))
+            AND (
+                (m.role = 'assistant' AND {completion_time(db)} < :end AND {REAL.format(a='m')} AND {OWNER_VISIBLE})
+                OR ({OWNER.format(a='m')}))
+            ORDER BY m.created_at, m.role DESC, m.message_id"""
+        window = {"term": term, "start": since_iso, "end": end_iso, "sign_in": owner_sign_in(), "main": main_thread_id(t3_home)}
+        native = {tid for tid in valid_threads if tid.startswith("standalone-")}
+        if native:
+            bounds = {"start": since_iso or "1970-01-01T00:00:00Z", "end": end_iso}
+            positions = read_json_dict(os.path.join(out, "untimed.json")) if out else untimed_positions(read_ledger()[0])
+            exchanges = standalone_exchanges(db, bounds, {}, positions, wanted=native)
+            for (tid, _), messages in exchanges.items():
+                for m in messages:
+                    if m["author"] == "answer to possible owner" and (term is None or term.casefold() in m["text"].casefold()):
+                        answers.append({"thread_id": tid, "line": m["line"], "message_id": m["message_id"], "time": m["time"],
+                                        "text": m["text"], "run_id": "", "run_times": []})
         for tid in valid_threads:
+            if tid in native:
+                continue
             rows = db.execute(sql, {"thread": tid, **window}).fetchall()
             run_times = {}
-            for created_at, author, _, owner_run in rows:
-                if author == "owner" and owner_run:
+            for _, created_at, author, _, owner_run in rows:
+                if author == "user" and owner_run:
                     run_times.setdefault(owner_run, set()).add(created_at[:19])
-            for created_at, author, text, owner_run in rows:
-                if author == "answer to the owner" and created_at <= end_iso:
+            for mid, created_at, author, text, owner_run in rows:
+                if author == "assistant":
                     answers.append({
-                        "thread_id": tid,
+                        "message_id": mid, "thread_id": tid,
                         "time": created_at,
                         "run_id": owner_run or "",
                         "run_times": sorted(run_times.get(owner_run, ())),
@@ -732,6 +1045,33 @@ def load_direct_answers(t3_home, threads, min_time, end_iso):
     finally:
         db.close()
     return answers
+
+
+def cmd_earlier(a, stats):
+    tid = make_resolver(a.out)(a.source)
+    thread = next((r for r in read_tsv(os.path.join(a.out, "THREADS.tsv")) if r["thread_id"] == tid), None)
+    if not thread or not a.term.strip():
+        raise Refused("give the current thread source and a search term")
+    messages = read_json_dict(thread["file"]).get("messages", [])
+    native = tid.startswith("standalone-")
+    ref = f"line {a.number}" if native else f"message {a.number}"
+    author = "answer to possible owner" if native else "answer to the owner"
+    correction = next((m for m in messages if m["ref"].removesuffix(" (file time)") == ref and m["author"] == author), None)
+    if not correction:
+        raise Refused("choose the message number of an answer to the owner")
+    end = read_window(a.out)["end"] if native else correction["time"]
+    earlier = load_direct_answers(a.t3_home, [tid], None, end, a.term, out=a.out)
+    if native:
+        earlier = [m for m in earlier if standing_narrow.is_later(correction, m["time"], m["line"])]
+    if a.before:
+        index = next((i for i, m in enumerate(earlier) if m["message_id"] == a.before), None)
+        if index is None:
+            raise Refused("use a message id returned for the same search")
+        earlier = earlier[:index]
+    hit = earlier[-1] if earlier else None
+    stats.update(run_id=read_window(a.out)["run_id"], replies=int(bool(hit)), characters=len(hit["text"]) if hit else 0)
+    print(json.dumps({"correction": correction["message_id"], "earlier": hit or "not found", "more": len(earlier) > 1}))
+    return 0
 
 
 def read_place_digests(paths):
@@ -776,20 +1116,30 @@ def earliest_request_time(reg, end_iso):
     return fmt(min(valid).replace(microsecond=0)) if valid else fmt(parse(end_iso) - datetime.timedelta(days=30))
 
 
-def plan_sources(t3_home, rows, thread_map, prev_cache):
+def plan_sources(t3_home, rows, thread_map, prev_cache, end, out=None):
     sources = [(thread_map.get(r["id"]), r) for r in rows]
     sources.extend((e.get("thread"), e.get("row") or {}) for k, e in prev_cache.items()
                    if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE")
     internal = internal_promises(t3_home, ((tid, r.get("time", "")) for tid, r in sources if r.get("type") == "promise"))
-    return {tid for tid, _ in sources}, internal
+    requests = {}
+    for tid, row in sources:
+        if tid and tid != "-" and (tid, row.get("time")) not in internal:
+            requests.setdefault(tid, []).append(row)
+    answers = []
+    native = [tid for tid in requests if tid.startswith("standalone-")]
+    if native:
+        entries = [r for tid in native for r in requests.pop(tid)]
+        answers.extend(load_direct_answers(t3_home, native, earliest_request_time(entries, end), end, out=out))
+    for tid, entries in requests.items():
+        answers.extend(load_direct_answers(t3_home, [tid], earliest_request_time(entries, end), end))
+    return answers, internal
 
 
 def quiet_board_check(carried, thread_map, prev_cache, t3_home, end_iso, today):
     try:
         board_items = fetch_board_snapshot("AGENT")
         open_cards = load_waiting_cards(t3_home, end_iso)
-        _, internal = plan_sources(t3_home, carried, thread_map, prev_cache)
-        answers = load_direct_answers(t3_home, thread_map.values(), earliest_request_time(carried, end_iso), end_iso) if carried else []
+        answers, internal = plan_sources(t3_home, carried, thread_map, prev_cache, end_iso)
     except (Refused, OSError, sqlite3.Error, ValueError):
         return None
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
@@ -815,8 +1165,7 @@ def cmd_prepare(a, stats):
     open_cards = load_waiting_cards(a.t3_home, end)
     thread_map = resolve_row_threads(a.out, reg)
     prev_cache = read_json_dict(verdict_cache_path())
-    all_threads, internal = plan_sources(a.t3_home, reg, thread_map, prev_cache)
-    answers = load_direct_answers(a.t3_home, all_threads, earliest_request_time(reg, end), end)
+    answers, internal = plan_sources(a.t3_home, reg, thread_map, prev_cache, end, out=a.out)
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
     plan = standing_narrow.build_narrow_plan(
         reg,
@@ -875,6 +1224,21 @@ def cmd_prepare(a, stats):
         **plan["counts"],
     )
     print(json.dumps({**plan["counts"], "board_items": len(board_items), "task": task_path}))
+    return 0
+
+
+def cmd_replies(a, stats):
+    plan = read_json_dict(os.path.join(a.out, "narrow-plan.json"))
+    if "answers" not in plan or plan.get("run_id") != read_window(a.out)["run_id"]:
+        raise Refused("no current reply snapshot, run prepare before judging")
+    entry = next((e for e in plan["to_check"] if e["id"] == a.id and e["row"]["type"] == "promise"), None)
+    if not entry:
+        raise Refused("choose a promise from the current task")
+    replies = standing_narrow.promise_replies(entry, plan["answers"], a.all)
+    stats.update(run_id=plan["run_id"], request_id=a.id, full=a.all, replies=len(replies),
+                 characters=sum(len(r["text"]) for r in replies))
+    for reply in replies:
+        print(json.dumps({key: reply[key] for key in ("time", "line", "text") if key in reply}, ensure_ascii=False))
     return 0
 
 
@@ -991,12 +1355,33 @@ def cli(argv, stats):
     p.add_argument("--verdicts")
     p.add_argument("--empty", action="store_true")
     p.add_argument("--now")
-{{ if eq .profile "personal" }}    p = sub.add_parser("prepare")
+{{ if eq .profile "personal" }}    p = sub.add_parser("capture")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--list", action="store_true")
+    mode.add_argument("--reopen", metavar="DISMISSED_ID")
+    mode.add_argument("--correct", nargs="+", metavar="ID")
+    mode.add_argument("--run-id")
+    p.add_argument("--t3-home")
+    p.add_argument("--now")
+    p = sub.add_parser("candidate")
+    p.add_argument("message_id")
+    p = sub.add_parser("prepare")
     p.add_argument("--out", required=True)
     p.add_argument("--register")
     p.add_argument("--project", default="AGENT")
     p.add_argument("--t3-home")
     p.add_argument("--allow-empty", action="store_true")
+    p = sub.add_parser("earlier")
+    p.add_argument("--out", required=True)
+    p.add_argument("--t3-home")
+    p.add_argument("source")
+    p.add_argument("number", type=int)
+    p.add_argument("term")
+    p.add_argument("--before")
+    p = sub.add_parser("replies")
+    p.add_argument("--out", required=True)
+    p.add_argument("id")
+    p.add_argument("--all", action="store_true")
     p = sub.add_parser("merge-verdicts")
     p.add_argument("--out", required=True)
     p.add_argument("--judged")
@@ -1010,7 +1395,7 @@ def cli(argv, stats):
     p.add_argument("--miss", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "prepare": cmd_prepare, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
+        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "capture": cmd_capture, "candidate": cmd_candidate, "prepare": cmd_prepare, "earlier": cmd_earlier, "replies": cmd_replies, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
     except Refused as e:
         return refuse(stats, str(e))
     except (OSError, sqlite3.Error) as e:
