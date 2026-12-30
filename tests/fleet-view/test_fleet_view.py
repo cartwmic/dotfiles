@@ -874,7 +874,7 @@ sys.exit(0)
         self.add_thread("child", "Hose helper", "Checking tap.", parent="lead", run_status="failed")
         self.add_thread("closed", "Pond", "Surveying.", run_status="interrupted", settled_at=hours_ago(1))
         self.add_run("broken", "review", "Roof", status="failed", ended_at=hours_ago(1), detail="out of space")
-        text = self.view("--all-sections", HOME=self.home())
+        text = self.material()
         self.assertIn("Hose helper", text)
         self.assertIn("failed Checking tap.", text)
         self.assertIn("interrupted", text)
@@ -1075,7 +1075,7 @@ sys.exit(0)
                 self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
                     "thread_id": title, "run_id": run, "type": "run_interrupt_request", "status": request,
                     "payload_json": json.dumps({"message": reason})}),))
-        text = self.view("--all-sections", HOME=self.home())
+        text = self.material()
         for title in ("Lost reader", "Old stop", "Rejected stop"):
             self.assertIn(title + ": interrupted", text)
         for title in ("Extra reader", "Paused reader", "Child only", "User stop"):
@@ -1092,7 +1092,7 @@ sys.exit(0)
                 "payload_json": json.dumps({"id": task, "title": task, "result": "Reading."})}),))
         self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
             "thread_id": "child", "run_id": "first", "type": "run_interrupt_request", "status": "completed"}),))
-        text = self.view("--all-sections", HOME=self.home())
+        text = self.material()
         self.assertNotIn("first: interrupted", text)
         self.assertIn("next: interrupted", text)
 
@@ -1127,7 +1127,7 @@ sys.exit(0)
             self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
                 "thread_id": "lead", "status": status, "updated_at": hours_ago(2),
                 "payload_json": json.dumps({"title": title, "result": result})}),))
-        text = self.view("--all-sections", HOME=self.home())
+        text = self.material()
         self.assertIn("# Failed or interrupted helpers\n- Garden / Broken helper: failed", text)
         self.assertIn("# Uncertain\n", text)
         uncertain_section = text.split("# Uncertain\n", 1)[1].split("\n\n", 1)[0]
@@ -1420,19 +1420,23 @@ The owner, 8 December 19:59:
         news_i = text.index("# Saved news for catch-up")
         pace_i = text.index("# Allowance pace")
         flight_i = text.index("# In flight")
+        failed_i = text.index("# Failed or interrupted helpers")
+        notes_i = text.index("# Notes from the Coordinator")
         unread_i = text.index("# Unread results and answers")
         self.assertLess(waits_i, news_i)
         self.assertLess(news_i, pace_i)
         self.assertLess(pace_i, flight_i)
-        self.assertLess(flight_i, unread_i)
-        for omitted in ("# Open changes", "# Working", "# Failed or interrupted helpers", "# Refused merges", "# Held threads", "# Notes from the Coordinator"):
+        self.assertLess(flight_i, failed_i)
+        self.assertLess(failed_i, notes_i)
+        self.assertLess(notes_i, unread_i)
+        for omitted in ("# Open changes", "# Working", "# Held threads"):
             self.assertNotIn(omitted, text)
         self.assertIn("Omitted by default", text)
         self.assertIn("Open changes (1)", text)
         self.assertIn("Held threads", text)
-        self.assertIn("Notes from the Coordinator (1)", text)
+        self.assertIn("Working (1)", text)
         full = self.view("--all-sections", HOME=self.home(), FLEET_VIEW_UNREAD_STATE=str(self.dir / "unread-results.json"))
-        for present in ("# Open changes", "# Working", "# Failed or interrupted helpers", "# Held threads", "# Notes from the Coordinator"):
+        for present in ("# Open changes", "# Working", "# Held threads", "# Failed or interrupted helpers", "# Notes from the Coordinator"):
             self.assertIn(present, full)
 
 

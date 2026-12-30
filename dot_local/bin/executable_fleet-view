@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet-view gathers one check-in for Main and the Coordinator.
 
-The default prints numbered decisions, live work, finishes, waits, notes and recent chat.
+The default prints numbered decisions, saved news, allowance pace, in-flight work, notes, failures and unread results; pass --all-sections for open changes, raw working list, held thread IDs, merged PRs and chat history.
 Use --since ISO_TIME for the last full update, with at least six hours of chat.
 Without it, reuse the saved start or cover three days of results with six hours of chat.
 Outside a chat the default covers the last day.
@@ -555,7 +555,7 @@ def merged_lines(merged, since, now, compact=False, ctx_bundle=None, *, seen_key
     return out
 
 
-def check_in_lines(needs, needs_count, talk, merged, now, unread_lines=None, *, include_chat=False, include_merged=False, freshness_note=""):
+def check_in_lines(needs, needs_count, talk, merged, now, *, include_chat=False, include_merged=False, freshness_note=""):
     since = talk["since"]
     head = "# Material for one check-in. Write from it, do not post it."
     if freshness_note:
@@ -1263,9 +1263,10 @@ def _unread_sync_age_seconds(state_file, now):
 
 DEFAULT_RUNNING_GROUPS = frozenset({
     "Active jobs",
-    "Uncertain", "Failed or incomplete jobs",
+    "Failed or interrupted helpers", "Uncertain", "Failed or incomplete jobs",
     "Questions for agents and paused jobs",
     "Questions sent in chat",
+    "Refused merges", "Notes from the Coordinator",
 })
 
 
@@ -1415,22 +1416,10 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         coordinator_id=coordinator_id or None,
         steward_ids=steward_ids,
     )
-    if ctx_bundle is not None and ic is not None and unread_lines:
-        ending_for = fs.build_ending_resolver(
-            needs=needs,
-            in_flight=in_flight,
-            handoffs=data.get("handoffs"),
-            plane_items=plane_items_map,
-            db=data["db"],
-            now=now,
-        )
-        unread_lines, covered_pr_refs, _covered_board_keys, u_stats = ic.consolidate_unread_lines(
-            unread_lines, ctx_bundle, seen_keys=seen_keys, memo_store=memo_store, use_memo=use_memo,
-            ending_for=ending_for,
-        )
-        memo_stats["hits"] += u_stats["hits"]
-        memo_stats["misses"] += u_stats["misses"]
-        memo_hit_ids.extend(u_stats.get("hit_ids") or [])
+    merged = merged_lines(
+        data["merged"], since, now, compact, ctx_bundle=ctx_bundle,
+        seen_keys=seen_keys,
+    ) if effective_all else []
 
     # Render `# Open changes`, every visible group (including Coordinator notes IN DISPLAY ORDER, 2-astra-17), and `# Held threads` with memo keys!
     def _render_memo_bullet(section_name, bullet_text, ctxs, board_ks, *, stable_id="", require_context_line=False):
@@ -1561,6 +1550,23 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         else:
             held_section_lines = ["", "# Held threads", data["held"]]
 
+    if ctx_bundle is not None and ic is not None and unread_lines:
+        ending_for = fs.build_ending_resolver(
+            needs=needs,
+            in_flight=in_flight,
+            handoffs=data.get("handoffs"),
+            plane_items=plane_items_map,
+            db=data["db"],
+            now=now,
+        )
+        unread_lines, covered_pr_refs, _covered_board_keys, u_stats = ic.consolidate_unread_lines(
+            unread_lines, ctx_bundle, seen_keys=seen_keys, memo_store=memo_store, use_memo=use_memo,
+            ending_for=ending_for,
+        )
+        memo_stats["hits"] += u_stats["hits"]
+        memo_stats["misses"] += u_stats["misses"]
+        memo_hit_ids.extend(u_stats.get("hit_ids") or [])
+
     if use_memo and memo_hit_ids and ic is not None:
         touch_err = ic.touch_memo_hits(state_dir(), memo_hit_ids, now=now)
         if touch_err:
@@ -1585,13 +1591,9 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     in_flight_lines = fs.format_in_flight_lines(in_flight, now)
 
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
-    merged = merged_lines(
-        data["merged"], since, now, compact, ctx_bundle=ctx_bundle,
-        seen_keys=seen_keys,
-    ) if effective_all else []
     lines = check_in_lines(
         needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now,
-        unread_lines=unread_lines, include_chat=show_chat, include_merged=effective_all, freshness_note=freshness_note,
+        include_chat=show_chat, include_merged=effective_all, freshness_note=freshness_note,
     )
     lines.insert(1, "Finished work from %s." % fs.utc_stamp(since))
     if start is None:
@@ -1963,7 +1965,7 @@ def main(argv=None):
     mode.add_argument("--allowances", dest="mode", action="store_const", const="allowances", help="the last allowance reading: headroom, burn rate and reset time")
     parser.add_argument("--no-save-shown", action="store_true", help="do not overwrite the last shown unread-results list (use when reading context without posting)")
     parser.add_argument("--with-chat", action="store_true", help="include raw '# Said in this chat since then' history")
-    parser.add_argument("--all-sections", action="store_true", help="include chat history plus merged PRs and historical waiting/idle/failed sections")
+    parser.add_argument("--all-sections", action="store_true", help="include chat history plus open changes, raw working list, held thread IDs, merged PRs and historical waiting/idle sections")
     parser.add_argument("--no-memo", action="store_true", help="ignore saved memoized item text and print full fresh material")
     args = parser.parse_args(raw_argv)
     row["action"] = "item" if args.item is not None else ("chat-for" if args.chat_for else (args.mode or "check-in"))

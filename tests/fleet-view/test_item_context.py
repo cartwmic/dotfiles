@@ -1997,6 +1997,70 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         self.assertIsNone(ctx["qa"][0].get("answer"))
         self.assertTrue(ctx["qa"][0].get("open"))
 
+    def test_earlier_section_prints_full_context_before_unread_results_below(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            db_path = root / "statev2.sqlite"
+            con = sf.make_db(db_path)
+            sf.add_message(con, "main-1", "m-ask", "user", "2026-12-26T10:00:00Z", "Why did the pump stop?", "owner")
+            sf.add_message(con, "main-1", "m-cu", "user", "2026-12-27T05:59:00Z", "catch me up", "owner")
+            sf.add_workflow(con, "wf-pump", "change", "Pump AGENT-920", "running", "2026-12-27T05:30:00Z")
+            con.commit()
+            con.close()
+            (state_dir / "open-items.json").write_text("[]", encoding="utf-8")
+            (state_dir / "unread-results.json").write_text(json.dumps({
+                "version": 1, "seq": 1,
+                "items": [{
+                    "id": "m-0001", "status": "unread", "in_backlog": False, "subject": "Pump",
+                    "kind": "answer", "title": "AGENT-920 Pump status", "request": "Why did the pump stop?",
+                    "result": "Intake filter clogged.", "asked_message_id": "m-ask",
+                    "updated_at": "2026-12-27T05:00:00Z", "links": [], "board_items": ["AGENT-920"],
+                }],
+            }), encoding="utf-8")
+            (state_dir / "plane-context-cache.json").write_text(json.dumps({
+                "saved_at": "2026-12-27T06:00:00Z",
+                "projects": {"AGENT": "proj-1"},
+                "items": {
+                    "AGENT-920": {
+                        "key": "AGENT-920", "name": "Pump reliability", "state": "in-progress",
+                        "description_html": "<p>Why did the pump stop?</p><p>Said: t3:main-1/m-ask</p>",
+                        "comments": [], "updated_at": "2026-12-27T05:00:00Z",
+                    }
+                },
+            }), encoding="utf-8")
+            home_dir = root / "home"
+            wf_dir = home_dir / ".t3/workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "decision.ts").write_text('const MAIN_THREAD_ID = "main-1";', encoding="utf-8")
+            env = {
+                **os.environ,
+                "HOME": str(home_dir),
+                "T3CODE_THREAD_ID": "main-1",
+                "FLEET_VIEW_STATE": str(state_dir),
+                "FLEET_VIEW_T3_DB": str(db_path),
+                "FLEET_VIEW_UNREAD_STATE": str(state_dir / "unread-results.json"),
+                "FLEET_VIEW_UNREAD_SYNC": "0",
+                "FLEET_VIEW_NOW": "2026-12-27T06:00:00Z",
+                "FLEET_VIEW_LOG": str(root / "fleet.jsonl"),
+                "MAIN_TURN_END_SYNC_DISABLE": "1",
+                "PATH": f"{root / 'bin'}:{os.environ.get('PATH', '')}",
+            }
+            (root / "bin").mkdir()
+            for cmd in ("gh", "open-items"):
+                p = root / "bin" / cmd
+                p.write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
+                p.chmod(0o755)
+            r = subprocess.run([sys.executable, str(FLEET_VIEW), "--no-save-shown"], capture_output=True, text=True, env=env, check=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = r.stdout
+            active_sec = out.split("# Active jobs", 1)[1].split("\n# ", 1)[0]
+            unread_sec = out.split("# Unread results and answers", 1)[1]
+            self.assertIn("Why did the pump stop?", active_sec)
+            self.assertNotIn("same subject as above", active_sec)
+            self.assertIn("same subject as above", unread_sec)
+
 
 if __name__ == "__main__":
     unittest.main()
