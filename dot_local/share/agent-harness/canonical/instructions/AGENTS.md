@@ -52,7 +52,7 @@ This is a stopgap until I decide what to do with pstack as a whole.
 
 ## The bar
 
-Every repo is held to one of two bars. `personal`: my own project; good enough is the standard and design-principles.md §10 applies; the lead approves a Loop Engine run's intent itself and starts the run, without my sign-off. `shared`: work I share with other people and want to be proud of; §10 does not apply; I sign off a Loop Engine run's intent before it starts. The plan follows from the bar.
+Every repo is held to one of two bars. `personal`: my own project; good enough is the standard and design-principles.md §10 applies; the lead approves the intent unless the change needs my sign-off under the escalation rules or touches a protected path. `shared`: work I share with other people and want to be proud of; §10 does not apply; I sign off the intent before work starts. The plan follows from the bar.
 
 Before you plan, change or review anything in a repo, find its bar:
 1. A brief's `Bar:` line for that repo gives it (`Bar: cartwmic/loop-engine = shared`). It covers only the repo it names. Use it.
