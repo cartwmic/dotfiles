@@ -157,7 +157,7 @@ pub fn is_explicit_stop_order(prompt: str) -> bool {
     if !order.starts_with("stop") && !order.starts_with("halt") { return false }
     if order.len() == 4u64 { return true }
     let boundary = order.byte(4u64)
-    boundary <= 32u8 || boundary == 33u8 || boundary == 44u8 || boundary == 46u8 || boundary == 58u8
+    !(boundary >= 97u8 && boundary <= 122u8) && !(boundary >= 48u8 && boundary <= 57u8) && boundary != 95u8
 }
 
 pub fn weekly_refilled(previous: f64, current: f64, old_reset: i64, new_reset: i64) -> bool {

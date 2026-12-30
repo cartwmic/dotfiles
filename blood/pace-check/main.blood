@@ -910,6 +910,9 @@ priv fn drain_held_for_passing_turn(paths: Paths, mut queue: HoldQueue, thread_i
     let .Some(chat) = find_held(queue.held.view_of(), thread_id) else {
         return format_hook_output(harness, .None)
     }
+    if !chat.pending_nonce.is_empty() {
+        return format_hook_output(harness, .None)
+    }
     let next_held: Vec<HeldChat> = []
     for h in queue.held {
         if h.thread != thread_id { next_held.push(h.clone()) }
@@ -956,6 +959,15 @@ priv fn send_t3_message(paths: Paths, thread_id: str, body: str, wait_for_turn: 
     }
 }
 
+priv fn release_refused(paths: Paths, utc: str, thread_id: str, duration: u64, reason: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let row = simple_log(utc, "release", "refused", duration)
+    row.thread = .Some(thread_id.clone())
+    row.detail = .Some(env_or("T3CODE_THREAD_ID", "shell"))
+    row.error = .Some(reason.clone())
+    append_log(paths, row)
+    (false, reason.clone())
+}
+
 // One release path for automatic tick, manual release, and `pace-check off`.
 // Saved messages stay in queue.held until the run carrying pending_nonce actually starts.
 priv fn release_one_chat(
@@ -974,12 +986,12 @@ priv fn release_one_chat(
         match read_queue_strict(paths) {
             .Err(err) => {
                 std.sys.Fs.Lock.release(move lk)
-                return (false, err)
+                return release_refused(paths, utc, thread_id, timer.elapsed_ms(), err)
             }
             .Ok(q) => {
                 if !reconcile_held_locked(paths, mut q, now_ms) {
                     std.sys.Fs.Lock.release(move lk)
-                    return (false, "failed to save reconciled queue.json")
+                    return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "failed to save reconciled queue.json")
                 }
                 let check_plan = match find_held(q.held.view_of(), thread_id) {
                     .Some(h) if !h.plan.is_empty() => h.plan.clone()
@@ -990,17 +1002,17 @@ priv fn release_one_chat(
                 }
                 if !check_plan.is_empty() && is_plan_stopped(q.clone(), check_plan).is_some() {
                     std.sys.Fs.Lock.release(move lk)
-                    return (false, "$check_plan is stopped; use pace-check release-next $check_plan")
+                    return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "$check_plan is stopped; use pace-check release-next $check_plan")
                 }
                 if thread_held(q, thread_id) {
                     if skip_if_empty {
                         std.sys.Fs.Lock.release(move lk)
-                        return (false, "chat is held")
+                        return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "chat is held")
                     }
                     q.held_threads = without_thread(q.held_threads.view_of(), thread_id)
                     if thread_held(q, thread_id) {
                         std.sys.Fs.Lock.release(move lk)
-                        return (false, "chat belongs to a stopped plan; use release-next first")
+                        return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "chat belongs to a stopped plan; use release-next first")
                     }
                     if find_held(q.held.view_of(), thread_id).is_none() && (note ?? "").trim().is_empty() {
                         let saved = write_json_atomic(paths.queue_file, q)
@@ -1049,9 +1061,9 @@ priv fn release_one_chat(
                         std.sys.Fs.Lock.release(move lk)
                         return (true, "")
                     }
-                    .Some(chat) if !chat.pending_nonce.is_empty() && (now_ms - chat.pending_sent_ms) < 60_000 => {
+                    .Some(chat) if !chat.pending_nonce.is_empty() => {
                         std.sys.Fs.Lock.release(move lk)
-                        return (false, "release already in flight")
+                        return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "release already in flight")
                     }
                     .Some(chat) => {
                         for m in chat.messages {
@@ -1063,7 +1075,7 @@ priv fn release_one_chat(
                         q.held = set_pending_release(q.held, thread_id, nonce, max_sent_seq, now_ms)
                         if !write_json_atomic(paths.queue_file, q) {
                             std.sys.Fs.Lock.release(move lk)
-                            return (false, "failed to save release state to queue.json")
+                            return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "failed to save release state to queue.json")
                         }
                     }
                     .None => {
@@ -1077,7 +1089,7 @@ priv fn release_one_chat(
             }
         }
     } else {
-        return (false, "could not acquire queue lock")
+        return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "could not acquire queue lock")
     }
     let body = match held_opt {
         .Some(chat) => format_resume_message(chat, .None, .Some(nonce.clone()))
@@ -1277,7 +1289,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                     harness: .Some(harness.clone()),
                     thread: if thread_id.is_empty() { .None } else { .Some(thread_id.clone()) },
                     plan: .Some(plan.clone()), rank: .None, rate_2h: .None, allowed_rate: .None,
-                    detail: .Some("plan stopped"), error: if save_ok { .None } else { .Some("failed to save held message") },
+                    detail: .Some(if q_stop.held_threads.contains(thread_id) { "manual hold" } else { "plan stopped" }), error: if save_ok { .None } else { .Some("failed to save held message") },
                     duration_ms: timer.elapsed_ms(),
                 })
                 let _ = try { std.sys.Stdio.write_out(format_hook_output(harness, .Some(stop_msg)))?; true } catch { std.sys.IoError { .. } => false }
@@ -1303,7 +1315,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         }
     }
 
-    if file_exists(paths.off_file) {
+    if file_exists(paths.off_file) && !strip_t3_wrapper(prompt).starts_with("[pace-check-release:") {
         let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
         return 0
     }
@@ -1376,15 +1388,9 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         append_log(paths, LogRow {
             utc, action: "hook", outcome: if save_ok { "hold-stopped" } else { "hold-stopped-write-failed" }, harness: .Some(harness.clone()),
             thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: .None, rate_2h: .None, allowed_rate: .None,
-            detail: .Some("plan stopped (raced)"), error: if save_ok { .None } else { .Some("failed to save held message") }, duration_ms: timer.elapsed_ms(),
+            detail: .Some(if queue.held_threads.contains(thread_id) { "manual hold (raced)" } else { "plan stopped (raced)" }), error: if save_ok { .None } else { .Some("failed to save held message") }, duration_ms: timer.elapsed_ms(),
         })
         let _ = try { std.sys.Stdio.write_out(format_hook_output(harness, .Some(stop_msg)))?; true } catch { std.sys.IoError { .. } => false }
-        return 0
-    }
-    // Re-check off_file under lock so a concurrent `pace-check off` never loses a race.
-    if file_exists(paths.off_file) {
-        std.sys.Fs.Lock.release(move lk)
-        let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
         return 0
     }
     if find_held(queue.held.view_of(), thread_id) is .Some(h_chat) {
@@ -1406,6 +1412,12 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             let _ = try { std.sys.Stdio.write_out(rel_out)?; true } catch { std.sys.IoError { .. } => false }
             return 0
         }
+    }
+    // Re-check off_file under lock so a concurrent `pace-check off` never loses a race.
+    if file_exists(paths.off_file) {
+        std.sys.Fs.Lock.release(move lk)
+        let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+        return 0
     }
     let ranks = promote_pending_item_rank(paths, thread_id, prompt)
     let currently_held = is_held(queue, thread_id)
@@ -1530,6 +1542,11 @@ priv fn cmd_hold(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     }
     let id = args[1]
     if id == configured_main_thread() || id == env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim()) {
+        let row = simple_log(std.time.format_rfc3339(now), "hold", "refused", timer.elapsed_ms())
+        row.thread = .Some(id.clone())
+        row.detail = .Some(env_or("T3CODE_THREAD_ID", "shell"))
+        row.error = .Some("exempt chat")
+        append_log(paths, row)
         std.sys.Stdio.eprintln("pace-check hold: exempt chat")
         return 1
     }
@@ -1837,73 +1854,93 @@ priv fn stop_plan_run_and_wake(
     (stopped_count, failed_count)
 }
 
+priv extern service ProcessTags {
+    fn next_tag(mut handle: u64, mut tag: [u8]) -> i32 = "pace_next_tag"
+}
+
+priv fn tagged_for_stop(paths: Paths, val: str, plan: str, stopped: [str], exempt: [str]) -> bool needs { std.sys.Fs, sqlite.SqlShim } {
+    if val.is_empty() || str_in(exempt, val) { return false }
+    if str_in(stopped, val) { return true }
+    let meta = lookup_thread_meta(paths, val)
+    !meta.driver.is_empty() && normalize_plan(meta.driver, meta.model) == plan
+}
+
 priv fn stop_external_thread_procs(
     paths: Paths,
     plan: str,
     stopped_threads: [str],
     exempt_threads: [str],
-) -> (u64, u64) needs { std.sys.Fs, std.sys.Process, sqlite.SqlShim } {
-    let self_pid = try {
-        let stat = std.sys.Fs.read_text("/proc/self/stat")?
-        let parts = stat.split(" ")
-        if !parts.is_empty() { parts[0].clone() } else { "" }
-    } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
-    let protected: Vec<str> = []
-    let ancestor = self_pid.clone()
-    while !ancestor.is_empty() && ancestor != "0" && !protected.contains(ancestor) {
-        protected.push(ancestor.clone())
-        let status = read_opt("/proc/$ancestor/status") ?? ""
-        ancestor = ""
-        for line in status.lines() {
-            if line.starts_with("PPid:") { ancestor = line[5u64..line.len()].trim(); break }
-        }
-    }
-    let entries = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => return (0u64, 1u64) }
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Process, sqlite.SqlShim, ProcessTags } {
     let pids: Vec<str> = []
-    for e in entries {
-        let name = e.name
-        if name.is_empty() || protected.contains(name) { continue }
-        let all_digits = true
-        let i: u64 = 0u64
-        while i < name.len() {
-            let b = name.byte(i)
-            if b < 48u8 || b > 57u8 { all_digits = false; break }
-            i += 1u64
-        }
-        if !all_digits { continue }
-        let env_bytes = try { std.sys.Fs.read("/proc/$name/environ")? } catch { std.sys.IoError { .. } => continue }
-        let matched = false
-        let start: u64 = 0u64
-        let idx: u64 = 0u64
-        while idx <= env_bytes.len() {
-            if idx == env_bytes.len() || env_bytes[idx] == 0u8 {
-                if idx > start {
-                    let slice = env_bytes.slice(start, idx)
-                    let kv = try { std.text.from_utf8(slice)? } catch { std.Malformed { .. } => "" }
-                    if kv.starts_with("T3CODE_THREAD_ID=") {
-                        let val = kv[17u64..kv.len()]
-                        if !str_in(exempt_threads, val) {
-                            if str_in(stopped_threads, val) {
-                                matched = true
-                                break
-                            }
-                            let meta = lookup_thread_meta(paths, val)
-                            if !meta.driver.is_empty() && normalize_plan(meta.driver, meta.model) == plan {
-                                matched = true
-                                break
-                            }
-                        }
-                    }
-                }
-                start = idx + 1u64
-            }
-            idx += 1u64
-        }
-        if matched { pids.push(name.clone()) }
-    }
-    if pids.is_empty() { return (0u64, 0u64) }
     let ok_cnt: u64 = 0u64
     let fail_cnt: u64 = 0u64
+    if !file_exists("/proc/self/stat") {
+        let handle = 0u64
+        let tag: Vec<u8> = []
+        for _ in 0u64..4096u64 { tag.push(0u8) }
+        loop {
+            let pid = ProcessTags.next_tag(mut handle, mut tag.slice_mut(0u64, tag.len()))
+            if pid == 0 { break }
+            if pid < 0 {
+                fail_cnt += 1u64
+                if handle == 0u64 { break }
+                continue
+            }
+            let end = 0u64
+            while end < tag.len() && tag[end] != 0u8 { end += 1u64 }
+            let val = std.text.from_utf8_slice(tag.view_of()[0u64..end]) ?? ""
+            if tagged_for_stop(paths, val, plan, stopped_threads, exempt_threads) { pids.push("$pid") }
+        }
+    } else {
+        let self_pid = try {
+            let stat = std.sys.Fs.read_text("/proc/self/stat")?
+            let parts = stat.split(" ")
+            if !parts.is_empty() { parts[0].clone() } else { "" }
+        } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        let protected: Vec<str> = []
+        let ancestor = self_pid.clone()
+        while !ancestor.is_empty() && ancestor != "0" && !protected.contains(ancestor) {
+            protected.push(ancestor.clone())
+            let status = read_opt("/proc/$ancestor/status") ?? ""
+            ancestor = ""
+            for line in status.lines() {
+                if line.starts_with("PPid:") { ancestor = line[5u64..line.len()].trim(); break }
+            }
+        }
+        let entries = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => return (0u64, 1u64) }
+        for e in entries {
+            let name = e.name
+            if name.is_empty() || protected.contains(name) { continue }
+            let all_digits = true
+            let i: u64 = 0u64
+            while i < name.len() {
+                let b = name.byte(i)
+                if b < 48u8 || b > 57u8 { all_digits = false; break }
+                i += 1u64
+            }
+            if !all_digits { continue }
+            let env_bytes = try { std.sys.Fs.read("/proc/$name/environ")? } catch { std.sys.IoError { .. } => continue }
+            let matched = false
+            let start: u64 = 0u64
+            let idx: u64 = 0u64
+            while idx <= env_bytes.len() {
+                if idx == env_bytes.len() || env_bytes[idx] == 0u8 {
+                    if idx > start {
+                        let slice = env_bytes.slice(start, idx)
+                        let kv = try { std.text.from_utf8(slice)? } catch { std.Malformed { .. } => "" }
+                        if kv.starts_with("T3CODE_THREAD_ID=") {
+                            let val = kv[17u64..kv.len()]
+                            matched = tagged_for_stop(paths, val, plan, stopped_threads, exempt_threads)
+                            break
+                        }
+                    }
+                    start = idx + 1u64
+                }
+                idx += 1u64
+            }
+            if matched { pids.push(name.clone()) }
+        }
+    }
     for p in pids {
         let kcmd = std.sys.command("kill")
         std.sys.arg(mut kcmd, "-TERM")
@@ -2018,7 +2055,7 @@ priv fn dispatch_ws_commands(paths: Paths, commands_json: str) -> Option<Vec<WsC
 
 priv fn query_active_runs_for_plan(paths: Paths, plan: str, exempt_threads: [str]) -> Result<Vec<ActiveRunRow>, str> needs { std.sys.Fs, sqlite.SqlShim } {
     if !file_exists(paths.t3_db) { return .Err("t3_db missing") }
-    let sql = "SELECT r.run_id, r.thread_id, COALESCE(r.provider_instance_id, json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId'), ''), COALESCE(json_extract(r.payload_json, '$.modelSelection.model'), json_extract(t.payload_json, '$.modelSelection.model'), ''), COALESCE(r.status, '') FROM orchestration_v2_projection_runs r LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id WHERE r.completed_at IS NULL AND r.status IN ('queued','preparing','starting','running','waiting')"
+    let sql = "SELECT r.run_id, r.thread_id, COALESCE(r.provider_instance_id, json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId'), ''), COALESCE(json_extract(r.payload_json, '$.modelSelection.model'), json_extract(t.payload_json, '$.modelSelection.model'), ''), COALESCE(r.status, '') FROM orchestration_v2_projection_runs r LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id WHERE r.completed_at IS NULL AND r.status NOT IN ('completed','cancelled','interrupted','failed','rolled_back')"
     let rows = try { sqlite.query(db_uri(paths.t3_db), sql, "", "", 0, 5)? } catch { sqlite.DbErr { .. } => return .Err("sqlite query failed") }
     let out: Vec<ActiveRunRow> = []
     let i: u64 = 0u64
@@ -2081,11 +2118,19 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, now: std.time.Timestamp,
             }
             .Err(err) => {
                 std.sys.Fs.Lock.release(move lk)
+                let row = simple_log(utc, "stop", "read-failed", timer.elapsed_ms())
+                row.plan = .Some(plan.clone())
+                row.error = .Some(err.clone())
+                append_log(paths, row)
                 std.sys.Stdio.eprintln("pace-check stop: $err")
                 return 1
             }
         }
     } else {
+        let row = simple_log(utc, "stop", "lock-failed", timer.elapsed_ms())
+        row.plan = .Some(plan.clone())
+        row.error = .Some("queue lock timeout")
+        append_log(paths, row)
         std.sys.Stdio.eprintln("pace-check stop: could not acquire queue lock")
         return 1
     }
@@ -2199,7 +2244,7 @@ priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 nee
     }
 }
 
-priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim, ProcessTags } {
     if args.len() < 2u64 || args[1] == "-h" || args[1] == "--help" {
         let _ = try { std.sys.Stdio.write_out("usage: pace-check stop <plan> [--reason TEXT]\n")?; true } catch { std.sys.IoError { .. } => false }
         return if args.len() >= 2u64 { 0 } else { 2 }
@@ -2310,9 +2355,9 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
                 let task_id = "node:delegated-task:$rest"
                 acp_mcp_call("task_cancel", "{\"taskId\":${std.json.encode(task_id)},\"reason\":${std.json.encode(reason)}}").is_some()
             } else {
-                false
+                true
             }
-            if int_ok || cancel_ok {
+            if int_ok && cancel_ok {
                 stopped_threads.push(tid.clone())
             } else {
                 failed_threads += 1u64
@@ -2326,7 +2371,36 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     let (rw_stopped, rw_failed) = stop_plan_run_and_wake(paths, plan, stopped_threads.view_of(), exempt_threads.view_of())
     let (procs_stopped, procs_failed) = stop_external_thread_procs(paths, plan, stopped_threads.view_of(), exempt_threads.view_of())
 
-    if !file_exists("/proc/self/stat") { failed_ids.push("detached process cleanup unavailable without /proc") }
+    if !stopped_threads.is_empty() {
+        loop {
+            let pending: Vec<str> = []
+            match query_active_runs_for_plan(paths, plan, exempt_threads.view_of()) {
+                .Err(err) => {
+                    failed_hosts += 1u64
+                    failed_ids.push("cannot confirm stops: $err")
+                    stopped_threads = []
+                    break
+                }
+                .Ok(runs) => {
+                    for run in runs {
+                        if run.status != "queued" && stopped_threads.contains(run.thread_id) && !pending.contains(run.thread_id) {
+                            pending.push(run.thread_id.clone())
+                        }
+                    }
+                }
+            }
+            if pending.is_empty() { break }
+            if timer.elapsed_ms() >= CMD_TIMEOUT_NS / 1_000_000u64 || !wait_seconds("0.1") {
+                for id in pending {
+                    stopped_threads = without_thread(stopped_threads.view_of(), id)
+                    failed_threads += 1u64
+                    failed_ids.push("interrupt pending:$id")
+                }
+                break
+            }
+        }
+    }
+    if procs_failed > 0u64 { failed_ids.push("detached process cleanup incomplete") }
     let total_failures = failed_hosts + failed_threads + rw_failed + procs_failed + hold_failures
     let elapsed = timer.elapsed_ms()
     let row = simple_log(utc, "stop", if failed_hosts > 0u64 || failed_threads > 0u64 { "chats-not-stopped" } else if total_failures == 0u64 { "ok" } else { "partial" }, elapsed)
@@ -2659,7 +2733,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     let paths = resolve_paths()
     let now = now_timestamp()
     let cmd = args[0]
-    provide { sqlite.SqlShim } {
+    provide { sqlite.SqlShim, ProcessTags } {
         if cmd == "hook" {
             if args.len() != 2u64 {
                 std.sys.Stdio.eprintln("usage: pace-check hook claude|codex|antigravity")

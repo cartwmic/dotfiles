@@ -111,6 +111,14 @@ jobs:
           node --version
           SHX_EXPECT_NATIVE=1 python3 -IB tests/shx/test_waiting.py -v
 
+      - name: Check tagged job cleanup and queued messages with the packaged pace checker
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          tar xzf "$RUNNER_TEMP"/dist/pace-check-*.tar.gz -C "$scratch"
+          PACE_CHECK_TEST_BINARY="$scratch/pace-check" python3 -B tests/blood/test_pace_check.py PaceCheckCli.test_plain_shell_gemini_holds_before_interrupt_and_preserves_queued_work -v
+
       - name: Upload platform artifacts
         uses: actions/upload-artifact@v4
         with:
