@@ -285,7 +285,7 @@ with sqlite3.connect(Path.home()/'.t3/userdata/statev2.sqlite') as db:
 sys.exit(int(first))
 """)
         self.send('coordinator','routine',text='old estimate')
-        self.send('coordinator','routine',text='new estimate')
+        self.send('coordinator','routine','--job','AGENT-7',text='new estimate')
         self.send('flush',ok=False)
         with sqlite3.connect(db) as conn:
             self.assertIn('new estimate', conn.execute('select payload_json from received').fetchone()[0])

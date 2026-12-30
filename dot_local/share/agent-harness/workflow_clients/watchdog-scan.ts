@@ -1550,7 +1550,7 @@ async function tellCirclesLeads(alerts: readonly CircleAlert[]): Promise<number>
         continue;
       }
     }
-    await deliverNotice("stuck-work", readThreadId().threadId, faultNotice([], [line]), { items: [line], told });
+    await deliverNotice("stuck-work", readThreadId().threadId, faultNotice([], [line]), { items: [line], told, job: jobAt(threadId, at) });
   }
   return sent;
 }

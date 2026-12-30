@@ -437,11 +437,12 @@ const coordLines = () => besides(COORD).map((c) => c.stdin);
 // 1. route: the card's reply thread is the Coordinator. The answer arrives once (from reply) and the forward sends only the routing line.
 fresh();
 matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
-const s1 = await sim.start('k1', base({ replyThreadId: COORD }));
+const s1 = await sim.start('k1', base({ replyThreadId: COORD, item: 'AGENT-7' }));
 const q1 = sim.questions('decision')[0];
 await sim.signal(s1.runId, q1.name, `ans-${s1.runId}-1`, '{"choice":"pick","reason":"because"}');
 const c1 = coordLines();
 same(c1.length, 2, 'route: the Coordinator gets the reply and the routing line, nothing else');
+same(toThread(COORD).map((c) => c.jobs.trim()), Array(3).fill(`Job: AGENT-7\nSeat: as ${COORD}`), 'the new card, the answer and the routing line name the item');
 same(c1[0], 'Decision k1: pick. because' + BY, 'route: the answer once, from reply');
 same(c1[1], `Card ${s1.runId} answers gate ${GATE} with the answer above; deliver it once with: ${SEND}`, 'route: the routing line');
 same(forwardRows().map((x) => [x.outcome, x.mode, x.card, x.gate]), [['card-answer-forwarded', 'route', s1.runId, GATE]], 'route: one forwarded row');

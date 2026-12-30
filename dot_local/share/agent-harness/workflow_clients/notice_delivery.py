@@ -156,7 +156,7 @@ def unconfirmed(chat, pending):
                 subset = [pending[i] for i in unsent_idx[:end]]
                 found = conn.execute("""SELECT 1 FROM orchestration_v2_projection_messages
                     WHERE thread_id IN (?1,?2) AND role='user' AND created_at>=?3
-                    AND (rtrim(json_extract(payload_json,'$.text'),char(10))=?4 OR instr(json_extract(payload_json,'$.text'),?4||char(10)||'Job: as ')=1) LIMIT 1""",
+                    AND (rtrim(json_extract(payload_json,'$.text'),char(10))=?4 OR instr(json_extract(payload_json,'$.text'),?4||char(10)||'Job: ')=1) LIMIT 1""",
                     (target, 'mcp:'+target, subset[-1]['attempted'], body(subset))).fetchone()
                 if found:
                     log('notice', 'confirmed', chat=chat, ids=[item['id'] for item in subset])

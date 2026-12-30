@@ -139,6 +139,8 @@ export interface ForwardInput {
   runId: string;
   key: string;
   item: string;
+  /** The item, when it is a board key. */
+  job?: string;
   links: Array<{ label: string; url: string }>;
   choice: string;
   text: string;
@@ -181,7 +183,7 @@ async function forwardGateAnswer(p: ForwardInput): Promise<{ mode: string }> {
     const message = mode === "route"
       ? `Card ${p.runId} answers gate ${gate} with the answer above; deliver it once with: ${sendLine}`
       : `Card ${p.runId} answers gate ${gate} (ask ${name}):\n${sendLine}\n${p.text}`;
-    const sent = await deliverToThread(runCommand, p.coordinatorId, message);
+    const sent = await deliverToThread(runCommand, p.coordinatorId, message, false, p.job);
     if (sent.state !== "delivered") return fail(sent.detail, { thread: p.coordinatorId });
     appendWorkflowRow({ workflow: "decision", run: p.runId, stage: "forward-gate", key: p.key, outcome: "card-answer-forwarded", card: p.runId, gate, mode });
     return { mode };
@@ -459,6 +461,7 @@ workflow(
             runId,
             key,
             item: itemKey,
+            job,
             links,
             choice: given.choice,
             text: given.text,

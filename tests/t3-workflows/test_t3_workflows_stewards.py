@@ -485,6 +485,7 @@ r = await runAsync(NAME, {});
 same(r.result.outcome, 'flagged', 'a finding is flagged');
 same(sends().length, 1, 'exactly one message');
 same(sends()[0].args, ['thread', 'send', 'coord-thread', '-'], 'sent to the Coordinator thread');
+same(sends()[0].full.endsWith('\nJob: checks\nSeat: as coord-thread'), true, 'its turn is about a check');
 const ledgerFile = path.join(path.dirname(settleLog), 'standing', 'open.tsv');
 // the message as sent, without the mark the shared sender puts on every notice
 const sentText = () => sends()[0].stdin.replace(/\n\n\[wd-coordinator-reply-[a-z0-9-]+\]$/, '');

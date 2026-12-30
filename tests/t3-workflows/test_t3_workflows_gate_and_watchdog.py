@@ -269,6 +269,7 @@ same(/o\/r#10.*Rule: one last recheck, then cut or stop\./s.test(leadSends[0].st
 same(leadSends[0].stdin.split('\n').slice(-2), ['Job: as mcp:open-lead at ' + new Date(now).toISOString(), 'Seat: as mcp:open-lead'], 'the job the lead had at that review');
 same(allSends.filter(s => ['mcp:settled-lead', 'mcp:archived-lead', 'mcp:deleted-lead'].includes(s.args[2])), [], 'closed chats are never woken');
 same(coordSends.length, 1, 'Coordinator gets one combined message for closed/missing leads only');
+same(coordSends[0].full.includes('\nJob: '), true, 'the Coordinator message has its job line too');
 same(coordSends[0].stdin.includes('o/r#10'), false, 'Coordinator does not get the open lead alert');
 for (const pr of ['o/r#11', 'o/r#12', 'o/r#13', 'o/r#14']) same(coordSends[0].stdin.includes(pr), true, 'Coordinator gets ' + pr);
 

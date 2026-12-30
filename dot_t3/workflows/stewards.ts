@@ -33,7 +33,7 @@ function ownerGetter(helpers: OwnerHelpers, run: string) {
     Effect.gen(function* () {
       if (!cached) {
         const t = yield* helpers.resolveThread();
-        cached = { run, threadId: t.threadId, threadSource: t.source };
+        cached = { run, threadId: t.threadId, threadSource: t.source, job: "checks" };
       }
       return cached;
     });
@@ -1048,7 +1048,7 @@ for (const spec of STEWARDS) {
                 "queue-routine-end",
                 { returns: Schema.Struct({ ok: Schema.Boolean }) },
                 Effect.gen(function* () {
-                  const ok = yield* Effect.promise(() => collectUpdate(runCommandResult, "coordinator", msg));
+                  const ok = yield* Effect.promise(() => collectUpdate(runCommandResult, "coordinator", msg, undefined, "checks"));
                   if (ok) appendWorkflowLog(spec.name, "delivered", "queued for Coordinator routine delivery", { ...runExtra, route: "routine" });
                   return { ok };
                 }),
@@ -1534,13 +1534,13 @@ for (const spec of STEWARDS) {
               }
               const text = findingMessage(spec.deliverHeader ?? `${spec.name}:`, reply);
               if (spec.routine && !isRelayTarget(coordinator) && collectNotices()) {
-                const queued = yield* Effect.promise(() => collectUpdate(runCommandResult, "coordinator", text));
+                const queued = yield* Effect.promise(() => collectUpdate(runCommandResult, "coordinator", text, undefined, "checks"));
                 if (queued) {
                   appendWorkflowLog(spec.name, "delivered", "queued for Coordinator routine delivery", { ...runExtra, route: "routine" });
                   return { ok: true, detail: "" };
                 }
               }
-              const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, text));
+              const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, text, { job: "checks" }));
               if (!res.ok) {
                 appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
                 return { ok: false, detail: res.detail };
