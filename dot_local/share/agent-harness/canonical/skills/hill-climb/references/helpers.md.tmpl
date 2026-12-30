@@ -39,15 +39,18 @@ Good moments for helpers:
 
 ## Side by side
 
-1. Start from the clean climb tree at the current best commit. Run
-   `python3 "$CLIMB" choose` with the measured check time and whole-round
-   estimates (ideas, independence, available slots, setup, waiting and checking
-   the winners together), and record the commit, required gain and estimates in
-   `.hill-climb/<name>/notes.md`. Start separate jobs yourself only when
-   `choose` recommends `parallel`. Three four-minute checks plus a required
-   four-minute combination can take eight minutes instead of sixteen with
-   three free slots. If ordinary steps need only twelve minutes, even a
-   little extra setup can erase the one-third saving.
+1. Start from the clean climb tree at the current best commit. Pass
+   `--assignment <id>` at `init` (or on `choose` and `record-job`) so the
+   climb links to its assignment. Run `python3 "$CLIMB" choose` with the
+   measured check time and whole-round estimates (`--ideas`, `--independent`,
+   `--slots`, `--setup`, `--wait`, `--combine`, `--seq-cpu`, `--par-cpu`, and
+   `--seq-extra` when ordinary steps also need a final check), and record the
+   commit, required gain and estimates in `.hill-climb/<name>/notes.md`. Start
+   separate jobs yourself only when `choose` recommends `parallel`. Three
+   four-minute checks plus a required four-minute combination can take eight
+   minutes instead of sixteen with three free slots (`--seq-extra 240 --seq-cpu
+   960 --par-cpu 960`). If ordinary steps need only twelve minutes
+   (`--seq-extra 0`), even a little extra setup can erase the one-third saving.
 2. Give each idea a separate `git worktree add --detach <new-dir> <best>`
    and a separate job. Keep builds, data and writable services private.
    Start the jobs together. In each worktree, make one change and commit it
@@ -70,11 +73,13 @@ Good moments for helpers:
    regression. If the group fails, try smaller groups or
    individual ideas through the same checks.
 5. Track each job in the notes from launch to verdict and log its observed
-   start/end receipt with `python3 "$CLIMB" record-job` (kept separate from the
-   `choose` entry). Include scores, guards, elapsed and CPU time, overlap,
-   waits and the limiting resource. Report each idea and the combination
-   together, and check eligible assignments against job records with
-   `python3 "$CLIMB" report`. Only `try` records a step. `status` also prints
-   the last 40 lines of notes. Check the job log for the current state. Remove
-   temporary worktrees after saving the evidence. Keep accumulating wins on the
-   climb branch for one pull request.
+   start/end receipt with `python3 "$CLIMB" record-job --job <name> --started
+   <ISO> --ended <ISO> [--assignment <id>]` (kept separate from the `choose`
+   entry). Include scores, guards, elapsed and CPU time, overlap, waits and the
+   limiting resource. Report each idea and the combination together, and check
+   eligible assignments (`[{"id": "<id>"}]`) against job records
+   (`[{"assignment": "<id>", "started": "<ISO>", "ended": "<ISO>"}]`) with
+   `python3 "$CLIMB" report --assignments FILE [--jobs FILE]`. Only `try`
+   records a step. `status` also prints the last 40 lines of notes. Check the
+   job log for the current state. Remove temporary worktrees after saving the
+   evidence. Keep accumulating wins on the climb branch for one pull request.

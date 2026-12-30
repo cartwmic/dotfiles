@@ -1,6 +1,6 @@
 ---
 name: hill-climb
-description: Reaches a goal that a command can score (faster, smaller, fewer bugs, an audit, a port, a UI, a text) in small steps or side-by-side worktrees, keeping wins and undoing losses, with the score kept by a script. Use whenever a command can score successive improvement ideas without waiting to be asked, and for "hill climb", "climb this", "keep going until it passes", or to resume or report on a climb.
+description: Reaches a goal that a command can score (faster, smaller, fewer bugs, an audit, a port, a UI, a text) in small steps or side-by-side worktrees, keeping wins and undoing losses, across one or many repos, with the score kept by a script. Use whenever a command can score successive improvement ideas without waiting to be asked, and for "hill climb", "climb this", "keep going until it passes", or to resume or report on a climb.
 ---
 
 # Hill climb
@@ -329,20 +329,32 @@ start if a guard already fails, and saves the check as a kit for next time.
 
 ## 4. Climb
 
-Use ordinary `try` steps by default. When you have multiple ideas for a round,
-run `python3 "$CLIMB" choose` with the measured check time and whole-round
-estimates (ideas, independence, available slots, setup, waiting and checking
-the winners together). It recommends separate jobs only for independent ideas
-with room to run, at least a third less total time and at most a quarter more
-processor time; otherwise it records why ordinary steps are better or which
-estimate is missing.
+Use ordinary `try` steps by default. For independent ideas, estimate the whole
+round from recent runs, including editing, setup, queues, guards, retries and
+one check of the combined winners. Compare with what ordinary steps actually
+need; if the last sequential step already verifies the final tree, count it
+once (`--seq-extra 0`), otherwise include any required final check in
+`--seq-extra`. Use the longest concurrent job for elapsed time, add every job
+for processor time (`--seq-cpu` and `--par-cpu`), and count extra agent work
+against the available allowance.
 
-Keep the choice and what actually ran separate: `choose` logs the recommendation,
-`record-job` logs each observed worktree job's start/end receipt, and `report`
-checks real assignments against observed job records without inferring parallel
-runs from a recommendation or missing records. When `choose` recommends
-`parallel`, follow [ideas side by side](references/helpers.md#side-by-side) and
-start the separate jobs yourself.
+Run `python3 "$CLIMB" choose` with the measured check time and those whole-round
+estimates (`--ideas`, `--independent`, `--slots`, `--setup`, `--wait`,
+`--combine`, `--seq-cpu`, `--par-cpu`, optional `--seq-extra` and
+`--assignment`). It recommends `parallel` only for independent ideas with room
+to run, at least a third less elapsed time and at most a quarter more processor
+time; if costs are unknown, files or state overlap, or checks cannot be
+reproduced, it records why ordinary steps are better or which estimate is
+missing.
+
+Pass `--assignment <id>` at `init` (or on `choose` and `record-job`) so the
+climb's logs link to the assignment automatically. Keep the choice and what
+actually ran separate: `choose` logs the recommendation, `record-job` logs each
+observed worktree job's start/end receipt, and `report` checks real assignments
+against observed job records without inferring parallel runs from a
+recommendation or missing records. When `choose` recommends `parallel`, follow
+[ideas side by side](references/helpers.md#side-by-side) and start the separate
+jobs yourself.
 
 Use one `try` per idea or combination:
 
@@ -509,9 +521,9 @@ mid-climb, the next one starts at step 0.
 | --- | --- |
 | `init <name> --goal --check --direction min\|max` | Card, baseline, branch, kit. Options: `--check` (repeat, runs at once, scores add), `--score '<regex>'`, `--perf` with `--errors '<regex>'` and `--work '<regex>'` (speed climbs: undo a step that raises errors or lowers work), `--repo <path>` (repeat), `--guard` (repeat), `--target` (number or `2x`), `--after stop\|raise`, `--runs`, `--paired` (old and new code in turns), `--min-gain`, `--timeout`, `--holdout`, `--lock` (repeat), `--max-hours` and `--max-steps` (only when I set a limit, soft unless `--hard`), `--here` (no new branch) |
 | `try "<idea>" [--fix]` | Score the edit, keep or undo it. `--fix` keeps a repair that holds the score |
-| `choose --ideas N --independent yes\|no --slots N --setup S --wait S --combine S` | Use the measured check time and whole-round estimates to recommend `parallel` or `sequential` and log the reason or missing estimates |
-| `record-job --job NAME --started ISO --ended ISO` | Record an observed worktree job receipt separately from the round choice |
-| `report --assignments FILE [--jobs FILE] [--logs FILE] [--json]` | Compare eligible assignments against observed job records, including missed starts and unknowns |
+| `choose --ideas N --independent yes\|no --slots N --setup S --wait S --combine S --seq-cpu S --par-cpu S [--seq-extra S] [--assignment ID]` | Use the measured check time and whole-round estimates to recommend `parallel` or `sequential` and log the reason or missing estimates |
+| `record-job --job NAME --started ISO --ended ISO [--assignment ID]` | Record an observed worktree job receipt separately from the round choice |
+| `report --assignments FILE [--jobs FILE] [--logs FILE] [--json]` | Compare eligible assignments (`[{"id": "..."}]`) against observed job records (`[{"assignment": "...", "started": ISO, "ended": ISO}]`), including missed starts and unknowns |
 | `status [name]` | Score, trail, last steps, PLATEAU or STUCK |
 | `holdout --why "..."` | Run the holdout now |
 | `raise <bar> --why "..."` | Set a harder bar after reaching this one |

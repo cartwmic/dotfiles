@@ -1,213 +1,366 @@
-# Tests for round-mode choice (choose), separate observed job receipts (record-job),
-# assignment-vs-job reporting (report), and entry points in SKILL.md and change brief.
+import hashlib
 import importlib.util
-import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILL_DIR = ROOT / "dot_local/share/agent-harness/canonical/skills/hill-climb"
-SCRIPTS = SKILL_DIR / "scripts"
+CLIMB_SCRIPT = SKILL_DIR / "scripts/executable_climb.py"
+CHANGE_SCRIPT = ROOT / "dot_local/bin/executable_change"
 sys.dont_write_bytecode = True
-spec = importlib.util.spec_from_file_location("climb_round_choice", SCRIPTS / "executable_climb.py")
+spec = importlib.util.spec_from_file_location("climb_round_choice", CLIMB_SCRIPT)
 climb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(climb)
 
 
-def git(*args):
-    subprocess.run(["git", *args], check=True, capture_output=True)
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-class RoundChoiceTest(unittest.TestCase):
+def run_climb_cli(cwd, env, *args):
+    return subprocess.run(
+        [sys.executable, str(CLIMB_SCRIPT), *args],
+        cwd=cwd, env=env, capture_output=True, text=True,
+    )
+
+
+class PureRoundChoiceTest(unittest.TestCase):
+    def test_step_repetition_factor(self):
+        self.assertEqual(climb.step_repetition_factor(1, False), 1)
+        self.assertEqual(climb.step_repetition_factor(3, False), 4)
+        self.assertEqual(climb.step_repetition_factor(3, True), 8)
+        self.assertEqual(climb.step_repetition_factor(4, True), 8)
+
+    def test_evaluate_round_choice_thresholds_and_explicit_cpu(self):
+        ok = climb.evaluate_round_choice(
+            240.0, 240.0, ideas=3, independent="yes", slots=3,
+            setup=0.0, wait=0.0, combine=240.0, seq_extra=240.0,
+            seq_cpu=960.0, par_cpu=960.0,
+        )
+        self.assertEqual(ok["recommendation"], "parallel")
+        self.assertEqual(ok["time_saving_pct"], 50.0)
+        self.assertEqual(ok["cpu_increase_pct"], 0.0)
+
+        boundary = climb.evaluate_round_choice(
+            120.0, 120.0, ideas=3, independent="yes", slots=3,
+            setup=0.0, wait=0.0, combine=120.0, seq_extra=0.0,
+            seq_cpu=400.0, par_cpu=500.0,
+        )
+        self.assertEqual(boundary["recommendation"], "parallel")
+
+        short = climb.evaluate_round_choice(
+            10.0, 10.0, ideas=3, independent="yes", slots=3,
+            setup=9.0, wait=5.0, combine=5.0, seq_extra=0.0,
+            seq_cpu=30.0, par_cpu=35.0,
+        )
+        self.assertEqual(short["recommendation"], "sequential")
+        self.assertTrue(any("3.3%" in r for r in short["reasons"]))
+
+        over_cpu = climb.evaluate_round_choice(
+            240.0, 240.0, ideas=3, independent="yes", slots=3,
+            setup=0.0, wait=0.0, combine=240.0, seq_extra=0.0,
+            seq_cpu=720.0, par_cpu=960.0,
+        )
+        self.assertEqual(over_cpu["recommendation"], "sequential")
+        self.assertTrue(any("33.3% processor time" in r for r in over_cpu["reasons"]))
+
+        missing_cpu = climb.evaluate_round_choice(
+            240.0, 240.0, ideas=3, independent="yes", slots=3,
+            setup=0.0, wait=0.0, combine=240.0, seq_extra=240.0,
+        )
+        self.assertEqual(missing_cpu["recommendation"], "sequential")
+        self.assertEqual(missing_cpu["missing"], ["seq_cpu", "par_cpu"])
+
+        blocked = climb.evaluate_round_choice(
+            240.0, 240.0, ideas=3, independent="no", slots=1,
+            setup=0.0, wait=0.0, combine=0.0, seq_cpu=720.0, par_cpu=720.0,
+        )
+        self.assertEqual(blocked["recommendation"], "sequential")
+        self.assertTrue(any("not independent" in r for r in blocked["reasons"]))
+        self.assertTrue(any("no room" in r for r in blocked["reasons"]))
+
+        with self.assertRaises(climb.Fail):
+            climb.evaluate_round_choice(10.0, 10.0, setup=-1.0)
+
+    def test_intervals_overlap_and_dedupe(self):
+        t0 = datetime(2026, 12, 29, 10, 0, tzinfo=timezone.utc)
+        t1 = datetime(2026, 12, 29, 10, 4, tzinfo=timezone.utc)
+        t2 = datetime(2026, 12, 29, 10, 8, tzinfo=timezone.utc)
+        t3 = datetime(2026, 12, 29, 10, 2, tzinfo=timezone.utc)
+        self.assertFalse(climb.intervals_overlap([(t0, t1), (t1, t2)]))
+        self.assertTrue(climb.intervals_overlap([(t0, t1), (t3, t2)]))
+
+        dup = climb.dedupe_jobs([
+            {"assignment": "A1", "job": "idea-1", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:04:00Z"},
+            {"assignment": "A1", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:04:00Z"},
+        ])
+        self.assertEqual(len(dup), 1)
+
+    def test_classify_assignment_partial_and_timestamp_order(self):
+        partial_par = climb.classify_assignment(
+            "A-PARTIAL",
+            [{"kind": "choice", "recommendation": "parallel", "inputs": {"ideas": 3}, "reasons": [], "ts": "2026-12-29T10:00:00Z"}],
+            [{"assignment": "A-PARTIAL", "job": "idea-1", "started": "2026-12-29T10:01:00Z", "ended": "2026-12-29T10:05:00Z"}],
+        )
+        self.assertEqual(partial_par["ran"], "unknown")
+
+        only_combined_step = climb.classify_assignment(
+            "A-COMBINE",
+            [
+                {"kind": "choice", "recommendation": "parallel", "inputs": {"ideas": 3}, "reasons": [], "ts": "2026-12-29T10:00:00Z"},
+                {"kind": "step", "step": 1, "ts": "2026-12-29T10:08:00Z"},
+            ],
+            [],
+        )
+        self.assertEqual(only_combined_step["ran"], "unknown")
+
+        late_seq_choice = climb.classify_assignment(
+            "A-LATE",
+            [
+                {"kind": "step", "step": 1, "ts": "2026-12-29T10:02:00Z"},
+                {"kind": "choice", "recommendation": "sequential", "reasons": ["too short"], "ts": "2026-12-29T10:10:00Z"},
+            ],
+            [],
+        )
+        self.assertEqual(late_seq_choice["ran"], "one_at_a_time")
+        self.assertFalse(late_seq_choice["one_at_a_time_with_reason"])
+
+
+class RoundChoiceJourneyTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.tmp = Path(temporary.name)
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
-        previous_home = os.environ.get("HILL_CLIMB_HOME")
-        os.environ["HILL_CLIMB_HOME"] = str(self.tmp)
-        self.addCleanup(
-            lambda: os.environ.pop("HILL_CLIMB_HOME", None)
-            if previous_home is None else os.environ.__setitem__("HILL_CLIMB_HOME", previous_home)
+        self.env = {**os.environ, "HILL_CLIMB_HOME": str(self.tmp)}
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "config", "user.email", "test@example.com")
+        git(self.repo, "config", "user.name", "Test")
+        (self.repo / "part_a.txt").write_text("10\n")
+        (self.repo / "part_b.txt").write_text("10\n")
+        (self.repo / "part_c.txt").write_text("10\n")
+        (self.repo / "check.sh").write_text(
+            'python3 -c "print(sum(int(open(f).read()) for f in (\'part_a.txt\', \'part_b.txt\', \'part_c.txt\')))"\n'
         )
-        previous = Path.cwd()
-        os.chdir(self.repo)
-        self.addCleanup(os.chdir, previous)
-        git("init", "-q", "-b", "main")
-        git("config", "user.email", "test@example.com")
-        git("config", "user.name", "Test")
-        Path("value.txt").write_text("10\n")
-        Path("check.sh").write_text("cat value.txt\n")
-        git("add", ".")
-        git("commit", "-q", "-m", "start")
-
-    def run_climb(self, *args):
-        out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            code = climb.main(list(args))
-        return code, out.getvalue() + err.getvalue()
-
-    def init_with_measured_seconds(self, seconds):
-        code, output = self.run_climb(
-            "init", "speed", "--goal", "faster checks", "--check", "sh check.sh",
-            "--direction", "min", "--lock", "check.sh",
+        (self.repo / "guard.sh").write_text(
+            'python3 -c "assert all(int(open(f).read()) > 0 for f in (\'part_a.txt\', \'part_b.txt\', \'part_c.txt\'))"\n'
         )
-        self.assertEqual(code, 0, output)
-        self.assertIn("climb.py choose speed", output)
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "start")
+
+    def set_baseline_seconds(self, seconds):
         log_path = self.repo / ".hill-climb/speed/log.jsonl"
         rows = [json.loads(line) for line in log_path.read_text().splitlines() if line]
         rows[0]["seconds"] = seconds
         log_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
         return log_path
 
-    def test_example_1_slow_independent_round_recommends_parallel(self):
-        # Three independent 4-minute checks + 4-minute final check: 8 min together vs 16 min in sequence, same CPU.
-        log_path = self.init_with_measured_seconds(240.0)
-        code, output = self.run_climb(
-            "choose", "--ideas", "3", "--independent", "yes", "--slots", "3",
-            "--setup", "0", "--wait", "0", "--combine", "240", "--seq-extra", "240",
-            "--assignment", "JOB-1",
+    def test_example_1_full_three_worktree_journey_and_combined_try(self):
+        res = run_climb_cli(
+            self.repo, self.env,
+            "init", "speed", "--goal", "lower sum", "--check", "sh check.sh",
+            "--guard", "sh guard.sh", "--direction", "min",
+            "--lock", "check.sh", "--lock", "guard.sh", "--assignment", "JOB-1",
         )
-        self.assertEqual(code, 0, output)
-        self.assertIn("Choice: parallel", output)
-        self.assertIn("50.0% time", output)
-        rows = [json.loads(line) for line in log_path.read_text().splitlines() if line]
-        choice = rows[-1]
-        self.assertEqual(choice["kind"], "choice")
-        self.assertEqual(choice["recommendation"], "parallel")
-        self.assertEqual(choice["seq_elapsed"], 960.0)
-        self.assertEqual(choice["par_elapsed"], 480.0)
-        self.assertEqual(choice["seq_cpu"], 960.0)
-        self.assertEqual(choice["par_cpu"], 960.0)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("--seq-cpu S --par-cpu S", res.stdout)
+        self.set_baseline_seconds(240.0)
 
-        # Record observed overlapping worktree jobs separately from the choice.
-        for label, start, end in (
-            ("idea-a", "2026-12-29T10:00:00Z", "2026-12-29T10:04:00Z"),
-            ("idea-b", "2026-12-29T10:00:10Z", "2026-12-29T10:04:10Z"),
-            ("idea-c", "2026-12-29T10:00:20Z", "2026-12-29T10:04:20Z"),
-        ):
-            code, out = self.run_climb(
-                "record-job", "--job", label, "--started", start, "--ended", end,
-                "--guards-ok", "yes", "--kept", "yes", "--assignment", "JOB-1",
+        res = run_climb_cli(
+            self.repo, self.env,
+            "choose", "--ideas", "3", "--independent", "yes", "--slots", "3",
+            "--setup", "0", "--wait", "0", "--combine", "240",
+            "--seq-extra", "240", "--seq-cpu", "960", "--par-cpu", "960",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("Choice: parallel (saves 50.0% time, +0.0% CPU)", res.stdout)
+
+        best = git(self.repo, "rev-parse", "HEAD")
+        patches = []
+        worktrees = []
+        for idx, (fname, new_val, start_ts, end_ts) in enumerate((
+            ("part_a.txt", "6\n", "2026-12-29T10:00:00Z", "2026-12-29T10:04:00Z"),
+            ("part_b.txt", "7\n", "2026-12-29T10:00:10Z", "2026-12-29T10:04:10Z"),
+            ("part_c.txt", "8\n", "2026-12-29T10:00:20Z", "2026-12-29T10:04:20Z"),
+        ), start=1):
+            wt = self.tmp / f"wt-{idx}"
+            git(self.repo, "worktree", "add", "--detach", str(wt), best)
+            worktrees.append(wt)
+            (wt / fname).write_text(new_val)
+            git(wt, "add", fname)
+            git(wt, "commit", "-q", "-m", f"idea {idx}")
+            score_out = subprocess.run(["sh", "check.sh"], cwd=wt, check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["sh", "guard.sh"], cwd=wt, check=True, capture_output=True)
+            patch = self.tmp / f"idea-{idx}.patch"
+            patch.write_bytes(subprocess.run(
+                ["git", "diff", "--binary", "--default-prefix", best, "HEAD"],
+                cwd=wt, check=True, capture_output=True,
+            ).stdout)
+            patches.append(patch)
+            rec = run_climb_cli(
+                self.repo, self.env,
+                "record-job", "--job", f"idea-{idx}", "--started", start_ts, "--ended", end_ts,
+                "--worktree", str(wt), "--score", score_out, "--guards-ok", "yes", "--kept", "yes",
             )
-            self.assertEqual(code, 0, out)
+            self.assertEqual(rec.returncode, 0, rec.stdout + rec.stderr)
+
+        for wt in worktrees:
+            git(self.repo, "worktree", "remove", "--force", str(wt))
+
+        patch_args = [str(p) for p in patches]
+        git(self.repo, "apply", "--check", "--index", *patch_args)
+        git(self.repo, "apply", "--index", *patch_args)
+        combined = run_climb_cli(self.repo, self.env, "try", "combine three winning ideas")
+        self.assertEqual(combined.returncode, 0, combined.stdout + combined.stderr)
+        self.assertIn("kept", combined.stdout)
+        self.assertIn("21 (was 30", combined.stdout)
 
         assignments = self.tmp / "assignments.json"
         assignments.write_text(json.dumps([{"id": "JOB-1"}]))
-        code, rep = self.run_climb("report", "--assignments", str(assignments), "--json")
-        self.assertEqual(code, 0, rep)
-        data = json.loads(rep)
+        rep = run_climb_cli(self.repo, self.env, "report", "--assignments", str(assignments), "--json")
+        self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
+        data = json.loads(rep.stdout)
         self.assertEqual(data["eligible"], 1)
         self.assertEqual(data["used_tool"], 1)
         self.assertEqual(data["choice_parallel"], 1)
         self.assertEqual(data["ran_together"], 1)
 
-    def test_example_2_short_round_saves_three_percent_stays_sequential(self):
-        log_path = self.init_with_measured_seconds(10.0)
-        code, output = self.run_climb(
-            "choose", "--ideas", "3", "--independent", "yes", "--slots", "3",
-            "--setup", "9", "--wait", "5", "--combine", "5", "--assignment", "JOB-2",
+    def test_example_2_short_round_sequential_without_climb_log_link(self):
+        res = run_climb_cli(
+            self.repo, self.env,
+            "init", "speed", "--goal", "lower sum", "--check", "sh check.sh",
+            "--direction", "min", "--lock", "check.sh", "--assignment", "JOB-2",
         )
-        self.assertEqual(code, 0, output)
-        self.assertIn("Choice: sequential", output)
-        self.assertIn("saves only 3.3% elapsed time", output)
-        rows = [json.loads(line) for line in log_path.read_text().splitlines() if line]
-        self.assertEqual(rows[-1]["recommendation"], "sequential")
-        self.assertTrue(any("3.3%" in r for r in rows[-1]["reasons"]))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.set_baseline_seconds(10.0)
 
-        # Ordinary try step runs one at a time; report counts it as one_at_a_time with a reason.
-        Path("value.txt").write_text("8\n")
-        code, out = self.run_climb("try", "small win")
-        self.assertEqual(code, 0, out)
-        # Tag the step's climb log with the assignment via assignments.json climb_log pointer.
+        res = run_climb_cli(
+            self.repo, self.env,
+            "choose", "--ideas", "3", "--independent", "yes", "--slots", "3",
+            "--setup", "9", "--wait", "5", "--combine", "5", "--seq-cpu", "30", "--par-cpu", "35",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("Choice: sequential", res.stdout)
+        self.assertIn("3.3%", res.stdout)
+
+        (self.repo / "part_a.txt").write_text("8\n")
+        res = run_climb_cli(self.repo, self.env, "try", "small win")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
         assignments = self.tmp / "assignments.json"
-        assignments.write_text(json.dumps([{"id": "JOB-2", "climb_log": str(log_path)}]))
-        code, rep = self.run_climb("report", "--assignments", str(assignments), "--logs", str(log_path), "--json")
-        self.assertEqual(code, 0, rep)
-        data = json.loads(rep)
+        assignments.write_text(json.dumps([{"id": "JOB-2"}]))
+        rep = run_climb_cli(self.repo, self.env, "report", "--assignments", str(assignments), "--json")
+        self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
+        data = json.loads(rep.stdout)
+        self.assertEqual(data["used_tool"], 1)
         self.assertEqual(data["ran_one_at_a_time"], 1)
         self.assertEqual(data["ran_one_at_a_time_with_reason"], 1)
 
-    def test_example_3_missed_start_still_counts_in_report(self):
+    def test_example_3_missed_starts_dedupe_multirepo_and_action_log(self):
+        extra_repo = self.tmp / "extra"
+        extra_repo.mkdir()
+        git(extra_repo, "init", "-q", "-b", "main")
+        git(extra_repo, "config", "user.email", "test@example.com")
+        git(extra_repo, "config", "user.name", "Test")
+        (extra_repo / "other.txt").write_text("1\n")
+        git(extra_repo, "add", ".")
+        git(extra_repo, "commit", "-q", "-m", "extra")
+
+        res = run_climb_cli(
+            self.repo, self.env,
+            "init", "speed", "--goal", "lower sum", "--check", "sh check.sh",
+            "--direction", "min", "--repo", str(extra_repo), "--lock", "check.sh",
+            "--assignment", "JOB-MULTI",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        rec = run_climb_cli(
+            extra_repo, self.env,
+            "record-job", "--job", "single", "--started", "2026-12-29T10:00:00Z", "--ended", "2026-12-29T10:04:00Z",
+        )
+        self.assertEqual(rec.returncode, 0, rec.stdout + rec.stderr)
+
+        bad = run_climb_cli(
+            extra_repo, self.env,
+            "record-job", "--job", "bad", "--started", "2026-12-29T10:05:00Z", "--ended", "2026-12-29T10:01:00Z",
+        )
+        self.assertEqual(bad.returncode, 1)
+
         assignments = self.tmp / "assignments.json"
         jobs = self.tmp / "jobs.json"
         assignments.write_text(json.dumps([
+            {"id": "JOB-MULTI"},
             {"id": "JOB-MISSED-SEQ"},
-            {"id": "JOB-MISSED-NO-RUN"},
+            {"id": "JOB-MISSED-NONE"},
         ]))
         jobs.write_text(json.dumps([
-            {"assignment": "JOB-MISSED-SEQ", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:05:00Z"},
-            {"assignment": "JOB-MISSED-SEQ", "started": "2026-12-29T10:06:00Z", "ended": "2026-12-29T10:10:00Z"},
+            {"assignment": "JOB-MULTI", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:04:00Z"},
+            {"assignment": "JOB-MISSED-SEQ", "started": "2026-12-29T11:00:00Z", "ended": "2026-12-29T11:05:00Z"},
+            {"assignment": "JOB-MISSED-SEQ", "started": "2026-12-29T11:06:00Z", "ended": "2026-12-29T11:10:00Z"},
         ]))
-        code, rep = self.run_climb(
+        rep = run_climb_cli(
+            extra_repo, self.env,
             "report", "--assignments", str(assignments), "--jobs", str(jobs), "--json",
         )
-        self.assertEqual(code, 0, rep)
-        data = json.loads(rep)
-        self.assertEqual(data["eligible"], 2)
-        self.assertEqual(data["used_tool"], 0)
+        self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
+        data = json.loads(rep.stdout)
+        self.assertEqual(data["eligible"], 3)
+        self.assertEqual(data["used_tool"], 1)
         self.assertEqual(data["missed_starts"], 2)
-        self.assertEqual(data["ran_one_at_a_time"], 1)
-        self.assertEqual(data["ran_one_at_a_time_with_reason"], 0)
-        self.assertEqual(data["ran_unknown"], 1)
         self.assertEqual(data["ran_together"], 0)
-
-    def test_missing_estimates_and_limits_record_reasons(self):
-        log_path = self.init_with_measured_seconds(240.0)
-        code, output = self.run_climb("choose", "--ideas", "3", "--independent", "yes", "--slots", "3")
-        self.assertEqual(code, 0, output)
-        self.assertIn("missing estimate: setup, wait, combine", output)
-
-        # CPU increase over 25%: 3*240 + 240 = 960s vs 720s (+33.3% CPU).
-        code, output = self.run_climb(
-            "choose", "--ideas", "3", "--independent", "yes", "--slots", "3",
-            "--setup", "0", "--wait", "0", "--combine", "240",
-        )
-        self.assertEqual(code, 0, output)
-        self.assertIn("Choice: sequential", output)
-        self.assertIn("adds 33.3% processor time", output)
-
-        # Not independent and no room to run.
-        code, output = self.run_climb(
-            "choose", "--ideas", "3", "--independent", "no", "--slots", "1",
-            "--setup", "0", "--wait", "0", "--combine", "0",
-        )
-        self.assertEqual(code, 0, output)
-        self.assertIn("ideas are not independent", output)
-        self.assertIn("no room to run separate jobs", output)
-        rows = [json.loads(line) for line in log_path.read_text().splitlines() if line]
-        self.assertEqual(sum(1 for r in rows if r["kind"] == "choice"), 3)
-
-    def test_parallel_recommendation_never_infers_simultaneous_run(self):
-        log_path = self.init_with_measured_seconds(240.0)
-        code, _ = self.run_climb(
-            "choose", "--ideas", "3", "--independent", "yes", "--slots", "3",
-            "--setup", "0", "--wait", "0", "--combine", "240", "--seq-extra", "240",
-            "--assignment", "JOB-NO-RECEIPT",
-        )
-        self.assertEqual(code, 0)
-        assignments = self.tmp / "assignments.json"
-        assignments.write_text(json.dumps([{"id": "JOB-NO-RECEIPT"}]))
-        code, rep = self.run_climb("report", "--assignments", str(assignments), "--logs", str(log_path), "--json")
-        self.assertEqual(code, 0, rep)
-        data = json.loads(rep)
-        self.assertEqual(data["choice_parallel"], 1)
-        self.assertEqual(data["ran_together"], 0)
+        self.assertEqual(data["ran_one_at_a_time"], 2)
         self.assertEqual(data["ran_unknown"], 1)
 
-    def test_skill_listing_and_build_brief_point_to_hill_climb(self):
-        skill_text = (SKILL_DIR / "SKILL.md").read_text()
-        self.assertIn("without waiting to be asked", skill_text.splitlines()[2])
-        change_text = (ROOT / "dot_local/bin/executable_change").read_text()
-        self.assertIn("open the hill-climb skill before editing", change_text)
+        actions_path = self.repo / ".hill-climb/actions.jsonl"
+        actions = [json.loads(line) for line in actions_path.read_text().splitlines() if line]
+        self.assertTrue(any(a["command"] == "record-job" and a["outcome"] == "ok" and a["action_id"] for a in actions))
+        self.assertTrue(any(a["command"] == "record-job" and a["outcome"] == "error" for a in actions))
+        self.assertTrue(any(a["command"] == "report" and a["outcome"] == "ok" for a in actions))
+
+    def test_real_change_brief_and_skill_frontmatter(self):
+        text = (SKILL_DIR / "SKILL.md").read_text()
+        frontmatter = text.split("---", 2)[1]
+        self.assertIn("across one or many repos", frontmatter)
+        self.assertIn("without waiting to be asked", frontmatter)
+
+        prefix = self.tmp / ".local"
+        (prefix / "bin").mkdir(parents=True)
+        (prefix / "share").mkdir(parents=True)
+        os.symlink(CHANGE_SCRIPT, prefix / "bin/change")
+        os.symlink(ROOT / "dot_local/share/agent-harness", prefix / "share/agent-harness")
+        intent_path = self.tmp / "intent.json"
+        record = {
+            "repo": "cartwmic/sample-personal",
+            "source": "owner request",
+            "lines": ["1. Speed up the check."],
+            "exclusions": [],
+            "plane": "Plane: AGENT-688",
+            "design": "design: skipped small reversible change",
+            "exceptions": [],
+            "examples": ["Check runs faster."],
+        }
+        canonical = json.dumps({
+            "repo": record["repo"], "source": record["source"], "lines": record["lines"],
+            "exclusions": record["exclusions"], "plane": record["plane"], "design": record["design"],
+            "exceptions": record["exceptions"], "examples": record["examples"],
+        }, separators=(",", ":"))
+        record["sha256"] = hashlib.sha256(canonical.encode()).hexdigest()
+        intent_path.write_text(json.dumps(record))
+
+        brief_env = {**os.environ, "HOME": str(self.tmp), "XDG_STATE_HOME": str(self.tmp / "state")}
+        res = subprocess.run(
+            ["node", str(prefix / "bin/change"), "brief", str(intent_path)],
+            cwd=self.repo, env=brief_env, capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("open the hill-climb skill before editing", res.stdout)
 
 
 if __name__ == "__main__":
