@@ -1575,6 +1575,10 @@ else:
             self.assertEqual(r4.returncode, 0, r4.stderr)
             self.assertIn("LAST TIME SHOWN", r4.stdout)
 
+            r4b = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--check-in-id", "ci-4b", "--save-shown"], state=st, log=lg)
+            self.assertEqual(r4b.returncode, 0, r4b.stderr)
+            self.assertIn("LAST TIME SHOWN", r4b.stdout)
+
             ru = self.run_cli(runner, ["unseen", "m-0001"], state=st, log=lg)
             self.assertEqual(ru.returncode, 0, ru.stderr)
             self.assertIn("Restored 1 item.", ru.stdout)

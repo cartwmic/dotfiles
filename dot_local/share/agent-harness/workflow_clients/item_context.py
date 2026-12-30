@@ -3645,7 +3645,7 @@ def consolidate_unread_lines(
                 "kind": str(it.get("kind") or ""),
                 "shown_count": int(it.get("shown_count") or 0),
                 "kept_until_next": bool(it.get("kept_until_next")),
-                "open_work": bool(it.get("open_work")),
+                "open_work": bool(it.get("open_work") or it_open),
                 **({"author_thread": flat(it["author_thread"])} if it.get("author_thread") else {}),
                 "title": flat(it.get("title")),
                 "request": flat(it.get("request")),
