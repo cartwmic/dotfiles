@@ -302,7 +302,7 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
     else . end;
 {{- if eq .profile "personal" }}
   def ensure_t3_text:
-    check("^mcp__t3[-_]code__({{ includeTemplate "t3_text_tools" . }})$"; $t3textcmd; 60);
+    check("^(Agent|mcp__t3[-_]code__({{ includeTemplate "t3_text_tools" . }}))$"; $t3textcmd; 60);
   def ensure_pace:
     add("UserPromptSubmit"; {hooks: [{type: "command", command: $pacecmd, timeout: 15}]});
 {{- end }}

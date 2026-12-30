@@ -568,7 +568,7 @@ def main(argv=None):
     started = time.monotonic()
     rec = {"id": uuid.uuid4().hex[:12], "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), "action": None, "seat": None,
            "from": None, "to": None, "outcome": None, "reason": None, "exit": None, "duration_ms": None}
-    ap = argparse.ArgumentParser(prog="seat-models", description="Show, read, change, check and undo the seat model file.")
+    ap = argparse.ArgumentParser(prog="seat-models", description="Show, read, change, check and undo the seat model file. The main row is the model the main session is meant to run. Changing it does not switch the defaults of Claude Code or Pi, which are set separately.")
     sub = ap.add_subparsers(dest="command", required=True)
     sub.add_parser("show", help="the table of seats")
     g = sub.add_parser("get", help="one seat")

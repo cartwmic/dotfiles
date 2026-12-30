@@ -38,7 +38,10 @@ export const guard =
 		const input = (event.input ?? {}) as Record<string, unknown>;
 		const call = JSON.stringify({ tool_name: event.toolName, tool_input: input, cwd: ctx.cwd });
 		const result = await (options.run ?? run)([], call, options.script ?? GATE, options.timeoutMs ?? TIMEOUT_MS);
-		if (result.status === PASS) return;
+		if (result.status === PASS) {
+			if (result.stdout.trim()) Object.assign(input, JSON.parse(result.stdout).input);
+			return;
+		}
 		const reason = result.stderr.trim();
 		if (result.status === REFUSED && reason) return { block: true as const, reason };
 		if (["t3_thread_launch", "create_threads", "delegate_task"].includes(tool) || !carriesText(input)) return;

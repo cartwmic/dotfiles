@@ -3285,6 +3285,8 @@ def build_need_memo_key_and_hash(
         "choices": need.get("choices") or [],
         "links": list(need.get("links") or []),
         "mover": str(need.get("mover") or ""),
+        "owner": str(need.get("owner") or ""),
+        "askedAt": str(need.get("askedAt") or "")[:10],
         "plane_error": scoped_plane_err,
         "related_state": related_state or {},
         "contexts": _canonical_context_facts(contexts),

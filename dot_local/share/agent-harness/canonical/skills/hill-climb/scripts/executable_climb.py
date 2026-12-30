@@ -6,6 +6,7 @@ commits kept steps, and writes the log. The model never grades itself.
 """
 
 import argparse
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import io
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -86,10 +88,53 @@ def save(folder, card):
     (folder / "card.json").write_text(json.dumps(card, indent=2) + "\n")
 
 
+def utc_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
 def append(folder, row):
-    row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), **row}
+    row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "ts": utc_now(), **row}
     with (folder / "log.jsonl").open("a") as handle:
         handle.write(json.dumps(row) + "\n")
+
+
+def climb_home_dir():
+    root = repo()
+    local_dir = root / ".hill-climb"
+    home_file = local_dir / "home"
+    if home_file.is_file() and not list(local_dir.glob("*/card.json")):
+        return Path(home_file.read_text().strip()) / ".hill-climb"
+    return local_dir
+
+
+def action_log_path():
+    try:
+        folder = climb_home_dir()
+        if folder.exists():
+            return folder / "actions.jsonl"
+    except Fail:
+        pass
+    base = Path(os.environ.get("HILL_CLIMB_HOME") or Path.home() / ".hill-climb")
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "actions.jsonl"
+
+
+def log_action(action_id, command, started_mono, outcome, **fields):
+    row = {
+        "action_id": action_id,
+        "ts": utc_now(),
+        "command": command,
+        "duration_ms": round((time.monotonic() - started_mono) * 1000, 1),
+        "outcome": outcome,
+        **fields,
+    }
+    try:
+        path = action_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as handle:
+            handle.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
 
 
 def rows(folder):
@@ -560,6 +605,7 @@ def init_command(meta):
             words.append(f"--{flag}")
     for lock in meta["lock"]:
         words += ["--lock", lock]
+    words += ["--assignment", "<id>"]
     return shlex.join(words)
 
 
@@ -571,10 +617,13 @@ def run_holdout(folder, card, reason):
     return score
 
 
-def refuse(folder, why):
+def refuse(folder, why, assignment=None):
     """Log an init that was turned away, in the climb's own log, then stop."""
     folder.mkdir(parents=True, exist_ok=True)
-    append(folder, {"kind": "refused", "why": why.splitlines()[0]})
+    row = {"kind": "refused", "why": why.splitlines()[0]}
+    if assignment:
+        row["assignment"] = assignment
+    append(folder, row)
     raise Fail(why)
 
 
@@ -588,7 +637,7 @@ def cmd_init(args):
     if args.perf and not (args.errors and args.work):
         refuse(folder, "--perf needs --errors and --work. A faster run that fails more requests, or skips the work, is not a win. "
                        "Print each count in the check output and name it with a regex, like "
-                       "--errors 'errors: (\\d+)' --work 'processed: (\\d+)'.")
+                       "--errors 'errors: (\\d+)' --work 'processed: (\\d+)'.", assignment=args.assignment)
     threshold(args.min_gain, 1)
     lock = [os.path.relpath(os.path.abspath(path), repo()) for path in args.lock or []]
     roots = [repo()]
@@ -600,14 +649,16 @@ def cmd_init(args):
     changed = changed_files(roots)
     stray = outside(changed, lock)
     if stray:
-        raise Fail(
+        refuse(
+            folder,
             "Commit or set aside changes outside the locked check files first: "
-            + ", ".join(stray[:5])
+            + ", ".join(stray[:5]),
+            assignment=args.assignment,
         )
     big = too_big(changed)
     if big:
-        raise Fail(f"A file is over {COMMIT_LIMIT // 1_000_000} MB and would be committed: {big[0]}. "
-                   f"Move big data under .hill-climb/{args.name}/data/.")
+        refuse(folder, f"A file is over {COMMIT_LIMIT // 1_000_000} MB and would be committed: {big[0]}. "
+                       f"Move big data under .hill-climb/{args.name}/data/.", assignment=args.assignment)
     folder.mkdir(parents=True, exist_ok=True)
     trees = snapshot(roots)
     try:
@@ -623,7 +674,7 @@ def cmd_init(args):
             raise Fail(f"Can't start: {edited_while_scoring(edited, lock)}. A check and its guards must not edit files.")
         drop_new(trees)
     except Fail as error:
-        refuse(folder, str(error))
+        refuse(folder, str(error), assignment=args.assignment)
     finally:
         forget(trees)
     locked = fingerprint(lock) if lock else None
@@ -661,6 +712,7 @@ def cmd_init(args):
         "base": base,
         "branch": git("branch", "--show-current"),
         "start_commit": git("rev-parse", "HEAD"),
+        "assignment": args.assignment,
         "repos": [{"path": str(path), "base": bases[index + 1], "branch": git("branch", "--show-current", cwd=path),
                    "start_commit": git("rev-parse", "HEAD", cwd=path)} for index, path in enumerate(roots[1:])],
     }
@@ -671,7 +723,10 @@ def cmd_init(args):
     card["baseline"] = score
     card["best"] = {"score": score, "commit": card["start_commit"], "step": 0}
     save(folder, card)
-    append(folder, {"kind": "baseline", "score": score, "spread": spread, "seconds": round(seconds, 2), **counts})
+    baseline_row = {"kind": "baseline", "score": score, "spread": spread, "seconds": round(seconds, 2), **counts}
+    if args.assignment:
+        baseline_row["assignment"] = args.assignment
+    append(folder, baseline_row)
     holdout = run_holdout(folder, card, "baseline")
     also = f" in {len(roots)} repos" if len(roots) > 1 else ""
     print(f"Climb {args.name} started on {card['branch']}{also}. Check output: {folder / 'best.txt'}")
@@ -679,11 +734,12 @@ def cmd_init(args):
         print(f"Not committed, written by the check or a guard: {listed(made)}")
     print(save_kit(folder, card))
     print(f"Baseline {number(score)} ({args.direction}), check takes {seconds:.1f}s.")
+    print(f"Round choice: for multiple ideas, run: climb.py choose {args.name} --ideas N --independent yes|no --slots N --setup S --wait S --combine S --seq-cpu S --par-cpu S [--seq-extra S]")
     if counts:
         print(f"Counters {counted(counts)}. A step that raises errors or lowers work is undone, whatever it scores.")
     if holdout is not None:
         print(f"Holdout baseline {number(holdout)}.")
-    step_seconds = seconds * (2 * (args.runs + args.runs % 2) if args.paired else args.runs + (args.runs > 1))
+    step_seconds = seconds * step_repetition_factor(args.runs, args.paired)
     if step_seconds > SLOW_STEP:
         print(
             f"Warning: each step will take about {step_seconds / 60:.0f} min to score. Aim for under "
@@ -738,6 +794,8 @@ def cmd_try(args):
     step = len(steps) + 1
     best = card["best"]["score"]
     row = {"kind": "step", "step": step, "idea": args.idea}
+    if card.get("assignment"):
+        row["assignment"] = card["assignment"]
     big = too_big(changed_files(roots))
     if big:
         undo(card)
@@ -1041,8 +1099,405 @@ def cmd_list(args):
         print(f"{card['name']:<20} {card['branch']:<28} {number(card['baseline'])} -> {number(card['best']['score'])}  {card['goal']}")
 
 
+def step_repetition_factor(runs, paired):
+    return 2 * (runs + runs % 2) if paired else runs + (runs > 1)
+
+
+def step_duration(card, log):
+    timed = [row["seconds"] for row in log if "seconds" in row and row.get("kind") in ("baseline", "step")]
+    check_s = sum(timed) / len(timed) if timed else 0.0
+    return check_s, check_s * step_repetition_factor(card.get("runs", 1), card.get("paired", False))
+
+
+def parse_iso(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def load_records(path):
+    text = Path(path).read_text().strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in ("assignments", "jobs", "items", "records"):
+            if isinstance(data.get(key), list):
+                return data[key]
+        return [data]
+    return []
+
+
+def evaluate_round_choice(check_s, step_s, ideas=None, independent=None, slots=None,
+                          setup=None, wait=None, combine=None, seq_extra=0.0,
+                          seq_cpu=None, par_cpu=None, reason=None):
+    for flag, val in (("--setup", setup), ("--wait", wait), ("--combine", combine),
+                      ("--seq-extra", seq_extra), ("--seq-cpu", seq_cpu), ("--par-cpu", par_cpu)):
+        if val is not None and val < 0:
+            raise Fail(f"{flag} must be non-negative.")
+    required = (("ideas", ideas), ("independent", independent), ("slots", slots),
+                ("setup", setup), ("wait", wait), ("combine", combine),
+                ("seq_cpu", seq_cpu), ("par_cpu", par_cpu))
+    missing = [name for name, val in required if val is None]
+    reasons = []
+    recommendation = "sequential"
+    metrics = {"measured_check_seconds": round(check_s, 2), "measured_step_seconds": round(step_s, 2)}
+    if missing:
+        reasons.append("missing estimate: " + ", ".join(missing))
+    else:
+        if ideas < 2:
+            reasons.append(f"only {ideas} idea to test")
+        if independent != "yes":
+            reasons.append("ideas are not independent")
+        if slots < 2:
+            reasons.append(f"no room to run separate jobs (slots: {slots})")
+        if not reasons:
+            waves = (ideas + slots - 1) // slots
+            seq_elapsed = ideas * step_s + seq_extra
+            par_elapsed = setup + wait + waves * step_s + combine
+            metrics.update(seq_elapsed=round(seq_elapsed, 2), par_elapsed=round(par_elapsed, 2),
+                           seq_cpu=round(seq_cpu, 2), par_cpu=round(par_cpu, 2))
+            if seq_elapsed <= 0 or seq_cpu <= 0:
+                reasons.append("measured check time is too small to compare")
+            else:
+                time_saving = (seq_elapsed - par_elapsed) / seq_elapsed
+                cpu_increase = (par_cpu - seq_cpu) / seq_cpu
+                metrics.update(time_saving_pct=round(time_saving * 100, 1), cpu_increase_pct=round(cpu_increase * 100, 1))
+                if time_saving < (1 / 3) - 1e-9:
+                    if time_saving >= 0:
+                        reasons.append(f"saves only {time_saving * 100:.1f}% elapsed time (needs at least 33.3%)")
+                    else:
+                        reasons.append(f"adds {-time_saving * 100:.1f}% elapsed time (needs at least 33.3% saving)")
+                if cpu_increase > 0.25 + 1e-9:
+                    reasons.append(f"adds {cpu_increase * 100:.1f}% processor time (limit 25.0%)")
+                if not reasons:
+                    recommendation = "parallel"
+    if reason:
+        reasons.append(reason.strip())
+    if recommendation == "parallel":
+        detail = f"saves {metrics['time_saving_pct']:.1f}% time, {metrics['cpu_increase_pct']:+.1f}% CPU"
+    else:
+        detail = "; ".join(reasons)
+    return {
+        "recommendation": recommendation,
+        "reasons": reasons,
+        "missing": missing,
+        "detail": detail,
+        "why": f"{recommendation} ({detail})",
+        "inputs": {
+            "ideas": ideas, "independent": independent, "slots": slots,
+            "setup": setup, "wait": wait, "combine": combine,
+            "seq_extra": seq_extra, "seq_cpu": seq_cpu, "par_cpu": par_cpu,
+        },
+        **metrics,
+    }
+
+
+def cmd_choose(args, action_id=None, started_mono=None):
+    folder = resolve(args.name)
+    card = load(folder)
+    log = rows(folder)
+    check_s, step_s = step_duration(card, log)
+    result = evaluate_round_choice(
+        check_s, step_s,
+        ideas=args.ideas, independent=args.independent, slots=args.slots,
+        setup=args.setup, wait=args.wait, combine=args.combine,
+        seq_extra=args.seq_extra, seq_cpu=args.seq_cpu, par_cpu=args.par_cpu,
+        reason=args.reason,
+    )
+    assignment = card.get("assignment")
+    row = {
+        "kind": "choice",
+        "action_id": action_id or str(uuid.uuid4()),
+        **{k: v for k, v in result.items() if k != "detail"},
+    }
+    if assignment:
+        row["assignment"] = assignment
+    append(folder, row)
+    if action_id and started_mono is not None:
+        log_action(action_id, "choose", started_mono, "ok",
+                   climb=card["name"], assignment=assignment, recommendation=result["recommendation"])
+    print(f"Choice: {result['recommendation']} ({result['detail']})")
+    print(f"Measured step {step_s:.1f}s (check {check_s:.1f}s).")
+    if "seq_elapsed" in result:
+        print(f"Round estimate: parallel {result['par_elapsed']:.1f}s vs sequential {result['seq_elapsed']:.1f}s elapsed; "
+              f"parallel {result['par_cpu']:.1f}s vs sequential {result['seq_cpu']:.1f}s CPU.")
+    if result["recommendation"] == "parallel":
+        print("Start separate worktree jobs yourself; record each job with climb.py record-job and combine winners with one ordinary try.")
+    else:
+        print("Keep ordinary try steps.")
+
+
+def cmd_record_job(args, action_id=None, started_mono=None):
+    folder = resolve(args.name)
+    card = load(folder)
+    start_dt, end_dt = parse_iso(args.started), parse_iso(args.ended)
+    if not start_dt or not end_dt or end_dt < start_dt:
+        raise Fail("--started and --ended must be valid ISO-8601 timestamps with ended >= started.")
+    assignment = card.get("assignment")
+    row = {"kind": "job", "action_id": action_id or str(uuid.uuid4()),
+           "job": args.job, "started": args.started, "ended": args.ended,
+           "why": f"job {args.job} ({args.started} -> {args.ended})"}
+    if args.worktree:
+        row["worktree"] = args.worktree
+    if args.score is not None:
+        row["score"] = args.score
+    if args.guards_ok is not None:
+        row["guards_ok"] = args.guards_ok == "yes"
+    if args.kept is not None:
+        row["kept"] = args.kept == "yes"
+    if assignment:
+        row["assignment"] = assignment
+    append(folder, row)
+    if action_id and started_mono is not None:
+        log_action(action_id, "record-job", started_mono, "ok",
+                   climb=card["name"], assignment=assignment, job=args.job)
+    print(f"Recorded job {args.job} ({args.started} -> {args.ended}).")
+
+
+def intervals_overlap(intervals):
+    ordered = sorted(intervals, key=lambda pair: (pair[0], pair[1]))
+    for index in range(len(ordered) - 1):
+        if ordered[index][1] > ordered[index + 1][0]:
+            return True
+    return False
+
+
+def utc_span(row):
+    s_dt, e_dt = parse_iso(row.get("started")), parse_iso(row.get("ended"))
+    s_key = s_dt.astimezone(timezone.utc).isoformat() if s_dt else str(row.get("started") or "")
+    e_key = e_dt.astimezone(timezone.utc).isoformat() if e_dt else str(row.get("ended") or "")
+    return str(row.get("assignment") or ""), s_key, e_key
+
+
+def dedupe_jobs(jobs):
+    named = [r for r in jobs if str(r.get("job") or "").strip()]
+    anon = [r for r in jobs if not str(r.get("job") or "").strip()]
+    seen_named = set()
+    seen_spans = set()
+    unique = []
+    for row in named:
+        aid, s_key, e_key = utc_span(row)
+        job_id = str(row.get("job") or "").strip()
+        key = (aid, job_id, s_key, e_key)
+        if key in seen_named:
+            continue
+        seen_named.add(key)
+        seen_spans.add((aid, s_key, e_key))
+        unique.append(row)
+    for row in anon:
+        span = utc_span(row)
+        if span in seen_spans:
+            continue
+        seen_spans.add(span)
+        unique.append(row)
+    return unique
+
+
+def row_timestamp(row):
+    return parse_iso(row.get("ts")) or parse_iso(row.get("ended")) or parse_iso(row.get("started"))
+
+
+def classify_assignment(aid, a_climb, a_jobs_raw):
+    used_tool = bool(a_climb) or any(r.get("tool") == "hill-climb" for r in a_jobs_raw)
+    a_jobs = dedupe_jobs(a_jobs_raw)
+    indexed = list(enumerate(a_climb))
+    a_steps = [(idx, r) for idx, r in indexed if r.get("kind") == "step"]
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    a_choices = sorted(
+        [(idx, r) for idx, r in indexed if r.get("kind") == "choice"],
+        key=lambda pair: (row_timestamp(pair[1]) or epoch, pair[0]),
+    )
+
+    valid_jobs = []
+    if a_jobs:
+        parsed = [(parse_iso(r.get("started")), parse_iso(r.get("ended"))) for r in a_jobs]
+        valid_jobs = [(s, e) for s, e in parsed if s is not None and e is not None and e >= s]
+
+    latest_step_ts = None
+    latest_step_idx = None
+    if a_steps:
+        step_keys = [((row_timestamp(r) or epoch), idx) for idx, r in a_steps]
+        ts_val, latest_step_idx = max(step_keys)
+        latest_step_ts = ts_val if ts_val != epoch else None
+
+    latest_job_start = max((s for s, _ in valid_jobs), default=None)
+    latest_job_end = max((e for _, e in valid_jobs), default=None)
+
+    latest_is_step = bool(a_steps) and (
+        not a_jobs or (latest_step_ts is not None and (latest_job_end is None or latest_step_ts > latest_job_end))
+    )
+    anchor_ts = latest_step_ts if latest_is_step else latest_job_start
+    anchor_idx = latest_step_idx if latest_is_step else None
+
+    applicable_pair = a_choices[-1] if a_choices else None
+    if a_choices and (anchor_ts is not None or anchor_idx is not None):
+        prior = []
+        for c_idx, c in a_choices:
+            c_ts = row_timestamp(c)
+            if c_ts is None:
+                prior.append((c_idx, c))
+            elif anchor_ts is not None:
+                if c_ts < anchor_ts or (c_ts == anchor_ts and (anchor_idx is None or c_idx < anchor_idx)):
+                    prior.append((c_idx, c))
+        applicable_pair = prior[-1] if prior else None
+
+    applicable_choice = applicable_pair[1] if applicable_pair else None
+    choice = applicable_choice.get("recommendation") if applicable_choice else None
+    choice_reasons = list(applicable_choice.get("reasons") or []) if applicable_choice else []
+    planned_ideas = (applicable_choice.get("inputs") or {}).get("ideas") if applicable_choice else None
+    choice_ts = row_timestamp(applicable_choice) if applicable_choice else None
+
+    if a_jobs and len(valid_jobs) >= 2 and intervals_overlap(valid_jobs):
+        ran = "together"
+    elif a_jobs and len(valid_jobs) == len(a_jobs) and choice == "parallel":
+        round_jobs = [pair for pair in valid_jobs if choice_ts is None or pair[0] >= choice_ts]
+        ran = "one_at_a_time" if planned_ideas and len(round_jobs) >= planned_ideas else "unknown"
+    elif latest_is_step:
+        ran = "unknown" if choice == "parallel" else "one_at_a_time"
+    elif a_jobs:
+        ran = "one_at_a_time" if len(valid_jobs) == len(a_jobs) else "unknown"
+    else:
+        ran = "unknown"
+
+    one_with_reason = (
+        ran == "one_at_a_time"
+        and applicable_choice is not None
+        and applicable_choice.get("recommendation") == "sequential"
+        and bool(choice_reasons)
+    )
+    return {
+        "id": aid,
+        "used_tool": used_tool,
+        "choice": choice,
+        "choice_reasons": choice_reasons,
+        "ran": ran,
+        "one_at_a_time_with_reason": one_with_reason,
+    }
+
+
+def discover_climb_logs():
+    try:
+        local_dir = climb_home_dir()
+    except Fail:
+        return []
+    return [str(p) for p in sorted(local_dir.glob("*/log.jsonl"))]
+
+
+def discover_action_logs(log_paths):
+    candidates = [Path(os.environ.get("HILL_CLIMB_HOME") or Path.home() / ".hill-climb") / "actions.jsonl"]
+    try:
+        candidates.append(climb_home_dir() / "actions.jsonl")
+    except Fail:
+        pass
+    for path in log_paths:
+        candidates.append(Path(path).resolve().parent.parent / "actions.jsonl")
+    seen = set()
+    rows_out = []
+    for cand in candidates:
+        key = str(cand.resolve()) if cand.exists() else None
+        if key and key not in seen:
+            seen.add(key)
+            rows_out.extend(load_records(cand))
+    return rows_out
+
+
+def cmd_report(args, action_id=None, started_mono=None):
+    assignments = load_records(args.assignments)
+    job_rows = []
+    for path in args.jobs or []:
+        job_rows.extend(load_records(path))
+    log_paths = list(args.logs or []) or discover_climb_logs()
+    action_rows = discover_action_logs(log_paths)
+    opened_in_actions = {
+        str(r["assignment"]) for r in action_rows
+        if r.get("assignment") and r.get("command") in ("init", "try", "choose", "record-job")
+    }
+    logs_by_owner = {}
+    for path in log_paths:
+        resolved = Path(path).resolve()
+        recs = load_records(resolved)
+        card_path = resolved.parent / "card.json"
+        owner = None
+        if card_path.is_file():
+            try:
+                owner = json.loads(card_path.read_text()).get("assignment")
+            except (OSError, json.JSONDecodeError):
+                owner = None
+        if not owner:
+            owner = next((r.get("assignment") for r in recs if r.get("assignment")), None)
+        for rec in recs:
+            rec_owner = rec.get("assignment") or owner
+            if rec_owner:
+                logs_by_owner.setdefault(str(rec_owner), []).append(rec)
+
+    items = []
+    excluded = 0
+    for entry in assignments:
+        if entry.get("eligible", True) is False:
+            excluded += 1
+            continue
+        aid = str(entry["id"])
+        a_climb = list(logs_by_owner.get(aid, []))
+        a_jobs = [r for r in job_rows if r.get("assignment") == aid] + [r for r in a_climb if r.get("kind") == "job"]
+        result = classify_assignment(aid, a_climb, a_jobs)
+        if aid in opened_in_actions:
+            result["used_tool"] = True
+        items.append(result)
+
+    summary = {
+        "eligible": len(items),
+        "excluded": excluded,
+        "used_tool": sum(1 for i in items if i["used_tool"]),
+        "missed_starts": sum(1 for i in items if not i["used_tool"]),
+        "choice_parallel": sum(1 for i in items if i["choice"] == "parallel"),
+        "choice_sequential": sum(1 for i in items if i["choice"] == "sequential"),
+        "choice_none": sum(1 for i in items if i["choice"] is None),
+        "ran_together": sum(1 for i in items if i["ran"] == "together"),
+        "ran_one_at_a_time": sum(1 for i in items if i["ran"] == "one_at_a_time"),
+        "ran_one_at_a_time_with_reason": sum(1 for i in items if i["one_at_a_time_with_reason"]),
+        "ran_unknown": sum(1 for i in items if i["ran"] == "unknown"),
+        "items": items,
+    }
+    if action_id and started_mono is not None:
+        log_action(action_id, "report", started_mono, "ok",
+                   assignments_file=str(args.assignments),
+                   jobs_files=[str(p) for p in (args.jobs or [])],
+                   logs_files=log_paths,
+                   **summary)
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return
+    print(f"Eligible: {summary['eligible']} (used tool: {summary['used_tool']}, missed starts: {summary['missed_starts']})")
+    print(f"Choices: parallel {summary['choice_parallel']}, sequential {summary['choice_sequential']}, none {summary['choice_none']}")
+    print(f"Observed runs: together {summary['ran_together']}, one at a time {summary['ran_one_at_a_time']} "
+          f"(with reason: {summary['ran_one_at_a_time_with_reason']}), unknown {summary['ran_unknown']}")
+    for item in items:
+        reason = f" ({'; '.join(item['choice_reasons'])})" if item["choice_reasons"] else ""
+        tool = "tool" if item["used_tool"] else "missed-start"
+        print(f"  {item['id']:<14} {tool:<12} choice={item['choice'] or 'none':<10} ran={item['ran']}{reason}")
+
+
+class RecordingParser(argparse.ArgumentParser):
+    last_error = ""
+
+    def error(self, message):
+        RecordingParser.last_error = message
+        super().error(message)
+
+
 def parse(argv):
-    parser = argparse.ArgumentParser(prog="climb.py", description=__doc__.splitlines()[0])
+    RecordingParser.last_error = ""
+    parser = RecordingParser(prog="climb.py", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
 
     init = sub.add_parser("init", help="write the card, measure the baseline, start the branch")
@@ -1072,6 +1527,7 @@ def parse(argv):
     init.add_argument("--paired", action="store_true",
                       help="score each step against the best commit in alternating runs, for checks the machine's load moves")
     init.add_argument("--here", action="store_true", help="climb on the current branch")
+    init.add_argument("--assignment", help="assignment id (e.g. AGENT-688) attached to this climb's logs")
 
     attempt = sub.add_parser("try", help="score the current edit, keep it or undo it")
     attempt.add_argument("idea")
@@ -1120,28 +1576,83 @@ def parse(argv):
 
     reuse = sub.add_parser("reuse", help="restore a kit's files and print its init command")
     reuse.add_argument("kit", help="name, or repo/name")
+
+    choose = sub.add_parser("choose", help="recommend parallel or sequential for a round using measured check time")
+    choose.add_argument("name", nargs="?", default=argparse.SUPPRESS)
+    choose.add_argument("--name")
+    choose.add_argument("--ideas", type=int, help="number of candidate ideas in this round")
+    choose.add_argument("--independent", choices=["yes", "no"], help="whether ideas touch disjoint files/state and reproduce cleanly")
+    choose.add_argument("--slots", type=int, help="available concurrent slots with room to run")
+    choose.add_argument("--setup", type=float, help="estimated setup seconds for separate jobs")
+    choose.add_argument("--wait", type=float, help="estimated waiting/queue seconds in the parallel round")
+    choose.add_argument("--combine", type=float, help="estimated seconds to combine winners and run the final check")
+    choose.add_argument("--seq-extra", type=float, default=0.0, help="extra elapsed seconds in the sequential round beyond ideas * measured step (e.g. required final check, setup, or wait; 0 if the last step verifies the final tree)")
+    choose.add_argument("--seq-cpu", type=float, help="estimated total processor seconds for the sequential round (required; never inferred from elapsed time)")
+    choose.add_argument("--par-cpu", type=float, help="estimated total processor seconds for the parallel round, summing every job plus setup and combined check (required)")
+    choose.add_argument("--reason", help="optional extra reason for staying sequential")
+
+    rec = sub.add_parser("record-job", help="record an observed worktree job receipt separately from choices")
+    rec.add_argument("name", nargs="?", default=argparse.SUPPRESS)
+    rec.add_argument("--name")
+    rec.add_argument("--job", required=True, help="short job label")
+    rec.add_argument("--started", required=True, help="ISO-8601 start timestamp")
+    rec.add_argument("--ended", required=True, help="ISO-8601 end timestamp")
+    rec.add_argument("--worktree", help="worktree path used")
+    rec.add_argument("--score", type=float, help="measured score for this job")
+    rec.add_argument("--guards-ok", choices=["yes", "no"], help="whether all guards passed")
+    rec.add_argument("--kept", choices=["yes", "no"], help="whether this idea was kept in the combined try")
+
+    rep = sub.add_parser("report", help="check eligible assignments against observed job records and climb logs")
+    rep.add_argument("--assignments", required=True, help="JSON or JSONL file of eligible assignments")
+    rep.add_argument("--jobs", action="append", help="JSON or JSONL file of observed job records (repeatable)")
+    rep.add_argument("--logs", action="append", help="climb log.jsonl file (repeatable)")
+    rep.add_argument("--json", action="store_true", help="print machine-readable JSON")
     return parser.parse_args(argv)
 
 
 def main(argv=None):
-    args = parse(argv)
+    action_id = str(uuid.uuid4())
+    started_mono = time.monotonic()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        os.chdir(repo())
-        home = Path(".hill-climb/home")
-        if args.command != "init" and home.is_file() and not list(climbs_dir().glob("*/card.json")):
-            os.chdir(home.read_text().strip())
+        args = parse(argv)
+    except SystemExit as exc:
+        cmd = raw_argv[0] if raw_argv else ""
+        if exc.code and cmd in ("init", "try", "choose", "record-job", "report"):
+            detail = RecordingParser.last_error or f"argument parse error (exit {exc.code})"
+            log_action(action_id, cmd, started_mono, "error", error=detail)
+        raise
+    if args.command == "report":
+        try:
+            cmd_report(args, action_id=action_id, started_mono=started_mono)
+        except (Fail, ValueError, OSError, KeyError) as error:
+            log_action(action_id, "report", started_mono, "error", error=str(error))
+            print(error, file=sys.stderr)
+            return 1
+        return 0
+    try:
+        os.chdir(repo() if args.command == "init" else climb_home_dir().parent)
         held = None if args.command in ("status", "list", "kits") else hold_lock()
     except Fail as error:
+        if args.command in ("init", "try", "choose", "record-job"):
+            log_action(action_id, args.command, started_mono, "error",
+                       error=str(error), assignment=getattr(args, "assignment", None))
         print(error, file=sys.stderr)
         return 1
     handlers = {
-        "init": cmd_init, "try": cmd_try, "status": cmd_status, "holdout": cmd_holdout,
+        "init": lambda a: (cmd_init(a), log_action(action_id, "init", started_mono, "ok", climb=a.name, assignment=a.assignment)),
+        "try": cmd_try, "status": cmd_status, "holdout": cmd_holdout,
         "raise": cmd_raise, "relock": cmd_relock, "review": cmd_review, "budget": cmd_budget, "drop": cmd_drop, "list": cmd_list,
         "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse,
+        "choose": lambda a: cmd_choose(a, action_id=action_id, started_mono=started_mono),
+        "record-job": lambda a: cmd_record_job(a, action_id=action_id, started_mono=started_mono),
     }
     try:
         handlers[args.command](args)
     except (Fail, ValueError) as error:
+        if args.command in ("init", "try", "choose", "record-job"):
+            log_action(action_id, args.command, started_mono, "error",
+                       error=str(error), assignment=getattr(args, "assignment", None))
         print(error, file=sys.stderr)
         return 1
     return 0
