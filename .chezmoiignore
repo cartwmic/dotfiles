@@ -757,8 +757,8 @@ Library/Preferences/pnpm/**
 .pi/agent/extensions/axon-playbook/**
 {{- end }}
 
-{{- if or (ne .profile "axon-work-computer") (ne (printf "%v" (dig "workChatCheck" "enabled" false .)) "true") }}
-# work-chat-check (fail-closed standalone chat check pinned to the work Pi gateway): off by default on every profile, including axon-work-computer, until workChatCheck.enabled is explicitly set to true on the work computer (docs/profiles.md).
+{{- if or (ne .profile "axon-work-computer") (ne (printf "%v" (dig "workChatCheck" "enabled" true .)) "true") }}
+# work-chat-check (fail-closed standalone chat check pinned to the work Pi gateway): deployed by default on the work profile (set workChatCheck.enabled to false to opt out); never deployed on personal or termux (docs/profiles.md).
 .local/bin/work-chat-check
 {{- end }}
 
