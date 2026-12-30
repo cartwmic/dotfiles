@@ -26,6 +26,15 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
+| `small` | Only for a small repair of our own tests or agent set-up that the owner would not notice: the lead's one reason. Leave it out otherwise |
+
+A request with `small` needs no card, also in a shared repository, because the
+owner does not want to be asked about such repairs. It is hashed when present.
+It is refused together with `exceptions` or `--ask`, on a path listed in
+`shared_paths`, and when the PR has no `New for you:` line that says what was
+repaired, which is how the owner hears of it. The reviewers get the reason and
+the list of what is never small. One of them who says it does not fit is enough:
+the lead repairs that, or `land` asks the owner. Undo: revert the commit.
 
 `examples` is hashed last and only when present, so an intent approved before
 the field existed keeps its hash. `change intent` refuses a new or edited

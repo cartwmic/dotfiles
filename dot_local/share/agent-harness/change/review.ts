@@ -393,15 +393,16 @@ export function shownDoubts(record: ReviewRecord): Finding[] {
   return open.filter((item, i) => !open.slice(i + 1).some(({ reviewer }) => reviewer === item.reviewer));
 }
 
-// The owner is asked when a doubt is open and two reviewers raised one. The key names every doubt raised, not the head or
+// The owner is asked when a doubt is open and two reviewers raised one. On a small repair he has not seen, one is enough. The key names every doubt raised, not the head or
 // what is still open, so the answer holds until there is a new doubt. The advice is why the lead would merge all the same.
 // The question and the advice each start with one short sentence: the check-in shows only that (workflow_clients/plain_sentence.py).
-export function fitsQuestion(record: ReviewRecord) {
+export function fitsQuestion(record: ReviewRecord, small = false) {
   const { raised } = doubts(record), last = shownDoubts(record);
-  if (!last.length || new Set(raised.map(item => item.reviewer)).size < 2) return;
+  if (!last.length || new Set(raised.map(item => item.reviewer)).size < (small ? 1 : 2)) return;
   const others = raised.length - last.length;
   return ownerQuestion(fitsKey(record) + raised.map(item => item.id).join("-"),
-    "Merge change " + record.pr + " although a reviewer says it does not fit what you approved? In " + record.repo + ", " +
+    "Merge change " + record.pr + (small ? " although a reviewer objects? You were not asked before, because the lead called it a small repair. In "
+      : " although a reviewer says it does not fit what you approved? In ") + record.repo + ", " +
       last.map(item => "reviewer " + item.reviewer + " says: " + item.breaks).join(" And ") +
       (others ? " Other doubts, solved, no longer raised or asked on their own card: " + others + "." : "") +
       " A yes allows the merge as it is. A no stops it until this is solved.",

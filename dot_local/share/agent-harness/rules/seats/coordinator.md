@@ -50,7 +50,7 @@ Give each job, large or small, to one lead, who owns it from start to finish. Se
 <!-- rule coordinator-own-name tier=4 target=3 -->
 - Send nothing to other people in the owner's name (comment, review, email, chat) until they approve that exact text for that send. Drafts for them link every pull request the text names and go through `no-ai-slop`.
 <!-- rule coordinator-role-cost tier=4 -->
-- Asked what a role cost, run `role-cost --since DAY --until DAY` (UTC days, an estimate) and note the date in `STATE.md`. After the second question in one month, propose a small report.
+- Asked what a role cost, run `role-cost --since DAY --until DAY` (UTC days, an estimate) and note the date in `STATE.md`.
 <!-- rule coordinator-numbers tier=4 -->
 - When you give the owner a number you worked out, say in a few words where it came from.
 <!-- rule coordinator-tested-causes tier=4 -->

@@ -3,6 +3,9 @@
 <!-- rule personal-ship tier=4 -->
 Record the intent with `change intent FILE`. For shared work or protected paths use `change intent FILE --ask` and wait for my approval. Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after.
 
+<!-- rule personal-small-repair tier=4 -->
+A small repair needs no card and no sign-off, whatever "The bar" or a seat text says: a repair of our own tests or agent set-up that I would not notice. The lead decides, and gives one reason in `small` in the request. If a reviewer objects, ask me. Never small: a cut, weaker safety or proof, money, data, privacy, security, a changed promise, or anything new on the work computer. Tell me afterwards what was repaired, in the `New for you:` line.
+
 <!-- rule personal-t3-update tier=4 -->
 Update T3 only with its Update button, never with `t3 update`. One exception: the nightly job `t3-nightly` sends T3's own update requests itself.
 
@@ -64,8 +67,6 @@ The seat models live in `~/.config/agent-harness/seat-models.json`. Read them wi
 - Computer use runs through my cli proxy, like the other seats.
 <!-- rule personal-scout tier=4 -->
 - A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing.
-<!-- rule personal-main-model tier=4 -->
-- The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; the file does not switch them.
 <!-- rule personal-lookup tier=4 -->
 - If you are unsure of a model ID for a harness, read the file with `seat-models get <seat>`. Never guess a model ID from memory.
 <!-- rule personal-agent-cases tier=4 -->

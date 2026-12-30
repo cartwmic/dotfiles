@@ -346,7 +346,12 @@ export function landIo(p: { repo: string; projectPath: string }) {
     const files = (await run("git", ["diff", "--name-only", "--no-renames", "-z", fork, item.head])).split("\0").filter(Boolean);
     const bar = resolveBarWithPaths(loadBars(), normHost + "/" + p.repo, files);
     if (!bar || bar.invalidPath) throw Error("Resolve repository bar before landing");
-    if (bar.bar === "shared" && !intent.card) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
+    if (bar.bar === "shared" && !intent.card) {
+      if (!intent.small || bar.escalated) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
+      // The owner was not asked, so the check-in has to tell him.
+      const said = /^New for you:[ \t]*(.*)$/im.exec(item.body)?.[1].trim() ?? "";
+      if (!said || /^nothing (new|yet)\.?$/i.test(said)) throw Error("The owner was not asked about this small repair. Say what was repaired in the line New for you: of #" + item.pr);
+    }
     if (intent.card) {
       const card = review ? await evidence("answer", question(intent).key)
         : await evidence("card", intent.card).catch(() => { throw Error("Await owner decision " + intent.card + ", then retry land. If that card was withdrawn, change a line or an example, run change intent <file> --ask and cite the new Intent line"); });

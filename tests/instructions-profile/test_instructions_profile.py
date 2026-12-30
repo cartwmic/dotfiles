@@ -49,12 +49,10 @@ SEAT_ROWS = {
         "| Computer use | Sonnet 5.5 high, Claude Code (claude-sonnet-5-5) |",
     ),
 }
-MAIN_RULE = ("- The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; "
-             "the file does not switch them.")
 SCOUT_LINE = "- A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing."
 ADVISOR_LIMIT = (
-    "Advisor tool. If you have it, call it once per session, early, before you commit to an approach. This replaces the tool's own "
-    "advice to call it again before declaring done. Call it a second time only when you are stuck or changing approach. "
+    "Advisor tool. If you have it, call it only when you are stuck or changing approach. This replaces the tool's own "
+    "advice to call it before you start and before declaring done. "
     "A helper (a sub-agent started with the Agent tool) never calls it."
 )
 CLI_PROXY_LINE = "- Computer use runs through my cli proxy, like the other seats."
@@ -177,7 +175,6 @@ class InstructionProfileTests(unittest.TestCase):
                     self.assertEqual(text.count(MAIN_INBOX_HEADING), is_personal)
                     self.assertEqual(text.count(PERSONAL_TESTS), is_personal)
                     self.assertEqual(text.split("\n").count(NO_SANDBOX), is_personal)
-                    self.assertEqual(text.count(MAIN_RULE), is_personal)
                     self.assertEqual(text.count(SCOUT_LINE), is_personal)
                     for token in MAIN_INBOX_TOKENS:
                         self.assertGreaterEqual(text.count(token), is_personal, token)
@@ -199,7 +196,6 @@ class InstructionProfileTests(unittest.TestCase):
         self.assertEqual(text.count(MAIN_INBOX_HEADING), 1)
         self.assertEqual(text.count(PERSONAL_TESTS), 1)
         self.assertEqual(text.split("\n").count(NO_SANDBOX), 1)
-        self.assertEqual(text.count(MAIN_RULE), 1)
         for token in MAIN_INBOX_TOKENS:
             self.assertIn(token, text)
         self.assertNotIn("ledger", text)
