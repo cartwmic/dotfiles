@@ -1242,7 +1242,7 @@ priv fn merge_repeat_into_kept(mut store: Store, kept_idx: u64, dup_idx: u64, cu
             store.items[kept_idx].prev_author_thread = store.items[kept_idx].author_thread.clone()
             store.items[kept_idx].cutover_merged_id = .Some(cutover_id.clone())
         }
-        for l in add_links { store.items[kept_idx].links.push(l) }
+        for l in add_links { store.items[kept_idx].links.push(l.clone()) }
         if need_author { store.items[kept_idx].author_thread = dup_author }
         changed = true
     }
