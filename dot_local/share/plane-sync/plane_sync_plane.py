@@ -277,7 +277,7 @@ class Project:
         labels = plane.paged(self.id, "labels/")
         self.label_id = {l["name"]: l["id"] for l in labels}
         self.label_name = {l["id"]: l["name"] for l in labels}
-        self.labels_left_out = set()   # names Plane refused to create for this account (403: only an admin of the project may)
+        self.labels_left_out = set()
 
     def group(self, state_id):
         return self.group_by_state.get(state_id, "backlog")
@@ -290,6 +290,10 @@ class Project:
                 if s.get("group") == wanted:
                     return s["id"]
         return None
+
+    def lacks(self, names):
+        """The names this project has no label for."""
+        return set(names) - set(self.label_id)
 
     def ensure_labels(self, names, create=True):
         """Label ids for the names, creating the missing ones (one POST each) unless create is False (dry run: the missing ones are left out).

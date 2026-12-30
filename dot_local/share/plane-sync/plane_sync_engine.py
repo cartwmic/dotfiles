@@ -29,7 +29,7 @@ Never: delete, Done or Cancelled for vanishing, create a project, unarchive.
 import html
 from collections import namedtuple
 
-from plane_sync_model import (DONE_GROUPS, FLAG_LABELS, OPEN_GROUPS, build_body, desired_labels, hash16, is_owned_label, plane_group, plane_name, read_marker,
+from plane_sync_model import (DONE_GROUPS, FLAG_LABELS, OPEN_GROUPS, build_body, desired_labels, hash16, incomplete16, is_owned_label, plane_group, plane_name, read_marker,
                               swap_marker_url, with_marker)
 from plane_sync_plane import Failure
 
@@ -148,7 +148,9 @@ def build_plan(adapter, scope, items, project, counts):
         target = plane_group(rec)
         if marker is None and group in DONE_GROUPS and target == "open":
             acts.append(Act("rewrite_marker", 3, item, rec, key=k))   # a Done item whose marker is gone: the owner closed it, so write the marker back and keep it Done
-        elif marker == hash16(rec):
+        elif marker == incomplete16(rec) and group in OPEN_GROUPS and not project.lacks(desired_labels(rec)):
+            acts.append(Act("update", 3, item, rec, key=k))   # its missing labels exist now
+        elif marker in (hash16(rec), incomplete16(rec)):
             if group in OPEN_GROUPS and flagged:
                 acts.append(Act("unvanish", 3, item, rec, key=k))
             elif group in DONE_GROUPS and target == "open":
@@ -175,6 +177,11 @@ def merged_label_ids(project, item, names, create):
     return keep + project.ensure_labels(names, create)
 
 
+def body(project, rec):
+    """The description, after the labels were asked for: its marker says whether all of them exist."""
+    return build_body(rec, incomplete16(rec) if project.lacks(desired_labels(rec)) else None)
+
+
 def github_url_for(key):
     repo, _, number = key.rpartition("#")
     return "https://github.com/%s/issues/%s" % (repo, number)
@@ -190,7 +197,7 @@ def execute(plane, project, acts, counts, hidden_keys, dry_run, today, made_item
                 counts["created"] += 1
                 continue
             labels = project.ensure_labels(desired_labels(rec))
-            payload = {"name": plane_name(rec["title"]), "description_html": build_body(rec), "labels": labels, "external_source": rec["source"], "external_id": rec["key"]}
+            payload = {"name": plane_name(rec["title"]), "description_html": body(project, rec), "labels": labels, "external_source": rec["source"], "external_id": rec["key"]}
             if plane_group(rec) != "open":
                 payload["state"] = project.state_for(plane_group(rec))   # an already-archived draft is created Done, not Open
             try:
@@ -213,7 +220,7 @@ def execute(plane, project, acts, counts, hidden_keys, dry_run, today, made_item
         elif act.kind == "update":
             group = project.group(item.get("state"))
             target = plane_group(rec)
-            payload = {"name": plane_name(rec["title"]), "description_html": build_body(rec)}
+            payload = {"name": plane_name(rec["title"])}
             if target == "open" and group in DONE_GROUPS:
                 payload["state"] = project.state_for("unstarted")
                 counts["reopened"] += 1
@@ -224,13 +231,14 @@ def execute(plane, project, acts, counts, hidden_keys, dry_run, today, made_item
                 counts["updated"] += 1
             if not dry_run:
                 payload["labels"] = merged_label_ids(project, item, desired_labels(rec), True)
+                payload["description_html"] = body(project, rec)
                 plane.patch_issue(project.id, item["id"], {k: v for k, v in payload.items() if v is not None})
         elif act.kind == "close":
             target = plane_group(rec)
             counts["closed" if target == "completed" else "cancelled"] += 1
             if not dry_run:
-                payload = {"state": project.state_for(target), "name": plane_name(rec["title"]), "description_html": build_body(rec),
-                           "labels": merged_label_ids(project, item, desired_labels(rec), True)}
+                labels = merged_label_ids(project, item, desired_labels(rec), True)
+                payload = {"state": project.state_for(target), "name": plane_name(rec["title"]), "description_html": body(project, rec), "labels": labels}
                 plane.patch_issue(project.id, item["id"], {k: v for k, v in payload.items() if v is not None})
         elif act.kind == "rekey":
             counts["rekeyed"] += 1
@@ -255,7 +263,7 @@ def execute(plane, project, acts, counts, hidden_keys, dry_run, today, made_item
             if already:
                 continue
             if not dry_run and not project.ensure_labels({flag}):
-                counts["warnings"] += 1   # without its label the next run could not tell that the comment is there, and would post it again
+                counts["warnings"] += 1   # else the comment would come again on every run: the label is how it is known to be there
                 continue
             counts["vanished" if flag == "upstream-vanished" else "out_of_scope"] += 1
             if not dry_run:

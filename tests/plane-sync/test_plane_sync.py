@@ -287,6 +287,17 @@ class GithubSyncTest(Base):
         self.plane.requests.clear()
         self.assertEqual(self.sync()[0], 0)
         self.assertEqual([q for q in self.plane.requests if q[0] != "GET"], [], "a left-out label does not make the item look changed")
+        self.assertEqual(self.e.last()["labels_left_out"], ["gh:fresh"], "named in every run while it is missing")
+        self.assertEqual(self.check()[0], 0)
+        self.plane.set_group("GH", "o/r#2", "completed")
+        self.plane.projects["GH"].labels.append({"id": "lb-fresh", "name": "gh:fresh"})
+        self.assertEqual(self.sync()[0], 0)
+        self.assertIn("gh:fresh", self.plane.label_names("GH", "o/r#1"), "it joins as soon as it exists")
+        self.assertEqual(self.plane.group("GH", "o/r#2"), "completed", "a ticket the owner closed stays closed")
+        self.assertNotIn("labels_left_out", self.e.last())
+        self.plane.requests.clear()
+        self.sync()
+        self.assertEqual([q for q in self.plane.requests if q[0] != "GET"], [])
 
     def test_without_its_label_a_flag_posts_no_comment_that_would_come_again_each_run(self):
         self.world(("o/gone", [gh_issue(1, "One", repo="o/gone")]), ("o/r", []))

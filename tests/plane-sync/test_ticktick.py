@@ -330,6 +330,8 @@ class CompleteTest(Base):
             self.plane.projects["TT"].labels.append({"id": "lb-" + name, "name": name})
         self.run_sync()
         self.assertEqual({l["ticktick_id"]: l["result"] for l in self.lines()[-2:]}, {"a": "completed", "b": "completed"}, "the labels exist now")
+        self.assertLessEqual({"tt:known", "tt:fresh"}, self.plane.label_names("TT", "a", "ticktick"), "and are on the ticket before the task goes")
+        self.assertIn("list:" + P2["name"], self.plane.label_names("TT", "b", "ticktick"))
 
     def test_a_bad_path_id_is_a_logged_failure_not_a_failed_sync(self):
         self.tasks([task("..", "Odd", "p1")])

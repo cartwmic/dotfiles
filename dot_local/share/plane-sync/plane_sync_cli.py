@@ -31,7 +31,7 @@ import plane_sync_runlog as runlog
 import plane_sync_ticktick_complete as complete
 from plane_sync_engine import COUNTERS, DRIFT_CLASSES, Classes, Incomplete, blank_counts, build_plan, classify, execute
 from plane_sync_github import GitHub, GhError, probe as github_probe
-from plane_sync_model import hash16
+from plane_sync_model import desired_labels, hash16
 from plane_sync_plane import Budget, BudgetStop, Clock, Failure, Plane, Project
 from plane_sync_ticktick import NotConfigured, TickTick, probe as ticktick_probe
 
@@ -162,6 +162,9 @@ def sync_source(run, name, ident, adapter):
         made = {}
         execute(plane, project, acts, part.counts, part.hidden, run.dry_run, run.today, made)
         part.counts["lookups"] = adapter.lookups
+        if not run.dry_run:
+            for rec in scope.records.values():
+                project.labels_left_out |= project.lacks(desired_labels(rec))
         if name == "ticktick" and not run.dry_run and not run.probe and complete.enabled():
             # Completion needs the whole open set read and every create through: a partial fetch raised above, a skipped scope (Inbox unreachable) holds it back.
             reason = "scope-%s" % scope.skipped[0] if scope.skipped else None

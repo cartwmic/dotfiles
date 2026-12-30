@@ -3,7 +3,7 @@
 TickTick is Michael's general inbox; Plane tracks the coding work. After the sync pass has created or held the Plane item for an open TickTick task, this phase reads the
 item back from Plane (a fresh GET by external_source=ticktick and external_id=the task id, checking the id and the marker) and only then completes the task with
 POST /open/v1/project/{projectId}/task/{taskId}/complete. It never deletes a task. A failed create, a failed or mismatched read-back, a dry run, a probe or a partial sync
-leaves the task open. Kept open on purpose, three reasons only within scope: a repeat rule, a reminder, a due date. Every other open task in scope is completed.
+leaves the task open. Kept open on purpose, four reasons only within scope: a repeat rule, a reminder, a due date, a tag or list the board has no label for. Every other open task in scope is completed.
 By default the scope is the TickTick list named `Personal` only: the other lists, and the Inbox, may be real to-do lists. A task outside the scope is still mirrored to Plane
 and is kept open with `kept_open:list-not-in-scope`.
 
@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 
 import plane_sync_runlog as runlog
-from plane_sync_model import desired_labels, hash16, read_marker
+from plane_sync_model import SRC_LABELS, desired_labels, hash16, read_marker
 from plane_sync_plane import BudgetStop, Failure, quote
 from plane_sync_ticktick import TIMEOUT_SECONDS, TickTickHttp, base
 
@@ -101,7 +101,7 @@ def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=N
             log_line(run, rec["key"], plane_key(project, (known or {}).get(key)), "kept_open:list-not-in-scope")
             continue
         tid = rec["key"]
-        reason = rec.get("tt_keep") or ("label-not-on-board" if desired_labels(rec) - set(project.label_id) else None)
+        reason = rec.get("tt_keep") or ("label-not-on-board" if project.lacks(desired_labels(rec) - set(SRC_LABELS.values())) else None)
         key_name = plane_key(project, (known or {}).get(key))
         if reason:
             counts["ticktick_kept_open"] += 1
