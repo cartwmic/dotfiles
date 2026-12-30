@@ -952,23 +952,24 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         links = list(dict.fromkeys(str(x).strip() for x in (a.get("links") or []) if str(x).strip()))
         asked_at = str(a.get("asked_at") or now_s)
         upd_at = str(a.get("updated_at") or asked_at)
-        if _is_waiting_result(res) and str(a.get("kind") or "answer") != "doc" and not any(is_doc_url(l) for l in links):
+        src_mid = str(a.get("source_message_id") or a.get("asked_message_id") or "")
+        if _is_waiting_result(res):
             if decision_cards is None:
                 decision_cards = read_decision_cards(db_path)
             if decision_cards:
                 hit = match_decision_card(
-                    {"title": a.get("title") or "", "request": req, "result": res, "kind": "answer", "links": links},
+                    {"title": a.get("title") or "", "request": req, "result": res, "kind": str(a.get("kind") or "answer"), "links": links},
                     decision_cards,
                     upd_at,
                 )
                 if hit is not None:
                     card_hit, reason_hit = hit
                     counts["skipped_decision_adds"].append({
+                        "source_message_id": src_mid,
                         "card_run_id": card_hit["run_id"],
                         "reason": reason_hit,
                     })
                     continue
-        src_mid = str(a.get("source_message_id") or a.get("asked_message_id") or "")
         dup = by_replay.get((src_mid, _norm_req(req), _norm_req(res))) if src_mid else None
         if dup is not None:
             if is_verbatim_notice_item(dup):
@@ -1314,15 +1315,12 @@ def _norm_url(u: str) -> str:
 
 def _is_waiting_result(result: object) -> bool:
     low = flat(result).lower()
-    if not low:
-        return True
-    if low in (
+    return low in (
+        "",
         "waiting — no answer yet.", "waiting - no answer yet.",
         "waiting — no answer yet", "waiting - no answer yet",
         "no answer yet.", "no answer yet",
-    ):
-        return True
-    return low.startswith(("waiting — no answer yet", "waiting - no answer yet"))
+    )
 
 
 def _norm_match_text(text: object) -> str:
@@ -1337,8 +1335,8 @@ def read_decision_cards(db_path: Path | None) -> list[dict]:
     try:
         con = sqlite3.connect(uri, uri=True, timeout=0.5)
         rows = con.execute(
-            "SELECT run_id, idempotency_key, status, ended_at, input_json, result_json "
-            "FROM workflow_runs WHERE workflow = 'decision'"
+            "SELECT run_id, ended_at, input_json, result_json "
+            "FROM workflow_runs WHERE workflow = 'decision' AND ended_at IS NOT NULL"
         ).fetchall()
     except sqlite3.Error:
         return []
@@ -1350,9 +1348,10 @@ def read_decision_cards(db_path: Path | None) -> list[dict]:
                 pass
 
     cards: list[dict] = []
-    for run_id, idem_key, status, ended_at, input_json, result_json in rows:
+    for run_id, ended_at, input_json, result_json in rows:
         rid = str(run_id or "").strip()
-        if not rid:
+        end_ts = _norm_iso_utc(str(ended_at or "").strip())
+        if not rid or not end_ts:
             continue
         try:
             inp = json.loads(input_json) if input_json else {}
@@ -1366,26 +1365,18 @@ def read_decision_cards(db_path: Path | None) -> list[dict]:
             res = {}
         if not isinstance(res, dict):
             res = {}
-        st = str(status or "").strip().lower()
-        end_ts = _norm_iso_utc(str(ended_at or "").strip())
         outcome = str(res.get("outcome") or "").strip().lower()
         choice = flat(res.get("choice") or "")
-        is_open = (not end_ts) and st in ("waiting", "running", "paused")
-        is_answered = bool(
-            end_ts and outcome == "answered" and choice
-            and choice.lower() not in ("dismissed", "withdraw", "withdrawn")
-        )
+        if outcome != "answered" or not choice or choice.lower() in ("dismissed", "withdraw", "withdrawn"):
+            continue
         q_raw = flat(inp.get("decision") or inp.get("question") or "")
         q_first = re.split(r"(?<=[.!?])\s+", q_raw, maxsplit=1)[0] if q_raw else ""
         q_norm = _norm_match_text(q_first)
         if len(q_norm) < 25:
-            q_norm = ""
+            continue
         cards.append({
             "run_id": rid,
-            "key": str(idem_key or inp.get("key") or "").strip(),
             "ended_at": end_ts,
-            "open": is_open,
-            "answered": is_answered,
             "question_norm": q_norm,
         })
     return cards
@@ -1396,40 +1387,18 @@ def match_decision_card(item: dict, cards: list[dict], item_at: str) -> tuple[di
         return None
     if not _is_waiting_result(item.get("result") or ""):
         return None
-    item_text = f"{item.get('title') or ''} {item.get('request') or ''} {item.get('result') or ''}"
-    item_low = flat(item_text).lower()
-    item_norm = _norm_match_text(item_text)
+    req_norm = _norm_match_text(item.get("request") or "")
+    if len(req_norm) < 25:
+        return None
     eff_at = _norm_iso_utc(item_at)
-
-    open_matches: list[dict] = []
-    answered_matches: list[dict] = []
-    for card in cards:
-        if not (card["open"] or card["answered"]):
-            continue
-        matched = False
-        full_id = card["run_id"].lower()
-        short_id = full_id[:8]
-        if full_id and re.search(r"(?<![a-z0-9])" + re.escape(full_id) + r"(?![a-z0-9])", item_low):
-            matched = True
-        elif len(short_id) == 8 and re.search(r"(?<![a-z0-9])" + re.escape(short_id) + r"(?![a-z0-9])", item_low):
-            matched = True
-        elif len(card["key"]) >= 12 and card["key"].lower() in item_low:
-            matched = True
-        elif card["question_norm"] and card["question_norm"] in item_norm:
-            matched = True
-        if not matched:
-            continue
-        if card["open"]:
-            open_matches.append(card)
-        elif card["answered"] and (not eff_at or card["ended_at"] >= eff_at):
-            answered_matches.append(card)
-
-    if open_matches:
-        return open_matches[0], "decision_card_duplicate"
-    if answered_matches:
-        answered_matches.sort(key=lambda c: c["ended_at"], reverse=True)
-        return answered_matches[0], "decision_card_answered"
-    return None
+    answered_matches = [
+        card for card in cards
+        if card["question_norm"] == req_norm and (not eff_at or card["ended_at"] >= eff_at)
+    ]
+    if not answered_matches:
+        return None
+    answered_matches.sort(key=lambda c: c["ended_at"], reverse=True)
+    return answered_matches[0], "decision_card_answered"
 
 
 def reconcile_decision_cards(
@@ -1440,18 +1409,13 @@ def reconcile_decision_cards(
 ) -> dict:
     loaded = cards if cards is not None else read_decision_cards(db_path)
     if not loaded:
-        return {"cleared": 0, "cleared_ids": [], "cleared_versions": {}}
+        return {"cleared": 0, "cleared_ids": [], "cleared_versions": {}, "cleared_cards": {}}
     ts = now_s or now_utc_str()
     cleared_ids: list[str] = []
     cleared_versions: dict[str, str] = {}
+    cleared_cards: dict[str, str] = {}
     for it in store.get("items") or []:
-        if it.get("status") != "unread":
-            continue
-        if it.get("restored_at"):
-            continue
-        if is_doc_item(it) or is_verbatim_notice_item(it):
-            continue
-        if not _is_waiting_result(it.get("result") or ""):
+        if it.get("status") != "unread" or it.get("restored_at"):
             continue
         hit = match_decision_card(it, loaded, item_time(it))
         if hit is None:
@@ -1465,10 +1429,12 @@ def reconcile_decision_cards(
         it["seen_how"] = reason
         cleared_ids.append(str(it["id"]))
         cleared_versions[str(it["id"])] = ver
+        cleared_cards[str(it["id"])] = str(card["run_id"])
     return {
         "cleared": len(cleared_ids),
         "cleared_ids": cleared_ids,
         "cleared_versions": cleared_versions,
+        "cleared_cards": cleared_cards,
     }
 
 
@@ -2231,6 +2197,7 @@ def run_notices_only_sync(
         "updated_ids": [],
         "cleared_ids": list(reconciled["cleared_ids"]),
         "cleared_versions": dict(reconciled["cleared_versions"]),
+        "cleared_cards": dict(reconciled["cleared_cards"]),
         "cost_usd": 0.0,
         "model": None,
         "chunks": 0,

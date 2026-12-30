@@ -66,6 +66,27 @@ def add_thread(t3_home: Path, tid: str, project_id: str, title: str, updated_at:
 
 
 class PureDomainTests(unittest.TestCase):
+    def test_pure_match_decision_card_zero_io(self):
+        cards = [
+            {
+                "run_id": "1234567890abcdef1234567890abcdef",
+                "ended_at": "2026-12-29T12:00:00Z",
+                "question_norm": "should we run the nightly backup at midnight",
+            }
+        ]
+        self.assertIsNotNone(UR.match_decision_card(
+            {"title": "t", "request": "Should we run the nightly backup at midnight?", "result": "Waiting — no answer yet.", "kind": "answer", "links": []},
+            cards, "2026-12-29T10:00:00Z",
+        ))
+        self.assertIsNone(UR.match_decision_card(
+            {"title": "t", "request": "Should we run the nightly backup at midnight? How long will it take?", "result": "Waiting — no answer yet.", "kind": "answer", "links": []},
+            cards, "2026-12-29T10:00:00Z",
+        ))
+        self.assertIsNone(UR.match_decision_card(
+            {"title": "t", "request": "Should we run the nightly backup at midnight?", "result": "Waiting — no answer yet. Advice is yes.", "kind": "answer", "links": []},
+            cards, "2026-12-29T10:00:00Z",
+        ))
+
     def test_background_never_assigned_to_multiple_answers_or_a_pending_question(self):
         source = {"id": "source", "at": NOW, "speaker": "MAIN", "text": "Background: Pump failed.\nPump replaced. Valve inspected."}
         for answers in (["Pump replaced.", "Valve inspected."], ["Waiting — no answer yet."]):
@@ -1584,12 +1605,12 @@ class DecisionCardCarryBackTests(unittest.TestCase):
         ops = {
             "adds": [
                 {
-                    "title": "Backup choice",
-                    "request": "See card aaaa1111222233334444555566667777 about backup target",
+                    "title": "Backup choice (open card)",
+                    "request": "Should we move nightly backups to the second NAS?",
                     "result": "Waiting — no answer yet.",
                     "links": [],
                     "asked_at": "2026-12-29T17:00:00Z",
-                    "source_message_id": "msg-skip-open-full-id",
+                    "source_message_id": "msg-keep-open-card",
                 },
                 {
                     "title": "Council prompt question",
@@ -1598,6 +1619,30 @@ class DecisionCardCarryBackTests(unittest.TestCase):
                     "links": [],
                     "asked_at": "2026-12-29T12:00:00Z",
                     "source_message_id": "msg-skip-ans",
+                },
+                {
+                    "title": "Two-question follow-up quoting answered card",
+                    "request": "Should the council review tool switch to the new prompt? How much will that cost?",
+                    "result": "Waiting — no answer yet.",
+                    "links": [],
+                    "asked_at": "2026-12-29T12:05:00Z",
+                    "source_message_id": "msg-keep-followup-quote",
+                },
+                {
+                    "title": "Follow-up citing answered card ID",
+                    "request": "About card bbbb1111222233334444555566667777: how long will it run?",
+                    "result": "Waiting — no answer yet.",
+                    "links": [],
+                    "asked_at": "2026-12-29T12:10:00Z",
+                    "source_message_id": "msg-keep-id-followup",
+                },
+                {
+                    "title": "Partial answer with placeholder prefix",
+                    "request": "Should the council review tool switch to the new prompt?",
+                    "result": "Waiting — no answer yet. Advice is yes.",
+                    "links": [],
+                    "asked_at": "2026-12-29T12:15:00Z",
+                    "source_message_id": "msg-keep-trailing-text",
                 },
                 {
                     "title": "Separate NAS cost question",
@@ -1609,7 +1654,7 @@ class DecisionCardCarryBackTests(unittest.TestCase):
                 },
                 {
                     "title": "NAS backup comparison",
-                    "request": "Compare NAS backup options (open-card-unique-key-1)",
+                    "request": "Should the council review tool switch to the new prompt?",
                     "result": "Waiting — no answer yet.",
                     "kind": "doc",
                     "links": ["https://shartifacts.example.invalid/view/nas-plan"],
@@ -1647,6 +1692,10 @@ class DecisionCardCarryBackTests(unittest.TestCase):
         self.assertEqual(
             kept_sources,
             [
+                "msg-keep-open-card",
+                "msg-keep-followup-quote",
+                "msg-keep-id-followup",
+                "msg-keep-trailing-text",
                 "msg-keep-shared-url-question",
                 "msg-keep-doc",
                 "msg-keep-withdrawn",
@@ -1657,8 +1706,11 @@ class DecisionCardCarryBackTests(unittest.TestCase):
         self.assertEqual(
             counts["skipped_decision_adds"],
             [
-                {"card_run_id": "aaaa1111222233334444555566667777", "reason": "decision_card_duplicate"},
-                {"card_run_id": "bbbb1111222233334444555566667777", "reason": "decision_card_answered"},
+                {
+                    "source_message_id": "msg-skip-ans",
+                    "card_run_id": "bbbb1111222233334444555566667777",
+                    "reason": "decision_card_answered",
+                },
             ],
         )
 
@@ -1775,42 +1827,16 @@ class DecisionCardCarryBackTests(unittest.TestCase):
         ]
 
         rec = UR.reconcile_decision_cards(store, self.db, now_s="2026-12-30T03:10:00Z")
-        self.assertEqual(rec["cleared"], 2)
-        self.assertEqual(rec["cleared_ids"], ["m-0001", "m-0002"])
+        self.assertEqual(rec["cleared"], 1)
+        self.assertEqual(rec["cleared_ids"], ["m-0002"])
+        self.assertEqual(rec["cleared_cards"], {"m-0002": "ffff1111222233334444555566667777"})
         by_id = {it["id"]: it for it in store["items"]}
-        self.assertEqual(by_id["m-0001"]["status"], "seen")
-        self.assertEqual(by_id["m-0001"]["seen_how"], "decision_card_duplicate")
-        self.assertEqual(by_id["m-0001"]["seen_message_id"], "card:eeee1111222233334444555566667777")
         self.assertEqual(by_id["m-0002"]["status"], "seen")
         self.assertEqual(by_id["m-0002"]["seen_how"], "decision_card_answered")
         self.assertEqual(by_id["m-0002"]["seen_message_id"], "card:ffff1111222233334444555566667777")
         self.assertNotIn("seen_answer", by_id["m-0002"])
-        for keep_id in ("m-0003", "m-0004", "m-0005", "m-0006", "m-0007", "m-0008"):
+        for keep_id in ("m-0001", "m-0003", "m-0004", "m-0005", "m-0006", "m-0007", "m-0008"):
             self.assertEqual(by_id[keep_id]["status"], "unread", keep_id)
-
-    def test_pure_match_decision_card_zero_io(self):
-        cards = [
-            {
-                "run_id": "1234567890abcdef1234567890abcdef",
-                "key": "unique-decision-key-1",
-                "ended_at": "",
-                "open": True,
-                "answered": False,
-                "question_norm": "should we run the nightly backup at midnight",
-            }
-        ]
-        self.assertIsNotNone(UR.match_decision_card(
-            {"title": "t", "request": "Card 1234567890abcdef1234567890abcdef", "result": "Waiting — no answer yet.", "kind": "answer", "links": []},
-            cards, "2026-12-29T10:00:00Z",
-        ))
-        self.assertIsNotNone(UR.match_decision_card(
-            {"title": "t", "request": "Card 12345678", "result": "Waiting — no answer yet.", "kind": "answer", "links": []},
-            cards, "2026-12-29T10:00:00Z",
-        ))
-        self.assertIsNone(UR.match_decision_card(
-            {"title": "t", "request": "Card 12345678", "result": "Waiting for your approval.", "kind": "answer", "links": []},
-            cards, "2026-12-29T10:00:00Z",
-        ))
 
     def test_notices_only_sync_reconciles_and_honors_unseen_restore(self):
         add_msg(self.t3_home, "m1", "thread-cb", "user", "2026-12-29T10:00:00Z", "catch me up", created_by="message:mcp:client%3Aowner:")
