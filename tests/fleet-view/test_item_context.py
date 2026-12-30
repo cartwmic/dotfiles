@@ -1021,8 +1021,8 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 self.assertIn(unread_x["result"], out1)
                 self.assertIn(unread_x["links"][0], out1)
 
-                # Renumbering cards (swap order / ask time) keeps both cards and unrelated subjects cached,
-                # while refreshing unread:AGENT-801 because its live Ending: cites card #2.
+                # Reordering cards (swap order / ask time) preserves persistent fixed numbers (#1 stays #1),
+                # so all 4 items stay cached and --item 1 still returns card_a.
                 write_cards([dict(card_b, askedAt="2026-12-27T01:00:00Z"), card_a])
                 out_renum = run_fv()
                 check_cards(out_renum)
@@ -1030,12 +1030,12 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     for note in (paragraph, previous):
                         self.assertEqual(visit.count(note), 1, note)
                     self.assertEqual(sum("Latency report" in line and unread_x["background"] in line for line in visit.splitlines()), 1)
-                self.assertIn(paragraph, run_fv("--item", "2"))
-                self.assertIn("memo hits 3/4)", out_renum)
+                self.assertIn(paragraph, run_fv("--item", "1"))
+                self.assertIn("memo hits 4/4)", out_renum)
                 self.assertIn("Saved finished text for card:run-alpha-000001.", out_renum)
                 self.assertIn("Saved finished text for card:run-beta-0000002.", out_renum)
                 self.assertIn("Saved finished text for subject:backups.", out_renum)
-                self.assertIn("Ending: decision for him — card #2 (run-alph)", out_renum)
+                self.assertIn("Ending: decision for him — card #1 (run-alph)", out_renum)
                 write_cards([card_a, card_b])
 
                 # Correct only one saved paragraph, using the key printed on a hit.
@@ -1057,7 +1057,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 write_cards([card_a, second])
                 repeated = run_fv()
                 self.assertIn("same subject as above", repeated)
-                detail = run_fv("--item", "2")
+                detail = run_fv("--item", "3")
                 self.assertIn("make the catch-up fast", detail)
                 self.assertNotIn("same subject as above", detail)
                 self.assertIn(second["recommendation"], detail)

@@ -356,8 +356,9 @@ class CheckIn(FleetCase):
         self.assertIn("--owner-message '<messageId>'", text)
         self.assertEqual(self.rows()[-1]["item"], "r-pump")
         self.assertIn("    decision-answer send --run 'r-pump' --wait 'decision' --id ans-r-pump-<n> --choice '<choice>'\n", text)
-        self.assertIn("--run 'r-new' ", self.view("--item", "1", T3CODE_THREAD_ID="thread-other"))
-        for n in ("0", "8"):
+        # With persistent fixed numbers, r-pump keeps #1 and the newly added r-new gets the next fixed number (#8)
+        self.assertIn("--run 'r-new' ", self.view("--item", "8", T3CODE_THREAD_ID="thread-other"))
+        for n in ("0", "9"):
             self.assertEqual(self.run_view("--item", n).returncode, 2)
 
     def test_a_quiet_day_says_so(self):
@@ -1815,11 +1816,12 @@ class InFlightCLI(FleetCase):
         self.assertEqual(ce["Card notice"], ["Ending: decision for him — card #1 (ae598838)"], ce)
         self.assertEqual(ce["Plain answer"], ["Ending: no board item"], ce)
 
-        # Pure ending-only change: add an unrelated higher-numbered card so AGENT-768's card renumbers #1 -> #2
+        # Pure ending-only change: replace AGENT-768's card with a new run ID (assigned fixed #2)
         # without touching plane-context-cache.json, SQLite, or unread-results.json -> MUST invalidate cached subject!
+        new_gate = dict(folded_gate, runId="ae598839deadbeef", folds=["f01ded9988776655"])
         self.oi["json"]["stdout"] = json.dumps([
             card_entry("11111111deadbeef", "AGENT-999: Earlier unrelated card?"),
-            folded_gate,
+            new_gate,
         ])
         renumbered = self.view(**env)
         re_end = _subject_endings(renumbered)
@@ -1828,10 +1830,10 @@ class InFlightCLI(FleetCase):
         self.assertEqual(len(re_end["Catch-up endings"]), 2, re_end)
         self.assertTrue(re_end["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), re_end)
         self.assertIn("[m-900]", re_end["Catch-up endings"][1])
-        self.assertTrue(re_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #2 (ae598838)"), re_end)
+        self.assertTrue(re_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #3 (ae598839)"), re_end)
         self.assertEqual(len(re_end["Held subject"]), 1, re_end)
         self.assertTrue(re_end["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), re_end)
-        self.assertEqual(re_end["Card notice"], ["Ending: decision for him — card #2 (ae598838)"], re_end)
+        self.assertEqual(re_end["Card notice"], ["Ending: decision for him — card #3 (ae598839)"], re_end)
         self.assertEqual(re_end["Plain answer"], ["Ending: no board item"], re_end)
 
         # Transition AGENT-736 to Done -> finished, nothing follows!
@@ -1854,10 +1856,10 @@ class InFlightCLI(FleetCase):
         self.assertEqual(len(ch_end["Catch-up endings"]), 2, ch_end)
         self.assertEqual(ch_end["Catch-up endings"][0], "Ending: finished, nothing follows", ch_end)
         self.assertIn("[m-900]", ch_end["Catch-up endings"][1])
-        self.assertTrue(ch_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #2 (ae598838)"), ch_end)
+        self.assertTrue(ch_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #3 (ae598839)"), ch_end)
         self.assertEqual(len(ch_end["Held subject"]), 1, ch_end)
         self.assertTrue(ch_end["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ch_end)
-        self.assertEqual(ch_end["Card notice"], ["Ending: decision for him — card #2 (ae598838)"], ch_end)
+        self.assertEqual(ch_end["Card notice"], ["Ending: decision for him — card #3 (ae598839)"], ch_end)
         self.assertEqual(ch_end["Plain answer"], ["Ending: no board item"], ch_end)
 
     def test_pure_resolve_need_owner_card_opened_and_memo_invalidation(self):
