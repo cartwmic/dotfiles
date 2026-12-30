@@ -1237,7 +1237,7 @@ def newest_change(plane, project):
 
 PRIORITIES = ("urgent", "high", "medium", "low", "none")
 AGENTS_ACCOUNT = "plane-agents@cartwmic.internal"
-AGENTS_SINCE = os.environ.get("PLANE_AGENTS_SINCE", "2026-12-30T20:00:00Z")  # before this the agents wrote as the owner, so an earlier change proves nothing
+AGENTS_SINCE = os.environ.get("PLANE_AGENTS_SINCE", "2026-12-30T17:48:00Z")  # before this the agents wrote as the owner, so an earlier change proves nothing
 OWNER_PRIORITY = re.compile(r"\APriority for the owner: (urgent|high|medium|low|none)\. (?:t3:|off-t3:)|\A(?:Now|Later): owner's choice, .* Priority for the owner: (medium|low)\.\Z")  # the whole notes of `priority --set` and of the board page; a comment that quotes them counts for nobody
 
 
