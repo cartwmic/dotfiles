@@ -25,9 +25,7 @@ Environment=QMD_REFRESH_LOG_DIR=%h/.local/state/qmd-refresh
 # So: at most 2 cores, and only CPU time nothing else wants. It makes the embed slower; it does not stop it.
 CPUQuota=200%
 CPUSchedulingPolicy=idle
-# It reads about 7 GB of files each hour and used to leave them all in memory (peak 6.1 to 9.1 GB), which pushed out what other programs need. With 1 GB
-# the kernel drops what was read. On omarchy 2026-12-28 to 30, 35 runs with it: all finished, 28 of them in under 4 minutes as before, six in 4 to 8, one
-# of 54 that shows only 2 minutes of work. MemoryHigh only slows and reclaims, it ends nothing.
+# The files it reads would otherwise stay in memory (peaks of 6 to 11 GB). This slows and reclaims; it ends nothing.
 MemoryHigh=1G
 # The approval row (qmd-refresh in ~/.config/agent-harness/schedule-approvals.yaml) is the off switch: exit 1 here skips the run quietly.
 ExecCondition=/usr/bin/env python3 -I %h/.local/user_scripts/qmd_refresh_check.py enabled
