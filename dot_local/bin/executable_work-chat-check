@@ -133,12 +133,12 @@ def pi_is_work_wrapper(pi_bin):
 
 def resolve_pi_agent_dir():
     env_dir = os.environ.get("PI_CODING_AGENT_DIR")
-    return Path(env_dir) if env_dir else (Path.home() / ".pi/agent")
+    return (Path(env_dir) if env_dir else (Path.home() / ".pi/agent")).resolve()
 
 
 def verify_gateway(model_id):
     agent_dir = resolve_pi_agent_dir()
-    models_path = Path(os.environ.get("WORK_CHAT_CHECK_MODELS_JSON") or (agent_dir / "models.json"))
+    models_path = agent_dir / "models.json"
     if not models_path.is_file():
         raise Refused(f"Pi models.json not found at {models_path}; refusing to run without verified {PROVIDER_ID} provider")
     try:
@@ -400,35 +400,37 @@ def parse_judge_json(raw):
     return cleaned
 
 
-def chunk_prompt_lines(header, lines, max_bytes):
+def chunk_prompt_lines(lines, max_bytes):
     chunks = []
     current = []
-    base_bytes = len(header.encode("utf-8"))
-    size = base_bytes
+    size = 0
     for line in lines:
         line_bytes = len((line + "\n").encode("utf-8"))
         if current and size + line_bytes > max_bytes:
-            chunks.append(header + "\n".join(current) + "\n")
+            chunks.append(current)
             current = [line]
-            size = base_bytes + line_bytes
+            size = line_bytes
         else:
             current.append(line)
             size += line_bytes
     if current:
-        chunks.append(header + "\n".join(current) + "\n")
+        chunks.append(current)
     return chunks
 
 
-def judge_chat(pi_bin, pi_agent_dir, model_id, sessions_dir, chat, prior_open, timeout_s, max_bytes):
-    sessions_dir.mkdir(parents=True, exist_ok=True)
+def format_chunk_prompt(chat, prior_open, chunk_lines):
     header = f"Standalone {chat['kind']} transcript ({chat['tid']}):\n"
     if prior_open:
         header += "Prior open promises in this chat:\n" + "\n".join(
             f"- line {p['line']}: {p['promise']}" for p in prior_open
         ) + "\n"
-    header += "\n"
+    return header + "\n" + "\n".join(chunk_lines) + "\n"
+
+
+def judge_chat(pi_bin, pi_agent_dir, model_id, sessions_dir, chat, prior_open, timeout_s, max_bytes):
+    sessions_dir.mkdir(parents=True, exist_ok=True)
     lines = [f"[{m['line']}] ({m['time']}) {m['author']}: {m['text']}" for m in chat["messages"]]
-    chunks = chunk_prompt_lines(header, lines, max_bytes)
+    chunks = chunk_prompt_lines(lines, max_bytes)
     cmd = [
         pi_bin,
         "-p",
@@ -448,7 +450,9 @@ def judge_chat(pi_bin, pi_agent_dir, model_id, sessions_dir, chat, prior_open, t
     ]
     child_env = {**os.environ, "PI_CODING_AGENT_DIR": str(pi_agent_dir)}
     merged = []
-    for prompt in chunks:
+    running_open = [{"line": p["line"], "promise": p["promise"]} for p in prior_open]
+    for chunk_lines in chunks:
+        prompt = format_chunk_prompt(chat, running_open, chunk_lines)
         try:
             with tempfile.TemporaryDirectory(prefix="work-chat-check-") as cwd:
                 done = subprocess.run(
@@ -469,8 +473,16 @@ def judge_chat(pi_bin, pi_agent_dir, model_id, sessions_dir, chat, prior_open, t
         if done.returncode != 0:
             why = (err.strip() or out.strip() or "no output").splitlines()[-1][:200]
             raise Refused(f"pi ({PROVIDER_ID}/{model_id}) exited {done.returncode}: {why}; no fallback allowed")
-        merged.extend(parse_judge_json(out))
-    return merged
+        found = parse_judge_json(out)
+        merged.extend(found)
+        done_keys = {(item["line"], item["promise"]) for item in found if item["kind"] == "promise" and item["status"] == "done"}
+        running_open = [p for p in running_open if (p["line"], p["promise"]) not in done_keys]
+        for item in found:
+            if item["kind"] == "promise" and item["status"] == "open":
+                key = (item["line"], item["promise"])
+                if key not in done_keys and not any((p["line"], p["promise"]) == key for p in running_open):
+                    running_open.append({"line": item["line"], "promise": item["promise"]})
+    return merged, running_open
 
 
 def main(argv=None):
@@ -536,9 +548,7 @@ def main(argv=None):
         for chat in chats:
             tid = chat["tid"]
             prior = open_promises.get(tid, [])
-            found = judge_chat(pi_bin, pi_agent_dir, args.model, sessions_dir, chat, prior, timeout_s, max_bytes)
-            done_lines = {item["line"] for item in found if item["kind"] == "promise" and item["status"] == "done"}
-            remaining = [p for p in prior if p.get("line") not in done_lines]
+            found, remaining = judge_chat(pi_bin, pi_agent_dir, args.model, sessions_dir, chat, prior, timeout_s, max_bytes)
             for item in found:
                 rec = {
                     "utc": fmt(utcnow()),
@@ -548,9 +558,6 @@ def main(argv=None):
                     **item,
                 }
                 all_findings.append(rec)
-                if item["kind"] == "promise" and item["status"] == "open":
-                    if not any(p.get("line") == item["line"] for p in remaining):
-                        remaining.append({"line": item["line"], "promise": item["promise"]})
             if remaining:
                 open_promises[tid] = remaining
             else:
@@ -558,15 +565,15 @@ def main(argv=None):
         for rec in all_findings:
             append_jsonl(sdir / "findings.jsonl", rec)
         write_json_atomic(sdir / "state.json", {"window_end": fmt(end), "positions": positions, "open_promises": open_promises})
-        open_p = sum(1 for r in all_findings if r["kind"] == "promise" and r["status"] == "open")
+        total_open_p = sum(len(v) for v in open_promises.values())
         open_a = sum(1 for r in all_findings if r["kind"] == "ask" and r["status"] == "open")
-        record_log("ok", len(chats), open_p, open_a, stats["unread"], f"window=[{fmt(start)}, {fmt(end)})")
+        record_log("ok", len(chats), total_open_p, open_a, stats["unread"], f"window=[{fmt(start)}, {fmt(end)})")
         print(json.dumps({
             "outcome": "ok",
             "provider": PROVIDER_ID,
             "model": args.model,
             "chats": len(chats),
-            "open_promises": open_p,
+            "open_promises": total_open_p,
             "open_asks": open_a,
             "unread": stats["unread"],
         }))

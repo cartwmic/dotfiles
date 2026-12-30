@@ -37,14 +37,20 @@ if mode == "garbage":
 if mode == "badschema":
     print(json.dumps({"findings": [{"line": "not-an-int"}]}))
     sys.exit(0)
-if "Delivered the report" in text:
-    print(json.dumps({"findings": [{"kind": "promise", "line": 3, "promise": "I will send the report.", "status": "done", "detail": "Delivered in later turn."}]}))
-elif "TAIL_PROMISE" in text:
-    print(json.dumps({"findings": [{"kind": "promise", "line": 4, "promise": "TAIL_PROMISE", "status": "open", "detail": "In second chunk."}]}))
+if "Delivered first promise" in text:
+    print(json.dumps({"findings": [{"kind": "promise", "line": 3, "promise": "I will send the report.", "status": "done", "detail": "Delivered first promise."}]}))
+elif "CHUNK2_DELIVERY" in text:
+    print(json.dumps({"findings": [{"kind": "promise", "line": 3, "promise": "CHUNK1_PROMISE", "status": "done", "detail": "Delivered in chunk 2."}]}))
+elif "CHUNK1_PROMISE" in text:
+    print(json.dumps({"findings": [{"kind": "promise", "line": 3, "promise": "CHUNK1_PROMISE", "status": "open", "detail": "Promised in chunk 1."}]}))
+elif "TWO_PROMISES" in text:
+    print(json.dumps({"findings": [
+        {"kind": "promise", "line": 3, "promise": "I will send the report.", "status": "open", "detail": "First promise."},
+        {"kind": "promise", "line": 3, "promise": "I will update the deck.", "status": "open", "detail": "Second promise on same line."},
+    ]}))
 else:
     print(json.dumps({"findings": [
-        {"kind": "promise", "line": 3, "promise": "I will send the report.", "status": "open", "detail": "Not delivered yet."},
-        {"kind": "ask", "line": 2, "promise": "Send the report", "status": "open", "detail": "Unanswered ask."},
+        {"kind": "ask", "line": 2, "promise": "Standalone ask", "status": "open", "detail": "Unanswered ask."},
     ]}))
 '''
 
@@ -176,9 +182,9 @@ class WorkChatCheckTest(unittest.TestCase):
         self.assertIn("T3 store not found", r.stderr)
         self.assertEqual(self.calls(), [])
 
-    def test_reads_all_five_sources_excludes_t3_and_closes_delivered_promises_across_runs(self):
-        # 1. Pi standalone + Pi T3-linked
-        pi_solo = self.write_standalone_pi("solo", "pi-solo", "Send the report", "I will send the report.")
+    def test_reads_all_five_sources_excludes_t3_and_tracks_multiple_promises_per_line(self):
+        # 1. Pi standalone (two promises on one line) + Pi T3-linked + Pi fork (inherited entries skipped)
+        pi_solo = self.write_standalone_pi("solo", "pi-solo", "Send both", "TWO_PROMISES")
         pi_linked = self.write_standalone_pi("linked", "pi-linked", "T3 chat", "Handled in T3.")
         t3_store.add(
             self.t3,
@@ -216,51 +222,51 @@ class WorkChatCheckTest(unittest.TestCase):
         self.assertEqual(json.loads(dry.stdout)["chats"], 5)
         self.assertEqual(self.calls(), [])
 
-        # Run 1 judges all 5 via work-llm only and tracks open promise for pi-solo
+        # Run 1: 2 open promises from pi-solo, 4 open asks from the other 4 sources
         r1 = self.run_check("--now", "2030-05-01T12:00:00Z")
         self.assertEqual(r1.returncode, 0, r1.stderr)
         summary = json.loads(r1.stdout)
-        self.assertEqual((summary["outcome"], summary["chats"], summary["open_promises"], summary["open_asks"]), ("ok", 5, 5, 5))
-        calls = self.calls()
-        self.assertEqual(len(calls), 5)
-        for c in calls:
+        self.assertEqual((summary["outcome"], summary["chats"], summary["open_promises"], summary["open_asks"]), ("ok", 5, 2, 4))
+        for c in self.calls():
             argv = c["argv"]
             self.assertEqual(argv[argv.index("--provider") + 1], "work-llm")
             self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-5")
             for flag in ("-p", "--no-tools", "--no-extensions", "--no-mcp", "--no-context-files", "--no-skills"):
                 self.assertIn(flag, argv)
-            self.assertEqual(c["pi_agent_dir"], str(self.home / ".pi/agent"))
+            self.assertEqual(c["pi_agent_dir"], str((self.home / ".pi/agent").resolve()))
             self.assertNotIn("T3 chat", c["stdin"])
 
-        # Append delivery to pi-solo and run window 2 -> prior open promise is passed to judge and closed
+        # Deliver only the first promise on line 3 -> second promise on line 3 stays open (total open_promises == 1)
         with pi_solo.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"type": "message", "id": "pi-solo-3", "timestamp": "2030-05-01T13:00:00Z",
-                                 "message": {"role": "assistant", "content": [{"type": "text", "text": "Delivered the report."}]}}) + "\n")
+                                 "message": {"role": "assistant", "content": [{"type": "text", "text": "Delivered first promise."}]}}) + "\n")
         os.utime(pi_solo, (1903870800, 1903870800))
         r2 = self.run_check("--now", "2030-05-01T14:00:00Z")
         self.assertEqual(r2.returncode, 0, r2.stderr)
-        self.assertEqual(json.loads(r2.stdout)["open_promises"], 0)
-        last_call = self.calls()[-1]
-        self.assertIn("Prior open promises in this chat:", last_call["stdin"])
+        self.assertEqual(json.loads(r2.stdout)["open_promises"], 1)
         st = json.loads((self.state / "work-chat-check/state.json").read_text())
-        self.assertNotIn("standalone-pi-", " ".join(st["open_promises"].keys()))
+        remaining = [p["promise"] for v in st["open_promises"].values() for p in v]
+        self.assertEqual(remaining, ["I will update the deck."])
 
-    def test_long_chat_chunks_without_dropping_tail_promises(self):
+    def test_long_chat_carries_and_closes_promises_across_chunks(self):
         p = self.home / ".pi/agent/sessions/proj/long.jsonl"
         p.parent.mkdir(parents=True)
         rows = [
             {"type": "session", "version": 3, "id": "pi-long"},
             {"type": "message", "id": "l1", "timestamp": "2030-05-01T10:00:00Z", "message": {"role": "user", "content": [{"type": "text", "text": "A" * 400}]}},
-            {"type": "message", "id": "l2", "timestamp": "2030-05-01T10:01:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "B" * 400}]}},
-            {"type": "message", "id": "l3", "timestamp": "2030-05-01T10:02:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "TAIL_PROMISE"}]}},
+            {"type": "message", "id": "l2", "timestamp": "2030-05-01T10:01:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "CHUNK1_PROMISE " + ("B" * 580)}]}},
+            {"type": "message", "id": "l3", "timestamp": "2030-05-01T10:02:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "CHUNK2_DELIVERY"}]}},
         ]
         p.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
         os.utime(p, (1903860120, 1903860120))
         r = self.run_check("--now", "2030-05-01T12:00:00Z", WORK_CHAT_CHECK_MAX_BYTES="600")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertGreaterEqual(len(self.calls()), 2)
-        findings = [json.loads(l) for l in (self.state / "work-chat-check/findings.jsonl").read_text().splitlines()]
-        self.assertTrue(any(f["promise"] == "TAIL_PROMISE" for f in findings))
+        calls = self.calls()
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertIn("Prior open promises in this chat:", calls[-1]["stdin"])
+        self.assertEqual(json.loads(r.stdout)["open_promises"], 0)
+        st = json.loads((self.state / "work-chat-check/state.json").read_text())
+        self.assertEqual(st["open_promises"], {})
 
     def test_judge_failure_aborts_without_fallback_or_advancing_window(self):
         self.write_standalone_pi("solo", "pi-fail", "Send the report", "I will send the report.")
