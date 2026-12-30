@@ -464,7 +464,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             let cleared_opt: Option<u64> = .None
             if save_shown {
                 if store.last_shown.lookup(thread) is .Some(prev_s) && !prev_s.utc.is_empty() {
-                    let reps = read_finished_assistant_replies(db_path, thread, prev_s.utc)
+                    let reps = read_finished_assistant_replies(db_path, thread, prev_s.utc)?
                     let ac = apply_confirm_shown(mut store, thread, reps.view_of(), utc)
                     if !ac.ids.is_empty() {
                         cleared_opt = .Some(ac.ids.len())
