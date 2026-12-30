@@ -469,3 +469,14 @@ test "a refill advances the reset or drops weekly use by more than one point" {
     assert !weekly_refilled(10.0, 9.0, 1000, 1000)
     assert !weekly_refilled(10.0, 11.0, 0, 2000)
 }
+
+test "only a newer desktop decision or an identical retry can change a hold" {
+    let stop = DesktopHolds { revision: 7, plans: ["codex"] }
+    assert accepts_holds(.None, stop)
+    assert accepts_holds(.Some(stop.clone()), stop)
+    assert !accepts_holds(.Some(stop.clone()), DesktopHolds { revision: 6, plans: [] })
+    assert !accepts_holds(.Some(stop.clone()), DesktopHolds { revision: 7, plans: [] })
+    assert accepts_holds(.Some(stop.clone()), DesktopHolds { revision: 8, plans: [] })
+    assert !accepts_holds(.None, DesktopHolds { revision: 0, plans: [] })
+    assert !accepts_holds(.None, DesktopHolds { revision: 1, plans: ["unknown"] })
+}

@@ -1942,6 +1942,7 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, now: std.time.Timestamp,
                 }
                 next_stopped.push(StoppedPlan { plan: plan.clone(), stopped_at: utc.clone(), reason: reason.clone() })
                 q.stopped_plans = next_stopped
+                q.revision += 1u64
                 let saved = write_json_atomic(paths.queue_file, q)
                 std.sys.Fs.Lock.release(move lk)
                 if !saved {
@@ -2040,6 +2041,7 @@ priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 nee
             if weekly_refilled(previous, used, reset, next_reset) {
                 let reason = "refill-$started"
                 let saved = save_stop(paths, plan, reason, now, timer) == 0
+                if saved { let _ = sync_holds(paths, timer) }
                 let coord = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
                 row.outcome = if saved { "awaiting-stop" } else { "hold-failed" }
                 append_log(paths, row)
@@ -2108,6 +2110,10 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     let queues_cancelled: u64 = 0u64
     let failed_queues: u64 = 0u64
     let hosts_ok: u64 = 0u64
+    if !sync_holds(paths, timer) {
+        failed_hosts += 1u64
+        failed_ids.push("agent-host:hold-unconfirmed")
+    }
     let mcp_missing = env_or("T3_ACP_MCP_NODE", "").is_empty()
     if mcp_missing {
         failed_hosts += 1u64
@@ -2128,21 +2134,22 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
             }
         }
         let env_ids: Vec<str> = [""]
-        if acp_mcp_call("t3_environment_links", "{}") is .Some(links_raw) {
-            let resp_opt: Option<McpEnvLinksResp> = try { .Some(std.json.decode<McpEnvLinksResp>(links_raw)?) } catch { std.json.Bad { .. } => .None }
-            if resp_opt is .Some(resp) {
-                for item in resp.structuredContent.links {
-                    if item.status == "reachable" && !item.environmentId.is_empty() && !skip_labels.contains(item.label) {
-                        env_ids.push(item.environmentId.clone())
+        if confirmed_host(paths, plan) is .Some(target) {
+            if acp_mcp_call("t3_environment_links", "{}") is .Some(raw) {
+                let links: Option<McpEnvLinksResp> = try { .Some(std.json.decode<McpEnvLinksResp>(raw)?) } catch { std.json.Bad { .. } => .None }
+                if links is .Some(response) {
+                    for item in response.structuredContent.links {
+                        if item.environmentId == target && item.status == "reachable" && !skip_labels.contains(item.label) {
+                            env_ids.push(target.clone())
+                            break
+                        }
                     }
                 }
-            } else {
-                failed_hosts += 1u64
-                failed_ids.push("env:links-decode")
             }
-        } else {
-            failed_hosts += 1u64
-            failed_ids.push("env:links-call")
+            if !env_ids.contains(target) {
+                failed_hosts += 1u64
+                failed_ids.push("agent-host:interrupt-unavailable")
+            }
         }
 
         // Discover all matching threads across all pages BEFORE mutating any offset-sliced list.
@@ -2241,7 +2248,7 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     0
 }
 
-priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
     if args.len() != 2u64 || args[1] == "-h" || args[1] == "--help" {
         let _ = try { std.sys.Stdio.write_out("usage: pace-check release-next <plan>\n")?; true } catch { std.sys.IoError { .. } => false }
         return if args.len() == 2u64 { 0 } else { 2 }
@@ -2254,12 +2261,18 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
     if acquire_lock(paths) is .Some(lk) {
         match read_queue_strict(paths) {
             .Ok(q) => {
+                if desktop_holds(q, plan) {
+                    std.sys.Fs.Lock.release(move lk)
+                    std.sys.Stdio.eprintln("Release this hold on the desktop first.")
+                    return 1
+                }
                 let _ = reconcile_held_locked(paths, mut q, now_ms)
                 let next_stopped: Vec<StoppedPlan> = []
                 for sp in q.stopped_plans {
                     if sp.plan != plan { next_stopped.push(sp.clone()) }
                 }
                 q.stopped_plans = next_stopped
+                q.revision += 1u64
                 next_tid = pick_highest_ranked_held(q.clone(), ranks.entries.view_of(), plan)
                 let saved = write_json_atomic(paths.queue_file, q)
                 std.sys.Fs.Lock.release(move lk)
@@ -2282,6 +2295,7 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
         std.sys.Stdio.eprintln("pace-check release-next: could not acquire queue lock")
         return 1
     }
+    if !sync_holds(paths, timer) { return 1 }
     if next_tid is .Some(tid) {
         let (ok, err) = release_one_chat(paths, tid.clone(), .None, utc.clone(), now_ms, true)
         let row = simple_log(utc, "release-next", if ok { "ok" } else { "send-failed" }, timer.elapsed_ms())
@@ -2351,6 +2365,11 @@ priv fn cmd_list(paths: Paths, as_json: bool, now: std.time.Timestamp) -> u8 nee
     let paces = compute_all_paces(paths, turns.view_of(), now_ms)
     let ranks = read_ranks(paths)
     let queue = match read_queue_strict(paths) { .Ok(q) => q, .Err(_) => HoldQueue {} }
+    if queue.desktop is .Some(snapshot) {
+        for name in snapshot.plans {
+            if is_plan_stopped(queue, name) is .Some(sp) { queue.stopped_plans.push(sp) }
+        }
+    }
     let main_id = configured_main_thread()
     let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
     let open_leads = query_open_leads(paths, main_id, coord_id)
@@ -2395,6 +2414,7 @@ priv fn cmd_list(paths: Paths, as_json: bool, now: std.time.Timestamp) -> u8 nee
 }
 
 priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+    let _ = sync_holds(paths, timer)
     let utc = std.time.format_rfc3339(now)
     let now_ms = ts_ms(now)
     if file_exists(paths.off_file) {
@@ -2566,6 +2586,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
                 return if help { 0 } else { 2 }
             }
             return cmd_push_watch(paths, canonical_plan_arg(args[1]), timer)
+        }
+        if cmd == "receive-holds" {
+            let saved = args.len() == 2 && receive_holds(paths, args[1])
+            append_log(paths, simple_log(std.time.format_rfc3339(now), cmd, if saved { "saved" } else { "refused" }, timer.elapsed_ms()))
+            if !saved { return 1 }
+            return try { std.sys.Stdio.write_out("${args[1]}\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
         }
         if cmd == "stop" { return cmd_stop(paths, args, now, timer) }
         if cmd == "release-next" { return cmd_release_next(paths, args, now, timer) }

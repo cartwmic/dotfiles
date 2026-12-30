@@ -36,6 +36,14 @@ At each turn start, `pace-check` compares the plan's short-window (2-hour) agent
 - Fail-open: any error or missing file logs a row to `~/.local/state/pace-check/log.jsonl` and lets the turn pass.
 - One-command off switch and rollback: run `pace-check off` first (creates `~/.config/agent-harness/pace-check.off` and releases at most one highest-ranked held chat per unstopped plan instead of flushing every held chat at once; the 10-minute watchdog tick continues releasing one at a time while off). `pace-check on` re-enables holding without touching saved messages. To stop a plan and hold new starts on this host, run `pace-check stop <plan>`; to resume with one chat, run `pace-check release-next <plan>`.
 
+## Stopping work on the linked agent host
+
+An explicit stop still blocks new turns when ordinary pacing is off. The desktop saves its stopped plans under the existing queue lock. After releasing the lock, it sends only a revision number and the plan names over the settings connection. The agent host saves these separately from its own stops. A repeat of the same revision must agree exactly. An older revision cannot reinstate a released stop or cancel a newer one.
+
+The reply names the receiving environment and repeats the saved revision and plans. Only the matching linked environment can be interrupted. If delivery or interruption fails, the stop reports partial completion. Treat work on that machine as possibly running. The existing desktop tick retries an unconfirmed snapshot, including an empty list after a release. A receipt confirms the hold only. It does not show that running jobs have ended.
+
+Use `pace-check list --json` to see the active stops. Release a desktop stop on the desktop with `pace-check release-next PLAN`. A separate local stop on the host survives that release. For delivery failures compare the `sync-holds` entry in the desktop's `~/.local/state/pace-check/log.jsonl` with the `pace` entry in `~/.local/state/agent-ops/agent-host-sync.jsonl` and the host's `receive-holds` entry. Confirm outstanding releases before reverting the software.
+
 ## Reviewer picker
 
 `steward-checks/allowance-check.ts --review` (`job-pace.ts` / `job-dispatch.ts`) chooses two or three reviewer families. A family marked `sustainable: false` is refused whenever another allowed pair fits.

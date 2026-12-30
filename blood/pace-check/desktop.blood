@@ -1,0 +1,88 @@
+namespace pacecheck
+
+pub fn accepts_holds(previous: Option<DesktopHolds>, incoming: DesktopHolds) -> bool {
+    if incoming.revision == 0 { return false }
+    for name in incoming.plans {
+        if name != "codex" && name != "claudeAgent" && name != "antigravity" && name != "antigravity/Claude and GPT" { return false }
+    }
+    let .Some(old) = previous else { return true }
+    incoming.revision > old.revision || (incoming.revision == old.revision && std.json.encode(incoming.plans) == std.json.encode(old.plans))
+}
+
+pub fn desktop_holds(queue: HoldQueue, plan: str) -> bool {
+    let .Some(state) = queue.desktop else { return false }
+    state.plans.contains(plan)
+}
+
+@derive(std.Json)
+pub struct DesktopHolds {
+    pub revision: u64
+    pub plans: Vec<str>
+}
+
+priv fn receive_holds(paths: Paths, raw: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let incoming = try { std.json.decode<DesktopHolds>(raw)? } catch { std.json.Bad { .. } => return false }
+    let .Some(lock) = acquire_lock(paths) else { return false }
+    let saved = false
+    if read_queue_strict(paths) is .Ok(q) && accepts_holds(q.desktop, incoming) {
+        q.desktop = .Some(incoming)
+        saved = write_json_atomic(paths.queue_file, q)
+    }
+    std.sys.Fs.Lock.release(move lock)
+    saved
+}
+
+@derive(std.Json)
+priv struct HoldReceipt {
+    pub environmentId: str
+    pub holds: DesktopHolds
+}
+
+priv fn send_holds(bin: str, snapshot: DesktopHolds) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "pace")
+    std.sys.arg(mut cmd, std.json.encode(snapshot))
+    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    let res = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return .None, std.sys.Nonzero { .. } => return .None }
+    let .Code { code } = res.status else { return .None }
+    if code != 0 || res.timed_out { return .None }
+    let receipt = try { std.json.decode<HoldReceipt>(res.stdout)? } catch { std.json.Bad { .. } => return .None }
+    if receipt.environmentId.is_empty() || std.json.encode(receipt.holds) != std.json.encode(snapshot) { return .None }
+    .Some(receipt.environmentId)
+}
+
+priv fn follows_desktop() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = std.path.join(env_or("HOME", ""), ".config/agent-harness/agent-host-follow")
+    (read_opt(path) ?? "").trim() == "on"
+}
+
+priv fn confirmed_host(paths: Paths, plan: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !follows_desktop() { return .None }
+    let .Ok(q) = read_queue_strict(paths) else { return .None }
+    if q.revision != q.confirmed_revision || q.confirmed_environment.is_empty() || is_plan_stopped(q, plan).is_none() { return .None }
+    .Some(q.confirmed_environment)
+}
+
+priv fn sync_holds(paths: Paths, timer: std.time.Timer) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !follows_desktop() { return true }
+    let home = env_or("HOME", "")
+    let .Ok(q) = read_queue_strict(paths) else { return false }
+    if q.revision == q.confirmed_revision { return true }
+    let plans: Vec<str> = []
+    for sp in q.stopped_plans { plans.push(sp.plan.clone()) }
+    let snapshot = DesktopHolds { revision: q.revision, plans }
+    let confirmed = false
+    if send_holds(std.path.join(home, ".local/bin/agent-host-sync"), snapshot) is .Some(environment) && acquire_lock(paths) is .Some(lock) {
+        if read_queue_strict(paths) is .Ok(current) && current.revision == snapshot.revision {
+            current.confirmed_environment = environment
+            current.confirmed_revision = snapshot.revision
+            confirmed = write_json_atomic(paths.queue_file, current)
+        }
+        std.sys.Fs.Lock.release(move lock)
+    }
+    let row = simple_log(std.time.format_rfc3339(now_timestamp()), "sync-holds", if confirmed { "confirmed" } else { "pending" }, timer.elapsed_ms())
+    row.detail = .Some("revision=${snapshot.revision}")
+    append_log(paths, row)
+    if !confirmed { std.sys.Stdio.eprintln("agent-host did not confirm desktop holds. Work may still be running there. The next tick will retry.") }
+    confirmed
+}

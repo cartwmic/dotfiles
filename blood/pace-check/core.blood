@@ -52,6 +52,10 @@ pub struct StoppedPlan {
 
 @derive(std.Json)
 pub struct HoldQueue {
+    pub revision: u64 = 0
+    pub confirmed_revision: u64 = 0
+    pub confirmed_environment: str = ""
+    pub desktop: Option<DesktopHolds> = .None
     pub next_seq: u64 = 1
     pub held: Vec<HeldChat> = []
     pub stopped_plans: Vec<StoppedPlan> = []
@@ -136,6 +140,9 @@ pub fn canonical_plan_arg(raw: str) -> str {
 }
 
 pub fn is_plan_stopped(queue: HoldQueue, plan: str) -> Option<StoppedPlan> {
+    if desktop_holds(queue, plan) {
+        return .Some(StoppedPlan { plan: plan.clone(), stopped_at: "", reason: "stopped on desktop" })
+    }
     for sp in queue.stopped_plans {
         if sp.plan == plan { return .Some(sp.clone()) }
     }

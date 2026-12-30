@@ -27,6 +27,7 @@ from blood_toolchain import require_compiler
 REPO = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO / "blood/pace-check"
 sys.path.insert(0, str(REPO / "tests/support"))
+import source_slice
 import t3_store  # noqa: E402
 
 
@@ -208,6 +209,113 @@ class PaceCheckCli(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run([str(self._binary), *args], input=stdin, capture_output=True, text=True, timeout=30, env=env)
+
+    def connect_host(self, environment):
+        follow = self.dir / ".config/agent-harness/agent-host-follow"
+        follow.parent.mkdir(parents=True)
+        follow.write_text("on\n")
+        remote = self.dir / "destination"
+        remote_bin = remote / ".local/share/blood/bin/pace-check"
+        remote_bin.parent.mkdir(parents=True)
+        remote_bin.symlink_to(self._binary)
+        identity = remote / ".t3/userdata/environment-id"
+        identity.parent.mkdir(parents=True)
+        identity.write_text(environment)
+        local = self.dir / ".local/bin/agent-host-sync"
+        local.parent.mkdir(parents=True)
+        local.write_text((REPO / "dot_local/bin/executable_agent-host-sync").read_text())
+        local.chmod(0o755)
+        hosts = self.dir / ".config/kgate/host"
+        hosts.parent.mkdir()
+        hosts.write_text("test-host")
+        _write_fake_bin(self.dir / "ssh", """
+            for command do :; done
+            export HOME="$HOME/destination"
+            unset PACE_CHECK_STATE_DIR XDG_STATE_HOME
+            eval "exec ${command##* -- }"
+        """)
+        return remote, hosts
+
+    def test_unreachable_host_reports_partial_stop_and_retries_latest_release(self):
+        remote, hosts = self.connect_host("test-destination")
+        env = {"PATH": str(self.dir) + os.pathsep + os.environ["PATH"], "T3_ACP_MCP_NODE": ""}
+        remote_env = {"PACE_CHECK_STATE_DIR": str(remote / ".local/state/pace-check"),
+                      "T3CODE_THREAD_ID": "thread:subagent:test"}
+
+        def child():
+            return self.run_cli("hook", "codex", stdin='{"prompt":"work"}', extra_env=remote_env).stdout
+
+        stopped = self.run_cli("stop", "codex", extra_env=env)
+        self.assertNotIn("hold-unconfirmed", stopped.stderr)
+        self.assertEqual(json.loads((self.state_dir / "queue.json").read_text())["confirmed_environment"], "test-destination")
+        self.assertIn("stopped", child())
+        hosts.rename(hosts.with_suffix(".offline"))
+        released = self.run_cli("release-next", "codex", extra_env=env)
+        self.assertNotEqual(released.returncode, 0)
+        self.assertIn("agent-host", released.stderr)
+        self.assertIn("stopped", child())
+        self.assertIn("hold-unconfirmed", self.run_cli("stop", "claude", extra_env=env).stderr)
+        hosts.with_suffix(".offline").rename(hosts)
+        self.assertEqual(self.run_cli("tick", "--json", extra_env=env).returncode, 0)
+        self.assertNotIn("stopped", child())
+        self.assertIn("stopped", self.run_cli("hook", "claude", stdin='{"prompt":"work"}', extra_env=remote_env).stdout)
+
+    def test_installed_helper_commands_respect_hard_stops_while_pacing_is_off(self):
+        binary = self.dir / ".local/share/blood/bin/pace-check"
+        binary.parent.mkdir(parents=True)
+        binary.symlink_to(self._binary)
+        switch = self.dir / ".config/agent-harness/pace-check.off"
+        switch.parent.mkdir(parents=True)
+        switch.touch()
+        env = dict(os.environ, HOME=str(self.dir), PACE_CHECK_STATE_DIR=str(self.state_dir),
+                   T3CODE_THREAD_ID="thread:subagent:example")
+        stopped = self.run_cli("receive-holds", json.dumps(dict(revision=1, plans=["codex", "claudeAgent", "antigravity"])))
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        config = self.dir / "chezmoi.yaml"
+        config.write_text('{"data":{"profile":"personal","hub":{"enabled":false}}}')
+        commands = [(REPO / ".chezmoitemplates/codex_pace_check_command").read_text()]
+        for template in ["dot_claude/modify_settings.json.tmpl", "dot_gemini/config/modify_hooks.json.tmpl"]:
+            text = (REPO / template).read_text()
+            script = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(text)), "--config", str(config),
+                                     "execute-template"],
+                                    input=text, env=env, capture_output=True, text=True, check=True).stdout
+            settings = json.loads(subprocess.run(["sh", "-c", script], input="{}", env=env,
+                                                 capture_output=True, text=True, check=True).stdout)
+            if "pace-check" in settings:
+                commands.append(settings["pace-check"]["PreInvocation"][0]["command"])
+            else:
+                commands.extend(h["command"] for group in settings["hooks"]["UserPromptSubmit"]
+                                for h in group["hooks"] if "pace-check" in h["command"])
+        self.assertEqual(len(commands), 3)
+        for command in commands:
+            with self.subTest(command=command):
+                result = subprocess.run(["sh", "-c", command], input='{"prompt":"inspect checkout"}',
+                                        env=env, capture_output=True, text=True, check=True)
+                self.assertIn("stopped", result.stdout)
+
+    def test_desktop_stop_blocks_remote_helpers_until_confirmed_release(self):
+        def receive(revision, plans):
+            return self.run_cli("receive-holds", json.dumps(dict(revision=revision, plans=plans)))
+
+        def helper():
+            return self.run_cli("hook", "codex", stdin='{"prompt":"check the diff"}',
+                                extra_env={"T3CODE_THREAD_ID": "thread:subagent:child"})
+
+        self.off_file.touch()
+        first = receive(2, ["codex"])
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(json.loads(first.stdout), dict(revision=2, plans=["codex"]))
+        self.assertEqual(receive(2, ["codex"]).returncode, 0)
+        self.assertNotEqual(receive(1, []).returncode, 0)
+        self.assertNotEqual(receive(2, []).returncode, 0)
+        self.assertIn("stopped", helper().stdout)
+        self.assertNotEqual(self.run_cli("release-next", "codex").returncode, 0)
+        self.assertIn("stopped", helper().stdout)
+        self.run_cli("stop", "claude", extra_env={"T3_ACP_MCP_NODE": ""})
+        self.assertEqual(receive(3, []).returncode, 0)
+        self.assertNotEqual(receive(2, ["codex"]).returncode, 0)
+        self.assertNotIn("stopped", helper().stdout)
+        self.assertEqual([r["plan"] for r in json.loads(self.run_cli("list", "--json").stdout)["stopped_plans"]], ["claudeAgent"])
 
     def test_over_pace_holds_in_rank_order_protects_release_nonce_and_acks_notices(self) -> None:
         self._add_thread("t-top", "codex", "gpt-6.3-astra", "Top request")
@@ -970,6 +1078,7 @@ class PaceCheckCli(unittest.TestCase):
             "if tool == 't3_environment_links':\n"
             "    print(json.dumps({'structuredContent': {'links': [\n"
             "        {'environmentId': 'env-skip', 'label': 'skip-host', 'status': 'reachable'},\n"
+            "        {'environmentId': 'unknown', 'label': 'unknown', 'status': 'reachable'},\n"
             "        {'environmentId': 'env-linked', 'label': 'linked-host', 'status': 'reachable'},\n"
             "    ]}}))\n"
             "elif tool == 't3_thread_list':\n"
@@ -1032,6 +1141,7 @@ class PaceCheckCli(unittest.TestCase):
         ext_env["T3CODE_THREAD_ID"] = "t-cx-hi"
         ext_proc = subprocess.Popen([sys.executable, "-c", "import select; select.select([], [], [])"], env=ext_env)
         self.addCleanup(lambda: (ext_proc.kill(), ext_proc.wait()) if ext_proc.poll() is None else None)
+        self.connect_host("env-linked")
         stop_ok = self.run_cli(
             "stop", "codex", "--reason", "test stop",
             extra_env={
@@ -1039,9 +1149,10 @@ class PaceCheckCli(unittest.TestCase):
                 "T3_ACP_MCP_ENTRYPOINT": "",
                 "PACE_CHECK_SKIP_ENVS": "skip-host",
                 "XDG_STATE_HOME": str(xdg_state),
-                "PATH": f"{fake_bin_dir}:{os.environ.get('PATH', '')}",
+                "PATH": f"{self.dir}:{fake_bin_dir}:{os.environ.get('PATH', '')}",
             },
         )
+        (self.dir / ".config/agent-harness/agent-host-follow").unlink()
         self.assertEqual(stop_ok.returncode, 0, stop_ok.stderr)
         self.assertIn("Stopped codex", stop_ok.stdout)
         self.assertIn("threads=3 queues=4 run_and_wake=1", stop_ok.stdout)
@@ -1050,6 +1161,7 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(st_after["remote_threads"]["env-linked"], [])
         self.assertEqual(st_after["queues"], {"t-cx-hi": [], "thread:delegated-task:helper-1": [], "t-remote-1": []})
         calls = [json.loads(line) for line in mcp_log.read_text(encoding="utf-8").splitlines()]
+        self.assertFalse(any(call["payload"].get("environmentId") == "unknown" for call in calls))
         self.assertIn("node:delegated-task:helper-1", [c["payload"]["taskId"] for c in calls if c["tool"] == "task_cancel"])
         self.assertIn(("env-linked", "t-remote-1"), [(c["payload"].get("environmentId", ""), c["payload"]["threadId"]) for c in calls if c["tool"] == "t3_thread_interrupt"])
         self.assertIn("run-and-wake-test1.scope", systemctl_log.read_text(encoding="utf-8"))
@@ -1151,7 +1263,7 @@ class PaceCheckCli(unittest.TestCase):
                 }))
                 watch = self.run_cli("push-watch", "codex", now=f"2026-12-28T06:{minute}:00Z", extra_env={
                     "T3_ACP_MCP_NODE": str(fake_mcp), "T3_ACP_MCP_ENTRYPOINT": "",
-                    "PATH": f"{fake_bin_dir}:{os.environ['PATH']}", "XDG_STATE_HOME": str(xdg_state),
+                    "PATH": f"{self.dir}:{fake_bin_dir}:{os.environ['PATH']}", "XDG_STATE_HOME": str(xdg_state),
                     "COORD_STOP": str(self._binary), "RESET_ONLY": signal, "BUSY_TURN": str(mcp_state) if signal else "",
                 })
                 self.assertEqual(watch.returncode, 0, watch.stderr)

@@ -587,6 +587,13 @@ fi
         self.assertIn("Already started", start().stdout)
         (meters/"dispatch.json").unlink()
         (self.dir/"received").unlink()
+        stops = {"off": True, "stopped_plans": [{"plan": name} for name in ("codex", "claudeAgent", "antigravity", "antigravity/Claude and GPT")]}
+        stopped_bin = _write_fake_bin(self.dir / "pace-stopped", f"""echo '{json.dumps(stops)}'""")
+        for flag in ("--start", "--player"):
+            blocked = self.run_cli(flag, "JOB-1", str(brief), "--rank", "1", "--top", now=at(0),
+                                   extra_env={**env, "PACE_CHECK_BIN": str(stopped_bin)})
+            self.assertIn("stopped", blocked.stdout, blocked.stderr)
+            self.assertFalse((self.dir / "received").exists())
         over_pace_bin = self.dir / "pace-check-over"
         over_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":false,"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
         over_pace_bin.chmod(0o755)

@@ -121,11 +121,13 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       // Query pace-check once so the reviewer picker and turn-start hook share the exact same pace function.
       const paceBinForRead = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
       const overPacePlans = new Set<string>();
+      const stoppedPlans = new Set<string>();
       if (existsSync(paceBinForRead)) {
         const listed = await runCommandResult(paceBinForRead, ["list", "--json"], { timeout: 10000 }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
         if (!listed.code && listed.stdout.trim()) {
           try {
-            const parsed = JSON.parse(listed.stdout) as { off?: boolean; paces?: { plan?: string; over_pace?: boolean }[] };
+            const parsed = JSON.parse(listed.stdout) as { off?: boolean; stopped_plans?: { plan: string }[]; paces?: { plan?: string; over_pace?: boolean }[] };
+            for (const stop of parsed.stopped_plans ?? []) stoppedPlans.add(stop.plan);
             if (!parsed.off) {
               for (const p of parsed.paces ?? []) if (p.over_pace && p.plan) overPacePlans.add(p.plan);
             }
@@ -187,7 +189,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         CASE WHEN workflow='review' THEN json_extract(input_json,'$.notifyThreadId') END AS lead,
         json_extract(input_json,'$.repo') AS repo, json_extract(input_json,'$.pr') AS pr
         FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?`).get(args[1]!);
-      const reviewers = measured.filter(m => seats.reviewers.some(r => r.instanceId === m.key));
+      const reviewers = measured.filter(m => !stoppedPlans.has(m.key) && seats.reviewers.some(r => r.instanceId === m.key));
       const panels = state.panels ??= {};
       const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?
         AND status NOT IN ('completed','failed','cancelled')`);
@@ -211,7 +213,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           AND json_extract(payload_json,'$.startedAt') IS NOT NULL ORDER BY requested_at DESC LIMIT 1`).get(lead, utc);
         const writer = launch?.key ?? (author && pool(String(author.driver), String(author.model))) ?? "";
         const prior: string[] = [];
-        const excluded = new Set<string>();
+        const excluded = new Set(stoppedPlans);
         for (let i = 2; i < args.length; i++) {
           if (args[i] === "--exclude" && i + 1 < args.length) {
             excluded.add(args[++i]!);
@@ -267,10 +269,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
         ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
       const isTopStart = args.includes("--top");
-      const ready = available.filter(a => (isTopStart || !overPacePlans.has(a.key)) && choose([a], kind, plans));
+      const canStart = (key: string) => !stoppedPlans.has(key) && (isTopStart || !overPacePlans.has(key));
+      const ready = available.filter(a => canStart(a.key) && choose([a], kind, plans));
       const launchable = usable.filter(a => {
         const quote = a.estimates[kind];
-        return (isTopStart || !overPacePlans.has(a.key)) && quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
+        return canStart(a.key) && quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
       });
       for (const row of weekly) {
         const a = accounts.find(f => f.key === account(row));
@@ -302,6 +305,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             const key = pool(r.instanceId, r.model);
             const a = accounts.find((f) => f.key === key);
             const name = (roster.some(other => other !== r && other.name === r.name) ? r.name + " (" + r.model + ")" : r.name) + ": ";
+            if (stoppedPlans.has(key)) return name + "stopped";
             if (!a) return name + (weekly.some((w) => account(w) === key) ? "no usage history yet" : "weekly reading failed");
             if (!(a.expires > now)) return name + "waiting for a fresh reset time";
             if (!a.usable) return name + "allowance exhausted";
