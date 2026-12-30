@@ -11,7 +11,12 @@
   <key>Label</key><string>local.qmd-refresh</string>
   <key>ProgramArguments</key>
   <!-- heavy-gate may wait up to one interval for a quiet Mac; then the run gives up (75) and the next tick tries again. -->
+{{- if eq .profile "personal" }}
+  <!-- On personal Macs, also gate each run on qmd_refresh_check.py (like Linux ExecCondition) so login auto-load on an unapproved Mac skips quietly without needing launchctl disable. -->
+  <array><string>/bin/sh</string><string>-c</string><string>rc=0; python3 -I "$1" enabled || rc=$?; if [ "$rc" = 1 ]; then exit 0; fi; if [ "$rc" != 0 ]; then exit "$rc"; fi; exec /bin/sh "$2" "$3" "$4"</string><string>_</string><string>{{ $home }}/.local/user_scripts/qmd_refresh_check.py</string><string>{{ $home }}/.local/bin/qmd-refresh-scheduled</string><string>--wait</string><string>{{ $secs }}</string></array>
+{{- else }}
   <array><string>/bin/sh</string><string>{{ $home }}/.local/bin/qmd-refresh-scheduled</string><string>--wait</string><string>{{ $secs }}</string></array>
+{{- end }}
   <key>StartInterval</key><integer>{{ $secs }}</integer>
   <!-- Not at load: loading it (apply, login) does not start a heavy job; the first run is one interval later. -->
   <key>RunAtLoad</key><false/>

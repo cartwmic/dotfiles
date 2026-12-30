@@ -62,16 +62,17 @@ def home_for(chezmoi_os):
     return "/Users/test" if chezmoi_os == "darwin" else "/home/test"
 
 
-def overrides(profile, chezmoi_os):
-    # The profile's placeholder local data (tests/support/work_data.py) is what a machine of that profile has. sourceDir fixed: the two trees
-    # live in different directories, and their paths must not show as a difference.
-    return json.dumps({**work_data.data_for(profile), "profile": profile, "chezmoi": {"os": chezmoi_os, "homeDir": home_for(chezmoi_os), "sourceDir": "/source"}})
+def overrides(profile, chezmoi_os, source_dir="/source"):
+    # The profile's placeholder local data (tests/support/work_data.py) is what a machine of that profile has.
+    # Callers pass the real source tree as source_dir so templates that glob/include files from scripts/ render
+    # those files, then normalize source_dir -> "/source" in the rendered output so different checkout paths do not differ.
+    return json.dumps({**work_data.data_for(profile), "profile": profile, "chezmoi": {"os": chezmoi_os, "homeDir": home_for(chezmoi_os), "sourceDir": str(source_dir)}})
 
 
 def render(tree, text, profile, chezmoi_os, home, cfg):
-    r = subprocess.run(["chezmoi", "--source", str(tree), "--config", str(cfg), "execute-template", "--override-data", overrides(profile, chezmoi_os)],
-                       input=text, capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": home})
-    out = r.stdout if r.returncode == 0 else "RENDER FAILED: " + r.stderr.replace(str(tree), "<source>").strip()
+    r = subprocess.run(["chezmoi", "--source", str(tree), "--config", str(cfg), "execute-template", "--override-data", overrides(profile, chezmoi_os, tree)],
+                       input=text, capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": str(cfg.parent)})
+    out = r.stdout.replace(str(tree), "/source") if r.returncode == 0 else "RENDER FAILED: " + r.stderr.replace(str(tree), "<source>").strip()
     if text.lstrip().startswith("./example.chezmoi.yaml"):   # .chezmoiignore: the patterns are the contract, the comments are not
         out = "".join(line for line in out.splitlines(True) if line.strip() and not line.startswith("#"))
     return out
@@ -124,12 +125,11 @@ def target_state(src, chezmoi_os, profile, cfg, scratch, container=None):
     home = scratch / ("home-%s-%s" % (chezmoi_os, profile))   # shared by both trees: archive writes nothing there
     home.mkdir(exist_ok=True)
     # The OS marker: a template that prints the OS and profile it sees. If the override did not take, the render is not the one asked for.
-    data = json.loads(overrides(profile, chezmoi_os))
+    data = json.loads(overrides(profile, chezmoi_os, src))
     env = source_tree.chezmoi_env(home)
     if container:
         data["container"] = {"enabled": True}
         env["STEWARD_HOSTNAME"] = container
-    data["chezmoi"]["sourceDir"] = str(src) if container else "/source"
     marker = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
                             input="%s {{ .chezmoi.os }} {{ .profile }}" % MARKER, capture_output=True, text=True, timeout=120,
                             env=env)
@@ -142,6 +142,8 @@ def target_state(src, chezmoi_os, profile, cfg, scratch, container=None):
                        capture_output=True, env=env, timeout=600)
     if r.returncode != 0:
         raise GateFailed("chezmoi archive failed for %s as %s (exit %d): %s" % (profile, chezmoi_os, r.returncode, r.stderr.decode(errors="replace").strip()[-400:]))
+    src_str = str(src)
+    src_bytes = src_str.encode("utf-8")
     entries = {}
     with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tar:
         for member in tar.getmembers():
@@ -149,9 +151,9 @@ def target_state(src, chezmoi_os, profile, cfg, scratch, container=None):
             if member.isdir():
                 continue
             if member.issym():
-                entries[name] = ("link", member.linkname)
+                entries[name] = ("link", member.linkname.replace(src_str, "/source"))
             elif member.isfile():
-                entries[name] = (member.mode & 0o777, tar.extractfile(member).read())
+                entries[name] = (member.mode & 0o777, tar.extractfile(member).read().replace(src_bytes, b"/source"))
             else:
                 raise GateFailed("chezmoi archive of %s as %s has an entry that is neither a file nor a link: %s" % (profile, chezmoi_os, name))
     if not entries:
