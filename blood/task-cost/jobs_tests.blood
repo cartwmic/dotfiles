@@ -4,7 +4,7 @@ priv const LEAD_BEGAN: str = "2026-12-29T10:00:00.000Z"
 
 priv fn told(text: str) -> str {
     let jobs: Vec<str> = []
-    for job in said_in(text, "mcp:a", true) {
+    for job in heard_in(text, "mcp:a", "program").said {
         jobs.push(match job {
             .Item(key) => key.clone()
             .Checks => "checks"
@@ -55,8 +55,23 @@ test "a quoted Job line counts for nothing, wherever it stands" {
 
 test "a program's line in a copied wake counts for nothing" {
     let wake = "Why did this come?\nThe job finished.\nJob: as mcp:a at 1970-01-01T00:00:05Z\nSeat: as mcp:a"
-    assert(said_in(wake, "mcp:a", true).len() == 1u64)
-    assert(said_in(wake, "mcp:a", false).is_empty())
+    assert(heard_in(wake, "mcp:a", "program").said.len() == 1u64)
+    assert(heard_in(wake, "mcp:a", "chat").said.is_empty())
+}
+
+test "each message of a release keeps its own sender" {
+    let wake = "The job finished.\nJob: AGENT-7\nSeat: as mcp:a"
+    let start = "[pace-check-release:x1]\nPace check: this chat was held since 1; room is open now.\nJob: AGENT-8\nSeat: as mcp:a\nMessages received while held (in arrival order):\n\n"
+    assert(told("${start}[1] From agent at 2026-12-29T04:00:00Z:\n${wake}") == "AGENT-8 + AGENT-7")
+    for sender in ["Coordinator", "mcp:b", "user", "message"] {
+        let heard = heard_in("${start}[1] From ${sender} at 2026-12-29T04:00:00Z:\nWhy did this come?\n${wake}", "mcp:a", "program")
+        assert(heard.said.len() == 1u64)
+        assert(heard.asked == (sender == "user"))
+    }
+    let old = "${start}[1] From agent at 2026-12-28T04:00:00Z:\n${wake}\n\n[2] From agent at 2026-12-28T05:00:00Z:\n${wake}"
+    assert(told("${start}[1] From mcp:b at 2026-12-29T04:00:00Z:\nWhy this?\n${old}") == "AGENT-8")
+    assert(heard_in(old, "mcp:a", "chat").said.is_empty())
+    assert(!heard_in("${start}[1] From user at 2026-12-29T04:00:00Z:\nJob: AGENT-8\nGo on", "mcp:a", "program").asked)
 }
 
 test "an older brief's item line counts anywhere under its header and with one key only" {

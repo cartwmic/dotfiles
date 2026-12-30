@@ -19,11 +19,12 @@ pub enum Said {
     SameAs(str, i64),
 }
 
-/// A record may name several jobs, and then it is about one job only when they all come to the same. It names none when the owner typed the message that started
-/// `run` without a line. `run` is empty for a message into a running turn and for a board comment.
+/// A record may name several jobs, and then it is about one job only when they all come to the same. `asked` is set when the message that started `run` is, or a
+/// release holds, one that the owner typed without a line. `run` is empty for a message into a running turn and for a board comment.
 pub struct Record {
     pub at: i64,
     pub said: Vec<Said>,
+    pub asked: bool = false,
     pub run: str = "",
 }
 
@@ -149,26 +150,48 @@ priv fn said_by(lines: [str], chat: str, program: bool) -> Vec<Said> {
     if jobs.is_empty() && begins < lines.len() && keys.len() == 1u64 { [.Item(keys[0u64].clone())] } else { jobs }
 }
 
-priv fn begins_message(line: str) -> bool {
-    if !line.starts_with("[") { return false }
-    let n = 1u64
-    while n < line.len() && is_digit(line.byte(n)) { n = n + 1u64 }
-    n > 1u64 && line[n..line.len()].starts_with("] From ")
+/// What a text sent to a chat says: the jobs it names, and whether it holds a message the owner typed without one.
+pub struct Heard { pub said: Vec<Said>, pub asked: bool }
+
+priv fn hear(mut heard: Heard, lines: [str], chat: str, sender: str) {
+    let jobs = said_by(lines, chat, sender == "program")
+    if jobs.is_empty() && sender == "owner" { heard.asked = true }
+    for job in jobs.view_of() { heard.said.push(job.clone()) }
 }
 
-/// The jobs of a text sent to a chat: of each message in it when it is the release of a held chat, which numbers the messages that waited.
-pub fn said_in(text: str, chat: str, program: bool) -> Vec<Said> {
-    let release = text.starts_with("Pace check: this chat ") || (text.starts_with("[pace-check-release:") && text.contains("]\nPace check: this chat "))
-    let jobs: Vec<Said> = []
+/// The sender and time of the line "[n] From SENDER at TIME:" that begins the n-th message of a release. The queue names a program "agent" and the owner "user".
+priv fn entry(line: str, n: u64) -> Option<(str, i64)> {
+    let head = "[${n}] From "
+    if !line.starts_with(head) || !line.ends_with(":") { return .None }
+    let named = line[head.len()..(line.len() - 1u64)].clone()
+    let words = named.split(" at ")
+    if words.len() != 2u64 { return .None }
+    let at = parse_iso_ms(words[1u64])
+    if at < 0 { return .None }
+    let sender: str = if words[0u64] == "agent" { "program" } else if words[0u64] == "user" { "owner" } else { "chat" }
+    .Some((sender, at))
+}
+
+/// Reads a text sent to a chat by "owner", "chat" or "program". The release of a held chat is several messages, each with its own sender. A release quoted in
+/// one of them does not count: its numbers do not go on, or its times lie before.
+pub fn heard_in(text: str, chat: str, sender: str) -> Heard {
+    let release = sender == "program" && (text.starts_with("Pace check: this chat ") || (text.starts_with("[pace-check-release:") && text.contains("]\nPace check: this chat ")))
+    let heard = Heard { said: [], asked: false }
     let part: Vec<str> = []
+    let by = sender.clone()
+    let n = 1u64
+    let last = 0
     for line in text.lines().view_of() {
-        if release && begins_message(line) {
-            for job in said_by(part.view_of(), chat, program) { jobs.push(job.clone()) }
+        if release && entry(line, n) is .Some((next, at)) && at >= last {
+            hear(mut heard, part.view_of(), chat, by)
             part = []
+            by = next
+            last = at
+            n = n + 1u64
         } else { part.push(line.clone()) }
     }
-    for job in said_by(part.view_of(), chat, program) { jobs.push(job.clone()) }
-    jobs
+    hear(mut heard, part.view_of(), chat, by)
+    heard
 }
 
 priv fn placed(job: str, how: str) -> Placed {
@@ -240,8 +263,8 @@ pub fn place(turn: Span, book: Map<str, Chat>) -> Placed {
     if book.get_view(turn.thread) is .Some(chat) && !chat.shared && !turn.run.is_empty() {
         for r in chat.records.view_of() {
             if r.run != turn.run { continue }
+            if r.asked && had_several(chat, r.at, book, mut asked) { return placed(SEVERAL, SEVERAL) }
             if !r.said.is_empty() { return meaning(r, WRITTEN, book, mut asked) }
-            if had_several(chat, r.at, book, mut asked) { return placed(SEVERAL, SEVERAL) }
         }
     }
     worked_on(turn.thread, parse_iso_ms(turn.start), book, mut asked)
@@ -274,9 +297,9 @@ priv fn add_record(mut book: Map<str, Chat>, thread: str, move record: Record) {
 pub fn take_messages(mut book: Map<str, Chat>, cols: [str]) {
     let k = 0u64
     while k + 5u64 <= cols.len() {
-        let said = said_in(cols[k + 4u64], cols[k], cols[k + 3u64] == "program")
-        if !said.is_empty() || (cols[k + 3u64] == "owner" && !cols[k + 1u64].is_empty()) {
-            add_record(mut book, cols[k], Record { at: parse_iso_ms(cols[k + 2u64]), said: said, run: cols[k + 1u64].clone() })
+        let heard = heard_in(cols[k + 4u64], cols[k], cols[k + 3u64])
+        if !heard.said.is_empty() || (heard.asked && !cols[k + 1u64].is_empty()) {
+            add_record(mut book, cols[k], Record { at: parse_iso_ms(cols[k + 2u64]), said: heard.said, asked: heard.asked, run: cols[k + 1u64].clone() })
         }
         k = k + 5u64
     }
