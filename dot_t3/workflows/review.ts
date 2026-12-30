@@ -458,8 +458,8 @@ workflow("review", {
       const all = yield* pass("-full", once.item);
       if (!all.ok) return yield* end(once.start, () => ({ outcome: "refused", summary: all.reason }));
       ran = all;
-      firstNote = "First look: " + names + " finished. The whole review started.";
-    } else firstNote = "First look: only " + names + " read the repair, and it is not done yet. The other reviewers were not woken.";
+      firstNote = "First look: passed by " + names + ".";
+    } else firstNote = "First look: only " + names + " read the repair, and did not accept it yet. The other reviewers were not started, so nothing is still running.";
   }
   const { item, at, round, start, reviewers, refused, jobs, left } = ran;
   let { circlesLogged, earlyCircles } = ran;
@@ -516,7 +516,8 @@ workflow("review", {
     const open = record ? withMark(record) : [];
     const asked = askedRound(record, round, at);
     const waiting = ran.askedSeats.filter(seat => !asked || !finished(asked, seat)).map(seat => seat.name);
-    if (ran.first && waiting.length) firstNote = "First look: incomplete. The other reviewers were not woken.";
+    if (ran.first && waiting.length) firstNote = "First look: incomplete. The other reviewers were not started.";
+    else if (once.first && !ran.first && !waiting.length) firstNote += " The full review has finished too.";
     const answers = open.filter(finding => needsAnswer(finding)).length;
     return { outcome: waiting.length ? "incomplete" : "reviewed", summary: [
       "Review of " + item.head.slice(0, 9) + ": " + answers + " findings to answer, " + (open.length - answers) + " that stop nothing.",
