@@ -1218,8 +1218,6 @@ function nonLeadThreads() {
   return new Set([bareId(MAIN_THREAD_ID), bareId(readThreadId().threadId)]);
 }
 
-// A rerun can start before the lead stops. Only its completion must follow the
-// last turn. Pair each completion with the preceding observation of that watch.
 const sameWatch = (event: string) => ["number","repository","host","watch.startedAt","watch.headSha"]
   .map(field => `json_extract(${event}.payload_json,'$.${field}') = json_extract(pr.value,'$.${field}')`).join(" AND ");
 
@@ -1241,6 +1239,7 @@ const finishedRepeatSql = (nowIso: string) => `SELECT group_concat(json_extract(
          FROM orchestration_events prev
          WHERE prev.stream_id = t.thread_id AND prev.application_event_version = 2 AND prev.aggregate_kind = 'thread'
            AND prev.event_type = 'thread.pull-request-link-updated' AND prev.sequence < e.sequence AND ${sameWatch("prev")}
+           AND json_extract(prev.payload_json,'$.watch.checksPending') IS NOT NULL
          ORDER BY prev.sequence DESC LIMIT 1)`;
 
 const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>, only?: string) => `SELECT t.thread_id, t.title AS title,
@@ -1248,13 +1247,6 @@ const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>, o
   (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
   json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL AS pinned,
   json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT NULL AS child,
-  (SELECT text LIKE '%work remains paused%' OR text LIKE '%pause remains in effect%'
-       OR text LIKE '%after the pause lifts%' OR text LIKE '%work is paused%'
-       OR text LIKE 'paused%' OR text LIKE 'idle: paused%'
-     FROM (SELECT trim(json_extract(m.payload_json,'$.text')) AS text
-           FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id
-             AND m.role = 'assistant' AND m.streaming = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL
-           ORDER BY m.created_at DESC LIMIT 1)) AS paused,
   (${finishedRepeatSql(nowIso)}) AS repeat,
   ${WILL_WAKE_SQL(nowIso, helperSince)} AS excused
 FROM orchestration_v2_projection_threads t
@@ -1455,17 +1447,15 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
   const rows = candidates.filter(r => !excluded.has(bareId(r.thread_id)));
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
   const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
-  // Wording alone cannot establish or release a hold. Route a possible
-  // pause to the Coordinator for judgment at the normal idle deadline.
   const due = dueLeads(rows.map(r => {
     const id = r.thread_id;
-    const guarded = r.paused || listed.has(id);
+    const guarded = listed.has(id);
     const mark = alerted.leads[id];
     if (!guarded && mark?.checkHold) delete alerted.leads[id];
     const excused = r.pinned || r.child || held.has(id) || (!r.repeat && live(r));
     if (guarded && !excused && now - Date.parse(r.ended) >= LEAD_WAIT_MS &&
         !(mark?.checkHold && mark.stop === r.stop)) {
-      noteStuck(found, `Check whether the pause for lead ${id} still applies. Leave it stopped until the person who paused it releases it.`);
+      noteStuck(found, `Check whether the hold for lead ${id} still applies. Leave it stopped until the person who held it releases it.`);
       alerted.leads[id] = { stop: r.stop, remindedAt: now, told: true, checkHold: true };
     }
     return { ...r, excused: guarded || excused ? 1 : 0 };
@@ -1561,10 +1551,9 @@ const LEAD_REMINDER = "Watchdog: you stopped with an open chat, and nothing will
 async function remindLeads(now: number, leads: readonly LeadStop[], paths: ReturnType<typeof watchdogPaths>): Promise<number> {
   let sent = 0;
   for (const { threadId, stop, minutes, repeat } of leads) {
-    // A journaled scan may be replayed after a pause or a new turn.
     const sql = LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString(), new Set([threadId]), threadId);
     const [current] = await sqliteRows(paths.sqliteBin, paths.t3Db, sql);
-    if (!current || current.stop !== stop || current.paused || current.pinned || current.child ||
+    if (!current || current.stop !== stop || current.pinned || current.child ||
         (repeat ? !repeat.split(",").every(pair => String(current.repeat).split(",").includes(pair)) : current.excused)) continue;
     const state = fs.existsSync(paths.stateFile) ? fs.readFileSync(paths.stateFile, "utf8") : "";
     const holds = holdSnapshot(state, now, readAlerted(paths.alertedPath).holdAnchor);

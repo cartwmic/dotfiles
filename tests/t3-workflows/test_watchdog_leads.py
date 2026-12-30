@@ -408,29 +408,29 @@ same(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).filter((k) => k.star
 
 
 class Alarms(unittest.TestCase):
-    def test_paused_or_held_leads_get_no_reminder(self):
+    def test_held_leads_get_no_reminder_while_prose_still_wakes(self):
         scenario("paused-replay", r"""
 await begin();
 const note = path.join(scratchHome, '.local/share/coordinator-workspace/STATE.md');
 fs.mkdirSync(path.dirname(note), {recursive:true});
 fs.writeFileSync(note, '- Held: `held`\n');
 const pr = {number:17,repository:'org/project',host:'github.com',snapshot:{state:'open',checksState:'passing'},watch:{startedAt:at(-60),headSha:'a',checksPending:false,passedChecks:['build']}};
-chats = Object.fromEntries(['timed','paused','held','active','ordinary'].map(id=>[id,lead({payload:{pullRequests:[pr]}})]));
-more = {messages: ['The pause remains in effect until 10:50 UTC.', 'Work remains paused.'].map((text,i)=>({id:'answer'+i,thread:['timed','paused'][i],role:'assistant',at:T0-2*MIN,text})),
- watchEvents: Object.keys(chats).filter(thread=>thread !== 'ordinary').flatMap(thread=>[{thread,time:at(2),link:{...pr,watch:{...pr.watch,checksPending:true}}},{thread,time:at(3),link:pr}])};
-more.messages.push({id:'ordinary-answer',thread:'ordinary',role:'assistant',at:T0-2*MIN,text:'Work remains paused.'});
+chats = Object.fromEntries(['prose','held','active'].map(id=>[id,lead({payload:{pullRequests:[pr]}})]));
+more = {
+  messages: [{id:'prose-answer',thread:'prose',role:'assistant',at:T0-2*MIN,text:'Paused until the checks on #17 finish.'}],
+  watchEvents: Object.keys(chats).flatMap(thread=>[{thread,time:at(2),link:{...pr,watch:{...pr.watch,checksPending:true}}},{thread,time:at(3),link:pr}])
+};
 const first = await who(10);
 const {remindLeads, watchdogPaths} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-const stale = ['timed','paused','held'].map(threadId=>({threadId,stop:at(-5),minutes:10,repeat:"17:6"}));
+const stale = [{threadId:'held',stop:at(-5),minutes:10,repeat:"17:6"}];
 same(await remindLeads(T0+10*MIN,stale,watchdogPaths(note)),0,'replaying an older scan respects current holds');
-same(first,['active'],'no reminder on a pause or hold');
+same(first.sort(),['active','prose'],'explicit hold blocks reminder; reply wording does not');
 const later = await look(1500);
-same(later.map(([id])=>id),['coord-thread'],'only the Coordinator checks a stale hold or pause');
-for (const id of ['timed','paused','ordinary','held']) same(later[0][1].includes('lead '+id+' '),true,'review '+id);
+same(later.map(([id])=>id),['coord-thread'],'only the Coordinator checks a stale hold');
+same(later[0][1].includes('lead held '),true,'review held');
 same(await who(1505),[],'one escalation per stop');
 fs.writeFileSync(note, '');
-more.messages.push({id:'resumed',thread:'paused',role:'assistant',at:T0-MIN,text:'Work resumed.'});
-same((await who(1510)).sort(), ['held','paused'], 'only an explicit release or a new reply ends these holds');
+same(await who(1510), ['held'], 'removing the explicit hold lets the lead wake');
 """)
 
     def test_repeated_pass_wakes_once_despite_an_unrelated_card(self):
@@ -467,18 +467,19 @@ const event = (thread,time,value) => ({thread,time:at(time),link:value});
 const turn = (thread,time) => ({...event(thread,time,{}),type:'run.updated'});
 const watching = (...links) => lead({payload:{pullRequests:links}});
 chats = {early:watching(link('passing')), failed:watching(link('failing')), native:watching(link('passing')),
-         push:watching(link('passing')), twice:watching(link('passing'),link('passing',18))};
+         push:watching(link('passing')), gap:watching(link('passing')), twice:watching(link('passing'),link('passing',18))};
 more = {workflowRuns:Object.keys(chats).map(replyThreadId=>({input:{replyThreadId}})),watchEvents:[]};
 for (const [id,chat] of Object.entries(chats)) {
   for (const pr of chat.payload.pullRequests) {
     more.watchEvents.push(event(id,-2,link('pending',pr.number,id==='push'?[]:['build'])));
     if (id==='early') more.watchEvents.push(turn(id,-1));
+    if (id==='gap') more.watchEvents.push(event(id,1,{...pr,watch:{startedAt:at(-30),headSha:'a',passedChecks:['build']}}));
     more.watchEvents.push(event(id,2,pr));
     if (id==='native'||id==='push') more.watchEvents.push(turn(id,3));
   }
 }
 const got = await look(10);
-same(got.map(([id])=>id).sort(),['early','failed','twice'],'finished after stop, without native wake');
+same(got.map(([id])=>id).sort(),['early','failed','gap','twice'],'finished after stop, without native wake, even across an empty checksPending observation');
 same(got.find(([id])=>id==='twice')[1].includes('#18'),true,'both repeats in one notice');
 same(await who(11),[],'no duplicate');
 more.watchEvents.push(turn('twice',12),event('twice',13,link('pending')),event('twice',17,link('passing')));

@@ -209,9 +209,12 @@ test "a card wait needs a receipt even when no open card is listed" {
     let blocked = ready.clone()
     blocked.key = "JOB-2"
     blocked.handoff = "Waits for: answer, until card aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    let items: Vec<QueueItem> = [ready,blocked]
+    let room_card = ready.clone()
+    room_card.key = "JOB-3"
+    room_card.handoff = "Waits for: a place on codex, until card bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let items: Vec<QueueItem> = [ready,blocked,room_card]
     let eligible = current_waits(items, "2026-12-27", 0)
     let report = pick_next([], rot(), [], Set.new(), Map.new(), "2026-12-27", 0, .None)
     describe_backlog(mut report, items, eligible, Set.new(), "2026-12-27")
-    assert report.backlog_total == 2 && report.backlog_available == 1 && report.pick.is_none()
+    assert report.backlog_total == 3 && report.backlog_available == 1 && report.pick.is_none()
 }

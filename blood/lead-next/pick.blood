@@ -385,19 +385,20 @@ pub fn current_waits(items: Vec<QueueItem>, today: str, now_ns: i64) -> Vec<Queu
     for item in items { if item.group == "completed" { let _ = done.insert(item.key.clone()) } }
     let out: Vec<QueueItem> = []
     for item in items {
-        if item.handoff.starts_with("Waits for:") && !room_wait(item.handoff) {
+        if item.handoff.starts_with("Waits for:") {
             let parts = item.handoff.split(", until ")
-            if parts.len() < 2 { continue }
-            let end = parts[parts.len() - 1].trim()
-            // Only the board reader can confirm delivery. A dismissed card also disappears.
-            if end.starts_with("card ") { continue }
-            let past = if end.len() == 10 {
-                try { let _ = std.time.parse_date(end)?; std.text.cmp(end, today) != .Greater } catch { std.Malformed { .. } => false }
-            } else {
-                let time = if end.len() == 17 && end.ends_with("Z") { "${end[0u64..16u64]}:00Z" } else { end.clone() }
-                try { std.time.parse_rfc3339(time)?.ns <= now_ns } catch { std.Malformed { .. } => false }
+            if parts.len() >= 2 && parts[parts.len() - 1].trim().starts_with("card ") { continue }
+            if !room_wait(item.handoff) {
+                if parts.len() < 2 { continue }
+                let end = parts[parts.len() - 1].trim()
+                let past = if end.len() == 10 {
+                    try { let _ = std.time.parse_date(end)?; std.text.cmp(end, today) != .Greater } catch { std.Malformed { .. } => false }
+                } else {
+                    let time = if end.len() == 17 && end.ends_with("Z") { "${end[0u64..16u64]}:00Z" } else { end.clone() }
+                    try { std.time.parse_rfc3339(time)?.ns <= now_ns } catch { std.Malformed { .. } => false }
+                }
+                if !item.dependency_done && !done.contains(end) && !past { continue }
             }
-            if !item.dependency_done && !done.contains(end) && !past { continue }
         }
         out.push(item.clone())
     }

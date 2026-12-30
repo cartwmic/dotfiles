@@ -1206,19 +1206,26 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_delivered_card_releases_its_waiters_without_comments(self):
         self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]
-        self.state["items"] = items(6)
+        self.state["items"] = items(8)
         self.state["items"][0]["state"] = "s-prog"
-        self.state["items"][5]["state"] = "s-back"
-        for n, card in enumerate("aabcda", 1):
-            prefix = "" if n == 5 else "Given to: mcp:original<br>"
+        self.state["items"][5]["description_html"] = "<p>Waits for Michael: choose (card aaaaaaaa)</p>"
+        self.state["items"][6]["description_html"] = "<p>Waits for Michael: choose (card eeeeeeee)</p>"
+        self.state["items"][7]["state"] = "s-back"
+        for n, card in enumerate("aabcdefa", 1):
+            prefix = "" if n in (5, 6, 7) else "Given to: mcp:original<br>"
             self.state["comments"][f"item-{n}"] = [dict(id=str(n), created_at="1", comment_html=prefix + "Waits for: answer, until card " + card * 32)]
         before = json.dumps(self.state["comments"])
         path = Path(self.tmp.name) / ".t3/userdata/statev2.sqlite"
         path.parent.mkdir(parents=True)
         with sqlite3.connect(path) as db:
-            db.execute("CREATE TABLE workflow_steps (run_id TEXT, name TEXT, status TEXT, result_json TEXT)")
+            db.execute("CREATE TABLE workflow_steps (run_id TEXT, name TEXT, status TEXT, result_json TEXT, started_at TEXT)")
             for card in "abcd":
-                db.execute("INSERT INTO workflow_steps VALUES (?, 'reply', 'completed', ?)", (card*32, json.dumps(dict(ok=card != "b", release=card != "c"))))
+                db.execute("INSERT INTO workflow_steps VALUES (?, 'reply', 'completed', ?, '1')", (card*32, json.dumps(dict(ok=card != "b", release=card != "c"))))
+            # Legacy pre-install receipts (ok=true, no release field): e has a valid answer, f was dismissed/invalid.
+            db.execute("INSERT INTO workflow_steps VALUES (?, 'reply', 'completed', ?, '1')", ("e"*32, json.dumps(dict(ok=True))))
+            db.execute("INSERT INTO workflow_steps VALUES (?, 'log-answered', 'completed', ?, '1')", ("e"*32, json.dumps(dict(answered=True, choice="yes", text="Decision x: yes."))))
+            db.execute("INSERT INTO workflow_steps VALUES (?, 'reply', 'completed', ?, '1')", ("f"*32, json.dumps(dict(ok=True))))
+            db.execute("INSERT INTO workflow_steps VALUES (?, 'log-answered', 'completed', ?, '1')", ("f"*32, json.dumps(dict(answered=True, choice="", text="REASON MISSING"))))
         result = self.run_script("list", "WORK", "--state", "Todo", "--leads", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = json.loads(result.stdout)
@@ -1227,7 +1234,11 @@ class PlaneItemTests(unittest.TestCase):
         self.assertTrue(rows[2]["handoff"].endswith("b"*32))
         self.assertTrue(rows[3]["handoff"].endswith("c"*32))
         self.assertEqual(rows[4]["handoff"], "")
-        self.assertEqual(len(rows), 5)
+        self.assertFalse(rows[5]["waits_for_owner"])
+        self.assertEqual(rows[5]["handoff"], "")
+        self.assertFalse(rows[6]["waits_for_owner"])
+        self.assertTrue(rows[6]["handoff"].endswith("f"*32))
+        self.assertEqual(len(rows), 7)
         summary = self.run_script("list", "WORK", "--state", "Todo", "--leads", "--include-backlog", "--json")
         self.assertEqual(json.loads(summary.stdout)[-1]["group"], "backlog")
         self.assertEqual(json.dumps(self.state["comments"]), before)
@@ -1236,23 +1247,28 @@ class PlaneItemTests(unittest.TestCase):
         script = runpy.run_path(str(SCRIPT))
         forwarded_match = script["forwarded_match"]
         apply_delivered = script["apply_delivered"]
+        thread_aliases = script["thread_aliases"]
         card, newer = "a" * 32, "b" * 32
         text = "Decision example: yes."
         valid = ("2", {"text": text, "release": True})
         unreleased = ("2", {"text": text, "release": False})
+        self.assertEqual(thread_aliases("mcp:lead"), {"mcp:lead", "lead"})
+        self.assertEqual(thread_aliases("lead"), {"mcp:lead", "lead"})
         # Too early, wrong sender, or altered text must not count as delivered.
-        self.assertFalse(forwarded_match(valid, "coord", [("1", "coord", text), ("3", "other", text), ("3", "coord", text + " extra")]))
-        self.assertFalse(forwarded_match(unreleased, "coord", [("3", "coord", text)]))
-        self.assertTrue(forwarded_match(valid, "coord", [("3", "coord", "  " + text + "  ")]))
+        self.assertFalse(forwarded_match(valid, "mcp:coord", [("1", "mcp:coord", text), ("3", "other", text), ("3", "coord", text + " extra")]))
+        self.assertFalse(forwarded_match(unreleased, "mcp:coord", [("3", "coord", text)]))
+        # Matches both bare and mcp:-prefixed forwarder as well as late direct arrival (empty sender).
+        self.assertTrue(forwarded_match(valid, "mcp:coord", [("3", "coord", "  " + text + "  ")]))
+        self.assertTrue(forwarded_match(valid, "coord", [("3", None, text)]))
         rows = [
-            {"card": card, "handoff": "Waits for: answer, until card " + card, "lead": ""},
+            {"card": card[:8], "handoff": "Waits for: answer, until card " + card, "lead": ""},
             {"card": card, "handoff": "", "lead": ""},
-            {"card": card, "handoff": "Waits for: answer, until card " + newer, "lead": ""},
+            {"card": card[:8], "handoff": "Waits for: answer, until card " + newer, "lead": ""},
             {"card": "", "handoff": "Waits for: answer, until card " + card, "lead": ""},
             {"card": "", "handoff": "Waits for: answer, until card " + newer, "lead": ""},
         ]
         released = apply_delivered(rows, {card})
-        self.assertEqual([r.get("owner_released") for r in released[:3]], [card] * 3)
+        self.assertEqual([r.get("owner_released") for r in released[:3]], [card[:8], card, card[:8]])
         self.assertEqual(
             [r["handoff"] for r in released],
             ["", "", "Waits for: answer, until card " + newer, "", "Waits for: answer, until card " + newer],
