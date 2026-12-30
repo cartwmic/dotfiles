@@ -451,7 +451,7 @@ disabled = os.environ.get("MISE_DISABLE_TOOLS")
 wanted.discard(disabled)
 if sys.argv[1:] == ["reshim"] and "RESHIM_FAILS" in os.environ:
     sys.exit(1)
-if sys.argv[1:] in (["install"], ["reshim"]):   # like mise, both write the commands anew, without those of a disabled tool
+if sys.argv[1:] in (["install"], ["reshim"]):
     earlier = Path.home() / "installed-earlier"
     (Path.home() / "commands").write_text(" ".join(t for t in (earlier.read_text().split() if earlier.exists() else []) if t != disabled))
 if sys.argv[1:] == ["install"]:
@@ -503,7 +503,7 @@ class SetupScriptOnTheAgentHost(SetupScript):
         done = self.setup_script(RESHIM_FAILS="1")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("mise reshim failed", done.stdout)
-        self.assertNotEqual(codex_step(), before)   # chezmoi runs a run_onchange script again when its text changed
+        self.assertNotEqual(codex_step(), before)
 
     @unittest.skipUnless(shutil.which("mise"), "mise is not installed")
     def test_with_the_real_mise_codex_runs_by_name_after_the_setup_ran_again(self):
@@ -512,7 +512,7 @@ class SetupScriptOnTheAgentHost(SetupScript):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("#!/bin/sh\n" + text)
             path.chmod(0o755)
-        for tool in ("codex", "jq"):   # already installed, so nothing is downloaded
+        for tool in ("codex", "jq"):
             for place in ("", "bin/"):
                 program(home / ".local/share/mise/installs" / tool / "1.0.0" / (place + tool), "echo %s 1.0.0\n" % tool)
         program(home / ".local/bin/claude", "exit 0\n")
