@@ -442,13 +442,29 @@ def main(
                     if clients_dir not in sys.path:
                         sys.path.insert(0, clients_dir)
                     import main_reply_guard
-                    return main_reply_guard.check_main_reply(reply_text, session=session, is_retry=is_retry)
+                    return main_reply_guard.check_main_reply(
+                        reply_text,
+                        session=session,
+                        invocation_id=invocation_id,
+                        turn_key=turn_key,
+                        is_retry=is_retry,
+                    )
                 except Exception as exc:
-                    try:
-                        import main_reply_guard as _mrg
-                        _mrg.log_guard_event({"outcome": "error", "session": session, "is_retry": is_retry, "error": str(exc)[:200]})
-                    except Exception:
-                        pass
+                    log.record_action(
+                        action_id=_new_id(),
+                        utc=_utc_now(),
+                        action="stop",
+                        rule="main-reply-guard",
+                        playbook_id="AGENT-736",
+                        model="",
+                        mode="plain",
+                        outcome="error",
+                        confidence=None,
+                        duration_ms=0,
+                        session=session,
+                        invocation_id=invocation_id,
+                        error=str(exc)[:200],
+                    )
                     return None
 
             if stop_hook_active:

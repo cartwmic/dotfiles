@@ -138,9 +138,12 @@ class MainReplyGuardPureTests(unittest.TestCase):
     def test_pasted_cards_pass_single_multiple_and_with_surrounding_prose(self) -> None:
         rendered = {1: CARD_1_RENDERED, 2: "**2. Question**\nPhone notice\n", 201: CARD_201_RENDERED, 202: CARD_202_RENDERED}
 
-        # Single pasted card with Main's own words before and after
+        # Single pasted card with Main's own words AND an outside numbered prose list (1., 2.) must NOT trigger open cards 1 or 2 (4-neon-2)
         single_reply = (
-            "Here is the privacy question you asked about:\n\n"
+            "Two updates first:\n"
+            "1. You drag a card to another column in Plane.\n"
+            "2. A small program checks Plane every minute.\n\n"
+            "And here is the privacy question you asked about:\n\n"
             + CARD_201_RENDERED
             + "\nReply with `201 block` if you agree."
         )

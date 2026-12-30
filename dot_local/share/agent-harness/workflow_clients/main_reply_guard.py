@@ -173,18 +173,18 @@ def find_missing_cards(
         if expected and expected in norm_reply:
             present.add(n)
             matched_texts.append(expected)
-    remainder = norm_reply
+    if not matched_texts:
+        return initial, initial
+    # Strip legacy 1-19 numbered prose list prefixes on multiline text BEFORE collapsing whitespace
+    # so numbered steps outside a pasted card keep their line starts and never falsely trigger cards 1-19.
+    multiline_cleaned = strip_non_card_numbers(reply_text, rendered_cards=rendered_cards)
+    remainder = normalize_ws(multiline_cleaned)
     for txt in matched_texts:
+        norm_cleaned_card = normalize_ws(strip_non_card_numbers(txt, rendered_cards=rendered_cards))
+        if norm_cleaned_card:
+            remainder = remainder.replace(norm_cleaned_card, " ")
         remainder = remainder.replace(txt, " ")
-    # Re-extract outside references from the remainder (preserving original line structure for legacy 1-19 list filter
-    # only when no card text was matched; after replacing matched cards, check remaining bare references).
-    outside_refs = set(
-        extract_referenced_open_numbers(
-            reply_text if not matched_texts else remainder,
-            open_numbers,
-            rendered_cards=rendered_cards,
-        )
-    )
+    outside_refs = set(extract_referenced_open_numbers(remainder, open_numbers))
     mentioned = sorted(present | outside_refs)
     missing = [n for n in mentioned if n not in present]
     return mentioned, missing
@@ -260,6 +260,8 @@ def check_main_reply(
     thread_id: str | None = None,
     state_dir: Path | None = None,
     session: str = "",
+    invocation_id: str = "",
+    turn_key: str = "",
     is_retry: bool = False,
 ) -> str | None:
     """Check a Main reply against all currently numbered open questions in one batch call.
@@ -271,22 +273,26 @@ def check_main_reply(
     started = time.monotonic()
     if not is_main_thread(thread_id=thread_id, state_dir=state_dir):
         return None
+    base_fields = {
+        "session": session,
+        "invocation_id": invocation_id,
+        "turn_key": turn_key,
+        "is_retry": is_retry,
+    }
     rendered_cards, load_err = load_rendered_cards()
     if load_err:
         log_guard_event({
+            **base_fields,
             "outcome": "error-open-items",
             "error": load_err,
-            "session": session,
-            "is_retry": is_retry,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "reply_len": len(reply_text or ""),
         })
         return None
     if not rendered_cards:
         log_guard_event({
+            **base_fields,
             "outcome": "skip-no-open-cards",
-            "session": session,
-            "is_retry": is_retry,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "open_count": 0,
             "reply_len": len(reply_text or ""),
@@ -295,9 +301,8 @@ def check_main_reply(
     mentioned, missing = find_missing_cards(reply_text, rendered_cards)
     if not missing:
         log_guard_event({
+            **base_fields,
             "outcome": "pass-retry" if is_retry else "pass",
-            "session": session,
-            "is_retry": is_retry,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "open_count": len(rendered_cards),
             "mentioned": mentioned,
@@ -307,9 +312,8 @@ def check_main_reply(
         return None
     if is_retry:
         log_guard_event({
+            **base_fields,
             "outcome": "retry-still-missing",
-            "session": session,
-            "is_retry": True,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "open_count": len(rendered_cards),
             "mentioned": mentioned,
@@ -325,9 +329,8 @@ def check_main_reply(
         else:
             blocks.append(f"Card {n} could not be rendered automatically — run `fleet-view --card {n}` and paste its finished text.")
     log_guard_event({
+        **base_fields,
         "outcome": "continue",
-        "session": session,
-        "is_retry": False,
         "duration_ms": int((time.monotonic() - started) * 1000),
         "open_count": len(rendered_cards),
         "mentioned": mentioned,
