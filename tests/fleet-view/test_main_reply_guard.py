@@ -1,254 +1,307 @@
-"""Tests for main_reply_guard.py and shared `agent-check stop` wiring (Claude Code, Antigravity, Codex, Cursor)."""
+"""Tests for the AGENT-736 Part 2 plain-code Main reply guard (`main_reply_guard.py`) wired into `agent-check stop`."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
-import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
-CLIENTS = REPO / "dot_local/share/agent-harness/workflow_clients"
-AGENT_CHECK = REPO / "dot_local/bin/executable_agent-check"
-if str(CLIENTS) not in sys.path:
-    sys.path.insert(0, str(CLIENTS))
-
+sys.path.insert(0, str(REPO / "dot_local/share/agent-harness/workflow_clients"))
 import main_reply_guard as g  # noqa: E402
 
 
-OPEN_CARDS = {
-    1: {
-        "title": "Restore the indoor freezer warning",
-        "story": "The YoLink sensor should warn you if the indoor freezer warms up. It stopped reporting by December 2.",
-        "choices": ["done", "cannot", "dismissed", "other"],
-        "recommendation": "Change the battery and put the sensor back within range.",
-    },
-    95: {
-        "title": "Must a home app get your yes before sending your text to a new company?",
-        "story": "TextFold is an app on your home server. On 25 December, agents set it to use DeepSeek, a Chinese AI company.",
-        "choices": ["block", "rule-only", "no"],
-        "recommendation": "block",
-    },
-    96: {
-        "title": "Keep nightly backup schedule at 5:15 am?",
-        "story": "Nightly backup copies app data to S3 and collided with 2:25 am tests.",
-        "choices": ["yes", "no"],
-        "recommendation": "yes",
-    },
-    106: {
-        "title": "May the brake pause more of the work you didn't order?",
-        "story": "A small program is meant to pause agents when a Claude, Codex, or Google plan is used too fast. About 95% of Claude's use could never be paused.",
-        "choices": ["yes", "no"],
-        "recommendation": "yes",
-    },
-    107: {
-        "title": "Can the repaired stop order go live with these two limits?",
-        "story": "One order that stops every agent on a plan. Only stops agents on this computer and waiting messages are kept.",
-        "choices": ["yes", "no", "one-of-two"],
-        "recommendation": "yes",
-    },
-}
+CARD_95_RENDERED = """**95. Question, 2 days old**
+[VERBATIM — copy word for word]
+Must a home app get your yes before sending your text to a new company?
+
+TextFold is an app on your home server. On 25 December, agents set it to use DeepSeek, a Chinese AI company, and told you only afterwards. Today only three published test papers were found in it, so nothing stops this from happening again.
+
+→ Block. A wrong block is a quick repair, but sent text cannot be called back.
+Opened: 28 Dec
+After your answer: Home server app privacy (AGENT-610)
+
+Answers:
+- block: Require approval per company and block unapproved ones
+- rule-only: Agents must ask, no enforcement
+- no: Agents can switch and tell you afterwards
+- dismissed: Set the card aside with no answer
+- other: None of these: say what you want (needs a reason)
+"""
+
+CARD_107_RENDERED = """**107. Question, 4 hours old**
+[VERBATIM — copy word for word]
+Can the repaired stop order go live with two limits?
+
+On 28 December you asked for one order that stops your agents. Two limits were changed without asking you:
+1. It only stops agents on this computer.
+2. Waiting messages are kept, not deleted.
+
+→ Yes. Most agents run on this computer, and waiting messages can include your own orders.
+Opened: 30 Dec
+After your answer: Stop order repair (AGENT-701)
+
+Answers:
+- yes: Install after last review
+- no: Wait until both parts are added
+- only-one: Tell me which limit you accept
+- dismissed: Set the card aside with no answer
+- other: None of these: say what you want (needs a reason)
+"""
+
+CARD_1_RENDERED = """**1. Question, 6 days old**
+[VERBATIM — copy word for word]
+Restore the indoor freezer warning
+
+The YoLink sensor stopped reporting by December 2.
+
+→ Change the battery and put the sensor back within range.
+Opened: 24 Dec
+After your answer: Homelab lead
+
+Answers:
+- done: Battery changed
+- cannot: Cannot get to it
+"""
+
+
+def _write_exe(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
 
 
 class MainReplyGuardPureTests(unittest.TestCase):
-    def test_catches_bare_numbers_lists_and_multi_number_ranges_while_passing_ordinary_numbers(self):
+    def test_extract_numbers_lists_ranges_and_numbered_summaries(self) -> None:
+        open_nums = {1, 2, 95, 96, 97, 106, 107}
+        self.assertEqual(g.extract_referenced_open_numbers("95 and 106 are still waiting for you.", open_nums), [95, 106])
+        self.assertEqual(g.extract_referenced_open_numbers("Items 95-97 need answers.", open_nums), [95, 96, 97])
+        self.assertEqual(g.extract_referenced_open_numbers("Items 95 to 97 need answers.", open_nums), [95, 96, 97])
+        # Numbered open-question summaries MUST be caught (2-neon-1)
         self.assertEqual(
-            g.check_reply_against_open_cards("There's nothing to decide here. 95 and 106 are still waiting for you.", OPEN_CARDS),
-            [95, 106],
+            g.extract_referenced_open_numbers(
+                "95. Must a home app get your yes? I advise block.\n1. Indoor freezer — battery dead.",
+                open_nums,
+            ),
+            [1, 95],
         )
-        # Multi-number range 95-97 expands interior number 96
+        # Ordinary numbers (times, percentages, PRs, tickets, dates, code spans, units) MUST pass
         self.assertEqual(
-            g.check_reply_against_open_cards("Please answer 95-97 when you have a minute.", OPEN_CARDS),
-            [95, 96],
+            g.extract_referenced_open_numbers(
+                "At 10:06 am Claude was 95% used on PR #106 and AGENT-95 (`95` lines, 107 minutes, Dec 1).",
+                open_nums,
+            ),
+            [],
         )
-        self.assertEqual(
-            g.check_reply_against_open_cards("Please answer 95 to 97 when you have a minute.", OPEN_CARDS),
-            [95, 96],
+
+    def test_pasted_cards_pass_single_multiple_and_with_surrounding_prose(self) -> None:
+        rendered_map = {1: CARD_1_RENDERED, 95: CARD_95_RENDERED, 107: CARD_107_RENDERED}
+        render_fn = lambda n: (rendered_map[n], None) if n in rendered_map else ("", f"missing {n}")
+        open_nums = {1, 2, 95, 107}
+
+        # Single pasted card with Main's own words before and after
+        single_reply = (
+            "Here is the privacy question you asked about:\n\n"
+            + CARD_95_RENDERED
+            + "\nReply with `95 block` if you agree."
         )
-        ordinary = (
-            "At 8:01 am Claude was at 95% and Codex at 106.5 points. "
-            "PR #107 and AGENT-106 finished in 95 minutes on 2026-12-30 (107 tickets checked, $106 spent, https://example.test/95)."
+        mentioned, missing, _, errs = g.find_missing_cards(single_reply, open_nums, render_fn)
+        self.assertEqual(mentioned, [95])
+        self.assertEqual(missing, [])
+        self.assertEqual(errs, {})
+
+        # Multiple pasted cards (including 107 which contains inline "1." and "2." steps!) must NOT trigger open card 1 or 2
+        multi_reply = (
+            "Two questions are waiting for you:\n\n"
+            "## 95.\n"
+            + g.owner_facing_card_text(CARD_95_RENDERED)
+            + "\n\nAnd the stop order:\n\n"
+            "## 107.\n"
+            + g.owner_facing_card_text(CARD_107_RENDERED)
+            + "\n\nLet me know your answers."
         )
-        self.assertEqual(g.check_reply_against_open_cards(ordinary, OPEN_CARDS), [])
+        mentioned, missing, _, errs = g.find_missing_cards(multi_reply, open_nums, render_fn)
+        self.assertEqual(mentioned, [95, 107])
+        self.assertEqual(missing, [])
+        self.assertEqual(errs, {})
 
-    def test_catches_missing_choice_unrelated_bullets_and_three_line_list_while_ignoring_prose_steps(self):
-        # Missing choice 'one-of-two' on 107 MUST be caught even with >220 chars and Yes/No bullets (1-astra-1)
-        missing_one_choice = """\
-## 107. Can the repaired stop order go live with these two limits?
+    def test_truncated_or_altered_card_fails(self) -> None:
+        render_fn = lambda n: (CARD_95_RENDERED, None) if n == 95 else ("", "missing")
+        open_nums = {95}
 
-**What it is:** one order that stops every agent on a plan, for example when Claude is being used too fast.
-1. **It only stops agents on this computer.**
-2. **Waiting messages are kept, not deleted.**
+        # Missing Opened: / After your answer:
+        no_date = CARD_95_RENDERED.replace("Opened: 28 Dec\n", "")
+        _, missing, _, _ = g.find_missing_cards(no_date, open_nums, render_fn)
+        self.assertEqual(missing, [95])
 
-**Your choices:**
-- **Yes:** it's installed after the last review.
-- **No:** it waits until both parts are added.
+        # Missing one choice
+        no_choice = CARD_95_RENDERED.replace("- rule-only: Agents must ask, no enforcement\n", "")
+        _, missing, _, _ = g.find_missing_cards(no_choice, open_nums, render_fn)
+        self.assertEqual(missing, [95])
 
-**My advice:** yes.
-"""
-        # Note: prose steps "1. " and "2. " must NOT falsely trigger open card 1!
-        self.assertEqual(g.check_reply_against_open_cards(missing_one_choice, OPEN_CARDS), [107])
+        # Altered recommendation
+        altered_rec = CARD_95_RENDERED.replace("→ Block.", "→ No.")
+        _, missing, _, _ = g.find_missing_cards(altered_rec, open_nums, render_fn)
+        self.assertEqual(missing, [95])
 
-        # Complete 107 (including 'Only one of the two') + 3-line summary under 107 -> passes 107, catches [95, 106]
-        under_107 = missing_one_choice.replace(
-            "- **No:** it waits until both parts are added.",
-            "- **No:** it waits until both parts are added.\n- **Only one of the two:** tell me which limit you accept.",
-        ) + """
-## Still waiting for you
-- **95:** must home apps that read your papers, notes or messages get your yes before sending text to a new outside company? I advise yes, and block it.
-- **106:** may the brake pause more of the work you didn't order? I advise yes.
-"""
-        self.assertEqual(g.check_reply_against_open_cards(under_107, OPEN_CARDS), [95, 106])
-
-        # Unrelated status bullets + trailing bare mention without heading MUST be caught (1-neon-2)
-        status_with_bare_mention = """\
-Today's progress update on your home server and keyboard:
-- **Backup check:** finished cleanly at 6:00 am with zero errors across all volumes.
-- **Keyboard build:** version 15 is uploaded and ready for testing whenever you want.
-
-Still waiting on you: 1 (indoor freezer sensor).
-"""
-        self.assertEqual(g.check_reply_against_open_cards(status_with_bare_mention, OPEN_CARDS), [1])
-
-        # Full reply with all three cards (story + advice + all non-meta choices) -> passes
-        full_three = under_107.split("## Still waiting for you")[0] + """\
-## 95. Must a home app get your yes before sending your text to a new company?
-**The story:** TextFold is an app on your home server. On 25 December, agents set it to use DeepSeek, a Chinese AI company.
-- **Block:** agents ask you once per company, and your home server refuses unapproved companies.
-- **Rule only:** agents must ask, but nothing enforces it.
-- **No:** agents can switch and tell you afterwards.
-**My advice:** block.
-
-## 106. May the brake pause more of the work you didn't order?
-**The story:** A small program is meant to pause agents when a Claude, Codex, or Google plan is used too fast. About 95% of Claude's use could never be paused.
-- **Yes:** the brake pauses more unrequested work so plans last.
-- **No:** the brake keeps skipping most work.
-**My advice:** yes.
-"""
-        self.assertEqual(g.check_reply_against_open_cards(full_three, OPEN_CARDS), [])
-
-    def test_passes_comma_heading_and_fallback_text_includes_choices(self):
-        reply_comma = """\
-## 95, from the beginning
-TextFold is an app on your home server. On 25 December, agents set it to use DeepSeek, a Chinese AI company.
-- **Yes, and block it:** agents ask you once per company, and your home server refuses unapproved companies.
-- **Yes, but only as a rule:** agents must ask, but nothing enforces it.
-- **No:** agents can switch and tell you afterwards.
-**My advice:** yes, and block it.
-"""
-        self.assertEqual(g.check_reply_against_open_cards(reply_comma, OPEN_CARDS), [])
-        fb = g._fallback_card_text(95, OPEN_CARDS[95])
-        self.assertIn("Answers:", fb)
-        self.assertIn("- block", fb)
-        self.assertIn("→ block", fb)
+        # Bare mention inside a long bulleted status reply
+        status_reply = (
+            "Three updates finished today:\n"
+            "- **Brake redesign:** replayed 24 hours of usage.\n"
+            "- **Review loop:** cut repeat full rereads.\n"
+            "Still waiting on you: 95 (TextFold privacy)."
+        )
+        _, missing, _, _ = g.find_missing_cards(status_reply, open_nums, render_fn)
+        self.assertEqual(missing, [95])
 
 
 class AgentCheckStopIntegrationTests(unittest.TestCase):
-    def test_agent_check_stop_guards_main_cards_and_gates_across_harnesses_and_logs_retries_and_errors(self):
-        tmp = Path(tempfile.mkdtemp(prefix="main-guard-ac-"))
-        self.addCleanup(shutil.rmtree, tmp, True)
-        state = tmp / "agent-ops"
-        state.mkdir(parents=True)
-        (state / "main-thread-id").write_text("main-thread-1\n", encoding="utf-8")
-        (state / "card-numbers.json").write_text(
-            json.dumps({"next": 97, "by_run": {"run-95": 95, "run-gate": 96}}), encoding="utf-8"
-        )
-        (state / "card-paragraphs.json").write_text(
-            json.dumps({"run-95": "TextFold privacy\n\nTextFold is an app on your home server."}), encoding="utf-8"
-        )
-        # Real open-items --json schema including BOTH a decision card (95) AND an owner gate (96)
-        fake_oi = tmp / "open-items"
-        fake_oi.write_text(
-            "#!/bin/sh\ncat <<'EOF'\n" + json.dumps([
-                {"kind": "card", "runId": "run-95", "question": "Must a home app get your yes?", "recommendation": "block",
-                 "choices": [{"value": "block", "description": "Block new companies"}, {"value": "no", "description": "Allow"}]},
-                {"kind": "gate", "mover": "owner", "runId": "run-gate", "question": "Approve live deploy?", "recommendation": "yes",
-                 "choices": [{"value": "yes", "description": "Deploy"}, {"value": "no", "description": "Hold"}]},
-            ]) + "\nEOF\n",
+    def _make_env(self, td: Path, *, open_items_exit: int = 0) -> tuple[dict[str, str], Path]:
+        st = td / "state/agent-ops"
+        st.mkdir(parents=True)
+        (st / "main-thread-id").write_text("main-tid-123\n", encoding="utf-8")
+        (st / "card-numbers.json").write_text(
+            json.dumps({
+                "next": 111,
+                "by_run": {
+                    "run-95": 95,
+                    "run-folded-96": 96,
+                    "run-gate-108": 108,
+                    "run-gate-none-109": 109,
+                    "run-gate-unknown-110": 110,
+                },
+            }),
             encoding="utf-8",
         )
-        fake_oi.chmod(0o755)
-        fake_fv = tmp / "fleet-view"
-        fake_fv.write_text("#!/bin/sh\nprintf '**%s. Question**\\n[VERBATIM]\\nFull story\\n→ advice\\nAnswers:\\n- yes\\n- no\\n' \"$2\"\n", encoding="utf-8")
-        fake_fv.chmod(0o755)
-        log_file = tmp / "guard.jsonl"
-        ac_state = tmp / "ac-state"
+        fake_oi = _write_exe(
+            td / "open-items",
+            f"""#!/usr/bin/env python3
+import json, sys
+if {open_items_exit} == 1:
+    sys.stderr.write("open-items crashed\\n")
+    sys.exit(1)
+print(json.dumps([
+    {{"kind": "card", "runId": "run-95", "question": "Must a home app get your yes?", "mover": "owner"}},
+    {{"kind": "gate", "runId": "run-gate-108", "question": "Approve rollout", "mover": "owner", "folded_cards": [{{"runId": "run-folded-96"}}]}},
+    {{"kind": "gate", "runId": "run-gate-none-109", "question": "Unmapped gate", "mover": None}},
+    {{"kind": "gate", "runId": "run-gate-unknown-110", "question": "Unknown mover gate", "mover": "unknown"}},
+]))
+sys.exit({open_items_exit})
+""",
+        )
+        fake_fv = _write_exe(
+            td / "fleet-view",
+            f"""#!/usr/bin/env python3
+import sys
+n = sys.argv[2] if len(sys.argv) > 2 else ""
+if n == "95":
+    print({CARD_95_RENDERED!r})
+    sys.exit(0)
+if n in ("96", "108", "109", "110"):
+    print(f"**{{n}}. Request, 1 hour old**\\n[VERBATIM — copy word for word]\\nGate {{n}} title\\n\\nFull gate {{n}} story.\\n\\n→ Approve.\\nOpened: 30 Dec\\nAfter your answer: Lead\\n\\nAnswers:\\n- approve: Go ahead\\n- deny: Stop")
+    sys.exit(0)
+sys.stderr.write("card not found\\n")
+sys.exit(1)
+""",
+        )
+        log_path = td / "guard.jsonl"
+        ac_state = td / "ac-state"
         ac_state.mkdir()
-        # Disable LLM rules in agent-check via off switch? No: pass --rule with no key or stub config so agent-check runs cleanly
-        base_env = {
-            **os.environ,
-            "XDG_STATE_HOME": str(tmp),
-            "FLEET_VIEW_STATE": str(state),
-            "MAIN_REPLY_GUARD_OPEN_ITEMS_BIN": str(fake_oi),
-            "MAIN_REPLY_GUARD_FLEET_VIEW_BIN": str(fake_fv),
-            "MAIN_REPLY_GUARD_LOG": str(log_file),
-            "AGENT_CHECK_STATE_DIR": str(ac_state),
-            "AGENT_CHECK_OFF": "0",
-        }
-        # 1. Direct check_main_reply catches BOTH card 95 and owner gate 96 on Main
-        reason = g.check_main_reply("95 and 96 are still waiting for you.", thread_id="main-thread-1", state_dir=state, session="s1")
-        # Run with env set via subprocess through real `agent-check stop` (Claude Code / Antigravity / Codex / Cursor path)
-        stop_payload = json.dumps({
-            "hook_event_name": "Stop",
-            "session_id": "s1",
-            "last_assistant_message": "95 and 96 are still waiting for you.",
-            "stop_hook_active": False,
-        })
-        r_main = subprocess.run(
-            [sys.executable, "-IB", str(AGENT_CHECK), "stop"],
-            input=stop_payload, capture_output=True, text=True,
-            env={**base_env, "T3CODE_THREAD_ID": "main-thread-1"},
-        )
-        self.assertEqual(r_main.returncode, 2, r_main.stderr)
-        self.assertIn("95, 96", r_main.stderr)
-        self.assertIn("**95. Question**", r_main.stderr)
-        self.assertIn("**96. Question**", r_main.stderr)
+        env = dict(os.environ)
+        env["XDG_STATE_HOME"] = str(td / "state")
+        env["FLEET_VIEW_STATE"] = str(st)
+        env["AGENT_OPS_STATE_DIR"] = str(st)
+        env["AGENT_CHECK_STATE_DIR"] = str(ac_state)
+        env["MAIN_REPLY_GUARD_OPEN_ITEMS_BIN"] = str(fake_oi)
+        env["MAIN_REPLY_GUARD_FLEET_VIEW_BIN"] = str(fake_fv)
+        env["MAIN_REPLY_GUARD_LOG"] = str(log_path)
+        env["T3CODE_THREAD_ID"] = "main-tid-123"
+        env["AGENT_CHECK_OFF"] = "0"
+        return env, log_path
 
-        # 2. Retry with still-missing reply returns 0 (no infinite loop) AND logs retry-still-missing
-        retry_payload = json.dumps({
-            "hook_event_name": "Stop",
-            "session_id": "s1",
-            "last_assistant_message": "95 is still waiting.",
-            "stop_hook_active": True,
-        })
-        r_retry = subprocess.run(
-            [sys.executable, "-IB", str(AGENT_CHECK), "stop"],
-            input=retry_payload, capture_output=True, text=True,
-            env={**base_env, "T3CODE_THREAD_ID": "main-thread-1"},
+    def _run_agent_check_stop(self, env: dict[str, str], payload: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-IB", str(REPO / "dot_local/bin/executable_agent-check"), "stop"],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=20,
+            check=False,
         )
-        self.assertEqual(r_retry.returncode, 0, r_retry.stderr)
 
-        # 3. Non-Main thread never triggers guard
-        r_other = subprocess.run(
-            [sys.executable, "-IB", str(AGENT_CHECK), "stop"],
-            input=stop_payload, capture_output=True, text=True,
-            env={**base_env, "T3CODE_THREAD_ID": "lead-thread-99"},
+    def test_agent_check_stop_guards_cards_gates_folded_and_exit2_and_matches_cursor_regex(self) -> None:
+        # Load cursor_agent_check.REFUSAL_RE directly to prove Cursor accepts our refusal format (2-neon-4)
+        spec = importlib.util.spec_from_file_location(
+            "cursor_agent_check",
+            REPO / "dot_local/share/agent-harness/hooks/executable_cursor_agent_check.py",
         )
-        self.assertNotIn("open decision card(s)", r_other.stderr)
+        assert spec and spec.loader
+        cursor_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cursor_mod)
 
-        # 4. Failing open-items logs error-open-items (never masked as skip-no-open-cards)
-        bad_oi = tmp / "bad-open-items"
-        bad_oi.write_text("#!/bin/sh\necho boom >&2; exit 1\n", encoding="utf-8")
-        bad_oi.chmod(0o755)
-        r_err = subprocess.run(
-            [sys.executable, "-IB", str(AGENT_CHECK), "stop"],
-            input=stop_payload, capture_output=True, text=True,
-            env={**base_env, "T3CODE_THREAD_ID": "main-thread-1", "MAIN_REPLY_GUARD_OPEN_ITEMS_BIN": str(bad_oi)},
-        )
-        self.assertEqual(r_err.returncode, 0)
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            # Test with open-items exit 2 (missing gate-movers.json, valid JSON on stdout)
+            env, log_path = self._make_env(td, open_items_exit=2)
 
-        rows = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        outcomes = [row["outcome"] for row in rows]
-        self.assertIn("continue", outcomes)
-        self.assertIn("retry-still-missing", outcomes)
-        self.assertIn("error-open-items", outcomes)
-        for row in rows:
-            self.assertEqual(row["action"], "main-reply-guard")
-            self.assertIn("id", row)
-            self.assertIn("duration_ms", row)
+            # 1. Incomplete mention of decision card 95, folded card 96, owner gate 108, mover=None 109, mover=unknown 110
+            res = self._run_agent_check_stop(
+                env,
+                {"session_id": "s1", "last_assistant_message": "95, 96, 108, 109 and 110 are still waiting."},
+            )
+            self.assertEqual(res.returncode, 2, msg=res.stderr)
+            self.assertIsNotNone(cursor_mod.REFUSAL_RE.search(res.stderr), msg=res.stderr)
+            for num in ("95", "96", "108", "109", "110"):
+                self.assertIn(f"## {num}.", res.stderr)
+
+            # 2. Pasted finished text for 95 passes cleanly
+            res_ok = self._run_agent_check_stop(
+                env,
+                {"session_id": "s1", "last_assistant_message": "Here is 95:\n\n" + CARD_95_RENDERED},
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+
+            # 3. Retry with still-missing card logs retry-still-missing and exits 0 (no infinite loop)
+            res_retry = self._run_agent_check_stop(
+                env,
+                {"session_id": "s1", "stop_hook_active": True, "last_assistant_message": "Still 95."},
+            )
+            self.assertEqual(res_retry.returncode, 0)
+
+            # 4. Non-Main thread skips completely
+            env_other = dict(env, T3CODE_THREAD_ID="other-thread-999")
+            res_other = self._run_agent_check_stop(
+                env_other,
+                {"session_id": "s2", "last_assistant_message": "95 is waiting."},
+            )
+            self.assertEqual(res_other.returncode, 0)
+
+            events = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual([e["outcome"] for e in events], ["continue", "pass", "retry-still-missing"])
+            for e in events:
+                self.assertEqual(e["action"], "main-reply-guard")
+                self.assertTrue(e["id"])
+                self.assertIn("duration_ms", e)
+
+    def test_agent_check_stop_logs_open_items_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            env, log_path = self._make_env(td, open_items_exit=1)
+            res = self._run_agent_check_stop(
+                env,
+                {"session_id": "s-err", "last_assistant_message": "95 is waiting."},
+            )
+            self.assertEqual(res.returncode, 0)
+            events = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["outcome"], "error-open-items")
+            self.assertIn("open-items exited 1", events[0]["error"])
 
 
 if __name__ == "__main__":

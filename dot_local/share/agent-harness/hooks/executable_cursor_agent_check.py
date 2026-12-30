@@ -38,7 +38,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-RULES = ("unverified-assertion", "intent-preservation")
+RULES = ("unverified-assertion", "intent-preservation", "main-reply-guard")
 REFUSAL_RE = re.compile(r"^agent-check \[(?:%s) / playbook:" % "|".join(re.escape(r) for r in RULES), re.MULTILINE)
 DEFAULT_DEADLINE_S = 20.0
 KILL_SLACK_S = 3.0
