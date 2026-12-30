@@ -515,6 +515,17 @@ same([coordLines(), forwardRows().length], [['Decision k1: dismissed.' + BY], 0]
 
 # T3 restarts in the middle of the reply step, so the step runs again from its start and cannot know whether it already sent the answer. T3's own record decides.
 RESTART = r"""
+for (const [choice, wantRelease] of [['pick', true], ['dismissed', false]]) {
+  fresh();
+  const s = await sim.start('k1', base());
+  await sim.signal(s.runId, 'decision', 'a-1', JSON.stringify({ choice }));
+  const rec = recs.find((r) => r.id === s.runId);
+  const { reply, 'forward-gate': forward, ...journal } = JSON.parse(JSON.stringify({ ...rec.journal, ...script.journal }));
+  delete journal['log-answered'].release;
+  record(toThread(REPLY));
+  await resume({ ...rec, journal, ended: false }, () => {});
+  same([script.journal.reply.ok, script.journal.reply.release], [true, wantRelease], `pre-install log-answered without release (${choice})`);
+}
 for (const [what, recordIs, sends, warned] of [
   ['the record shows the answer', () => record(toThread(REPLY)), 1, 0],
   ['the record shows the answer inside a message that somebody passed on', () => record(toThread(REPLY).map((c) => ({ ...c, stdin: `Passed on by the Coordinator:\n${c.stdin}` }))), 1, 0],
