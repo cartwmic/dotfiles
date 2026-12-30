@@ -303,7 +303,7 @@ class WorkChatCheckTest(unittest.TestCase):
         self.assertEqual([l["outcome"] for l in logs], ["refused", "refused", "refused"])
         self.assertEqual(len({l["run_id"] for l in logs}), 3)
 
-    def test_chezmoiignore_is_off_by_default_on_work_and_never_on_personal(self):
+    def test_chezmoiignore_is_on_by_default_on_work_and_never_on_personal(self):
         if not shutil.which("chezmoi"):
             self.skipTest("chezmoi not installed")
         ignore_src = (REPO / ".chezmoiignore").read_text(encoding="utf-8")
@@ -321,7 +321,7 @@ class WorkChatCheckTest(unittest.TestCase):
             return r.stdout.splitlines()
 
         work_base = {"profile": "axon-work-computer", "workGitHost": "git.example.invalid"}
-        self.assertIn(".local/bin/work-chat-check", render(work_base))
+        self.assertNotIn(".local/bin/work-chat-check", render(work_base))
         self.assertIn(".local/bin/work-chat-check", render({**work_base, "workChatCheck": {"enabled": False}}))
         self.assertNotIn(".local/bin/work-chat-check", render({**work_base, "workChatCheck": {"enabled": True}}))
         self.assertIn(".local/bin/work-chat-check", render({"profile": "personal", "workChatCheck": {"enabled": True}}))
