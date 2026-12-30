@@ -2,13 +2,16 @@
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import t3_store  # noqa: E402
+
 SCRIPT = REPO / "dot_local/bin/executable_work-chat-check"
 SCRIPTS_DIR = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts"
 
@@ -16,9 +19,14 @@ FAKE_PI = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 rec_dir = Path(os.environ["FAKE_DIR"])
-calls_file = rec_dir / "calls.jsonl"
-with calls_file.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "stdin": sys.stdin.read()}) + "\n")
+text = sys.stdin.read()
+with (rec_dir / "calls.jsonl").open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({
+        "argv": sys.argv[1:],
+        "cwd": os.getcwd(),
+        "pi_agent_dir": os.environ.get("PI_CODING_AGENT_DIR"),
+        "stdin": text,
+    }) + "\n")
 mode = os.environ.get("FAKE_PI_MODE", "ok")
 if mode == "exit1":
     sys.stderr.write("No API key found for work-llm\n")
@@ -29,7 +37,15 @@ if mode == "garbage":
 if mode == "badschema":
     print(json.dumps({"findings": [{"line": "not-an-int"}]}))
     sys.exit(0)
-print(json.dumps({"findings": [{"line": 2, "promise": "I will send the report.", "status": "open", "detail": "Not delivered yet."}]}))
+if "Delivered the report" in text:
+    print(json.dumps({"findings": [{"kind": "promise", "line": 3, "promise": "I will send the report.", "status": "done", "detail": "Delivered in later turn."}]}))
+elif "TAIL_PROMISE" in text:
+    print(json.dumps({"findings": [{"kind": "promise", "line": 4, "promise": "TAIL_PROMISE", "status": "open", "detail": "In second chunk."}]}))
+else:
+    print(json.dumps({"findings": [
+        {"kind": "promise", "line": 3, "promise": "I will send the report.", "status": "open", "detail": "Not delivered yet."},
+        {"kind": "ask", "line": 2, "promise": "Send the report", "status": "open", "detail": "Unanswered ask."},
+    ]}))
 '''
 
 
@@ -48,8 +64,13 @@ class WorkChatCheckTest(unittest.TestCase):
         self.pi_bin.chmod(0o755)
         self.models_json = self.home / ".pi/agent/models.json"
         self.write_models()
+        t3_store.add(
+            self.t3,
+            "orchestration_v2_projection_provider_threads",
+            payload_json=json.dumps({"nativeThreadRef": {"nativeId": "seed-t3-thread"}}),
+        )
 
-    def write_models(self, data=None):
+    def write_models(self, data=None, path=None):
         if data is None:
             data = {
                 "providers": {
@@ -57,11 +78,14 @@ class WorkChatCheckTest(unittest.TestCase):
                     "work-llm": {
                         "baseUrl": "https://gateway.example.invalid/v1",
                         "apiKey": "$WORK_LLM_API_KEY",
-                        "models": [{"id": "claude-sonnet-5-5"}, {"id": "claude-haiku-5-5"}],
+                        "models": [
+                            {"id": "claude-sonnet-5-5", "baseUrl": "https://claude-gateway.example.invalid"},
+                            {"id": "claude-haiku-5-5"},
+                        ],
                     },
                 }
             }
-        self.models_json.write_text(json.dumps(data), encoding="utf-8")
+        (path or self.models_json).write_text(json.dumps(data), encoding="utf-8")
 
     def run_check(self, *args, **env_overrides):
         env = {
@@ -69,12 +93,14 @@ class WorkChatCheckTest(unittest.TestCase):
             "HOME": str(self.home),
             "XDG_STATE_HOME": str(self.state),
             "WORK_CHAT_CHECK_SCRIPTS_DIR": str(SCRIPTS_DIR),
-            "WORK_CHAT_CHECK_MODELS_JSON": str(self.models_json),
             "WORK_CHAT_CHECK_PI_BIN": str(self.pi_bin),
             "WORK_LLM_API_KEY": "test-placeholder-token",
             "FAKE_DIR": str(self.fake),
             **env_overrides,
         }
+        env.pop("PI_CODING_AGENT_DIR", None)
+        if "PI_CODING_AGENT_DIR" in env_overrides and env_overrides["PI_CODING_AGENT_DIR"] is not None:
+            env["PI_CODING_AGENT_DIR"] = env_overrides["PI_CODING_AGENT_DIR"]
         for k, v in list(env.items()):
             if v is None:
                 env.pop(k, None)
@@ -86,14 +112,11 @@ class WorkChatCheckTest(unittest.TestCase):
             return []
         return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    def write_standalone_pi(self, name, sid, user_text, agent_text, ts="2030-05-01T10:00:00Z", parent=None):
+    def write_standalone_pi(self, name, sid, user_text, agent_text, ts="2030-05-01T10:00:00Z"):
         p = self.home / ".pi/agent/sessions/proj" / f"{name}.jsonl"
         p.parent.mkdir(parents=True, exist_ok=True)
-        header = {"type": "session", "version": 3, "id": sid}
-        if parent:
-            header["parentSession"] = str(parent)
         rows = [
-            header,
+            {"type": "session", "version": 3, "id": sid},
             {"type": "message", "id": f"{sid}-1", "timestamp": ts, "message": {"role": "user", "content": [{"type": "text", "text": user_text}]}},
             {"type": "message", "id": f"{sid}-2", "timestamp": "2030-05-01T10:01:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": agent_text}]}},
         ]
@@ -101,7 +124,7 @@ class WorkChatCheckTest(unittest.TestCase):
         os.utime(p, (1903860100, 1903860100))
         return p
 
-    def test_refuses_without_calling_pi_when_gateway_provider_or_model_or_key_is_missing(self):
+    def test_refuses_without_calling_pi_on_missing_gateway_model_url_key_or_t3_store(self):
         self.write_standalone_pi("solo", "pi-1", "Send the report", "I will send the report.")
 
         # 1. Missing models.json
@@ -118,61 +141,126 @@ class WorkChatCheckTest(unittest.TestCase):
         self.assertIn("work-llm", r.stderr)
         self.assertEqual(self.calls(), [])
 
-        # 3. Model outside work-llm -> refused, no fallback
+        # 3. Invalid per-model baseUrl override -> refused
+        self.write_models({"providers": {"work-llm": {"baseUrl": "https://gw.example.invalid/v1", "apiKey": "$WORK_LLM_API_KEY",
+                                                      "models": [{"id": "claude-sonnet-5-5", "baseUrl": "not-a-url"}]}}})
+        r = self.run_check("--now", "2030-05-01T12:00:00Z")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("invalid baseUrl", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+        # 4. Separate PI_CODING_AGENT_DIR without models.json -> refused (never approves default dir while Pi uses override)
         self.write_models()
+        other_dir = self.tmp / "other-pi-dir"
+        other_dir.mkdir()
+        r = self.run_check("--now", "2030-05-01T12:00:00Z", PI_CODING_AGENT_DIR=str(other_dir))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(str(other_dir), r.stderr)
+        self.assertEqual(self.calls(), [])
+
+        # 5. Model outside work-llm -> refused
         r = self.run_check("--now", "2030-05-01T12:00:00Z", "--model", "deepseek-v4-pro")
         self.assertEqual(r.returncode, 2)
         self.assertIn("not in provider 'work-llm'", r.stderr)
         self.assertEqual(self.calls(), [])
 
-        # 4. Missing WORK_LLM_API_KEY and non-wrapper pi -> refused
+        # 6. Missing WORK_LLM_API_KEY and non-wrapper pi -> refused
         r = self.run_check("--now", "2030-05-01T12:00:00Z", WORK_LLM_API_KEY=None)
         self.assertEqual(r.returncode, 2)
         self.assertIn("WORK_LLM_API_KEY", r.stderr)
         self.assertEqual(self.calls(), [])
 
-    def test_reads_standalone_chats_excludes_t3_links_and_pins_pi_to_work_llm_only(self):
-        solo = self.write_standalone_pi("solo", "pi-solo", "Send the report", "I will send the report.")
-        linked = self.write_standalone_pi("linked", "pi-linked", "T3 chat", "Handled in T3.")
-        db = sqlite3.connect(self.t3 / "userdata/statev2.sqlite")
-        db.execute("CREATE TABLE orchestration_v2_projection_provider_threads (payload_json TEXT)")
-        db.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?)",
-                   (json.dumps({"nativeThreadRef": {"nativeId": str(linked)}}),))
-        db.commit()
-        db.close()
+        # 7. Missing T3 store -> fails closed instead of treating T3 chats as standalone
+        r = self.run_check("--now", "2030-05-01T12:00:00Z", "--t3-home", str(self.tmp / "missing-t3"))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("T3 store not found", r.stderr)
+        self.assertEqual(self.calls(), [])
 
-        # Dry run checks gateway and counts chats without calling pi or writing state.json
+    def test_reads_all_five_sources_excludes_t3_and_closes_delivered_promises_across_runs(self):
+        # 1. Pi standalone + Pi T3-linked
+        pi_solo = self.write_standalone_pi("solo", "pi-solo", "Send the report", "I will send the report.")
+        pi_linked = self.write_standalone_pi("linked", "pi-linked", "T3 chat", "Handled in T3.")
+        t3_store.add(
+            self.t3,
+            "orchestration_v2_projection_provider_threads",
+            payload_json=json.dumps({"nativeThreadRef": {"nativeId": str(pi_linked)}}),
+        )
+        # 2. Claude standalone
+        c_path = self.home / ".claude/projects/proj/c1.jsonl"
+        c_path.parent.mkdir(parents=True)
+        c_path.write_text(json.dumps({"type": "user", "entrypoint": "cli", "origin": {"kind": "human"}, "timestamp": "2030-05-01T10:02:00Z",
+                                      "message": {"role": "user", "content": "Claude ask"}}) + "\n")
+        os.utime(c_path, (1903860120, 1903860120))
+        # 3. Codex standalone
+        x_path = self.home / ".codex/sessions/2030/05/01/rollout-x1.jsonl"
+        x_path.parent.mkdir(parents=True)
+        x_path.write_text("".join(json.dumps(r) + "\n" for r in [
+            {"timestamp": "2030-05-01T10:03:00Z", "type": "session_meta", "payload": {"id": "codex-solo", "source": "cli"}},
+            {"timestamp": "2030-05-01T10:03:05Z", "type": "event_msg", "payload": {"type": "user_message", "message": "Codex ask"}},
+        ]))
+        os.utime(x_path, (1903860185, 1903860185))
+        # 4. Cursor standalone (untimed)
+        u_path = self.home / ".cursor/projects/proj/agent-transcripts/u1.jsonl"
+        u_path.parent.mkdir(parents=True)
+        u_path.write_text(json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "Cursor ask"}]}}) + "\n")
+        os.utime(u_path, (1903860190, 1903860190))
+        # 5. Antigravity standalone
+        a_path = self.home / ".gemini/antigravity/brain/agy-1/.system_generated/logs/transcript.jsonl"
+        a_path.parent.mkdir(parents=True)
+        a_path.write_text(json.dumps({"step_index": 1, "created_at": "2030-05-01T10:04:00Z", "type": "USER", "source": "USER_EXPLICIT", "content": "Agy ask"}) + "\n")
+        os.utime(a_path, (1903860240, 1903860240))
+
+        # Dry run sees all 5 standalone sources without calling pi
         dry = self.run_check("--now", "2030-05-01T12:00:00Z", "--dry-run")
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        self.assertEqual(json.loads(dry.stdout)["chats"], 1)
+        self.assertEqual(json.loads(dry.stdout)["chats"], 5)
         self.assertEqual(self.calls(), [])
-        self.assertFalse((self.state / "work-chat-check/state.json").exists())
 
-        # Real run judges only the unlinked standalone chat via work-llm with locked-down flags
-        r = self.run_check("--now", "2030-05-01T12:00:00Z")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        summary = json.loads(r.stdout)
-        self.assertEqual((summary["outcome"], summary["provider"], summary["model"], summary["chats"], summary["findings"]),
-                         ("ok", "work-llm", "claude-sonnet-5-5", 1, 1))
+        # Run 1 judges all 5 via work-llm only and tracks open promise for pi-solo
+        r1 = self.run_check("--now", "2030-05-01T12:00:00Z")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        summary = json.loads(r1.stdout)
+        self.assertEqual((summary["outcome"], summary["chats"], summary["open_promises"], summary["open_asks"]), ("ok", 5, 5, 5))
         calls = self.calls()
-        self.assertEqual(len(calls), 1)
-        argv = calls[0]["argv"]
-        self.assertEqual(argv[argv.index("--provider") + 1], "work-llm")
-        self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-5")
-        for flag in ("-p", "--no-tools", "--no-extensions", "--no-mcp", "--no-context-files", "--no-skills"):
-            self.assertIn(flag, argv)
-        self.assertEqual(argv[argv.index("--session-dir") + 1], str(self.state / "work-chat-check/sessions"))
-        self.assertIn("Send the report", calls[0]["stdin"])
-        self.assertNotIn("T3 chat", calls[0]["stdin"])
+        self.assertEqual(len(calls), 5)
+        for c in calls:
+            argv = c["argv"]
+            self.assertEqual(argv[argv.index("--provider") + 1], "work-llm")
+            self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-5")
+            for flag in ("-p", "--no-tools", "--no-extensions", "--no-mcp", "--no-context-files", "--no-skills"):
+                self.assertIn(flag, argv)
+            self.assertEqual(c["pi_agent_dir"], str(self.home / ".pi/agent"))
+            self.assertNotIn("T3 chat", c["stdin"])
 
-        findings = [json.loads(l) for l in (self.state / "work-chat-check/findings.jsonl").read_text().splitlines()]
-        self.assertEqual(len(findings), 1)
-        self.assertEqual(findings[0]["promise"], "I will send the report.")
-
-        # Second run over same window does not re-call pi
-        r2 = self.run_check("--now", "2030-05-01T12:00:00Z")
+        # Append delivery to pi-solo and run window 2 -> prior open promise is passed to judge and closed
+        with pi_solo.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "message", "id": "pi-solo-3", "timestamp": "2030-05-01T13:00:00Z",
+                                 "message": {"role": "assistant", "content": [{"type": "text", "text": "Delivered the report."}]}}) + "\n")
+        os.utime(pi_solo, (1903870800, 1903870800))
+        r2 = self.run_check("--now", "2030-05-01T14:00:00Z")
         self.assertEqual(r2.returncode, 0, r2.stderr)
-        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(json.loads(r2.stdout)["open_promises"], 0)
+        last_call = self.calls()[-1]
+        self.assertIn("Prior open promises in this chat:", last_call["stdin"])
+        st = json.loads((self.state / "work-chat-check/state.json").read_text())
+        self.assertNotIn("standalone-pi-", " ".join(st["open_promises"].keys()))
+
+    def test_long_chat_chunks_without_dropping_tail_promises(self):
+        p = self.home / ".pi/agent/sessions/proj/long.jsonl"
+        p.parent.mkdir(parents=True)
+        rows = [
+            {"type": "session", "version": 3, "id": "pi-long"},
+            {"type": "message", "id": "l1", "timestamp": "2030-05-01T10:00:00Z", "message": {"role": "user", "content": [{"type": "text", "text": "A" * 400}]}},
+            {"type": "message", "id": "l2", "timestamp": "2030-05-01T10:01:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "B" * 400}]}},
+            {"type": "message", "id": "l3", "timestamp": "2030-05-01T10:02:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "TAIL_PROMISE"}]}},
+        ]
+        p.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        os.utime(p, (1903860120, 1903860120))
+        r = self.run_check("--now", "2030-05-01T12:00:00Z", WORK_CHAT_CHECK_MAX_BYTES="600")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreaterEqual(len(self.calls()), 2)
+        findings = [json.loads(l) for l in (self.state / "work-chat-check/findings.jsonl").read_text().splitlines()]
+        self.assertTrue(any(f["promise"] == "TAIL_PROMISE" for f in findings))
 
     def test_judge_failure_aborts_without_fallback_or_advancing_window(self):
         self.write_standalone_pi("solo", "pi-fail", "Send the report", "I will send the report.")
@@ -184,6 +272,7 @@ class WorkChatCheckTest(unittest.TestCase):
                 self.assertFalse((self.state / "work-chat-check/findings.jsonl").exists())
         logs = [json.loads(l) for l in (self.state / "work-chat-check/log.jsonl").read_text().splitlines()]
         self.assertEqual([l["outcome"] for l in logs], ["refused", "refused", "refused"])
+        self.assertEqual(len({l["run_id"] for l in logs}), 3)
 
     def test_chezmoiignore_is_off_by_default_on_work_and_never_on_personal(self):
         if not shutil.which("chezmoi"):
