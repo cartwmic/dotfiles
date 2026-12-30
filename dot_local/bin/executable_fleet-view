@@ -928,7 +928,7 @@ def read_unread_results(thread, since, now, explicit_since=None, notices_file=No
     sync_error = None
     confirm_failed = False
     t3_db = Path(os.environ.get("FLEET_VIEW_T3_DB") or Path.home() / ".t3/userdata/statev2.sqlite")
-    if save_shown and t3_db.is_file():
+    if save_shown:
         confirm_argv = [cmd, "confirm-shown", "--thread", thread, "--db", str(t3_db), "--state", str(state_file)]
         if check_in_id:
             confirm_argv += ["--check-in-id", str(check_in_id)]

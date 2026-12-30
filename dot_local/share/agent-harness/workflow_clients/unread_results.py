@@ -77,11 +77,11 @@ Usage:
   unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--db PATH] [--state PATH] [--log PATH]
   unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]
   unread-results confirm-shown --thread ID [--db PATH] [--check-in-id ID] [--state PATH] [--log PATH]
-  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--db PATH] [--state PATH] [--log PATH]
+  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]
   unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
   unread-results keep (<N>... | --id ID | --subject NAME | --archive) [--thread ID] [--state PATH] [--log PATH]
   unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]
-  unread-results cutover --id ID --url URL [--page-file PATH] [--label TEXT] [--keep-doc-since ISO] [--before ISO] [--state PATH] [--log PATH]
+  unread-results cutover --id ID --url URL --page-file PATH [--label TEXT] [--state PATH] [--log PATH]
   unread-results restore-cutover --id ID [--state PATH] [--log PATH]
   unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]
   unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
@@ -115,19 +115,20 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
   "updates": [
     {
       "id": "existing item id from <state>",
-      "kind": "optional 'doc' when a waiting question now delivers a linked report, page, file or trial",
+      "kind": "optional 'doc' when a waiting question now delivers a linked report/page/file/trial, or 'news'/'answer' when resolving an unresolved failure notice",
       "result": "Updated 1-2 plain sentences with the newer answer, finished report, newer version, or correction",
       "links": ["https://..."],
       "source_message_id": "exact message_id supplying the update",
       "board_items": ["optional board item key(s) from <board_items> if clearly about that item"],
-      "open_question": false
+      "open_question": false,
+      "open_work": false
     }
   ]
 }
 
 Rules:
-1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER emit UPDATE — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
-2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
+1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER emit UPDATE to rewrite their text — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question; ONLY when a later fix resolves a READ-ONLY `unresolved` failure notice, emit an UPDATE with `"open_work": false, "kind": "news"` and the fix text so the original failure leaves open-work while a new resolved entry is recorded. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
+2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="chore" with "open_work": true for any step or action that only the owner can do (even in ordinary words without a "Chore:" prefix, e.g. plugging in a cable, rebooting a device, or approving a physical task). Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
 3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet." and "open_question": true.
 4. NEVER auto-clear items. Clearing happens only through the explicit seen command.
 5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs. Never invent missing facts. For a single answer whose message has one `Background:` line, omit the `Background:` facts from `result` (the program attaches that line separately) and keep `result` to 1-2 plain sentences on the answer itself. When a message has no `Background:` line or mixes multiple answers, include only the relevant background facts (what it is, why and when it came up, what happened with a number if known, what remains unproved) in each entry's `result`.
@@ -933,9 +934,7 @@ def reply_has_last_call_signal(reply_low: str) -> bool:
             "last call",
             "leaving after this",
             "leaves the list",
-            "bring back",
             'say "keep ',
-            "keep ",
         )
     )
 
@@ -947,9 +946,7 @@ def reply_has_archive_banner_signal(reply_low: str) -> bool:
             "last time shown",
             "keep archive",
             "permanent archive",
-            "archive",
-            "moved to",
-            "older finished",
+            "older finished work archive",
         )
     )
 
@@ -978,9 +975,24 @@ def reply_carries_item(reply_low: str, reply_raw_low: str, it: dict, num_opt: in
     return False
 
 
-def extract_page_entries(text: str) -> list[tuple[str, str | None]]:
-    """Extract (item_id, optional_iso_or_date) ONLY from structured archive entry lines."""
-    out: list[tuple[str, str | None]] = []
+def reply_item_has_last_call_warning(reply_text: str, it: dict, num_opt: int | None) -> bool:
+    """Require a last-call warning phrase on the matching item's line or the next 2 lines."""
+    lines = (reply_text or "").splitlines()
+    for idx, ln in enumerate(lines):
+        ln_low = flat(ln).lower()
+        if not ln_low:
+            continue
+        if not reply_carries_item(ln_low, ln.lower(), it, num_opt):
+            continue
+        window = " ".join(flat(x).lower() for x in lines[idx : idx + 3])
+        if reply_has_last_call_signal(window):
+            return True
+    return False
+
+
+def extract_page_entries(text: str) -> list[tuple[str, str | None, str]]:
+    """Extract (item_id, optional_iso_or_date, entry_line) ONLY from structured archive entry lines."""
+    out: list[tuple[str, str | None, str]] = []
     seen: set[str] = set()
     entry_re = re.compile(
         r"^\s*(?:[-*+]\s+|#+\s+|\|\s*)\**(?:`?\[)?([mM]-\d{4,})(?:\]`?)?\**(?:\s*\((\d{4}-\d{2}-\d{2}(?:T[0-9:]+Z)?)\))?"
@@ -992,17 +1004,15 @@ def extract_page_entries(text: str) -> list[tuple[str, str | None]]:
         iid = f"m-{m.group(1)[2:]}"
         if iid not in seen:
             seen.add(iid)
-            out.append((iid, m.group(2)))
+            out.append((iid, m.group(2), flat(line)))
     return out
 
 
-def extract_page_item_ids(text: str) -> list[str]:
-    return [iid for iid, _ in extract_page_entries(text)]
-
-
 def read_finished_assistant_replies(db_path: Path, thread: str, since_utc: str) -> list[str]:
-    if not thread or not since_utc or not db_path.is_file():
+    if not thread or not since_utc:
         return []
+    if not db_path.is_file():
+        raise Failure(f"cannot read assistant replies: database not found at {db_path}", 1)
     out: list[str] = []
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
@@ -1041,7 +1051,7 @@ def apply_confirm_shown(
     shot = (store.get("last_shown") or {}).get(thread)
     if not isinstance(shot, dict):
         return auto_cleared_ids, auto_cleared_versions, auto_cleared_titles, newly_confirmed
-    parsed_replies = [(flat(r).lower(), r.lower()) for r in replies if flat(r)]
+    parsed_replies = [(r, flat(r).lower(), r.lower()) for r in replies if flat(r)]
     if not parsed_replies:
         return auto_cleared_ids, auto_cleared_versions, auto_cleared_titles, newly_confirmed
     confirmed_list = list(shot.get("confirmed_ids") or [])
@@ -1060,10 +1070,10 @@ def apply_confirm_shown(
             continue
         need_warning = (not it.get("kept_until_next")) and int(it.get("shown_count") or 0) >= 1
         matched = False
-        for r_low, r_raw_low in parsed_replies:
+        for raw_r, r_low, r_raw_low in parsed_replies:
             if not reply_carries_item(r_low, r_raw_low, it, num_by_id.get(iid)):
                 continue
-            if need_warning and not reply_has_last_call_signal(r_low):
+            if need_warning and not reply_item_has_last_call_warning(raw_r, it, num_by_id.get(iid)):
                 continue
             matched = True
             break
@@ -1089,7 +1099,7 @@ def apply_confirm_shown(
         c = store.get("cutover")
         if isinstance(c, dict) and c.get("status") == "active":
             curl = str(c.get("url") or "").strip().lower()
-            if curl and any(curl in r_raw_low and reply_has_archive_banner_signal(r_low) for r_low, r_raw_low in parsed_replies):
+            if curl and any(curl in r_raw_low and reply_has_archive_banner_signal(r_low) for _, r_low, r_raw_low in parsed_replies):
                 if c.get("kept_until_next"):
                     c["kept_until_next"] = False
                     c["shown_count"] = 1
@@ -1222,47 +1232,56 @@ def apply_cutover(
     cutover_id: str,
     url: str,
     label: str,
-    keep_doc_since: str | None,
-    before: str | None,
     now_utc: str,
-    page_ids: list[str] | None = None,
-    page_entries: list[tuple[str, str | None]] | None = None,
+    page_entries: list[tuple[str, str | None, str]] | None = None,
 ) -> tuple[list[str], dict[str, str], list[str]]:
     if not cutover_id.strip() or not url.strip():
         raise Failure("cutover requires --id and --url", 2)
+    if page_entries is None:
+        raise Failure("cutover requires --page-file PATH", 2)
+    if not page_entries:
+        raise Failure("cutover page contains no item ids", 2)
     archived_ids, archived_titles, archived_versions = [], [], {}
     ordered_items = sorted(
         store.get("items") or [],
         key=lambda x: (item_time(x), str(x.get("id") or "")),
         reverse=True,
     )
-    if page_entries is not None:
-        page_ids = [iid for iid, _ in page_entries]
-    if page_ids is None:
-        raise Failure("cutover requires --page-file PATH", 2)
-    if not page_ids:
-        raise Failure("cutover page contains no item ids", 2)
     by_id = {str(it.get("id") or ""): it for it in (store.get("items") or [])}
-    missing = [pid for pid in page_ids if pid not in by_id]
+    missing = [pid for pid, _, _ in page_entries if pid not in by_id]
     if missing:
         raise Failure(f"cutover page lists unknown item id(s): {', '.join(missing)}", 2)
-    open_bad = [pid for pid in page_ids if is_open_work(by_id[pid])]
+    open_bad = [pid for pid, _, _ in page_entries if is_open_work(by_id[pid])]
     if open_bad:
         raise Failure(f"cutover page lists open-work item(s): {', '.join(open_bad)}", 2)
-    if page_entries:
-        stale_bad: list[str] = []
-        for pid, pub_ts in page_entries:
-            if not pub_ts:
-                continue
-            cur_ts = item_time(by_id[pid])
-            if len(pub_ts) == 10:
-                if cur_ts[:10] > pub_ts:
-                    stale_bad.append(pid)
-            elif cur_ts > pub_ts:
+    undated_bad: list[str] = []
+    stale_bad: list[str] = []
+    content_bad: list[str] = []
+    for pid, pub_ts, line_txt in page_entries:
+        it = by_id[pid]
+        if not pub_ts:
+            undated_bad.append(pid)
+            continue
+        cur_ts = item_time(it)
+        if len(pub_ts) == 10:
+            if cur_ts[:10] > pub_ts:
                 stale_bad.append(pid)
-        if stale_bad:
-            raise Failure(f"cutover page has stale version for item(s): {', '.join(stale_bad)}", 2)
-    want_archive = set(page_ids)
+        elif cur_ts > pub_ts:
+            stale_bad.append(pid)
+        ln_low = line_txt.lower()
+        res_words = _significant_words(it.get("result") or "")
+        links_i = [str(l).strip().lower() for l in (it.get("links") or []) if str(l).strip()]
+        has_res = (not res_words) or any(w in ln_low for w in res_words)
+        has_link = (not links_i) or any(lu in ln_low for lu in links_i)
+        if not (has_res and has_link):
+            content_bad.append(pid)
+    if undated_bad:
+        raise Failure(f"cutover page entry missing published date for item(s): {', '.join(undated_bad)}", 2)
+    if stale_bad:
+        raise Failure(f"cutover page has stale version for item(s): {', '.join(stale_bad)}", 2)
+    if content_bad:
+        raise Failure(f"cutover page missing result or link content for item(s): {', '.join(content_bad)}", 2)
+    want_archive = {pid for pid, _, _ in page_entries}
     kept_by_primary: dict[str, dict] = {}
     for it in ordered_items:
         if it.get("status") != "unread" or it.get("in_backlog") or it.get("id") in want_archive:
@@ -1291,6 +1310,8 @@ def apply_cutover(
         archived_ids.append(it["id"])
         archived_titles.append(flat(it.get("title") or ""))
         archived_versions[it["id"]] = ts
+    if not archived_ids:
+        raise Failure("cutover page matched 0 unread items to archive", 2)
     store["cutover"] = {
         "id": cutover_id,
         "label": flat(label) or "Older finished work archive",
@@ -2087,11 +2108,12 @@ def build_bounded_state(
             lnk = f" | links={s_links}" if s_links else ""
             lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) {item_time(it)[:16]} | Q: {sc(it['request'], 140)} | A: {sc(it['result'], 180)}{lnk}")
     if verbatim_unread:
-        lines.append("ALREADY STORED VERBATIM UPDATES (read-only; NEVER emit UPDATE for these ids; emit a separate ADD for any correction, newer state, repeat failure, or distinct new question/answer):")
+        lines.append("ALREADY STORED VERBATIM UPDATES (read-only; emit a separate ADD for any correction, newer state, repeat failure, or distinct new question/answer; ONLY for an `unresolved` entry whose failure is now fixed, emit UPDATE with open_work=false and kind='news' plus the fix):")
         for it in verbatim_unread:
             s_links = [sc(u) for u in (it.get("links") or [])]
             lnk = f" | links={s_links}" if s_links else ""
-            lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) READ-ONLY | A: {sc(it['result'], 120)}{lnk}")
+            unres_tag = " [UNRESOLVED — emit UPDATE with open_work=false, kind='news' when fixed]" if it.get("kind") == "unresolved" else ""
+            lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) READ-ONLY{unres_tag} | A: {sc(it['result'], 120)}{lnk}")
     seen_updatable = [it for it in seen if not is_verbatim_notice_item(it)]
     seen_verbatim = [it for it in seen if is_verbatim_notice_item(it)]
     if seen_updatable:
@@ -2420,7 +2442,12 @@ def _append_verbatim_notice_item(
     title = first_sentence(clean_body)[:80] or f"Update from {sender}"
     author_thread = sender.strip() if _is_thread_id_token(sender) else None
     is_unresolved = any(ln.strip().lower().startswith("unresolved:") for ln in raw_lines)
-    is_chore = any(ln.strip().lower().startswith(("chore:", "to-do:", "todo:", "only you can:")) for ln in raw_lines)
+    low_body = clean_body.lower()
+    is_chore = any(
+        ln.strip().lower().startswith(("chore:", "to-do:", "todo:", "only you can:")) for ln in raw_lines
+    ) or any(
+        tok in low_body for tok in ("only you can", "action needed from you", "needs you to ", "waiting on you to ")
+    )
     if is_unresolved and kind != "doc":
         kind = "unresolved"
     elif is_chore and kind != "doc":
@@ -3418,8 +3445,6 @@ def main(argv: list[str] | None = None) -> int:
             ap.add_argument("--url", required=True)
             ap.add_argument("--page-file", required=True)
             ap.add_argument("--label", default="Older finished work archive")
-            ap.add_argument("--keep-doc-since")
-            ap.add_argument("--before")
             ap.add_argument("--check-in-id")
             ap.add_argument("--state")
             ap.add_argument("--log")
@@ -3434,13 +3459,13 @@ def main(argv: list[str] | None = None) -> int:
             with state_lock(sp):
                 store = load_store(sp)
                 archived_ids, archived_versions, _ = apply_cutover(
-                    store, ns.id, ns.url, ns.label, ns.keep_doc_since, ns.before, now_utc_str(),
+                    store, ns.id, ns.url, ns.label, now_utc_str(),
                     page_entries=page_entries,
                 )
                 save_store(sp, store)
             archived = len(archived_ids)
             sys.stdout.write(f"Archived {archived} items into cutover {ns.id}.\n")
-            sel = f"{ns.id}|{ns.url}|{ns.keep_doc_since or ''}|{ns.before or ''}|{ns.label}"
+            sel = f"{ns.id}|{ns.url}|{ns.label}"
             return finish(0, "ok", cleared=archived, count=archived, item_ids=archived_ids, item_versions=archived_versions, selection=sel)
 
         if cmd == "restore-cutover":

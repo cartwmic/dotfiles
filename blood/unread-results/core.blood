@@ -1,6 +1,6 @@
 namespace ur
 
-pub const USAGE_TEXT: str = "unread-results: keep reports, pages, chores, and open questions until done or answered, and show finished work once more with a loud last call before archiving.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--db PATH] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results confirm-shown --thread ID [--db PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--db PATH] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results keep (<N>... | --id ID | --subject NAME | --archive) [--thread ID] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results cutover --id ID --url URL [--page-file PATH] [--label TEXT] [--keep-doc-since ISO] [--before ISO] [--state PATH] [--log PATH]\n  unread-results restore-cutover --id ID [--state PATH] [--log PATH]\n  unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n\nScope (what this tool does not do and why):\n  - Waiting notices (including queued corrections) and flushed update bundles are stored verbatim (one notice = one entry, never rewritten, split, or merged in place by a model) so nothing in an earlier notice can be lost or duplicated.\n  - The owner's English and which list was posted are interpreted by Main (as with decision-answer); `seen` verifies only the owner/voice message id, thread, non-blank text, message time >= last shown list, and version-shown guard. Cleared titles are printed and `unseen` restores in one command.\n  - Default initial lookback for unread Main chats is 7 days (use --since for earlier history).\n"
+pub const USAGE_TEXT: str = "unread-results: keep reports, pages, chores, and open questions until done or answered, and show finished work once more with a loud last call before archiving.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--db PATH] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results confirm-shown --thread ID [--db PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results keep (<N>... | --id ID | --subject NAME | --archive) [--thread ID] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results cutover --id ID --url URL --page-file PATH [--label TEXT] [--state PATH] [--log PATH]\n  unread-results restore-cutover --id ID [--state PATH] [--log PATH]\n  unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n\nScope (what this tool does not do and why):\n  - Waiting notices (including queued corrections) and flushed update bundles are stored verbatim (one notice = one entry, never rewritten, split, or merged in place by a model) so nothing in an earlier notice can be lost or duplicated.\n  - The owner's English and which list was posted are interpreted by Main (as with decision-answer); `seen` verifies only the owner/voice message id, thread, non-blank text, message time >= last shown list, and version-shown guard. Cleared titles are printed and `unseen` restores in one command.\n  - Default initial lookback for unread Main chats is 7 days (use --since for earlier history).\n"
 
 @derive(std.Json)
 pub struct PartialCursor {
@@ -166,6 +166,7 @@ pub struct IdVersionsOut {
 pub struct PageEntry {
     pub id: str,
     pub published_at: Option<str> = .None,
+    pub line_text: str = "",
 }
 
 pub struct DomainErr {
@@ -1087,17 +1088,14 @@ pub fn reply_has_last_call_signal(reply_low: str) -> bool {
         || reply_low.contains("last call")
         || reply_low.contains("leaving after this")
         || reply_low.contains("leaves the list")
-        || reply_low.contains("bring back")
-        || reply_low.contains("keep ")
+        || reply_low.contains("say \"keep ")
 }
 
 pub fn reply_has_archive_banner_signal(reply_low: str) -> bool {
     reply_low.contains("last time shown")
         || reply_low.contains("keep archive")
         || reply_low.contains("permanent archive")
-        || reply_low.contains("archive")
-        || reply_low.contains("moved to")
-        || reply_low.contains("older finished")
+        || reply_low.contains("older finished work archive")
 }
 
 pub fn reply_carries_item(reply_low: str, reply_raw_low: str, it: Item, num_opt: Option<u64>) -> bool {
@@ -1127,6 +1125,21 @@ pub fn reply_carries_item(reply_low: str, reply_raw_low: str, it: Item, num_opt:
                 if reply_low.contains(w) { return true }
             }
         }
+    }
+    false
+}
+
+pub fn reply_item_has_last_call_warning(reply_text: str, it: Item, num_opt: Option<u64>) -> bool {
+    let lines: Vec<str> = []
+    for ln in std.text.split(reply_text, "\n") { lines.push(ln.clone()) }
+    for idx in 0u64..lines.len() {
+        let ln_low = ascii_lower(flat(lines[idx]))
+        if ln_low.is_empty() { continue }
+        if !reply_carries_item(ln_low, ascii_lower(lines[idx]), it, num_opt) { continue }
+        let end = if idx + 3u64 < lines.len() { idx + 3u64 } else { lines.len() }
+        let win_parts: Vec<str> = []
+        for j in idx..end { win_parts.push(ascii_lower(flat(lines[j]))) }
+        if reply_has_last_call_signal(std.text.join(win_parts, " ")) { return true }
     }
     false
 }
@@ -1186,15 +1199,7 @@ pub fn extract_page_entries(text: str) -> Vec<PageEntry> {
         } else {
             .None
         }
-        out.push(PageEntry { id: id_str, published_at: pub_ts })
-    }
-    out
-}
-
-pub fn extract_page_item_ids(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for e in extract_page_entries(text) {
-        out.push(e.id.clone())
+        out.push(PageEntry { id: id_str, published_at: pub_ts, line_text: flat(line) })
     }
     out
 }
@@ -1211,11 +1216,13 @@ pub fn apply_confirm_shown(mut store: Store, thread: str, replies: [str], now_ut
         return IdVersionsOut { ids: auto_cleared_ids, versions: auto_cleared_versions, titles: auto_cleared_titles, confirmed_ids: newly_confirmed }
     }
     let shot = prev.clone()
+    let rep_origs: Vec<str> = []
     let rep_lows: Vec<str> = []
     let rep_raw_lows: Vec<str> = []
     for r in replies {
         let fl = ascii_lower(flat(r))
         if !fl.is_empty() {
+            rep_origs.push(r.clone())
             rep_lows.push(fl)
             rep_raw_lows.push(ascii_lower(r))
         }
@@ -1248,7 +1255,7 @@ pub fn apply_confirm_shown(mut store: Store, thread: str, replies: [str], now_ut
         let matched = false
         for ri in 0u64..rep_lows.len() {
             if !reply_carries_item(rep_lows[ri], rep_raw_lows[ri], store.items[i], num_opt) { continue }
-            if need_warning && !reply_has_last_call_signal(rep_lows[ri]) { continue }
+            if need_warning && !reply_item_has_last_call_warning(rep_origs[ri], store.items[i], num_opt) { continue }
             matched = true
             break
         }
@@ -1454,13 +1461,9 @@ pub fn apply_cutover(
     cutover_id: str,
     url: str,
     label: str,
-    keep_doc_since: Option<str>,
-    before: Option<str>,
     now_utc: str,
     page_entries: Option<Vec<PageEntry>> = .None,
 ) -> IdVersionsOut fails { DomainErr } {
-    let _ = keep_doc_since
-    let _ = before
     if std.text.trim(cutover_id).is_empty() || std.text.trim(url).is_empty() {
         fail DomainErr { detail: "cutover requires --id and --url", code: 2u8 }
     }
@@ -1481,7 +1484,9 @@ pub fn apply_cutover(
     for i in 0u64..store.items.len() { idx_by_id.insert(store.items[i].id.clone(), i) }
     let missing: Vec<str> = []
     let open_bad: Vec<str> = []
+    let undated_bad: Vec<str> = []
     let stale_bad: Vec<str> = []
+    let content_bad: Vec<str> = []
     let want_archive = Set.new<str>()
     for ent in entries {
         if idx_by_id.lookup(ent.id) is .Some(ix) {
@@ -1495,6 +1500,22 @@ pub fn apply_cutover(
                 } else if std.text.cmp(cur_ts, pub_ts) is .Greater {
                     stale_bad.push(ent.id.clone())
                 }
+            } else {
+                undated_bad.push(ent.id.clone())
+            }
+            let ln_low = ascii_lower(ent.line_text)
+            let res_words = significant_words(store.items[ix].result)
+            let has_res = res_words.is_empty()
+            for w in res_words {
+                if ln_low.contains(w) { has_res = true; break }
+            }
+            let has_link = store.items[ix].links.is_empty()
+            for l in store.items[ix].links {
+                let lu = ascii_lower(std.text.trim(l))
+                if !lu.is_empty() && ln_low.contains(lu) { has_link = true; break }
+            }
+            if !has_res || !has_link {
+                content_bad.push(ent.id.clone())
             }
             let _ = want_archive.insert(ent.id.clone())
         } else {
@@ -1507,8 +1528,14 @@ pub fn apply_cutover(
     if !open_bad.is_empty() {
         fail DomainErr { detail: "cutover page lists open-work item(s): ${std.text.join(open_bad, ", ")}", code: 2u8 }
     }
+    if !undated_bad.is_empty() {
+        fail DomainErr { detail: "cutover page entry missing published date for item(s): ${std.text.join(undated_bad, ", ")}", code: 2u8 }
+    }
     if !stale_bad.is_empty() {
         fail DomainErr { detail: "cutover page has stale version for item(s): ${std.text.join(stale_bad, ", ")}", code: 2u8 }
+    }
+    if !content_bad.is_empty() {
+        fail DomainErr { detail: "cutover page missing result or link content for item(s): ${std.text.join(content_bad, ", ")}", code: 2u8 }
     }
     let kept_by_primary = Map.new<str, u64>()
     for idx in order {
@@ -1543,6 +1570,9 @@ pub fn apply_cutover(
         archived_ids.push(store.items[idx].id.clone())
         archived_titles.push(flat(store.items[idx].title))
         archived_versions.insert(store.items[idx].id.clone(), ts)
+    }
+    if archived_ids.is_empty() {
+        fail DomainErr { detail: "cutover page matched 0 unread items to archive", code: 2u8 }
     }
     store.cutover = .Some(CutoverMeta {
         id: cutover_id.clone(),

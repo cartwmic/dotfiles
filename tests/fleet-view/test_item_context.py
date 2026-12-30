@@ -1294,12 +1294,15 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             self.assertIn("Architecture page", out3)
             self.assertIn("Plug in patch cable", out3)
 
-            # Cutover archive banner renders through fleet-view, stays when unposted, retires after finished Main reply with archive banner wording
+            # Cutover archive banner renders through fleet-view on an unread item, stays when unposted, retires after finished Main reply with archive banner wording
             ur_cmd = [sys.executable, str(ROOT / "dot_local/share/agent-harness/workflow_clients/unread_results.py")]
+            # Restore m-0001 to unread so cutover archives a real unread item (not 0)
+            subprocess.run([ur_cmd[0], ur_cmd[1], "unseen", "m-0001", "--state", str(ur_path), "--log", str(state_dir / "unread-results.jsonl")], capture_output=True, text=True, env=env, check=True)
             fv_page = state_dir / "fv-archive.md"
-            fv_page.write_text("# Archive\n- [m-0001] (2026-12-30T05:05:00Z) Server fan check\n", encoding="utf-8")
+            fv_page.write_text("# Archive\n- [m-0001] (2026-12-30T05:05:00Z) Server fan check — Fan is quiet.\n", encoding="utf-8")
             r_cut = subprocess.run([ur_cmd[0], ur_cmd[1], "cutover", "--id", "cut-fv", "--url", "https://shartifacts.example.invalid/view/fv-arch", "--page-file", str(fv_page), "--state", str(ur_path), "--log", str(state_dir / "unread-results.jsonl")], capture_output=True, text=True, env=env, check=False)
             self.assertEqual(r_cut.returncode, 0, r_cut.stderr)
+            self.assertIn("Archived 1 items", r_cut.stdout)
             out_cut1 = run_fv("--since", "2026-12-30T04:00:00Z", now_iso="2026-12-30T06:25:00Z")
             self.assertIn("LAST TIME SHOWN:", out_cut1)
             self.assertIn("https://shartifacts.example.invalid/view/fv-arch", out_cut1)

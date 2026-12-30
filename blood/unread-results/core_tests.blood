@@ -244,11 +244,11 @@ test "cutover keeps recent openable items with newest-first dedup and restores l
     })
 
     let cut_entries: Vec<PageEntry> = [
-        PageEntry { id: "m-0021", published_at: .Some("2026-12-28T02:00:00Z") },
-        PageEntry { id: "m-0022", published_at: .Some("2026-12-29T02:00:00Z") },
-        PageEntry { id: "m-0024", published_at: .Some("2026-12-26T02:00:00Z") },
+        PageEntry { id: "m-0021", published_at: .Some("2026-12-28T02:00:00Z"), line_text: "- [m-0021] (2026-12-28T02:00:00Z) Old news — Done." },
+        PageEntry { id: "m-0022", published_at: .Some("2026-12-29T02:00:00Z"), line_text: "- [m-0022] (2026-12-29T02:00:00Z) Recent page — Page ready. https://shartifacts.example.invalid/view/p1" },
+        PageEntry { id: "m-0024", published_at: .Some("2026-12-26T02:00:00Z"), line_text: "- [m-0024] (2026-12-26T02:00:00Z) Old page — Old page. https://shartifacts.example.invalid/view/old1" },
     ]
-    let cut = try { apply_cutover(mut store, "cut-20261230", "https://shartifacts.example.invalid/view/arch1", "Pre-cutover archive", .Some("2026-12-27T08:00:00Z"), .None, "2026-12-30T02:00:00Z", .Some(cut_entries))? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let cut = try { apply_cutover(mut store, "cut-20261230", "https://shartifacts.example.invalid/view/arch1", "Pre-cutover archive", "2026-12-30T02:00:00Z", .Some(cut_entries))? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
     assert cut.ids.len() == 3u64
     assert store.items[0u64].status == "unread"
     assert store.items[1u64].status == "auto_cleared"
@@ -292,8 +292,8 @@ test "open work never auto-clears or archives, restored old item is numbered, an
     assert store.items[0u64].shown_count == 0u64
 
     store.items[1u64].kept_until_next = true
-    let open_entries: Vec<PageEntry> = [PageEntry { id: "m-0031", published_at: .Some("2026-12-28T02:00:00Z") }]
-    let cut = try { apply_cutover(mut store, "cut-open", "https://shartifacts.example.invalid/view/c2", "Archive", .Some("2026-12-27T08:00:00Z"), .None, "2026-12-30T02:00:00Z", .Some(open_entries))? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let open_entries: Vec<PageEntry> = [PageEntry { id: "m-0031", published_at: .Some("2026-12-28T02:00:00Z"), line_text: "- [m-0031] (2026-12-28T02:00:00Z) Finished at last call — Fan ok." }]
+    let cut = try { apply_cutover(mut store, "cut-open", "https://shartifacts.example.invalid/view/c2", "Archive", "2026-12-30T02:00:00Z", .Some(open_entries))? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
     assert cut.ids.len() == 1u64
     assert cut.ids[0u64] == "m-0031"
     assert store.items[0u64].status == "unread"

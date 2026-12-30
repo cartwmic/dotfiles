@@ -221,7 +221,9 @@ priv fn read_finished_assistant_replies(
         return out
     }
     let db_ok = try { std.sys.Fs.exists(db_path)? } catch { _ => false }
-    if !db_ok { return out }
+    if !db_ok {
+        fail DomainErr { detail: "cannot read assistant replies: database not found at ${db_path}", code: 1u8 }
+    }
     let rows = try {
         sqlite.query(
             db_path,
@@ -379,7 +381,6 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
     let set_url: Option<str> = .None
     let url_arg: Option<str> = .None
     let keep_archive = false
-    let keep_doc_since_arg: Option<str> = .None
     let page_file_arg: Option<str> = .None
     let label_arg = "19 December backlog"
     let pos: Vec<str> = []
@@ -424,7 +425,6 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             else if a == "--set-url" { set_url = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--url" { url_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--archive" { keep_archive = true }
-            else if a == "--keep-doc-since" { keep_doc_since_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--page-file" { page_file_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--label" { label_arg = next_val(raw_args.view_of(), mut i, a)? }
             else if a.starts_with("-") { fail DomainErr { detail: "unknown option: ${a}", code: 2u8 } }
@@ -599,11 +599,11 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
                 std.Malformed { .. } => fail DomainErr { detail: "invalid UTF-8 in cutover page ${pf}", code: 1u8 },
             }
             let page_entries_opt: Option<Vec<PageEntry>> = .Some(extract_page_entries(raw_pg))
-            let out = apply_cutover(mut store, cid, u, lbl, keep_doc_since_arg, before, utc, page_entries_opt)?
+            let out = apply_cutover(mut store, cid, u, lbl, utc, page_entries_opt)?
             save_store(sp, store)?
             let archived = out.ids.len()
             let _ = try { std.sys.Stdio.write_out("Archived ${archived} items into cutover ${cid}.\n")? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
-            let sel = "${cid}|${u}|${keep_doc_since_arg ?? ""}|${before ?? ""}|${lbl}"
+            let sel = "${cid}|${u}|${lbl}"
             write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .Some(archived), count: .Some(archived), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .Some(sel), shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "restore-cutover" {
