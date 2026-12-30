@@ -108,8 +108,11 @@ class WorkChatCheckTest(unittest.TestCase):
             **env_overrides,
         }
         env.pop("PI_CODING_AGENT_DIR", None)
+        env.pop("T3CODE_HOME", None)
         if "PI_CODING_AGENT_DIR" in env_overrides and env_overrides["PI_CODING_AGENT_DIR"] is not None:
             env["PI_CODING_AGENT_DIR"] = env_overrides["PI_CODING_AGENT_DIR"]
+        if "T3CODE_HOME" in env_overrides and env_overrides["T3CODE_HOME"] is not None:
+            env["T3CODE_HOME"] = env_overrides["T3CODE_HOME"]
         for k, v in list(env.items()):
             if v is None:
                 env.pop(k, None)
