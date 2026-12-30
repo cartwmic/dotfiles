@@ -757,6 +757,9 @@ class PlaneClient:
     def add_comment(self, pid, uid, text_html):
         return self.call("POST", self._p(pid, "issues/%s/comments/" % urllib.parse.quote(uid, safe="")), {"comment_html": text_html})
 
+    def delete_comment(self, pid, uid, comment_id):
+        return self.call("DELETE", self._p(pid, "issues/%s/comments/%s/" % (urllib.parse.quote(uid, safe=""), urllib.parse.quote(str(comment_id), safe=""))))
+
 
 def fetch_plane():
     base, ws, key = _plane_config()
@@ -1304,14 +1307,24 @@ def cmd_apply(args, progress):
                     "comment": act["comment"],
                 }
                 try:
+                    note = None
+                    if "priority" in patch_body and not patched_done:
+                        # First the note that this is the owner's choice: `plane-order` puts a priority back that seems to come from an agent.
+                        note = pl.add_comment(pid, act["uuid"], comment_to_html(act["comment"]))
                     if patch_body and not patched_done:
-                        pl.patch_issue(pid, act["uuid"], patch_body)
+                        try:
+                            pl.patch_issue(pid, act["uuid"], patch_body)
+                        except Failure:
+                            if note:
+                                pl.delete_comment(pid, act["uuid"], note["id"])
+                            raise
                         patched_done = True
                         exp_state, exp_prio = new_state_name, act["new_priority"]
                         progress["applied"] += 1
                         progress["pending_comments"] += 1
                         _write_private(_applied_path(artifact_id), json.dumps({**ledger_base, "commented": False}) + "\n", append=True)
-                    pl.add_comment(pid, act["uuid"], comment_to_html(act["comment"]))
+                    if not note:
+                        pl.add_comment(pid, act["uuid"], comment_to_html(act["comment"]))
                 except Failure as exc:
                     if exc.status == 429 and attempt == 0:
                         time.sleep(exc.retry_after)

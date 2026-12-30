@@ -820,6 +820,22 @@ class JourneyTests(unittest.TestCase):
         self.assertIn("Now:", self.srv.plane_comments[-1][2])
         self.assertIn("25 December 2026", self.srv.plane_comments[-1][2])
 
+    def test_a_priority_is_never_changed_before_its_note_is_on_the_item(self):
+        # Without the note `plane-order` would take the change for an agent's and put the owner's earlier priority back.
+        issue = self.srv.plane_issues["p-agent"][0]
+        issue.update(priority="urgent")
+        pub = self.run_cmd("publish")
+        self.assertEqual(pub.returncode, 0, pub.stderr)
+        aid, _, storage_key = pub.stdout.strip().splitlines()
+        self.srv.storage[(aid, storage_key)] = json.dumps({"schema": 2, "picks": {"AGENT-1": "later"}, "sentAt": "2026-12-25T04:05:00Z"})
+        self.srv.fail_comment_once = True
+        self.assertEqual(self.run_cmd("apply", aid, "--go").returncode, 1)
+        self.assertEqual((issue["priority"], self.srv.plane_patches), ("urgent", []))
+        again = self.run_cmd("apply", aid, "--go")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(issue["priority"], "low")
+        self.assertEqual([body.count("Priority for the owner: low.") for _, _, body in self.srv.plane_comments], [1])
+
     def test_apply_recovers_missing_comment_after_partial_failure(self):
         pub = self.run_cmd("publish")
         self.assertEqual(pub.returncode, 0, pub.stderr)
