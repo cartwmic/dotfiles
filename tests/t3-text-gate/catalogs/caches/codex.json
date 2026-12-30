@@ -1,0 +1,3 @@
+{"models": [
+  {"slug": "gpt-6.3-astra", "capabilities": {"optionDescriptors": [{"id": "reasoningEffort", "options": [{"id": "low"}, {"id": "medium"}, {"id": "high"}, {"id": "xhigh"}, {"id": "max"}, {"id": "ultra"}, {"id": "persistent"}]}]}}
+]}

@@ -29,7 +29,7 @@ class Gap:
 GUARDS = {
     "refuse-pattern-kill": ("pretooluse", ("refuse_pattern_kill.py", "shell_guard.py", "antigravity_guard.py"), ("shell", "search")),
     "shartifact-vouch": ("pretooluse", ("shartifact_vouch_gate.py", "vouch_adapter.py"), ("shell", "edit", "page")),
-    "t3-text-gate": ("pretooluse", ("t3_text_gate.py",), ("public-text", "job-start", "chat")),
+    "t3-text-gate": ("pretooluse", ("t3_text_gate.py",), ("public-text", "job-start", "chat", "native-helper")),
     "caller-limits": ("pretooluse", ("caller_limits.py",), "*"),
     "agent-check": ("stop", ("bin/agent-check", "cursor_agent_check.py", "antigravity_agent_check.py"), "*"),
     "role-reminder": ("sessionstart", ("caller_limits.py",), "compact"),
@@ -85,7 +85,7 @@ def server_tools(form, *others):
 
 
 TOOLS = {
-    "claude": {"shell": ("Bash", "Monitor"), "search": ("Glob", "Grep"), "read": ("Read",), "edit": ("Write", "Edit", "NotebookEdit"), **server_tools("mcp__{}__{}")},
+    "claude": {"native-helper": ("Agent",), "shell": ("Bash", "Monitor"), "search": ("Glob", "Grep"), "read": ("Read",), "edit": ("Write", "Edit", "NotebookEdit"), **server_tools("mcp__{}__{}")},
     "codex": {"shell": ("Bash",), "edit": ("apply_patch",), **server_tools("mcp__{}__{}"),
               "job-start": (*("mcp__t3_code__" + tool for _, tool in SERVER_TOOLS["job-start"]), "mcp__t3_code_direct__delegate_task"),
               "chat": ("mcp__t3_code__t3_thread_send",),

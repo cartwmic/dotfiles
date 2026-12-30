@@ -333,7 +333,7 @@ class CheckIn(FleetCase):
         card = {"kind": "card", "runId": "r-1", "question": "Where does the pump go?", "askedAt": hours_ago(2), "links": [{"label": "The pump plan", "url": "https://example.org/plan"}],
                 "choices": [{"value": "a", "description": "Move it to the pond"}, "b", {"value": "other", "description": "None of these", "requireReason": True}]}
         need = {**fleet_view.need_of(card), "n": 1}
-        self.assertEqual(fleet_view.need_lines(need, THEN)[-6:], ["The pump plan: https://example.org/plan", "", "Answers:", "- a: Move it to the pond", "- b",
+        self.assertEqual(fleet_view.need_lines(need, THEN)[-7:], ["The pump plan: https://example.org/plan", "Opened: 8 Dec", "", "Answers:", "- a: Move it to the pond", "- b",
                                                                   "- other: None of these (needs a reason)"])
 
     def test_a_request_in_full_names_its_repository_what_it_reserves_and_an_old_plan_record(self):
@@ -1859,6 +1859,89 @@ class InFlightCLI(FleetCase):
         self.assertTrue(ch_end["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ch_end)
         self.assertEqual(ch_end["Card notice"], ["Ending: decision for him — card #2 (ae598838)"], ch_end)
         self.assertEqual(ch_end["Plain answer"], ["Ending: no board item"], ch_end)
+
+    def test_pure_resolve_need_owner_card_opened_and_memo_invalidation(self):
+        titles = {"lead-1": "Homelab lead", "lead-2": "Backup lead", "raw-t": "mcp:unsettled-raw"}
+        handoffs = {
+            "AGENT-10": {"lead": "lead-1"},
+            "AGENT-11": {"handoff": "Given to: lead-2."},
+            "AGENT-12": {"handoff": "Given to: Ops steward."},
+            "AGENT-13": {"handoff": "Given to: thread:abc123"},
+            "AGENT-16": {"lead": "raw-t"},
+        }
+        plane = {
+            "AGENT-14": {"description_html": "<p>Who does it: Research &amp; Design</p><p>Other line</p>"},
+            "AGENT-15": {"description_html": "<p>Who does it: 12345678-1234-1234-1234-1234567890ab</p>"},
+        }
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-10"}, handoffs, titles, plane), "Homelab lead")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "Plane: agent-10"}, handoffs, titles, plane), "Homelab lead")
+        gate_need = fleet_view.need_of({
+            "kind": "gate", "runId": "g-1", "name": "approve-plan", "item": "g-1:approve-plan",
+            "question": "Approve?", "askedAt": "2026-12-07T14:00:00Z",
+            "folded_cards": [{"runId": "c-1", "item": "Plane: agent-10", "question": "Approve?"}],
+        })
+        req_need = fleet_view.need_of({
+            "kind": "card", "runId": "r-req", "name": "decision", "question": "Approve?",
+            "askedAt": "2026-12-07T14:00:00Z", "intent": {"plane": "Plane: agent-10", "lines": ["Do X."]},
+        })
+        self.assertEqual(fleet_view.resolve_need_owner(req_need, handoffs, titles, plane), "Homelab lead")
+        self.assertEqual(fleet_view.resolve_need_owner(gate_need, handoffs, titles, plane), "Homelab lead")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-11"}, handoffs, titles, plane), "Backup lead")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-12"}, handoffs, titles, plane), "Ops steward")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-13"}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-14"}, handoffs, titles, plane), "Research & Design")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-15"}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-16"}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "", "question": "Depends on AGENT-10?"}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"reply_to": "lead-1", "question": "Unlinked?"}, handoffs, titles, plane), "not recorded")
+
+        open_need = {
+            "n": 1, "kind": "question", "askedAt": "2026-12-07T14:00:00Z", "reply_to": None,
+            "request": None, "question": "Switch pump?", "recommendation": "Yes.", "also": [],
+            "links": [], "choices": [], "owner": "Homelab lead",
+        }
+        open_lines = fleet_view.need_lines(open_need, THEN)
+        self.assertIn("Opened: 7 Dec", open_lines)
+        self.assertIn("After your answer: Homelab lead", open_lines)
+
+        undelivered_need = dict(open_need, reply_to="lead-1", owner="not recorded")
+        undel_lines = fleet_view.need_lines(undelivered_need, THEN)
+        self.assertFalse(any(l.startswith("Opened:") for l in undel_lines), undel_lines)
+        self.assertIn("After your answer: not recorded", undel_lines)
+
+        _, h1 = fleet_view.ic.build_need_memo_key_and_hash(open_need, [])
+        _, h2 = fleet_view.ic.build_need_memo_key_and_hash(dict(open_need, owner="Backup lead"), [])
+        _, h3 = fleet_view.ic.build_need_memo_key_and_hash(dict(open_need, askedAt="2026-12-08T14:00:00Z"), [])
+        self.assertNotEqual(h1, h2)
+        self.assertNotEqual(h1, h3)
+
+    def test_cli_card_opened_and_after_your_answer_with_and_without_owner_context(self):
+        self.db.unlink()
+        con = make_db(self.db)
+        add_thread(con, "lead-pump", "p-dot", "Pump repair lead (AGENT-801)", "codex", "2026-12-08T19:30:00Z", run_status="completed")
+        con.commit()
+        con.close()
+        handoffs = self.state / "watchdog-alerted.json"
+        handoffs.write_text(json.dumps({"handoffs": {"AGENT-801": {"lead": "lead-pump"}}}), encoding="utf-8")
+        pc = self.dir / "ok-pace-check-small.py"
+        pc.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'paces': [], 'held': []}))\n", encoding="utf-8")
+        pc.chmod(0o755)
+        self.oi["json"]["stdout"] = json.dumps([
+            dict(card_entry("r-sm-1", "Switch pump schedule?", recommendation="Yes.", asked="2026-12-07T14:00:00Z"), item="AGENT-801"),
+            card_entry("r-sm-2", "Depends on AGENT-801: buy spare filters?", recommendation="Yes.", asked="2026-12-08T10:00:00Z"),
+        ])
+        for ctx_flag in ("1", "0"):
+            text = self.view(
+                FLEET_VIEW_PACE_CHECK_BIN=str(pc),
+                FLEET_VIEW_WATCHDOG_ALERTED=str(handoffs),
+                FLEET_VIEW_OWNER_CONTEXT=ctx_flag,
+            )
+            c1 = text.split("**1. ", 1)[1].split("**2. ", 1)[0]
+            c2 = text.split("**2. ", 1)[1].split("# Open changes", 1)[0]
+            self.assertIn("Opened: 7 Dec", c1)
+            self.assertIn("After your answer: Pump repair lead (AGENT-801)", c1)
+            self.assertIn("Opened: 8 Dec", c2)
+            self.assertIn("After your answer: not recorded", c2)
 
 
 if __name__ == "__main__":
