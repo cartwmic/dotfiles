@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -119,6 +118,7 @@ class FakeGiteaState:
         self.milestones = [{"id": 5, "title": "v1"}]
         self.merges = []
         self.posted_statuses = []
+        self.fail_patch_prs = set()
         self.next_pr = 47
         self.next_issue = 1
 
@@ -274,6 +274,8 @@ def start_fake_gitea(state):
             body = self._read_json()
             if path.startswith(f"{base}/pulls/"):
                 num = int(path[len(f"{base}/pulls/"):].split("/")[0])
+                if num in state.fail_patch_prs:
+                    return self._send(500, {"message": "injected patch failure"})
                 pull = state.pulls[num]
                 if "body" in body:
                     pull["body"] = body["body"]
@@ -724,14 +726,26 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         self.assertEqual(res_settle.returncode, 0, res_settle.stdout + res_settle.stderr)
         self.assertTrue((rev_dir / "3.json").is_file(), "change settle must write mark entry on Gitea without gh")
 
-        t3_db = self.home / ".t3/userdata/statev2.sqlite"
-        t3_db.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(t3_db) as db:
-            db.execute("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
-            db.execute("INSERT INTO projection_projects VALUES (?, ?, NULL)", ("proj-gitea-1", str(self.work.resolve())))
-            db.commit()
+        (self.home / ".local/bin").mkdir(parents=True, exist_ok=True)
+        local_change = self.home / ".local/bin/change"
+        shutil.copy2(change_bin, local_change)
+        local_change.chmod(0o755)
+        for sub in ("change", "agent_check"):
+            dest = self.home / ".local/share/agent-harness" / sub
+            if not dest.exists():
+                dest.symlink_to(ROOT / "dot_local/share/agent-harness" / sub)
+        for wf_file in ("land-io.ts", "land-ready.ts"):
+            dest = self.home / ".local/share/agent-harness/workflow_clients" / wf_file
+            if not dest.exists():
+                dest.symlink_to(ROOT / "dot_local/share/agent-harness/workflow_clients" / wf_file)
+        (self.home / ".local/share/agent-harness/workflow_clients/land-evidence.py").write_text(
+            "import json, sys\n"
+            "kind = sys.argv[1]\n"
+            "if kind == 'project': print(json.dumps('proj-gitea-1'))\n"
+            "else: print(json.dumps(None))\n"
+        )
 
-        res_rev = self.run_cmd(["node", str(change_bin), "review", "47"])
+        res_rev = self.run_cmd(["node", str(local_change), "review", "47"])
         self.assertEqual(res_rev.returncode, 0, res_rev.stdout + res_rev.stderr)
         self.assertIn("Started. Read t3 workflow show run-gitea-1", res_rev.stdout)
 
@@ -877,37 +891,28 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         self.assertEqual(seats_res.returncode, 0, seats_res.stdout + seats_res.stderr)
         seats_list = json.loads(seats_res.stdout)
         accounts_list = [inst for _, _, inst in seats_list]
-        t3_db = self.home / ".t3/userdata/statev2.sqlite"
-        t3_db.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(t3_db) as db:
-            db.execute("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
-            db.execute("CREATE TABLE workflow_runs (run_id TEXT, workflow TEXT, status TEXT, input_json TEXT, result_json TEXT)")
-            db.execute("CREATE TABLE workflow_steps (run_id TEXT, name TEXT, kind TEXT, status TEXT, thread_id TEXT, turn_id TEXT, result_json TEXT)")
-            db.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT)")
-            db.execute("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, status TEXT, payload_json TEXT)")
-            db.execute("CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT, thread_id TEXT, run_id TEXT, status TEXT)")
-            db.execute("CREATE TABLE orchestration_v2_projection_provider_turns (run_attempt_id TEXT, thread_id TEXT, status TEXT, payload_json TEXT)")
-            db.execute("INSERT INTO workflow_runs VALUES (?, 'review', 'completed', ?, NULL)", ("run-rev-wf-1", json.dumps({"repo": "cartwmic/budget-steward", "pr": 47})))
-            db.execute("INSERT INTO workflow_steps VALUES (?, 'review-panel', 'step', 'completed', NULL, NULL, ?)",
-                       ("run-rev-wf-1", json.dumps(json.dumps({"value": {"head": self.head_sha, "accounts": accounts_list}}))))
-            for sname, smodel, _ in seats_list:
-                tid = f"th-review-{sname}"
-                db.execute("INSERT INTO workflow_steps VALUES (?, ?, 'agent', 'completed', ?, ?, NULL)", ("run-rev-wf-1", f"review-{sname}", tid, f"turn-{sname}"))
-                db.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 'completed', ?)",
-                           (f"turn-{sname}", tid, json.dumps({"modelSelection": {"model": smodel}, "executedModel": smodel})))
-            db.commit()
+        models_map = {f"review-{sname}": smodel for sname, smodel, _ in seats_list}
+        (self.home / ".local/share/agent-harness/workflow_clients/land-evidence.py").write_text(
+            "import json, sys\n"
+            f"ACCOUNTS = {json.dumps(accounts_list)}\n"
+            f"MODELS = {json.dumps(models_map)}\n"
+            "kind = sys.argv[1]\n"
+            "if kind == 'project': print(json.dumps('proj-gitea-1'))\n"
+            "elif kind == 'review-panel': print(json.dumps(ACCOUNTS))\n"
+            "elif kind == 'review':\n"
+            "    m = MODELS.get(sys.argv[3], '')\n"
+            "    print(json.dumps({'model': m, 'executedModel': m}))\n"
+            "elif kind == 'main': print(json.dumps('main-thread'))\n"
+            "else: print(json.dumps(None))\n"
+        )
         (self.home / ".local/share/steward-checks").mkdir(parents=True, exist_ok=True)
         (self.home / ".local/share/steward-checks/allowance-check.ts").write_text(
             f"console.log(JSON.stringify({{ accounts: {json.dumps(accounts_list)} }}));\n"
         )
-        shutil.copy2(ROOT / "dot_local/share/agent-harness/design-principles.md",
-                     self.home / ".local/share/agent-harness/design-principles.md")
-        seats_dest = self.home / ".local/share/agent-harness/seats"
-        if not seats_dest.exists():
-            seats_dest.symlink_to(ROOT / "dot_local/share/agent-harness/seats")
         (self.bin / "t3").write_text(
             "#!/bin/sh\n"
             "if [ \"$1\" = workflow ] && [ \"$2\" = show ] && [ \"$3\" = run-land-wf-1 ]; then echo '{\"run\":{\"status\":\"running\",\"endedAt\":null,\"retired\":false}}'; exit 0; fi\n"
+            "if [ \"$1\" = workflow ] && [ \"$2\" = show ] && [ \"$3\" = run-land-comb-1 ]; then echo '{\"run\":{\"status\":\"running\",\"endedAt\":null,\"retired\":false}}'; exit 0; fi\n"
             "if [ \"$1\" = workflow ] && [ \"$2\" = show ] && [ \"$3\" = run-rev-wf-1 ]; then echo '{\"run\":{\"status\":\"running\",\"endedAt\":null,\"retired\":false}}'; exit 0; fi\n"
             "if [ \"$1\" = workflow ] && [ \"$2\" = show ]; then echo '{\"run\":{\"status\":\"completed\",\"endedAt\":\"2026-12-29T00:00:00Z\",\"retired\":false}}'; exit 0; fi\n"
             "echo '{}'\n"
@@ -969,6 +974,79 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         rev_dir = self.state_dir / "coordinator/reviews/cartwmic-budget-steward-47"
         self.assertTrue((rev_dir / "1.json").is_file())
         self.assertTrue((rev_dir / "2.json").is_file())
+
+        # 3. Verify interrupted combined-merge resume: failed close is logged in actions.jsonl, and retry closes source PR #51.
+        merge_sha = self.gitea_state.pulls[47]["merge_commit_sha"]
+        self.gitea_state.pulls[51] = {
+            "number": 51,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "title": "feat: combined source PR",
+            "body": f"Plane: AGENT-139\nIntent: {intent_sha}\nBuilder: gemini-4-neon\n",
+            "html_url": f"http://{self.host}/cartwmic/budget-steward/pulls/51",
+            "head": {"ref": "docs/coordinator-relay-route", "sha": self.head_sha, "repo": {"full_name": "cartwmic/budget-steward"}},
+            "base": {"ref": "main", "sha": self.main_sha},
+        }
+        self.gitea_state.pulls[52] = {
+            "number": 52,
+            "state": "closed",
+            "merged": True,
+            "draft": False,
+            "title": "Land #51",
+            "body": "Integrates #51\n\nPlane: AGENT-139\n",
+            "html_url": f"http://{self.host}/cartwmic/budget-steward/pulls/52",
+            "head": {"ref": "land/run-int-resume", "sha": self.head_sha, "repo": {"full_name": "cartwmic/budget-steward"}},
+            "base": {"ref": "main", "sha": self.main_sha},
+            "merge_commit_sha": merge_sha,
+        }
+        actions_log = self.state_dir / "coordinator/actions.jsonl"
+        sending_row = {
+            "ts": "2026-12-29T00:00:00Z", "change_id": "cid-res", "action": "land", "stage": "merge",
+            "outcome": "sending", "run": "run-int-resume", "repo": "cartwmic/budget-steward",
+            "pr": 52, "base": self.main_sha, "head": self.head_sha, "tree": self.head_tree,
+            "pins": [{"pr": 51, "head": self.head_sha, "title": "feat: combined source PR", "plane": "AGENT-139", "left": "", "caused": None}],
+            "override": None,
+        }
+        with actions_log.open("a") as fh:
+            fh.write(json.dumps(sending_row) + "\n")
+        resume_script = (
+            "const handlers = {};\n"
+            "const eff = run => ({ _run: run, [Symbol.iterator]() { const s = this; return (function*() { return yield s; })(); } });\n"
+            "const runEff = async e => (e && e._run ? await e._run() : await e);\n"
+            "globalThis.T3 = {\n"
+            "  workflow(n, _o, fn) { handlers[n] = fn; },\n"
+            "  step(_n, a, b) { const x = b ?? a; return eff(() => runEff(typeof x === 'function' ? x() : x)); },\n"
+            "};\n"
+            "globalThis.Effect = {\n"
+            "  promise: f => eff(() => f()),\n"
+            "  gen: f => eff(async () => { const g = f(); let v; for (;;) { const r = g.next(v); if (r.done) return r.value; v = await runEff(r.value); } }),\n"
+            "  fn: f => (...a) => globalThis.Effect.gen(() => f(...a)),\n"
+            "};\n"
+            "globalThis.Schema = { Struct: x => x, Array: x => x, String: 's', Number: 'n', Boolean: 'b', optionalKey: x => x };\n"
+            "await import(" + json.dumps(str(wf_root / ".t3/workflows/land.ts")) + ");\n"
+            "const out = await runEff(handlers.land({ repo: 'cartwmic/budget-steward', project: 'proj-gitea-1', projectPath: process.cwd(), prs: [51], heads: [" + json.dumps(self.head_sha) + "], override: '', change_id: 'cid-res' }, { id: 'run-int-resume' }));\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+        # First resume: inject 500 on PATCH /pulls/51 -> close-gitea-sources error is logged.
+        self.gitea_state.fail_patch_prs.add(51)
+        res_fail = self.run_cmd(
+            ["node", "--experimental-strip-types", "--input-type=module", "-e", resume_script],
+            extra_env={"GITEA_HOST": "gitea.internal.cartwmic.com", "CI_MAIN_STATUS_KGATE_LOG": str(kgate_log)},
+        )
+        self.assertEqual(res_fail.returncode, 0, res_fail.stdout + res_fail.stderr)
+        self.assertEqual(self.gitea_state.pulls[51]["state"], "open")
+        log_rows = [json.loads(line) for line in actions_log.read_text().splitlines() if line.strip()]
+        close_errors = [r for r in log_rows if r.get("run") == "run-int-resume" and r.get("step") == "close-gitea-sources" and r.get("outcome") == "refused"]
+        self.assertTrue(close_errors, f"failed source PR close must be logged in actions.jsonl: {log_rows}")
+        # Second resume after transient failure clears: journaled step retries and closes source PR #51.
+        self.gitea_state.fail_patch_prs.discard(51)
+        res_ok = self.run_cmd(
+            ["node", "--experimental-strip-types", "--input-type=module", "-e", resume_script],
+            extra_env={"GITEA_HOST": "gitea.internal.cartwmic.com", "CI_MAIN_STATUS_KGATE_LOG": str(kgate_log)},
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        self.assertEqual(self.gitea_state.pulls[51]["state"], "closed", "interrupted combined-merge resume must close source PR #51")
 
 
 if __name__ == "__main__":
