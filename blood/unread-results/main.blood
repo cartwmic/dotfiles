@@ -172,8 +172,8 @@ priv fn load_store(path: str) -> Store needs { std.sys.Fs } fails { DomainErr } 
             if parsed_ld is .Some(ld) {
                 for i in 0u64..store.items.len() {
                     if ld.items.lookup(store.items[i].id) is .Some(li) {
-                        if li.open_question is .Some(true) {
-                            store.items[i].open_work = true
+                        if li.open_question is .Some(oq) {
+                            store.items[i].open_question = oq
                         }
                     }
                 }

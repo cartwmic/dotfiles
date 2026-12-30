@@ -3475,42 +3475,11 @@ def consolidate_unread_lines(
 
     def _is_open_item(it: dict) -> bool:
         uid = str(it.get("id") or "")
-        if bool(it.get("open_work")) or str(it.get("kind") or "").strip().lower() in ("chore", "question", "unresolved"):
+        if bool(it.get("is_chore")) or str(it.get("kind") or "").strip().lower() in ("chore", "question", "unresolved"):
             return True
-        return is_unanswered_result(
-            flat(it.get("result")),
-            bool((links_map.get(uid) or {}).get("open_question")),
-        )
-
-    def _author_thread(it: dict) -> str:
-        raw = str(it.get("author_thread") or "").strip()
-        if raw.startswith("mcp:") and len(raw) >= 10 and " " not in raw:
-            return raw
-        req = flat(it.get("request"))
-        if req.startswith("Saved update from mcp:"):
-            cand = req[18:].strip()
-            if len(cand) >= 10 and " " not in cand:
-                return cand
-        return ""
-
-    def _is_page_item(it: dict) -> bool:
-        if str(it.get("kind") or "") == "doc":
-            return True
-        doc_markers = (
-            "shartifacts.", ".apk", "-trial.internal", "trial.internal",
-            "/releases/", "ebay.com/itm/", "huggingface.co/", "plane.internal.cartwmic.com/", "filebrowser.",
-        )
-        for u in (it.get("links") or []):
-            low = str(u or "").lower()
-            if any(m in low for m in doc_markers):
-                return True
-        return False
-
-    def _author_thread_line(it: dict, is_open: bool) -> str:
-        if not (_is_page_item(it) or is_open):
-            return ""
-        tid = _author_thread(it)
-        return f"Talk with author: t3-thread://v2/local/{tid}" if tid else ""
+        lrec = links_map.get(uid) or {}
+        oq = bool(lrec["open_question"]) if "open_question" in lrec else bool(it.get("open_question"))
+        return is_unanswered_result(flat(it.get("result")), oq)
 
     # 1. Extract numbered items (`N. [m-xxxx] ...`), folded subjects, and preserve preamble/footer/unrecognized lines
     item_header_re = re.compile(r"^(\d+)\.\s+\[(m-\d+)\]\s+(.*)$")
@@ -3679,7 +3648,6 @@ def consolidate_unread_lines(
                 "request": flat(it.get("request")),
                 "result": flat(it.get("result")),
                 **({"background": it["background"]} if it.get("background") else {}),
-                **({"author_thread": _author_thread(it)} if _author_thread(it) else {}),
                 "links": list(it.get("links") or []),
                 "owner_message_id": am,
                 "owner_message_date": owner_date_i,
@@ -3732,9 +3700,6 @@ def consolidate_unread_lines(
         # A saved notice often uses the opening words of its own body as the title.
         prefix = "" if newest_res.startswith(newest_title) and not req_bit else f"{newest_title}{req_bit} — "
         out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {prefix}{newest_res}{newest_tag}")
-        newest_auth_line = _author_thread_line(newest, newest_open_flag)
-        if newest_auth_line:
-            out.append(newest_auth_line)
         if newest_ending_display:
             out.append(f"Ending: {newest_ending_display}")
         links = _extra_links(newest, newest_res)
@@ -3762,9 +3727,6 @@ def consolidate_unread_lines(
                 end_bit = f" — Ending: {old_end_disp}" if old_end_disp else ""
                 prefix = "" if ores.startswith(otitle) and not oreq_bit else f"{otitle}{oreq_bit}: "
                 out.append(f"- {onum}[{oid}] ({odate}) {prefix}{ores}{olinks}{otag}{end_bit}")
-                old_auth_line = _author_thread_line(old_it, oopen)
-                if old_auth_line:
-                    out.append(f"  {old_auth_line}")
                 if not ctxs:
                     old_am = str(old_it.get("asked_message_id") or "")
                     if old_am and old_am != newest_am:
@@ -3773,7 +3735,6 @@ def consolidate_unread_lines(
                             out.append(f"  {o_ctx}")
 
         out.append(f"To clear: {clear_hint}")
-        # Hidden CommonMark link reference definitions (invisible in T3 chat, preserved in stored reply for exact-id tracking)
         if all_group_ids:
             out.append("")
             for gid in all_group_ids:

@@ -1483,12 +1483,23 @@ else:
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
-    def test_single_source_flags_author_links_and_backlog_open_work_guard(self):
+    def test_separate_chore_question_flags_all_page_markers_and_consecutive_catchups(self):
         runners = [[sys.executable, "-I", str(PY_SCRIPT)]]
         if self.blood_bin:
             runners.append([str(self.blood_bin)])
 
-        # 1. Single-source normalize_item_flags preserves open_work=True when chore/question/unresolved gets a doc link across all apply_ops branches
+        # 1. All 5 added URL markers + file extension recognized by the single page predicate
+        for url in (
+            "https://github.com/org/repo/releases/tag/v1.0",
+            "https://www.ebay.com/itm/389155587813",
+            "https://huggingface.co/org/model",
+            "https://plane.internal.cartwmic.com/w/projects/1/issues/2",
+            "https://filebrowser.internal.cartwmic.com/files/doc",
+            "https://example.invalid/docs/report.pdf",
+        ):
+            self.assertTrue(UR.is_doc_url(url), f"expected page URL: {url}")
+
+        # 2. Separate is_chore vs open_question lifetimes + older-link merge clearing in_backlog
         mem_store = UR.empty_store()
         UR.apply_ops(
             mem_store,
@@ -1497,84 +1508,146 @@ else:
                     "subject": "Chores", "kind": "chore", "title": "Cable checklist",
                     "request": "Plug in rack cables", "result": "Waiting on you.",
                     "links": ["https://shartifacts.example.invalid/view/cable-check"],
-                    "author_thread": "mcp:author-chore-1",
                     "source_message_id": "s-ch1", "asked_at": "2026-12-20T01:00:00Z", "updated_at": "2026-12-20T01:05:00Z",
                 },
                 {
                     "subject": "Homelab", "kind": "answer", "title": "Old fan check",
                     "request": "Check fan", "result": "Fan ok.",
-                    "author_thread": "mcp:author-ans-1",
                     "source_message_id": "s-ans1", "asked_at": "2026-12-20T01:00:00Z", "updated_at": "2026-12-20T01:05:00Z",
+                },
+                {
+                    "subject": "Questions", "kind": "answer", "title": "Direct question",
+                    "request": "Did deploy pass?", "result": "Waiting — no answer yet.",
+                    "open_question": True,
+                    "source_message_id": "s-q1", "asked_at": "2026-12-20T01:00:00Z", "updated_at": "2026-12-20T01:05:00Z",
+                },
+                {
+                    "subject": "BacklogItem", "kind": "answer", "title": "Backlogged item gets link",
+                    "request": "Find release", "result": "Checking.",
+                    "in_backlog": True,
+                    "source_message_id": "s-bk1", "asked_at": "2026-12-20T02:00:00Z", "updated_at": "2026-12-20T02:05:00Z",
                 },
             ]},
             self.db,
             self.sign_in,
         )
-        # Older-timestamp link merge onto a chore must keep open_work=True
+        # Older-timestamp link merge onto chore keeps is_chore=True; onto backlogged item clears in_backlog=False
         UR.apply_ops(
             mem_store,
-            {"updates": [{
-                "id": "m-0001", "kind": "doc",
-                "links": ["https://shartifacts.example.invalid/view/cable-check-old"],
-                "updated_at": "2026-12-19T01:00:00Z", "source_message_id": "s-ch-old",
-            }], "adds": []},
+            {"updates": [
+                {
+                    "id": "m-0001", "kind": "doc", "open_question": False,
+                    "links": ["https://shartifacts.example.invalid/view/cable-check-old"],
+                    "updated_at": "2026-12-19T01:00:00Z", "source_message_id": "s-ch-old",
+                },
+                {
+                    "id": "m-0003", "kind": "answer", "open_question": False,
+                    "result": "Yes, deploy passed cleanly.",
+                    "updated_at": "2026-12-20T01:10:00Z", "source_message_id": "s-q1-ans",
+                },
+                {
+                    "id": "m-0004", "kind": "answer",
+                    "links": ["https://github.com/org/repo/releases/tag/v1.0"],
+                    "updated_at": "2026-12-19T01:00:00Z", "source_message_id": "s-bk1-old",
+                },
+            ], "adds": []},
             self.db,
             self.sign_in,
         )
-        ch_item = mem_store["items"][0]
-        self.assertTrue(UR.is_page(ch_item))
-        self.assertTrue(UR.is_open_work(ch_item))
+        by_id = {it["id"]: it for it in mem_store["items"]}
+        self.assertTrue(UR.is_doc_item(by_id["m-0001"]))
+        self.assertTrue(UR.is_open_work(by_id["m-0001"]), "chore stays open even after open_question=False")
+        self.assertFalse(UR.is_open_work(by_id["m-0003"]), "answered question clears open_question")
+        self.assertTrue(UR.is_doc_item(by_id["m-0004"]))
+        self.assertFalse(by_id["m-0004"]["in_backlog"], "older page link merge clears in_backlog")
 
-        # 2. Parity across Python and native Blood: Talk with author:, .links.json open_question, and backlog-page skipping open work & pages
+        # 3. Python + native Blood parity: two catch-ups in a row, all 5 URL markers, .links.json, and dismissal
+        add_msg(self.t3_home, "owner-seen-m5", "thread-main", "user", "2099-01-02T00:00:00Z", "seen m-0005", "user")
         for runner in runners:
             st = self.tmp / f"flags-{Path(runner[0]).name}.json"
             lg = self.tmp / f"flags-{Path(runner[0]).name}.jsonl"
             st_doc = json.loads(json.dumps(mem_store))
+            extra_pages = [
+                ("m-0005", "eBay page", "https://www.ebay.com/itm/389155587813"),
+                ("m-0006", "HF page", "https://huggingface.co/org/model"),
+                ("m-0007", "Plane page", "https://plane.internal.cartwmic.com/w/projects/1/issues/2"),
+                ("m-0008", "Filebrowser page", "https://filebrowser.internal.cartwmic.com/files/doc"),
+                ("m-0009", "PDF page", "https://example.invalid/docs/report.pdf"),
+            ]
+            for eid, etitle, eurl in extra_pages:
+                st_doc["items"].append({
+                    "id": eid, "subject": "Pages", "kind": "news", "title": etitle,
+                    "request": "Read link", "result": "Link ready.",
+                    "links": [eurl], "asked_at": "2026-12-20T02:00:00Z", "asked_message_id": f"a-{eid}",
+                    "updated_at": "2026-12-20T02:05:00Z", "recorded_at": "2026-12-20T02:05:00Z",
+                    "source_message_id": f"s-{eid}", "in_backlog": False, "status": "unread",
+                })
             st_doc["items"].append({
-                "id": "m-0003", "subject": "Questions", "kind": "answer", "title": "Legacy open Q",
-                "request": "Saved update from mcp:author-q-1", "result": "Checking with lead.",
-                "links": [], "asked_at": "2026-12-20T02:00:00Z", "asked_message_id": "a3",
+                "id": "m-0010", "subject": "OpenQ", "kind": "answer", "title": "Still open Q",
+                "request": "Any news?", "result": "Checking with lead.",
+                "links": [], "asked_at": "2026-12-20T02:00:00Z", "asked_message_id": "a-q",
                 "updated_at": "2026-12-20T02:05:00Z", "recorded_at": "2026-12-20T02:05:00Z",
-                "source_message_id": "s3", "in_backlog": False, "status": "unread",
-            })
-            st_doc["items"].append({
-                "id": "m-0004", "subject": "Shopping", "kind": "news", "title": "Tesla P4 eBay listing",
-                "request": "Saved update from mcp:author-ebay-1", "result": "Found listing.",
-                "links": ["https://www.ebay.com/itm/389155587813"], "asked_at": "2026-12-20T02:00:00Z",
-                "asked_message_id": "a4", "updated_at": "2026-12-20T02:05:00Z", "recorded_at": "2026-12-20T02:05:00Z",
-                "source_message_id": "s4", "in_backlog": True, "status": "unread",
+                "source_message_id": "s-q", "in_backlog": False, "status": "unread",
             })
             st.write_text(json.dumps(st_doc, indent=2) + "\n", encoding="utf-8")
-            # m-0001 has open_question=False in .links.json; MUST NOT clear open_work=True on chore-with-link!
+            # .links.json open_question=False must NOT clear chore m-0001; open_question=True marks m-0010 open
             st.with_suffix(".links.json").write_text(
-                json.dumps({"items": {"m-0001": {"open_question": False}, "m-0003": {"open_question": True}}}),
+                json.dumps({"items": {"m-0001": {"open_question": False}, "m-0010": {"open_question": True}}}),
                 encoding="utf-8",
             )
 
-            # Even with --since newer than all items, link-free open work (m-0003) and pages stay visible in full with Talk with author:
-            r_ren = self.run_cli(runner, ["render", "--since", "2026-12-25T00:00:00Z"], state=st, log=lg)
-            self.assertEqual(r_ren.returncode, 0, r_ren.stderr)
-            self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-chore-1", r_ren.stdout)
-            self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-q-1", r_ren.stdout)
-            self.assertIn("Legacy open Q", r_ren.stdout)
-            self.assertNotIn("mcp:author-ans-1", r_ren.stdout)
+            # Catch-up 1 (initial) and Catch-up 2 (subsequent --since after recorded_at): chore, open Q, and all 6 page types return in both
+            r_c1 = self.run_cli(runner, ["render"], state=st, log=lg)
+            r_c2 = self.run_cli(runner, ["render", "--since", "2099-01-01T00:00:00Z"], state=st, log=lg)
+            self.assertEqual(r_c1.returncode, 0, r_c1.stderr)
+            self.assertEqual(r_c2.returncode, 0, r_c2.stderr)
+            for out in (r_c1.stdout, r_c2.stdout):
+                self.assertNotIn("Talk with author:", out)
+                self.assertIn("Cable checklist", out)
+                self.assertIn("Still open Q", out)
+                self.assertIn("Backlogged item gets link", out)
+                for _, etitle, _ in extra_pages:
+                    self.assertIn(etitle, out)
+            # Answered question m-0003 folds into Older unread answers on Catch-up 2
+            self.assertNotIn("Direct question", r_c2.stdout)
 
+            # Dismiss m-0005 and verify Catch-up 3 omits it while keeping the rest
+            r_seen = self.run_cli(runner, ["seen", "--id", "m-0005", "--owner-message", "owner-seen-m5"], state=st, log=lg)
+            self.assertEqual(r_seen.returncode, 0, r_seen.stderr)
+            r_c3 = self.run_cli(runner, ["render", "--since", "2099-01-01T00:00:00Z"], state=st, log=lg)
+            self.assertEqual(r_c3.returncode, 0, r_c3.stderr)
+            self.assertNotIn("eBay page", r_c3.stdout)
+            self.assertIn("HF page", r_c3.stdout)
+            self.assertIn("Cable checklist", r_c3.stdout)
+
+            # Mark m-0006 in_backlog=True to verify backlog-page --set-url releases previously-backlogged pages
+            doc_pre = json.loads(st.read_text(encoding="utf-8"))
+            for it in doc_pre["items"]:
+                if it["id"] == "m-0006":
+                    it["in_backlog"] = True
+            st.write_text(json.dumps(doc_pre, indent=2) + "\n", encoding="utf-8")
+
+            # Backlog-page skips chore, open Q, and all pages; includes only answered/ordinary items (m-0002, m-0003)
             r_bp = self.run_cli(runner, ["backlog-page", "--before", "2026-12-25T00:00:00Z", "--save-draft"], state=st, log=lg)
             self.assertEqual(r_bp.returncode, 0, r_bp.stderr)
             self.assertIn("Old fan check", r_bp.stdout)
+            self.assertIn("Direct question", r_bp.stdout)
             self.assertNotIn("Cable checklist", r_bp.stdout)
-            self.assertNotIn("Legacy open Q", r_bp.stdout)
-            self.assertNotIn("Tesla P4 eBay listing", r_bp.stdout)
+            self.assertNotIn("Still open Q", r_bp.stdout)
+            for _, etitle, _ in extra_pages:
+                self.assertNotIn(etitle, r_bp.stdout)
 
             r_set = self.run_cli(runner, ["backlog-page", "--set-url", "https://shartifacts.example.invalid/view/bk-open"], state=st, log=lg)
             self.assertEqual(r_set.returncode, 0, r_set.stderr)
-            self.assertIn("1 unread items", r_set.stdout)
+            self.assertIn("2 unread items", r_set.stdout)
             after = {it["id"]: it for it in json.loads(st.read_text(encoding="utf-8"))["items"]}
             self.assertFalse(after["m-0001"]["in_backlog"])
-            self.assertTrue(after["m-0001"]["open_work"])
+            self.assertTrue(after["m-0001"]["is_chore"])
             self.assertTrue(after["m-0002"]["in_backlog"])
-            self.assertFalse(after["m-0003"]["in_backlog"])
-            self.assertFalse(after["m-0004"]["in_backlog"], "previously-backlogged reading page returns to active catch-up on refresh")
+            self.assertTrue(after["m-0003"]["in_backlog"])
+            self.assertFalse(after["m-0010"]["in_backlog"])
+            for eid, _, _ in extra_pages[1:]:
+                self.assertFalse(after[eid]["in_backlog"])
 
 
 if __name__ == "__main__":

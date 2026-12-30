@@ -164,24 +164,19 @@ def is_doc_url(url: str) -> bool:
     return path.endswith(DOC_EXTS)
 
 
-OPEN_WORK_KINDS = ("chore", "question", "unresolved")
-_THREAD_ID_RE = re.compile(r"^mcp:[A-Za-z0-9._:-]{6,160}$")
-_SAVED_FROM_RE = re.compile(r"^Saved update from (mcp:[A-Za-z0-9._:-]{6,160})$")
+CHORE_KINDS = ("chore", "unresolved")
 
 
-def is_page(item: dict) -> bool:
+def is_doc_item(item: dict) -> bool:
     if item.get("kind") == "doc":
         return True
     return any(is_doc_url(u) for u in (item.get("links") or []))
 
 
-is_doc_item = is_page
-
-
 def is_open_work(item: dict) -> bool:
-    if bool(item.get("open_work")):
+    if bool(item.get("is_chore")) or bool(item.get("open_question")):
         return True
-    if str(item.get("kind") or "").strip().lower() in OPEN_WORK_KINDS:
+    if str(item.get("kind") or "").strip().lower() in ("chore", "question", "unresolved"):
         return True
     low = flat(item.get("result") or "").lower()
     return (
@@ -200,37 +195,27 @@ def normalize_item_flags(
     item: dict,
     incoming_kind: str = "",
     links: list[str] | None = None,
-    open_work: bool | None = None,
+    is_chore: bool | None = None,
+    open_question: bool | None = None,
 ) -> None:
-    """Single source of truth for item.kind (page vs non-page) and item.open_work across all intake and merge paths."""
+    """Single source of truth for item.kind (page vs non-page), item.is_chore, item.open_question, and backlog release."""
     prev_kind = str(item.get("kind") or "").strip().lower()
     inc_kind = str(incoming_kind or "").strip().lower()
     cur_links = list(item.get("links") or []) if links is None else list(links)
-    if inc_kind in OPEN_WORK_KINDS or prev_kind in OPEN_WORK_KINDS or open_work is True:
-        item["open_work"] = True
-    elif open_work is False and inc_kind not in OPEN_WORK_KINDS and not bool(item.get("open_work")):
-        item["open_work"] = False
+    if inc_kind in CHORE_KINDS or prev_kind in CHORE_KINDS or is_chore is True:
+        item["is_chore"] = True
+    if open_question is not None:
+        item["open_question"] = bool(open_question)
+    elif inc_kind == "question":
+        item["open_question"] = True
     if inc_kind == "doc" or any(is_doc_url(u) for u in cur_links):
         item["kind"] = "doc"
-    elif inc_kind in ("answer", "news", *OPEN_WORK_KINDS):
+    elif inc_kind in ("answer", "news", "chore", "question", "unresolved"):
         item["kind"] = inc_kind
     elif not prev_kind:
         item["kind"] = "answer"
-
-
-def effective_author_thread(item: dict) -> str:
-    raw = str(item.get("author_thread") or "").strip()
-    if raw and _THREAD_ID_RE.fullmatch(raw):
-        return raw
-    m = _SAVED_FROM_RE.match(flat(item.get("request") or ""))
-    return m.group(1) if m else ""
-
-
-def author_thread_line(item: dict) -> str:
-    if not (is_page(item) or is_open_work(item)):
-        return ""
-    tid = effective_author_thread(item)
-    return f"Talk with author: t3-thread://v2/local/{tid}" if tid else ""
+    if item.get("in_backlog") and (is_doc_item(item) or is_open_work(item)):
+        item["in_backlog"] = False
 
 
 def item_time(item: dict) -> str:
@@ -390,8 +375,8 @@ def load_store(path: Path) -> dict:
         if isinstance(litems, dict):
             for it in doc["items"]:
                 rec = litems.get(it.get("id"))
-                if isinstance(rec, dict) and rec.get("open_question") is True:
-                    it["open_work"] = True
+                if isinstance(rec, dict) and isinstance(rec.get("open_question"), bool):
+                    it["open_question"] = rec["open_question"]
     return doc
 
 
@@ -465,7 +450,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
         upd = item_time(it)
         rec = str(it.get("recorded_at") or "")
         is_new = (not since) or (upd > since) or (bool(rec) and rec > since)
-        if is_page(it) or is_open_work(it):
+        if is_doc_item(it) or is_open_work(it):
             (new_docs if is_new else old_docs).append(it)
         else:
             (new_ans if is_new else old_ans).append(it)
@@ -487,9 +472,6 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{n}. [{it['id']}] {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
             lines.append(f"   {display_result(it)}{lnk}")
-            auth = author_thread_line(it)
-            if auth:
-                lines.append(f"   {auth}")
 
     if new_ans:
         lines.append("## New answers, results and news")
@@ -500,9 +482,6 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{n}. [{it['id']}] {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
             lines.append(f"   {display_result(it)}{lnk}")
-            auth = author_thread_line(it)
-            if auth:
-                lines.append(f"   {auth}")
 
     if old_docs:
         lines.append("## Older unread reports, pages and files")
@@ -525,9 +504,6 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
                 else:
                     lnk = f" {it['links'][0]}" if it.get("links") else ""
                     lines.append(f"{n}. [{it['id']}] {flat(it.get('title'))} — {display_result(it, brief=True)}{lnk}")
-                auth = author_thread_line(it)
-                if auth:
-                    lines.append(f"   {auth}")
 
     if old_ans:
         lines.append("## Older unread answers, results and news")
@@ -604,7 +580,7 @@ def render_backlog_page(store: dict, before: str | None = None) -> tuple[list[st
         it for it in (store.get("items") or [])
         if it.get("status") == "unread"
         and not is_open_work(it)
-        and not is_page(it)
+        and not is_doc_item(it)
         and (not before or item_time(it) <= before)
     ]
     shown_ids = [it["id"] for it in unread]
@@ -851,7 +827,7 @@ def apply_backlog_set_url(store: dict, url: str, label: str) -> tuple[list[str],
     for it in store.get("items") or []:
         if it.get("status") != "unread":
             continue
-        if is_open_work(it) or is_page(it):
+        if is_open_work(it) or is_doc_item(it):
             it["in_backlog"] = False
             continue
         draft_ver = draft_vers.get(it["id"])
@@ -963,7 +939,6 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 "request": req_u,
                 "result": new_res or "Updated link.",
                 **({"background": u["background"]} if u.get("background") else {}),
-                **({"author_thread": str(u["author_thread"]).strip()} if u.get("author_thread") else {}),
                 "links": links_u,
                 "asked_at": eff_at,
                 "asked_message_id": src_u,
@@ -978,7 +953,13 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 "seen_how": None,
                 "restored_at": None,
             }
-            normalize_item_flags(new_item, str(u.get("kind") or "answer"), links_u, u.get("open_work") if "open_work" in u else None)
+            normalize_item_flags(
+                new_item,
+                str(u.get("kind") or "answer"),
+                links_u,
+                is_chore=u.get("is_chore") if isinstance(u.get("is_chore"), bool) else None,
+                open_question=u.get("open_question") if isinstance(u.get("open_question"), bool) else None,
+            )
             store["items"].append(new_item)
             by_id[new_id] = new_item
             if src_u:
@@ -992,7 +973,13 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 merged = append_unique_links(list(it.get("links") or []), incoming_links)
                 if merged != list(it.get("links") or []):
                     it["links"] = merged
-                    normalize_item_flags(it, str(u.get("kind") or ""), merged, u.get("open_work") if "open_work" in u else None)
+                    normalize_item_flags(
+                        it,
+                        str(u.get("kind") or ""),
+                        merged,
+                        is_chore=u.get("is_chore") if isinstance(u.get("is_chore"), bool) else None,
+                        open_question=u.get("open_question") if isinstance(u.get("open_question"), bool) else None,
+                    )
                     counts["updated"] = int(counts["updated"]) + 1
                     counts["updated_ids"].append(it["id"])
             continue
@@ -1000,8 +987,6 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         src_u = str(u.get("source_message_id") or "")
         if u.get("background"):
             it["background"] = u["background"]
-        if u.get("author_thread"):
-            it["author_thread"] = str(u["author_thread"]).strip()
         if new_res:
             old_res = flat(it.get("result") or "")
             if (
@@ -1016,8 +1001,13 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 it["result"] = new_res
         new_links = prepend_unique_links(list(it.get("links") or []), incoming_links)
         it["links"] = new_links
-        ow_arg = u.get("open_work") if "open_work" in u else (u.get("open_question") if isinstance(u.get("open_question"), bool) else None)
-        normalize_item_flags(it, str(u.get("kind") or ""), new_links, ow_arg)
+        normalize_item_flags(
+            it,
+            str(u.get("kind") or ""),
+            new_links,
+            is_chore=u.get("is_chore") if isinstance(u.get("is_chore"), bool) else None,
+            open_question=u.get("open_question") if isinstance(u.get("open_question"), bool) else None,
+        )
         if src_u:
             it["source_message_id"] = src_u
             by_replay[(src_u, _norm_req(it.get("request") or ""), _norm_req(it.get("result") or ""))] = it
@@ -1057,18 +1047,27 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                     merged = append_unique_links(list(dup.get("links") or []), links)
                     if merged != list(dup.get("links") or []):
                         dup["links"] = merged
-                        normalize_item_flags(dup, str(a.get("kind") or ""), merged, a.get("open_work") if "open_work" in a else None)
+                        normalize_item_flags(
+                            dup,
+                            str(a.get("kind") or ""),
+                            merged,
+                            is_chore=a.get("is_chore") if isinstance(a.get("is_chore"), bool) else None,
+                            open_question=a.get("open_question") if isinstance(a.get("open_question"), bool) else None,
+                        )
                         counts["updated"] = int(counts["updated"]) + 1
                         counts["updated_ids"].append(dup["id"])
                 continue
             if a.get("background"):
                 dup["background"] = a["background"]
-            if a.get("author_thread"):
-                dup["author_thread"] = str(a["author_thread"]).strip()
             dup["result"] = res
             dup["links"] = prepend_unique_links(list(dup.get("links") or []), links)
-            ow_a = a.get("open_work") if "open_work" in a else (a.get("open_question") if isinstance(a.get("open_question"), bool) else None)
-            normalize_item_flags(dup, str(a.get("kind") or ""), dup["links"], ow_a)
+            normalize_item_flags(
+                dup,
+                str(a.get("kind") or ""),
+                dup["links"],
+                is_chore=a.get("is_chore") if isinstance(a.get("is_chore"), bool) else None,
+                open_question=a.get("open_question") if isinstance(a.get("open_question"), bool) else None,
+            )
             dup["updated_at"] = max(cur_at, upd_at)
             seen_ver = str(dup.get("seen_version_at") or dup.get("seen_at") or "")
             if dup.get("status") != "seen" or upd_at > seen_ver:
@@ -1093,7 +1092,6 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             "request": req,
             "result": res,
             **({"background": a["background"]} if a.get("background") else {}),
-            **({"author_thread": str(a["author_thread"]).strip()} if a.get("author_thread") else {}),
             "links": links,
             "asked_at": asked_at,
             "asked_message_id": str(a.get("asked_message_id") or ""),
@@ -1108,8 +1106,13 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             "seen_how": None,
             "restored_at": None,
         }
-        ow_new = a.get("open_work") if "open_work" in a else (a.get("open_question") if isinstance(a.get("open_question"), bool) else None)
-        normalize_item_flags(item, str(a.get("kind") or "answer"), links, ow_new)
+        normalize_item_flags(
+            item,
+            str(a.get("kind") or "answer"),
+            links,
+            is_chore=a.get("is_chore") if isinstance(a.get("is_chore"), bool) else None,
+            open_question=a.get("open_question") if isinstance(a.get("open_question"), bool) else None,
+        )
         store["items"].append(item)
         by_id[new_id] = item
         if src_mid:
@@ -1792,7 +1795,6 @@ def _append_verbatim_notice_item(
     store["seq"] = int(store.get("seq", 0)) + 1
     new_id = f"m-{store['seq']:04d}"
     title = first_sentence(clean_body)[:80] or f"Update from {sender}"
-    author_thread = sender.strip() if _THREAD_ID_RE.fullmatch(sender.strip()) else ""
     item = {
         "id": new_id,
         "subject": "Saved news",
@@ -1801,7 +1803,6 @@ def _append_verbatim_notice_item(
         "request": f"Saved update from {sender}",
         "result": clean_body,
         **({"background": notes[0]} if len(notes) == 1 else {}),
-        **({"author_thread": author_thread} if author_thread else {}),
         "links": body_links,
         "asked_at": ts,
         "asked_message_id": source_id,
@@ -1816,7 +1817,7 @@ def _append_verbatim_notice_item(
         "seen_how": None,
         "restored_at": None,
     }
-    normalize_item_flags(item, "unresolved" if is_unresolved else "news", body_links, True if is_unresolved else None)
+    normalize_item_flags(item, "unresolved" if is_unresolved else "news", body_links, is_chore=True if is_unresolved else None)
     store["items"].append(item)
     return new_id
 

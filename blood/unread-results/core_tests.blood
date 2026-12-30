@@ -128,40 +128,61 @@ test "seen version-shown guard, strict owner-text check, backlog draft, and pdf 
     assert scrubbed.contains("mcp-client:v1")
 }
 
-test "single-source open_work and page flags, Talk with author, and backlog-page open-work guard" {
+test "separate is_chore and open_question flags, all page markers, and backlog release" {
+    assert is_doc_url("https://github.com/org/repo/releases/tag/v1.0")
+    assert is_doc_url("https://www.ebay.com/itm/389155587813")
+    assert is_doc_url("https://huggingface.co/org/model")
+    assert is_doc_url("https://plane.internal.cartwmic.com/w/projects/1/issues/2")
+    assert is_doc_url("https://filebrowser.internal.cartwmic.com/files/doc")
+    assert is_doc_url("https://example.invalid/files/spec.pdf")
+
     let store = empty_store()
     store.items.push(Item {
-        id: "m-0010", subject: "Reading", kind: "doc", title: "Audit report",
-        request: "Saved update from mcp:author-thread-1", result: "Audit ready.",
-        links: ["https://shartifacts.example.invalid/view/a1"],
+        id: "m-0010", subject: "Reading", kind: "news", title: "Release page",
+        request: "Saved update", result: "Release ready.",
+        links: ["https://github.com/org/repo/releases/tag/v1.0"],
         asked_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z",
         in_backlog: false, status: "unread",
     })
     store.items.push(Item {
         id: "m-0011", subject: "Chores", kind: "doc", title: "Cable checklist",
         request: "Plug cables", result: "Waiting on you.",
-        open_work: true, author_thread: .Some("mcp:author-chore-1"),
+        is_chore: true, open_question: false,
         links: ["https://shartifacts.example.invalid/view/ch1"],
         asked_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z",
         in_backlog: false, status: "unread",
     })
     store.items.push(Item {
-        id: "m-0012", subject: "Homelab", kind: "answer", title: "Old fan check",
-        request: "Check fan", result: "Fan ok.",
-        author_thread: .Some("mcp:author-ans-1"),
+        id: "m-0012", subject: "Questions", kind: "answer", title: "Answered question",
+        request: "Did it pass?", result: "Yes, passed.",
+        is_chore: false, open_question: false,
         links: [],
         asked_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z",
         in_backlog: false, status: "unread",
     })
-    assert is_page(store.items[0u64])
-    assert is_page(store.items[1u64]) && is_open_work(store.items[1u64])
-    assert !is_page(store.items[2u64]) && !is_open_work(store.items[2u64])
+    store.items.push(Item {
+        id: "m-0013", subject: "Questions", kind: "answer", title: "Open question",
+        request: "Still open?", result: "Checking with team.",
+        is_chore: false, open_question: true,
+        links: [],
+        asked_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z",
+        in_backlog: false, status: "unread",
+    })
+    assert is_doc_item(store.items[0u64])
+    assert is_doc_item(store.items[1u64]) && is_open_work(store.items[1u64])
+    assert !is_doc_item(store.items[2u64]) && !is_open_work(store.items[2u64])
+    assert !is_doc_item(store.items[3u64]) && is_open_work(store.items[3u64])
 
-    let rc = render_catchup(store, .None)
-    let txt = std.text.join(rc.lines, "\n")
-    assert txt.contains("Talk with author: t3-thread://v2/local/mcp:author-thread-1")
-    assert txt.contains("Talk with author: t3-thread://v2/local/mcp:author-chore-1")
-    assert !txt.contains("mcp:author-ans-1")
+    // Two catch-ups in a row: even with --since, page (despite legacy in_backlog=true), chore, and open question stay visible
+    let rc1 = render_catchup(store, .None)
+    let rc2 = render_catchup(store, .Some("2026-12-25T00:00:00Z"))
+    let txt2 = std.text.join(rc2.lines, "\n")
+    assert txt2.contains("Release page")
+    assert txt2.contains("Cable checklist")
+    assert txt2.contains("Open question")
+    assert !txt2.contains("Talk with author:")
+    assert rc1.shown_ids.len() == 4u64
+    assert rc2.shown_ids.len() == 3u64
 
     let bp = render_backlog_page(store, .Some("2026-12-25T00:00:00Z"))
     assert bp.shown_ids.len() == 1u64
