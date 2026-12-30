@@ -21,7 +21,7 @@ type Payload = {
   notifyThreadId?: string;
 };
 // What the steps after the merge need of a PR, as it was when the merge was sent.
-const noteOf = (repo: string, { pr, head, title, branch, body, small }: Pin) => ({ pr, head, title, small, plane: field(body, "Plane"),
+const noteOf = (repo: string, { pr, head, title, branch, body, small }: Pin) => ({ pr, head, title, ...(small ? { small } : {}), plane: field(body, "Plane"),
   left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "", caused: causedBy({ title, branch, body }, repo) });
 
 export function clients(p: Payload) {
