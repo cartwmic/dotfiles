@@ -1,6 +1,7 @@
 // What `land` asks of a PR before it merges, and the look that finds every PR that is ready.
 // Nothing here merges, and no question for the owner opens unless the caller gives a way to open one.
 import * as path from "node:path";
+import { execFile } from "node:child_process";
 import * as timers from "node:timers/promises";
 import { answered, legacyReservedDecision, reservedQuestion } from "../change/intent.ts";
 import type { overrideTarget } from "../change/override.ts";
@@ -48,7 +49,8 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     if (card && card.choice !== "approve" && !(Date.parse(card.answeredAt) < Date.parse(override.answeredAt!))) answered(card, card.id, card.key, "approve");
   };
   const comments = async (pr: number) => {
-    const target = p.repo + "#" + pr;
+    const f = await io.forge();
+    const target = f.repoArg + "#" + pr;
     const from = p.repo.split("/")[0];
     try { await run(path.join(home, ".local/bin/comment-sync"), ["check", "--pr", target, "--from", from]); }
     catch { throw Error("The owner's comments are open or could not be read. Run comment-sync check --pr " + target + " --from " + from +
@@ -112,6 +114,20 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
   })());
   const protection = async (personal: boolean): Promise<Protection> => {
     if (p.repo.toLowerCase() === "cartwmic/dotfiles") return { names: ["ci-ok"], strict: true };
+    const f = await io.forge();
+    if (f.forge === "gitea") {
+      const bp = await io.giteaApi("branch_protections/main", { tolerate: personal ? "protection" : undefined });
+      if (!bp || !bp.enable_status_check) {
+        if (personal) return null;
+        throw Error("Configure required full CI on main before landing");
+      }
+      const names: string[] = (bp.status_check_contexts || []).filter((name: string) => name !== "land/reviewed");
+      if (!names.length) {
+        if (personal) return null;
+        throw Error("Configure required full CI on main before landing");
+      }
+      return { names, strict: true };
+    }
     const endpoint = "repos/" + p.repo + "/branches/main/protection/required_status_checks";
     const response = await run("gh", ["api", endpoint], "", personal ? "protection" : undefined);
     const required = JSON.parse(response);
@@ -121,10 +137,12 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     return { names, strict: required.strict === true };
   };
   const checkRuns = async (head: string) => {
+    if ((await io.forge()).forge === "gitea") return [];
     const pages = await api("commits/" + head + "/check-runs?filter=latest&per_page=100", "--paginate", "--slurp");
     return pages.flatMap((page: any) => page.check_runs);
   };
   const hasActiveWorkflows = async () => {
+    if ((await io.forge()).forge === "gitea") return false;
     const endpoint = "repos/" + p.repo + "/actions/workflows?per_page=100";
     const pages = JSON.parse(await run("gh", ["api", endpoint, "--paginate", "--slurp"], "", "workflows"));
     return pages !== null && pages.some((page: any) => page.workflows.some((w: any) => w.state === "active"));
@@ -143,13 +161,15 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     for (const status of pages.flat()) {
       if (seen.has(status.context)) continue;
       seen.add(status.context);
-      results.push({ name: "commit status " + status.context, state: status.state });
+      results.push({ name: "commit status " + status.context, state: status.state || status.status });
     }
     return results;
   };
   // With no time to wait, tests that have not ended are a refusal. A `red` refusal says that they failed.
   const ci = async (target: Pin, required: Protection, pins: Pin[], wait = Number(process.env.MERGE_GATE_WAIT_MS) || 30 * 60_000) => {
-    const deadline = Date.now() + wait;
+    const started = Date.now();
+    const deadline = started + wait;
+    const giteaIntegrationDeadline = Math.min(deadline, started + (Number(process.env.MERGE_GATE_GITEA_INTEGRATION_WAIT_MS) || 30_000));
     const poll = Number(process.env.MERGE_GATE_POLL_MS) || 15_000;
     // A new integration head can look green before any jobs have registered.
     // Only the names carry over from the source PRs, never their results.
@@ -167,6 +187,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
       const ended = (how: string) => runs.some((run: any) => run.name !== "ci-ok" && run.conclusion === how);
       const failed = (why: string) => Object.assign(Error(why), { red: ended("failure") || !ended("cancelled") });
       const pending: string[] = [];
+      const f = await io.forge();
       if (!required) {
         const missing = new Set(expected);
         const results = await signals(target.head, runs);
@@ -177,13 +198,41 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
           else if (state !== "success") throw failed("Failed " + name);
         }
         pending.push(...missing);
-        if (integration && !results.length && !expected.size) pending.push("integration CI");
-        if (!integration && !results.length) {
-          activeWorkflows ??= await hasActiveWorkflows();
-          if (activeWorkflows) pending.push("GitHub Actions checks");
+        if (f.forge === "gitea") {
+          if (!pending.length) {
+            const gate = await new Promise<{ ok: boolean; out: string }>(resolve => {
+              execFile(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)],
+                { cwd: p.projectPath, env: process.env, encoding: "utf8" },
+                (err, stdout, stderr) => resolve({ ok: !err, out: ((stdout || "") + " " + (stderr || "")).trim() }));
+            });
+            if (gate.ok) return;
+            const noEvidence = /\bno evidence\b/i.test(gate.out);
+            const testFailed = /\bexit not 0\b|Gitea commit status (?:failure|error)/i.test(gate.out) || results.some(r => r.state === "failure" || r.state === "error");
+            if (noEvidence && integration && !results.length && Date.now() >= giteaIntegrationDeadline) {
+              throw Object.assign(Error("No Gitea commit status or kgate receipt for combined commit " + target.head + "; rebase onto main and run kgate, or land one up-to-date PR at a time."), { red: false });
+            }
+            if (noEvidence && Date.now() < deadline) {
+              pending.push("Gitea merge gate");
+            } else {
+              throw Object.assign(Error("Gitea merge gate failed for #" + target.pr + " on " + target.head + (gate.out ? ": " + gate.out.slice(0, 200) : "")), { red: testFailed });
+            }
+          }
+        } else {
+          if (integration && !results.length && !expected.size) pending.push("integration CI");
+          if (!integration && !results.length) {
+            activeWorkflows ??= await hasActiveWorkflows();
+            if (activeWorkflows) pending.push("GitHub Actions checks");
+          }
         }
       }
       for (const name of required?.names ?? []) {
+        if (f.forge === "gitea") {
+          const results = await signals(target.head, []);
+          const found = results.find(r => r.name === "commit status " + name);
+          if (!found || found.state === "pending") pending.push(name);
+          else if (found.state !== "success") throw failed("Require successful Gitea status " + name + " on " + target.head);
+          continue;
+        }
         // Closing and reopening a PR tests the same head again. For plain `land` the newest result counts, as on GitHub.
         // `land <pr>` and an override, which can open a card, still refuse two results.
         const [check, older] = runs.filter((c: any) => c.name === name && c.app?.slug === "github-actions").sort((a: any, b: any) => b.id - a.id);
@@ -193,14 +242,25 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         if (!check || check.status !== "completed") pending.push(name);
         else if (check.conclusion !== "success") throw failed("Require successful GitHub Actions " + name + " on " + target.head);
       }
-      if (!pending.length) return;
+      if (!pending.length) {
+        if (f.forge === "gitea" && required) {
+          await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
+            .catch(err => { throw Object.assign(Error("Gitea merge gate failed for #" + target.pr + " on " + target.head + ": " + String(err?.message || err)), { red: false }); });
+        }
+        return;
+      }
       if (Date.now() >= deadline) throw Error((wait ? "Timed out waiting for " : "Not finished yet: ") + pending.join(", ") + " on " + target.head);
       await timers.setTimeout(poll);
     }
   };
   const compose = async (pins: Pin[], required: Protection, overrideBase?: string): Promise<Combined> => {
     const base = await current();
-    await git("fetch", "--no-tags", "origin", base);
+    if ((await io.forge()).forge === "gitea") {
+      await git("fetch", "--no-tags", "origin", "refs/heads/main");
+      await git("cat-file", "-e", base + "^{commit}");
+    } else {
+      await git("fetch", "--no-tags", "origin", base);
+    }
     if (overrideBase && (overrideBase !== base || pins.length !== 1 ||
         await git("merge-base", base, pins[0].head) !== base)) {
       throw Error("Override requires the approved head on current main. Rebase and obtain a new decision.");
@@ -234,9 +294,10 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
       left.sort((a, b) => a.pr - b.pr);
     };
     let pins: Pin[] = [];
+    const f = await io.forge();
     const open = (await api("pulls?state=open&per_page=100", "--paginate", "--slurp")).flat();
     for (const info of open.toSorted((a: any, b: any) => a.number - b.number)) {
-      try { pins.push(io.toPin(info)); } catch (error) { leave(info.number, error as Error); }
+      try { pins.push(io.toPin(info, f.forge === "gitea")); } catch (error) { leave(info.number, error as Error); }
     }
     const base = await io.fetchAll(pins);
     const ready = await Promise.all(pins.map(async item => {

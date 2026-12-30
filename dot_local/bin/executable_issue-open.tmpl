@@ -118,14 +118,50 @@ if [ "$body_file" = - ]; then cat > "$copy"; else cat < "$body_file" > "$copy"; 
 claims=${CLAIMS:-claims}
 command -v "$claims" >/dev/null 2>&1 || fail 2 "$claims is not on PATH (it ships with the agent harness, on both desktop profiles)"
 {{ end -}}
+{{ if eq .profile "personal" -}}
+gitea_helper=${GITEA_FORGE_HELPER:-$HOME/.local/share/agent-harness/workflow_clients/gitea_forge.py}
+forge=github
+forge_repo=
+had_repo=0
+[ -z "$repo" ] || had_repo=1
+if [ -f "$gitea_helper" ] && command -v python3 >/dev/null 2>&1; then
+  resolved=$(python3 -IB -c '
+import sys, os
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import gitea_forge
+r = gitea_forge.resolve_repo(sys.argv[2] or None)
+print(r["forge"])
+print(r["slug"])
+print(r["repo_arg"])
+' "$gitea_helper" "$repo" 2>&1) || fail 2 "$resolved"
+  forge=$(printf '%s\n' "$resolved" | sed -n '1p')
+  repo=$(printf '%s\n' "$resolved" | sed -n '2p')
+  forge_repo=$(printf '%s\n' "$resolved" | sed -n '3p')
+else
+  case $repo in *gitea.internal.cartwmic.com*) fail 2 "gitea_forge.py is missing at $gitea_helper (apply dotfiles)" ;; esac
+  if [ -z "$repo" ]; then
+    url=$(git remote get-url origin 2>/dev/null) || fail 2 "no --repo and this directory has no git remote named origin"
+    case $url in *gitea.internal.cartwmic.com*) fail 2 "gitea_forge.py is missing at $gitea_helper (apply dotfiles)" ;; esac
+    repo=$(printf '%s\n' "$url" | sed -e 's/\.git$//' -e 's#/*$##' | awk -F'[/:]' 'NF >= 2 { print $(NF-1) "/" $NF }')
+  fi
+  forge=github
+  forge_repo=$repo
+fi
+if [ "$had_repo" = 0 ]; then
+  printf '[issue-open] repo %s: taken from the origin of this directory (pass --repo OWNER/REPO to use another)\n' "$forge_repo" >&2
+fi
+[ "$forge" = gitea ] || command -v gh >/dev/null 2>&1 || fail 2 "gh is not on PATH"
+{{- else -}}
 command -v gh >/dev/null 2>&1 || fail 2 "gh is not on PATH"
-export GH_CALLER=issue-open
-
+forge=github
 if [ -z "$repo" ]; then
   url=$(git remote get-url origin 2>/dev/null) || fail 2 "no --repo and this directory has no git remote named origin"
   repo=$(printf '%s\n' "$url" | sed -e 's/\.git$//' -e 's#/*$##' | awk -F'[/:]' 'NF >= 2 { print $(NF-1) "/" $NF }')
   printf '[issue-open] repo %s: taken from the origin of this directory (pass --repo OWNER/REPO to use another)\n' "$repo" >&2
 fi
+forge_repo=$repo
+{{- end }}
+export GH_CALLER=issue-open
 case $repo in */*) ;; *) fail 2 "cannot read OWNER/REPO from '$repo'" ;; esac
 
 {{ if eq .profile "personal" -}}
@@ -147,7 +183,7 @@ fi
 
 # The private-detail check on the title and the {{ if ne .profile "personal" }}expanded {{ end }}body (public-text-check, docs/public-text-check.md): its own output is the refusal message, with the class and the line, never the text.
 command -v public-text-check >/dev/null 2>&1 || fail 2 "public-text-check is not on PATH (it ships with the dotfiles, on both desktop profiles and the agent pod)"
-if public-text-check --repo "$repo" --caller issue-open --title "$title" --file "body=${{ if eq .profile "personal" }}copy{{ else }}expanded{{ end }}"; then :; else
+if public-text-check --repo "$forge_repo" --caller issue-open --title "$title" --file "body=${{ if eq .profile "personal" }}copy{{ else }}expanded{{ end }}"; then :; else
   code=$?
   case $code in
     1) refuse 1 "the issue text carries private details (output above); say it in plain words and run issue-open again; nothing was created" ;;
@@ -155,8 +191,11 @@ if public-text-check --repo "$repo" --caller issue-open --title "$title" --file 
   esac
 fi
 
-# The gh command, as a list of lines so a value with a space survives: --repo, --title and --body-file first, then the flags passed through.
-set -- issue create --repo "$repo" --title "$title" --body-file "${{ if eq .profile "personal" }}copy{{ else }}expanded{{ end }}"
+if [ "$forge" = gitea ]; then
+  set -- "$gitea_helper" issue-create "$forge_repo" --title "$title" --body-file "${{ if eq .profile "personal" }}copy{{ else }}expanded{{ end }}"
+else
+  set -- issue create --repo "$repo" --title "$title" --body-file "${{ if eq .profile "personal" }}copy{{ else }}expanded{{ end }}"
+fi
 oldifs=$IFS
 IFS='
 '
@@ -170,13 +209,17 @@ if [ "$dry" = 1 ]; then
   printf '%s\n' "--- body as it would be filed ---"
   cat "${{ if eq .profile "personal" }}copy{{ else }}expanded{{ end }}"
   printf '%s\n' "--- command (the body file is the {{ if ne .profile "personal" }}expanded {{ end }}copy above) ---"
-  printf 'gh'
+  if [ "$forge" = gitea ]; then printf 'python3 -IB'; else printf 'gh'; fi
   for a in "$@"; do printf " '%s'" "$a"; done
   printf '\n'
   exit 0
 fi
 
-out=$(gh "$@") || fail 2 "gh issue create failed"
-issue_url=$(printf '%s\n' "$out" | grep -E 'https://[^ ]+/issues/[0-9]+' | tail -n 1) || issue_url=
-[ -n "$issue_url" ] || fail 2 "gh issue create gave no issue URL: $out"
+if [ "$forge" = gitea ]; then
+  out=$(python3 -IB "$@") || fail 2 "gitea issue create failed"
+else
+  out=$(gh "$@") || fail 2 "gh issue create failed"
+fi
+issue_url=$(printf '%s\n' "$out" | grep -E 'https?://[^ ]+/issues/[0-9]+' | tail -n 1) || issue_url=
+[ -n "$issue_url" ] || fail 2 "issue create gave no issue URL: $out"
 printf '%s\n' "$issue_url"

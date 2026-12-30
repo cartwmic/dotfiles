@@ -197,49 +197,138 @@ function githubEnv(home: string) {
   throw Error("Cannot find GitHub CLI outside the managed gh wrapper");
 }
 
+export type ForgeInfo = { forge: "github" | "gitea"; host: string; repoArg: string; prUrl: (pr: number) => string };
+
 export function landIo(p: { repo: string; projectPath: string }) {
   const home = os.homedir();
   const harness = path.join(home, ".local/share/agent-harness");
-  let env: ReturnType<typeof githubEnv>;
-  const run = (bin: string, args: string[], input = "", tolerate?: Tolerated) => new Promise<string>((resolve, reject) => {
-    env ??= githubEnv(home);
-    const child = execFile(bin, args, { cwd: p.projectPath, env, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
-      // Never copy stderr, private comments or the command's input into the log.
-      if (err && (tolerate === "protection" || tolerate === "workflows")) {
-        const message = stderr.toString();
-        if (/\bHTTP 404\b/.test(message) || (tolerate === "protection" && /\bHTTP 403\b/.test(message) &&
-            /\bUpgrade to GitHub Pro\b/i.test(message + data.toString()))) return resolve("null");
-      }
-      if (err) return reject(Error(path.basename(bin) + " " + args[0] + " failed (" + err.code + ")"));
-      const text = data.toString("utf8");
-      if (!Buffer.from(text).equals(data)) return reject(Error("Non-UTF8 output. Cannot review exact bytes."));
-      resolve(text);
+  const giteaHelper = process.env.GITEA_FORGE_HELPER || path.join(harness, "workflow_clients/gitea_forge.py");
+  let env: ReturnType<typeof githubEnv> | undefined;
+  let cachedForge: ForgeInfo | undefined;
+  const run = async (bin: string, args: string[], input = "", tolerate?: Tolerated): Promise<string> => {
+    const isGit = bin === "git" || path.basename(bin) === "git";
+    const resolvedForge = isGit ? cachedForge : await forge();
+    const needsGh = !isGit && resolvedForge?.forge !== "gitea";
+    if (needsGh) env ??= githubEnv(home);
+    return new Promise<string>((resolve, reject) => {
+      const child = execFile(bin, args, { cwd: p.projectPath, env: needsGh ? env : process.env, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
+        // Never copy stderr, private comments or the command's input into the log.
+        if (err && (tolerate === "protection" || tolerate === "workflows")) {
+          const message = stderr.toString();
+          if (/\bHTTP 404\b/.test(message) || (tolerate === "protection" && /\bHTTP 403\b/.test(message) &&
+              /\bUpgrade to GitHub Pro\b/i.test(message + data.toString()))) return resolve("null");
+        }
+        if (err) return reject(Error(path.basename(bin) + " " + args[0] + " failed (" + err.code + ")"));
+        const text = data.toString("utf8");
+        if (!Buffer.from(text).equals(data)) return reject(Error("Non-UTF8 output. Cannot review exact bytes."));
+        resolve(text);
+      });
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(input);
     });
-    child.stdin?.on("error", () => {});
-    child.stdin?.end(input);
-  });
+  };
   const git = (...args: string[]) => run("git", args).then(s => s.trimEnd());
-  const api = (endpoint: string, ...args: string[]) => run("gh", ["api", "repos/" + p.repo + "/" + endpoint, ...args]).then(JSON.parse);
+  const originUrl = async (): Promise<string> => {
+    const expanded = await git("remote", "get-url", "origin").catch(() => "");
+    return (expanded && /:\/\/|@[^:/]+:/.test(expanded) ? expanded : "") || await git("config", "--get", "remote.origin.url").catch(() => "");
+  };
+  const forge = async (): Promise<ForgeInfo> => {
+    if (cachedForge) return cachedForge;
+    const raw = await originUrl();
+    const norm = raw ? normalizeRemote(raw) : "";
+    const host = norm.split("/")[0] || "github.com";
+    const apiHost = (() => {
+      const override = process.env.GITEA_API_URL || process.env.CI_MAIN_STATUS_GITEA_API;
+      try { return override ? new URL(override).hostname.toLowerCase() : ""; } catch { return ""; }
+    })();
+    const rawGiteaHost = (process.env.GITEA_HOST || "gitea.internal.cartwmic.com").toLowerCase();
+    const giteaHostName = rawGiteaHost.split(":")[0];
+    if (host === giteaHostName || host === "gitea.internal.cartwmic.com" || (apiHost && host === apiHost)) {
+      const effectiveHost = rawGiteaHost.includes(":") && host === giteaHostName ? rawGiteaHost : host;
+      cachedForge = { forge: "gitea", host: effectiveHost, repoArg: effectiveHost + "/" + p.repo, prUrl: pr => "https://" + effectiveHost + "/" + p.repo + "/pulls/" + pr };
+    } else {
+      cachedForge = { forge: "github", host: "github.com", repoArg: p.repo, prUrl: pr => "https://github.com/" + p.repo + "/pull/" + pr };
+    }
+    return cachedForge;
+  };
+  const giteaApi = async (endpoint: string, opts: { method?: string; body?: unknown; paginate?: boolean; tolerate?: Tolerated } = {}) => {
+    const f = await forge();
+    const rel = endpoint.startsWith("/") ? endpoint : "/repos/" + p.repo + "/" + endpoint;
+    const args = ["-IB", giteaHelper, "api", "--host", f.host];
+    if (opts.method) args.push("-X", opts.method);
+    if (opts.paginate) args.push("--paginate");
+    if (opts.body !== undefined) args.push("--input-json", JSON.stringify(opts.body));
+    args.push(rel);
+    const out = await run("python3", args, "", opts.tolerate);
+    return out.trim() ? JSON.parse(out) : null;
+  };
+  const api = async (endpoint: string, ...args: string[]) => {
+    const f = await forge();
+    if (f.forge === "gitea") {
+      let method: string | undefined;
+      let paginate = false;
+      let slurp = false;
+      const fields: Record<string, string> = {};
+      let hasFields = false;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === "--paginate") paginate = true;
+        else if (a === "--slurp") slurp = true;
+        else if ((a === "-X" || a === "--method") && i + 1 < args.length) method = args[++i];
+        else if ((a === "-f" || a === "-F") && i + 1 < args.length) {
+          const kv = args[++i];
+          const eq = kv.indexOf("=");
+          if (eq > 0) {
+            fields[kv.slice(0, eq)] = kv.slice(eq + 1);
+            hasFields = true;
+          }
+        }
+      }
+      const cleaned = endpoint.replace(/([?&])per_page=\d+&?/g, "$1").replace(/[?&]$/, "");
+      const data = await giteaApi(cleaned, {
+        method: method ?? (hasFields ? "POST" : "GET"),
+        body: hasFields ? fields : undefined,
+        paginate,
+      });
+      return slurp ? [data ?? []] : data;
+    }
+    return run("gh", ["api", "repos/" + p.repo + "/" + endpoint, ...args]).then(JSON.parse);
+  };
   const helper = (name: string, args: string[], input = {}) =>
     run("python3", ["-IB", path.join(harness, "workflow_clients/land-" + name + ".py"), ...args], JSON.stringify(input)).then(JSON.parse);
   const evidence = (...args: string[]) => helper("evidence", args);
-  const current = async () => sha((await api("commits/main")).sha);
-  // A PR as GitHub describes it.
-  const toPin = (info: any): Pin => {
-    if (info.draft) throw Error("It is a draft. Expected an open same-repo PR to main");
-    if (info.state !== "open" || info.base.ref !== "main" || info.head.repo?.full_name !== p.repo) {
+  const current = async () => {
+    const f = await forge();
+    if (f.forge === "gitea") return sha((await giteaApi("branches/main")).commit.id);
+    return sha((await api("commits/main")).sha);
+  };
+  // A PR as GitHub or Gitea describes it.
+  const toPin = (info: any, isGitea = cachedForge?.forge === "gitea"): Pin => {
+    if (info.draft || (isGitea && /^(?:\[wip\]|wip:)\s*/i.test(String(info.title || "")))) throw Error("It is a draft. Expected an open same-repo PR to main");
+    if (info.state !== "open" || info.base.ref !== "main" || String(info.head.repo?.full_name || "").toLowerCase() !== p.repo.toLowerCase()) {
       throw Error("Expected an open same-repo PR to main");
     }
     return { pr: info.number, head: sha(info.head.sha), branch: info.head.ref || "", title: info.title, body: info.body || "" };
   };
-  const pin = async (pr: number): Promise<Pin> => toPin({ ...await api("pulls/" + pr), number: pr });
+  const pin = async (pr: number): Promise<Pin> => {
+    const f = await forge();
+    return toPin({ ...await api("pulls/" + pr), number: pr }, f.forge === "gitea");
+  };
   // Have the commits of these PRs and of main here, and return main.
   const fetchAll = async (pins: Pin[]): Promise<string> => {
-    if (!/^[\w-]+\/[\w.-]+$/.test(p.repo) || normalizeRemote(await git("config", "--get", "remote.origin.url")) !== "github.com/" + p.repo.toLowerCase()) {
+    const f = await forge();
+    const normHost = f.host.split(":")[0];
+    if (!/^[\w-]+\/[\w.-]+$/.test(p.repo) || normalizeRemote(await originUrl()) !== normHost + "/" + p.repo.toLowerCase()) {
       throw Error("Repository mismatch");
     }
     const base = await current();
-    await git("fetch", "--no-tags", "origin", base, ...pins.map(item => item.head));
+    if (f.forge === "gitea") {
+      await git("fetch", "--no-tags", "origin", "refs/heads/main", ...pins.map(item => "refs/pull/" + item.pr + "/head"));
+      await git("cat-file", "-e", base + "^{commit}");
+      for (const item of pins) await git("cat-file", "-e", item.head + "^{commit}");
+    } else {
+      await git("fetch", "--no-tags", "origin", base, ...pins.map(item => item.head));
+    }
     return base;
   };
   // The request, the bar and the owner's approval of that request. Personal work needs one only if the owner was asked.
@@ -251,9 +340,11 @@ export function landIo(p: { repo: string; projectPath: string }) {
     verifyIntent(intent, digest);
     if (intent.repo !== p.repo || intent.plane !== "Plane: " + field(item.body, "Plane")) throw Error("Intent repo or Plane key mismatch");
     field(item.body, "Builder");
+    const f = await forge();
+    const normHost = f.host.split(":")[0];
     const fork = sha(await git("merge-base", base, item.head));
     const files = (await run("git", ["diff", "--name-only", "--no-renames", "-z", fork, item.head])).split("\0").filter(Boolean);
-    const bar = resolveBarWithPaths(loadBars(), "github.com/" + p.repo, files);
+    const bar = resolveBarWithPaths(loadBars(), normHost + "/" + p.repo, files);
     if (!bar || bar.invalidPath) throw Error("Resolve repository bar before landing");
     if (bar.bar === "shared" && !intent.card) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
     if (intent.card) {
@@ -311,7 +402,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
     mustHold(now, pr, self);
     return null;
   }, self);
-  return { home, harness, run, git, api, helper, evidence, current, toPin, pin, fetchAll, load, diffSince, mustGo, mustHave, free, addUnlessHeld, take };
+  return { home, harness, run, git, forge, giteaApi, api, helper, evidence, current, toPin, pin, fetchAll, load, diffSince, mustGo, mustHave, free, addUnlessHeld, take };
 }
 
 type Log = (stage: string, outcome: string, start: number, extra?: object) => void;
