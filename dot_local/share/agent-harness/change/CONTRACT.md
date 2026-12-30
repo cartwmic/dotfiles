@@ -130,7 +130,7 @@ shows after the merge: `New for you: <one plain sentence>`, or `New for you:
 nothing new`. The sentence has at most 120 characters and says what the owner
 gets from the change, as a fact, with no ids, paths or code. Write what the
 change gives, not "you can now", because merged is not installed. Nothing
-refuses or stops a PR without the line; fleet-view only counts it.
+refuses or stops a PR without the line, except a small repair.
 
 ### The fault a repair names
 

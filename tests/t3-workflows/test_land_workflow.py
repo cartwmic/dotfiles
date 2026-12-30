@@ -2722,15 +2722,67 @@ assert.match(told.sends[1].body,/\nSmall repair: Repaired the price test\.$/);
 assert.equal(fs.existsSync(file('decision')),false);
 fs.writeFileSync(path.join(ops,'notice-minutes'),'catch-up');
 await lands();
-// The lead changes the work, and the reviewer takes the objection back.
-reviewed(7,doubted([first,'fixed']));
-addEntry(repo,7,now=>({type:'round',...now.rounds[0]}));
-for (const seat of reviewers()) addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(seat),findings:[]}));
+// He reads it in an ordinary catch-up.
+const catchUp=execFileSync('python3',['-c',`
+import shutil, sys
+from pathlib import Path
+sys.path.insert(0, "tests/fleet-view")
+from test_fleet_view import CatchUp
+case = CatchUp()
+try:
+    case.setUp()
+    workflows = Path(case.home()) / ".t3/workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
+    shutil.copyfile(sys.argv[1], case.state / "waiting-main.json")
+    print(case.view(HOME=case.home()))
+finally:
+    case.doCleanups()
+`,news],{cwd:repoRoot,encoding:'utf8'});
+assert.match(catchUp,/# Unread results and answers[^]*Small repair: Repaired the price test\./);
+// When it cannot be saved, Main gets it at once.
+fs.rmSync(news); fs.mkdirSync(news); reviewed(7);
+const direct=await land('',[7],'',{change:null});
+same(direct.sends.map(s=>s.thread),[mainThread]);
+assert.match(direct.sends[0].body,/\nSmall repair: Repaired the price test\.$/);
+fs.rmdirSync(news);
+// A reviewer objects, the lead changes the work, and the same reviewer reads it again and takes the objection back.
+fs.rmSync(recordDir(7),{recursive:true,force:true});
+says=name=>name===first.name?{fits:false,fitsReason:'He would notice it.'}:{};
+await review();
+await reject('',/does not fit/,[7],'',{change:null});
+cli('settle','7',doubt(first),'fixed','It no longer changes what he sees.');
+git('switch','-q','price'); fs.writeFileSync(file('price.py'),"print('a      b')\n"); git('commit','-qam','Change it'); git('push','-q','origin','price');
+const kept=data[7].body; data[7]=pin(git('rev-parse','HEAD')); data[7].body=kept;
+await reject('',/review/,[7],'',{change:null});
+says=()=>({});
+const again=await review();
+assert.match(again.agents.find(c=>c.name==='review-'+first.name).brief,/Last time you said it does not fit: He would notice it\./);
 await lands();
 // The owner says yes to it.
 reviewed(7,doubted([first,'declined'])); decision('fits',ask,'approve','yes');
 const yes=await land('',[7],'',{change:null});
 assert.equal(yes.outcome,'merged',JSON.stringify(yes.summary));
+""")
+
+    def test_a_carelessly_spaced_line_stops_no_batch(self):
+        self.journey(r"""
+const {card:_,sha256:__,...rest}=record, small={...rest,small:'It repairs one of our own tests.'}, sha256=hashIntent(small);
+fs.writeFileSync(path.join(dir,'intents',sha256+'.json'),JSON.stringify({...small,sha256,card:''}));
+const ops=path.join(tmpState,'agent-ops'); fs.mkdirSync(ops,{recursive:true}); fs.writeFileSync(path.join(ops,'notice-minutes'),'catch-up');
+const body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+sha256);
+for (const line of ['New for you:Repaired the price test.','new for you :  Repaired the price test.  ','New for you: nothing new\nNEW FOR YOU: Repaired the price test.']) {
+ fs.rmSync(path.join(ops,'waiting-main.json'),{force:true});
+ data[7].body=body+'\n'+line; reviewed(7); reviewed(8);
+ const out=await land('',[7,8],'',{change:null});
+ assert.equal(out.outcome,'merged',line+' '+JSON.stringify(out.summary));
+ assert.match(JSON.parse(fs.readFileSync(path.join(ops,'waiting-main.json')))[0].text,/\nSmall repair: Repaired the price test\.$/);
+}
+// Without a word on what was repaired it stays behind, and the other one lands.
+data[7].body=body+'\nNew for you:'; reviewed(7); reviewed(8);
+const out=await land('',[7,8],'',{change:null});
+assert.equal(out.outcome,'merged',JSON.stringify(out.summary));
+assert.match(out.summary,/#7[^]*Say what was repaired/);
 """)
 
     def test_a_small_repair_on_a_shared_path_still_needs_a_card(self):

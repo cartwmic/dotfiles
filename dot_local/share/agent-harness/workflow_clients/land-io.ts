@@ -13,7 +13,6 @@ import { mustHold, replay } from "../change/review.ts";
 import type { Entry, ReviewRecord } from "../change/review.ts";
 import { loadBars, normalizeRemote, resolveBarWithPaths } from "../seats/load-bars.ts";
 
-/** `small`: what a small repair changed, for the owner nobody asked. */
 export type Pin = { pr: number; head: string; branch: string; title: string; body: string; small?: string };
 export type Loaded = Pin & { intent: RecordFile; bar: "personal" | "shared"; fork: string };
 type Tolerated = "protection" | "workflows";
@@ -173,6 +172,11 @@ export function field(body: string, label: string): string {
   if (matches.length !== 1) throw Error("Use change brief and include one " + label + " line" +
     (label === "Plane" ? ". pr-open --edit adds it from the request" : ""));
   return matches[0].slice(label.length + 2);
+}
+
+/** What the PR says is new for the owner, however the line is spaced or written. "" without one, or when it says that nothing is new. */
+export function newForOwner(body: string): string {
+  return [...body.matchAll(/^[ \t]*new for you[ \t]*:[ \t]*(\S.*?)\s*$/gim)].map(match => match[1]).find(said => !/^nothing (new|yet)\.?$/i.test(said)) ?? "";
 }
 
 // The managed gh caches reads and rejects integration PRs. Give the workflows and
@@ -347,12 +351,11 @@ export function landIo(p: { repo: string; projectPath: string }) {
     const files = (await run("git", ["diff", "--name-only", "--no-renames", "-z", fork, item.head])).split("\0").filter(Boolean);
     const bar = resolveBarWithPaths(loadBars(), normHost + "/" + p.repo, files);
     if (!bar || bar.invalidPath) throw Error("Resolve repository bar before landing");
+    const small = intent.small ? newForOwner(item.body) : "";
     if (intent.small && bar.bar === "personal") throw Error("Work here needs no card. Take out small and run change intent <file>");
     if (bar.bar === "shared" && !intent.card) {
       if (!intent.small || bar.escalated) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
-      // The owner was not asked, so the check-in has to tell him.
-      const said = /^New for you:[ \t]*(.*)$/im.exec(item.body)?.[1].trim() ?? "";
-      if (!said || /^nothing (new|yet)\.?$/i.test(said)) throw Error("The owner was not asked about this small repair. Say what was repaired in the line New for you: of #" + item.pr);
+      if (!small) throw Error("The owner was not asked about this small repair. Say what was repaired in the line New for you: of #" + item.pr);
     }
     if (intent.card) {
       const card = review ? await evidence("answer", question(intent).key)
@@ -362,7 +365,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
       }
       if (!review || card) authorize(intent, card);
     }
-    return { ...item, intent, bar: bar.bar, fork };
+    return { ...item, ...(small ? { small } : {}), intent, bar: bar.bar, fork };
   };
   // What a reviewer that last finished `head` has to read. That head is put on the new base first, so a merge
   // of main is not something to review. If git cannot do that, or it never finished, it reads the whole change.

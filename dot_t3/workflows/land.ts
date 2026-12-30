@@ -400,9 +400,9 @@ workflow("land", {
       for (const pr of prs.toSorted((a, b) => a - b)) await about(pr, io.take(pr, run.id));
       let personal = true;
       for (const item of pins) {
-        const { bar, intent } = await io.admit(item, base, override);
+        const { bar, small } = await io.admit(item, base, override);
         if (bar !== "personal") personal = false;
-        if (intent.small) item.small = field(item.body, "New for you");
+        if (small) item.small = small;
       }
       return { pins, override, personal, base };
     });
@@ -555,7 +555,8 @@ workflow("land", {
         const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));
         if (catchUp && (toOwner || routineCoordinator)) {
           const chat = toOwner ? "main" : "coordinator";
-          if (!await collectUpdate(ownerRun, chat, message)) failures.push("Could not save the merge for " + chat);
+          if (!await collectUpdate(ownerRun, chat, message) && !(toOwner && (await sendToThread(ownerRun, await thread(), message)).ok))
+            failures.push("Could not save the merge for " + chat);
           continue;
         }
         let sent = target !== usual && !(await io.evidence("open-thread", target).catch(() => ""))
