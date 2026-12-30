@@ -16,7 +16,7 @@ phone, set `profile: "termux"` and `chezmoi apply` owns:
 | `~/.local/bin/passage-review` | `dot_local/bin/executable_passage-review` |
 | `~/.local/share/passage-review/` | `dot_local/share/passage-review/` |
 | `~/.ssh/config` (managed block) | `private_dot_ssh/modify_config.tmpl` |
-| `~/.ssh/homelab`, `~/.ssh/whonix-homelab` | `run_after_05_provision_termux_ssh_keys.sh.tmpl` |
+| `~/.ssh/homelab`, `~/.ssh/whonix-homelab` | `run_after_05_provision_ssh_keys.sh.tmpl` |
 
 Files in this `termux/` directory are **docs, Mac-side bootstrap utilities,
 and deprecated helpers**. Chezmoi ignores this directory on every profile;
@@ -351,7 +351,7 @@ Do not scp jump scripts from a Mac as a substitute for phone apply.
 
 ## SSH key provision
 
-`05_provision_termux_ssh_keys` runs on **every** `chezmoi apply`. It fast-exits
+`05_provision_ssh_keys` runs on **every** `chezmoi apply`. It fast-exits
 when both keys already match the expected fingerprints (including Mac-side
 USB provision above). With missing keys, the phone-side alternative fetches
 from 1Password through `proot-distro` + `op` (no native Termux `op` build).

@@ -6,7 +6,7 @@ new version with its own record at `committed`. T3 makes the copy and goes back 
 is too old for the new build is left out, and told, and the others go on. Guide: docs/t3-nightly.md.
 
     python3 -I - there look|renew|copy|update VERSION|install TOKEN|programs     the half that runs on the machine itself; this file is sent to it over standard input
-    t3_nightly.py mac                                   the same night on the work computer, for its own T3 and nothing else (local.t3-nightly.plist)
+    t3_nightly.py mac                                   the same night on the work computer, for its own T3 and then its settings (local.t3-nightly.plist)
 """
 import base64
 import contextlib
@@ -470,7 +470,64 @@ def entry(world, machine, **more):
     return {"run": RUN, "utc": dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "machine": machine, **more}
 
 
-def night(world, machines):
+def last_held_files():
+    held = []
+    with contextlib.suppress(OSError):
+        with open(LOGS / "t3-nightly.jsonl", errors="replace") as history:
+            for row in history:
+                with contextlib.suppress(json.JSONDecodeError):
+                    line = json.loads(row)
+                    if isinstance(line, dict) and line.get("machine") == "files" and "held" in line:
+                        held = line["held"]
+    return held
+
+
+def update_files():
+    """`dotfiles-update` as an agent there runs it, in a login shell: its exit code, its output, and the line it wrote in its own log."""
+    own = HOME / ".local/state/dotfiles-update/log.jsonl"
+    before = own.stat().st_size if own.exists() else 0
+    update = subprocess.run(["zsh", "-lc", "dotfiles-update"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    said = update.stdout
+    print(said, flush=True)
+    wrote = own.read_bytes()[before:].decode(errors="replace").splitlines() if own.exists() else []
+    return update.returncode, said, json.loads(wrote[-1]) if wrote else {}
+
+
+def files(world, config):
+    """The normal update of our set-up. It leaves a file that was changed there alone. The same files are told once, not every night; a failure is told each night."""
+    line, began = entry(world, "files", result="done"), world.now()
+    off = config / "dotfiles-nightly.off"
+    if off.exists() or not 3 <= time.localtime(began).tm_hour < 5:
+        return log({**line, "result": "skipped", "why": "%s is there" % off if off.exists() else "it is not between 03:00 and 05:00"})
+    try:
+        code, said, done = update_files()
+        failed = [script["name"] for script in done.get("scripts", []) if script["exit"] != 0]
+        line.update(before=done.get("source_was"), after=done.get("source_now"), applied=len(done.get("applied", [])), scripts=[script["name"] for script in done.get("scripts", [])])
+        if "held" in done:
+            line["held"] = sorted(row["path"] for row in done["held"])
+        if line.get("held"):
+            line["result"] = "held"
+        if code != 0 and not (code == 3 and line.get("held")):
+            raise Failed(": ".join([done["error"], *failed]) if done.get("error") else (said.strip().splitlines() or ["no answer"])[-1][:300])
+    except Exception as error:
+        line.update(result="failed", why=str(error) if isinstance(error, Failed) else "%s: %s" % (type(error).__name__, error))
+    line["minutes"] = round((world.now() - began) / 60, 1)
+    log(line)
+    return line
+
+
+def work_notice(line, previous):
+    messages = []
+    held = line.get("held", previous)
+    if held and held != previous:
+        messages.append("These files were changed on this computer, so the nightly update of our set-up left them as they are: %s. The installation steps wait until each one is settled. That is the owner's decision: "
+                        "ask, and then run `dotfiles-update --take-source PATH` (it saves the copy here first)." % ", ".join(held))
+    if line.get("result") == "failed":
+        messages.append("The nightly update of our set-up failed: %s. It is tried again the next night. Whole output: ~/Library/Logs/t3-nightly.log" % line["why"])
+    return messages
+
+
+def night(world, machines, work_config=None):
     """All machines, one after the other. What the Coordinator has to know, or nothing."""
     told, newest, date = [], None, dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%-d %B %Y")   # it may be read a day later
     for row in [row for row in machines if row["on"]]:
@@ -487,11 +544,16 @@ def night(world, machines):
             told.append("%s was left out: %s The night went on with the others." % (row["name"], line["why"]))
         except Exception as error:
             line.update(result="failed", why=str(error) if isinstance(error, Failed) else "%s: %s" % (type(error).__name__, error))
-            told.append("It stopped at %s: %s. Nothing more was updated that night." % (row["name"], line["why"]))
+            told.append("It stopped at %s: %s.%s" % (row["name"], line["why"], "" if work_config else " Nothing more was updated that night."))
         told += ["%s could not be updated on %s: %s." % (p["program"], row["name"], p["why"]) for p in line.get("programs", []) if p["result"] == "failed"]
         log(line)
         if line["result"] not in ("done", "left out"):
             break
+    if work_config is not None:
+        previous = last_held_files()
+        result = files(world, work_config)
+        if result:
+            told.extend(work_notice(result, previous))
     return "\n".join(["The nightly update of %s:" % date, *told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
 
 
@@ -516,6 +578,15 @@ def log(line):
     print(json.dumps(line))
 
 
+def start_mac_session():
+    """Keep the whole night, including delivery retries, alive when a new plist unloads its launchd job."""
+    child = os.fork()
+    if child:
+        status = os.waitpid(child, 0)[1]
+        sys.exit(os.waitstatus_to_exitcode(status))
+    os.setsid()
+
+
 def main(argv, world=None):
     if argv[:1] == ["there"]:
         return print(json.dumps({"look": look, "renew": renew, "copy": copy, "update": update, "install": install, "programs": programs}[argv[1]](*argv[2:])))
@@ -537,7 +608,7 @@ def main(argv, world=None):
                 if not left:
                     return log(entry(world, "all", result="skipped", why="another job holds t3-nightly.lock"))
                 world.sleep(60)
-        told = night(world, world.machines(config))
+        told = night(world, world.machines(config), config if argv == ["mac"] else None)
         if not argv:
             try:
                 jobs = world.release_jobs()
@@ -557,4 +628,6 @@ def main(argv, world=None):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["mac"]:
+        start_mac_session()
     main(sys.argv[1:])

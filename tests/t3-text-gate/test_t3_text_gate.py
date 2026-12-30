@@ -337,6 +337,8 @@ class Refusals(Gate):
         state = self.home / ".local/state/agent-ops"
         state.mkdir(parents=True, exist_ok=True)
         (state / "notice-minutes").write_text("20")
+        queue = state / "waiting-coordinator.json"
+        queued = []
         for harness in self.HARNESSES:
             args = {"threadId":"coord", "message":"private"}
             for fields, allowed in [
@@ -344,6 +346,10 @@ class Refusals(Gate):
                 ({"clientRequestId":"routine-123"}, False),
                 ({"clientRequestId":"correction-123"}, True),
                 ({"message":"URGENT: help"}, True),
+                ({"message":"READY FOR REVIEW: first draft"}, True),
+                ({"message":"ready for review: #1372"}, True),
+                ({"message":"Ready for review later"}, False),
+                ({"message":"Status: ready for review: first draft"}, False),
                 ({"message":"BLOCKED: waiting on decision"}, True),
                 ({"message":"FOR MICHAEL: result ready"}, True),
                 ({"message":"ANSWER: yes, it can wait"}, True),
@@ -357,14 +363,21 @@ class Refusals(Gate):
                   "clientRequestId":"coordinator-clear-run"}, True),
                 ({"threadId":"peer"}, True),
             ]:
-                for refusal in self.call(harness, "t3_thread_send", {**args, **fields}, AGENT_COORDINATOR_THREAD_ID="coord"):
-                    if allowed:
-                        self.assertIsNone(refusal)
-                    else:
-                        self.assertIn("do not resend, unless it is urgent", refusal)
-                        self.assertIn("URGENT:", refusal)
-        queued = json.loads((state/"waiting-coordinator.json").read_text())
-        self.assertGreaterEqual(len(queued), 2)
+                message = {**args, **fields}
+                for name, payload in shell_names(harness, "t3_thread_send", message):
+                    with self.subTest(harness=harness, tool=name, fields=fields):
+                        refusal = self.run_hook(harness, name, payload, AGENT_COORDINATOR_THREAD_ID="coord",
+                                                T3CODE_THREAD_ID=harness)
+                        previous = queued
+                        queued = json.loads(queue.read_text()) if queue.exists() else []
+                        self.assertEqual(queued[:len(previous)], previous)
+                        added = [(entry["sender"], entry["text"]) for entry in queued[len(previous):]]
+                        self.assertEqual(added, [] if allowed else [(harness, message["message"])])
+                        if allowed:
+                            self.assertIsNone(refusal)
+                        else:
+                            self.assertIn("do not resend, unless it is urgent", refusal)
+                            self.assertIn("URGENT:", refusal)
         self.assertNotIn("private", (state/"workflows.jsonl").read_text())
 
 
@@ -427,6 +440,43 @@ class Starts(Gate):
                 self.assertEqual(set(self.call(harness, tool, args)), {None})
             for text in ["Seat: Reviewer", "Help me now\nSeat: Lead", "Seat: Leader"]:
                 self.assertEqual(set(self.call(harness, "delegate_task", {"task": text})), {None})
+
+    def test_installed_launch_check_and_picker(self):
+        binary = Path(os.environ.get("LEAD_NEXT_BINARY", Path.home() / ".local/share/blood/bin/lead-next"))
+        if not binary.is_file():
+            self.skipTest("lead-next is not installed")
+        picker = self.home / ".local/share/blood/bin/lead-next"
+        picker.parent.mkdir(parents=True)
+        shutil.copy(binary, picker)
+        history = self.home / ".local/state/steward-checks/allowances/history.jsonl"
+        history.parent.mkdir(parents=True)
+        history.write_text('{"at":"2026-12-25T06:58:00Z","account":"example"}\n')
+        self.force_subprocess = True
+        def launch(tool, field, seat):
+            return self.call("claude", tool, {field: f"Seat: {seat} — model\nJOB-3 private brief"}, PATH=f"{picker.parent}:{os.environ['PATH']}")[0]
+        self.assertIn("--start JOB-3", launch("t3_thread_launch", "message", "Lead"))
+        self.assertIn("--player JOB-3", launch("delegate_task", "task", "Test player"))
+        self.assertIsNone(launch("delegate_task", "task", "Lead"))
+        history.with_name("manual").touch()
+        self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
+        history.with_name("manual").unlink()
+        saved = history.read_bytes()
+        for data in (b'{"at":', b'{"at":"invalid","account":"example"}'):
+            history.write_bytes(data)
+            self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
+            self.assertEqual(self.rows()[-1]["action"], "error")
+        history.unlink()
+        history.mkdir()
+        self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
+        history.rmdir()
+        history.write_bytes(saved)
+        picker.write_bytes(b"invalid executable")
+        self.assertIsNone(launch("t3_thread_launch", "message", "Lead"))
+        rows = self.rows()
+        self.assertNotIn("private brief", json.dumps(rows))
+        self.assertEqual([r.get("reason") for r in rows], ["redirect", "redirect", "permitted", "manual"] + ["check failed"] * 4)
+        self.assertEqual([r["action"] for r in rows], ["refuse", "refuse", "allow", "override"] + ["error"] * 4)
+        self.assertEqual(len({r["action_id"] for r in rows}), len(rows))
 
     def test_delegates_launch_gate_decision_to_lead_next_check_launch(self):
         picker = self.home / ".local/share/blood/bin/lead-next"

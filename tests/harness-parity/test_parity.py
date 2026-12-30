@@ -155,7 +155,7 @@ class Core(unittest.TestCase):
         self.assertIs(hp.TOOLS, pt.TOOLS)
         self.assertIs(hp.NOT_GUARDS, pt.NOT_GUARDS)
         self.assertEqual(pt.HARNESSES, tuple(pt.TOOLS))
-        non_stop = {ac_models.INTENT_RULE.name}
+        non_stop = {ac_models.INTENT_RULE.name, ac_models.CLAIM_CHECK_RULE.name}
         discovered_stop = set(ac_models.STOP_RULES) | {
             val.name for val in ac_models.__dict__.values()
             if isinstance(val, ac_models.RuleSpec) and val.name not in non_stop
@@ -230,6 +230,42 @@ else:
             self.assertEqual(states, {"AGENT-1": "open", "AGENT-2": "closed", "AGENT-3": "missing", "AGENT-4": "not known"})
             missing_bin = hp.check_board_items({"AGENT-1"}, plane_bin=str(Path(tmp) / "no-such-bin"))
             self.assertEqual(missing_bin, {"AGENT-1": "not known"})
+
+    def test_ast_parser_pure_in_memory(self):
+        new_table = (
+            'MODES = ("t3", "standalone")\n'
+            'TOOLS = {"claude": {}, "newharness": {}}\n'
+            'CHECK_MODES = {"brand-new-check": MODES}\n'
+            'LACKS = {"newharness": {"brand-new-check@t3": Gap(reason="open", item="AGENT-999")}}\n'
+        )
+        lacks, tools, check_modes, parse_probs = pt._parse_lacks_from_source(new_table)
+        self.assertEqual(parse_probs, [])
+        self.assertEqual(set(tools), {"claude", "newharness"})
+        self.assertEqual(check_modes, {"brand-new-check": ("t3", "standalone")})
+        self.assertEqual(pt.validate_gaps(lacks, item_states={"AGENT-999": "open"}, tools=tools, check_modes=check_modes), [])
+        self.assertEqual(
+            [p["kind"] for p in pt.validate_gaps(lacks, item_states={"AGENT-999": "closed"}, tools=tools, check_modes=check_modes)],
+            ["gap-item-closed"],
+        )
+
+        # Post-definition loop mutation, aliasing LACKS, or duplicate LACKS assignment must all fail closed.
+        for label, extra in (
+            ("loop-mutation", 'for h in ("claude",):\n    LACKS[h] = {"brand-new-check@t3": Gap(reason="loop", item="AGENT-999")}\n'),
+            ("alias-mutation", 'nh_gaps = LACKS["newharness"]\nnh_gaps["brand-new-check@standalone"] = Gap(reason="alias", item="AGENT-999")\n'),
+            ("helper-alias", 'def get_gaps():\n    return LACKS["newharness"]\nnh_gaps = get_gaps()\nnh_gaps["brand-new-check@standalone"] = Gap(reason="helper", item="AGENT-999")\n'),
+            ("duplicate-assign", 'LACKS = {"claude": {}}\n'),
+        ):
+            with self.subTest(label=label):
+                _, _, _, probs = pt._parse_lacks_from_source(new_table + extra)
+                self.assertTrue(any(p["kind"] == "gap-policy" for p in probs), probs)
+
+    def test_ast_parser_matches_real_parity_table(self):
+        real_source = (REPO / pt.PARITY_TABLE_REPO_PATH).read_text(encoding="utf-8")
+        lacks, tools, check_modes, problems = pt._parse_lacks_from_source(real_source)
+        self.assertEqual(problems, [])
+        self.assertEqual(lacks, pt.LACKS)
+        self.assertEqual(set(tools), set(pt.TOOLS))
+        self.assertEqual(check_modes, pt.CHECK_MODES)
 
     def test_a_hook_that_no_list_names_is_reported(self):
         def names(harness, event, matcher, command):
@@ -1172,7 +1208,17 @@ class Installation(unittest.TestCase):
         failures = [f for f in self.check_live(fixture, 1)["failures"] if f["kind"] == "guard"]
         found = {(f["harness"], f["item"]) for f in failures}
         self.assertEqual([f["detail"].split()[3] for f in failures if f["item"] == "shartifact-vouch"], ["mcp__shartifacts__", "read"])
-        self.assertEqual(found, {("gemini", "new_check.py"), ("gemini", "refuse-pattern-kill/run_command"), ("pi", "new-extension"), ("pi", "shartifact-vouch")})
+        self.assertEqual(
+            found,
+            {
+                ("gemini", "new_check.py"),
+                ("gemini", "refuse-pattern-kill/run_command"),
+                ("gemini", "refuse-pattern-kill/grep_search"),
+                ("gemini", "refuse-pattern-kill/find_by_name"),
+                ("pi", "new-extension"),
+                ("pi", "shartifact-vouch"),
+            },
+        )
 
     def test_a_check_that_only_one_harness_has_is_missed_when_it_breaks(self):
         source = self.private_source("reminder")
@@ -1638,6 +1684,96 @@ print(json.dumps({{"group": "started"}}))
                     row = json.loads(result.stdout)
                     self.assertIn(("guard", "pi", expected_item), [(f["kind"], f["harness"], f["item"]) for f in row["failures"]])
                     extra.unlink()
+
+    def test_parity_table_cli_check_board_items_git_ref(self):
+        table_script = REPO / "dot_local/share/agent-harness/hooks/parity_table.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stub = write_program(tmp_path / "plane-item", """#!/usr/bin/env python3
+import json, sys
+key = sys.argv[2]
+if key == "AGENT-901":
+    print(json.dumps({"group": "started"}))
+elif key == "AGENT-902":
+    print(json.dumps({"group": "completed"}))
+elif key == "AGENT-903":
+    sys.exit(3)
+else:
+    sys.exit(1)
+""")
+            gate_log = tmp_path / "parity-board-gate.jsonl"
+            env = {**os.environ, "PLANE_ITEM_BIN": str(stub), "PARITY_BOARD_GATE_LOG": str(gate_log)}
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            git = lambda *args: subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "-qm", "no-table")
+            no_table_sha = git("rev-parse", "HEAD")
+
+            # Repo without parity_table.py passes cleanly; invalid git ref fails closed.
+            res = subprocess.run([sys.executable, "-IB", str(table_script), "--check-board-items", "--git-dir", str(repo), "--ref", no_table_sha], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            bad_ref = subprocess.run([sys.executable, "-IB", str(table_script), "--check-board-items", "--git-dir", str(repo), "--ref", "deadbeef"], env=env, capture_output=True, text=True)
+            self.assertEqual(bad_ref.returncode, 1)
+
+            table_rel = Path(pt.PARITY_TABLE_REPO_PATH)
+            (repo / table_rel).parent.mkdir(parents=True, exist_ok=True)
+            sentinel = tmp_path / "must-not-run"
+            for key, expected_rc, expected_text in (
+                ("AGENT-901", 0, ""),
+                ("AGENT-902", 1, "gap-item-closed"),
+                ("AGENT-903", 1, "gap-item-missing"),
+                ("AGENT-904", 1, "gap-item-unknown"),
+            ):
+                with self.subTest(key=key):
+                    # Self-contained table with a top-level side effect to prove AST-only parsing never executes candidate code.
+                    source = (
+                        f'from pathlib import Path\nPath({str(sentinel)!r}).write_text("ran")\n'
+                        'ACCEPTED_CARD = "4c28954e"\n'
+                        'NO_JOBS = "Read-only jobs never start here."\n'
+                        'LACKS = {\n'
+                        f'    "claude": {{"shartifact-vouch/Monitor": Gap(reason="test", item="{key}")}},\n'
+                        '    "codex": {"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD)},\n'
+                        '}\n'
+                    )
+                    (repo / table_rel).write_text(source, encoding="utf-8")
+                    git("add", str(table_rel))
+                    git("commit", "-qm", key)
+                    sha = git("rev-parse", "HEAD")
+                    run = subprocess.run([sys.executable, "-IB", str(table_script), "--check-board-items", "--git-dir", str(repo), "--ref", sha], env=env, capture_output=True, text=True)
+                    self.assertFalse(sentinel.exists(), "candidate parity_table.py must never be executed")
+                    self.assertEqual(run.returncode, expected_rc, run.stderr)
+                    if expected_text:
+                        self.assertIn(expected_text, run.stderr)
+            rows = [json.loads(line) for line in gate_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertTrue(any(r["outcome"] == "refused" and r["board_items"].get("AGENT-902") == "closed" for r in rows))
+            self.assertTrue(any(r["outcome"] == "ok" and r["board_items"].get("AGENT-901") == "open" for r in rows))
+
+            # Verify the CLI passes proposed TOOLS/CHECK_MODES to validation and carries parser refusals to exit 1.
+            new_table = (
+                'MODES = ("t3", "standalone")\n'
+                'TOOLS = {"claude": {}, "newharness": {}}\n'
+                'CHECK_MODES = {"brand-new-check": MODES}\n'
+                'LACKS = {"newharness": {"brand-new-check@t3": Gap(reason="open", item="AGENT-901")}}\n'
+            )
+            (repo / table_rel).write_text(new_table, encoding="utf-8")
+            git("add", str(table_rel))
+            git("commit", "-qm", "new-harness-and-check")
+            new_sha = git("rev-parse", "HEAD")
+            ok_new = subprocess.run([sys.executable, "-IB", str(table_script), "--check-board-items", "--git-dir", str(repo), "--ref", new_sha], env=env, capture_output=True, text=True)
+            self.assertEqual(ok_new.returncode, 0, ok_new.stderr)
+
+            (repo / table_rel).write_text(new_table + 'nh_gaps = LACKS["newharness"]\n', encoding="utf-8")
+            git("add", str(table_rel))
+            git("commit", "-qm", "aliased-lacks")
+            alias_sha = git("rev-parse", "HEAD")
+            bad_alias = subprocess.run([sys.executable, "-IB", str(table_script), "--check-board-items", "--git-dir", str(repo), "--ref", alias_sha], env=env, capture_output=True, text=True)
+            self.assertEqual(bad_alias.returncode, 1)
+            self.assertIn("gap-policy", bad_alias.stderr)
 
 
 if __name__ == "__main__":

@@ -267,12 +267,15 @@ class SessionCopyScriptTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         (self.tmp / "kubectl.sh").write_text(STUB)
-        for d in ("claude/-home-x", "pi/--x--", "codex/2026/11/15", "codex-archived", "dest"):
+        for d in ("claude/-home-x", "pi/--x--", "pi-automated/--auto--", "codex/2026/11/15", "codex-archived", "dest"):
             (self.tmp / d).mkdir(parents=True)
         self.c = self.tmp / "claude/-home-x/s1.jsonl"
         self.c.write_text('{"a":1}\n')
         (self.tmp / "claude/-home-x/notes.txt").write_text("not a transcript")
         (self.tmp / "pi/--x--/p1.jsonl").write_text('{"p":1}\n')
+        self.pa = self.tmp / "pi-automated/--auto--/auto1.jsonl"
+        self.pa.write_text('{"auto":1}\n')
+        (self.tmp / "pi-automated/--auto--/notes.txt").write_text("not a transcript")
         self.x = self.tmp / "codex/2026/11/15/rollout-1.jsonl"
         self.x.write_text('{"x":1}\n')
         (self.tmp / "codex/2026/11/15/history.txt").write_text("not a transcript")
@@ -286,6 +289,7 @@ class SessionCopyScriptTest(unittest.TestCase):
         e = dict(os.environ, XDG_RUNTIME_DIR=str(self.tmp), AGENT_SESSION_COPY_KUBECTL=str(self.tmp / "kubectl.sh"),
                  AGENT_SESSION_COPY_DEST=str(self.tmp / "dest"), AGENT_SESSION_COPY_CLAUDE_SRC=str(self.tmp / "claude"),
                  AGENT_SESSION_COPY_PI_SRC=str(self.tmp / "pi"),
+                 AGENT_SESSION_COPY_PI_AUTOMATED_SRC=str(self.tmp / "pi-automated"),
                  AGENT_SESSION_COPY_CODEX_SRC=str(self.tmp / "codex"),
                  AGENT_SESSION_COPY_CODEX_ARCHIVED_SRC=str(self.tmp / "codex-archived"), **env)
         return subprocess.run(["sh", str(REPO / "dot_local/bin/executable_agent-session-copy"), *args], capture_output=True, text=True, env=e, timeout=60)
@@ -295,6 +299,9 @@ class SessionCopyScriptTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
         self.assertIn("claude: 1 file(s) sent", r.stdout)
         self.assertIn("pi: 1 file(s) sent", r.stdout)
+        self.assertIn("pi-automated: 1 file(s) sent", r.stdout)
+        self.assertEqual((self.tmp / "dest/pi-automated/--auto--/auto1.jsonl").read_bytes(), self.pa.read_bytes())
+        self.assertFalse((self.tmp / "dest/pi-automated/--auto--/notes.txt").exists())
         got = self.tmp / "dest/claude/-home-x/s1.jsonl"
         self.assertEqual(got.read_bytes(), self.c.read_bytes())
         self.assertFalse((self.tmp / "dest/claude/-home-x/notes.txt").exists())
@@ -355,9 +362,11 @@ class SessionCopyScriptTest(unittest.TestCase):
 
     def test_a_missing_source_is_skipped(self):
         shutil.rmtree(self.tmp / "pi")
+        shutil.rmtree(self.tmp / "pi-automated")
         r = self.run_copy()
         self.assertEqual(r.returncode, 0)
         self.assertIn("pi:", r.stdout)
+        self.assertIn("pi-automated:", r.stdout)
         self.assertIn("does not exist here; skipped", r.stdout)
 
 

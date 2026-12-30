@@ -207,7 +207,78 @@ class PaceCheckCli(unittest.TestCase):
         }
         if extra_env:
             env.update(extra_env)
-        return subprocess.run([str(self._binary), *args], input=stdin, capture_output=True, text=True, timeout=30, env=env)
+        return subprocess.run([str(self._binary), *args], input=stdin, capture_output=True, text=True, timeout=15 if args[0] == "hook" else 30, env=env)
+
+    def test_stop_during_history_read_keeps_the_message(self) -> None:
+        self._add_thread("racing", "codex", "gpt-6.3-astra", "Racing")
+        self.stop_during_read("racing", "keep me", {})
+        queue = json.loads((self.state_dir / "queue.json").read_text())
+        self.assertEqual(queue["held"][0]["messages"][0]["prompt"], "keep me")
+
+    def stop_during_read(self, thread, prompt, state):
+        import errno
+        import fcntl
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        history = self.allow_dir / "history.jsonl"
+        history.unlink(missing_ok=True)
+        os.mkfifo(history)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            hook = pool.submit(self.run_cli, "hook", "codex", stdin=json.dumps({"prompt": prompt}),
+                               extra_env={"T3CODE_THREAD_ID": thread})
+            while not hook.done():
+                try:
+                    writer = os.open(history, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.ENXIO:
+                        raise
+                    time.sleep(0.01)
+            else:
+                self.fail(f"hook exited before reading history: {hook.result()}")
+            queue = self.state_dir / "queue.json"
+            with os.fdopen(writer, "w"), (self.state_dir / "queue.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                queue.write_text(json.dumps(dict(state, stopped_plans=[{"plan": "codex", "stopped_at": "2026-12-28T06:00:00Z"}])))
+            self.assertEqual(json.loads(hook.result().stdout)["decision"], "block")
+        history.unlink()
+
+    def test_concurrent_starts(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from time import monotonic
+
+        count = 96
+        self._add_thread("burst", "codex", "gpt-6.3-astra", "Burst")
+        self._write_history([
+            {"at": "2026-12-28T02:00:00Z", "account": "acc-codex", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-codex", "usedPercent": 52, "resetsAt": "2026-12-30T06:00:00Z"},
+        ] * 2250)
+        for index in range(11_081):
+            self._add_run(f"recent-{index}", "burst", "codex", "gpt-6.3-astra",
+                          "2026-12-28T04:00:00Z", "2026-12-28T04:00:01Z")
+        self.assertEqual(self.run_cli("mark", "burst", "--rank", "5").returncode, 0)
+        gate = Barrier(count)
+
+        def start(index):
+            gate.wait(timeout=20)
+            return self.run_cli("hook", "codex", stdin=json.dumps({"prompt": f"work {index}"}),
+                                extra_env={"T3CODE_THREAD_ID": "burst"})
+
+        before = monotonic()
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            results = list(pool.map(start, range(count)))
+        rows = [json.loads(line) for line in (self.state_dir / "log.jsonl").read_text().splitlines()]
+        hooks = [row for row in rows if row["action"] == "hook"]
+        from collections import Counter
+        print(f"starts={count} elapsed={monotonic()-before:.3f}s outcomes={Counter(row['outcome'] for row in hooks)}")
+        self.assertEqual(len(hooks), count)
+        self.assertTrue(all(result.returncode == 0 for result in results))
+        self.assertEqual({row["outcome"] for row in hooks}, {"hold"})
+        self.assertTrue(all(json.loads(result.stdout)["decision"] == "block" for result in results))
+        held = json.loads((self.state_dir / "queue.json").read_text())["held"]
+        self.assertCountEqual([m["prompt"] for h in held for m in h["messages"]], [f"work {i}" for i in range(count)])
 
     def test_over_pace_holds_in_rank_order_protects_release_nonce_and_acks_notices(self) -> None:
         self._add_thread("t-top", "codex", "gpt-6.3-astra", "Top request")
@@ -346,6 +417,41 @@ class PaceCheckCli(unittest.TestCase):
         body_low = low_send["body"]
         self.assertIn("held since 2026-12-28T06:00:00Z", body_low)
         self.assertLess(body_low.index("step A"), body_low.index("step B"))
+
+        queue = self.state_dir / "queue.json"
+        for attempt in range(2):
+            pending = json.loads(queue.read_text())
+            message_id = f"m-low-{attempt}"
+            t3_store.add(
+                self.t3_home, "orchestration_v2_projection_messages",
+                message_id=message_id, thread_id="t-low", role="user",
+                created_at="2026-12-28T08:40:01Z", payload_json=json.dumps({"text": body_low}),
+            )
+            t3_store.add(
+                self.t3_home, "orchestration_v2_projection_runs",
+                run_id=f"r-low-{attempt}", thread_id="t-low", provider_instance_id="codex",
+                requested_at="2026-12-28T08:40:01Z", completed_at="2026-12-28T08:40:02Z",
+                status="completed", payload_json=json.dumps({
+                    "startedAt": "2026-12-28T08:40:01Z", "userMessageId": message_id,
+                }),
+            )
+            if attempt == 0:
+                self.stop_during_read("t-low", body_low, pending)
+            else:
+                pending["stopped_plans"] = [{"plan": "codex", "stopped_at": "2026-12-28T08:40:01Z"}]
+                queue.write_text(json.dumps(pending))
+                blocked = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": body_low}),
+                                       extra_env={"T3CODE_THREAD_ID": "t-low"})
+                self.assertEqual(json.loads(blocked.stdout)["decision"], "block")
+            retry = self.run_cli("release-next", "codex", now=f"2026-12-28T08:40:0{3 + attempt}Z")
+            self.assertIn("t-low", retry.stdout, retry.stderr)
+            resent = json.loads(self.sends_log.read_text().splitlines()[-1])
+            self.assertEqual(resent["thread"], "t-low")
+            self.assertNotEqual(resent["body"], body_low)
+            body_low = resent["body"]
+            for text in ("step A", "step B", "[pace-check-release:"):
+                self.assertEqual(body_low.count(text), 1, body_low)
+            self.assertLess(body_low.index("step A"), body_low.index("step B"))
 
         # Exact released message passes and consumes its nonce token.
         h_rel = self.run_cli("hook", "codex", now="2026-12-28T08:40:05Z", stdin=json.dumps({"prompt": body_low}), extra_env={"T3CODE_THREAD_ID": "t-low"})

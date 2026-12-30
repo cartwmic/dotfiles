@@ -56,7 +56,7 @@ WHAT = {
     "placeholder-author": "pushing commits with a blank or made-up author", "plane-key": "a PR whose work item cannot be found", "plane-page-deny": "publishing pages in the wrong place",
     "poll": "waiting in a sleep loop", "pr_body": "a PR with an unchecked description", "public_comment": "public comments that were not checked",
     "raw-claim": "a PR description with an unfilled placeholder", "raw_merge": "merging around land", "rollout": "restarting the agents' own host",
-    "shartifact-vouch": "publishing a sign-off page nobody checked", "stash": "git stash, which can take another session's work", "status_write": "faking a passing check",
+    "shartifact-vouch": "publishing a sign-off page nobody checked", "stash": "git stash, which can take another session's work", "status_write": "writing a commit status",
     "shartifact_switch": "old sharing commands that were replaced", "profile-unknown": "a PR check on a machine whose settings are not installed",
     "ledger-flag-unsupported": "a review option this machine does not support", "import-unsupported": "a PR-record option this machine does not support",
     "log-unwritable": "a report that could not be saved", "usage": "helper commands called with wrong arguments",
@@ -141,7 +141,14 @@ def pick_guard(r):
     if text(r, "action") in NOTES:
         return None
     kind = {"refuse": "refused", "deny": "refused", "override": "passed", "allow": "clean", "error": ""}[text(r, "action")]
-    row = Guard(when(r["ts"]), rule_name(text(r, "rule").split(":")[0] or text(r, "door")), kind, text(r, "tool") == "agent-check", text(r, "session"))
+    rule = text(r, "rule").split(":")[0] or text(r, "door")
+    if rule == "merge":
+        rule = {"a commit status written by an agent": "status_write", "raw merge outside land": "raw_merge"}.get(r.get("reason"), rule)
+    elif rule == "heavy" and text(r, "matched").partition(" ")[0] == "docker":
+        rule = "docker"
+    elif rule == "pr_body" and "issue-create" in text(r, "effects").split():
+        rule = "issue_body"
+    row = Guard(when(r["ts"]), rule_name(rule), kind, text(r, "tool") == "agent-check", text(r, "session"))
     if row.model and kind != "refused":
         raise ValueError("agent-check writes only refusals here")
     return row if kind else None          # the guardrail itself broke: not a refusal

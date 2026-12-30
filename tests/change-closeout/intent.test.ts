@@ -11,14 +11,14 @@ const INTENT: Intent = {
   plane: "Plane: AGENT-1", design: "design: skipped small change", exceptions: [], examples: EXAMPLES,
 };
 const RECORD: RecordFile = { ...INTENT, sha256: hashIntent(INTENT), card: "" };
-const TESTS = ["test_refund.py::test_text", "test_refund.py::test_date"];
-const onMain = (path: string) => { if (path !== "test_refund.py") throw Error("not on main: " + path); return "def test_text(): pass\ndef test_date_old(): pass\n# test_date, test a (b), test_café\n"; };
+const version = "1".repeat(40);
 
 function filled(): Closeout {
   const out = closeoutTemplate(RECORD);
-  out.asked = [{ words: "let me text for a refund", proof: "Sent a text, got the refund", not_done: "" }];
-  out.lines[0].proof = "Sent a text, got the refund";
-  out.examples.forEach((row, i) => Object.assign(row, { test: TESTS[i], proof: "Read the reply" }));
+  out.asked[0].words = "let me text for a refund";
+  out.observations.saved = { kind: "use", version, action: "Reopened the saved date", result: "Friday was selected" };
+  for (const row of [...out.asked, ...out.lines, ...out.examples]) row.evidence = ["saved"];
+  for (const row of out.examples) row.test = { command: "test_date", version, result: "Passed" };
   out.friction = "none";
   return out;
 }
@@ -40,6 +40,9 @@ test("a Plane item is its key, its line or its link, and anything else is left f
 
 test("a recommendation is on the card and changes neither the hash nor the text the owner approves", () => {
   const asked = { ...INTENT, recommendation: "Yes: one revert undoes it." };
+  const background = "2026-01-01 A large list delayed 3 searches. No fix proved.";
+  assert.deepEqual(question({ ...asked, background }), { ...question(asked), background });
+  assert.equal(hashIntent({ ...asked, background }), hashIntent(INTENT));
   assert.equal(hashIntent(asked), hashIntent(INTENT));
   assert.deepEqual(question(asked), { ...question(INTENT), recommendation: "Yes: one revert undoes it." });
 });
@@ -93,67 +96,72 @@ test("reservedQuestion skips work-machine and protected-paths while keeping spen
 });
 
 test("a request to the owner needs a recommendation and a first sentence of at most 120 characters", () => {
-  const ask = (recommendation: unknown, line = "1. Refunds by text.") => () => checkAsk({ ...INTENT, recommendation, lines: [line, "2. " + "y".repeat(300)] } as Intent);
+  const ask = (recommendation: unknown, line = "1. Refunds by text.") => () => checkAsk({ ...INTENT, background: "2026-01-01 A large list delayed 3 searches. No fix proved.", recommendation, lines: [line, "2. " + "y".repeat(300)] } as Intent);
   for (const missing of [undefined, null, "", "  ", "two\nlines", 7]) assert.throws(ask(missing), /^Error: Add a recommendation: one plain sentence/, String(missing));
   const sentence = (length: number) => "1. " + "x".repeat(length - 1) + ". " + "Then more. ".repeat(30);
   ask(" Yes. ", sentence(120))();
   assert.throws(ask("Yes.", sentence(121)), /The first sentence of line 1 is 121 characters and the limit is 120\./);
 });
 
-test("the form repeats the intent and leaves every answer empty", () => {
-  const blank = { proof: "", not_done: "" };
-  assert.deepEqual(closeoutTemplate(RECORD), {
-    intent: RECORD.sha256, asked: [{ words: "", ...blank }], lines: [{ line: "1. Refunds by text.", ...blank }],
-    examples: EXAMPLES.map(example => ({ example, test: "", ...blank })), friction: "",
-  });
+test("only the evidence seen by reviewers changes the review fingerprint", () => {
+  const out = closeoutTemplate(RECORD);
+  const digest = () => checkCloseout(RECORD, out, true).digest;
+  assert.equal(digest(), undefined);
+  out.lines[0].not_done = "Waiting on the bank";
+  const first = digest();
+  assert.ok(first);
+  out.asked[0].words = "private note";
+  assert.equal(digest(), first);
+  out.lines[0].not_done = "Waiting on delivery";
+  assert.notEqual(digest(), first);
+});
+
+test("a passing test stays separate from reopening a saved value in use", () => {
+  const out = filled();
+  const report = checkCloseout(RECORD, out);
+  assert.equal(report.report.filter(line => line.includes("Friday was selected")).length, 1);
+  assert.deepEqual(report.versions, [version]);
+  assert.equal(report.tests, 2);
+  out.lines[0].evidence = [];
+  assert.throws(() => checkCloseout(RECORD, out), /evidence or not_done/);
+  assert.equal(checkCloseout(RECORD, out, true).missing, 1);
+  out.lines[0].not_done = "Moved to another change";
+  assert.equal(checkCloseout(RECORD, out).notDone, 1);
   const { examples: _, ...before } = RECORD;
   assert.deepEqual(closeoutTemplate(before).examples, []);
 });
 
-test("a full closeout reports every row", () => {
+test("a fresh reader uses the complete instructions and installation waits for an observation", () => {
   const out = filled();
-  assert.deepEqual(checkCloseout(RECORD, out, onMain), { notDone: 0, notRun: 2, report: [
-    "Done: let me text for a refund\n  Sent a text, got the refund",
-    "Done: 1. Refunds by text.\n  Sent a text, got the refund",
-    ...EXAMPLES.map((example, i) => "Done: " + example + "\n  Read the reply\n  Test named, not run: " + TESTS[i] + "\n  Found at line " + ["1: def test_text(): pass", "3: # test_date, test a (b), test_café"][i]),
-  ] });
-});
-
-test("a row not done needs a reason and no test", () => {
-  const out = filled();
-  Object.assign(out.lines[0], { proof: "", not_done: "Moved to AGENT-2" });
-  Object.assign(out.examples[1], { proof: "", not_done: "Moved to AGENT-2", test: "" });
-  const { notDone, notRun, report } = checkCloseout(RECORD, out, onMain);
-  assert.deepEqual([notDone, notRun], [2, 1]);
-  assert.equal(report[1], "NOT DONE: 1. Refunds by text.\n  Moved to AGENT-2");
+  out.observations.saved.kind = "instructions";
+  assert.throws(() => checkCloseout(RECORD, out), /fresh reader/);
+  out.observations.saved.reader = "New reader";
+  assert.throws(() => checkCloseout(RECORD, out), /complete materials/);
+  out.observations.saved.materials = "Guide and quick reference";
+  out.observations.live = { kind: "installation", version, action: "Reopen", result: "" };
+  out.lines[0].evidence.push("live");
+  assert.equal(checkCloseout(RECORD, out).pending, 1);
+  out.observations.live.result = "Friday";
+  assert.equal(checkCloseout(RECORD, out).pending, 0);
 });
 
 const GAPS: [string, (out: Closeout) => unknown][] = [
   ["the owner's words", out => { out.asked[0].words = ""; }],
   ["into asked", out => { out.asked = []; }],
-  ["exactly one of proof", out => { out.lines[0].proof = ""; }],
-  ["words: the owner's words", out => { out.asked.push({ proof: "It came", not_done: "" } as Closeout["asked"][0]); }],
-  ["Add the field not_done", out => { out.asked.push({ words: "and deliver it", proof: "It came" } as Closeout["asked"][0]); }],
-  ["Add the field proof", out => { out.asked.push({ words: "and deliver it", not_done: "Moved to AGENT-2" } as Closeout["asked"][0]); }],
-  ["Add the field line to row 1 of lines", out => { delete (out.lines[0] as Partial<Closeout["lines"][0]>).line; }],
-  ["Add the field example to row 2 of examples", out => { delete (out.examples[1] as Partial<Closeout["examples"][0]>).example; }],
-  ["Add the field examples", out => { delete (out as Partial<Closeout>).examples; }],
-  ["Add the field test", out => { delete (out.examples[0] as Partial<Closeout["examples"][0]>).test; }],
-  ["exactly one of proof", out => { out.asked[0].not_done = "also not done"; }],
-  ["one line of proof", out => { out.lines[0].proof = "two\nlines"; }],
+  ["Unknown observation", out => { out.lines[0].evidence = ["toString"]; }],
+  ["Unknown observation", out => { out.lines[0].evidence = ["test_date"]; }],
+  ["Unreferenced", out => { out.observations.extra = out.observations.saved; }],
+  ["full commit", out => { out.observations.saved.version = "main"; }],
+  ["action for", out => { out.observations.saved.action = ""; }],
+  ["observed result", out => { out.observations.saved.result = ""; }],
+  ["never both", out => { out.asked[0].not_done = "also not done"; }],
   ["lines must repeat", out => { out.lines = []; }],
   ["lines must repeat", out => { out.lines[0].line = "1. Refunds."; }],
   ["examples must repeat", out => out.examples.pop()],
   ["examples must repeat", out => out.examples.reverse()],
-  ["path::name", out => { out.examples[0].test = ""; }],
-  ["path::name", out => { out.examples[0].test = "test_refund.py"; }],
-  ["path::name", out => { out.examples[0].test = "test_refund.py::Dates::test_date"; }],
-  ["test_refund.py::test_gone: that name is not in the file on origin/main. Correct the name", out => { out.examples[0].test = "test_refund.py::test_gone"; }],
-  ["test_refund.py::test_date_ol: that name is not in the file", out => { out.examples[0].test = "test_refund.py::test_date_ol"; }],
-  ["test_refund.py::test . (b): that name is not in the file", out => { out.examples[0].test = "test_refund.py::test . (b)"; }],
-  ["test_refund.py::test_caf: that name is not in the file", out => { out.examples[0].test = "test_refund.py::test_caf"; }],
-  ["Name the test as path::name", out => { out.examples[0].test = "test_refund.py:: "; }],
-  ["test_gone.py::test_text: not on main: test_gone.py", out => { out.examples[0].test = "test_gone.py::test_text"; }],
+  ["test command", out => { out.examples[0].test.command = ""; }],
+  ["test result", out => { out.examples[0].test.result = ""; }],
+  ["measured seconds", out => { out.seconds = -1; }],
   ["friction", out => { out.friction = " "; }],
   ["another intent", out => { out.intent = "0".repeat(64); }],
 ];
@@ -161,7 +169,7 @@ test("a closeout with a gap is refused", () => {
   for (const [message, spoil] of GAPS) {
     const out = filled();
     spoil(out);
-    assert.throws(() => checkCloseout(RECORD, out, onMain), (err: Error) => err.message.includes(message), message);
+    assert.throws(() => checkCloseout(RECORD, out), (err: Error) => err.message.includes(message), message);
   }
 });
 

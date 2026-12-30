@@ -339,6 +339,7 @@ th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px sol
 th{font-size:12px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);font-weight:500}
 td.n{white-space:nowrap;font-variant-numeric:tabular-nums;text-align:right}
 td strong{color:var(--ink)}
+th[scope=row]{font:inherit;letter-spacing:normal;text-transform:none;color:var(--ink)}
 .small{font-size:13px;color:var(--muted)}
 .ex{margin:4px 0 0}
 """
@@ -346,6 +347,64 @@ td strong{color:var(--ink)}
 
 def fmt_range(a, b):
     return "%d %s to %d %s %d" % (a.day, a.strftime("%b"), b.day, b.strftime("%b"), b.year)
+
+
+REPLY_CHECKS = (
+    ("Unproved claims", "The reply check can stop a claim once per turn.", "Claims you accepted or rejected, with the evidence available at the time."),
+    ("Empty promises", "The hourly review looks for unfinished promises. It no longer holds replies.", "Promises you judged, with the action taken or evidence that nothing happened."),
+    ("Forgotten requests", "The hourly review reports open requests to the Coordinator.", "Requests you consider open, already answered or withdrawn."),
+)
+
+OTHER_CHECKS = (
+    ("Delivered work", "Can refuse work that dropped a request.", "Complete and incomplete changes with the original request."),
+    ("Plans", "Can refuse a plan and name a missing requirement.", "Plans you accepted or found incomplete and the requirement at issue."),
+    ("Changed code", "Can flag a change that conflicts with a request.", "Conflicting and harmless edits with the request."),
+    ("Approval wording", "Can return a question to its author.", "Faithful and incomplete summaries of your request."),
+    ("Review hints", "Points reviewers to possible conflicts.", "Changes you found harmless or in conflict with your request."),
+    ("Excess work", "Asks reviewers to look for a simpler change.", "Examples of necessary and unnecessary work."),
+    ("Repeated findings", "Warns when an earlier fault may remain.", "Pairs of findings you consider the same or different."),
+    ("Change review", "Can hold a merge.", "Changes you would accept or send back and why."),
+    ("Page review", "Can withhold sign-off.", "Pages you would accept or reject and why."),
+    ("Useful refusals", "Grades earlier interventions.", "Original replies you think should have passed or stopped."),
+    ("Answer grading", "Decides whether an answer supports a claim.", "Answers you marked right or wrong with the evidence."),
+    ("Benchmark promotion", "Can change a rule to refuse once when promotion is requested.", "Your decisions on when the comparison justifies a switch."),
+    ("Agent regressions", "Warns when a test loses ground.", "Score changes you would act on or leave alone."),
+    ("Failure categories", "Groups findings on this page.", "Your categories for disputed and clear examples."),
+    ("Weekly review", "Reports departures from approved work.", "Merged changes that met or missed the request."),
+    ("Board upkeep", "Flags stale work and missing owners.", "Work you consider abandoned or still moving."),
+    ("Review gaps", "Flags changes with no recorded review or follow-up.", "Real gaps and reviews recorded elsewhere."),
+    ("Allowance reports", "Warn when an account may run out before its allowance resets.", "Readings you think deserved a warning and readings that did not."),
+)
+
+AGENT_TESTS = (
+    ("Coordinator", "2 cases", "A mistaken explanation and a verified explanation."),
+    ("Request tracking", "7 cases", "Missed, partial, withdrawn and completed requests, with the evidence for each."),
+    ("Lead", "5 cases", "Briefs that match or conflict with the request, diagnoses and retry decisions."),
+    ("Main", "4 cases", "Right and wrong explanations, repairs and completion claims."),
+    ("Review search", "3 cases", "Searches you judged complete or incomplete across sessions, logs and source."),
+    ("Reviewer", "2 cases on three models", "A missed rule and a clean change, judged separately on each model."),
+    ("Home systems", "4 cases", "Real faults, missed follow-ups and planned work that needed no alert."),
+)
+
+
+def score_inventory():
+    def table(rows):
+        body = "".join(
+            "<tr><th scope=\"row\"><strong>%s</strong></th><td>%s</td><td>Evaluation lead · not yet scored against your answers</td><td>%s</td></tr>"
+            % (escape(name), escape(action), escape(need)) for name, action, need in rows)
+        return ('<div class="wrap"><table><tr><th>Check</th><th>What it covers</th>'
+                '<th>Who scores it and where it stands</th><th>Examples the lead needs</th></tr>'
+                + body + '</table></div>')
+
+    return ('<section><h2>Checks against your answers</h2>'
+            '<p>This list records the checks in place on 29 December 2026. A score needs your verdict and reason on examples kept out of development, '
+            'tied to the exact version tested. The lead uses your earlier answers first. Activity counts alone cannot establish a score.</p>'
+            + table(REPLY_CHECKS)
+            + '<details><summary>Other checks and decisions</summary>' + table(OTHER_CHECKS) + '</details>'
+            + '<details><summary>Agent tests by role</summary>' + table(AGENT_TESTS) + '</details>'
+            + '<p class="small">After a second miss, or if another program asks the same question, the lead must name '
+            'whose answers count and which program already checks it before another paid attempt. '
+            'This page reports the rule. It changes no settings. To undo a change, restore the previous tested version and keep the cases.</p></section>')
 
 
 def render_page(m):
@@ -360,6 +419,7 @@ def render_page(m):
         out[-1] = out[-1].replace("</section>", "<p><strong>The detailed figures on this page are of %s only%s.</strong> %s</p></section>"
                                   % (h(m["counted"]), "; the other computers have a small table each" if m["others"] else "", h(m["computers"])))
     out.append(m["failures_html"])
+    out.append(score_inventory())
     out.append(m["process_html"])
     out.append(other_computers.render(m["others"]))
     out.append('<section><div class="card"><h2>How to read this</h2><ul>'
@@ -483,10 +543,17 @@ def publish(base, state_dir, html, *, writer):
 
 # ---------- one run ----------
 
-def failures_section(key, where, wins, now):
+def report_repairs(board):
+    for line in board["todo"]:
+        print("todo: " + line, flush=True)
+    if board["state"]:
+        print("state: " + json.dumps(board["state"]), flush=True)
+
+
+def failures_section(key, where, wins, now, *, on_board):
     """-> (the lines that stand first on the page, the html of "Do failures get rarer?", its part of the run record). If it fails, the page says so and keeps the rest."""
     try:
-        return rarer.section(key, where, process_week.read_process(where, now), wins, now)
+        return rarer.section(key, where, process_week.read_process(where, now), wins, now, on_board=on_board)
     except Exception as e:      # any fault in this section, which reads what other tools write
         return [], "<section><h2>Do failures get rarer?</h2><p>This section could not be made this week. The reason is in the report's run record.</p></section>", {"failures_error": "%s: %s" % (type(e).__name__, str(e)[:300])}
 
@@ -541,6 +608,10 @@ def make(a, model_fn, now, paid):
     others = json.loads(a.others)
 
     where = process_week.machines(a.logs_root, a.copy_root)
+    # Hand off each known repair before rendering, classifying or saving anything.
+    first_lines, failures_html, failures_record = failures_section(
+        (read_json(HERE / "settings.json", None) or {}).get("board", ""), where, wins, now,
+        on_board=None if a.no_publish else report_repairs)
     items, review = read_review_log(a.review_dir, "both machines" if len(where) > 1 else where[0].name, now)     # on the pod, omarchy's records are copied into its own folder
     items = [it for it in items if it["kind"] == "escape" or it["at"] >= wins["last"][0]]
     cache_path = os.path.join(a.state_dir, "classifications.json")
@@ -582,7 +653,6 @@ def make(a, model_fn, now, paid):
             row["last"] = last.get(cid, 0)
     totals = week_totals({"findings": findings, "escapes": escapes}, items, review, wins, now, from_snapshot)
     process_html, process_record = process_section(where, review, wins, now, others)
-    first_lines, failures_html, failures_record = failures_section((read_json(HERE / "settings.json", None) or {}).get("board", ""), where, wins, now)
     partial = config.get("logs_partial_before") if wins["last"][0] < datetime.fromisoformat(config["logs_partial_before"]).replace(tzinfo=timezone.utc) else ""
     model = {"generated": now.strftime("%Y-%m-%d %H:%M"), "run_id": uuid.uuid4().hex[:12], "this": wins["this"][0:1] + (now,), "last": wins["last"],
              "last_source": last_source, "model": config["model"], "classes": config["classes"], "findings": findings, "escapes": escapes,
@@ -646,11 +716,6 @@ def main(argv=None):
           % (rec["classified"], rec["calls"], rec["input_tokens"], rec["output_tokens"], rec["cost_usd"]))
     if r.get("url"):
         print("%s page %s version %s -> %s" % ("created" if r["created"] else "updated", r["page_id"], r["version_before"], r["version_after"]))
-        failures = rec.get("failures") or {}
-        for line in failures.get("todo") or []:
-            print("todo: " + line)                # stewards.ts tells the Coordinator, when `state` is another than in its last message
-        if failures.get("state"):
-            print("state: " + json.dumps(failures["state"]))
         print(r["url"])
     else:
         print("page written to " + r["page_html"])

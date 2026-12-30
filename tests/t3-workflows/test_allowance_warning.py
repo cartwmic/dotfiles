@@ -55,6 +55,22 @@ def run(name, body):
 
 
 class AllowanceWarning(unittest.TestCase):
+    def test_codex_meter_change_reaches_the_allowance_view(self):
+        run("codex-view", r"""
+for (const [minute, used] of [[0,56], [42,59], [96,60]]) {
+  hour = minute / 60;
+  show({driver:'codex', used, reset:74});
+  await scan();
+}
+const item = row().allowances[0];
+same([item.perHour, item.basisHours], [2.5, 1.6], 'picker still uses 96 minutes');
+const view = execFileSync('python3', [path.join(repoRoot, 'dot_local/bin/executable_fleet-view'), '--allowances'], {
+  encoding:'utf8', env:{...process.env, FLEET_VIEW_STATE:path.join(tmpState, 'agent-ops'),
+    FLEET_VIEW_NOW:at(hour), FLEET_VIEW_LOG:path.join(tmpRoot, 'view.jsonl')}
+});
+if (!/^  Codex weekly allowance: .*1 point in 54 minutes \(whole points\)/m.test(view) || view.includes('uses 2.50/h')) fail(view);
+""")
+
     def test_the_coordinator_hears_a_pace_outside_its_range_and_its_return_and_main_does_not(self):
         run("pace", r"""
 const heard = [];
@@ -70,7 +86,7 @@ for (let i = 0; i <= 16 * 6; i += 1) {   // 3 points an hour are allowed; 8 are 
 const short = heard.map(([, to, t]) => `${to}: ${/is (back|used too \w+)/.exec(t)[1]}`);
 same(short, ['coordinator: used too fast', 'coordinator: back', 'coordinator: used too slowly', 'coordinator: back'], 'who hears what');
 if (heard[0][0] <= 2 || heard[0][0] > 3) fail(`too fast was told at hour ${heard[0][0]}`);
-if (!/points an hour over the last .*, may use .*Shift about .* points an hour away/.test(heard[0][2])) fail(heard[0][2]);
+if (!/points in 60 minutes \(whole points\), budget .*min trend: shift .* away/.test(heard[0][2])) fail(heard[0][2]);
 const changes = logRows().filter((r) => r.action === 'allowances').flatMap((r) => r.paceChanges);
 same(changes.map((c) => c.to), ['too fast', 'in', 'too slow', 'in'], 'every change is on the log with its minutes');
 """)
@@ -94,6 +110,41 @@ const queued=JSON.parse(fs.readFileSync(path.join(state,'waiting-coordinator.jso
 same(queued.map(n=>n.text.includes('back in its range')),[true],'the recovery waits');
 """)
 
+    def test_catch_up_uses_saved_scan_for_earlier_target_and_first_reading(self):
+        run("catch-up", r"""
+const file = path.join(process.env.XDG_STATE_HOME, 'steward-checks', 'allowances', 'expected.json');
+fs.mkdirSync(path.dirname(file), { recursive: true });
+fs.writeFileSync(file, JSON.stringify({ codex: { resetsAt: at(12), keep: 4 } }));
+hour = 7.25;
+show({driver:'codex', used:74, reset:160});
+await scan();
+hour = 8;
+show({driver:'codex', used:80, reset:160}, {driver:'claudeAgent', used:60, reset:160});
+await scan();
+const catchUp = () => execFileSync('python3', ['-c', `
+import shutil, sys
+sys.path.insert(0, "tests/fleet-view")
+from test_fleet_view import CatchUp
+case = CatchUp()
+try:
+    case.setUp()
+    shutil.copyfile(sys.argv[1], case.state / "workflows.jsonl")
+    print(case.view(HOME=case.home(), FLEET_VIEW_NOW=sys.argv[2]))
+finally:
+    case.doCleanups()
+`, path.join(tmpState, 'agent-ops', 'workflows.jsonl'), at(hour)], {cwd:repoRoot, encoding:'utf8'});
+const report = catchUp();
+same(report.split('\n').some(line=>line.startsWith('| Codex | 20% |') &&
+  line.includes('4% by Dec 20 4:00 pm | 8 (45 min) | 4 | Dec 20 2:00 pm |')),true,report);
+same(report.split('\n').some(line=>line.startsWith('| Claude | 40% |') &&
+  line.includes('too few readings to say')),true,report);
+hour = 9;
+show({driver:'codex', used:80, reset:160});
+await scan();
+const steady = catchUp();
+same(steady.includes('Above 4% at Dec 20 4:00 pm'), true, steady);
+""")
+
     def test_an_expected_reset_and_the_part_to_keep_change_the_allowed_pace(self):
         run("expected", r"""
 const file = path.join(process.env.XDG_STATE_HOME, 'steward-checks', 'allowances', 'expected.json');
@@ -112,7 +163,7 @@ same([row().expectedResets, row().allowances[0].mayUsePerHour], ['not understood
         run("low", r"""
 show({ driver: 'codex', used: 92, reset: 48 }, { driver: 'cursor', used: 100, reset: 48, age: 3 }, { driver: 'antigravity', kind: 'session', label: 'Session', used: 100, reset: 3 });
 const both = await scan();
-const text = ["Codex's weekly allowance has 8% left and resets on Tuesday 22 December at 12:00. How long it will last is not known yet."];
+const text = ["Codex's weekly allowance has 8% left and resets on Tuesday 22 December at 12:00. Too few readings in the last hour."];
 same([both.texts, both.coord], [text, text], 'only Codex, to both');
 same(row().allowances.map((a) => [a.name, a.state, a.why]), [['Codex weekly allowance', 'low', undefined], ['Cursor weekly allowance', 'not known', 'the reading is 3.0 hours old']], 'the old reading is on the row');
 hour = 1 / 6;

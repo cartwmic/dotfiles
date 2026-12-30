@@ -552,6 +552,34 @@ const longNonZero = stewardState(k8sSpec, k8sPod({ restartCount: 3, lastState: {
 same([...longNonZero.faults.keys()], ['budget-steward|restarts'], 'long run ending non-zero still raises storm');
 const loopBackoff = stewardState(k8sSpec, k8sPod({ restartCount: 1, state: { waiting: { reason: 'CrashLoopBackOff' } } }), k8sNow);
 same([...loopBackoff.faults.keys()], ['budget-steward|restarts'], 'CrashLoopBackOff stays an alarm');
+// 29 December 2026: the nightly update ended the container of a pod 37 hours old, and the scan during the restart woke the Coordinator.
+const k8sAt = (readySince, now, container = {}, ready = 'False') => {
+  const doc = k8sPod({ restartCount: 1, ready: ready === 'True', lastState: { terminated: { exitCode: 0, startedAt: '2026-12-27T22:10:00Z', finishedAt: '2026-12-29T11:18:55Z' } }, ...container });
+  doc.items[0].status.readyReplicas = 0;
+  doc.items[1].status.conditions = [{ type: 'Ready', status: ready, lastTransitionTime: readySince }];
+  return stewardState(k8sSpec, doc, Date.parse(now));
+};
+const restarting = k8sAt('2026-12-29T11:18:56Z', '2026-12-29T11:19:30Z');
+same([...restarting.faults.keys()], [], 'a normal restart inside an old pod is no alarm');
+same(restarting.rolling, true, 'and an earlier alarm is neither cleared nor raised by it');
+same([...k8sAt('2026-12-29T11:18:56Z', '2026-12-29T11:19:30Z', { lastState: { terminated: { exitCode: 137, startedAt: '2026-12-27T22:10:00Z', finishedAt: '2026-12-29T11:18:55Z' } } }).faults.keys()], [], 'whatever ended it');
+same([...k8sAt('2026-12-29T11:21:01Z', '2026-12-29T11:21:02Z', {}, 'True').faults.keys()], [], 'ready again, while the workload still counts 0');
+same([...k8sAt('2026-12-29T11:18:56Z', '2026-12-29T11:24:00Z').faults.keys()], ['budget-steward|zero-ready', 'budget-steward|pod'], 'not ready for longer than a restart takes is an alarm');
+const two = k8sPod({ restartCount: 0 });
+two.items[0].spec.replicas = 2;
+two.items[0].status.readyReplicas = 0;
+two.items.push(JSON.parse(JSON.stringify(two.items[1])));
+[['2026-12-29T11:16:00Z', 0], ['2026-12-29T11:23:00Z', 1]].forEach(([since, i]) => { two.items[i + 1].metadata.name = `budget-steward-${i}`; two.items[i + 1].status.conditions = [{ type: 'Ready', status: 'False', lastTransitionTime: since }]; });
+const pair = stewardState(k8sSpec, two, Date.parse('2026-12-29T11:24:00Z'));
+same([[...pair.faults.keys()], pair.faults.get('budget-steward|pod')], [['budget-steward|zero-ready', 'budget-steward|pod'], 'budget-steward: budget-steward-0 is Running, not Ready'], 'a pod that went down a minute ago does not excuse the one that has been down for eight');
+const single = JSON.parse(JSON.stringify(two));
+single.items.pop();
+single.items[0].status.readyReplicas = 1;
+single.items[1].status.conditions = [{ type: 'Ready', status: 'True', lastTransitionTime: '2026-12-29T11:23:00Z' }];
+same([...stewardState(k8sSpec, single, Date.parse('2026-12-29T11:24:00Z')).faults.keys()], ['budget-steward|short'], 'a pod that has just changed does not excuse a replica that was never made');
+const crash = { restartCount: 3, lastState: { terminated: { exitCode: 1, startedAt: '2026-12-29T11:17:00Z', finishedAt: '2026-12-29T11:18:55Z' } } };
+same([...k8sAt('2026-12-29T11:18:56Z', '2026-12-29T11:19:30Z', crash).faults.keys()], ['budget-steward|restarts'], 'a program that keeps crashing is an alarm at once');
+same([...k8sAt('2026-12-29T11:19:20Z', '2026-12-29T11:19:30Z', crash, 'True').faults.keys()], ['budget-steward|restarts'], 'also when it is Ready for a moment in between');
 same(missingReceipts(['A','B','C','D'], [
   {action:'land',outcome:'merged',merge_sha:'A'},
   {action:'owner-override',outcome:'approved',merge_sha:'B'},
@@ -681,6 +709,23 @@ same(items['run-no-q:agent-implement'].firstSeen, new Date(now).toISOString(), '
 const coordNotices = sends().slice(before).filter(s => s.args[2] === 'coord-thread' && s.stdin.includes('Run: change run-no-q'));
 same(coordNotices.length, 1, 'paused workflow run without an open question notifies Coordinator');
 same(sends().slice(before).filter(s => s.stdin.includes('run-open-q')).length, 0, 'paused run waiting on an unanswered question is not notified');
+const leadRun = { runId: 'lead-paused', workflow: 'change', status: 'paused', pauses: 1, detail: 'agent implement' };
+fs.writeFileSync(pausedFile, JSON.stringify([leadRun]));
+fs.writeFileSync(path.join(showDir, 'lead-paused.json'), JSON.stringify({
+  run: { id: leadRun.runId, workflow: 'change', status: 'paused', endedAt: null },
+  steps: [{ name: 'resolve-thread', result: { threadId: 'lead-thread' } }, { name: leadRun.detail, status: 'paused', attempts: 1 }],
+}));
+for (const [hour, step] of [[0, 'seen'], [1, '1h'], [4, '4h'], [12, '12h'], [24, 'day-1'], [36, 'day-2']]) {
+  process.env.WATCHDOG_NOW = String(now + hour * 3600000);
+  const start = sends().length;
+  await runAsync(WD, {});
+  const notes = sends().slice(start).filter(s => s.stdin.includes('lead-paused'));
+  same(notes.map(s => s.args[2]).sort(), hour < 4 ? ['lead-thread'] : ['coord-thread', 'lead-thread'], step);
+  for (const note of notes) {
+    if (hour && !note.stdin.includes('Still open at ' + step)) fail(note.stdin);
+    same(note.stdin.includes('decide: resume or cancel'), hour >= 12 && note.args[2] === 'coord-thread', step);
+  }
+}
 """ + WATCHDOG_END)
 
 

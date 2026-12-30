@@ -182,7 +182,7 @@ class FleetSourcesPure(unittest.TestCase):
         "notify-failed", "notify-skipped", "not-sent", "notice-unsent", "notice-retry",
         # A check or a steward could not do its job.
         "unavailable", "precheck-failed", "precheck-unavailable", "config-failed", "turn-failed", "thread-reuse-failed", "thread-model-not-set",
-        "incomplete", "report-failed", "deliver-failed", "ack-failed", "threads-file-corrupt", "gate-movers-missing",
+        "incomplete", "capture-incomplete", "report-failed", "deliver-failed", "ack-failed", "threads-file-corrupt", "gate-movers-missing",
     }
 
     def test_every_outcome_a_watchdog_or_steward_writes_is_shown_or_known_as_routine(self):
@@ -231,7 +231,7 @@ class FleetSourcesPure(unittest.TestCase):
     def test_an_outcome_nobody_has_sorted_is_shown(self):
         rows = [{"utc": NOW_ISO, "workflow": "watchdog-hourly", "outcome": outcome} for outcome in
                 ("brand-new-word", "alert-timeout", "receipt-unconfirmed", "alerted:investigate", "alerted:disable-all", "flag-answered:investigate", None)]
-        rows += [{"utc": NOW_ISO, "workflow": "steward-x", "outcome": outcome} for outcome in ("flagged", "turn-failed", "deliver-failed")]
+        rows += [{"utc": NOW_ISO, "workflow": "steward-x", "outcome": outcome} for outcome in ("flagged", "turn-failed", "deliver-failed", "capture-incomplete")]
         shown = [a["outcome"] for a in fs.parse_workflow_alerts([json.dumps(row) for row in rows])]
         self.assertEqual(shown, [row["outcome"] or "no outcome" for row in rows])
 
@@ -899,9 +899,10 @@ class InFlight(unittest.TestCase):
         out_hit, _, _, st_hit = ic.consolidate_unread_lines(raw_lines, bundle, memo_store=memo_store, use_memo=True, ending_for=resolve)
         txt_hit = "\n".join(out_hit)
         self.assertEqual(st_hit["hits"], 1)
-        self.assertIn("[CACHED — unchanged, paste verbatim", txt_hit)
+        self.assertIn("[CACHED — check against full item", txt_hit)
         self.assertIn("Ending: next step (AGENT-337): lead running", txt_hit)
-        self.assertIn("Ending (#2 [m-900]): decision for him — card #5 (ae598838)", txt_hit)
+        self.assertIn("#2 [m-900]", txt_hit)
+        self.assertIn("— Ending: decision for him — card #5 (ae598838)", txt_hit)
 
         # Change ONLY the ending (AGENT-337 moves from running -> Done, nothing else in bundle changes) -> cache miss!
         out_bust, _, _, st_bust = ic.consolidate_unread_lines(raw_lines, bundle, memo_store=memo_store, use_memo=True, ending_for=resolve_done)

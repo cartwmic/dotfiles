@@ -40,6 +40,7 @@ from parity_table import (  # noqa: E402
     PI_TOOLS,
     TOOLS,
     board_items,
+    check_board_items,
     validate_gaps,
     wiring_lacks,
 )
@@ -589,36 +590,6 @@ HOOK_MODIFIERS = {
 }
 PI_EXTENSIONS = Path("dot_pi/private_agent/extensions")
 WHOLE_FOLDERS = ("refuse-pattern-kill", "shartifact-vouch")   # Pi extensions of which every installed file is compared, not only index.ts
-
-
-def check_board_items(keys, *, plane_bin=None, timeout_s=15):
-    """Query Plane for each board item key. Returns {key: 'open'|'closed'|'missing'|'not known'}."""
-    binary = plane_bin or os.environ.get("PLANE_ITEM_BIN") or "plane-item"
-    results = {}
-    for key in sorted(keys):
-        try:
-            done = subprocess.run([binary, "show", key], capture_output=True, text=True, timeout=timeout_s)
-        except (OSError, subprocess.SubprocessError):
-            results[key] = "not known"
-            continue
-        if done.returncode == 3:
-            results[key] = "missing"
-            continue
-        if done.returncode != 0:
-            results[key] = "not known"
-            continue
-        try:
-            group = json.loads(done.stdout).get("group")
-        except (ValueError, AttributeError):
-            results[key] = "not known"
-            continue
-        if group in pt.OPEN_GROUPS:
-            results[key] = "open"
-        elif group in pt.CLOSED_GROUPS:
-            results[key] = "closed"
-        else:
-            results[key] = "not known"
-    return results
 
 
 def hook_files(source, profile, variants):

@@ -743,8 +743,11 @@ def fake_delete(fake, pods):
         return 0   # the sweep's label delete
     fails = os.environ.get("FAKE_DELETE_FAIL", "")
     counter = os.path.join(fake, "delete-tries")
-    n = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
-    open(counter, "w").write(str(n))
+    # Workers cancel together. Each append gives this attempt its own offset
+    # without exposing an empty or partially rewritten count to a peer.
+    with open(counter, "ab", buffering=0) as attempts:
+        attempts.write(b"x")
+        n = attempts.tell()
     if os.environ.get("FAKE_DELETE_SLOW") and n == 1:
         open(os.path.join(fake, "delete-started"), "w").write("x")
         if os.environ["FAKE_DELETE_SLOW"] == "hang":   # in flight until the signal that cuts it off
@@ -1022,6 +1025,11 @@ if a[0] == "exec" and "-i" in a:
     cache_root = os.environ.get("KGATE_CACHE_ROOT") or os.path.join(fake, "nodecache")
     jobfile = "%s/tmp/%s/job.json" % (jobroot, job)
     spec = json.load(open(jobfile))
+    if os.environ.get("FAKE_USE_SENT_TREE"):
+        subprocess.run(["tar", "-xf", "-", "--no-same-owner", "-C", jobroot, root.lstrip("/")], input=data, check=True)
+        spec["root"] = jobroot + root
+        spec["cwd"] = jobroot + spec["cwd"]
+        json.dump(spec, open(jobfile, "w"))
     if spec.get("cache"):
         spec["cache"]["root"] = os.path.join(fake, "no-node-cache")
         json.dump(spec, open(jobfile, "w"))
@@ -1104,11 +1112,16 @@ def _with_fakes_in_process(text):
     return text[:line_start] + _IN_PROCESS_HOOK % (str(Path(__file__).resolve().parent / "inproc.py"), digests) + text[line_start:]
 
 
-PLAIN_LAUNCH = ("import importlib.machinery, importlib.util, sys\n"
-                "loader = importlib.machinery.SourceFileLoader('kg', sys.argv[1])\n"
-                "K = importlib.util.module_from_spec(importlib.util.spec_from_loader('kg', loader))\n"
-                "loader.exec_module(K)\n"
-                "sys.exit(K.main(sys.argv[2:]))\n")
+LOAD_CLIENT = ("import importlib.machinery, importlib.util, sys\n"
+               "loader = importlib.machinery.SourceFileLoader('kg', sys.argv[1])\n"
+               "K = importlib.util.module_from_spec(importlib.util.spec_from_loader('kg', loader))\n"
+               "loader.exec_module(K)\n")
+RUN_CLIENT = "sys.exit(K.main(sys.argv[2:]))\n"
+PLAIN_LAUNCH = LOAD_CLIENT + RUN_CLIENT
+SETTINGS_LAUNCH = (LOAD_CLIENT + "import json\n"
+                   "for key, value in json.loads(sys.argv.pop(2)).items():\n"
+                   "    setattr(K, key, value)\n" + RUN_CLIENT)
+NETWORK_TIMING = dict(RULE_WAIT_S=0.5, RULE_TRY_S=0.05)
 
 
 def stub_launcher(tmp, name, text):
@@ -1218,8 +1231,8 @@ class Black(unittest.TestCase):
         if getattr(self, "INPROC", True) and not getattr(self, "second_client", False):
             # The client and the fake ssh run in this process, on an injected clock (tests/kgate/inproc.py). The module reads KGATE_SSH at import: each call loads it anew.
             command = self.launcher()
-            stub = Path(command[1]).read_text() if len(command) == 3 else None
-            return inproc.run_client(SCRIPT, stub, args, self.repo, e, in_process_fakes(self), self.clock)
+            stub = Path(command[1]).read_text() if len(command) >= 3 else None
+            return inproc.run_client(SCRIPT, stub, [*command[3:], *args], self.repo, e, in_process_fakes(self), self.clock)
         return subprocess.run([*self.launcher(), *args], cwd=self.repo, env=e, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, timeout=120)
 
@@ -1228,8 +1241,9 @@ class Black(unittest.TestCase):
     INPROC = True
     second_client = False
 
-    def launcher(self):
-        # A stub that changes nothing, so a client started as its own process has its fakes answered in that process too (_with_fakes_in_process)
+    def launcher(self, **settings):
+        if settings:
+            return [*stub_launcher(self.tmp, "configured_launch.py", SETTINGS_LAUNCH), json.dumps(settings)]
         return stub_launcher(self.tmp, "kgate_launch.py", PLAIN_LAUNCH)
 
     def kgate_popen(self, *args, host="fake", env=None):
@@ -1239,6 +1253,14 @@ class Black(unittest.TestCase):
         e = {**base, "PATH": "%s:%s" % (self.bin, base["PATH"]), "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state),
              "KGATE_SSH": host, "KGATE_SSH_KEY": "/dev/null", "RUN_AND_WAKE_JOB": "20261104T000000Z-abcdef", **self.op_env(), **(env or {})}
         return subprocess.Popen([*self.launcher(), *args], cwd=self.repo, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+
+    def assert_network_job(self):
+        """Inspect what arrived at the simulated worker before it refused to run project code."""
+        with tarfile.open(self.tmp / "sent.tar") as archive:
+            names = archive.getnames()
+            self.assertTrue(any(name.endswith("/tracked.txt") for name in names), names)
+            job, = [name for name in names if name.startswith("tmp/kgate-") and name.endswith("/job.json")]
+            self.assertEqual(json.load(archive.extractfile(job))["rule"], [0.5, 0.05])
 
     def records(self):
         return read_jsonl(self.state / "kgate" / "log.jsonl")
@@ -2918,6 +2940,8 @@ class Black(unittest.TestCase):
             entries = [json.loads(p.read_text()) for p in self.active().glob("*.json")]
             self.assertEqual(len(entries), 3)
             self.assertEqual([e["pid"] for e in entries if e["job"] == run], [proc.pid])
+            # A peer can see the counter after creation but before the first write.
+            (self.fake / "delete-tries").touch()
             done = self.kgate("cancel", run)
             self.assertEqual(done.returncode, 0, done.stdout)
             out, _ = proc.communicate(timeout=15)
@@ -6156,7 +6180,7 @@ class GiveUpDeletesThePod:
 
     def tries(self):
         path = self.fake / "delete-tries"
-        return int(path.read_text()) if path.exists() else 0
+        return path.stat().st_size if path.exists() else 0
 
     def test_cmd_fails_and_the_first_deletes_time_out(self):
         done = self.job("--", "sh", "-c", "exit 1", env={"FAKE_DELETE_FAIL": "2"})
@@ -6281,7 +6305,42 @@ class BrakeHomelab(OnThreads, unittest.TestCase):
     folder is empty or missing. It does not know what a reason is: the tests use made-up names."""
     for _name in ("kgate_popen", "launcher", "records", "calls", "op_env", "profile"):
         locals()[_name] = getattr(Black, _name)
-    REAL = {"test_a_stop_while_paused_ends_the_job_with_no_pod"}   # a signal
+    REAL = {"test_a_stop_while_paused_ends_the_job_with_no_pod", "test_waiting_keeps_the_submitted_tree_without_holding_it_in_ram",
+            "test_killed_client_leaves_no_submitted_files"}
+
+    def test_killed_client_leaves_no_submitted_files(self):
+        self.brake(lag="held")
+        payload = os.urandom(4096)
+        (self.repo / "payload").write_bytes(payload)
+        proc = self.start("--", "true", env=self.env())
+        self.read_until(proc, "paused: ")
+        proc.kill()
+        self.assertEqual(proc.wait(timeout=60), -signal.SIGKILL)
+        for path in self.state.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(payload, path.read_bytes(), path)
+
+    @unittest.skipUnless(Path("/proc/self/status").exists(), "Linux resident memory accounting")
+    def test_waiting_keeps_the_submitted_tree_without_holding_it_in_ram(self):
+        folder = self.brake(lag="held")
+        payload = self.repo / "payload"
+        with payload.open("wb") as f:
+            f.truncate(64 * 1024 * 1024)
+        suite = self.repo / "tests"
+        suite.mkdir()
+        case = suite / "test_snapshot.py"
+        case.write_text("import unittest\nclass Snapshot(unittest.TestCase):\n    def test_original(self): print('submitted version')\n")
+        proc = self.start("test", "tests", env={**self.env(), "FAKE_USE_SENT_TREE": "1"})
+        self.read_until(proc, "paused: ")
+        status = Path(f"/proc/{proc.pid}/status").read_text()
+        resident_kib = int(re.search(r"^VmRSS:\s+(\d+)", status, re.M)[1])
+        self.assertLess(resident_kib * 1024, payload.stat().st_size)
+        case.write_text("raise AssertionError('edited after submission')\n")
+        (folder / "lag").unlink()
+        out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("submitted version", out)
+        self.assertEqual(out.splitlines()[-1], "ran on the cluster, exit 0, 0 skipped")
 
     def brake(self, **reasons):
         folder = self.tmp / "coordinator" / "brake"

@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 #
 # DEPRECATED entrypoint: prefer chezmoi profile "termux" +
-# run_once_after_05_provision_termux_ssh_keys.sh.tmpl.
+# run_after_05_provision_ssh_keys.sh.tmpl.
 # This script remains as a manual/proot fallback that writes ~/.ssh/homelab.
 #
 # Design (matches the Mac/agent-harness setup):
@@ -10,8 +10,6 @@
 #   - Headless 1Password auth uses a service-account token (ops_...), read
 #     from the same file the rest of the harness uses:
 #       ~/.config/agent-harness/op-service-token
-#   - The key is written straight into Termux ~/.ssh via a proot bind mount,
-#     then you ssh from bare Termux. proot stays a thin fetch tool.
 #
 # Idempotent: re-running re-installs nothing already present and re-pulls
 # the key.
@@ -94,39 +92,25 @@ fi
 mkdir -p "$(dirname "$KEY_PATH")"
 chmod 700 "$(dirname "$KEY_PATH")"
 
-log "fetching private key from 1Password: $OP_SSH_KEY_REF"
+log "fetching private key"
+pending=$(mktemp "$(dirname "$KEY_PATH")/.incoming.XXXXXXXX")
+trap 'rm -f "$pending" "$pending.pub"' EXIT
 
-# Bind Termux ~/.ssh and the token file into the guest. The token is passed
-# via a read-only bind (not argv) so it never appears in `ps`. The op://
-# reference (not secret) is passed via env.
-SSH_DIR="$(cd "$(dirname "$KEY_PATH")" && pwd)"
-KEY_BASE="$(basename "$KEY_PATH")"
+proot-distro login "$DISTRO" -- env OP_REF="$OP_SSH_KEY_REF" bash -c '
+  set -eu
+  OP_SERVICE_ACCOUNT_TOKEN=$(cat)
+  export OP_SERVICE_ACCOUNT_TOKEN
+  exec op read "$OP_REF"
+' < "$OP_TOKEN_FILE" > "$pending"
 
-proot-distro login "$DISTRO" \
-  --bind "$SSH_DIR:/mnt/ssh" \
-  --bind "$OP_TOKEN_FILE:/mnt/op-token:ro" \
-  -- env OP_REF="$OP_SSH_KEY_REF" KEY_BASE="$KEY_BASE" bash -lc '
-    set -eu
-    export OP_SERVICE_ACCOUNT_TOKEN="$(cat /mnt/op-token)"
-    umask 077
-    op read "$OP_REF" > "/mnt/ssh/${KEY_BASE}.tmp"
-    [ -s "/mnt/ssh/${KEY_BASE}.tmp" ] || { echo "op read returned empty" >&2; exit 1; }
-  '
-
-# --- finalize on the Termux side -------------------------------------------
-
-mv "$KEY_PATH.tmp" "$KEY_PATH"
-chmod 600 "$KEY_PATH"
-
-# Derive the public key from the private key (sanity-checks the key too).
-if ssh-keygen -y -f "$KEY_PATH" > "$KEY_PATH.pub.tmp" 2>/dev/null; then
-  mv "$KEY_PATH.pub.tmp" "$KEY_PATH.pub"
-  chmod 644 "$KEY_PATH.pub"
-  log "wrote $KEY_PATH (0600) and $KEY_PATH.pub (0644)"
-  log "fingerprint: $(ssh-keygen -lf "$KEY_PATH.pub" | awk '{print $2, $4}')"
-else
-  rm -f "$KEY_PATH.pub.tmp"
-  die "fetched key is not a valid OpenSSH private key (passphrase-protected keys: that's expected, ssh will prompt). Verify the op:// reference."
+chmod 600 "$pending"
+if ! ssh-keygen -y -f "$pending" > "$pending.pub" 2>/dev/null; then
+  die "cannot read the fetched key. Check the key reference. Existing files are unchanged."
 fi
+chmod 644 "$pending.pub"
+mv "$pending" "$KEY_PATH"
+mv "$pending.pub" "$KEY_PATH.pub"
+log "wrote $KEY_PATH (0600) and $KEY_PATH.pub (0644)"
+log "fingerprint: $(ssh-keygen -lf "$KEY_PATH.pub" | awk '{print $2, $4}')"
 
 log "done. test with: ssh -T user@host"

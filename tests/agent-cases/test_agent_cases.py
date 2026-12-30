@@ -54,7 +54,7 @@ class Command(unittest.TestCase):
 
     def log(self, action="command"):
         rows = (self.home / "state/agent-ops/workflows.jsonl").read_text().splitlines()
-        return [row for row in map(json.loads, rows) if row["action"] == action]
+        return [row for row in map(json.loads, rows) if row.get("action") == action]
 
     def test_a_run_of_every_list_starts_one_workflow_for_the_thread_that_asked(self):
         self.assertIn("Started. The result comes as one message. Read t3 workflow show run-1", self.run_it("run"))
@@ -78,6 +78,18 @@ class Command(unittest.TestCase):
         self.assertRegex(args[4], r"^daily-\d{4}-\d\d-\d\d$")
         self.assertEqual(json.loads(args[-1]), {"why": "daily", "allModels": True})
 
+    def test_daily_prints_the_grading_stop_reason(self):
+        log = self.home / "state/agent-ops/workflows.jsonl"
+        log.parent.mkdir(parents=True)
+        reason = "no grades, tests key lookup failed"
+        row = {"workflow": "agent-cases", "run": "run-1", "stage": "result", "outcome": "failed", "summary": reason}
+        for outcome in ("failed", "incomplete"):
+            log.write_text(json.dumps({**row, "outcome": outcome}) + "\n")
+            result = subprocess.run([COMMAND, "run", "--daily", "--all-models"], env=self.env, cwd=self.home, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.strip().splitlines()[-1], reason)
+            self.assertEqual(self.log()[-1]["outcome"], outcome)
+
     def test_daily_is_only_for_main(self):
         for args in [("compare",), ("run", "--agent", "lead"), ("run", "--dry-run"),
                      ("run", "--repo", "o/rules", "--base", "a"*40, "--head", "b"*40)]:
@@ -85,16 +97,23 @@ class Command(unittest.TestCase):
         self.assertFalse(self.started.exists())
 
     def test_a_dry_run_says_what_would_run_and_what_is_kept_and_starts_nothing(self):
+        helper = self.home / "bin/lookup"
+        helper.write_text('#!/bin/sh\ntouch "$HOME/looked-up"\nexit 1\n')
+        helper.chmod(0o755)
+        self.env["AGENT_CHECK_OP_HELPER"] = str(helper)
         self.assertIn(f"To run: lead, a, claude-sonnet-5-5 high at {self.new[:9]}: 3 times", self.run_it("run", "--dry-run"))
         # Two answers are there already, one of them wrong, so one is missing.
         key = self.keys()["a"]
         with (self.home / "state/agent-ops/workflows.jsonl").open("a") as log:
             for outcome in ("right", "wrong"):
                 print(json.dumps({"workflow": "agent-cases", "action": "case", "agent": "lead", "case": "a", "key": key, "outcome": outcome, "version": self.new}), file=log)
+        self.env["AGENT_CHECK_OP_REF"] = "conflicting-reference"
+        self.env["OPENROUTER_API_KEY"] = "conflicting-setting"
         said = self.run_it("run", "--dry-run")
         self.assertIn("Kept: lead, a, claude-sonnet-5-5 high: 1 of 2 right", said)
         self.assertIn(f"To run: lead, a, claude-sonnet-5-5 high at {self.new[:9]}: 1 times", said)
         self.assertFalse(self.started.exists())
+        self.assertFalse((self.home / "looked-up").exists())
         self.assertEqual([row["outcome"] for row in self.log()], ["dry-run", "dry-run"])
 
     def keys(self):
@@ -207,7 +226,7 @@ class Rules(unittest.TestCase):
     def test_the_rules(self):
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
-const { compareBuilding, gradeOf, changes, keyOf, parseList, readClaude, report, shown, tally } = require(process.argv[1]);
+const { compareBuilding, gradeOf, changes, missing, keyOf, parseList, readClaude, report, shown, tally } = require(process.argv[1]);
 const list = JSON.parse(process.argv[2]);
 const refused = (change, why) => assert.throws(() => parseList(JSON.stringify({ ...list, ...change })), why);
 const [a, b] = list.cases;
@@ -239,7 +258,15 @@ const warnRows = [
 const entry = (extra) => ({ agent: "reviewer", id: "lost-rule", control: false, label: "m medium", old: "k3", oldLabel: "m medium", now: "k1", ...extra });
 const scores = [...warnRows, row("r", "two", "right"), row("r", "two", "right"), row("r", "two", "wrong")];
 assert.deepEqual(changes([entry({}), entry({now:"two"}), entry({agent:"b", now:"missing"}), entry({agent:"c", now:"k3"})], scores),
-  {agents:["reviewer"], moved:[{agent:"reviewer", case:"lost-rule", model:"m medium", key:"k1", before:3, now:1}], chance:1});
+  {agents:["reviewer"], moved:[{agent:"reviewer", case:"lost-rule", model:"m medium", key:"k1", before:3, beforeTotal:3, now:1, nowTotal:3}], chance:1});
+const opus = [...Array(3).fill(row("first", "k3", "wrong")), ...warnRows];
+assert.equal(shown(tally(opus, "k3")), "3 of 6 right");
+assert.equal(missing(opus, "k3"), 0);
+assert.deepEqual(changes([entry({})], opus).moved, []);
+const astra = [row("first", "two", "right"), ...scores];
+assert.equal(shown(tally(astra, "two")), "3 of 4 right");
+assert.deepEqual(changes([entry({now:"two"})], astra).moved, []);
+assert.equal(says("no-grade", "no-answer", "right", "wrong", "right", "right"), "3 of 4 right");
 const warned = report([entry({})], warnRows, "r1", []);
 assert(warned.includes("Warning: reviewer, lost-rule, m medium misses a known fault more often than before (3 of 3 right before, 1 of 3 right now)."), warned);
 assert(warned.includes("This blocks nothing."), warned);

@@ -7,6 +7,7 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -459,8 +460,11 @@ class PhoneCLITest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required to render the phone profile")
     def test_phone_apply_refuses_to_replace_unexpected_existing_key(self):
+        guide = (ROOT / "termux/README.md").read_text()
+        installer = re.search(r"`(run_after_05_provision_\w+\.sh\.tmpl)`", guide)[1]
+        self.assertIn(f"`{installer.removeprefix('run_after_').removesuffix('.sh.tmpl')}`", guide)
         rendered = subprocess.run(["chezmoi", "--override-data", '{"profile":"termux"}',
-                                   "execute-template", "-f", str(ROOT / "run_after_05_provision_ssh_keys.sh.tmpl")],
+                                   "execute-template", "-f", str(ROOT / installer)],
                                   capture_output=True, text=True, check=True)
         script = Path(self.temp.name) / "phone-key.sh"
         script.write_text(rendered.stdout)
@@ -471,6 +475,46 @@ class PhoneCLITest(unittest.TestCase):
         self.assertIn("refusing to overwrite", result.stderr)
         self.assertEqual(key.read_text(), "wrong key, not a credential\n")
         self.assertFalse(any(x.startswith('op read') for x in self.state['calls']))
+
+    def test_emergency_setup_checks_the_download_before_replacing_the_key_pair(self):
+        guest = self.bt / "proot-distro"
+        guest.write_text(r"""#!/bin/bash
+set -eu
+if [[ $1 == list ]]; then echo debian; exit; fi
+[[ $1 == login && $2 == debian && $3 == -- ]] || exit 2
+shift 3
+if [[ $1 == bash && $2 == -lc ]]; then exec bash -c "$3"; fi
+exec "$@"
+""")
+        guest.chmod(0o700)
+        (self.bt / "op").write_text("""#!/bin/sh
+set -eu
+[ "$OP_SERVICE_ACCOUNT_TOKEN" = ops_fixture ] && [ "$1" = read ] && [ "$2" = fixture ] || exit 2
+cat "$HOME/download"
+exit "${FETCH_STATUS:-0}"
+""")
+        (self.home / "fixture-token").write_text("ops_fixture")
+        key = self.home / ".ssh/test"
+        public = key.with_suffix(".pub")
+        download = self.home / "download"
+        env = dict(self.env, KEY_PATH=str(key), OP_SSH_KEY_REF="fixture",
+                   OP_TOKEN_FILE=str(self.home / "fixture-token"), DISTRO="debian")
+        setup = ["bash", str(ROOT / "termux/setup-ssh-key.sh")]
+        generate = ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f"]
+        subprocess.run([*generate, key], check=True, env=env)
+        original = key.read_bytes(), public.read_bytes()
+        download.write_text("invalid")
+        result = subprocess.run(setup, env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(original == (key.read_bytes(), public.read_bytes()))
+        download.unlink()
+        subprocess.run([*generate, download], check=True, env=env)
+        interrupted = subprocess.run(setup, env=dict(env, FETCH_STATUS="1"), capture_output=True)
+        self.assertNotEqual(interrupted.returncode, 0)
+        self.assertTrue(original == (key.read_bytes(), public.read_bytes()))
+        subprocess.run(setup, env=env, check=True, capture_output=True)
+        self.assertTrue(key.read_bytes() == download.read_bytes())
+        self.assertTrue(public.read_bytes() == download.with_suffix(".pub").read_bytes())
 
     def provision_args(self):
         return ("bootstrap-phone.py", "provision", "--serial", SERIAL, "--key-source", "mac", "--start-ui", "--packages-ready")

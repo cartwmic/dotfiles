@@ -294,6 +294,11 @@
     },
     {
       "kind": "approval-row",
+      "id": "work-computer-files-nightly",
+      "reason": "Last step of the work computer's nightly LaunchAgent; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
       "id": "pve-pool01-replicate",
       "reason": "Systemd timer for ZFS replication; the row says no model call."
     },
