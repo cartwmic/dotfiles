@@ -432,6 +432,7 @@ stdin JSON (quoted heredoc):
 Notes:
   - key is unique forever (<short-name>-<yyyymmdd>-<n>, n starts at 1).
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
+  - Before opening a card for a sign-in or manual step, first check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.
   - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
   - Write background once as one short paragraph on one line. It is repeated unchanged in catch-ups. If the origin is unknown, write "Origin not found in the records, looked in …" and name the records checked.
   - Required: "decision" (first sentence at most 120 characters) and "recommendation" (advice and why).
