@@ -4,7 +4,7 @@
 # Writes no token file itself; git's credential helper may use its own cache. Logs each outcome to gitea-cli.jsonl.
 set -eu
 
-start_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo 0)
+start_ms=$(python3 -IB -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo 0)
 action_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
 bin="${GITEA_CLI_BIN:-$HOME/.local/share/gitea-cli/gt}"
@@ -27,7 +27,6 @@ for arg in "$@"; do
   esac
 done
 
-# Derive a safe, non-secret operation label (e.g. "api GET /repos/..." or "auth status") for the action log.
 action="$subcmd"
 if [ "$subcmd" = "api" ]; then
   method="GET"
@@ -93,27 +92,43 @@ else
   "$bin" "$@" || rc=$?
 fi
 
-end_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo "$start_ms")
+end_ms=$(python3 -IB -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo "$start_ms")
 dur_ms=$((end_ms - start_ms))
 [ "$dur_ms" -ge 0 ] || dur_ms=0
 
-err_summary=""
-if [ "$rc" -ne 0 ] && [ -n "$err_file" ] && [ -s "$err_file" ]; then
-  first_err=$(head -n 1 "$err_file" | tr -d '"\\\r\n' | cut -c1-160)
-  if [ -n "${GITEA_TOKEN:-}" ]; then
-    first_err=$(printf '%s' "$first_err" | GITEA_TOKEN="$GITEA_TOKEN" python3 -IB -c 'import os, sys; t=os.environ.get("GITEA_TOKEN",""); s=sys.stdin.read(); print(s.replace(t,"<redacted>") if t else s, end="")' 2>/dev/null || printf '%s' "command-failed")
-  fi
-  err_summary=$(printf ',"error":"%s"' "$first_err")
-fi
-
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness"
 if (umask 077 && mkdir -p "$state_dir") 2>/dev/null; then
-  safe_cmd=$(printf '%s' "$subcmd" | tr -cd 'A-Za-z0-9._-')
-  safe_action=$(printf '%s' "$action" | tr -cd 'A-Za-z0-9._:/ -' | cut -c1-120)
-  safe_host=$(printf '%s' "$GITEA_CLI_HOST" | tr -d '"\\\n\r')
-  printf '{"ts":"%s","action_id":"%s","command":"%s","action":"%s","host":"%s","auth":"%s","duration_ms":%s,"exit":%s%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$action_id" "$safe_cmd" "$safe_action" "$safe_host" "$auth_source" "$dur_ms" "$rc" "$err_summary" \
-    >> "$state_dir/gitea-cli.jsonl" 2>/dev/null || true
+  REC_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  REC_ACTION_ID="$action_id" \
+  REC_COMMAND="$subcmd" \
+  REC_ACTION="$action" \
+  REC_HOST="$GITEA_CLI_HOST" \
+  REC_AUTH="$auth_source" \
+  REC_DUR="$dur_ms" \
+  REC_EXIT="$rc" \
+  REC_ERR_FILE="$err_file" \
+  python3 -IB -c 'import json, os
+row = {
+    "ts": os.environ["REC_TS"],
+    "action_id": os.environ["REC_ACTION_ID"],
+    "command": os.environ["REC_COMMAND"],
+    "action": os.environ["REC_ACTION"][:120],
+    "host": os.environ["REC_HOST"],
+    "auth": os.environ["REC_AUTH"],
+    "duration_ms": int(os.environ["REC_DUR"]),
+    "exit": int(os.environ["REC_EXIT"]),
+}
+err_file = os.environ.get("REC_ERR_FILE", "")
+if row["exit"] != 0 and err_file and os.path.isfile(err_file):
+    with open(err_file, "r", encoding="utf-8", errors="replace") as fh:
+        line = fh.readline().strip()
+    token = os.environ.get("GITEA_TOKEN", "")
+    if token:
+        line = line.replace(token, "<redacted>")
+    if line:
+        row["error"] = line[:160]
+print(json.dumps(row, separators=(",", ":")))
+' >> "$state_dir/gitea-cli.jsonl" 2>/dev/null || true
 fi
 
 exit "$rc"

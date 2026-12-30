@@ -9,32 +9,51 @@ DEST_DIR="${GITEA_CLI_DEST:-$HOME/.local/share/gitea-cli}"
 BIN_PATH="$DEST_DIR/gt"
 PIN_PATH="$DEST_DIR/.pin"
 
-start_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo 0)
+start_ms=$(python3 -IB -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo 0)
+action_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 recorded=0
 scratch=""
 platform="unknown"
+step="init"
 
 record() { # $1 event, $2 exit_code, $3 reason (optional)
   recorded=1
   state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness"
   (umask 077 && mkdir -p "$state_dir") 2>/dev/null || return 0
-  end_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo "$start_ms")
+  end_ms=$(python3 -IB -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo "$start_ms")
   dur_ms=$((end_ms - start_ms))
   [ "$dur_ms" -ge 0 ] || dur_ms=0
-  reason_json=""
-  if [ -n "${3:-}" ]; then
-    reason_json=$(printf ',"reason":"%s"' "$(printf '%s' "$3" | tr -d '"\\\n\r')")
-  fi
-  printf '{"ts":"%s","event":"%s","version":"v%s","platform":"%s","duration_ms":%s,"exit":%s%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$VERSION" "$platform" "$dur_ms" "$2" "$reason_json" \
-    >> "$state_dir/gitea-cli-install.jsonl" 2>/dev/null || true
+  REC_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  REC_ACTION_ID="$action_id" \
+  REC_EVENT="$1" \
+  REC_STEP="$step" \
+  REC_VERSION="v$VERSION" \
+  REC_PLATFORM="$platform" \
+  REC_DUR="$dur_ms" \
+  REC_EXIT="$2" \
+  REC_REASON="${3:-}" \
+  python3 -IB -c 'import json, os
+row = {
+    "ts": os.environ["REC_TS"],
+    "action_id": os.environ["REC_ACTION_ID"],
+    "event": os.environ["REC_EVENT"],
+    "step": os.environ["REC_STEP"],
+    "version": os.environ["REC_VERSION"],
+    "platform": os.environ["REC_PLATFORM"],
+    "duration_ms": int(os.environ["REC_DUR"]),
+    "exit": int(os.environ["REC_EXIT"]),
+}
+if os.environ.get("REC_REASON"):
+    row["reason"] = os.environ["REC_REASON"]
+print(json.dumps(row, separators=(",", ":")))
+' >> "$state_dir/gitea-cli-install.jsonl" 2>/dev/null || true
 }
 
 cleanup() {
   rc=$?
   if [ -n "$scratch" ]; then rm -rf "$scratch"; fi
   if [ "$rc" -ne 0 ] && [ "$recorded" -eq 0 ]; then
-    record failed "$rc" "unexpected-exit"
+    record failed "$rc" "step-$step-failed"
   fi
 }
 trap cleanup EXIT
@@ -45,6 +64,7 @@ fail() {
   exit 1
 }
 
+step="platform"
 if [ -n "${GITEA_CLI_PLATFORM:-}" ]; then
   platform="$GITEA_CLI_PLATFORM"
 else
@@ -61,6 +81,7 @@ else
   platform="${os}-${cpu}"
 fi
 
+step="pin"
 if [ -n "${GITEA_CLI_PIN_SHA256:-}" ]; then
   want="$GITEA_CLI_PIN_SHA256"
 else
@@ -82,15 +103,17 @@ fi
 file="gitea-cli-${VERSION}-${platform}.xz"
 url="${BASE_URL%/}/${file}"
 
+step="mktemp"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/install-gitea-cli.XXXXXX")
 
-# Retry transient network/5xx errors twice; permanent 4xx errors fail immediately without waiting.
+step="download"
 if ! curl --fail --silent --show-error --location \
   --retry 2 --connect-timeout 20 --max-time 180 \
   --output "$scratch/$file" "$url"; then
   fail "download failed: $file from $url"
 fi
 
+step="sha256"
 if command -v sha256sum >/dev/null 2>&1; then
   got=$(sha256sum "$scratch/$file" | cut -d' ' -f1)
 else
@@ -99,6 +122,7 @@ fi
 
 [ "$got" = "$want" ] || fail "checksum mismatch for $file: expected $want, got $got"
 
+step="decompress"
 if command -v xz >/dev/null 2>&1; then
   xz -dc "$scratch/$file" > "$scratch/gt" || fail "xz decompress failed for $file"
 elif command -v python3 >/dev/null 2>&1; then
@@ -110,10 +134,15 @@ else
   fail "neither xz nor python3 is available to decompress $file"
 fi
 
+step="mkdir"
 chmod 755 "$scratch/gt"
 mkdir -p "$DEST_DIR"
+
+step="install-binary"
 mv "$scratch/gt" "$BIN_PATH.tmp.$$"
 mv "$BIN_PATH.tmp.$$" "$BIN_PATH"
+
+step="write-pin"
 printf '%s\n' "$pin_line" > "$PIN_PATH.tmp.$$"
 mv "$PIN_PATH.tmp.$$" "$PIN_PATH"
 record installed 0

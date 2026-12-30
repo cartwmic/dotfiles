@@ -71,7 +71,6 @@ class GiteaCliTests(unittest.TestCase):
                 self.assertIn("checksum mismatch", res_bad.stderr)
                 self.assertFalse((dest_bad / "gt").exists())
 
-                # Unwritable destination (file instead of directory) must still write a failed log entry via trap.
                 blocker = tmp_path / "not-a-dir"
                 blocker.write_text("x")
                 env_unwritable = {**env, "GITEA_CLI_DEST": str(blocker)}
@@ -83,24 +82,29 @@ class GiteaCliTests(unittest.TestCase):
                 self.assertEqual([e["event"] for e in entries], ["installed", "already-installed", "failed", "failed"])
                 self.assertEqual([e["exit"] for e in entries][:3], [0, 0, 1])
                 self.assertNotEqual(entries[3]["exit"], 0)
+                self.assertEqual(entries[2]["step"], "sha256")
+                self.assertEqual(entries[3]["step"], "mkdir")
+                self.assertEqual(entries[3]["reason"], "step-mkdir-failed")
                 for entry in entries:
+                    self.assertTrue(entry["action_id"])
                     self.assertIn("duration_ms", entry)
                     self.assertEqual(entry["version"], "v2.3.0")
             finally:
                 server.shutdown()
                 server.server_close()
 
-    def test_wrapper_auth_skips_nested_help_distinguishes_actions_and_logs_failures(self):
+    def test_wrapper_auth_skips_nested_help_distinguishes_actions_and_redacts_long_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             state_dir = tmp_path / "state"
             git_log = tmp_path / "git-calls.log"
+            pad = "x" * 155
 
             fake_gt = tmp_path / "fake-gt"
             fake_gt.write_text(
                 "#!/bin/sh\n"
                 "if [ \"$1\" = fail-me ]; then\n"
-                "  echo \"simulated failure with ${GITEA_TOKEN:-none}\" >&2\n"
+                f"  printf '%s%s\\twith-ctrl\\n' '{pad}' \"${{GITEA_TOKEN:-none}}\" >&2\n"
                 "  exit 4\n"
                 "fi\n"
                 "printf 'HOST=%s\\nTOKEN=%s\\nARGS=%s\\n' \"${GITEA_CLI_HOST:-}\" \"${GITEA_TOKEN:-}\" \"$*\"\n"
@@ -130,7 +134,6 @@ class GiteaCliTests(unittest.TestCase):
                 "GITEA_CLI_BIN": str(fake_gt),
             }
 
-            # Top-level --version and nested --help must not invoke git credential fill.
             res_ver = subprocess.run(["sh", str(WRAPPER), "--version"], env=base_env, capture_output=True, text=True)
             self.assertEqual(res_ver.returncode, 0, res_ver.stderr)
             self.assertIn("TOKEN=\n", res_ver.stdout)
@@ -139,7 +142,6 @@ class GiteaCliTests(unittest.TestCase):
             self.assertIn("TOKEN=\n", res_help.stdout)
             self.assertFalse(git_log.exists(), "version and nested --help should not invoke git credential fill")
 
-            # Explicit GITEA_TOKEN must win and must not invoke git credential fill.
             explicit_env = {
                 **base_env,
                 "GITEA_CLI_HOST": "https://example.test",
@@ -147,35 +149,43 @@ class GiteaCliTests(unittest.TestCase):
             }
             res_get = subprocess.run(["sh", str(WRAPPER), "api", "repos/a/b/pulls/1"], env=explicit_env, capture_output=True, text=True)
             self.assertEqual(res_get.returncode, 0, res_get.stderr)
+            self.assertIn("HOST=https://example.test\n", res_get.stdout)
+            self.assertIn("TOKEN=explicit-tok\n", res_get.stdout)
+            self.assertIn("ARGS=api repos/a/b/pulls/1\n", res_get.stdout)
+
             res_post = subprocess.run(["sh", str(WRAPPER), "api", "-X", "POST", "repos/a/b/pulls/1/merge"], env=explicit_env, capture_output=True, text=True)
             self.assertEqual(res_post.returncode, 0, res_post.stderr)
+            self.assertIn("HOST=https://example.test\n", res_post.stdout)
+            self.assertIn("TOKEN=explicit-tok\n", res_post.stdout)
+            self.assertIn("ARGS=api -X POST repos/a/b/pulls/1/merge\n", res_post.stdout)
             self.assertFalse(git_log.exists(), "explicit GITEA_TOKEN should not invoke git credential fill")
 
-            # Authenticated command without GITEA_TOKEN reads git credential fill with matching host/protocol.
             res_auth = subprocess.run(["sh", str(WRAPPER), "auth", "status"], env=base_env, capture_output=True, text=True)
             self.assertEqual(res_auth.returncode, 0, res_auth.stderr)
             self.assertIn("HOST=https://gitea.internal.cartwmic.com\n", res_auth.stdout)
             self.assertIn("TOKEN=tok-from-cred\n", res_auth.stdout)
+            self.assertIn("ARGS=auth status\n", res_auth.stdout)
             self.assertTrue(git_log.exists())
 
-            # Failing command preserves stderr/exit code and logs redacted error summary.
+            # Failing command with token spanning across the 160-char boundary must redact before truncating.
             res_fail = subprocess.run(["sh", str(WRAPPER), "fail-me"], env=base_env, capture_output=True, text=True)
             self.assertEqual(res_fail.returncode, 4)
-            self.assertIn("simulated failure", res_fail.stderr)
 
             log_path = state_dir / "agent-harness/gitea-cli.jsonl"
             entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+            self.assertEqual([e["command"] for e in entries], ["--version", "auth", "api", "api", "auth", "fail-me"])
             self.assertEqual([e["auth"] for e in entries], ["none", "none", "env", "env", "git-credential", "git-credential"])
+            self.assertEqual([e["exit"] for e in entries], [0, 0, 0, 0, 0, 4])
             self.assertEqual(entries[2]["action"], "api GET repos/a/b/pulls/1")
             self.assertEqual(entries[3]["action"], "api POST repos/a/b/pulls/1/merge")
             self.assertEqual(entries[4]["action"], "auth status")
-            self.assertEqual(entries[5]["exit"], 4)
-            self.assertIn("simulated failure", entries[5]["error"])
+            self.assertIn("<reda", entries[5]["error"])
             for entry in entries:
                 self.assertTrue(entry["action_id"])
                 self.assertGreaterEqual(entry["duration_ms"], 0)
             raw_log = log_path.read_text()
             self.assertNotIn("tok-from-cred", raw_log)
+            self.assertNotIn("tok-f", raw_log)
             self.assertNotIn("explicit-tok", raw_log)
 
             refuse_bin = tmp_path / "agent-refuse"
@@ -205,7 +215,6 @@ class GiteaCliTests(unittest.TestCase):
             )
             self.assertEqual(r1.returncode, 0, r1.stderr)
 
-            # Mutating the installer must change the rendered onchange hook so chezmoi re-runs it.
             src_inst.write_text(src_inst.read_text() + "\n# bump\n")
             r2 = subprocess.run(
                 [chezmoi, "execute-template", "--source", str(src)],
@@ -216,7 +225,6 @@ class GiteaCliTests(unittest.TestCase):
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertNotEqual(r1.stdout, r2.stdout)
 
-            # Executing the rendered hook must invoke $HOME/.local/user_scripts/install_gitea_cli.sh.
             home = tmp_path / "home"
             stub = home / ".local/user_scripts/install_gitea_cli.sh"
             stub.parent.mkdir(parents=True)
