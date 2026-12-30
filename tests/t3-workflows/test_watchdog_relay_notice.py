@@ -19,7 +19,7 @@ const events = () => wdRows().filter(r => r.action === 'watchdog-delivery');
 const commands = path.join(tmpRoot, 'thread-commands');
 const sentText = path.join(tmpRoot, 'sent-text');
 // The marker is random, so it is read from the text that was sent.
-const sentMarker = () => /\[(wd-[^\]]+)\]\s*$/.exec(fs.readFileSync(sentText, 'utf8'))?.[1] ?? fail('the sent text does not end with a marker');
+const sentMarker = () => /\[(wd-[^\]]+)\]\s*Job: .*\nSeat: .*$/.exec(fs.readFileSync(sentText, 'utf8'))?.[1] ?? fail('the sent text does not end with a marker');
 const {deliverNotice} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 process.env.WATCHDOG_T3_BIN = process.env.ASK_OWNER_T3_BIN = fakeBin('t3', `
 [ "$1" = thread ] || exit 1

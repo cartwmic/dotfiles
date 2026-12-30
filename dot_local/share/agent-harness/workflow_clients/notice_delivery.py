@@ -134,6 +134,15 @@ def body(entries):
     return '\n\n'.join(map(render, entries))
 
 
+def job_lines(target, entries):
+    """What each update is about: the item its sender named, else what the sending chat worked on then. Updates about several jobs name each."""
+    def job(entry):
+        sender = target if ' ' in entry['sender'] else entry['sender']
+        when = datetime.fromtimestamp(entry['at'], timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        return entry.get('job') or 'as %s at %s' % (sender, when)
+    return '\nJob: %s\nSeat: as %s' % (', '.join(dict.fromkeys(map(job, entries))), target)
+
+
 def unconfirmed(chat, pending):
     unsent_idx = [i for i, item in enumerate(pending) if not item.get('chat_delivered')]
     attempts = [k for k, idx in enumerate(unsent_idx, 1) if 'attempted' in pending[idx]]
@@ -146,8 +155,8 @@ def unconfirmed(chat, pending):
             for end in reversed(attempts):
                 subset = [pending[i] for i in unsent_idx[:end]]
                 found = conn.execute("""SELECT 1 FROM orchestration_v2_projection_messages
-                    WHERE thread_id IN (?,?) AND role='user' AND created_at>=?
-                    AND rtrim(json_extract(payload_json,'$.text'),char(10))=? LIMIT 1""",
+                    WHERE thread_id IN (?1,?2) AND role='user' AND created_at>=?3
+                    AND (rtrim(json_extract(payload_json,'$.text'),char(10))=?4 OR instr(json_extract(payload_json,'$.text'),?4||char(10)||'Job: ')=1) LIMIT 1""",
                     (target, 'mcp:'+target, subset[-1]['attempted'], body(subset))).fetchone()
                 if found:
                     log('notice', 'confirmed', chat=chat, ids=[item['id'] for item in subset])
@@ -198,6 +207,7 @@ def send(chat, purpose, entries):
         target = destination(chat)
         if not target:
             raise ValueError('missing destination')
+        text += job_lines(target, entries)
         if urgent:
             mode, reason = send_steer(target, text)
         if not mode:
@@ -253,6 +263,9 @@ def deliver(args):
     command = args[0]
     replace_key = purpose = ''
     entry = None
+    job = args.pop() if len(args) > 3 and args[-2] == '--job' else ''
+    if job:
+        args.pop()
     if command in CHATS:
         if len(args) == 4 and args[2] == '--replace' and args[3].strip():
             purpose, replace_key = args[1], args[3].strip()
@@ -269,6 +282,8 @@ def deliver(args):
         if purpose == 'correction':
             text = format_correction(text)
         entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
+        if job:
+            entry['job'] = job
         if not save_only and purpose != 'routine':
             sent = send(command, purpose, [entry])
             if not sent or command != 'main' or purpose != 'correction':

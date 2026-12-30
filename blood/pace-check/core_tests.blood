@@ -264,6 +264,7 @@ test "format resume coalesces messages with release nonce for all harnesses incl
     let txt = format_resume_message(claude_chat, .Some("Go ahead"), .Some("9-123"))
     assert txt.starts_with("[pace-check-release:9-123]\n")
     assert txt.contains("held since 2026-12-28T01:00:00Z")
+    assert txt.contains("Its saved messages follow.\nJob: as c1 at 2026-12-28T01:00:00Z\nSeat: as c1\nMessages received")
     assert txt.contains("[1] From Coordinator at 2026-12-28T01:00:00Z:\nFirst order")
     assert txt.contains("[2] From agent at 2026-12-28T01:10:00Z:\nJob finished")
     assert txt.contains("Go ahead")

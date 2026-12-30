@@ -56,7 +56,7 @@ class Send(unittest.TestCase):
         self.assertEqual(self.send(), "None")
         self.assertEqual(self.send("from-the-environment"), "None")
         self.assertEqual(self.text("calls"), "thread send from-the-file -\nthread send from-the-environment -\n")
-        self.assertEqual(self.text("messages"), "two\nlines" * 2)
+        self.assertEqual(self.text("messages"), "".join("two\nlines\nJob: checks\nSeat: as " + to for to in ("from-the-file", "from-the-environment")))
 
     def test_the_full_id_that_t3_names_is_tried_once(self):
         self.assertEqual(self.send("short"), "None")

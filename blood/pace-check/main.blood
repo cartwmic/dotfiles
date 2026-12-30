@@ -1191,7 +1191,7 @@ priv fn release_one_chat(
     }
     let body = match held_opt {
         .Some(chat) => format_resume_message(chat, .None, .Some(nonce.clone()))
-        .None => "Pace check: released by Coordinator; continue."
+        .None => "Pace check: released by Coordinator; continue.\n${job_lines(thread_id, utc)}"
     }
     dispatch_release(paths, thread_id, body, nonce, max_sent_seq, held_opt, utc, timer)
 }
@@ -2275,7 +2275,7 @@ priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 nee
                 let coord = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
                 row.outcome = if saved { "awaiting-stop" } else { "hold-failed" }
                 append_log(paths, row)
-                let body = "URGENT: STOP $plan. Weekly allowance refilled ($previous% to $used%). Local hold saved=$saved. Run `pace-check stop $plan --reason $reason` now."
+                let body = "URGENT: STOP $plan. Weekly allowance refilled ($previous% to $used%). Local hold saved=$saved. Run `pace-check stop $plan --reason $reason` now.\n${job_lines(coord, std.time.format_rfc3339(now))}"
                 let (sent, err) = if coord.is_empty() { (false, "Missing Coordinator thread") } else { send_t3_message(paths, coord, body, true) }
                 let stopped = completed_stop(paths, plan, ts_ms(now))
                 if !stopped && saved && !coord.is_empty() && read_queue_strict(paths) is .Ok(q)

@@ -913,6 +913,24 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         ov_store = json.loads(st_ov.read_text(encoding="utf-8"))
         self.assertEqual(len(ov_store["items"]), 1, "overlapping sync must never duplicate unlinked answers")
 
+    def test_the_job_lines_of_a_collected_notice_and_of_a_card_never_reach_the_list(self):
+        """Programs end their messages with a Job and a Seat line, for the cost reports. The owner's list is the same with and without them."""
+        bundle = ("Earlier update (2026-12-26T07:05:00+00:00). Later corrections take precedence. Agent update from mcp:lead-1:\nThe backup of volume A failed.\n\n"
+                  "Earlier update (2026-12-26T07:06:00+00:00). Later corrections take precedence. Agent update from mcp:lead-2:\nThe certificate expires on Friday.")
+        card = "New decision: Replace the disk now? Recommendation: yes."
+        lines = "\nJob: as mcp:lead-1 at 2026-12-26T07:05:00.000Z\nSeat: as thread-jobs"
+        results = []
+        for name, end in (("without", ""), ("with", lines)):
+            thread = "thread-jobs-" + name
+            add_msg(self.t3_home, "bundle-" + name, thread, "user", "2026-12-26T07:10:00Z", bundle + end, "agent")
+            add_msg(self.t3_home, "card-" + name, thread, "user", "2026-12-26T07:11:00Z", card + end, "agent")
+            kept, _, bundles = UR.read_messages_range(self.db, thread, None, None, None, [])
+            results.append(([row["text"] for row in kept], [row["blocks"] for row in bundles]))
+        self.assertEqual(results[0], results[1])
+        self.assertIn("The certificate expires on Friday.", str(results[0]))
+        self.assertIn("Replace the disk now?", str(results[0]))
+        self.assertNotIn("Job:", str(results[1]))
+
     def test_flushed_chat_bundle_and_waiting_notices_ingest_verbatim_without_model_or_duplicates(self):
         filler = "Routine progress line for another module. " * 260
         shared_prefix = "Service status report for production cluster storage node alpha-storage-primary-01: "

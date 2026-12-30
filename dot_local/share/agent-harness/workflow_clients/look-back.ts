@@ -89,6 +89,7 @@ export function helperBrief(label: string, program: string, days: number, withMi
   const text = program.trim();
   return [
     `Seat: Scout — ${label}`,
+    "Job: checks",
     "You look back at THIS computer only, for a job on another computer. Read only: change nothing here except one new temporary folder, which you delete at the end. Start no other agents.",
     "",
     `1. Make a temporary folder with \`mktemp -d\`. Save the program below, exactly as it is, as \`count_days.py\` in it, with a shell heredoc whose end word is quoted.`,

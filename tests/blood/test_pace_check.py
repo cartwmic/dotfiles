@@ -907,6 +907,7 @@ print(json.dumps({'structuredContent': out}))
         low_send = [s for s in sends if s["thread"] == "t-low"][0]
         body_low = low_send["body"]
         self.assertIn("held since 2026-12-28T06:00:00Z", body_low)
+        self.assertIn("Job: as t-low at 2026-12-28T06:00:00Z\nSeat: as t-low\n", body_low)
         self.assertLess(body_low.index("step A"), body_low.index("step B"))
 
         queue = self.state_dir / "queue.json"
@@ -942,6 +943,7 @@ print(json.dumps({'structuredContent': out}))
             body_low = resent["body"]
             for text in ("step A", "step B", "[pace-check-release:"):
                 self.assertEqual(body_low.count(text), 1, body_low)
+            self.assertIn("Job: as t-low at 2026-12-28T06:00:00Z\nSeat: as t-low\n", body_low)
             self.assertLess(body_low.index("step A"), body_low.index("step B"))
 
         # Exact released message passes and consumes its nonce token.
@@ -1450,6 +1452,8 @@ print(json.dumps({'structuredContent': out}))
         self.assertEqual(send, reminder)
         self.assertEqual(send["thread"], "coord-thread-1")
         self.assertIn("URGENT: STOP codex", send["body"])
+        self.assertIn("\nJob: as coord-thread-1 at ", send["body"])
+        self.assertTrue(send["body"].endswith("\nSeat: as coord-thread-1"))
         self._add_thread("watch-lead", "codex", "gpt-6.3-astra", "Held lead")
         blocked = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": "Continue"}),
                                extra_env={"T3CODE_THREAD_ID": "watch-lead"})

@@ -8,6 +8,7 @@ import { harnessOfInstance, loadSeatModels, modelOf, selectedReviewers } from ".
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, settleReview, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { vouchVerify } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
 
 const { workflow, step, agent } = T3;
@@ -63,10 +64,11 @@ export function cutShort(reply: any): boolean {
   return reply.outcome !== "done" && /^the agent(?: could not be started|'s turn was )/.test(reply.reason ?? "");
 }
 
-function brief(seat: Reviewer, p: Payload, file: string, receipt: Receipt): string {
+function brief(seat: Reviewer, p: Payload, file: string, receipt: Receipt, job: string): string {
   const pending = Object.keys(receipt.sections).filter((id) => !receipt.cached.includes(id));
   return [
     "Seat: Reviewer — " + seat.label,
+    "Job: " + job,
     "Bar: " + p.project + " = " + p.bar,
     "You are an independent, read-only reader of a final page. Write nothing and launch no helpers.",
     "Answer two questions. 1. Is anything false? Check every claim against the evidence: headlines, arithmetic, units, attribution, dates and selection. Separate inference from measurement.",
@@ -112,7 +114,7 @@ workflow("vouch", {
   const file = path.resolve(p.file);
   const bin = process.env.VOUCH_BIN || path.join(os.homedir(), ".local/bin/vouch");
   const thread = yield* resolveThread(p.notifyThreadId);
-  const owner = { run: p.name, threadId: thread.threadId, threadSource: thread.source };
+  const owner: OwnerCtx = { run: p.name, threadId: thread.threadId, threadSource: thread.source };
   const start = yield* step("check", {
     returns: Schema.Struct({ started: Schema.Number, receipt: Schema.String, seats: Schema.String, error: Schema.String }),
   }, Effect.gen(function* () {
@@ -170,6 +172,8 @@ workflow("vouch", {
     }
   }));
 
+  const job = thread.threadId ? "as " + thread.threadId + " at " + new Date(start.started).toISOString() : "checks";
+  owner.job = job;
   const receipt: Receipt | null = start.receipt ? JSON.parse(start.receipt) : null;
   const findings: Finding[] = start.error ? [problem(start.error)] : [];
   for (const e of receipt?.errors ?? []) {
@@ -186,7 +190,7 @@ workflow("vouch", {
       const review = (name: string) => agent.try(name, {
         project: p.project, model: modelOf(seat), title: "Vouch " + seat.name + ": " + p.name,
         // In plan mode Claude asks a person before it uses a connected tool that is not marked read-only, and nobody answers. For Claude only the brief says to write nothing.
-        interactionMode: harnessOfInstance(seat.instanceId) === "claude" ? "default" : "plan", timeout: "20 minutes", returns: ReplySchema, brief: brief(seat, p, file, useReceipt),
+        interactionMode: harnessOfInstance(seat.instanceId) === "claude" ? "default" : "plan", timeout: "20 minutes", returns: ReplySchema, brief: brief(seat, p, file, useReceipt, job),
       });
       const first = yield* review(prefix + "-" + seat.name);
       // A prefix, not a suffix: reviewers named x and x-retry may both be configured.

@@ -271,6 +271,7 @@ if (!r.model.opts.brief.includes("pattern 7 (recent")) fail("the daily reader lo
 for (const c of r.calls.filter(c => c.opts.environment)) if (!c.opts.brief.includes("prioritizing mistakes that repeated in the last 24 hours") || !c.opts.brief.includes("Set recent to true")) fail("helper was not asked for recent repeats");
 if (!r.model.opts.brief.includes('pattern 7') || r.model.opts.brief.includes('pattern 6')) fail('six older repeats hid a new repeat');
 same(r.calls.filter((c) => c.opts.environment).map((c) => c.name), THREE.map((n) => `read-${n}`), 'three linked computer helpers');
+for (const { opts } of r.calls.filter((c) => c.opts.environment)) same(opts.brief.split('\n')[1], 'Job: checks', 'a linked helper');
 for (const { opts } of r.calls.filter((c) => c.opts.environment)) if (!opts.brief.includes('count_days.py 7`') || !opts.brief.includes('mistakes that repeat') || opts.brief.includes('Leave `mistakes` empty')) fail(`counts of 7 days AND repeated mistakes: ${opts.brief.slice(0, 1500)}`);
 if (!r.model.opts.brief.includes(`Page of repeated failures: ${URL_LINE}`) || !r.model.opts.brief.includes('weekly retro') || !r.model.opts.brief.includes('pattern 1')) fail(`Monday brief must include page URL, weekly retro and remote mistakes: ${r.model.opts.brief}`);
 same([r.others.map((o) => Object.keys(o)), r.others[0].counts.refused], [THREE.map(() => ['name', 'counts']), { merge: 2 }], 'the numbers for the tables, and no words of a helper');

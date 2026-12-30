@@ -145,7 +145,7 @@ standIn('plane-item', `test "$*" = "list AGENT --handoffs" || exit 1
 echo '${JSON.stringify(board)}'`);
 const running = lead({turns: [[LEAD, 'running']]});
 chats = {'AGENT-41': running, 'AGENT-42': running, assigned: running};
-const alerts = async m => (await look(m)).filter(([,text]) => text.includes('AGENT-')).map(([who,text]) => {
+const alerts = async m => (await look(m)).map(([who,text]) => { const [said, job] = text.split('\nJob: '); if (!said.includes('Check for a lead or a named wait') && !/^as \S+ at \S+Z\nSeat: as \S+$/.test(job)) throw Error('no job: ' + text); return [who, said]; }).filter(([,text]) => text.includes('AGENT-')).map(([who,text]) => {
   if (!text.includes('Waits for: count: WHAT, until YYYY-MM-DD')) throw Error(text);
   return [who,text.match(/AGENT-\d+/g)];
 });
@@ -402,7 +402,9 @@ fs.mkdirSync(opsDir, {recursive: true});
 const file = path.join(opsDir, 'watchdog-alerted.json');
 fs.writeFileSync(file, JSON.stringify({quiet: {old: {key: 'm|60', msgId: 'm', verdict: 'handoff'}}, quietTries: {old: {key: 'm|60', msgId: 'm', n: 1, attempts: 1, retryAfter: 1}}}));
 chats = {old: lead()};
-same(await who(300), ['old'], 'the first scan, hours after the stop');
+const [[to, text], ...rest] = await look(300);
+same(rest, [], 'one reminder and nobody else');
+same([to, ...text.split('\n').slice(-2)], ['old', 'Job: as old at ' + at(-5), 'Seat: as old'], 'the first scan, hours after the stop: the job of its last message, not of the scan');
 same(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).filter((k) => k.startsWith('quiet')), [], 'what the old check saved is dropped');
 """)
 

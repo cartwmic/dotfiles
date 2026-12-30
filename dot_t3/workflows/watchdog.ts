@@ -171,7 +171,7 @@ workflow(
           mergeGap: Schema.optionalKey(Schema.Struct({ line: Schema.String, lastMerge: Schema.String })),
           // The leads that get a reminder. Optional, so a run journaled before it still replays.
           leadsToRemind: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, stop: Schema.String, minutes: Schema.Number, repeat: Schema.optionalKey(Schema.String) }))),
-          circlesToTell: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, line: Schema.String }))),
+          circlesToTell: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, line: Schema.String, at: Schema.Number }))),
           // Whether dotfiles-apply has registered install waiters for the watchdog to check/deliver. Optional, so older runs replay.
           hasInstallWaiters: Schema.optionalKey(Schema.Boolean),
           proof: Schema.optionalKey(Schema.Boolean),
@@ -307,7 +307,7 @@ workflow(
           return yield* Effect.promise(() =>
             processOpenItems(watchdogNow(), {
               runCmd: runIntentCommand,
-              sendToThread: (threadId: string, message: string) => deliverNotice("open-items", threadId, message),
+              sendToThread: (threadId: string, message: string, job?: string) => deliverNotice("open-items", threadId, message, { job }),
               readThreadId: () => readThreadId(),
               appendWorkflowRow,
               logPath: LOG_PATH,
