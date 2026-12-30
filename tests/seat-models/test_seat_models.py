@@ -232,6 +232,10 @@ class CommandTest(ScratchFile):
         self.assertIn("symbolic link", result.stderr)
         self.assertEqual(self.file.read_bytes(), before)
 
+    def test_help_says_that_the_main_row_switches_no_defaults(self):
+        r = run_cli(["--help"], self.file)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Changing it does not switch the defaults of Claude Code or Pi", " ".join(r.stdout.split()))
 
     def test_show_prints_one_row_per_seat_and_reviewer_with_the_five_columns(self):
         r = run_cli(["show"], self.file)

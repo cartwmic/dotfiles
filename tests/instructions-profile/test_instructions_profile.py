@@ -176,6 +176,7 @@ class InstructionProfileTests(unittest.TestCase):
                     self.assertEqual(text.count(PERSONAL_TESTS), is_personal)
                     self.assertEqual(text.split("\n").count(NO_SANDBOX), is_personal)
                     self.assertEqual(text.count(SCOUT_LINE), is_personal)
+                    self.assertNotIn("the model my own main session is meant to run", text)
                     for token in MAIN_INBOX_TOKENS:
                         self.assertGreaterEqual(text.count(token), is_personal, token)
                         if not is_personal:
