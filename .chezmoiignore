@@ -156,6 +156,8 @@ bin/**
 .local/bin/unread-results
 # task-cost: cost per board task from T3 records (personal only).
 .local/bin/task-cost
+# pi-automated: shared launcher for automated Pi runs with their own session folder (personal only).
+.local/bin/pi-automated
 # homelab-chat-live-check: it runs against the shared Claude set-up of the machine that hosts the homelab chat. A copy installed earlier on the work computer is left as it is.
 .local/bin/homelab-chat-live-check
 # homelab_chat_allowlist.py: what the homelab chat may do. Only personal hosts run the chat. The copy installed earlier on the work computer is left as it is.
