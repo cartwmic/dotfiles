@@ -18,7 +18,7 @@ const LEAD = 'Seat: Lead (model x). Do the work.';
 let chats = {}, more = {}, lost = false;
 const lead = (over = {}) => ({turns: [LEAD], ...over});
 const store = () => {
-  const rows = {threads: [], runs: [], messages: [], ...more};
+  const rows = {threads: [], runs: [], ...more, messages: [...(more.messages ?? [])]};
   for (const [id, {turns, payload, sender, ago}] of Object.entries(chats)) {
     rows.threads.push({id, title: `Title ${id}`, payload, ago});
     turns.map((turn) => [turn].flat()).forEach(([text, status = 'completed'], i) => {
@@ -408,6 +408,103 @@ same(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).filter((k) => k.star
 
 
 class Alarms(unittest.TestCase):
+    def test_held_leads_get_no_reminder_while_prose_still_wakes(self):
+        scenario("paused-replay", r"""
+await begin();
+const note = path.join(scratchHome, '.local/share/coordinator-workspace/STATE.md');
+fs.mkdirSync(path.dirname(note), {recursive:true});
+fs.writeFileSync(note, '- Held: `held`\n');
+const pr = {number:17,repository:'org/project',host:'github.com',snapshot:{state:'open',checksState:'passing'},watch:{startedAt:at(-60),headSha:'a',checksPending:false,passedChecks:['build']}};
+chats = Object.fromEntries(['prose','held','active'].map(id=>[id,lead({payload:{pullRequests:[pr]}})]));
+more = {
+  messages: [{id:'prose-answer',thread:'prose',role:'assistant',at:T0-2*MIN,text:'Paused until the checks on #17 finish.'}],
+  watchEvents: Object.keys(chats).flatMap(thread=>[{thread,time:at(2),link:{...pr,watch:{...pr.watch,checksPending:true}}},{thread,time:at(3),link:pr}])
+};
+const first = await who(10);
+const {remindLeads, watchdogPaths} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const stale = [{threadId:'held',stop:at(-5),minutes:10,repeat:"17:6"}];
+same(await remindLeads(T0+10*MIN,stale,watchdogPaths(note)),0,'replaying an older scan respects current holds');
+same(first.sort(),['active','prose'],'explicit hold blocks reminder; reply wording does not');
+const later = await look(1500);
+same(later.map(([id])=>id),['coord-thread'],'only the Coordinator checks a stale hold');
+same(later[0][1].includes('lead held '),true,'review held');
+same(await who(1505),[],'one escalation per stop');
+fs.writeFileSync(note, '');
+same(await who(1510), ['held'], 'removing the explicit hold lets the lead wake');
+""")
+
+    def test_repeated_pass_wakes_once_despite_an_unrelated_card(self):
+        scenario("repeat-pass", r"""
+await begin();
+const link = (checksPending, headSha = 'a', passedChecks = ['build']) => ({
+  number: 17, repository: 'org/project', host: 'github.com',
+  snapshot: {state: 'open', checksState: checksPending ? 'pending' : 'passing'},
+  watch: {startedAt: at(-45), until: 'merged', checksPending, headSha, passedChecks}
+});
+const watching = pr => lead({payload: {pullRequests: [pr]}});
+chats = {repeat: watching(link(false)), push: watching(link(false, 'b')), first: watching(link(false)), pending: watching(link(true))};
+more = {
+  workflowRuns: Object.keys(chats).map(replyThreadId => ({input: {replyThreadId}})),
+  watchEvents: Object.keys(chats).flatMap(thread => [
+    {thread, time: at(2), link: link(true, 'a', thread === 'first' ? [] : ['build'])},
+    {thread, time: at(8), link: chats[thread].payload.pullRequests[0]}
+  ])
+};
+const sent = await look(10);
+same(sent.map(([id]) => id), ['repeat'], 'first scan after a repeated pass');
+same(sent[0][1].includes('#17'), true, 'name the finished repeat');
+same(await who(20), [], 'same completion is not sent twice');
+const escalated = await look(60);
+same(escalated.map(([id]) => id), ['coord-thread'], 'if repeat reminder starts no turn, Coordinator hears after deadline');
+""")
+
+    def test_repeat_identity_and_turn_order(self):
+        scenario("repeat-order", r"""
+await begin();
+const link = (state, number=17, passed=['build']) => ({
+  number, repository:'org/repo', host:'github.com', snapshot:{state:'open',checksState:state},
+  watch:{startedAt:at(-30),headSha:'a',checksPending:state==='pending',passedChecks:passed}
+});
+const event = (thread,time,value) => ({thread,time:at(time),link:value});
+const turn = (thread,time,status) => ({...event(thread,time,status?{status}:{}),type:'run.updated'});
+const watching = (...links) => lead({payload:{pullRequests:links}});
+chats = {early:watching(link('passing')), failed:watching(link('failing')), native:watching(link('passing')),
+         push:watching(link('passing')), gap:watching(link('passing')), split:watching(link('passing')),
+         midturn:watching(link('passing')), twice:watching(link('passing'),link('passing',18))};
+more = {workflowRuns:Object.keys(chats).map(replyThreadId=>({input:{replyThreadId}})),watchEvents:[]};
+for (const [id,chat] of Object.entries(chats)) {
+  for (const pr of chat.payload.pullRequests) {
+    if (id==='midturn') more.watchEvents.push(turn(id,-3,'running'));
+    more.watchEvents.push(event(id,-2,link('pending',pr.number,id==='push'?[]:['build'])));
+    if (id==='early') more.watchEvents.push(turn(id,-1));
+    if (id==='gap') more.watchEvents.push(event(id,1,{...pr,watch:{startedAt:at(-30),headSha:'a',passedChecks:['build']}}));
+    if (id==='split') more.watchEvents.push(event(id,1,{...pr,snapshot:{state:'open',checksState:'pending'},watch:{startedAt:at(-30),headSha:'a',checksPending:false,passedChecks:['build']}}));
+    more.watchEvents.push(event(id,2,pr));
+    if (id==='midturn') more.watchEvents.push(turn(id,3,'completed'));
+    if (id==='native'||id==='push') more.watchEvents.push(turn(id,3));
+  }
+}
+const got = await look(10);
+same(got.map(([id])=>id).sort(),['early','failed','gap','midturn','split','twice'],'finished after stop or mid-turn without native wake, across empty or split observations');
+same(got.find(([id])=>id==='twice')[1].includes('#18'),true,'both repeats in one notice');
+same(await who(11),[],'no duplicate');
+more.watchEvents.push(turn('twice',12),event('twice',13,link('pending')),event('twice',17,link('passing')));
+same(await who(20),['twice'],'new attempt with the same stop');
+same(await who(21),[],'second completion is not sent twice');
+""")
+
+    def test_spent_checks_and_delivered_answer_are_not_alarms(self):
+        scenario("spent-alarms", r"""
+await begin();
+chats = {
+  passed: lead({payload: {pullRequests: [{watch: {until: 'merged', checksPending: false}, snapshot: {state: 'open', checksState: 'passing'}}]}}),
+  answered: lead(),
+  active: lead()
+};
+more = {workflowRuns: [{input: {replyThreadId: 'answered'}}, {input: {replyThreadId: 'active'}}], answered: ['wr0']};
+same((await who(45)).sort(), ['answered', 'passed'], 'only a live alarm excuses a stopped lead');
+""")
+
     def test_each_kind_of_alarm_silences_and_a_spent_one_does_not(self):
         scenario("lead-alarms", r"""
 await begin();

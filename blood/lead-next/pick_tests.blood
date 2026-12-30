@@ -150,7 +150,7 @@ test "one board order for starting, pausing and returning" {
     b.sort_order = .Some(2.0)
     let outside = qi("JOB-3", "urgent", .Some("2026-12-01"), .None, [], "")
     outside.handoff = "Waits for: delivery: drive, until Monday"
-    let (first, _) = rank_waiting(current_waits([outside,b.clone(),a.clone()], Set.new(), "2026-12-27", 0), Set.new(), "2026-12-27")
+    let (first, _) = rank_waiting(current_waits([outside,b.clone(),a.clone()], "2026-12-27", 0), Set.new(), "2026-12-27")
     assert first[0].key == "JOB-1"
     let (due, _) = rank_waiting([a.clone(),b.clone()], Set.new(), "2026-12-28")
     assert due[0].key == "JOB-2"
@@ -198,7 +198,23 @@ test "a wait for capacity stays in Todo while an outside dependency stays out" {
     blocked.handoff = "Waits for: the linked work, until JOB-3"
     for note in ["a place, until JOB-3", "a free place, until JOB-3", "a place in the order, until JOB-3", "room on the account, until JOB-3", "renewal: allowance, until 2027-01-01"] {
         job.handoff = "Waits for: $note"
-        let (ranked, _) = rank_waiting(current_waits([blocked.clone(), job.clone()], Set.new(), "2026-12-27", 0), Set.new(), "2026-12-27")
+        let (ranked, _) = rank_waiting(current_waits([blocked.clone(), job.clone()], "2026-12-27", 0), Set.new(), "2026-12-27")
         assert ranked.len() == 1 && ranked[0].key == "JOB-1"
     }
+}
+
+test "a card wait needs a receipt even when no open card is listed" {
+    let ready = qi("JOB-1", "none", .None, .None, [], "")
+    ready.group = "backlog"
+    let blocked = ready.clone()
+    blocked.key = "JOB-2"
+    blocked.handoff = "Waits for: answer, until card aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let room_card = ready.clone()
+    room_card.key = "JOB-3"
+    room_card.handoff = "Waits for: a place on codex, until card bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let items: Vec<QueueItem> = [ready,blocked,room_card]
+    let eligible = current_waits(items, "2026-12-27", 0)
+    let report = pick_next([], rot(), [], Set.new(), Map.new(), "2026-12-27", 0, .None)
+    describe_backlog(mut report, items, eligible, Set.new(), "2026-12-27")
+    assert report.backlog_total == 3 && report.backlog_available == 1 && report.pick.is_none()
 }
