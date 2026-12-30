@@ -70,6 +70,7 @@ import argparse
 import fcntl
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import html
 import http.client
 import json
@@ -304,12 +305,11 @@ class Plane:
         self.change(project_id, item_id, {"state": state_id})
 
     def append_text(self, item_ref, text, *, request_words=None):
-        """Adds paragraphs to the item's text as it is now. One run at a time on this computer, because Plane only takes the whole text."""
-        lock = log_path().with_name("plane-item.lock")
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        with lock.open("w") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+        """Adds paragraphs to the item's text as it is now, because Plane only takes the whole text."""
+        with one_writer():
             project_id, now = self.lookup(item_ref)
+            if request_words is not None:
+                refuse_closed(self, project_id, item_ref, now)
             description = now.get("description_html") or ""
             if plain_text(description).splitlines()[-1:] == [NO_REQUEST]:
                 if text == NO_REQUEST:
@@ -604,7 +604,7 @@ def accept_endings(answer):
 
 def endings(plane, project_id, item_ref, item, states, parts, requests, report, extra):
     """Refuses Done while a thing the owner asked for or approved has no ending. A fresh reviewer model finds them; that the other task is open and the word is the owner's is checked here.
-    -> the lines that tell the owner what the closing text left unsaid: a result that only a note has, and each thing that went elsewhere or was left out. There is no way round it: the item stays open when no reviewer model answers."""
+    -> the lines that tell the owner what the closing text left unsaid: a result that only a note has, and each thing that went elsewhere or was left out; and what the reader got. There is no way round it: the item stays open when no reviewer model answers."""
     words_check()                       # puts the folder on the path
     import reviewer_read
     asked = closing_input(plane, project_id, item_ref, item, states, parts, requests, report)
@@ -634,11 +634,14 @@ def endings(plane, project_id, item_ref, item, states, parts, requests, report, 
     if missing:
         raise Failure("%s stays open: these things were asked for or approved, and nothing says how they ended:\n- %s\nEach needs one of these in --owner-has: the result he now has; another open item whose text asks for it (\"goes on in WORK-12\"; plane-item add puts it there); "
                       "or his agreement to leave it out, with his message (t3:<thread_id>/<message_id>) or \"card <run id>\". A reason of your own is not enough." % (item_ref, "\n- ".join(missing)), "things without an ending")
+    return lines, asked
+
+
+def refuse_changed(plane, project_id, item_ref, states, report, asked, extra):
     item, _, _, _, parts = family(plane, project_id, item_ref, states)
     if closing_input(plane, project_id, item_ref, item, states, parts, requests_of(item_ref), report) != asked:
         extra["closing"] = "changed"
         raise Failure("%s stays open: while it was read, its text, notes, parts, requests or another task they name changed. Look at what is new and close it again" % item_ref, "changed while it was read")
-    return lines
 
 
 def really_moved(plane, project_id, item, state_id, comment_id):
@@ -659,6 +662,16 @@ def canonical(item_ref):
     """The key as Plane shows it: work-012 is WORK-12. Requests, parts and texts are matched by it."""
     prefix, number = ITEM.fullmatch(item_ref).groups()
     return "%s-%d" % (prefix.upper(), int(number))
+
+
+@contextmanager
+def one_writer():
+    """Adding the owner's words, finishing and cancelling happen one at a time on this computer, so that none of them writes over what another has just changed."""
+    lock = log_path().with_name("plane-item.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_off=None, goes_on=None, extra=None):
@@ -688,16 +701,18 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_o
         proof = SIGNED + " " + signed_off.strip() if signed_off else measured_fall(item_ref, plane.comments(project_id, item["id"]))
         report = "\n".join(filter(None, [FINISHED + " " + owner_has.strip(), proof]))
         check_quote(plane, item_ref, item, report, {} if extra is None else extra, finishing=True)
-        added = endings(plane, project_id, item_ref, item, states, parts, requests, report, {} if extra is None else extra)
-        report = "\n".join([report, *added])
-        said = plane.add_comment(project_id, item["id"], comment_to_html(report))
-    if gone:
-        said = plane.add_comment(project_id, item["id"], comment_to_html(given_up(plane, project_id, item_ref, item, states, goes_on, signed_off)))
-    try:
-        plane.set_state(project_id, item["id"], state["id"])
-    except Failure:
-        if not ((done or gone) and really_moved(plane, project_id, item, state["id"], said["id"])):
-            raise
+        added, asked = endings(plane, project_id, item_ref, item, states, parts, requests, report, {} if extra is None else extra)
+    with one_writer():
+        if done:
+            refuse_changed(plane, project_id, item_ref, states, report, asked, {} if extra is None else extra)
+            said = plane.add_comment(project_id, item["id"], comment_to_html("\n".join([report, *added])))
+        if gone:
+            said = plane.add_comment(project_id, item["id"], comment_to_html(given_up(plane, project_id, item_ref, item, states, goes_on, signed_off)))
+        try:
+            plane.set_state(project_id, item["id"], state["id"])
+        except Failure:
+            if not ((done or gone) and really_moved(plane, project_id, item, state["id"], said["id"])):
+                raise
     if done and added and extra is not None:
         extra["added_lines"] = added
     return "moved"
@@ -856,14 +871,18 @@ def finish_line(item):
     return text[at.start():] if at else text
 
 
+def refuse_closed(plane, project_id, item_ref, item):
+    group = None if switched_off() else plane.group(project_id, item)
+    if group in ("completed", "cancelled"):
+        raise Usage("%s is %s, so nobody will deliver these words there: open it again first (transition --state \"In Progress\"), or make a new item" % (item_ref, group))
+
+
 def add(plane, args, extra):
     """Puts the owner's words on the board, as a new item or into the item they are about; returns its key."""
     old = ITEM.fullmatch(args.item)
     if old:
         project_id, item = plane.lookup(args.item)
-        group = None if switched_off() else plane.group(project_id, item)
-        if group in ("completed", "cancelled"):
-            raise Usage("%s is %s, so nobody will deliver these words there: open it again first (transition --state \"In Progress\"), or make a new item" % (args.item, group))
+        refuse_closed(plane, project_id, args.item, item)
     else:
         parent = ITEM.fullmatch(args.parent) if args.parent else None
         if args.parent and (not parent or parent.group(1).lower() != args.item.lower()):

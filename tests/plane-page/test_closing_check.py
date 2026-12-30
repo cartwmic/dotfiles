@@ -28,7 +28,7 @@ def left_out(part, word):
 
 
 class ClosingTests(unittest.TestCase):
-    setUp, env, run_script, rows, store = (getattr(board.PlaneItemTests, name) for name in ("setUp", "env", "run_script", "rows", "store"))
+    setUp, env, run_script, rows, store, reader = (getattr(board.PlaneItemTests, name) for name in ("setUp", "env", "run_script", "rows", "store", "reader"))
 
     def close(self, has="The audit is done: 275 tasks read.", *more, item="WORK-1", **env):
         return self.run_script("transition", item, "--state", "Done", "--owner-has", has, *more, **env)
@@ -177,22 +177,46 @@ class ClosingTests(unittest.TestCase):
         self.assertEqual(self.close().returncode, 0)
         self.assertIn("not on this computer", self.reviewers.asked()["final_reports"][0])
 
-    def test_what_changes_while_the_model_reads_keeps_the_job_open(self):
+    def test_what_changes_while_the_model_reads_keeps_the_job_open_and_the_next_try_reads_it(self):
         self.request("r1", ["1. Every task is read."])
         report = Path(self.tmp.name) / ".local/state/coordinator/closeouts/r1.json"
-        happens = {"a new wish on the job": [sys.executable, str(board.SCRIPT), "comment", "WORK-1", "--text", "Also tell him the cost."],
-                   "the job that gets the drafts is stopped": [sys.executable, str(board.SCRIPT), "transition", "WORK-2", "--state", "Cancelled", "--goes-on", "WORK-3"],
-                   "a report changes": [sys.executable, "-c", "import pathlib, sys; f = pathlib.Path(sys.argv[1]); f.write_text(f.read_text().replace('\"not_done\": \"\"', '\"not_done\": \"55\"'))", str(report)]}
-        for name, command in happens.items():
-            with self.subTest(name):
-                self.reviewers.during(*command)
-                self.reviewers.answer(moved("the drafts", "WORK-2"))
-                result = self.close("Read. The drafts go on in WORK-2.")
-                self.assertEqual((result.returncode, "item-1" in dict(self.state["patches"]), "close it again" in result.stderr, self.rows()[-1]["closing"]), (1, False, True, "changed"), result.stderr)
-                self.assertNotIn("What the owner now has", json.dumps(self.state["comments"].get("item-1", [])))
-                self.state["items"][1]["state"] = "s-todo"
-        (self.reviewers.folder / "during").unlink()
-        self.assertEqual(self.close("Read. The drafts go on in WORK-2.").returncode, 0, "the next try reads what is new")
+        script, text = [sys.executable, str(board.SCRIPT)], "Read. The drafts go on in WORK-2."
+
+        def changed(*command):
+            self.reviewers.during(*command)
+            result = self.close(text)
+            self.assertEqual((result.returncode, self.state["items"][0]["state"] == "s-done", "close it again" in result.stderr, self.rows()[-1]["closing"]), (1, False, True, "changed"), result.stderr)
+            self.assertEqual(self.state["comments"].get("item-1", []), [])
+            (self.reviewers.folder / "during").unlink()
+        self.reviewers.answer(moved("the drafts", "WORK-2"))
+        changed(*script, "add", "WORK-1", "--said", "off-t3: call", "--words", "also tell me the cost", "--finished-when", "he knows the cost")
+        self.reviewers.answer({**moved("the drafts", "WORK-2"), "missing": ["the cost"]})
+        self.assertIn("- the cost", self.close(text).stderr)
+        self.assertIn("also tell me the cost", self.reviewers.asked()["task"])
+        text += " It cost 3 dollars."
+        self.reviewers.answer(moved("the drafts", "WORK-2"))
+        changed(sys.executable, "-c", "import pathlib, sys; f = pathlib.Path(sys.argv[1]); f.write_text(f.read_text().replace('\"not_done\": \"\"', '\"not_done\": \"55 are open\"'))", str(report))
+        changed(*script, "transition", "WORK-2", "--state", "Cancelled", "--goes-on", "WORK-3")
+        self.stays_open_after(self.close(text), "WORK-2 is not another open item")
+        text = text.replace("WORK-2", "WORK-3")
+        self.reviewers.answer(moved("the drafts", "WORK-3"))
+        self.assertEqual(self.close(text).returncode, 0)
+        self.assertEqual(self.reviewers.asked()["final_reports"], ["1. Every task is read. -> NOT DONE: 55 are open"])
+        self.assertTrue(self.closing().endswith("Read. The drafts go on in WORK-3. It cost 3 dollars.\nGoes on in WORK-3: the drafts"), self.closing())
+
+    def stays_open_after(self, result, says):
+        self.assertEqual((result.returncode, self.state["items"][0]["state"] == "s-done", self.state["comments"].get("item-1", [])), (1, False, []))
+        self.assertIn(says, result.stderr)
+
+    def test_a_wish_for_a_job_that_is_finished_meanwhile_is_not_saved_there(self):
+        env = self.reader()
+        reader = Path(self.tmp.name) / "reader"
+        finish = [sys.executable, str(board.SCRIPT), "transition", "WORK-1", "--state", "Done", "--owner-has", "The audit is done."]
+        reader.write_text("import subprocess\nsubprocess.run(%r, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)\n" % finish + reader.read_text())
+        result = self.run_script("add", "WORK-1", "--said", "off-t3: call", "--words", "also tell me the cost", "--finished-when", "he knows the cost", **env)
+        self.assertEqual((result.returncode != 0, self.state["items"][0]["state"]), (True, "s-done"), result.stderr)
+        self.assertIn("open it again first", result.stderr)
+        self.assertNotIn("the cost", json.dumps(self.state["items"][0]))
 
     def test_a_result_that_only_a_report_in_the_earlier_form_holds_reaches_the_reader_and_the_comment(self):
         self.request("r1", ["1. Every task is read."])
