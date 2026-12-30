@@ -453,8 +453,9 @@ def numbered_stop(message, item_ref):
             raise Failure(f"{item_ref} stays open. The list was replaced. Use a fresh --signed-off stop or cancel on the board.", "numbered stop list replaced")
         store = Path.home() / ".t3/userdata/statev2.sqlite"
         with sqlite3.connect(store.as_uri() + "?mode=ro", uri=True) as db:
-            for n, need in enumerate(shot["needs"], 1):
-                if str(n) not in numbers or need.get("n") != n or need.get("name") != "decision":
+            for idx, need in enumerate(shot["needs"], 1):
+                num = need.get("n") if isinstance(need.get("n"), int) else idx
+                if str(num) not in numbers or need.get("name") != "decision":
                     continue
                 try:
                     card = evidence["evidence"](db, "card", [need["runId"]])

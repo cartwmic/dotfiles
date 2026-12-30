@@ -344,23 +344,57 @@ async function settle() {
   if (!record?.rounds.length) throw Error("There is no review of #" + arg + ". Run change review " + arg);
   const io = landIo({ repo, projectPath: process.cwd() });
   const required = await requiredReviewers(record, reviewers, io.evidence);
-  let owner = rest.includes("--owner");
-  const [id, choice, detail = "", ...extra] = rest.filter(word => word !== "--owner");
+  const { extractStory, formatStory, storyProblem } = require(root + "/change/intent.ts");
+  let owner = false;
+  const storyFlags = {};
+  const positional = [];
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i];
+    if (w === "--owner") { owner = true; continue; }
+    if (w === "--story-file" && i + 1 < rest.length) {
+      Object.assign(storyFlags, JSON.parse(fs.readFileSync(rest[++i], "utf8")));
+      continue;
+    }
+    if ((w === "--what" || w === "--happened" || w === "--his-words" || w === "--today") && i + 1 < rest.length) {
+      storyFlags[w.slice(2).replace("-", "_")] = rest[++i];
+      continue;
+    }
+    positional.push(w);
+  }
+  const [id, choice, detail = "", ...extra] = positional;
   const finding = record.findings.find(item => item.id === id);
   const approved = finding && approvedFinding(finding);
   const mark = approved && choice === "wrong" ? "declined" : approved && choice === "cut" ? "follow-up" : choice;
   const reason = approved && choice === "cut" ? extra[1] || "" : detail;
   if (id) {
     const given = { mark, reason, at: new Date().toISOString(), card: "" };
+    let intentDoc = {};
+    try { intentDoc = JSON.parse(fs.readFileSync(path.join(state, "intents", record.rounds.at(-1).intent + ".json"), "utf8")); } catch {}
     if (approved) {
       if (choice === "wrong" && extra.length === 1 && !owner) given.proof = extra[0];
       else if (choice === "cut" && extra.length === 3) {
-        const { small } = JSON.parse(fs.readFileSync(path.join(state, "intents", record.rounds.at(-1).intent + ".json"), "utf8"));
+        const { small } = intentDoc;
         owner = owner || detail !== "small" || finding.serious || !!small;
         given.cut = { impact: detail, loss: extra[0], recommendation: extra[2], list: sittingItem(), comment: "pending" };
       } else if (choice !== "fixed" || extra.length || owner)
         throw Error("Use fixed 'repair', wrong 'claim and rebuttal' 'evidence reference', or cut small|noticeable|safety|proof|cost 'loss' 'reason' 'recommendation'");
     } else if (extra.length || (owner && mark === "fixed")) throw Error("Use change settle <pr> <finding-id> fixed|declined|follow-up [reason] [--owner] for unrelated advice");
+    let settleStory = null;
+    if (owner) {
+      const fromIntent = extractStory(intentDoc);
+      const fromFlags = extractStory(storyFlags);
+      const merged = {
+        what: fromFlags.what || fromIntent.what,
+        happened: fromFlags.happened,
+        his_words: fromFlags.his_words || fromIntent.his_words,
+        today: fromFlags.today,
+      };
+      const problem = storyProblem(merged, false);
+      if (problem) {
+        throw Error("Cannot ask the owner for " + id + ": " + problem + " Pass --what, --happened, --his-words, --today (or --story-file <json>).");
+      }
+      settleStory = merged;
+    }
     given.card = owner ? "asking" : "";
     const checked = current => {
       if (current.findings.find(item => item.id === id)?.breaks !== finding?.breaks)
@@ -400,9 +434,8 @@ async function settle() {
       }
       if (owner) {
         if (given.card === "asking") {
-          const background = given.at.slice(0, 10) + " The review of change " + record.pr + " in " + record.repo +
-            " left one issue unresolved. The lead needs your decision before the change can go ahead.";
-          given.card = askCard({ ...markQuestion(record, id, given), background });
+          const background = formatStory(settleStory);
+          given.card = askCard({ ...markQuestion(record, id, given), story: settleStory, background });
           console.log("Asked the owner: card " + given.card);
           if (given.cut) record = await io.addUnlessHeld(record.pr, checked);
         }
@@ -527,7 +560,7 @@ change brief <file>                                print what building it needs
 change verify-intent <file>                        check that an approved request is unchanged
 change closeout <file>                             account for every line of a request
 change review <pr>                                 start the review of a pull request
-change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | cut small|noticeable|safety|proof|cost "loss" "why" "recommendation"]
+change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | cut small|noticeable|safety|proof|cost "loss" "why" "recommendation" [--happened "YYYY-MM-DD ..." --today "..."]]
 change circles-grade <pr> <round> right|wrong "<reason>" [--repo owner/repo]
 change circles-counts [--json]                     count review-circle alerts, right and wrong, per source
 change replay <id>                                 print what the log holds about one change
@@ -563,8 +596,8 @@ function main() {
       throw Error("Use change intent [file] or change intent <file> --ask [--send-with-missing]");
     }
     if (!fs.existsSync(file)) {
-      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], background: "", recommendation: "" });
-      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. An empty repo becomes the one of the checkout you run this in. For --ask, give a recommendation and background (one short paragraph starting with YYYY-MM-DD, what it is, why you have it, what happened with a number, what remains unproved and the source, or “Origin not found in the records, looked in …” naming the search). Run change intent " + file + " (add --ask for shared work, except for a small repair: see CONTRACT.md).");
+      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], what: "", happened: "", his_words: "", today: "", recommendation: "" });
+      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. An empty repo becomes the one of the checkout you run this in. For --ask, give a recommendation and the four story fields: what (what it is and does), happened (what happened and when, with real YYYY-MM-DD dates), his_words (his words with a t3-citation:// or t3-thread:// link, or \"he has not said anything on this, looked in <places>\"), and today (what is true today). Run change intent " + file + " (add --ask for shared work, except for a small repair: see CONTRACT.md).");
       return { template: true };
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));

@@ -1042,6 +1042,8 @@ class PlaneItemTests(unittest.TestCase):
         self.state["activities"] = [dict(field="state", old_identifier="s-gone", created_at="2026-12-25T01:04:00Z")]
         self.assertEqual(self.cancel("WORK-4", "--signed-off", "2 yes. t3:t/m1").returncode, 1)
         self.assertEqual(self.rows()[-1]["error"], "stop predates reopening")
+        # Fixed card numbers with gaps (e.g. cards 1-4 closed, card 5 is now first in shot['needs']) still authorize stop
+        shot.write_text(json.dumps(dict(utc="2026-12-25T01:00:00Z", needs=[needs[4]])))
         self.assertEqual(self.cancel("WORK-4", "--signed-off", "5 yes. t3:t/m4").returncode, 0)
 
     def test_stop_predating_a_board_reopening_is_refused_without_a_signed_comment(self):

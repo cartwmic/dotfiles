@@ -693,7 +693,7 @@ same(rows.find((x) => x.outcome === 'answered').hasReason, true, 'hasReason');
 // a start input written the Coordinator's way: the command of `decision-open --help` (quoted heredoc, validated and compacted by jq, then `t3 workflow start`), read out of that text and run
 fresh();
 const c = RULES.c16;
-const body = '{"key":"k2","background":"2026-01-01 A large list delayed 3 searches. No fix proved.","decision":"Don\'t merge \\"it\\"?","recommendation":"hold","choices":["yes","no"],"links":[{"label":"PR","url":"https://example.test/pr/2"}],"replyThreadId":"reply-thread"}';
+const body = '{"key":"k2","story":{"what":"Order search keeps receipts fast.","happened":"2026-01-01 A large list delayed 3 searches.","his_words":"he has not said anything on this, looked in Main chat and Plane","today":"No fix is proved yet."},"decision":"Don\'t merge \\"it\\"?","recommendation":"hold","choices":["yes","no"],"links":[{"label":"PR","url":"https://example.test/pr/2"}],"replyThreadId":"reply-thread"}';
 const argv = runRuleCommand(`${c.open}\n${body}\n${c.close}`);
 same(argv.slice(0, 4), ['workflow', 'start', 'decision', '--key'], 'the start command');
 same(argv[argv.indexOf('--key') + 1], 'k2', 'the key');
