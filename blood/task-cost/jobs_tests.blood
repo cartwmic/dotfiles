@@ -37,9 +37,10 @@ test "a whole Job line gives the job, and a line with anything else on it does n
     }
 }
 
-test "the last Job line of a held bundle counts" {
+test "all Job lines of a held bundle count, and of a header above pasted text" {
     let bundle = "Messages received while held (in arrival order):\n\n[1] From agent at 2026-12-29T04:00:00Z:\nchecks are green\nJob: AGENT-7\n\n[2] From agent at 2026-12-29T05:00:00Z:\nreview is in\nJob: AGENT-8\n"
-    assert(told(bundle) == "AGENT-8")
+    assert(told(bundle) == "AGENT-7 + AGENT-8")
+    assert(told("Seat: Lead\nJob: AGENT-7\nThe old brief said:\nJob: AGENT-8") == "AGENT-7 + AGENT-8")
 }
 
 test "an older brief's item line counts near its top and with one key only" {
@@ -47,7 +48,8 @@ test "an older brief's item line counts near its top and with one key only" {
     assert(told("Item: AGENT-7\nJob: AGENT-8") == "AGENT-8")
     assert(told("Item: AGENT-7/8") == "nothing")
     assert(told("Item: AGENT-7\nItem: AGENT-8") == "nothing")
-    assert(told("Is this brief right?\n1\n2\n3\n4\n5\n6\n7\nItem: AGENT-7") == "nothing")
+    assert(told("Seat: Lead\n1\n2\n3\n4\n5\n6\n7\nItem: AGENT-7") == "nothing")
+    assert(told("Is this brief right?\nSeat: Lead\nItem: AGENT-7") == "nothing")
 }
 
 priv fn chat(mut book: Map<str, Chat>, name: str, title: str, parent: str, made: str, workflow: bool) {
@@ -68,23 +70,25 @@ priv fn book() -> Map<str, Chat> {
     chat(mut b, "one", "One", "", "2026-12-29T09:00:00.000Z", false)
     chat(mut b, "two", "Two", "", "2026-12-29T09:00:00.000Z", false)
     take_messages(mut b, [
-        "main", "main-run", "2026-12-29T10:00:00.000Z", "Job: AGENT-1",
-        "lead", "run-1", LEAD_BEGAN, "Job: AGENT-1",
-        "lead", "run-4", "2026-12-29T13:00:00.000Z", "Job: AGENT-3",
-        "main-builder", "build-1", "2026-12-29T10:31:00.000Z", "Seat: Builder\nJob: AGENT-4",
-        "review", "review-1", "2026-12-29T11:31:00.000Z", "Seat: Reviewer\nJob: as lead at 2026-12-29T11:20:00.000Z",
-        "answer", "same", "2026-12-29T12:00:00.000Z", "Job: AGENT-1, as lead at 2026-12-29T10:20:00Z, as lead at 2026-12-29T10:20:00Z",
-        "answer", "differ", "2026-12-29T13:00:00.000Z", "Job: as lead at 2026-12-29T10:20:00Z, as lead at 2026-12-29T11:20:00Z",
-        "one", "one-1", "2026-12-29T10:00:00.000Z", "Job: as two at 2026-12-29T10:00:00.000Z",
-        "two", "two-1", "2026-12-29T10:00:00.000Z", "Job: as one at 2026-12-29T10:00:00.000Z",
+        "main", "main-run", "2026-12-29T10:00:00.000Z", "0", "Job: AGENT-1",
+        "lead", "run-1", LEAD_BEGAN, "0", "Job: AGENT-1",
+        "lead", "run-4", "2026-12-29T13:00:00.000Z", "0", "Job: AGENT-3",
+        "main-builder", "build-1", "2026-12-29T10:31:00.000Z", "0", "Seat: Builder\nJob: AGENT-4",
+        "review", "review-1", "2026-12-29T11:31:00.000Z", "0", "Seat: Reviewer\nJob: as lead at 2026-12-29T11:20:00.000Z",
+        "answer", "same", "2026-12-29T12:00:00.000Z", "0", "Job: AGENT-1, as lead at 2026-12-29T10:20:00Z, as lead at 2026-12-29T10:20:00Z",
+        "answer", "differ", "2026-12-29T13:00:00.000Z", "0", "Job: as lead at 2026-12-29T10:20:00Z, as lead at 2026-12-29T11:20:00Z",
+        "one", "one-1", "2026-12-29T10:00:00.000Z", "0", "Job: as two at 2026-12-29T10:00:00.000Z",
+        "two", "two-1", "2026-12-29T10:00:00.000Z", "0", "Job: as one at 2026-12-29T10:00:00.000Z",
     ])
+    take_messages(mut b, ["lead", "typed-1", "2026-12-29T10:15:00.000Z", "1", "Is it done?", "lead", "typed-2", "2026-12-29T13:30:00.000Z", "1", "Is it done?",
+        "lead", "asked-2", "2026-12-29T13:40:00.000Z", "0", "Is it done?", "lead", "typed-3", "2026-12-29T13:50:00.000Z", "1", "Do it.\nJob: AGENT-3"])
     take_given(mut b, ["AGENT-2", "2026-12-29T11:00:00.123456Z", "Given to: lead. Now this"])
     in_order(mut b)
     b
 }
 
 priv fn put(thread: str, run: str, start: str) -> str {
-    let p = place(Span { thread: thread.clone(), run: run.clone(), start: "2026-12-29T${start}:00.000Z", end: "" }, book())
+    let p = place(Span { thread: thread.clone(), run: run.clone(), start: "2026-12-29T${start}:00.000Z" }, book())
     "${p.job}, ${p.how}"
 }
 
@@ -95,6 +99,13 @@ test "a turn takes the line of the message that started it, and otherwise the ch
     assert(put("lead", "run-3", "11:10") == "AGENT-2, inherited")
     assert(put("lead", "run-1", "11:10") == "AGENT-1, written")
     assert(put("lead", "run-4", "13:00") == "AGENT-3, written")
+}
+
+test "what the owner types without a line stays apart once a chat has had several jobs, and an agent's message inherits" {
+    assert(put("lead", "typed-1", "10:15") == "AGENT-1, inherited")
+    assert(put("lead", "typed-2", "13:30") == "several jobs, several jobs")
+    assert(put("lead", "asked-2", "13:40") == "AGENT-3, inherited")
+    assert(put("lead", "typed-3", "13:50") == "AGENT-3, written")
 }
 
 test "a helper stays with what its parent worked on when it was made" {
@@ -127,7 +138,7 @@ test "titles and unknown chats place nothing, and chats that point at each other
 test "a chat that a line or a parent points to is still to be read" {
     let b: Map<str, Chat> = Map.new()
     chat(mut b, "helper", "Read", "lead", LEAD_BEGAN, false)
-    take_messages(mut b, ["helper", "r", LEAD_BEGAN, "Job: as asker at 2026-12-29T09:00:00Z"])
+    take_messages(mut b, ["helper", "r", LEAD_BEGAN, "0", "Job: as asker at 2026-12-29T09:00:00Z"])
     let ids = unread(b)
     ids.sort()
     assert(std.text.join(ids, " ") == "asker lead")

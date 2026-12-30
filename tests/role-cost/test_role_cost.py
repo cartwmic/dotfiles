@@ -66,7 +66,7 @@ class RoleCost(unittest.TestCase):
         with sqlite3.connect(self.make_store()) as db:
             db.executescript("""
                 create table %(t)sthreads (thread_id, title, payload_json);
-                create table %(t)sprovider_threads (provider_thread_id, driver, updated_at, payload_json);
+                create table %(t)sprovider_threads (provider_thread_id, thread_id, driver, provider_instance_id, updated_at, payload_json);
                 create table %(t)sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json);
                 create table %(t)smessages (message_id, thread_id, role, created_at, payload_json);
             """ % dict(t=TABLES))
@@ -81,12 +81,12 @@ class RoleCost(unittest.TestCase):
         db.executescript(script)
         db.close()
 
-    def turn(self, first_line, driver, record, at=DAY + "T12:00:00.000Z", role="user", field="text", title="", parent=None):
+    def turn(self, first_line, driver, record, at=DAY + "T12:00:00.000Z", role="user", field="text", title="", parent=None, instance=None):
         """A thread whose first user message is `first_line` (None: no message), with one turn. A later message names another role and must not count."""
         self.count += 1
         n, home = str(self.count), self.userdata.parent
         t3_store.add(home, TABLES + "threads", thread_id="t" + n, title=title, payload_json=json.dumps({"lineage": {"parentThreadId": parent}}))
-        t3_store.add(home, TABLES + "provider_threads", provider_thread_id="p" + n, driver=driver, updated_at=at)
+        t3_store.add(home, TABLES + "provider_threads", provider_thread_id="p" + n, thread_id="t" + n, driver=driver, provider_instance_id=instance or driver, updated_at=at)
         t3_store.add(home, TABLES + "provider_turns", provider_turn_id="u" + n, thread_id="t" + n, provider_thread_id="p" + n, completed_at=at,
                      payload_json=json.dumps({"turnTokenUsage": record} if record else {}))
         for order, text in (("2", "Seat: Later"), ("1", first_line)) if first_line is not None else ():
@@ -107,7 +107,7 @@ class RoleCost(unittest.TestCase):
 
     def tasks(self, *rows, since=DAY, until=DAY):
         program = self.bin / "task-cost"
-        lines = ["\t".join((turn, job, how[0] if how else "written", DAY + "T11:00:00.000Z", DAY + "T12:00:00.000Z")) for turn, job, *how in rows]
+        lines = ["\t".join((turn, job, how[0] if how else "written")) for turn, job, *how in rows]
         program.write_text(f"""#!{sys.executable}
 import sys
 assert sys.argv[1:] == ["--since", {since!r}, "--until", {until!r}, "--turns"], sys.argv
@@ -147,16 +147,16 @@ for line in {lines!r}:
 
     def test_rules_without_commands(self):
         rules = runpy.run_path(str(COMMAND))
-        labels = rules["parse_jobs"]("u1\tJOB-1\twritten\t10:00\t10:05\nu2\tno record\tno record\t10:00\t\n")
+        labels = rules["parse_jobs"]("u1\tJOB-1\twritten\nu2\tno record\tno record\n")
         self.assertEqual(labels, {"u1": ("JOB-1", "written"), "u2": ("unassigned", "no record")})
-        for bad in ("u1\tJOB-1\twritten\t1\t2\n" * 2, "u1", "u1\tJOB-1", "\tJOB-1\twritten\t1\t2"):
+        for bad in ("u1\tJOB-1\twritten\n" * 2, "u1", "u1\tJOB-1", "\tJOB-1\twritten"):
             with self.assertRaises(rules["Stop"]):
                 rules["parse_jobs"](bad)
         payer = rules["Payer"](DAY, "JOB-2", "lead", "written")
         key = (DAY, "codex", "a")
-        amounts, _ = rules["share"]({key: {"input": 10}}, {key[:2]: {"a": {(payer, False): {"input": 10}}}}, {key: {"input": 8, "cap": 8}})
+        amounts, _ = rules["share"]({key: {"input": 10}}, {key[:2]: {"a": {(payer, False): {"input": 10}}}}, {key: {"input": 8, "cap": 8}}, True)
         self.assertEqual(amounts[payer, "input"], 8)
-        self.assertEqual(amounts[(DAY, "unassigned", "not placed", "outside T3"), "input"], 2)
+        self.assertEqual(amounts[(DAY, "unassigned", "outside T3", "outside T3"), "input"], 2)
         self.assertEqual(rules["breakdown_cents"]({(DAY, "JOB-2", "lead", "input"): .016}, False), {(DAY, "JOB-2", "lead", "input"): 2})
 
     def test_rounding_reconciles_each_day_only_for_complete_reports(self):
@@ -191,7 +191,9 @@ for line in {lines!r}:
         self.cost(dict(bucket("codex", "a", 10, 0, 0, 0), t3CostUsd=8, totals={"uncachedInputTokens": 8}))
         args = ("--since", DAY, "--until", DAY, "--breakdown")
         rows = json.loads(self.run_it(*args).stdout)["rows"]
-        self.assertEqual([(r["job"], r["cents"]) for r in rows], [("JOB-1", 800), ("unassigned", 200)])
+        self.assertEqual([(r["job"], r["role"], r["cents"]) for r in rows], [("JOB-1", "lead", 800), ("unassigned", "outside T3", 200)])
+        self.assertEqual(self.table(), {"lead": 8, "outside T3": 2})
+        self.assertEqual(json.loads(self.run_it("--since", DAY, "--until", DAY, "--thread", "t2").stdout)["dollarsWithoutHelpers"], 8)
         self.assertEqual(json.loads(self.run_it(*args, "--thread", "t2").stdout)["totalCents"], 800)
         self.assertEqual(self.run_it("--through", "bad", *args, "--thread=t4").returncode, 2)
         self.answer({"fail": 17})
@@ -258,7 +260,8 @@ for line in {lines!r}:
         result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["rows"], [
-            dict(day=DAY, job="unassigned", role="not placed", kind="input", tokens=0, cents=100)])
+            dict(day=DAY, job="unassigned", role="outside T3", kind="input", tokens=0, cents=100)])
+        self.assertEqual(self.table(), {"outside T3": 1})
 
     def test_breakdown(self):
         self.tasks(("u2", "JOB-12"), ("u3", "no record", "no record"), ("u4", "no record", "no record"), ("u5", "JOB-12", "inherited"))
@@ -443,7 +446,7 @@ for line in {lines!r}:
         self.cost(bucket("claude", "claude-a", 8, 0, 0, 0))
         self.assertEqual(self.table(), {"builder": 5, "reviewer": 2, "lead": 1})
 
-    def test_without_a_seat_line_main_and_the_parent_name_the_role(self):
+    def test_without_a_seat_line_the_instance_main_and_the_parent_name_the_role(self):
         quoted = "hello\n" + "line\n" * 20 + "Seat: Quoted"
         self.turn("Seat: Lead", "claudeAgent", usage(1, 0, 0, 0, "claude-a"))   # t2
         self.turn("hello", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), title="Main")   # t3
@@ -454,8 +457,10 @@ for line in {lines!r}:
         self.turn(quoted, "claudeAgent", usage(1, 0, 0, 0, "claude-a"))   # t8
         self.turn(None, "claudeAgent", usage(1, 0, 0, 0, "claude-a"), parent="t8")
         self.turn("itself", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), parent="t10")
-        self.cost(bucket("claude", "claude-a", 9, 0, 0, 0))
-        self.assertEqual(self.table(), {"lead": 1, "main": 1, "lead helper": 2, "main helper": 1, "scout": 1, "no role named": 3})
+        self.turn("hello", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), instance="seat-scout", parent="t2")
+        self.turn("hello", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), instance="coordinator")
+        self.cost(bucket("claude", "claude-a", 11, 0, 0, 0))
+        self.assertEqual(self.table(), {"lead": 1, "main": 1, "coordinator": 1, "lead helper": 2, "main helper": 1, "scout": 2, "no role named": 3})
         self.assertNotIn("hello", self.text)
 
     # What it says beside the table.

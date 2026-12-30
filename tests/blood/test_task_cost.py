@@ -83,7 +83,7 @@ class TaskCostCli(unittest.TestCase):
         (self.dir / ".local/share/blood/expected.txt").write_text(f"{stamp} task-cost\n", encoding="utf-8")
 
         # Day 1 claude/opus: $10 total, $8 T3 ($2 outside T3), 100 priced tokens, while recorded turns sum to 200 tokens.
-        # Even though turns exceed priced tokens, the $2 outside T3 must stay on "no turn".
+        # Even though turns exceed priced tokens, the $2 outside T3 must stay on "outside T3".
         self.costs = [
             bucket("2026-01-01", "claude", OPUS, 10.0, 100, t3_dollars=8.0),
             bucket("2026-01-02", "claude", OPUS, 10.0, 100, t3_dollars=10.0),
@@ -149,7 +149,9 @@ class TaskCostCli(unittest.TestCase):
             self.t3_home,
             "orchestration_v2_projection_provider_threads",
             provider_thread_id=ref,
+            thread_id=chat,
             driver=driver,
+            provider_instance_id=driver,
             updated_at=self.last,
             payload_json="{}",
         )
@@ -226,8 +228,8 @@ class TaskCostCli(unittest.TestCase):
         """Job and link of the chat's turns, in order of time."""
         done = self.run_it("--since", days[0], "--until", days[-1], "--turns")
         self.assertEqual(done.returncode, 0, done.stderr)
-        turns = sorted((line.split("\t") for line in done.stdout.splitlines()), key=lambda t: t[3])
-        return [(job, how) for turn, job, how, _start, _end in turns if turn.startswith(f"{chat}-")]
+        turns = sorted(line.split("\t") for line in done.stdout.splitlines())   # a turn's id has its chat and hour
+        return [(job, how) for turn, job, how in turns if turn.startswith(f"{chat}-")]
 
     def test_period_report_shows_what_placed_the_cost_and_reserves_outside_cost(self) -> None:
         done = self.run_it("--since", "2026-01-01", "--until", "2026-01-02")
@@ -243,7 +245,8 @@ class TaskCostCli(unittest.TestCase):
             "all tasks $1.00",
             "checks $1.00",
             "No record $6.00 26.1%",  # late's first turn $1, typed $5
-            "No turn $2.00 8.7%",
+            "Used outside T3 $2.00 8.7%",
+            "No turn $0.00 0.0%",
             "Tasks with cost: 3",
         ):
             self.assertIn(part, text)
@@ -263,14 +266,26 @@ class TaskCostCli(unittest.TestCase):
             self.turn("queue", f"2026-01-02T{hour}", 1)
         self.assertEqual(self.placed("queue", "2026-01-02"), [("AGENT-1", "written"), ("AGENT-1", "inherited"), ("AGENT-2", "written")])
 
-    def test_a_held_bundle_takes_its_last_line_and_a_message_into_a_running_turn_counts_after_it(self) -> None:
+    def test_a_held_bundle_for_two_jobs_is_not_given_to_one_and_a_message_into_a_running_turn_counts_after_it(self) -> None:
         self.chat("held", "Held")
         self.message("held", "2026-01-02T01", "Messages received while held:\n\n[1] From agent:\ngreen\nJob: AGENT-1\n\n[2] From agent:\nread\nJob: AGENT-2\n",
                      starts="2026-01-02T01")
         self.message("held", "2026-01-02T02", "Stop, take this.\nJob: AGENT-3")
         for hour in ("01", "03"):
             self.turn("held", f"2026-01-02T{hour}", 1)
-        self.assertEqual(self.placed("held", "2026-01-02"), [("AGENT-2", "written"), ("AGENT-3", "inherited")])
+        self.assertEqual(self.placed("held", "2026-01-02"), [("several jobs", "several jobs"), ("AGENT-3", "inherited")])
+
+    def test_only_what_the_owner_types_without_a_line_stays_apart_in_a_chat_of_two_jobs(self) -> None:
+        self.chat("two", "Two")
+        self.message("two", "2026-01-02T01", "Seat: Lead\nJob: AGENT-1", starts="2026-01-02T01")
+        self.message("two", "2026-01-02T02", "How far?", starts="2026-01-02T02", createdBy="user")
+        self.message("two", "2026-01-02T03", "Next.\nJob: AGENT-2", starts="2026-01-02T03", createdBy="agent")
+        self.message("two", "2026-01-02T04", "How far?", starts="2026-01-02T04", createdBy="user")
+        self.message("two", "2026-01-02T05", "Checks are green", starts="2026-01-02T05", createdBy="agent")
+        for hour in range(1, 6):
+            self.turn("two", f"2026-01-02T0{hour}", 1)
+        self.assertEqual(self.placed("two", "2026-01-02"), [("AGENT-1", "written"), ("AGENT-1", "inherited"), ("AGENT-2", "written"),
+                                                            ("several jobs", "several jobs"), ("AGENT-2", "inherited")])
 
     def test_a_helpers_report_that_quotes_a_job_line_gives_no_job(self) -> None:
         self.message("lead", "2026-01-02T01", "Delegated task [completed]:\nThe brief is\nJob: AGENT-7", starts="2026-01-02T01", delegatedCompletion={"taskId": "x"})
@@ -293,7 +308,7 @@ class TaskCostCli(unittest.TestCase):
                          [("2026-01-01", "AGENT-1", 2), ("2026-01-02", "AGENT-485", 3)])
         self.assertEqual({day: list(how) for day, how in report["placedUSD"].items()}, {"2026-01-01": ["written"], "2026-01-02": ["inherited"]})
 
-    def test_turn_export_has_one_line_per_turn_with_its_times_and_asks_no_prices(self) -> None:
+    def test_turn_export_has_one_line_per_turn_and_asks_no_prices(self) -> None:
         t3_store.update(self.t3_home, "orchestration_v2_projection_provider_turns", "provider_turn_id",
                         "wake-2026-01-02T10-20", completed_at=None, payload_json=json.dumps({"turnTokenUsage": {
                             "models": [OPUS, "other"], "outputTokens": 3, "usageStatus": "complete"}}))
@@ -301,8 +316,8 @@ class TaskCostCli(unittest.TestCase):
         result = self.run_it("--since", "2026-01-02", "--turns")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([line for line in result.stdout.splitlines() if line.startswith(("wake-", "vouch-"))], [
-            "vouch-2026-01-02T09-10\tchecks\tshared\t2026-01-02T09:10:00.000Z\t2026-01-02T09:20:00.000Z",
-            "wake-2026-01-02T10-20\tAGENT-9\twritten\t2026-01-02T10:10:00.000Z\t"])
+            "vouch-2026-01-02T09-10\tchecks\tshared",
+            "wake-2026-01-02T10-20\tAGENT-9\twritten"])
         self.assertEqual(self.run_it("--since", "2026-01-02", "--turns", "--rows").returncode, 2)
 
     def test_single_day_matches_period_including_old_chats_and_board_comments(self) -> None:

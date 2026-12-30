@@ -7,17 +7,18 @@ Every dollar is T3's own figure from `t3 usage cost` (API-equivalent, UTC days).
 model) goes to the turns whose calls used that model that day (from local usage caches when present, else finished turns), each for its part of the tokens T3 counted.
 A turn's job is read from what was written down, never guessed. The first of these that is there counts:
   written       the message that started the turn has a line "Job: AGENT-7", "Job: checks" or "Job: as CHAT at TIME"
-                (whatever that chat worked on then). The last such line counts. An older brief may have an "Item:" or
-                "Board item:" line with one key in its first 8 lines instead
-  several jobs  that line names more than one ("Job: AGENT-7, AGENT-8") and they are not the same; the cost is not split
+                (whatever that chat worked on then). An older brief, which begins with its seat or item, may have an
+                "Item:" or "Board item:" line with one key in its first 8 lines instead
+  several jobs  its lines name more than one ("Job: AGENT-7, AGENT-8", or a bundle of messages) and they are not the same, or the
+                owner typed a message without a line in a chat that has had more than one; the cost is not split
   inherited     the chat's last such line, or board comment "Given to: CHAT", before the turn began
   from parent   what the parent chat worked on when it made this chat (helpers, delegates)
   shared        Main and the Coordinator with their helpers ("all tasks"), and chats of a workflow ("checks")
   no record     none of these. Days before 31 December 2026 have few records, so more of their cost stands here
-"no turn" is cost that no counted turn accounts for, such as use outside T3 or unmapped sessions. Lines add up to T3's total.
+"outside T3" is what T3 says was used outside it. "no turn" is the rest that no counted turn accounts for. Lines add up to T3's total.
 
 --rows prints tab-separated lines: day, task, link (the words above), provider/model, micro-dollars, chat.
---turns prints for each turn, separated by tabs: turn ID, job, link, start time, end time (empty while it runs).
+--turns prints for each turn, separated by tabs: turn ID, job, link.
 It reads T3's database read-only and prints no message text.
 Exit 0: done. 1: T3 or the board could not be read as expected. 2: bad arguments or the sum is off.
 """
@@ -57,7 +58,7 @@ priv const PROVIDER_THREADS: str = "select provider_thread_id, driver, coalesce(
 priv const CHATS: str = "select t.thread_id, coalesce(json_extract(t.payload_json,'$.lineage.parentThreadId'),''), t.title, t.created_at, coalesce(json_extract(t.payload_json,'$.lineage.workflowStep'),0) from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value"
 /// The messages of those chats that may name a job. A message that started a run counts from the run's start, because it may have waited; one into a running
 /// turn counts from when it came. A helper's report back is not an order, whatever lines it quotes. Main and the Coordinator need none.
-priv const RECORDS: str = "select th, run, at, tx from (select m.thread_id th, coalesce(r.run_id,'') run, case when r.run_id is null then m.created_at else json_extract(r.payload_json,'$.startedAt') end at, json_extract(m.payload_json,'$.text') tx from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_runs r on r.run_id = m.run_id and json_extract(r.payload_json,'$.userMessageId') = m.message_id where t.title not in ('Coordinator','Main') and m.role = 'user' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (instr(char(10) || json_extract(m.payload_json,'$.text'), char(10) || 'Job:') or instr(char(10) || json_extract(m.payload_json,'$.text'), char(10) || 'Item:') or instr(char(10) || json_extract(m.payload_json,'$.text'), char(10) || 'Board item:'))) where at is not null"
+priv const RECORDS: str = "select th, run, at, typed, tx from (select m.thread_id th, coalesce(r.run_id,'') run, case when r.run_id is null then m.created_at else json_extract(r.payload_json,'$.startedAt') end at, coalesce(json_extract(m.payload_json,'$.createdBy') = 'user', 0) typed, json_extract(m.payload_json,'$.text') tx from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_runs r on r.run_id = m.run_id and json_extract(r.payload_json,'$.userMessageId') = m.message_id where t.title not in ('Coordinator','Main') and m.role = 'user' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (instr(char(10) || json_extract(m.payload_json,'$.text'), char(10) || 'Job:') or instr(char(10) || json_extract(m.payload_json,'$.text'), char(10) || 'Item:') or instr(char(10) || json_extract(m.payload_json,'$.text'), char(10) || 'Board item:') or json_extract(m.payload_json,'$.createdBy') = 'user')) where at is not null"
 priv const GIVEN_ROWS: str = "select json_extract(i.value,'$.key'), json_extract(c.value,'$.created_at'), json_extract(c.value,'$.text') from json_each(?1) i, json_each(i.value,'$.comments') c where json_extract(c.value,'$.text') like '%Given to:%'"
 
 priv fn quoted(ids: [str]) -> str {
@@ -76,7 +77,7 @@ priv fn read_book(db: str, spans: Map<str, Span>) -> Map<str, Chat> needs { std.
         for id in ids { book.insert(id.clone(), Chat { records: [] }) }
         let list = quoted(ids.view_of())
         take_chats(mut book, q(db, CHATS, list, "", 1, 5)?)
-        take_messages(mut book, q(db, RECORDS, list, "", 1, 4)?)
+        take_messages(mut book, q(db, RECORDS, list, "", 1, 5)?)
         ids = unread(book)
     }
     let projects = std.sys.Env.var("TASK_COST_PROJECTS") ?? "AGENT"
@@ -170,7 +171,7 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
             }
         }
         if !spans.contains(tid) {
-            spans.insert(tid.clone(), Span { thread: th, run: tflat[j + 14u64].clone(), start: st.clone(), end: en.clone() })
+            spans.insert(tid.clone(), Span { thread: th, run: tflat[j + 14u64].clone(), start: st.clone() })
             let ws = windows_by_pth.lookup(pth) ?? []
             ws.push(TurnWindow {
                 start_ms: parse_iso_ms(st),

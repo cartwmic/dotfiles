@@ -6,6 +6,7 @@ pub const CHECKS: str = "checks"
 pub const SEVERAL: str = "several jobs"
 pub const NO_RECORD: str = "no record"
 pub const NO_TURN: str = "no turn"
+pub const OUTSIDE: str = "outside T3"
 pub const WRITTEN: str = "written"
 pub const INHERITED: str = "inherited"
 pub const FROM_PARENT: str = "from parent"
@@ -18,7 +19,8 @@ pub enum Said {
     SameAs(str, i64),
 }
 
-/// A record may name several jobs, and then it is about one job only when they all come to the same. `run` is the run this record's message started, empty for a message into a running turn and for a board comment.
+/// A record may name several jobs, and then it is about one job only when they all come to the same. It names none when the owner typed the message that started
+/// `run` without a line. `run` is empty for a message into a running turn and for a board comment.
 pub struct Record {
     pub at: i64,
     pub said: Vec<Said>,
@@ -44,7 +46,6 @@ pub struct Span {
     pub thread: str,
     pub run: str,
     pub start: str,
-    pub end: str,
 }
 
 priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
@@ -117,19 +118,19 @@ priv fn jobs_on(line: str) -> Vec<Said> {
     jobs
 }
 
-/// The jobs a message names. Its last whole `Job:` line counts, because a held bundle holds several messages. An older brief has an
-/// "Item:" or "Board item:" line instead, which counts in the first 8 lines and only when they name one key.
+priv fn is_item_line(line: str) -> bool { line.starts_with("Item:") || line.starts_with("Board item:") }
+
+/// The jobs a message names: all its whole `Job:` lines, because a held bundle holds several messages and one reply answers them all. An older brief, which
+/// begins with its seat or its item, has an "Item:" or "Board item:" line instead. That counts in the first 8 lines and only when they name one key.
 pub fn said_in(text: str) -> Vec<Said> {
     let lines = text.lines()
-    let i = lines.len()
-    while i > 0u64 {
-        i = i - 1u64
-        let jobs = jobs_on(lines[i])
-        if !jobs.is_empty() { return jobs }
-    }
+    let jobs: Vec<Said> = []
+    for line in lines.view_of() { for job in jobs_on(line) { jobs.push(job.clone()) } }
+    if !jobs.is_empty() || lines.is_empty() { return jobs }
+    if !lines[0u64].lower().starts_with("seat:") && !is_item_line(lines[0u64]) { return [] }
     let keys: Vec<str> = []
     for k in 0u64..std.num.min(8u64, lines.len()) {
-        if !lines[k].starts_with("Item:") && !lines[k].starts_with("Board item:") { continue }
+        if !is_item_line(lines[k]) { continue }
         for key in item_keys(lines[k]) { if !keys.contains(key) { keys.push(key.clone()) } }
     }
     if keys.len() == 1u64 { [.Item(keys[0u64].clone())] } else { [] }
@@ -172,7 +173,7 @@ priv fn found(chat: Chat, at: i64, book: Map<str, Chat>, mut asked: Set<str>) ->
     let i = chat.records.len()
     while i > 0u64 {
         i = i - 1u64
-        if chat.records[i].at <= at { return meaning(chat.records[i], INHERITED, book, mut asked) }
+        if chat.records[i].at <= at && !chat.records[i].said.is_empty() { return meaning(chat.records[i], INHERITED, book, mut asked) }
     }
     if !chat.parent.is_empty() {
         let above = worked_on(chat.parent, chat.created, book, mut asked)
@@ -181,12 +182,27 @@ priv fn found(chat: Chat, at: i64, book: Map<str, Chat>, mut asked: Set<str>) ->
     if chat.workflow { placed(CHECKS, "") } else { placed(NO_RECORD, "") }
 }
 
+/// Whether a chat's records up to a time come to more than one job.
+priv fn had_several(chat: Chat, at: i64, book: Map<str, Chat>, mut asked: Set<str>) -> bool {
+    let first = ""
+    for r in chat.records.view_of() {
+        if r.at > at || r.said.is_empty() { continue }
+        let job = meaning(r, INHERITED, book, mut asked).job
+        if job == SEVERAL || (!first.is_empty() && job != first) { return true }
+        first = job
+    }
+    false
+}
+
 /// Places one turn: by the message that started its run, which may have waited in a queue, else by what its chat worked on when it began.
+/// What the owner typed without a line stays apart when the chat has had several jobs.
 pub fn place(turn: Span, book: Map<str, Chat>) -> Placed {
     let asked: Set<str> = Set.new()
     if book.get_view(turn.thread) is .Some(chat) && !chat.shared && !turn.run.is_empty() {
         for r in chat.records.view_of() {
-            if r.run == turn.run { return meaning(r, WRITTEN, book, mut asked) }
+            if r.run != turn.run { continue }
+            if !r.said.is_empty() { return meaning(r, WRITTEN, book, mut asked) }
+            if had_several(chat, r.at, book, mut asked) { return placed(SEVERAL, SEVERAL) }
         }
     }
     worked_on(turn.thread, parse_iso_ms(turn.start), book, mut asked)
@@ -214,15 +230,15 @@ priv fn add_record(mut book: Map<str, Chat>, thread: str, move record: Record) {
     book.insert(thread.clone(), chat)
 }
 
-/// Reads rows of RECORDS: chat, the run that the message started, its time, its text.
+/// Reads rows of RECORDS: chat, the run that the message started, its time, whether the owner typed it, its text.
 pub fn take_messages(mut book: Map<str, Chat>, cols: [str]) {
     let k = 0u64
-    while k + 4u64 <= cols.len() {
-        let said = said_in(cols[k + 3u64])
-        if !said.is_empty() {
+    while k + 5u64 <= cols.len() {
+        let said = said_in(cols[k + 4u64])
+        if !said.is_empty() || (cols[k + 3u64] == "1" && !cols[k + 1u64].is_empty()) {
             add_record(mut book, cols[k], Record { at: parse_iso_ms(cols[k + 2u64]), said: said, run: cols[k + 1u64].clone() })
         }
-        k = k + 4u64
+        k = k + 5u64
     }
 }
 

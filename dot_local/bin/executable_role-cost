@@ -3,9 +3,9 @@
 
 An estimate. Every dollar comes from `t3 usage cost`; there is no price here. T3's cost for a day, provider and model is shared out over the roles by the
 tokens of their calls that day (from local usage caches when present, else finished turns), each kind of token (new input, cache read, cache write, output) by itself. A turn without a model counts for every model of its provider in the role summary.
-The breakdown follows task-cost and counts it only for a provider with one priced model that day. Cost with no matching turn has job "unassigned" and role "not placed", so the rows always add up to T3's total.
+The breakdown follows task-cost and counts it only for a provider with one priced model that day. Cost with no matching turn has job "unassigned" and role "not placed", or "outside T3" when T3 says it was used outside it, so the rows always add up to T3's total.
 Helper calls found in local usage caches are priced in the breakdown; any remaining T3 `otherUsage` (which names no model) is shown separately as unpriced helper input and output.
-A thread's role is the `Seat:` line at the top of its first user message. Without one, the thread titled Main is "main", a thread that another one made is
+A thread's role is the `Seat:` line at the top of its first user message. Without one it is the T3 instance made for a role (seat-lead) that the thread ran on. Without that, the thread titled Main is "main", a thread that another one made is
 "<that one's role> helper" (also when a helper made it), and any other has "no role named".
 
 role-cost --breakdown: JSON rows by UTC day, job, role and token kind with counts and estimated cents, followed by helper usage, missing turn counts and unpriced records.
@@ -57,8 +57,12 @@ FIRST_MESSAGE = """
     select substr(json_extract(payload_json, '$.text'), 1, 2000) from orchestration_v2_projection_messages
     where thread_id = ? and role = 'user' order by created_at, message_id limit 1"""
 CHAT = "select title, json_extract(payload_json, '$.lineage.parentThreadId') from orchestration_v2_projection_threads where thread_id = ?"
+INSTANCE = """
+    select provider_instance_id from orchestration_v2_projection_provider_threads
+    where thread_id = ? and provider_instance_id != driver order by updated_at desc limit 1"""
 USAGE_OF_A_TURN = "the turnTokenUsage of a turn in T3's database"
 NO_ROLE = "no role named"
+OUTSIDE = "outside T3"
 EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 DAY_MS = 86_400_000
 
@@ -84,8 +88,8 @@ def need(record, field, where):
     return record[field]
 
 
-def read_cost(t3, units=None):
-    """T3's total, {(day, provider, model): {kind: dollars}} and the number of records T3 had no price for, from the running `t3 usage cost`."""
+def read_cost(t3):
+    """T3's total, {(day, provider, model): {kind: dollars}}, for the same keys how much of it was used inside T3 with its tokens, and the number of records T3 had no price for, from the running `t3 usage cost`."""
     out, err = t3.communicate()
     if t3.returncode:
         raise Stop("t3 usage cost failed: %s" % ((err or out).strip().splitlines() or ["exit %d" % t3.returncode])[-1])
@@ -97,7 +101,7 @@ def read_cost(t3, units=None):
     for field, known in (("contractVersion", 6), ("timeZone", "UTC")):
         if need(answer, field, where) != known:
             raise Stop("t3 usage cost has %s %s, and this command knows only %s" % (field, answer[field], known))
-    costs, added = collections.defaultdict(collections.Counter), 0
+    costs, units, added = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter), 0
     for row in need(answer, "buckets", where):
         key = tuple(need(row, field, "a row of t3 usage cost") for field in ("day", "provider", "model"))
         dollars = need(row, "costUsd", "a row of t3 usage cost")
@@ -108,13 +112,13 @@ def read_cost(t3, units=None):
         if not sum(parts.values()):
             raise Stop("t3 usage cost has a row with a cost and no kinds of cost in categoryCostUsd")
         # Like task-cost, exclude wholly external rows before combining same-model prices.
-        cap = max(0, min(dollars, row.get("t3CostUsd") or 0)) if units is not None else dollars
+        cap = max(0, min(dollars, row.get("t3CostUsd") or 0))
         for kind in KINDS:
             amount = dollars * parts[kind] / sum(parts.values())
             costs[key][kind] += amount if cap else 0
             if not cap:
                 units[key]["outside", kind] += amount
-        if units is not None and cap:
+        if cap:
             totals = row.get("totals") or {}
             units[key].update(cap=cap, input=totals.get("uncachedInputTokens", 0),
                               cacheRead=row.get("pricedCachedInputTokens", totals.get("cachedInputTokens", 0)),
@@ -124,7 +128,7 @@ def read_cost(t3, units=None):
     total = need(answer, "costUsd", where)
     if abs(total - added) >= 0.005:
         raise Stop("the rows of t3 usage cost add up to $%.2f, but its total is $%.2f" % (added, total))
-    return total, costs, need(answer, "unpricedRecords", where)
+    return total, costs, units, need(answer, "unpricedRecords", where)
 
 
 class Roles:
@@ -148,6 +152,9 @@ class Roles:
         if seat:
             word = seat[1].lower()
             return SAME_ROLE.get(word, word)
+        instance = self.db.execute(INSTANCE, (thread,)).fetchone()
+        if instance:
+            return instance[0].removeprefix("seat-")
         title, parent = self.db.execute(CHAT, (thread,)).fetchone() or (None, None)
         if title == "Main":
             return "main"
@@ -174,9 +181,9 @@ def parse_jobs(rows):
     jobs = {}
     for line in rows.splitlines():
         fields = line.split("\t")
-        if len(fields) != 5 or not all(fields[:4]) or fields[0] in jobs:
+        if len(fields) != 3 or not all(fields) or fields[0] in jobs:
             raise Stop("task-cost returned an invalid or duplicate turn")
-        turn, job, how = fields[:3]
+        turn, job, how = fields
         jobs[turn] = "unassigned" if job == "no record" else job, how
     return jobs
 
@@ -469,8 +476,8 @@ def read_turns(since, until, asked, name, priced=frozenset()):
     return Usage(tokens, asked_tokens, len(counted), without, helper_tokens, unpriced_helpers)
 
 
-def share(costs, tokens, units=None, partial=False):
-    """({payer: dollars}, the dollars of calls whose turn is only the nearest). With `units` each payer is split by kind of token: {(payer, kind): dollars}."""
+def share(costs, tokens, units, by_kind=False, partial=False):
+    """({payer: dollars}, the dollars of calls whose turn is only the nearest). With `by_kind` each payer is split by kind of token: {(payer, kind): dollars}."""
     dollars, nearest = collections.Counter(), 0.0
     models = collections.Counter((day, provider) for day, provider, _ in costs)
     for (day, provider, model), kinds in costs.items():
@@ -479,23 +486,26 @@ def share(costs, tokens, units=None, partial=False):
         used = tokens.get((day, provider), {})
         for name, payers in used.items():
             name = plain_model(name, provider, priced)
-            if name == model or (name is None and (units is None or models[day, provider] == 1)):
+            if name == model or (name is None and (not by_kind or models[day, provider] == 1)):
                 for key, counts in payers.items():
                     weights[key].update(counts)
-        if units is None:
-            parts = whole_share(kinds, weights)
+        if not by_kind:
+            parts = whole_share(kinds, weights, units[day, provider, model])
         else:
             parts = bucket_share(day, kinds, weights, units[day, provider, model], used.get(None, {}), partial)
         for (payer, near, kind), amount in parts.items():
             nearest += amount if near else 0
-            dollars[payer if units is None else (payer, kind)] += amount
+            dollars[(payer, kind) if by_kind else payer] += amount
     return dollars, nearest
 
 
-def whole_share(kinds, weights):
-    """Every dollar of a bucket by the tokens of its calls, or to "not placed" when it has none."""
+def whole_share(kinds, weights, units):
+    """Every dollar of a bucket: what was used outside T3 by itself, the rest by the tokens of its calls, or to "not placed" when it has none."""
     dollars = collections.Counter()
+    inside = units["cap"] / (sum(kinds.values()) or 1)
     for kind, cost in kinds.items():
+        dollars[OUTSIDE, False, kind] += cost * (1 - inside) + units["outside", kind]
+        cost *= inside
         everyone = sum(counts[kind] for counts in weights.values())
         if not everyone:
             dollars["not placed", False, kind] += cost
@@ -531,10 +541,10 @@ def bucket_share(day, kinds, weights, units, unnamed, partial):
         if residual > 0:
             outside = min(1, max(0, (sum(kinds.values()) - cap) / residual))
             for kind, cost in remaining.items():
-                dollars[Payer(day, "unassigned", "not placed", "outside T3"), False, kind] += cost * outside
+                dollars[Payer(day, "unassigned", OUTSIDE, OUTSIDE), False, kind] += cost * outside
                 dollars[Payer(day, "unassigned", "not placed", "no turn"), False, kind] += cost * (1 - outside)
         for kind in kinds:
-            dollars[Payer(day, "unassigned", "not placed", "outside T3"), False, kind] += units.get(("outside", kind), 0)
+            dollars[Payer(day, "unassigned", OUTSIDE, OUTSIDE), False, kind] += units.get(("outside", kind), 0)
     return dollars
 
 
@@ -561,8 +571,7 @@ def breakdown_cents(amounts, partial):
 
 
 def breakdown(days, action, t3, jobs):
-    units = collections.defaultdict(collections.Counter)
-    total, costs, unpriced = read_cost(t3, units)
+    total, costs, units, unpriced = read_cost(t3)
 
     def payer(turn, day, roles):
         if turn is None:
@@ -576,7 +585,7 @@ def breakdown(days, action, t3, jobs):
     if missing:
         raise Stop("T3 has a cost but no turn with a token count for " + ", ".join(sorted(missing)))
     partial = bool(days.through or days.thread)
-    amounts, nearest = share(costs, usage.tokens, units, partial)
+    amounts, nearest = share(costs, usage.tokens, units, True, partial)
     by_row, by_how = collections.Counter(), collections.Counter()
     for (who, kind), dollars in amounts.items():
         by_row[who.day, who.job, who.role, kind] += dollars
@@ -608,14 +617,15 @@ def one_thread(days, t3):
     start = to_ms(days.after) if days.after else day_start(days.since)
     asked = Asked(start, day_start(days.until) + DAY_MS, days.thread, helpers=False)
     usage = read_turns(days.since, days.until, asked, lambda *_: "this")
-    dollars, _ = share(read_cost(t3)[1], usage.tokens)
+    _, costs, units, _ = read_cost(t3)
+    dollars, _ = share(costs, usage.tokens, units)
     print(json.dumps(dict(dollarsWithoutHelpers=round(dollars["this"], 2), turns=usage.turns, helperTokens=usage.helper_tokens, turnsWithoutTokens=usage.without_tokens)))
 
 
 def report(since, until, t3):
     asked = Asked(day_start(since), day_start(until) + DAY_MS)
     usage = read_turns(since, until, asked, lambda turn, _day, roles: roles.of(turn.thread) if turn else "not placed")
-    total, costs, unpriced = read_cost(t3)
+    total, costs, units, unpriced = read_cost(t3)
     period = since.isoformat() if since == until else "%s to %s" % (since, until)
     no_price = "T3 had no price for %s of its records, so what they cost is not in these figures." % format(unpriced, ",")
     if not costs:
@@ -623,14 +633,14 @@ def report(since, until, t3):
         if unpriced:
             print(no_price)
         return
-    if not usage.tokens:
+    if not usage.tokens and any(unit["cap"] for unit in units.values()):
         raise Stop("T3 has a cost of $%.2f for %s, but its database has no turn with a token count (turnTokenUsage) for it" % (total, period))
-    dollars, nearest = share(costs, usage.tokens)
+    dollars, nearest = share(costs, usage.tokens, units)
     cents = in_cents(dollars, total)
     print("Cost per agent role, %s (UTC)\n" % period)
     line = "%-16s %12s %7s"
     print(line % ("role", "dollars", "share"))
-    rows = sorted((item for item in cents.items() if item[1]), key=lambda item: (item[0] == "not placed", -item[1], item[0]))
+    rows = sorted((item for item in cents.items() if item[1]), key=lambda item: (item[0] in ("not placed", OUTSIDE), -item[1], item[0]))
     for role, value in rows + [("total", sum(cents.values()))]:
         print(line % (role, format(value / 100, ",.2f"), "%.1f%%" % (value / total)))
     print("\nT3's own total: $%s" % format(total, ",.2f"))

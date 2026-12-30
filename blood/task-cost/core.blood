@@ -23,7 +23,7 @@ pub struct Turn {
     pub nearest: bool = false,
 }
 
-/// Dollars of one cost row that went to one payer. `payer` is empty when no turn matched.
+/// Dollars of one cost row that went to one payer. `payer` is OUTSIDE for use outside T3 and empty when no turn matched.
 pub struct Share {
     pub day: str,
     pub payer: str,
@@ -95,7 +95,7 @@ priv fn has_row(costs: [CostRow], day: str, provider: str, model: str) -> bool {
 
 /// Shares every cost row over the turns of its day, provider and model, each kind of token by itself (`costs` as `merged` gives them).
 /// A turn pays for its own part of the tokens T3 counted. What no turn accounts for (helpers inside a program, turns
-/// without a count) goes to payer "". A turn with no model counts only when its provider had one model that day.
+/// without a count) goes to payer "", and what T3 says was used outside it to OUTSIDE. A turn with no model counts only when its provider had one model that day.
 pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
     let out: Vec<Share> = []
     for c in costs {
@@ -139,9 +139,9 @@ pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
                 out.push(Share { day: c.day.clone(), payer: real_payer, provider: c.provider.clone(), model: c.model.clone(), dollars: sd, nearest: is_near })
             }
         }
-        let unplaced = row_total - kept
-        if unplaced > 0.0 {
-            out.push(Share { day: c.day.clone(), payer: "", provider: c.provider.clone(), model: c.model.clone(), dollars: unplaced })
+        let outside = std.num.max(0.0, row_total - c.t3_cap)
+        for rest in [(OUTSIDE, outside), ("", row_total - outside - kept)] {
+            if rest.1 > 0.0 { out.push(Share { day: c.day.clone(), payer: rest.0.clone(), provider: c.provider.clone(), model: c.model.clone(), dollars: rest.1 }) }
         }
     }
     out

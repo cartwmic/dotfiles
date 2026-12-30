@@ -17,7 +17,7 @@ priv fn cost(mut to: Made, day: str, provider: str, model: str, dollars: f64, to
 priv fn turn(mut to: Made, chat: str, hour: str, tokens: u64, provider: str, model: str) {
     let id = "${chat}-${hour}"
     to.turns.push(Turn { payer: id.clone(), day: hour[0u64..10u64].clone(), provider: provider.clone(), model: model.clone(), tokens: [0u64, 0u64, 0u64, tokens] })
-    to.spans.insert(id.clone(), Span { thread: chat.clone(), run: id, start: "${hour}:10:00Z", end: "${hour}:20:00Z" })
+    to.spans.insert(id.clone(), Span { thread: chat.clone(), run: id, start: "${hour}:10:00Z" })
 }
 
 priv fn chats() -> Map<str, Chat> {
@@ -33,10 +33,10 @@ priv fn chats() -> Map<str, Chat> {
         "answer", "", "Answer", made.clone(), "0",
     ])
     take_messages(mut book, [
-        "lead", "lead-2026-01-01T10", "2026-01-01T10:10:00Z", "Job: AGENT-1",
-        "review", "review-2026-01-02T12", "2026-01-02T12:10:00Z", "Job: as lead at 2026-01-01T12:00:00Z",
+        "lead", "lead-2026-01-01T10", "2026-01-01T10:10:00Z", "0", "Job: AGENT-1",
+        "review", "review-2026-01-02T12", "2026-01-02T12:10:00Z", "0", "Job: as lead at 2026-01-01T12:00:00Z",
     ])
-    take_messages(mut book, ["answer", "answer-2026-01-02T13", "2026-01-02T13:10:00Z", "Job: AGENT-1, AGENT-2"])
+    take_messages(mut book, ["answer", "answer-2026-01-02T13", "2026-01-02T13:10:00Z", "0", "Job: AGENT-1, AGENT-2"])
     book
 }
 
@@ -73,7 +73,7 @@ test "a period shows what placed the cost, every task with its models, and adds 
     let words = std.text.join(w.text.split(" ").filter { x => !x.is_empty() }, " ")
     for part in [
         "T3's total $19.00", "Sum of the lines $19.00", "Written for the turn $7.00 36.8%", "Inherited from the chat's last job $2.00 10.5%", "From the parent chat $2.00 10.5%",
-        "Shared $3.00 15.8%", "all tasks $2.00", "checks $1.00", "Several jobs $1.00 5.3%", "No record $2.00 10.5%", "No turn $2.00 10.5%", "Tasks with cost: 1", "AGENT-1 $11.00",
+        "Shared $3.00 15.8%", "all tasks $2.00", "checks $1.00", "Several jobs $1.00 5.3%", "No record $2.00 10.5%", "Used outside T3 $2.00 10.5%", "No turn $0.00 0.0%", "Tasks with cost: 1", "AGENT-1 $11.00",
     ] {
         assert(words.contains(part))
     }
@@ -87,7 +87,7 @@ test "every task is listed, however many" {
     for n in 100u64..140u64 {
         turn(mut m, "c${n}", "2026-01-01T10", 1u64, "codex", "m")
         take_chats(mut book, ["c${n}", "", "Work", "2026-01-01T09:00:00Z", "0"])
-        take_messages(mut book, ["c${n}", "c${n}-2026-01-01T10", "2026-01-01T10:10:00Z", "Item: AGENT-${n}"])
+        take_messages(mut book, ["c${n}", "c${n}-2026-01-01T10", "2026-01-01T10:10:00Z", "0", "Item: AGENT-${n}"])
     }
     let costs = cost_rows(m.costs, m.total)?
     let w = written("2026-01-01", "2026-01-01", false, m.total, "0", costs, Read { turns: m.turns, spans: m.spans, no_count: 0u64 }, book)
@@ -110,12 +110,12 @@ test "costs that miss T3's total are refused" {
     assert(refused)
 }
 
-test "the turn export gives each turn's job, what placed it and its times, with no end while it runs" {
+test "the turn export gives each turn's job and what placed it" {
     let m = days("2026-01-02", "2026-01-02")
-    m.spans.insert("open", Span { thread: "lead", run: "x", start: "2026-01-02T13:00:00Z", end: "" })
+    m.spans.insert("open", Span { thread: "lead", run: "x", start: "2026-01-02T13:00:00Z" })
     let text = turn_lines(m.spans, chats())
-    assert(text.contains("review-2026-01-02T12\tAGENT-1\twritten\t2026-01-02T12:10:00Z\t2026-01-02T12:20:00Z\n"))
-    assert(text.contains("vouch-2026-01-02T09\tchecks\tshared\t"))
-    assert(text.contains("typed-2026-01-02T12\tno record\tno record\t"))
-    assert(text.contains("open\tAGENT-1\tinherited\t2026-01-02T13:00:00Z\t\n"))
+    assert(text.contains("review-2026-01-02T12\tAGENT-1\twritten\n"))
+    assert(text.contains("vouch-2026-01-02T09\tchecks\tshared\n"))
+    assert(text.contains("typed-2026-01-02T12\tno record\tno record\n"))
+    assert(text.contains("open\tAGENT-1\tinherited\n"))
 }
