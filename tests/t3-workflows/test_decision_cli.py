@@ -353,13 +353,15 @@ class Open(Base):
         filler_3388 = "2026-12-30 The review of change 3388 in cartwmic/dotfiles left one issue unresolved. The lead needs your decision before the change can go ahead."
         ref_filler = self.refused_question(dict(PAYLOAD, story=dict(STORY, happened=filler_3388)))
         self.assertIn("generic filler", ref_filler.stderr)
-        # Valid citation link or exact "he has not said anything on this" opens and writes card-paragraphs.json
+        # Valid citation link or top-level story fields open and propagate story in the workflow payload
         cited = dict(STORY, his_words='He asked ["make it fast"](t3-citation://v1/env/t1/m1).')
-        result = self.open(json.dumps(dict(PAYLOAD, story=cited)), env=self.replies(json.dumps({"id": "r-story-1", "status": "waiting"})))
+        top_level = {k: v for k, v in PAYLOAD.items() if k != "story"}
+        top_level.update(cited)
+        result = self.open(json.dumps(top_level), env=self.replies(json.dumps({"id": "r-story-1", "status": "waiting"})))
         self.assertEqual(result.returncode, 0, result.stderr)
-        stored = json.loads((Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "card-paragraphs.json").read_text(encoding="utf-8"))
-        self.assertIn("r-story-1", stored)
-        self.assertIn("Order search indexes store receipts", stored["r-story-1"])
+        sent_argv = json.loads(self.calls.read_text(encoding="utf-8").splitlines()[-1])["argv"]
+        sent_payload = json.loads(sent_argv[sent_argv.index("--input") + 1])
+        self.assertEqual(sent_payload["story"], cited)
 
     def test_requires_background(self):
         for field in ("what", "happened", "his_words", "today"):

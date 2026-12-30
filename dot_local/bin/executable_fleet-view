@@ -1892,7 +1892,7 @@ def card_cmd(now, row, n):
             plane_prefetched=data.get("plane_prefetched"),
         )
         n_ctxs = ctx_bundle["need_contexts"].get(target["n"], [])
-        ctx_lines = ic.format_owner_context(n_ctxs) if n_ctxs else []
+        ctx_lines = ic.format_context_block(n_ctxs, ctx_bundle.get("plane_error"), seen_keys=set()) if n_ctxs else []
         if ctx_lines:
             target["context_lines"] = ctx_lines
     target["owner"] = resolve_need_owner(target, data.get("handoffs"), thread_titles, plane_items_map)
