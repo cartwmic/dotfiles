@@ -1,7 +1,7 @@
 #!/bin/sh
-# Wrapper for the Gitea CLI (`gt`): defaults to the homelab Gitea host and reads the token at runtime
-# through `git credential fill` (backed by git-credential-gitea-op / 1Password) when GITEA_TOKEN is unset.
-# Never writes a token to disk or prints it. Personal profile only (.chezmoiignore).
+# Wrapper for the Gitea CLI (`gt`): defaults GITEA_CLI_HOST to the homelab server and reads GITEA_TOKEN
+# via `git credential fill` when unset (skipped for local version/help commands). Writes no token file itself;
+# git's credential helper may use its own cache. Logs each completed command outcome to gitea-cli.jsonl.
 set -eu
 
 bin="${GITEA_CLI_BIN:-$HOME/.local/share/gitea-cli/gt}"
@@ -13,7 +13,16 @@ if [ -z "${GITEA_CLI_HOST:-}" ]; then
   export GITEA_CLI_HOST="https://gitea.internal.cartwmic.com"
 fi
 
-if [ -z "${GITEA_TOKEN:-}" ]; then
+subcmd="${1:-}"
+needs_auth=1
+case "$subcmd" in
+  "" | version | --version | -v | help | --help | -h) needs_auth=0 ;;
+esac
+
+auth_source="none"
+if [ -n "${GITEA_TOKEN:-}" ]; then
+  auth_source="env"
+elif [ "$needs_auth" -eq 1 ]; then
   scheme="https"
   host="$GITEA_CLI_HOST"
   case "$host" in
@@ -26,8 +35,25 @@ if [ -z "${GITEA_TOKEN:-}" ]; then
     token=$(printf '%s\n' "$cred" | awk -F= '$1 == "password" { sub(/^password=/, ""); print; exit }')
     if [ -n "$token" ]; then
       export GITEA_TOKEN="$token"
+      auth_source="git-credential"
     fi
   fi
 fi
 
-exec "$bin" "$@"
+start_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo 0)
+rc=0
+"$bin" "$@" || rc=$?
+end_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo "$start_ms")
+dur_ms=$((end_ms - start_ms))
+[ "$dur_ms" -ge 0 ] || dur_ms=0
+
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness"
+if (umask 077 && mkdir -p "$state_dir") 2>/dev/null; then
+  safe_cmd=$(printf '%s' "$subcmd" | tr -cd 'A-Za-z0-9._-')
+  safe_host=$(printf '%s' "$GITEA_CLI_HOST" | tr -d '"\\\n\r')
+  printf '{"ts":"%s","command":"%s","host":"%s","auth":"%s","duration_ms":%s,"exit":%s}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$safe_cmd" "$safe_host" "$auth_source" "$dur_ms" "$rc" \
+    >> "$state_dir/gitea-cli.jsonl" 2>/dev/null || true
+fi
+
+exit "$rc"

@@ -1,9 +1,6 @@
 #!/bin/sh
 # Install the pinned Gitea CLI (`gt`, https://gitea.com/gitea/cli) into ~/.local/share/gitea-cli/gt.
-# Personal profile only (desktop and container mode); excluded from work and Termux in .chezmoiignore.
-# Downloads the .xz release binary, checks its SHA-256 against the pinned table, decompresses, and
-# atomically installs the executable alongside a .pin receipt so repeat runs are fast no-ops.
-# Test overrides: GITEA_CLI_BASE_URL, GITEA_CLI_DEST, GITEA_CLI_PLATFORM, GITEA_CLI_PIN_SHA256, GITEA_CLI_RETRY_DELAY.
+# Test overrides: GITEA_CLI_BASE_URL, GITEA_CLI_DEST, GITEA_CLI_PLATFORM, GITEA_CLI_PIN_SHA256.
 set -eu
 
 VERSION="2.3.0"
@@ -12,7 +9,25 @@ DEST_DIR="${GITEA_CLI_DEST:-$HOME/.local/share/gitea-cli}"
 BIN_PATH="$DEST_DIR/gt"
 PIN_PATH="$DEST_DIR/.pin"
 
+start_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo 0)
+
+record() { # $1 event, $2 exit_code, $3 reason (optional)
+  state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness"
+  (umask 077 && mkdir -p "$state_dir") 2>/dev/null || return 0
+  end_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo "$start_ms")
+  dur_ms=$((end_ms - start_ms))
+  [ "$dur_ms" -ge 0 ] || dur_ms=0
+  reason_json=""
+  if [ -n "${3:-}" ]; then
+    reason_json=$(printf ',"reason":"%s"' "$(printf '%s' "$3" | tr -d '"\\\n\r')")
+  fi
+  printf '{"ts":"%s","event":"%s","version":"v%s","platform":"%s","duration_ms":%s,"exit":%s%s}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$VERSION" "${platform:-unknown}" "$dur_ms" "$2" "$reason_json" \
+    >> "$state_dir/gitea-cli-install.jsonl" 2>/dev/null || true
+}
+
 fail() {
+  record failed 1 "$*"
   echo "install_gitea_cli: $*" >&2
   exit 1
 }
@@ -47,6 +62,7 @@ fi
 
 pin_line="v${VERSION} ${platform} ${want}"
 if [ -x "$BIN_PATH" ] && [ -f "$PIN_PATH" ] && [ "$(cat "$PIN_PATH" 2>/dev/null || true)" = "$pin_line" ]; then
+  record already-installed 0
   exit 0
 fi
 
@@ -59,9 +75,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Retry transient network/5xx errors twice; permanent 4xx errors fail immediately without waiting.
 if ! curl --fail --silent --show-error --location \
-  --retry 4 --retry-all-errors --retry-delay "${GITEA_CLI_RETRY_DELAY:-2}" \
-  --connect-timeout 20 --max-time 180 \
+  --retry 2 --connect-timeout 20 --max-time 180 \
   --output "$scratch/$file" "$url"; then
   fail "download failed: $file from $url"
 fi
@@ -91,3 +107,4 @@ mv "$scratch/gt" "$BIN_PATH.tmp.$$"
 mv "$BIN_PATH.tmp.$$" "$BIN_PATH"
 printf '%s\n' "$pin_line" > "$PIN_PATH.tmp.$$"
 mv "$PIN_PATH.tmp.$$" "$PIN_PATH"
+record installed 0
