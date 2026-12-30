@@ -270,6 +270,7 @@ def entry(question, table):
         "complete": bool(question_text) and (not page or bool(link_urls(links))),
         "urgent": bool(data.get("urgent") is True),
         **({"card_key": card_key_text} if card_key_text else {}),
+        **({"replyThreadId": data["replyThreadId"].strip()} if isinstance(data.get("replyThreadId"), str) and data["replyThreadId"].strip() else {}),
         **({"background": data["background"]} if isinstance(data.get("background"), str) else {}),
         **({"story": data["story"]} if isinstance(data.get("story"), dict) else {}),
         **({"intent": intent_data} if intent_data else {}),

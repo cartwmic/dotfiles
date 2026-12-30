@@ -1030,12 +1030,12 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     for note in (paragraph, previous):
                         self.assertEqual(visit.count(note), 1, note)
                     self.assertEqual(sum("Latency report" in line and unread_x["background"] in line for line in visit.splitlines()), 1)
-                self.assertIn(paragraph, run_fv("--item", "1"))
+                self.assertIn(paragraph, run_fv("--item", "201"))
                 self.assertIn("memo hits 4/4)", out_renum)
                 self.assertIn("Saved finished text for card:run-alpha-000001.", out_renum)
                 self.assertIn("Saved finished text for card:run-beta-0000002.", out_renum)
                 self.assertIn("Saved finished text for subject:backups.", out_renum)
-                self.assertIn("Ending: decision for him — card #1 (run-alph)", out_renum)
+                self.assertIn("Ending: decision for him — card #201 (run-alph)", out_renum)
                 write_cards([card_a, card_b])
 
                 # Correct only one saved paragraph, using the key printed on a hit.
@@ -1057,7 +1057,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 write_cards([card_a, second])
                 repeated = run_fv()
                 self.assertIn("same subject as above", repeated)
-                detail = run_fv("--item", "3")
+                detail = run_fv("--item", "203")
                 self.assertIn("make the catch-up fast", detail)
                 self.assertNotIn("same subject as above", detail)
                 self.assertIn(second["recommendation"], detail)
