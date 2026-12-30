@@ -361,7 +361,7 @@ class CheckIn(FleetCase):
             self.assertEqual(self.run_view("--item", n).returncode, 2)
 
     def test_a_quiet_day_says_so(self):
-        self.assertIn("# Open changes\nNothing.", self.view("--all-sections"))
+        self.assertIn("# Open changes\nNothing.", self.view())
         self.assertEqual(self.run_view("--item", "1").returncode, 2)
 
     def test_github_that_does_not_answer_is_said_and_never_counted_as_nothing(self):
@@ -375,12 +375,9 @@ class CheckIn(FleetCase):
                 self.assertIn("Could not be read: finished changes.", text)
                 self.assertIsNone(self.rows()[-1]["merged"])
         self.gh = {**good, "opened": {"exit": 1, "stderr": "no"}}
-        text = self.view("--all-sections")
+        text = self.view()
         self.assertIn("# Open changes\nNot known.", text)
         self.assertIn("Could not be read: changes being built.", text)
-        default_text = self.view()
-        self.assertIn("Open changes (not known)", default_text)
-        self.assertIn("Could not be read: changes being built.", default_text)
 
     def test_missing_start_collects_three_days(self):
         self.view("--all-sections")
@@ -1398,6 +1395,10 @@ The owner, 8 December 19:59:
         self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
             "thread_id": "lead", "status": "failed", "updated_at": hours_ago(1),
             "payload_json": json.dumps({"title": "Broken helper", "result": None})}),))
+        (self.dir / "actions.jsonl").write_text(json.dumps({
+            "stage": "result", "ts": hours_ago(1), "action": "land", "outcome": "refused", "repo": "o/r", "prs": [10],
+            "step": "load", "reason": "The review is not complete.",
+        }) + "\n")
         self.state_md.write_text("## Unsent FYIs\n- Old done note.\n## Held threads (today)\n- `mcp:shed` until spring\n")
         (self.dir / "unread-results.json").write_text(json.dumps({
             "version": 1, "seq": 1,
@@ -1420,24 +1421,24 @@ The owner, 8 December 19:59:
         news_i = text.index("# Saved news for catch-up")
         pace_i = text.index("# Allowance pace")
         flight_i = text.index("# In flight")
+        open_i = text.index("# Open changes")
+        working_i = text.index("# Working")
         failed_i = text.index("# Failed or interrupted helpers")
+        refused_i = text.index("# Refused merges")
         notes_i = text.index("# Notes from the Coordinator")
+        held_i = text.index("# Held threads")
         unread_i = text.index("# Unread results and answers")
         self.assertLess(waits_i, news_i)
         self.assertLess(news_i, pace_i)
         self.assertLess(pace_i, flight_i)
-        self.assertLess(flight_i, failed_i)
-        self.assertLess(failed_i, notes_i)
-        self.assertLess(notes_i, unread_i)
-        for omitted in ("# Open changes", "# Working", "# Held threads"):
-            self.assertNotIn(omitted, text)
-        self.assertIn("Omitted by default", text)
-        self.assertIn("Open changes (1)", text)
-        self.assertIn("Held threads", text)
-        self.assertIn("Working (1)", text)
-        full = self.view("--all-sections", HOME=self.home(), FLEET_VIEW_UNREAD_STATE=str(self.dir / "unread-results.json"))
-        for present in ("# Open changes", "# Working", "# Held threads", "# Failed or interrupted helpers", "# Notes from the Coordinator"):
-            self.assertIn(present, full)
+        self.assertLess(flight_i, open_i)
+        self.assertLess(open_i, working_i)
+        self.assertLess(working_i, failed_i)
+        self.assertLess(failed_i, refused_i)
+        self.assertLess(refused_i, notes_i)
+        self.assertLess(notes_i, held_i)
+        self.assertLess(held_i, unread_i)
+        self.assertIn("The review is not complete.", text)
 
 
 class GateMeasures(FleetCase):

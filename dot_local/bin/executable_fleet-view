@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet-view gathers one check-in for Main and the Coordinator.
 
-The default prints numbered decisions, saved news, allowance pace, in-flight work, notes, failures and unread results; pass --all-sections for open changes, raw working list, held thread IDs, merged PRs and chat history.
+The default prints numbered decisions, saved news, allowance pace, in-flight work, open changes, notes, failures, held threads and unread results; pass --all-sections for merged PRs, chat history and historical waiting/idle sections.
 Use --since ISO_TIME for the last full update, with at least six hours of chat.
 Without it, reuse the saved start or cover three days of results with six hours of chat.
 Outside a chat the default covers the last day.
@@ -1262,7 +1262,7 @@ def _unread_sync_age_seconds(state_file, now):
 
 
 DEFAULT_RUNNING_GROUPS = frozenset({
-    "Active jobs",
+    "Working", "Active jobs",
     "Failed or interrupted helpers", "Uncertain", "Failed or incomplete jobs",
     "Questions for agents and paused jobs",
     "Questions sent in chat",
@@ -1348,7 +1348,6 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     needs, groups = view["needs"], view["groups"]
     ctx_bundle = None
     seen_keys = set()
-    covered_pr_refs = set()
     memo_stats = {"hits": 0, "misses": 0}
     memo_hit_ids = []
     memo_entries = {}
@@ -1444,21 +1443,20 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         return out_b
 
     opened = []
-    if effective_all:
-        for pr in data["opened"]:
-            prefix_o = "Draft: " if pr["isDraft"] else "Open: "
-            item_o = prefix_o + pr_item(pr)
-            if ctx_bundle is not None and ic is not None:
-                repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
-                host = ic._pr_host_of(pr)
-                pnum = pr.get("number")
-                ks = ctx_bundle["pr_keys"].get((host, repo, pnum), [])
-                ctxs = ctx_bundle["contexts_for"](ks)
-                opened.extend(_render_memo_bullet(
-                    "pr", item_o, ctxs, ks, stable_id="%s/%s:%s" % (host, repo, pnum), require_context_line=True,
-                ))
-            else:
-                opened.append("- " + item_o)
+    for pr in data["opened"]:
+        prefix_o = "Draft: " if pr["isDraft"] else "Open: "
+        item_o = prefix_o + pr_item(pr)
+        if ctx_bundle is not None and ic is not None:
+            repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
+            host = ic._pr_host_of(pr)
+            pnum = pr.get("number")
+            ks = ctx_bundle["pr_keys"].get((host, repo, pnum), [])
+            ctxs = ctx_bundle["contexts_for"](ks)
+            opened.extend(_render_memo_bullet(
+                "pr", item_o, ctxs, ks, stable_id="%s/%s:%s" % (host, repo, pnum), require_context_line=True,
+            ))
+        else:
+            opened.append("- " + item_o)
 
     ALWAYS_CONTEXT_GROUPS = {
         "Working", "Active jobs", "Closed threads", "Waiting on purpose",
@@ -1477,12 +1475,6 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         omitted_counts.append("Said in this chat (%d messages; use --with-chat or --chat-for <ITEM>)" % len(talk["said"]))
     if not effective_all:
         omitted_counts.append("Merged PR list (%d; use --all-sections)" % merged_omitted_count)
-        if "opened" in errors:
-            omitted_counts.append("Open changes (not known)")
-        elif data["opened"]:
-            omitted_counts.append("Open changes (%d)" % len(data["opened"]))
-        if data["held"]:
-            omitted_counts.append("Held threads")
 
     rendered_group_sections = []
     for title, items in groups.items():
@@ -1525,7 +1517,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         rendered_group_sections.extend(sec_lines)
 
     held_section_lines = []
-    if effective_all and data["held"]:
+    if data["held"]:
         if ctx_bundle is not None and ic is not None:
             h_ctxs = ctx_bundle.get("held_contexts") or []
             h_ks = [str(c.get("key") or "") for c in h_ctxs if c.get("key")]
@@ -1559,7 +1551,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             db=data["db"],
             now=now,
         )
-        unread_lines, covered_pr_refs, _covered_board_keys, u_stats = ic.consolidate_unread_lines(
+        unread_lines, _covered_pr_refs, _covered_board_keys, u_stats = ic.consolidate_unread_lines(
             unread_lines, ctx_bundle, seen_keys=seen_keys, memo_store=memo_store, use_memo=use_memo,
             ending_for=ending_for,
         )
@@ -1606,8 +1598,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         row["pace_outcome"] = "unreadable" if read_error else entry.get("outcome", "ok" if entry else "missing")
         lines += pace_table(entry, now)
     lines += in_flight_lines
-    if effective_all:
-        lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
+    lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += rendered_group_sections
     lines += held_section_lines
     if unread_lines:
@@ -1965,7 +1956,7 @@ def main(argv=None):
     mode.add_argument("--allowances", dest="mode", action="store_const", const="allowances", help="the last allowance reading: headroom, burn rate and reset time")
     parser.add_argument("--no-save-shown", action="store_true", help="do not overwrite the last shown unread-results list (use when reading context without posting)")
     parser.add_argument("--with-chat", action="store_true", help="include raw '# Said in this chat since then' history")
-    parser.add_argument("--all-sections", action="store_true", help="include chat history plus open changes, raw working list, held thread IDs, merged PRs and historical waiting/idle sections")
+    parser.add_argument("--all-sections", action="store_true", help="include chat history plus merged PRs and historical waiting/idle sections")
     parser.add_argument("--no-memo", action="store_true", help="ignore saved memoized item text and print full fresh material")
     args = parser.parse_args(raw_argv)
     row["action"] = "item" if args.item is not None else ("chat-for" if args.chat_for else (args.mode or "check-in"))
