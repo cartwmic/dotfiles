@@ -1165,6 +1165,9 @@ addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(second,{fits:false
 await tried('no, then another doubt',stops(fitWhy));
 for(const about of [doubt(first),doubt(second),'2-'+second.name+'-fits']) addEntry(repo,7,()=>({type:'mark',id:about,mark:mark('fixed')}));
 await tried('no, then every doubt fixed','merged');
+// On a small repair one reviewer is enough for a question, so the no to that one counts as well.
+forget(); reviewed(7,doubted([first,'declined'])); answer('unfit',R.fitsQuestion(readRecord(repo,7),true),'reject',after);
+await tried('later no to the doubt of one reviewer',stops(fitWhy));
 // A no without a time may be the newest answer.
 forget(); answer('risk',risk(),'reject',null); answer('again',risk({at:'2026-12-22T01:00:00Z',card:'card-again'}),'approve',later);
 await tried('no without a time, then yes',stops(id+': '));

@@ -84,9 +84,11 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
       reasons.push(id + " is " + before + " again, and the owner said no to this fault. Fix it");
     }
     // The lead settles the doubt of one reviewer, and every doubt on personal work.
-    const request = item.bar === "shared" && fitsQuestion(record, !!item.intent.small);
+    // The last look before an override merges has no request at hand. Any later "no" of the owner counts then.
+    const small = !!override || !!item.intent.small;
+    const request = item.bar === "shared" && fitsQuestion(record, small);
     if (request && reasons.every(unanswered)) {
-      await (override ? laterNo(fitsKey(record), override) : asked(item, request, item.intent.small ? "a reviewer objects to landing it as a small repair without asking you." : "reviewers questioned whether it delivers what you approved. That is still disputed.").then(id => approved(id, request, shownDoubts(record).map(item => item.breaks.replace(/\s+/g, " "))))).catch(error => reasons.push("reviewers said it does not fit what the owner approved. " + error.message));
+      await (override ? laterNo(fitsKey(record), override) : asked(item, request, small ? "a reviewer objects to landing it as a small repair without asking you." : "reviewers questioned whether it delivers what you approved. That is still disputed.").then(id => approved(id, request, shownDoubts(record).map(item => item.breaks.replace(/\s+/g, " "))))).catch(error => reasons.push("reviewers said it does not fit what the owner approved. " + error.message));
     }
     return reasons;
   };
