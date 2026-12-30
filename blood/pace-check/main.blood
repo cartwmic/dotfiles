@@ -1053,6 +1053,13 @@ priv fn release_refused(paths: Paths, utc: str, thread_id: str, duration: u64, r
     (false, reason.clone())
 }
 
+priv fn plan_for_held(q: HoldQueue, tid: str) -> Option<str> {
+    match find_held(q.held.view_of(), tid) {
+        .Some(h) if !h.plan.is_empty() => .Some(h.plan.clone())
+        _ => .None
+    }
+}
+
 // One release path for automatic tick, manual release, and `pace-check off`.
 // Saved messages stay in queue.held until the hook accepts pending_nonce.
 priv fn release_one_chat(
@@ -1062,6 +1069,7 @@ priv fn release_one_chat(
     utc: str,
     now_ms: i64,
     skip_if_empty: bool,
+    expected_plan: Option<str>,
 ) -> (bool, str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, sqlite.SqlShim } {
     let timer = std.time.Timer.start()
     let held_opt: Option<HeldChat> = .None
@@ -1084,6 +1092,10 @@ priv fn release_one_chat(
                         let meta_chk = lookup_thread_meta(paths, thread_id)
                         if !meta_chk.driver.is_empty() { normalize_plan(meta_chk.driver, meta_chk.model) } else { "" }
                     }
+                }
+                if expected_plan is .Some(want) && !want.is_empty() && !check_plan.is_empty() && check_plan != want {
+                    std.sys.Fs.Lock.release(move lk)
+                    return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "chat moved from $want to $check_plan")
                 }
                 let stopped = is_plan_stopped(q, check_plan).is_some() || stopped_chat_ids(q).contains(thread_id)
                 let manual = q.held_threads.contains(thread_id)
@@ -1729,7 +1741,7 @@ priv fn cmd_unmark(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer:
     let row = simple_log(utc.clone(), "unmark", "ok", timer.elapsed_ms())
     row.thread = .Some(thread_id.clone())
     append_log(paths, row)
-    let _ = release_one_chat(paths, thread_id, .None, utc, ts_ms(now), true)
+    let _ = release_one_chat(paths, thread_id, .None, utc, ts_ms(now), true, .None)
     let _ = try { std.sys.Stdio.write_out("Unmarked $thread_id\n")?; true } catch { std.sys.IoError { .. } => false }
     0
 }
@@ -1747,7 +1759,7 @@ priv fn cmd_release(paths: Paths, args: Vec<str>, now: std.time.Timestamp) -> u8
         std.sys.Stdio.eprintln("usage: pace-check release <thread> [--message TEXT]")
         return 2
     }
-    let (ok, err) = release_one_chat(paths, thread_id, note, std.time.format_rfc3339(now), ts_ms(now), false)
+    let (ok, err) = release_one_chat(paths, thread_id, note, std.time.format_rfc3339(now), ts_ms(now), false, .None)
     if !ok {
         std.sys.Stdio.eprintln("pace-check release: failed to deliver resume message to $thread_id: $err")
         return 1
@@ -1769,12 +1781,14 @@ priv fn cmd_off(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) ->
         return 1
     }
     let ranks = read_ranks(paths)
-    let to_flush: Vec<str> = []
+    let to_flush: Vec<(str, Option<str>)> = []
     if acquire_lock(paths) is .Some(lk) {
         match read_queue_strict(paths) {
             .Ok(q) => {
                 let _ = reconcile_held_locked(paths, mut q, now_ms)
-                to_flush = pick_one_per_plan_release(q, ranks.entries.view_of())
+                for tid in pick_one_per_plan_release(q, ranks.entries.view_of()) {
+                    to_flush.push((tid.clone(), plan_for_held(q, tid)))
+                }
                 std.sys.Fs.Lock.release(move lk)
             }
             .Err(err) => {
@@ -1796,8 +1810,9 @@ priv fn cmd_off(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) ->
     let flushed: u64 = 0
     let failed: u64 = 0
     let last_err = ""
-    for tid in to_flush {
-        let (ok, err) = release_one_chat(paths, tid, .None, utc, now_ms, true)
+    for item in to_flush {
+        let (tid, want_plan) = item
+        let (ok, err) = release_one_chat(paths, tid, .None, utc, now_ms, true, want_plan)
         if ok {
             flushed += 1u64
         } else {
@@ -2576,7 +2591,7 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
         return 1
     }
     if next_tid is .Some(tid) {
-        let (ok, err) = release_one_chat(paths, tid.clone(), .None, utc.clone(), now_ms, true)
+        let (ok, err) = release_one_chat(paths, tid.clone(), .None, utc.clone(), now_ms, true, .Some(plan.clone()))
         let row = simple_log(utc, "release-next", if ok { "ok" } else { "send-failed" }, timer.elapsed_ms())
         row.plan = .Some(plan.clone())
         row.thread = .Some(tid.clone())
@@ -2695,19 +2710,22 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
     if file_exists(paths.off_file) {
         // While off, release at most ONE highest-ranked held chat per unstopped plan (never flush all at once).
         let ranks_off = read_ranks(paths)
-        let to_flush: Vec<str> = []
+        let to_flush: Vec<(str, Option<str>)> = []
         let flush_errors: u64 = 0
         if acquire_lock(paths) is .Some(lk_off) {
             if read_queue_strict(paths) is .Ok(q_off) {
                 let _ = reconcile_held_locked(paths, mut q_off, now_ms)
-                to_flush = pick_one_per_plan_release(q_off, ranks_off.entries.view_of())
+                for tid in pick_one_per_plan_release(q_off, ranks_off.entries.view_of()) {
+                    to_flush.push((tid.clone(), plan_for_held(q_off, tid)))
+                }
             } else { flush_errors += 1u64 }
             std.sys.Fs.Lock.release(move lk_off)
         } else { flush_errors += 1u64 }
         if flush_errors > 0u64 { std.sys.Stdio.eprintln("Cannot read ${paths.queue_file}. Run pace-check repair."); return 1 }
         let released: Vec<str> = []
-        for tid in to_flush {
-            let (ok, _) = release_one_chat(paths, tid, .None, utc, now_ms, true)
+        for item in to_flush {
+            let (tid, want_plan) = item
+            let (ok, _) = release_one_chat(paths, tid.clone(), .None, utc, now_ms, true, want_plan)
             if ok { released.push(tid.clone()) } else { flush_errors += 1u64 }
         }
         let remaining: Vec<str> = []
@@ -2743,7 +2761,8 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
     let released: Vec<str> = []
     let flush_errors: u64 = 0
     for tid in to_release {
-        let (ok, _) = release_one_chat(paths, tid, .None, utc, now_ms, true)
+        let want_plan = plan_for_held(queue_snap, tid)
+        let (ok, _) = release_one_chat(paths, tid.clone(), .None, utc, now_ms, true, want_plan)
         if ok { released.push(tid.clone()) } else { flush_errors += 1u64 }
     }
     let main_id = configured_main_thread()

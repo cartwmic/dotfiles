@@ -335,9 +335,14 @@ class PaceCheckCli(unittest.TestCase):
 
     def test_release_next_exempts_file_configured_protected_chats_and_blocks_title_spoof(self):
         self.protected_chats()
-        # Coordinator has a queued run on codex; release-next with file-configured IDs (no env vars) must still release.
+        # Both Main and Coordinator have queued runs on codex; release-next with BOTH env overrides cleared must use
+        # decision.ts and coordinator-thread-id files and still release the held chat.
+        t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "main-run", status="queued")
         self._add_run("coord-q", "coord-thread-1", "codex", "gpt", "2026-12-28T05:56:00Z", None)
         t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "coord-q", status="queued")
+        wf_dir = self.dir / ".t3/workflows"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        (wf_dir / "decision.ts").write_text('const MAIN_THREAD_ID = "main-thread-1"\n', encoding="utf-8")
         coord_file = self.dir / "coordinator-thread-id"
         coord_file.write_text("coord-thread-1\n", encoding="utf-8")
         # Old chat titled "Coordinator" (different thread ID) must NOT bypass a plan stop or manual hold.
@@ -347,9 +352,10 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": ""}).returncode, 0)
         old_hook = self.run_cli("hook", "codex", stdin='{"prompt":"old coord work"}', extra_env={"T3CODE_THREAD_ID": "old-coord"})
         self.assertEqual(json.loads(old_hook.stdout)["decision"], "block")
-        # Release-next with empty env vars relies on coord_file and decision.ts / default main ID, ignoring coord-q.
+        # Clear BOTH PACE_CHECK_MAIN_THREAD_ID and AGENT_COORDINATOR_THREAD_ID so both come from files.
         rel = self.run_cli("release-next", "codex", extra_env={
-            "AGENT_COORDINATOR_THREAD_ID": "", "PACE_CHECK_COORD_FILE": str(coord_file),
+            "PACE_CHECK_MAIN_THREAD_ID": "", "AGENT_COORDINATOR_THREAD_ID": "",
+            "CHEZMOI_SOURCE_DIR": str(self.dir / "missing-chezmoi"), "PACE_CHECK_COORD_FILE": str(coord_file),
         })
         self.assertEqual(rel.returncode, 0, rel.stderr)
         self.assertIn("old-coord", rel.stdout)
@@ -389,6 +395,49 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(off.returncode, 0, off.stderr)
         sent_threads = [json.loads(line)["thread"] for line in self.sends_log.read_text().splitlines()]
         self.assertEqual(sent_threads, ["moved-a"])
+
+        # Mid-send move during `off`: C (codex) and D (gemini) are both selected, then D moves to codex during C's send.
+        # release_one_chat must refuse D because it moved off its selected plan, never sending two chats to codex.
+        self.state_dir = self.dir / "state-mid-move"
+        self.sends_log.unlink(missing_ok=True)
+        self.off_file.unlink(missing_ok=True)
+        self._add_thread("mid-c", "codex", "gpt-6.3-astra", "Mid C")
+        self._add_thread("mid-d", "antigravity", "gemini-4-neon", "Mid D")
+        self.run_cli("mark", "mid-c", "--rank", "1")
+        self.run_cli("mark", "mid-d", "--rank", "2")
+        self.state_dir.mkdir(exist_ok=True)
+        (self.state_dir / "queue.json").write_text(json.dumps({
+            "held": [
+                {"thread": "mid-c", "plan": "codex", "harness": "codex", "held_since": "2026-12-28T05:50:00Z",
+                 "held_since_ms": 1798437000000, "pending_nonce": "", "pending_max_seq": 0, "pending_sent_ms": 0,
+                 "messages": [{"seq": 1, "ts": "2026-12-28T05:50:00Z", "sender": "agent", "prompt": "from c", "source_id": ""}]},
+                {"thread": "mid-d", "plan": "antigravity", "harness": "antigravity", "held_since": "2026-12-28T05:51:00Z",
+                 "held_since_ms": 1798437060000, "pending_nonce": "", "pending_max_seq": 0, "pending_sent_ms": 0,
+                 "messages": [{"seq": 2, "ts": "2026-12-28T05:51:00Z", "sender": "agent", "prompt": "from d", "source_id": ""}]},
+            ],
+            "stopped_plans": [], "held_threads": [], "next_seq": 3,
+        }), encoding="utf-8")
+        mover = self.dir / "mover_t3.py"
+        mover.write_text(
+            "import json, sqlite3, sys\n"
+            f"log_path = {json.dumps(str(self.sends_log))}\n"
+            f"db_path = {json.dumps(str(self.t3_db))}\n"
+            "tid = sys.argv[3]\n"
+            "body = sys.stdin.read()\n"
+            "open(log_path, 'a').write(json.dumps({'thread': tid, 'body': body}) + '\\n')\n"
+            "if tid == 'mid-c':\n"
+            "    con = sqlite3.connect(db_path)\n"
+            "    con.execute(\"UPDATE orchestration_v2_projection_threads SET payload_json=? WHERE thread_id='mid-d'\", "
+            "(json.dumps({'title':'Mid D','createdBy':'agent','providerInstanceId':'codex','modelSelection':{'instanceId':'codex','model':'gpt-6.3-astra'},'lineage':{'parentThreadId':None},'settledAt':None}),))\n"
+            "    con.commit(); con.close()\n",
+            encoding="utf-8",
+        )
+        mover_bin = _write_fake_bin(self.dir / "mover-t3", f'exec "{sys.executable}" "{mover}" "$@"')
+        off_mid = self.run_cli("off", extra_env={"PACE_CHECK_T3_BIN": str(mover_bin)})
+        self.assertEqual(off_mid.returncode, 1, off_mid.stdout)
+        self.assertIn("chat moved from antigravity to codex", off_mid.stderr)
+        self.assertEqual([json.loads(line)["thread"] for line in self.sends_log.read_text().splitlines()], ["mid-c"])
+        self.assertIn("chat moved from antigravity to codex", (self.state_dir / "log.jsonl").read_text())
 
         # Corrupt T3 DB causes release-next to fail closed with db-read-failed instead of silently skipping.
         self.t3_db.write_text("not sqlite", encoding="utf-8")
