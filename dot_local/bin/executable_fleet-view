@@ -565,8 +565,6 @@ def check_in_lines(needs, needs_count, talk, merged, now, unread_lines=None, *, 
     out += ["", "# Waits for the owner: %s" % needs_count]
     for need in needs:
         out += [""] + need_lines(need, now)
-    if unread_lines:
-        out += ["", "# Unread results and answers"] + unread_lines
     if include_chat:
         out += ["", "# Said in this chat since then"]
         for message in talk["said"]:
@@ -1211,7 +1209,12 @@ def print_check_in(lines, row, now, pending_queue, pending_news, ingested_notice
             else:
                 news.append(entry)
         if news:
-            lines[-2:-2] = ["", "# Saved news for catch-up", *notices.body(news).splitlines()]
+            block = ["", "# Saved news for catch-up", *notices.body(news).splitlines()]
+            insert_at = next(
+                (i - 1 for i, ln in enumerate(lines) if ln in ("# Allowance pace", "# In flight", "# Unread results and answers") and i > 0),
+                len(lines) - 2,
+            )
+            lines[insert_at:insert_at] = block
         print_lines(lines)
         row["notices"] = len(news)
         row["notice_ids"] = [entry["id"] for entry in news]
@@ -1259,11 +1262,10 @@ def _unread_sync_age_seconds(state_file, now):
 
 
 DEFAULT_RUNNING_GROUPS = frozenset({
-    "Working", "Active jobs",
-    "Failed or interrupted helpers", "Uncertain", "Failed or incomplete jobs",
+    "Active jobs",
+    "Uncertain", "Failed or incomplete jobs",
     "Questions for agents and paused jobs",
     "Questions sent in chat",
-    "Refused merges", "Notes from the Coordinator",
 })
 
 
@@ -1453,20 +1455,21 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         return out_b
 
     opened = []
-    for pr in data["opened"]:
-        prefix_o = "Draft: " if pr["isDraft"] else "Open: "
-        item_o = prefix_o + pr_item(pr)
-        if ctx_bundle is not None and ic is not None:
-            repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
-            host = ic._pr_host_of(pr)
-            pnum = pr.get("number")
-            ks = ctx_bundle["pr_keys"].get((host, repo, pnum), [])
-            ctxs = ctx_bundle["contexts_for"](ks)
-            opened.extend(_render_memo_bullet(
-                "pr", item_o, ctxs, ks, stable_id="%s/%s:%s" % (host, repo, pnum), require_context_line=True,
-            ))
-        else:
-            opened.append("- " + item_o)
+    if effective_all:
+        for pr in data["opened"]:
+            prefix_o = "Draft: " if pr["isDraft"] else "Open: "
+            item_o = prefix_o + pr_item(pr)
+            if ctx_bundle is not None and ic is not None:
+                repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
+                host = ic._pr_host_of(pr)
+                pnum = pr.get("number")
+                ks = ctx_bundle["pr_keys"].get((host, repo, pnum), [])
+                ctxs = ctx_bundle["contexts_for"](ks)
+                opened.extend(_render_memo_bullet(
+                    "pr", item_o, ctxs, ks, stable_id="%s/%s:%s" % (host, repo, pnum), require_context_line=True,
+                ))
+            else:
+                opened.append("- " + item_o)
 
     ALWAYS_CONTEXT_GROUPS = {
         "Working", "Active jobs", "Closed threads", "Waiting on purpose",
@@ -1485,6 +1488,12 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         omitted_counts.append("Said in this chat (%d messages; use --with-chat or --chat-for <ITEM>)" % len(talk["said"]))
     if not effective_all:
         omitted_counts.append("Merged PR list (%d; use --all-sections)" % merged_omitted_count)
+        if "opened" in errors:
+            omitted_counts.append("Open changes (not known)")
+        elif data["opened"]:
+            omitted_counts.append("Open changes (%d)" % len(data["opened"]))
+        if data["held"]:
+            omitted_counts.append("Held threads")
 
     rendered_group_sections = []
     for title, items in groups.items():
@@ -1527,7 +1536,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         rendered_group_sections.extend(sec_lines)
 
     held_section_lines = []
-    if data["held"]:
+    if effective_all and data["held"]:
         if ctx_bundle is not None and ic is not None:
             h_ctxs = ctx_bundle.get("held_contexts") or []
             h_ks = [str(c.get("key") or "") for c in h_ctxs if c.get("key")]
@@ -1589,15 +1598,18 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         lines.insert(1, "No start time supplied. If the last full update was earlier, rerun with --since.")
     if compact:
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
-    lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
-    lines += in_flight_lines
     if main or thread == "cli":
         entry, read_error = last_allowances(state_dir() / "workflows.jsonl")
         row["pace_scan"] = entry.get("checkedAt") or entry.get("utc")
         row["pace_outcome"] = "unreadable" if read_error else entry.get("outcome", "ok" if entry else "missing")
         lines += pace_table(entry, now)
+    lines += in_flight_lines
+    if effective_all:
+        lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += rendered_group_sections
     lines += held_section_lines
+    if unread_lines:
+        lines += ["", "# Unread results and answers"] + unread_lines
     if omitted_counts:
         lines += ["", "Omitted by default (pass --with-chat, --chat-for <ITEM>, or --all-sections to read): " + "; ".join(omitted_counts) + "."]
     if errors:

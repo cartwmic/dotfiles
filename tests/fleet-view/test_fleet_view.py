@@ -361,7 +361,7 @@ class CheckIn(FleetCase):
             self.assertEqual(self.run_view("--item", n).returncode, 2)
 
     def test_a_quiet_day_says_so(self):
-        self.assertIn("# Open changes\nNothing.", self.view())
+        self.assertIn("# Open changes\nNothing.", self.view("--all-sections"))
         self.assertEqual(self.run_view("--item", "1").returncode, 2)
 
     def test_github_that_does_not_answer_is_said_and_never_counted_as_nothing(self):
@@ -375,9 +375,12 @@ class CheckIn(FleetCase):
                 self.assertIn("Could not be read: finished changes.", text)
                 self.assertIsNone(self.rows()[-1]["merged"])
         self.gh = {**good, "opened": {"exit": 1, "stderr": "no"}}
-        text = self.view()
+        text = self.view("--all-sections")
         self.assertIn("# Open changes\nNot known.", text)
         self.assertIn("Could not be read: changes being built.", text)
+        default_text = self.view()
+        self.assertIn("Open changes (not known)", default_text)
+        self.assertIn("Could not be read: changes being built.", default_text)
 
     def test_missing_start_collects_three_days(self):
         self.view("--all-sections")
@@ -871,7 +874,7 @@ sys.exit(0)
         self.add_thread("child", "Hose helper", "Checking tap.", parent="lead", run_status="failed")
         self.add_thread("closed", "Pond", "Surveying.", run_status="interrupted", settled_at=hours_ago(1))
         self.add_run("broken", "review", "Roof", status="failed", ended_at=hours_ago(1), detail="out of space")
-        text = self.material()
+        text = self.view("--all-sections", HOME=self.home())
         self.assertIn("Hose helper", text)
         self.assertIn("failed Checking tap.", text)
         self.assertIn("interrupted", text)
@@ -1072,7 +1075,7 @@ sys.exit(0)
                 self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
                     "thread_id": title, "run_id": run, "type": "run_interrupt_request", "status": request,
                     "payload_json": json.dumps({"message": reason})}),))
-        text = self.material()
+        text = self.view("--all-sections", HOME=self.home())
         for title in ("Lost reader", "Old stop", "Rejected stop"):
             self.assertIn(title + ": interrupted", text)
         for title in ("Extra reader", "Paused reader", "Child only", "User stop"):
@@ -1089,7 +1092,7 @@ sys.exit(0)
                 "payload_json": json.dumps({"id": task, "title": task, "result": "Reading."})}),))
         self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
             "thread_id": "child", "run_id": "first", "type": "run_interrupt_request", "status": "completed"}),))
-        text = self.material()
+        text = self.view("--all-sections", HOME=self.home())
         self.assertNotIn("first: interrupted", text)
         self.assertIn("next: interrupted", text)
 
@@ -1124,7 +1127,7 @@ sys.exit(0)
             self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
                 "thread_id": "lead", "status": status, "updated_at": hours_ago(2),
                 "payload_json": json.dumps({"title": title, "result": result})}),))
-        text = self.material()
+        text = self.view("--all-sections", HOME=self.home())
         self.assertIn("# Failed or interrupted helpers\n- Garden / Broken helper: failed", text)
         self.assertIn("# Uncertain\n", text)
         uncertain_section = text.split("# Uncertain\n", 1)[1].split("\n\n", 1)[0]
@@ -1358,7 +1361,7 @@ The owner, 8 December 19:59:
         self.assertIn("--merged-at >=2026-12-06T09:00:00Z", "\n".join(self.calls("gh")))
         self.assertIn("The pond is dry.", text)
         self.assertNotIn("Outside window.", text)
-        merged = text.split("# Merged since the start of finished work")[1].split("# Open changes")[0]
+        merged = text.split("# Merged since the start of finished work")[1].split("\n\n# ")[0]
         self.assertIn("- The gate closes by itself. (", merged)
         self.assertIn("- Does not say what is new: Oil the hinge (", merged)
         self.assertEqual(merged.count("\n- "), 2)
@@ -1387,6 +1390,50 @@ The owner, 8 December 19:59:
         self.add_thread("mcp:work", "Roof", "Repair underway.", run_status="running")
         for thread in ("", COORDINATOR):
             self.assertIn("Repair underway.", self.view(T3CODE_THREAD_ID=thread))
+
+    def test_default_main_section_order_and_omitted_sections(self):
+        self.oi["json"]["stdout"] = json.dumps([card_entry("r-key", "key: Bring the shed key? It is with you.")])
+        self.gh["opened"]["stdout"] = json.dumps([open_pr(10, "Open repair")])
+        self.add_thread("lead", "Garden", "Planting.", run_status="running")
+        self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+            "thread_id": "lead", "status": "failed", "updated_at": hours_ago(1),
+            "payload_json": json.dumps({"title": "Broken helper", "result": None})}),))
+        self.state_md.write_text("## Unsent FYIs\n- Old done note.\n## Held threads (today)\n- `mcp:shed` until spring\n")
+        (self.dir / "unread-results.json").write_text(json.dumps({
+            "version": 1, "seq": 1,
+            "items": [{
+                "id": "m-0001", "status": "unread", "in_backlog": False, "subject": "Pump",
+                "kind": "answer", "title": "Pump answer", "request": "Did pump start?",
+                "result": "Yes, started.", "updated_at": hours_ago(2), "links": [],
+            }],
+        }))
+        workflows = Path(self.home()) / ".t3/workflows"
+        workflows.mkdir(parents=True, exist_ok=True)
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
+        (self.state / "notice-minutes").write_text("catch-up")
+        (self.state / "waiting-main.json").write_text(json.dumps([
+            {"id": "n-1", "at": 1796759940, "sender": "lead", "text": "Fresh lead update since last catch-up.", "routine": True},
+        ]))
+        self.say("19:59", "catch me up", "owner")
+        text = self.view(HOME=self.home(), FLEET_VIEW_UNREAD_SYNC="0", FLEET_VIEW_UNREAD_STATE=str(self.dir / "unread-results.json"))
+        waits_i = text.index("# Waits for the owner:")
+        news_i = text.index("# Saved news for catch-up")
+        pace_i = text.index("# Allowance pace")
+        flight_i = text.index("# In flight")
+        unread_i = text.index("# Unread results and answers")
+        self.assertLess(waits_i, news_i)
+        self.assertLess(news_i, pace_i)
+        self.assertLess(pace_i, flight_i)
+        self.assertLess(flight_i, unread_i)
+        for omitted in ("# Open changes", "# Working", "# Failed or interrupted helpers", "# Refused merges", "# Held threads", "# Notes from the Coordinator"):
+            self.assertNotIn(omitted, text)
+        self.assertIn("Omitted by default", text)
+        self.assertIn("Open changes (1)", text)
+        self.assertIn("Held threads", text)
+        self.assertIn("Notes from the Coordinator (1)", text)
+        full = self.view("--all-sections", HOME=self.home(), FLEET_VIEW_UNREAD_STATE=str(self.dir / "unread-results.json"))
+        for present in ("# Open changes", "# Working", "# Failed or interrupted helpers", "# Held threads", "# Notes from the Coordinator"):
+            self.assertIn(present, full)
 
 
 class GateMeasures(FleetCase):

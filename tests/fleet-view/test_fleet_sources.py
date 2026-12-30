@@ -438,7 +438,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((decision["key"], decision["outcome"], decision["choice"]), ("", "", ""))
 
     def test_the_coordinator_named_only_by_the_environment_is_no_lead(self):
-        view, _ = self.view(FLEET_VIEW_STATE=str(self.tmp / "no-registry"), AGENT_COORDINATOR_THREAD_ID="coord-1")
+        view, _ = self.view("--all-sections", FLEET_VIEW_STATE=str(self.tmp / "no-registry"), AGENT_COORDINATOR_THREAD_ID="coord-1")
         shot = view.stdout
         self.assertNotIn("/coord-1)", shot)
         self.assertIn("/mcp:ag-lead)", shot)
