@@ -39,7 +39,7 @@ MONTHS = (
 )
 DOC_MARKERS = (
     "shartifacts.", ".apk", "-trial.internal", "trial.internal",
-    "/releases/", "ebay.com/itm/", "huggingface.co/", "plane.internal.cartwmic.com/", "filebrowser.",
+    "/releases/", "ebay.com/itm/", "huggingface.co/", "plane.internal.", "filebrowser.",
 )
 DOC_EXTS = (
     ".pdf", ".html", ".htm", ".csv", ".xlsx", ".docx", ".pptx",

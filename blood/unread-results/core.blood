@@ -222,7 +222,7 @@ pub fn is_doc_url(url: str) -> bool {
         || low.contains("/releases/")
         || low.contains("ebay.com/itm/")
         || low.contains("huggingface.co/")
-        || low.contains("plane.internal.cartwmic.com/")
+        || low.contains("plane.internal.")
         || low.contains("filebrowser.")
     {
         return true
