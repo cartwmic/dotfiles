@@ -731,6 +731,7 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
             "import json, sys\n"
             "kind = sys.argv[1]\n"
             "if kind == 'project': print(json.dumps('proj-gitea-1'))\n"
+            "elif kind == 'history': print(json.dumps({'answer': None, 'pending': False, 'withdrawn': {}, 'unopened': []}))\n"
             "else: print(json.dumps(None))\n"
         )
 
@@ -906,6 +907,7 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
             "    m = MODELS.get(sys.argv[3], '')\n"
             "    print(json.dumps({'model': m, 'executedModel': m}))\n"
             "elif kind == 'main': print(json.dumps('main-thread'))\n"
+            "elif kind == 'history': print(json.dumps({'answer': None, 'pending': False, 'withdrawn': {}, 'unopened': []}))\n"
             "else: print(json.dumps(None))\n"
         )
         (self.home / ".local/share/steward-checks").mkdir(parents=True, exist_ok=True)
