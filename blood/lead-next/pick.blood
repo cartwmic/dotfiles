@@ -126,7 +126,7 @@ pub struct PickReport {
     pub backlog_available: u64 = 0
     pub paused: Vec<str> = []
     pub finished: u64 = 0
-    pub pause: Option<str> = .None
+    pub running_plans: Map<str, str> = Map.new()
     pub wake: Option<str> = .None
     pub move_first: Option<str> = .None
     pub models: Vec<ModelStatus>
@@ -428,11 +428,9 @@ pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<st
         if item.group == "started" || item.key == first { work.push(item.clone()) }
     }
     work.sort_by { a, b => cmp_items(a, b, today) }
-    let over: Set<str> = Set.new()
     let ready: Map<str, str> = Map.new()
     let best: Option<ModelStatus> = .None
     for m in report.models {
-        if m.over_pace { let _ = over.insert(model_pool(m)) }
         if m.eligible {
             ready.insert(model_pool(m), m.name.clone())
             if best is .None || (best is .Some(prev) && (m.headroom_per_hour ?? 0.0) > (prev.headroom_per_hour ?? 0.0)) { best = .Some(m.clone()) }
@@ -452,8 +450,8 @@ pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<st
         let key = if h.starts_with("Given to: ") && given.len() >= 3 { given[2].clone() } else { job.key.clone() }
         let pool = accounts.lookup(key) ?? accounts.lookup(job.key) ?? accounts.lookup(job.lead) ?? ""
         if pool.is_empty() { continue }
+        report.running_plans.insert(job.key.clone(), pool.clone())
         report.running.push(job.key.clone())
-        if over.contains(pool) { report.pause = .Some(job.key.clone()) }
     }
     if best is .Some(dest) && !new_first && resting is .Some(job) {
         let key = job.key.clone()

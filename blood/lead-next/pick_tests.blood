@@ -170,15 +170,18 @@ test "one board order for starting, pausing and returning" {
     b.handoff = "Given to: other"
     let rep = base.clone()
     plan_jobs(mut rep, [b.clone(),a.clone()], ids, Set.new(), "2026-12-27")
-    assert rep.pause is .Some(k) && k == "JOB-1"
+    assert rep.running.len() == 2
+    assert rep.running_plans.lookup("JOB-1") == .Some("codex") && rep.running_plans.lookup("JOB-2") == .Some("claudeAgent")
     b.handoff = "Given to: lead"
     let both = base.clone()
     plan_jobs(mut both, [b.clone(),a.clone()], ids, Set.new(), "2026-12-27")
-    assert both.pause is .Some(k) && k == "JOB-2"
+    assert both.running.len() == 2
+    assert both.running_plans.lookup("JOB-1") == .Some("codex") && both.running_plans.lookup("JOB-2") == .Some("codex")
     b.sort_order = .Some(0.5)
     let swapped = base.clone()
     plan_jobs(mut swapped, [b.clone(),a.clone()], ids, Set.new(), "2026-12-27")
-    assert swapped.pause is .Some(k) && k == "JOB-1"
+    assert swapped.running.len() == 2
+    assert swapped.running_plans.lookup("JOB-1") == .Some("codex") && swapped.running_plans.lookup("JOB-2") == .Some("codex")
     a.handoff = "Waits for: a place in his order, until JOB-4"
     b.handoff = "Waits for: a place, until JOB-4"
     let next = base.clone()

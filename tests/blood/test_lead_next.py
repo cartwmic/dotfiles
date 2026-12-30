@@ -764,7 +764,14 @@ fi
         r = read()
         with self.subTest("stale assignment"):
             self.assertEqual(r["running"], ["JOB-4"])
-            self.assertEqual(r["pause"], "JOB-4")
+            text = self.run_cli().stdout
+            self.assertNotIn("pause", r)
+            self.assertNotIn("pause", self._log_rows()[-1])
+            self.assertNotIn("Pause JOB-", text)
+            self.assertEqual(r["running_plans"], {"JOB-4": "codex"})
+            self.assertTrue(any(m["instanceId"] == "codex" and m["over_pace"] for m in r["models"]))
+            self.assertIn("codex: over pace", text)
+            self.assertIn("JOB-4 running on codex", text)
         with self.subTest("ended waits"):
             self.assertEqual([j["key"] for j in r["waiting"]], ["JOB-5","JOB-6"])
         with self.subTest("settled account"):
