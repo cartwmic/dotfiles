@@ -122,7 +122,7 @@ test("a request to the owner needs a recommendation and a first sentence of at m
   const story = {
     what: "Text refunds let the owner request a refund by SMS.",
     happened: "2026-01-01 A large list delayed 3 searches.",
-    his_words: "he has not said anything on this",
+    his_words: "he has not said anything on this, looked in Main chat and Plane",
     today: "No fix proved yet.",
   };
   const ask = (recommendation: unknown, line = "1. Refunds by text.") => () => checkAsk({ ...INTENT, ...story, recommendation, lines: [line, "2. " + "y".repeat(300)] } as Intent);
@@ -130,11 +130,13 @@ test("a request to the owner needs a recommendation and a first sentence of at m
   const sentence = (length: number) => "1. " + "x".repeat(length - 1) + ". " + "Then more. ".repeat(30);
   ask(" Yes. ", sentence(120))();
   assert.throws(ask("Yes.", sentence(121)), /The first sentence of line 1 is 121 characters and the limit is 120\./);
-  // Date-only, dated-TBD, bare link without words, and literal ellipsis origin are refused
+  // Date-only, dated-TBD, bare link, TBD beside link, bare silence without search, and literal ellipsis origin are refused
   for (const bad of [
     { ...story, happened: "2026-12-30" },
     { ...story, happened: "2026-12-30 TBD" },
     { ...story, his_words: "t3-citation://v1/env/t/m" },
+    { ...story, his_words: "TBD t3-citation://v1/env/t/m" },
+    { ...story, his_words: "he has not said anything on this" },
     { ...story, his_words: "Origin not found in the records, looked in ..." },
   ]) {
     assert.throws(() => checkAsk({ ...INTENT, ...bad, recommendation: "Yes." } as Intent));

@@ -76,7 +76,7 @@ BACKGROUND = "2026-01-01 Order search took 3 minutes. The new index is untested.
 STORY = {
     "what": "Order search indexes store receipts so queries finish in under a second.",
     "happened": "2026-01-01 Order search took 3 minutes during peak load.",
-    "his_words": "he has not said anything on this",
+    "his_words": "he has not said anything on this, looked in Main chat and Plane",
     "today": "The new index is built on the branch and untested in production.",
 }
 PAYLOAD = {"story": STORY, "key": "k1", "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"], "replyThreadId": "reply-thread", "urgent": False}
@@ -892,7 +892,7 @@ class WordsCheckOnTheCard(Base):
         args = self.starts()[0]
         sent = json.loads(args[args.index("--input") + 1])
         self.assertIn("Order search indexes store receipts", sent["background"])
-        self.assertEqual(sent["story"]["his_words"], "he has not said anything on this")
+        self.assertEqual(sent["story"]["his_words"], "he has not said anything on this, looked in Main chat and Plane")
 
     def test_new_approval_needs_background(self):
         r, _, _ = self.request(story={"what": "", "happened": "", "his_words": "", "today": ""})

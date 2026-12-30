@@ -52,7 +52,7 @@ sentence that tells the owner what you advise and why, for example "Yes: the
 page gets shorter and one revert undoes it." `what` says what the thing is and
 does for the owner; `happened` says what happened and when (with real
 `YYYY-MM-DD` dates); `his_words` quotes the owner with a `t3-citation://` or
-`t3-thread://` message link, or says `"he has not said anything on this"` (or
+`t3-thread://` message link, or says `"he has not said anything on this, looked in …"` (or
 `"Origin not found in the records, looked in …"`) after checking; `today` says
 what is true today. The owner's check-in shows a request as the first sentence
 of line 1, this assembled story and this recommendation, so `--ask` also

@@ -1952,7 +1952,7 @@ class InFlightCLI(FleetCase):
             "decision": "Switch the nightly backup window?",
             "what": "Nightly backup copies app data to S3.",
             "happened": "2026-12-30 The 2:25 am run collided with overnight tests.",
-            "his_words": "he has not said anything on this",
+            "his_words": "he has not said anything on this, looked in Main chat and Plane",
             "today": "Backups still finish after 4:45 am.",
             "choices": ["yes", "no"],
         }
@@ -1972,6 +1972,8 @@ class InFlightCLI(FleetCase):
         self.assertIn("describe what happened", cs.story_problem(dict(valid, happened="2026-12-30")))
         self.assertIn("describe what happened", cs.story_problem(dict(valid, happened="2026-12-30 TBD")))
         self.assertIn("owner's words", cs.story_problem(dict(valid, his_words="t3-citation://v1/env/t/m")))
+        self.assertIn("owner's words", cs.story_problem(dict(valid, his_words="TBD t3-citation://v1/env/t/m")))
+        self.assertIn("owner's words", cs.story_problem(dict(valid, his_words="he has not said anything on this")))
         self.assertIn("owner's words", cs.story_problem(dict(valid, his_words="Origin not found in the records, looked in ...")))
         self.assertIsNone(cs.story_problem(dict(valid, happened="2026-12-30 The release check for change 7 needs your decision because the backup failed.")))
         self.assertIsNone(cs.story_problem(dict(valid, his_words="Origin not found in the records, looked in Main chat and Plane.")))
@@ -1982,13 +1984,13 @@ class InFlightCLI(FleetCase):
         self.assertEqual(n1, {"run-a": 1, "run-b": 2})
         n2 = cs.assign_card_numbers(tmp_st, ["run-b", "run-c"])
         self.assertEqual(n2, {"run-a": 1, "run-b": 2, "run-c": 3})
-        # Corrupt store files raise instead of being silently overwritten with {}
+        # Corrupt or 0-byte store files raise instead of being silently overwritten with {}
         corrupt_st = Path(tempfile.mkdtemp(prefix="card-corrupt-"))
         self.addCleanup(shutil.rmtree, corrupt_st, True)
         (corrupt_st / "card-paragraphs.json").write_text("{broken json", encoding="utf-8")
         with self.assertRaises(ValueError):
             cs.save_card_story(corrupt_st, "run-x", "Real story")
-        (corrupt_st / "card-numbers.json").write_text("{broken json", encoding="utf-8")
+        (corrupt_st / "card-numbers.json").write_text("", encoding="utf-8")
         with self.assertRaises(ValueError):
             cs.assign_card_numbers(corrupt_st, ["run-x"])
         # Structured story on a card and gate keep live question visible, mark [VERBATIM], and suppress WRITE NEW
@@ -2057,6 +2059,14 @@ class InFlightCLI(FleetCase):
         r_item2 = self.run_view("--item", "2", **extra_env)
         self.assertEqual(r_item2.returncode, 0, r_item2.stderr)
         self.assertIn("decision-answer send --run 'run-2'", r_item2.stdout)
+        # Folded card lookup: run-2 folded into run-gate still resolves via --card 2
+        self.oi["json"]["stdout"] = json.dumps([
+            dict(card_entry("run-gate", "Approve gate with folded card?", recommendation="Yes.", asked="2026-12-26T10:00:00Z"),
+                 kind="gate", mover="owner", folds=["run-2"], folded_cards=[{"runId": "run-2", "question": "Switch the nightly backup window?"}]),
+        ])
+        r_folded = self.run_view("--card", "2", **extra_env)
+        self.assertEqual(r_folded.returncode, 0, r_folded.stderr)
+        self.assertIn("Approve gate with folded card?", r_folded.stdout)
 
 
 if __name__ == "__main__":

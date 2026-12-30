@@ -10,10 +10,10 @@ export type CardStory = {
 
 const STORY_FIELDS = ["what", "happened", "his_words", "today"] as const;
 export { STORY_FIELDS };
-const NO_SAID_PHRASE = "he has not said anything on this";
+const NO_SAID_LOOKED_RE = /^he has not said anything on this\b.*?\blooked in\s+(.+)$/i;
 const MSG_LINK_RE = /(?:t3-citation|t3-thread):\/\/\S+/i;
 const ISO_DATE_RE = /\b(\d{4})-(\d{2})-(\d{2})\b/g;
-const ORIGIN_NOT_FOUND_RE = /^origin not found in the records,\s*looked in\s+\S/i;
+const ORIGIN_NOT_FOUND_RE = /^origin not found in the records,\s*looked in\s+(.+)$/i;
 const FILLER_PATTERNS = [
   /^(?:\d{4}-\d{2}-\d{2}\s+)?(?:the\s+)?review(?:\s+of\s+change\s+\d+(?:\s+in\s+\S+)?)?\s+left\s+(?:one|\d+)\s+issues?\s+unresolved\.?(?:\s+the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?)?$/i,
   /^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?$/i,
@@ -54,14 +54,16 @@ function invalidCalendarDate(text: string): string | null {
 export function hisWordsOk(text: string): boolean {
   const s = cleanStory(text);
   if (!s) return false;
-  if (s.toLowerCase().replace(/\.+$/, "") === NO_SAID_PHRASE) return true;
-  if (ORIGIN_NOT_FOUND_RE.test(s)) {
-    const tail = s.replace(/^origin not found in the records,\s*looked in\s+/i, "").replace(/^[ .…]+|[ .…]+$/g, "");
-    return Boolean(tail) && !isFiller(tail);
+  for (const pat of [NO_SAID_LOOKED_RE, ORIGIN_NOT_FOUND_RE]) {
+    const m = pat.exec(s);
+    if (m) {
+      const tail = m[1].replace(/^[ .…)]+|[ .…)]+$/g, "");
+      return Boolean(tail) && !isFiller(tail);
+    }
   }
   if (MSG_LINK_RE.test(s)) {
     const words = s.replace(new RegExp(MSG_LINK_RE.source, "gi"), " ").replace(/[\[\]()\"'.,;:!?-]+/g, " ").trim();
-    return Boolean(words);
+    return Boolean(words) && !isFiller(words);
   }
   return false;
 }

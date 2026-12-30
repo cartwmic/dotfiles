@@ -22,10 +22,10 @@ import re
 import tempfile
 
 STORY_FIELDS = ("what", "happened", "his_words", "today")
-NO_SAID_PHRASE = "he has not said anything on this"
+NO_SAID_LOOKED_RE = re.compile(r"^he has not said anything on this\b.*?\blooked in\s+(.+)$", re.I)
 MSG_LINK_RE = re.compile(r"(?:t3-citation|t3-thread)://\S+", re.I)
 ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
-ORIGIN_NOT_FOUND_RE = re.compile(r"^origin not found in the records,\s*looked in\s+\S", re.I)
+ORIGIN_NOT_FOUND_RE = re.compile(r"^origin not found in the records,\s*looked in\s+(.+)$", re.I)
 
 FILLER_PATTERNS = (
     re.compile(r"^(?:\d{4}-\d{2}-\d{2}\s+)?(?:the\s+)?review(?:\s+of\s+change\s+\d+(?:\s+in\s+\S+)?)?\s+left\s+(?:one|\d+)\s+issues?\s+unresolved\.?(?:\s+the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?)?$", re.I),
@@ -75,15 +75,14 @@ def his_words_ok(text: str) -> bool:
     s = _clean_line(text)
     if not s:
         return False
-    if s.lower().rstrip(".") == NO_SAID_PHRASE:
-        return True
-    m_origin = ORIGIN_NOT_FOUND_RE.match(s)
-    if m_origin:
-        tail = re.sub(r"^origin not found in the records,\s*looked in\s+", "", s, flags=re.I).strip(" .…")
-        return bool(tail) and not is_filler(tail)
+    for pat in (NO_SAID_LOOKED_RE, ORIGIN_NOT_FOUND_RE):
+        m = pat.match(s)
+        if m:
+            tail = m.group(1).strip(" .…)")
+            return bool(tail) and not is_filler(tail)
     if MSG_LINK_RE.search(s):
         words = re.sub(r"[\[\]()\"'.,;:!?-]+", " ", MSG_LINK_RE.sub(" ", s)).strip()
-        return bool(words)
+        return bool(words) and not is_filler(words)
     return False
 
 
@@ -162,11 +161,12 @@ def save_card_story(state_dir: str | Path, run_id: str, story_text: str) -> Path
             data: dict[str, str] = {}
             if path.exists():
                 raw_text = path.read_text(encoding="utf-8")
-                if raw_text.strip():
-                    loaded = json.loads(raw_text)
-                    if not isinstance(loaded, dict):
-                        raise ValueError(f"{path} must contain a JSON object")
-                    data = {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
+                if not raw_text.strip():
+                    raise ValueError(f"{path} is empty or corrupt")
+                loaded = json.loads(raw_text)
+                if not isinstance(loaded, dict):
+                    raise ValueError(f"{path} must contain a JSON object")
+                data = {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
             data[rid] = text
             fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".card-paragraphs-")
             try:
@@ -266,19 +266,20 @@ def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, pr
             by_run: dict[str, int] = {}
             if path.exists():
                 raw_text = path.read_text(encoding="utf-8")
-                if raw_text.strip():
-                    loaded = json.loads(raw_text)
-                    if not isinstance(loaded, dict):
-                        raise ValueError(f"{path} must contain a JSON object")
-                    if isinstance(loaded.get("next"), int) and loaded["next"] >= 1:
-                        nxt = loaded["next"]
-                    raw_map = loaded.get("by_run")
-                    if isinstance(raw_map, dict):
-                        for k, v in raw_map.items():
-                            if isinstance(k, str) and isinstance(v, int) and v >= 1:
-                                by_run[k] = v
-                                if v >= nxt:
-                                    nxt = v + 1
+                if not raw_text.strip():
+                    raise ValueError(f"{path} is empty or corrupt")
+                loaded = json.loads(raw_text)
+                if not isinstance(loaded, dict):
+                    raise ValueError(f"{path} must contain a JSON object")
+                if isinstance(loaded.get("next"), int) and loaded["next"] >= 1:
+                    nxt = loaded["next"]
+                raw_map = loaded.get("by_run")
+                if isinstance(raw_map, dict):
+                    for k, v in raw_map.items():
+                        if isinstance(k, str) and isinstance(v, int) and v >= 1:
+                            by_run[k] = v
+                            if v >= nxt:
+                                nxt = v + 1
             open_set = set(clean_ids)
             active: dict[str, int] = {k: v for k, v in by_run.items() if (k in open_set or not prune)}
             changed = len(active) != len(by_run)

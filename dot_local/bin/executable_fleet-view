@@ -531,21 +531,25 @@ def gather_view(data, now, compact=False, results_since=None):
         "Alerts": [flat("%s: %s. %s" % (a["workflow"], a["outcome"], a["detail"])) for a in data["alerts"]],
         "Notes from the Coordinator": data["notes"],
     }
-    if card_story is not None and card_story.numbers_path(state_dir()).exists():
-        num_map = card_story.assign_card_numbers(
-            state_dir(), [n.get("runId") or "" for n in needs if n.get("runId")], prune=False
-        )
+    if card_story is not None and needs:
+        try:
+            num_map = card_story.assign_card_numbers(
+                state_dir(), [n.get("runId") or "" for n in needs if n.get("runId")], prune=False
+            )
+        except (OSError, ValueError) as error:
+            raise Failure("Could not read or update card-numbers.json: %s" % error) from error
         numbered = []
         fallback_n = max(num_map.values(), default=0)
         for need in needs:
             rid = need.get("runId")
+            folded_nums = [num_map[fid] for fid in (need.get("folds") or []) if fid in num_map]
             if rid and rid in num_map:
-                numbered.append(dict(need, n=num_map[rid]))
+                numbered.append(dict(need, n=num_map[rid], folded_numbers=folded_nums))
             else:
                 fallback_n += 1
-                numbered.append(dict(need, n=fallback_n))
+                numbered.append(dict(need, n=fallback_n, folded_numbers=folded_nums))
         return {"needs": numbered, "groups": groups}
-    return {"needs": [dict(need, n=n) for n, need in enumerate(needs, 1)], "groups": groups}
+    return {"needs": [dict(need, n=n, folded_numbers=[]) for n, need in enumerate(needs, 1)], "groups": groups}
 
 
 _RAW_ID_RE = re.compile(r"^(?:mcp:|thread[:\-]|t3:|[0-9a-f]{8}-[0-9a-f]{4}-|[0-9a-f]{16,})", re.I)
@@ -1820,7 +1824,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
 def item(now, row, n):
     shot = load_shot()
     row["check_in"] = shot["id"]
-    need = next((it for it in shot["needs"] if it.get("n") == n), None)
+    need = next((it for it in shot["needs"] if it.get("n") == n or n in (it.get("folded_numbers") or [])), None)
     has_explicit_numbers = any(isinstance(it.get("n"), int) for it in shot["needs"])
     if need is None and not has_explicit_numbers and 1 <= n <= len(shot["needs"]):
         need = shot["needs"][n - 1]
@@ -1842,19 +1846,16 @@ def card_cmd(now, row, n):
     data = gather(now, now - timedelta(days=3))
     try:
         paragraphs = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
-        if isinstance(paragraphs, dict):
-            data["paragraphs"] = paragraphs
-    except (FileNotFoundError, ValueError, OSError):
+        if not isinstance(paragraphs, dict):
+            raise ValueError("card-paragraphs.json must contain a JSON object")
+        data["paragraphs"] = paragraphs
+    except FileNotFoundError:
         pass
+    except (ValueError, OSError) as error:
+        raise Failure("Could not read card-paragraphs.json: %s" % error) from error
     view = gather_view(data, now, compact=True)
     needs = view["needs"]
-    if needs and not card_story.numbers_path(state_dir()).exists():
-        num_map = card_story.assign_card_numbers(state_dir(), [it.get("runId") or "" for it in needs if it.get("runId")], prune=False)
-        for it in needs:
-            rid = it.get("runId")
-            if rid in num_map:
-                it["n"] = num_map[rid]
-    target = next((it for it in needs if it.get("n") == n), None)
+    target = next((it for it in needs if it.get("n") == n or n in (it.get("folded_numbers") or [])), None)
     if target is None:
         row.update(outcome="usage-error", error="no such open card")
         open_nums = ", ".join(str(it.get("n")) for it in needs if it.get("n") is not None)
