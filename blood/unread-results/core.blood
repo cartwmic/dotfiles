@@ -969,7 +969,7 @@ priv fn significant_words(text: str) -> Vec<str> {
         let ch = b[i]
         let is_alnum = (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8)
         if is_alnum {
-            cur.push(ch)
+            cur.push_byte(ch)
         } else {
             if cur.len() >= 4u64 {
                 let w = try { cur.to_str()? } catch { _ => "" }
@@ -1228,7 +1228,7 @@ priv fn merge_repeat_into_kept(mut store: Store, kept_idx: u64, dup_idx: u64, cu
             add_links.push(l.clone())
         }
     }
-    let dup_author = match store.items[dup_idx].author_thread.clone() {
+    let dup_author: Option<str> = match store.items[dup_idx].author_thread.clone() {
         .Some(a) if !flat(a).is_empty() => .Some(a),
         _ => .None,
     }
