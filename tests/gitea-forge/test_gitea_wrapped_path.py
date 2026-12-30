@@ -1107,6 +1107,7 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
             extra_env={"GITEA_HOST": "gitea.internal.cartwmic.com", "CI_MAIN_STATUS_KGATE_LOG": str(kgate_log)},
         )
         self.assertEqual(res_fail.returncode, 0, res_fail.stdout + res_fail.stderr)
+        self.assertIn("Could not close merged Gitea source PR(s): #51", json.loads(res_fail.stdout)["summary"])
         self.assertEqual(self.gitea_state.pulls[51]["state"], "open")
         log_rows = [json.loads(line) for line in actions_log.read_text().splitlines() if line.strip()]
         close_errors = [r for r in log_rows if r.get("run") == "run-int-resume" and r.get("step") == "close-gitea-sources" and r.get("outcome") == "refused"]

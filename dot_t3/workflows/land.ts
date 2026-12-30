@@ -446,10 +446,11 @@ workflow("land", {
     const once = (name: string, task: () => Promise<unknown>) => attempt(name, "after-merge", async () => {
       if (!rows().some(row => row.step === name && row.outcome === "ok")) await task();
     });
+    let closeNote = "";
     if (f.forge === "gitea") {
       const sources = pins.filter(item => item.pr !== mergedPr);
       if (sources.length) {
-        yield* once("close-gitea-sources", async () => {
+        const closed = yield* once("close-gitea-sources", async () => {
           const failed: string[] = [];
           for (const item of sources) {
             try {
@@ -460,6 +461,7 @@ workflow("land", {
           }
           if (failed.length) throw Error("Could not close merged Gitea source PR(s): " + failed.join(", "));
         });
+        if (closed.reason) closeNote = closed.reason;
       }
     }
     // One row for each serious finding the lead declined, for the digest.
@@ -537,6 +539,7 @@ workflow("land", {
         const message = [
           "Merged " + items.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
           ...(left.length && !toOwner ? [said(left)] : []),
+          ...(closeNote && !toOwner ? [closeNote] : []),
           ...leftOpen(included, toOwner),
         ].join("\n");
         const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));
@@ -566,7 +569,7 @@ workflow("land", {
         return merged;
       });
     }));
-    return { outcome: "merged", summary: merged + (left.length ? ". " + said(left) : "") };
+    return { outcome: "merged", summary: merged + (left.length ? ". " + said(left) : "") + (closeNote ? ". " + closeNote : "") };
   });
   const result = yield* body;
   if (result.outcome !== "merged") yield* Effect.promise(() => notifyNonMerge(p, run.id, result.outcome, result.summary));
