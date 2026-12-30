@@ -94,24 +94,22 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
         costs = cost_rows(flat, total)?
     }
 
-    // Load local usage caches when present (only needed for reports, not --turns).
-    let ag_calls: Option<Vec<CachedCall>> = if assignments { .None } else { load_antigravity_cache(userdata, t0_ms, t1_ms) }
-    let scan_calls: Option<Vec<CachedCall>> = if assignments { .None } else { load_scan_cache(userdata, t0_ms, t1_ms) }
+    // Load local usage caches with a 1-day lookback so cross-midnight turns whose calls all ran before `since` still suppress SQLite fallback.
+    let cache_t0 = t0_ms - DAY_MS
+    let ag_calls: Option<Vec<CachedCall>> = if assignments { .None } else { load_antigravity_cache(userdata, cache_t0, t1_ms) }
+    let scan_calls: Option<Vec<CachedCall>> = if assignments { .None } else { load_scan_cache(userdata, cache_t0, t1_ms) }
     let has_ag = ag_calls is .Some(_)
     let has_scan = scan_calls is .Some(_)
 
-    // Provider threads: session UUID -> (provider_thread_id, thread_id).
+    // Provider threads: session UUID -> provider_thread_id.
     let sess_to_pth: Map<str, str> = Map.new()
-    let pth_to_th: Map<str, str> = Map.new()
     if has_ag || has_scan {
         let ptflat = q(db, PROVIDER_THREADS, prev_day, "", 1, 4)?
         let pi = 0u64
         while pi + 4u64 <= ptflat.len() {
             let pth = ptflat[pi].clone()
-            let th = ptflat[pi + 1u64].clone()
             let prov = cost_provider(ptflat[pi + 2u64])
             let nid = ptflat[pi + 3u64].clone()
-            pth_to_th.insert(pth.clone(), th)
             if !nid.is_empty() {
                 let sk = "${prov}\t${nid}"
                 if sess_to_pth.lookup(sk) is .None { sess_to_pth.insert(sk, pth) }
@@ -143,7 +141,6 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
         let tid = tflat[j + 11u64].clone()
         let pth = tflat[j + 12u64].clone()
         let nat = tflat[j + 13u64].clone()
-        pth_to_th.insert(pth.clone(), th.clone())
         if prov == "antigravity" {
             let colon = nat.find(":") catch { _ => 0u64 }
             if colon > 0u64 {
@@ -198,6 +195,7 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
         if ag_calls is .Some(v) { for c0 in v { all_cached.push(c0.clone()) } }
         if scan_calls is .Some(v) { for c0 in v { all_cached.push(c0.clone()) } }
         for call in all_cached {
+            let in_window = call.ts_ms >= t0_ms && call.ts_ms < t1_ms
             let sk = "${call.provider}\t${call.session}"
             let cday = call.day.clone()
             let cprov = call.provider.clone()
@@ -205,7 +203,7 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
             let ctoks = call.tokens.clone()
             match sess_to_pth.lookup(sk) {
                 .None => {
-                    if call.keep_unmapped {
+                    if call.keep_unmapped && in_window {
                         turns.push(Turn { thread: "", day: cday, provider: cprov, model: cmodel, tokens: ctoks })
                         spans.push(Span { id: "", start: "", end: "" })
                     }
@@ -216,11 +214,13 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
                         .Some(m) => {
                             let _ = recovered_turns.insert(m.id.clone())
                             if !call.is_subagent { let _ = main_cached_turns.insert(m.id.clone()) }
-                            turns.push(Turn { thread: m.thread, day: cday, provider: cprov, model: cmodel, tokens: ctoks, nearest: m.nearest })
-                            spans.push(Span { id: m.id, start: m.start_iso, end: m.end_iso })
+                            if in_window {
+                                turns.push(Turn { thread: m.thread, day: cday, provider: cprov, model: cmodel, tokens: ctoks, nearest: m.nearest })
+                                spans.push(Span { id: m.id, start: m.start_iso, end: m.end_iso })
+                            }
                         }
                         .None => {
-                            if call.keep_unmapped {
+                            if call.keep_unmapped && in_window {
                                 turns.push(Turn { thread: "", day: cday, provider: cprov, model: cmodel, tokens: ctoks })
                                 spans.push(Span { id: "", start: "", end: "" })
                             }

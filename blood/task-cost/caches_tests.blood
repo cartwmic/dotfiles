@@ -7,15 +7,18 @@ test "antigravity cache deduplicates across days before date filtering and skips
     let t1_29 = parse_iso_ms("2026-12-29")
     let ts27 = parse_iso_ms("2026-12-27T23:59:50Z")
     let ts28 = parse_iso_ms("2026-12-28T00:00:10Z")
-    // rid-1 has a named copy on Dec 27 and an unnamed duplicate copy on Dec 28; Dec 28 alone must NOT count rid-1!
+    // rid-1 has a named copy on Dec 27 and an unnamed duplicate copy on Dec 28; max(ts) keeps Dec 28 (matching t3 usage cost) and Dec 27 alone must NOT count rid-1!
     let json = "{\"strings\":[\"\",\"gemini-4-neon\"],\"databases\":{\"/home/u/.t3/userdata/providers/antigravity/x/conversations/conv1.db\":{\"m\":[[0,1]],\"c\":[[${ts27},1,0,10,100,0,5,0,0,0,4,1,[7,\"rid-1\"]],[${ts28},0,0,10,100,0,5,0,0,0,0,2,[7,\"rid-1\"]],[${ts28},1,0,20,200,0,8,0,0,0,4,1,[7,\"rid-2\"]]]},\"/home/u/.gemini/antigravity-cli/conversations/outside.db\":{\"m\":[[0,1]],\"c\":[[${ts27},1,0,999,999,0,999,0,0,0,4,1,[7,\"rid-out\"]]]}}}"
     let bytes = std.bytes.of_str(json)
     let both = parse_antigravity_bytes(bytes.view_of(), t0_27, t1_29)?
     let only27 = parse_antigravity_bytes(bytes.view_of(), t0_27, t0_28)?
     let only28 = parse_antigravity_bytes(bytes.view_of(), t0_28, t1_29)?
     assert(both.len() == 2u64)
-    assert(only27.len() == 1u64 && only27[0u64].day == "2026-12-27" && only27[0u64].tokens[1u64] == 100u64)
-    assert(only28.len() == 1u64 && only28[0u64].day == "2026-12-28" && only28[0u64].tokens[1u64] == 200u64)
+    assert(only27.len() == 0u64)
+    assert(only28.len() == 2u64)
+    let sum28 = 0u64
+    for row in only28 { sum28 = sum28 + row.tokens[1u64] }
+    assert(sum28 == 300u64)
 }
 
 test "match_turn prefers exact unpadded window over earlier padded window and picks closest nearest reply" {
@@ -25,6 +28,10 @@ test "match_turn prefers exact unpadded window over earlier padded window and pi
     // ts = 21_500 is inside w2's exact window AND within w1's +2s pad: exact unpadded w2 must win!
     let exact2 = match_turn([w1.clone(), w2.clone()], 21_500)
     assert(exact2 is .Some(m) && m.id == "t2" && !m.nearest)
+    // Open queued turn starting at 20_500 must beat w1's +2s pad for a call at 21_000!
+    let w_open = TurnWindow { start_ms: 20_500, end_ms: -1, has_end: false, id: "t-open", thread: "th1", start_iso: "s-open", end_iso: "" }
+    let open_hit = match_turn([w1, w_open], 21_000)
+    assert(open_hit is .Some(m) && m.id == "t-open" && !m.nearest)
     // ts = 55_000 is 25s after w2 and 5s before w3: nearest must pick closer w3!
     let closer = match_turn([w2.clone(), w3.clone()], 55_000)
     assert(closer is .Some(m) && m.id == "t3" && m.nearest)

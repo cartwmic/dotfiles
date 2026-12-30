@@ -54,14 +54,23 @@ pub fn day_of_ms(ts_ms: i64) -> str {
 }
 
 /// Match a call timestamp to a turn window on its provider thread.
-/// 1a. Exact unpadded window [start, end] (nearest = false).
-/// 1b. Padded window [start - 2s, end + 2s], picking closest boundary (nearest = false).
-/// 2. Open turn with no end time and start - 2s <= ts (nearest = false).
-/// 3. Nearest reply fallback on the same thread (nearest = true): smallest distance to any turn window.
+/// 1a. Exact unpadded finished window [start, end] (nearest = false).
+/// 1b. Exact unpadded open turn (no end time, start <= ts) (nearest = false).
+/// 1c. Padded finished window [start - 2s, end + 2s], picking closest boundary (nearest = false).
+/// 1d. Padded open turn (no end time, start - 2s <= ts) (nearest = false).
+/// 2. Nearest reply fallback on the same thread (nearest = true): smallest distance to any turn window.
 pub fn match_turn(windows: [TurnWindow], ts_ms: i64) -> Option<MatchedTurn> {
     if windows.is_empty() { return .None }
     for w in windows {
         if w.has_end && w.start_ms >= 0 && w.end_ms >= 0 && w.start_ms <= ts_ms && ts_ms <= w.end_ms {
+            return .Some(MatchedTurn { id: w.id.clone(), thread: w.thread.clone(), start_iso: w.start_iso.clone(), end_iso: w.end_iso.clone(), nearest: false })
+        }
+    }
+    let open_idx = windows.len()
+    while open_idx > 0u64 {
+        open_idx = open_idx - 1u64
+        let w = windows[open_idx]
+        if !w.has_end && w.start_ms >= 0 && w.start_ms <= ts_ms {
             return .Some(MatchedTurn { id: w.id.clone(), thread: w.thread.clone(), start_iso: w.start_iso.clone(), end_iso: w.end_iso.clone(), nearest: false })
         }
     }
@@ -235,12 +244,16 @@ pub fn parse_antigravity_bytes(bytes: [u8], t0_ms: i64, t1_ms: i64) -> Vec<Cache
                     }
                     let dkey = if !rid.is_empty() { rid } else { "${conv_id}\t${ts}\t${unc}\t${cac}\t${outp}" }
                     let has_named = !raw_m.is_empty()
-                    let keep = match by_rid.lookup(dkey) {
-                        .None => true
-                        .Some(prev) => (!prev.has_named && has_named) || (prev.has_named == has_named && ts < prev.ts_ms)
-                    }
-                    if keep {
-                        by_rid.insert(dkey, AgEntry { has_named: has_named, model: model, ts_ms: ts, conv_id: conv_id.clone(), tokens: [unc, cac, cw, outp] })
+                    match by_rid.lookup(dkey) {
+                        .None => {
+                            by_rid.insert(dkey, AgEntry { has_named: has_named, model: model, ts_ms: ts, conv_id: conv_id.clone(), tokens: [unc, cac, cw, outp] })
+                        }
+                        .Some(prev) => {
+                            let new_named = prev.has_named || has_named
+                            let new_model = if !prev.has_named && has_named { model } else { prev.model.clone() }
+                            let new_ts = if ts > prev.ts_ms { ts } else { prev.ts_ms }
+                            by_rid.insert(dkey, AgEntry { has_named: new_named, model: new_model, ts_ms: new_ts, conv_id: prev.conv_id.clone(), tokens: prev.tokens.clone() })
+                        }
                     }
                 }
             }
