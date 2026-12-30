@@ -3,6 +3,8 @@
 import functools
 import hashlib
 import http.server
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import json
 import lzma
 import os
@@ -10,6 +12,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -26,6 +29,44 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
 
 
 class GiteaCliTests(unittest.TestCase):
+    def test_parse_invocation_pure_host_precedence_auth_and_action_labels(self):
+        loader = SourceFileLoader("gt_wrapper_mod", str(WRAPPER))
+        spec = spec_from_loader(loader.name, loader)
+        mod = module_from_spec(spec)
+        loader.exec_module(mod)
+        parse = mod.parse_invocation
+
+        # Default host when neither CLI flag nor env is set.
+        r_def = parse(["auth", "status"], {})
+        self.assertEqual(r_def["target_host"], "https://gitea.internal.cartwmic.com")
+        self.assertTrue(r_def["set_default_host_env"])
+        self.assertTrue(r_def["needs_auth"])
+        self.assertEqual(r_def["action"], "auth status")
+
+        # Competing GITEA_CLI_HOST must be overridden by both --host and --host= before --.
+        competing = {"GITEA_CLI_HOST": "https://gitea.internal.cartwmic.com"}
+        r_flag = parse(
+            ["api", "--include", "--host", "https://other.example.test", "--user", "alice", "--method", "POST", "--input", "-", "https://other.example.test/api/v1/repos/a/b/pulls/1/merge?x=1"],
+            competing,
+        )
+        self.assertEqual(r_flag["target_host"], "https://other.example.test")
+        self.assertEqual(r_flag["cred_host"], "other.example.test")
+        self.assertEqual(r_flag["action"], "api POST https://other.example.test/api/v1/repos/a/b/pulls/1/merge")
+
+        r_eq = parse(["api", "--host=https://eq.example.test", "repos/a/b/pulls"], competing)
+        self.assertEqual(r_eq["target_host"], "https://eq.example.test")
+        self.assertEqual(r_eq["cred_host"], "eq.example.test")
+        self.assertEqual(r_eq["action"], "api GET repos/a/b/pulls")
+
+        # Flags after -- must not override host or disable auth.
+        r_dd = parse(["api", "repos/a/b", "--", "--host", "https://ignored.test", "--help"], competing)
+        self.assertEqual(r_dd["target_host"], "https://gitea.internal.cartwmic.com")
+        self.assertTrue(r_dd["needs_auth"])
+
+        # Local version and nested help disable auth.
+        self.assertFalse(parse(["--version"], {})["needs_auth"])
+        self.assertFalse(parse(["auth", "--help"], {})["needs_auth"])
+
     def test_installer_verifies_checksum_decompresses_logs_and_records_unexpected_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -142,10 +183,10 @@ class GiteaCliTests(unittest.TestCase):
                 "GITEA_CLI_BIN": str(fake_gt),
             }
 
-            res_ver = subprocess.run(["sh", str(WRAPPER), "--version"], env=base_env, capture_output=True, text=True)
+            res_ver = subprocess.run([sys.executable, str(WRAPPER), "--version"], env=base_env, capture_output=True, text=True)
             self.assertEqual(res_ver.returncode, 0, res_ver.stderr)
             self.assertIn("TOKEN=\n", res_ver.stdout)
-            res_help = subprocess.run(["sh", str(WRAPPER), "auth", "--help"], env=base_env, capture_output=True, text=True)
+            res_help = subprocess.run([sys.executable, str(WRAPPER), "auth", "--help"], env=base_env, capture_output=True, text=True)
             self.assertEqual(res_help.returncode, 0, res_help.stderr)
             self.assertIn("TOKEN=\n", res_help.stdout)
             self.assertFalse(git_log.exists(), "version and nested --help should not invoke git credential fill")
@@ -155,38 +196,39 @@ class GiteaCliTests(unittest.TestCase):
                 "GITEA_CLI_HOST": "https://example.test",
                 "GITEA_TOKEN": "explicit-tok",
             }
-            res_get = subprocess.run(["sh", str(WRAPPER), "api", "repos/a/b/pulls/1"], env=explicit_env, capture_output=True, text=True)
+            res_get = subprocess.run([sys.executable, str(WRAPPER), "api", "repos/a/b/pulls/1"], env=explicit_env, capture_output=True, text=True)
             self.assertEqual(res_get.returncode, 0, res_get.stderr)
             self.assertIn("HOST=https://example.test\n", res_get.stdout)
             self.assertIn("TOKEN=explicit-tok\n", res_get.stdout)
             self.assertIn("ARGS=api repos/a/b/pulls/1\n", res_get.stdout)
 
-            res_post = subprocess.run(["sh", str(WRAPPER), "api", "-X", "POST", "repos/a/b/pulls/1/merge"], env=explicit_env, capture_output=True, text=True)
+            res_post = subprocess.run([sys.executable, str(WRAPPER), "api", "-X", "POST", "repos/a/b/pulls/1/merge"], env=explicit_env, capture_output=True, text=True)
             self.assertEqual(res_post.returncode, 0, res_post.stderr)
             self.assertIn("HOST=https://example.test\n", res_post.stdout)
             self.assertIn("TOKEN=explicit-tok\n", res_post.stdout)
             self.assertIn("ARGS=api -X POST repos/a/b/pulls/1/merge\n", res_post.stdout)
             self.assertFalse(git_log.exists(), "explicit GITEA_TOKEN should not invoke git credential fill")
 
-            res_auth = subprocess.run(["sh", str(WRAPPER), "auth", "status"], env=base_env, capture_output=True, text=True)
+            res_auth = subprocess.run([sys.executable, str(WRAPPER), "auth", "status"], env=base_env, capture_output=True, text=True)
             self.assertEqual(res_auth.returncode, 0, res_auth.stderr)
             self.assertIn("HOST=https://gitea.internal.cartwmic.com\n", res_auth.stdout)
             self.assertIn("TOKEN=tok-from-cred\n", res_auth.stdout)
             self.assertIn("ARGS=auth status\n", res_auth.stdout)
             self.assertTrue(git_log.exists())
 
-            # T3's exact API command form targeting another host via --host must never receive the home token,
-            # must forward args and stdin body intact, and must log the selected host and full operation.
+            # Competing GITEA_CLI_HOST set to the home server must still be overridden by --host,
+            # never leaking the home token, and forwarding args and stdin body intact.
+            competing_env = {**base_env, "GITEA_CLI_HOST": "https://gitea.internal.cartwmic.com"}
             res_other = subprocess.run(
                 [
-                    "sh", str(WRAPPER), "api", "--include",
+                    sys.executable, str(WRAPPER), "api", "--include",
                     "--host", "https://other.example.test",
                     "--user", "alice",
                     "--method", "POST",
                     "--input", "-",
                     "https://other.example.test/api/v1/repos/a/b/pulls/1/merge",
                 ],
-                env=base_env,
+                env=competing_env,
                 input='{"merge":"squash"}',
                 capture_output=True,
                 text=True,
@@ -198,15 +240,15 @@ class GiteaCliTests(unittest.TestCase):
             self.assertNotIn("tok-from-cred", res_other.stdout)
             self.assertIn("host=other.example.test", git_log.read_text())
 
-            # Equals form (--host=<non-default>) must also override default host and never leak the home token.
+            # Equals form (--host=<non-default>) must also override competing GITEA_CLI_HOST and never leak the home token.
             res_eq = subprocess.run(
                 [
-                    "sh", str(WRAPPER), "api", "--include",
+                    sys.executable, str(WRAPPER), "api", "--include",
                     "--host=https://eq.example.test",
                     "--method", "GET",
                     "https://eq.example.test/api/v1/repos/a/b/pulls",
                 ],
-                env=base_env,
+                env=competing_env,
                 capture_output=True,
                 text=True,
             )
@@ -218,7 +260,7 @@ class GiteaCliTests(unittest.TestCase):
             # T3's exact API command form targeting the home host via --host= receives the home token and matching host env.
             res_home_t3 = subprocess.run(
                 [
-                    "sh", str(WRAPPER), "api", "--include",
+                    sys.executable, str(WRAPPER), "api", "--include",
                     "--host=https://gitea.internal.cartwmic.com",
                     "--method", "GET",
                     "https://gitea.internal.cartwmic.com/api/v1/repos/a/b/pulls",
@@ -233,12 +275,12 @@ class GiteaCliTests(unittest.TestCase):
             self.assertIn("ARGS=api --include --host=https://gitea.internal.cartwmic.com --method GET https://gitea.internal.cartwmic.com/api/v1/repos/a/b/pulls\n", res_home_t3.stdout)
 
             # Short failing diagnostic with internal tab must replay stderr and preserve redacted text in JSON.
-            res_fail_short = subprocess.run(["sh", str(WRAPPER), "fail-short"], env=base_env, capture_output=True, text=True)
+            res_fail_short = subprocess.run([sys.executable, str(WRAPPER), "fail-short"], env=base_env, capture_output=True, text=True)
             self.assertEqual(res_fail_short.returncode, 4)
             self.assertIn("simulated\tfailure", res_fail_short.stderr)
 
             # Failing command with token spanning across the 160-char boundary must redact before truncating.
-            res_fail_long = subprocess.run(["sh", str(WRAPPER), "fail-long"], env=base_env, capture_output=True, text=True)
+            res_fail_long = subprocess.run([sys.executable, str(WRAPPER), "fail-long"], env=base_env, capture_output=True, text=True)
             self.assertEqual(res_fail_long.returncode, 5)
             self.assertIn(pad, res_fail_long.stderr)
 
@@ -269,7 +311,7 @@ class GiteaCliTests(unittest.TestCase):
             refuse_bin = tmp_path / "agent-refuse"
             refuse_bin.symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")
             missing_env = {**base_env, "GITEA_CLI_BIN": str(tmp_path / "missing")}
-            res_miss = subprocess.run(["sh", str(WRAPPER), "version"], env=missing_env, capture_output=True, text=True)
+            res_miss = subprocess.run([sys.executable, str(WRAPPER), "version"], env=missing_env, capture_output=True, text=True)
             self.assertEqual(res_miss.returncode, 127)
             self.assertIn("binary not found", res_miss.stderr)
 

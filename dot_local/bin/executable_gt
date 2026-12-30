@@ -1,152 +1,214 @@
-#!/bin/sh
-# Wrapper for the Gitea CLI (`gt`): defaults GITEA_CLI_HOST to the homelab server when no --host flag is given,
-# and reads GITEA_TOKEN via `git credential fill` for the selected host when unset (skipped for version/help).
-# Writes no token file itself; git's credential helper may use its own cache. Logs each outcome to gitea-cli.jsonl.
-set -eu
+#!/usr/bin/env python3
+"""Wrapper for the Gitea CLI (`gt`).
 
-start_ms=$(python3 -IB -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo 0)
-action_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+Defaults GITEA_CLI_HOST to the homelab server when no --host flag is given,
+reads GITEA_TOKEN via `git credential fill` for the selected host when unset
+(skipped for version/help commands), writes no token file itself (git's helper
+may use its own cache), and logs each outcome to gitea-cli.jsonl.
+"""
 
-bin="${GITEA_CLI_BIN:-$HOME/.local/share/gitea-cli/gt}"
-if [ ! -x "$bin" ]; then
-  exec agent-refuse gt binary-missing 127 "binary not found at $bin (run ~/.local/user_scripts/install_gitea_cli.sh)"
-fi
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
 
-subcmd="${1:-}"
-needs_auth=1
-case "$subcmd" in
-  "" | version | --version | -v | help | --help | -h) needs_auth=0 ;;
-esac
+DEFAULT_HOST = "https://gitea.internal.cartwmic.com"
+NO_AUTH_SUBCOMMANDS = frozenset({"", "version", "--version", "-v", "help", "--help", "-h"})
+API_VALUE_FLAGS = frozenset({"-F", "--field", "-H", "--header", "--input", "--output-file", "--host", "--user", "--max-pages"})
 
-cli_host=""
-expect_host=0
-for arg in "$@"; do
-  if [ "$expect_host" -eq 1 ]; then
-    cli_host="$arg"
-    expect_host=0
-    continue
-  fi
-  case "$arg" in
-    --) break ;;
-    --help | -h) needs_auth=0 ;;
-    --host) expect_host=1 ;;
-    --host=*) cli_host="${arg#--host=}" ;;
-  esac
-done
 
-if [ -n "$cli_host" ]; then
-  target_host="$cli_host"
-elif [ -n "${GITEA_CLI_HOST:-}" ]; then
-  target_host="$GITEA_CLI_HOST"
-else
-  target_host="https://gitea.internal.cartwmic.com"
-  export GITEA_CLI_HOST="$target_host"
-fi
+def parse_invocation(argv, env):
+    """Pure parser for gt wrapper arguments and host/auth/action selection."""
+    subcmd = argv[0] if argv else ""
+    needs_auth = subcmd not in NO_AUTH_SUBCOMMANDS
+    cli_host = None
+    expect_host = False
+    for arg in argv:
+        if expect_host:
+            cli_host = arg
+            expect_host = False
+            continue
+        if arg == "--":
+            break
+        if arg in ("--help", "-h"):
+            needs_auth = False
+        elif arg == "--host":
+            expect_host = True
+        elif arg.startswith("--host="):
+            cli_host = arg[len("--host="):]
 
-action="$subcmd"
-if [ "$subcmd" = "api" ]; then
-  method="GET"
-  endpoint=""
-  expect_val=""
-  shift_seen=0
-  for arg in "$@"; do
-    if [ "$shift_seen" -eq 0 ]; then shift_seen=1; continue; fi
-    if [ -n "$expect_val" ]; then
-      if [ "$expect_val" = "method" ]; then method="$arg"; fi
-      expect_val=""
-      continue
-    fi
-    case "$arg" in
-      --) break ;;
-      -X | --method) expect_val="method" ;;
-      -X*) method="${arg#-X}" ;;
-      --method=*) method="${arg#--method=}" ;;
-      -F | --field | -H | --header | --input | --output-file | --host | --user | --max-pages) expect_val="skip" ;;
-      -*) ;;
-      *) if [ -z "$endpoint" ]; then endpoint="${arg%%\?*}"; fi ;;
-    esac
-  done
-  action="api ${method}${endpoint:+ $endpoint}"
-elif [ "$#" -ge 2 ]; then
-  case "$2" in
-    -*) ;;
-    *) action="$subcmd $2" ;;
-  esac
-fi
+    env_host = env.get("GITEA_CLI_HOST") or ""
+    if cli_host:
+        target_host = cli_host
+        set_default_host_env = False
+    elif env_host:
+        target_host = env_host
+        set_default_host_env = False
+    else:
+        target_host = DEFAULT_HOST
+        set_default_host_env = True
 
-auth_source="none"
-if [ -n "${GITEA_TOKEN:-}" ]; then
-  auth_source="env"
-elif [ "$needs_auth" -eq 1 ]; then
-  scheme="https"
-  host="$target_host"
-  case "$host" in
-    http://*)  scheme="http"; host="${host#http://}" ;;
-    https://*) scheme="https"; host="${host#https://}" ;;
-  esac
-  host="${host%%/*}"
-  if [ -n "$host" ]; then
-    cred=$(printf 'protocol=%s\nhost=%s\n\n' "$scheme" "$host" | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null || true)
-    token=$(printf '%s\n' "$cred" | awk -F= '$1 == "password" { sub(/^password=/, ""); print; exit }')
-    if [ -n "$token" ]; then
-      export GITEA_TOKEN="$token"
-      export GITEA_CLI_HOST="$target_host"
-      auth_source="git-credential"
-    fi
-  fi
-fi
+    action = subcmd
+    if subcmd == "api":
+        method = "GET"
+        endpoint = ""
+        expect_val = None
+        for arg in argv[1:]:
+            if expect_val is not None:
+                if expect_val == "method":
+                    method = arg
+                expect_val = None
+                continue
+            if arg == "--":
+                break
+            if arg in ("-X", "--method"):
+                expect_val = "method"
+            elif arg.startswith("-X") and len(arg) > 2:
+                method = arg[2:]
+            elif arg.startswith("--method="):
+                method = arg[len("--method="):]
+            elif arg in API_VALUE_FLAGS:
+                expect_val = "skip"
+            elif not arg.startswith("-") and not endpoint:
+                endpoint = arg.split("?", 1)[0]
+        action = f"api {method}" + (f" {endpoint}" if endpoint else "")
+    elif len(argv) >= 2 and not argv[1].startswith("-"):
+        action = f"{subcmd} {argv[1]}"
 
-err_file=$(mktemp "${TMPDIR:-/tmp}/gt-err.XXXXXX" 2>/dev/null || echo "")
-cleanup() {
-  if [ -n "$err_file" ]; then rm -f "$err_file"; fi
-}
-trap cleanup EXIT
+    parsed = urllib.parse.urlparse(target_host if "://" in target_host else f"https://{target_host}")
+    cred_scheme = parsed.scheme or "https"
+    cred_host = parsed.netloc or ""
+    return {
+        "subcmd": subcmd,
+        "needs_auth": needs_auth,
+        "target_host": target_host,
+        "set_default_host_env": set_default_host_env,
+        "cred_scheme": cred_scheme,
+        "cred_host": cred_host,
+        "action": action[:120],
+    }
 
-rc=0
-if [ -n "$err_file" ]; then
-  "$bin" "$@" 2>"$err_file" || rc=$?
-  cat "$err_file" >&2
-else
-  "$bin" "$@" || rc=$?
-fi
 
-end_ms=$(python3 -IB -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo "$start_ms")
-dur_ms=$((end_ms - start_ms))
-[ "$dur_ms" -ge 0 ] || dur_ms=0
+def _lookup_git_credential(scheme, host, env):
+    if not host:
+        return None
+    ask = f"protocol={scheme}\nhost={host}\n\n"
+    try:
+        done = subprocess.run(
+            ["git", "credential", "fill"],
+            input=ask,
+            capture_output=True,
+            text=True,
+            env={**env, "GIT_TERMINAL_PROMPT": "0"},
+            timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    for line in done.stdout.splitlines():
+        if line.startswith("password="):
+            return line[len("password="):] or None
+    return None
 
-state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness"
-if (umask 077 && mkdir -p "$state_dir") 2>/dev/null; then
-  REC_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  REC_ACTION_ID="$action_id" \
-  REC_COMMAND="$subcmd" \
-  REC_ACTION="$action" \
-  REC_HOST="$target_host" \
-  REC_AUTH="$auth_source" \
-  REC_DUR="$dur_ms" \
-  REC_EXIT="$rc" \
-  REC_ERR_FILE="$err_file" \
-  python3 -IB -c 'import json, os
-row = {
-    "ts": os.environ["REC_TS"],
-    "action_id": os.environ["REC_ACTION_ID"],
-    "command": os.environ["REC_COMMAND"],
-    "action": os.environ["REC_ACTION"][:120],
-    "host": os.environ["REC_HOST"],
-    "auth": os.environ["REC_AUTH"],
-    "duration_ms": int(os.environ["REC_DUR"]),
-    "exit": int(os.environ["REC_EXIT"]),
-}
-err_file = os.environ.get("REC_ERR_FILE", "")
-if row["exit"] != 0 and err_file and os.path.isfile(err_file):
-    with open(err_file, "r", encoding="utf-8", errors="replace") as fh:
-        line = fh.readline().strip()
-    token = os.environ.get("GITEA_TOKEN", "")
-    if token:
-        line = line.replace(token, "<redacted>")
-    if line:
-        row["error"] = line[:160]
-print(json.dumps(row, separators=(",", ":")))
-' >> "$state_dir/gitea-cli.jsonl" 2>/dev/null || true
-fi
 
-exit "$rc"
+def _write_log(row, env):
+    state_base = env.get("XDG_STATE_HOME") or os.path.join(env.get("HOME", os.path.expanduser("~")), ".local/state")
+    state_dir = Path(state_base) / "agent-harness"
+    try:
+        old_umask = os.umask(0o077)
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            with open(state_dir / "gitea-cli.jsonl", "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+        finally:
+            os.umask(old_umask)
+    except OSError:
+        pass
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    env = dict(os.environ)
+    start_ms = time.monotonic() * 1000.0
+    action_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
+
+    home = env.get("HOME", os.path.expanduser("~"))
+    bin_path = env.get("GITEA_CLI_BIN") or os.path.join(home, ".local/share/gitea-cli/gt")
+    if not (os.path.isfile(bin_path) and os.access(bin_path, os.X_OK)):
+        os.execvp(
+            "agent-refuse",
+            [
+                "agent-refuse",
+                "gt",
+                "binary-missing",
+                "127",
+                f"binary not found at {bin_path} (run ~/.local/user_scripts/install_gitea_cli.sh)",
+            ],
+        )
+
+    parsed = parse_invocation(args, env)
+    child_env = dict(env)
+    if parsed["set_default_host_env"]:
+        child_env["GITEA_CLI_HOST"] = parsed["target_host"]
+
+    auth_source = "none"
+    if child_env.get("GITEA_TOKEN"):
+        auth_source = "env"
+    elif parsed["needs_auth"]:
+        token = _lookup_git_credential(parsed["cred_scheme"], parsed["cred_host"], child_env)
+        if token:
+            child_env["GITEA_TOKEN"] = token
+            child_env["GITEA_CLI_HOST"] = parsed["target_host"]
+            auth_source = "git-credential"
+
+    err_line = ""
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="gt-err.", delete=False) as tf:
+            tmp_path = tf.name
+        with open(tmp_path, "wb") as err_fh:
+            done = subprocess.run([bin_path, *args], env=child_env, stderr=err_fh)
+        rc = done.returncode
+        with open(tmp_path, "rb") as err_in:
+            raw_err = err_in.read()
+        if raw_err:
+            sys.stderr.buffer.write(raw_err)
+            sys.stderr.buffer.flush()
+            if rc != 0:
+                first = raw_err.decode("utf-8", errors="replace").splitlines()[0].strip()
+                tok = child_env.get("GITEA_TOKEN", "")
+                if tok:
+                    first = first.replace(tok, "<redacted>")
+                err_line = first[:160]
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    dur_ms = max(0, int(time.monotonic() * 1000.0 - start_ms))
+    row = {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "action_id": action_id,
+        "command": parsed["subcmd"],
+        "action": parsed["action"],
+        "host": parsed["target_host"],
+        "auth": auth_source,
+        "duration_ms": dur_ms,
+        "exit": rc,
+    }
+    if err_line:
+        row["error"] = err_line
+    _write_log(row, env)
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
