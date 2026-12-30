@@ -183,7 +183,7 @@ function checkWords(record, sendWithMissing, file) {
 }
 /** Opens a card. The answer goes to the thread that asked. Without one the Coordinator gets it. */
 function askCard(ask) {
-  const { saveCardStory } = require(root + "/change/story.ts");
+  const { saveCardStory } = require(root + "/workflow_clients/land-io.ts");
   const id = workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
   if (ask.background) {
     try { saveCardStory(id, ask.background); } catch { /* non-fatal: card is open */ }
@@ -349,7 +349,7 @@ async function settle() {
   if (!record?.rounds.length) throw Error("There is no review of #" + arg + ". Run change review " + arg);
   const io = landIo({ repo, projectPath: process.cwd() });
   const required = await requiredReviewers(record, reviewers, io.evidence);
-  const { extractStory, formatStory, storyProblem } = require(root + "/change/story.ts");
+  const { extractStory, formatStory, storyProblem } = require(root + "/change/intent.ts");
   let owner = false;
   const storyFlags = {};
   const positional = [];

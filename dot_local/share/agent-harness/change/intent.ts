@@ -1,7 +1,91 @@
 // Pure approval contract. Storage, the decision inbox and Main are adapters.
 import { createHash } from "node:crypto";
-import { extractStory, formatStory, storyProblem } from "./story.ts";
-import type { CardStory } from "./story.ts";
+
+export type CardStory = {
+  what: string;
+  happened: string;
+  his_words: string;
+  today: string;
+};
+
+const STORY_FIELDS = ["what", "happened", "his_words", "today"] as const;
+export { STORY_FIELDS };
+const NO_SAID_PHRASE = "he has not said anything on this";
+const MSG_LINK_RE = /(?:t3-citation|t3-thread):\/\/\S+/i;
+const FILLER_PATTERNS = [
+  /\bleft one issue unresolved\b/i,
+  /\bthe review left\b.*\bunresolved\b/i,
+  /\bthe lead needs your decision before the change can go ahead\b/i,
+  /\bthe release check for change\s+\d+\b.*\bneeds your decision because\b/i,
+  /\bcheck the numbered lines\b/i,
+  /^(?:tbd|todo|n\/?a|none|see above|as before|same as before|unknown)\.?$/i,
+];
+
+function cleanStory(value: unknown): string {
+  return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+}
+
+export function extractStory(input: Record<string, unknown> | undefined | null): CardStory {
+  const src = input && typeof input === "object" ? input : {};
+  const nested = src.story && typeof src.story === "object" ? (src.story as Record<string, unknown>) : {};
+  return {
+    what: cleanStory("what" in nested ? nested.what : src.what),
+    happened: cleanStory("happened" in nested ? nested.happened : src.happened),
+    his_words: cleanStory("his_words" in nested ? nested.his_words : src.his_words),
+    today: cleanStory("today" in nested ? nested.today : src.today),
+  };
+}
+
+export function isFiller(text: string): boolean {
+  const s = cleanStory(text);
+  return !s || FILLER_PATTERNS.some(pat => pat.test(s));
+}
+
+export function hisWordsOk(text: string): boolean {
+  const s = cleanStory(text);
+  if (!s) return false;
+  if (s.toLowerCase().replace(/\.+$/, "") === NO_SAID_PHRASE) return true;
+  return MSG_LINK_RE.test(s);
+}
+
+export function storyProblem(input: Record<string, unknown> | undefined | null, requireChoices = true): string | null {
+  const story = extractStory(input);
+  const missing: string[] = STORY_FIELDS.filter(f => !story[f]);
+  if (requireChoices) {
+    const choices = input && typeof input === "object" ? input.choices : undefined;
+    if (!Array.isArray(choices) || choices.length === 0) missing.push("choices");
+  }
+  if (missing.length) {
+    return (
+      "missing required story field(s): " + missing.join(", ") +
+      '. Supply what (what it is and does), happened (what happened and when), ' +
+      'his_words (his words with a t3-citation:// or t3-thread:// link, or "he has not said anything on this"), ' +
+      "today (what is true today), and choices."
+    );
+  }
+  for (const field of ["what", "happened", "today"] as const) {
+    if (isFiller(story[field])) {
+      return `story field "${field}" is generic filler and does not tell the story: "${story[field].slice(0, 120)}". Write the real plain-English facts for this item.`;
+    }
+  }
+  if (!hisWordsOk(story.his_words)) {
+    return 'story field "his_words" must include a message link (t3-citation:// or t3-thread://) with his words, or say "he has not said anything on this" after checking.';
+  }
+  return null;
+}
+
+function ensureSentence(text: string): string {
+  const s = cleanStory(text);
+  if (!s) return "";
+  return /[.?!\"'”’)]$/.test(s) ? s : s + ".";
+}
+
+export function formatStory(input: Record<string, unknown> | CardStory, decision = ""): string {
+  const story = extractStory(input as Record<string, unknown>);
+  const body = STORY_FIELDS.map(f => ensureSentence(story[f])).filter(Boolean).join(" ");
+  const q = cleanStory(decision || (typeof (input as Record<string, unknown>)?.decision === "string" ? (input as Record<string, unknown>).decision : ""));
+  return q && body ? `${q}\n\n${body}` : body || q;
+}
 
 export type Intent = {
   repo: string;

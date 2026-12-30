@@ -454,3 +454,21 @@ const requiredReviewers = async (record: ReviewRecord | null, all: Reviewer[], e
     last.required!.some(r => r.model === s.model && r.name === s.name)) ? selected : all;
 }
 export { requiredReviewers };
+
+export function saveCardStory(runId: string, storyText: string, stateDir?: string): void {
+  const rid = typeof runId === "string" ? runId.replace(/\s+/g, " ").trim() : "";
+  const text = typeof storyText === "string" ? storyText.trim() : "";
+  if (!rid || !text) return;
+  const dir = stateDir || path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops");
+  const file = path.join(dir, "card-paragraphs.json");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let data: Record<string, string> = {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed as Record<string, string>;
+  } catch { /* fresh file */ }
+  data[rid] = text;
+  const tmp = path.join(dir, `.card-paragraphs-${process.pid}-${Date.now()}.tmp`);
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+  fs.renameSync(tmp, file);
+}

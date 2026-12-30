@@ -1243,7 +1243,7 @@ reviewed(7,withFinding({serious:true}));
 const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner','--happened','2026-01-02 Reviewer flagged keeping line 2 behavior on PR #7.','--today','PR #7 is waiting for owner decision on keeping this behavior.'],{cwd:projectPath,env:{...process.env,...env}});
 settle({T3CODE_THREAD_ID:'lead-thread'});
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
-assert.match(asked().background,/^\d{4}-\d\d-\d\d .*change 7.*unresolved/);
+assert.match(asked().background,/Order search keeps spaces.*2026-01-02 Reviewer flagged keeping line 2 behavior on PR #7/);
 settle({});
 assert.match(asked().key,/^land-finding-/); assert(!('replyThreadId' in asked()));
 const request=(source,env)=>{ fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source,examples:['You type a price and its spaces stay.']}));

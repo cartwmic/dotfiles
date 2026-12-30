@@ -304,4 +304,3 @@ def format_paste_card(number: int, need: dict) -> str:
             elif isinstance(c, str) and c.strip():
                 lines.append(f"- {c.strip()}")
     return "\n".join(lines)
-

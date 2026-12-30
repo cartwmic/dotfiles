@@ -3,9 +3,8 @@
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import * as timers from "node:timers/promises";
-import { answered, legacyReservedDecision, reservedQuestion } from "../change/intent.ts";
-import { extractStory, formatStory, storyProblem } from "../change/story.ts";
-import type { CardStory } from "../change/story.ts";
+import { answered, extractStory, formatStory, legacyReservedDecision, reservedQuestion, storyProblem } from "../change/intent.ts";
+import type { CardStory } from "../change/intent.ts";
 import type { overrideTarget } from "../change/override.ts";
 import { fitsKey, fitsQuestion, markKey, markQuestion, openReasons, refusedBefore, shownDoubts } from "../change/review.ts";
 import { loadSeatModels } from "../seats/load-seat-models.ts";
