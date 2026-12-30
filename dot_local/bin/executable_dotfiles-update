@@ -47,6 +47,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 
 EXIT_CONFLICT = 3
 KEPT_COMMIT = ".local/state/agent-host/dotfiles-commit"   # below home; there while the agent host follows another computer (agent-host-sync)
@@ -246,7 +248,7 @@ def classify(entries, state, dirs, home):
     return clean, held, scripts, waiting
 
 
-def released_copy(path, entry, record):
+def released_copy(path, entry, record, heads):
     if not entry or record.get("type") != "file":
         return None
     rel = entry.get("sourceRelative") or ""
@@ -273,8 +275,11 @@ def released_copy(path, entry, record):
             return None
         if not stat.S_ISREG(os.lstat(source).st_mode) or git("status", "--porcelain", "--", rel):
             return None
-        head = git("rev-parse", "HEAD").strip()
-        if head not in git("rev-list", "--first-parent", "origin/main").splitlines():
+        if root not in heads:
+            head = git("rev-parse", "HEAD").strip()
+            heads[root] = head if head in git("rev-list", "--first-parent", "origin/main").splitlines() else None
+        head = heads[root]
+        if not head:
             return None
         blob = git("hash-object", "--no-filters", "--", path).strip()
         history = git("log", "--no-color", "--first-parent", "--no-renames", "--raw", "--no-abbrev", "--format=%H", head, "--", rel)
@@ -285,9 +290,7 @@ def released_copy(path, entry, record):
             if not line.startswith(b":"):
                 commit = line.decode("ascii")
                 continue
-            _, git_mode, _, new, change = line.split(b"\t", 1)[0].split()
-            if change == b"D":
-                break
+            _, git_mode, _, new, _ = line.split(b"\t", 1)[0].split()
             if git_mode in (b"100644", b"100755") and new == blob and commit != head.decode():
                 with open(path, "rb") as handle:
                     data = handle.read()
@@ -385,15 +388,18 @@ def git_externals(home):
 
 
 def write_record(home, record):
-    """One JSON line per real run in ~/.local/state/dotfiles-update/log.jsonl: what was applied, taken, kept, held, run, and the exit code (design
-    principle 14: a record that survives the terminal). A failure to write it is said, not fatal."""
     try:
         directory = os.path.join(home, ".local/state/dotfiles-update")
         os.makedirs(directory, exist_ok=True)
         with open(os.path.join(directory, "log.jsonl"), "a") as handle:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
+            if "restored" in record:
+                handle.flush()
+                os.fsync(handle.fileno())
+        return True
     except OSError as error:
         print("dotfiles-update: could not write its run record: %s" % error)
+        return False
 
 
 def main(argv):
@@ -403,7 +409,8 @@ def main(argv):
     parser.add_argument("--keep-local", action="append", default=[], metavar="PATH")
     parser.add_argument("--take-source", action="append", default=[], metavar="PATH")
     args = parser.parse_args(argv)
-    record = {"time": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "argv": argv}
+    started = time.monotonic()
+    record = {"run": uuid.uuid4().hex, "time": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "argv": argv}
     try:
         code = run(args, record)
     except BaseException as error:  # an unexpected failure or Ctrl-C is recorded too, then raised as it is
@@ -411,9 +418,10 @@ def main(argv):
         if not args.dry_run and record.get("home"):
             write_record(record.pop("home"), record)
         raise
-    record["exit"] = code
+    record.update(exit=code, seconds=time.monotonic() - started)
     if not args.dry_run and record.get("home"):
-        write_record(record.pop("home"), record)
+        if not write_record(record.pop("home"), record) and any("release" in row for row in record.get("taken", [])):
+            return 1
     return code
 
 
@@ -482,10 +490,10 @@ def run(args, record):
         return managed_cache[0]
 
     try:
-        restored, expected = {}, {}
+        restored, expected, heads = {}, {}, {}
         for path in unresolved.copy():
             if held[path] == "edited here":
-                release = released_copy(path, managed_paths().get(path), state[path])
+                release = released_copy(path, managed_paths().get(path), state[path], heads)
                 if release:
                     restored[path], expected[path] = release
                     unresolved.remove(path)
@@ -519,6 +527,12 @@ def run(args, record):
 
     runs, externals, applied_paths = [], [], []
 
+    def taken_row(path):
+        row = {"path": tilde(path, home), "saved": counts[path][0] if counts[path] else None}
+        if path in restored:
+            row["release"] = restored[path]
+        return row
+
     def partial():
         """On a run that stops after changing files, say what was already done: the record has it too (round 5 f1)."""
         if applied_paths or any(counts[p] for p in taken):
@@ -536,6 +550,9 @@ def run(args, record):
                         saved = counts[path][0]
                         if not saved or not is_chezmoi_own(saved, expected[path]) or not is_chezmoi_own(path, expected[path]):
                             raise RuntimeError("restored file or backup changed before apply: " + path)
+                restored_rows = [taken_row(p) for p in taken if p in restored]
+                if restored_rows and not write_record(home, {"run": record["run"], "time": record["time"], "restored": restored_rows}):
+                    raise RuntimeError("could not record restored files before applying them")
                 targets = clean + taken
                 if targets:
                     # --recursive=false: a pending directory is applied as itself, never as everything inside it, which could hold an edited file
@@ -577,8 +594,7 @@ def run(args, record):
                 return 1
     finally:
         record.update(applied=[tilde(p, home) for p in (applied_paths if not args.dry_run else clean + taken + follow)],
-                      taken=[{"path": tilde(p, home), "saved": counts[p][0] if counts[p] else None,
-                              **({"release": restored[p]} if p in restored else {})} for p in taken], kept=[tilde(p, home) for p in kept],
+                      taken=[taken_row(p) for p in taken], kept=[tilde(p, home) for p in kept],
                       held=[{"path": tilde(p, home), "reason": held[p]} for p in unresolved], waiting=[tilde(p, home) for p in still_waiting],
                       externals=[tilde(p, home) for p in externals])
 

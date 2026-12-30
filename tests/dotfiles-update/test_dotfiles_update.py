@@ -142,12 +142,48 @@ class DotfilesUpdate(unittest.TestCase):
         result = self.update()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.read(".a"), "latest\n")
-        record = json.loads(self.read(".local/state/dotfiles-update/log.jsonl"))
+        before, record = map(json.loads, self.read(".local/state/dotfiles-update/log.jsonl").splitlines())
+        self.assertEqual(before["run"], record["run"])
+        self.assertEqual(before["restored"], record["taken"])
+        self.assertGreaterEqual(record["seconds"], 0)
         self.assertEqual(record["held"], [])
         saved, = record["taken"]
         self.assertEqual(saved["path"], "~/.a")
         self.assertEqual(saved["release"][:12], release)
         self.assertEqual(Path(saved["saved"]).read_text(), "restored\n")
+
+    def test_match_before_deletion_and_reintroduction(self):
+        release = self.restore_release()
+        (self.src / "dot_a").unlink()
+        self.commit("remove")
+        self.write("dot_a", "back again\n")
+        self.commit("restore path")
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(release, result.stdout)
+        self.assertEqual(self.read(".a"), "back again\n")
+
+    def test_unwritable_log_stops_automatic_replacement(self):
+        self.restore_release()
+        (self.home / ".local/state/dotfiles-update/log.jsonl").mkdir(parents=True)
+        result = self.update()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.read(".a"), "restored\n")
+
+    def test_installed_updater_pulls_and_recognizes_a_release(self):
+        dest = self.src / "dot_local/bin/executable_dotfiles-update"
+        dest.parent.mkdir(parents=True)
+        shutil.copyfile(SCRIPT, dest)
+        self.commit("install updater")
+        self.assertEqual(self.chezmoi("apply").returncode, 0)
+        release = self.restore_release()
+        subprocess.run(["git", "-C", str(self.src), "reset", "--hard", "HEAD^"], check=True, capture_output=True)
+        result = subprocess.run([self.home / ".local/bin/dotfiles-update"], env=self.env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(self.git_head(), release)
+        self.assertEqual(self.read(".a"), "latest\n")
+        self.assertIn(release, result.stdout)
 
     def test_keep_restored_release(self):
         self.restore_release()

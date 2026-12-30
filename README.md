@@ -752,8 +752,9 @@ What it prints, every time:
 - `nothing to update.` when no file or changed script is pending. `chezmoi status` still lists every `run_after_` script after every apply (they run on
   every apply by design, for example `75_instances_reconcile.sh`); that is not a pending change, so it says `clean: N always-run script(s)` and why,
   and still runs them as `chezmoi apply` would.
-- A record of every real run (not `--dry-run`): one JSON line in `~/.local/state/dotfiles-update/log.jsonl` with the source commits, what was applied, taken (and
-  where your copy was saved), kept, held (with the reason), waiting, the scripts with their exit codes, and the exit code.
+- A record of every real run (not `--dry-run`): a final JSON line in `~/.local/state/dotfiles-update/log.jsonl` with the source commits, what was applied, taken (and
+  where your copy was saved), kept, held (with the reason), waiting, the scripts with their exit codes, elapsed seconds and the exit code.
+  Before replacing restored files the updater writes their release and backup paths under the same run ID. If that fails, it stops before applying files.
 
 Exit 0: everything applied. Exit 3: something is held and needs a decision (the list is printed). Exit 1: the pull, a read or an apply failed.
 Decide each held path with a flag, no prompts, then run it again: `--take-source PATH` saves your copy under
