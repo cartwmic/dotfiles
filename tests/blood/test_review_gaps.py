@@ -19,6 +19,8 @@ import t3_store  # noqa: E402
 def _build_binary(out_dir: Path) -> Path | None:
     binary = out_dir / "review-gaps"
     blood = compiler()
+    if not blood and BLOOD_CLI.check_clang()[0] and BLOOD_CLI.read_pin(PINS, "blood", BLOOD_CLI.host_platform()):
+        blood = BLOOD_CLI.ensure_cached_blood(PINS)
     if not blood:
         platform = BLOOD_CLI.host_platform()
         pin = BLOOD_CLI.read_pin(PINS, PKG.name, platform)

@@ -222,6 +222,97 @@ class PinAndChangedTests(unittest.TestCase):
                     self.assertIsNotNone(row)
                     self.assertEqual(row[2], f"{name}-{stamp[:12]}-{platform}.tar.gz")
 
+    @staticmethod
+    def release_image(machine, code):
+        import struct
+        image = bytearray(512)
+        if machine is None:
+            struct.pack_into("<8I", image, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 152, 0, 0)
+            struct.pack_into("<II56xI", image, 32, 0x19, 152, 1)
+            struct.pack_into("<16s16s8xQI12xI", image, 104, b"__text", b"__TEXT",
+                             len(code), 512, 0x80000000)
+        else:
+            struct.pack_into("<7s9xHH20xQ10xHHH", image, 0, b"\x7fELF\x02\x01\x01",
+                             3, machine, 64, 64, 3, 1)
+            struct.pack_into("<IIQQQQ", image, 128, 0, 3, 0, 0, 256, 7)
+            struct.pack_into("<IIQQQQ", image, 192, 1, 1, 6, 0, 512, len(code))
+            image[256:263] = b"\0.text\0"
+        return bytes(image) + code
+
+    def test_release_preserves_data_and_embedded_addresses(self):
+        import runpy
+        release_text = runpy.run_path(str(ROOT / "scripts/blood_release.py"))["release_text"]
+
+        noise = b"\x01x@2.ab3c\x01"
+        address = b"person@domain.test"
+        code = noise + b"\x01" + address + b"\x01a@b.co\x01literal\x00"
+        for machine in (62, 183, None):
+            with self.subTest(machine=machine):
+                raw = self.release_image(machine, code) + b"\x01" + address + b"\x01"
+                text = release_text(raw)
+                self.assertNotIn(noise[1:-1], text)
+                self.assertEqual(text.count(address), 2)
+                self.assertIn(b"a@b.co", text)
+                self.assertIn(b"literal", text)
+                with self.assertRaises(ValueError):
+                    release_text(raw[:512])
+        self.assertEqual(release_text(address), address)
+
+    def test_prepare_checks_the_committed_inputs_before_tagging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            repo = home / "checkout"
+            repo.mkdir()
+            (home / ".gitconfig").write_text("[user]\nname = Redtoken Bluetoken\nemail = test@example.invalid\n")
+            terms = home / ".config/public-text-check/terms"
+            terms.parent.mkdir(parents=True)
+            terms.write_text("syntheticterm\n")
+            classes = home / "classes.json"
+            classes.write_text(json.dumps({"classes": [{"name": "address", "pattern": r"\w+@\w+\.test"}]}))
+            exe(home / "gh", "echo false")
+            (home / "public-text-check").symlink_to(ROOT / "dot_local/bin/executable_public-text-check")
+            env = dict(HOME=tmp, PATH=tmp + os.pathsep + os.environ["PATH"],
+                       PUBLIC_TEXT_CLASSES_FILE=str(classes), PUBLIC_TEXT_SKIP="ignored", GIT_CONFIG_NOSYSTEM="1")
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True).strip()
+
+            git("init", "-q")
+            for path in ("scripts/blood_release.py", "scripts/blood.py"):
+                (repo / path).parent.mkdir(exist_ok=True)
+                shutil.copy(ROOT / path, repo / path)
+            import runpy
+            helpers = runpy.run_path(str(BLOOD_SCRIPT))["report_helpers"](repo)
+            for path in [*helpers.values(), repo / "scripts/ci-install-tool.sh",
+                         repo / ".github/workflows/blood-release.yml", repo / "scripts/ci-tool-pins.txt"]:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("blood fixture\n")
+            source = repo / "blood/demo/shim.c"
+            source.parent.mkdir(parents=True)
+            for value in ("person@domain.test", "syntheticterm", "clean"):
+                source.write_text(value)
+                git("add", ".")
+                git("commit", "-qm", "fixture")
+                source.write_text("clean working copy")
+                result = subprocess.run([sys.executable, "-IB", "scripts/blood_release.py", "prepare"],
+                                        cwd=repo, env=env, capture_output=True, text=True)
+                log = home / ".local/state/blood/release.jsonl"
+                record = json.loads(log.read_text().splitlines()[-1])
+                self.assertEqual(record["commit"], git("rev-parse", "HEAD"))
+                self.assertGreaterEqual(record["duration_ms"], 0)
+                self.assertNotIn(value, log.read_text())
+                if value == "clean":
+                    self.assertEqual(record["outcome"], "ok")
+                    self.assertEqual(git("cat-file", "-t", git("tag")), "commit")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(git("tag"), "blood-bins-" + git("rev-parse", "HEAD")[:12])
+                else:
+                    self.assertEqual(record["outcome"], "failed")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("body:", result.stderr)
+                    self.assertNotIn(value, result.stderr)
+                    self.assertEqual(git("tag"), "")
+
     def test_publication_checks_every_file_without_disclosing_local_terms(self):
         import tarfile
 
@@ -230,21 +321,31 @@ class PinAndChangedTests(unittest.TestCase):
             (home / ".gitconfig").write_text("[user]\nname = Redtoken Bluetoken\n")
             terms = home / ".config/public-text-check/terms"
             terms.parent.mkdir(parents=True)
-            terms.write_text("greentoken\n")
+            terms.write_text("greentoken\nsynthetic\n")
             classes = home / "classes.json"
-            classes.write_text('{"classes":[]}')
+            classes.write_text(json.dumps({"classes": [
+                {"name": "home path", "pattern": r"/home/\w+"},
+                {"name": "email address or secret reference",
+                 "pattern": r"\bop://[A-Za-z0-9_-]+/\S|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"},
+                {"name": "custom", "pattern": "marked@literal"},
+            ]}))
             exe(home / "gh", "echo false")
             (home / "public-text-check").symlink_to(ROOT / "dot_local/bin/executable_public-text-check")
             env = dict(HOME=tmp, PATH=tmp + os.pathsep + os.environ["PATH"],
                        PUBLIC_TEXT_CLASSES_FILE=str(classes), PUBLIC_TEXT_SKIP="ignored")
             archive = home / "release.tar.gz"
             program = home / "program"
-            for word, expected in [("redtokens", 0), ("REDtoken", 1), ("bluetoken", 1), ("greentoken", 1)]:
+            for word, expected in [
+                ("redtokens", 0), ("REDtoken", 1), ("bluetoken", 1), ("greentoken", 1),
+                ("synthetic", 1), ("/home/" + "fixture", 1), ("op:" + "//vault/item", 1),
+                ("marked@literal", 1), ("a@b.co", 1),
+            ]:
                 with self.subTest(word=word):
                     with tarfile.open(archive, "w:gz") as bundle:
                         program.write_bytes(b"clean")
                         bundle.add(program, arcname="first")
-                        program.write_bytes(b"binary\xff\x00" + word.encode() + b"!")
+                        code = b"\x01" + word.encode() + b"!\x01x@2.ab3c\x01"
+                        program.write_bytes(word.encode() if word == "synthetic" else self.release_image(None, code))
                         bundle.add(program, arcname="second")
                     result = subprocess.run(
                         [sys.executable, "-I", "-c",
@@ -256,7 +357,7 @@ class PinAndChangedTests(unittest.TestCase):
                     if expected:
                         self.assertIn("body:", result.stderr)
                         self.assertNotIn(word.lower(), (result.stderr + result.stdout).lower())
-            self.assertEqual(terms.read_text(), "greentoken\n")
+            self.assertEqual(terms.read_text(), "greentoken\nsynthetic\n")
 
     def test_blood_pins_cover_all_three_personal_architectures_at_one_version(self):
         rows = [
@@ -266,7 +367,7 @@ class PinAndChangedTests(unittest.TestCase):
         ]
         blood = {row[2]: row for row in rows if row[0] == "blood"}
         self.assertEqual(set(blood), {"linux-amd64", "linux-arm64", "darwin-arm64"})
-        self.assertEqual({row[1] for row in blood.values()}, {"v0.0.25"})
+        self.assertEqual({row[1] for row in blood.values()}, {"v0.0.26"})
         for plat, row in blood.items():
             with self.subTest(plat=plat):
                 self.assertEqual(len(row), 7)
@@ -497,7 +598,7 @@ class ProfileGateAndRenderTests(unittest.TestCase):
             self.assertIn("blood/demo/data.txt", r1)
             self.assertIn("# Clang: \n", r1)
             for line in r1.splitlines():
-                if "blood-0.0.25-" in line:
+                if "blood-0.0.26-" in line:
                     self.assertTrue(line.startswith("# "), line)
             self.assertEqual(subprocess.run(["sh", "-n"], input=r1, text=True, capture_output=True, timeout=30).returncode, 0)
 
@@ -538,7 +639,7 @@ class BloodBuildAndCheckTests(unittest.TestCase):
         self.fake_blood = exe(
             self.fake_bin / "blood",
             """
-if [ "$1" = "--version" ]; then echo "blood 0.0.25 (test)"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "blood 0.0.26 (test)"; exit 0; fi
 if [ "$1" = "pkg" ] && [ "$2" = "fetch" ]; then exit 0; fi
 if [ "$1" = "--db" ]; then db="$2"; shift 2; fi
 [ -n "${db:-}" ] || { echo "missing --db" >&2; exit 2; }
@@ -1330,7 +1431,7 @@ printf "LN=%s\\n" "$ln_out"
         crash_blood = exe(
             self.tmp / "crash-blood",
             """
-if [ "$1" = "--version" ]; then echo "blood 0.0.25 (test)"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "blood 0.0.26 (test)"; exit 0; fi
 if [ "$1" = "pkg" ] && [ "$2" = "fetch" ]; then exit 0; fi
 if [ "$1" = "--db" ]; then shift 2; fi
 case "$1" in
