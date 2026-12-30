@@ -70,15 +70,12 @@ test "a paused job neither lifts its chat nor is handed to it" {
     assert order([low, paused, other], [], [], [], "t")[0].thread == "one"
 }
 
-test "a chat without a job keeps the place of its start and its pass for a day, then goes last" {
+test "a chat without a job keeps the place of its start for a day and its pass for ten minutes" {
     let old = [RankEntry { thread: "new", rank: 10, top: true, since: "2026-12-30T10:00:00Z" }]
-    let marked = job("A-1", "low", "")
-    marked.labels = [PASS_LABEL.clone()]
-    let soon = order([marked.clone()], [], [], old, "2026-12-30T10:05:00Z")
+    let soon = order([], [], [], old, "2026-12-30T10:05:00Z")
     assert soon[0].rank == 10 && soon[0].top
-    assert !order([], [], [], old, "2026-12-30T10:05:00Z")[0].top
-    let later = order([marked], [], [], old, "2026-12-30T12:00:00Z")
-    assert later[0].rank == 10 && later[0].top && later[0].since == "2026-12-30T10:00:00Z"
+    let later = order([], [], [], old, "2026-12-30T12:00:00Z")
+    assert later[0].rank == 10 && !later[0].top && later[0].since == "2026-12-30T10:00:00Z"
     let next = order([], [], [], old, "2026-12-31T11:00:00Z")
     assert next[0].rank == 50 && !next[0].top
     assert order([], [], [], next, "2027-06-10T11:00:00Z").len() == 1
@@ -153,7 +150,7 @@ test "the last two minutes before a check are looked at again" {
 
 test "a job whose wait is over counts again with its priority and its pass" {
     let utc = "2026-12-30T20:00:00Z"
-    let paused = ["Waits for: count: two weeks, until 2026-12-31", "Waits for: a delivery", "Waits for: AGENT-9, until AGENT-9", "Waits for: an answer, until card abc", "Waits for: x, until 2026-12-30T20:01Z"]
+    let paused = ["Waits for: count: two weeks, until 2026-12-31", "Waits for: a delivery", "Waits for: AGENT-9, until AGENT-9", "Waits for: an answer, until card abc", "Waits for: a free place, until card abc", "Waits for: x, until 2026-12-30T20:01Z"]
     for words in paused {
         let j = job("A-1", "urgent", "one")
         j.handoff = words.clone()
@@ -181,12 +178,16 @@ test "a job whose wait is over counts again with its priority and its pass" {
     assert !is_paused(jobs[0])
 }
 
-test "the pass counts only while the marked job is the first of its chat" {
+test "the pass counts only while nothing but marked jobs stands first in the chat" {
     let marked = job("A-1", "low", "one")
     marked.labels = [PASS_LABEL.clone()]
     assert !order([marked.clone(), job("A-2", "urgent", "one")], [], [], [], "t")[0].top
     assert !order([job("A-2", "urgent", "one"), marked.clone()], [], [], [], "t")[0].top
-    assert order([job("A-2", "low", "one"), marked.clone()], [], [], [], "t")[0].top
+    assert !order([job("A-2", "low", "one"), marked.clone()], [], [], [], "t")[0].top
+    assert !order([marked.clone(), job("A-2", "low", "one")], [], [], [], "t")[0].top
+    let second = job("A-3", "low", "one")
+    second.labels = [PASS_LABEL.clone()]
+    assert order([marked.clone(), second], [], [], [], "t")[0].top
     marked.priority = "urgent"
     assert order([job("A-2", "low", "one"), marked], [], [], [], "t")[0].top
 }

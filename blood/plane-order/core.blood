@@ -96,6 +96,7 @@ pub fn is_paused(job: Job) -> bool {
     if job.waits_for_owner { return true }
     let words = std.text.ascii_lower_str(job.handoff)
     if !words.starts_with("waits for:") { return false }
+    if words.contains(", until card ") { return true }
     for room in ROOM_WAITS { if words.starts_with(room) { return false } }
     true
 }
@@ -135,25 +136,24 @@ priv fn age_ms(since: str, utc: str) -> i64 {
     try { (std.time.parse_rfc3339(utc)?.ns - std.time.parse_rfc3339(since)?.ns) / 1_000_000 } catch { std.Malformed { .. } => START_PLACE_MS }
 }
 
-/// How long a chat that never had a job on the board keeps the place and the pass it was started with. A new lead needs them until its job names it, a test player for its whole life.
+/// How long a chat that never had a job on the board keeps the place it was started with. A new lead needs it until its job names it, a test player for its whole life.
 pub const START_PLACE_MS: i64 = 86_400_000
+/// The pass of a start covers only the start itself: after this only the label on a job counts.
+pub const START_PASS_MS: i64 = 600_000
 
 /// One entry per chat. A chat takes the highest priority among its jobs that are not paused. When all are paused, and when an open lead has no job, it goes last.
 /// `old` gives each unchanged entry its date and keeps the places saved for a start that is under way ("item:KEY").
 pub fn order(jobs: [Job], unranked: [str], had_job: Vec<str>, old: [RankEntry], utc: str) -> Vec<RankEntry> {
     let best: Map<str, RankEntry> = Map.new()
-    // A pass given at a start ends at the latest when no marked job is open any more.
-    let passes = false
-    for job in jobs { if has_pass(job) { passes = true } }
     for job in jobs {
         if !is_open(job) || job.lead.is_empty() { continue }
         let rank = if is_paused(job) { priority_rank("none") } else { priority_rank(job.priority) }
         let top = has_pass(job)
         let known = best.lookup(job.lead)
         let entry = match known {
-            // The pass counts only while the chat works on the marked job first: with an ordinary job in front it would let that one past the pace.
+            // The pass counts only while nothing but marked jobs stands first in the chat: an ordinary one in front or beside would go past the pace too.
             .Some(e) if rank < e.rank => RankEntry { thread: job.lead.clone(), rank, top }
-            .Some(e) => RankEntry { thread: job.lead.clone(), rank: e.rank, top: e.top || (top && rank == e.rank) }
+            .Some(e) => RankEntry { thread: job.lead.clone(), rank: e.rank, top: e.top && (top || rank > e.rank) }
             .None => RankEntry { thread: job.lead.clone(), rank, top }
         }
         best.insert(job.lead.clone(), entry)
@@ -172,7 +172,7 @@ pub fn order(jobs: [Job], unranked: [str], had_job: Vec<str>, old: [RankEntry], 
         // It stays in the list, last: `pace-check` lets a chat it does not know run.
         if had_job.contains(e.thread) || e.rank < RANK_SPACING || age_ms(e.since, utc) >= START_PLACE_MS {
             best.insert(e.thread.clone(), RankEntry { thread: e.thread.clone(), rank: priority_rank("none") })
-        } else { best.insert(e.thread.clone(), RankEntry { thread: e.thread.clone(), rank: e.rank, top: e.top && passes, since: e.since.clone() }) }
+        } else { best.insert(e.thread.clone(), RankEntry { thread: e.thread.clone(), rank: e.rank, top: e.top && age_ms(e.since, utc) < START_PASS_MS, since: e.since.clone() }) }
     }
     let out: Vec<RankEntry> = []
     for thread in best.keys_view() {
