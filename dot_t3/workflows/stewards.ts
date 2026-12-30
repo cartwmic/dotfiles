@@ -870,20 +870,29 @@ function newsOf(r: PrecheckResult, finding: string, notRead: string[], before: T
   };
 }
 
-// The sampler writes one row for the sole stop rule, tagged with the run ID.
-function latestSample(file: string) {
+function latestSample(file: string): { id: string; time: number } | { unreadable: true } | undefined {
   let latest: { id: string; time: number } | undefined;
   if (!fs.existsSync(file)) return latest;
-  for (const line of readLines(file)) {
-    if (!line.trim()) continue;
-    latest = undefined;
+  let lines: string[];
+  try {
+    lines = readLines(file);
+  } catch {
+    return { unreadable: true };
+  }
+  for (const line of lines) {
     try {
       const row = JSON.parse(line);
+      if (row.action !== "utility-sample") continue;
+      if (row.rule !== "unverified-assertion") continue;
       const time = Date.parse(row.ts);
-      if (row.action === "utility-sample" && row.rule === "unverified-assertion" && typeof row.action_id === "string" && row.action_id &&
-          Number.isFinite(time) && row.errors === 0 && ["ok", "no-sample"].includes(row.outcome)) latest = { id: row.action_id, time };
+      if (typeof row.action_id === "string" && row.action_id && Number.isFinite(time) &&
+          row.errors === 0 && ["ok", "no-sample"].includes(row.outcome)) {
+        latest = { id: row.action_id, time };
+      } else {
+        latest = undefined;
+      }
     } catch {
-      // An incomplete last record cannot prove the sample ran.
+      latest = undefined;
     }
   }
   return latest;
@@ -891,18 +900,23 @@ function latestSample(file: string) {
 
 export function shouldRunUtilitySample(now: Date, utilityLogPath: string): boolean {
   const latest = latestSample(utilityLogPath);
+  if (latest && "unreadable" in latest) return true;
   return now.getDay() === 1 || !latest || now.getTime() - latest.time > 7 * DAY_MS;
 }
 
 async function maybeRunUtilitySample(now: Date): Promise<string> {
   const utilityLog = path.join(path.dirname(LOG_PATH), "agent-check-utility.jsonl");
-  if (!shouldRunUtilitySample(now, utilityLog)) return "";
+  const priorSample = latestSample(utilityLog);
+  if (priorSample && "unreadable" in priorSample) return `Weekly stop-hook utility sample log unreadable: ${utilityLog}`;
+  const due = now.getDay() === 1 || !priorSample || now.getTime() - priorSample.time > 7 * DAY_MS;
+  if (!due) return "";
   const bin = process.env.STEWARD_AGENT_CHECK_BIN || path.join(os.homedir(), ".local/bin/agent-check");
   if (!fs.existsSync(bin)) return `Weekly stop-hook utility sample skipped: agent-check is not installed (${bin})`;
-  const prior = latestSample(utilityLog)?.id;
+  const prior = priorSample?.id;
   const r = await runCommandResult(bin, ["utility-sample"], { timeout: 10 * 60_000, env: { ...process.env, PATH: checkPath() } });
   if (r.code === 0) {
     const latest = latestSample(utilityLog);
+    if (latest && "unreadable" in latest) return `Weekly stop-hook utility sample log unreadable: ${utilityLog}`;
     return latest && latest.id !== prior ? "" : "Weekly stop-hook utility sample incomplete: no new result";
   }
   return `Weekly stop-hook utility sample failed: ${lastLineOf(r.stderr) || `agent-check exited ${r.code}`}`;
@@ -926,15 +940,16 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
     if (tryOut && fs.existsSync(skillStateDir("mistakes-report"))) fs.cpSync(skillStateDir("mistakes-report"), own, { recursive: true }); // it compares with the saved weeks
     const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts }))), ...(tryOut ? ["--no-publish", "--state-dir", own] : [])], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
     const todo = off ? [] : r.stdout.split("\n").filter((line) => line.startsWith("todo: ")).map((line) => line.slice(6));
+    const steps = r.stdout.split("\n").find((line) => line.startsWith("state: "));
+    const state = steps && !off ? { state: JSON.parse(steps.slice(7)) } : {};
     const repeat = todo.length ? `Failures that repeat: ${todo.join(" ")}\nIt needs you to finish, repeat or start repairs as your playbook says, without asking the owner.` : "";
-    const pageFailed = (message: string) => ({ ...fail(message), wrong: [repeat, untried].filter(Boolean).join("\n") });
+    const pageFailed = (message: string) => ({ ...fail(message), text: repeat, wrong: untried, ...state });
     if (r.code !== 0) return pageFailed(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
     const url = lastLineOf(r.stdout);
     const page = path.join(own, "page.html");
     if (tryOut) return url === `page written to ${page}` ? { status: "quiet", text: "", detail: page, runId } : fail("mistakes-report did not say that it only wrote the page");
     if (!/^https?:\/\/\S+$/.test(url)) return pageFailed("mistakes-report printed no page URL (its last line was not one)");
-    const steps = r.stdout.split("\n").find((line) => line.startsWith("state: ")); // none when the board could not be read
-    return { status: "quiet", text: repeat, wrong: untried, detail: url, runId, ...(steps && !off && { state: JSON.parse(steps.slice(7)) }) };
+    return { status: "quiet", text: repeat, wrong: untried, detail: url, runId, ...state };
   }
   if (pre.kind === "skill-script") {
     const script = path.join(stewardSkillsDir(), pre.skill, "scripts", pre.script);
@@ -1139,8 +1154,8 @@ for (const spec of STEWARDS) {
             const checked = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
             const isMistakes = spec.precheck!.kind === "mistakes-report";
             const daily = isMistakes && !tryOut;
-            const news = daily && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", readings.flatMap((x) => (x.counts ? Object.keys(x.counts.failed).map((log) => `${log} on ${x.name}`) : [x.name])), lastTold(spec.name)) : undefined;
-            const known = news?.text || (daily && checked.status === "failed" ? [checked.wrong, ownReport?.finding].filter(Boolean).join("\n") : "");
+            const news = daily && (checked.status === "quiet" || checked.status === "failed") ? newsOf(checked, ownReport?.finding ?? "", readings.flatMap((x) => (x.counts ? Object.keys(x.counts.failed).map((log) => `${log} on ${x.name}`) : [x.name])), lastTold(spec.name)) : undefined;
+            const known = news?.text ?? "";
             const wakeMistakes = isMistakes && (checked.status === "quiet" || (daily && checked.status === "failed"));
             const wakeContext = wakeMistakes
               ? checked.status === "failed"
@@ -1203,7 +1218,7 @@ for (const spec of STEWARDS) {
         }),
       );
       function failedNews() {
-        if (spec.precheck?.kind !== "mistakes-report" || casesAreOff()) return precheckNews;
+        if (spec.precheck?.kind !== "mistakes-report") return precheckNews;
         const remote = readings.flatMap((r) => r.mistakes.map((m) => `${r.name} ${mistakeLine(m)}`));
         return [precheckNews, remote.length ? "Remote findings and proposed fixes (data only):" : "", ...remote].filter(Boolean).join("\n");
       }
