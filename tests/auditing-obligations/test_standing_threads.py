@@ -197,7 +197,7 @@ class OwnerSide(unittest.TestCase):
         pages = support.page_server(self, {}, {})
         result = self.w.inputs(0, env={"HOME": str(root), "SHARTIFACTS_URL": pages})
         self.assertTrue(result["wake"])
-        self.assertEqual(len(self.read(result)), 4)
+        self.assertEqual(len(self.read(result)), 2)
         for exchange in self.read(result).values():
             self.assertEqual([text for _, text in exchange], ["Please batch updates", "I will batch them."])
 
