@@ -293,7 +293,7 @@ class AntigravityVouchCalls(unittest.TestCase):
         # T3's shared process names no thread: the page's writer comes from T3's record.
         t3_store.add(self.home / "t3", "orchestration_v2_projection_provider_threads", thread_id=thread, driver="antigravity", provider_instance_id="antigravity", updated_at="1",
                      payload_json=json.dumps({"nativeThreadRef": {"nativeId": "chat-1"}}))
-        out = self.call("mcp_shartifacts_create_artifact", vouched, env=dict(self.env, T3CODE_HOME=str(self.home / "t3")), rootConversationId="chat-1")
+        out = self.call("mcp_shartifacts_create_artifact", vouched, env=dict(self.env, T3CODE_HOME=str(self.home / "t3"), GEMINI_HOME="/x/userdata/providers/antigravity/a"), rootConversationId="chat-1")
         self.assertEqual(out, {"overwrite": {"writer_thread": thread}})
 
         unvouched = {"title": "Page", "kind": "markdown", "content": "not checked"}

@@ -174,7 +174,7 @@ def save_answer(thread_id, kind):
 def without_record(thread_id):
     if os.path.exists(HOMELAB_FILE):
         return UNKNOWN
-    return READ_ONLY if thread_id.startswith("workflow:") else NORMAL
+    return READ_ONLY if not thread_id or thread_id.startswith("workflow:") else NORMAL  # a thread without a name may be a read-only job
 
 
 def is_relay(thread_id):
@@ -236,7 +236,7 @@ def refusal(kind, call, harness="claude"):
     return None
 
 
-def judge(kind, harness, raw, thread_id):
+def judge(kind, harness, raw):
     import json
     try:
         call = claude_call(harness, json.loads(raw))
@@ -248,7 +248,7 @@ def judge(kind, harness, raw, thread_id):
     if kind == HOMELAB:
         load("homelab_chat_allowlist").log(tool, "denied" if why else "allowed", why or "on the list")
     if why:
-        log("refuse", caller=kind, tool=str(tool)[:80], thread=thread_id)
+        log("refuse", caller=kind, tool=str(tool)[:80], thread=os.environ.get("T3CODE_THREAD_ID", ""))
     return why and "Refused: " + why
 
 
@@ -268,38 +268,59 @@ def answer(harness, kind, why, raw):
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow", "permissionDecisionReason": why or "on the homelab chat's list"}})
 
 
-def calling_thread(harness, raw):
-    """The T3 thread a hook runs for, or ''. T3 runs all Codex chats, and since 30 December 2026 all Antigravity chats, in one process, which cannot carry one chat's T3CODE_THREAD_ID.
-    Their hooks name the program's own conversation on stdin (for an Antigravity helper: its main chat's), and T3's record says which thread that is."""
+def codex_thread_id(raw):
+    """Resolve a Codex hook's stdin `session_id` to its T3 thread id (Codex runs a shared app-server so hooks inherit no T3CODE_THREAD_ID)."""
     import json
-    named = os.environ.get("T3CODE_THREAD_ID", "")
-    field_name = {"codex": "session_id", "antigravity": "rootConversationId"}.get(harness)
-    if not field_name or (named and harness == "antigravity"):
-        return named
     try:
-        native_id = json.loads(raw).get(field_name) if raw.strip() else ""
+        session_id = json.loads(raw).get("session_id") if raw.strip() else ""
     except (ValueError, AttributeError):
         return ""
-    if not isinstance(native_id, str) or not native_id:
+    if not isinstance(session_id, str) or not session_id:
         return ""
     db = open_record()
     try:
-        native = "(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ?"
-        table = "SELECT thread_id FROM orchestration_v2_projection_provider_threads WHERE driver = ? AND "
-        row = (db.execute(table + "provider_instance_id = ? AND " + native + " LIMIT 1", (harness, harness, native_id)).fetchone()
-               or db.execute(table + native + " ORDER BY updated_at DESC LIMIT 1", (harness, native_id)).fetchone())
+        indexed = ("SELECT thread_id FROM orchestration_v2_projection_provider_threads "
+                   "WHERE driver = ? AND provider_instance_id = ? "
+                   "AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ? LIMIT 1")
+        row = db.execute(indexed, ("codex", "codex", session_id)).fetchone()
+        if row:
+            return row[0]
+        fallback = ("SELECT thread_id FROM orchestration_v2_projection_provider_threads "
+                    "WHERE driver = 'codex' AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ? "
+                    "ORDER BY updated_at DESC LIMIT 1")
+        row = db.execute(fallback, (session_id,)).fetchone()
+        if row:
+            return row[0]
+        log("no-reminder", reason="codex-session-unmatched", session=session_id)
+        return ""
     finally:
         db.close()
-    if row:
-        return row[0]
-    if harness == "codex":
-        log("no-reminder", reason="codex-session-unmatched", session=native_id)
-    return ""
 
 
 def in_t3_antigravity(harness):
     """T3 started this Antigravity: it runs in one of T3's own profile folders. One started by hand has no T3 thread to find."""
     return harness == "antigravity" and "/userdata/providers/antigravity/" in os.environ.get("GEMINI_HOME", "")
+
+
+def adopt_antigravity_thread(raw):
+    """Puts the T3 thread of an Antigravity hook in T3CODE_THREAD_ID, for this hook and all it starts. Since 30 December 2026 T3 runs all Antigravity chats in one process, which cannot carry
+    one chat's id. The hook's stdin names the program's main conversation, also in a helper, and T3's record says which thread that is. When it does not, nothing is guessed: the id stays empty."""
+    import json
+    if os.environ.get("T3CODE_THREAD_ID") or not in_t3_antigravity("antigravity"):
+        return
+    try:
+        root = json.loads(raw).get("rootConversationId")
+        db = open_record()
+        try:
+            row = isinstance(root, str) and root and db.execute(
+                "SELECT thread_id FROM orchestration_v2_projection_provider_threads WHERE driver = 'antigravity' "
+                "AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ? ORDER BY updated_at DESC LIMIT 1", (root,)).fetchone()
+        finally:
+            db.close()
+        if row and row[0]:
+            os.environ["T3CODE_THREAD_ID"] = row[0]
+    except Exception:
+        pass  # main() gives an unknown thread the limits of a read-only job and raises the alert
 
 
 def restart_messages(db, thread_id):
@@ -363,7 +384,7 @@ def main(argv):
     if argv == ["--remind"]:
         try:
             if not thread_id and not sys.stdin.isatty():
-                thread_id = calling_thread("codex", sys.stdin.read())
+                thread_id = codex_thread_id(sys.stdin.read())
             if thread_id:
                 text = remind(thread_id)
                 if text:
@@ -374,16 +395,16 @@ def main(argv):
     harness = argv[1]
     load("guard_deadline").arm("caller check", DEADLINE_S)
     raw = sys.stdin.read()
-    in_t3 = in_t3_antigravity(harness)
-    if in_t3:
-        try:
-            thread_id = calling_thread(harness, raw)
-        except Exception:
-            thread_id = ""  # caller() below logs the unknown thread and raises the alert
+    if harness == "antigravity":
+        adopt_antigravity_thread(raw)
+        thread_id = os.environ.get("T3CODE_THREAD_ID", "")
+    unknown = in_t3_antigravity(harness) and not thread_id
     kind = NORMAL
-    if thread_id or in_t3 or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
+    if thread_id or unknown or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
         kind = caller(thread_id)
-    why = judge(kind, harness, raw, thread_id) if kind != NORMAL or (harness == "antigravity" and (thread_id or in_t3)) else None
+    why = judge(kind, harness, raw) if kind != NORMAL or (thread_id and harness == "antigravity") else None
+    if why and unknown:
+        why += " T3's record does not say which chat this is, so it has the limits of a read-only job until it does. Try once more, then stop and tell your lead."
     signal.setitimer(signal.ITIMER_REAL, 0)
     out = answer(harness, kind, why, raw)
     if out:

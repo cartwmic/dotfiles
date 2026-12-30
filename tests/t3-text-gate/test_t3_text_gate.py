@@ -34,6 +34,7 @@ import inproc  # noqa: E402
 import old_suite  # noqa: E402
 import public_text_table  # noqa: E402
 import source_slice  # noqa: E402
+import t3_store  # noqa: E402
 
 _GENUINE_POPEN = subprocess.Popen
 _REAL_HOOK_RAN = set()  # harnesses whose rendered shell command has already run in a real subprocess in this process
@@ -494,6 +495,18 @@ class Starts(Gate):
         batch = self.updated("claude", "mcp__t3-code__create_threads", {"threads": [{"title": "One (AGENT-7)", "prompt": "Seat: Lead\nGo"}, {"title": "None", "prompt": "Seat: Lead\nGo"}]})
         self.assertEqual([row["prompt"] for row in batch["threads"]], ["Seat: Lead\nJob: AGENT-7\nGo", "Seat: Lead\nGo"])
         self.assertIsNone(self.updated("claude", "mcp__t3-code__delegate_task", {"title": "Read (AGENT-7)", "task": "read"}), "T3 keeps a helper's parent")
+
+    def test_a_start_from_google_knows_its_caller_in_t3s_shared_process(self):
+        t3_store.add(self.home / "t3", "orchestration_v2_projection_provider_threads", thread_id="mcp:coordinator", driver="antigravity", updated_at="1", payload_json=json.dumps({"nativeThreadRef": {"nativeId": "root"}}))
+        state = self.home / ".local/state/agent-ops"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "coordinator-thread-id").write_text("mcp:coordinator\n")
+        tool, args = shell_names("antigravity", "t3_thread_launch", {"title": "One (AGENT-7)", "message": "Do it"})[0]
+        for root, first in (("root", "Seat: Lead\\nJob: AGENT-7"), ("nobody", "Job: AGENT-7\\nDo it")):
+            env = dict(os.environ, HOME=str(self.home), T3CODE_HOME=str(self.home / "t3"), XDG_STATE_HOME=str(self.home / ".local/state"), GEMINI_HOME="/x/userdata/providers/antigravity/a")
+            env.pop("T3CODE_THREAD_ID", None)
+            run = self._run_hook_real("antigravity", json.dumps({**payload_of("antigravity", tool, args, str(self.work)), "rootConversationId": root}), env)
+            self.assertIn(first, run.stdout.replace("\\\\n", "\\n"), run.stderr)
 
     def test_batch_and_remote_choices(self):
         t3 = self.home / "bin/t3"

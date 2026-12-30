@@ -23,6 +23,7 @@ from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 
+import t3_store  # noqa: E402
 ADAPTER = HARNESS / "hooks/executable_antigravity_agent_check.py"
 HOOKS_TMPL = ROOT / "dot_gemini/config/modify_hooks.json.tmpl"
 IGNORE = (ROOT / ".chezmoiignore").read_text()
@@ -145,6 +146,18 @@ class AntigravityStop(unittest.TestCase):
         out = self.run_hook(self.payload(self.transcript(self.REPLY)), env={"AGENT_CHECK_BIN": str(other)})
         self.assertEqual(out["decision"], "continue")
         self.assertIn("from other", out["reason"])
+
+    def test_the_check_knows_its_chat_in_t3s_shared_process(self):
+        """Main's replies get a check of their own, known by the thread."""
+        shutil.copy(HARNESS / "hooks/caller_limits.py", self.home / ".local/share/agent-harness/hooks")
+        t3_store.add(self.home / ".t3", "orchestration_v2_projection_provider_threads", thread_id="mcp:main", driver="antigravity", updated_at="1", payload_json=json.dumps({"nativeThreadRef": {"nativeId": "root"}}))
+        other = self.home / "other-check"
+        other.write_text('#!/bin/sh\ncat >/dev/null\necho "thread=$T3CODE_THREAD_ID" >&2\nexit 2\n')
+        other.chmod(0o755)
+        for root, thread in (("root", "mcp:main"), ("nobody", "")):
+            out = self.run_hook(self.payload(self.transcript(self.REPLY), rootConversationId=root),
+                                env={"AGENT_CHECK_BIN": str(other), "GEMINI_HOME": "/x/userdata/providers/antigravity/a", "T3CODE_THREAD_ID": "", "T3CODE_HOME": str(self.home / ".t3")})
+            self.assertEqual(out["reason"], "thread=" + thread)
 
     def test_the_adapter_and_its_hook_never_reach_the_work_or_termux_profiles(self):
         block = IGNORE.split('{{- if or (ne .profile "personal") (not (dig "antigravity" "enabled" true .)) }}', 1)[1].split("{{- end }}", 1)[0]

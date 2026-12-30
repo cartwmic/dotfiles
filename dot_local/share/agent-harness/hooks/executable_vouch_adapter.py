@@ -262,12 +262,7 @@ def answer_gate(harness, refusal):
 def _antigravity_writer_overwrite(raw, payload):
     if not payload or payload.get("tool_name") != "mcp__shartifacts__create_artifact":
         return None
-    try:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves it out
-        import caller_limits
-        thread = caller_limits.calling_thread("antigravity", raw).strip()
-    except Exception:  # the page is published without its writer, as when T3 names none
-        thread = ""
+    thread = (os.environ.get("T3CODE_THREAD_ID") or "").strip()
     if not thread:
         log_row({"action": "writer", "rule": "shartifacts-writer", "tool": "antigravity", "outcome": "absent"})
         return None
@@ -298,6 +293,16 @@ def gate(harness, raw):
     return answer_gate(harness, refusal)
 
 
+def adopt_thread(raw):
+    """Without its thread a page would go out with a writer the model made up. caller_limits.py refuses that call: an unknown chat may publish nothing."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves it out
+        import caller_limits
+        caller_limits.adopt_antigravity_thread(raw)
+    except Exception as exc:
+        log_failure("antigravity", "could not look up the chat (%s)" % type(exc).__name__)
+
+
 def main(argv=None):
     import argparse
     parser = argparse.ArgumentParser(prog="vouch_adapter.py")
@@ -306,6 +311,8 @@ def main(argv=None):
     raw = ""
     try:
         raw = sys.stdin.read()
+        if args.harness == "antigravity":
+            adopt_thread(raw)
         text, code = gate(args.harness, raw)
     except Exception as exc:
         log_failure(args.harness, "adapter crashed (%s)" % type(exc).__name__)

@@ -1338,6 +1338,16 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     }
     if harness == "antigravity" && thread_id.is_empty() {
         thread_id = lookup_native_thread_id(paths, "antigravity", payload.root_conversation_id)
+        // Never guess a chat, and never let one through that may be held. Only a chat T3 started has a thread to find.
+        let first_call = payload.invocation_num is .None || payload.invocation_num is .Some(0)
+        if thread_id.is_empty() && first_call && !file_exists(paths.off_file) && env_or("GEMINI_HOME", "").contains("/userdata/providers/antigravity/") {
+            let row = simple_log(utc, "hook", "blocked-unknown-chat", timer.elapsed_ms())
+            row.harness = .Some(harness.clone())
+            append_log(paths, row)
+            let reason = "T3's record does not say which chat this is, so the pace check cannot tell whether it is held. This message was not saved. Send it again in a minute. If it is refused again, tell the Coordinator; pace-check off lets every chat run without the check."
+            let _ = try { std.sys.Stdio.write_out(format_hook_output(harness, .Some(reason)))?; true } catch { std.sys.IoError { .. } => false }
+            return 0
+        }
     }
     let main_id = configured_main_thread()
     let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())

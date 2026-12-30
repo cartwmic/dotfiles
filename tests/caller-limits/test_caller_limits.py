@@ -487,12 +487,18 @@ class AntigravityCallerLimits(Home):
             self.assertEqual(self.shared(root, "schedule", {})["decision"], "deny")
         self.assertEqual([r["thread"] for r in self.lines("agent-harness/guard.jsonl")], ["s", "s", "t"])
 
-    def test_a_chat_t3_cannot_name_raises_the_alert_only_under_t3(self):
+    def test_a_chat_t3_cannot_name_is_read_only_and_raises_the_alert_only_under_t3(self):
         for root in ("nobody", None):
-            self.assertEqual(self.shared(root, *WRITES[0][2:]), {})
-        self.assertEqual([r["outcome"] for r in self.lines("agent-ops/workflows.jsonl")], ["record-read-failed"] * 2)
+            answer = self.shared(root, *WRITES[0][2:])
+            self.assertEqual(answer["decision"], "deny")
+            self.assertIn("which chat this is", answer["reason"])
+        self.assertEqual(self.shared("nobody", *READS[1][2:]), {})
+        self.assertEqual([r["outcome"] for r in self.lines("agent-ops/workflows.jsonl")], ["record-read-failed"] * 3)
         self.assertEqual(self.shared("nobody", "schedule", {}, profile="/home/x/.gemini"), {})
-        self.assertEqual(len(self.lines("agent-ops/workflows.jsonl")), 2)
+        self.assertEqual(len(self.lines("agent-ops/workflows.jsonl")), 3)
+        (self.home / CHECK).write_text("raise ValueError")
+        self.assertEqual(self.shared("nobody", *READS[1][2:])["decision"], "deny", "a crashed check cannot tell a job from another chat")
+        self.assertEqual(self.shared("nobody", *READS[1][2:], profile="/home/x/.gemini"), {})
 
     def test_only_antigravitys_own_schedule_is_refused(self):
         thread = self.thread("t")

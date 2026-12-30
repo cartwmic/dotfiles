@@ -1506,10 +1506,16 @@ print(json.dumps({'structuredContent': out}))
             updated_at="2026-12-28T05:59:00Z", payload_json=json.dumps({"nativeThreadRef": {"nativeId": "chat-a"}}),
         ):
             self.assertEqual(self.run_cli("hold", "shared-a").returncode, 0)
-            for root, held in (("chat-a", True), ("chat-b", False)):
-                res = self.run_cli("hook", "antigravity", stdin=json.dumps({"conversationId": root, "rootConversationId": root, "invocationNum": 0, "lastUserInput": "go"}), extra_env={"T3CODE_THREAD_ID": ""})
+            t3 = "/x/userdata/providers/antigravity/a"
+            for root, profile, outcome in (("chat-a", t3, "hold-stopped"), ("nobody", t3, "blocked-unknown-chat"), ("nobody", "", None)):
+                log = self.state_dir / "log.jsonl"
+                log.write_text("")
+                res = self.run_cli("hook", "antigravity", stdin=json.dumps({"conversationId": "a-helper", "rootConversationId": root, "invocationNum": 0, "lastUserInput": "go"}),
+                                   extra_env={"T3CODE_THREAD_ID": "", "GEMINI_HOME": profile})
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual("shared-a" in (self.state_dir / "log.jsonl").read_text() and res.stdout.strip() != "{}", held, res.stdout)
+                self.assertEqual(json.loads(res.stdout).get("terminationBehavior") == "terminate", bool(outcome), res.stdout)
+                rows = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual([(r["outcome"], r["thread"]) for r in rows], [(outcome, "shared-a" if root == "chat-a" else None)] if outcome else [])
 
     def test_manual_reset_overrides_beacon(self) -> None:
         self._write_history([

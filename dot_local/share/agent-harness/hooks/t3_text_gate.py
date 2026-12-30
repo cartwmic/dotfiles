@@ -199,7 +199,7 @@ def personal_targets():
 
 def parent_selection(call, raw):
     import caller_limits
-    thread = caller_limits.calling_thread(call.harness, raw)
+    thread = caller_limits.codex_thread_id(raw) if call.harness == "codex" else os.environ.get("T3CODE_THREAD_ID")
     if not thread:
         return {}
     db = caller_limits.open_record()
@@ -352,7 +352,7 @@ def write_job(call, raw, record):
     if call.tool == "delegate_task" or call.tool == "Agent":
         return
     import caller_limits
-    caller = caller_limits.calling_thread(call.harness, raw)
+    caller = caller_limits.codex_thread_id(raw) if call.harness == "codex" else os.environ.get("T3CODE_THREAD_ID")
     state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     try:
         with open(os.path.join(state, "agent-ops/coordinator-thread-id"), encoding="utf-8") as saved:
@@ -479,7 +479,11 @@ def main(argv):
     guard_deadline.arm("T3 text check", DEADLINE_S)
     harness = argv[argv.index("--harness") + 1]
     updates = {}
-    refusal = decide(harness, sys.stdin.buffer.read().decode("utf-8", "replace"), updates)
+    raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+    if harness == "antigravity":
+        import caller_limits
+        caller_limits.adopt_antigravity_thread(raw)
+    refusal = decide(harness, raw, updates)
     if not refusal:
         if updates:
             print(json.dumps(updates))
