@@ -512,6 +512,18 @@ class Starts(Gate):
             self.assertIn(first, run.stdout.replace("\\\\n", "\\n"), run.stderr)
             self.assertEqual(bool(re.search(r'thought_level\W+medium', run.stdout)), root == "root", "the level of the chat that starts it, at our own setting")
 
+    def test_a_google_post_and_message_are_checked_without_the_file_that_finds_the_chat(self):
+        env = dict(os.environ, HOME=str(self.home), T3CODE_HOME=str(self.home / "t3"), GEMINI_HOME="/x/userdata/providers/antigravity/a")
+        env.pop("T3CODE_THREAD_ID", None)
+        calls = [("create_issue", {"title": "A title", "body": "Plain text."}), ("t3_thread_send", {"threadId": "mcp:x", "message": "Plain text."})]
+        def answers():
+            return [self._run_hook_real("antigravity", json.dumps({**payload_of("antigravity", *shell_names("antigravity", tool, args)[0], str(self.work)), "rootConversationId": "root"}), env).stdout for tool, args in calls]
+        whole = answers()
+        self.assertNotIn("did not run", whole[0])
+        for break_it in ((self.hooks / "caller_limits.py").unlink, lambda: (self.hooks / "caller_limits.py").write_text("raise ValueError")):
+            break_it()
+            self.assertEqual(answers(), whole)
+
     def test_batch_and_remote_choices(self):
         t3 = self.home / "bin/t3"
         t3.write_text("""#!/bin/sh

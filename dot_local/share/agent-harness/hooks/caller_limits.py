@@ -407,7 +407,7 @@ def main(argv):
     if thread_id or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
         kind = caller(thread_id)
     why = judge(kind, harness, raw) if kind != NORMAL or (thread_id and harness == "antigravity") else None
-    if unknown:
+    if unknown and kind == NORMAL:  # on the homelab chat's machine caller() has told it, and no tool runs
         log("record-unreadable", conversation, caller=kind, reason="T3's record does not name this Google chat")
     signal.setitimer(signal.ITIMER_REAL, 0)
     out = answer(harness, kind, why, raw)

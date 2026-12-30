@@ -481,8 +481,11 @@ def main(argv):
     updates = {}
     raw = sys.stdin.buffer.read().decode("utf-8", "replace")
     if harness == "antigravity":
-        import caller_limits
-        caller_limits.adopt_antigravity_thread(raw)
+        try:
+            import caller_limits
+            caller_limits.adopt_antigravity_thread(raw)
+        except Exception:
+            pass  # without the chat the checks below work as they do without a thread
     refusal = decide(harness, raw, updates)
     if not refusal:
         if updates:

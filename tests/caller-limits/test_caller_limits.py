@@ -499,6 +499,7 @@ class AntigravityCallerLimits(Home):
         self.write(self.homelab, {"projectIds": ["chat"]})
         self.assertEqual(self.run_command(self.in_scratch(command("antigravity")), "", json.dumps({"toolCall": {"name": WRITES[0][2], "args": WRITES[0][3]}, "cwd": "/", "rootConversationId": "nobody"}),
                                           GEMINI_HOME=self.PROFILE, T3CODE_HOME=str(self.home / ".t3")).stdout.count("deny"), 1, "the homelab chat's machine refuses a chat nobody knows")
+        self.assertEqual([r.get("conversation") for r in self.lines("agent-ops/workflows.jsonl")][2:], [None], "and says so once")
         self.homelab.unlink()
         (self.home / ".local/state/agent-ops/workflows.jsonl").write_text("")
         self.shared("nobody", *READS[1][2:])
