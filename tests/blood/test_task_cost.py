@@ -268,7 +268,7 @@ class TaskCostCli(unittest.TestCase):
 
     def test_a_held_bundle_for_two_jobs_is_not_given_to_one_and_a_message_into_a_running_turn_counts_after_it(self) -> None:
         self.chat("held", "Held")
-        self.message("held", "2026-01-02T01", "Messages received while held (in arrival order):\n\n[1] From agent at 2026-01-02T00:10:00Z:\nJob: AGENT-1\ngreen\n\n[2] From agent at 2026-01-02T00:20:00Z:\nSeat: Lead\nJob: AGENT-2\nread\n",
+        self.message("held", "2026-01-02T01", "Pace check: this chat was held; room is open now.\nMessages received while held (in arrival order):\n\n[1] From agent at 2026-01-02T00:10:00Z:\nJob: AGENT-1\ngreen\n\n[2] From agent at 2026-01-02T00:20:00Z:\nSeat: Lead\nJob: AGENT-2\nread\n",
                      starts="2026-01-02T01")
         self.message("held", "2026-01-02T02", "Job: AGENT-3\nStop, take this.")
         for hour in ("01", "03"):

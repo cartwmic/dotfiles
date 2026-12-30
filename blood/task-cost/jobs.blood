@@ -130,9 +130,9 @@ priv fn header_at(lines: [str]) -> u64 {
     if i < lines.len() && (lines[i].lower().starts_with("seat:") || lines[i].starts_with("Job:") || is_item_line(lines[i])) { i } else { lines.len() }
 }
 
-/// The jobs one message names: the first `Job:` line in its header, and each one with the `Seat: as` line that programs write below it. One in other text is
+/// The jobs one message names: the first `Job:` line in its header, and each one with the `Seat: as` line of this chat, which programs write below it. One in other text is
 /// quoted. An older brief, with a header and no such line, names its job by an item line when all of them name one key.
-priv fn said_by(lines: [str]) -> Vec<Said> {
+priv fn said_by(lines: [str], chat: str) -> Vec<Said> {
     let jobs: Vec<Said> = []
     let keys: Vec<str> = []
     let begins = header_at(lines)
@@ -140,7 +140,7 @@ priv fn said_by(lines: [str]) -> Vec<Said> {
     for k in 0u64..lines.len() {
         if k > begins && lines[k].trim().is_empty() { open = false }
         let here = jobs_on(lines[k])
-        if !here.is_empty() && ((open && k >= begins) || (k + 1u64 < lines.len() && lines[k + 1u64].starts_with("Seat: as "))) {
+        if !here.is_empty() && ((open && k >= begins) || (k + 1u64 < lines.len() && lines[k + 1u64].trim() == "Seat: as ${chat}")) {
             for job in here.view_of() { jobs.push(job.clone()) }
             open = false
         }
@@ -156,17 +156,18 @@ priv fn begins_message(line: str) -> bool {
     n > 1u64 && line[n..line.len()].starts_with("] From ")
 }
 
-/// The jobs of a text: of each message in it, as the release of a held chat numbers the messages that waited.
-pub fn said_in(text: str) -> Vec<Said> {
+/// The jobs of a text sent to a chat: of each message in it when it is the release of a held chat, which numbers the messages that waited.
+pub fn said_in(text: str, chat: str) -> Vec<Said> {
+    let release = text.starts_with("Pace check: this chat ") || (text.starts_with("[pace-check-release:") && text.contains("]\nPace check: this chat "))
     let jobs: Vec<Said> = []
     let part: Vec<str> = []
     for line in text.lines().view_of() {
-        if begins_message(line) {
-            for job in said_by(part.view_of()) { jobs.push(job.clone()) }
+        if release && begins_message(line) {
+            for job in said_by(part.view_of(), chat) { jobs.push(job.clone()) }
             part = []
         } else { part.push(line.clone()) }
     }
-    for job in said_by(part.view_of()) { jobs.push(job.clone()) }
+    for job in said_by(part.view_of(), chat) { jobs.push(job.clone()) }
     jobs
 }
 
@@ -273,7 +274,7 @@ priv fn add_record(mut book: Map<str, Chat>, thread: str, move record: Record) {
 pub fn take_messages(mut book: Map<str, Chat>, cols: [str]) {
     let k = 0u64
     while k + 5u64 <= cols.len() {
-        let said = said_in(cols[k + 4u64])
+        let said = said_in(cols[k + 4u64], cols[k])
         if !said.is_empty() || (cols[k + 3u64] == "1" && !cols[k + 1u64].is_empty()) {
             add_record(mut book, cols[k], Record { at: parse_iso_ms(cols[k + 2u64]), said: said, run: cols[k + 1u64].clone() })
         }

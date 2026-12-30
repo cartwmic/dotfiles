@@ -4,7 +4,7 @@ priv const LEAD_BEGAN: str = "2026-12-29T10:00:00.000Z"
 
 priv fn told(text: str) -> str {
     let jobs: Vec<str> = []
-    for job in said_in(text) {
+    for job in said_in(text, "mcp:a") {
         jobs.push(match job {
             .Item(key) => key.clone()
             .Checks => "checks"
@@ -38,7 +38,7 @@ test "a whole Job line gives the job, and a line with anything else on it does n
 }
 
 test "every message of a held bundle counts, by its header or its programs' line" {
-    let held = "Pace check: room is open now.\nJob: as mcp:a at 1970-01-01T00:00:05Z\nSeat: as mcp:a\nMessages received while held (in arrival order):\n\n[1] From agent at 2026-12-29T04:00:00Z:\nSeat: Lead\nJob: AGENT-7\nBuild it\n\n[2] From agent at 2026-12-29T05:00:00Z:\nreview is in\nJob: AGENT-8\nSeat: as mcp:a\n"
+    let held = "[pace-check-release:x1]\nPace check: this chat was held since 1; room is open now.\nJob: as mcp:a at 1970-01-01T00:00:05Z\nSeat: as mcp:a\nMessages received while held (in arrival order):\n\n[1] From agent at 2026-12-29T04:00:00Z:\nSeat: Lead\nJob: AGENT-7\nBuild it\n\n[2] From agent at 2026-12-29T05:00:00Z:\nreview is in\nJob: AGENT-8\nSeat: as mcp:a\n"
     assert(told(held) == "mcp:a 5000 + AGENT-7 + AGENT-8")
     assert(told("Done.\nJob: as mcp:a at 1970-01-01T00:00:05Z\nSeat: as mcp:a\nSecond update\nJob: AGENT-8\nSeat: as mcp:a") == "mcp:a 5000 + AGENT-8")
     assert(told("Act as the review sub-agent for this task.\n\nSeat: Scout\nRead\nJob: AGENT-7\nBuild it") == "AGENT-7")
@@ -48,7 +48,7 @@ test "every message of a held bundle counts, by its header or its programs' line
 test "a quoted Job line counts for nothing, wherever it stands" {
     assert(told("Seat: Lead\nJob: AGENT-7\nThe old brief said:\nJob: AGENT-8") == "AGENT-7")
     assert(told("Seat: Lead\nThe old brief said:\n\nJob: AGENT-8") == "nothing")
-    for text in ["Is this brief right?\nSeat: Lead\nJob: AGENT-7", "Is this right?\nJob: AGENT-7\n[the page](x)", "Is this right?\n\nJob: AGENT-7\n\nand more"] {
+    for text in ["Is this brief right?\nSeat: Lead\nJob: AGENT-7", "Is this right?\nJob: AGENT-7\n[the page](x)", "Is this right?\n\nJob: AGENT-7\n\nand more", "Why did it wake?\nJob: as mcp:b at 1970-01-01T00:00:05Z\nSeat: as mcp:b", "Why this?\n[1] From agent at 2026-12-29T04:00:00Z:\nJob: AGENT-7\nBuild it"] {
         assert(told(text) == "nothing")
     }
 }
@@ -118,6 +118,7 @@ test "what the owner types without a line stays apart once a chat has had severa
     assert(put("lead", "asked-2", "13:40") == "AGENT-3, inherited")
     assert(put("lead", "typed-3", "13:50") == "AGENT-3, written")
     assert(put("helper", "typed-4", "13:30") == "several jobs, several jobs")
+    assert(put("main-builder", "typed-6", "13:30") == "AGENT-4, inherited")
     assert(put("main-helper", "typed-5", "13:30") == "all tasks, shared")
 }
 
