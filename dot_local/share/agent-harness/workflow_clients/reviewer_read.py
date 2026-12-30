@@ -90,10 +90,14 @@ def _codex(seat, request, data, folder):
     return last.read_text(encoding="utf-8"), None
 
 
+# Without these rules a reading could write files and run commands: tried on 30 December, both happened.
+NO_TOOLS = json.dumps({"permissions": {"allow": [], "deny": ["command(*)", "write_file(*)", "read_file(*)", "read_url(*)", "mcp(*)"]}})
+
+
 def _antigravity(seat, request, data, folder):
     message = json.dumps({"event": "user", "message": {"role": "user", "content": request + "\n\nINPUT:\n" + data}})
     level = ["--effort", seat["effort"]] if seat["effort"] else []
-    lines = _run(["agy", "--print=", "--input-format", "stream-json", "--output-format", "stream-json", "--model", seat["model"], *level, "--disable-slash-commands"], message + "\n", folder)
+    lines = _run(["agy", "--print=", "--input-format", "stream-json", "--output-format", "stream-json", "--model", seat["model"], *level, "--disable-slash-commands", "--settings", NO_TOOLS], message + "\n", folder)
     result = [json.loads(line)["result"] for line in lines.splitlines() if line.startswith('{"event":"result"')][-1]
     if result["status"] != "SUCCESS":
         raise ValueError("status " + str(result["status"]))

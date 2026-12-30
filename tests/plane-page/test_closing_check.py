@@ -208,7 +208,7 @@ class ClosingTests(unittest.TestCase):
             self.assertEqual(self.close().returncode, 0)
             argv = self.reviewers.calls()[-1]["argv"]
             self.assertEqual(self.reviewers.calls()[-1]["app"], app)
-            for part in {"claude": ["model-one", "--no-session-persistence", "low"], "codex": ["model-two", "read-only", "--ephemeral", 'model_reasoning_effort="medium"'], "agy": ["model-three", "medium"]}[app]:
+            for part in {"claude": ["model-one", "--no-session-persistence", "low", "--tools"], "codex": ["model-two", "read-only", "--ephemeral", 'model_reasoning_effort="medium"'], "agy": ["model-three", "medium", "--settings", reviewer_read.NO_TOOLS]}[app]:
                 self.assertIn(part, argv)
 
 
