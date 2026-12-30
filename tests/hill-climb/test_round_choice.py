@@ -10,7 +10,6 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,9 +32,12 @@ class RoundChoiceTest(unittest.TestCase):
         self.tmp = Path(temporary.name)
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
-        env = mock.patch.dict(os.environ, {"HILL_CLIMB_HOME": str(self.tmp)})
-        env.start()
-        self.addCleanup(env.stop)
+        previous_home = os.environ.get("HILL_CLIMB_HOME")
+        os.environ["HILL_CLIMB_HOME"] = str(self.tmp)
+        self.addCleanup(
+            lambda: os.environ.pop("HILL_CLIMB_HOME", None)
+            if previous_home is None else os.environ.__setitem__("HILL_CLIMB_HOME", previous_home)
+        )
         previous = Path.cwd()
         os.chdir(self.repo)
         self.addCleanup(os.chdir, previous)
