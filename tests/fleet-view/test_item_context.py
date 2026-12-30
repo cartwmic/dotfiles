@@ -1005,7 +1005,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 self.assertIn("Saved 4 memoized catch-up items.", r_put.stdout)
 
                 # Second run: 4/4 cached verbatim, AND all unacknowledged items remain listed!
-                out1 = run_fv("--no-save-shown")
+                out1 = run_fv()
                 self.assertIn("memo hits 4/4)", out1)
                 for k in tags:
                     self.assertIn(f"Saved finished text for {k}.", out1)
@@ -1046,7 +1046,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     input=f"=== {tag} ===\n{correction}\n", capture_output=True, text=True, env=env,
                 )
                 self.assertEqual(put.returncode, 0, put.stderr)
-                corrected = run_fv("--no-save-shown")
+                corrected = run_fv()
                 self.assertIn(correction, corrected)
                 self.assertNotIn("Saved finished text for card:run-alpha-000001.", corrected)
                 self.assertIn("Saved finished text for card:run-beta-0000002.", corrected)
@@ -1076,7 +1076,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 write_unread([unread_x, unread_y])
                 card_a["recommendation"] = "Reject: needs benchmark first."
                 write_cards([card_a, card_b])
-                out_m1 = run_fv("--no-save-shown")
+                out_m1 = run_fv()
                 self.assertEqual(write_new_keys(out_m1), {"card:run-alpha-000001"})
                 self.assertIn("memo hits 3/4)", out_m1)
                 save_new_tags(out_m1)
@@ -1084,7 +1084,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 # Mutation 2: Card B choices change -> ONLY card:run-beta-0000002 invalidates!
                 card_b["choices"] = ["approve", "defer", "reject"]
                 write_cards([card_a, card_b])
-                out_m2 = run_fv("--no-save-shown")
+                out_m2 = run_fv()
                 self.assertEqual(write_new_keys(out_m2), {"card:run-beta-0000002"})
                 self.assertIn("memo hits 3/4)", out_m2)
                 save_new_tags(out_m2)
@@ -1095,7 +1095,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     "<p>check weekly spend</p><p>Said: t3:main-1/m-ask-b</p>"
                     "<p>cap weekly spend at $20</p><p>Said: t3:main-1/m-ask-b2</p>"
                 )
-                out_m3 = run_fv("--no-save-shown")
+                out_m3 = run_fv()
                 self.assertEqual(write_new_keys(out_m3), {"card:run-beta-0000002"})
                 self.assertIn("memo hits 3/4)", out_m3)
                 save_new_tags(out_m3)
@@ -1105,7 +1105,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 unread_x["result"] = "Down to 1.8 seconds with parallel fetch."
                 unread_x["updated_at"] = "2026-12-27T05:30:00Z"
                 write_unread([unread_x, unread_y])
-                out_m4 = run_fv("--no-save-shown")
+                out_m4 = run_fv()
                 self.assertEqual(write_new_keys(out_m4), {"unread:AGENT-801", "card:run-alpha-000001"})
                 self.assertIn("memo hits 2/4)", out_m4)
                 save_new_tags(out_m4)
@@ -1155,6 +1155,132 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
             finally:
                 fake_plane.close()
+
+    def test_fleet_view_last_call_memo_invalidation_author_link_old_ans_and_cutover(self):
+        """Fleet-view invalidates memo cache on last-call transition, preserves Talk with author:,
+        counts expanded old_ans items, keeps chores/docs, and renders cutover archive banner."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True)
+            db_path = root / "statev2.sqlite"
+            con = sf.make_db(db_path)
+            sf.add_thread(con, "main-1", "p-hq", "Main", "prov-1", "2026-12-30T06:00:00Z", created_by="user")
+            con.commit()
+            con.close()
+
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            oi_bin = fake_bin / "open-items"
+            oi_bin.write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
+            oi_bin.chmod(0o755)
+            for tool in ("gh", "tea"):
+                p = fake_bin / tool
+                p.write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
+                p.chmod(0o755)
+
+            home = root / "home"
+            (home / ".config/agent-harness").mkdir(parents=True)
+            (home / ".config/agent-harness/owner-sign-in").write_text("sign-1\n", encoding="utf-8")
+            (home / ".t3/workflows").mkdir(parents=True)
+            (home / ".t3/workflows/decision.ts").write_text('const MAIN_THREAD_ID = "main-1";', encoding="utf-8")
+            ur_path = state_dir / "unread-results.json"
+            ur_path.write_text(json.dumps({
+                "version": 1, "seq": 4, "cursors": {}, "backlog": None,
+                "last_sync_at": "2026-12-30T05:59:00Z", "last_shown": {},
+                "items": [
+                    {
+                        "id": "m-0001", "subject": "Fan check", "kind": "answer",
+                        "title": "Server fan check", "request": "Check fan",
+                        "result": "Fan is quiet.", "links": [],
+                        "asked_at": "2026-12-30T05:00:00Z", "updated_at": "2026-12-30T05:05:00Z",
+                        "recorded_at": "2026-12-30T05:05:00Z",
+                        "in_backlog": False, "status": "unread",
+                    },
+                    {
+                        "id": "m-0002", "subject": "Old check", "kind": "answer",
+                        "title": "Older uncounted check", "request": "Check disk",
+                        "result": "Disk is healthy.", "links": [],
+                        "asked_at": "2026-12-29T01:00:00Z", "updated_at": "2026-12-29T01:05:00Z",
+                        "recorded_at": "2026-12-29T01:05:00Z",
+                        "in_backlog": False, "status": "unread",
+                    },
+                    {
+                        "id": "m-0003", "subject": "Reading", "kind": "doc",
+                        "title": "Architecture page", "request": "Read page",
+                        "result": "Page ready.", "links": ["https://shartifacts.example.invalid/view/arch-1"],
+                        "author_thread": "mcp:author-thread-1",
+                        "asked_at": "2026-12-30T05:00:00Z", "updated_at": "2026-12-30T05:05:00Z",
+                        "recorded_at": "2026-12-30T05:05:00Z",
+                        "in_backlog": False, "status": "unread",
+                    },
+                    {
+                        "id": "m-0004", "subject": "Cables", "kind": "chore",
+                        "title": "Plug in patch cable", "request": "Plug cable",
+                        "result": "Waiting on you.", "links": [],
+                        "asked_at": "2026-12-30T05:00:00Z", "updated_at": "2026-12-30T05:05:00Z",
+                        "recorded_at": "2026-12-30T05:05:00Z",
+                        "in_backlog": False, "status": "unread",
+                    },
+                ],
+            }), encoding="utf-8")
+
+            env = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "HOME": str(home),
+                "T3CODE_THREAD_ID": "main-1",
+                "FLEET_VIEW_T3_DB": str(db_path),
+                "FLEET_VIEW_STATE": str(state_dir),
+                "FLEET_VIEW_LOG": str(state_dir / "fleet.jsonl"),
+                "FLEET_VIEW_NOW": "2026-12-30T06:00:00Z",
+                "FLEET_VIEW_STATE_MD": str(root / "STATE.md"),
+                "FLEET_VIEW_OPEN_ITEMS": str(oi_bin),
+                "FLEET_VIEW_UNREAD_SYNC": "0",
+                "FLEET_VIEW_UNREAD_RESULTS": str(ROOT / "dot_local/bin/executable_unread-results"),
+                "UNREAD_RESULTS_PY": str(ROOT / "dot_local/share/agent-harness/workflow_clients/unread_results.py"),
+                "BLOOD_EXEC": str(ROOT / "dot_local/bin/executable_blood-exec"),
+                "UNREAD_RESULTS_STATE": str(ur_path),
+                "UNREAD_RESULTS_LOG": str(state_dir / "unread-results.jsonl"),
+            }
+
+            def run_fv(*args):
+                r = subprocess.run([sys.executable, str(FLEET_VIEW), *args], capture_output=True, text=True, env=env, check=False)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout
+
+            # Catch-up 1 with --since after m-0002: m-0001 normal, m-0002 expanded from old_ans, m-0003 has author link
+            out1 = run_fv("--since", "2026-12-30T04:00:00Z")
+            self.assertNotIn("LAST TIME SHOWN", out1)
+            self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-thread-1", out1)
+            self.assertIn("Plug in patch cable", out1)
+            tags1 = dict(re.findall(r"=== ([^@\s=]+)@([0-9a-f]{16}) ===", out1))
+            batch1 = "\n".join(f"=== {k}@{h} ===\nCached catch-up 1 text for {k}." for k, h in tags1.items()) + "\n"
+            r_put = subprocess.run([sys.executable, str(FLEET_VIEW), "cache-put", "--batch"], input=batch1, capture_output=True, text=True, env=env, check=False)
+            self.assertEqual(r_put.returncode, 0, r_put.stderr)
+
+            # Catch-up 2: BOTH m-0001 and expanded old_ans m-0002 MUST invalidate memo and show LAST TIME SHOWN!
+            out2 = run_fv("--since", "2026-12-30T04:00:00Z")
+            self.assertIn("LAST TIME SHOWN", out2)
+            self.assertIn("subject:fan-check", set(re.findall(r"=== ([^@\s=]+)@[0-9a-f]{16} ===", out2)))
+            self.assertIn("subject:old-check", set(re.findall(r"=== ([^@\s=]+)@[0-9a-f]{16} ===", out2)))
+            # Doc and chore stayed at shown_count=0 so their memos HIT
+            self.assertIn("Cached catch-up 1 text for subject:reading.", out2)
+            self.assertIn("Cached catch-up 1 text for subject:cables.", out2)
+
+            # Catch-up 3: m-0001 and m-0002 auto-cleared; doc and chore remain!
+            out3 = run_fv("--since", "2026-12-30T04:00:00Z")
+            self.assertNotIn("Server fan check", out3)
+            self.assertNotIn("Older uncounted check", out3)
+            self.assertIn("Architecture page", out3)
+            self.assertIn("Plug in patch cable", out3)
+
+            # Cutover archive banner renders through fleet-view
+            ur_cmd = [sys.executable, str(ROOT / "dot_local/share/agent-harness/workflow_clients/unread_results.py"), "--state", str(ur_path), "--log", str(state_dir / "unread-results.jsonl")]
+            r_cut = subprocess.run([ur_cmd[0], ur_cmd[1], "cutover", "--id", "cut-fv", "--url", "https://shartifacts.example.invalid/view/fv-arch", "--keep-doc-since", "2026-12-27T08:00:00Z", "--state", str(ur_path), "--log", str(state_dir / "unread-results.jsonl")], capture_output=True, text=True, env=env, check=False)
+            self.assertEqual(r_cut.returncode, 0, r_cut.stderr)
+            out_cut = run_fv("--since", "2026-12-30T04:00:00Z")
+            self.assertIn("LAST TIME SHOWN:", out_cut)
+            self.assertIn("https://shartifacts.example.invalid/view/fv-arch", out_cut)
 
     def test_consolidation_merged_suppression_preamble_and_chat_for(self):
         """One entry per subject, duplicate Merged notice suppression + clear-hint inclusion,

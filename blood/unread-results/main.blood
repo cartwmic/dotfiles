@@ -37,6 +37,17 @@ priv struct LogRow {
 }
 
 @derive(std.Json)
+priv struct LinksItem {
+    @std.Json(omit_empty: true)
+    pub open_question: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct LinksDoc {
+    pub items: Map<str, LinksItem> = Map.new(),
+}
+
+@derive(std.Json)
 priv struct MsgPayload {
     pub text: Option<str> = .None,
     @std.Json(rename: "createdBy")
@@ -154,6 +165,22 @@ priv fn load_store(path: str) -> Store needs { std.sys.Fs } fails { DomainErr } 
     }
     if store.version != 1u64 {
         fail DomainErr { detail: "invalid store schema in ${path}", code: 1u8 }
+    }
+    if path.ends_with(".json") {
+        let lp = "${path[0u64..(path.len() - 5u64)]}.links.json"
+        let lp_raw = try { std.sys.Fs.read_text(lp)? } catch { _ => "" }
+        if !std.text.trim(lp_raw).is_empty() {
+            let parsed_ld: Option<LinksDoc> = try { .Some(std.json.decode<LinksDoc>(lp_raw)?) } catch { _ => .None }
+            if parsed_ld is .Some(ld) {
+                for i in 0u64..store.items.len() {
+                    if ld.items.lookup(store.items[i].id) is .Some(li) {
+                        if li.open_question is .Some(true) {
+                            store.items[i].open_work = true
+                        }
+                    }
+                }
+            }
+        }
     }
     store
 }
@@ -314,9 +341,6 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
     let set_url: Option<str> = .None
     let url_arg: Option<str> = .None
     let keep_archive = false
-    let run_id_arg: Option<str> = .None
-    let card_key_arg: Option<str> = .None
-    let answer_ref_arg: Option<str> = .None
     let keep_doc_since_arg: Option<str> = .None
     let label_arg = "19 December backlog"
     let pos: Vec<str> = []
@@ -361,9 +385,6 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             else if a == "--set-url" { set_url = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--url" { url_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--archive" { keep_archive = true }
-            else if a == "--run-id" { run_id_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
-            else if a == "--card-key" { card_key_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
-            else if a == "--answer-ref" { answer_ref_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--keep-doc-since" { keep_doc_since_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--label" { label_arg = next_val(raw_args.view_of(), mut i, a)? }
             else if a.starts_with("-") { fail DomainErr { detail: "unknown option: ${a}", code: 2u8 } }
@@ -388,7 +409,6 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
         || cmd == "seen"
         || cmd == "keep"
         || cmd == "unseen"
-        || cmd == "close-card"
         || cmd == "cutover"
         || cmd == "restore-cutover"
         || (cmd == "backlog-page" && (set_url.is_some() || save_draft))
@@ -479,23 +499,13 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             if !keep_archive && subject_arg.is_none() && id_tokens.is_empty() && pos.is_empty() {
                 fail DomainErr { detail: "keep requires item numbers, --id, --subject, or --archive", code: 2u8 }
             }
+            let sel = if keep_archive { "archive" } else if !id_tokens.is_empty() { "id:${std.text.join(id_tokens.clone(), ",")}" } else if subject_arg is .Some(s) { "subject:${s}" } else { std.text.join(pos.clone(), ",") }
             let out = apply_keep(mut store, thread, pos.view_of(), id_tokens.view_of(), subject_arg, keep_archive)?
             save_store(sp, store)?
             let kept = out.ids.len()
             let suffix = if kept == 1u64 { "" } else { "s" }
             let _ = try { std.sys.Stdio.write_out("Kept ${kept} item${suffix} for next catch-up.\n")? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
-            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .Some(kept), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .None, shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
-            .Ok(0u8)
-        } else if cmd == "close-card" {
-            if run_id_arg.is_none() && card_key_arg.is_none() {
-                fail DomainErr { detail: "close-card requires --run-id or --card-key", code: 2u8 }
-            }
-            let out = apply_close_card(mut store, run_id_arg, card_key_arg, answer_ref_arg, utc)
-            save_store(sp, store)?
-            let closed = out.ids.len()
-            let suffix = if closed == 1u64 { "" } else { "s" }
-            let _ = try { std.sys.Stdio.write_out("Closed ${closed} waiting item${suffix}.\n")? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
-            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .Some(closed), count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .None, shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .Some(kept), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .Some(sel), shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "cutover" {
             let cid = if !id_tokens.is_empty() { id_tokens[0u64].clone() } else { "" }
@@ -505,7 +515,8 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             save_store(sp, store)?
             let archived = out.ids.len()
             let _ = try { std.sys.Stdio.write_out("Archived ${archived} items into cutover ${cid}.\n")? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
-            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .Some(archived), count: .Some(archived), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .Some(cid), shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
+            let sel = "${cid}|${u}|${keep_doc_since_arg ?? ""}"
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .Some(archived), count: .Some(archived), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .Some(sel), shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "restore-cutover" {
             let cid = if !id_tokens.is_empty() { id_tokens[0u64].clone() } else { "" }

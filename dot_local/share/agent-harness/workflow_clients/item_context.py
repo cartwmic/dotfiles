@@ -3643,6 +3643,10 @@ def consolidate_unread_lines(
                 "id": uid_i,
                 "updated_at": _item_ts(it),
                 "kind": str(it.get("kind") or ""),
+                "shown_count": int(it.get("shown_count") or 0),
+                "kept_until_next": bool(it.get("kept_until_next")),
+                "open_work": bool(it.get("open_work")),
+                **({"author_thread": flat(it["author_thread"])} if it.get("author_thread") else {}),
                 "title": flat(it.get("title")),
                 "request": flat(it.get("request")),
                 "result": flat(it.get("result")),
@@ -3699,13 +3703,19 @@ def consolidate_unread_lines(
         # A saved notice often uses the opening words of its own body as the title.
         prefix = "" if newest_res.startswith(newest_title) and not req_bit else f"{newest_title}{req_bit} — "
         def _last_call_line(it_d: dict) -> str | None:
-            is_doc_d = it_d.get("kind") == "doc" or any("shartifacts." in str(u).lower() for u in (it_d.get("links") or []))
-            is_open_d = bool(it_d.get("open_work") or it_d.get("card_run_id") or _is_open_item(it_d))
+            import unread_results as _ur
+            is_doc_d = _ur.is_doc_item(it_d)
+            is_open_d = _ur.is_open_work(it_d) or _is_open_item(it_d)
+            parts: list[str] = []
+            at = flat(it_d.get("author_thread") or "")
+            if is_doc_d and at:
+                alink = at if (at.startswith("t3-thread://") or at.startswith("http")) else f"t3-thread://v2/local/{at}"
+                parts.append(f"Talk with author: {alink}")
             if (not is_doc_d) and (not is_open_d) and (int(it_d.get("shown_count") or 0) >= 1 or bool(it_d.get("kept_until_next"))):
                 uid_d = str(it_d.get("id") or "")
                 keep_tok = f"keep {num_by_id[uid_d]}" if uid_d in num_by_id else f"keep --id {uid_d}"
-                return f'**LAST TIME SHOWN — say "{keep_tok}" to hold it for next time, otherwise it leaves the list (still findable with "bring back")**'
-            return None
+                parts.append(f'**LAST TIME SHOWN — say "{keep_tok}" to hold it for next time, otherwise it leaves the list (still findable with "bring back")**')
+            return " · ".join(parts) if parts else None
 
         out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {prefix}{newest_res}{newest_tag}")
         lc_newest = _last_call_line(newest)
@@ -3755,6 +3765,7 @@ def consolidate_unread_lines(
         out.extend(unrecognized_lines)
     if footer_lines:
         out.extend(footer_lines)
+    memo_stats["expanded_ids"] = list(ordered_active_ids)
     return out, covered_pr_refs, covered_board_keys, memo_stats
 
 

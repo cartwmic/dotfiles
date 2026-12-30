@@ -1525,6 +1525,15 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         memo_stats["hits"] += u_stats["hits"]
         memo_stats["misses"] += u_stats["misses"]
         memo_hit_ids.extend(u_stats.get("hit_ids") or [])
+        expanded_unread_ids = u_stats.get("expanded_ids") or []
+        if unread_save_ctx is not None and expanded_unread_ids:
+            try:
+                snap_p = unread_save_ctx[3]
+                snap_obj = json.loads(snap_p.read_text(encoding="utf-8"))
+                snap_obj["expanded_ids"] = list(expanded_unread_ids)
+                snap_p.write_text(json.dumps(snap_obj, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+            except (OSError, ValueError):
+                pass
 
     # Render `# Open changes`, every visible group (including Coordinator notes IN DISPLAY ORDER, 2-astra-17), and `# Held threads` with memo keys!
     def _render_memo_bullet(section_name, bullet_text, ctxs, board_ks, *, stable_id="", require_context_line=False):
