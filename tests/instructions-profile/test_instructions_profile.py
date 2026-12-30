@@ -176,7 +176,6 @@ class InstructionProfileTests(unittest.TestCase):
                     self.assertEqual(text.count(PERSONAL_TESTS), is_personal)
                     self.assertEqual(text.split("\n").count(NO_SANDBOX), is_personal)
                     self.assertEqual(text.count(SCOUT_LINE), is_personal)
-                    self.assertNotIn("the model my own main session is meant to run", text)
                     for token in MAIN_INBOX_TOKENS:
                         self.assertGreaterEqual(text.count(token), is_personal, token)
                         if not is_personal:
@@ -202,15 +201,17 @@ class InstructionProfileTests(unittest.TestCase):
         self.assertNotIn("ledger", text)
         self.assertIn(".local/share/agent-harness/canonical/skills/main-inbox", (ROOT / ".chezmoiignore").read_text(encoding="utf-8"))
 
-    def test_no_render_carries_tier_tags(self):
+    def test_no_render_carries_tier_tags_or_the_main_model_note(self):
         # The labels stay in the source rulebook. 16 renders: 5 harnesses x 3 profiles, and gemini on personal.
         cases = [(name, profile, template) for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items() for profile in ("personal", "axon-work-computer", "termux")]
         cases.append(("gemini", "personal", GEMINI))
         self.assertEqual(len(cases), 16)
         for name, profile, template in cases:
             with self.subTest(harness=name, profile=profile):
-                self.assertNotIn("<!-- rule", render(template, profile))
-                self.assertNotIn("[tier:", render(template, profile))
+                text = render(template, profile)
+                self.assertNotIn("<!-- rule", text)
+                self.assertNotIn("[tier:", text)
+                self.assertNotIn("main session is meant to run", text)
 
     def test_the_blood_default_rule_is_in_every_personal_render_only(self):
         self.assertEqual(render(GEMINI, "personal").count(BLOOD_DEFAULT), 1)
