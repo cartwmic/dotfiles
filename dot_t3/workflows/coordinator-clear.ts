@@ -363,11 +363,13 @@ export function buildUpdateBrief(statePath: string, runKey: string, keep: readon
     "Standing instructions go under `## Standing instructions`. A note with any other heading, or with other text above the first of these four headings than a `# ` title, is refused. Under them, write only bullets.",
     "No open work: put it on the board with plane-item, in the owner's words, before you write the note. Write `None.` under a heading that has nothing, never a blank file.",
     "Then reply with one line: `STATE updated: <line count> lines`.",
+    "Job: checks",
+    "Seat: Coordinator",
   ].join("\n");
 }
 
 export function buildFreshContextMessage(statePath: string, runKey: string): string {
-  return `${updateMarker(runKey)} Fresh start after the scheduled context clear. Read your playbook (~/.local/share/agent-harness/seats/coordinator.md) and ${statePath}, then run fleet-view.`;
+  return `${updateMarker(runKey)} Fresh start after the scheduled context clear. Read your playbook (~/.local/share/agent-harness/seats/coordinator.md) and ${statePath}, then run fleet-view.\nJob: checks\nSeat: Coordinator`;
 }
 
 // The helper's whole job: check the thread is idle and the note was the last prompt, then send once. Its reply is `sent`, `skipped` or `failed`; the code checks the thread again after it.
@@ -560,7 +562,7 @@ workflow(
         const st = yield* Effect.promise(() => readThreadState(threadId, READ_MESSAGES));
         if (st.ok) {
           state = st.state;
-          landed = freshRunId(st.state, freshMessage, check.runCount);
+          landed = freshRunId(st.state, freshMessage.split("\n")[0], check.runCount);
           if (landed) break;
         }
         if (i < polls - 1) yield* Effect.promise(() => timers.setTimeout(VERIFY_POLL_MS));

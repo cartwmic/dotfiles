@@ -73,7 +73,7 @@ workflow("agent-cases", {
     // The agent starts in the copy, not in the project's folder, where the later repair could be read.
     const tried = copied.reason ? null : yield* agent.try(name, { project: p.project, workspace: { type: "existing_worktree", worktreePath: folder },
       interactionMode: "plan", model: job.model, title: "Work " + place,
-      brief: fill(job.prompt, "repo", folder) + (/^Job: /m.test(job.prompt) ? "" : "\nJob: checks\nSeat: Test reader"), returns: Schema.Struct({ answer: Schema.String }), timeout: "20 minutes" });
+      brief: (/^Job: /m.test(job.prompt) ? "" : "Seat: Test reader\nJob: checks\n") + fill(job.prompt, "repo", folder), returns: Schema.Struct({ answer: Schema.String }), timeout: "20 minutes" });
     return yield* attempt("grade-" + name, "case", async () => {
       fs.rmSync(folder, { recursive: true, force: true });
       return gradeAndLog(job, from, copied.value ?? Date.now(), { answer: tried?.outcome === "done" ? tried.value.answer : "", cost: null, steps: null });

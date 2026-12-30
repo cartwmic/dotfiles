@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
 import type { RelayRead } from "./ask-owner.ts";
-import { appendWorkflowRow, bareId, collectNotices, collectUpdate, deliverToThread, isRelayTarget, jobAt, MAIN_THREAD_ID, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, collectUpdate, deliverToThread, isRelayTarget, jobAt, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
 import { planeItemBin } from "./plane-item.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
@@ -135,6 +135,8 @@ async function readOpenDecisions(): Promise<DecisionRow[] | undefined> {
 }
 
 // Every path and command can be replaced by an env var, so tests run the whole watchdog without the real T3 server or trace.
+// The public Main thread id, the same value as MAIN_THREAD_ID in decision.ts. test_watchdog_tells.py fails if the two differ.
+const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
 export { MAIN_THREAD_ID };
 function watchdogPaths(defaultState: string) {
   return {
@@ -2289,6 +2291,7 @@ interface PausedRun {
   name: string;
   pauses: number;
   detail: string;
+  startedAt: number; // ms, NaN when the list does not say
 }
 
 interface OpenLogInfo {
@@ -2373,7 +2376,7 @@ function parsePausedRuns(text: string): PausedRun[] {
     const id = String(r.runId ?? r.id ?? "");
     if (id === "") continue;
     const pauses = Number.isInteger(r.pauses) && r.pauses >= 0 ? r.pauses : Number.parseInt(String(r.pauses ?? "0"), 10) || 0;
-    out.push({ id, name: String(r.workflow ?? r.name ?? "?"), pauses, detail: typeof r.detail === "string" ? r.detail : "" });
+    out.push({ id, name: String(r.workflow ?? r.name ?? "?"), pauses, detail: typeof r.detail === "string" ? r.detail : "", startedAt: Date.parse(r.startedAt) });
   }
   return out;
 }

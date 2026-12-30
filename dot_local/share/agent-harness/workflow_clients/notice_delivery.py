@@ -134,6 +134,14 @@ def body(entries):
     return '\n\n'.join(map(render, entries))
 
 
+def job_lines(target, entries):
+    """The turn goes on with the one sender's job, else with what the chat worked on."""
+    senders = {entry['sender'] for entry in entries}
+    known = len(senders) == 1 and ' ' not in entries[0]['sender']
+    when = datetime.fromtimestamp(entries[0]['at'] if known else time.time(), timezone.utc)
+    return '\nJob: as %s at %s\nSeat: as %s' % (entries[0]['sender'] if known else target, when.isoformat(timespec='milliseconds').replace('+00:00', 'Z'), target)
+
+
 def unconfirmed(chat, pending):
     unsent_idx = [i for i, item in enumerate(pending) if not item.get('chat_delivered')]
     attempts = [k for k, idx in enumerate(unsent_idx, 1) if 'attempted' in pending[idx]]
@@ -146,8 +154,8 @@ def unconfirmed(chat, pending):
             for end in reversed(attempts):
                 subset = [pending[i] for i in unsent_idx[:end]]
                 found = conn.execute("""SELECT 1 FROM orchestration_v2_projection_messages
-                    WHERE thread_id IN (?,?) AND role='user' AND created_at>=?
-                    AND rtrim(json_extract(payload_json,'$.text'),char(10))=? LIMIT 1""",
+                    WHERE thread_id IN (?1,?2) AND role='user' AND created_at>=?3
+                    AND (rtrim(json_extract(payload_json,'$.text'),char(10))=?4 OR instr(json_extract(payload_json,'$.text'),?4||char(10)||'Job: as ')=1) LIMIT 1""",
                     (target, 'mcp:'+target, subset[-1]['attempted'], body(subset))).fetchone()
                 if found:
                     log('notice', 'confirmed', chat=chat, ids=[item['id'] for item in subset])
@@ -198,6 +206,7 @@ def send(chat, purpose, entries):
         target = destination(chat)
         if not target:
             raise ValueError('missing destination')
+        text += job_lines(target, entries)
         if urgent:
             mode, reason = send_steer(target, text)
         if not mode:

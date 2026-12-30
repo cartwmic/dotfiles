@@ -162,7 +162,7 @@ test "build_chat_messages uses UTF-16 unit limit, omits guessed items, and split
     let parts = build_chat_messages(meta, long, 1500, "planner")
     assert parts[0].starts_with("Seat: planner\n")
     assert parts.len() > 2
-    for part in parts { assert part.contains("\nJob: as thread-writer-1 at 2026-12-30T12:00:00Z\n") }
+    for part in parts { assert part.contains("\nJob: as thread-writer-1 at 2026-12-30T12:00:00Z\n") && part.contains("Seat: planner\n") }
 
     let printed = format_print_output(meta, "https://example.test", ex)
     assert printed.contains("URL: https://example.test/view/0123456789abcdef01234567?version=3\n")

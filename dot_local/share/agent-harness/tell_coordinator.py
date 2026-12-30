@@ -30,6 +30,7 @@ def send(home, text):
         pass
     if not thread:
         return "no Coordinator thread id"
+    text = text.rstrip("\n") + "\nJob: checks\nSeat: as " + thread
     why = t3_send(thread, text)
     other = re.search(r"Did you mean `([\w:.-]+)`\?", why or "")
     return t3_send(other.group(1), text) if other and other.group(1) != thread else why

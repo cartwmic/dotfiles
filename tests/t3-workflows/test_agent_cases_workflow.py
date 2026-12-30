@@ -603,7 +603,7 @@ script.reply = (name, opts) => {
   const dir = opts.workspace.worktreePath;
   assert.equal(opts.workspace.type, 'existing_worktree');
   assert.match(opts.title + path.basename(dir), /^Work (\d+-\d)\1$/);
-  has(opts.brief, 'Look in ' + dir + '\n', '\nJob: checks\nSeat: Test reader');
+  has(opts.brief, 'Look in ' + dir + '\n'); assert(opts.brief.startsWith('Seat: Test reader\nJob: checks\n'));
   assert.equal(fs.readFileSync(path.join(dir, 'code'), 'utf8'), 'broken');
   assert.equal(git(dir, 'rev-parse', 'HEAD'), at);
   assert.throws(() => git(dir, 'cat-file', '-e', repair)); assert.equal(git(dir, 'remote'), '');

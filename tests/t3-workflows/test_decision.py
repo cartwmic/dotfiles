@@ -149,7 +149,7 @@ const answerArgs = (choice, note, runId = 'run-x', name = 'decision', n = 1) => 
   const at = (flag) => argv[argv.indexOf(flag) + 1];
   return { run: at('--run'), wait: at('--wait'), id: at('--id'), value: argv[argv.length - 1] };
 };
-const calls = () => (fs.existsSync(flog) ? fs.readFileSync(flog, 'utf8').trim().split('\n').filter(Boolean).map((l) => { const c = JSON.parse(l); const [, jobs = '', text] = /^((?:Job: .*\nSeat: .*\n)?)([\s\S]*)$/.exec(c.stdin); return { ...c, jobs, stdin: text }; }) : []);
+const calls = () => (fs.existsSync(flog) ? fs.readFileSync(flog, 'utf8').trim().split('\n').filter(Boolean).map((l) => { const c = JSON.parse(l); const jobs = (/^Job: .*\nSeat: .*\n|\nJob: .*\nSeat: .*\s*$/.exec(c.stdin) ?? [''])[0]; return { ...c, jobs, stdin: c.stdin.replace(jobs, '') }; }) : []);
 const toThread = (id) => calls().filter((c) => c.id === id);
 const isNewCard = (c) => c.stdin.startsWith('New decision: ');
 const newCards = (id) => toThread(id).filter(isNewCard);      // the messages about a new card that a thread got
@@ -931,7 +931,7 @@ for (const mode of ['explicit','off','failed','fallback']) {
   }
   const count = calls().length;
   send(['flush'],'');
-  if (calls().length !== count+1 || !calls().at(-1).stdin.endsWith('Earlier estimate\n') || calls().at(-1).stdin.includes('Prior card')) errors.push(mode+' stale retry');
+  if (calls().length !== count+1 || !calls().at(-1).stdin.endsWith('Earlier estimate') || calls().at(-1).stdin.includes('Prior card')) errors.push(mode+' stale retry');
 }
 same(errors,[],'all correction routes');
 """)

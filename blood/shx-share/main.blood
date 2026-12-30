@@ -82,6 +82,7 @@ priv fn select_subfile(loaded: LoadedArtifact, subfile: str) -> LoadedArtifact f
                     kind: sk,
                     version: loaded.meta.version,
                     writer_thread: loaded.meta.writer_thread.clone(),
+                    written_at: loaded.meta.written_at.clone(),
                     subfile: .Some(subfile.clone()),
                 },
                 raw_bytes: ef.content.len(),

@@ -266,6 +266,7 @@ const leadSends = allSends.filter(s => s.args[2] === 'mcp:open-lead');
 const coordSends = allSends.filter(s => s.args[2] === 'coord-thread');
 same(leadSends.length, 1, 'open lead gets its own circle alert');
 same(/o\/r#10.*Rule: one last recheck, then cut or stop\./s.test(leadSends[0].stdin), true, 'lead alert includes the stop rule');
+same(leadSends[0].stdin.split('\n').slice(-2), ['Job: as mcp:open-lead at ' + new Date(now).toISOString(), 'Seat: as mcp:open-lead'], 'the job the lead had at that review');
 same(allSends.filter(s => ['mcp:settled-lead', 'mcp:archived-lead', 'mcp:deleted-lead'].includes(s.args[2])), [], 'closed chats are never woken');
 same(coordSends.length, 1, 'Coordinator gets one combined message for closed/missing leads only');
 same(coordSends[0].stdin.includes('o/r#10'), false, 'Coordinator does not get the open lead alert');
@@ -709,7 +710,7 @@ same(items['run-no-q:agent-implement'].firstSeen, new Date(now).toISOString(), '
 const coordNotices = sends().slice(before).filter(s => s.args[2] === 'coord-thread' && s.stdin.includes('Run: change run-no-q'));
 same(coordNotices.length, 1, 'paused workflow run without an open question notifies Coordinator');
 same(sends().slice(before).filter(s => s.stdin.includes('run-open-q')).length, 0, 'paused run waiting on an unanswered question is not notified');
-const leadRun = { runId: 'lead-paused', workflow: 'change', status: 'paused', pauses: 1, detail: 'agent implement' };
+const leadRun = { runId: 'lead-paused', workflow: 'change', status: 'paused', pauses: 1, detail: 'agent implement', startedAt: '2026-12-01T00:00:00.000Z' };
 fs.writeFileSync(pausedFile, JSON.stringify([leadRun]));
 fs.writeFileSync(path.join(showDir, 'lead-paused.json'), JSON.stringify({
   run: { id: leadRun.runId, workflow: 'change', status: 'paused', endedAt: null },
@@ -723,6 +724,7 @@ for (const [hour, step] of [[0, 'seen'], [1, '1h'], [4, '4h'], [12, '12h'], [24,
   same(notes.map(s => s.args[2]).sort(), hour < 4 ? ['lead-thread'] : ['coord-thread', 'lead-thread'], step);
   for (const note of notes) {
     if (hour && !note.stdin.includes('Still open at ' + step)) fail(note.stdin);
+    if (note.args[2] === 'lead-thread' && !note.stdin.endsWith('\nJob: as lead-thread at 2026-12-01T00:00:00.000Z\nSeat: as lead-thread')) fail(note.stdin);
     same(note.stdin.includes('decide: resume or cancel'), hour >= 12 && note.args[2] === 'coord-thread', step);
   }
 }

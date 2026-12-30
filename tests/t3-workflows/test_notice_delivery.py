@@ -73,7 +73,7 @@ class Delivery(unittest.TestCase):
 
     def deliveries(self):
         return re.sub(r'Earlier update \(.*?\). Later corrections take precedence. ', '',
-                      self.calls.read_text()).replace('Agent update from source:\n','').splitlines()
+                      re.sub(r'\nJob: as \S+ at \S+Z\nSeat: as \S+(?=\n|$)', '', self.calls.read_text())).replace('Agent update from source:\n','').splitlines()
 
     def history(self):
         data = self.home/'.t3/userdata'
@@ -120,7 +120,7 @@ class Delivery(unittest.TestCase):
                            extra_env={'T3_ACP_MCP_NODE': str(bridge)})
         self.assertIn('main save-correction', result.stderr)
         self.assertIn('do not resend', result.stderr)
-        self.assertEqual(json.loads(self.calls.read_text())['message'].splitlines()[1:], text.splitlines())
+        self.assertEqual(json.loads(self.calls.read_text())['message'].splitlines()[1:-2], text.splitlines())
         queue = self.state/'waiting-main.json'
         self.assertEqual(len(json.loads(queue.read_text())), 1)
         self.send('main', 'save-correction', text=text)
@@ -298,7 +298,7 @@ sys.exit(int(first))
         self.assertEqual(len(rows), 2)
         self.assertIn('old estimate', rows[0])
         self.assertIn('new estimate', rows[0])
-        self.assertTrue(rows[1].endswith('Agent update from source:\nlater update\n'))
+        self.assertRegex(rows[1], r'Agent update from source:\nlater update\nJob: as source at \S+Z\nSeat: as coord\n\Z')
         self.assertNotIn('old estimate', rows[1])
         self.assertNotIn('new estimate', rows[1])
 
