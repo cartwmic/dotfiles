@@ -613,12 +613,14 @@ def need_lines(need, now, *, expand_cached=False):
         out.append("[CACHED — check against full item; key=%s] %s" % (tag, saved))
     if has_story:
         out.append("[VERBATIM — copy word for word]")
-        for story_block in need["background"]:
-            out.extend(line.rstrip() for line in story_block.splitlines())
-    else:
-        out.extend(need.get("background", []))
     if need["request"]:
         out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
+        if has_story:
+            out.append("")
+            for story_block in need["background"]:
+                out.extend(line.rstrip() for line in story_block.splitlines())
+        elif need.get("background"):
+            out.extend(need.get("background", []))
         for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
             if need["request"][key]:
                 out += ["", title] + ["- " + line for line in need["request"][key]]
@@ -628,12 +630,19 @@ def need_lines(need, now, *, expand_cached=False):
         q_text = str(need.get("question") or "").strip()
         story_joined = "\n".join(need.get("background") or [])
         replaces_old_q = has_story and not need.get("is_gate") and not need.get("folds") and any("\n\n" in s for s in need.get("background") or [])
-        if q_text and not replaces_old_q and not (has_story and q_text in story_joined):
-            if has_story:
+        show_q = bool(q_text) and not replaces_old_q and not (has_story and q_text in story_joined)
+        if has_story:
+            if show_q:
+                out += [line.rstrip() for line in q_text.splitlines()]
                 out.append("")
-            out += [line.rstrip() for line in q_text.splitlines()]
-        elif not has_story and not q_text:
-            out += ["It has no text."]
+            for story_block in need["background"]:
+                out.extend(line.rstrip() for line in story_block.splitlines())
+        else:
+            out.extend(need.get("background", []))
+            if show_q:
+                out += [line.rstrip() for line in q_text.splitlines()]
+            elif not q_text:
+                out += ["It has no text."]
     out += ["", "→ " + (flat(need["recommendation"]) or "No recommendation yet.")]
     if need.get("missing"):
         out.append("Missing: %s" % need["missing"])

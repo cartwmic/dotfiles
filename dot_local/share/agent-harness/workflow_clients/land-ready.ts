@@ -3,10 +3,10 @@
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import * as timers from "node:timers/promises";
-import { answered, extractStory, formatStory, legacyReservedDecision, reservedQuestion, storyProblem } from "../change/intent.ts";
+import { answered, extractStory, formatStory, legacyReservedDecision, legacyShortReservedDecision, reservedQuestion, storyProblem } from "../change/intent.ts";
 import type { CardStory } from "../change/intent.ts";
 import type { overrideTarget } from "../change/override.ts";
-import { fitsKey, fitsQuestion, markKey, markQuestion, openReasons, refusedBefore, shownDoubts } from "../change/review.ts";
+import { fitsKey, fitsQuestion, legacyMarkDecision, markKey, markQuestion, openReasons, refusedBefore, shownDoubts } from "../change/review.ts";
 import { loadSeatModels } from "../seats/load-seat-models.ts";
 import { landIo, readRecord, requiredReviewers, sha } from "./land-io.ts";
 import type { Loaded, Pin } from "./land-io.ts";
@@ -55,12 +55,12 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     return await openCard({ ...request, story, background });
   };
   // With `read`, the card may be worded another way, as long as the owner read each of these texts on it.
-  const approved = async (id: string, request: Question, read?: string[], altDecision?: string) => {
+  const approved = async (id: string, request: Question, read?: string[], altDecisions?: Array<string | undefined>) => {
     const card = await evidence("card", id).catch(() => { throw Error("Await owner decision " + id + ", then retry land"); });
     answered(card, id, request.key, "approve");
     const matches = read
       ? read.every(text => card.decision.includes(text))
-      : card.decision === request.decision || (altDecision !== undefined && card.decision === altDecision);
+      : card.decision === request.decision || Boolean(altDecisions?.some(alt => alt !== undefined && card.decision === alt));
     if (!matches) throw Error("Owner decision " + id + " does not match this request");
   };
   // An override wins over a missing answer and over an earlier "no". Only a "no" after it, or without a time, stops the merge.
@@ -92,7 +92,9 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
           if (pending || !answer || (!duplicate && answer.id !== mark.card && answer.choice === "approve"))
             throw Error("Await owner decision " + mark.card + ", then retry land");
           answered(answer, duplicate ? answer.id : mark.card, duplicate ? answer.key : request.key, "approve");
-          if (answer.decision !== request.decision) throw Error("Owner decision does not match this request");
+          if (answer.decision !== request.decision && answer.decision !== legacyMarkDecision(record, id, mark)) {
+            throw Error("Owner decision does not match this request");
+          }
         }
       } catch (error) {
         reasons.push(id + ": " + (error as Error).message);
@@ -126,7 +128,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     const waiting: string[] = [];
     const request = reservedQuestion(loaded.intent, pr, head);
     const reservedActions = loaded.intent.exceptions.filter(a => a !== "work-machine" && a !== "protected-paths");
-    if (request) await asked(loaded, request, "the approved request includes reserved action(s) (" + reservedActions.join(", ") + ") that require separate approval before merging.", "PR #" + pr + " is paused until you approve or reject those reserved action(s).").then(id => approved(id, request, undefined, legacyReservedDecision(loaded.intent, pr, head))).catch(error => {
+    if (request) await asked(loaded, request, "the approved request includes reserved action(s) (" + reservedActions.join(", ") + ") that require separate approval before merging.", "PR #" + pr + " is paused until you approve or reject those reserved action(s).").then(id => approved(id, request, undefined, [legacyReservedDecision(loaded.intent, pr, head), legacyShortReservedDecision(loaded.intent, pr, head)])).catch(error => {
       if (!unanswered(error.message)) throw error;
       waiting.push("#" + pr + ": " + error.message + ".");
     });

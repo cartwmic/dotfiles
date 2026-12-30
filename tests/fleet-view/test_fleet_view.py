@@ -2018,6 +2018,7 @@ class InFlightCLI(FleetCase):
         self.assertNotIn("[WRITE NEW", lines)
         self.assertIn("Approve live gate rollout?", lines)
         self.assertIn("Nightly backup copies app data to S3.", lines)
+        self.assertLess(lines.index("Approve live gate rollout?"), lines.index("Nightly backup copies app data to S3."))
         # undelivered_row preserves structured story
         undel = fleet_view.undelivered_row({
             "runId": "run-u", "key": "k-1", "title": "T", "endedAt": "2026-12-30T10:00:00Z",
