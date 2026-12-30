@@ -171,6 +171,43 @@ class GiteaCliTests(unittest.TestCase):
             self.assertIn("ARGS=auth status\n", res_auth.stdout)
             self.assertTrue(git_log.exists())
 
+            # T3's exact API command form targeting another host via --host must never receive the home token
+            # and must log the selected host and full operation.
+            res_other = subprocess.run(
+                [
+                    "sh", str(WRAPPER), "api", "--include",
+                    "--host", "https://other.example.test",
+                    "--user", "alice",
+                    "--method", "POST",
+                    "--input", "-",
+                    "https://other.example.test/api/v1/repos/a/b/pulls/1/merge",
+                ],
+                env=base_env,
+                input="{}",
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_other.returncode, 0, res_other.stderr)
+            self.assertIn("TOKEN=\n", res_other.stdout)
+            self.assertNotIn("tok-from-cred", res_other.stdout)
+            self.assertIn("host=other.example.test", git_log.read_text())
+
+            # T3's exact API command form targeting the home host via --host= receives the home token.
+            res_home_t3 = subprocess.run(
+                [
+                    "sh", str(WRAPPER), "api", "--include",
+                    "--host=https://gitea.internal.cartwmic.com",
+                    "--method", "GET",
+                    "https://gitea.internal.cartwmic.com/api/v1/repos/a/b/pulls",
+                ],
+                env=base_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_home_t3.returncode, 0, res_home_t3.stderr)
+            self.assertIn("HOST=https://gitea.internal.cartwmic.com\n", res_home_t3.stdout)
+            self.assertIn("TOKEN=tok-from-cred\n", res_home_t3.stdout)
+
             # Short failing diagnostic with internal tab must replay stderr and preserve redacted text in JSON.
             res_fail_short = subprocess.run(["sh", str(WRAPPER), "fail-short"], env=base_env, capture_output=True, text=True)
             self.assertEqual(res_fail_short.returncode, 4)
@@ -183,14 +220,18 @@ class GiteaCliTests(unittest.TestCase):
 
             log_path = state_dir / "agent-harness/gitea-cli.jsonl"
             entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
-            self.assertEqual([e["command"] for e in entries], ["--version", "auth", "api", "api", "auth", "fail-short", "fail-long"])
-            self.assertEqual([e["auth"] for e in entries], ["none", "none", "env", "env", "git-credential", "git-credential", "git-credential"])
-            self.assertEqual([e["exit"] for e in entries], [0, 0, 0, 0, 0, 4, 5])
+            self.assertEqual([e["command"] for e in entries], ["--version", "auth", "api", "api", "auth", "api", "api", "fail-short", "fail-long"])
+            self.assertEqual([e["auth"] for e in entries], ["none", "none", "env", "env", "git-credential", "none", "git-credential", "git-credential", "git-credential"])
+            self.assertEqual([e["exit"] for e in entries], [0, 0, 0, 0, 0, 0, 0, 4, 5])
             self.assertEqual(entries[2]["action"], "api GET repos/a/b/pulls/1")
             self.assertEqual(entries[3]["action"], "api POST repos/a/b/pulls/1/merge")
             self.assertEqual(entries[4]["action"], "auth status")
-            self.assertEqual(entries[5]["error"], "simulated\tfailure with <redacted>")
-            self.assertIn("<reda", entries[6]["error"])
+            self.assertEqual(entries[5]["host"], "https://other.example.test")
+            self.assertEqual(entries[5]["action"], "api POST https://other.example.test/api/v1/repos/a/b/pulls/1/merge")
+            self.assertEqual(entries[6]["host"], "https://gitea.internal.cartwmic.com")
+            self.assertEqual(entries[6]["action"], "api GET https://gitea.internal.cartwmic.com/api/v1/repos/a/b/pulls")
+            self.assertEqual(entries[7]["error"], "simulated\tfailure with <redacted>")
+            self.assertIn("<reda", entries[8]["error"])
             for entry in entries:
                 self.assertTrue(entry["action_id"])
                 self.assertGreaterEqual(entry["duration_ms"], 0)

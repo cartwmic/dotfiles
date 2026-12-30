@@ -1,6 +1,6 @@
 #!/bin/sh
-# Wrapper for the Gitea CLI (`gt`): defaults GITEA_CLI_HOST to the homelab server and reads GITEA_TOKEN
-# via `git credential fill` when unset (skipped for local version/help commands, including nested --help/-h).
+# Wrapper for the Gitea CLI (`gt`): defaults GITEA_CLI_HOST to the homelab server when no --host flag is given,
+# and reads GITEA_TOKEN via `git credential fill` for the selected host when unset (skipped for version/help).
 # Writes no token file itself; git's credential helper may use its own cache. Logs each outcome to gitea-cli.jsonl.
 set -eu
 
@@ -12,20 +12,36 @@ if [ ! -x "$bin" ]; then
   exec agent-refuse gt binary-missing 127 "binary not found at $bin (run ~/.local/user_scripts/install_gitea_cli.sh)"
 fi
 
-if [ -z "${GITEA_CLI_HOST:-}" ]; then
-  export GITEA_CLI_HOST="https://gitea.internal.cartwmic.com"
-fi
-
 subcmd="${1:-}"
 needs_auth=1
 case "$subcmd" in
   "" | version | --version | -v | help | --help | -h) needs_auth=0 ;;
 esac
+
+cli_host=""
+expect_host=0
 for arg in "$@"; do
+  if [ "$expect_host" -eq 1 ]; then
+    cli_host="$arg"
+    expect_host=0
+    continue
+  fi
   case "$arg" in
-    --help | -h) needs_auth=0; break ;;
+    --) break ;;
+    --help | -h) needs_auth=0 ;;
+    --host) expect_host=1 ;;
+    --host=*) cli_host="${arg#--host=}" ;;
   esac
 done
+
+if [ -n "$cli_host" ]; then
+  target_host="$cli_host"
+elif [ -n "${GITEA_CLI_HOST:-}" ]; then
+  target_host="$GITEA_CLI_HOST"
+else
+  target_host="https://gitea.internal.cartwmic.com"
+  export GITEA_CLI_HOST="$target_host"
+fi
 
 action="$subcmd"
 if [ "$subcmd" = "api" ]; then
@@ -41,6 +57,7 @@ if [ "$subcmd" = "api" ]; then
       continue
     fi
     case "$arg" in
+      --) break ;;
       -X | --method) expect_val="method" ;;
       -X*) method="${arg#-X}" ;;
       --method=*) method="${arg#--method=}" ;;
@@ -62,7 +79,7 @@ if [ -n "${GITEA_TOKEN:-}" ]; then
   auth_source="env"
 elif [ "$needs_auth" -eq 1 ]; then
   scheme="https"
-  host="$GITEA_CLI_HOST"
+  host="$target_host"
   case "$host" in
     http://*)  scheme="http"; host="${host#http://}" ;;
     https://*) scheme="https"; host="${host#https://}" ;;
@@ -73,6 +90,7 @@ elif [ "$needs_auth" -eq 1 ]; then
     token=$(printf '%s\n' "$cred" | awk -F= '$1 == "password" { sub(/^password=/, ""); print; exit }')
     if [ -n "$token" ]; then
       export GITEA_TOKEN="$token"
+      export GITEA_CLI_HOST="$target_host"
       auth_source="git-credential"
     fi
   fi
@@ -102,7 +120,7 @@ if (umask 077 && mkdir -p "$state_dir") 2>/dev/null; then
   REC_ACTION_ID="$action_id" \
   REC_COMMAND="$subcmd" \
   REC_ACTION="$action" \
-  REC_HOST="$GITEA_CLI_HOST" \
+  REC_HOST="$target_host" \
   REC_AUTH="$auth_source" \
   REC_DUR="$dur_ms" \
   REC_EXIT="$rc" \
