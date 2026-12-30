@@ -1891,7 +1891,7 @@ def _rs_readers(repo, forbidden):
     reads["main_allow_deletions"] = lambda: _rs_field(protection(), "allow_deletions", "enabled")
     reads["labels"] = lambda: sorted(label["name"] for label in _rs_gh_json(["label", "list", "--repo", repo, "--limit", "200", "--json", "name"]))
     reads["forbidden_actions"] = lambda: _rs_workflow_uses(repo, forbidden)
-    return reads
+    return settings, reads
 
 
 def _rs_show(value):
@@ -1899,7 +1899,13 @@ def _rs_show(value):
 
 
 def _rs_compare(repo, entry):
-    reads = _rs_readers(repo, entry.get("forbidden_actions", []))
+    settings, reads = _rs_readers(repo, entry.get("forbidden_actions", []))
+    try:
+        if _rs_field(settings(), "archived") is True:
+            return None
+    except RepoSettingsUnreadable:
+        # Keep checking independent settings. Readers reuse the cached result or error.
+        pass
     lines = []
     for key in (k for k in RS_ORDER if k in entry):
         expected = sorted(entry[key]) if key in ("main_required_checks", "labels") else entry[key]
@@ -2005,6 +2011,10 @@ def repo_settings(a):
             overall = 2
             continue
         lines = _rs_compare(target, expected[target])
+        if lines is None:
+            rec.update(skipped="archived", exit=0, duration_ms=round((time.time() - t0) * 1000))
+            _rs_write_log(log_root, rec)
+            continue
         if lines:
             print("\n".join(text for _, text in lines))
         rec["differences"] = sum(kind == "differs" for kind, _ in lines)
@@ -2059,7 +2069,7 @@ def main(argv=None):
     lh.add_argument("--log-root")
     rs = sub.add_parser("repo-settings", help="compare live GitHub repository settings against expected.toml (read only)",
                         description="Accepted settings: " + ", ".join(RS_ORDER),
-                        epilog="Exit 0 when all settings agree, 1 for differences or unreadable values, 2 for bad arguments or expected files. Without OWNER/REPO check every table.")
+                        epilog="Skip archived repositories. Exit 0 when all checked settings agree, 1 for differences or unreadable values, 2 for bad arguments or expected files. Without OWNER/REPO check every table.")
     rs.add_argument("repo", nargs="?", metavar="OWNER/REPO")
     rs.add_argument("--expected", help="the expected-values TOML file (default ~/.local/share/repo-settings-check/expected.toml)")
     rs.add_argument("--log-root")
