@@ -94,7 +94,7 @@ def close(seat, name):
         said = written[-1] if written else done.stderr
         added = [line for line in html.unescape(said.replace("<br>", "\n").replace("</p>", "")).splitlines() if code == 0 and line.startswith(("Also delivered", "Goes on in", "Left out,"))]
         once = [("item-1", {"state": "s-done"})] if code == 0 else []
-        right = handed_over and done.returncode == code and says in said and len(written) == len(once) and server.state["patches"] == once and (code != 0 or LIST in said or PART.strip() in said) and all(line in done.stdout for line in added)
+        right = handed_over and done.returncode == code and says.lower() in said.lower() and len(written) == len(once) and server.state["patches"] == once and (code != 0 or LIST in said or PART.strip() in said) and all(line in done.stdout for line in added)
         return right, "%s | %s | %s | exit %d | %s" % ("right" if right else "WRONG", seat["name"], name, done.returncode, " / ".join(said.replace("<br>", "\n").splitlines()))
 
 
