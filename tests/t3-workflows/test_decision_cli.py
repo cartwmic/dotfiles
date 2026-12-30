@@ -72,7 +72,8 @@ CARD = {
         "links": [{"label": "PR", "url": "https://example.test/pr/12"}, {"url": "https://example.test/no-label"}],
     },
 }
-PAYLOAD = {"key": "k1", "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"], "replyThreadId": "reply-thread", "urgent": False}
+BACKGROUND = "2026-01-01 Order search took 3 minutes. The new index is untested."
+PAYLOAD = {"background": BACKGROUND, "key": "k1", "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"], "replyThreadId": "reply-thread", "urgent": False}
 
 
 class Base(unittest.TestCase):
@@ -334,6 +335,23 @@ class Open(Base):
         self.assertEqual((r.returncode, len(self.t3_calls()) - before, self.last()["outcome"], self.last()["exit"]), (64, 0, "refused-question", 64), r.stderr)
         self.assertIn("decision-open --help", r.stderr)
         return r
+
+    def test_missing_origin_preserves_the_draft_for_its_author(self):
+        bad = dict(PAYLOAD, background="No date.", choices=[{"label": "yes"}, "no"])
+        refused = self.refused_question(bad)
+        saved = Path(refused.stderr.split("Draft saved at ")[1].splitlines()[0])
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(saved.read_text()), bad)
+        for origin in ("2026-02-30 Invalid date", "Origin not found in the records, looked in "):
+            self.refused_question(dict(PAYLOAD, background=origin))
+        unknown = "Origin not found in the records, looked in the project notes."
+        result = self.open(json.dumps(dict(PAYLOAD, background=unknown)), env=self.replies(json.dumps({"id":"r","status":"waiting"})))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_requires_background(self):
+        for bad in [None, {}, " ", "2026-01-01", BACKGROUND + "\nextra"]:
+            with self.subTest(bad=bad):
+                self.assertIn("background", self.refused_question(dict(PAYLOAD, background=bad)).stderr)
 
     def test_a_card_with_no_recommendation_or_only_the_generic_one_is_refused_and_nothing_opens(self):
         without = {k: v for k, v in PAYLOAD.items() if k != "recommendation"}
@@ -816,7 +834,7 @@ class WordsCheckOnTheCard(Base):
             "lines": ["1. Keep it small and add an off switch."], "exclusions": [],
             "plane": "Plane: SHOP-7", "design": design, "exceptions": [],
             "examples": ["You flip the off switch and the loop stops."],
-            "recommendation": self.ADVICE, **fields,
+            "recommendation": self.ADVICE, "background": BACKGROUND, **fields,
         }), encoding="utf-8")
         before = path.read_text(encoding="utf-8")
         env = {**self.env, "FAKE_START": json.dumps({"runId": "card-1"}), "FAKE_QUESTIONS": json.dumps(list(cards)), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
@@ -828,6 +846,23 @@ class WordsCheckOnTheCard(Base):
 
     def starts(self):
         return [call["argv"] for call in self.t3_calls() if call["argv"][1] == "start"]
+
+    def test_unknown_origin_requires_places_checked_and_keeps_the_request(self):
+        for origin in ("No date", "2026-02-30 Invalid", "Origin not found in the records, looked in "):
+            r, path, before = self.request(background=origin)
+            self.assertIn("background", r.stderr)
+            self.assertEqual(path.read_text(), before)
+            self.assertFalse(self.starts())
+        note = "Origin not found in the records, looked in the decision log."
+        r, _, _ = self.request(background=note)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        args = self.starts()[0]
+        self.assertEqual(json.loads(args[args.index("--input") + 1])["background"], note)
+
+    def test_new_approval_needs_background(self):
+        r, _, _ = self.request(background="")
+        self.assertIn("background", r.stderr)
+        self.assertFalse(self.starts())
 
     def test_a_request_with_no_recommendation_opens_no_card_and_the_message_says_what_to_add(self):
         for given in (None, "", "  ", "Yes: it is small.\nOne revert undoes it.", 7):
@@ -953,7 +988,7 @@ def watchdog_failure(outcome):
 
 
 def open_card_payload(key, item=None):
-    payload = {"key": key, "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"]}
+    payload = {"background": BACKGROUND, "key": key, "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"]}
     if item is not None:
         payload["item"] = item
     return payload

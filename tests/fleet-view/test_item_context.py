@@ -842,7 +842,11 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 def write_cards(cards):
                     cards_file.write_text(json.dumps(cards), encoding="utf-8")
 
+                paragraph = "2026-12-26 A report took 3 minutes. The cause is unknown."
+                previous = "On 25 Dec you asked about two bills. One is still outstanding."
+                (state_dir / "card-paragraphs.json").write_text(json.dumps({"run-beta-0000002": previous}))
                 card_a = {
+                    "background": paragraph,
                     "kind": "card", "runId": "run-alpha-000001", "name": "decision",
                     "question": "AGENT-801: Approve fast catch-up?", "askedAt": "2026-12-27T02:00:00Z",
                     "recommendation": "Approve: saves 20s.", "choices": ["approve", "reject"],
@@ -878,6 +882,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     }), encoding="utf-8")
 
                 unread_x = {
+                    "background": "Background: The report used to take 9 seconds.",
                     "id": "m-0001", "subject": "Fast catch-up", "kind": "answer",
                     "title": "Latency report", "request": "Measure speed",
                     "result": "Down to 2.5 seconds.", "links": ["https://shartifacts.internal.cartwmic.com/view/lat1"],
@@ -961,6 +966,11 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 # while refreshing unread:AGENT-801 because its live Ending: cites card #2.
                 write_cards([dict(card_b, askedAt="2026-12-27T01:00:00Z"), card_a])
                 out_renum = run_fv()
+                for visit in (out0, out1, out_renum):
+                    for note in (paragraph, previous):
+                        self.assertEqual(visit.count(note), 1, note)
+                    self.assertEqual(sum("Latency report" in line and unread_x["background"] in line for line in visit.splitlines()), 1)
+                self.assertIn(paragraph, run_fv("--item", "2"))
                 self.assertIn("memo hits 3/4)", out_renum)
                 self.assertIn("Saved finished text for card:run-alpha-000001.", out_renum)
                 self.assertIn("Saved finished text for card:run-beta-0000002.", out_renum)

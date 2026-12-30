@@ -399,7 +399,9 @@ async function settle() {
       }
       if (owner) {
         if (given.card === "asking") {
-          given.card = askCard(markQuestion(record, id, given));
+          const background = given.at.slice(0, 10) + " The review of change " + record.pr + " in " + record.repo +
+            " left one issue unresolved. The lead needs your decision before the change can go ahead.";
+          given.card = askCard({ ...markQuestion(record, id, given), background });
           console.log("Asked the owner: card " + given.card);
           if (given.cut) record = await io.addUnlessHeld(record.pr, checked);
         }
@@ -560,8 +562,8 @@ function main() {
       throw Error("Use change intent [file] or change intent <file> --ask [--send-with-missing]");
     }
     if (!fs.existsSync(file)) {
-      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], recommendation: "" });
-      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. An empty repo becomes the one of the checkout you run this in. For --ask, put what you advise in recommendation. Run change intent " + file + " (add --ask for shared work).");
+      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], background: "", recommendation: "" });
+      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. An empty repo becomes the one of the checkout you run this in. For --ask, give a recommendation and background (one short paragraph starting with YYYY-MM-DD, what it is, why you have it, what happened with a number, what remains unproved and the source, or “Origin not found in the records, looked in …” naming the search). Run change intent " + file + " (add --ask for shared work).");
       return { template: true };
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));

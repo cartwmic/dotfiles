@@ -40,6 +40,9 @@ test("a Plane item is its key, its line or its link, and anything else is left f
 
 test("a recommendation is on the card and changes neither the hash nor the text the owner approves", () => {
   const asked = { ...INTENT, recommendation: "Yes: one revert undoes it." };
+  const background = "2026-01-01 A large list delayed 3 searches. No fix proved.";
+  assert.deepEqual(question({ ...asked, background }), { ...question(asked), background });
+  assert.equal(hashIntent({ ...asked, background }), hashIntent(INTENT));
   assert.equal(hashIntent(asked), hashIntent(INTENT));
   assert.deepEqual(question(asked), { ...question(INTENT), recommendation: "Yes: one revert undoes it." });
 });
@@ -93,7 +96,7 @@ test("reservedQuestion skips work-machine and protected-paths while keeping spen
 });
 
 test("a request to the owner needs a recommendation and a first sentence of at most 120 characters", () => {
-  const ask = (recommendation: unknown, line = "1. Refunds by text.") => () => checkAsk({ ...INTENT, recommendation, lines: [line, "2. " + "y".repeat(300)] } as Intent);
+  const ask = (recommendation: unknown, line = "1. Refunds by text.") => () => checkAsk({ ...INTENT, background: "2026-01-01 A large list delayed 3 searches. No fix proved.", recommendation, lines: [line, "2. " + "y".repeat(300)] } as Intent);
   for (const missing of [undefined, null, "", "  ", "two\nlines", 7]) assert.throws(ask(missing), /^Error: Add a recommendation: one plain sentence/, String(missing));
   const sentence = (length: number) => "1. " + "x".repeat(length - 1) + ". " + "Then more. ".repeat(30);
   ask(" Yes. ", sentence(120))();
