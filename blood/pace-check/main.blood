@@ -896,12 +896,13 @@ priv fn t3_release_run_state(paths: Paths, thread_id: str, needle: str) -> str n
     if !cancelled_rows.is_empty() { "cancelled" } else { "pending" }
 }
 
-priv fn set_pending_release(xs: Vec<HeldChat>, thread_id: str, nonce: str, max_seq: u64, sent_ms: i64) -> Vec<HeldChat> {
+priv fn set_pending_release(xs: Vec<HeldChat>, thread_id: str, nonce: str, max_seq: u64, sent_ms: i64, pending_plan: str) -> Vec<HeldChat> {
     let out: Vec<HeldChat> = []
     for h in xs {
         if h.thread == thread_id {
             let c = h.clone()
             c.pending_nonce = nonce.clone()
+            c.pending_plan = pending_plan.clone()
             c.pending_max_seq = max_seq
             c.pending_sent_ms = sent_ms
             out.push(c)
@@ -965,6 +966,7 @@ priv fn reconcile_held_locked(paths: Paths, mut q: HoldQueue, now_ms: i64) -> bo
         if st == "cancelled" || ((now_ms - hc_cur.pending_sent_ms) >= 60_000 && st == "pending" && !t3_has_queued_run(paths, hc_cur.thread, release_marker(hc_cur.pending_nonce))) {
             let c = hc_cur.clone()
             c.pending_nonce = ""
+            c.pending_plan = ""
             c.pending_max_seq = 0
             c.pending_sent_ms = 0
             next_held.push(c)
@@ -1169,7 +1171,8 @@ priv fn release_one_chat(
                         let seq = q.next_seq
                         q.next_seq += 1u64
                         nonce = "$seq-$now_ms"
-                        q.held = set_pending_release(q.held, thread_id, nonce, max_sent_seq, now_ms)
+                        let bind_plan = expected_plan ?? ""
+                        q.held = set_pending_release(q.held, thread_id, nonce, max_sent_seq, now_ms, bind_plan)
                         if !write_queue(paths, q) {
                             std.sys.Fs.Lock.release(move lk)
                             return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "failed to save release state to queue.json")
@@ -1204,7 +1207,7 @@ priv fn dispatch_release(paths: Paths, thread_id: str, body: str, nonce: str, ma
             if read_queue_strict(paths) is .Ok(q2) {
                 if find_held(q2.held.view_of(), thread_id) is .Some(current) {
                     if current.pending_nonce == nonce {
-                        q2.held = set_pending_release(q2.held, thread_id, nonce, max_sent_seq, 0)
+                        q2.held = set_pending_release(q2.held, thread_id, nonce, max_sent_seq, 0, current.pending_plan)
                         let _ = write_queue(paths, q2)
                     }
                 }
@@ -1483,8 +1486,25 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             if is_pending_resume(chat, prompt) {
                 reason = "Cannot save release receipt. Work remains held."
                 if is_plan_stopped(queue, plan).is_some() || stopped_chat_ids(queue).contains(thread_id) {
-                    queue.held = set_pending_release(queue.held, thread_id, "", 0, 0)
+                    queue.held = set_pending_release(queue.held, thread_id, "", 0, 0, "")
                     if write_queue(paths, queue) { reason = blocked_message(queue, plan, thread_id, true) }
+                } else if !chat.pending_plan.is_empty() && !plan.is_empty() && chat.pending_plan != plan {
+                    let updated: Vec<HeldChat> = []
+                    for h in queue.held {
+                        if h.thread == thread_id {
+                            let c = h.clone()
+                            c.plan = plan.clone()
+                            c.pending_nonce = ""
+                            c.pending_plan = ""
+                            c.pending_max_seq = 0
+                            c.pending_sent_ms = 0
+                            updated.push(c)
+                        } else {
+                            updated.push(h.clone())
+                        }
+                    }
+                    queue.held = updated
+                    if write_queue(paths, queue) { reason = "Held: chat moved from ${chat.pending_plan} to $plan before release was accepted." }
                 } else {
                     queue.held_threads = without_thread(queue.held_threads.view_of(), thread_id)
                     queue.held = prune_sent_messages(queue.held, thread_id, chat.pending_max_seq)
@@ -1623,7 +1643,7 @@ priv fn hold_thread(paths: Paths, id: str) -> bool needs { std.sys.Stdio, std.sy
     let saved = false
     if read_queue_strict(paths) is .Ok(q) {
         if !q.held_threads.contains(id) { q.held_threads.push(id.clone()) }
-        q.held = set_pending_release(q.held, id, "", 0, 0)
+        q.held = set_pending_release(q.held, id, "", 0, 0, "")
         saved = write_queue(paths, q)
     }
     std.sys.Fs.Lock.release(move lk)

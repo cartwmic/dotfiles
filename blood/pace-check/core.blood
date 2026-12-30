@@ -38,6 +38,7 @@ pub struct HeldChat {
     pub held_since: str
     pub held_since_ms: i64
     pub pending_nonce: str = ""
+    pub pending_plan: str = ""
     pub pending_max_seq: u64 = 0
     pub pending_sent_ms: i64 = 0
     pub messages: Vec<QueuedMessage> = []

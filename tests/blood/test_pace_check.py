@@ -440,6 +440,40 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual([json.loads(line)["thread"] for line in self.sends_log.read_text().splitlines()], ["mid-c"])
         self.assertIn("chat moved from antigravity to codex", (self.state_dir / "log.jsonl").read_text())
 
+        # Post-send move before hook acceptance: E is released for antigravity, then moved to codex before hook runs.
+        # The hook on codex must refuse the release, clear pending_nonce/pending_plan, update held.plan, and keep orders.
+        self.state_dir = self.dir / "state-post-send-move"
+        self.sends_log.unlink(missing_ok=True)
+        self.off_file.unlink(missing_ok=True)
+        self._add_thread("post-e", "antigravity", "gemini-4-neon", "Post E")
+        self.run_cli("mark", "post-e", "--rank", "1")
+        self.state_dir.mkdir(exist_ok=True)
+        (self.state_dir / "queue.json").write_text(json.dumps({
+            "held": [
+                {"thread": "post-e", "plan": "antigravity", "harness": "antigravity", "held_since": "2026-12-28T05:50:00Z",
+                 "held_since_ms": 1798437000000, "pending_nonce": "", "pending_max_seq": 0, "pending_sent_ms": 0,
+                 "messages": [{"seq": 1, "ts": "2026-12-28T05:50:00Z", "sender": "agent", "prompt": "from e", "source_id": ""}]},
+            ],
+            "stopped_plans": [], "held_threads": [], "next_seq": 2,
+        }), encoding="utf-8")
+        self.assertEqual(self.run_cli("off").returncode, 0)
+        sent_e = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+        q_before_hook = json.loads((self.state_dir / "queue.json").read_text())
+        self.assertEqual(q_before_hook["held"][0]["pending_plan"], "antigravity")
+        # Move post-e to codex AFTER off sent the release, before the hook runs.
+        t3_store.update(self.t3_home, "orchestration_v2_projection_threads", "thread_id", "post-e",
+                        payload_json=json.dumps({"title": "Post E", "createdBy": "agent", "providerInstanceId": "codex",
+                                                 "modelSelection": {"instanceId": "codex", "model": "gpt-6.3-astra"},
+                                                 "lineage": {"parentThreadId": None}, "settledAt": None}))
+        hook_e = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": sent_e}), extra_env={"T3CODE_THREAD_ID": "post-e"})
+        self.assertEqual(json.loads(hook_e.stdout)["decision"], "block")
+        self.assertIn("moved from antigravity to codex", json.loads(hook_e.stdout)["reason"])
+        q_after_hook = json.loads((self.state_dir / "queue.json").read_text())
+        self.assertEqual(q_after_hook["held"][0]["plan"], "codex")
+        self.assertEqual(q_after_hook["held"][0]["pending_nonce"], "")
+        self.assertEqual(q_after_hook["held"][0]["pending_plan"], "")
+        self.assertEqual([m["prompt"] for m in q_after_hook["held"][0]["messages"]], ["from e"])
+
         # Corrupt T3 DB causes release-next to fail closed with db-read-failed instead of silently skipping.
         self.t3_db.write_text("not sqlite", encoding="utf-8")
         bad_db = self.run_cli("release-next", "codex")
