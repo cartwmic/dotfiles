@@ -1,6 +1,6 @@
 // The review record: who reviewed which head, what they found and what the lead did about it.
 // It is stored as entries, and `replay` adds them up. Pure. workflow_clients/land-io.ts stores them and CONTRACT.md describes them.
-import type { Intent } from "./intent.ts";
+import { isFiller, type Intent } from "./intent.ts";
 
 export type Marking = "fixed" | "declined" | "follow-up";
 // `round` is the number of rounds there were when the lead marked it. A fix needs a later round.
@@ -340,7 +340,7 @@ export function openReasons(record: ReviewRecord | null, head: string, intent: s
   return reasons;
 }
 
-const REPO_OR_PR_RE = /(?:[a-z0-9_.-]+\/[a-z0-9_.-]+(?:#\d+)?|#\d+\b)/i;
+const REPO_OR_PR_RE = /(?:github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+|\bcartwmic\/[a-z0-9_.-]+|[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+|#\d+\b)/i;
 const THIRD_PERSON_OWNER_RE = /\b(?:the owner(?:'s)?|he asked|his priority|his changes|under his name)\b/i;
 
 export function ownerQuestionProblem(
@@ -352,11 +352,11 @@ export function ownerQuestionProblem(
   const q = (questionText ?? "").replace(/\s+/g, " ").trim();
   const a = (approveText ?? "").replace(/\s+/g, " ").trim();
   const r = (rejectText ?? "").replace(/\s+/g, " ").trim();
-  if (!q) return "missing --question (a plain-English question addressed to 'you', with no repo name or PR number).";
+  if (!q || isFiller(q)) return "missing --question (a plain-English question addressed to 'you', with no repo name, PR number, or placeholder).";
   if (REPO_OR_PR_RE.test(q)) return "--question must not contain a repository name or PR number (write plain words for you).";
   if (THIRD_PERSON_OWNER_RE.test(q)) return "--question must address the owner as 'you', not 'the owner' or 'he'.";
-  if (!a) return "missing --approve (one plain sentence saying what approving does for you).";
-  if (!r) return "missing --reject (one plain sentence saying what rejecting does for you).";
+  if (!a || isFiller(a)) return "missing --approve (one plain sentence saying what approving does for you, not placeholder text).";
+  if (!r || isFiller(r)) return "missing --reject (one plain sentence saying what rejecting does for you, not placeholder text).";
   if (THIRD_PERSON_OWNER_RE.test(a) || THIRD_PERSON_OWNER_RE.test(r)) {
     return "--approve and --reject must address the owner as 'you', not 'the owner' or 'he'.";
   }
@@ -367,6 +367,21 @@ export function ownerQuestionProblem(
     }
   }
   return null;
+}
+
+/** Pre-update decision wording accepted by land-ready.ts so cards already open before this change still merge when approved. */
+export function legacyMarkDecision(
+  record: ReviewRecord,
+  id: string,
+  mark: Pick<Mark, "mark" | "reason" | "at" | "cut">,
+): string {
+  const finding = record.findings.find(item => item.id === id)!;
+  const raw = mark.cut
+    ? ("Accept this " + mark.cut.impact + " cut in " + record.repo + "#" + record.pr + "? " + finding.breaks +
+      " You lose " + mark.cut.loss + ". Reason: " + mark.reason)
+    : ("Merge " + record.repo + "#" + record.pr + " with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
+      "? The reviewer says: " + finding.breaks + " The lead says: " + mark.reason);
+  return raw.replace(/\s+/g, " ");
 }
 
 function trimPeriod(text: string): string {

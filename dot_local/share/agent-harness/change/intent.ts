@@ -232,6 +232,8 @@ export function checkAsk(intent: Intent): void {
   }
   const problem = storyProblem(intent as Record<string, unknown>, false);
   if (problem) throw Error(problem);
+  if (intent.approve !== undefined && isFiller(intent.approve)) throw Error("intent.approve must be a plain sentence, not placeholder text.");
+  if (intent.reject !== undefined && isFiller(intent.reject)) throw Error("intent.reject must be a plain sentence, not placeholder text.");
 }
 
 function intentSummary(intent: Intent): string {
@@ -269,6 +271,13 @@ export function legacyReservedDecision(intent: RecordFile, pr: number, head: str
   if (!reserved.length) return;
   return "Approve " + reserved.join(", ") + " for " + intent.repo + "#" + pr +
     "@" + head + " under intent " + intent.sha256 + "?";
+}
+
+export function legacyShortReservedDecision(intent: RecordFile, pr: number, head: string): string | undefined {
+  const reserved = intent.exceptions.filter(action => action !== "work-machine" && action !== "protected-paths");
+  if (!reserved.length) return;
+  return "Approve " + reserved.join(", ") + " for " + intent.repo + "#" + pr +
+    " (commit " + head.slice(0, 8) + ", intent " + intent.sha256.slice(0, 8) + ")?";
 }
 
 export function reservedQuestion(intent: RecordFile, pr: number, head: string) {

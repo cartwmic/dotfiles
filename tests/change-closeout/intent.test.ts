@@ -63,8 +63,10 @@ test("ownerQuestionProblem and markQuestion enforce plain-English question, you-
   assert.match(ownerQuestionProblem("Accept cut for the owner?", "Merge now", "Hold it", story)!, /address the owner as 'you'/);
   assert.match(ownerQuestionProblem("Start protection from your next change?", "", "Hold it", story)!, /missing --approve/);
   assert.match(ownerQuestionProblem("Start protection from your next change?", "Merge now", "", story)!, /missing --reject/);
+  assert.match(ownerQuestionProblem("Start protection from your next change?", "TBD", "Hold it", story)!, /missing --approve/);
+  assert.match(ownerQuestionProblem("Start protection from your next change?", "Merge now", "see above", story)!, /missing --reject/);
   assert.match(ownerQuestionProblem("Start protection from your next change?", "Merge now", "Hold it", { ...story, what: "The owner uses Plane." })!, /story\.what/);
-  assert.equal(ownerQuestionProblem("Start protection from your next change?", "Merge now; protection starts on your next change", "Hold the merge until older priorities are protected", story), null);
+  assert.equal(ownerQuestionProblem("Keep the on/off switch and yes/no choice for now?", "Merge now; protection starts on your next change", "Hold the merge until older priorities are protected", story), null);
 
   const rec = newRound({ repo: "cartwmic/dotfiles", pr: 3395, rounds: [], findings: [], marks: {} } as any, { head: "a".repeat(40), fork: "b".repeat(40), intent: "c".repeat(64), run: "r" } as any);
   const withFinding = addReview(rec, 1, { name: "astra", model: "m", executedModel: "m", kind: "full", covered: [], skipped: [], fits: true, fitsReason: "" } as any,
