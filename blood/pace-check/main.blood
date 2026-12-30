@@ -890,13 +890,13 @@ priv fn find_pace(paces: [PlanPace], plan: str) -> Option<PlanPace> {
 }
 
 priv fn t3_release_run_state(paths: Paths, thread_id: str, needle: str) -> str needs { std.sys.Fs, sqlite.SqlShim } {
-    if thread_id.is_empty() || needle.is_empty() || !file_exists(paths.t3_db) { return "pending" }
+    if thread_id.is_empty() || needle.is_empty() || !file_exists(paths.t3_db) { return "unknown" }
     let queued_sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND r.completed_at IS NULL AND COALESCE(json_extract(r.payload_json, '$.queueHeld'), 0) != 1 LIMIT 1"
-    let queued_rows = try { sqlite.query(db_uri(paths.t3_db), queued_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "pending" }
-    if !queued_rows.is_empty() { return "pending" }
+    let queued_rows = try { sqlite.query(db_uri(paths.t3_db), queued_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "unknown" }
+    if !queued_rows.is_empty() { return "queued" }
     let cancelled_sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND (r.completed_at IS NOT NULL OR (r.completed_at IS NULL AND COALESCE(json_extract(r.payload_json, '$.queueHeld'), 0) = 1)) LIMIT 1"
-    let cancelled_rows = try { sqlite.query(db_uri(paths.t3_db), cancelled_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "pending" }
-    if !cancelled_rows.is_empty() { "cancelled" } else { "pending" }
+    let cancelled_rows = try { sqlite.query(db_uri(paths.t3_db), cancelled_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "unknown" }
+    if !cancelled_rows.is_empty() { "cancelled" } else { "absent" }
 }
 
 priv fn set_pending_release(xs: Vec<HeldChat>, thread_id: str, nonce: str, max_seq: u64, sent_ms: i64, pending_plan: str) -> Vec<HeldChat> {
@@ -966,8 +966,12 @@ priv fn reconcile_held_locked(paths: Paths, mut q: HoldQueue, now_ms: i64) -> bo
             continue
         }
         let st = t3_release_run_state(paths, hc_cur.thread, release_marker(hc_cur.pending_nonce))
-        if st == "cancelled" || ((now_ms - hc_cur.pending_sent_ms) >= 60_000 && st == "pending" && !t3_has_queued_run(paths, hc_cur.thread, release_marker(hc_cur.pending_nonce))) {
+        let recovering = match q.release_choice { .Some(choice) => !choice.confirmed && choice.remote == hc_cur.thread, .None => false }
+        if st == "cancelled" || ((now_ms - hc_cur.pending_sent_ms) >= 60_000 && (st == "absent" || (st == "unknown" && !recovering))) {
             let c = hc_cur.clone()
+            if recovering && !q.ranked_waiters.contains(c.thread) {
+                q.ranked_waiters.push(c.thread.clone())
+            }
             c.pending_nonce = ""
             c.pending_plan = ""
             c.pending_max_seq = 0
@@ -983,13 +987,6 @@ priv fn reconcile_held_locked(paths: Paths, mut q: HoldQueue, now_ms: i64) -> bo
         return write_queue(paths, q)
     }
     true
-}
-
-priv fn t3_has_queued_run(paths: Paths, thread_id: str, needle: str) -> bool needs { std.sys.Fs, sqlite.SqlShim } {
-    if thread_id.is_empty() || needle.is_empty() || !file_exists(paths.t3_db) { return false }
-    let sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND r.completed_at IS NULL AND COALESCE(json_extract(r.payload_json, '$.queueHeld'), 0) != 1 LIMIT 1"
-    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return false }
-    !rows.is_empty()
 }
 
 priv fn drain_held_for_passing_turn(paths: Paths, mut queue: HoldQueue, thread_id: str, harness: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
@@ -1104,12 +1101,15 @@ priv fn release_one_chat(
                     return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "chat moved from $want to $check_plan")
                 }
                 if revision != 0 {
-                    let local = q.revision == revision && q.confirmed_revision == revision
-                    let remote = q.desktop_revision == revision && q.release_choice is .Some(choice) && choice.remote == thread_id && choice.offer.revision == revision
+                    let local = q.revision == q.confirmed_revision && revision <= q.revision && q.pending_choice.is_none()
+                    let remote = q.desktop_choice_revision == revision && q.release_choice is .Some(choice) && choice.remote == thread_id && choice.offer.revision == revision
                     if !local && !remote {
                         std.sys.Fs.Lock.release(move lk)
                         return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "release replaced")
                     }
+                    q.ranked_waiters = without_thread(q.ranked_waiters.view_of(), thread_id)
+                }
+                if revision == 0 && ((!skip_if_empty && q.held_threads.contains(thread_id)) || (!follows_desktop() && q.desktop_revision == 0 && expected_plan.is_some())) {
                     q.ranked_waiters = without_thread(q.ranked_waiters.view_of(), thread_id)
                 }
                 let stopped = is_plan_stopped(q, check_plan).is_some() || stopped_chat_ids(q).contains(thread_id)
@@ -1208,10 +1208,10 @@ priv fn release_one_chat(
         .Some(chat) => format_resume_message(chat, .None, .Some(nonce.clone()))
         .None => "Pace check: released by Coordinator; continue.\n${job_lines(thread_id, utc)}"
     }
-    dispatch_release(paths, thread_id, body, nonce, max_sent_seq, held_opt, utc, timer)
+    dispatch_release(paths, thread_id, body, nonce, max_sent_seq, held_opt, utc, timer, revision)
 }
 
-priv fn dispatch_release(paths: Paths, thread_id: str, body: str, nonce: str, max_sent_seq: u64, held_opt: Option<HeldChat>, utc: str, timer: std.time.Timer) -> (bool, str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn dispatch_release(paths: Paths, thread_id: str, body: str, nonce: str, max_sent_seq: u64, held_opt: Option<HeldChat>, utc: str, timer: std.time.Timer, revision: u64) -> (bool, str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let (ok, send_err) = send_t3_message(paths, thread_id, body, false)
     if !ok {
         // Send failed or timed out: clear pending_sent_ms while keeping pending_nonce so the next
@@ -1239,7 +1239,7 @@ priv fn dispatch_release(paths: Paths, thread_id: str, body: str, nonce: str, ma
         rank: .None,
         rate_2h: .None,
         allowed_rate: .None,
-        detail: .Some("max_seq=$max_sent_seq caller=$caller"),
+        detail: .Some("max_seq=$max_sent_seq caller=$caller revision=$revision"),
         error: if ok { .None } else { .Some(send_err.clone()) },
         duration_ms: timer.elapsed_ms(),
     })
@@ -2239,7 +2239,10 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: boo
                 for id in ids { if !members.contains(id) { members.push(id.clone()) } }
                 next_stopped.push(StoppedPlan { threads: members.clone(), plan: plan.clone(), stopped_at: utc.clone(), reason: reason.clone() })
                 q.stopped_plans = next_stopped
-                if !capture { q.revision += 1u64; q.pending_choice = .None }
+                if !capture {
+                    q.revision += 1u64
+                    if q.pending_choice is .Some(request) && request.offer.plan == plan { q.pending_choice = .None }
+                }
                 let saved = write_queue(paths, q)
                 std.sys.Fs.Lock.release(move lk)
                 if !saved {
@@ -2554,7 +2557,8 @@ priv fn interrupt_plan(paths: Paths, plan: str, reason: str, exempt_threads: Vec
     let elapsed = timer.elapsed_ms()
     let row = simple_log(utc, "stop", if failed_hosts > 0u64 || failed_threads > 0u64 { "chats-not-stopped" } else if total_failures == 0u64 { "ok" } else { "partial" }, elapsed)
     row.plan = .Some(plan.clone())
-    row.detail = .Some("threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$waits hosts=$hosts_ok unscoped waits excluded")
+    let revision = if desktop_revision != 0 { desktop_revision } else { match read_queue_strict(paths) { .Ok(q) => q.revision, .Err(_) => 0u64 } }
+    row.detail = .Some("revision=$revision threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$waits hosts=$hosts_ok unscoped waits excluded")
     if total_failures > 0u64 {
         let joined_fails = std.text.join(failed_ids, ",")
         row.error = .Some("failed: hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed items=$joined_fails")
@@ -2569,6 +2573,10 @@ priv fn interrupt_plan(paths: Paths, plan: str, reason: str, exempt_threads: Vec
     if desktop_revision != 0 { return 0 }
     let _ = try { std.sys.Stdio.write_out("Stopped $plan here in ${elapsed}ms (threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$waits hosts=$hosts_ok). Programs outside T3 were not stopped. This includes unscoped background waits. $scope Local hold active on this host until `pace-check release-next $plan`.\n")?; true } catch { std.sys.IoError { .. } => false }
     0
+}
+
+priv fn draining(status: str) -> bool {
+    status == "queued" || status == "starting" || status == "preparing"
 }
 
 priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
@@ -2610,7 +2618,7 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
                 .Ok(runs) => {
                     let queued_ids: Vec<str> = []
                     for run in runs {
-                        if (run.status == "queued" || run.status == "starting" || run.status == "preparing") && !queued_ids.contains(run.thread_id) {
+                        if draining(run.status) && !queued_ids.contains(run.thread_id) {
                             queued_ids.push(run.thread_id.clone())
                         }
                     }
@@ -2638,14 +2646,27 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
                 for sp in q.stopped_plans {
                     if sp.plan != plan { next_stopped.push(sp.clone()) }
                 }
+                let attempt = simple_log(utc, "release-next", "requested", timer.elapsed_ms())
+                attempt.plan = .Some(plan.clone())
+                attempt.detail = .Some("revision=${q.revision}")
                 if desktop_holds(q, plan) {
+                    attempt.outcome = "held-on-desktop"
+                    append_log(paths, attempt)
                     std.sys.Fs.Lock.release(move lk)
                     std.sys.Stdio.eprintln("Release this hold on the desktop first.")
                     return 1
                 }
                 if q.pending_choice is .Some(request) {
+                    attempt.thread = request.local.clone()
+                    attempt.detail = .Some("revision=${request.offer.revision} pending=${request.offer.plan}")
+                    attempt.outcome = if linked && request.offer.plan == plan { "retry" } else { "choice-pending" }
+                    append_log(paths, attempt)
                     std.sys.Fs.Lock.release(move lk)
-                    if !linked || request.offer.plan != plan || !sync_holds(paths, timer) { return 1 }
+                    if !linked || request.offer.plan != plan {
+                        std.sys.Stdio.eprintln("Waiting for the agent host to confirm ${request.offer.plan}. Check following and the connection before another release.")
+                        return 1
+                    }
+                    if !sync_holds(paths, timer) { return 1 }
                     return finish_choice(paths, request, now, timer)
                 }
                 q.stopped_plans = next_stopped
@@ -2655,10 +2676,15 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
                 offer.revision = q.revision
                 if linked {
                     if plan_has_pending_release(q, plan) {
+                        attempt.outcome = "in-flight"
+                        append_log(paths, attempt)
                         std.sys.Fs.Lock.release(move lk)
                         std.sys.Stdio.eprintln("Release already in flight.")
                         return 1
                     }
+                    attempt.detail = .Some("revision=${offer.revision}")
+                    attempt.thread = next_tid.clone()
+                    append_log(paths, attempt)
                     offer.rank = candidate_rank(ranks, next_tid)
                     reserve_waiters(mut q, plan)
                     q.pending_choice = .Some(ReleaseRequest { offer: offer.clone(), local: next_tid.clone(), since: utc.clone() })
@@ -2694,7 +2720,9 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
     }
     if !sync_holds(paths, timer) { return 1 }
     if linked {
-        let request = ReleaseRequest { offer, local: next_tid, since: utc.clone() }
+        let .Ok(saved) = read_queue_strict(paths) else { return 1 }
+        let .Some(request) = saved.pending_choice else { return 1 }
+        if request.offer.revision != offer.revision { return 1 }
         let code = finish_choice(paths, request, now, timer)
         if code == 0 {
             let _ = try { std.sys.Stdio.write_out("Confirmed release choice for $plan. Check pace-check list --json for remaining holds.\n")?; true } catch { std.sys.IoError { .. } => false }

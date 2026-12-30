@@ -523,3 +523,25 @@ test "only a newer desktop decision or an identical retry can change a hold" {
     assert !accepts_holds(.None, DesktopHolds { revision: 0, plans: [] })
     assert !accepts_holds(.None, DesktopHolds { revision: 1, plans: ["unknown"] })
 }
+
+test "only eligible waiters get a ranked reservation and pending plans stay stopped" {
+    let q = HoldQueue { held_threads: ["manual"], held: [] }
+    for id in ["manual", "eligible"] {
+        q.held.push(HeldChat { thread: id.clone(), plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, messages: [] })
+    }
+    reserve_waiters(mut q, "codex")
+    reserve_waiters(mut q, "codex")
+    assert q.ranked_waiters.len() == 1
+    assert q.ranked_waiters[0] == "eligible"
+    q.pending_choice = .Some(ReleaseRequest { offer: ReleaseOffer { revision: 4, plan: "codex", rank: 2 }, local: .Some("eligible"), since: "t" })
+    assert is_plan_stopped(q, "codex").is_some()
+    assert is_plan_stopped(q, "claudeAgent").is_none()
+}
+
+test "only matching ancestor plans inherit membership" {
+    let stops: Vec<StoppedPlan> = [StoppedPlan { plan: "codex", stopped_at: "t" }, StoppedPlan { plan: "antigravity", stopped_at: "t" }]
+    let ancestors: Vec<str> = ["codex"]
+    let result = inherit_members(stops.view_of(), ancestors.view_of(), "child")
+    assert result[0].threads.contains("child")
+    assert result[1].threads.is_empty()
+}

@@ -428,7 +428,10 @@ def pace(raw):
     try:
         snapshot = json.loads(raw)
         revision = snapshot["revision"]
-        if type(revision) is not int or revision < 1 or set(snapshot) != {"revision", "plans"}:
+        if type(revision) is not int or revision < 1 or set(snapshot) - {"revision", "plans", "choice_revision"}:
+            raise ValueError
+        choice = snapshot.get("choice_revision", 0)
+        if type(choice) is not int or not 0 <= choice <= revision:
             raise ValueError
         if not isinstance(snapshot["plans"], list) or not all(isinstance(plan, str) for plan in snapshot["plans"]):
             raise ValueError

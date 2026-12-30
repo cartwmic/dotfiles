@@ -60,7 +60,9 @@ pub struct HoldQueue {
     pub ranked_waiters: Vec<str> = []
     pub pending_choice: Option<ReleaseRequest> = .None
     pub release_choice: Option<ReleaseChoice> = .None
+    pub desktop_choice_revision: u64 = 0
     pub desktop_revision: u64 = 0
+    pub desktop_draining: Vec<str> = []
     pub desktop_stops: Vec<StoppedPlan> = []
     pub held_threads: Vec<str> = []
     pub next_seq: u64 = 1

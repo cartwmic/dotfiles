@@ -323,6 +323,63 @@ class PaceCheckCli(unittest.TestCase):
         self.assertNotIn("desktop", child())
         self.assertIn("desktop", self.run_cli("hook", "claude", stdin='{"prompt":"work"}', extra_env=remote_env).stdout)
 
+    def test_manual_hold_and_ranked_loser_can_be_released_after_plan(self):
+        self.protected_chats()
+        self.connect_host("test-destination")
+        self.run_cli("hold", "manual")
+        self.run_cli("stop", "codex")
+        for name, rank in (("manual", 1), ("first", 2), ("second", 3)):
+            self.run_cli("mark", name, "--rank", str(rank))
+            self.assertIn("held", self.run_cli("hook", "codex", stdin='{"prompt":"order"}',
+                                              extra_env={"T3CODE_THREAD_ID": name}).stdout)
+        self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
+        self.assertEqual(self.run_cli("release", "manual").returncode, 0)
+        for line in self.sends_log.read_text().splitlines():
+            sent = json.loads(line)
+            accepted = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": sent["body"]}),
+                                    extra_env={"T3CODE_THREAD_ID": sent["thread"]})
+            self.assertEqual(accepted.stdout, "")
+        (self.dir / ".config/agent-harness/agent-host-follow").write_text("off")
+        self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
+        self.assertEqual([json.loads(x)["thread"] for x in self.sends_log.read_text().splitlines()],
+                         ["first", "manual", "second"])
+
+    def test_remote_failed_send_retries_original_winner(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        self.run_cli("stop", "codex")
+        for tid, state in (("away", remote / ".local/state/pace-check"), ("here", self.state_dir)):
+            env = {"PACE_CHECK_STATE_DIR": str(state), "T3CODE_THREAD_ID": tid}
+            self.run_cli("mark", tid, "--rank", "1" if tid == "away" else "2", extra_env=env)
+            self.assertIn("held", self.run_cli("hook", "codex", stdin='{"prompt":"order"}', extra_env=env).stdout)
+        self.fail_flag.touch()
+        self.assertNotEqual(self.run_cli("release-next", "codex").returncode, 0)
+        self.assertFalse(self.sends_log.exists())
+        self.fail_flag.unlink()
+        self.run_cli("tick", "--json")
+        self.run_cli("tick", "--json")
+        self.assertEqual([json.loads(x)["thread"] for x in self.sends_log.read_text().splitlines()], ["away"])
+        self.assertEqual(self.run_cli("release-next", "claude").returncode, 0)
+
+    def test_remote_queued_turn_must_drain_before_release(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        self.run_cli("stop", "codex")
+        self.run_cli("hook", "codex", stdin='{"prompt":"order"}', extra_env={"T3CODE_THREAD_ID": "here"})
+        home = remote / ".t3"
+        runs = "orchestration_v2_projection_runs"
+        t3_store.update(home, runs, "run_id", "done", status="queued", completed_at=None)
+        self.assertNotEqual(self.run_cli("release-next", "codex").returncode, 0)
+        self.assertFalse(self.sends_log.exists())
+        queue = json.loads((remote / ".local/state/pace-check/queue.json").read_text())
+        self.assertEqual(queue["desktop_stops"][0]["plan"], "codex")
+        self.assertIn("hold-unconfirmed", self.run_cli("stop", "claude").stderr)
+        queue = json.loads((remote / ".local/state/pace-check/queue.json").read_text())
+        self.assertEqual({sp["plan"] for sp in queue["desktop_stops"]}, {"codex", "claudeAgent"})
+        t3_store.update(home, runs, "run_id", "done", status="completed", completed_at="2026-12-28T06:01:00Z")
+        self.run_cli("tick", "--json")
+        self.assertEqual([json.loads(x)["thread"] for x in self.sends_log.read_text().splitlines()], ["here"])
+
     def test_disconnected_release_retries_one_choice_on_tick(self):
         self.protected_chats()
         remote, hosts = self.connect_host("test-destination")
@@ -334,6 +391,10 @@ class PaceCheckCli(unittest.TestCase):
             self.assertIn("held", self.run_cli("hook", "codex", stdin='{"prompt":"pending"}', extra_env=env).stdout)
         hosts.rename(hosts.with_suffix(".offline"))
         self.assertNotEqual(self.run_cli("release-next", "codex").returncode, 0)
+        attempts = [json.loads(line) for line in (self.state_dir / "log.jsonl").read_text().splitlines()]
+        request = next(r for r in attempts if r["action"] == "release-next")
+        self.assertEqual((request["plan"], request["thread"], request["detail"]), ("codex", "second", "revision=2"))
+        self.assertIn("hold-unconfirmed", self.run_cli("stop", "claude").stderr)
         self.run_cli("tick", "--json")
         self.assertFalse(self.sends_log.exists())
         hosts.with_suffix(".offline").rename(hosts)
@@ -350,7 +411,7 @@ class PaceCheckCli(unittest.TestCase):
                       "T3CODE_HOME": str(remote / ".t3"), "PACE_CHECK_T3_DB": str(remote / ".t3/userdata/statev2.sqlite")}
         for plan, harness, local_rank, remote_rank, winner in [
             ("codex", "codex", 5, 1, "away"),
-            ("claudeAgent", "claude", 1, 5, "here"),
+            ("claudeAgent", "claude", 1, 1, "here"),
             ("antigravity", "antigravity", 3, 2, "away"),
         ]:
             self.run_cli("stop", plan)
