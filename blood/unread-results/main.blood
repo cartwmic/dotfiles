@@ -466,12 +466,17 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             if check_in_id.is_some() { shot.check_in_id = check_in_id.clone() }
             let eff_cid = shot.check_in_id.clone()
             let ids = shot.ids.clone()
+            let expanded = shot.expanded_ids.clone()
             let vers = shot.versions.clone()
             let ac = apply_save_shown(mut store, thread, shot, utc)
             save_store(sp, store)?
             let cleared_opt: Option<u64> = if ac.ids.is_empty() { .None } else { .Some(ac.ids.len()) }
             let ac_ids_opt: Option<Vec<str>> = if ac.ids.is_empty() { .None } else { .Some(ac.ids) }
-            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), auto_cleared_ids: ac_ids_opt, check_in_id: eff_cid, cleared: cleared_opt, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(ids.clone()), item_versions: .Some(vers), outcome: "ok", restored: .None, selection: .None, shown: .Some(ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
+            let all_logged_ids = ids.clone()
+            for eid in expanded {
+                if !all_logged_ids.contains(eid) { all_logged_ids.push(eid.clone()) }
+            }
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), auto_cleared_ids: ac_ids_opt, check_in_id: eff_cid, cleared: cleared_opt, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(all_logged_ids.clone()), item_versions: .Some(vers), outcome: "ok", restored: .None, selection: .None, shown: .Some(all_logged_ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "seen" {
             let .Some(mid) = owner_msg else {
@@ -515,7 +520,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             save_store(sp, store)?
             let archived = out.ids.len()
             let _ = try { std.sys.Stdio.write_out("Archived ${archived} items into cutover ${cid}.\n")? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
-            let sel = "${cid}|${u}|${keep_doc_since_arg ?? ""}"
+            let sel = "${cid}|${u}|${keep_doc_since_arg ?? ""}|${before ?? ""}|${lbl}"
             write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .Some(archived), count: .Some(archived), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .Some(sel), shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "restore-cutover" {

@@ -1495,6 +1495,7 @@ else:
                 {
                     "id": "m-0001", "subject": "Homelab", "kind": "answer", "title": "Backup ok",
                     "request": "Check backup", "result": "Backup passed.",
+                    "background": "Background: 2026-12-30 Backup check history.",
                     "links": [], "asked_at": "2026-12-30T01:00:00Z", "asked_message_id": "a1",
                     "updated_at": "2026-12-30T01:05:00Z", "recorded_at": "2026-12-30T01:06:00Z",
                     "source_message_id": "s1", "in_backlog": False, "status": "unread",
@@ -1537,6 +1538,17 @@ else:
                     "asked_at": "2026-12-28T20:00:00Z", "asked_message_id": "a6",
                     "updated_at": "2026-12-28T20:05:00Z", "recorded_at": "2026-12-28T20:06:00Z",
                     "source_message_id": "s6", "in_backlog": False, "status": "unread",
+                },
+                {
+                    "id": "m-0007", "subject": "Reading reviews", "kind": "doc", "title": "Summary mentioning trust audit",
+                    "request": "Read summary", "result": "Links to summary and trust audit.",
+                    "links": [
+                        "https://shartifacts.example.invalid/view/summary1",
+                        "https://shartifacts.example.invalid/view/ta1",
+                    ],
+                    "asked_at": "2026-12-30T00:00:00Z", "asked_message_id": "a7",
+                    "updated_at": "2026-12-30T00:05:00Z", "recorded_at": "2026-12-30T00:06:00Z",
+                    "source_message_id": "s7", "in_backlog": False, "status": "unread",
                 },
             ]
             st.write_text(json.dumps({"version": 1, "seq": 10, "cursors": {}, "backlog": None, "last_shown": {}, "items": items}), encoding="utf-8")
@@ -1592,11 +1604,13 @@ else:
             self.assertIn("Archived 2 items into cutover cut-1.", rcut.stdout)
             after_cut = {it["id"]: it for it in json.loads(st.read_text(encoding="utf-8"))["items"]}
             self.assertEqual(after_cut["m-0001"]["status"], "auto_cleared")
+            self.assertEqual(after_cut["m-0001"].get("background"), "Background: 2026-12-30 Backup check history.")
             self.assertEqual(after_cut["m-0002"]["status"], "auto_cleared")
             self.assertEqual(after_cut["m-0003"]["status"], "unread")
             self.assertEqual(after_cut["m-0004"]["status"], "unread")
             self.assertEqual(after_cut["m-0005"]["status"], "unread")
             self.assertEqual(after_cut["m-0006"]["status"], "unread")
+            self.assertEqual(after_cut["m-0007"]["status"], "unread")
             self.assertEqual(after_cut["m-0006"]["kind"], "doc")
 
             r_after_cut = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--check-in-id", "ci-5", "--save-shown"], state=st, log=lg)
@@ -1615,6 +1629,55 @@ else:
             rres = self.run_cli(runner, ["restore-cutover", "--id", "cut-1"], state=st, log=lg)
             self.assertEqual(rres.returncode, 0, rres.stderr)
             self.assertIn("Restored 1 cutover item.", rres.stdout)
+            after_res = {it["id"]: it for it in json.loads(st.read_text(encoding="utf-8"))["items"]}
+            self.assertEqual(after_res["m-0001"].get("background"), "Background: 2026-12-30 Backup check history.")
+
+    def test_apply_ops_update_reset_reopen_chore_and_unresolved_notice(self):
+        store = {
+            "version": 1, "seq": 1, "cursors": {}, "backlog": None, "last_shown": {},
+            "items": [
+                {
+                    "id": "m-0001", "subject": "Homelab", "kind": "answer", "title": "Fan check",
+                    "request": "Check fan", "result": "Fan ok.", "links": [],
+                    "asked_at": "2026-12-30T01:00:00Z", "asked_message_id": "a1",
+                    "updated_at": "2026-12-30T01:05:00Z", "recorded_at": "2026-12-30T01:06:00Z",
+                    "source_message_id": "s1", "in_backlog": False, "status": "auto_cleared",
+                    "shown_count": 1, "auto_cleared_at": "2026-12-30T02:00:00Z",
+                    "auto_cleared_version_at": "2026-12-30T01:05:00Z",
+                }
+            ],
+        }
+        # Equal-timestamp content correction reopens auto-cleared item and resets shown_count
+        ur.apply_ops(
+            store,
+            {"updates": [{"id": "m-0001", "result": "Fan speed adjusted to 40%.", "source_message_id": "s2", "updated_at": "2026-12-30T01:05:00Z"}], "adds": []},
+            "2026-12-30T02:05:00Z",
+        )
+        self.assertEqual(store["items"][0]["status"], "unread")
+        self.assertEqual(store["items"][0]["shown_count"], 0)
+
+        # Chore add stays protected as open work
+        ur.apply_ops(
+            store,
+            {"updates": [], "adds": [{"subject": "Chores", "kind": "chore", "title": "Plug cable", "request": "Plug in patch cable", "result": "Waiting on you.", "open_work": True, "source_message_id": "s3", "asked_at": "2026-12-30T02:10:00Z"}]},
+            "2026-12-30T02:10:00Z",
+        )
+        chore_item = [it for it in store["items"] if it["title"] == "Plug cable"][0]
+        self.assertEqual(chore_item["kind"], "chore")
+        self.assertTrue(ur.is_open_work(chore_item))
+
+        # Unresolved notice stays protected as open work, then resolves via update
+        nid = ur._append_verbatim_notice_item(store, "mcp:lead-1", "Unresolved: backup failed on node 2.", "2026-12-30T02:15:00Z", "n-1", "2026-12-30T02:15:00Z")
+        unres = [it for it in store["items"] if it["id"] == nid][0]
+        self.assertEqual(unres["kind"], "unresolved")
+        self.assertTrue(ur.is_open_work(unres))
+        ur.apply_ops(
+            store,
+            {"updates": [{"id": nid, "kind": "answer", "open_work": False, "result": "Backup on node 2 now succeeded.", "source_message_id": "s4", "updated_at": "2026-12-30T02:20:00Z"}], "adds": []},
+            "2026-12-30T02:20:00Z",
+        )
+        self.assertEqual(unres["kind"], "answer")
+        self.assertFalse(ur.is_open_work(unres))
 
 
 if __name__ == "__main__":

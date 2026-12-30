@@ -3707,10 +3707,9 @@ def consolidate_unread_lines(
             is_doc_d = _ur.is_doc_item(it_d)
             is_open_d = _ur.is_open_work(it_d) or _is_open_item(it_d)
             parts: list[str] = []
-            at = flat(it_d.get("author_thread") or "")
-            if is_doc_d and at:
-                alink = at if (at.startswith("t3-thread://") or at.startswith("http")) else f"t3-thread://v2/local/{at}"
-                parts.append(f"Talk with author: {alink}")
+            ml = _ur.item_meta_line(it_d)
+            if ml:
+                parts.append(ml)
             if (not is_doc_d) and (not is_open_d) and (int(it_d.get("shown_count") or 0) >= 1 or bool(it_d.get("kept_until_next"))):
                 uid_d = str(it_d.get("id") or "")
                 keep_tok = f"keep {num_by_id[uid_d]}" if uid_d in num_by_id else f"keep --id {uid_d}"

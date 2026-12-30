@@ -80,6 +80,8 @@ pub struct Item {
     pub title: str = "",
     pub request: str = "",
     pub result: str = "",
+    @std.Json(omit_empty: true)
+    pub background: Option<str> = .None,
     pub links: Vec<str> = [],
     pub asked_at: str = "",
     pub asked_message_id: str = "",
@@ -130,8 +132,6 @@ pub struct Store {
     pub backlog_draft: Option<BacklogDraft> = .None,
     @std.Json(omit_empty: true)
     pub cutover: Option<CutoverMeta> = .None,
-    @std.Json(omit_empty: true)
-    pub recent_check_in_ids: Vec<str> = [],
     pub last_shown: Map<str, ShownShot> = Map.new(),
     pub items: Vec<Item> = [],
 }
@@ -291,6 +291,7 @@ pub fn is_open_work(item: Item) -> bool {
     low.starts_with("waiting — no answer")
         || low.starts_with("waiting - no answer")
         || low.starts_with("no answer yet")
+        || low.starts_with("still waiting")
 }
 
 pub fn is_finished_work(item: Item) -> bool {
@@ -312,7 +313,7 @@ pub fn format_proof_label(kind: str, note: Option<str>) -> str {
 
 pub fn item_meta_line(it: Item) -> Option<str> {
     let parts: Vec<str> = []
-    if !it.asked_at.is_empty() && (it.proof_kind.is_some() || it.next_owner.is_some() || (is_doc_item(it) && it.author_thread.is_some())) {
+    if !it.asked_at.is_empty() && (it.proof_kind.is_some() || it.next_owner.is_some() || it.author_thread.is_some()) {
         parts.push("Asked: ${format_day_month(it.asked_at)}")
     }
     if it.proof_kind is .Some(pk) && !flat(pk).is_empty() {
@@ -321,16 +322,14 @@ pub fn item_meta_line(it: Item) -> Option<str> {
     if it.next_owner is .Some(no) && !flat(no).is_empty() {
         parts.push("Next: ${flat(no)}")
     }
-    if is_doc_item(it) {
-        if it.author_thread is .Some(at) && !flat(at).is_empty() {
-            let trimmed = flat(at)
-            let link = if trimmed.starts_with("t3-thread://") || trimmed.starts_with("http") {
-                trimmed
-            } else {
-                "t3-thread://v2/local/${trimmed}"
-            }
-            parts.push("Talk with author: ${link}")
+    if it.author_thread is .Some(at) && !flat(at).is_empty() {
+        let trimmed = flat(at)
+        let link = if trimmed.starts_with("t3-thread://") || trimmed.starts_with("http") {
+            trimmed
+        } else {
+            "t3-thread://v2/local/${trimmed}"
         }
+        parts.push("Talk with author: ${link}")
     }
     if parts.is_empty() { .None } else { .Some(std.text.join(parts, " · ")) }
 }
@@ -958,11 +957,6 @@ pub fn apply_save_shown(mut store: Store, thread: str, shot: ShownShot, now_utc:
                 return IdVersionsOut { ids: [], versions: Map.new(), titles: [] }
             }
         }
-        for rcid in store.recent_check_in_ids {
-            if rcid == cid {
-                return IdVersionsOut { ids: [], versions: Map.new(), titles: [] }
-            }
-        }
     }
     let auto_cleared_ids: Vec<str> = []
     let auto_cleared_titles: Vec<str> = []
@@ -1008,17 +1002,6 @@ pub fn apply_save_shown(mut store: Store, thread: str, shot: ShownShot, now_utc:
         }
     }
     store.last_shown.insert(thread.clone(), shot.clone())
-    if shot.check_in_id is .Some(cid) && !cid.is_empty() {
-        store.recent_check_in_ids.push(cid.clone())
-        if store.recent_check_in_ids.len() > 20u64 {
-            let trimmed: Vec<str> = []
-            let start = store.recent_check_in_ids.len() - 20u64
-            for i in start..store.recent_check_in_ids.len() {
-                trimmed.push(store.recent_check_in_ids[i].clone())
-            }
-            store.recent_check_in_ids = trimmed
-        }
-    }
     IdVersionsOut { ids: auto_cleared_ids, versions: auto_cleared_versions, titles: auto_cleared_titles }
 }
 
@@ -1059,6 +1042,14 @@ pub fn apply_keep(
             let eligible = it.status == "unread" || (it.status == "auto_cleared" && shown_set.contains(it.id))
             if eligible && ascii_lower(std.text.trim(it.subject)) == want {
                 let _ = want_ids.insert(it.id.clone())
+            }
+        }
+        if want_ids.is_empty() {
+            for it in store.items {
+                let eligible = it.status == "unread" || (it.status == "auto_cleared" && shown_set.contains(it.id))
+                if eligible && ascii_lower(flat(it.title)).contains(want) {
+                    let _ = want_ids.insert(it.id.clone())
+                }
             }
         }
     } else {
@@ -1125,18 +1116,9 @@ pub fn apply_cutover(
                 _ => true,
             }
             if recent_enough {
-                let has_new_url = false
-                for l in store.items[idx].links {
-                    let norm = url_path_only(l)
-                    if !norm.is_empty() && !seen_kept_urls.contains(norm) {
-                        has_new_url = true
-                    }
-                }
-                if has_new_url {
-                    for l in store.items[idx].links {
-                        let norm = url_path_only(l)
-                        if !norm.is_empty() { let _ = seen_kept_urls.insert(norm) }
-                    }
+                let primary = url_path_only(store.items[idx].links[0u64])
+                if !primary.is_empty() && !seen_kept_urls.contains(primary) {
+                    let _ = seen_kept_urls.insert(primary)
                     keep_page = true
                 }
             }

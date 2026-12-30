@@ -100,7 +100,7 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
   "adds": [
     {
       "subject": "Reuse one from EXISTING SUBJECTS when it fits (e.g. Homelab, Blood, Reading reviews, Catch-up, Code reviews, Allowances, Board & backlog, Change workflow, Car voice, Voice & Beeper, Seats & rules, Dogfooding & logs, Skills & PR tools, Saved news)",
-      "kind": "doc | answer",
+      "kind": "doc | answer | chore | question | unresolved",
       "title": "2-6 word plain title",
       "asked_message_id": "exact message_id of OWNER/OWNER_VOICE ask, or of COORDINATOR/MAIN delivery if original ask predates this chunk",
       "request": "One plain sentence saying what the owner asked for, asked about, or what update arrived",
@@ -180,6 +180,7 @@ def is_open_work(item: dict) -> bool:
         low.startswith("waiting — no answer")
         or low.startswith("waiting - no answer")
         or low.startswith("no answer yet")
+        or low.startswith("still waiting")
     )
 
 
@@ -204,13 +205,13 @@ def item_meta_line(it: dict) -> str | None:
     pk = flat(it.get("proof_kind") or "")
     no = flat(it.get("next_owner") or "")
     at = flat(it.get("author_thread") or "")
-    if asked and (pk or no or (is_doc_item(it) and at)):
+    if asked and (pk or no or at):
         parts.append(f"Asked: {format_day_month(asked)}")
     if pk:
         parts.append(f"Proof: {format_proof_label(pk, it.get('proof_note'))}")
     if no:
         parts.append(f"Next: {no}")
-    if is_doc_item(it) and at:
+    if at:
         link = at if (at.startswith("t3-thread://") or at.startswith("http")) else f"t3-thread://v2/local/{at}"
         parts.append(f"Talk with author: {link}")
     return " · ".join(parts) if parts else None
@@ -860,11 +861,7 @@ def apply_unseen(store: dict, item_id: str | None, subject: str | None, match_te
 def apply_save_shown(store: dict, thread: str, shot: dict, now_utc: str) -> tuple[list[str], dict[str, str], list[str]]:
     cid = str(shot.get("check_in_id") or "")
     prev_shot = (store.get("last_shown") or {}).get(thread)
-    recent_cids = list(store.get("recent_check_in_ids") or [])
-    if cid and (
-        (isinstance(prev_shot, dict) and str(prev_shot.get("check_in_id") or "") == cid)
-        or cid in recent_cids
-    ):
+    if cid and isinstance(prev_shot, dict) and str(prev_shot.get("check_in_id") or "") == cid:
         return [], {}, []
     auto_cleared_ids: list[str] = []
     auto_cleared_versions: dict[str, str] = {}
@@ -901,9 +898,6 @@ def apply_save_shown(store: dict, thread: str, shot: dict, now_utc: str) -> tupl
             c["shown_count"] = int(c.get("shown_count") or 0) + 1
             c["status"] = "auto_cleared"
     store.setdefault("last_shown", {})[thread] = shot
-    if cid:
-        recent_cids.append(cid)
-        store["recent_check_in_ids"] = recent_cids[-20:]
     return auto_cleared_ids, auto_cleared_versions, auto_cleared_titles
 
 
@@ -934,6 +928,11 @@ def apply_keep(
             eligible = it.get("status") == "unread" or (it.get("status") == "auto_cleared" and it.get("id") in shown_set)
             if eligible and str(it.get("subject") or "").strip().lower() == want:
                 want_ids.add(it["id"])
+        if not want_ids:
+            for it in store.get("items") or []:
+                eligible = it.get("status") == "unread" or (it.get("status") == "auto_cleared" and it.get("id") in shown_set)
+                if eligible and want in flat(it.get("title") or "").lower():
+                    want_ids.add(it["id"])
     else:
         shot = (store.get("last_shown") or {}).get(thread)
         if not isinstance(shot, dict) or not (shot.get("ids") or []):
@@ -995,9 +994,9 @@ def apply_cutover(
         if is_doc_item(it) and links:
             recent_enough = (not keep_doc_since) or (ts >= keep_doc_since)
             if recent_enough:
-                norms = [str(l).strip().split("#", 1)[0].split("?", 1)[0].lower() for l in links if str(l).strip()]
-                if any(u and u not in seen_kept_urls for u in norms):
-                    seen_kept_urls.update(u for u in norms if u)
+                primary = str(links[0]).strip().split("#", 1)[0].split("?", 1)[0].lower()
+                if primary and primary not in seen_kept_urls:
+                    seen_kept_urls.add(primary)
                     keep_page = True
         if keep_page:
             continue
@@ -1212,6 +1211,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                     counts["updated_ids"].append(it["id"])
             continue
         old_res_before = flat(it.get("result") or "")
+        old_bg_before = it.get("background")
         old_links_before = list(it.get("links") or [])
         new_res = flat(u.get("result") or "")
         src_u = str(u.get("source_message_id") or "")
@@ -1231,9 +1231,17 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 it["result"] = new_res
         new_links = prepend_unique_links(old_links_before, incoming_links)
         it["links"] = new_links
-        content_changed = (flat(it.get("result") or "") != old_res_before) or (new_links != old_links_before) or bool(upd_at and cur_at and upd_at > cur_at)
-        if u.get("kind") == "doc" or any(is_doc_url(x) for x in new_links):
+        content_changed = (
+            (flat(it.get("result") or "") != old_res_before)
+            or (new_links != old_links_before)
+            or (it.get("background") != old_bg_before)
+            or bool(upd_at and cur_at and upd_at > cur_at)
+        )
+        u_kind = str(u.get("kind") or "").strip().lower()
+        if u_kind == "doc" or any(is_doc_url(x) for x in new_links):
             it["kind"] = "doc"
+        elif u_kind in ("answer", "news", "chore", "question", "unresolved"):
+            it["kind"] = u_kind
         if src_u:
             it["source_message_id"] = src_u
             by_replay[(src_u, _norm_req(it.get("request") or ""), _norm_req(it.get("result") or ""))] = it
@@ -1245,7 +1253,8 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         if "open_work" in u:
             it["open_work"] = bool(u["open_work"])
         cleared_ver = str(it.get("seen_version_at") or it.get("auto_cleared_version_at") or it.get("seen_at") or it.get("auto_cleared_at") or "")
-        if content_changed and (it.get("status") == "unread" or (upd_at and upd_at > cleared_ver)):
+        reopen_ok = (it.get("status") == "unread") or (bool(upd_at) and upd_at >= cleared_ver)
+        if content_changed and reopen_ok:
             it["status"] = "unread"
             it["in_backlog"] = False
             it["shown_count"] = 0
@@ -2981,12 +2990,13 @@ def main(argv: list[str] | None = None) -> int:
                     check_in_ref[0] = str(shot["check_in_id"])
                 ac_ids, _, _ = apply_save_shown(store, ns.thread, shot, now_utc_str())
                 save_store(sp, store)
+            all_logged = list(dict.fromkeys(list(shot["ids"]) + list(shot.get("expanded_ids") or [])))
             return finish(
                 0, "ok",
                 cleared=len(ac_ids) if ac_ids else None,
                 auto_cleared_ids=ac_ids if ac_ids else None,
-                shown=len(shot["ids"]),
-                item_ids=shot["ids"],
+                shown=len(all_logged),
+                item_ids=all_logged,
                 item_versions=shot.get("versions") or {},
             )
 
@@ -3039,7 +3049,7 @@ def main(argv: list[str] | None = None) -> int:
                 save_store(sp, store)
             archived = len(archived_ids)
             sys.stdout.write(f"Archived {archived} items into cutover {ns.id}.\n")
-            sel = f"{ns.id}|{ns.url}|{ns.keep_doc_since or ''}"
+            sel = f"{ns.id}|{ns.url}|{ns.keep_doc_since or ''}|{ns.before or ''}|{ns.label}"
             return finish(0, "ok", cleared=archived, count=archived, item_ids=archived_ids, item_versions=archived_versions, selection=sel)
 
         if cmd == "restore-cutover":
