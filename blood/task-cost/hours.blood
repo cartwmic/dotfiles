@@ -1,0 +1,70 @@
+/// How long finished jobs really took: the list to choose similar ones from, and the sentence to put beside an estimated date.
+namespace taskcost
+
+/// One finished chat that worked on one board item. Minutes come from T3's own start and end of each turn.
+pub struct Job {
+    pub item: str,
+    pub title: str,
+    pub work: u64,
+    pub whole: u64,
+}
+
+/// Reads rows of HOUR_ROWS: title, minutes at work, minutes from first start to last end. A chat for several items, or for none, says nothing about one job.
+pub fn jobs(flat: [str], like: [str]) -> Vec<Job> {
+    let out: Vec<Job> = []
+    let k = 0u64
+    while k + 3u64 <= flat.len() {
+        let keys = item_keys(flat[k])
+        let wanted = like.is_empty()
+        for text in like { if flat[k].contains(text) { wanted = true } }
+        if keys.len() == 1u64 && wanted {
+            out.push(Job { item: keys[0u64].clone(), title: flat[k].clone(), work: u64_of(flat[k + 1u64]), whole: u64_of(flat[k + 2u64]) })
+        }
+        k = k + 3u64
+    }
+    out.sort_by { a, b => if a.whole < b.whole { Ordering.Less } else if a.whole > b.whole { Ordering.Greater } else { Ordering.Equal } }
+    out
+}
+
+/// "40 minutes", "1 hour", "19 hours".
+priv fn spoken(minutes: u64) -> str {
+    if minutes < 60u64 { return if minutes == 1u64 { "1 minute" } else { "${minutes} minutes" } }
+    let h = (minutes + 30u64) / 60u64
+    if h == 1u64 { "1 hour" } else { "${h} hours" }
+}
+
+priv fn tenths(minutes: u64) -> str {
+    let t = (minutes + 3u64) / 6u64
+    "${t / 10u64}.${t % 10u64}"
+}
+
+/// The value `part` quarters of the way through the sorted jobs, between two jobs when it falls there.
+priv fn quarter(sorted: [Job], part: u64) -> u64 {
+    let at = part * (sorted.len() + 1u64)
+    let i = std.num.clamp(at / 4u64, 1u64, sorted.len() - 1u64)
+    let low = sorted[i - 1u64].whole
+    let high = sorted[i].whole
+    let rest = if at > i * 4u64 { std.num.min(at - i * 4u64, 4u64) } else { 0u64 }
+    low + (high - low) * rest / 4u64
+}
+
+/// The sentence beside an estimated date. `sorted` is as `jobs` gives it.
+pub fn sentence(sorted: [Job], since: str) -> str {
+    let n = sorted.len()
+    if n == 0u64 { return "No similar finished job on record since ${since}." }
+    if n == 1u64 { return "1 earlier similar job: it took ${spoken(sorted[0u64].whole)} from start to finish." }
+    let middle = spoken(quarter(sorted, 2u64))
+    if n < 4u64 {
+        let ends = "${n} earlier similar jobs: they took between ${spoken(sorted[0u64].whole)} and ${spoken(sorted[n - 1u64].whole)} from start to finish"
+        return if n == 2u64 { "${ends}." } else { "${ends}, the middle one ${middle}." }
+    }
+    "${n} earlier similar jobs: half took between ${spoken(quarter(sorted, 1u64))} and ${spoken(quarter(sorted, 3u64))} from start to finish, the middle one ${middle}."
+}
+
+/// One line per job, then the sentence when the jobs were chosen.
+pub fn hours_text(sorted: [Job], since: str, chosen: bool) -> str {
+    let text = "hours at work\tstart to finish\titem\tchat\n"
+    for j in sorted { text.push("${tenths(j.work)}\t${tenths(j.whole)}\t${j.item}\t${j.title}\n") }
+    if chosen { text.push("\n${sentence(sorted, since)}\n") }
+    text
+}

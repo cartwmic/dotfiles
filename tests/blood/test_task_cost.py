@@ -314,6 +314,36 @@ class TaskCostCli(unittest.TestCase):
         self.assertIn("AGENT-485", tasks)
         self.assertIn("AGENT-9", tasks)
 
+    def finished(self, name: str, title: str, runs: list[tuple[str, str]], parent: str | None = None, closed: bool = True) -> None:
+        payload = {"lineage": {"parentThreadId": parent, "workflowStep": False}, "pullRequests": [], "settledAt": self.last if closed else None}
+        t3_store.add(self.t3_home, "orchestration_v2_projection_threads", thread_id=name, title=title,
+                     created_at=runs[0][0], updated_at=self.last, payload_json=json.dumps(payload))
+        for start, end in runs:
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=name, completed_at=end,
+                         payload_json=json.dumps({"startedAt": start}))
+
+    def test_an_agent_gets_the_real_hours_of_similar_finished_jobs_for_its_date(self) -> None:
+        day = "2026-01-02T"
+        # Two turns overlap: 10:00-11:00 and 10:30-11:30 are 1.5 hours of work. The rest until 14:00 was waiting.
+        self.finished("r1", "Report: tests (AGENT-20)", [(f"{day}10:00:00.000Z", f"{day}11:00:00.000Z"), (f"{day}10:30:00.000Z", f"{day}11:30:00.000Z"),
+                                                       (f"{day}13:30:00.000Z", f"{day}14:00:00.000Z")])
+        self.finished("r2", "Report: logs (AGENT-21)", [(f"{day}08:00:00.000Z", f"{day}10:00:00.000Z")])
+        self.finished("r3", "Build it (AGENT-22)", [(f"{day}08:00:00.000Z", f"{day}09:00:00.000Z")])
+        self.finished("open", "Report: still running (AGENT-23)", [(f"{day}08:00:00.000Z", f"{day}09:00:00.000Z")], closed=False)
+        self.finished("help", "Report: helper (AGENT-24)", [(f"{day}08:00:00.000Z", f"{day}09:00:00.000Z")], parent="r1")
+        listed = self.run_it("--hours", "--since", "2026-01-01")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual([line.split("\t") for line in listed.stdout.splitlines()[1:]], [
+            ["1.0", "1.0", "AGENT-22", "Build it (AGENT-22)"],
+            ["2.0", "2.0", "AGENT-21", "Report: logs (AGENT-21)"],
+            ["2.0", "4.0", "AGENT-20", "Report: tests (AGENT-20)"],
+        ])
+        chosen = self.run_it("--hours", "--since", "2026-01-01", "--like", "Report:")
+        self.assertEqual(chosen.stdout.splitlines()[-1], "2 earlier similar jobs: they took between 2 hours and 4 hours from start to finish.")
+        none = self.run_it("--hours", "--since", "2026-01-01", "--until", "2026-01-01", "--like", "Report:")
+        self.assertEqual(none.stdout.splitlines()[-1], "No similar finished job on record since 2026-01-01.")
+        self.assertEqual(self.run_it("--hours", "--rows", "--since", "2026-01-01").returncode, 2)
+
     def test_launcher_refuses_missing_binary_and_errors_are_reported(self) -> None:
         empty_home = self.dir / "empty-home"
         empty_home.mkdir()

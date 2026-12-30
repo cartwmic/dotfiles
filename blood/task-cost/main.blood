@@ -2,6 +2,7 @@ namespace taskcost
 
 priv const USAGE: str = """
 task-cost --since DAY [--until DAY] [--rows | --turns]: what each board task cost and which models worked on it.
+task-cost --hours --since DAY [--until DAY] [--like TEXT]...: how long finished jobs really took, for the sentence beside an estimated date.
 
 Every dollar is T3's own figure from `t3 usage cost` (API-equivalent, UTC days). Each row of it (day, provider,
 model) goes to the chats whose finished turns used that model that day, each for its part of the tokens T3 counted.
@@ -22,6 +23,9 @@ no link, and cost that no counted turn accounts for ("no turn", such as helpers 
 
 --rows prints tab-separated lines: day, task, link, provider/model, micro-dollars, chat.
 --turns prints the provider turn ID and job for each counted turn, separated by a tab.
+--hours lists each closed chat for one board item that ended in the period (until now without --until): its hours at work, its hours from start to
+finish (waiting included), the item and the title. Helpers are not counted apart. With --like it takes only the chats whose
+title contains one of the texts ("Report:", "AGENT-615"), and ends with the finished sentence. You choose which jobs are similar.
 It reads T3's database read-only and prints no message text.
 Exit 0: done (a repository GitHub could not read is named on stderr). 1: T3 or the board could not be read as expected. 2: bad arguments or the sum is off.
 """
@@ -63,13 +67,26 @@ priv const GIVEN_ROWS: str = "select k, at, tx, coalesce(strftime('%Y-%m-%dT%H:%
 /// Messages that can give work: from the owner, Main, the Coordinator or the parent chat, and each chat's first one.
 priv const MESSAGES: str = "select m.thread_id, m.created_at, substr(json_extract(m.payload_json,'$.text'),1,2000), m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id), strftime('%Y-%m-%dT%H:%M:%f',m.created_at,'+1 day') from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_threads s on s.thread_id = json_extract(m.payload_json,'$.senderThreadId') where t.title not in ('Coordinator','Main') and m.role = 'user' and substr(json_extract(m.payload_json,'$.text'),1,2000) glob '*[A-Z][A-Z]-[0-9]*' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (s.title in ('Coordinator','Main') or s.thread_id = json_extract(t.payload_json,'$.lineage.parentThreadId') or json_extract(m.payload_json,'$.createdBy') = 'user' or m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id)) order by m.created_at"
 
-priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } fails { Stop } {
+/// A closed chat of its own (no helper, no workflow step). Turns that ran at the same time count once.
+priv const HOUR_ROWS: str = "with r as (select t.title, r.thread_id th, julianday(json_extract(r.payload_json,'$.startedAt')) s, julianday(r.completed_at) e, r.completed_at at from orchestration_v2_projection_threads t join orchestration_v2_projection_runs r on r.thread_id = t.thread_id where t.updated_at >= ?1 and coalesce(json_extract(t.payload_json,'$.settledAt'), json_extract(t.payload_json,'$.archivedAt')) is not null and json_extract(t.payload_json,'$.lineage.parentThreadId') is null and coalesce(json_extract(t.payload_json,'$.lineage.workflowStep'),0) = 0 and t.title glob '*[A-Z][A-Z]-[0-9]*' and r.completed_at is not null and json_extract(r.payload_json,'$.startedAt') is not null), b as (select *, coalesce(max(e) over (partition by th order by s, e rows between unbounded preceding and 1 preceding), s) before from r) select title, cast(round(sum(max(0, e - max(s, before))) * 1440) as integer), cast(round((max(e) - min(s)) * 1440) as integer) from b group by th having max(at) >= ?1 and max(at) < ?2"
+
+priv fn database() -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
     let home = std.sys.Env.var("HOME") ?? ""
     let t3home = std.sys.Env.var("T3CODE_HOME") ?? std.path.join(home, ".t3")
     let path = std.path.join(t3home, "userdata/statev2.sqlite")
     let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
     if !exists { fail Stop { detail: "T3's database is not at ${path}", code: 1u8 } }
-    let db = "file:${path}?mode=ro"
+    "file:${path}?mode=ro"
+}
+
+priv fn hours(since: str, until: str, like: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } fails { Stop } {
+    let flat = q(database()?, HOUR_ROWS, since, "${until}~", 2, 3)?
+    out(hours_text(jobs(flat, like), since, !like.is_empty()))
+    0u8
+}
+
+priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } fails { Stop } {
+    let db = database()?
 
     // Assignment lookup needs no prices. The daily table reads the bill once itself.
     let total: f64 = 0.0
@@ -166,12 +183,19 @@ priv fn cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     let until = ""
     let rows = false
     let assignments = false
+    let by_hours = false
+    let like: Vec<str> = []
     let i = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "-h" || a == "--help" { out(USAGE); return 0u8 }
-        else if a == "--rows" && !assignments { rows = true }
-        else if a == "--turns" && !rows { assignments = true }
+        else if a == "--rows" && !assignments && !by_hours { rows = true }
+        else if a == "--turns" && !rows && !by_hours { assignments = true }
+        else if a == "--hours" && !rows && !assignments { by_hours = true }
+        else if a == "--like" && by_hours && i + 1u64 < args.len() && !args[i + 1u64].is_empty() {
+            like.push(args[i + 1u64].clone())
+            i = i + 1u64
+        }
         else if (a == "--since" || a == "--until") && i + 1u64 < args.len() {
             if a == "--since" { since = args[i + 1u64].clone() } else { until = args[i + 1u64].clone() }
             i = i + 1u64
@@ -181,12 +205,12 @@ priv fn cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         }
         i = i + 1u64
     }
-    if until.is_empty() { until = since.clone() }
+    if until.is_empty() { until = if by_hours { "9999-12-31" } else { since.clone() } }
     if since.len() != 10u64 || until.len() != 10u64 || until < since {
         std.sys.Stdio.eprintln("task-cost: give --since YYYY-MM-DD (and --until YYYY-MM-DD, not before it)")
         return 2u8
     }
-    try { report(since, until, rows, assignments)? } catch {
+    try { if by_hours { hours(since, until, like)? } else { report(since, until, rows, assignments)? } } catch {
         e => {
             std.sys.Stdio.eprintln("task-cost: ${e.detail}")
             e.code

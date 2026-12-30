@@ -1,0 +1,33 @@
+namespace taskcost
+
+priv fn some(minutes: [u64]) -> Vec<Job> {
+    let flat: Vec<str> = []
+    for m in minutes {
+        flat.push("Report (AGENT-1)")
+        flat.push("6")
+        flat.push("${m}")
+    }
+    jobs(flat, [])
+}
+
+test "the sentence gives the real range of the chosen jobs, whatever their order" {
+    assert(sentence(some([1140u64, 60u64, 240u64, 120u64, 600u64, 60u64, 2400u64]), "2026-12-01") == "7 earlier similar jobs: half took between 1 hour and 19 hours from start to finish, the middle one 4 hours.")
+    assert(sentence(some([30u64, 60u64, 90u64, 120u64]), "2026-12-01") == "4 earlier similar jobs: half took between 37 minutes and 2 hours from start to finish, the middle one 1 hour.")
+}
+
+test "few jobs or none are said as they are" {
+    assert(sentence(some([]), "2026-12-01") == "No similar finished job on record since 2026-12-01.")
+    assert(sentence(some([45u64]), "2026-12-01") == "1 earlier similar job: it took 45 minutes from start to finish.")
+    assert(sentence(some([300u64, 60u64]), "2026-12-01") == "2 earlier similar jobs: they took between 1 hour and 5 hours from start to finish.")
+    assert(sentence(some([300u64, 60u64, 120u64]), "2026-12-01") == "3 earlier similar jobs: they took between 1 hour and 5 hours from start to finish, the middle one 2 hours.")
+}
+
+test "only chats for one item count, and only the kinds asked for" {
+    let flat: Vec<str> = ["Report: slow tests (AGENT-1)", "66", "600", "Council on tests (AGENT-2)", "30", "60", "Two at once (AGENT-3, AGENT-4)", "6", "6", "Main", "6", "6", "Build it (AGENT-5)", "6", "120"]
+    let all = jobs(flat, [])
+    assert(all.len() == 3u64 && all[0u64].item == "AGENT-2" && all[2u64].item == "AGENT-1")
+    let chosen = jobs(flat, ["Report:", "Council"])
+    assert(chosen.len() == 2u64)
+    assert(hours_text(chosen, "2026-12-01", true) == "hours at work\tstart to finish\titem\tchat\n0.5\t1.0\tAGENT-2\tCouncil on tests (AGENT-2)\n1.1\t10.0\tAGENT-1\tReport: slow tests (AGENT-1)\n\n2 earlier similar jobs: they took between 1 hour and 10 hours from start to finish.\n")
+    assert(!hours_text(all, "2026-12-01", false).contains("earlier similar"))
+}
