@@ -100,20 +100,11 @@ class PaceCheckCli(unittest.TestCase):
             "    sys.stderr.write('Unrecognized flag or bad args: ' + repr(args) + '\\n')\n"
             "    sys.exit(2)\n"
             "body = sys.stdin.read()\n"
-            "def checkpoint(stage):\n"
-            "    if os.environ.get('PACE_TEST_STAGE') != stage: return\n"
-            "    import socket\n"
-            "    with socket.socket(socket.AF_UNIX) as sock:\n"
-            "        sock.connect(os.environ['PACE_TEST_SOCKET'])\n"
-            "        sock.settimeout(15)\n"
-            "        sock.recv(1)\n"
-            "checkpoint('before-send')\n"
             "if os.path.exists(fail_flag):\n"
             "    sys.stderr.write('simulated t3 delivery outage\\n')\n"
             "    sys.exit(1)\n"
             "first_delivery = not os.path.exists(log_path)\n"
             "open(log_path, 'a').write(json.dumps({'thread': args[2], 'body': body}) + '\\n')\n"
-            "checkpoint('after-send')\n"
             "if body.startswith('URGENT: STOP codex'):\n"
             "    with open(os.path.join(os.environ['PACE_CHECK_STATE_DIR'], 'queue.json')) as queue:\n"
             "        state = json.load(queue)\n"
@@ -366,7 +357,7 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual([row["outcome"] for row in rows if row["action"] == "repair"], ["restored", "healthy", "refused"])
         self.assertIn("pace-check repair", hook())
 
-    def test_stop_blocks_mid_discovery_and_named_release_allows_one_turn(self):
+    def test_stop_blocks_mid_discovery_and_refuses_instructions(self):
         for tid in ("one", "two"):
             self._add_thread(tid, "antigravity", "gemini-4-neon", tid)
         bridge = self.dir / "observe.py"
@@ -384,46 +375,38 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(self.run_cli("mark", "two", "--rank", "1").returncode, 0)
         self.assertEqual(self.run_cli("hold", "one").returncode, 0)
         release = self.run_cli("release", "one", "--message", "special instruction")
-        self.assertEqual(release.returncode, 0, release.stderr)
-        sent, = self.sends_log.read_text().splitlines()
-        self.assertEqual(json.loads(sent)["thread"], "one")
-        body = json.loads(sent)["body"]
-        self.assertIn("The plan remains stopped", body)
-        self.assertEqual(body.count("special instruction"), 1)
-        self.assertEqual(body.count("work for one"), 1)
-        def hook(tid, msg):
-            return json.loads(self.run_cli("hook", "antigravity", stdin=json.dumps({
-                "invocationNum": 0, "lastUserInput": msg, "transcriptPath": str(self.dir / "missing"),
-            }), extra_env={"T3CODE_THREAD_ID": tid}).stdout)
-        for tid, msg in (("two", body), ("one", body + "extra"), ("one", "later")):
-            self.assertEqual(hook(tid, msg)["terminationBehavior"], "terminate")
-        self.assertEqual(hook("one", body), {})
-        self.assertEqual(hook("one", body)["terminationBehavior"], "terminate")
-        self.assertEqual(hook("two", "another")["terminationBehavior"], "terminate")
+        self.assertEqual(release.returncode, 1)
+        self.assertIn("release-next antigravity", release.stderr)
         self.assertEqual(self.run_cli("off").returncode, 0)
-        self.assertEqual(self.sends_log.read_text().splitlines(), [sent])
+        self.assertFalse(self.sends_log.exists())
         state = json.loads((self.state_dir / "queue.json").read_text())
         self.assertEqual(len(state["stopped_plans"]), 1)
         self.assertEqual({h["thread"]: [m["prompt"] for m in h["messages"]] for h in state["held"]},
-                         {"one": ["later"], "two": ["work for two", "another"]})
+                         {"one": ["work for one"], "two": ["work for two"]})
 
-    def test_named_delivery_restarts(self):
-        import socket
-        for case in ("background", "queue-fault", "send-failure", "manual-hold", "before-send", "after-send", "after-receipt"):
+    def test_background_replays_and_refused_receipts(self):
+        wrapper = "[T3 Code: the agent in T3 thread abc sent this message, not the user.]\n"
+        for case in ("release-next", "off", "tick", "manual"):
             with self.subTest(case=case):
                 self.state_dir = self.dir / case
                 self.sends_log.unlink(missing_ok=True)
-                self.fail_flag.unlink(missing_ok=True)
+                self.off_file.unlink(missing_ok=True)
                 tid = "recipient-" + case
                 self._add_thread(tid, "antigravity", "gemini-4-neon", tid)
-                bridge = _write_fake_bin(self.dir / "empty", """echo '{"structuredContent":{"threads":[]}}'""")
-                stopped = self.run_cli("stop", "gemini", extra_env={"T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": ""})
-                self.assertEqual(stopped.returncode, 0, stopped.stderr)
-                self.assertEqual(self.run_cli("hold", tid).returncode, 0)
+                self.assertEqual(self.run_cli("mark", tid, "--rank", "1").returncode, 0)
                 queue = self.state_dir / "queue.json"
+                queue.parent.mkdir(exist_ok=True)
+                queue.write_text(json.dumps({"held": [], "stopped_plans": [], "held_threads": [tid]} if case == "manual" else {
+                    "held": [], "stopped_plans": [{"plan": "antigravity", "stopped_at": "2026-12-28T06:00:00Z"}]}))
                 transcript = self.dir / "transcript.jsonl"
-                transcript.write_text('{"type":"USER_INPUT","content":"already answered","step_index":1}\n'
-                                      '{"type":"PLANNER_RESPONSE","content":"answer","step_index":2}\n')
+                transcript.write_text(json.dumps({"type": "USER_INPUT", "content": "already answered", "step_index": 1})
+                                      + "\n" + json.dumps({"type": "PLANNER_RESPONSE", "content": "x" * (2**21 + 1),
+                                                          "step_index": 2}) + "\n")
+                previous = wrapper + "already answered"
+                t3_store.add(self.t3_home, "orchestration_v2_projection_messages",
+                             message_id="old-" + case, thread_id=tid, role="user", created_at="2026-12-28T05:00:00Z",
+                             payload_json=json.dumps({"text": previous, "createdBy": "agent",
+                                                      "senderThreadId": "abc", "scheduledTaskId": "old"}))
 
                 def hook(text):
                     result = self.run_cli("hook", "antigravity", stdin=json.dumps({
@@ -431,79 +414,36 @@ class PaceCheckCli(unittest.TestCase):
                     }), extra_env={"T3CODE_THREAD_ID": tid})
                     return json.loads(result.stdout)
 
-                def named():
-                    return self.run_cli("release", tid, "--message", "one instruction")
-
-                def held():
-                    state = json.loads(queue.read_text())
-                    self.assertIn(tid, state["held_threads"])
-                    self.assertEqual([m["prompt"] for h in state["held"] for m in h["messages"]], orders)
-
-                self.assertEqual(hook("already answered")["terminationBehavior"], "terminate")
+                self.assertEqual(hook(previous)["terminationBehavior"], "terminate")
                 row = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])
                 self.assertEqual(row["outcome"], "blocked-reactive-wakeup")
-                self.assertIn("PLANNER_RESPONSE", row["detail"])
                 orders = ["new order", "[run-and-wake k:alarm] job finished", "[review · example] ended", "agent order"]
                 for order in orders:
-                    self.assertEqual(hook(order)["terminationBehavior"], "terminate")
-                held()
-                if case in ("send-failure", "manual-hold"):
-                    self.fail_flag.touch()
-                if case in ("before-send", "after-send", "after-receipt"):
-                    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server:
-                        endpoint = tmp + "/ready"
-                        server.bind(endpoint)
-                        server.listen()
-                        server.settimeout(15)
-                        stage = "before-send" if case == "before-send" else "after-send"
-                        env = self.cli_env(extra_env={"PACE_TEST_STAGE": stage, "PACE_TEST_SOCKET": endpoint})
-                        with subprocess.Popen([str(self._binary), "release", tid, "--message", "one instruction"], env=env) as sender:
-                            try:
-                                connection, _ = server.accept()
-                                with connection:
-                                    held()
-                                    if case == "after-receipt":
-                                        received = json.loads(self.sends_log.read_text())["body"]
-                                        self.assertEqual(hook(received), {})
-                                    sender.kill()
-                                    sender.wait(timeout=5)
-                            finally:
-                                if sender.poll() is None:
-                                    sender.kill()
-                    if case == "after-receipt":
-                        self.assertEqual(hook(received)["terminationBehavior"], "terminate")
-                        self.assertEqual(json.loads(queue.read_text())["held"], [])
-                        self.assertEqual(json.loads(queue.read_text())["held_threads"], [])
-                        continue
-                else:
-                    first = named()
-                    self.assertEqual(first.returncode, int(self.fail_flag.exists()), first.stderr)
-                held()
-                old = json.loads(queue.read_text())["named_turns"][0]["body"]
-                self.fail_flag.unlink(missing_ok=True)
-                if case == "manual-hold":
-                    self.assertEqual(self.run_cli("release-next", "gemini").returncode, 0)
-                    self.assertFalse(self.sends_log.exists())
-                    held()
-                if case == "queue-fault":
-                    queue.write_text("{")
-                    self.assertEqual(hook(old)["terminationBehavior"], "terminate")
-                    self.assertEqual(self.run_cli("repair").returncode, 0)
-                    held()
-                    t3_store.add(self.t3_home, "orchestration_v2_projection_messages",
-                                 message_id="blocked-order", thread_id=tid, role="user", created_at="2026-12-28T06:00:00Z",
-                                 payload_json=json.dumps({"text": old}))
-                    t3_store.add(self.t3_home, "orchestration_v2_projection_runs", run_id="blocked-run",
-                                 thread_id=tid, provider_instance_id="antigravity", requested_at="2026-12-28T06:00:00Z",
-                                 completed_at="2026-12-28T06:00:01Z", status="completed",
-                                 payload_json=json.dumps({"startedAt": "2026-12-28T06:00:00Z", "userMessageId": "blocked-order"}))
-                retry = named()
-                self.assertEqual(retry.returncode, 0, retry.stderr)
-                held()
-                body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
-                self.assertNotEqual(body.strip(), old)
+                    self.assertEqual(hook(wrapper + order)["terminationBehavior"], "terminate")
+                command = ("release", tid) if case == "manual" else ("release-next", "gemini")
+                first = self.run_cli(*command)
+                self.assertEqual(first.returncode, 0, first.stderr)
+                old = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+                queue.write_text("{")
                 self.assertEqual(hook(old)["terminationBehavior"], "terminate")
-                for expected in [*orders, "one instruction"]:
+                self.assertEqual(self.run_cli("repair").returncode, 0)
+                t3_store.add(self.t3_home, "orchestration_v2_projection_messages",
+                             message_id="blocked-" + case, thread_id=tid, role="user", created_at="2026-12-28T06:00:00Z",
+                             payload_json=json.dumps({"text": old}))
+                t3_store.add(self.t3_home, "orchestration_v2_projection_runs", run_id="run-" + case,
+                             thread_id=tid, provider_instance_id="antigravity", requested_at="2026-12-28T06:00:00Z",
+                             completed_at="2026-12-28T06:00:01Z", status="completed",
+                             payload_json=json.dumps({"startedAt": "2026-12-28T06:00:00Z", "userMessageId": "blocked-" + case}))
+                if case == "tick":
+                    self.off_file.parent.mkdir(parents=True, exist_ok=True)
+                    self.off_file.touch()
+                retry = self.run_cli(*((case,) if case in ("off", "tick") else command))
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+                self.assertNotEqual(body, old)
+                self.assertEqual(hook(old)["terminationBehavior"], "terminate")
+                self.assertEqual(hook(body + "extra")["terminationBehavior"], "terminate")
+                for expected in orders:
                     self.assertEqual(body.count(expected), 1)
                 self.assertNotIn("already answered", body)
                 self.assertEqual(hook(body), {})
@@ -511,7 +451,6 @@ class PaceCheckCli(unittest.TestCase):
                 final = json.loads(queue.read_text())
                 self.assertEqual(final["held_threads"], [])
                 self.assertEqual(final["held"], [])
-                self.assertEqual(final["named_turns"], [])
 
     def test_backup_failure_does_not_reverse_primary_commit(self):
         self.assertEqual(self.run_cli("hold", "fixture").returncode, 0)
@@ -625,11 +564,12 @@ class PaceCheckCli(unittest.TestCase):
         self.assertTrue(any(r.get("detail") == "manual hold" for r in log))
         self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
         self.assertFalse(self.sends_log.exists())
-        release = self.run_cli("release", "one", "--message", "final instruction")
+        self.assertEqual(self.run_cli("release", "one", "--message", "final instruction").returncode, 1)
+        release = self.run_cli("release", "one")
         self.assertEqual(release.returncode, 0, release.stderr)
         sent, = self.sends_log.read_text().splitlines()
         body = json.loads(sent)["body"]
-        for text in ("first order", "second order", "final instruction"):
+        for text in ("first order", "second order"):
             self.assertEqual(body.count(text), 1)
         self.assertLess(body.index("first order"), body.index("second order"))
         self.assertEqual(json.loads(queue.read_text())["held_threads"], ["one"])
@@ -815,28 +755,9 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(json.loads(t3_retry_mid.stdout)["released"], ["t-mid"])
         sends_mid3 = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines() if json.loads(line)["thread"] == "t-mid"]
         self.assertIn("[pace-check-release:", sends_mid3[-1]["body"])
-        # Once T3 actually started the retried release run (startedAt present), tick reconciles and releases t-low.
-        t3_store.add(
-            self.t3_home,
-            "orchestration_v2_projection_messages",
-            message_id="m-mid3-rel",
-            thread_id="t-mid",
-            role="user",
-            created_at="2026-12-28T08:35:42Z",
-            payload_json=json.dumps({"text": sends_mid3[-1]["body"]}),
-        )
-        t3_store.add(
-            self.t3_home,
-            "orchestration_v2_projection_runs",
-            run_id="r-mid3-rel",
-            thread_id="t-mid",
-            provider_instance_id="codex",
-            requested_at="2026-12-28T08:35:45Z",
-            completed_at="2026-12-28T08:36:00Z",
-            status="completed",
-            payload_json=json.dumps({"startedAt": "2026-12-28T08:35:46Z", "userMessageId": "m-mid3-rel"}),
-        )
-        # Once t-mid's resumed turn started in T3, t-low (rank 5) releases on the next tick.
+        receipt = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": sends_mid3[-1]["body"]}),
+                               extra_env={"T3CODE_THREAD_ID": "t-mid"})
+        self.assertEqual(receipt.stdout, "")
         t4 = self.run_cli("tick", "--json", now="2026-12-28T08:40:00Z")
         rep4 = json.loads(t4.stdout)
         self.assertEqual(rep4["released"], ["t-low"])
@@ -1148,7 +1069,7 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual([c["thread"] for c in q_after_fail["held"]], ["t-agy"])
 
         # Once t3 recovers, watchdog `tick` retries via the same release path while off.
-        # Messages remain in queue.held until the run carrying them starts.
+        # Messages remain in queue.held until the receiving hook accepts them.
         self.fail_flag.unlink()
         tick_retry = self.run_cli("tick", "--json", now="2026-12-28T06:10:00Z")
         rep = json.loads(tick_retry.stdout)
@@ -1157,27 +1078,9 @@ class PaceCheckCli(unittest.TestCase):
         sends_off = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(sends_off), 1)
         self.assertIn("work", sends_off[0]["body"])
-        # Once the resumed run starts in T3, the next tick prunes the held entry.
-        t3_store.add(
-            self.t3_home,
-            "orchestration_v2_projection_messages",
-            message_id="m-off-rel",
-            thread_id="t-agy",
-            role="user",
-            created_at="2026-12-28T06:10:05Z",
-            payload_json=json.dumps({"text": sends_off[0]["body"]}),
-        )
-        t3_store.add(
-            self.t3_home,
-            "orchestration_v2_projection_runs",
-            run_id="r-off-rel",
-            thread_id="t-agy",
-            provider_instance_id="antigravity",
-            requested_at="2026-12-28T06:10:05Z",
-            completed_at="2026-12-28T06:10:20Z",
-            status="completed",
-            payload_json=json.dumps({"startedAt": "2026-12-28T06:10:06Z", "userMessageId": "m-off-rel"}),
-        )
+        receipt = self.run_cli("hook", "antigravity", stdin=json.dumps({
+            "invocationNum": 0, "lastUserInput": sends_off[0]["body"]}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
+        self.assertEqual(receipt.stdout, "{}")
         tick_pruned = self.run_cli("tick", "--json", now="2026-12-28T06:10:30Z")
         self.assertEqual(json.loads(tick_pruned.stdout)["held"], [])
 

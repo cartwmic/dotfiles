@@ -117,7 +117,7 @@ jobs:
           set -euo pipefail
           scratch=$(mktemp -d)
           tar xzf "$RUNNER_TEMP"/dist/pace-check-*.tar.gz -C "$scratch"
-          PACE_CHECK_TEST_BINARY="$scratch/pace-check" python3 -B tests/blood/test_pace_check.py PaceCheckCli.test_plain_shell_gemini_holds_before_interrupt_and_preserves_queued_work PaceCheckCli.test_signal_without_exit_is_not_a_stop PaceCheckCli.test_stop_blocks_mid_discovery_and_named_release_allows_one_turn PaceCheckCli.test_named_delivery_restarts PaceCheckCli.test_backup_failure_does_not_reverse_primary_commit PaceCheckCli.test_unreadable_queue_holds_until_repaired_and_wal_codex_lookup_works -v
+          PACE_CHECK_TEST_BINARY="$scratch/pace-check" python3 -B tests/blood/test_pace_check.py PaceCheckCli.test_plain_shell_gemini_holds_before_interrupt_and_preserves_queued_work PaceCheckCli.test_signal_without_exit_is_not_a_stop PaceCheckCli.test_stop_blocks_mid_discovery_and_refuses_instructions PaceCheckCli.test_background_replays_and_refused_receipts PaceCheckCli.test_backup_failure_does_not_reverse_primary_commit PaceCheckCli.test_unreadable_queue_holds_until_repaired_and_wal_codex_lookup_works -v
 
       - name: Upload platform artifacts
         uses: actions/upload-artifact@v4
