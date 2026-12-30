@@ -23,6 +23,10 @@ Prefer safe parallel work at every level. Run independent slices at the same tim
 
 A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run as native T3 workflows (`~/.t3/workflows/`), and I approve each one first unless it is a one-off less than 24 hours out. A system job (no model) stays on the machine's own scheduler, is defined in the homelab or dotfiles repo, and gets an approval row. Every approved recurring schedule has an approval row in `~/.config/agent-harness/schedule-approvals.yaml`.
 
+## Estimated dates
+
+Beside every estimated date you give me stands how long similar finished jobs really took. Run `task-cost --hours --since DAY --like TEXT` over the last few weeks, copy its last sentence and name the kind of job in it. Repeat `--like` for each kind; without it you see the list to choose from. If it finds none, say so. A date you pass on keeps its sentence. A fixed time, such as a nightly run, needs none.
+
 ## Artifacts
 
 Agents publish artifacts only on shartifacts; Plane is Work Items & Boards only.

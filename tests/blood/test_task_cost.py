@@ -324,7 +324,7 @@ class TaskCostCli(unittest.TestCase):
 
     def test_an_agent_gets_the_real_hours_of_similar_finished_jobs_for_its_date(self) -> None:
         day = "2026-01-02T"
-        # Two turns overlap: 10:00-11:00 and 10:30-11:30 are 1.5 hours of work. The rest until 14:00 was waiting.
+        # 10:00-11:30 without counting the overlap twice, then a wait until 13:30.
         self.finished("r1", "Report: tests (AGENT-20)", [(f"{day}10:00:00.000Z", f"{day}11:00:00.000Z"), (f"{day}10:30:00.000Z", f"{day}11:30:00.000Z"),
                                                        (f"{day}13:30:00.000Z", f"{day}14:00:00.000Z")])
         self.finished("r2", "Report: logs (AGENT-21)", [(f"{day}08:00:00.000Z", f"{day}10:00:00.000Z")])
@@ -341,8 +341,16 @@ class TaskCostCli(unittest.TestCase):
         chosen = self.run_it("--hours", "--since", "2026-01-01", "--like", "Report:")
         self.assertEqual(chosen.stdout.splitlines()[-1], "2 earlier similar jobs: they took between 2 hours and 4 hours from start to finish.")
         none = self.run_it("--hours", "--since", "2026-01-01", "--until", "2026-01-01", "--like", "Report:")
-        self.assertEqual(none.stdout.splitlines()[-1], "No similar finished job on record since 2026-01-01.")
+        self.assertEqual(none.stdout.splitlines()[-1], "No similar finished job found from 2026-01-01 to 2026-01-01.")
         self.assertEqual(self.run_it("--hours", "--rows", "--since", "2026-01-01").returncode, 2)
+        log = [json.loads(line) for line in (self.dir / ".local/state/agent-ops/task-cost.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["like"], r["jobs"], r["outcome"]) for r in log], [("", 3, "listed"), ("Report:", 2, "listed"), ("Report:", 0, "listed")])
+        self.assertEqual(log[1]["answer"], chosen.stdout.splitlines()[-1])
+        (self.t3_home / "userdata/statev2.sqlite").write_text("not a database")
+        broken = self.run_it("--hours", "--since", "2026-01-01")
+        self.assertEqual(broken.returncode, 1)
+        last = json.loads((self.dir / ".local/state/agent-ops/task-cost.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((last["outcome"], last["answer"] != ""), ("failed", True))
 
     def test_launcher_refuses_missing_binary_and_errors_are_reported(self) -> None:
         empty_home = self.dir / "empty-home"

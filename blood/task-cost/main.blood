@@ -23,9 +23,11 @@ no link, and cost that no counted turn accounts for ("no turn", such as helpers 
 
 --rows prints tab-separated lines: day, task, link, provider/model, micro-dollars, chat.
 --turns prints the provider turn ID and job for each counted turn, separated by a tab.
---hours lists each closed chat for one board item that ended in the period (until now without --until): its hours at work, its hours from start to
-finish (waiting included), the item and the title. Helpers are not counted apart. With --like it takes only the chats whose
-title contains one of the texts ("Report:", "AGENT-615"), and ends with the finished sentence. You choose which jobs are similar.
+--hours lists the closed chats for one board item that ended in the period (until now without --until): hours at work, hours
+from start to finish (waiting included), item and title. An item given only in a message does not count, and helpers are not
+counted apart. With --like it takes only chats whose title contains one of the texts ("Report:", "AGENT-615"), counts those of
+one item as one job, and ends with the finished sentence. You choose which jobs are similar. Each run leaves one line in
+~/.local/state/agent-ops/task-cost.jsonl.
 It reads T3's database read-only and prints no message text.
 Exit 0: done (a repository GitHub could not read is named on stderr). 1: T3 or the board could not be read as expected. 2: bad arguments or the sum is off.
 """
@@ -68,7 +70,7 @@ priv const GIVEN_ROWS: str = "select k, at, tx, coalesce(strftime('%Y-%m-%dT%H:%
 priv const MESSAGES: str = "select m.thread_id, m.created_at, substr(json_extract(m.payload_json,'$.text'),1,2000), m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id), strftime('%Y-%m-%dT%H:%M:%f',m.created_at,'+1 day') from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_threads s on s.thread_id = json_extract(m.payload_json,'$.senderThreadId') where t.title not in ('Coordinator','Main') and m.role = 'user' and substr(json_extract(m.payload_json,'$.text'),1,2000) glob '*[A-Z][A-Z]-[0-9]*' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (s.title in ('Coordinator','Main') or s.thread_id = json_extract(t.payload_json,'$.lineage.parentThreadId') or json_extract(m.payload_json,'$.createdBy') = 'user' or m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id)) order by m.created_at"
 
 /// A closed chat of its own (no helper, no workflow step). Turns that ran at the same time count once.
-priv const HOUR_ROWS: str = "with r as (select t.title, r.thread_id th, julianday(json_extract(r.payload_json,'$.startedAt')) s, julianday(r.completed_at) e, r.completed_at at from orchestration_v2_projection_threads t join orchestration_v2_projection_runs r on r.thread_id = t.thread_id where t.updated_at >= ?1 and coalesce(json_extract(t.payload_json,'$.settledAt'), json_extract(t.payload_json,'$.archivedAt')) is not null and json_extract(t.payload_json,'$.lineage.parentThreadId') is null and coalesce(json_extract(t.payload_json,'$.lineage.workflowStep'),0) = 0 and t.title glob '*[A-Z][A-Z]-[0-9]*' and r.completed_at is not null and json_extract(r.payload_json,'$.startedAt') is not null), b as (select *, coalesce(max(e) over (partition by th order by s, e rows between unbounded preceding and 1 preceding), s) before from r) select title, cast(round(sum(max(0, e - max(s, before))) * 1440) as integer), cast(round((max(e) - min(s)) * 1440) as integer) from b group by th having max(at) >= ?1 and max(at) < ?2"
+priv const HOUR_ROWS: str = "with r as (select t.title, r.thread_id th, julianday(json_extract(r.payload_json,'$.startedAt')) s, julianday(r.completed_at) e, r.completed_at at from orchestration_v2_projection_threads t join orchestration_v2_projection_runs r on r.thread_id = t.thread_id where t.updated_at >= ?1 and coalesce(json_extract(t.payload_json,'$.settledAt'), json_extract(t.payload_json,'$.archivedAt')) is not null and json_extract(t.payload_json,'$.lineage.parentThreadId') is null and coalesce(json_extract(t.payload_json,'$.lineage.workflowStep'),0) = 0 and t.title glob '*[A-Z][A-Z]-[0-9]*' and r.completed_at is not null and json_extract(r.payload_json,'$.startedAt') is not null), b as (select *, coalesce(max(e) over (partition by th order by s, e rows between unbounded preceding and 1 preceding), s) before from r) select title, cast(round(sum(max(0, e - max(s, before))) * 1440) as integer), cast(round((min(s) - 2440587.5) * 1440) as integer), cast(round((max(e) - 2440587.5) * 1440) as integer) from b group by th having max(at) >= ?1 and max(at) < ?2"
 
 priv fn database() -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
     let home = std.sys.Env.var("HOME") ?? ""
@@ -79,9 +81,28 @@ priv fn database() -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
     "file:${path}?mode=ro"
 }
 
-priv fn hours(since: str, until: str, like: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } fails { Stop } {
-    let flat = q(database()?, HOUR_ROWS, since, "${until}~", 2, 3)?
-    out(hours_text(jobs(flat, like), since, !like.is_empty()))
+priv fn hours(since: str, until: str, like: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } fails { Stop } {
+    let timer = std.time.Timer.start()
+    let now = common.format_utc_secs(std.sys.Clock.wall().ns / 1_000_000_000)
+    let last = if until.is_empty() { now[0u64..10u64].clone() } else { until.clone() }
+    let run = HoursRun { utc: "${now}Z", action: "hours", since: since.clone(), until: last.clone(), like: std.text.join(like.to_vec(), " | "), jobs: 0u64, answer: "", outcome: "failed", duration_ms: 0u64 }
+    let made = try {
+        let found = jobs(q(database()?, HOUR_ROWS, since, "${last}~", 2, 4)?, like)
+        run.jobs = found.len()
+        run.answer = if like.is_empty() { "" } else { sentence(found, since, last) }
+        run.outcome = "listed"
+        hours_text(found, run.answer)
+    } catch {
+        e => {
+            run.answer = e.detail.clone()
+            run.duration_ms = timer.elapsed_ms()
+            let _ = common.append_state_jsonl("agent-ops", "task-cost.jsonl", "${common.encode_jsonl_ascii(run)}\n")
+            fail e
+        }
+    }
+    run.duration_ms = timer.elapsed_ms()
+    if !common.append_state_jsonl("agent-ops", "task-cost.jsonl", "${common.encode_jsonl_ascii(run)}\n") { std.sys.Stdio.eprintln("task-cost: this run could not be logged") }
+    out(made)
     0u8
 }
 
@@ -177,7 +198,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     provide { sqlite.SqlShim } { cli() }
 }
 
-priv fn cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+priv fn cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
     let args = std.os.args()
     let since = ""
     let until = ""
@@ -205,8 +226,8 @@ priv fn cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         }
         i = i + 1u64
     }
-    if until.is_empty() { until = if by_hours { "9999-12-31" } else { since.clone() } }
-    if since.len() != 10u64 || until.len() != 10u64 || until < since {
+    if until.is_empty() && !by_hours { until = since.clone() }
+    if since.len() != 10u64 || (!until.is_empty() && (until.len() != 10u64 || until < since)) {
         std.sys.Stdio.eprintln("task-cost: give --since YYYY-MM-DD (and --until YYYY-MM-DD, not before it)")
         return 2u8
     }
