@@ -66,6 +66,45 @@ class OwnerSide(unittest.TestCase):
         self.assertEqual(native, [[("cannot tell", "Can you batch updates?"), ("answer to possible owner", "From now on we reply less often."),
                                     ("cannot tell", "Seat: Builder. Please review this pasted brief."), ("answer to possible owner", "I will review it.")]])
 
+    def test_codex_item_completed_and_pi_t3_path_exclusion(self):
+        root = self.w.t3 / "home"
+        codex_dir = root / ".codex/sessions/2030/01/01"
+        codex_dir.mkdir(parents=True)
+        codex_path = codex_dir / "rollout-v180.jsonl"
+        codex_events = [
+            {"timestamp": self.at(1), "type": "session_meta", "payload": {"id": "codex-v180", "source": "cli"}},
+            {"timestamp": self.at(2), "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": "Please check backups", "text_elements": []}]}}},
+            {"timestamp": self.at(3), "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "id": "a1", "phase": "final_answer", "content": [{"type": "Text", "text": "I will check backups today."}]}}},
+        ]
+        codex_path.write_text("".join(json.dumps(e) + "\n" for e in codex_events))
+        os.utime(codex_path, (world.N0.timestamp(), world.N0.timestamp()))
+
+        pi_dir = root / ".pi/agent/sessions/--work--"
+        pi_dir.mkdir(parents=True)
+        pi_linked = pi_dir / "linked.jsonl"
+        pi_standalone = pi_dir / "standalone.jsonl"
+        for p, pid, utext, atext in (
+            (pi_linked, "pi-hdr-linked", "T3 Pi prompt", "T3 Pi reply"),
+            (pi_standalone, "pi-hdr-alone", "Standalone Pi ask", "I will follow up on Pi."),
+        ):
+            rows = [
+                {"type": "session", "id": pid, "timestamp": self.at(1)},
+                {"type": "message", "id": "m1", "timestamp": self.at(2), "message": {"role": "user", "content": [{"type": "text", "text": utext}]}},
+                {"type": "message", "id": "m2", "timestamp": self.at(3), "message": {"role": "assistant", "content": [{"type": "text", "text": atext}]}},
+            ]
+            p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            os.utime(p, (world.N0.timestamp(), world.N0.timestamp()))
+        world.t3_store.add(self.w.t3, world.TABLES + "provider_threads", provider_thread_id="p-pi", thread_id="t-main",
+                           driver="pi", provider_instance_id="pi", updated_at=self.at(1),
+                           payload_json=json.dumps({"nativeThreadRef": {"nativeId": str(pi_linked)}}))
+        self.owner(1, "one T3 message")
+        info = self.w.inputs(0, env={"HOME": str(root)})
+        got = sorted(v for k, v in self.read(info).items() if k != "t-main")
+        self.assertEqual(got, sorted([
+            [("cannot tell", "Please check backups"), ("answer to possible owner", "I will check backups today.")],
+            [("cannot tell", "Standalone Pi ask"), ("answer to possible owner", "I will follow up on Pi.")],
+        ]))
+
     def test_only_new_unread_lines_are_reported_after_settlement(self):
         root = self.w.t3 / "home"
         env = {"HOME": str(root)}
