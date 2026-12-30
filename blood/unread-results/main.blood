@@ -517,7 +517,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             if sub.is_none() && !show_all && !show_seen {
                 fail DomainErr { detail: "show requires a subject, --all, or --seen", code: 2u8 }
             }
-            let out = render_show(store, sub, show_all, show_seen)
+            let out = render_show(store, sub, show_all, show_seen, save_shown && !show_seen)
             let shot = ShownShot { utc: utc.clone(), ids: out.shown_ids.clone(), versions: out.versions.clone(), check_in_id: check_in_id.clone() }
             if snapshot_out is .Some(snap_path) && !show_seen {
                 write_private_text(snap_path, "${common.encode_pretty_ascii(shot)}\n")?
@@ -585,6 +585,9 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .Some(kept), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .Some(sel), shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "cutover" {
+            if before.is_some() {
+                fail DomainErr { detail: "cutover does not accept --before; use --page-file PATH", code: 2u8 }
+            }
             let cid = if !id_tokens.is_empty() { id_tokens[0u64].clone() } else { "" }
             let u = url_arg ?? ""
             let lbl = if label_arg == "19 December backlog" { "Older finished work archive" } else { label_arg }

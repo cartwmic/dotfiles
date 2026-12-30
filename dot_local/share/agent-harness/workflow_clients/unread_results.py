@@ -630,7 +630,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
     return lines, shown_ids, versions
 
 
-def render_show(store: dict, subject: str | None, show_all: bool, show_seen: bool) -> tuple[list[str], list[str], dict[str, str]]:
+def render_show(store: dict, subject: str | None, show_all: bool, show_seen: bool, *, numbered: bool = False) -> tuple[list[str], list[str], dict[str, str]]:
     items = store.get("items") or []
     if show_seen:
         matched = [it for it in items if it.get("status") in ("seen", "auto_cleared")]
@@ -668,9 +668,13 @@ def render_show(store: dict, subject: str | None, show_all: bool, show_seen: boo
         shown_ids.append(it["id"])
         versions[it["id"]] = item_time(it)
         lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
-        lines.append(f"{i}. [{it['id']}] {flat(it.get('title'))} — {flat(it.get('request'))}")
+        prefix = f"{i}." if numbered else "-"
+        lines.append(f"{prefix} [{it['id']}] {flat(it.get('title'))} — {flat(it.get('request'))}")
         lines.append(f"   {display_result(it)}{lnk}")
-    lines.append('Clear with "seen 1", "seen all" (this list only), or "seen <subject>".')
+    if numbered:
+        lines.append('Clear with "seen 1", "seen all" (this list only), or "seen <subject>".')
+    else:
+        lines.append('Clear with "seen --id <id>", "keep --id <id>", or "seen <subject>".')
     return lines, shown_ids, versions
 
 
@@ -939,16 +943,23 @@ def reply_has_last_call_signal(reply_low: str) -> bool:
     )
 
 
-def reply_has_archive_banner_signal(reply_low: str) -> bool:
-    return any(
-        tok in reply_low
-        for tok in (
-            "last time shown",
-            "keep archive",
-            "permanent archive",
-            "older finished work archive",
-        )
-    )
+def reply_has_archive_banner_for_url(reply_text: str, curl: str) -> bool:
+    """Require the archive URL and a last-call/keep-archive banner phrase on the same line or continuation before the next item."""
+    lines = (reply_text or "").splitlines()
+    for idx, ln in enumerate(lines):
+        if curl not in ln.lower():
+            continue
+        window_parts = [flat(ln).lower()]
+        for j in range(idx + 1, min(len(lines), idx + 3)):
+            if _line_starts_item(lines[j]):
+                break
+            nxt_low = flat(lines[j]).lower()
+            if nxt_low:
+                window_parts.append(nxt_low)
+        win = " ".join(window_parts)
+        if "last time shown" in win or "keep archive" in win:
+            return True
+    return False
 
 
 def reply_carries_item(reply_low: str, reply_raw_low: str, it: dict, num_opt: int | None) -> bool:
@@ -975,8 +986,20 @@ def reply_carries_item(reply_low: str, reply_raw_low: str, it: dict, num_opt: in
     return False
 
 
+def _line_starts_item(line: str) -> bool:
+    s = line.lstrip()
+    if not s:
+        return False
+    if s.startswith(("- ", "* ", "• ", "#")):
+        return True
+    i = 0
+    while i < len(s) and s[i].isdigit():
+        i += 1
+    return i > 0 and i < len(s) and s[i] in (".", ")")
+
+
 def reply_item_has_last_call_warning(reply_text: str, it: dict, num_opt: int | None) -> bool:
-    """Require a last-call warning phrase on the matching item's line or the next 2 lines."""
+    """Require a last-call warning phrase on the matching item's line or continuation lines before the next item."""
     lines = (reply_text or "").splitlines()
     for idx, ln in enumerate(lines):
         ln_low = flat(ln).lower()
@@ -984,8 +1007,15 @@ def reply_item_has_last_call_warning(reply_text: str, it: dict, num_opt: int | N
             continue
         if not reply_carries_item(ln_low, ln.lower(), it, num_opt):
             continue
-        window = " ".join(flat(x).lower() for x in lines[idx : idx + 3])
-        if reply_has_last_call_signal(window):
+        window_parts = [ln_low]
+        for j in range(idx + 1, min(len(lines), idx + 3)):
+            nxt = lines[j]
+            if _line_starts_item(nxt):
+                break
+            nxt_low = flat(nxt).lower()
+            if nxt_low:
+                window_parts.append(nxt_low)
+        if reply_has_last_call_signal(" ".join(window_parts)):
             return True
     return False
 
@@ -1099,7 +1129,7 @@ def apply_confirm_shown(
         c = store.get("cutover")
         if isinstance(c, dict) and c.get("status") == "active":
             curl = str(c.get("url") or "").strip().lower()
-            if curl and any(curl in r_raw_low and reply_has_archive_banner_signal(r_low) for _, r_low, r_raw_low in parsed_replies):
+            if curl and any(reply_has_archive_banner_for_url(raw_r, curl) for raw_r, _, _ in parsed_replies):
                 if c.get("kept_until_next"):
                     c["kept_until_next"] = False
                     c["shown_count"] = 1
@@ -1259,20 +1289,18 @@ def apply_cutover(
     content_bad: list[str] = []
     for pid, pub_ts, line_txt in page_entries:
         it = by_id[pid]
-        if not pub_ts:
+        if not pub_ts or len(pub_ts) < 19:
             undated_bad.append(pid)
             continue
         cur_ts = item_time(it)
-        if len(pub_ts) == 10:
-            if cur_ts[:10] > pub_ts:
-                stale_bad.append(pid)
-        elif cur_ts > pub_ts:
+        if cur_ts > pub_ts:
             stale_bad.append(pid)
         ln_low = line_txt.lower()
         res_words = _significant_words(it.get("result") or "")
+        need_words = res_words[:4]
         links_i = [str(l).strip().lower() for l in (it.get("links") or []) if str(l).strip()]
-        has_res = (not res_words) or any(w in ln_low for w in res_words)
-        has_link = (not links_i) or any(lu in ln_low for lu in links_i)
+        has_res = (not need_words) or all(w in ln_low for w in need_words)
+        has_link = (not links_i) or all(lu in ln_low for lu in links_i)
         if not (has_res and has_link):
             content_bad.append(pid)
     if undated_bad:
@@ -1333,9 +1361,6 @@ def apply_restore_cutover(store: dict, cutover_id: str, now_utc: str) -> tuple[l
             added_keys = {canonical_link_key(x) for x in (it.pop("cutover_added_links", None) or []) if canonical_link_key(x)}
             if added_keys:
                 it["links"] = [l for l in (it.get("links") or []) if canonical_link_key(l) not in added_keys]
-            elif "prev_links" in it:
-                it["links"] = it.pop("prev_links")
-            it.pop("prev_links", None)
             merged_auth = it.pop("cutover_merged_author", None)
             prev_auth = it.pop("prev_author_thread", None)
             if merged_auth and flat(it.get("author_thread") or "") == flat(merged_auth):
@@ -1467,10 +1492,17 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 (it.get("kind") == "unresolved" or bool(it.get("open_work")))
                 and (u.get("open_work") is False or str(u.get("kind") or "").strip().lower() in ("answer", "news"))
             )
+            promotes_chore = (
+                str(u.get("kind") or "").strip().lower() == "chore"
+                and it.get("kind") != "doc"
+            )
             if resolves_unresolved:
                 it["open_work"] = False
                 if it.get("kind") == "unresolved":
                     it["kind"] = "news"
+            elif promotes_chore:
+                it["kind"] = "chore"
+                it["open_work"] = True
             new_res = flat(u.get("result") or "")
             existing_urls = {_norm_url(x) for x in (it.get("links") or []) if x}
             has_new_link = any(_norm_url(x) not in existing_urls for x in incoming_links if x)
@@ -1479,12 +1511,12 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 and not has_new_link
                 and (not new_res or new_res.lower() == flat(it.get("result") or "").lower())
             ):
-                if resolves_unresolved:
+                if resolves_unresolved or promotes_chore:
                     counts["updated"] = int(counts["updated"]) + 1
                     counts["updated_ids"].append(it["id"])
                 continue
             if not new_res and not incoming_links:
-                if resolves_unresolved:
+                if resolves_unresolved or promotes_chore:
                     counts["updated"] = int(counts["updated"]) + 1
                     counts["updated_ids"].append(it["id"])
                 continue
@@ -2443,11 +2475,41 @@ def _append_verbatim_notice_item(
     author_thread = sender.strip() if _is_thread_id_token(sender) else None
     is_unresolved = any(ln.strip().lower().startswith("unresolved:") for ln in raw_lines)
     low_body = clean_body.lower()
-    is_chore = any(
-        ln.strip().lower().startswith(("chore:", "to-do:", "todo:", "only you can:")) for ln in raw_lines
-    ) or any(
-        tok in low_body for tok in ("only you can", "action needed from you", "needs you to ", "waiting on you to ")
+    no_action_disclaimer = "no action needed" in low_body or "nothing needed from you" in low_body
+    is_chore = (not no_action_disclaimer) and (
+        any(
+            ln.strip().lower().startswith(("chore:", "to-do:", "todo:", "only you can:", "please ", "remember to ", "don't forget to ")) for ln in raw_lines
+        )
+        or any(
+            tok in low_body
+            for tok in (
+                "only you can",
+                "action needed from you",
+                "needs you to ",
+                "waiting on you to ",
+                "you need to ",
+                "you'll need to ",
+                "when you get ",
+                "could you ",
+                "can you ",
+                "please plug ",
+                "please reboot ",
+                "please run ",
+                "please check ",
+            )
+        )
     )
+    if any(ln.strip().lower().startswith(("resolved:", "fixed:")) for ln in raw_lines):
+        fix_keys = set(_extract_board_keys(clean_body))
+        fix_words = set(_significant_words(clean_body))
+        for prev_it in store.get("items") or []:
+            if prev_it.get("status") != "unread" or prev_it.get("kind") != "unresolved":
+                continue
+            prev_keys = set(_extract_board_keys(f"{prev_it.get('title') or ''} {prev_it.get('result') or ''}"))
+            prev_words = set(_significant_words(prev_it.get("result") or ""))
+            if (fix_keys and (fix_keys & prev_keys)) or (len(fix_words & prev_words) >= 2):
+                prev_it["open_work"] = False
+                prev_it["kind"] = "news"
     if is_unresolved and kind != "doc":
         kind = "unresolved"
     elif is_chore and kind != "doc":
@@ -3321,7 +3383,7 @@ def main(argv: list[str] | None = None) -> int:
             if ns.save_shown and not ns.show_seen:
                 with state_lock(sp):
                     store = load_store(sp)
-                    lines, shown_ids, versions = render_show(store, ns.subject, ns.show_all, ns.show_seen)
+                    lines, shown_ids, versions = render_show(store, ns.subject, ns.show_all, ns.show_seen, numbered=True)
                     shot = {"utc": utc, "ids": shown_ids, "versions": versions}
                     if ns.check_in_id:
                         shot["check_in_id"] = ns.check_in_id
@@ -3333,7 +3395,7 @@ def main(argv: list[str] | None = None) -> int:
                     sys.stdout.flush()
             else:
                 store = load_store(sp)
-                lines, shown_ids, versions = render_show(store, ns.subject, ns.show_all, ns.show_seen)
+                lines, shown_ids, versions = render_show(store, ns.subject, ns.show_all, ns.show_seen, numbered=False)
                 if ns.snapshot_out and not ns.show_seen:
                     shot = {"utc": utc, "ids": shown_ids, "versions": versions}
                     if ns.check_in_id:

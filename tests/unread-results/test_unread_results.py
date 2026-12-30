@@ -1587,9 +1587,21 @@ else:
 
             # Casual mention of last-call item WITHOUT warning (even containing everyday word 'keep') does NOT auto-clear it
             post_reply("rep-casual-lc", "2026-12-30T01:22:00Z", "I will keep an eye on Backup ok later.", streaming=False)
+            # Adjacent-item warning leak guard: warning on item 2 must NOT auto-clear item 1!
+            post_reply("rep-adj-lc", "2026-12-30T01:22:30Z", "1. Backup ok — Backup passed.\n2. Other item — LAST TIME SHOWN.", streaming=False)
             r2_still = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-2b", "--save-shown"], state=st, log=lg, now="2026-12-30T01:23:00Z")
             self.assertEqual(r2_still.returncode, 0, r2_still.stderr)
             self.assertIn("LAST TIME SHOWN", r2_still.stdout)
+
+            # Missing-DB confirm-shown must fail closed (non-zero) instead of silently succeeding
+            r_nodb = self.run_cli(runner, ["confirm-shown", "--thread", "thread-main", "--db", str(self.tmp / "nonexistent-db.sqlite")], state=st, log=lg, now="2026-12-30T01:23:30Z")
+            self.assertNotEqual(r_nodb.returncode, 0)
+
+            # Default show (without --save-shown) prints unnumbered bullets and --id clear hint
+            r_show_bul = self.run_cli(runner, ["show", "Homelab"], state=st, log=lg)
+            self.assertEqual(r_show_bul.returncode, 0, r_show_bul.stderr)
+            self.assertIn("- [m-0001]", r_show_bul.stdout)
+            self.assertIn("seen --id", r_show_bul.stdout)
 
             post_reply("rep-2", "2026-12-30T01:25:00Z", "1. Backup ok — LAST TIME SHOWN.", streaming=False)
             r3 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-3", "--save-shown"], state=st, log=lg, now="2026-12-30T01:30:00Z")
@@ -1638,9 +1650,9 @@ else:
             self.assertEqual(r_bad_cut.returncode, 2)
             self.assertIn("m-9999", r_bad_cut.stderr)
 
-            # --page-file refuses stale published timestamp
+            # --page-file refuses stale published timestamp, undated entry, and index-only/missing-link entry
             stale_page = self.tmp / f"stale-page-{Path(runner[0]).name}.md"
-            stale_page.write_text("- [m-0001] (2026-12-20T00:00:00Z) Backup ok\n", encoding="utf-8")
+            stale_page.write_text("- [m-0001] (2026-12-20T00:00:00Z) Backup ok — Backup passed.\n", encoding="utf-8")
             r_stale_cut = self.run_cli(
                 runner,
                 ["cutover", "--id", "cut-stale", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(stale_page)],
@@ -1648,6 +1660,20 @@ else:
             )
             self.assertEqual(r_stale_cut.returncode, 2)
             self.assertIn("stale", r_stale_cut.stderr.lower())
+
+            undated_page = self.tmp / f"undated-page-{Path(runner[0]).name}.md"
+            undated_page.write_text("- [m-0001] Backup ok — Backup passed.\n", encoding="utf-8")
+            self.assertEqual(
+                self.run_cli(runner, ["cutover", "--id", "cut-ud", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(undated_page)], state=st, log=lg).returncode,
+                2,
+            )
+
+            idx_only_page = self.tmp / f"idx-only-page-{Path(runner[0]).name}.md"
+            idx_only_page.write_text("- [m-0001] (2026-12-30T01:05:00Z) Backup ok\n- [m-0002] (2026-12-29T09:00:00Z) Trust audit old — Old audit copy. https://shartifacts.example.invalid/view/ta1\n", encoding="utf-8")
+            self.assertEqual(
+                self.run_cli(runner, ["cutover", "--id", "cut-idx", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(idx_only_page)], state=st, log=lg).returncode,
+                2,
+            )
 
             # --page-file moves EXACTLY listed IDs (verifying date + result/links) and merges distinct links + newest recorded author from m-0002 onto m-0003
             good_page = self.tmp / f"good-page-{Path(runner[0]).name}.md"

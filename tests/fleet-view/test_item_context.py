@@ -1294,8 +1294,15 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             self.assertIn("Architecture page", out3)
             self.assertIn("Plug in patch cable", out3)
 
-            # Cutover archive banner renders through fleet-view on an unread item, stays when unposted, retires after finished Main reply with archive banner wording
+            # Verify fleet-view wrote display_groups into last_shown and keep --subject matches the displayed heading end-to-end
             ur_cmd = [sys.executable, str(ROOT / "dot_local/share/agent-harness/workflow_clients/unread_results.py")]
+            dg_saved = json.loads(ur_path.read_text(encoding="utf-8"))["last_shown"]["main-1"].get("display_groups") or {}
+            self.assertEqual(dg_saved.get("Cables"), ["m-0004"])
+            r_keep_dg = subprocess.run([ur_cmd[0], ur_cmd[1], "keep", "--subject", "Cables", "--thread", "main-1", "--state", str(ur_path), "--log", str(state_dir / "unread-results.jsonl")], capture_output=True, text=True, env=env, check=False)
+            self.assertEqual(r_keep_dg.returncode, 0, r_keep_dg.stderr)
+            self.assertIn("Kept 1 item", r_keep_dg.stdout)
+
+            # Cutover archive banner renders through fleet-view on an unread item, stays when unposted, retires after finished Main reply with archive banner wording
             # Restore m-0001 to unread so cutover archives a real unread item (not 0)
             subprocess.run([ur_cmd[0], ur_cmd[1], "unseen", "m-0001", "--state", str(ur_path), "--log", str(state_dir / "unread-results.jsonl")], capture_output=True, text=True, env=env, check=True)
             fv_page = state_dir / "fv-archive.md"

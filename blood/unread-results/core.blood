@@ -100,8 +100,6 @@ pub struct Item {
     pub prev_shown_count: u64 = 0,
     pub prev_kept_until_next: bool = false,
     @std.Json(omit_empty: true)
-    pub prev_links: Option<Vec<str>> = .None,
-    @std.Json(omit_empty: true)
     pub cutover_added_links: Vec<str> = [],
     @std.Json(omit_empty: true)
     pub prev_author_thread: Option<str> = .None,
@@ -714,7 +712,7 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
     RenderOut { lines, shown_ids, versions }
 }
 
-pub fn render_show(store: Store, subject: Option<str>, show_all: bool, show_seen: bool) -> RenderOut {
+pub fn render_show(store: Store, subject: Option<str>, show_all: bool, show_seen: bool, numbered: bool = false) -> RenderOut {
     if show_seen {
         let matched: Vec<Item> = []
         for it in store.items { if it.status == "seen" || it.status == "auto_cleared" { matched.push(it.clone()) } }
@@ -772,17 +770,23 @@ pub fn render_show(store: Store, subject: Option<str>, show_all: bool, show_seen
         n = n + 1u64
         shown_ids.push(it.id.clone())
         versions.insert(it.id.clone(), item_time(it))
-        lines.push("${n}. [${it.id}] ${flat(it.title)} — ${flat(it.request)}")
+        let prefix = if numbered { "${n}." } else { "-" }
+        lines.push("${prefix} [${it.id}] ${flat(it.title)} — ${flat(it.request)}")
         lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
     }
     for it in others {
         n = n + 1u64
         shown_ids.push(it.id.clone())
         versions.insert(it.id.clone(), item_time(it))
-        lines.push("${n}. [${it.id}] ${flat(it.title)} — ${flat(it.request)}")
+        let prefix = if numbered { "${n}." } else { "-" }
+        lines.push("${prefix} [${it.id}] ${flat(it.title)} — ${flat(it.request)}")
         lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
     }
-    lines.push("Clear with \"seen 1\", \"seen all\" (this list only), or \"seen <subject>\".")
+    if numbered {
+        lines.push("Clear with \"seen 1\", \"seen all\" (this list only), or \"seen <subject>\".")
+    } else {
+        lines.push("Clear with \"seen --id <id>\", \"keep --id <id>\", or \"seen <subject>\".")
+    }
     RenderOut { lines, shown_ids, versions }
 }
 
@@ -1091,11 +1095,22 @@ pub fn reply_has_last_call_signal(reply_low: str) -> bool {
         || reply_low.contains("say \"keep ")
 }
 
-pub fn reply_has_archive_banner_signal(reply_low: str) -> bool {
-    reply_low.contains("last time shown")
-        || reply_low.contains("keep archive")
-        || reply_low.contains("permanent archive")
-        || reply_low.contains("older finished work archive")
+pub fn reply_has_archive_banner_for_url(reply_text: str, curl: str) -> bool {
+    let lines: Vec<str> = []
+    for ln in std.text.split(reply_text, "\n") { lines.push(ln.clone()) }
+    for idx in 0u64..lines.len() {
+        if !ascii_lower(lines[idx]).contains(curl) { continue }
+        let end = if idx + 3u64 < lines.len() { idx + 3u64 } else { lines.len() }
+        let win_parts: Vec<str> = [ascii_lower(flat(lines[idx]))]
+        for j in (idx + 1u64)..end {
+            if line_starts_item(lines[j]) { break }
+            let nlow = ascii_lower(flat(lines[j]))
+            if !nlow.is_empty() { win_parts.push(nlow) }
+        }
+        let win = std.text.join(win_parts, " ")
+        if win.contains("last time shown") || win.contains("keep archive") { return true }
+    }
+    false
 }
 
 pub fn reply_carries_item(reply_low: str, reply_raw_low: str, it: Item, num_opt: Option<u64>) -> bool {
@@ -1129,6 +1144,18 @@ pub fn reply_carries_item(reply_low: str, reply_raw_low: str, it: Item, num_opt:
     false
 }
 
+priv fn line_starts_item(line: str) -> bool {
+    let s = std.text.trim_start(line)
+    if s.is_empty() { return false }
+    if s.starts_with("- ") || s.starts_with("* ") || s.starts_with("• ") || s.starts_with("#") {
+        return true
+    }
+    let b = std.bytes.of_str(s)
+    let i = 0u64
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 { i = i + 1u64 }
+    i > 0u64 && i < b.len() && (b[i] == 46u8 || b[i] == 41u8)
+}
+
 pub fn reply_item_has_last_call_warning(reply_text: str, it: Item, num_opt: Option<u64>) -> bool {
     let lines: Vec<str> = []
     for ln in std.text.split(reply_text, "\n") { lines.push(ln.clone()) }
@@ -1137,8 +1164,12 @@ pub fn reply_item_has_last_call_warning(reply_text: str, it: Item, num_opt: Opti
         if ln_low.is_empty() { continue }
         if !reply_carries_item(ln_low, ascii_lower(lines[idx]), it, num_opt) { continue }
         let end = if idx + 3u64 < lines.len() { idx + 3u64 } else { lines.len() }
-        let win_parts: Vec<str> = []
-        for j in idx..end { win_parts.push(ascii_lower(flat(lines[j]))) }
+        let win_parts: Vec<str> = [ln_low]
+        for j in (idx + 1u64)..end {
+            if line_starts_item(lines[j]) { break }
+            let nlow = ascii_lower(flat(lines[j]))
+            if !nlow.is_empty() { win_parts.push(nlow) }
+        }
         if reply_has_last_call_signal(std.text.join(win_parts, " ")) { return true }
     }
     false
@@ -1283,8 +1314,8 @@ pub fn apply_confirm_shown(mut store: Store, thread: str, replies: [str], now_ut
             let curl = ascii_lower(std.text.trim(c.url))
             let arch_hit = false
             if !curl.is_empty() {
-                for ri in 0u64..rep_lows.len() {
-                    if rep_raw_lows[ri].contains(curl) && reply_has_archive_banner_signal(rep_lows[ri]) {
+                for ri in 0u64..rep_origs.len() {
+                    if reply_has_archive_banner_for_url(rep_origs[ri], curl) {
                         arch_hit = true
                         break
                     }
@@ -1491,13 +1522,9 @@ pub fn apply_cutover(
     for ent in entries {
         if idx_by_id.lookup(ent.id) is .Some(ix) {
             if is_open_work(store.items[ix]) { open_bad.push(ent.id.clone()) }
-            if ent.published_at is .Some(pub_ts) && !pub_ts.is_empty() {
+            if ent.published_at is .Some(pub_ts) && pub_ts.len() >= 19u64 {
                 let cur_ts = item_time(store.items[ix])
-                if pub_ts.len() == 10u64 && cur_ts.len() >= 10u64 {
-                    if std.text.cmp(cur_ts[0u64..10u64], pub_ts) is .Greater {
-                        stale_bad.push(ent.id.clone())
-                    }
-                } else if std.text.cmp(cur_ts, pub_ts) is .Greater {
+                if std.text.cmp(cur_ts, pub_ts) is .Greater {
                     stale_bad.push(ent.id.clone())
                 }
             } else {
@@ -1505,14 +1532,15 @@ pub fn apply_cutover(
             }
             let ln_low = ascii_lower(ent.line_text)
             let res_words = significant_words(store.items[ix].result)
-            let has_res = res_words.is_empty()
-            for w in res_words {
-                if ln_low.contains(w) { has_res = true; break }
+            let need_n = if res_words.len() < 4u64 { res_words.len() } else { 4u64 }
+            let has_res = true
+            for wi in 0u64..need_n {
+                if !ln_low.contains(res_words[wi]) { has_res = false; break }
             }
-            let has_link = store.items[ix].links.is_empty()
+            let has_link = true
             for l in store.items[ix].links {
                 let lu = ascii_lower(std.text.trim(l))
-                if !lu.is_empty() && ln_low.contains(lu) { has_link = true; break }
+                if !lu.is_empty() && !ln_low.contains(lu) { has_link = false; break }
             }
             if !has_res || !has_link {
                 content_bad.push(ent.id.clone())
@@ -1608,8 +1636,6 @@ pub fn apply_restore_cutover(mut store: Store, cutover_id: str, now_utc: str) ->
                     }
                 }
                 store.items[i].links = kept_links
-            } else if store.items[i].prev_links.clone() is .Some(pl) {
-                store.items[i].links = pl
             }
             if store.items[i].cutover_merged_author.clone() is .Some(ma) {
                 if store.items[i].author_thread.clone() is .Some(cur_a) && flat(cur_a) == flat(ma) {
@@ -1618,7 +1644,6 @@ pub fn apply_restore_cutover(mut store: Store, cutover_id: str, now_utc: str) ->
             }
             store.items[i].cutover_added_links = []
             store.items[i].cutover_merged_author = .None
-            store.items[i].prev_links = .None
             store.items[i].prev_author_thread = .None
             store.items[i].cutover_merged_id = .None
         }
