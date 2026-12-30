@@ -1224,7 +1224,7 @@ assert.equal(launch.notifyThreadId, 'lead-thread-123');
     def test_the_answer_to_a_card_goes_to_the_thread_that_asked(self):
         self.journey(r"""
 const asked=()=>JSON.parse(fs.readFileSync(file('decision')));
-const reserved={...record,exceptions:['spend'],card:'spend'};
+const reserved={...record,exceptions:['protected-paths','spend'],card:'spend'};
 reserved.sha256=hashIntent(reserved); decision('spend',question(reserved),'approve','approve');
 fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify(reserved));
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
@@ -1233,7 +1233,7 @@ process.env.AGENT_COORDINATOR_THREAD_ID='coordinator-thread';
 for(const notifyThreadId of ['lead-thread','mcp:launch:lead']){
  await reject('',/Await owner decision/,[7],'',{notifyThreadId});
  assert.match(asked().decision,/spend/);
-assert.match(asked().background,/PR #7 .*separate approval/); assert.equal(asked().replyThreadId,notifyThreadId);
+assert.match(asked().background,/PR #7 .*separate approval/); assert.doesNotMatch(asked().background,/protected-paths/); assert.equal(asked().replyThreadId,notifyThreadId);
 }
 for(const extra of [{},{notifyThreadId:'not a thread'}]){
  await reject('',/Await owner decision/,[7],'',extra);

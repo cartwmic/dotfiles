@@ -418,7 +418,11 @@ one, use `change settle 42 <finding-id>` with one answer.
   Check the linked release and keep small delays on the list until answered.
 
 Only small cuts may land without approval. Serious risks, weaker proof or
-safety, noticeable losses and added costs always need approval.
+safety, noticeable losses and added costs always need approval. When a `cut`
+or `--owner` settlement opens an owner card, pass the story fields
+`--happened "YYYY-MM-DD ..."` and `--today "..."` (plus optional `--what`,
+`--his-words`, or `--story-file FILE`; `what` and `his_words` default from the
+approved intent when present).
 
 Unrelated advice keeps its existing handling. Use `fixed`, `declined` with
 a reason or `follow-up` with a reason. An unrelated serious risk left for

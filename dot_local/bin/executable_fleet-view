@@ -532,10 +532,8 @@ def gather_view(data, now, compact=False, results_since=None):
         "Notes from the Coordinator": data["notes"],
     }
     if card_story is not None and card_story.numbers_path(state_dir()).exists():
-        errs = data.get("errors") if isinstance(data.get("errors"), dict) else {}
-        partial = any(errs.get(k) for k in ("open", "open_items", "gate_table", "threads"))
         num_map = card_story.assign_card_numbers(
-            state_dir(), [n.get("runId") or "" for n in needs if n.get("runId")], prune=not partial
+            state_dir(), [n.get("runId") or "" for n in needs if n.get("runId")], prune=False
         )
         numbered = []
         fallback_n = max(num_map.values(), default=0)
@@ -1851,7 +1849,7 @@ def card_cmd(now, row, n):
     view = gather_view(data, now, compact=True)
     needs = view["needs"]
     if needs and not card_story.numbers_path(state_dir()).exists():
-        num_map = card_story.assign_card_numbers(state_dir(), [it.get("runId") or "" for it in needs if it.get("runId")])
+        num_map = card_story.assign_card_numbers(state_dir(), [it.get("runId") or "" for it in needs if it.get("runId")], prune=False)
         for it in needs:
             rid = it.get("runId")
             if rid in num_map:

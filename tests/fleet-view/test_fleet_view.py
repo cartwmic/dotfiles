@@ -1966,20 +1966,31 @@ class InFlightCLI(FleetCase):
         self.assertIn("generic filler", cs.story_problem(dict(valid, happened=filler_3388)))
         factual_with_phrase = "2026-12-30 The review left one issue unresolved: the backup script deletes older archives when two runs overlap."
         self.assertIsNone(cs.story_problem(dict(valid, happened=factual_with_phrase)))
-        # Invalid calendar date and missing YYYY-MM-DD date refused; specific release-check cause accepted; Origin not found with search accepted
+        # Invalid calendar date, missing YYYY-MM-DD, date-only, dated-TBD, bare link, and ellipsis origin all refused
         self.assertIn("invalid calendar date", cs.story_problem(dict(valid, happened="2026-02-30 Impossible date.")))
         self.assertIn("YYYY-MM-DD", cs.story_problem(dict(valid, happened="Yesterday the backup failed.")))
+        self.assertIn("describe what happened", cs.story_problem(dict(valid, happened="2026-12-30")))
+        self.assertIn("describe what happened", cs.story_problem(dict(valid, happened="2026-12-30 TBD")))
+        self.assertIn("owner's words", cs.story_problem(dict(valid, his_words="t3-citation://v1/env/t/m")))
+        self.assertIn("owner's words", cs.story_problem(dict(valid, his_words="Origin not found in the records, looked in ...")))
         self.assertIsNone(cs.story_problem(dict(valid, happened="2026-12-30 The release check for change 7 needs your decision because the backup failed.")))
         self.assertIsNone(cs.story_problem(dict(valid, his_words="Origin not found in the records, looked in Main chat and Plane.")))
-        # Persistent fixed numbers survive an earlier card being answered and are NOT pruned on partial fetch errors
+        # Persistent fixed numbers are append-only by default (never pruned by views/folding/out-of-order fetches)
         tmp_st = Path(tempfile.mkdtemp(prefix="card-nums-"))
         self.addCleanup(shutil.rmtree, tmp_st, True)
         n1 = cs.assign_card_numbers(tmp_st, ["run-a", "run-b"])
         self.assertEqual(n1, {"run-a": 1, "run-b": 2})
         n2 = cs.assign_card_numbers(tmp_st, ["run-b", "run-c"])
-        self.assertEqual(n2, {"run-b": 2, "run-c": 3})
-        n_err = cs.assign_card_numbers(tmp_st, [], prune=False)
-        self.assertEqual(n_err, {"run-b": 2, "run-c": 3})
+        self.assertEqual(n2, {"run-a": 1, "run-b": 2, "run-c": 3})
+        # Corrupt store files raise instead of being silently overwritten with {}
+        corrupt_st = Path(tempfile.mkdtemp(prefix="card-corrupt-"))
+        self.addCleanup(shutil.rmtree, corrupt_st, True)
+        (corrupt_st / "card-paragraphs.json").write_text("{broken json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            cs.save_card_story(corrupt_st, "run-x", "Real story")
+        (corrupt_st / "card-numbers.json").write_text("{broken json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            cs.assign_card_numbers(corrupt_st, ["run-x"])
         # Structured story on a card and gate keep live question visible, mark [VERBATIM], and suppress WRITE NEW
         story_text = "Nightly backup\n\nNightly backup copies app data to S3. 2026-12-30 Collided with tests. he has not said anything on this. Still finishes late."
         cs.save_card_story(tmp_st, "run-b", story_text)

@@ -125,7 +125,8 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     // A card without an answer does not stop the try, so that it opens every card. A "no" does.
     const waiting: string[] = [];
     const request = reservedQuestion(loaded.intent, pr, head);
-    if (request) await asked(loaded, request, "the approved request includes reserved action(s) (" + loaded.intent.exceptions.join(", ") + ") that require separate approval before merging.", "PR #" + pr + " is paused until you approve or reject those reserved action(s).").then(id => approved(id, request, undefined, legacyReservedDecision(loaded.intent, pr, head))).catch(error => {
+    const reservedActions = loaded.intent.exceptions.filter(a => a !== "work-machine" && a !== "protected-paths");
+    if (request) await asked(loaded, request, "the approved request includes reserved action(s) (" + reservedActions.join(", ") + ") that require separate approval before merging.", "PR #" + pr + " is paused until you approve or reject those reserved action(s).").then(id => approved(id, request, undefined, legacyReservedDecision(loaded.intent, pr, head))).catch(error => {
       if (!unanswered(error.message)) throw error;
       waiting.push("#" + pr + ": " + error.message + ".");
     });

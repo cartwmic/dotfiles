@@ -77,9 +77,14 @@ def his_words_ok(text: str) -> bool:
         return False
     if s.lower().rstrip(".") == NO_SAID_PHRASE:
         return True
-    if ORIGIN_NOT_FOUND_RE.match(s):
-        return True
-    return bool(MSG_LINK_RE.search(s))
+    m_origin = ORIGIN_NOT_FOUND_RE.match(s)
+    if m_origin:
+        tail = re.sub(r"^origin not found in the records,\s*looked in\s+", "", s, flags=re.I).strip(" .…")
+        return bool(tail) and not is_filler(tail)
+    if MSG_LINK_RE.search(s):
+        words = re.sub(r"[\[\]()\"'.,;:!?-]+", " ", MSG_LINK_RE.sub(" ", s)).strip()
+        return bool(words)
+    return False
 
 
 def story_problem(payload: dict, *, require_choices: bool = True) -> str | None:
@@ -96,7 +101,7 @@ def story_problem(payload: dict, *, require_choices: bool = True) -> str | None:
             + ", ".join(missing)
             + '. Supply what (what it is and does), happened (what happened and when), '
             + 'his_words (his words with a t3-citation:// or t3-thread:// link, or "he has not said anything on this"), '
-            + "today (what is true today), and choices."
+            + "today (what is true today), and top-level choices."
         )
     for field in ("what", "happened", "today"):
         if is_filler(story[field]):
@@ -109,10 +114,13 @@ def story_problem(payload: dict, *, require_choices: bool = True) -> str | None:
     bad_date = _invalid_calendar_date(story["happened"])
     if bad_date:
         return f'story field "happened" has an invalid calendar date "{bad_date}". Use a real YYYY-MM-DD date.'
+    event_body = _clean_line(ISO_DATE_RE.sub(" ", story["happened"])).strip(" .:-—–")
+    if not event_body or is_filler(event_body):
+        return 'story field "happened" must describe what happened in addition to the YYYY-MM-DD date.'
     if not his_words_ok(story["his_words"]):
         return (
-            'story field "his_words" must include a message link (t3-citation:// or t3-thread://) '
-            'with his words, or say "he has not said anything on this" (or "Origin not found in the records, looked in ...") after checking.'
+            'story field "his_words" must include the owner\'s words with a message link (t3-citation:// or t3-thread://), '
+            'or say "he has not said anything on this" / "Origin not found in the records, looked in <places>" after checking.'
         )
     return None
 
@@ -153,12 +161,12 @@ def save_card_story(state_dir: str | Path, run_id: str, story_text: str) -> Path
         try:
             data: dict[str, str] = {}
             if path.exists():
-                try:
-                    loaded = json.loads(path.read_text(encoding="utf-8") or "{}")
-                    if isinstance(loaded, dict):
-                        data = {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
-                except (OSError, ValueError):
-                    data = {}
+                raw_text = path.read_text(encoding="utf-8")
+                if raw_text.strip():
+                    loaded = json.loads(raw_text)
+                    if not isinstance(loaded, dict):
+                        raise ValueError(f"{path} must contain a JSON object")
+                    data = {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
             data[rid] = text
             fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".card-paragraphs-")
             try:
@@ -245,8 +253,8 @@ def numbers_path(state_dir: str | Path) -> Path:
     return Path(state_dir) / "card-numbers.json"
 
 
-def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, prune: bool = True) -> dict[str, int]:
-    """Assign each open run ID a persistent fixed number that stays the same until it is answered (flock-protected)."""
+def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, prune: bool = False) -> dict[str, int]:
+    """Assign each open run ID a persistent fixed number that stays the same until it is answered (flock-protected, append-only by default)."""
     clean_ids = [str(r).strip() for r in ordered_run_ids if str(r).strip()]
     path = numbers_path(state_dir)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -257,20 +265,20 @@ def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, pr
             nxt = 1
             by_run: dict[str, int] = {}
             if path.exists():
-                try:
-                    loaded = json.loads(path.read_text(encoding="utf-8") or "{}")
-                    if isinstance(loaded, dict):
-                        if isinstance(loaded.get("next"), int) and loaded["next"] >= 1:
-                            nxt = loaded["next"]
-                        raw_map = loaded.get("by_run")
-                        if isinstance(raw_map, dict):
-                            for k, v in raw_map.items():
-                                if isinstance(k, str) and isinstance(v, int) and v >= 1:
-                                    by_run[k] = v
-                                    if v >= nxt:
-                                        nxt = v + 1
-                except (OSError, ValueError):
-                    pass
+                raw_text = path.read_text(encoding="utf-8")
+                if raw_text.strip():
+                    loaded = json.loads(raw_text)
+                    if not isinstance(loaded, dict):
+                        raise ValueError(f"{path} must contain a JSON object")
+                    if isinstance(loaded.get("next"), int) and loaded["next"] >= 1:
+                        nxt = loaded["next"]
+                    raw_map = loaded.get("by_run")
+                    if isinstance(raw_map, dict):
+                        for k, v in raw_map.items():
+                            if isinstance(k, str) and isinstance(v, int) and v >= 1:
+                                by_run[k] = v
+                                if v >= nxt:
+                                    nxt = v + 1
             open_set = set(clean_ids)
             active: dict[str, int] = {k: v for k, v in by_run.items() if (k in open_set or not prune)}
             changed = len(active) != len(by_run)
@@ -280,22 +288,19 @@ def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, pr
                     nxt += 1
                     changed = True
             if changed or not path.exists():
+                fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".card-numbers-")
                 try:
-                    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".card-numbers-")
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        json.dump({"next": nxt, "by_run": active}, handle, indent=2, sort_keys=True)
+                        handle.write("\n")
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, path)
+                except BaseException:
                     try:
-                        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                            json.dump({"next": nxt, "by_run": active}, handle, indent=2, sort_keys=True)
-                            handle.write("\n")
-                        os.chmod(tmp, 0o600)
-                        os.replace(tmp, path)
-                    except BaseException:
-                        try:
-                            os.unlink(tmp)
-                        except OSError:
-                            pass
-                        raise
-                except OSError:
-                    pass
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
             return active
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)

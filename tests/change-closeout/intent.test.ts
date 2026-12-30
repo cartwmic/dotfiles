@@ -130,6 +130,15 @@ test("a request to the owner needs a recommendation and a first sentence of at m
   const sentence = (length: number) => "1. " + "x".repeat(length - 1) + ". " + "Then more. ".repeat(30);
   ask(" Yes. ", sentence(120))();
   assert.throws(ask("Yes.", sentence(121)), /The first sentence of line 1 is 121 characters and the limit is 120\./);
+  // Date-only, dated-TBD, bare link without words, and literal ellipsis origin are refused
+  for (const bad of [
+    { ...story, happened: "2026-12-30" },
+    { ...story, happened: "2026-12-30 TBD" },
+    { ...story, his_words: "t3-citation://v1/env/t/m" },
+    { ...story, his_words: "Origin not found in the records, looked in ..." },
+  ]) {
+    assert.throws(() => checkAsk({ ...INTENT, ...bad, recommendation: "Yes." } as Intent));
+  }
 });
 
 test("only the evidence seen by reviewers changes the review fingerprint", () => {

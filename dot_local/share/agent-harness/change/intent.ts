@@ -55,8 +55,15 @@ export function hisWordsOk(text: string): boolean {
   const s = cleanStory(text);
   if (!s) return false;
   if (s.toLowerCase().replace(/\.+$/, "") === NO_SAID_PHRASE) return true;
-  if (ORIGIN_NOT_FOUND_RE.test(s)) return true;
-  return MSG_LINK_RE.test(s);
+  if (ORIGIN_NOT_FOUND_RE.test(s)) {
+    const tail = s.replace(/^origin not found in the records,\s*looked in\s+/i, "").replace(/^[ .…]+|[ .…]+$/g, "");
+    return Boolean(tail) && !isFiller(tail);
+  }
+  if (MSG_LINK_RE.test(s)) {
+    const words = s.replace(new RegExp(MSG_LINK_RE.source, "gi"), " ").replace(/[\[\]()\"'.,;:!?-]+/g, " ").trim();
+    return Boolean(words);
+  }
+  return false;
 }
 
 export function storyProblem(input: Record<string, unknown> | undefined | null, requireChoices = true): string | null {
@@ -71,7 +78,7 @@ export function storyProblem(input: Record<string, unknown> | undefined | null, 
       "missing required story field(s): " + missing.join(", ") +
       '. Supply what (what it is and does), happened (what happened and when), ' +
       'his_words (his words with a t3-citation:// or t3-thread:// link, or "he has not said anything on this"), ' +
-      "today (what is true today), and choices."
+      "today (what is true today), and top-level choices."
     );
   }
   for (const field of ["what", "happened", "today"] as const) {
@@ -82,8 +89,10 @@ export function storyProblem(input: Record<string, unknown> | undefined | null, 
   if (!/\b\d{4}-\d{2}-\d{2}\b/.test(story.happened)) return 'story field "happened" must include a real YYYY-MM-DD date saying when it happened.';
   const badDate = invalidCalendarDate(story.happened);
   if (badDate) return `story field "happened" has an invalid calendar date "${badDate}". Use a real YYYY-MM-DD date.`;
+  const eventBody = cleanStory(story.happened.replace(ISO_DATE_RE, " ")).replace(/^[ .:\-—–]+|[ .:\-—–]+$/g, "");
+  if (!eventBody || isFiller(eventBody)) return 'story field "happened" must describe what happened in addition to the YYYY-MM-DD date.';
   if (!hisWordsOk(story.his_words)) {
-    return 'story field "his_words" must include a message link (t3-citation:// or t3-thread://) with his words, or say "he has not said anything on this" (or "Origin not found in the records, looked in ...") after checking.';
+    return 'story field "his_words" must include the owner\'s words with a message link (t3-citation:// or t3-thread://), or say "he has not said anything on this" / "Origin not found in the records, looked in <places>" after checking.';
   }
   return null;
 }
