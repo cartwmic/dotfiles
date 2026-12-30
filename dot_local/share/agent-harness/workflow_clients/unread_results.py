@@ -71,17 +71,15 @@ STOP_WORDS = frozenset({
     "changes", "work", "page", "list", "plan", "check", "test", "tests", "review", "reviews", "agent",
     "agents", "thread", "https", "shartifacts", "internal", "view", "whether", "waiting",
 })
-USAGE_TEXT = """unread-results: keep reports, pages, chores, and open questions until done or answered, and show finished work once more with a loud last call before archiving.
+USAGE_TEXT = """unread-results: keep reports, pages, chores, open questions, and answers visible until acknowledged, with lossless permanent-archive cutover.
 
 Usage:
-  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--db PATH] [--state PATH] [--log PATH]
+  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]
   unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]
-  unread-results confirm-shown --thread ID [--db PATH] [--check-in-id ID] [--state PATH] [--log PATH]
   unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]
-  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
-  unread-results keep (<N>... | --id ID | --subject NAME | --archive) [--thread ID] [--state PATH] [--log PATH]
+  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog | --archive) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
   unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]
-  unread-results cutover --id ID --url URL --page-file PATH [--label TEXT] [--state PATH] [--log PATH]
+  unread-results cutover --id ID --url URL --page-file PATH --expect-count N [--label TEXT] [--state PATH] [--log PATH]
   unread-results restore-cutover --id ID [--state PATH] [--log PATH]
   unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]
   unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
@@ -115,21 +113,19 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
   "updates": [
     {
       "id": "existing item id from <state>",
-      "kind": "optional 'doc' | 'chore' | 'question' | 'unresolved' | 'news' | 'answer'",
-      "result": "Updated 1-2 plain sentences with the newer answer, finished report, newer version, or correction (omit when only classifying a READ-ONLY notice)",
+      "kind": "optional 'doc' when a waiting question now delivers a linked report, page, file or trial",
+      "result": "Updated 1-2 plain sentences with the newer answer, finished report, newer version, or correction",
       "links": ["https://..."],
       "source_message_id": "exact message_id supplying the update",
       "board_items": ["optional board item key(s) from <board_items> if clearly about that item"],
-      "open_question": false,
-      "open_work": false,
-      "resolves_id": "optional id (e.g. m-0001) of an earlier unresolved failure notice that this notice fixes (only when naming the same item, machine, or service)"
+      "open_question": false
     }
   ]
 }
 
 Rules:
-1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER rewrite their text — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question; for any `[CLASSIFY NOTICE m-XXXX]` message, emit a classification-only UPDATE with `"id": "m-XXXX"`, `"kind"` (`chore`, `doc`, `question`, `unresolved`, or `news`), `"open_work"` (`true` for chores/open questions/unresolved failures, `false` for finished news), and `"resolves_id"` ONLY when it fixes an earlier `unresolved` failure naming the exact same item or plainly the same machine or service (omit `result`). In doubt, keep it open: unsure whether it is a chore -> `"kind": "chore", "open_work": true`; unsure whether a failure is fixed -> leave the earlier failure open (omit `"resolves_id"`). If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
-2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="chore" with "open_work": true for any step or action that only the owner can do (even in ordinary words without a "Chore:" prefix, e.g. plugging in a cable, rebooting a device, or approving a physical task). Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
+1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER emit UPDATE — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
+2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="chore" for steps only the owner can do. Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
 3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet." and "open_question": true.
 4. NEVER auto-clear items. Clearing happens only through the explicit seen command.
 5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs. Never invent missing facts. For a single answer whose message has one `Background:` line, omit the `Background:` facts from `result` (the program attaches that line separately) and keep `result` to 1-2 plain sentences on the answer itself. When a message has no `Background:` line or mixes multiple answers, include only the relevant background facts (what it is, why and when it came up, what happened with a number if known, what remains unproved) in each entry's `result`.
@@ -174,7 +170,7 @@ def is_doc_item(item: dict) -> bool:
 
 
 def is_open_work(item: dict) -> bool:
-    if item.get("open_work") or item.get("needs_classify"):
+    if item.get("open_work"):
         return True
     if str(item.get("kind") or "") in ("question", "chore", "unresolved"):
         return True
@@ -230,20 +226,6 @@ def canonical_link_key(url: str, *, strip_fragment: bool = False) -> str:
             return f"{scheme.lower()}://{host.lower()}/{path}"
         return f"{scheme.lower()}://{rest.lower()}"
     return s
-
-
-def last_call_banner(keep_tok: str) -> str:
-    return f'**LAST TIME SHOWN — say "{keep_tok}" to hold it for next time, otherwise it leaves the list (still findable with "bring back")**'
-
-
-def item_last_call_line(it: dict, keep_tok: str) -> str | None:
-    parts: list[str] = []
-    ml = item_meta_line(it)
-    if ml:
-        parts.append(ml)
-    if is_finished_work(it) and (int(it.get("shown_count") or 0) >= 1 or bool(it.get("kept_until_next"))):
-        parts.append(last_call_banner(keep_tok))
-    return " · ".join(parts) if parts else None
 
 
 def format_proof_label(kind: str, note: str | None) -> str:
@@ -507,7 +489,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
     if not active and not backlog_unread and not has_active_cutover:
         return ["Nothing unread."], [], {}
 
-    new_docs, new_ans, last_call_ans, old_docs, old_ans = [], [], [], [], []
+    new_docs, new_ans, old_docs, old_ans = [], [], [], []
     for it in active:
         upd = item_time(it)
         rec = str(it.get("recorded_at") or "")
@@ -515,14 +497,11 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
         is_new = (not since) or (upd > since) or (bool(rec) and rec > since) or (bool(rest) and rest > since)
         if is_doc_item(it):
             (new_docs if is_new else old_docs).append(it)
-        elif is_finished_work(it) and (int(it.get("shown_count") or 0) >= 1 or bool(it.get("kept_until_next"))):
-            last_call_ans.append(it)
         else:
             (new_ans if is_new else old_ans).append(it)
 
     new_docs.sort(key=lambda x: (item_time(x), str(x.get("id") or "")), reverse=True)
     new_ans.sort(key=lambda x: (item_time(x), str(x.get("id") or "")), reverse=True)
-    last_call_ans.sort(key=lambda x: (item_time(x), str(x.get("id") or "")), reverse=True)
 
     lines: list[str] = []
     shown_ids: list[str] = []
@@ -554,20 +533,6 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             ml = item_meta_line(it)
             if ml:
                 lines.append(f"   {ml}")
-
-    if last_call_ans:
-        lines.append('## Last call — leaving after this catch-up unless you say "keep N"')
-        for it in last_call_ans:
-            n += 1
-            shown_ids.append(it["id"])
-            versions[it["id"]] = item_time(it)
-            lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
-            lines.append(f"{n}. [{it['id']}] {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
-            lines.append(f"   {display_result(it)}{lnk}")
-            ml = item_meta_line(it)
-            if ml:
-                lines.append(f"   {ml}")
-            lines.append(f"   {last_call_banner(f'keep {n}')}")
 
     if old_docs:
         lines.append("## Older unread reports, pages and files")
@@ -606,13 +571,12 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             lines.append(f'- {sub}, {len(lst)} unread, oldest {format_day_month(oldest)}; say "show {sub}"')
 
     if has_active_cutover and cutover is not None:
-        versions["__cutover__"] = str(cutover.get("id") or "")
         lbl = flat(cutover.get("label") or "") or "Older finished work archive"
         cnt = int(cutover.get("count") or 0)
         url = flat(cutover.get("url") or "")
         lines.append(
-            f'- **LAST TIME SHOWN:** {lbl} ({cnt} older items moved to the permanent archive: {url}). '
-            'Say "bring back <topic>" to return any one, or "keep archive" to see this link once more.'
+            f'- {lbl} ({cnt} older items moved to the permanent archive: {url}). '
+            'Say "bring back <topic>" to return any one, or "seen archive" to clear this line.'
         )
 
     if backlog_unread:
@@ -627,7 +591,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             f'{url_part}; say "seen <subject>" or "seen backlog"'
         )
 
-    lines.append('Clear with "seen 1", "seen all" (this list only), "seen <subject>", "seen backlog", "keep 1", "show <subject>", or "bring back ...".')
+    lines.append('Clear with "seen 1", "seen all" (this list only), "seen <subject>", "seen backlog", "seen archive", "show <subject>", or "bring back ...".')
     return lines, shown_ids, versions
 
 
@@ -786,7 +750,17 @@ def apply_seen(
     except_pages: bool,
     owner_msg_id: str,
     seen_at: str,
+    archive: bool = False,
 ) -> tuple[list[str], dict[str, str], list[str]]:
+    if archive:
+        c = store.get("cutover")
+        if not isinstance(c, dict) or c.get("status") != "active":
+            return [], {}, []
+        c["status"] = "seen"
+        c["seen_at"] = seen_at
+        c["seen_message_id"] = owner_msg_id
+        lbl = flat(c.get("label") or "") or "Older finished work archive"
+        return ["__cutover__"], {"__cutover__": str(c.get("id") or "")}, [lbl]
     by_id = {it["id"]: it for it in store.get("items") or []}
     clear_vers: dict[str, str] = {}
 
@@ -908,8 +882,6 @@ def apply_unseen(store: dict, item_id: str | None, subject: str | None, match_te
                 hit = True
         if hit:
             it["status"] = "unread"
-            it["shown_count"] = 0
-            it["kept_until_next"] = False
             it.pop("auto_cleared_at", None)
             it.pop("cleared_how", None)
             it.pop("cutover_id", None)
@@ -921,113 +893,6 @@ def apply_unseen(store: dict, item_id: str | None, subject: str | None, match_te
             restored_ids.append(it["id"])
             restored_versions[it["id"]] = item_time(it)
     return restored_ids, restored_versions
-
-
-def _significant_words(text: str) -> list[str]:
-    out: list[str] = []
-    for w in re.findall(r"[a-z0-9]{4,}", flat(text).lower()):
-        if w not in out:
-            out.append(w)
-    return out
-
-
-def reply_has_last_call_signal(reply_low: str) -> bool:
-    return any(
-        tok in reply_low
-        for tok in (
-            "last time shown",
-            "last call",
-            "leaving after this",
-            "leaves the list",
-            'say "keep ',
-        )
-    )
-
-
-def reply_has_archive_banner_for_url(reply_text: str, curl: str) -> bool:
-    """Require the archive URL and a last-call/keep-archive banner phrase on the same line or continuation before the next item."""
-    lines = (reply_text or "").splitlines()
-    for idx, ln in enumerate(lines):
-        if curl not in ln.lower():
-            continue
-        window_parts = [flat(ln).lower()]
-        for j in range(idx + 1, min(len(lines), idx + 3)):
-            if _line_starts_item(lines[j]):
-                break
-            nxt_low = flat(lines[j]).lower()
-            if nxt_low:
-                window_parts.append(nxt_low)
-        win = " ".join(window_parts)
-        if "last time shown" in win or "keep archive" in win:
-            return True
-    return False
-
-
-def reply_carries_item(
-    reply_low: str, reply_raw_low: str, it: dict, num_opt: int | None, *, dup_title: bool = False
-) -> bool:
-    for l in it.get("links") or []:
-        lu = str(l).strip().lower()
-        if lu and lu in reply_raw_low:
-            return True
-    res_low = flat(it.get("result") or "").lower()
-    if dup_title:
-        has_num = num_opt is not None and (f"{num_opt}." in reply_low or f"#{num_opt}" in reply_low)
-        res_probe = res_low[:32].strip()
-        has_res = len(res_probe) >= 12 and res_probe in reply_low
-        if not (has_num or has_res):
-            return False
-    title_low = flat(it.get("title") or "").lower()
-    if len(title_low) >= 6 and title_low in reply_low:
-        return True
-    twords = _significant_words(it.get("title") or "")
-    if len(twords) >= 2 and all(w in reply_low for w in twords):
-        return True
-    if num_opt is not None:
-        if f"{num_opt}." in reply_low or f"#{num_opt}" in reply_low:
-            if twords and all(w in reply_low for w in twords):
-                return True
-            if not twords:
-                for w in _significant_words(it.get("subject") or ""):
-                    if w in reply_low:
-                        return True
-    return False
-
-
-def _line_starts_item(line: str) -> bool:
-    s = line.lstrip()
-    if not s:
-        return False
-    if s.startswith(("- ", "* ", "• ", "#")):
-        return True
-    i = 0
-    while i < len(s) and s[i].isdigit():
-        i += 1
-    return i > 0 and i < len(s) and s[i] in (".", ")")
-
-
-def reply_item_has_last_call_warning(
-    reply_text: str, it: dict, num_opt: int | None, *, dup_title: bool = False
-) -> bool:
-    """Require a last-call warning phrase on the matching item's line or continuation lines before the next item."""
-    lines = (reply_text or "").splitlines()
-    for idx, ln in enumerate(lines):
-        ln_low = flat(ln).lower()
-        if not ln_low:
-            continue
-        if not reply_carries_item(ln_low, ln.lower(), it, num_opt, dup_title=dup_title):
-            continue
-        window_parts = [ln_low]
-        for j in range(idx + 1, min(len(lines), idx + 3)):
-            nxt = lines[j]
-            if _line_starts_item(nxt):
-                break
-            nxt_low = flat(nxt).lower()
-            if nxt_low:
-                window_parts.append(nxt_low)
-        if reply_has_last_call_signal(" ".join(window_parts)):
-            return True
-    return False
 
 
 def extract_page_entries(text: str) -> list[tuple[str, str | None, str]]:
@@ -1048,119 +913,6 @@ def extract_page_entries(text: str) -> list[tuple[str, str | None, str]]:
     return out
 
 
-def read_finished_assistant_replies(db_path: Path, thread: str, since_utc: str) -> list[str]:
-    if not thread or not since_utc:
-        return []
-    if not db_path.is_file():
-        raise Failure(f"cannot read assistant replies: database not found at {db_path}", 1)
-    out: list[str] = []
-    try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-        try:
-            rows = con.execute(
-                "SELECT coalesce(payload_json, '') FROM orchestration_v2_projection_messages "
-                "WHERE thread_id = ? AND role = 'assistant' AND created_at > ? ORDER BY created_at ASC",
-                (thread, since_utc),
-            ).fetchall()
-        finally:
-            con.close()
-    except sqlite3.Error as exc:
-        raise Failure(f"cannot read assistant replies from {db_path}: {exc}", 1) from exc
-    for (raw,) in rows:
-        try:
-            p = json.loads(raw or "{}")
-        except ValueError:
-            continue
-        if p.get("streaming") is True:
-            continue
-        txt = str(p.get("text") or "").strip()
-        if txt:
-            out.append(txt)
-    return out
-
-
-def apply_confirm_shown(
-    store: dict, thread: str, replies: list[str], now_utc: str
-) -> tuple[list[str], dict[str, str], list[str], list[str]]:
-    auto_cleared_ids: list[str] = []
-    auto_cleared_versions: dict[str, str] = {}
-    auto_cleared_titles: list[str] = []
-    newly_confirmed: list[str] = []
-    if not replies:
-        return auto_cleared_ids, auto_cleared_versions, auto_cleared_titles, newly_confirmed
-    shot = (store.get("last_shown") or {}).get(thread)
-    if not isinstance(shot, dict):
-        return auto_cleared_ids, auto_cleared_versions, auto_cleared_titles, newly_confirmed
-    parsed_replies = [(r, flat(r).lower(), r.lower()) for r in replies if flat(r)]
-    if not parsed_replies:
-        return auto_cleared_ids, auto_cleared_versions, auto_cleared_titles, newly_confirmed
-    confirmed_list = list(shot.get("confirmed_ids") or [])
-    already_confirmed = set(confirmed_list)
-    num_by_id = {sid: idx + 1 for idx, sid in enumerate(shot.get("ids") or [])}
-    shown_set = set(shot.get("ids") or []) | set(shot.get("expanded_ids") or [])
-    title_counts: dict[str, int] = {}
-    for it in store.get("items") or []:
-        if str(it.get("id") or "") in shown_set:
-            tl = flat(it.get("title") or "").lower()
-            if tl:
-                title_counts[tl] = title_counts.get(tl, 0) + 1
-    vers = shot.get("versions") or {}
-    for it in store.get("items") or []:
-        iid = str(it.get("id") or "")
-        if it.get("status") != "unread" or iid not in shown_set or iid in already_confirmed:
-            continue
-        if not is_finished_work(it):
-            continue
-        shown_ver = str(vers.get(iid) or item_time(it))
-        if item_time(it) > shown_ver:
-            continue
-        is_dup_title = title_counts.get(flat(it.get("title") or "").lower(), 0) > 1
-        need_warning = (not it.get("kept_until_next")) and int(it.get("shown_count") or 0) >= 1
-        matched = False
-        for raw_r, r_low, r_raw_low in parsed_replies:
-            if not reply_carries_item(r_low, r_raw_low, it, num_by_id.get(iid), dup_title=is_dup_title):
-                continue
-            if need_warning and not reply_item_has_last_call_warning(raw_r, it, num_by_id.get(iid), dup_title=is_dup_title):
-                continue
-            matched = True
-            break
-        if not matched:
-            continue
-        already_confirmed.add(iid)
-        confirmed_list.append(iid)
-        newly_confirmed.append(iid)
-        if it.get("kept_until_next"):
-            it["kept_until_next"] = False
-            it["shown_count"] = 1
-        elif int(it.get("shown_count") or 0) == 0:
-            it["shown_count"] = 1
-        else:
-            it["status"] = "auto_cleared"
-            it["auto_cleared_at"] = now_utc
-            it["auto_cleared_version_at"] = shown_ver
-            it["cleared_how"] = "last_call"
-            auto_cleared_ids.append(iid)
-            auto_cleared_titles.append(flat(it.get("title") or ""))
-            auto_cleared_versions[iid] = shown_ver
-    if "__cutover__" in vers and "__cutover__" not in already_confirmed:
-        c = store.get("cutover")
-        if isinstance(c, dict) and c.get("status") == "active":
-            curl = str(c.get("url") or "").strip().lower()
-            if curl and any(reply_has_archive_banner_for_url(raw_r, curl) for raw_r, _, _ in parsed_replies):
-                if c.get("kept_until_next"):
-                    c["kept_until_next"] = False
-                    c["shown_count"] = 1
-                else:
-                    c["shown_count"] = int(c.get("shown_count") or 0) + 1
-                    c["status"] = "auto_cleared"
-                confirmed_list.append("__cutover__")
-                newly_confirmed.append("__cutover__")
-    if confirmed_list:
-        shot["confirmed_ids"] = confirmed_list
-    store.setdefault("last_shown", {})[thread] = shot
-    return auto_cleared_ids, auto_cleared_versions, auto_cleared_titles, newly_confirmed
-
-
 def apply_save_shown(store: dict, thread: str, shot: dict, now_utc: str) -> tuple[list[str], dict[str, str], list[str]]:
     _ = now_utc
     cid = str(shot.get("check_in_id") or "")
@@ -1169,86 +921,6 @@ def apply_save_shown(store: dict, thread: str, shot: dict, now_utc: str) -> tupl
         return [], {}, []
     store.setdefault("last_shown", {})[thread] = shot
     return [], {}, []
-
-
-def apply_keep(
-    store: dict,
-    thread: str,
-    targets: list[str],
-    id_tokens: list[str],
-    subject: str | None,
-    archive: bool,
-) -> tuple[list[str], dict[str, str], list[str]]:
-    if archive:
-        c = store.get("cutover")
-        if not isinstance(c, dict):
-            raise Failure("no cutover archive recorded", 2)
-        was_active = c.get("status") == "active"
-        c["status"] = "active"
-        c["kept_until_next"] = was_active
-        return ["__cutover__"], {}, [flat(c.get("label") or "")]
-    want_ids: set[str] = set()
-    if id_tokens:
-        want_ids.update(id_tokens)
-    elif subject and subject.strip():
-        want = subject.strip().lower()
-        shot = (store.get("last_shown") or {}).get(thread)
-        shown_set = set((shot.get("ids") or []) if isinstance(shot, dict) else [])
-        if isinstance(shot, dict):
-            dgroups = shot.get("display_groups") or {}
-            if isinstance(dgroups, dict):
-                for gk, gids in dgroups.items():
-                    if str(gk).strip().lower() == want and isinstance(gids, list):
-                        want_ids.update(str(x) for x in gids if str(x))
-        if not want_ids:
-            for it in store.get("items") or []:
-                eligible = it.get("status") == "unread" or (it.get("status") == "auto_cleared" and it.get("id") in shown_set)
-                if eligible and str(it.get("subject") or "").strip().lower() == want:
-                    want_ids.add(it["id"])
-        if not want_ids:
-            title_hits: list[str] = []
-            exact_hits: list[str] = []
-            for it in store.get("items") or []:
-                eligible = it.get("status") == "unread" or (it.get("status") == "auto_cleared" and it.get("id") in shown_set)
-                tlow = flat(it.get("title") or "").lower()
-                if eligible and tlow == want:
-                    exact_hits.append(it["id"])
-                elif eligible and want in tlow:
-                    title_hits.append(it["id"])
-            if exact_hits:
-                want_ids.update(exact_hits)
-            elif len(title_hits) == 1:
-                want_ids.update(title_hits)
-            elif len(title_hits) > 1:
-                raise Failure(f"ambiguous topic '{subject.strip()}' matches {len(title_hits)} items; use item number or --id", 2)
-    else:
-        shot = (store.get("last_shown") or {}).get(thread)
-        if not isinstance(shot, dict) or not (shot.get("ids") or []):
-            raise Failure("nothing was shown in this thread yet: run render or show first", 2)
-        shown_ids = list(shot.get("ids") or [])
-        for tok in targets:
-            if not str(tok).isdigit():
-                raise Failure(f"expected item number, got '{tok}'", 2)
-            num = int(tok)
-            if num < 1 or num > len(shown_ids):
-                raise Failure(f"item {num} is out of range (last shown has 1..{len(shown_ids)})", 2)
-            want_ids.add(shown_ids[num - 1])
-    kept_ids, kept_titles, kept_versions = [], [], {}
-    for it in store.get("items") or []:
-        if it.get("id") not in want_ids or it.get("status") not in ("unread", "auto_cleared"):
-            continue
-        was_auto = it.get("status") == "auto_cleared"
-        it["status"] = "unread"
-        it["shown_count"] = 1
-        it["kept_until_next"] = not was_auto
-        it.pop("auto_cleared_at", None)
-        it.pop("cleared_how", None)
-        kept_ids.append(it["id"])
-        kept_titles.append(flat(it.get("title") or ""))
-        kept_versions[it["id"]] = item_time(it)
-    if not kept_ids:
-        raise Failure("no matching items to keep", 2)
-    return kept_ids, kept_versions, kept_titles
 
 
 def _merge_repeat_into_kept(kept: dict, dup: dict, cutover_id: str) -> None:
@@ -1346,8 +1018,6 @@ def apply_cutover(
             if primary and primary in kept_by_primary:
                 _merge_repeat_into_kept(kept_by_primary[primary], it, cutover_id)
         ts = item_time(it)
-        it["prev_shown_count"] = int(it.get("shown_count") or 0)
-        it["prev_kept_until_next"] = bool(it.get("kept_until_next"))
         it["status"] = "auto_cleared"
         it["auto_cleared_at"] = now_utc
         it["auto_cleared_version_at"] = ts
@@ -1358,15 +1028,15 @@ def apply_cutover(
         archived_versions[it["id"]] = ts
     if not archived_ids:
         raise Failure("cutover page matched 0 unread items to archive", 2)
-    if expect_count is not None and len(archived_ids) != expect_count:
+    if expect_count is None:
+        raise Failure("cutover requires --expect-count N", 2)
+    if len(archived_ids) != expect_count:
         raise Failure(f"cutover page archived {len(archived_ids)} items, expected {expect_count}", 2)
     store["cutover"] = {
         "id": cutover_id,
         "label": flat(label) or "Older finished work archive",
         "url": url.strip(),
         "count": len(archived_ids),
-        "shown_count": 0,
-        "kept_until_next": False,
         "status": "active",
     }
     return archived_ids, archived_versions, archived_titles
@@ -1392,10 +1062,6 @@ def apply_restore_cutover(store: dict, cutover_id: str, now_utc: str) -> tuple[l
         if it.get("status") != "auto_cleared" or it.get("cutover_id") != cutover_id:
             continue
         it["status"] = "unread"
-        it["shown_count"] = int(it.get("prev_shown_count") or 0)
-        it["kept_until_next"] = bool(it.get("prev_kept_until_next"))
-        it["prev_shown_count"] = 0
-        it["prev_kept_until_next"] = False
         it.pop("auto_cleared_at", None)
         it.pop("auto_cleared_version_at", None)
         it.pop("cleared_how", None)
@@ -1508,49 +1174,6 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         cur_at = item_time(it)
         incoming_links = list(u.get("links") or [])
         if is_verbatim_notice_item(it):
-            u_kind_v = str(u.get("kind") or "").strip().lower()
-            is_classify_upd = (
-                bool(it.get("needs_classify"))
-                or (u_kind_v in ("doc", "chore", "question", "unresolved", "news", "answer"))
-                or ("open_work" in u)
-                or bool(u.get("resolves_id"))
-            )
-            classified = False
-            if is_classify_upd:
-                if it.get("needs_classify"):
-                    it.pop("needs_classify", None)
-                    classified = True
-                if u_kind_v in ("doc", "chore", "question", "unresolved", "news", "answer"):
-                    if it.get("kind") != "doc" or u_kind_v == "doc":
-                        if it.get("kind") != u_kind_v:
-                            it["kind"] = u_kind_v
-                            classified = True
-                if "open_work" in u:
-                    new_ow = bool(u["open_work"]) or (it.get("kind") in ("chore", "question", "unresolved"))
-                    if bool(it.get("open_work")) != new_ow:
-                        it["open_work"] = new_ow
-                        classified = True
-                elif it.get("kind") in ("chore", "question", "unresolved"):
-                    if not it.get("open_work"):
-                        it["open_work"] = True
-                        classified = True
-                elif u_kind_v in ("news", "answer"):
-                    if it.get("open_work"):
-                        it["open_work"] = False
-                        classified = True
-                res_target_id = str(u.get("resolves_id") or "").strip()
-                if res_target_id and res_target_id in by_id and res_target_id != it["id"]:
-                    prev_it = by_id[res_target_id]
-                    if prev_it.get("kind") == "unresolved" or prev_it.get("open_work"):
-                        prev_it["open_work"] = False
-                        prev_it.pop("needs_classify", None)
-                        if prev_it.get("kind") == "unresolved":
-                            prev_it["kind"] = "news"
-                        prev_it["shown_count"] = max(int(prev_it.get("shown_count") or 0), 1)
-                        prev_res = flat(prev_it.get("result") or "")
-                        if prev_res and prev_res.lower() not in flat(it.get("result") or "").lower():
-                            it["result"] = f"{flat(it.get('result') or '')} (Resolves earlier failure: {prev_res})"
-                        classified = True
             new_res = flat(u.get("result") or "")
             existing_urls = {_norm_url(x) for x in (it.get("links") or []) if x}
             has_new_link = any(_norm_url(x) not in existing_urls for x in incoming_links if x)
@@ -1559,14 +1182,8 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 and not has_new_link
                 and (not new_res or new_res.lower() == flat(it.get("result") or "").lower())
             ):
-                if classified:
-                    counts["updated"] = int(counts["updated"]) + 1
-                    counts["updated_ids"].append(it["id"])
                 continue
             if not new_res and not incoming_links:
-                if classified:
-                    counts["updated"] = int(counts["updated"]) + 1
-                    counts["updated_ids"].append(it["id"])
                 continue
             links_u = list(dict.fromkeys(str(x).strip() for x in incoming_links if str(x).strip()))
             src_u = str(u.get("source_message_id") or "")
@@ -1621,8 +1238,6 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 merged = append_unique_links(list(it.get("links") or []), incoming_links)
                 if merged != list(it.get("links") or []):
                     it["links"] = merged
-                    it["shown_count"] = 0
-                    it["kept_until_next"] = False
                     if it.get("status") == "auto_cleared":
                         it["status"] = "unread"
                         it.pop("auto_cleared_at", None)
@@ -1681,8 +1296,6 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         if content_changed and reopen_ok:
             it["status"] = "unread"
             it["in_backlog"] = False
-            it["shown_count"] = 0
-            it["kept_until_next"] = False
             it.pop("auto_cleared_at", None)
             it.pop("cleared_how", None)
             it.pop("cutover_id", None)
@@ -1716,8 +1329,6 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                     merged = append_unique_links(list(dup.get("links") or []), links)
                     if merged != list(dup.get("links") or []):
                         dup["links"] = merged
-                        dup["shown_count"] = 0
-                        dup["kept_until_next"] = False
                         if dup.get("status") == "auto_cleared":
                             dup["status"] = "unread"
                             dup.pop("auto_cleared_at", None)
@@ -1761,8 +1372,6 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             if dup_changed and (dup.get("status") == "unread" or (upd_at and upd_at >= cleared_ver)):
                 dup["status"] = "unread"
                 dup["in_backlog"] = False
-                dup["shown_count"] = 0
-                dup["kept_until_next"] = False
                 dup.pop("auto_cleared_at", None)
                 dup.pop("auto_cleared_version_at", None)
                 dup.pop("cleared_how", None)
@@ -2188,12 +1797,11 @@ def build_bounded_state(
             lnk = f" | links={s_links}" if s_links else ""
             lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) {item_time(it)[:16]} | Q: {sc(it['request'], 140)} | A: {sc(it['result'], 180)}{lnk}")
     if verbatim_unread:
-        lines.append("ALREADY STORED VERBATIM UPDATES (read-only; emit a separate ADD for any correction, newer state, repeat failure, or distinct new question/answer; ONLY emit a classification UPDATE for an `unresolved` entry whose failure is now fixed (`open_work=false, kind='news'`) or a notice asking the owner to do a manual chore (`kind='chore', open_work=true`)):")
+        lines.append("ALREADY STORED VERBATIM UPDATES (read-only; NEVER emit UPDATE for these ids; emit a separate ADD for any correction, newer state, repeat failure, or distinct new question/answer):")
         for it in verbatim_unread:
             s_links = [sc(u) for u in (it.get("links") or [])]
             lnk = f" | links={s_links}" if s_links else ""
-            unres_tag = " [UNRESOLVED — emit UPDATE with open_work=false, kind='news' when fixed]" if it.get("kind") == "unresolved" else ""
-            lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) READ-ONLY{unres_tag} | A: {sc(it['result'], 120)}{lnk}")
+            lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) READ-ONLY | A: {sc(it['result'], 120)}{lnk}")
     seen_updatable = [it for it in seen if not is_verbatim_notice_item(it)]
     seen_verbatim = [it for it in seen if is_verbatim_notice_item(it)]
     if seen_updatable:
@@ -2524,7 +2132,6 @@ def _append_verbatim_notice_item(
     is_unresolved = any(ln.strip().lower().startswith("unresolved:") for ln in raw_lines)
     if is_unresolved and kind != "doc":
         kind = "unresolved"
-    needs_cls = kind != "doc"
     store["items"].append({
         "id": new_id,
         "subject": "Saved news",
@@ -2534,7 +2141,6 @@ def _append_verbatim_notice_item(
         "result": clean_body,
         **({"background": notes[0]} if len(notes) == 1 else {}),
         **({"open_work": True} if is_unresolved else {}),
-        **({"needs_classify": True} if needs_cls else {}),
         **({"card_run_id": card_run_id} if card_run_id else {}),
         **({"card_key": card_key} if card_key else {}),
         **({"proof_kind": proof_kind} if proof_kind else {}),
@@ -2549,8 +2155,6 @@ def _append_verbatim_notice_item(
         "source_message_id": source_id,
         "in_backlog": False,
         "status": "unread",
-        "shown_count": 0,
-        "kept_until_next": False,
         "seen_at": None,
         "seen_version_at": None,
         "seen_message_id": None,
@@ -2902,7 +2506,6 @@ def run_notices_only_sync(
         "ingested_notice_ids": ingested,
         "pending_notice_ids": pending_n,
         "pending_messages": int(pending_info.get("pending_messages") or 0),
-        "pending_classify": sum(1 for it in (store.get("items") or []) if it.get("status") == "unread" and it.get("needs_classify")),
         "last_sync_at": pending_info.get("last_sync_at"),
         "notices_only": True,
     }
@@ -3048,29 +2651,9 @@ def run_sync(
                     save_store(state_path, st_e)
 
         det_added_ids = notice_added_ids + flushed_added_ids
-        with state_lock(state_path):
-            st_cls = load_store(state_path)
-            classify_msgs = [
-                {
-                    "id": f"classify:{it['id']}",
-                    "raw_id": f"classify:{it['id']}",
-                    "thread_id": "",
-                    "speaker": "COORDINATOR",
-                    "at": item_time(it),
-                    "text": f"[CLASSIFY NOTICE {it['id']}] {flat(it.get('result') or '')}",
-                    "part_index": 1,
-                    "part_count": 1,
-                }
-                for it in (st_cls.get("items") or [])
-                if it.get("status") == "unread" and it.get("needs_classify")
-            ]
         msgs = sorted(chat_msgs, key=lambda m: (m["at"], m["id"], m["part_index"]))
         bare_only = bool(msgs) and not since_override and not any(m.get("is_backfill") for m in msgs) and _is_only_bare_checkin(msgs)
-        if bare_only:
-            msgs = []
-        if classify_msgs:
-            msgs.extend(classify_msgs)
-        if not msgs:
+        if not msgs or bare_only:
             with state_lock(state_path):
                 latest = load_store(state_path)
                 if not bare_only:
@@ -3346,7 +2929,6 @@ def main(argv: list[str] | None = None) -> int:
             ap.add_argument("--save-shown", action="store_true")
             ap.add_argument("--snapshot-out")
             ap.add_argument("--check-in-id")
-            ap.add_argument("--db", default=str(DEFAULT_DB))
             ap.add_argument("--state")
             ap.add_argument("--log")
             ns = ap.parse_args(rest)
@@ -3355,14 +2937,9 @@ def main(argv: list[str] | None = None) -> int:
             check_in_ref[0] = ns.check_in_id
             sp = resolve_state_path(ns.state)
             utc = now_utc_str()
-            ac_ids: list[str] = []
             if ns.save_shown:
                 with state_lock(sp):
                     store = load_store(sp)
-                    prev_s = (store.get("last_shown") or {}).get(ns.thread)
-                    if isinstance(prev_s, dict) and prev_s.get("utc"):
-                        reps = read_finished_assistant_replies(Path(ns.db), ns.thread, str(prev_s["utc"]))
-                        ac_ids, _, _, _ = apply_confirm_shown(store, ns.thread, reps, utc)
                     lines, shown_ids, versions = render_catchup(store, ns.since, ns.thread)
                     shot = {"utc": utc, "ids": shown_ids, "versions": versions}
                     if ns.check_in_id:
@@ -3388,8 +2965,6 @@ def main(argv: list[str] | None = None) -> int:
                 0, "ok",
                 count=unread_cnt,
                 shown=len(shown_ids),
-                cleared=len(ac_ids) if ac_ids else None,
-                auto_cleared_ids=ac_ids if ac_ids else None,
                 item_ids=shown_ids,
                 item_versions=versions,
             )
@@ -3438,44 +3013,6 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.flush()
             return finish(0, "ok", shown=len(shown_ids), item_ids=shown_ids, item_versions=versions)
 
-        if cmd == "confirm-shown":
-            ap = argparse.ArgumentParser(prog="unread-results confirm-shown", add_help=False)
-            ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "cli")
-            ap.add_argument("--db", default=str(DEFAULT_DB))
-            ap.add_argument("--check-in-id")
-            ap.add_argument("--state")
-            ap.add_argument("--log")
-            ns = ap.parse_args(rest)
-            log_path_ref[0] = resolve_log_path(ns.log)
-            thread_ref[0] = ns.thread
-            check_in_ref[0] = ns.check_in_id
-            sp = resolve_state_path(ns.state)
-            ac_ids, ac_vers, confirmed_all = [], {}, []
-            with state_lock(sp):
-                store = load_store(sp)
-                last_shown = store.get("last_shown") or {}
-                threads_to_check = list(last_shown.keys())
-                if ns.thread in threads_to_check:
-                    threads_to_check.remove(ns.thread)
-                    threads_to_check.insert(0, ns.thread)
-                for th_id in threads_to_check:
-                    prev_s = last_shown.get(th_id)
-                    if isinstance(prev_s, dict) and prev_s.get("utc"):
-                        reps = read_finished_assistant_replies(Path(ns.db), th_id, str(prev_s["utc"]))
-                        c_ids, c_vers, _, conf = apply_confirm_shown(store, th_id, reps, now_utc_str())
-                        ac_ids.extend(c_ids)
-                        ac_vers.update(c_vers)
-                        confirmed_all.extend(conf)
-                save_store(sp, store)
-            return finish(
-                0, "ok",
-                cleared=len(ac_ids) if ac_ids else None,
-                auto_cleared_ids=ac_ids if ac_ids else None,
-                count=len(confirmed_all),
-                item_ids=confirmed_all,
-                item_versions=ac_vers,
-            )
-
         if cmd == "save-shown":
             ap = argparse.ArgumentParser(prog="unread-results save-shown", add_help=False)
             ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "cli")
@@ -3495,51 +3032,21 @@ def main(argv: list[str] | None = None) -> int:
                     shot["check_in_id"] = ns.check_in_id
                 elif shot.get("check_in_id"):
                     check_in_ref[0] = str(shot["check_in_id"])
-                ac_ids, _, _ = apply_save_shown(store, ns.thread, shot, now_utc_str())
+                apply_save_shown(store, ns.thread, shot, now_utc_str())
                 save_store(sp, store)
-            all_logged = list(dict.fromkeys(list(shot["ids"]) + list(shot.get("expanded_ids") or [])))
             return finish(
                 0, "ok",
-                cleared=len(ac_ids) if ac_ids else None,
-                auto_cleared_ids=ac_ids if ac_ids else None,
-                shown=len(all_logged),
-                item_ids=all_logged,
+                shown=len(shot["ids"]),
+                item_ids=shot["ids"],
                 item_versions=shot.get("versions") or {},
             )
-
-        if cmd == "keep":
-            ap = argparse.ArgumentParser(prog="unread-results keep", add_help=False)
-            ap.add_argument("targets", nargs="*")
-            ap.add_argument("--id", dest="id_vals", action="append", default=[])
-            ap.add_argument("--subject")
-            ap.add_argument("--archive", action="store_true")
-            ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "cli")
-            ap.add_argument("--check-in-id")
-            ap.add_argument("--state")
-            ap.add_argument("--log")
-            ns = ap.parse_args(rest)
-            log_path_ref[0] = resolve_log_path(ns.log)
-            thread_ref[0] = ns.thread
-            check_in_ref[0] = ns.check_in_id
-            id_tokens = [p.strip() for raw_id in ns.id_vals for p in raw_id.split(",") if p.strip()]
-            if not ns.archive and not ns.subject and not id_tokens and not ns.targets:
-                raise Failure("keep requires item numbers, --id, --subject, or --archive", 2)
-            sp = resolve_state_path(ns.state)
-            with state_lock(sp):
-                store = load_store(sp)
-                kept_ids, kept_versions, _ = apply_keep(store, ns.thread, ns.targets, id_tokens, ns.subject, ns.archive)
-                save_store(sp, store)
-            sel = "archive" if ns.archive else (f"id:{','.join(id_tokens)}" if id_tokens else (f"subject:{ns.subject}" if ns.subject else ",".join(ns.targets)))
-            kept = len(kept_ids)
-            sys.stdout.write(f"Kept {kept} item{'' if kept == 1 else 's'} for next catch-up.\n")
-            return finish(0, "ok", count=kept, item_ids=kept_ids, item_versions=kept_versions, selection=sel)
 
         if cmd == "cutover":
             ap = argparse.ArgumentParser(prog="unread-results cutover", add_help=False)
             ap.add_argument("--id", required=True)
             ap.add_argument("--url", required=True)
             ap.add_argument("--page-file", required=True)
-            ap.add_argument("--expect-count", type=int)
+            ap.add_argument("--expect-count", type=int, required=True)
             ap.add_argument("--label", default="Older finished work archive")
             ap.add_argument("--check-in-id")
             ap.add_argument("--state")
@@ -3589,6 +3096,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.add_argument("--id", dest="id_vals", action="append", default=[])
             ap.add_argument("--subject")
             ap.add_argument("--backlog", action="store_true")
+            ap.add_argument("--archive", action="store_true")
             ap.add_argument("--except", dest="except_vals", action="append", default=[])
             ap.add_argument("--except-pages", action="store_true")
             ap.add_argument("--owner-message", required=True)
@@ -3603,13 +3111,13 @@ def main(argv: list[str] | None = None) -> int:
             thread_ref[0] = ns.thread
             check_in_ref[0] = ns.check_in_id
             id_tokens = [p.strip() for raw_id in ns.id_vals for p in raw_id.split(",") if p.strip()]
-            if not ns.backlog and not ns.subject and not id_tokens and not ns.targets:
-                raise Failure("seen requires item numbers, 'all', --id, --subject, or --backlog", 2)
+            if not ns.archive and not ns.backlog and not ns.subject and not id_tokens and not ns.targets:
+                raise Failure("seen requires item numbers, 'all', --id, --subject, --backlog, or --archive", 2)
             except_tokens = [p.strip() for raw_ex in ns.except_vals for p in raw_ex.split(",") if p.strip()]
             seen_at = verify_owner_message(
                 Path(ns.db), Path(ns.sign_in), ns.owner_message, expected_thread=ns.thread,
             )
-            sel_base = "backlog" if ns.backlog else (f"id:{','.join(id_tokens)}" if id_tokens else (f"subject:{ns.subject}" if ns.subject else ",".join(ns.targets)))
+            sel_base = "archive" if ns.archive else ("backlog" if ns.backlog else (f"id:{','.join(id_tokens)}" if id_tokens else (f"subject:{ns.subject}" if ns.subject else ",".join(ns.targets))))
             sel = f"{sel_base}!pages" if ns.except_pages else (f"{sel_base}!{','.join(except_tokens)}" if except_tokens else sel_base)
             sp = resolve_state_path(ns.state)
             with state_lock(sp):
@@ -3617,6 +3125,7 @@ def main(argv: list[str] | None = None) -> int:
                 cleared_ids, cleared_versions, cleared_titles = apply_seen(
                     store, ns.thread, ns.targets, id_tokens, ns.subject, ns.backlog,
                     except_tokens, ns.except_pages, ns.owner_message, seen_at,
+                    archive=ns.archive,
                 )
                 save_store(sp, store)
             cleared = len(cleared_ids)

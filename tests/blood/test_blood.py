@@ -856,7 +856,7 @@ printf "LN=%s\\n" "$ln_out"
 """
         r_shell = subprocess.run(["/bin/bash", "-c", script], env=blood_first_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_shell.returncode, 0, r_shell.stderr)
-        ur_hdr = "unread-results: keep reports, pages, chores, and open questions until done or answered, and show finished work once more with a loud last call before archiving."
+        ur_hdr = "unread-results: keep reports, pages, chores, open questions, and answers visible until acknowledged, with lossless permanent-archive cutover."
         self.assertEqual(r_shell.stdout.splitlines(), ["V1=blood-smoke ok", f"V2_PRE={ur_hdr}", f"V2_POST={ur_hdr}", "LN=blood-smoke ok"])
         self.assertFalse(ur_native.exists())
         self.assertFalse(ur_stamp.exists())

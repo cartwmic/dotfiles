@@ -38,12 +38,10 @@ def load_module(name: str, path: Path):
 UR = load_module("unread_results_mod", PY_SCRIPT)
 
 
-def add_msg(t3_home: Path, mid: str, tid: str, role: str, created_at: str, text: str, created_by: str | None = None, streaming: bool | None = None) -> None:
+def add_msg(t3_home: Path, mid: str, tid: str, role: str, created_at: str, text: str, created_by: str | None = None) -> None:
     payload: dict[str, object] = {"text": text}
     if created_by is not None:
         payload["createdBy"] = created_by
-    if streaming is not None:
-        payload["streaming"] = streaming
     t3_store.add(
         t3_home,
         MSG_TABLE,
@@ -986,38 +984,14 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
             UNREAD_RESULTS_SIGN_IN=str(self.sign_in),
             UNREAD_RESULTS_NOW=NOW,
         )
-        # 1. --notices-only ingests waiting notices with ZERO model calls (fail-model.py must not be called)
-        r_no = subprocess.run(
-            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-flush", "--notices-only", "--notices-file", str(notices_file)],
-            capture_output=True, text=True, env=env, timeout=30,
-        )
-        self.assertEqual(r_no.returncode, 0, r_no.stderr)
-        info_no = json.loads(r_no.stdout)
-        self.assertEqual(info_no["cost_usd"], 0.0)
-        self.assertEqual(info_no["chunks"], 0)
-        self.assertEqual(sorted(info_no["ingested_notice_ids"]), ["n-corr-part", "n-dup", "n-only", "n-same-a", "n-same-b"])
-        self.assertGreater(info_no["pending_classify"], 0)
-
-        # 2. Full sync ingests flushed bundles verbatim and runs the existing classification pass without rewriting verbatim text
-        cls_runner = self.tmp / "cls-model.py"
-        cls_runner.write_text(
-            '#!/usr/bin/env python3\nimport json, re, sys\n'
-            'prompt = sys.stdin.read()\n'
-            'ids = re.findall(r"\\[CLASSIFY NOTICE (m-\\d+)\\]", prompt)\n'
-            'out = {"adds": [], "updates": [{"id": i, "kind": "news", "open_work": False} for i in ids]}\n'
-            'print(json.dumps({"result": json.dumps(out), "total_cost_usd": 0.0}))\n',
-            encoding="utf-8",
-        )
-        cls_runner.chmod(0o755)
-        env_cls = dict(env, UNREAD_RESULTS_RUNNER=f"{sys.executable} {cls_runner}")
-        st = self.tmp / "flush-state-full.json"
-        env_cls["UNREAD_RESULTS_STATE"] = str(st)
         r = subprocess.run(
             [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-flush", "--since", "2026-12-26T06:50:00Z", "--notices-file", str(notices_file)],
-            capture_output=True, text=True, env=env_cls, timeout=30,
+            capture_output=True, text=True, env=env, timeout=30,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         info = json.loads(r.stdout)
+        self.assertEqual(info["cost_usd"], 0.0)
+        self.assertEqual(info["chunks"], 0)
         self.assertEqual(sorted(info["ingested_notice_ids"]), ["n-corr-part", "n-dup", "n-only", "n-same-a", "n-same-b"])
         raw_store_text = st.read_text(encoding="utf-8")
         self.assertNotIn("t3-cli-client-88", raw_store_text, "sign-in client ID must be scrubbed from flushed bundles")
@@ -1031,7 +1005,7 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         self.assertIn("Roof audit v2 ready: https://shartifacts.example.invalid/view/r2.", joined)
 
         st_rev = self.tmp / "flush-state-rev.json"
-        env_rev = dict(env_cls, UNREAD_RESULTS_STATE=str(st_rev))
+        env_rev = dict(env, UNREAD_RESULTS_STATE=str(st_rev))
         r_rev1 = subprocess.run(
             [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-flush", "--since", "2026-12-26T06:50:00Z"],
             capture_output=True, text=True, env=env_rev, timeout=30,
@@ -1447,7 +1421,7 @@ else:
             {"id": "n-done-1", "from": "Coordinator", "at": 1766740000, "text": "Already ingested notice."},
         ]), encoding="utf-8")
         r_ing = subprocess.run(
-            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--notices-only", "--notices-file", str(notices_file)],
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--notices-file", str(notices_file)],
             capture_output=True, text=True, env=env_fail, timeout=15,
         )
         self.assertEqual(r_ing.returncode, 0, r_ing.stderr)
@@ -1509,13 +1483,13 @@ else:
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
-    def test_last_call_keep_open_work_and_lossless_cutover_parity(self):
+    def test_open_work_author_links_and_lossless_cutover_parity(self):
         runners = [[sys.executable, "-I", str(PY_SCRIPT)]]
         if self.blood_bin:
             runners.append([str(self.blood_bin)])
         for runner in runners:
-            st = self.tmp / f"seen-lc-{Path(runner[0]).name}.json"
-            lg = self.tmp / f"seen-lc-{Path(runner[0]).name}.jsonl"
+            st = self.tmp / f"seen-cut-{Path(runner[0]).name}.json"
+            lg = self.tmp / f"seen-cut-{Path(runner[0]).name}.jsonl"
             links_sidecar = st.with_suffix(".links.json")
             items = [
                 {
@@ -1555,7 +1529,7 @@ else:
                 },
                 {
                     "id": "m-0005", "subject": "Chores", "kind": "chore", "title": "Plug in cable",
-                    "request": "Plug in cable", "result": "Needs owner action.",
+                    "request": "Saved update from mcp:author-chore-1", "result": "Needs owner action.",
                     "links": [], "asked_at": "2026-12-28T02:00:00Z", "asked_message_id": "a5",
                     "updated_at": "2026-12-28T02:05:00Z", "recorded_at": "2026-12-28T02:06:00Z",
                     "source_message_id": "s5", "in_backlog": False, "status": "unread",
@@ -1583,43 +1557,16 @@ else:
             st.write_text(json.dumps({"version": 1, "seq": 10, "cursors": {}, "backlog": None, "last_shown": {}, "items": items}), encoding="utf-8")
             links_sidecar.write_text(json.dumps({"items": {"m-0004": {"open_question": True}}}), encoding="utf-8")
 
-            th_lc = self.tmp / f"seen-lc-t3-{Path(runner[0]).name}"
+            th_lc = self.tmp / f"seen-cut-t3-{Path(runner[0]).name}"
             db_lc = th_lc / "userdata/statev2.sqlite"
             add_msg(th_lc, "init-owner", "thread-main", "user", "2026-12-30T01:00:00Z", "catch me up", "user")
 
-            def post_reply(mid, ts_iso, text, streaming=False):
-                add_msg(th_lc, mid, "thread-main", "assistant", ts_iso, text, streaming=streaming)
-
-            # 1. Catch-up 1 saved; interrupted before reply + two runs in a row -> nothing advances
-            r1 = self.run_cli(runner, ["render", "--thread", "thread-main", "--db", str(db_lc), "--check-in-id", "ci-1", "--save-shown"], state=st, log=lg, now="2026-12-30T01:10:00Z")
+            # 1. Catch-up shows Talk with author (both explicit author_thread and Saved update from mcp:...), never LAST TIME SHOWN
+            r1 = self.run_cli(runner, ["render", "--thread", "thread-main", "--check-in-id", "ci-1", "--save-shown"], state=st, log=lg, now="2026-12-30T01:10:00Z")
             self.assertEqual(r1.returncode, 0, r1.stderr)
             self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-audit-only", r1.stdout)
+            self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-chore-1", r1.stdout)
             self.assertNotIn("LAST TIME SHOWN", r1.stdout)
-
-            # Interrupted in the middle (streaming=True) and partial reply missing m-0001 -> nothing advances
-            post_reply("rep-stream", "2026-12-30T01:11:00Z", "Backup ok — Backup passed.", streaming=True)
-            post_reply("rep-partial", "2026-12-30T01:12:00Z", "Only talking about Trust audit newest here.", streaming=False)
-            r1_retry = self.run_cli(runner, ["render", "--thread", "thread-main", "--db", str(db_lc), "--check-in-id", "ci-1b", "--save-shown"], state=st, log=lg, now="2026-12-30T01:13:00Z")
-            self.assertEqual(r1_retry.returncode, 0, r1_retry.stderr)
-            self.assertNotIn("LAST TIME SHOWN", r1_retry.stdout)
-
-            # Normal finished reply carrying m-0001 -> Catch-up 2 shows LAST TIME SHOWN
-            post_reply("rep-1", "2026-12-30T01:15:00Z", "1. Backup ok — Backup passed.", streaming=False)
-            r2 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-2", "--save-shown"], state=st, log=lg, now="2026-12-30T01:20:00Z")
-            self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertIn("LAST TIME SHOWN", r2.stdout)
-
-            # Casual mention of last-call item WITHOUT warning (even containing everyday word 'keep') does NOT auto-clear it
-            post_reply("rep-casual-lc", "2026-12-30T01:22:00Z", "I will keep an eye on Backup ok later.", streaming=False)
-            # Adjacent-item warning leak guard: warning on item 2 must NOT auto-clear item 1!
-            post_reply("rep-adj-lc", "2026-12-30T01:22:30Z", "1. Backup ok — Backup passed.\n2. Other item — LAST TIME SHOWN.", streaming=False)
-            r2_still = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-2b", "--save-shown"], state=st, log=lg, now="2026-12-30T01:23:00Z")
-            self.assertEqual(r2_still.returncode, 0, r2_still.stderr)
-            self.assertIn("LAST TIME SHOWN", r2_still.stdout)
-
-            # Missing-DB confirm-shown must fail closed (non-zero) instead of silently succeeding
-            r_nodb = self.run_cli(runner, ["confirm-shown", "--thread", "thread-main", "--db", str(self.tmp / "nonexistent-db.sqlite")], state=st, log=lg, now="2026-12-30T01:23:30Z")
-            self.assertNotEqual(r_nodb.returncode, 0)
 
             # Default show (without --save-shown) prints unnumbered bullets and --id clear hint
             r_show_bul = self.run_cli(runner, ["show", "Homelab"], state=st, log=lg)
@@ -1627,92 +1574,7 @@ else:
             self.assertIn("- [m-0001]", r_show_bul.stdout)
             self.assertIn("seen --id", r_show_bul.stdout)
 
-            post_reply("rep-2", "2026-12-30T01:25:00Z", "1. Backup ok — LAST TIME SHOWN.", streaming=False)
-            r3 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-3", "--save-shown"], state=st, log=lg, now="2026-12-30T01:30:00Z")
-            self.assertEqual(r3.returncode, 0, r3.stderr)
-            self.assertNotIn("Backup ok", r3.stdout)
-            self.assertIn("Trust audit newest", r3.stdout)
-
-            rseen = self.run_cli(runner, ["show", "--seen"], state=st, log=lg)
-            self.assertEqual(rseen.returncode, 0, rseen.stderr)
-            self.assertIn("[auto-cleared]", rseen.stdout)
-
-            rk = self.run_cli(runner, ["keep", "--id", "m-0001", "--thread", "thread-main"], state=st, log=lg)
-            self.assertEqual(rk.returncode, 0, rk.stderr)
-            self.assertIn("Kept 1 item", rk.stdout)
-
-            rk_sub = self.run_cli(runner, ["keep", "--subject", "Homelab", "--thread", "thread-main"], state=st, log=lg)
-            self.assertEqual(rk_sub.returncode, 0, rk_sub.stderr)
-            self.assertIn("Kept 1 item", rk_sub.stdout)
-
-            r_bad_keep = self.run_cli(runner, ["keep", "--subject", "NoSuchTopic", "--thread", "thread-main"], state=st, log=lg)
-            self.assertEqual(r_bad_keep.returncode, 2)
-
-            r4 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-4", "--save-shown"], state=st, log=lg, now="2026-12-30T01:40:00Z")
-            self.assertEqual(r4.returncode, 0, r4.stderr)
-            self.assertIn("LAST TIME SHOWN", r4.stdout)
-            post_reply("rep-4", "2026-12-30T01:45:00Z", "1. Backup ok — LAST TIME SHOWN.", streaming=False)
-
-            r4b = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-4b", "--save-shown"], state=st, log=lg, now="2026-12-30T01:50:00Z")
-            self.assertEqual(r4b.returncode, 0, r4b.stderr)
-            self.assertIn("LAST TIME SHOWN", r4b.stdout)
-            post_reply("rep-4b", "2026-12-30T01:55:00Z", "1. Backup ok — LAST TIME SHOWN.", streaming=False)
-            self.run_cli(runner, ["confirm-shown", "--thread", "thread-main", "--db", str(db_lc)], state=st, log=lg, now="2026-12-30T01:56:00Z")
-
-            ru = self.run_cli(runner, ["unseen", "m-0001"], state=st, log=lg)
-            self.assertEqual(ru.returncode, 0, ru.stderr)
-            self.assertIn("Restored 1 item.", ru.stdout)
-
-            # --page-file refuses unknown ID and moves nothing; also ignores prose cross-refs
-            bad_page = self.tmp / f"bad-page-{Path(runner[0]).name}.md"
-            bad_page.write_text("Note: see [m-0004] for background.\n- [m-0001] Backup ok\n- [m-9999] Missing item\n", encoding="utf-8")
-            r_bad_cut = self.run_cli(
-                runner,
-                ["cutover", "--id", "cut-bad", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(bad_page)],
-                state=st, log=lg,
-            )
-            self.assertEqual(r_bad_cut.returncode, 2)
-            self.assertIn("m-9999", r_bad_cut.stderr)
-
-            # --page-file refuses stale published timestamp, undated entry, and index-only/missing-link entry
-            stale_page = self.tmp / f"stale-page-{Path(runner[0]).name}.md"
-            stale_page.write_text("- [m-0001] (2026-12-20T00:00:00Z) Backup ok — Backup passed.\n", encoding="utf-8")
-            r_stale_cut = self.run_cli(
-                runner,
-                ["cutover", "--id", "cut-stale", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(stale_page)],
-                state=st, log=lg,
-            )
-            self.assertEqual(r_stale_cut.returncode, 2)
-            self.assertIn("stale", r_stale_cut.stderr.lower())
-
-            undated_page = self.tmp / f"undated-page-{Path(runner[0]).name}.md"
-            undated_page.write_text("- [m-0001] Backup ok — Backup passed.\n", encoding="utf-8")
-            self.assertEqual(
-                self.run_cli(runner, ["cutover", "--id", "cut-ud", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(undated_page)], state=st, log=lg).returncode,
-                2,
-            )
-
-            # Separate negative tests: missing result text, missing secondary link, --before rejected
-            no_res_page = self.tmp / f"no-res-page-{Path(runner[0]).name}.md"
-            no_res_page.write_text("- [m-0001] (2026-12-30T01:05:00Z) Backup ok\n", encoding="utf-8")
-            self.assertEqual(
-                self.run_cli(runner, ["cutover", "--id", "cut-nores", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(no_res_page)], state=st, log=lg).returncode,
-                2,
-            )
-
-            no_link_page = self.tmp / f"no-link-page-{Path(runner[0]).name}.md"
-            no_link_page.write_text("- [m-0002] (2026-12-29T09:00:00Z) Trust audit old — Old audit copy. https://shartifacts.example.invalid/view/ta1-extra\n", encoding="utf-8")
-            self.assertEqual(
-                self.run_cli(runner, ["cutover", "--id", "cut-nolink", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(no_link_page)], state=st, log=lg).returncode,
-                2,
-            )
-
-            self.assertEqual(
-                self.run_cli(runner, ["cutover", "--id", "cut-bef", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(no_res_page), "--before", "2026-12-29T00:00:00Z"], state=st, log=lg).returncode,
-                2,
-            )
-
-            # --page-file moves EXACTLY listed IDs (verifying date + result/links) and merges distinct links + newest recorded author from m-0002 onto m-0003
+            # 2. Negative cutover guards: missing --expect-count, unknown ID, open work, undated, stale, missing result, missing link, case-mismatched link, --before
             good_page = self.tmp / f"good-page-{Path(runner[0]).name}.md"
             good_page.write_text(
                 "# Archive\nProse cross-ref to m-0004 must be ignored.\n"
@@ -1720,24 +1582,68 @@ else:
                 "- [m-0002] (2026-12-29T09:00:00Z) Trust audit old — Old audit copy. https://shartifacts.example.invalid/view/ta1 https://shartifacts.example.invalid/view/ta1-extra\n",
                 encoding="utf-8",
             )
-            # --expect-count mismatch is rejected (exit 2), exact count (2) succeeds, millisecond timestamp and exact link case work
             self.assertEqual(
-                self.run_cli(
-                    runner,
-                    ["cutover", "--id", "cut-cnt", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(good_page), "--expect-count", "3"],
-                    state=st, log=lg,
-                ).returncode,
+                self.run_cli(runner, ["cutover", "--id", "cut-noec", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(good_page)], state=st, log=lg).returncode,
+                2,
+            )
+            self.assertEqual(
+                self.run_cli(runner, ["cutover", "--id", "cut-cnt", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(good_page), "--expect-count", "3"], state=st, log=lg).returncode,
                 2,
             )
 
-            # Case-mismatched path in link is rejected (exit 2)
+            bad_page = self.tmp / f"bad-page-{Path(runner[0]).name}.md"
+            bad_page.write_text("- [m-0001] (2026-12-30T01:05:00Z) Backup ok — Backup passed.\n- [m-9999] (2026-12-30T01:05:00Z) Missing item\n", encoding="utf-8")
+            r_bad_cut = self.run_cli(runner, ["cutover", "--id", "cut-bad", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(bad_page), "--expect-count", "2"], state=st, log=lg)
+            self.assertEqual(r_bad_cut.returncode, 2)
+            self.assertIn("m-9999", r_bad_cut.stderr)
+
+            open_page = self.tmp / f"open-page-{Path(runner[0]).name}.md"
+            open_page.write_text("- [m-0004] (2026-12-28T01:05:00Z) Legacy open question — Checking with lead.\n", encoding="utf-8")
+            self.assertEqual(
+                self.run_cli(runner, ["cutover", "--id", "cut-open", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(open_page), "--expect-count", "1"], state=st, log=lg).returncode,
+                2,
+            )
+
+            stale_page = self.tmp / f"stale-page-{Path(runner[0]).name}.md"
+            stale_page.write_text("- [m-0001] (2026-12-20T00:00:00Z) Backup ok — Backup passed.\n", encoding="utf-8")
+            r_stale_cut = self.run_cli(runner, ["cutover", "--id", "cut-stale", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(stale_page), "--expect-count", "1"], state=st, log=lg)
+            self.assertEqual(r_stale_cut.returncode, 2)
+            self.assertIn("stale", r_stale_cut.stderr.lower())
+
+            undated_page = self.tmp / f"undated-page-{Path(runner[0]).name}.md"
+            undated_page.write_text("- [m-0001] Backup ok — Backup passed.\n", encoding="utf-8")
+            self.assertEqual(
+                self.run_cli(runner, ["cutover", "--id", "cut-ud", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(undated_page), "--expect-count", "1"], state=st, log=lg).returncode,
+                2,
+            )
+
+            no_res_page = self.tmp / f"no-res-page-{Path(runner[0]).name}.md"
+            no_res_page.write_text("- [m-0001] (2026-12-30T01:05:00Z) Backup ok\n", encoding="utf-8")
+            self.assertEqual(
+                self.run_cli(runner, ["cutover", "--id", "cut-nores", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(no_res_page), "--expect-count", "1"], state=st, log=lg).returncode,
+                2,
+            )
+
+            no_link_page = self.tmp / f"no-link-page-{Path(runner[0]).name}.md"
+            no_link_page.write_text("- [m-0002] (2026-12-29T09:00:00Z) Trust audit old — Old audit copy. https://shartifacts.example.invalid/view/ta1-extra\n", encoding="utf-8")
+            self.assertEqual(
+                self.run_cli(runner, ["cutover", "--id", "cut-nolink", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(no_link_page), "--expect-count", "1"], state=st, log=lg).returncode,
+                2,
+            )
+
             bad_case_page = self.tmp / f"bad-case-page-{Path(runner[0]).name}.md"
             bad_case_page.write_text("- [m-0002] (2026-12-29T09:00:00.123Z) Trust audit old — Old audit copy. https://shartifacts.example.invalid/view/TA1 https://shartifacts.example.invalid/view/ta1-extra\n", encoding="utf-8")
             self.assertEqual(
-                self.run_cli(runner, ["cutover", "--id", "cut-case", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(bad_case_page)], state=st, log=lg).returncode,
+                self.run_cli(runner, ["cutover", "--id", "cut-case", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(bad_case_page), "--expect-count", "1"], state=st, log=lg).returncode,
                 2,
             )
 
+            self.assertEqual(
+                self.run_cli(runner, ["cutover", "--id", "cut-bef", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(good_page), "--expect-count", "2", "--before", "2026-12-29T00:00:00Z"], state=st, log=lg).returncode,
+                2,
+            )
+
+            # 3. Valid cutover archives exact IDs, merges repeat-doc links + author onto m-0003, preserves background
             rcut = self.run_cli(
                 runner,
                 ["cutover", "--id", "cut-1", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(good_page), "--expect-count", "2"],
@@ -1756,26 +1662,27 @@ else:
             self.assertEqual(after_cut["m-0005"]["status"], "unread")
             self.assertEqual(after_cut["m-0006"]["status"], "unread")
             self.assertEqual(after_cut["m-0007"]["status"], "unread")
-            self.assertEqual(after_cut["m-0006"]["kind"], "doc")
 
-            # Archive line stays across interrupted run AND bare URL mention, retires after finished reply with banner wording, keep --archive holds 1 extra showing
-            r_after_cut = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--db", str(db_lc), "--check-in-id", "ci-5", "--save-shown"], state=st, log=lg, now="2026-12-30T02:05:00Z")
-            self.assertIn("LAST TIME SHOWN:", r_after_cut.stdout)
-            post_reply("rep-cut-bare", "2026-12-30T02:05:30Z", "Looked at the archive at https://shartifacts.example.invalid/view/cut1 earlier.", streaming=False)
-            r_cut_int = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--db", str(db_lc), "--check-in-id", "ci-5b", "--save-shown"], state=st, log=lg, now="2026-12-30T02:06:00Z")
-            self.assertIn("LAST TIME SHOWN:", r_cut_int.stdout)
-            post_reply("rep-cut-1", "2026-12-30T02:07:00Z", "LAST TIME SHOWN: Older finished work archive moved to https://shartifacts.example.invalid/view/cut1", streaming=False)
-            # Cross-thread confirm-shown from a fresh Main thread still confirms thread-main's reply!
-            self.run_cli(runner, ["confirm-shown", "--thread", "thread-main-fresh", "--db", str(db_lc)], state=st, log=lg, now="2026-12-30T02:08:00Z")
-            rk_arch = self.run_cli(runner, ["keep", "--archive"], state=st, log=lg)
-            self.assertEqual(rk_arch.returncode, 0, rk_arch.stderr)
-            r_arch_again = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--db", str(db_lc), "--check-in-id", "ci-6", "--save-shown"], state=st, log=lg, now="2026-12-30T02:10:00Z")
-            self.assertIn("LAST TIME SHOWN:", r_arch_again.stdout)
-            post_reply("rep-cut-2", "2026-12-30T02:12:00Z", "LAST TIME SHOWN: Permanent archive https://shartifacts.example.invalid/view/cut1", streaming=False)
-            r_arch_gone = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--db", str(db_lc), "--check-in-id", "ci-7", "--save-shown"], state=st, log=lg, now="2026-12-30T02:15:00Z")
-            self.assertNotIn("LAST TIME SHOWN:", r_arch_gone.stdout)
+            # 4. show --seen includes archived items
+            rseen = self.run_cli(runner, ["show", "--seen"], state=st, log=lg)
+            self.assertEqual(rseen.returncode, 0, rseen.stderr)
+            self.assertIn("[auto-cleared]", rseen.stdout)
 
-            # Simulate an update AFTER cutover adding a new link and newer author onto m-0003, then restore-cutover MUST preserve both!
+            # 5. Plain archive line stays across catch-ups until cleared via seen --archive --owner-message
+            r_after_cut = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--check-in-id", "ci-5", "--save-shown"], state=st, log=lg, now="2026-12-30T02:05:00Z")
+            self.assertNotIn("LAST TIME SHOWN", r_after_cut.stdout)
+            self.assertIn("https://shartifacts.example.invalid/view/cut1", r_after_cut.stdout)
+            self.assertIn("seen archive", r_after_cut.stdout)
+            r_after_cut2 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--check-in-id", "ci-6", "--save-shown"], state=st, log=lg, now="2026-12-30T02:06:00Z")
+            self.assertIn("https://shartifacts.example.invalid/view/cut1", r_after_cut2.stdout)
+
+            add_msg(th_lc, "owner-seen-arch", "thread-main", "user", "2026-12-30T02:07:00Z", "seen archive", "user")
+            r_arch_clr = self.run_cli(runner, ["seen", "--archive", "--owner-message", "owner-seen-arch", "--thread", "thread-main", "--db", str(db_lc), "--sign-in", str(self.sign_in)], state=st, log=lg, now="2026-12-30T02:08:00Z")
+            self.assertEqual(r_arch_clr.returncode, 0, r_arch_clr.stderr)
+            r_arch_gone = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z"], state=st, log=lg, now="2026-12-30T02:09:00Z")
+            self.assertNotIn("https://shartifacts.example.invalid/view/cut1", r_arch_gone.stdout)
+
+            # 6. Post-cutover added link & newer author on m-0003 are preserved by restore-cutover; unseen restores individual item
             cur_doc = json.loads(st.read_text(encoding="utf-8"))
             for it in cur_doc["items"]:
                 if it["id"] == "m-0003":
@@ -1796,7 +1703,7 @@ else:
             self.assertIn("https://shartifacts.example.invalid/view/AddedLater?v=2#sec", after_res["m-0003"]["links"])
             self.assertEqual(after_res["m-0003"].get("author_thread"), "mcp:newer-author-after-cutover")
 
-    def test_apply_ops_update_reset_reopen_chore_and_unresolved_notice(self):
+    def test_apply_ops_reopen_chore_and_open_work(self):
         store = {
             "version": 1, "seq": 1, "cursors": {}, "backlog": None, "last_shown": {},
             "items": [
@@ -1806,12 +1713,12 @@ else:
                     "asked_at": "2026-12-30T01:00:00Z", "asked_message_id": "a1",
                     "updated_at": "2026-12-30T01:05:00Z", "recorded_at": "2026-12-30T01:06:00Z",
                     "source_message_id": "s1", "in_backlog": False, "status": "auto_cleared",
-                    "shown_count": 1, "auto_cleared_at": "2026-12-30T02:00:00Z",
+                    "auto_cleared_at": "2026-12-30T02:00:00Z",
                     "auto_cleared_version_at": "2026-12-30T01:05:00Z",
                 }
             ],
         }
-        # Equal-timestamp content correction reopens auto-cleared item and resets shown_count
+        # Equal-timestamp content correction reopens auto-cleared item
         UR.apply_ops(
             store,
             {"updates": [{"id": "m-0001", "result": "Fan speed adjusted to 40%.", "source_message_id": "s2", "updated_at": "2026-12-30T01:05:00Z"}], "adds": []},
@@ -1819,7 +1726,6 @@ else:
             self.sign_in,
         )
         self.assertEqual(store["items"][0]["status"], "unread")
-        self.assertEqual(store["items"][0]["shown_count"], 0)
 
         # Chore add stays protected as open work
         UR.apply_ops(
@@ -1831,78 +1737,7 @@ else:
         chore_item = [it for it in store["items"] if it["title"] == "Plug cable"][0]
         self.assertEqual(chore_item["kind"], "chore")
         self.assertTrue(UR.is_open_work(chore_item))
-
-        # Real verbatim Unresolved: notice (notice:unres-1) stays protected as open work, then resolves via background classification update
-        nid = UR._append_verbatim_notice_item(store, "notice:unres-1", "2026-12-30T02:15:00Z", "mcp:lead-1", "Unresolved: backup failed on node 2.", "2026-12-30T02:15:00Z")
-        nid3 = UR._append_verbatim_notice_item(store, "notice:unres-2", "2026-12-30T02:16:00Z", "mcp:lead-1", "Unresolved: backup failed on node 3.", "2026-12-30T02:16:00Z")
-        unres = [it for it in store["items"] if it["id"] == nid][0]
-        unres3 = [it for it in store["items"] if it["id"] == nid3][0]
-        self.assertTrue(UR.is_verbatim_notice_item(unres))
-        self.assertEqual(unres["kind"], "unresolved")
-        self.assertTrue(UR.is_open_work(unres))
-        fix_id = UR._append_verbatim_notice_item(store, "notice:fix-1", "2026-12-30T02:20:00Z", "mcp:lead-1", "Backup on node 2 now succeeded.", "2026-12-30T02:20:00Z")
-        fix_it = [it for it in store["items"] if it["id"] == fix_id][0]
-        # Before background classification runs, fix_it has needs_classify=True and stays protected (never uses up a showing)
-        self.assertTrue(fix_it.get("needs_classify"))
-        self.assertTrue(UR.is_open_work(fix_it))
-        # Classification UPDATE resolves ONLY node 2 (leaving node 3 open!) and attaches both texts so he sees it once as fixed
-        UR.apply_ops(
-            store,
-            {"updates": [{"id": fix_id, "kind": "news", "open_work": False, "resolves_id": nid, "source_message_id": f"classify:{fix_id}"}], "adds": []},
-            self.db,
-            self.sign_in,
-        )
-        self.assertFalse(fix_it.get("needs_classify"))
-        self.assertIn("Unresolved: backup failed on node 2.", fix_it["result"])
-        self.assertIn("Backup on node 2 now succeeded.", fix_it["result"])
-        self.assertEqual(unres["kind"], "news")
-        self.assertFalse(UR.is_open_work(unres))
-        self.assertEqual(unres3["kind"], "unresolved")
-        self.assertTrue(UR.is_open_work(unres3))
-
-        # Plain-English chore "Plug in patch cable": stays protected before classification, promoted to kind='chore' by background sync, never loses a showing on model failure
-        cid = UR._append_verbatim_notice_item(store, "notice:chore-1", "2026-12-30T02:35:00Z", "mcp:lead-2", "Plug in patch cable", "2026-12-30T02:35:00Z")
-        ch_n = [it for it in store["items"] if it["id"] == cid][0]
-        self.assertTrue(ch_n.get("needs_classify"))
-        self.assertTrue(UR.is_open_work(ch_n))
-        # Before classification (or if model call fails), confirm-shown must NOT advance shown_count
-        store["last_shown"]["th-cls"] = {"utc": "2026-12-30T02:36:00Z", "ids": [cid], "versions": {cid: "2026-12-30T02:35:00Z"}}
-        UR.apply_confirm_shown(store, "th-cls", ["1. Plug in patch cable — LAST TIME SHOWN."], "2026-12-30T02:37:00Z")
-        self.assertEqual(int(ch_n.get("shown_count") or 0), 0)
-        self.assertEqual(ch_n["status"], "unread")
-        UR.apply_ops(
-            store,
-            {"updates": [{"id": cid, "kind": "chore", "open_work": True, "source_message_id": f"classify:{cid}"}], "adds": []},
-            self.db,
-            self.sign_in,
-        )
-        self.assertFalse(ch_n.get("needs_classify"))
-        self.assertEqual(ch_n["kind"], "chore")
-        self.assertTrue(UR.is_open_work(ch_n))
         self.assertEqual(UR.effective_author_thread({"request": "Saved update from mcp:73124055-f673-4d34-b32d-76e7b74320f2"}), "mcp:73124055-f673-4d34-b32d-76e7b74320f2")
-
-        # Sibling items sharing first 3 title words OR identical titles do NOT cross-confirm each other
-        store["items"].extend([
-            {"id": "m-0914", "subject": "Saved news", "kind": "news", "title": "Cluster health check completed on rack", "request": "Saved", "result": "Rack 1 temperatures normal at 32C.", "links": [], "asked_at": "2026-12-30T02:00:00Z", "updated_at": "2026-12-30T02:00:00Z", "status": "unread", "shown_count": 0},
-            {"id": "m-0916", "subject": "Saved news", "kind": "news", "title": "Cluster health check completed on rack", "request": "Saved", "result": "Rack 2 power draw dropped to 180W.", "links": [], "asked_at": "2026-12-30T02:01:00Z", "updated_at": "2026-12-30T02:01:00Z", "status": "unread", "shown_count": 0},
-            {"id": "m-0438", "subject": "Saved news", "kind": "news", "title": "Cluster health check alpha", "request": "Saved", "result": "Alpha ok.", "links": [], "asked_at": "2026-12-30T02:02:00Z", "updated_at": "2026-12-30T02:02:00Z", "status": "unread", "shown_count": 0},
-            {"id": "m-0442", "subject": "Saved news", "kind": "news", "title": "Cluster health check beta", "request": "Saved", "result": "Beta ok.", "links": [], "asked_at": "2026-12-30T02:03:00Z", "updated_at": "2026-12-30T02:03:00Z", "status": "unread", "shown_count": 0},
-        ])
-        store["last_shown"]["th-sib"] = {
-            "utc": "2026-12-30T02:05:00Z",
-            "ids": ["m-0914", "m-0916", "m-0438", "m-0442"],
-            "versions": {"m-0914": "2026-12-30T02:00:00Z", "m-0916": "2026-12-30T02:01:00Z", "m-0438": "2026-12-30T02:02:00Z", "m-0442": "2026-12-30T02:03:00Z"},
-        }
-        UR.apply_confirm_shown(
-            store, "th-sib",
-            ["1. Cluster health check completed on rack — Rack 1 temperatures normal at 32C.\n3. Cluster health check alpha — Alpha ok."],
-            "2026-12-30T02:06:00Z",
-        )
-        by_i = {it["id"]: it for it in store["items"]}
-        self.assertEqual(by_i["m-0914"]["shown_count"], 1)
-        self.assertEqual(by_i["m-0916"]["shown_count"], 0)
-        self.assertEqual(by_i["m-0438"]["shown_count"], 1)
-        self.assertEqual(by_i["m-0442"]["shown_count"], 0)
 
         # Direct question with open_question=True -> update with open_question=False clears open_work
         UR.apply_ops(
@@ -1921,14 +1756,8 @@ else:
         )
         self.assertFalse(UR.is_open_work(q_item))
 
-        # keep --subject matches displayed board heading via display_groups
-        store["last_shown"]["th-dg"] = {"utc": "2026-12-30T02:36:00Z", "ids": [q_item["id"]], "versions": {q_item["id"]: "2026-12-30T02:30:00Z"}, "display_groups": {"Network Hardware Board Heading": [q_item["id"]]}}
-        k_ids, _, _ = UR.apply_keep(store, "th-dg", [], [], "Network Hardware Board Heading", False)
-        self.assertEqual(k_ids, [q_item["id"]])
-
-        # Duplicate replay with corrected background resets shown_count and reopens
+        # Duplicate replay with corrected background reopens auto_cleared item
         q_item["status"] = "auto_cleared"
-        q_item["shown_count"] = 1
         q_item["auto_cleared_version_at"] = "2026-12-30T02:30:00Z"
         UR.apply_ops(
             store,
@@ -1937,7 +1766,6 @@ else:
             self.sign_in,
         )
         self.assertEqual(q_item["status"], "unread")
-        self.assertEqual(q_item["shown_count"], 0)
         self.assertEqual(q_item.get("background"), "Background: measured with tape.")
 
 

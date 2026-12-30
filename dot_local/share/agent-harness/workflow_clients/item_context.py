@@ -3528,7 +3528,7 @@ def consolidate_unread_lines(
             continue
         if line.startswith(("Note:", "Warning:", "Error:", "Could not ")):
             preamble_lines.append(line)
-        elif any(p in line.lower() for p in ("backlog", "last time shown:", "keep archive", "older unread items", "all unread results", "nothing unread", "see all", "say \"seen", "say 'seen")):
+        elif any(p in line.lower() for p in ("backlog", "older finished work archive", "seen archive", "older unread items", "all unread results", "nothing unread", "see all", "say \"seen", "say 'seen")):
             footer_lines.append(line)
         else:
             unrecognized_lines.append(line)
@@ -3643,8 +3643,6 @@ def consolidate_unread_lines(
                 "id": uid_i,
                 "updated_at": _item_ts(it),
                 "kind": str(it.get("kind") or ""),
-                "shown_count": int(it.get("shown_count") or 0),
-                "kept_until_next": bool(it.get("kept_until_next")),
                 "open_work": bool(it.get("open_work") or it_open),
                 **({"author_thread": flat(it["author_thread"])} if it.get("author_thread") else {}),
                 "title": flat(it.get("title")),
@@ -3702,16 +3700,14 @@ def consolidate_unread_lines(
         )
         # A saved notice often uses the opening words of its own body as the title.
         prefix = "" if newest_res.startswith(newest_title) and not req_bit else f"{newest_title}{req_bit} — "
-        def _last_call_line(it_d: dict) -> str | None:
+        def _meta_line(it_d: dict) -> str | None:
             import unread_results as _ur
-            uid_d = str(it_d.get("id") or "")
-            keep_tok = f"keep {num_by_id[uid_d]}" if uid_d in num_by_id else f"keep --id {uid_d}"
-            return _ur.item_last_call_line(it_d, keep_tok)
+            return _ur.item_meta_line(it_d)
 
         out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {prefix}{newest_res}{newest_tag}")
-        lc_newest = _last_call_line(newest)
-        if lc_newest:
-            out.append(lc_newest)
+        ml_newest = _meta_line(newest)
+        if ml_newest:
+            out.append(ml_newest)
         if newest_ending_display:
             out.append(f"Ending: {newest_ending_display}")
         links = _extra_links(newest, newest_res)
@@ -3739,9 +3735,9 @@ def consolidate_unread_lines(
                 end_bit = f" — Ending: {old_end_disp}" if old_end_disp else ""
                 prefix = "" if ores.startswith(otitle) and not oreq_bit else f"{otitle}{oreq_bit}: "
                 out.append(f"- {onum}[{oid}] ({odate}) {prefix}{ores}{olinks}{otag}{end_bit}")
-                lc_old = _last_call_line(old_it)
-                if lc_old:
-                    out.append(f"  {lc_old}")
+                ml_old = _meta_line(old_it)
+                if ml_old:
+                    out.append(f"  {ml_old}")
                 if not ctxs:
                     old_am = str(old_it.get("asked_message_id") or "")
                     if old_am and old_am != newest_am:
@@ -3756,12 +3752,6 @@ def consolidate_unread_lines(
         out.extend(unrecognized_lines)
     if footer_lines:
         out.extend(footer_lines)
-    memo_stats["expanded_ids"] = list(ordered_active_ids)
-    memo_stats["display_groups"] = {
-        str(groups[gk]["title"]): [str(x.get("id") or "") for x in groups[gk]["items"] if x.get("id")]
-        for gk in group_order
-        if groups[gk].get("title")
-    }
     return out, covered_pr_refs, covered_board_keys, memo_stats
 
 

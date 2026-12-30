@@ -10,8 +10,6 @@ priv struct LogRow {
     pub action: str,
     pub action_id: str,
     @std.Json(omit_empty: true)
-    pub auto_cleared_ids: Option<Vec<str>> = .None,
-    @std.Json(omit_empty: true)
     pub check_in_id: Option<str>,
     @std.Json(omit_empty: true)
     pub cleared: Option<u64>,
@@ -50,7 +48,6 @@ priv struct LinksDoc {
 @derive(std.Json)
 priv struct MsgPayload {
     pub text: Option<str> = .None,
-    pub streaming: Option<bool> = .None,
     @std.Json(rename: "createdBy")
     pub created_by: Option<str> = .None,
 }
@@ -211,40 +208,6 @@ priv fn read_sign_in_prefix(sign_in_path: str) -> Option<str> needs { std.sys.Fs
     if trimmed.is_empty() { .None } else { .Some("message:mcp:client%3A${trimmed}:") }
 }
 
-priv fn read_finished_assistant_replies(
-    db_path: str,
-    thread: str,
-    since_utc: str,
-) -> Vec<str> needs { std.sys.Fs, sqlite.SqlShim } fails { DomainErr } {
-    let out: Vec<str> = []
-    if std.text.trim(thread).is_empty() || std.text.trim(since_utc).is_empty() {
-        return out
-    }
-    let db_ok = try { std.sys.Fs.exists(db_path)? } catch { _ => false }
-    if !db_ok {
-        fail DomainErr { detail: "cannot read assistant replies: database not found at ${db_path}", code: 1u8 }
-    }
-    let rows = try {
-        sqlite.query(
-            db_path,
-            "SELECT coalesce(payload_json, '') FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND role = 'assistant' AND created_at > ?2 ORDER BY created_at ASC",
-            thread,
-            since_utc,
-            2,
-            1,
-        )?
-    } catch { e => fail DomainErr { detail: "cannot read assistant replies from ${db_path}: ${e.detail}", code: 1u8 } }
-    for raw in rows {
-        let p_opt: Option<MsgPayload> = try { .Some(std.json.decode<MsgPayload>(raw)?) } catch { _ => .None }
-        if p_opt is .Some(p) {
-            if p.streaming is .Some(true) { continue }
-            let txt = std.text.trim(p.text ?? "")
-            if !txt.is_empty() { out.push(txt) }
-        }
-    }
-    out
-}
-
 priv fn verify_owner_message(
     db_path: str,
     sign_in_path: str,
@@ -380,7 +343,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
     let match_arg: Option<str> = .None
     let set_url: Option<str> = .None
     let url_arg: Option<str> = .None
-    let keep_archive = false
+    let clear_archive = false
     let page_file_arg: Option<str> = .None
     let expect_count_arg: Option<u64> = .None
     let label_arg = "19 December backlog"
@@ -425,7 +388,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             else if a == "--match" { match_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--set-url" { set_url = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--url" { url_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
-            else if a == "--archive" { keep_archive = true }
+            else if a == "--archive" { clear_archive = true }
             else if a == "--page-file" { page_file_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--expect-count" {
                 let raw_ec = next_val(raw_args.view_of(), mut i, a)?
@@ -453,10 +416,8 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
     let sp = resolve_state_path(state_arg)
     let needs_lock = (cmd == "render" && save_shown)
         || (cmd == "show" && save_shown && !show_seen)
-        || cmd == "confirm-shown"
         || cmd == "save-shown"
         || cmd == "seen"
-        || cmd == "keep"
         || cmd == "unseen"
         || cmd == "cutover"
         || cmd == "restore-cutover"
@@ -468,18 +429,6 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
         }
         let store = load_store(sp)?
         if cmd == "render" {
-            let auto_cleared_ids_opt: Option<Vec<str>> = .None
-            let cleared_opt: Option<u64> = .None
-            if save_shown {
-                if store.last_shown.lookup(thread) is .Some(prev_s) && !prev_s.utc.is_empty() {
-                    let reps = read_finished_assistant_replies(db_path, thread, prev_s.utc)?
-                    let ac = apply_confirm_shown(mut store, thread, reps.view_of(), utc)
-                    if !ac.ids.is_empty() {
-                        cleared_opt = .Some(ac.ids.len())
-                        auto_cleared_ids_opt = .Some(ac.ids)
-                    }
-                }
-            }
             let out = render_catchup(store, since)
             let shot = ShownShot { utc: utc.clone(), ids: out.shown_ids.clone(), versions: out.versions.clone(), check_in_id: check_in_id.clone() }
             if snapshot_out is .Some(snap_path) {
@@ -493,32 +442,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             let _ = try { std.sys.Stdio.write_out(text)? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
             let unread_cnt = 0u64
             for it in store.items { if it.status == "unread" { unread_cnt = unread_cnt + 1u64 } }
-            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), auto_cleared_ids: auto_cleared_ids_opt, check_in_id: check_in_id.clone(), cleared: cleared_opt, count: .Some(unread_cnt), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.shown_ids.clone()), item_versions: .Some(out.versions.clone()), outcome: "ok", restored: .None, selection: .None, shown: .Some(out.shown_ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
-            .Ok(0u8)
-        } else if cmd == "confirm-shown" {
-            let ac_ids: Vec<str> = []
-            let ac_vers = Map.new<str, str>()
-            let conf_all: Vec<str> = []
-            let th_keys: Vec<str> = []
-            if store.last_shown.contains(thread) { th_keys.push(thread.clone()) }
-            for k in store.last_shown.keys() {
-                if k != thread { th_keys.push(k.clone()) }
-            }
-            for th_id in th_keys {
-                if store.last_shown.lookup(th_id) is .Some(prev_s) && !prev_s.utc.is_empty() {
-                    let reps = read_finished_assistant_replies(db_path, th_id, prev_s.utc)?
-                    let ac = apply_confirm_shown(mut store, th_id, reps.view_of(), utc)
-                    for id in ac.ids { ac_ids.push(id.clone()) }
-                    for vk in ac.versions.keys() {
-                        if ac.versions.lookup(vk) is .Some(vv) { ac_vers.insert(vk.clone(), vv.clone()) }
-                    }
-                    for cid in ac.confirmed_ids { conf_all.push(cid.clone()) }
-                }
-            }
-            save_store(sp, store)?
-            let cleared_opt: Option<u64> = if ac_ids.is_empty() { .None } else { .Some(ac_ids.len()) }
-            let ac_ids_opt: Option<Vec<str>> = if ac_ids.is_empty() { .None } else { .Some(ac_ids.clone()) }
-            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), auto_cleared_ids: ac_ids_opt, check_in_id: check_in_id.clone(), cleared: cleared_opt, count: .Some(conf_all.len()), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(conf_all), item_versions: .Some(ac_vers), outcome: "ok", restored: .None, selection: .None, shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .Some(unread_cnt), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.shown_ids.clone()), item_versions: .Some(out.versions.clone()), outcome: "ok", restored: .None, selection: .None, shown: .Some(out.shown_ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "show" {
             let sub: Option<str> = if !pos.is_empty() { .Some(pos[0u64].clone()) } else { subject_arg }
@@ -546,29 +470,22 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             if check_in_id.is_some() { shot.check_in_id = check_in_id.clone() }
             let eff_cid = shot.check_in_id.clone()
             let ids = shot.ids.clone()
-            let expanded = shot.expanded_ids.clone()
             let vers = shot.versions.clone()
-            let ac = apply_save_shown(mut store, thread, shot, utc)
+            let _ = apply_save_shown(mut store, thread, shot, utc)
             save_store(sp, store)?
-            let cleared_opt: Option<u64> = if ac.ids.is_empty() { .None } else { .Some(ac.ids.len()) }
-            let ac_ids_opt: Option<Vec<str>> = if ac.ids.is_empty() { .None } else { .Some(ac.ids) }
-            let all_logged_ids = ids.clone()
-            for eid in expanded {
-                if !all_logged_ids.contains(eid) { all_logged_ids.push(eid.clone()) }
-            }
-            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), auto_cleared_ids: ac_ids_opt, check_in_id: eff_cid, cleared: cleared_opt, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(all_logged_ids.clone()), item_versions: .Some(vers), outcome: "ok", restored: .None, selection: .None, shown: .Some(all_logged_ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: eff_cid, cleared: .None, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(ids.clone()), item_versions: .Some(vers), outcome: "ok", restored: .None, selection: .None, shown: .Some(ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "seen" {
             let .Some(mid) = owner_msg else {
                 fail DomainErr { detail: "seen requires --owner-message ID", code: 2u8 }
             }
-            if !clear_backlog && subject_arg.is_none() && id_tokens.is_empty() && pos.is_empty() {
-                fail DomainErr { detail: "seen requires item numbers, 'all', --id, --subject, or --backlog", code: 2u8 }
+            if !clear_archive && !clear_backlog && subject_arg.is_none() && id_tokens.is_empty() && pos.is_empty() {
+                fail DomainErr { detail: "seen requires item numbers, 'all', --id, --subject, --backlog, or --archive", code: 2u8 }
             }
             let seen_at = verify_owner_message(db_path, sign_in_path, mid, thread, utc)?
-            let sel_base = if clear_backlog { "backlog" } else if !id_tokens.is_empty() { "id:${std.text.join(id_tokens.clone(), ",")}" } else if subject_arg is .Some(s) { "subject:${s}" } else { std.text.join(pos.clone(), ",") }
+            let sel_base = if clear_archive { "archive" } else if clear_backlog { "backlog" } else if !id_tokens.is_empty() { "id:${std.text.join(id_tokens.clone(), ",")}" } else if subject_arg is .Some(s) { "subject:${s}" } else { std.text.join(pos.clone(), ",") }
             let sel = if except_pages { "${sel_base}!pages" } else if !except_tokens.is_empty() { "${sel_base}!${std.text.join(except_tokens.clone(), ",")}" } else { sel_base }
-            let out = apply_seen(mut store, thread, pos.view_of(), id_tokens.view_of(), subject_arg, clear_backlog, except_tokens.view_of(), except_pages, mid, seen_at)?
+            let out = apply_seen(mut store, thread, pos.view_of(), id_tokens.view_of(), subject_arg, clear_backlog, except_tokens.view_of(), except_pages, mid, seen_at, clear_archive)?
             save_store(sp, store)?
             let cleared = out.ids.len()
             let suffix = if cleared == 1u64 { "" } else { "s" }
@@ -580,21 +497,12 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             let _ = try { std.sys.Stdio.write_out(summary)? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
             write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .Some(cleared), count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .Some(sel), shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
-        } else if cmd == "keep" {
-            if !keep_archive && subject_arg.is_none() && id_tokens.is_empty() && pos.is_empty() {
-                fail DomainErr { detail: "keep requires item numbers, --id, --subject, or --archive", code: 2u8 }
-            }
-            let sel = if keep_archive { "archive" } else if !id_tokens.is_empty() { "id:${std.text.join(id_tokens.clone(), ",")}" } else if subject_arg is .Some(s) { "subject:${s}" } else { std.text.join(pos.clone(), ",") }
-            let out = apply_keep(mut store, thread, pos.view_of(), id_tokens.view_of(), subject_arg, keep_archive)?
-            save_store(sp, store)?
-            let kept = out.ids.len()
-            let suffix = if kept == 1u64 { "" } else { "s" }
-            let _ = try { std.sys.Stdio.write_out("Kept ${kept} item${suffix} for next catch-up.\n")? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
-            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .Some(kept), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .Some(sel), shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
-            .Ok(0u8)
         } else if cmd == "cutover" {
             if before.is_some() {
                 fail DomainErr { detail: "cutover does not accept --before; use --page-file PATH", code: 2u8 }
+            }
+            if expect_count_arg.is_none() {
+                fail DomainErr { detail: "cutover requires --expect-count N", code: 2u8 }
             }
             let cid = if !id_tokens.is_empty() { id_tokens[0u64].clone() } else { "" }
             let u = url_arg ?? ""
