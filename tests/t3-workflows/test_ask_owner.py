@@ -270,13 +270,27 @@ await withT3({}, async (calls) => {
 });
 """)
 
+    def test_a_message_says_which_job_its_turn_works_on_except_to_main_and_the_coordinator(self):
+        scenario("ask-job-lines", r"""
+resetAll();
+process.env.AGENT_COORDINATOR_THREAD_ID = 'mcp:the-coordinator';
+await withT3({}, async (calls) => {
+  const send = async (...args) => { await aoMod.sendToThread(runCommand, ...args); return calls().at(-1).stdin; };
+  if (!/^hello\nJob: as lead-1 at \d{4}-\d\d-\d\dT[\d:.]+Z\nSeat: as lead-1$/.test(await send('lead-1', 'hello'))) fail(calls().at(-1).stdin);
+  same(await send('lead-1', 'hello', 'AGENT-7, AGENT-8'), 'hello\nJob: AGENT-7, AGENT-8\nSeat: as lead-1', 'the job the sender knows');
+  same(await send('lead-1', 'Decision k1: yes.\n(answered by Main)', 'AGENT-7'), 'Job: AGENT-7\nSeat: as lead-1\nDecision k1: yes.\n(answered by Main)', 'who answered stays the last line');
+  for (const id of ['the-coordinator', 'mcp:the-coordinator', aoMod.MAIN_THREAD_ID]) same(await send(id, 'hello'), 'hello', id);
+});
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+""")
+
     def test_a_bare_id_that_t3_rejects_with_a_suggestion_is_retried_once_and_the_row_shows_it(self):
         scenario("ask-retry-ok", r"""
 resetAll();
 await withT3({ [BARE]: notFound(BARE, FULL) }, async (calls) => {
   const res = await aoMod.sendToThread(runCommand, BARE, 'hello');
   same(res, { ok: true, detail: '', route: 'direct', threadIdUsed: FULL, retriedFrom: BARE }, 'result');
-  same(calls().map((c) => [c.id, c.stdin]), [[BARE, 'hello'], [FULL, 'hello']], 'the id as given first, then the suggestion, same message');
+  same(calls().map((c) => [c.id, c.stdin]), [BARE, FULL].map((id) => [id, calls()[0].stdin]), 'the id as given first, then the suggestion, same message');
   // a run-end notice and an ask notice both log the retry
   resetAll();
   await aoMod.sendRunEndNotice(runCommand, 'probe', { run: 'r1', threadId: BARE, threadSource: 'payload' }, { outcome: 'max-rounds', summary: 's' });

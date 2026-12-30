@@ -1408,7 +1408,7 @@ const small=['It is slow.','The name is odd.','A comment is stale.','The help is
 fs.rmSync(file('decision'),{force:true});
 says=()=>({findings:[...small.map(breaks=>note({breaks})),note({breaks:loss,serious:true})]});
 const seen=await review();
-assert.match(seen.sends.at(-1).body,/: 1 findings to answer, 4 that stop nothing\. .*change settle 7 and mark each one that says NOT MARKED\. Repair the cause in every place where it does harm, not only the example\.\nJob: AGENT-467\nSeat: as coord-thread$/);
+assert.match(seen.sends.at(-1).body,/: 1 findings to answer, 4 that stop nothing\. .*change settle 7 and mark each one that says NOT MARKED\. Repair the cause in every place where it does harm, not only the example\.$/);
 const id='1-'+first.name+'-5', list=cli('settle','7');
 for(const [i,breaks] of small.entries()) assert.match(list,new RegExp('1-'+first.name+'-'+(i+1)+' \\| no mark needed \\| .*'+breaks));
 assert.match(list,new RegExp(id+' \\| NOT MARKED \\| serious \\| .*'+loss));
@@ -3823,7 +3823,7 @@ says=(name,brief,again)=>again?{rows:[{key:'line-1',checked:' '}],findings:[note
  :{...without('line-1','line-2'),findings:[note()]};
 const result=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.deepEqual(result.agents.map(c=>c.name).sort(),['review-'+first.name,'review-'+first.name+'-again','review-'+second.name].sort());
-assert(result.agents.find(c=>c.name.endsWith('-again')).brief.endsWith('line-1, line-2\nJob: AGENT-467'));
+assert(result.agents.find(c=>c.name.endsWith('-again')).brief.endsWith('line-1, line-2\nJob: AGENT-467\nSeat: as '+result.agents.find(c=>c.name.endsWith('-again')).thread.threadId));
 assert.equal(result.outcome,'incomplete');
 assert.match(result.sends.at(-1).body,new RegExp('Not finished: '+first.name+'\\. '+first.name+' skipped line-2\\. Run change review 7 again'));
 assert(result.trace.some(r=>r.outcome==='incomplete'&&r.reviewer===first.name&&r.skipped.join()==='line-2'));

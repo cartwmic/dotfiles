@@ -149,7 +149,7 @@ const answerArgs = (choice, note, runId = 'run-x', name = 'decision', n = 1) => 
   const at = (flag) => argv[argv.indexOf(flag) + 1];
   return { run: at('--run'), wait: at('--wait'), id: at('--id'), value: argv[argv.length - 1] };
 };
-const calls = () => (fs.existsSync(flog) ? fs.readFileSync(flog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const calls = () => (fs.existsSync(flog) ? fs.readFileSync(flog, 'utf8').trim().split('\n').filter(Boolean).map((l) => { const c = JSON.parse(l); const [, jobs = '', text] = /^((?:Job: .*\nSeat: .*\n)?)([\s\S]*)$/.exec(c.stdin); return { ...c, jobs, stdin: text }; }) : []);
 const toThread = (id) => calls().filter((c) => c.id === id);
 const isNewCard = (c) => c.stdin.startsWith('New decision: ');
 const newCards = (id) => toThread(id).filter(isNewCard);      // the messages about a new card that a thread got
@@ -291,6 +291,7 @@ same([r.code, r.stdout], [0, 'Delivered.'], 'signal');
 same(script.journal.reply.release, true, 'a delivered answer releases its board waits');
 const lines = toThread(REPLY).map((c) => c.stdin);
 if (lines.length !== 1 || lines[0] !== 'Decision k1: pick. because' + BY) fail(`the reply thread got ${JSON.stringify(lines)}`);
+if (!/^Job: as reply-thread at \S+Z\nSeat: as reply-thread\n$/.test(toThread(REPLY)[0].jobs)) fail(`no job above the answer: ${toThread(REPLY)[0].jobs}`);
 same(toThread('coord-thread').length, 1, 'the Coordinator is told once: when the card opens, not again on the answer');
 same(toThread(MAIN).length, 0, 'Main is not woken');
 same(sim.questions('decision').length, 0, 'the card is closed');
@@ -1113,7 +1114,7 @@ same([sim.questions('decision').length, script.openCards.length], [0, 1], 'no ne
 
     def test_seeded_fault_skipping_the_reply_step_fails_the_happy_path(self):
         src = workflow_source("decision.ts")
-        anchor = "yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered));"
+        anchor = "yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered, /^[A-Z]{2,}-\\d+$/.test(itemKey) ? itemKey : jobAt(replyThreadId, opened.startedAtMs)));"
         self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
         mutant = src.replace(anchor, '{ state: "delivered", detail: "" };')
         scenario("decision-seeded-real-reply", HAPPY)

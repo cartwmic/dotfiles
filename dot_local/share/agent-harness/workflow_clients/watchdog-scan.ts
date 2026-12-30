@@ -1570,7 +1570,7 @@ async function remindLeads(now: number, leads: readonly LeadStop[], paths: Retur
     const completion = Math.max(0, ...pairs.map(pair => Number(pair[1])));
     const marker = LEAD_MARKER + (completion ? "check-" + completion : Date.parse(stop).toString(36));
     const message = repeat ? `Watchdog: repeated checks finished on ${pairs.map(([number]) => "#" + number).join(", ")}. Check the result. Keep any pause or hold in effect.` : LEAD_REMINDER;
-    const { ok } = await deliverNotice("no-alarm", threadId, message, { marker, told: (saved) => { saved.leads[threadId] = { stop, remindedAt: now, told: false, completion: completion || saved.leads[threadId]?.completion }; } });
+    const { ok } = await deliverNotice("no-alarm", threadId, message, { marker, job: jobAt(threadId, stop), told: (saved) => { saved.leads[threadId] = { stop, remindedAt: now, told: false, completion: completion || saved.leads[threadId]?.completion }; } });
     if (!ok) continue; // its `watchdog-delivery` row says why, and the next scan tries again
     sent += 1;
     appendWorkflowLog("watchdog-hourly", "reminded", "", { action: "watchdog-lead", threadId, minutes, repeat });
