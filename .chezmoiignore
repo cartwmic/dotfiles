@@ -627,17 +627,6 @@ Library/**
 Library/LaunchAgents/local.qmd-refresh.plist
 71_qmd_refresh_launchd.sh
 {{- end }}
-{{- if and (eq .profile "personal") (eq .chezmoi.os "darwin") }}
-{{- $qa := include "dot_config/private_agent-harness/schedule-approvals.yaml" | fromYaml }}
-{{- $qrow := dig "schedules" "qmd-refresh" (dict) $qa }}
-{{- $qby := dig "approved_by" "" $qrow }}
-{{- $qat := dig "approved_at" "" $qrow }}
-{{- $qok := and (eq (dig "enabled" false $qrow) true) (has .chezmoi.hostname (dig "hosts" (list) $qrow)) (ne ($qby | toString | trim) "") (ne ($qby | toString) "<nil>") (regexMatch "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$" ($qat | toString | trim)) }}
-{{- if not $qok }}
-# On personal Macs, the plist is deployed only while this host is approved in schedule-approvals.yaml; 71_qmd_refresh_launchd.sh removes any installed plist on refusal.
-Library/LaunchAgents/local.qmd-refresh.plist
-{{- end }}
-{{- end }}
 
 {{- $sk := includeTemplate "session_keepalive_config" . | fromJson }}
 {{- if ne .chezmoi.os "darwin" }}
