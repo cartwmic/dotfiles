@@ -221,9 +221,72 @@ class OwnerSide(unittest.TestCase):
         pages = support.page_server(self, {}, {})
         result = self.w.inputs(0, env={"HOME": str(root), "SHARTIFACTS_URL": pages})
         self.assertTrue(result["wake"])
-        self.assertEqual(len(self.read(result)), 3)
-        for exchange in self.read(result).values():
+        got = self.read(result)
+        self.assertEqual(len(got), 4)
+        self.assertEqual({tid.split("-")[1] for tid in got}, {"pi", "claude", "cursor", "antigravity"})
+        for exchange in got.values():
             self.assertEqual([text for _, text in exchange], ["Please batch updates", "I will batch them."])
+
+    def test_forked_pi_session_skips_inherited_entries_from_parent(self):
+        root = self.w.t3 / "home"
+        pi_dir = root / ".pi/agent/sessions/proj"
+        pi_dir.mkdir(parents=True)
+        parent = pi_dir / "parent.jsonl"
+        parent_rows = [
+            {"type": "session", "version": 3, "id": "pi-parent"},
+            {"type": "message", "id": "e1", "timestamp": self.at(1), "message": {"role": "user", "content": [{"type": "text", "text": "Fix the timer"}]}},
+            {"type": "message", "id": "e2", "timestamp": self.at(2), "message": {"role": "assistant", "content": [{"type": "text", "text": "I will fix the timer."}]}},
+        ]
+        parent.write_text("".join(json.dumps(r) + "\n" for r in parent_rows))
+        os.utime(parent, (world.N0.timestamp(), world.N0.timestamp()))
+        fork = pi_dir / "fork.jsonl"
+        fork_rows = [
+            {"type": "session", "version": 3, "id": "pi-fork", "parentSession": str(parent)},
+            *parent_rows[1:],
+            {"type": "message", "id": "e3", "timestamp": self.at(3), "message": {"role": "user", "content": [{"type": "text", "text": "Also check logs"}]}},
+            {"type": "message", "id": "e4", "timestamp": self.at(4), "message": {"role": "assistant", "content": [{"type": "text", "text": "I will check logs."}]}},
+        ]
+        fork.write_text("".join(json.dumps(r) + "\n" for r in fork_rows))
+        os.utime(fork, (world.N0.timestamp(), world.N0.timestamp()))
+        pages = support.page_server(self, {}, {})
+        result = self.w.inputs(0, env={"HOME": str(root), "SHARTIFACTS_URL": pages})
+        self.assertTrue(result["wake"])
+        exchanges = sorted(self.read(result).values())
+        self.assertEqual(exchanges, sorted([
+            [("cannot tell", "Fix the timer"), ("answer to possible owner", "I will fix the timer.")],
+            [("cannot tell", "Also check logs"), ("answer to possible owner", "I will check logs.")],
+        ]))
+
+    def test_antigravity_cutoff_and_cli_automatic_return_guard(self):
+        root = self.w.t3 / "home"
+        pages = support.page_server(self, {}, {})
+
+        def write_agy(folder, uuid, entries):
+            p = root / f".gemini/{folder}/brain/{uuid}/.system_generated/logs/transcript.jsonl"
+            p.parent.mkdir(parents=True)
+            p.write_text("".join(json.dumps(e) + "\n" for e in entries))
+            os.utime(p, (world.N0.timestamp(), world.N0.timestamp()))
+
+        # Pre-cutoff chat (began 2026-12-29) must be skipped even with a 2030 mtime and a 2030 follow-up.
+        write_agy("antigravity-cli", "old-auto", [
+            {"step_index": 1, "created_at": "2026-12-29T21:53:41Z", "type": "USER", "source": "USER_EXPLICIT", "content": "Old run"},
+            {"step_index": 2, "created_at": self.at(2), "type": "USER", "source": "USER_EXPLICIT", "content": "Later touch"},
+        ])
+        # Post-cutoff IDE chat must be read.
+        write_agy("antigravity-ide", "ide-chat", [
+            {"step_index": 1, "created_at": self.at(1), "type": "USER", "source": "USER_EXPLICIT", "content": "Check IDE promise"},
+            {"step_index": 2, "created_at": self.at(2), "type": "PLANNER_RESPONSE", "source": "MODEL", "content": "I will check it."},
+        ])
+        # Post-cutoff CLI chat with an automated-run marker must be reported as skipped, not read as owner chat.
+        write_agy("antigravity-cli", "auto-returned", [
+            {"step_index": 1, "created_at": self.at(1), "type": "USER", "source": "USER_EXPLICIT",
+             "content": "Local hook verification. Make two independent calls."},
+        ])
+        result = self.w.inputs(0, env={"HOME": str(root), "SHARTIFACTS_URL": pages})
+        self.assertTrue(result["wake"])
+        self.assertEqual(list(self.read(result).values()), [[("cannot tell", "Check IDE promise"), ("answer to possible owner", "I will check it.")]])
+        self.assertIn("1 antigravity-cli sessions skipped: automatic runs appear to have returned", (Path(result["out"]) / "NOT-READ.txt").read_text())
+        self.assertIn("1 antigravity-cli sessions skipped: automatic runs appear to have returned", result["text"])
 
     def test_pi_automated_keeps_sessions_out_of_owner_pi_folder(self):
         root = self.w.t3 / "home"
