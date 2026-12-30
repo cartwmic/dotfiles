@@ -97,25 +97,73 @@ test "seen version-shown guard, strict owner-text check, backlog draft, and pdf 
 
     let d_vers = Map.new<str, str>()
     d_vers.insert("m-0002", "2026-12-20T09:00:00Z")
+    store.items.push(Item {
+        id: "m-0003", subject: "OldAns", kind: "answer", title: "Old finished answer",
+        request: "Old Q", result: "Old A.", links: [],
+        asked_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z",
+        in_backlog: false, status: "unread",
+    })
+    d_vers.insert("m-0003", "2026-12-20T09:00:00Z")
     store.backlog_draft = .Some(BacklogDraft { rendered_at: "2026-12-26T10:00:00Z", before: "2026-12-25T00:00:00Z", versions: d_vers })
     let marked = try { apply_backlog_set_url(mut store, "https://shartifacts.example.invalid/view/bk1", "19 December backlog")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
     assert marked.ids.len() == 1u64
-    assert marked.ids[0u64] == "m-0002"
-    assert store.items[1u64].in_backlog
+    assert marked.ids[0u64] == "m-0003"
+    assert !store.items[1u64].in_backlog
+    assert store.items[2u64].in_backlog
 
     let bk = try { apply_seen(mut store, "main", [], no_ids.view_of(), .None, true, no_ex.view_of(), false, "msg-bk", "2026-12-26T10:35:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
     assert bk.ids.len() == 1u64
-    assert bk.ids[0u64] == "m-0002"
-    assert store.items[1u64].status == "seen"
-    assert (store.items[1u64].seen_version_at ?? "") == "2026-12-20T09:00:00Z"
+    assert bk.ids[0u64] == "m-0003"
+    assert store.items[2u64].status == "seen"
+    assert (store.items[2u64].seen_version_at ?? "") == "2026-12-20T09:00:00Z"
 
-    let restored = apply_unseen(mut store, .Some("m-0002"), .None, .None, "2026-12-26T10:40:00Z")
+    let restored = apply_unseen(mut store, .Some("m-0003"), .None, .None, "2026-12-26T10:40:00Z")
     assert restored.ids.len() == 1u64
-    assert store.items[1u64].status == "unread"
-    assert store.items[1u64].seen_version_at is .None
-    assert (store.items[1u64].restored_at ?? "") == "2026-12-26T10:40:00Z"
+    assert store.items[2u64].status == "unread"
+    assert store.items[2u64].seen_version_at is .None
+    assert (store.items[2u64].restored_at ?? "") == "2026-12-26T10:40:00Z"
 
     let scrubbed = scrub_sign_in_ids("message message:mcp:client%3Asecret-uuid-99:v1 rejected")
     assert !scrubbed.contains("secret-uuid-99")
     assert scrubbed.contains("mcp-client:v1")
+}
+
+test "single-source open_work and page flags, Talk with author, and backlog-page open-work guard" {
+    let store = empty_store()
+    store.items.push(Item {
+        id: "m-0010", subject: "Reading", kind: "doc", title: "Audit report",
+        request: "Saved update from mcp:author-thread-1", result: "Audit ready.",
+        links: ["https://shartifacts.example.invalid/view/a1"],
+        asked_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z",
+        in_backlog: false, status: "unread",
+    })
+    store.items.push(Item {
+        id: "m-0011", subject: "Chores", kind: "doc", title: "Cable checklist",
+        request: "Plug cables", result: "Waiting on you.",
+        open_work: true, author_thread: .Some("mcp:author-chore-1"),
+        links: ["https://shartifacts.example.invalid/view/ch1"],
+        asked_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z",
+        in_backlog: false, status: "unread",
+    })
+    store.items.push(Item {
+        id: "m-0012", subject: "Homelab", kind: "answer", title: "Old fan check",
+        request: "Check fan", result: "Fan ok.",
+        author_thread: .Some("mcp:author-ans-1"),
+        links: [],
+        asked_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z",
+        in_backlog: false, status: "unread",
+    })
+    assert is_page(store.items[0u64])
+    assert is_page(store.items[1u64]) && is_open_work(store.items[1u64])
+    assert !is_page(store.items[2u64]) && !is_open_work(store.items[2u64])
+
+    let rc = render_catchup(store, .None)
+    let txt = std.text.join(rc.lines, "\n")
+    assert txt.contains("Talk with author: t3-thread://v2/local/mcp:author-thread-1")
+    assert txt.contains("Talk with author: t3-thread://v2/local/mcp:author-chore-1")
+    assert !txt.contains("mcp:author-ans-1")
+
+    let bp = render_backlog_page(store, .Some("2026-12-25T00:00:00Z"))
+    assert bp.shown_ids.len() == 1u64
+    assert bp.shown_ids[0u64] == "m-0012"
 }

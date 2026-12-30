@@ -3475,10 +3475,23 @@ def consolidate_unread_lines(
 
     def _is_open_item(it: dict) -> bool:
         uid = str(it.get("id") or "")
+        if bool(it.get("open_work")) or str(it.get("kind") or "").strip().lower() in ("chore", "question", "unresolved"):
+            return True
         return is_unanswered_result(
             flat(it.get("result")),
             bool((links_map.get(uid) or {}).get("open_question")),
         )
+
+    def _author_thread(it: dict) -> str:
+        raw = str(it.get("author_thread") or "").strip()
+        if raw.startswith("mcp:") and len(raw) >= 10 and " " not in raw:
+            return raw
+        req = flat(it.get("request"))
+        if req.startswith("Saved update from mcp:"):
+            cand = req[18:].strip()
+            if len(cand) >= 10 and " " not in cand:
+                return cand
+        return ""
 
     # 1. Extract numbered items (`N. [m-xxxx] ...`), folded subjects, and preserve preamble/footer/unrecognized lines
     item_header_re = re.compile(r"^(\d+)\.\s+\[(m-\d+)\]\s+(.*)$")
@@ -3647,6 +3660,7 @@ def consolidate_unread_lines(
                 "request": flat(it.get("request")),
                 "result": flat(it.get("result")),
                 **({"background": it["background"]} if it.get("background") else {}),
+                **({"author_thread": _author_thread(it)} if _author_thread(it) else {}),
                 "links": list(it.get("links") or []),
                 "owner_message_id": am,
                 "owner_message_date": owner_date_i,
@@ -3699,6 +3713,9 @@ def consolidate_unread_lines(
         # A saved notice often uses the opening words of its own body as the title.
         prefix = "" if newest_res.startswith(newest_title) and not req_bit else f"{newest_title}{req_bit} — "
         out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {prefix}{newest_res}{newest_tag}")
+        newest_auth = _author_thread(newest)
+        if newest_auth and (str(newest.get("kind") or "") == "doc" or newest_open_flag):
+            out.append(f"Talk with author: t3-thread://v2/local/{newest_auth}")
         if newest_ending_display:
             out.append(f"Ending: {newest_ending_display}")
         links = _extra_links(newest, newest_res)
@@ -3734,6 +3751,11 @@ def consolidate_unread_lines(
                             out.append(f"  {o_ctx}")
 
         out.append(f"To clear: {clear_hint}")
+        # Hidden CommonMark link reference definitions (invisible in T3 chat, preserved in stored reply for exact-id tracking)
+        if all_group_ids:
+            out.append("")
+            for gid in all_group_ids:
+                out.append(f"[ur:{gid}]: #")
         out.append("")
 
     if unrecognized_lines:

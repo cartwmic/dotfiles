@@ -447,6 +447,7 @@ class JourneyAndParityTests(unittest.TestCase):
         blood = compiler()
         if blood:
             bdir = Path(tempfile.mkdtemp(prefix="ur-blood-bin-"))
+            cls.addClassCleanup(shutil.rmtree, bdir, True)
             out = bdir / "unread-results"
             done = subprocess.run(
                 [blood, "--db", str(bdir / "db"), "build", "--release", "-o", str(out)],
@@ -673,12 +674,12 @@ class JourneyAndParityTests(unittest.TestCase):
                 )
                 self.assertEqual(r_bp_set.returncode, 0, r_bp_set.stderr)
                 rec["backlog-set"] = (r_bp_set.returncode, r_bp_set.stdout)
-                self.assertIn("3 unread items", r_bp_set.stdout, "late item not in saved draft must NOT be marked in_backlog")
+                self.assertIn("2 unread items", r_bp_set.stdout, "late item and reading pages must NOT be marked in_backlog")
 
                 r_seen_bk = self.run_cli(runner, ["seen", "--backlog", "--owner-message", "message:mcp:client%3Avoice-client-99:v-bk"], state=st, log=lg)
                 self.assertEqual(r_seen_bk.returncode, 0, r_seen_bk.stderr)
                 rec["seen_backlog"] = (r_seen_bk.returncode, r_seen_bk.stdout)
-                self.assertEqual(r_seen_bk.stdout, "Cleared 3 items: What is TextFold, Homelab plan, Dell test speed.\n")
+                self.assertEqual(r_seen_bk.stdout, "Cleared 2 items: What is TextFold, Dell test speed.\n")
 
                 after_bk = json.loads(st.read_text(encoding="utf-8"))
                 m5 = next(it for it in after_bk["items"] if it["id"] == "m-0005")
@@ -1481,6 +1482,83 @@ else:
                 self.assertEqual(sorted(l2.get("ingested_notice_ids") or []), ["n-done-1", "n-new-2"])
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def test_single_source_flags_author_links_and_backlog_open_work_guard(self):
+        runners = [[sys.executable, "-I", str(PY_SCRIPT)]]
+        if self.blood_bin:
+            runners.append([str(self.blood_bin)])
+
+        # 1. Single-source normalize_item_flags preserves open_work=True when chore/question/unresolved gets a doc link across all apply_ops branches
+        mem_store = UR.empty_store()
+        UR.apply_ops(
+            mem_store,
+            {"updates": [], "adds": [
+                {
+                    "subject": "Chores", "kind": "chore", "title": "Cable checklist",
+                    "request": "Plug in rack cables", "result": "Waiting on you.",
+                    "links": ["https://shartifacts.example.invalid/view/cable-check"],
+                    "author_thread": "mcp:author-chore-1",
+                    "source_message_id": "s-ch1", "asked_at": "2026-12-20T01:00:00Z", "updated_at": "2026-12-20T01:05:00Z",
+                },
+                {
+                    "subject": "Homelab", "kind": "answer", "title": "Old fan check",
+                    "request": "Check fan", "result": "Fan ok.",
+                    "author_thread": "mcp:author-ans-1",
+                    "source_message_id": "s-ans1", "asked_at": "2026-12-20T01:00:00Z", "updated_at": "2026-12-20T01:05:00Z",
+                },
+            ]},
+            self.db,
+            self.sign_in,
+        )
+        # Older-timestamp link merge onto a chore must keep open_work=True
+        UR.apply_ops(
+            mem_store,
+            {"updates": [{
+                "id": "m-0001", "kind": "doc",
+                "links": ["https://shartifacts.example.invalid/view/cable-check-old"],
+                "updated_at": "2026-12-19T01:00:00Z", "source_message_id": "s-ch-old",
+            }], "adds": []},
+            self.db,
+            self.sign_in,
+        )
+        ch_item = mem_store["items"][0]
+        self.assertTrue(UR.is_page(ch_item))
+        self.assertTrue(UR.is_open_work(ch_item))
+
+        # 2. Parity across Python and native Blood: Talk with author:, .links.json open_question, and backlog-page skipping open work & pages
+        for runner in runners:
+            st = self.tmp / f"flags-{Path(runner[0]).name}.json"
+            lg = self.tmp / f"flags-{Path(runner[0]).name}.jsonl"
+            st_doc = json.loads(json.dumps(mem_store))
+            st_doc["items"].append({
+                "id": "m-0003", "subject": "Questions", "kind": "answer", "title": "Legacy open Q",
+                "request": "Saved update from mcp:author-q-1", "result": "Checking with lead.",
+                "links": [], "asked_at": "2026-12-20T02:00:00Z", "asked_message_id": "a3",
+                "updated_at": "2026-12-20T02:05:00Z", "recorded_at": "2026-12-20T02:05:00Z",
+                "source_message_id": "s3", "in_backlog": False, "status": "unread",
+            })
+            st.write_text(json.dumps(st_doc, indent=2) + "\n", encoding="utf-8")
+            st.with_suffix(".links.json").write_text(json.dumps({"items": {"m-0003": {"open_question": True}}}), encoding="utf-8")
+
+            r_ren = self.run_cli(runner, ["render"], state=st, log=lg)
+            self.assertEqual(r_ren.returncode, 0, r_ren.stderr)
+            self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-chore-1", r_ren.stdout)
+            self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-q-1", r_ren.stdout)
+            self.assertNotIn("mcp:author-ans-1", r_ren.stdout)
+
+            r_bp = self.run_cli(runner, ["backlog-page", "--before", "2026-12-25T00:00:00Z", "--save-draft"], state=st, log=lg)
+            self.assertEqual(r_bp.returncode, 0, r_bp.stderr)
+            self.assertIn("Old fan check", r_bp.stdout)
+            self.assertNotIn("Cable checklist", r_bp.stdout)
+            self.assertNotIn("Legacy open Q", r_bp.stdout)
+
+            r_set = self.run_cli(runner, ["backlog-page", "--set-url", "https://shartifacts.example.invalid/view/bk-open"], state=st, log=lg)
+            self.assertEqual(r_set.returncode, 0, r_set.stderr)
+            self.assertIn("1 unread items", r_set.stdout)
+            after = {it["id"]: it for it in json.loads(st.read_text(encoding="utf-8"))["items"]}
+            self.assertFalse(after["m-0001"]["in_backlog"])
+            self.assertTrue(after["m-0002"]["in_backlog"])
+            self.assertFalse(after["m-0003"]["in_backlog"])
 
 
 if __name__ == "__main__":

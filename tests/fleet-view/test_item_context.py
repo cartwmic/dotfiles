@@ -1155,6 +1155,57 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             finally:
                 fake_plane.close()
 
+    def test_consolidated_verbatim_blocks_hidden_ids_and_author_links(self):
+        """Consolidated unread blocks emit Talk with author:, trailing invisible CommonMark [ur:m-xxxx]: # lines,
+        and invalidate memos when author_thread or open_work changes."""
+        items = [
+            {
+                "id": "m-0101", "status": "unread", "in_backlog": False, "subject": "Reading",
+                "kind": "doc", "title": "Architecture page", "request": "Read page",
+                "result": "Page ready.", "links": ["https://shartifacts.example.invalid/view/arch1"],
+                "author_thread": "mcp:author-thread-1", "updated_at": "2026-12-30T05:00:00Z",
+            },
+            {
+                "id": "m-0102", "status": "unread", "in_backlog": False, "subject": "Cables",
+                "kind": "chore", "title": "Plug in patch cable", "request": "Saved update from mcp:author-chore-1",
+                "result": "Waiting on you.", "links": [], "open_work": True, "updated_at": "2026-12-30T05:01:00Z",
+            },
+        ]
+        unread_lines = [
+            "1. [m-0101] Architecture page — Read page",
+            "   Page ready. https://shartifacts.example.invalid/view/arch1",
+            "2. [m-0102] Plug in patch cable — Saved update from mcp:author-chore-1",
+            "   Waiting on you.",
+        ]
+        ctx_bundle = {
+            "unread_items": items,
+            "unread_by_id": {it["id"]: it for it in items},
+            "unread_resolved_keys": {},
+            "links_map": {},
+            "t3_messages": {},
+            "next_asst_by_msg": {},
+            "looked_up_mids": set(),
+            "pr_keys": {},
+            "allowed_projects": set(),
+            "contexts_for": lambda ks: [],
+            "plane_error": None,
+        }
+        out, _, _, _ = ic.consolidate_unread_lines(unread_lines, ctx_bundle)
+        text = "\n".join(out)
+        self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-thread-1", text)
+        self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-chore-1", text)
+        self.assertIn("\n\n[ur:m-0101]: #\n", text)
+        self.assertIn("\n\n[ur:m-0102]: #\n", text)
+
+        # Changing author_thread must invalidate the subject memo fingerprint
+        h1 = re.findall(r"=== subject:reading@([0-9a-f]{16}) ===", text)
+        self.assertEqual(len(h1), 1)
+        items[0]["author_thread"] = "mcp:author-thread-2"
+        out2, _, _, _ = ic.consolidate_unread_lines(unread_lines, ctx_bundle)
+        h2 = re.findall(r"=== subject:reading@([0-9a-f]{16}) ===", "\n".join(out2))
+        self.assertEqual(len(h2), 1)
+        self.assertNotEqual(h1[0], h2[0])
+
     def test_consolidation_merged_suppression_preamble_and_chat_for(self):
         """One entry per subject, duplicate Merged notice suppression + clear-hint inclusion,
         generic Saved news prefix grouping, Note: preamble preservation, concise default footer,

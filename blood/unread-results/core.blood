@@ -67,6 +67,11 @@ pub struct Item {
     pub title: str = "",
     pub request: str = "",
     pub result: str = "",
+    @std.Json(omit_empty: true)
+    pub background: Option<str> = .None,
+    pub open_work: bool = false,
+    @std.Json(omit_empty: true)
+    pub author_thread: Option<str> = .None,
     pub links: Vec<str> = [],
     pub asked_at: str = "",
     pub asked_message_id: str = "",
@@ -234,12 +239,50 @@ pub fn is_doc_url(url: str) -> bool {
         || path.ends_with(".txt")
 }
 
-pub fn is_doc_item(item: Item) -> bool {
+pub fn is_page(item: Item) -> bool {
     if item.kind == "doc" { return true }
     for l in item.links {
         if is_doc_url(l) { return true }
     }
     false
+}
+
+pub fn is_doc_item(item: Item) -> bool {
+    is_page(item)
+}
+
+pub fn is_open_work(item: Item) -> bool {
+    if item.open_work { return true }
+    let k = ascii_lower(std.text.trim(item.kind))
+    if k == "chore" || k == "question" || k == "unresolved" { return true }
+    let low = ascii_lower(flat(item.result))
+    low.is_empty()
+        || low.starts_with("waiting — no answer yet")
+        || low.starts_with("waiting - no answer yet")
+        || low.starts_with("no answer yet")
+        || low.starts_with("not answered yet")
+        || low.starts_with("has not been answered")
+}
+
+pub fn effective_author_thread(item: Item) -> Option<str> {
+    if item.author_thread is .Some(a) {
+        let t = std.text.trim(a)
+        if t.starts_with("mcp:") && t.len() >= 10u64 && !t.contains(" ") { return .Some(t) }
+    }
+    let req = flat(item.request)
+    if req.starts_with("Saved update from mcp:") {
+        let cand = std.text.trim(req[18u64..req.len()])
+        if cand.len() >= 10u64 && !cand.contains(" ") { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn author_thread_line(item: Item) -> Option<str> {
+    if !is_page(item) && !is_open_work(item) { return .None }
+    match effective_author_thread(item) {
+        .Some(tid) => .Some("Talk with author: t3-thread://v2/local/${tid}"),
+        .None => .None,
+    }
 }
 
 pub fn first_sentence(text: str) -> str {
@@ -415,6 +458,7 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
             let heading = if !flat(it.title).is_empty() { flat(it.title) } else { flat(it.subject) }
             lines.push("${n}. [${it.id}] ${heading} — ${flat(it.request)}")
             lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
+            if author_thread_line(it) is .Some(al) { lines.push("   ${al}") }
         }
     }
     if !new_ans.is_empty() {
@@ -426,6 +470,7 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
             let heading = if !flat(it.title).is_empty() { flat(it.title) } else { flat(it.subject) }
             lines.push("${n}. [${it.id}] ${heading} — ${flat(it.request)}")
             lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
+            if author_thread_line(it) is .Some(al) { lines.push("   ${al}") }
         }
     }
     if !old_docs.is_empty() {
@@ -449,6 +494,7 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
                     let lnk = if !it.links.is_empty() { " ${it.links[0u64]}" } else { "" }
                     lines.push("${n}. [${it.id}] ${flat(it.title)} — ${first_sentence(it.result)}${lnk}")
                 }
+                if author_thread_line(it) is .Some(al) { lines.push("   ${al}") }
             }
         }
     }
@@ -558,7 +604,7 @@ pub fn render_backlog_page(store: Store, before: Option<str>) -> RenderOut {
     let versions = Map.new<str, str>()
     let shown_ids: Vec<str> = []
     for it in store.items {
-        if it.status != "unread" { continue }
+        if it.status != "unread" || is_open_work(it) || is_page(it) { continue }
         let eligible = match before {
             .Some(cut) if !cut.is_empty() => !(std.text.cmp(item_time(it), cut) is .Greater),
             _ => true,
@@ -827,7 +873,7 @@ pub fn apply_backlog_set_url(mut store: Store, url: str, label: str) -> IdVersio
     let marked_ids: Vec<str> = []
     let marked_versions = Map.new<str, str>()
     for i in 0u64..store.items.len() {
-        if store.items[i].status != "unread" { continue }
+        if store.items[i].status != "unread" || is_open_work(store.items[i]) || is_page(store.items[i]) { continue }
         let .Some(draft_ver) = draft.versions.lookup(store.items[i].id) else { continue }
         if std.text.cmp(item_time(store.items[i]), draft_ver) is .Greater { continue }
         store.items[i].in_backlog = true
