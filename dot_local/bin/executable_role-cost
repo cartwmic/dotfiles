@@ -5,7 +5,7 @@ An estimate. Every dollar comes from `t3 usage cost`; there is no price here. T3
 tokens of their calls that day (from local usage caches when present, else finished turns), each kind of token (new input, cache read, cache write, output) by itself. A turn without a model counts for every model of its provider in the role summary.
 The breakdown follows task-cost and counts it only for a provider with one priced model that day. Cost with no matching turn has job "unassigned" and role "not placed", or "outside T3" when T3 says it was used outside it, so the rows always add up to T3's total.
 Helper calls found in local usage caches are priced in the breakdown; any remaining T3 `otherUsage` (which names no model) is shown separately as unpriced helper input and output.
-A thread's role is the `Seat:` line at the top of its first user message. Without one it is the T3 instance made for a role (seat-lead) that the thread ran on. Any other has "no role named".
+A thread's role is the `Seat:` line at the top of its first user message. Without one it is the T3 instance made for a role (seat-lead) that the turn ran on. Any other has "no role named".
 
 role-cost --breakdown: JSON rows by UTC day, job, role and token kind with counts and estimated cents, followed by helper usage, missing turn counts and unpriced records.
 Each turn takes its job from task-cost. A turn with no record of its job appears as "unassigned".
@@ -45,7 +45,7 @@ SAME_MODEL = {"gemini-helium": "gemini-4-helium"}   # what turns call it: what t
 # a thread whenever one of its turns finishes, so a thread last updated before the first day has no turn in it.
 TURNS = """
     select t.provider_turn_id, t.thread_id, p.driver, t.started_at, t.completed_at, json_extract(t.payload_json, '$.turnTokenUsage'),
-           t.provider_thread_id, json_extract(t.payload_json, '$.nativeTurnRef.nativeId')
+           t.provider_thread_id, json_extract(t.payload_json, '$.nativeTurnRef.nativeId'), p.provider_instance_id
     from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id
     where p.updated_at >= ? and (t.completed_at >= ? or t.completed_at is null) and coalesce(t.started_at, t.completed_at) < ?"""
 PROVIDER_THREADS = """
@@ -55,9 +55,6 @@ PROVIDER_THREADS = """
 FIRST_MESSAGE = """
     select substr(json_extract(payload_json, '$.text'), 1, 2000) from orchestration_v2_projection_messages
     where thread_id = ? and role = 'user' order by created_at, message_id limit 1"""
-INSTANCE = """
-    select provider_instance_id from orchestration_v2_projection_provider_threads
-    where thread_id = ? and provider_instance_id != driver order by updated_at desc limit 1"""
 USAGE_OF_A_TURN = "the turnTokenUsage of a turn in T3's database"
 NO_ROLE = "no role named"
 OUTSIDE = "outside T3"
@@ -65,7 +62,7 @@ EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 DAY_MS = 86_400_000
 
 # `end` and `usage` are None while the turn runs. Times are milliseconds.
-Turn = collections.namedtuple("Turn", "id thread provider start end usage")
+Turn = collections.namedtuple("Turn", "id thread provider start end usage instance")
 # Tokens used at one moment: a call from the local caches, or a whole finished turn that they do not have. `turn` is None when no turn has the call,
 # `counts` when T3 has none, `near` says that the turn is only the nearest one, `helper` that a helper inside the turn made the call.
 Call = collections.namedtuple("Call", "at provider models counts turn near helper")
@@ -130,15 +127,15 @@ def read_cost(t3):
 
 
 class Roles:
-    """The role of each thread, read when it is asked for."""
+    """The role of a turn: the seat its thread names, read when it is asked for, else the T3 instance made for a role that the turn ran on."""
 
     def __init__(self, db):
         self.db, self.known, self.messages = db, {}, False
 
-    def of(self, thread):
-        if thread not in self.known:
-            self.known[thread] = self.read(thread)
-        return self.known[thread]
+    def of(self, turn):
+        if turn.thread not in self.known:
+            self.known[turn.thread] = self.read(turn.thread)
+        return self.known[turn.thread] or turn.instance or NO_ROLE
 
     def read(self, thread):
         first = self.db.execute(FIRST_MESSAGE, (thread,)).fetchone()
@@ -149,8 +146,7 @@ class Roles:
         if seat:
             word = seat[1].lower()
             return SAME_ROLE.get(word, word)
-        instance = self.db.execute(INSTANCE, (thread,)).fetchone()
-        return instance[0].removeprefix("seat-") if instance else NO_ROLE
+        return None
 
 
 def task_labels(since, until, action):
@@ -386,11 +382,12 @@ def read_calls(db, userdata, t0, t1):
     for pth, driver, native in db.execute(PROVIDER_THREADS, (before,)):
         if native:
             sessions.setdefault((PROVIDERS.get(driver, driver), native), pth)
-    for id_, thread, driver, started, done, usage, pth, native in db.execute(TURNS, (before, before, day_of(t1))):
+    for id_, thread, driver, started, done, usage, pth, native, instance in db.execute(TURNS, (before, before, day_of(t1))):
         provider = PROVIDERS.get(driver, driver)
         if provider == "antigravity" and native and ":" in native:
             sessions[provider, native.split(":", 1)[0]] = pth
-        turns[id_] = Turn(id_, thread, provider, iso_to_ms(started or done), iso_to_ms(done), json.loads(usage) if usage else None)
+        turns[id_] = Turn(id_, thread, provider, iso_to_ms(started or done), iso_to_ms(done), json.loads(usage) if usage else None,
+                          None if instance in (None, driver) else instance.removeprefix("seat-"))
         by_thread[pth].append(turns[id_])
     for of_thread in by_thread.values():
         of_thread.sort(key=lambda turn: (turn.start, turn.end or 0))
@@ -568,7 +565,7 @@ def breakdown(days, action, t3, jobs):
         if turn is None:
             return Payer(day, "unassigned", "not placed", "no turn")
         job, how = jobs.get(turn.id, ("unassigned", "no record"))
-        return Payer(day, job, roles.of(turn.thread), how)
+        return Payer(day, job, roles.of(turn), how)
 
     asked = Asked(day_start(days.since), day_start(days.until) + DAY_MS, days.thread, days.through and to_ms(days.through))
     usage = read_turns(days.since, days.until, asked, payer, {key[1:] for key in costs})
@@ -614,7 +611,7 @@ def one_thread(days, t3):
 
 def report(since, until, t3):
     asked = Asked(day_start(since), day_start(until) + DAY_MS)
-    usage = read_turns(since, until, asked, lambda turn, _day, roles: roles.of(turn.thread) if turn else "not placed")
+    usage = read_turns(since, until, asked, lambda turn, _day, roles: roles.of(turn) if turn else "not placed")
     total, costs, units, unpriced = read_cost(t3)
     period = since.isoformat() if since == until else "%s to %s" % (since, until)
     no_price = "T3 had no price for %s of its records, so what they cost is not in these figures." % format(unpriced, ",")

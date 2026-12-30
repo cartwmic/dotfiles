@@ -459,8 +459,12 @@ for line in {lines!r}:
         self.turn("Seat: Lead", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), instance="seat-scout")
         for line, instance in (("hello", "seat-lead"), ("hello", "coordinator"), ("hello", None), (quoted, None), (None, None)):
             self.turn(line, "claudeAgent", usage(1, 0, 0, 0, "claude-a"), instance=instance)
-        self.cost(bucket("claude", "claude-a", 6, 0, 0, 0))
-        self.assertEqual(self.table(), {"lead": 2, "coordinator": 1, "no role named": 3})
+        self.cost(bucket("claude", "claude-a", 7, 0, 0, 0))
+        # The chat of seat-lead ran on the plain program later: that turn has no role from the earlier instance.
+        t3_store.add(self.userdata.parent, TABLES + "provider_threads", provider_thread_id="later", thread_id="t3", driver="claudeAgent", provider_instance_id="claudeAgent", updated_at=DAY + "T13:00:00Z")
+        t3_store.add(self.userdata.parent, TABLES + "provider_turns", provider_turn_id="later", thread_id="t3", provider_thread_id="later", completed_at=DAY + "T13:00:00Z",
+                     payload_json=json.dumps({"turnTokenUsage": usage(1, 0, 0, 0, "claude-a")}))
+        self.assertEqual(self.table(), {"lead": 2, "coordinator": 1, "no role named": 4})
         self.assertNotIn("hello", self.text)
 
     # What it says beside the table.
