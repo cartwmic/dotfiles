@@ -273,14 +273,14 @@ class GithubSyncTest(Base):
         self.assertEqual(len(self.plane.projects["GH"].comments), 5, "one comment each, not repeated")
 
     def test_a_label_this_account_may_not_create_is_left_out_and_named_in_the_log_and_the_rest_goes_through(self):
-        self.world(("o/r", [gh_issue(1, "One", labels=("known",))]))
+        self.world(("o/r", [gh_issue(1, "One", labels=("known",)), gh_issue(3, "Three", labels=("second",))]))
         self.sync()
         self.plane.no_new_labels = True
-        self.world(("o/r", [gh_issue(1, "One changed", labels=("known", "fresh")), gh_issue(2, "Two", labels=("fresh",))]))
+        self.world(("o/r", [gh_issue(1, "One changed", labels=("second", "fresh")), gh_issue(2, "Two", labels=("fresh",)), gh_issue(3, "Three", labels=("second",))]))
         self.plane.requests.clear()
         self.assertEqual(self.sync()[0], 0)
         self.assertEqual(self.plane.by_key("GH", "o/r#1")["name"], "One changed")
-        self.assertIn("gh:known", self.plane.label_names("GH", "o/r#1"))
+        self.assertEqual(self.plane.label_names("GH", "o/r#1"), {"src:github", "gh:second"}, "the old one off, the new known one on")
         self.assertEqual(self.plane.label_names("GH", "o/r#2"), {"src:github"})
         self.assertEqual(self.e.last()["labels_left_out"], ["gh:fresh"])
         self.assertEqual(sum(1 for q in self.plane.requests if q[0] == "POST" and "/labels/" in q[1]), 1, "asked once per run, not once per item")
@@ -297,7 +297,7 @@ class GithubSyncTest(Base):
         for _ in range(2):
             self.assertEqual(self.sync()[0], 0)
             row = self.e.last()
-            self.assertEqual((row["labels_left_out"], row["counts"]["warnings"]), (["upstream-vanished"], 1))
+            self.assertEqual((row["labels_left_out"], row["counts"]["warnings"], row["counts"]["vanished"]), (["upstream-vanished"], 1, 0))
             self.assertEqual(json.dumps(self.plane.by_key("GH", "o/gone#1"), sort_keys=True), before, "the whole ticket stays as it is")
         self.assertEqual(self.plane.projects["GH"].comments, [])
 

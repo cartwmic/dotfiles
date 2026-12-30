@@ -307,10 +307,21 @@ class CompleteTest(Base):
 
     def test_a_filed_label_this_account_may_not_create_makes_no_ticktick_call_and_no_failed_sync(self):
         self.tasks([task("a", "A", "p1")])
+        self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE="0")
         self.plane.no_new_labels = True
         code, _, _ = self.run_sync()
         self.assertEqual((code, self.results(), posts(self.tick)), (0, {"a": "complete_failed:label"}, []))
         self.assertIn("ticktick-filed", self.e.last()["labels_left_out"])
+
+    def test_a_task_whose_tag_did_not_reach_its_ticket_stays_open(self):
+        self.tasks([task("a", "A", "p1", tags=["known"])])
+        self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE="0")
+        self.plane.projects["TT"].labels.append({"id": "lb-filed", "name": "ticktick-filed"})
+        self.plane.no_new_labels = True
+        self.tasks([task("a", "A", "p1", tags=["known", "fresh"])])
+        for _ in range(2):
+            self.assertEqual(self.run_sync()[0], 0)
+            self.assertEqual((self.results(), posts(self.tick)), ({"a": "complete_failed:label-missing"}, []))
 
     def test_a_bad_path_id_is_a_logged_failure_not_a_failed_sync(self):
         self.tasks([task("..", "Odd", "p1")])

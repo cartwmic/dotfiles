@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 
 import plane_sync_runlog as runlog
-from plane_sync_model import hash16, read_marker
+from plane_sync_model import desired_labels, hash16, read_marker
 from plane_sync_plane import BudgetStop, Failure, quote
 from plane_sync_ticktick import TIMEOUT_SECONDS, TickTickHttp, base
 
@@ -76,6 +76,8 @@ def read_back(plane, project, rec):
         return None, "complete_failed:plane-hidden"
     if read_marker(item.get("description_html")) != hash16(rec):
         return None, "complete_failed:readback-mismatch"
+    if not {project.label_id.get(name) for name in desired_labels(rec)} <= set(item.get("labels") or []):
+        return None, "complete_failed:label-missing"   # a tag or list that never reached Plane would leave the owner's sight with the task
     return item, None
 
 
