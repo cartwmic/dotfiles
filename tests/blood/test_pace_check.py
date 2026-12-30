@@ -77,6 +77,7 @@ class PaceCheckCli(unittest.TestCase):
         self.t3_db = self.t3_home / "userdata/statev2.sqlite"
         self.workflows_log = self.dir / "workflows.jsonl"
         self.off_file = self.dir / "pace-check.off"
+        _write_fake_bin(self.dir / "systemctl", "exit 0")
         self.sends_log = self.dir / "t3-sends.jsonl"
         self.fail_flag = self.dir / "t3-fail"
         # Validate exact real `t3 thread send <thread> -` CLI contract (reject unknown flags like --client-request-id, require stdin `-`).
@@ -199,6 +200,7 @@ class PaceCheckCli(unittest.TestCase):
         assert self._binary is not None
         env = {
             **os.environ,
+            "PATH": f"{self.dir}:{os.environ['PATH']}",
             "HOME": str(self.dir),
             "XDG_STATE_HOME": str(self.dir / "state"),
             "T3_ACP_MCP_NODE": "",
@@ -320,6 +322,8 @@ class PaceCheckCli(unittest.TestCase):
         self.assertIn("queued for waiting", self.sends_log.read_text().splitlines()[-1])
 
     def protected_chats(self):
+        # Populate the runs table even when no eligible chat is running.
+        self._add_run("main-run", "main-thread-1", "codex", "gpt", "2026-12-28T05:55:00Z", None)
         self._add_thread("main-thread-1", "codex", "gpt", "Renamed main", seat="Main")
         self._add_thread("coord-thread-1", "codex", "gpt", "Renamed coordinator", seat="Coordinator")
 
@@ -337,11 +341,58 @@ class PaceCheckCli(unittest.TestCase):
                          ("PACE_CHECK_MAIN_THREAD_ID", "deleted")):
             with self.subTest(bad=bad):
                 self.state_dir = self.dir / ("state-" + bad)
-                stop = self.run_cli("stop", "codex", extra_env={key: bad, "T3_ACP_MCP_NODE": str(bridge)})
+                stop = self.run_cli("stop", "codex", extra_env={key: bad, "T3CODE_THREAD_ID": "operator", "T3_ACP_MCP_NODE": str(bridge)})
                 self.assertEqual(stop.returncode, 1)
                 self.assertIn(key, stop.stderr)
                 self.assertFalse((self.dir / "called").exists())
                 self.assertFalse((self.state_dir / "queue.json").exists())
+
+                row = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])
+                self.assertEqual((row["action"], row["outcome"], row["plan"], row["thread"]),
+                                 ("stop", "refused", "codex", "operator"))
+                self.assertIn(key, row["error"])
+
+    def test_stop_checks_all_runs_even_after_empty_discovery(self):
+        self.protected_chats()
+        _write_fake_bin(self.dir / "sleep", "exit 1")
+        bridge = self.dir / "snapshot.py"
+        bridge.write_text("""
+import json, os, pathlib, sys
+first = pathlib.Path(os.environ['HOME']) / 'seen'
+assert sys.argv[-2] == 't3_thread_list'
+assert 'cursor' not in json.loads(sys.argv[-1])
+out = {'threads': []}
+if first.exists():
+    out['threads'] = [{'threadId': 'late', 'providerInstanceId': 'codex', 'status': 'running'}]
+elif os.environ.get('TRUNCATED'):
+    out['nextCursor'] = 1
+first.touch()
+print(json.dumps({'structuredContent': out}))
+""")
+        for truncated in ("", "yes"):
+            with self.subTest(truncated=truncated):
+                (self.dir / "seen").unlink(missing_ok=True)
+                stop = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": sys.executable,
+                                    "T3_ACP_MCP_ENTRYPOINT": str(bridge), "TRUNCATED": truncated})
+                self.assertEqual(stop.returncode, 1, stop.stdout)
+                self.assertIn("incomplete" if truncated else "late", stop.stderr)
+                self.assertNotIn("Stopped codex", stop.stdout)
+
+    def test_stop_reports_incomplete_wait_discovery(self):
+        self.protected_chats()
+        bridge = _write_fake_bin(self.dir / "bridge", """echo '{"structuredContent":{"threads":[]}}'""")
+        for script, reason in (("exit 1", "systemctl"), ("echo run-and-wake-lost.scope", "run-and-wake-lost.scope")):
+            with self.subTest(reason=reason):
+                _write_fake_bin(self.dir / "systemctl", script)
+                stop = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": ""})
+                self.assertEqual(stop.returncode, 1, stop.stdout)
+                self.assertIn("cleanup incomplete", stop.stderr)
+                self.assertIn("run_and_wake=incomplete", stop.stderr)
+                self.assertIn(reason, stop.stderr)
+                self.assertIn("unscoped", stop.stderr)
+                row = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])
+                self.assertEqual(row["outcome"], "partial")
+                self.assertIn(reason, row["error"])
 
     def test_stop_protects_caller(self):
         self.protected_chats()
@@ -412,9 +463,11 @@ class PaceCheckCli(unittest.TestCase):
         bridge.write_text(
             "import json, os, subprocess, sys\n"
             "assert sys.argv[-2] == 't3_thread_list'\n"
-            "for tid in ['one', 'two']:\n"
+            "marker = os.path.join(os.environ['HOME'], 'observed')\n"
+            "for tid in ([] if os.path.exists(marker) else ['one', 'two']):\n"
             "    p = subprocess.check_output([os.environ['BINARY'], 'hook', 'antigravity'], env=dict(os.environ, T3CODE_THREAD_ID=tid), input=json.dumps(dict(invocationNum=0, lastUserInput='work for '+tid, transcriptPath='missing')).encode())\n"
             "    assert json.loads(p)['terminationBehavior'] == 'terminate'\n"
+            "open(marker, 'a').close()\n"
             "print(json.dumps({'structuredContent': {'threads': []}}))\n"
         )
         stop = self.run_cli("stop", "gemini", extra_env={"T3_ACP_MCP_NODE": sys.executable,
@@ -1467,7 +1520,7 @@ class PaceCheckCli(unittest.TestCase):
         self.assertIn("Programs outside T3 were not stopped", stop_no_mcp.stderr)
 
         # 3) Stateful fake T3_ACP_MCP_NODE covering:
-        #    - offset-sliced pagination with mutation on cancel/interrupt (discovery-before-mutation)
+        #    - complete snapshots before and after interrupts
         #    - local lead + local delegated helper (`task_cancel` + `t3_thread_interrupt`)
         #    - waiting `run-and-wake` scope stopped via `systemctl --user stop`
 
@@ -1497,11 +1550,8 @@ class PaceCheckCli(unittest.TestCase):
             "st = json.loads(open(state_path).read())\n"
             "assert not payload.get('environmentId')\n"
             "if tool == 't3_thread_list':\n"
-            "    cur = int(payload.get('cursor') or 0)\n"
-            "    arr = st['local_threads']\n"
-            "    page = arr[cur:cur+1]\n"
-            "    out = {'threads': page}\n"
-            "    if cur + 1 < len(arr): out['nextCursor'] = cur + 1\n"
+            "    assert 'cursor' not in payload\n"
+            "    out = {'threads': st['local_threads']}\n"
             "    print(json.dumps({'structuredContent': out}))\n"
             "elif tool == 'task_cancel' and st.get('refuse_cancel'):\n"
             "    print(json.dumps({'isError': True, 'content': [{'type': 'text', 'text': 'cancellation refused'}]}))\n"
@@ -1556,6 +1606,8 @@ class PaceCheckCli(unittest.TestCase):
         self.assertTrue(st_after["queues"]["t-cx-hi"])
         self.assertIn("t-cx-hi", json.loads(self.run_cli("list", "--json").stdout)["stopped_threads"])
         calls = [json.loads(line) for line in mcp_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([c["tool"] for c in calls].count("t3_thread_list"), 2)
+        self.assertIn("unscoped", stop_ok.stdout)
         self.assertIn("node:delegated-task:helper-1", [c["payload"]["taskId"] for c in calls if c["tool"] == "task_cancel"])
         self.assertFalse(any(c["tool"] in ("t3_environment_links", "t3_queue") for c in calls))
         self.assertIn("run-and-wake-test1.scope", systemctl_log.read_text(encoding="utf-8"))

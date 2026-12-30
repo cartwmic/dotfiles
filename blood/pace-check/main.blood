@@ -1904,9 +1904,16 @@ priv fn stop_plan_run_and_wake(
         std.sys.arg(mut cmd, a)
     }
     std.sys.timeout(mut cmd, 5_000_000_000u64)
-    let res = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return (0u64, 0u64), std.sys.Nonzero { .. } => return (0u64, 0u64) }
+    let discovery: Option<str> = try {
+        let res = std.sys.Process.run(cmd)?
+        match res.status { .Code { code } if code == 0 && !res.timed_out => .Some(res.stdout), _ => .None }
+    } catch { std.sys.IoError { .. } => .None, std.sys.Nonzero { .. } => .None }
+    let .Some(listing) = discovery else {
+        failures.push("systemctl could not list managed waits")
+        return (0u64, 1u64)
+    }
     let active_scopes: Vec<str> = []
-    for line in res.stdout.lines() {
+    for line in listing.lines() {
         let t = line.trim()
         if t.is_empty() { continue }
         let parts = t.split(" ")
@@ -1929,12 +1936,21 @@ priv fn stop_plan_run_and_wake(
     let stopped_count: u64 = 0u64
     let failed_count: u64 = 0u64
     for sc in active_scopes {
-        let .Some(th) = scope_thread.lookup(sc) else { continue }
+        let .Some(th) = scope_thread.lookup(sc) else {
+            failures.push("unknown chat for $sc")
+            failed_count += 1u64
+            continue
+        }
         if str_in(exempt_threads, th) { continue }
         let match_plan = str_in(stopped_threads, th)
         if !match_plan {
             let m = lookup_thread_meta(paths, th)
-            if !m.driver.is_empty() && normalize_plan(m.driver, m.model) == plan { match_plan = true }
+            if m.driver.is_empty() {
+                failures.push("unknown plan for $sc")
+                failed_count += 1u64
+                continue
+            }
+            match_plan = normalize_plan(m.driver, m.model) == plan
         }
         if match_plan {
             let scmd = std.sys.command("systemctl")
@@ -1949,7 +1965,7 @@ priv fn stop_plan_run_and_wake(
             std.sys.timeout(mut check, 5_000_000_000u64)
             let gone = try {
                 let status = std.sys.Process.run(check)?
-                !status.timed_out && status.stdout.trim().is_empty()
+                match status.status { .Code { code } => code == 0 && !status.timed_out && status.stdout.trim().is_empty(), _ => false }
             } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
             if gone { stopped_count += 1u64 } else {
                 failed_count += 1u64
@@ -2081,6 +2097,7 @@ priv fn query_active_runs_for_plan(paths: Paths, plan: str, exempt_threads: [str
 
 @derive(std.Json)
 priv struct McpThreadItem {
+    pub status: str = ""
     pub threadId: str = ""
     pub providerInstanceId: str = ""
     pub model: str = ""
@@ -2088,13 +2105,33 @@ priv struct McpThreadItem {
 
 @derive(std.Json)
 priv struct McpThreadListContent {
-    pub threads: Vec<McpThreadItem> = []
+    pub threads: Vec<McpThreadItem>
+    pub total: Option<u64> = .None
     pub nextCursor: Option<u64> = .None
 }
 
 @derive(std.Json)
 priv struct McpThreadListResp {
-    pub structuredContent: McpThreadListContent = McpThreadListContent {}
+    pub structuredContent: McpThreadListContent
+}
+
+// An offset into a changing list can skip work. Require one complete snapshot.
+priv fn bridge_chats(plan: str, exempt: [str], include_queued: bool) -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Process } {
+    let args = "{\"allProjects\":true,\"includeSubagents\":true,\"statuses\":[\"running\",\"queued\",\"starting\",\"preparing\",\"waiting\"],\"limit\":2147483647}"
+    let .Some(raw) = acp_mcp_call("t3_thread_list", args) else { return .Err("cannot list local chats") }
+    let reply = try { std.json.decode<McpThreadListResp>(raw)? } catch { std.json.Bad { .. } => return .Err("invalid local chat list") }
+    let page = reply.structuredContent
+    if page.nextCursor.is_some() || (page.total ?? page.threads.len()) != page.threads.len() { return .Err("incomplete local chat list") }
+    let ids: Vec<str> = []
+    for item in page.threads {
+        let id = item.threadId
+        if id.is_empty() || item.providerInstanceId.is_empty() { return .Err("incomplete local chat identity") }
+        if !include_queued && item.status == "queued" { continue }
+        if !str_in(exempt, id) && normalize_plan(item.providerInstanceId, item.model) == plan && !ids.contains(id) {
+            ids.push(id.clone())
+        }
+    }
+    .Ok(ids)
 }
 
 priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: bool, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -2295,16 +2332,22 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     let utc = std.time.format_rfc3339(now)
     let main_id = configured_main_thread()
     let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
-    if !active_stop_exemption(paths, main_id) {
-        std.sys.Stdio.eprintln("Nothing stopped. Check PACE_CHECK_MAIN_THREAD_ID. Cannot verify an active Main chat.")
-        return 1
-    }
-    if coord_id == main_id || !active_stop_exemption(paths, coord_id) {
-        std.sys.Stdio.eprintln("Nothing stopped. Check AGENT_COORDINATOR_THREAD_ID. Cannot verify a distinct active Coordinator chat.")
+    let caller = env_or("T3CODE_THREAD_ID", "")
+    let refusal = if !active_stop_exemption(paths, main_id) {
+        "Nothing stopped. Check PACE_CHECK_MAIN_THREAD_ID. Cannot verify an active Main chat."
+    } else if coord_id == main_id || !active_stop_exemption(paths, coord_id) {
+        "Nothing stopped. Check AGENT_COORDINATOR_THREAD_ID. Cannot verify a distinct active Coordinator chat."
+    } else { "" }
+    if !refusal.is_empty() {
+        let row = simple_log(utc, "stop", "refused", timer.elapsed_ms())
+        row.plan = .Some(plan.clone())
+        row.thread = .Some(caller.clone())
+        row.error = .Some(refusal.clone())
+        append_log(paths, row)
+        std.sys.Stdio.eprintln(refusal)
         return 1
     }
     let exempt_threads: Vec<str> = [main_id, coord_id]
-    let caller = env_or("T3CODE_THREAD_ID", "")
     if !caller.is_empty() { exempt_threads.push(caller) }
 
     let empty: Vec<str> = []
@@ -2360,27 +2403,9 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
             }
         }
     } else {
-        let matched_tids: Vec<str> = []
-        let cursor: Option<u64> = .None
-        let host_ok = true
-        loop {
-            let cpart = match cursor { .Some(c) => "\"cursor\":$c,", .None => "" }
-            let list_args = "{${cpart}\"allProjects\":true,\"includeSubagents\":true,\"statuses\":[\"running\",\"queued\",\"starting\",\"preparing\",\"waiting\"],\"limit\":100}"
-            let .Some(list_raw) = acp_mcp_call("t3_thread_list", list_args) else { host_ok = false; failed_ids.push("host:local"); break }
-            let t_resp_opt: Option<McpThreadListResp> = try { .Some(std.json.decode<McpThreadListResp>(list_raw)?) } catch { std.json.Bad { .. } => .None }
-            let .Some(t_resp) = t_resp_opt else { host_ok = false; failed_ids.push("host:local"); break }
-            for titem in t_resp.structuredContent.threads {
-                let tid = titem.threadId
-                let prov = titem.providerInstanceId
-                let mod = titem.model
-                if tid.is_empty() || normalize_plan(prov, mod) != plan { continue }
-                if str_in(exempt_threads.view_of(), tid) { continue }
-                if !str_in(matched_tids.view_of(), tid) { matched_tids.push(tid.clone()) }
-            }
-            match t_resp.structuredContent.nextCursor {
-                .Some(nc) => { cursor = .Some(nc) }
-                .None => break
-            }
+        let matched_tids = match bridge_chats(plan, exempt_threads.view_of(), true) {
+            .Ok(ids) => { hosts_ok += 1u64; ids }
+            .Err(err) => { failed_hosts += 1u64; failed_ids.push(err); [] }
         }
         if save_stop(paths, plan, reason, matched_tids.view_of(), true, now, timer) != 0 { return 1 }
         for tid in matched_tids {
@@ -2400,46 +2425,55 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
                 failed_ids.push("thread:$tid")
             }
         }
-        if host_ok { hosts_ok += 1u64 } else { failed_hosts += 1u64 }
     }
 
     let (rw_stopped, rw_failed) = stop_plan_run_and_wake(paths, plan, stopped_threads.view_of(), exempt_threads.view_of(), mut failed_ids)
     let deadline = timer.elapsed_ms() + 5000u64
 
-    if !stopped_threads.is_empty() {
-        loop {
-            let pending: Vec<str> = []
-            match query_active_runs_for_plan(paths, plan, exempt_threads.view_of()) {
+    loop {
+        let pending: Vec<str> = []
+        if !env_or("T3_ACP_MCP_NODE", "").is_empty() {
+            match bridge_chats(plan, exempt_threads.view_of(), false) {
+                .Ok(ids) => { pending = ids }
                 .Err(err) => {
                     failed_hosts += 1u64
                     failed_ids.push("cannot confirm stops: $err")
                     stopped_threads = []
                     break
                 }
-                .Ok(runs) => {
-                    for run in runs {
-                        if run.status != "queued" && stopped_threads.contains(run.thread_id) && !pending.contains(run.thread_id) {
-                            pending.push(run.thread_id.clone())
-                        }
+            }
+        }
+        match query_active_runs_for_plan(paths, plan, exempt_threads.view_of()) {
+            .Err(err) => {
+                failed_hosts += 1u64
+                failed_ids.push("cannot confirm stops: $err")
+                stopped_threads = []
+                break
+            }
+            .Ok(runs) => {
+                for run in runs {
+                    if run.status != "queued" && !pending.contains(run.thread_id) {
+                        pending.push(run.thread_id.clone())
                     }
                 }
             }
-            if pending.is_empty() { break }
-            if timer.elapsed_ms() >= deadline || !wait_seconds("0.1") {
-                for id in pending {
-                    stopped_threads = without_thread(stopped_threads.view_of(), id)
-                    failed_threads += 1u64
-                    failed_ids.push("interrupt pending:$id")
-                }
-                break
+        }
+        if pending.is_empty() { break }
+        if timer.elapsed_ms() >= deadline || !wait_seconds("0.1") {
+            for id in pending {
+                stopped_threads = without_thread(stopped_threads.view_of(), id)
+                failed_threads += 1u64
+                failed_ids.push("interrupt pending:$id")
             }
+            break
         }
     }
     let total_failures = failed_hosts + failed_threads + rw_failed
+    let waits = if rw_failed == 0u64 { "$rw_stopped" } else { "incomplete ($rw_stopped confirmed)" }
     let elapsed = timer.elapsed_ms()
     let row = simple_log(utc, "stop", if failed_hosts > 0u64 || failed_threads > 0u64 { "chats-not-stopped" } else if total_failures == 0u64 { "ok" } else { "partial" }, elapsed)
     row.plan = .Some(plan.clone())
-    row.detail = .Some("threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$rw_stopped hosts=$hosts_ok")
+    row.detail = .Some("threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$waits hosts=$hosts_ok unscoped waits excluded")
     if total_failures > 0u64 {
         let joined_fails = std.text.join(failed_ids.clone(), ",")
         row.error = .Some("failed: hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed items=$joined_fails")
@@ -2448,10 +2482,10 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     if total_failures > 0u64 {
         let joined_fails = std.text.join(failed_ids.clone(), ",")
         let problem = if failed_hosts > 0u64 || failed_threads > 0u64 { "chats not stopped" } else { "local job cleanup incomplete" }
-        std.sys.Stdio.eprintln("pace-check stop: $problem for $plan in ${elapsed}ms (stopped threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$rw_stopped; failed hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed items=$joined_fails). Programs outside T3 were not stopped. Other computers were not touched. Local hold active on this host.")
+        std.sys.Stdio.eprintln("pace-check stop: $problem for $plan in ${elapsed}ms (stopped threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$waits; failed hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed items=$joined_fails). Programs outside T3 were not stopped. This includes unscoped background waits. Other computers were not touched. Local hold active on this host.")
         return 1
     }
-    let _ = try { std.sys.Stdio.write_out("Stopped $plan here in ${elapsed}ms (threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$rw_stopped hosts=$hosts_ok). Programs outside T3 were not stopped. Other computers were not touched. Local hold active on this host until `pace-check release-next $plan`.\n")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Stdio.write_out("Stopped $plan here in ${elapsed}ms (threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$waits hosts=$hosts_ok). Programs outside T3 were not stopped. This includes unscoped background waits. Other computers were not touched. Local hold active on this host until `pace-check release-next $plan`.\n")?; true } catch { std.sys.IoError { .. } => false }
     0
 }
 
