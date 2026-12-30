@@ -1,4 +1,4 @@
-"""One fresh reading by a model of the reviewer seats. The caller gives a request and data; the model sees nothing else.
+"""One fresh reading by a model of the reviewer seats. The caller gives a request and data; the model sees nothing else, and no app keeps the chat.
 
 `ask(request, data, accept)` tries the reviewer models of the seat file one after another, the one whose plan has most room first, until one gives an answer that `accept` takes.
 Room is what `t3 usage limits` says: percent of the week left for each hour until its reset. A plan that is used up, or has under 15% of its few-hours window, comes last; one without a fresh reading in between.
@@ -7,6 +7,7 @@ No model is named here: name, app and level come from the seat file. plane-item 
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -94,10 +95,35 @@ def _codex(seat, request, data, folder):
 NO_TOOLS = json.dumps({"permissions": {"allow": [], "deny": ["command(*)", "write_file(*)", "read_file(*)", "read_url(*)", "mcp(*)"]}})
 
 
+CHAT = re.compile(r'"conversation_id":"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"')
+
+
+def _forget(printed):
+    """Deletes the chat of this one reading. agy has no switch to keep none, and its own command leaves the transcript, which the hourly check for dropped requests would read as a chat of the owner."""
+    chat = CHAT.search(printed)
+    if not chat:
+        return
+    try:
+        subprocess.run(["agy", "conversations", "clean", "--yes", chat[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    shutil.rmtree(Path.home() / ".gemini/antigravity-cli/brain" / chat[1], ignore_errors=True)
+
+
 def _antigravity(seat, request, data, folder):
     message = json.dumps({"event": "user", "message": {"role": "user", "content": request + "\n\nINPUT:\n" + data}})
     level = ["--effort", seat["effort"]] if seat["effort"] else []
-    lines = _run(["agy", "--print=", "--input-format", "stream-json", "--output-format", "stream-json", "--model", seat["model"], *level, "--disable-slash-commands", "--settings", NO_TOOLS], message + "\n", folder)
+    # --no-server: nothing goes on writing after this process has ended. The first line it prints names the chat, so a run that hangs is cleaned up as well.
+    command = ["agy", "--print=", "--no-server", "--input-format", "stream-json", "--output-format", "stream-json", "--model", seat["model"], *level, "--disable-slash-commands", "--settings", NO_TOOLS]
+    out = Path(folder) / "out"
+    try:
+        with out.open("w") as handle:
+            done = subprocess.run(command, input=message + "\n", stdout=handle, stderr=subprocess.DEVNULL, text=True, timeout=SECONDS, cwd=folder)
+        lines = out.read_text(encoding="utf-8")
+    finally:
+        _forget(out.read_text(encoding="utf-8", errors="replace"))
+    if done.returncode:
+        raise ValueError("exit %d" % done.returncode)
     result = [json.loads(line)["result"] for line in lines.splitlines() if line.startswith('{"event":"result"')][-1]
     if result["status"] != "SUCCESS":
         raise ValueError("status " + str(result["status"]))

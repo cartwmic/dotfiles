@@ -12,6 +12,15 @@ name, folder = pathlib.Path(sys.argv[0]).name, pathlib.Path(%r)
 if name == "t3":
     print((folder / "limits.json").read_text())
     sys.exit(0)
+CHAT = "0" * 8 + "-0000-0000-0000-" + "0" * 12
+brain = pathlib.Path.home() / ".gemini/antigravity-cli/brain"
+if name == "agy" and sys.argv[1] == "conversations":
+    (folder / "cleaned").write_text(" ".join(sys.argv[1:]))       # the real one leaves the transcript in brain/
+    sys.exit(0)
+if name == "agy":
+    (brain / CHAT).mkdir(parents=True, exist_ok=True)
+    (brain / CHAT / "transcript.jsonl").write_text("a reading")
+    print('{"event":"init","conversation_id":"%%s"}' %% CHAT, flush=True)
 with (folder / "calls.jsonl").open("a") as calls:
     calls.write(json.dumps({"app": name, "argv": sys.argv[1:], "stdin": sys.stdin.read()}) + "\\n")
 answers = json.loads((folder / "answers.json").read_text())
@@ -24,7 +33,7 @@ if name == "claude":
 elif name == "codex":
     pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(text)
 else:
-    print('{"event":"init"}\\n' + json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": text}}, separators=(",", ":")))
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": text}}, separators=(",", ":")))
 '''
 
 

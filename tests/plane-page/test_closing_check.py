@@ -227,6 +227,19 @@ class ClosingTests(unittest.TestCase):
                 self.assertIn(part, argv)
 
 
+    def test_the_chat_of_a_reading_is_deleted_and_no_other(self):
+        brain = Path(self.tmp.name) / ".gemini/antigravity-cli/brain"
+        (brain / "11111111-0000-0000-0000-000000000000").mkdir(parents=True)
+        for answer in (NOTHING, None):
+            with self.subTest(answer=answer):
+                self.state["items"][0]["state"] = "s-todo"
+                self.reviewers.answer(answer, claude=None, codex=None)
+                self.assertEqual(self.close().returncode, 1 if answer is None else 0)
+                self.assertEqual([folder.name for folder in brain.iterdir()], ["11111111-0000-0000-0000-000000000000"])
+                cleaned = self.reviewers.folder / "cleaned"
+                self.assertEqual(cleaned.read_text(), "conversations clean --yes 00000000-0000-0000-0000-000000000000")
+                cleaned.unlink()
+
     def test_the_order_of_the_models_follows_the_plans(self):
         at = lambda hours: (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=hours)).isoformat()  # noqa: E731
         plan = lambda app, left: {"driver": app, "limits": {"checkedAt": at(0), "windows": [{"kind": "weekly", "label": "Weekly", "remainingPercent": left, "resetsAt": at(50)}]}}  # noqa: E731
