@@ -1307,6 +1307,9 @@ def _norm_iso_utc(ts: str) -> str:
     return s
 
 
+JOB_LINES_RE = re.compile(r"\nJob: [^\n]+\nSeat: as \S+\s*\Z")   # the last lines of a message a program sent, for the cost reports only
+
+
 def split_flushed_bundle(full_text: str) -> list[tuple[int, str, str, str]]:
     text = full_text or ""
     matches = list(FLUSH_BLOCK_RE.finditer(text))
@@ -1588,7 +1591,7 @@ def read_messages_range(
             payload = json.loads(raw or "{}")
         except ValueError:
             continue
-        orig_text = str(payload.get("text") or "")
+        orig_text = JOB_LINES_RE.sub("", str(payload.get("text") or ""))
         raw_citations = []
         for cm in _CITATION_URL_RE.finditer(orig_text):
             raw_cid = cm.group(2)

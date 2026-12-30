@@ -343,7 +343,7 @@ const calls=()=>fs.readFileSync(file('calls'),'utf8').split('\n').filter(Boolean
 const mainThread='a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
 const appendRow=row=>fs.appendFileSync(path.join(dir,'actions.jsonl'),JSON.stringify(row)+'\n');
 const plane=()=>fs.existsSync(file('plane'))?fs.readFileSync(file('plane'),'utf8').trim().split('\n').map(JSON.parse):[];
-const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin}));
+const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin,...(s.full&&{full:s.full})}));
 // `change` edits the finished review land finds. Only plain land starts a run with several PRs. null leaves the record that is there.
 async function land(fault='',prs=[7],override='',{change=r=>r,...extra}={}){
  landStep('starting land for '+prs);
@@ -657,6 +657,7 @@ const beforeLead=coordNews().length;
 const warning=await land('',[7],'',{notifyThreadId:'lead-thread',change:withFinding({serious:true,already:true})});
 same(warning.sends.map(s=>s.thread),['my-lead']);
 assert.match(warning.sends[0].body,/It loses a space/);
+assert(warning.sends[0].body.endsWith('\nJob: AGENT-467\nSeat: as my-lead'),'the turn it wakes is work on the item of the change');
 same(coordNews().length,beforeLead);
 assert.equal(savedNews().length,2);
 const small=await land('',[7],'',{change:withFinding({breaks:'Small but unresolved.'})});
@@ -668,6 +669,7 @@ openThread('settled-lead',{payload:JSON.stringify({settledAt:'2026-12-26T00:00:0
 const closedSerious=await land('',[7],'',{notifyThreadId:'lead-thread',change:r=>withFinding({serious:true,already:true})({...r,rounds:r.rounds.map(x=>({...x,run:'closed-review'}))})});
 same(closedSerious.sends.map(s=>s.thread),['coord-thread']);
 assert.match(closedSerious.sends[0].body,/It loses a space/);
+assert.match(closedSerious.sends[0].full,/\nJob: AGENT-467\nSeat: as coord-thread$/);
 const earlier=r=>{
  const old=withFinding({serious:true,already:true})({...r,rounds:[{...r.rounds[0],head:base,run:'closed-review'}]});
  return reviewers().reduce((record,seat)=>R.addReview(record,2,answerOf(seat),[]),R.newRound(old,{...r.rounds[0],run:'closed-review'}));
@@ -1301,6 +1303,8 @@ console.log(JSON.stringify({ok:true}));
 const payload = { project: 'p', projectPath, repo, prs: [7], heads: [head], override: '', change_id: 'susp-1', notifyThreadId: 'lead-thread-susp' };
 flush(); fs.writeFileSync(file('calls'), ''); fs.rmSync(t3SendLog, { force: true });
 reviewed(7);
+const asked = '2026-12-01T00:00:00.000Z';
+fs.appendFileSync(path.join(dir, 'actions.jsonl'), JSON.stringify({ ts: asked, change_id: 'susp-1', action: 'land', stage: 'load', outcome: 'ok', duration_ms: 1 }) + '\n');
 script.suspendStepAt = name => name === 'land';
 const suspended = await runUntilSuspended('land', payload);
 assert.equal(suspended.suspended, true);
@@ -1314,6 +1318,7 @@ await endOfRun('land', payload, 'cancelled', suspended.runId);
 assert.equal(threadSends().length, 1);
 assert.equal(threadSends()[0].thread, 'lead-thread-susp');
 assert.match(threadSends()[0].body, /ended: cancelled/);
+assert(threadSends()[0].body.endsWith('\nJob: as lead-thread-susp at ' + asked + '\nSeat: as lead-thread-susp'), 'the job the lead had when it asked');
 // Unexpected failure also sends one end-notice.
 fs.rmSync(t3SendLog, { force: true });
 const failPayload = { ...payload, change_id: 'fail-1' };
@@ -1434,6 +1439,7 @@ const bodies=async(...rows)=>{ says=name=>({findings:name===first.name?rows:[]})
  same([...new Set(sends.map(s=>s.thread))],['lead-thread']); return sends.map(s=>s.body); };
 const [one,end,...rest]=await bodies(note({serious:true}),note({breaks:'It is slow.'}));
 assert.match(one,early); assert(one.startsWith(repo+'#7: '+first.name)); assert.match(end,/ended: reviewed/); same(rest,[]);
+for(const body of [one,end]) assert(body.endsWith('\nJob: AGENT-467\nSeat: as lead-thread'),body);
 // Not for a small one, one that was there before, one that never happens, or when nobody else reads.
 data[7]=pin(commit('again',head,{'price.py':"print('a  b')\n"}));
 assert.equal((await bodies(note({breaks:'It is odd.'}),note({serious:true,already:true}),note({serious:true,happens:''}))).length,1);
@@ -3821,7 +3827,7 @@ says=(name,brief,again)=>again?{rows:[{key:'line-1',checked:' '}],findings:[note
  :{...without('line-1','line-2'),findings:[note()]};
 const result=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.deepEqual(result.agents.map(c=>c.name).sort(),['review-'+first.name,'review-'+first.name+'-again','review-'+second.name].sort());
-assert(result.agents.find(c=>c.name.endsWith('-again')).brief.endsWith('line-1, line-2'));
+assert(result.agents.find(c=>c.name.endsWith('-again')).brief.endsWith('line-1, line-2\nJob: AGENT-467\nSeat: as '+result.agents.find(c=>c.name.endsWith('-again')).thread.threadId));
 assert.equal(result.outcome,'incomplete');
 assert.match(result.sends.at(-1).body,new RegExp('Not finished: '+first.name+'\\. '+first.name+' skipped line-2\\. Run change review 7 again'));
 assert(result.trace.some(r=>r.outcome==='incomplete'&&r.reviewer===first.name&&r.skipped.join()==='line-2'));
@@ -4612,7 +4618,7 @@ const full=sent({},[hint]);
 has(full,'owner-calls.md','Report every unexplained cut to a claimed line, including small ones','Never quote private answers');
 has(full,'weaken safety or agreed proof, remove an outcome the owner would notice','stop the main use, if you cannot tell, or if the fault was there before this change');
 has(full,'happens (what somebody does in normal use so that it occurs)','Empty means dropped','stand-ins','a thing we do not have','a reply nobody has seen');
-has(full,'Seat: Reviewer Astra','Bar: cartwmic/scratch = shared','#7 at h1.','git -C "/a repo" diff f1 h1','line-2: 2. Two.','exclusion-1: None.',
+has(full,'Seat: Reviewer Astra\nJob: '+intent.plane.slice(7)+'\nBar: cartwmic/scratch = shared','#7 at h1.','git -C "/a repo" diff f1 h1','line-2: 2. Two.','exclusion-1: None.',
  'principle-1, principle-2: the numbered sections of /rules.md','what would break for a user','one for every key above','Hints from a small model. They may be wrong.\n'+hint);
 lacks(full,again,claim,last,'the ID of a listed finding');
 lacks(sent(),'Hints');
@@ -4639,8 +4645,8 @@ lacks(fixes,'Hints',hint,'one for every key above',whole);
 has(sent({kind:'fixes'}),again+' '+only+'.');
 const conflict=sent({kind:'fixes',fixed,conflict:true});
 has(conflict,again+' Main was merged in since then '+whole+' and the findings below'); lacks(conflict,only);
-// The owner's sentences come right after the two header lines, on every read.
-const starts=(job,ask)=>{ const text=sent(job,[],[],['You see the price.']), top='Seat: Reviewer Astra\nBar: cartwmic/scratch = shared\nWhat the owner will be able to do. '+ask+':\nYou see the price.\n';
+// The owner's sentences come right after the three header lines, on every read.
+const starts=(job,ask)=>{ const text=sent(job,[],[],['You see the price.']), top='Seat: Reviewer Astra\nJob: '+intent.plane.slice(7)+'\nBar: cartwmic/scratch = shared\nWhat the owner will be able to do. '+ask+':\nYou see the price.\n';
  assert(text.startsWith(top),'the brief does not start with the sentences:\n'+text); lacks(sent(job),'What the owner will be able to do'); };
 for(const job of [{},{kind:'fixes',conflict:true}]) starts(job,'Report a sentence this PR should deliver that has no test proving it');
 starts({kind:'fixes'},'Judge the fixes against it');

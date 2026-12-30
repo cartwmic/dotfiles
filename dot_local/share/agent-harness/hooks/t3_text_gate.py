@@ -339,7 +339,41 @@ def assignment_input(call, raw, record):
         if field and instance and instance not in seats["catalogs"]:
             seats["catalogs"][instance] = model_catalog(instance)
         apply_assignment(row, field, parent or {}, seats, record, index, linked)
-    return call.args if record["changes"] else None
+
+
+JOB_LINE = re.compile(r"^Job: (?:[A-Z]{2,}-\d|as |checks)", re.M)
+ITEM_LINE = re.compile(r"^(?:Board )?item:.*[A-Z]{2,}-\d.*", re.M | re.I)
+SEAT_LINE = re.compile(r"(?:.*\n){0,4}?Seat:", re.I)   # as role-cost reads it
+
+
+def write_job(call, raw, record):
+    """Gives a new top-level chat, which has no parent to inherit from, the one board item its item lines or else its title name, and the Lead seat when the Coordinator starts it
+    without one. Never a refusal, and never a guess: several items, or none, give no line. A chat on a computer that is not personal stays as written."""
+    if call.tool == "delegate_task" or call.tool == "Agent":
+        return
+    import caller_limits
+    caller = caller_limits.codex_thread_id(raw) if call.harness == "codex" else os.environ.get("T3CODE_THREAD_ID")
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    try:
+        with open(os.path.join(state, "agent-ops/coordinator-thread-id"), encoding="utf-8") as saved:
+            coordinator = bool(caller) and saved.read().strip().removeprefix("mcp:") == caller.removeprefix("mcp:")
+    except OSError:
+        coordinator = False
+    rows, field = (call.args["threads"], "prompt") if call.tool == "create_threads" else ([call.args], "message")
+    for index, row in enumerate(rows):
+        text = row.get(field)
+        if not isinstance(text, str) or not text.strip() or index in record.get("remote_skipped", []):
+            continue
+        lines = [] if SEAT_LINE.match(text) or not coordinator else ["Seat: Lead"]
+        named = "\n".join(ITEM_LINE.findall(text)) or str(row.get("title") or "")
+        keys = set(re.findall(r"(?<![\w-])[A-Z]{2,}-\d+(?!\w)", named))
+        several = re.search(r"[A-Z]{2,}-\d+(?:/|,\s*)\d", named)
+        if len(keys) == 1 and not several and not JOB_LINE.search(text):
+            lines.append("Job: " + keys.pop())
+        if lines:
+            first, _, rest = text.partition("\n")
+            row[field] = "\n".join([first, *lines, rest] if first.lower().startswith("seat:") else [*lines, text])
+            record["changes"].append({"index": index, "wrote": lines})
 
 
 def cursor_input(raw, updated):
@@ -411,7 +445,9 @@ def decide(harness, raw, updates):
                 return refusal
         record = {"action_id": action_id, "rule": "assignment-level", "tool": call.tool, "harness": harness, "changes": []}
         try:
-            updated = assignment_input(call, raw, record)
+            assignment_input(call, raw, record)
+            write_job(call, raw, record)
+            updated = call.args if record["changes"] else None
             if updated:
                 if harness == "antigravity":
                     updates["overwrite"] = overwrite_args(raw, updated)

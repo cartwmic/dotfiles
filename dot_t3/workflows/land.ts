@@ -6,8 +6,8 @@ import { appendAction } from "../../.local/share/agent-harness/change/actionlog.
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
 import { leftOpen, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { bareId, collectNotices, collectUpdate, noticeSetting, endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { actionLines, causedBy, field, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
+import { bareId, collectNotices, collectUpdate, noticeSetting, endNoticeOnce, jobAt, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { actionLines, askedAt, causedBy, field, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Pin } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import { about, landReady } from "../../.local/share/agent-harness/workflow_clients/land-ready.ts";
 import type { Combined, Left, Override, Protection, Question } from "../../.local/share/agent-harness/workflow_clients/land-ready.ts";
@@ -253,6 +253,7 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
     run: p.change_id,
     threadId: notify.threadId,
     threadSource: notify.source,
+    job: jobAt(notify.threadId, askedAt(p.change_id)),
   }, { outcome, summary });
   const noticeRow = {
     ts: new Date().toISOString(),
@@ -545,6 +546,7 @@ workflow("land", {
       const failures: string[] = [];
       for (const [target, items] of groups) {
         const included = records.filter(r => items.some(item => item.pr === r.pr));
+        const job = [...new Set(items.map(item => item.plane))].join(", ");
         const repairs = toOwner ? items.filter(item => item.repaired).map(item => "Small repair: " + item.repaired) : [];
         const open = leftOpen(included, toOwner);
         const message = toOwner && !catchUp && !open.length ? repairs.join("\n") : [
@@ -557,10 +559,10 @@ workflow("land", {
         const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));
         if (catchUp && (toOwner || routineCoordinator)) {
           const chat = toOwner ? "main" : "coordinator";
-          if (!await collectUpdate(ownerRun, chat, message)) {
+          if (!await collectUpdate(ownerRun, chat, message, undefined, job)) {
             failures.push("Could not save the merge for " + chat);
             if (repairs.length) {
-              const { ok, detail } = await sendToThread(ownerRun, await thread(), repairs.join("\n"));
+              const { ok, detail } = await sendToThread(ownerRun, await thread(), repairs.join("\n"), job);
               if (!ok) failures.push(detail);
             }
           }
@@ -568,10 +570,10 @@ workflow("land", {
         }
         let sent = target !== usual && !(await io.evidence("open-thread", target).catch(() => ""))
           ? { ok: false, detail: "lead chat closed before send" }
-          : await sendToThread(ownerRun, target, message);
+          : await sendToThread(ownerRun, target, message, job);
         if (target !== usual) {
           safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
-          if (!sent.ok) sent = await sendToThread(ownerRun, usual, message);
+          if (!sent.ok) sent = await sendToThread(ownerRun, usual, message, job);
         }
         if (!sent.ok) failures.push(sent.detail);
       }

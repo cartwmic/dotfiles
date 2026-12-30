@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
 import type { RelayRead } from "./ask-owner.ts";
-import { appendWorkflowRow, bareId, collectNotices, collectUpdate, deliverToThread, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, collectUpdate, deliverToThread, isRelayTarget, jobAt, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
 import { planeItemBin } from "./plane-item.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
@@ -86,7 +86,7 @@ export interface Candidates {
   hasInstallWaiters?: boolean;
 }
 
-export interface CircleAlert { threadId: string; line: string }
+export interface CircleAlert { threadId: string; line: string; at: number }
 
 // The watchdog tells the Coordinator when this many pull requests are open and not drafts, and nothing has merged for this many hours. Both settings are here.
 const MERGE_GAP = { hours: 3, openPullRequests: 3 };
@@ -1541,16 +1541,16 @@ function clearUntoldLine(saved: Alerted, line: string): void {
 async function tellCirclesLeads(alerts: readonly CircleAlert[]): Promise<number> {
   const p = commonPaths();
   let sent = 0;
-  for (const { threadId, line } of alerts) {
+  for (const { threadId, line, at } of alerts) {
     const told = (saved: Alerted) => clearUntoldLine(saved, line);
     if (await isOpenThread(p.t3Db, p.sqliteBin, threadId)) {
-      const { ok } = await deliverNotice("review-circles", threadId, `Watchdog: ${line}\n${CIRCLES_RULE}`, { items: [line], told });
+      const { ok } = await deliverNotice("review-circles", threadId, `Watchdog: ${line}\n${CIRCLES_RULE}`, { items: [line], told, job: jobAt(threadId, at) });
       if (ok) {
         sent += 1;
         continue;
       }
     }
-    await deliverNotice("stuck-work", readThreadId().threadId, faultNotice([], [line]), { items: [line], told });
+    await deliverNotice("stuck-work", readThreadId().threadId, faultNotice([], [line]), { items: [line], told, job: jobAt(threadId, at) });
   }
   return sent;
 }
@@ -1572,7 +1572,7 @@ async function remindLeads(now: number, leads: readonly LeadStop[], paths: Retur
     const completion = Math.max(0, ...pairs.map(pair => Number(pair[1])));
     const marker = LEAD_MARKER + (completion ? "check-" + completion : Date.parse(stop).toString(36));
     const message = repeat ? `Watchdog: repeated checks finished on ${pairs.map(([number]) => "#" + number).join(", ")}. Check the result. Keep any pause or hold in effect.` : LEAD_REMINDER;
-    const { ok } = await deliverNotice("no-alarm", threadId, message, { marker, told: (saved) => { saved.leads[threadId] = { stop, remindedAt: now, told: false, completion: completion || saved.leads[threadId]?.completion }; } });
+    const { ok } = await deliverNotice("no-alarm", threadId, message, { marker, job: jobAt(threadId, stop), told: (saved) => { saved.leads[threadId] = { stop, remindedAt: now, told: false, completion: completion || saved.leads[threadId]?.completion }; } });
     if (!ok) continue; // its `watchdog-delivery` row says why, and the next scan tries again
     sent += 1;
     appendWorkflowLog("watchdog-hourly", "reminded", "", { action: "watchdog-lead", threadId, minutes, repeat });
@@ -1640,10 +1640,10 @@ const newMarker = (kind: string): string => `wd-${kind}-${watchdogNow().toString
 
 // `ok` only when T3 confirmed the send or T3's own record shows the message (deliverToThread). `extra.items` names the things the notice is about, for the log row.
 // `extra.marker` is the marker of an earlier try at the same text. `extra.told` changes the state file once the notice was delivered.
-async function deliverNotice(kind: string, dest: string, text: string, extra: { items?: string[]; marker?: string; told?: (saved: Alerted) => void } = {}): Promise<{ ok: boolean; detail: string; route: "relay" | "direct" }> {
+async function deliverNotice(kind: string, dest: string, text: string, extra: { items?: string[]; marker?: string; job?: string; told?: (saved: Alerted) => void } = {}): Promise<{ ok: boolean; detail: string; route: "relay" | "direct" }> {
   const marker = extra.marker || newMarker(kind);
   const route = isRelayTarget(dest) ? "relay" : "direct";
-  const { state, detail } = dest === "" ? { state: "absent", detail: "no Coordinator thread id; the notice was not sent" } : await deliverToThread(runIntentCommand, dest, `${text}\n\n[${marker}]`);
+  const { state, detail } = dest === "" ? { state: "absent", detail: "no Coordinator thread id; the notice was not sent" } : await deliverToThread(runIntentCommand, dest, `${text}\n\n[${marker}]`, false, extra.job);
   const ok = state === "delivered";
   if (ok && extra.told) updateAlerted(extra.told);
   // `state` tells a send that failed ("absent") from one that may still arrive ("unknown").
@@ -1767,24 +1767,24 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
         latest.set(prKey, { outcome: "churn", at, line: `going in circles${sourceTag}: ${prKey}, review round ${row.round}: ${row.reason}`, run, cleared });
       }
     }
-    const freshChurn: Array<{ prKey: string; run: string; line: string }> = [];
+    const freshChurn: Array<{ prKey: string; run: string; line: string; at: number }> = [];
     for (const [prKey, state] of latest) {
       if (state.outcome === "progress") {
         delete alerted.circles[prKey];
       } else if (alerted.circles[prKey] === undefined || state.cleared) {
         alerted.circles[prKey] = String(state.at);
         found.churnAlerts += 1;
-        freshChurn.push({ prKey, run: state.run, line: state.line });
+        freshChurn.push({ prKey, run: state.run, line: state.line, at: state.at });
       } else {
         alerted.circles[prKey] = String(Math.max(Number(alerted.circles[prKey]) || 0, state.at));
       }
     }
     if (freshChurn.length > 0) {
       const leadsByRun = await openReviewLeads(p.t3Db, p.sqliteBin, freshChurn.map(c => c.run));
-      for (const { prKey, run, line } of freshChurn) {
+      for (const { prKey, run, line, at } of freshChurn) {
         const lead = run ? leadsByRun.get(run) : undefined;
         if (lead) {
-          found.circlesToTell.push({ threadId: lead, line });
+          found.circlesToTell.push({ threadId: lead, line, at });
           found.details.push(line);
         } else {
           noteStuck(found, line);
@@ -2291,6 +2291,7 @@ interface PausedRun {
   name: string;
   pauses: number;
   detail: string;
+  startedAt: number; // ms, NaN when the list does not say
 }
 
 interface OpenLogInfo {
@@ -2303,7 +2304,7 @@ interface OpenLogInfo {
 
 export interface OpenDeps {
   runCmd: (bin: string, args: string[], opts: { timeout: number; input?: string }) => Promise<OpenCommandResult>;
-  sendToThread: (threadId: string, message: string) => Promise<{ ok: boolean; detail: string }>;
+  sendToThread: (threadId: string, message: string, job?: string) => Promise<{ ok: boolean; detail: string }>;
   readThreadId: () => { threadId: string; source: string };
   appendWorkflowRow: (row: Record<string, unknown>) => void;
   logPath: string;
@@ -2375,7 +2376,7 @@ function parsePausedRuns(text: string): PausedRun[] {
     const id = String(r.runId ?? r.id ?? "");
     if (id === "") continue;
     const pauses = Number.isInteger(r.pauses) && r.pauses >= 0 ? r.pauses : Number.parseInt(String(r.pauses ?? "0"), 10) || 0;
-    out.push({ id, name: String(r.workflow ?? r.name ?? "?"), pauses, detail: typeof r.detail === "string" ? r.detail : "" });
+    out.push({ id, name: String(r.workflow ?? r.name ?? "?"), pauses, detail: typeof r.detail === "string" ? r.detail : "", startedAt: Date.parse(r.startedAt) });
   }
   return out;
 }
@@ -2803,7 +2804,7 @@ function scanOpenPausedRuns(now: number, deps: OpenDeps): Promise<OpenResult> {
                 failed.push({ role, threadId: "", detail: "no Coordinator thread id" });
                 continue;
               }
-              const res = await deps.sendToThread(t.threadId, build(role === "coordinator"));
+              const res = await deps.sendToThread(t.threadId, build(role === "coordinator"), Number.isFinite(run.startedAt) ? jobAt(t.threadId, run.startedAt) : undefined);
               if (res.ok) {
                 delivered.push(t.threadId);
                 deliveredRoles.push(role);

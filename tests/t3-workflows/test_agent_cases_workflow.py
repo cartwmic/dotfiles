@@ -65,7 +65,7 @@ const useGradingHelper = body => {
   standIn('lookup', 'echo called >> "$HOME/lookups"\n' + body);
 };
 const lookups = () => fs.readFileSync(path.join(scratchHome, 'lookups'), 'utf8').trim().split('\n').length;
-const start = (payload = {}) => runAsync('agent-cases', { why: 'command', notifyThreadId: 'lead-thread', ...payload });
+const start = (payload = {}) => runAsync('agent-cases', { why: 'command', notifyThreadId: 'lead-thread', askedAt: '2026-12-01T00:00:00.000Z', ...payload });
 const last = () => { const all = sends(); return { thread: all.at(-1).args[2], text: all.at(-1).stdin }; };
 const has = (text, ...parts) => { for (const part of parts) assert(text.includes(part), part + ' is missing in:\n' + text); };
 """
@@ -107,6 +107,7 @@ const worse = await daily();
 const key = caseRows().find(r => r.run === worse.run && r.case === 'board').key;
 eq(worse.moved, [{agent:'lead', case:'board', model:'claude-sonnet-5-5 high', key, before:3, beforeTotal:3, now:0, nowTotal:3}]);
 assert.equal(last().thread, 'coordinator');
+assert(last().text.endsWith('\nJob: checks\nSeat: as coordinator'));
 has(last().text.split('\n')[0], 'lead', 'board', '3', '0');
 commit('o/rules', { 'lead.md': 'Say compare, carry on' });
 assert.equal((await daily()).moved[0].now, 3);
@@ -452,7 +453,7 @@ commit('o/lists', { 'agent-cases/lead.json': list() });
 const { result, runId } = await start({ repo: 'o/rules', base: old, head: now });
 assert.equal(result.outcome, 'done');
 const { thread, text } = last();
-assert.equal(thread, 'lead-thread'); assert.equal(sends().length, 1);
+assert.equal(thread, 'lead-thread'); assert.equal(sends().length, 1); assert(sends()[0].stdin.endsWith('\nJob: as lead-thread at 2026-12-01T00:00:00.000Z\nSeat: as lead-thread'), 'the job it had when it asked');
 has(text, `[agent-cases, o/rules ${old.slice(0, 9)} to ${now.slice(0, 9)}] done`, 'lead, board, claude-sonnet-5-5 high: 0 of 3 right before, 3 of 3 right now',
   'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 3 of 3 right now', '12 runs, $0.12, 0 without a known price.', 'This blocks nothing.');
 assert(!text.includes('Worse'));
@@ -603,7 +604,7 @@ script.reply = (name, opts) => {
   const dir = opts.workspace.worktreePath;
   assert.equal(opts.workspace.type, 'existing_worktree');
   assert.match(opts.title + path.basename(dir), /^Work (\d+-\d)\1$/);
-  has(opts.brief, 'Look in ' + dir + '\n');
+  has(opts.brief, 'Look in ' + dir + '\n'); assert(opts.brief.startsWith('Seat: Test reader\nJob: checks\n'));
   assert.equal(fs.readFileSync(path.join(dir, 'code'), 'utf8'), 'broken');
   assert.equal(git(dir, 'rev-parse', 'HEAD'), at);
   assert.throws(() => git(dir, 'cat-file', '-e', repair)); assert.equal(git(dir, 'remote'), '');
@@ -631,6 +632,14 @@ assert(!fs.existsSync(path.dirname(seen[0][4])));
 has(last().text, 'other-reader, quiet (control), gemini-4-neon medium: 2 of 2 right, 1 no answer', '12 runs, $0.06, 6 without a known price.');
 // The folder of the copy is not in the key: only the run that broke is left.
 eq((await planCases({})).jobs.map(job => [job.agent, job.id, job.runs]), [['other-reader', 'quiet', 1]]);
+// A prompt that is a rendered brief has its own seat and job.
+commit('o/rules', { 'lead.md': 'Seat: Reviewer X\nJob: checks\nLook in {{repo}}\nSay compare, or carry on' });
+const briefs = [];
+script.reply = (name, opts) => { briefs.push(opts.brief); return { answer: 'compare, or carry on' }; };
+script.fails = () => null;
+await start({ project: 'p' });
+assert(briefs.length > 0);
+for (const brief of briefs) { assert(brief.startsWith('Seat: Reviewer X\nJob: checks\n'), brief); assert.equal(brief.match(/^Job: /gm).length, 1); }
 """)
 
     def test_a_cancelled_run_removes_its_copies_and_says_so(self):

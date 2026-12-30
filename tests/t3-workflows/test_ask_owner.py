@@ -270,13 +270,27 @@ await withT3({}, async (calls) => {
 });
 """)
 
+    def test_a_message_says_which_job_its_turn_works_on_in_every_chat(self):
+        scenario("ask-job-lines", r"""
+resetAll();
+process.env.AGENT_COORDINATOR_THREAD_ID = 'mcp:the-coordinator';
+await withT3({}, async (calls) => {
+  const send = async (...args) => { await aoMod.sendToThread(runCommand, ...args); return calls().at(-1).stdin; };
+  if (!/^hello\nJob: as lead-1 at \d{4}-\d\d-\d\dT[\d:.]+Z\nSeat: as lead-1$/.test(await send('lead-1', 'hello'))) fail(calls().at(-1).stdin);
+  same(await send('lead-1', 'hello', 'AGENT-7, AGENT-8'), 'hello\nJob: AGENT-7, AGENT-8\nSeat: as lead-1', 'the job the sender knows');
+  same(await send('lead-1', 'Decision k1: yes.\n(answered by Main)', 'AGENT-7'), 'Job: AGENT-7\nSeat: as lead-1\nDecision k1: yes.\n(answered by Main)', 'who answered stays the last line');
+  same(await send('mcp:the-coordinator', 'hello', 'AGENT-7'), 'hello\nJob: AGENT-7\nSeat: as mcp:the-coordinator', 'the Coordinator too');
+});
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+""")
+
     def test_a_bare_id_that_t3_rejects_with_a_suggestion_is_retried_once_and_the_row_shows_it(self):
         scenario("ask-retry-ok", r"""
 resetAll();
 await withT3({ [BARE]: notFound(BARE, FULL) }, async (calls) => {
   const res = await aoMod.sendToThread(runCommand, BARE, 'hello');
   same(res, { ok: true, detail: '', route: 'direct', threadIdUsed: FULL, retriedFrom: BARE }, 'result');
-  same(calls().map((c) => [c.id, c.stdin]), [[BARE, 'hello'], [FULL, 'hello']], 'the id as given first, then the suggestion, same message');
+  same(calls().map((c) => [c.id, c.stdin]), [BARE, FULL].map((id) => [id, calls()[0].stdin]), 'the id as given first, then the suggestion, same message');
   // a run-end notice and an ask notice both log the retry
   resetAll();
   await aoMod.sendRunEndNotice(runCommand, 'probe', { run: 'r1', threadId: BARE, threadSource: 'payload' }, { outcome: 'max-rounds', summary: 's' });
@@ -409,8 +423,8 @@ await withT3({}, async (calls) => {
   const id1 = /clientRequestId="([^"]+)"/.exec(lines[2])?.[1];
   const id2 = /clientRequestId="([^"]+)"/.exec(c2[2])?.[1];
   same(id1, id2, 'identical body gets identical clientRequestId');
-  same(lines[3], '----- BODY -----', 'delimiter');
-  same(lines.slice(4).join('\n'), body, 'the body is byte for byte, even when it holds the delimiter');
+  same(lines.slice(3, 6), ['Job: checks', 'Seat: as relay-thread', '----- BODY -----'], 'its own job and seat, then the delimiter');
+  same(lines.slice(6).join('\n').replace(/\nJob: as coord-thread at \S+\nSeat: as coord-thread$/, ''), body, 'the body is byte for byte, even when it holds the delimiter');
   const parsed = JSON.parse(fs.readFileSync(schema, 'utf8'));
   same([parsed.type, parsed.required, parsed.additionalProperties], ['object', ['status', 'error', 'nonce'], false], 'schema file');
 }, relayedReply);

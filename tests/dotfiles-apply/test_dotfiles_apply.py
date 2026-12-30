@@ -1247,12 +1247,14 @@ with open({str(sends_log)!r}, "a", encoding="utf-8") as handle:
         self.assertIn("will wake lead-1 when #12", r.stdout)
         self.assertEqual(self.log(), [])   # apply log stays pure for agent-host-sync
         self.assertEqual([(w["thread"], w["asked"], w["commit"]) for w in self.waiters()], [("lead-1", "#12", change)])
+        asked_at = self.waiters()[0]["created_at"]
         # Dry run wakes nobody; real apply wakes lead-1 and deletes the waiter file.
         self.assertEqual(self.apply("--contains", change, "--dry-run").returncode, 0)
         self.assertEqual(self.t3_sends(), [])
         self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
         self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-1"])
         self.assertIn("#12", self.t3_sends()[0]["text"])
+        self.assertTrue(self.t3_sends()[0]["text"].endswith("\nJob: as lead-1 at %s\nSeat: as lead-1" % asked_at))
         self.assertEqual(self.waiters(), [])
         # Asking again after install says installed and writes no waiter file.
         r2 = self.apply("--wake-when-installed", "#12", T3CODE_THREAD_ID="lead-2")

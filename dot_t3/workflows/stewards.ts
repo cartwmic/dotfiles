@@ -33,7 +33,7 @@ function ownerGetter(helpers: OwnerHelpers, run: string) {
     Effect.gen(function* () {
       if (!cached) {
         const t = yield* helpers.resolveThread();
-        cached = { run, threadId: t.threadId, threadSource: t.source };
+        cached = { run, threadId: t.threadId, threadSource: t.source, job: "checks" };
       }
       return cached;
     });
@@ -1048,7 +1048,7 @@ for (const spec of STEWARDS) {
                 "queue-routine-end",
                 { returns: Schema.Struct({ ok: Schema.Boolean }) },
                 Effect.gen(function* () {
-                  const ok = yield* Effect.promise(() => collectUpdate(runCommandResult, "coordinator", msg));
+                  const ok = yield* Effect.promise(() => collectUpdate(runCommandResult, "coordinator", msg, undefined, "checks"));
                   if (ok) appendWorkflowLog(spec.name, "delivered", "queued for Coordinator routine delivery", { ...runExtra, route: "routine" });
                   return { ok };
                 }),
@@ -1243,7 +1243,7 @@ for (const spec of STEWARDS) {
       // Scout is a model setting with no role file, so the brief itself carries the standing rules of a daily read.
       const dailyRule = seatTitle === "Scout" ? "This is one thread, continued on every run: read your earlier turns first and report only what changed. Give the source of every number.\n" : "";
       const findingRule = spec.name === "steward-retro-mistakes-report" ? RETRO_FINDING_RULE : FINDING_RULE;
-      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${spec.ack ? "" : ` ${findingRule}`}${tryOut ? `\n\n${tryOutRule(seat === "scout")}` : ""}\n\n${RESULT_RULE}\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\nJob: checks\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${spec.ack ? "" : ` ${findingRule}`}${tryOut ? `\n\n${tryOutRule(seat === "scout")}` : ""}\n\n${RESULT_RULE}\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
       const fresh = { project: spec.project, model: seatModel, title: tryOut ? `${spec.name} (try-out)` : spec.name, brief, returns: StewardResult, quiet, timeout: turnTimeout };
 
       // Continue the saved thread.
@@ -1534,13 +1534,13 @@ for (const spec of STEWARDS) {
               }
               const text = findingMessage(spec.deliverHeader ?? `${spec.name}:`, reply);
               if (spec.routine && !isRelayTarget(coordinator) && collectNotices()) {
-                const queued = yield* Effect.promise(() => collectUpdate(runCommandResult, "coordinator", text));
+                const queued = yield* Effect.promise(() => collectUpdate(runCommandResult, "coordinator", text, undefined, "checks"));
                 if (queued) {
                   appendWorkflowLog(spec.name, "delivered", "queued for Coordinator routine delivery", { ...runExtra, route: "routine" });
                   return { ok: true, detail: "" };
                 }
               }
-              const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, text));
+              const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, text, { job: "checks" }));
               if (!res.ok) {
                 appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
                 return { ok: false, detail: res.detail };
