@@ -1979,13 +1979,19 @@ class InFlightCLI(FleetCase):
         self.assertIn("owner's words", cs.story_problem(dict(valid, his_words="Origin not found in the records, looked in ...")))
         self.assertIsNone(cs.story_problem(dict(valid, happened="2026-12-30 The release check for change 7 needs your decision because the backup failed.")))
         self.assertIsNone(cs.story_problem(dict(valid, his_words="Origin not found in the records, looked in Main chat and Plane.")))
-        # Persistent fixed numbers are append-only by default (never pruned by views/folding/out-of-order fetches)
+        # Persistent fixed numbers start at 201+ for new questions, while existing legacy 1-19 stay until answered
         tmp_st = Path(tempfile.mkdtemp(prefix="card-nums-"))
         self.addCleanup(shutil.rmtree, tmp_st, True)
         n1 = cs.assign_card_numbers(tmp_st, ["run-a", "run-b"])
-        self.assertEqual(n1, {"run-a": 1, "run-b": 2})
+        self.assertEqual(n1, {"run-a": 201, "run-b": 202})
         n2 = cs.assign_card_numbers(tmp_st, ["run-b", "run-c"])
-        self.assertEqual(n2, {"run-a": 1, "run-b": 2, "run-c": 3})
+        self.assertEqual(n2, {"run-a": 201, "run-b": 202, "run-c": 203})
+        # Legacy numbers 1-19 already on disk stay untouched while new runs start at 201+
+        legacy_st = Path(tempfile.mkdtemp(prefix="card-legacy-"))
+        self.addCleanup(shutil.rmtree, legacy_st, True)
+        (legacy_st / "card-numbers.json").write_text(json.dumps({"next": 20, "by_run": {"run-old": 15}}), encoding="utf-8")
+        n_leg = cs.assign_card_numbers(legacy_st, ["run-old", "run-new"])
+        self.assertEqual(n_leg, {"run-old": 15, "run-new": 201})
         # Corrupt or 0-byte store files raise instead of being silently overwritten with {}
         corrupt_st = Path(tempfile.mkdtemp(prefix="card-corrupt-"))
         self.addCleanup(shutil.rmtree, corrupt_st, True)
@@ -2028,7 +2034,7 @@ class InFlightCLI(FleetCase):
         handoffs.write_text(json.dumps({"handoffs": {"AGENT-801": {"lead": "lead-801"}}}), encoding="utf-8")
         cs.save_card_story(self.state, "run-2", story_text)
         cs.assign_card_numbers(self.state, ["run-1", "run-2"])
-        cs.assign_card_numbers(self.state, ["run-2"])  # run-1 closed, run-2 keeps fixed number 2
+        cs.assign_card_numbers(self.state, ["run-2"])  # run-1 closed, run-2 keeps fixed number 202
         self.oi["json"]["stdout"] = json.dumps([
             dict(card_entry("run-2", "Switch the nightly backup window?", recommendation="Yes: safe.", asked="2026-12-25T10:00:00Z"),
                  item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
@@ -2042,26 +2048,32 @@ class InFlightCLI(FleetCase):
             FLEET_VIEW_OWNER_CONTEXT="1",
             T3CODE_THREAD_ID="main-thread",
         )
-        r_ok = self.run_view("--card", "2", **extra_env)
+        r_ok = self.run_view("--card", "202", **extra_env)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
-        self.assertIn("**2. Question", r_ok.stdout)
+        self.assertIn("**202. Question", r_ok.stdout)
         self.assertIn("[VERBATIM — copy word for word]", r_ok.stdout)
         self.assertIn("After your answer: Pump repair lead (AGENT-801)", r_ok.stdout)
         self.assertIn("Missing: Need cost note", r_ok.stdout)
         self.assertIn("Also: Also check logs", r_ok.stdout)
         self.assertNotIn("Owner context (", r_ok.stdout)
+        # --cards-json returns all numbered cards in one pass with identical rendered text
+        r_batch = self.run_view("--cards-json", **extra_env)
+        self.assertEqual(r_batch.returncode, 0, r_batch.stderr)
+        batch_cards = json.loads(r_batch.stdout)["cards"]
+        self.assertIn("202", batch_cards)
+        self.assertIn("After your answer: Pump repair lead (AGENT-801)", batch_cards["202"])
         # replyThreadId fallback (3-astra-5) end-to-end through --card when card has no board item
         self.oi["json"]["stdout"] = json.dumps([
             dict(card_entry("run-2", "Switch the nightly backup window?", recommendation="Yes: safe.", asked="2026-12-25T10:00:00Z"),
                  item="", replyThreadId="lead-801"),
         ])
-        r_reply_owner = self.run_view("--card", "2", **extra_env)
+        r_reply_owner = self.run_view("--card", "202", **extra_env)
         self.assertEqual(r_reply_owner.returncode, 0, r_reply_owner.stderr)
         self.assertIn("After your answer: Pump repair lead (AGENT-801)", r_reply_owner.stdout)
         # open-items failure returns exit 1 error instead of "no open question" (1-astra-6)
         self.oi["json"]["exit"] = 1
         self.oi["json"]["stderr"] = "open-items unavailable"
-        r_oi_err = self.run_view("--card", "2", **extra_env)
+        r_oi_err = self.run_view("--card", "202", **extra_env)
         self.assertEqual(r_oi_err.returncode, 1)
         self.assertIn("Could not read open questions", r_oi_err.stderr)
         self.oi["json"]["exit"] = 0
@@ -2070,26 +2082,29 @@ class InFlightCLI(FleetCase):
             dict(card_entry("run-2", "Switch the nightly backup window?", recommendation="Yes: safe.", asked="2026-12-25T10:00:00Z"),
                  item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
         ])
-        r_retired = self.run_view("--card", "1", **extra_env)
+        r_retired = self.run_view("--card", "201", **extra_env)
         self.assertEqual(r_retired.returncode, 2)
-        self.assertIn("no open question with fixed number 1", r_retired.stderr)
-        # Also test --item 1 refuses retired number after check-in saves fixed number 2
+        self.assertIn("no open question with fixed number 201", r_retired.stderr)
+        # Also test --item 201 refuses retired number after check-in saves fixed number 202
         r_ci = self.run_view(**extra_env)
         self.assertEqual(r_ci.returncode, 0, r_ci.stderr)
-        r_item1 = self.run_view("--item", "1", **extra_env)
+        r_item1 = self.run_view("--item", "201", **extra_env)
         self.assertEqual(r_item1.returncode, 2)
-        self.assertIn("no open item 1", r_item1.stderr)
-        r_item2 = self.run_view("--item", "2", **extra_env)
+        self.assertIn("no open item 201", r_item1.stderr)
+        r_item2 = self.run_view("--item", "202", **extra_env)
         self.assertEqual(r_item2.returncode, 0, r_item2.stderr)
         self.assertIn("decision-answer send --run 'run-2'", r_item2.stdout)
-        # Folded card lookup: run-2 folded into run-gate still resolves via --card 2
+        # Folded card lookup: run-2 folded into run-gate still resolves via --card 202 and --cards-json
         self.oi["json"]["stdout"] = json.dumps([
             dict(card_entry("run-gate", "Approve gate with folded card?", recommendation="Yes.", asked="2026-12-26T10:00:00Z"),
                  kind="gate", mover="owner", folds=["run-2"], folded_cards=[{"runId": "run-2", "question": "Switch the nightly backup window?"}]),
         ])
-        r_folded = self.run_view("--card", "2", **extra_env)
+        r_folded = self.run_view("--card", "202", **extra_env)
         self.assertEqual(r_folded.returncode, 0, r_folded.stderr)
         self.assertIn("Approve gate with folded card?", r_folded.stdout)
+        r_folded_batch = self.run_view("--cards-json", **extra_env)
+        self.assertEqual(r_folded_batch.returncode, 0, r_folded_batch.stderr)
+        self.assertIn("202", json.loads(r_folded_batch.stdout)["cards"])
 
 
 if __name__ == "__main__":

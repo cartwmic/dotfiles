@@ -16,7 +16,7 @@ sys.path.insert(0, str(REPO / "dot_local/share/agent-harness/workflow_clients"))
 import main_reply_guard as g  # noqa: E402
 
 
-CARD_95_RENDERED = """**95. Question, 2 days old**
+CARD_201_RENDERED = """**201. Question, 2 days old**
 [VERBATIM — copy word for word]
 Must a home app get your yes before sending your text to a new company?
 
@@ -34,7 +34,7 @@ Answers:
 - other: None of these: say what you want (needs a reason)
 """
 
-CARD_107_RENDERED = """**107. Question, 4 hours old**
+CARD_202_RENDERED = """**202. Question, 4 hours old**
 [VERBATIM — copy word for word]
 Can the repaired stop order go live with two limits?
 
@@ -69,6 +69,21 @@ Answers:
 - cannot: Cannot get to it
 """
 
+CARD_15_RENDERED = """**15. Question, 7 hours old**
+[VERBATIM — copy word for word]
+How much should reviewers reread after a fix?
+
+Of 211 repeat reads, 199 covered everything.
+
+→ Round two complete.
+Opened: 30 Dec
+After your answer: Fewer review rounds (AGENT-696)
+
+Answers:
+- round-two-complete: Read everything twice, then repairs only
+- no-change: Keep full rereads
+"""
+
 
 def _write_exe(path: Path, body: str) -> Path:
     path.write_text(body, encoding="utf-8")
@@ -77,135 +92,121 @@ def _write_exe(path: Path, body: str) -> Path:
 
 
 class MainReplyGuardPureTests(unittest.TestCase):
-    def test_extract_numbers_lists_ranges_and_numbered_summaries(self) -> None:
-        open_nums = {1, 2, 95, 96, 97, 106, 107}
-        self.assertEqual(g.extract_referenced_open_numbers("95 and 106 are still waiting for you.", open_nums), [95, 106])
-        self.assertEqual(g.extract_referenced_open_numbers("Items 95-97 need answers.", open_nums), [95, 96, 97])
-        self.assertEqual(g.extract_referenced_open_numbers("Items 95 to 97 need answers.", open_nums), [95, 96, 97])
-        # Numbered open-question summaries MUST be caught (2-neon-1)
+    def test_extract_numbers_lists_ranges_legacy_and_201_plus(self) -> None:
+        rendered = {
+            1: CARD_1_RENDERED,
+            2: "**2. Question**\nGet a phone notice when a question is waiting\n",
+            3: "**3. Question**\nCould a timer safely switch off the curling iron?\n",
+            8: "**8. Question**\nCan you both use Sure for household budgeting?\n",
+            15: CARD_15_RENDERED,
+            18: "**18. Question**\nCard 18 title\n",
+            19: "**19. Question**\nCard 19 title\n",
+            201: CARD_201_RENDERED,
+            202: CARD_202_RENDERED,
+            203: "**203. Question**\nCard 203 title\n",
+        }
+        open_nums = set(rendered.keys())
+
+        # Bare references MUST be caught even without title words (both legacy 1-19 and 201+)
+        self.assertEqual(g.extract_referenced_open_numbers("15 is still waiting for you.", open_nums, rendered), [15])
+        self.assertEqual(g.extract_referenced_open_numbers("I need 3, 8 and 15 from you.", open_nums, rendered), [3, 8, 15])
+        self.assertEqual(g.extract_referenced_open_numbers("Items 201-203 need answers.", open_nums, rendered), [201, 202, 203])
+        self.assertEqual(g.extract_referenced_open_numbers("201. Short summary without full text.", open_nums, rendered), [201])
+        # Legacy numbered summary WITH title word IS caught
+        self.assertEqual(g.extract_referenced_open_numbers("1. Indoor freezer — battery dead.", open_nums, rendered), [1])
+        # Legacy numbered prose steps WITHOUT title word are NOT false alarms
         self.assertEqual(
             g.extract_referenced_open_numbers(
-                "95. Must a home app get your yes? I advise block.\n1. Indoor freezer — battery dead.",
+                "1. You drag a card to another column in Plane.\n2. A small program checks Plane every minute.\n"
+                "**1. First, the board.** Each card also shows how far along it is.\n"
+                "18 of today's 19 questions passed. I read all 19 open questions between 7–8 am (1 to 2 hours).",
                 open_nums,
+                rendered,
             ),
-            [1, 95],
+            [],
         )
-        # Ordinary numbers (times, percentages, PRs, tickets, dates, code spans, units) MUST pass
+        # Ordinary numbers (times, percentages, PRs, tickets, dates, code spans, units) pass
         self.assertEqual(
             g.extract_referenced_open_numbers(
-                "At 10:06 am Claude was 95% used on PR #106 and AGENT-95 (`95` lines, 107 minutes, Dec 1).",
+                "At 10:06 am Claude was 201% used on PR #202 and AGENT-201 (`201` lines, 203 minutes, Dec 1).",
                 open_nums,
+                rendered,
             ),
             [],
         )
 
     def test_pasted_cards_pass_single_multiple_and_with_surrounding_prose(self) -> None:
-        rendered_map = {1: CARD_1_RENDERED, 95: CARD_95_RENDERED, 107: CARD_107_RENDERED}
-        render_fn = lambda n: (rendered_map[n], None) if n in rendered_map else ("", f"missing {n}")
-        open_nums = {1, 2, 95, 107}
+        rendered = {1: CARD_1_RENDERED, 2: "**2. Question**\nPhone notice\n", 201: CARD_201_RENDERED, 202: CARD_202_RENDERED}
 
         # Single pasted card with Main's own words before and after
         single_reply = (
             "Here is the privacy question you asked about:\n\n"
-            + CARD_95_RENDERED
-            + "\nReply with `95 block` if you agree."
+            + CARD_201_RENDERED
+            + "\nReply with `201 block` if you agree."
         )
-        mentioned, missing, _, errs = g.find_missing_cards(single_reply, open_nums, render_fn)
-        self.assertEqual(mentioned, [95])
+        mentioned, missing = g.find_missing_cards(single_reply, rendered)
+        self.assertEqual(mentioned, [201])
         self.assertEqual(missing, [])
-        self.assertEqual(errs, {})
 
-        # Multiple pasted cards (including 107 which contains inline "1." and "2." steps!) must NOT trigger open card 1 or 2
+        # Multiple pasted cards (including 202 which has inline "1." and "2." steps!) must NOT trigger open card 1 or 2
         multi_reply = (
             "Two questions are waiting for you:\n\n"
-            "## 95.\n"
-            + g.owner_facing_card_text(CARD_95_RENDERED)
+            "## 201.\n"
+            + g.owner_facing_card_text(CARD_201_RENDERED)
             + "\n\nAnd the stop order:\n\n"
-            "## 107.\n"
-            + g.owner_facing_card_text(CARD_107_RENDERED)
+            "## 202.\n"
+            + g.owner_facing_card_text(CARD_202_RENDERED)
             + "\n\nLet me know your answers."
         )
-        mentioned, missing, _, errs = g.find_missing_cards(multi_reply, open_nums, render_fn)
-        self.assertEqual(mentioned, [95, 107])
+        mentioned, missing = g.find_missing_cards(multi_reply, rendered)
+        self.assertEqual(mentioned, [201, 202])
         self.assertEqual(missing, [])
-        self.assertEqual(errs, {})
 
     def test_truncated_or_altered_card_fails(self) -> None:
-        render_fn = lambda n: (CARD_95_RENDERED, None) if n == 95 else ("", "missing")
-        open_nums = {95}
+        rendered = {201: CARD_201_RENDERED}
 
-        # Missing Opened: / After your answer:
-        no_date = CARD_95_RENDERED.replace("Opened: 28 Dec\n", "")
-        _, missing, _, _ = g.find_missing_cards(no_date, open_nums, render_fn)
-        self.assertEqual(missing, [95])
+        # Missing Opened:
+        _, missing = g.find_missing_cards(CARD_201_RENDERED.replace("Opened: 28 Dec\n", ""), rendered)
+        self.assertEqual(missing, [201])
+
+        # Missing After your answer:
+        _, missing = g.find_missing_cards(
+            CARD_201_RENDERED.replace("After your answer: Home server app privacy (AGENT-610)\n", ""),
+            rendered,
+        )
+        self.assertEqual(missing, [201])
 
         # Missing one choice
-        no_choice = CARD_95_RENDERED.replace("- rule-only: Agents must ask, no enforcement\n", "")
-        _, missing, _, _ = g.find_missing_cards(no_choice, open_nums, render_fn)
-        self.assertEqual(missing, [95])
+        _, missing = g.find_missing_cards(
+            CARD_201_RENDERED.replace("- rule-only: Agents must ask, no enforcement\n", ""),
+            rendered,
+        )
+        self.assertEqual(missing, [201])
 
         # Altered recommendation
-        altered_rec = CARD_95_RENDERED.replace("→ Block.", "→ No.")
-        _, missing, _, _ = g.find_missing_cards(altered_rec, open_nums, render_fn)
-        self.assertEqual(missing, [95])
-
-        # Bare mention inside a long bulleted status reply
-        status_reply = (
-            "Three updates finished today:\n"
-            "- **Brake redesign:** replayed 24 hours of usage.\n"
-            "- **Review loop:** cut repeat full rereads.\n"
-            "Still waiting on you: 95 (TextFold privacy)."
-        )
-        _, missing, _, _ = g.find_missing_cards(status_reply, open_nums, render_fn)
-        self.assertEqual(missing, [95])
+        _, missing = g.find_missing_cards(CARD_201_RENDERED.replace("→ Block.", "→ No."), rendered)
+        self.assertEqual(missing, [201])
 
 
 class AgentCheckStopIntegrationTests(unittest.TestCase):
-    def _make_env(self, td: Path, *, open_items_exit: int = 0) -> tuple[dict[str, str], Path]:
+    def _make_env(self, td: Path, *, cards_json_exit: int = 0) -> tuple[dict[str, str], Path]:
         st = td / "state/agent-ops"
         st.mkdir(parents=True)
         (st / "main-thread-id").write_text("main-tid-123\n", encoding="utf-8")
-        (st / "card-numbers.json").write_text(
-            json.dumps({
-                "next": 111,
-                "by_run": {
-                    "run-95": 95,
-                    "run-folded-96": 96,
-                    "run-gate-108": 108,
-                    "run-gate-none-109": 109,
-                    "run-gate-unknown-110": 110,
-                },
-            }),
-            encoding="utf-8",
-        )
-        fake_oi = _write_exe(
-            td / "open-items",
-            f"""#!/usr/bin/env python3
-import json, sys
-if {open_items_exit} == 1:
-    sys.stderr.write("open-items crashed\\n")
-    sys.exit(1)
-print(json.dumps([
-    {{"kind": "card", "runId": "run-95", "question": "Must a home app get your yes?", "mover": "owner"}},
-    {{"kind": "gate", "runId": "run-gate-108", "question": "Approve rollout", "mover": "owner", "folded_cards": [{{"runId": "run-folded-96"}}]}},
-    {{"kind": "gate", "runId": "run-gate-none-109", "question": "Unmapped gate", "mover": None}},
-    {{"kind": "gate", "runId": "run-gate-unknown-110", "question": "Unknown mover gate", "mover": "unknown"}},
-]))
-sys.exit({open_items_exit})
-""",
-        )
         fake_fv = _write_exe(
             td / "fleet-view",
             f"""#!/usr/bin/env python3
-import sys
-n = sys.argv[2] if len(sys.argv) > 2 else ""
-if n == "95":
-    print({CARD_95_RENDERED!r})
+import json, sys
+if "--cards-json" in sys.argv:
+    if {cards_json_exit} != 0:
+        sys.stderr.write("open-items crashed\\n")
+        sys.exit({cards_json_exit})
+    print(json.dumps({{"cards": {{
+        "15": {CARD_15_RENDERED!r},
+        "201": {CARD_201_RENDERED!r},
+        "202": {CARD_202_RENDERED!r},
+    }}}}))
     sys.exit(0)
-if n in ("96", "108", "109", "110"):
-    print(f"**{{n}}. Request, 1 hour old**\\n[VERBATIM — copy word for word]\\nGate {{n}} title\\n\\nFull gate {{n}} story.\\n\\n→ Approve.\\nOpened: 30 Dec\\nAfter your answer: Lead\\n\\nAnswers:\\n- approve: Go ahead\\n- deny: Stop")
-    sys.exit(0)
-sys.stderr.write("card not found\\n")
 sys.exit(1)
 """,
         )
@@ -217,7 +218,6 @@ sys.exit(1)
         env["FLEET_VIEW_STATE"] = str(st)
         env["AGENT_OPS_STATE_DIR"] = str(st)
         env["AGENT_CHECK_STATE_DIR"] = str(ac_state)
-        env["MAIN_REPLY_GUARD_OPEN_ITEMS_BIN"] = str(fake_oi)
         env["MAIN_REPLY_GUARD_FLEET_VIEW_BIN"] = str(fake_fv)
         env["MAIN_REPLY_GUARD_LOG"] = str(log_path)
         env["T3CODE_THREAD_ID"] = "main-tid-123"
@@ -235,8 +235,7 @@ sys.exit(1)
             check=False,
         )
 
-    def test_agent_check_stop_guards_cards_gates_folded_and_exit2_and_matches_cursor_regex(self) -> None:
-        # Load cursor_agent_check.REFUSAL_RE directly to prove Cursor accepts our refusal format (2-neon-4)
+    def test_agent_check_stop_refuses_incomplete_passes_corrected_retry_and_matches_cursor_regex(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "cursor_agent_check",
             REPO / "dot_local/share/agent-harness/hooks/executable_cursor_agent_check.py",
@@ -247,61 +246,64 @@ sys.exit(1)
 
         with tempfile.TemporaryDirectory() as raw:
             td = Path(raw)
-            # Test with open-items exit 2 (missing gate-movers.json, valid JSON on stdout)
-            env, log_path = self._make_env(td, open_items_exit=2)
+            env, log_path = self._make_env(td)
 
-            # 1. Incomplete mention of decision card 95, folded card 96, owner gate 108, mover=None 109, mover=unknown 110
+            # 1. Incomplete mention of 15 and 201 is refused (exit 2) with Cursor-compatible prefix & paste-ready text
             res = self._run_agent_check_stop(
                 env,
-                {"session_id": "s1", "last_assistant_message": "95, 96, 108, 109 and 110 are still waiting."},
+                {"session_id": "s1", "last_assistant_message": "15 and 201 are still waiting for you."},
             )
             self.assertEqual(res.returncode, 2, msg=res.stderr)
             self.assertIsNotNone(cursor_mod.REFUSAL_RE.search(res.stderr), msg=res.stderr)
-            for num in ("95", "96", "108", "109", "110"):
-                self.assertIn(f"## {num}.", res.stderr)
+            self.assertIn("## 15.", res.stderr)
+            self.assertIn("## 201.", res.stderr)
 
-            # 2. Pasted finished text for 95 passes cleanly
-            res_ok = self._run_agent_check_stop(
+            # 2. Corrected retry pasting both finished cards passes (exit 0, outcome=pass-retry)
+            res_fixed_retry = self._run_agent_check_stop(
                 env,
-                {"session_id": "s1", "last_assistant_message": "Here is 95:\n\n" + CARD_95_RENDERED},
+                {
+                    "session_id": "s1",
+                    "stop_hook_active": True,
+                    "last_assistant_message": "Here are both in full:\n\n" + CARD_15_RENDERED + "\n\n" + CARD_201_RENDERED,
+                },
             )
-            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+            self.assertEqual(res_fixed_retry.returncode, 0, msg=res_fixed_retry.stderr)
 
-            # 3. Retry with still-missing card logs retry-still-missing and exits 0 (no infinite loop)
-            res_retry = self._run_agent_check_stop(
+            # 3. Still-incomplete retry logs retry-still-missing and exits 0 (no infinite loop)
+            res_bad_retry = self._run_agent_check_stop(
                 env,
-                {"session_id": "s1", "stop_hook_active": True, "last_assistant_message": "Still 95."},
+                {"session_id": "s1", "stop_hook_active": True, "last_assistant_message": "Still waiting on 201."},
             )
-            self.assertEqual(res_retry.returncode, 0)
+            self.assertEqual(res_bad_retry.returncode, 0)
 
             # 4. Non-Main thread skips completely
             env_other = dict(env, T3CODE_THREAD_ID="other-thread-999")
             res_other = self._run_agent_check_stop(
                 env_other,
-                {"session_id": "s2", "last_assistant_message": "95 is waiting."},
+                {"session_id": "s2", "last_assistant_message": "201 is waiting."},
             )
             self.assertEqual(res_other.returncode, 0)
 
             events = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            self.assertEqual([e["outcome"] for e in events], ["continue", "pass", "retry-still-missing"])
+            self.assertEqual([e["outcome"] for e in events], ["continue", "pass-retry", "retry-still-missing"])
             for e in events:
                 self.assertEqual(e["action"], "main-reply-guard")
                 self.assertTrue(e["id"])
                 self.assertIn("duration_ms", e)
 
-    def test_agent_check_stop_logs_open_items_failure(self) -> None:
+    def test_agent_check_stop_logs_cards_json_failure(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             td = Path(raw)
-            env, log_path = self._make_env(td, open_items_exit=1)
+            env, log_path = self._make_env(td, cards_json_exit=1)
             res = self._run_agent_check_stop(
                 env,
-                {"session_id": "s-err", "last_assistant_message": "95 is waiting."},
+                {"session_id": "s-err", "last_assistant_message": "201 is waiting."},
             )
             self.assertEqual(res.returncode, 0)
             events = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual(len(events), 1)
             self.assertEqual(events[0]["outcome"], "error-open-items")
-            self.assertIn("open-items exited 1", events[0]["error"])
+            self.assertIn("fleet-view --cards-json exited 1", events[0]["error"])
 
 
 if __name__ == "__main__":
