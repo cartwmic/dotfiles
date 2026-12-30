@@ -35,4 +35,3 @@ Only a complete `--classify` reading supplies `replies`. Each nonempty assistant
 `passages hook --event user|stop` is wired on personal computers only (`UserPromptSubmit` and `Stop`). It runs only when `T3CODE_THREAD_ID` matches personal Main, reads hook stdin (`prompt` or `last_assistant_message`) so a reply's tags are ready when it ends, fails open (always exits `0` with empty stdout), and grants zero authority to any check or decision.
 
 `passages read [--thread ID] [--message ID]` prints saved record JSON(s) from the private store for downstream checks. Receipts in `passages/runs.jsonl` never contain message text or quotes.
-
