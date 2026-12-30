@@ -222,6 +222,87 @@ class PinAndChangedTests(unittest.TestCase):
                     self.assertIsNotNone(row)
                     self.assertEqual(row[2], f"{name}-{stamp[:12]}-{platform}.tar.gz")
 
+    def test_release_preserves_data_and_embedded_addresses(self):
+        import struct
+        import runpy
+        release_text = runpy.run_path(str(ROOT / "scripts/blood_release.py"))["release_text"]
+
+        # Minimal sections for each release target. The printable bytes between
+        # instructions have no terminator and are not a public email domain.
+        noise = b"\x01x@2.ab3c\x01"
+        address = b"person@domain.test"
+        code = noise + b"\x01" + address + b"\x01a@b.co\x01literal\x00"
+        for machine in (62, 183, None):
+            with self.subTest(machine=machine):
+                image = bytearray(512)
+                if machine is None:
+                    struct.pack_into("<8I", image, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 152, 0, 0)
+                    struct.pack_into("<II56xI", image, 32, 0x19, 152, 1)
+                    struct.pack_into("<16s16s8xQI12xI", image, 104, b"__text", b"__TEXT",
+                                     len(code), 512, 0x80000000)
+                else:
+                    struct.pack_into("<7s9xHH20xQ10xHHH", image, 0, b"\x7fELF\x02\x01\x01",
+                                     3, machine, 64, 64, 3, 1)
+                    struct.pack_into("<IIQQQQ", image, 128, 0, 3, 0, 0, 256, 7)
+                    struct.pack_into("<IIQQQQ", image, 192, 1, 1, 6, 0, 512, len(code))
+                    image[256:263] = b"\0.text\0"
+                raw = bytes(image) + code + b"\x01" + address + b"\x01"
+                text = release_text(raw)
+                self.assertNotIn(noise[1:-1], text)
+                self.assertEqual(text.count(address), 2)
+                self.assertIn(b"a@b.co", text)
+                self.assertIn(b"literal", text)
+                with self.assertRaises(ValueError):
+                    release_text(raw[:512])
+        self.assertEqual(release_text(address), address)
+
+    def test_prepare_checks_the_committed_inputs_before_tagging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            repo = home / "checkout"
+            repo.mkdir()
+            (home / ".gitconfig").write_text("[user]\nname = Redtoken Bluetoken\nemail = test@example.invalid\n")
+            terms = home / ".config/public-text-check/terms"
+            terms.parent.mkdir(parents=True)
+            terms.write_text("syntheticterm\n")
+            classes = home / "classes.json"
+            classes.write_text(json.dumps({"classes": [{"name": "address", "pattern": r"\w+@\w+\.test"}]}))
+            exe(home / "gh", "echo false")
+            (home / "public-text-check").symlink_to(ROOT / "dot_local/bin/executable_public-text-check")
+            env = dict(HOME=tmp, PATH=tmp + os.pathsep + os.environ["PATH"],
+                       PUBLIC_TEXT_CLASSES_FILE=str(classes), PUBLIC_TEXT_SKIP="ignored", GIT_CONFIG_NOSYSTEM="1")
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True).strip()
+
+            git("init", "-q")
+            for path in ("scripts/blood_release.py", "scripts/blood.py"):
+                (repo / path).parent.mkdir(exist_ok=True)
+                shutil.copy(ROOT / path, repo / path)
+            import runpy
+            helpers = runpy.run_path(str(BLOOD_SCRIPT))["report_helpers"](repo)
+            for path in [*helpers.values(), repo / "scripts/ci-install-tool.sh",
+                         repo / ".github/workflows/blood-release.yml", repo / "scripts/ci-tool-pins.txt"]:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("blood fixture\n")
+            source = repo / "blood/demo/shim.c"
+            source.parent.mkdir(parents=True)
+            for value in ("person@domain.test", "syntheticterm", "clean"):
+                source.write_text(value)
+                git("add", ".")
+                git("commit", "-qm", "fixture")
+                source.write_text("clean working copy")
+                result = subprocess.run([sys.executable, "-IB", "scripts/blood_release.py", "prepare"],
+                                        cwd=repo, env=env, capture_output=True, text=True)
+                if value == "clean":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(git("tag"), "blood-bins-" + git("rev-parse", "HEAD")[:12])
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("body:", result.stderr)
+                    self.assertNotIn(value, result.stderr)
+                    self.assertEqual(git("tag"), "")
+
     def test_publication_checks_every_file_without_disclosing_local_terms(self):
         import tarfile
 

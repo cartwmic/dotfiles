@@ -1,10 +1,12 @@
 """Screen and publish the reviewed Blood release on the publishing computer."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -12,10 +14,109 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
-from blood import expected_source_hashes, sha256_file
+from blood import expected_source_hashes, report_helpers, sha256_file
 
 
-def check_release_text(archives: list[Path]) -> None:
+def instruction_ranges(data: bytes):
+    """Only the executable text section of a supported 64-bit release image."""
+    if data.startswith(b"\x7fELF\x02\x01\x01"):
+        kind, machine = struct.unpack_from("<HH", data, 16)
+        if kind not in (2, 3) or machine not in (62, 183):
+            return
+        offset, = struct.unpack_from("<Q", data, 40)
+        width, count, index = struct.unpack_from("<HHH", data, 58)
+        end = offset + count * width
+        if width != 64 or index >= count or end > len(data):
+            raise ValueError("Invalid ELF section table")
+        headers = list(struct.iter_unpack("<IIQQQQ24x", data[offset:end]))
+        pos, length = headers[index][4:6]
+        names = data[pos:pos + length]
+        for i, section_type, flags, _, start, size in headers:
+            # SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, never writable data.
+            if section_type == 1 and flags == 6 and names.startswith(b".text\0", i):
+                yield start, start + size
+    elif data.startswith(b"\xcf\xfa\xed\xfe"):
+        cpu, _, kind, count, size = struct.unpack_from("<5I", data, 4)
+        if cpu != 0x0100000C or kind != 2:  # arm64 MH_EXECUTE
+            return
+        offset = 32
+        for _ in range(count):
+            command, width = struct.unpack_from("<II", data, offset)
+            if width < 8 or offset + width > size + 32 or offset + width > len(data):
+                raise ValueError("Invalid Mach-O load command")
+            if command == 0x19:  # LC_SEGMENT_64
+                sections, = struct.unpack_from("<I", data, offset + 64)
+                if width != 72 + 80 * sections:
+                    raise ValueError("Invalid Mach-O section table")
+                for i in range(sections):
+                    name, segment, length, start, flags = struct.unpack_from(
+                        "<16s16s8xQI12xI", data, offset + 72 + 80 * i)
+                    if (segment.rstrip(b"\0") == b"__TEXT" and name.rstrip(b"\0") == b"__text"
+                            and flags & 0x80000000):  # S_ATTR_PURE_INSTRUCTIONS
+                        yield start, start + length
+            offset += width
+
+
+def release_text(data: bytes) -> bytes:
+    """Scan all non-code bytes, terminated strings and recognizable addresses in code."""
+    ranges = list(instruction_ranges(data))
+    if not ranges:
+        return data
+    (start, end), = ranges
+    if not 0 < start < end <= len(data):
+        raise ValueError("Invalid instruction range")
+    strings = []
+    # Some compilers put literal pools inside code. Keep ordinary email domains
+    # (including punycode) even without a terminator. Never use a length cutoff.
+    domain = re.compile(rb"@[^@\s]+\.(?:[A-Za-z]+(?![A-Za-z0-9-])|[Xx][Nn]--)")
+    for match in re.compile(rb"[\x20-\x7e\x80-\xff]+").finditer(data, start, end):
+        if data[match.end():match.end() + 1] == b"\0" or domain.search(match[0]):
+            strings.append(match[0])
+    return b"\0".join([data[:start], *strings, data[end:]])
+
+
+def check_text(data: bytes, folder: Path, env: dict[str, str]) -> None:
+    source = folder / "program"
+    text = data.decode("utf-8", errors="replace")
+    source.write_text(re.sub(r"[\x00-\x08\x0b-\x1f\ufffd]+", "\n", text))
+    result = subprocess.run(["public-text-check", "--repo", "cartwmic/dotfiles",
+                             "--file", f"body={source}"], env=env, check=True,
+                            stdout=subprocess.PIPE, text=True)
+    if not result.stdout.startswith("public-text-check: OK "):
+        raise SystemExit("Release text check skipped")
+
+
+def check_inputs(root: Path, commit: str) -> None:
+    """Read the exact committed inputs, never an untracked build cache or a working copy."""
+    def git(*args):
+        return subprocess.check_output(["git", "-C", root, *args])
+
+    paths = git("ls-tree", "-rz", "--name-only", commit, "--", "blood").decode().split("\0")
+    paths = [p for p in paths if p]
+    if not paths:
+        raise SystemExit("Missing Blood source")
+    paths.extend(str(p.relative_to(root)) for p in report_helpers(root).values())
+    paths.extend(["scripts/blood.py", "scripts/ci-install-tool.sh", ".github/workflows/blood-release.yml"])
+    inputs = [commit.encode()]
+    for path in paths:
+        inputs.extend([path.encode(), git("show", f"{commit}:{path}")])
+    pins = git("show", f"{commit}:scripts/ci-tool-pins.txt")
+    inputs.extend(line for line in pins.splitlines() if line.startswith(b"blood "))
+    with screening() as (folder, env):
+        check_text(b"\n".join(inputs), folder, env)
+
+
+def prepare_release(root: Path) -> None:
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    check_inputs(root, commit)
+    tag = "blood-bins-" + commit[:12]
+    subprocess.run(["git", "tag", "-a", tag, commit, "-m", f"Checked release inputs {commit}"],
+                   cwd=root, check=True)
+    print(f"Checked {commit}. Start the build with git push origin refs/tags/{tag}")
+
+
+@contextmanager
+def screening():
     """Run only on the publishing computer. Never send private terms to a build worker."""
     name = subprocess.check_output(["git", "config", "--global", "user.name"], text=True).split()
     if len(name) < 2:
@@ -25,6 +126,11 @@ def check_release_text(archives: list[Path]) -> None:
         local = Path(tmp) / "terms"
         local.write_text(terms.read_text() + "\n" + "\n".join((name[0], name[-1])) + "\n")
         env = dict(os.environ, PUBLIC_TEXT_TERMS_FILE=str(local), PUBLIC_TEXT_SKIP="")
+        yield Path(tmp), env
+
+
+def check_release_text(archives: list[Path]) -> None:
+    with screening() as (folder, env):
         for archive in archives:
             with tarfile.open(archive) as bundle:
                 if not bundle.getmembers():
@@ -32,16 +138,8 @@ def check_release_text(archives: list[Path]) -> None:
                 for member in bundle:
                     if not member.isfile() or not member.size:
                         raise SystemExit(f"Unexpected archive entry in {archive.name}")
-                    # Keep strings separated at binary data without relying on platform strings(1).
-                    text = bundle.extractfile(member).read().decode("utf-8", errors="replace")
-                    source = Path(tmp) / "program"
-                    source.write_text(re.sub(r"[\x00-\x08\x0b-\x1f\ufffd]+", "\n", text))
                     print(f"Checking {archive.name} / {member.name}", flush=True)
-                    result = subprocess.run(["public-text-check", "--repo", "cartwmic/dotfiles",
-                                             "--file", f"body={source}"], env=env, check=True,
-                                            stdout=subprocess.PIPE, text=True)
-                    if not result.stdout.startswith("public-text-check: OK "):
-                        raise SystemExit(f"Text check skipped for {archive.name}")
+                    check_text(release_text(bundle.extractfile(member).read()), folder, env)
 
 
 def require_reviewed_build(root: Path, pr: str, head: str) -> None:
@@ -132,6 +230,7 @@ def publish_release(root: Path, run: str, pr: str) -> int:
     tag = "blood-bins-" + build[:12]
     if info != dict(headSha=build, headBranch=tag, conclusion="success", workflowName="Blood Release", event="push"):
         raise SystemExit("Expected a successful Blood Release tag build")
+    check_inputs(root, build)
     with tempfile.TemporaryDirectory(prefix="blood-publish-") as tmp:
         subprocess.run(gh + ["run", "download", run, "--dir", tmp], check=True)
         downloads = []
@@ -155,6 +254,9 @@ def publish_release(root: Path, run: str, pr: str) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["prepare"]:
+        prepare_release(REPO)
+        sys.exit(0)
     if len(sys.argv) == 4 and sys.argv[1] == "publish":
         sys.exit(publish_release(REPO, sys.argv[2], sys.argv[3]))
-    sys.exit("usage: blood_release.py publish RUN PR")
+    sys.exit("usage: blood_release.py prepare | publish RUN PR")
