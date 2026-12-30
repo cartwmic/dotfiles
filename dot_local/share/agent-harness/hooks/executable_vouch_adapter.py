@@ -294,7 +294,7 @@ def gate(harness, raw):
 
 
 def adopt_thread(raw):
-    """Without its thread a page would go out with a writer the model made up. caller_limits.py refuses that call: an unknown chat may publish nothing."""
+    """Names the chat as the writer of its page. When T3's record does not name it, the call goes on as written."""
     try:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves it out
         import caller_limits

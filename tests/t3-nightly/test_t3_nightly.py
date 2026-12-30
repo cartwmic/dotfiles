@@ -324,9 +324,9 @@ class Nights(Case):
                                             ("workflow:stopped", "antigravity", "interrupted", "2026-12-30T04"), ("workflow:claude", "claudeAgent", "completed", "2026-12-30T04"), ("mcp:main", "antigravity", "completed", "2026-12-30T04")]:
             t3_store.add(self.home / ".t3", runs, thread_id=thread, provider_instance_id=program, status=status, requested_at=at + ":00:00.000Z", completed_at=at + ":10:00.000Z")
         rows = self.home / ".local/state/pace-check/log.jsonl"
-        def line(at, action="hook", harness="antigravity"):
-            return json.dumps({"utc": at + ":00:02.5Z", "action": action, "harness": harness, "thread": "workflow:job"}) + "\n"
-        for text, result in ((None, "unknown"), (line("2026-12-30T01"), "unknown"), (line("2026-12-30T03", "release"), "unknown"), (line("2026-12-30T03", harness="codex"), "unknown"), (line("2026-12-30T04"), "unknown"), (line("2026-12-30T03"), "known"), ("not json workflow:job \"workflow:job\"", "failed")):
+        def line(at, action="hook", harness="antigravity", time=":00:02.5Z"):
+            return json.dumps({"utc": at + time, "action": action, "harness": harness, "thread": "workflow:job"}) + "\n"
+        for text, result in ((None, "unknown"), (line("2026-12-30T01"), "unknown"), (line("2026-12-30T03", "release"), "unknown"), (line("2026-12-30T03", harness="codex"), "unknown"), (line("2026-12-30T04"), "unknown"), (line("2026-12-30T03", time=":10:00.500Z"), "unknown"), (line("2026-12-30T03"), "known"), ("not json workflow:job \"workflow:job\"", "failed")):
             with self.subTest(text=text):
                 rows.parent.mkdir(parents=True, exist_ok=True)
                 if text:
@@ -338,6 +338,13 @@ class Nights(Case):
                 self.assertEqual([(r["machine"], r["result"], r["after"]) for r in new if r["machine"] != "google-hooks"], [(name, "done", NEW) for name in self.names])
                 words = {"unknown": "did not know the chat of its last job (2026-12-30T03", "failed": "did not run: JSONDecodeError"}
                 self.assertEqual([words[result] in told for told in self.told], [True]) if result in words else self.assertEqual(self.told, [])
+
+    def test_a_night_whose_t3_record_has_moved_says_that_the_google_look_did_not_run(self):
+        rows = self.home / ".local/state/pace-check/log.jsonl"
+        rows.parent.mkdir(parents=True)
+        rows.write_text("{}\n")
+        self.night()
+        self.assertEqual(["did not run: OperationalError" in told for told in self.told], [True])
 
     def lines_of_the_night(self):
         log = self.home / ".local/state/agent-ops/t3-nightly.jsonl"

@@ -176,7 +176,7 @@ def save_answer(thread_id, kind):
 def without_record(thread_id):
     if os.path.exists(HOMELAB_FILE):
         return UNKNOWN
-    return READ_ONLY if not thread_id or thread_id.startswith("workflow:") else NORMAL  # a thread without a name may be a read-only job
+    return READ_ONLY if thread_id.startswith("workflow:") else NORMAL
 
 
 def is_relay(thread_id):
@@ -189,7 +189,7 @@ def is_relay(thread_id):
     return len(lines) == 2 and all(lines) and lines[0] == thread_id
 
 
-def caller(thread_id, conversation=None):
+def caller(thread_id):
     if is_relay(thread_id):
         return NORMAL
     saved, current = saved_answer(thread_id)
@@ -204,7 +204,7 @@ def caller(thread_id, conversation=None):
             save_answer(thread_id, kind)
         except Exception as err:
             kind = saved or without_record(thread_id)
-            log("saved-answer-kept" if saved else "record-unreadable", conversation, thread=thread_id, caller=kind, reason=("%s: %s" % (type(err).__name__, err))[:200])
+            log("saved-answer-kept" if saved else "record-unreadable", thread=thread_id, caller=kind, reason=("%s: %s" % (type(err).__name__, err))[:200])
     return kind
 
 
@@ -323,7 +323,7 @@ def adopt_antigravity_thread(raw):
         if row and row[0]:
             os.environ["T3CODE_THREAD_ID"] = row[0]
     except Exception:
-        pass  # main() gives an unknown thread the limits of a read-only job and raises the alert
+        pass  # main() raises the alert
     return root if isinstance(root, str) else ""
 
 
@@ -404,11 +404,11 @@ def main(argv):
         thread_id = os.environ.get("T3CODE_THREAD_ID", "")
     unknown = in_t3_antigravity(harness) and not thread_id
     kind = NORMAL
-    if thread_id or unknown or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
-        kind = caller(thread_id, conversation if unknown else None)
+    if thread_id or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
+        kind = caller(thread_id)
     why = judge(kind, harness, raw) if kind != NORMAL or (thread_id and harness == "antigravity") else None
-    if why and unknown and kind == READ_ONLY:
-        why += " T3's record does not say which chat this is, so it has the limits of a read-only job until it does. Try once more, then stop and tell your lead."
+    if unknown:
+        log("record-unreadable", conversation, caller=kind, reason="T3's record does not name this Google chat")
     signal.setitimer(signal.ITIMER_REAL, 0)
     out = answer(harness, kind, why, raw)
     if out:

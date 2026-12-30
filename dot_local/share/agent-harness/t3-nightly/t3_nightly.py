@@ -530,7 +530,7 @@ def work_notice(line, previous):
 def google_job_known():
     """(thread, start, whether a hook knew its chat while it ran) of the newest finished Google job on this computer, or None when there is none."""
     record, rows = BASE / "userdata/statev2.sqlite", HOME / ".local/state/pace-check/log.jsonl"
-    if not record.exists():
+    if not record.exists() and not rows.exists():
         return None
     with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % record, uri=True, timeout=10)) as db:
         job = db.execute("SELECT thread_id, requested_at, completed_at FROM orchestration_v2_projection_runs WHERE provider_instance_id = 'antigravity' AND thread_id LIKE 'workflow:%' AND status = 'completed' "
@@ -540,7 +540,8 @@ def google_job_known():
     thread, start, end = job
     lines = rows.read_text(encoding="utf-8", errors="replace").splitlines() if rows.exists() else []
     seen = (json.loads(line) for line in lines if '"%s"' % thread in line)
-    return thread, start, any(row.get("action") == "hook" and row.get("harness") == "antigravity" and row.get("thread") == thread and start[:19] <= row["utc"][:19] <= end[:19] for row in seen)
+    at = dt.datetime.fromisoformat
+    return thread, start, any(row.get("action") == "hook" and row.get("harness") == "antigravity" and row.get("thread") == thread and at(start) <= at(row["utc"]) <= at(end) for row in seen)
 
 
 def night(world, machines, work_config=None):

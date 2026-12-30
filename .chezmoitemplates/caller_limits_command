@@ -2,16 +2,16 @@
   The command that runs hooks/caller_limits.py before a tool call: {{ includeTemplate "caller_limits_command" "claude" }} or "antigravity". No single quote in it.
   The check answers with exit 0. Exit 2 is its time limit: refused, as for the other checks. When it is missing or crashed (any other exit), nobody knows who calls, so this
   refuses what the check refuses without a record: a thread a workflow started, and every T3 thread on the machine that runs the homelab chat but its notice relay. It cannot see which tool, so all.
-  T3 runs all Antigravity chats in one process without T3CODE_THREAD_ID, so there a crashed check cannot tell a workflow's thread from another and refuses each one T3 started.
+  In T3's shared Antigravity process no thread is named, so there a missing or crashed check refuses nothing; it only leaves the row from which the watchdog tells the Coordinator.
   The way back, from any terminal: touch ~/.config/agent-harness/caller-limits.off. It is looked at first, at every call: this check is gone, the others stay.
 */ -}}
 {{- $why := "The check of what this thread may use (caller_limits.py) is missing, broken or too slow, so this call did not run. Try once more; if it is refused again, stop and tell your lead: apply the dotfiles." -}}
-{{- $thread := `t="$T3CODE_THREAD_ID"` -}}
 {{- $refuse := printf `echo "%s" >&2; exit 2` $why -}}
 {{- $pass := "exit 0" -}}
+{{- $tell := "" -}}
 {{- if eq . "antigravity" -}}
 {{-   $refuse = printf `echo "{\"decision\": \"deny\", \"reason\": \"%s\"}"` $why -}}
 {{-   $pass = `echo "{}"; exit 0` -}}
-{{-   $thread = printf `%s; [ -n "$t" ] || case "$GEMINI_HOME" in */userdata/providers/antigravity/*) t=workflow:unknown;; esac` $thread -}}
+{{-   $tell = `case "$s:$T3CODE_THREAD_ID:$GEMINI_HOME" in 2:*) ;; *::*/userdata/providers/antigravity/*) l="${XDG_STATE_HOME:-$HOME/.local/state}/agent-ops"; mkdir -p "$l"; echo "{\"utc\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\", \"workflow\": \"caller-limits\", \"action\": \"check-caller\", \"outcome\": \"google-check-failed\", \"detail\": \"caller_limits.py is missing or crashed\"}" >>"$l/workflows.jsonl";; esac; ` -}}
 {{- end -}}
-[ -e "$HOME/.config/agent-harness/caller-limits.off" ] && { {{ $pass }}; }; g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; s=1; [ -r "$g" ] && { /usr/bin/python3 -I -B "$g" --harness {{ . }}; s=$?; }; [ $s -eq 0 ] && exit 0; {{ $thread }}; [ $s -eq 2 ] || case "$t" in workflow:*) ;; *) [ -n "$t" ] && [ -e /etc/agent-harness/homelab-chat.json ] && [ "$t" != "$(head -n 1 "$HOME/.local/state/agent-ops/coordinator-relay-thread-id" 2>/dev/null)" ] || { {{ $pass }}; };; esac; {{ $refuse -}}
+[ -e "$HOME/.config/agent-harness/caller-limits.off" ] && { {{ $pass }}; }; g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; s=1; [ -r "$g" ] && { /usr/bin/python3 -I -B "$g" --harness {{ . }}; s=$?; }; [ $s -eq 0 ] && exit 0; {{ $tell }}[ $s -eq 2 ] || case "$T3CODE_THREAD_ID" in workflow:*) ;; *) [ -n "$T3CODE_THREAD_ID" ] && [ -e /etc/agent-harness/homelab-chat.json ] && [ "$T3CODE_THREAD_ID" != "$(head -n 1 "$HOME/.local/state/agent-ops/coordinator-relay-thread-id" 2>/dev/null)" ] || { {{ $pass }}; };; esac; {{ $refuse -}}
