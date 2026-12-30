@@ -133,7 +133,7 @@ def _antigravity(seat, request, data, folder):
 RUN = {"claudeAgent": _claude, "codex": _codex, "antigravity": _antigravity}
 
 
-def ask(request, data, accept, prefer=None, only=None):
+def ask(request, data, accept, only=None):
     """-> (what `accept` made of the answer, {"model", "seat", "tried": [(seat, why it failed)], "cost_usd" (None when the app names no price), "reader_s"}). `accept` gets the JSON object of the answer and raises ValueError, KeyError or TypeError when it is unusable."""
     tried, started = [], time.monotonic()
     ordered = by_room(seats())
@@ -141,8 +141,6 @@ def ask(request, data, accept, prefer=None, only=None):
         ordered = [s for s in ordered if s["name"] == only]
         if not ordered:
             raise NoAnswer([(only, "seat not configured")], 0.0)
-    elif prefer:
-        ordered = [s for s in ordered if s["name"] == prefer] + [s for s in ordered if s["name"] != prefer]
     for seat in ordered:
         try:
             with tempfile.TemporaryDirectory(prefix="reviewer-read-", ignore_cleanup_errors=True) as folder:

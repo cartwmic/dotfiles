@@ -379,10 +379,11 @@ async function settle() {
             prev.reason === reason && prev.proof === given.proof;
           if (sameDisagreement) {
             given.wrongCheck = prev.wrongCheck;
+            Object.assign(cutAction, { repo, pr: record.pr, finding: id, wrong_check_agreed: false, wrong_check_reviewer: given.wrongCheck.reviewer, wrong_check_reused: true });
             if (!owner) {
               console.log("Reviewer " + given.wrongCheck.reviewer + " already disagreed that " + id + " is wrong (" + given.wrongCheck.reason + "). Fix it (`fixed`), mark it `cut`, or rerun with --owner and the story/question flags.");
             }
-          } else {
+          } else if (!owner) {
             const payload = JSON.stringify({
               reviewer: finding.reviewer,
               finding: { id: finding.id, key: finding.key, where: finding.where, breaks: finding.breaks, happens: finding.happens || "" },
@@ -390,14 +391,13 @@ async function settle() {
               reason,
               proof: given.proof,
             });
-            const out = execFileSync("python3", [path.join(root, "workflow_clients", "reviewer_read.py"), "wrong-check"], { input: payload, encoding: "utf8", timeout: 180_000 });
+            const out = execFileSync("python3", [path.join(root, "workflow_clients", "reviewer_read.py"), "wrong-check"], { input: payload, encoding: "utf8", timeout: 240_000 });
             const checkedWrong = JSON.parse(out.trim());
             given.wrongCheck = { agreed: !!checkedWrong.agreed, reviewer: checkedWrong.reviewer || finding.reviewer, reason: checkedWrong.reason || "", at: new Date().toISOString() };
             Object.assign(cutAction, { repo, pr: record.pr, finding: id, wrong_check_agreed: given.wrongCheck.agreed, wrong_check_reviewer: given.wrongCheck.reviewer, wrong_check_model: checkedWrong.model || "", wrong_check_s: checkedWrong.reader_s ?? null });
             if (given.wrongCheck.agreed) {
-              owner = false;
               console.log("Reviewer " + given.wrongCheck.reviewer + " agreed " + id + " is wrong: " + given.wrongCheck.reason);
-            } else if (!owner) {
+            } else {
               console.log("Reviewer " + given.wrongCheck.reviewer + " disagreed that " + id + " is wrong (" + given.wrongCheck.reason + "). Saved the disagreement. Fix it (`fixed`), mark it `cut`, or rerun with --owner and the story/question flags.");
             }
           }
