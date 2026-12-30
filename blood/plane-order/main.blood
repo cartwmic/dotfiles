@@ -115,26 +115,23 @@ priv fn read_jobs(p: Paths, checked: str) -> Vec<Job> needs { std.sys.Process } 
 }
 
 /// Open leads `pace-check` finds without a place. Without that list the order is still right for every job on the board.
-priv fn open_leads(p: Paths, old: [RankEntry]) -> Vec<str> needs { std.sys.Process } {
+priv fn open_leads(p: Paths) -> Vec<str> needs { std.sys.Process } {
     let out: Vec<str> = []
     let text = try { command(p.pace_check, ["list", "--json"], QUICK_NS)? } catch { Bad { .. } => return out }
     let list = try { std.json.decode<PaceList>(text)? } catch { std.json.Bad { .. } => return out }
     for lead in list.unranked { out.push(lead.thread.clone()) }
-    // A chat already placed last for want of a job is no longer in that list.
-    for e in old { if e.rank == priority_rank("none") && !e.top && !e.thread.starts_with("item:") { out.push(e.thread.clone()) } }
     out
 }
 
 /// Under the lock of `pace-check`, so that a place it saves for a starting job is not lost.
-priv fn write_order(p: Paths, jobs: [Job], utc: str) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
-    let before = try { std.json.decode<RankStore>(read_or(p.ranks, "{}"))? } catch { std.json.Bad { .. } => RankStore {} }
-    let leads = open_leads(p, before.entries)
+priv fn write_order(p: Paths, jobs: [Job], had_job: Vec<str>, utc: str) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
+    let leads = open_leads(p)
     let _ = try { std.sys.Fs.make_dir_all(std.path.parent(p.lock)?)?; true } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
     let lock = try { std.sys.Fs.lock_path_within(p.lock, std.time.Duration { ns: LOCK_NS }, std.sys.Fs.Lock.Kind.Exclusive)? } catch {
         std.sys.IoError { .. } => fail Bad { detail: "the order is in use" }
     }
     let now = try { std.json.decode<RankStore>(read_or(p.ranks, "{}"))? } catch { std.json.Bad { .. } => RankStore {} }
-    let next = order(jobs, leads, now.entries, utc)
+    let next = order(jobs, leads, had_job, now.entries, utc)
     let count = next.len()
     let wrote = try { write_private(p.ranks, "${std.json.encode(RankStore { entries: next })}\n")?; true } catch { Bad { .. } => false }
     std.sys.Fs.Lock.release(move lock)
@@ -167,7 +164,7 @@ priv fn append(path: str, row: LogRow) needs { std.sys.Fs } {
 
 /// Puts back a priority the owner had set and an agent changed. The order never uses the agent's value. `again` asks for a new read in the next minute.
 /// Every job changed since the last check is judged, also when it shows the same priority as before: the owner's change may have come and gone in between.
-priv fn keep_owner_priorities(p: Paths, mut jobs: Vec<Job>, before: Map<str, str>, now_ms: i64, mut row: LogRow) -> bool needs { std.sys.Process } {
+priv fn keep_owner_priorities(p: Paths, mut jobs: Vec<Job>, before: Map<str, str>, now_ms: i64, mut unsent: Vec<Notice>, mut row: LogRow) -> bool needs { std.sys.Process } {
     let again = false
     for i in 0..jobs.len() {
         let key = jobs[i].key.clone()
@@ -203,7 +200,7 @@ priv fn keep_owner_priorities(p: Paths, mut jobs: Vec<Job>, before: Map<str, str
                 row.put_back.push("$key $changed>$theirs")
                 let chats = try { std.json.decode<Vec<str>>(out)? } catch { std.json.Bad { .. } => [] }
                 let text = "Job: $key\nThe priority of $key was changed from $theirs to $changed, and a recent call of this chat did that. The owner had set $theirs, so it is $theirs again. Ask the owner through the Coordinator before changing it. No answer is needed."
-                for chat in chats { if send(p.t3, ["thread", "send", chat.clone(), "-"], text) { row.told += 1 } else { row.failed.push("tell $chat") } }
+                for chat in chats { unsent.push(Notice { thread: chat.clone(), text: text.clone() }) }
             }
         }
     }
@@ -220,17 +217,15 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     row.newest = newest.clone()
     if needs_full_read(state, newest, now_ms) {
         let jobs = read_jobs(p, state.checked)?
-        let again = keep_owner_priorities(p, mut jobs, state.priorities, now_ms, mut row)
-        row.chats = write_order(p, jobs, row.utc)?
+        // The read takes seconds, so a change is as old as it is now, not as it was at the start.
+        let again = keep_owner_priorities(p, mut jobs, state.priorities, std.sys.Clock.wall().ns / 1_000_000, mut state.unsent, mut row)
+        row.chats = write_order(p, jobs, state.leads, row.utc)?
         let after = priorities(jobs)
         for key in after.keys_view() {
             if state.priorities.lookup(key) is .Some(was) && after.lookup(key) is .Some(is_now) && was != is_now { row.moved.push("$key $was>$is_now") }
         }
-        for n in notices(jobs, state.priorities) {
-            // The newest order of a chat replaces one that did not reach it.
-            state.unsent = state.unsent.filter { old => old.thread != n.thread }
-            state.unsent.push(n.clone())
-        }
+        state.unsent = notices(jobs, state.priorities, state.unsent)
+        state.leads = leads(jobs)
         state.newest = if again { "" } else { newest.clone() }
         if !again { state.checked = newest }
         state.full_at_ms = now_ms

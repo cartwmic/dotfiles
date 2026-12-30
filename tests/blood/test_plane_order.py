@@ -169,6 +169,23 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(self.run_it().returncode, 1)
         self.assertEqual(self.ranks.read_text(), before)
 
+    def test_the_coordinator_is_told_once_when_plane_was_away_for_half_an_hour(self):
+        self.run_it()
+        order = self.ranks.read_text()
+        notice = self.dir / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
+        notice.parent.mkdir(parents=True)
+        notice.write_text("import sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + sys.stdin.read())\n" % str(self.dir / "warned"))
+        self.run_it(board="/bin/false")
+        self.assertFalse((self.dir / "warned").exists())
+        state = self.dir / "state/plane-order/state.json"
+        saved = json.loads(state.read_text())
+        saved["failing_since_ms"] -= 1_800_000
+        state.write_text(json.dumps(saved))
+        for _ in range(2):
+            self.run_it(board="/bin/false")
+        self.assertEqual((self.dir / "warned").read_text().count("coordinator now"), 1)
+        self.assertEqual(self.ranks.read_text(), order)
+
     def test_a_rank_given_by_hand_is_replaced_and_a_start_under_way_is_kept(self):
         self.ranks.parent.mkdir(parents=True)
         self.ranks.write_text(json.dumps({"entries": [dict(thread="mcp:b", rank=1, top=True, since="t"), dict(thread="item:JOB-9", rank=10, top=False, since="t")]}))

@@ -579,18 +579,20 @@ def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
             "expected_state": expected_state, "expected_priority": expected_prio,
             "expected_content_sha": expected_sha,
             "patch": patch, "new_group": new_group, "new_priority": new_prio,
-            "comment": _choice_comment(choice, date_label) + (" Priority for the owner: %s." % new_prio if "priority" in patch else ""),
+            "comment": _choice_comment(choice, date_label, new_prio if "priority" in patch else None),
             "mirrored": base.get("project") in ("GH", "TT"), "comment_only": False,
         })
     return {"sent_at": sent_at, "actions": actions, "readonly": readonly, "skipped": skipped, "ignored": ignored}
 
 
-def _choice_comment(choice, date_label):
+def _choice_comment(choice, date_label, priority=None):
+    """With `priority`, the note also says that this priority is the owner's: plane-item reads that sentence (its OWNER_PRIORITY)."""
+    word = " Priority for the owner: %s." % priority if priority else ""
     if choice == "drop":
-        return "Dropped by the owner, %s, on the board page." % date_label
+        return "Dropped by the owner, %s, on the board page." % date_label + word
     if choice == "later":
-        return "Later: owner's choice, %s, on the board page." % date_label
-    return "Now: owner's choice, %s, on the board page. That is a priority, not a start." % date_label
+        return "Later: owner's choice, %s, on the board page." % date_label + word
+    return "Now: owner's choice, %s, on the board page. That is a priority, not a start." % date_label + word
 
 
 # ---- adapters & environment helpers ----

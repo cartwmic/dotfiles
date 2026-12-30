@@ -1238,7 +1238,7 @@ def newest_change(plane, project):
 PRIORITIES = ("urgent", "high", "medium", "low", "none")
 AGENTS_ACCOUNT = "plane-agents@cartwmic.internal"
 AGENTS_SINCE = os.environ.get("PLANE_AGENTS_SINCE", "2026-12-30T17:48:00Z")  # before this the agents wrote as the owner, so an earlier change proves nothing
-OWNER_PRIORITY = re.compile(r"\APriority for the owner: (urgent|high|medium|low|none)\. (?:t3:|off-t3:)|\A(?:Now|Later): owner's choice, .* Priority for the owner: (medium|low)\.\Z")  # the whole notes of `priority --set` and of the board page; a comment that quotes them counts for nobody
+OWNER_PRIORITY = re.compile(r"\APriority for the owner: (urgent|high|medium|low|none)\. (?:t3:\S+/\S+(?:, t3:\S+/\S+)*|off-t3: [^\n]+)\Z|\A(?:Now|Later): owner's choice, .* Priority for the owner: (medium|low)\.\Z")  # the whole notes of `priority --set` and of the board page; a comment that quotes them counts for nobody
 
 
 def agents_ids(plane, project_id):
@@ -1295,17 +1295,16 @@ def sets_priority(given, item_ref, item_id, priority):
 
 
 def who_set_priority(item_ref, item_id, priority):
-    """The chats on this computer whose calls of the last 15 minutes set this priority. Empty when nobody is found; a chat that only read it is never named."""
+    """The chat on this computer whose call was the last to set this priority, within 15 minutes. Empty when none is found; a chat that only read it is never named."""
     store = Path(os.environ.get("T3_STATE_DB") or Path.home() / ".t3/userdata/statev2.sqlite")
     since = datetime.fromtimestamp(time.time() - 900, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     try:
         with closing(sqlite3.connect("file:%s?mode=ro" % store, uri=True, timeout=3)) as db:
             rows = db.execute("""SELECT thread_id, payload_json FROM orchestration_v2_projection_turn_items
                 WHERE rowid > (SELECT max(rowid) FROM orchestration_v2_projection_turn_items) - 20000 AND updated_at >= ?
-                AND type IN ('dynamic_tool', 'command_execution') AND status = 'completed' AND payload_json LIKE '%priority%'""", (since,)).fetchall()
+                AND type IN ('dynamic_tool', 'command_execution') AND status = 'completed' AND payload_json LIKE '%priority%' ORDER BY updated_at DESC""", (since,)).fetchall()
     except sqlite3.Error:
         return []
-    found = set()
     for thread, payload in rows:
         try:
             given = json.loads(payload).get("input")
@@ -1313,14 +1312,17 @@ def who_set_priority(item_ref, item_id, priority):
         except ValueError:
             continue
         if sets_priority(given, item_ref, item_id, priority):
-            found.add(thread)
-    return sorted(found)
+            return [thread]
+    return []
 
 
 def set_for_owner(plane, item_ref, priority, said):
     """The note goes first, because `plane-order` reads it before it judges the change. When the change fails, the note goes again."""
+    text = "Priority for the owner: %s. %s" % (priority, said)
+    if not OWNER_PRIORITY.match(text):
+        raise Usage("--said takes only the pointer here, t3:<thread_id>/<message_id>, or 'off-t3: <where>'")
     project_id, item = plane.lookup(item_ref)
-    note = plane.add_comment(project_id, item["id"], comment_to_html("Priority for the owner: %s. %s" % (priority, said)))
+    note = plane.add_comment(project_id, item["id"], comment_to_html(text))
     try:
         plane.change(project_id, item["id"], {"priority": priority})
     except Failure:
@@ -1329,12 +1331,16 @@ def set_for_owner(plane, item_ref, priority, said):
 
 
 def put_back(plane, item_ref, priority, wrong):
-    """Sets the owner's priority again, only while the item still has the `wrong` one, and says so on the item afterwards. -> the chats that had set it"""
+    """Sets the owner's priority again, only while the item still has the `wrong` one, and says so on the item: the note goes first and goes again when the change fails, so no change is without one. -> the chat that had set it"""
     project_id, item = plane.lookup(item_ref)
     if (item.get("priority") or "none") != wrong:
         raise Failure("%s has another priority by now, so nothing was put back" % item_ref)
-    plane.change(project_id, item["id"], {"priority": priority})
-    plane.add_comment(project_id, item["id"], comment_to_html("An agent changed the priority the owner had set from %s to %s. It is %s again. Ask the owner before changing it, then use: plane-item priority %s --set PRIORITY --said MESSAGE" % (priority, wrong, priority, canonical(item_ref))))
+    note = plane.add_comment(project_id, item["id"], comment_to_html("An agent changed the priority the owner had set from %s to %s. It is %s again. Ask the owner before changing it, then use: plane-item priority %s --set PRIORITY --said MESSAGE" % (priority, wrong, priority, canonical(item_ref))))
+    try:
+        plane.change(project_id, item["id"], {"priority": priority})
+    except Failure:
+        plane.delete_comment(project_id, item["id"], note["id"])
+        raise
     return who_set_priority(item_ref, item["id"], wrong)
 
 
@@ -1714,8 +1720,11 @@ def main(argv=None):
             outcome = comment(plane, args.item, text, extra)
             print("%s %s" % (args.item, outcome))
         elif args.command == "add":
+            new = not re.search(r"-\d+\Z", args.item)
             args.item, outcome = add(plane, args, extra), "added"
             print("%s %s" % (args.item, outcome))
+            if new and args.priority in (None, "none"):
+                print("%s has no priority yet, so it goes last. Give it one in Plane." % args.item, file=sys.stderr)
         else:
             extra = {"closed_by": "goes-on" if args.goes_on else "owner"} if args.goes_on or args.signed_off else {}
             outcome = transition(plane, args.item, args.state, args.group, args.owner_has, args.signed_off, args.goes_on, extra)
