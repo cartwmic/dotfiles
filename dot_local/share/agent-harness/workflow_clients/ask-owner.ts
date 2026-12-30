@@ -29,6 +29,8 @@ export interface OwnerCtx {
   threadId: string;
   /** Where the id came from: payload, env, file or none. */
   threadSource: string;
+  /** What that thread's turn works on, when the run knows more than "what it does now" (see `withJob`). */
+  job?: string;
 }
 
 export function noticeSetting(): string {
@@ -353,9 +355,20 @@ async function sendViaRelay(run: OwnerRunner, relay: { relayThreadId: string; en
   return answered(reply);
 }
 
-/** The last lines of a message that starts or wakes a chat: the board item its turn works on, else whatever that chat worked on at a time. The cost reports read them (blood/task-cost). */
-export function jobLines(threadId: string, job = "as " + threadId + " at " + new Date().toISOString()): string {
-  return "\nJob: " + job + "\nSeat: as " + threadId;
+/** The owner's Main thread. decision.ts has the same value; test_watchdog_tells.py fails if the two differ. */
+export const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
+
+/** The job of a turn that goes on with what `threadId` worked on at that time. */
+export const jobAt = (threadId: string, at: string | number = Date.now()): string => "as " + threadId + " at " + new Date(at).toISOString();
+
+/**
+ * `message` with the job and seat of the turn it starts, for the cost reports. Main and the Coordinator serve every job, so messages to them stay as they are.
+ * The lines come last, except in a decision's answer: its reader checks that `(answered by …)` ends the message.
+ */
+function withJob(threadId: string, message: string, job = jobAt(threadId)): string {
+  if ([MAIN_THREAD_ID, readThreadId().threadId].some(id => bareId(id) === bareId(threadId))) return message;
+  const lines = "Job: " + job + "\nSeat: as " + threadId;
+  return /\n\(answered by .*\)$/.test(message) ? lines + "\n" + message : message + "\n" + lines;
 }
 
 /**
@@ -367,11 +380,13 @@ export function jobLines(threadId: string, job = "as " + threadId + " at " + new
 export function sendToThread(
   run: OwnerRunner,
   threadId: string,
-  message: string,
+  text: string,
+  job?: string,
 ): Promise<{ ok: boolean; detail: string; route: "relay" | "direct"; threadIdUsed?: string; retriedFrom?: string; queued?: QueuedRelay; early?: EarlyRead }> {
   return (async () => {
     let route: "relay" | "direct" = "direct";
     try {
+      const message = withJob(threadId, text, job);
       const relay = readRelay();
       if (relay && isRelayTarget(threadId, relay)) {
         route = "relay";
@@ -422,7 +437,7 @@ export function failedSendState(record: string, noAnswer: boolean): "delivered" 
  * `mayBeSent`: an earlier try may have sent it (a restart in the middle of a step). It is then sent only when the record can be read and does not show it.
  * `state`: "delivered"; "absent" (t3 said the send failed, and it is not in the record); "unknown" (it may be there or still arrive: the record cannot be read, or t3 gave no answer in time).
  */
-export function deliverToThread(run: OwnerRunner, threadId: string, message: string, mayBeSent = false): Promise<{ state: "delivered" | "absent" | "unknown"; detail: string }> {
+export function deliverToThread(run: OwnerRunner, threadId: string, message: string, mayBeSent = false, job?: string): Promise<{ state: "delivered" | "absent" | "unknown"; detail: string }> {
   return (async () => {
     try {
       const before = await messageRecord(run, threadId, message);
@@ -434,7 +449,7 @@ export function deliverToThread(run: OwnerRunner, threadId: string, message: str
         if (res.code === null || res.code === STOPPED_EXIT) noAnswer = true;
         return res;
       };
-      const { ok, detail } = await sendToThread(watched, threadId, message);
+      const { ok, detail } = await sendToThread(watched, threadId, message, job);
       if (ok) return { state: "delivered", detail };
       return { state: failedSendState(await messageRecord(run, threadId, message), noAnswer), detail };
     } catch (err) {
@@ -456,10 +471,9 @@ export function lostNotice(res: { detail: string; queued?: QueuedRelay; early?: 
 /**
  * The run-end notice, as a plain promise with no T3 step in it: the body of `notifyRunEnd`'s journaled step, and the one a workflow's `onEnd` calls directly (T3 runs `onEnd` as its own reserved step,
  * outside the run's context, so `T3.step` cannot be called there). Writes the same rows either way (`run-end-notified`, `notify-failed`, `relay-queued-timeout`, `notify-skipped`, with `runOutcome`). Never throws or rejects.
- * `result.lines`: what `jobLines` gives, for a run that may end in a lead's chat.
  * `result.message`: the whole text to send, instead of the standard one with its cut summary.
  */
-export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string; lines?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
+export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "ask-owner", outcome, ...extra });
@@ -467,7 +481,7 @@ export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerC
       row("notify-skipped", { detail: "no Coordinator thread id", runOutcome: result.outcome });
       return { ok: false, detail: "no Coordinator thread id" };
     }
-    const res = await sendToThread(run, ctx.threadId, (result.message ?? runEndNoticeText(workflow, ctx.run, result)) + (result.lines ?? ""));
+    const res = await sendToThread(run, ctx.threadId, result.message ?? runEndNoticeText(workflow, ctx.run, result), ctx.job);
     if (res.ok) row("run-end-notified", { runOutcome: result.outcome, threadId: ctx.threadId, threadIdSource: ctx.threadSource, ...retryFields(res), ...res.early });
     else {
       const [outcome, extra] = lostNotice(res);
@@ -641,7 +655,7 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
             reason = "no Coordinator thread id";
             row(ctx, "notify-skipped", { ask: name, detail: reason });
           } else {
-            const res = yield* Effect.promise(() => sendToThread(runCommand, ctx.threadId, askNoticeText(cfg.workflow, ctx.run, name, { ...askBase, mover: found ? found.mover : null })));
+            const res = yield* Effect.promise(() => sendToThread(runCommand, ctx.threadId, askNoticeText(cfg.workflow, ctx.run, name, { ...askBase, mover: found ? found.mover : null }), ctx.job));
             notified = res.ok;
             retried = retryFields(res);
             if (res.ok) early = res.early;
@@ -810,7 +824,7 @@ function replaceNotice(file: string, record: NoticeRecord): void {
 }
 
 /** The run-end notice, at most once per T3 run id: identity, exclusive durable reservation, `sendRunEndNotice`, then confirmation. Never rejects. */
-export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: string | undefined, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string; lines?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
+export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: string | undefined, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "end-notice", outcome, run_id: t3RunId ?? null, thread_source: ctx.threadSource, ...extra });

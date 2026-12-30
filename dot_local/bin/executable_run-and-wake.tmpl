@@ -203,9 +203,14 @@ def message(job, status, seconds, cmd, output):
     return f"[{NAME} k:{job}] job finished: {status} after {human(seconds)}: {what}. Output: {output}"
 
 
-def job_lines(thread, at):
-    """The wake continues what its thread worked on when it started the job. The cost reports read this (blood/task-cost)."""
-    return f"\nJob: as {thread} at {at}\nSeat: as {thread}" if thread and at else ""
+def job_lines(thread, *starts):
+{{- if eq .profile "personal" }}
+    """The wake continues what its thread worked on when it started each job. The cost reports read this."""
+    jobs = ", ".join(f"as {thread} at {at}" for at in sorted({at for at in starts if at}))
+    return f"\nJob: {jobs}\nSeat: as {thread}" if thread and jobs else ""
+{{- else }}
+    return ""  # no cost reports on this profile
+{{- end }}
 
 
 # --- T3 (the one external system) ---
@@ -426,7 +431,7 @@ def wake_thread_merged(job, thread, text, window, held, started_at):
                 send.append(e)
         if send:
             started = time.monotonic()
-            error, attempts = t3_send_when_up(thread, "\n".join(e["text"] for e in send) + job_lines(thread, max(e.get("started_at") or "" for e in send)), started if flush_now else started + T3_RETRY[1])
+            error, attempts = t3_send_when_up(thread, "\n".join(e["text"] for e in send) + job_lines(thread, *(e.get("started_at") for e in send)), started if flush_now else started + T3_RETRY[1])
             for e in send:
                 record_wake(e["job"], started, error, attempts, **held_field(e.get("held") or 0), **({"merged_with": [o["job"] for o in send if o is not e]} if len(send) > 1 else {}))
         open(spool, "w").close()

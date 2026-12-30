@@ -1260,7 +1260,8 @@ class RunAndWake(unittest.TestCase):
         self.assertEqual(sends[0]["argv"], ["thread", "send", THREAD, "-"])
         lines = sends[0]["stdin"].splitlines()
         self.assertEqual(len(lines), 5)
-        self.assertEqual([lines[3].split(" at ")[0], lines[4]], [f"Job: as {THREAD}", f"Seat: as {THREAD}"], "once for the whole message")
+        starts = ", ".join(sorted(f"as {THREAD} at {records[j][0]['ts']}" for j in jobs))
+        self.assertEqual(lines[3:], [f"Job: {starts}", f"Seat: as {THREAD}"], "the thread may have moved to another job between two starts, so each start is named")
         for job, n, line in zip(jobs, (0, 1, 2), lines):
             self.assertTrue(line.startswith(f"[run-and-wake k:{job}] job finished: exit {n} after "), line)
         for j in jobs:

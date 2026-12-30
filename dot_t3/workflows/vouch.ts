@@ -8,6 +8,7 @@ import { harnessOfInstance, loadSeatModels, modelOf, selectedReviewers } from ".
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, settleReview, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { vouchVerify } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
 
 const { workflow, step, agent } = T3;
@@ -113,7 +114,7 @@ workflow("vouch", {
   const file = path.resolve(p.file);
   const bin = process.env.VOUCH_BIN || path.join(os.homedir(), ".local/bin/vouch");
   const thread = yield* resolveThread(p.notifyThreadId);
-  const owner = { run: p.name, threadId: thread.threadId, threadSource: thread.source };
+  const owner: OwnerCtx = { run: p.name, threadId: thread.threadId, threadSource: thread.source };
   const start = yield* step("check", {
     returns: Schema.Struct({ started: Schema.Number, receipt: Schema.String, seats: Schema.String, error: Schema.String }),
   }, Effect.gen(function* () {
@@ -172,6 +173,7 @@ workflow("vouch", {
   }));
 
   const job = thread.threadId ? "as " + thread.threadId + " at " + new Date(start.started).toISOString() : "checks";
+  owner.job = job;
   const receipt: Receipt | null = start.receipt ? JSON.parse(start.receipt) : null;
   const findings: Finding[] = start.error ? [problem(start.error)] : [];
   for (const e of receipt?.errors ?? []) {

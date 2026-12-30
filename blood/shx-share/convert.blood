@@ -1312,7 +1312,7 @@ pub fn format_print_output(meta: ArtifactMeta, base: str, extracted: Extracted) 
     out.to_str() ?? ""
 }
 
-pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message_units: u64) -> Vec<str> {
+pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message_units: u64, now: str) -> Vec<str> {
     let om = format_omissions(extracted.omissions.view_of())
     let header = std.bytes.Bytes.new()
     header.push_str("Shared Shartifacts page for discussion.\n")
@@ -1324,6 +1324,8 @@ pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message
     }
     if meta.writer_thread is .Some(wt) && !wt.is_empty() {
         header.push_str("Writing chat: $wt\n")
+        // The cost reports read this: the talk about a page belongs to the job that wrote it.
+        header.push_str("Job: as $wt at $now\n")
     }
     header.push_str("Omissions: $om\n")
     let header_str = header.to_str() ?? ""

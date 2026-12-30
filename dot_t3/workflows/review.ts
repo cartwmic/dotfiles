@@ -10,8 +10,8 @@ import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change
 import { harnessOfInstance, loadSeatModels, modelOf, selectedReviewers } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { agentCheckBin, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { endNoticeOnce, jobLines, readThreadId, safeWorkflowRow, sendToThread, settleReview } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { actionLines, addEntry, landIo, openReport, readRecord, reviewEvidenceFile, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
+import { endNoticeOnce, jobAt, readThreadId, safeWorkflowRow, sendToThread, settleReview } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { actionLines, addEntry, askedAt, landIo, openReport, readRecord, reviewEvidenceFile, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 
 const { workflow, agent } = T3;
@@ -120,7 +120,7 @@ const keyOf = (item: Loaded) => item.intent.plane.slice("Plane: ".length);
 async function notify(p: Payload, runId: string | undefined, outcome: string, summary: string, job?: string) {
   const { threadId, source } = readThreadId(p.notifyThreadId);
   await endNoticeOnce((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), "review", runId,
-    { run: p.change_id, threadId, threadSource: source }, { outcome, summary: p.repo + "#" + p.pr + ": " + summary, lines: jobLines(threadId, job) });
+    { run: p.change_id, threadId, threadSource: source, job: job ?? jobAt(threadId, askedAt(p.change_id)) }, { outcome, summary: p.repo + "#" + p.pr + ": " + summary });
 }
 
 // The last row of a run T3 stopped. T3 can call onEnd again, and can stop a run that already logged its result.
@@ -347,7 +347,7 @@ workflow("review", {
     const sent = await sendToThread((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), threadId, p.repo + "#" + p.pr + ": " + seat.name +
       " found " + count + " serious so far." + linkNote + " Read it with change settle " + p.pr + " and start the repair. " +
       (reading.size > 1 ? "The other reviewers still read " : "The first check continues on ") + item.head.slice(0, 9) +
-      ". Mark nothing until the notice that the review ended." + jobLines(threadId, keyOf(item)));
+      ". Mark nothing until the notice that the review ended.", keyOf(item));
     if (!sent.ok) throw Error("The notice was not sent: " + sent.detail);
     return true;
   });
@@ -356,7 +356,7 @@ workflow("review", {
     if (!threadId) return false;
     const sent = await sendToThread((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), threadId, p.repo + "#" + p.pr + ": " + seat.name +
       " says a repair failed: " + linkReason + ". This looks like it is going in circles: " + linkReason + ". Read it with change settle " + p.pr +
-      " and start the repair. The other reviewers still read " + item.head.slice(0, 9) + ". Mark nothing until the notice that the review ended." + jobLines(threadId, keyOf(item)));
+      " and start the repair. The other reviewers still read " + item.head.slice(0, 9) + ". Mark nothing until the notice that the review ended.", keyOf(item));
     if (!sent.ok) throw Error("The notice was not sent: " + sent.detail);
     return true;
   });
@@ -431,7 +431,7 @@ workflow("review", {
     // T3 continuations inherit the project, the model and the mode.
     const again = yield* agent.try(name + "-again", { thread: { threadId: answer.thread.threadId },
       brief: "You skipped some keys. Read the change for them and answer in the same form: a row for each saying what you checked, " +
-        "every finding you have not given yet, and fits and fitsReason for the whole change. The keys: " + missing(answer.value.rows).join(", ") + "\nJob: " + keyOf(item),
+        "every finding you have not given yet, and fits and fitsReason for the whole change. The keys: " + missing(answer.value.rows).join(", ") + "\nJob: " + keyOf(item) + "\nSeat: as " + answer.thread.threadId,
       returns: Answer, timeout: "20 minutes" });
     const reran = yield* attempt("check-" + seat.name + s + "-again", "review", () => observed(again, name + "-again", seat));
     if (reran.reason) return saved.value;

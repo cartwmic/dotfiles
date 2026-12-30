@@ -1059,7 +1059,7 @@ priv fn release_one_chat(
     }
     let body = match held_opt {
         .Some(chat) => format_resume_message(chat, .None, .Some(nonce.clone()))
-        .None => "${release_marker(nonce)}\nPace check: released by Coordinator; continue."
+        .None => "${release_marker(nonce)}\nPace check: released by Coordinator; continue.\n${job_lines(thread_id, std.time.format_rfc3339(now_timestamp()))}"
     }
     let (ok, send_err) = send_t3_message(paths, thread_id, body, false)
     if !ok {

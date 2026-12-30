@@ -28,7 +28,7 @@
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, bareId, collectNotices, deliverToThread, makeAskOwner, messageRecord, stageRows, THREAD_ID_SHAPE } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, deliverToThread, jobAt, makeAskOwner, messageRecord, stageRows, THREAD_ID_SHAPE } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step } = T3;
@@ -429,7 +429,7 @@ workflow(
         const asked = justAnswered ? "" : String(stageRows("decision", "reply").filter((r) => r.run === runId).at(-1)?.thread ?? "");
         let res = { state: "unknown", detail: "a restart cut the first try short, after somebody was asked to pass the answer on" };
         const release = given.release ?? (given.answered && Boolean(given.choice?.trim()) && given.choice.trim().toLowerCase() !== "dismissed" && !given.text.includes("REASON MISSING") && !given.text.includes("NOT A LISTED CHOICE"));
-        if (asked === "") res = replyThreadId === "" ? { state: "absent", detail: replyBad ? "bad reply thread id" : "no reply thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered));
+        if (asked === "") res = replyThreadId === "" ? { state: "absent", detail: replyBad ? "bad reply thread id" : "no reply thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered, /^[A-Z]{2,}-\d+$/.test(itemKey) ? itemKey : jobAt(replyThreadId, opened.startedAtMs)));
         if (res.state === "delivered") return { ok: true, release };
         const task = replyThreadId === "" ? "Find who is waiting for it and pass it on once" : "Look there first. If it is not there, pass it on once";
         const warning = `${opening} (${res.detail}). ${task}, exactly as it stands below:\n${given.text}`;

@@ -6,8 +6,8 @@ import { appendAction } from "../../.local/share/agent-harness/change/actionlog.
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
 import { leftOpen, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { bareId, collectNotices, collectUpdate, noticeSetting, endNoticeOnce, jobLines, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { actionLines, causedBy, field, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
+import { bareId, collectNotices, collectUpdate, noticeSetting, endNoticeOnce, jobAt, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { actionLines, askedAt, causedBy, field, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Pin } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import { about, landReady } from "../../.local/share/agent-harness/workflow_clients/land-ready.ts";
 import type { Combined, Left, Override, Protection, Question } from "../../.local/share/agent-harness/workflow_clients/land-ready.ts";
@@ -253,7 +253,8 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
     run: p.change_id,
     threadId: notify.threadId,
     threadSource: notify.source,
-  }, { outcome, summary, lines: jobLines(notify.threadId) });
+    job: jobAt(notify.threadId, askedAt(p.change_id)),
+  }, { outcome, summary });
   const noticeRow = {
     ts: new Date().toISOString(),
     change_id: p.change_id,
@@ -566,10 +567,9 @@ workflow("land", {
           }
           continue;
         }
-        const keys = [...new Set(items.map(item => item.plane))];
         let sent = target !== usual && !(await io.evidence("open-thread", target).catch(() => ""))
           ? { ok: false, detail: "lead chat closed before send" }
-          : await sendToThread(ownerRun, target, message + (target === usual ? "" : jobLines(target, keys.length === 1 ? keys[0] : undefined)));
+          : await sendToThread(ownerRun, target, message, [...new Set(items.map(item => item.plane))].join(", "));
         if (target !== usual) {
           safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
           if (!sent.ok) sent = await sendToThread(ownerRun, usual, message);

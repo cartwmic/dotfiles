@@ -307,7 +307,7 @@ workflow(
           return yield* Effect.promise(() =>
             processOpenItems(watchdogNow(), {
               runCmd: runIntentCommand,
-              sendToThread: (threadId: string, message: string) => deliverNotice("open-items", threadId, message),
+              sendToThread: (threadId: string, message: string, job?: string) => deliverNotice("open-items", threadId, message, { job }),
               readThreadId: () => readThreadId(),
               appendWorkflowRow,
               logPath: LOG_PATH,

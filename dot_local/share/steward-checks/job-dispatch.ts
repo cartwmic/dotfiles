@@ -413,7 +413,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           selected.model,
           ...selected.options.flatMap((o) => ["--option", o.id + "=" + o.value]),
         ];
-        const body = brief.replace(/^Seat: (?:Lead|(?:Test |Fresh )?Player)\b/i, "").trimStart();
+        const body = brief.replace(/^Seat: (?:Lead|(?:Test |Fresh )?Player)\b/i, "").replace(/^Job: .*\n?/gm, "").trimStart();
         const text =
           "Seat: " +
           (kind === "lead" ? "Lead" : "Test Player") +

@@ -484,8 +484,11 @@ class Starts(Gate):
         self.assertEqual(message("Pace fits (AGENT-713)", "Do it"), "Seat: Lead\nJob: AGENT-713\nDo it")
         self.assertEqual(message("Pace fits (AGENT-713)", "Do it", caller="somebody-else"), "Job: AGENT-713\nDo it")
         for title, text in [("Backlog (AGENT-718, 703)", "Seat: Lead\nGo"), ("Two (AGENT-7/8)", "Seat: Lead\nGo"), ("AGENT-7 and AGENT-8", "Seat: Lead\nGo"), ("No item", "Seat: Lead\nGo"),
-                            ("One (AGENT-7)", "Seat: Lead\nJob: AGENT-9\nGo"), ("One (AGENT-7)", "Seat: Lead\nBoard item: AGENT-9\nGo")]:
+                            ("One (AGENT-7)", "Seat: Lead\nJob: AGENT-9\nGo"), ("AGENT-7/AGENT-8", "Seat: Lead\nGo"),
+                            ("One (AGENT-7)", "Seat: Lead\nBoard item: AGENT-8, AGENT-9\nGo"), ("One (AGENT-7)", "Seat: Lead\n" + "x\n" * 12 + "Job: AGENT-9")]:
             self.assertIsNone(message(title, text), (title, text))
+        for title in ("One (AGENT-7)", "No item"):
+            self.assertEqual(message(title, "Seat: Lead\nBoard item: AGENT-9 (hard-build)\nGo"), "Seat: Lead\nJob: AGENT-9\nBoard item: AGENT-9 (hard-build)\nGo", "the brief's own item, before the title")
         batch = self.updated("claude", "mcp__t3-code__create_threads", {"threads": [{"title": "One (AGENT-7)", "prompt": "Seat: Lead\nGo"}, {"title": "None", "prompt": "Seat: Lead\nGo"}]})
         self.assertEqual([row["prompt"] for row in batch["threads"]], ["Seat: Lead\nJob: AGENT-7\nGo", "Seat: Lead\nGo"])
         self.assertIsNone(self.updated("claude", "mcp__t3-code__delegate_task", {"title": "Read (AGENT-7)", "task": "read"}), "T3 keeps a helper's parent")

@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
 import type { RelayRead } from "./ask-owner.ts";
-import { appendWorkflowRow, bareId, collectNotices, collectUpdate, deliverToThread, isRelayTarget, jobLines, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, collectUpdate, deliverToThread, isRelayTarget, jobAt, MAIN_THREAD_ID, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
 import { planeItemBin } from "./plane-item.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
@@ -135,8 +135,6 @@ async function readOpenDecisions(): Promise<DecisionRow[] | undefined> {
 }
 
 // Every path and command can be replaced by an env var, so tests run the whole watchdog without the real T3 server or trace.
-// The public Main thread id, the same value as MAIN_THREAD_ID in decision.ts. test_watchdog_tells.py fails if the two differ.
-const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
 export { MAIN_THREAD_ID };
 function watchdogPaths(defaultState: string) {
   return {
@@ -1640,10 +1638,10 @@ const newMarker = (kind: string): string => `wd-${kind}-${watchdogNow().toString
 
 // `ok` only when T3 confirmed the send or T3's own record shows the message (deliverToThread). `extra.items` names the things the notice is about, for the log row.
 // `extra.marker` is the marker of an earlier try at the same text. `extra.told` changes the state file once the notice was delivered.
-async function deliverNotice(kind: string, dest: string, text: string, extra: { items?: string[]; marker?: string; told?: (saved: Alerted) => void } = {}): Promise<{ ok: boolean; detail: string; route: "relay" | "direct" }> {
+async function deliverNotice(kind: string, dest: string, text: string, extra: { items?: string[]; marker?: string; job?: string; told?: (saved: Alerted) => void } = {}): Promise<{ ok: boolean; detail: string; route: "relay" | "direct" }> {
   const marker = extra.marker || newMarker(kind);
   const route = isRelayTarget(dest) ? "relay" : "direct";
-  const { state, detail } = dest === "" ? { state: "absent", detail: "no Coordinator thread id; the notice was not sent" } : await deliverToThread(runIntentCommand, dest, `${text}\n\n[${marker}]`);
+  const { state, detail } = dest === "" ? { state: "absent", detail: "no Coordinator thread id; the notice was not sent" } : await deliverToThread(runIntentCommand, dest, `${text}\n\n[${marker}]`, false, extra.job);
   const ok = state === "delivered";
   if (ok && extra.told) updateAlerted(extra.told);
   // `state` tells a send that failed ("absent") from one that may still arrive ("unknown").
@@ -2303,7 +2301,7 @@ interface OpenLogInfo {
 
 export interface OpenDeps {
   runCmd: (bin: string, args: string[], opts: { timeout: number; input?: string }) => Promise<OpenCommandResult>;
-  sendToThread: (threadId: string, message: string) => Promise<{ ok: boolean; detail: string }>;
+  sendToThread: (threadId: string, message: string, job?: string) => Promise<{ ok: boolean; detail: string }>;
   readThreadId: () => { threadId: string; source: string };
   appendWorkflowRow: (row: Record<string, unknown>) => void;
   logPath: string;
@@ -2803,7 +2801,7 @@ function scanOpenPausedRuns(now: number, deps: OpenDeps): Promise<OpenResult> {
                 failed.push({ role, threadId: "", detail: "no Coordinator thread id" });
                 continue;
               }
-              const res = await deps.sendToThread(t.threadId, build(role === "coordinator") + (role === "coordinator" ? "" : jobLines(t.threadId)));
+              const res = await deps.sendToThread(t.threadId, build(role === "coordinator"), Number.isFinite(run.startedAt) ? jobAt(t.threadId, run.startedAt) : undefined);
               if (res.ok) {
                 delivered.push(t.threadId);
                 deliveredRoles.push(role);

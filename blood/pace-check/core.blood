@@ -635,12 +635,19 @@ pub fn release_marker(nonce: str) -> str {
     "[pace-check-release:$nonce]"
 }
 
+/// The job and seat of the turn a wake starts, for the cost reports: it goes on with what the chat worked on then.
+pub fn job_lines(thread: str, at: str) -> str {
+    "Job: as $thread at $at\nSeat: as $thread"
+}
+
 pub fn format_resume_message(chat: HeldChat, release_note: Option<str>, nonce: Option<str>) -> str {
     let out = ""
     if nonce is .Some(n) && !n.is_empty() {
         out.push("${release_marker(n)}\n")
     }
     out.push("Pace check: this chat was held since ${chat.held_since} while ${chat.plan} was over pace; room is open now.\n")
+    // Above the held messages: the job one of them names is newer, and the last line counts.
+    out.push("${job_lines(chat.thread, chat.held_since)}\n")
     out.push("Messages received while held (in arrival order):\n")
     let idx: u64 = 1
     for m in chat.messages {

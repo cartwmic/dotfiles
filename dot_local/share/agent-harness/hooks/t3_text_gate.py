@@ -341,13 +341,14 @@ def assignment_input(call, raw, record):
         apply_assignment(row, field, parent or {}, seats, record, index, linked)
 
 
-JOB_LINE = re.compile(r"^(?:Job:|(?:Board )?[Ii]tem:.*[A-Z]{2,}-\d)", re.M)
+JOB_LINE = re.compile(r"^Job: (?:[A-Z]{2,}-\d|as |checks)", re.M)
+ITEM_LINE = re.compile(r"^(?:Board )?item:.*[A-Z]{2,}-\d.*", re.M | re.I)
 SEAT_LINE = re.compile(r"(?:.*\n){0,4}?Seat:", re.I)   # as role-cost reads it
 
 
 def write_job(call, raw, record):
-    """A new top-level chat has no parent to take its job from, so the start writes it down for the cost reports: the one board item its title names, and the Lead seat
-    when the Coordinator starts it without one. Never a refusal. A title with several items, or none, gets no line: the dated `Given to:` comment says it later."""
+    """A new top-level chat has no parent to take its job from, so the start writes it down for the cost reports: the one board item its item line or its title names, and the Lead seat
+    when the Coordinator starts it without one. Never a refusal. With several items, or none, there is no line: the dated `Given to:` comment says it later."""
     if call.tool == "delegate_task" or call.tool == "Agent":
         return
     import caller_limits
@@ -364,9 +365,11 @@ def write_job(call, raw, record):
         if not isinstance(text, str) or not text.strip():
             continue
         lines = [] if SEAT_LINE.match(text) or not coordinator else ["Seat: Lead"]
-        keys = set(re.findall(r"(?<![\w-])[A-Z]{2,}-\d+(?![\w/])", str(row.get("title") or "")))
-        several = re.search(r"[A-Z]{2,}-\d+(?:/|,\s*)\d", str(row.get("title") or ""))
-        if len(keys) == 1 and not several and not JOB_LINE.search("\n".join(text.split("\n")[:8])):
+        named = ITEM_LINE.search("\n".join(text.split("\n")[:8]))
+        named = named[0] if named else str(row.get("title") or "")
+        keys = set(re.findall(r"(?<![\w-])[A-Z]{2,}-\d+(?!\w)", named))
+        several = re.search(r"[A-Z]{2,}-\d+(?:/|,\s*)\d", named)
+        if len(keys) == 1 and not several and not JOB_LINE.search(text):
             lines.append("Job: " + keys.pop())
         if lines:
             first, _, rest = text.partition("\n")

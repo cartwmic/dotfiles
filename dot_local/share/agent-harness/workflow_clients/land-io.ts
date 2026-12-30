@@ -76,6 +76,14 @@ export function actionLines(): string[] {
   return unlessMissing(() => fs.readFileSync(path.join(stateDir(), "actions.jsonl"), "utf8").split("\n"), []);
 }
 
+// When a change was asked for: its first line in that log.
+export function askedAt(change: string): string | undefined {
+  try {
+    const first = actionLines().find(line => line.includes(change));
+    return first && JSON.parse(first).ts;
+  } catch { return undefined; }
+}
+
 // One folder per PR, one file per entry: 1.json, 2.json and so on.
 function recordDir(repo: string, pr: number): string {
   if (!/^[\w-]+\/[\w.-]+$/.test(repo) || !Number.isSafeInteger(pr) || pr <= 0) throw Error("Expected owner/repo and a PR number");

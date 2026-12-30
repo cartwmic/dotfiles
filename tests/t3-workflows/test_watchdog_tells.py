@@ -537,9 +537,9 @@ same(await look(), ['healthy'], 'and told once');
 
 
 class SameThread(unittest.TestCase):
-    def test_the_scan_and_the_decision_workflow_name_the_same_main_thread(self):
+    def test_the_shared_sender_and_the_decision_workflow_name_the_same_main_thread(self):
         found = [re.search(r'const MAIN_THREAD_ID = "([^"]+)"', path.read_text(encoding="utf-8")).group(1)
-                 for path in (WF_DIR / "decision.ts", REPO / "dot_local/share/agent-harness/workflow_clients/watchdog-scan.ts")]
+                 for path in (WF_DIR / "decision.ts", REPO / "dot_local/share/agent-harness/workflow_clients/ask-owner.ts")]
         self.assertEqual(found[0], found[1])
 
 

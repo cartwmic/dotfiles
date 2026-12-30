@@ -804,7 +804,7 @@ def deliver_wakes(source):
         asked = w.get("asked") or w["commit"][:12]
         text = "[dotfiles-apply] " + status_sentence(asked, w["commit"], head_out, still, always)
         if w.get("created_at"):
-            text += "\nJob: as %s at %s\nSeat: as %s" % (w["thread"], w["created_at"], w["thread"])   # blood/task-cost reads these
+            text += "\nJob: as %s at %s\nSeat: as %s" % (w["thread"], w["created_at"], w["thread"])
         began = time.time()
         try:
             done = subprocess.run([t3, "thread", "send", w["thread"], "-"], input=text, capture_output=True, text=True, errors="replace", timeout=WAKE_SEND_TIMEOUT)
