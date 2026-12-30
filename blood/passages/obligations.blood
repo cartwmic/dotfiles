@@ -34,11 +34,23 @@ priv fn work_type(kind: str) -> str {
     }
 }
 
+priv fn has_multiple_questions(s: str) -> bool {
+    let count = 0u64
+    for b in std.bytes.of_str(s) {
+        if b == 63u8 { count += 1u64 }
+    }
+    count > 1u64
+}
+
 priv fn subject(t: Tag) -> str {
     let focus = t.subject.trim()
     if !t.target_context.is_empty() {
         if !focus.is_empty() { focus.push(" — ") }
-        focus.push(t.target_context)
+        if has_multiple_questions(t.target_context) && t.target is .Some(span) {
+            focus.push(span.words)
+        } else {
+            focus.push(t.target_context)
+        }
     }
     if focus.is_empty() { return t.passage.words.clone() }
     focus

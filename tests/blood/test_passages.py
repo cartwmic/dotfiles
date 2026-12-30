@@ -5,9 +5,9 @@ from __future__ import annotations
 import http.server
 import json
 import os
-import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -16,6 +16,10 @@ from pathlib import Path
 from blood_toolchain import require_compiler
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import t3_store  # noqa: E402
+
+MSG_TABLE = "orchestration_v2_projection_messages"
 
 
 class _MockSystemOneHandler(http.server.BaseHTTPRequestHandler):
@@ -56,66 +60,18 @@ class _MockSystemOneHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(resp)
 
 
-def _create_wal_db(db_path: Path, thread_id: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA wal_autocheckpoint=0")
-    conn.execute(
-        """
-        CREATE TABLE orchestration_v2_projection_messages (
-            message_id TEXT PRIMARY KEY,
-            thread_id TEXT NOT NULL,
-            run_id TEXT,
-            node_id TEXT,
-            role TEXT NOT NULL,
-            streaming INTEGER NOT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            payload_json TEXT NOT NULL
-        )
-        """
+def _msg_row(mid: str, tid: str, run_id: str, role: str, ts: str, text: str, created_by: str) -> dict:
+    return dict(
+        message_id=mid,
+        thread_id=tid,
+        run_id=run_id,
+        node_id="n1",
+        role=role,
+        streaming=0,
+        created_at=ts,
+        updated_at=ts,
+        payload_json=json.dumps({"text": text, "createdBy": created_by}),
     )
-    rows = [
-        (
-            "a1",
-            thread_id,
-            "r1",
-            "n1",
-            "assistant",
-            0,
-            "2026-12-30T01:00:00Z",
-            "2026-12-30T01:00:00Z",
-            json.dumps({"text": "1. Run the nightly backup?", "createdBy": "assistant"}),
-        ),
-        (
-            "u-auto",
-            thread_id,
-            "r1b",
-            "n1b",
-            "user",
-            0,
-            "2026-12-30T01:00:30Z",
-            "2026-12-30T01:00:30Z",
-            json.dumps({"text": "automated notice", "createdBy": "agent"}),
-        ),
-        (
-            "u1",
-            thread_id,
-            "r2",
-            "n2",
-            "user",
-            0,
-            "2026-12-30T01:01:00Z",
-            "2026-12-30T01:01:00Z",
-            json.dumps({"text": "1 yes", "createdBy": "user"}),
-        ),
-    ]
-    conn.executemany(
-        "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        rows,
-    )
-    conn.commit()
-    return conn
 
 
 class PassagesLiveTests(unittest.TestCase):
@@ -177,11 +133,13 @@ class PassagesLiveTests(unittest.TestCase):
         assert self._binary is not None
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            db_path = root / "statev2.sqlite"
+            t3_home = root / "t3"
             state_dir = root / "state"
             tid = "thread-wal-test"
-            conn = _create_wal_db(db_path, tid)
-            try:
+            t3_store.add(t3_home, MSG_TABLE, **_msg_row("a1", tid, "r1", "assistant", "2026-12-30T01:00:00Z", "1. Run the nightly backup?", "assistant"))
+            t3_store.add(t3_home, MSG_TABLE, **_msg_row("u-auto", tid, "r1b", "user", "2026-12-30T01:00:30Z", "automated notice", "agent"))
+            with t3_store.wal_writer(t3_home, MSG_TABLE, **_msg_row("u1", tid, "r2", "user", "2026-12-30T01:01:00Z", "1 yes", "user")):
+                db_path = t3_home / "userdata" / "statev2.sqlite"
                 wal = Path(f"{db_path}-wal")
                 self.assertTrue(wal.exists() and wal.stat().st_size > 0, "expected uncheckpointed WAL")
                 env = self._env(state_dir, db_path, tid)
@@ -210,174 +168,131 @@ class PassagesLiveTests(unittest.TestCase):
                 s3 = json.loads(r3.stdout)
                 self.assertEqual(s3["tagged_messages"], 2)
 
-                # Voice-assistant message authenticated via owner-sign-in is captured (unlike unauthenticated agent notice)
-                sign_in_file = root / "owner-sign-in"
-                sign_in_file.write_text("voice-client-99\n", encoding="utf-8")
-                voice_env = env.copy()
-                voice_env["PASSAGES_SIGN_IN"] = str(sign_in_file)
-                conn.execute(
-                    "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        "message:mcp:client%3Avoice-client-99:thread-send:v1",
-                        tid,
-                        "r-voice",
-                        "n-voice",
-                        "user",
-                        0,
-                        "2026-12-30T01:02:00Z",
-                        "2026-12-30T01:02:00Z",
-                        json.dumps({"text": "1 yes", "createdBy": "agent"}),
-                    ),
-                )
-                conn.commit()
-                rv = subprocess.run([str(self._binary), "capture", "--thread", tid], env=voice_env, capture_output=True, text=True, check=False)
-                self.assertEqual(rv.returncode, 0, rv.stderr)
-                sv = json.loads(rv.stdout)
-                self.assertEqual(sv["tagged_messages"], 1)
+            # Voice-assistant message authenticated via owner-sign-in is captured (unlike unauthenticated agent notice)
+            sign_in_file = root / "owner-sign-in"
+            sign_in_file.write_text("voice-client-99\n", encoding="utf-8")
+            voice_env = env.copy()
+            voice_env["PASSAGES_SIGN_IN"] = str(sign_in_file)
+            t3_store.add(
+                t3_home,
+                MSG_TABLE,
+                **_msg_row("message:mcp:client%3Avoice-client-99:thread-send:v1", tid, "r-voice", "user", "2026-12-30T01:02:00Z", "1 yes", "agent"),
+            )
+            rv = subprocess.run([str(self._binary), "capture", "--thread", tid], env=voice_env, capture_output=True, text=True, check=False)
+            self.assertEqual(rv.returncode, 0, rv.stderr)
+            sv = json.loads(rv.stdout)
+            self.assertEqual(sv["tagged_messages"], 1)
 
-                # Read saved records and verify linked decision tag + private file mode 0600
-                rr = subprocess.run([str(self._binary), "read", "--thread", tid, "--message", "u1"], env=env, capture_output=True, text=True, check=False)
-                self.assertEqual(rr.returncode, 0, rr.stderr)
-                recs = json.loads(rr.stdout)
-                self.assertEqual(len(recs), 1)
-                tags = recs[0]["tags"]
-                self.assertTrue(any(t["kind"] == "decision" and t["target"] and t["target"]["message_id"] == "a1" for t in tags))
+            rr = subprocess.run([str(self._binary), "read", "--thread", tid, "--message", "u1"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(rr.returncode, 0, rr.stderr)
+            recs = json.loads(rr.stdout)
+            self.assertEqual(len(recs), 1)
+            tags = recs[0]["tags"]
+            self.assertTrue(any(t["kind"] == "decision" and t["target"] and t["target"]["message_id"] == "a1" for t in tags))
 
-                runs_log = (state_dir / "passages" / "runs.jsonl").read_text()
-                self.assertNotIn("Run the nightly backup", runs_log)
-                self.assertNotIn("1 yes", runs_log)
+            runs_log = (state_dir / "passages" / "runs.jsonl").read_text()
+            self.assertNotIn("Run the nightly backup", runs_log)
+            self.assertNotIn("1 yes", runs_log)
 
-                msg_files = list((state_dir / "passages" / "threads").rglob("*.json"))
-                self.assertEqual(len(msg_files), 3)
-                for mf in msg_files:
-                    self.assertEqual(stat.S_IMODE(mf.stat().st_mode), 0o600)
-            finally:
-                conn.close()
+            msg_files = list((state_dir / "passages" / "threads").rglob("*.json"))
+            self.assertEqual(len(msg_files), 3)
+            for mf in msg_files:
+                self.assertEqual(stat.S_IMODE(mf.stat().st_mode), 0o600)
 
     def test_hook_tags_stop_reply_ignores_other_threads_and_fails_open(self) -> None:
         assert self._binary is not None
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            db_path = root / "statev2.sqlite"
+            t3_home = root / "t3"
             state_dir = root / "state"
             tid = "thread-main-hook"
-            conn = _create_wal_db(db_path, tid)
-            try:
-                env = self._env(state_dir, db_path, tid)
+            t3_store.add(t3_home, MSG_TABLE, **_msg_row("a1", tid, "r1", "assistant", "2026-12-30T01:00:00Z", "1. Run the nightly backup?", "assistant"))
+            t3_store.add(t3_home, MSG_TABLE, **_msg_row("u1", tid, "r2", "user", "2026-12-30T01:01:00Z", "1 yes", "user"))
+            db_path = t3_home / "userdata" / "statev2.sqlite"
+            env = self._env(state_dir, db_path, tid)
 
-                other_env = env.copy()
-                other_env["T3CODE_THREAD_ID"] = "some-other-thread"
-                ro = subprocess.run(
-                    [str(self._binary), "hook", "--event", "stop"],
-                    input=json.dumps({"session_id": "s0", "last_assistant_message": "I will verify it tomorrow."}),
-                    env=other_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(ro.returncode, 0)
-                self.assertEqual(ro.stdout, "")
-                self.assertEqual(len(_MockSystemOneHandler.requests_seen), 0)
+            other_env = env.copy()
+            other_env["T3CODE_THREAD_ID"] = "some-other-thread"
+            ro = subprocess.run(
+                [str(self._binary), "hook", "--event", "stop"],
+                input=json.dumps({"session_id": "s0", "last_assistant_message": "I will verify it tomorrow."}),
+                env=other_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ro.returncode, 0)
+            self.assertEqual(ro.stdout, "")
+            self.assertEqual(len(_MockSystemOneHandler.requests_seen), 0)
 
-                main_env = env.copy()
-                main_env["T3CODE_THREAD_ID"] = tid
-                rm = subprocess.run(
-                    [str(self._binary), "hook", "--event", "stop"],
-                    input=json.dumps({"session_id": "s1", "last_assistant_message": "I will verify it tomorrow."}),
-                    env=main_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(rm.returncode, 0)
-                self.assertEqual(rm.stdout, "")
+            main_env = env.copy()
+            main_env["T3CODE_THREAD_ID"] = tid
+            rm = subprocess.run(
+                [str(self._binary), "hook", "--event", "stop"],
+                input=json.dumps({"session_id": "s1", "last_assistant_message": "I will verify it tomorrow."}),
+                env=main_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rm.returncode, 0)
+            self.assertEqual(rm.stdout, "")
 
-                rr = subprocess.run([str(self._binary), "read", "--thread", tid], env=main_env, capture_output=True, text=True, check=False)
-                self.assertEqual(rr.returncode, 0)
-                recs = json.loads(rr.stdout)
-                self.assertEqual(len(recs), 3)
-                self.assertTrue(any(t["kind"] == "promise" and t["scope"] == "next" for rec in recs for t in rec["tags"]))
+            rr = subprocess.run([str(self._binary), "read", "--thread", tid], env=main_env, capture_output=True, text=True, check=False)
+            self.assertEqual(rr.returncode, 0)
+            recs = json.loads(rr.stdout)
+            self.assertEqual(len(recs), 3)
+            self.assertTrue(any(t["kind"] == "promise" and t["scope"] == "next" for rec in recs for t in rec["tags"]))
 
-                # When the DB finalizes the exact same stop reply, capture promotes it with zero extra HTTP calls
-                conn.execute(
-                    "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        "a2-final",
-                        tid,
-                        "r3",
-                        "n3",
-                        "assistant",
-                        0,
-                        "2026-12-30T01:02:00Z",
-                        "2026-12-30T01:02:00Z",
-                        json.dumps({"text": "I will verify it tomorrow.", "createdBy": "assistant"}),
-                    ),
-                )
-                conn.commit()
-                req_before_promote = len(_MockSystemOneHandler.requests_seen)
-                rp = subprocess.run([str(self._binary), "capture", "--thread", tid], env=main_env, capture_output=True, text=True, check=False)
-                self.assertEqual(rp.returncode, 0, rp.stderr)
-                sp = json.loads(rp.stdout)
-                self.assertEqual(sp["promoted_messages"], 1)
-                self.assertEqual(sp["tagged_messages"], 0)
-                self.assertEqual(len(_MockSystemOneHandler.requests_seen), req_before_promote)
-                # No orphan hook file remains (still 3 message files, not 4)
-                self.assertEqual(len(list((state_dir / "passages" / "threads").rglob("*.json"))), 3)
+            # When the DB finalizes the exact same stop reply, capture promotes it with zero extra HTTP calls
+            t3_store.add(t3_home, MSG_TABLE, **_msg_row("a2-final", tid, "r3", "assistant", "2026-12-30T01:02:00Z", "I will verify it tomorrow.", "assistant"))
+            req_before_promote = len(_MockSystemOneHandler.requests_seen)
+            rp = subprocess.run([str(self._binary), "capture", "--thread", tid], env=main_env, capture_output=True, text=True, check=False)
+            self.assertEqual(rp.returncode, 0, rp.stderr)
+            sp = json.loads(rp.stdout)
+            self.assertEqual(sp["promoted_messages"], 1)
+            self.assertEqual(sp["tagged_messages"], 0)
+            self.assertEqual(len(_MockSystemOneHandler.requests_seen), req_before_promote)
+            self.assertEqual(len(list((state_dir / "passages" / "threads").rglob("*.json"))), 3)
 
-                # Automated prompt on user hook is ignored with zero HTTP calls
-                req_before_auto = len(_MockSystemOneHandler.requests_seen)
-                ra = subprocess.run(
-                    [str(self._binary), "hook", "--event", "user"],
-                    input=json.dumps({"session_id": "s2", "prompt": "[T3 Code: scheduled task notice]"}),
-                    env=main_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(ra.returncode, 0)
-                self.assertEqual(ra.stdout, "")
-                self.assertEqual(len(_MockSystemOneHandler.requests_seen), req_before_auto)
+            # Automated prompt on user hook is ignored with zero HTTP calls
+            req_before_auto = len(_MockSystemOneHandler.requests_seen)
+            ra = subprocess.run(
+                [str(self._binary), "hook", "--event", "user"],
+                input=json.dumps({"session_id": "s2", "prompt": "[T3 Code: scheduled task notice]"}),
+                env=main_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ra.returncode, 0)
+            self.assertEqual(ra.stdout, "")
+            self.assertEqual(len(_MockSystemOneHandler.requests_seen), req_before_auto)
 
-                # Work material is screened and never sent to external endpoint
-                conn.execute(
-                    "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        "u-work",
-                        tid,
-                        "r4",
-                        "n4",
-                        "user",
-                        0,
-                        "2026-12-30T01:03:00Z",
-                        "2026-12-30T01:03:00Z",
-                        json.dumps({"text": "Do not touch my work computer today.", "createdBy": "user"}),
-                    ),
-                )
-                conn.commit()
-                req_before_work = len(_MockSystemOneHandler.requests_seen)
-                rw = subprocess.run([str(self._binary), "capture", "--thread", tid], env=main_env, capture_output=True, text=True, check=False)
-                self.assertEqual(rw.returncode, 0, rw.stderr)
-                sw = json.loads(rw.stdout)
-                self.assertEqual(sw["skipped_work"], 1)
-                self.assertEqual(len(_MockSystemOneHandler.requests_seen), req_before_work)
+            # Work material is screened and never sent to external endpoint
+            t3_store.add(t3_home, MSG_TABLE, **_msg_row("u-work", tid, "r4", "user", "2026-12-30T01:03:00Z", "Do not touch my work computer today.", "user"))
+            req_before_work = len(_MockSystemOneHandler.requests_seen)
+            rw = subprocess.run([str(self._binary), "capture", "--thread", tid], env=main_env, capture_output=True, text=True, check=False)
+            self.assertEqual(rw.returncode, 0, rw.stderr)
+            sw = json.loads(rw.stdout)
+            self.assertEqual(sw["skipped_work"], 1)
+            self.assertEqual(len(_MockSystemOneHandler.requests_seen), req_before_work)
 
-                # Fail open on HTTP 500: still exits 0 with empty stdout
-                _MockSystemOneHandler.fail_mode = True
-                rf = subprocess.run(
-                    [str(self._binary), "hook", "--event", "stop"],
-                    input=json.dumps({"session_id": "s3", "last_assistant_message": "Another secret reply."}),
-                    env=main_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(rf.returncode, 0)
-                self.assertEqual(rf.stdout, "")
-                runs_log = (state_dir / "passages" / "runs.jsonl").read_text()
-                self.assertIn('"outcome":"failed"', runs_log)
-                self.assertNotIn("Another secret reply", runs_log)
-            finally:
-                conn.close()
+            # Fail open on HTTP 500: still exits 0 with empty stdout
+            _MockSystemOneHandler.fail_mode = True
+            rf = subprocess.run(
+                [str(self._binary), "hook", "--event", "stop"],
+                input=json.dumps({"session_id": "s3", "last_assistant_message": "Another secret reply."}),
+                env=main_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rf.returncode, 0)
+            self.assertEqual(rf.stdout, "")
+            runs_log = (state_dir / "passages" / "runs.jsonl").read_text()
+            self.assertIn('"outcome":"failed"', runs_log)
+            self.assertNotIn("Another secret reply", runs_log)
 
 
 if __name__ == "__main__":

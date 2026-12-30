@@ -16,6 +16,61 @@ priv fn whitespace(c: u8) -> bool {
     c == 32 || c == 9 || c == 13 || c == 10
 }
 
+priv fn is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+priv fn is_upper(c: u8) -> bool {
+    c >= 65 && c <= 90
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Split a single sentence segment further on dictated clause joiners when both sides are substantial.
+priv fn split_clauses(message_id: str, text: str, seg_start: u64, seg_end: u64, mut parts: Vec<Quote>) {
+    let cur_start = seg_start
+    while cur_start < seg_end {
+        let slice = text[cur_start..seg_end].clone()
+        let low = ascii_lower_str(slice)
+        let best_cut = slice.len()
+        let best_next = slice.len()
+        for sep in [", but ", " but ", ", and then ", " and then ", ", also ", " also "] {
+            let pos = low.find(sep) ?? slice.len()
+            if pos >= 6u64 && pos + sep.len() + 6u64 <= slice.len() && pos < best_cut {
+                best_cut = pos
+                // Advance next clause start past any leading comma/space
+                let nxt = pos
+                while nxt < slice.len() && (slice.byte(nxt) == 44u8 || whitespace(slice.byte(nxt))) { nxt += 1u64 }
+                best_next = nxt
+            }
+        }
+        if best_cut >= slice.len() {
+            let s = cur_start
+            let e = seg_end
+            while s < e && whitespace(text.byte(s)) { s += 1u64 }
+            while e > s && whitespace(text.byte(e - 1u64)) { e -= 1u64 }
+            if e > s {
+                parts.push(Quote { message_id: message_id.clone(), start_byte: .Some(s), words: text[s..e].trim() })
+            }
+            break
+        }
+        let left_end = cur_start + best_cut
+        let s = cur_start
+        while s < left_end && whitespace(text.byte(s)) { s += 1u64 }
+        while left_end > s && (whitespace(text.byte(left_end - 1u64)) || text.byte(left_end - 1u64) == 44u8) { left_end -= 1u64 }
+        if left_end > s {
+            parts.push(Quote { message_id: message_id.clone(), start_byte: .Some(s), words: text[s..left_end].trim() })
+        }
+        cur_start = cur_start + best_next
+    }
+}
+
 pub fn split_message(m: Message) -> Vec<Quote> {
     let text = m.text
     let start = 0u64
@@ -24,15 +79,18 @@ pub fn split_message(m: Message) -> Vec<Quote> {
         let c = text.byte(i)
         let last = i + 1 == text.len()
         if !last && c != 10 {
-            if !whitespace(text.byte(i+1)) { continue }
-            if c != 46 && c != 63 && c != 33 { continue }
+            let next_c = text.byte(i + 1)
+            let prev_digit = i > 0 && is_digit(text.byte(i - 1))
+            let punct_break = (c == 46 || c == 63 || c == 33) && (whitespace(next_c) || is_upper(next_c) || (is_digit(next_c) && !prev_digit))
+            let semi_break = c == 59 && whitespace(next_c)
+            if !punct_break && !semi_break { continue }
             if c == 46 && list_number(text,start,i) { continue }
         }
         let end = i + 1
         while start < end && whitespace(text.byte(start)) { start += 1 }
         while end > start && whitespace(text.byte(end-1)) { end -= 1 }
         if end > start {
-            parts.push(Quote {message_id:m.message_id.clone(),start_byte:.Some(start),words:text[start..end].trim()})
+            split_clauses(m.message_id, text, start, end, mut parts)
         }
         start = i + 1
     }

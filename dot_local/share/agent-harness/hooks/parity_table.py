@@ -145,6 +145,7 @@ LACKS = {
 
 NOT_GUARDS = {
     "pace-check": "personal-only turn-start allowance pacing for the three T3 lead harnesses",
+    "passages": "personal-only record-only passage tagging for Main (zero authority)",
     "lead-turn-end": "belongs to a role, on the work computer only",
     "lead_turn_end.py": "the same, in Claude Code",
     "afteragentresponse cursor_agent_check.py": "keeps the reply for the check at the end of the turn, which does not get it in Cursor",

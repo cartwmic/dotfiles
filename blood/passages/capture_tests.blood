@@ -149,3 +149,29 @@ test "mixed numbered reply with new ask, result plus conditional promise, and sk
     assert arec.tags[2].kind == "promise" && arec.tags[2].scope == "next"
     assert arec.tags[2].condition == "once tests pass."
 }
+
+test "splitter separates missing-space sentences and dictated clause joiners while preserving decimals and list numbers" {
+    let m1 = Message {
+        message_id: "u-runon",
+        run_id: "r1",
+        role: "user",
+        created_at: "2026-12-30T01:00:00Z",
+        text: "43, yes.44 yes. 90, yes, but why specifically Opus? Check 3.14 seconds.",
+    }
+    let parts = split_message(m1)
+    assert parts.len() == 5u64
+    assert parts[0].words == "43, yes."
+    assert parts[1].words == "44 yes."
+    assert parts[2].words == "90, yes"
+    assert parts[3].words == "but why specifically Opus?"
+    assert parts[4].words == "Check 3.14 seconds."
+    // Exact byte offsets locate every split quote in the original unmodified text
+    let r = Reading { thread_id: "t-split", messages: [m1], marks: [
+        Mark { quote: parts[0].clone(), kind: "decision" },
+        Mark { quote: parts[1].clone(), kind: "decision" },
+        Mark { quote: parts[2].clone(), kind: "decision" },
+        Mark { quote: parts[3].clone(), kind: "question" },
+    ] }
+    let rec = resolve(r)?
+    assert rec.tags.len() == 4u64
+}
