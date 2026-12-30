@@ -199,7 +199,7 @@ def personal_targets():
 
 def parent_selection(call, raw):
     import caller_limits
-    thread = caller_limits.codex_thread_id(raw) if call.harness == "codex" else os.environ.get("T3CODE_THREAD_ID")
+    thread = caller_limits.calling_thread(call.harness, raw)
     if not thread:
         return {}
     db = caller_limits.open_record()
@@ -352,7 +352,7 @@ def write_job(call, raw, record):
     if call.tool == "delegate_task" or call.tool == "Agent":
         return
     import caller_limits
-    caller = caller_limits.codex_thread_id(raw) if call.harness == "codex" else os.environ.get("T3CODE_THREAD_ID")
+    caller = caller_limits.calling_thread(call.harness, raw)
     state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     try:
         with open(os.path.join(state, "agent-ops/coordinator-thread-id"), encoding="utf-8") as saved:

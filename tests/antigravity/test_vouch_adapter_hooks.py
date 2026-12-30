@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -244,8 +245,8 @@ class AntigravityVouchCalls(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
-    def call(self, name, args, env=None):
-        return self.answer(json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": name, "args": args}, "cwd": "/tmp"}), env=env)
+    def call(self, name, args, env=None, **more):
+        return self.answer(json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": name, "args": args}, "cwd": "/tmp", **more}), env=env)
 
     def test_an_unvouched_publish_is_refused_in_both_forms_of_an_mcp_call(self):
         for content, refused in (("not checked", True), ("<!-- vouched-file: %s -->\nchecked page" % self.page, False)):
@@ -288,6 +289,15 @@ class AntigravityVouchCalls(unittest.TestCase):
                 self.assertEqual(out, {})
                 self.assertEqual(outgoing, vouched)
                 self.assertEqual(outcomes, ["absent"])
+
+        # T3's shared process names no thread: the page's writer comes from T3's record.
+        t3 = self.home / "t3/userdata"
+        t3.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(t3 / "statev2.sqlite")) as db, db:
+            db.execute("CREATE TABLE orchestration_v2_projection_provider_threads (thread_id, driver, provider_instance_id, updated_at, payload_json)")
+            db.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, 'antigravity', 'antigravity', '1', ?)", (thread, json.dumps({"nativeThreadRef": {"nativeId": "chat-1"}})))
+        out = self.call("mcp_shartifacts_create_artifact", vouched, env=dict(self.env, T3CODE_HOME=str(self.home / "t3")), rootConversationId="chat-1")
+        self.assertEqual(out, {"overwrite": {"writer_thread": thread}})
 
         unvouched = {"title": "Page", "kind": "markdown", "content": "not checked"}
         out = self.call("call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": unvouched},

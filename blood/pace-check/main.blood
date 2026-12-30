@@ -53,6 +53,7 @@ priv struct AnnouncedJsonEntry {
 
 priv struct HookInput {
     pub session_id: str
+    pub root_conversation_id: str
     pub prompt: str
     pub invocation_num: Option<i64>
     pub transcript_path: str
@@ -354,12 +355,16 @@ priv fn acquire_lock(paths: Paths) -> Option<std.sys.Fs.Lock> needs { std.sys.Cl
 }
 
 priv fn parse_hook_stdin(raw: str) -> HookInput {
-    let empty = HookInput { session_id: "", prompt: "", invocation_num: .None, transcript_path: "" }
+    let empty = HookInput { session_id: "", root_conversation_id: "", prompt: "", invocation_num: .None, transcript_path: "" }
     let trimmed = raw.trim()
     if trimmed.is_empty() { return empty }
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
     let .Some(v) = parsed else { return empty }
     let sid = match v.get_view("session_id") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+    let root = match v.get_view("rootConversationId") {
         .Some(f) => f.as_str() ?? ""
         .None => ""
     }
@@ -390,7 +395,7 @@ priv fn parse_hook_stdin(raw: str) -> HookInput {
             if uf.as_str() is .Some(s) && !s.is_empty() { prompt = s.clone() }
         }
     }
-    HookInput { session_id: sid, prompt, invocation_num: inv, transcript_path }
+    HookInput { session_id: sid, root_conversation_id: root, prompt, invocation_num: inv, transcript_path }
 }
 
 priv fn read_last_nonempty_line(path: str) -> str needs { std.sys.Fs } {
@@ -735,10 +740,11 @@ priv fn query_turns(paths: Paths, now_ms: i64) -> Vec<TurnSpan> needs { std.sys.
     out
 }
 
-priv fn lookup_codex_thread_id(paths: Paths, session_id: str) -> str needs { std.sys.Fs, sqlite.SqlShim } {
+/// The T3 thread of a program's own conversation. Codex and Antigravity run many chats in one process, so their hooks inherit no T3CODE_THREAD_ID.
+priv fn lookup_native_thread_id(paths: Paths, driver: str, session_id: str) -> str needs { std.sys.Fs, sqlite.SqlShim } {
     if session_id.is_empty() || !file_exists(paths.t3_db) { return "" }
-    let sql = "SELECT thread_id FROM orchestration_v2_projection_provider_threads WHERE driver = 'codex' AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ?1 ORDER BY updated_at DESC LIMIT 1"
-    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, session_id, "", 1, 1)? } catch { sqlite.DbErr { .. } => return "" }
+    let sql = "SELECT thread_id FROM orchestration_v2_projection_provider_threads WHERE (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ?1 AND driver = ?2 ORDER BY updated_at DESC LIMIT 1"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, session_id, driver, 2, 1)? } catch { sqlite.DbErr { .. } => return "" }
     if rows.is_empty() { "" } else { rows[0].clone() }
 }
 
@@ -1320,7 +1326,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     let thread_id = env_thread.clone()
     let codex_non_codex_parent = false
     if harness == "codex" && !payload.session_id.is_empty() {
-        let sid_thread = lookup_codex_thread_id(paths, payload.session_id)
+        let sid_thread = lookup_native_thread_id(paths, "codex", payload.session_id)
         if !sid_thread.is_empty() {
             thread_id = sid_thread
         } else if !env_thread.is_empty() {
@@ -1329,6 +1335,9 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                 codex_non_codex_parent = true
             }
         }
+    }
+    if harness == "antigravity" && thread_id.is_empty() {
+        thread_id = lookup_native_thread_id(paths, "antigravity", payload.root_conversation_id)
     }
     let main_id = configured_main_thread()
     let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
@@ -1389,11 +1398,10 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                 return 0
             }
             if last_step != "USER_INPUT" && !blocked && (!release || (repeated && !pending)) {
-                let env_tid = env_or("T3CODE_THREAD_ID", "")
                 let step_label = if last_step.is_empty() { "unreadable" } else { last_step.clone() }
                 append_log(paths, LogRow {
                     utc, action: "hook", outcome: "pass-reactive-wakeup", harness: .Some(harness.clone()),
-                    thread: if env_tid.is_empty() { .None } else { .Some(env_tid) },
+                    thread: if thread_id.is_empty() { .None } else { .Some(thread_id.clone()) },
                     plan: .None, rank: .None, rate_2h: .None, allowed_rate: .None,
                     detail: .Some("last_step=$step_label"), error: .None, duration_ms: timer.elapsed_ms(),
                 })

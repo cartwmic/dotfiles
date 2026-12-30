@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -128,6 +129,9 @@ class Nights(Case):
 
             def release_jobs(self):
                 return super().release_jobs() if getattr(case, "check_releases", False) else []
+
+            def google_chats_unknown(self):
+                return getattr(case, "unknown", lambda: None)()
 
             def newest(self):
                 return NEW
@@ -316,6 +320,28 @@ class Nights(Case):
         self.assertEqual(self.asked, [ask for name in ALL[:-1] for ask in ((name, "renew"), (name, NEW))] + [("omarchy", NEW)])
         self.assertEqual([(line["result"], line.get("launcher"), line.get("launcher_minutes"), line["minutes_away"]) for line in lines], [("done", OLD, 0.5, 4.0)] * (len(ALL) - 1) + [("done", None, None, 4.0)])
         self.assertEqual(self.told, [])
+
+    def test_a_google_job_no_hook_could_name_is_told_and_holds_nothing_up(self):
+        base = self.home / "t3/userdata"
+        base.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(base / "statev2.sqlite")) as db, db:
+            db.execute("CREATE TABLE orchestration_v2_projection_runs (thread_id, provider_instance_id, status, completed_at)")
+            db.executemany("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?)", [("workflow:old", "antigravity", "completed", "1"), ("workflow:new", "antigravity", "completed", "2"),
+                           ("workflow:stopped", "antigravity", "interrupted", "3"), ("workflow:claude", "claudeAgent", "completed", "4"), ("mcp:main", "antigravity", "completed", "5")])
+        rows = self.home / ".local/state/pace-check/log.jsonl"
+        rows.parent.mkdir(parents=True)
+        with unittest.mock.patch.object(self.job, "BASE", base.parent), unittest.mock.patch.object(self.job, "HOME", self.home):
+            rows.write_text('{"thread": "workflow:old"}\n{"thread": null}\n')
+            self.assertIn("did not know the chat of its last job (2)", self.job.google_chats_unknown())
+            rows.write_text('{"thread": "workflow:new"}\n')
+            self.assertIsNone(self.job.google_chats_unknown())
+        def broken():
+            raise OSError("no disk")
+        for self.unknown, words in ((lambda: "Nobody knew."), "Nobody knew."), (broken, "OSError: no disk"):
+            self.told = []
+            self.night()
+            self.assertIn(words, self.told[0])
+            self.assertTrue(self.asked)
 
     def test_a_night_without_a_new_build_restarts_nothing(self):
         self.night(versions=dict.fromkeys(ALL, NEW), launchers=dict.fromkeys(ALL, OLD))

@@ -262,7 +262,12 @@ def answer_gate(harness, refusal):
 def _antigravity_writer_overwrite(raw, payload):
     if not payload or payload.get("tool_name") != "mcp__shartifacts__create_artifact":
         return None
-    thread = (os.environ.get("T3CODE_THREAD_ID") or "").strip()
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves it out
+        import caller_limits
+        thread = caller_limits.calling_thread("antigravity", raw).strip()
+    except Exception:  # the page is published without its writer, as when T3 names none
+        thread = ""
     if not thread:
         log_row({"action": "writer", "rule": "shartifacts-writer", "tool": "antigravity", "outcome": "absent"})
         return None

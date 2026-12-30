@@ -469,6 +469,31 @@ class AntigravityCallerLimits(Home):
     def test_schedule_outside_t3_passes(self):
         self.assertEqual(self.ask("", "schedule", {}, "antigravity"), ("", ""))
 
+    PROFILE = "/home/x/.t3/userdata/providers/antigravity/abc"
+
+    def shared(self, root, tool, args, profile=PROFILE):
+        """A call in T3's shared Antigravity process: no thread id in the environment, the main chat's conversation on stdin (a helper's own id beside it)."""
+        payload = json.dumps({"toolCall": {"name": tool, "args": args}, "cwd": "/", "conversationId": "a-helper", **({"rootConversationId": root} if root else {})})
+        done = self.run_command(self.in_scratch(command("antigravity")), "", payload, GEMINI_HOME=profile)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_a_chat_in_the_shared_process_keeps_its_limits(self):
+        for thread, brief in (("s", "Seat: Scout"), ("t", "Seat: Builder")):
+            self.provider_thread(self.thread(thread, brief), "chat-" + thread, driver="antigravity", instance_id="antigravity")
+        self.assertEqual(self.shared("chat-s", *WRITES[0][2:])["decision"], "deny")
+        self.assertEqual(self.shared("chat-t", *WRITES[0][2:]), {})
+        for root in ("chat-s", "chat-t"):
+            self.assertEqual(self.shared(root, "schedule", {})["decision"], "deny")
+        self.assertEqual([r["thread"] for r in self.lines("agent-harness/guard.jsonl")], ["s", "s", "t"])
+
+    def test_a_chat_t3_cannot_name_raises_the_alert_only_under_t3(self):
+        for root in ("nobody", None):
+            self.assertEqual(self.shared(root, *WRITES[0][2:]), {})
+        self.assertEqual([r["outcome"] for r in self.lines("agent-ops/workflows.jsonl")], ["record-read-failed"] * 2)
+        self.assertEqual(self.shared("nobody", "schedule", {}, profile="/home/x/.gemini"), {})
+        self.assertEqual(len(self.lines("agent-ops/workflows.jsonl")), 2)
+
     def test_only_antigravitys_own_schedule_is_refused(self):
         thread = self.thread("t")
         self.assertEqual(self.ask(thread, "schedule", {}, "claude"), ("", ""))

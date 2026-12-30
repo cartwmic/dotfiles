@@ -363,6 +363,9 @@ class World:
     def notice(self, text):
         pass
 
+    def google_chats_unknown(self):
+        return google_chats_unknown()
+
     def tell(self, text):
         """Why T3 did not take it, or None. One try."""
         return borrow("agent-harness/tell_coordinator.py", "send")(HOME, text)
@@ -527,9 +530,28 @@ def work_notice(line, previous):
     return messages
 
 
+def google_chats_unknown():
+    """What to tell when no hook knew the newest finished Google job on this computer, as after T3's update of 30 December 2026. The pace check writes a line naming every job it sees.
+    Measured that day: 570 of 570 jobs named before the update, 0 of 78 after it. A single hook that cannot find its chat is told at once, by caller_limits.py."""
+    record, rows = BASE / "userdata/statev2.sqlite", HOME / ".local/state/pace-check/log.jsonl"
+    if not record.exists() or not rows.exists():
+        return None
+    with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % record, uri=True, timeout=10)) as db:
+        job = db.execute("SELECT thread_id, completed_at FROM orchestration_v2_projection_runs WHERE provider_instance_id = 'antigravity' AND thread_id LIKE 'workflow:%' AND status = 'completed' "
+                         "ORDER BY completed_at DESC LIMIT 1").fetchone()
+    with open(rows, encoding="utf-8", errors="replace") as log_file:
+        if not job or any('"%s"' % job[0] in line for line in log_file):
+            return None
+    return "The checks on Google did not know the chat of its last job (%s), so the pace check, the limits of read-only jobs and the start rules may do nothing there. See \"Hooks and their chat\" in ~/.local/share/agent-harness/README.md." % job[1]
+
+
 def night(world, machines, work_config=None):
     """All machines, one after the other. What the Coordinator has to know, or nothing."""
     told, newest, date = [], None, dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%-d %B %Y")   # it may be read a day later
+    try:
+        told += filter(None, [world.google_chats_unknown()] if work_config is None else [])
+    except Exception as error:   # it never holds up an update
+        told.append("The check that Google hooks know their chat did not run: %s: %s." % (type(error).__name__, error))
     for row in [row for row in machines if row["on"]]:
         line = entry(world, row["name"], result="done")
         try:

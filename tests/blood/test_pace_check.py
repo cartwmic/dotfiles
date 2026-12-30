@@ -1499,6 +1499,18 @@ print(json.dumps({'structuredContent': out}))
             self.assertEqual(res.returncode, 0)
             self.assertEqual(json.loads(res.stdout)["decision"], "block")
 
+    def test_a_held_google_chat_is_known_in_t3s_shared_process(self) -> None:
+        self._add_thread("shared-a", "antigravity", "gemini-4-neon", "Shared A")
+        with t3_store.wal_writer(
+            self.t3_home, "orchestration_v2_projection_provider_threads", thread_id="shared-a", driver="antigravity", provider_instance_id="antigravity",
+            updated_at="2026-12-28T05:59:00Z", payload_json=json.dumps({"nativeThreadRef": {"nativeId": "chat-a"}}),
+        ):
+            self.assertEqual(self.run_cli("hold", "shared-a").returncode, 0)
+            for root, held in (("chat-a", True), ("chat-b", False)):
+                res = self.run_cli("hook", "antigravity", stdin=json.dumps({"conversationId": root, "rootConversationId": root, "invocationNum": 0, "lastUserInput": "go"}), extra_env={"T3CODE_THREAD_ID": ""})
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual("shared-a" in (self.state_dir / "log.jsonl").read_text() and res.stdout.strip() != "{}", held, res.stdout)
+
     def test_manual_reset_overrides_beacon(self) -> None:
         self._write_history([
             {"at": "2026-12-28T06:00:00Z", "account": "acc-codex", "usedPercent": 30, "resetsAt": "2026-12-30T06:00:00Z"},
