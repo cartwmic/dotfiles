@@ -1560,7 +1560,8 @@ else:
             links_sidecar.write_text(json.dumps({"items": {"m-0004": {"open_question": True}}}), encoding="utf-8")
 
             th_lc = self.tmp / f"seen-lc-t3-{Path(runner[0]).name}"
-            db_lc = t3_store.init(th_lc)
+            db_lc = th_lc / "userdata/statev2.sqlite"
+            add_msg(th_lc, "init-owner", "thread-main", "user", "2026-12-30T01:00:00Z", "catch me up", "user")
 
             def post_reply(mid, ts_iso, text, streaming=False):
                 add_msg(th_lc, mid, "thread-main", "assistant", ts_iso, text, streaming=streaming)
