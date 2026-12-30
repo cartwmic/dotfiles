@@ -1194,7 +1194,7 @@ pub fn extract_page_entries(text: str) -> Vec<PageEntry> {
 pub fn extract_page_item_ids(text: str) -> Vec<str> {
     let out: Vec<str> = []
     for e in extract_page_entries(text) {
-        out.push(e.id)
+        out.push(e.id.clone())
     }
     out
 }
