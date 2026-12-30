@@ -124,7 +124,7 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
 Rules:
 1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER emit UPDATE — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
 2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
-3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet." and "open_question": true.
+3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts or chores that already have an open or answered decision card in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet." and "open_question": true.
 4. NEVER auto-clear items. Clearing happens only through the explicit seen command.
 5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs. Never invent missing facts. For a single answer whose message has one `Background:` line, omit the `Background:` facts from `result` (the program attaches that line separately) and keep `result` to 1-2 plain sentences on the answer itself. When a message has no `Background:` line or mixes multiple answers, include only the relevant background facts (what it is, why and when it came up, what happened with a number if known, what remains unproved) in each entry's `result`.
 6. Messages labeled COORDINATOR carry results sent to Main by agents. Check every part of each COORDINATOR message independently — even if it ends with "No action needed" and even if MAIN's reply omitted or ignored part of it.
@@ -941,6 +941,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         counts["updated_ids"].append(it["id"])
         _record_link(it["id"], u, f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}")
 
+    decision_cards: list[dict] | None = None
     for a in ops.get("adds") or []:
         if not isinstance(a, dict):
             continue
@@ -951,6 +952,15 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         links = list(dict.fromkeys(str(x).strip() for x in (a.get("links") or []) if str(x).strip()))
         asked_at = str(a.get("asked_at") or now_s)
         upd_at = str(a.get("updated_at") or asked_at)
+        if _is_waiting_result(res):
+            if decision_cards is None:
+                decision_cards = read_decision_cards(db_path)
+            if decision_cards and match_decision_card(
+                {"title": a.get("title") or "", "request": req, "result": res, "links": links},
+                decision_cards,
+                upd_at,
+            ) is not None:
+                continue
         src_mid = str(a.get("source_message_id") or a.get("asked_message_id") or "")
         dup = by_replay.get((src_mid, _norm_req(req), _norm_req(res))) if src_mid else None
         if dup is not None:
@@ -1293,6 +1303,188 @@ def extract_keywords(text: str) -> set[str]:
 
 def _norm_url(u: str) -> str:
     return str(u or "").strip().rstrip(".,;:!?/")
+
+
+def _is_waiting_result(result: object) -> bool:
+    low = flat(result).lower()
+    if not low:
+        return True
+    if low in (
+        "waiting — no answer yet.", "waiting - no answer yet.",
+        "waiting — no answer yet", "waiting - no answer yet",
+        "no answer yet.", "no answer yet",
+    ):
+        return True
+    return low.startswith(("waiting — no answer yet", "waiting - no answer yet", "still waiting", "waiting for your "))
+
+
+def _norm_match_text(text: object) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", str(text or "").lower()))
+
+
+def _extract_card_links(inp: dict) -> set[str]:
+    raw_urls: list[str] = []
+    for entry in (inp.get("links") or []):
+        if isinstance(entry, str) and entry.strip():
+            raw_urls.append(entry.strip())
+        elif isinstance(entry, dict):
+            u = str(entry.get("url") or "").strip()
+            if u:
+                raw_urls.append(u)
+    for field in ("decision", "question", "background", "context", "recommendation"):
+        val = inp.get(field)
+        if isinstance(val, str) and val:
+            raw_urls.extend(URL_RE.findall(val))
+    out: set[str] = set()
+    for u in raw_urls:
+        nu = _norm_url(u)
+        if not nu:
+            continue
+        path = urllib.parse.urlsplit(nu).path.strip("/")
+        if len(path) >= 8:
+            out.add(nu)
+    return out
+
+
+def read_decision_cards(db_path: Path | None) -> list[dict]:
+    if not db_path or not db_path.is_file():
+        return []
+    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=0.5)
+        rows = con.execute(
+            "SELECT run_id, idempotency_key, title, status, ended_at, input_json, result_json "
+            "FROM workflow_runs WHERE workflow = 'decision'"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+    cards: list[dict] = []
+    for run_id, idem_key, title, status, ended_at, input_json, result_json in rows:
+        rid = str(run_id or "").strip()
+        if not rid:
+            continue
+        try:
+            inp = json.loads(input_json) if input_json else {}
+        except ValueError:
+            inp = {}
+        if not isinstance(inp, dict):
+            inp = {}
+        try:
+            res = json.loads(result_json) if result_json else {}
+        except ValueError:
+            res = {}
+        if not isinstance(res, dict):
+            res = {}
+        st = str(status or "").strip().lower()
+        end_ts = _norm_iso_utc(str(ended_at or "").strip())
+        outcome = str(res.get("outcome") or "").strip().lower()
+        choice = flat(res.get("choice") or "")
+        is_open = (not end_ts) and st in ("waiting", "running", "paused")
+        is_answered = bool(end_ts and outcome == "answered" and choice)
+        q_raw = flat(inp.get("decision") or inp.get("question") or "")
+        q_first = re.split(r"(?<=[.!?])\s+", q_raw, maxsplit=1)[0] if q_raw else ""
+        q_norm = _norm_match_text(q_first)
+        if len(q_norm) < 25:
+            q_norm = ""
+        cards.append({
+            "run_id": rid,
+            "key": str(idem_key or inp.get("key") or "").strip(),
+            "title": flat(title or inp.get("title") or ""),
+            "status": st,
+            "ended_at": end_ts,
+            "open": is_open,
+            "outcome": outcome,
+            "choice": choice,
+            "answered": is_answered,
+            "question_norm": q_norm,
+            "links": _extract_card_links(inp),
+        })
+    return cards
+
+
+def match_decision_card(item: dict, cards: list[dict], item_at: str) -> tuple[dict, str] | None:
+    if not cards or not _is_waiting_result(item.get("result") or ""):
+        return None
+    item_text = f"{item.get('title') or ''} {item.get('request') or ''} {item.get('result') or ''}"
+    item_low = flat(item_text).lower()
+    item_norm = _norm_match_text(item_text)
+    item_links = {_norm_url(u) for u in (item.get("links") or []) if u}
+    eff_at = _norm_iso_utc(item_at)
+
+    open_matches: list[dict] = []
+    answered_matches: list[dict] = []
+    for card in cards:
+        if not (card["open"] or card["answered"]):
+            continue
+        matched = False
+        short_id = card["run_id"][:8].lower()
+        if len(short_id) == 8 and re.search(r"(?<![a-z0-9])" + re.escape(short_id) + r"(?![a-z0-9])", item_low):
+            matched = True
+        elif len(card["key"]) >= 12 and card["key"].lower() in item_low:
+            matched = True
+        elif item_links and card["links"] and (item_links & card["links"]):
+            matched = True
+        elif card["question_norm"] and card["question_norm"] in item_norm:
+            matched = True
+        if not matched:
+            continue
+        if card["open"]:
+            open_matches.append(card)
+        elif card["answered"] and (not eff_at or card["ended_at"] >= eff_at):
+            answered_matches.append(card)
+
+    if open_matches:
+        return open_matches[0], "decision_card_duplicate"
+    if answered_matches:
+        answered_matches.sort(key=lambda c: c["ended_at"], reverse=True)
+        return answered_matches[0], "decision_card_answered"
+    return None
+
+
+def reconcile_decision_cards(
+    store: dict,
+    db_path: Path | None,
+    now_s: str | None = None,
+    cards: list[dict] | None = None,
+) -> dict:
+    loaded = cards if cards is not None else read_decision_cards(db_path)
+    if not loaded:
+        return {"cleared": 0, "cleared_ids": [], "cleared_versions": {}}
+    ts = now_s or now_utc_str()
+    cleared_ids: list[str] = []
+    cleared_versions: dict[str, str] = {}
+    for it in store.get("items") or []:
+        if it.get("status") != "unread":
+            continue
+        if not _is_waiting_result(it.get("result") or ""):
+            continue
+        hit = match_decision_card(it, loaded, item_time(it))
+        if hit is None:
+            continue
+        card, reason = hit
+        ver = item_time(it)
+        it["status"] = "seen"
+        it["seen_at"] = ts
+        it["seen_version_at"] = ver
+        it["seen_message_id"] = f"card:{card['run_id']}"
+        it["seen_how"] = reason
+        if reason == "decision_card_answered" and card.get("choice"):
+            it["seen_answer"] = str(card["choice"])[:200]
+        cleared_ids.append(str(it["id"]))
+        cleared_versions[str(it["id"])] = ver
+    return {
+        "cleared": len(cleared_ids),
+        "cleared_ids": cleared_ids,
+        "cleared_versions": cleared_versions,
+    }
 
 
 FLUSH_BLOCK_RE = re.compile(
@@ -2040,7 +2232,8 @@ def run_notices_only_sync(
         active_notice_ids, notice_added_ids, notice_dirty = ingest_saved_notices_deterministic(
             store, notices_path, prefix, extra_terms,
         )
-        if notice_dirty:
+        reconciled = reconcile_decision_cards(store, db_path)
+        if notice_dirty or reconciled["cleared"] > 0:
             save_store(state_path, store)
         ingested, pending_n = _collect_notice_results(store, active_notice_ids)
     pending_info = check_pending_sync(state_path, thread_id, db_path, sign_in_path, notices_path=notices_path)
@@ -2048,11 +2241,11 @@ def run_notices_only_sync(
         "messages": 0,
         "added": len(notice_added_ids),
         "updated": 0,
-        "cleared": 0,
+        "cleared": int(reconciled["cleared"]),
         "added_ids": notice_added_ids,
         "updated_ids": [],
-        "cleared_ids": [],
-        "cleared_versions": {},
+        "cleared_ids": list(reconciled["cleared_ids"]),
+        "cleared_versions": dict(reconciled["cleared_versions"]),
         "cost_usd": 0.0,
         "model": None,
         "chunks": 0,
@@ -2135,7 +2328,8 @@ def run_sync(
             active_notice_ids, notice_added_ids, notice_dirty = ingest_saved_notices_deterministic(
                 store, notices_path, prefix, extra_terms,
             )
-            if dirty or notice_dirty:
+            reconciled = reconcile_decision_cards(store, db_path)
+            if dirty or notice_dirty or reconciled["cleared"] > 0:
                 save_store(state_path, store)
             cursors_snap = copy.deepcopy(cursors)
 
@@ -2219,8 +2413,11 @@ def run_sync(
                     stamp_last_sync_at(state_path, ts_sync)
                 ingested, pending = _collect_notice_results(latest, active_notice_ids)
             return {
-                "messages": len(flushed_bundles), "added": len(det_added_ids), "updated": 0, "cleared": 0,
-                "added_ids": det_added_ids, "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
+                "messages": len(flushed_bundles), "added": len(det_added_ids), "updated": 0,
+                "cleared": int(reconciled["cleared"]),
+                "added_ids": det_added_ids, "updated_ids": [],
+                "cleared_ids": list(reconciled["cleared_ids"]),
+                "cleared_versions": dict(reconciled["cleared_versions"]),
                 "cost_usd": 0.0, "model": None, "chunks": 0, "remaining_chunks": 0,
                 "pending_from_utc": None, "pending_to_utc": None,
                 "ingested_notice_ids": ingested,
@@ -2232,8 +2429,11 @@ def run_sync(
         chunks = chunk_messages(msgs, 18000)
 
         totals: dict[str, object] = {
-            "messages": len(flushed_bundles), "added": len(det_added_ids), "updated": 0, "cleared": 0,
-            "added_ids": list(det_added_ids), "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
+            "messages": len(flushed_bundles), "added": len(det_added_ids), "updated": 0,
+            "cleared": int(reconciled["cleared"]),
+            "added_ids": list(det_added_ids), "updated_ids": [],
+            "cleared_ids": list(reconciled["cleared_ids"]),
+            "cleared_versions": dict(reconciled["cleared_versions"]),
             "cost_usd": 0.0, "model": model, "chunks": 0, "remaining_chunks": 0,
             "pending_from_utc": None, "pending_to_utc": None,
         }

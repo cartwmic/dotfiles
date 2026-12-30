@@ -1483,5 +1483,288 @@ else:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
+class DecisionCardCarryBackTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.t3_home = self.tmp / "t3"
+        self.db = self.t3_home / "userdata" / "statev2.sqlite"
+        self.sign_in = self.tmp / "sign-in"
+        self.sign_in.write_text("message:mcp:client%3Aowner:\n", encoding="utf-8")
+        self.scrub_file = self.tmp / "private-scrub-terms"
+        self.scrub_file.write_text("acme-work-computer\n", encoding="utf-8")
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _add_card(
+        self,
+        run_id: str,
+        *,
+        key: str = "",
+        title: str = "Card title",
+        status: str = "waiting",
+        ended_at: str | None = None,
+        question: str = "",
+        links: list[str] | None = None,
+        outcome: str | None = None,
+        choice: str | None = None,
+    ) -> None:
+        inp = {
+            "title": title,
+            "decision": question,
+            "links": [{"label": "Link", "url": u} for u in (links or [])],
+        }
+        res = None if outcome is None else {"outcome": outcome, "choice": choice or ""}
+        t3_store.add(
+            self.t3_home,
+            "workflow_runs",
+            run_id=run_id,
+            workflow="decision",
+            idempotency_key=key,
+            title=title,
+            status=status,
+            ended_at=ended_at,
+            input_json=json.dumps(inp),
+            result_json=None if res is None else json.dumps(res),
+        )
+
+    def test_apply_ops_skips_waiting_adds_matching_open_or_answered_cards_only(self):
+        self._add_card(
+            "aaaa1111222233334444555566667777",
+            key="open-card-unique-key-1",
+            title="Open backup choice",
+            status="waiting",
+            ended_at=None,
+            question="Should we move nightly backups to the second NAS?",
+            links=["https://shartifacts.example.invalid/view/nas-plan"],
+        )
+        self._add_card(
+            "bbbb1111222233334444555566667777",
+            key="answered-card-unique-key-2",
+            title="Council rules",
+            status="completed",
+            ended_at="2026-12-29T18:00:00Z",
+            question="Should the council review tool switch to the new prompt?",
+            outcome="answered",
+            choice="yes",
+        )
+        self._add_card(
+            "cccc1111222233334444555566667777",
+            key="withdrawn-card-key-3",
+            title="Withdrawn card",
+            status="completed",
+            ended_at="2026-12-29T19:00:00Z",
+            question="Should we retire the old nightly backup script now?",
+            outcome="withdrawn",
+            choice="",
+        )
+        self._add_card(
+            "dddd1111222233334444555566667777",
+            key="old-answered-card-key-4",
+            title="Earlier stop check",
+            status="completed",
+            ended_at="2026-12-28T10:00:00Z",
+            question="Should stop checks stay enabled during overnight runs?",
+            outcome="answered",
+            choice="leave",
+        )
+
+        store = UR.empty_store()
+        ops = {
+            "adds": [
+                # 1. Skipped: waiting item matching open card by URL
+                {
+                    "title": "Backup choice",
+                    "request": "Pick backup target",
+                    "result": "Waiting — no answer yet.",
+                    "links": ["https://shartifacts.example.invalid/view/nas-plan"],
+                    "asked_at": "2026-12-29T17:00:00Z",
+                    "source_message_id": "msg-skip-open",
+                },
+                # 2. Skipped: waiting item matching answered card (ended_at >= asked_at) by question sentence
+                {
+                    "title": "Council prompt question",
+                    "request": "Should the council review tool switch to the new prompt?",
+                    "result": "Waiting — no answer yet.",
+                    "links": [],
+                    "asked_at": "2026-12-29T12:00:00Z",
+                    "source_message_id": "msg-skip-ans",
+                },
+                # 3. Kept: non-waiting finished report sharing URL with open card
+                {
+                    "title": "NAS backup comparison",
+                    "request": "Compare NAS backup options",
+                    "result": "Second NAS is 40% faster on full runs.",
+                    "links": ["https://shartifacts.example.invalid/view/nas-plan"],
+                    "asked_at": "2026-12-29T17:05:00Z",
+                    "source_message_id": "msg-keep-report",
+                },
+                # 4. Kept: waiting item whose matching card was withdrawn
+                {
+                    "title": "Retire backup script",
+                    "request": "Should we retire the old nightly backup script now?",
+                    "result": "Waiting — no answer yet.",
+                    "links": [],
+                    "asked_at": "2026-12-29T18:30:00Z",
+                    "source_message_id": "msg-keep-withdrawn",
+                },
+                # 5. Kept: waiting item newer than an earlier answered card
+                {
+                    "title": "Stop check follow-up",
+                    "request": "Should stop checks stay enabled during overnight runs?",
+                    "result": "Waiting — no answer yet.",
+                    "links": [],
+                    "asked_at": "2026-12-29T20:00:00Z",
+                    "source_message_id": "msg-keep-newer",
+                },
+            ]
+        }
+        UR.apply_ops(store, ops, self.db, self.sign_in)
+        kept_sources = [it["source_message_id"] for it in store["items"]]
+        self.assertEqual(kept_sources, ["msg-keep-report", "msg-keep-withdrawn", "msg-keep-newer"])
+
+    def test_reconcile_decision_cards_closes_only_matching_waiting_items(self):
+        self._add_card(
+            "eeee1111222233334444555566667777",
+            key="open-dup-key-1234",
+            title="Power budget",
+            status="waiting",
+            ended_at=None,
+            question="Should we cap daily power usage on the rack?",
+        )
+        self._add_card(
+            "ffff1111222233334444555566667777",
+            key="ans-card-key-5678",
+            title="Gitea tool access",
+            status="completed",
+            ended_at="2026-12-29T21:00:00Z",
+            question="Should agents read Gitea pull requests directly?",
+            outcome="answered",
+            choice="yes",
+        )
+        self._add_card(
+            "99991111222233334444555566667777",
+            key="withdrawn-key-9999",
+            title="Cancelled question",
+            status="completed",
+            ended_at="2026-12-29T22:00:00Z",
+            question="Should we delete the old staging branch today?",
+            outcome="withdrawn",
+            choice="",
+        )
+        self._add_card(
+            "88881111222233334444555566667777",
+            key="earlier-ans-key-8888",
+            title="Earlier check",
+            status="completed",
+            ended_at="2026-12-27T10:00:00Z",
+            question="Should we pause the hourly check over the weekend?",
+            outcome="answered",
+            choice="no",
+        )
+
+        store = UR.empty_store()
+        store["items"] = [
+            {
+                "id": "m-0001", "subject": "Homelab", "kind": "answer", "title": "Rack power",
+                "request": "See card eeee1111 on rack power cap",
+                "result": "Waiting — no answer yet.", "links": [],
+                "asked_at": "2026-12-29T10:00:00Z", "updated_at": "2026-12-29T10:00:00Z",
+                "in_backlog": False, "status": "unread",
+            },
+            {
+                "id": "m-0002", "subject": "Tools", "kind": "answer", "title": "Gitea access",
+                "request": "Should agents read Gitea pull requests directly?",
+                "result": "Waiting — no answer yet.", "links": [],
+                "asked_at": "2026-12-29T15:00:00Z", "updated_at": "2026-12-29T15:00:00Z",
+                "in_backlog": False, "status": "unread",
+            },
+            {
+                "id": "m-0003", "subject": "Tools", "kind": "answer", "title": "Gitea report",
+                "request": "Summary of Gitea tool audit (ans-card-key-5678)",
+                "result": "Gitea token has read-only scope and passed all checks. Waiting for your yes to ship.", "links": [],
+                "asked_at": "2026-12-29T15:00:00Z", "updated_at": "2026-12-29T16:00:00Z",
+                "in_backlog": False, "status": "unread",
+            },
+            {
+                "id": "m-0004", "subject": "Git", "kind": "answer", "title": "Staging branch",
+                "request": "Should we delete the old staging branch today?",
+                "result": "Waiting — no answer yet.", "links": [],
+                "asked_at": "2026-12-29T20:00:00Z", "updated_at": "2026-12-29T20:00:00Z",
+                "in_backlog": False, "status": "unread",
+            },
+            {
+                "id": "m-0005", "subject": "Checks", "kind": "answer", "title": "Weekend check",
+                "request": "Should we pause the hourly check over the weekend?",
+                "result": "Waiting — no answer yet.", "links": [],
+                "asked_at": "2026-12-29T20:00:00Z", "updated_at": "2026-12-29T20:00:00Z",
+                "in_backlog": False, "status": "unread",
+            },
+            {
+                "id": "m-0006", "subject": "Other", "kind": "answer", "title": "Unmatched question",
+                "request": "How many power cords arrived in the box?",
+                "result": "Waiting — no answer yet.", "links": [],
+                "asked_at": "2026-12-29T20:00:00Z", "updated_at": "2026-12-29T20:00:00Z",
+                "in_backlog": False, "status": "unread",
+            },
+        ]
+
+        rec = UR.reconcile_decision_cards(store, self.db, now_s="2026-12-30T03:10:00Z")
+        self.assertEqual(rec["cleared"], 2)
+        self.assertEqual(rec["cleared_ids"], ["m-0001", "m-0002"])
+        by_id = {it["id"]: it for it in store["items"]}
+        self.assertEqual(by_id["m-0001"]["status"], "seen")
+        self.assertEqual(by_id["m-0001"]["seen_how"], "decision_card_duplicate")
+        self.assertEqual(by_id["m-0001"]["seen_message_id"], "card:eeee1111222233334444555566667777")
+        self.assertEqual(by_id["m-0002"]["status"], "seen")
+        self.assertEqual(by_id["m-0002"]["seen_how"], "decision_card_answered")
+        self.assertEqual(by_id["m-0002"]["seen_message_id"], "card:ffff1111222233334444555566667777")
+        for keep_id in ("m-0003", "m-0004", "m-0005", "m-0006"):
+            self.assertEqual(by_id[keep_id]["status"], "unread", keep_id)
+
+    def test_notices_only_sync_reconciles_waiting_items_from_workflow_runs(self):
+        add_msg(self.t3_home, "m1", "thread-cb", "user", "2026-12-29T10:00:00Z", "catch me up", created_by="message:mcp:client%3Aowner:")
+        self._add_card(
+            "abcd1234567890abcdef1234567890ab",
+            key="carryback-e2e-key",
+            title="Carryback E2E",
+            status="completed",
+            ended_at="2026-12-29T22:00:00Z",
+            question="Should we enable automatic carry-back for answered cards?",
+            outcome="answered",
+            choice="yes",
+        )
+        state = self.tmp / "unread.json"
+        store = UR.empty_store()
+        store["items"] = [
+            {
+                "id": "m-0010", "subject": "Catch-up", "kind": "answer", "title": "Carryback question",
+                "request": "Should we enable automatic carry-back for answered cards?",
+                "result": "Waiting — no answer yet.", "links": [],
+                "asked_at": "2026-12-29T12:00:00Z", "updated_at": "2026-12-29T12:00:00Z",
+                "in_backlog": False, "status": "unread",
+            },
+        ]
+        UR.save_store(state, store)
+        env = os.environ.copy()
+        env["FLEET_VIEW_T3_DB"] = str(self.db)
+        env["UNREAD_RESULTS_SIGN_IN"] = str(self.sign_in)
+        env["UNREAD_RESULTS_SCRUB_TERMS"] = str(self.scrub_file)
+        env["UNREAD_RESULTS_STATE"] = str(state)
+        env["UNREAD_RESULTS_LOG"] = str(self.tmp / "unread.jsonl")
+        proc = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-cb", "--notices-only"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["cleared"], 1)
+        self.assertEqual(out["cleared_ids"], ["m-0010"])
+        saved = UR.load_store(state)
+        self.assertEqual(saved["items"][0]["status"], "seen")
+        self.assertEqual(saved["items"][0]["seen_how"], "decision_card_answered")
+
+
 if __name__ == "__main__":
     unittest.main()
