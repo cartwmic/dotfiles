@@ -95,6 +95,7 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])["put_back"], ["JOB-1 low>urgent"])
         # The board shows the owner's priority again, so nothing more happens and nobody is told twice.
         self.jobs[0]["priority"], told = "urgent", self.sent()
+        self.history("urgent", ("2026-12-30T10:00:00Z", "urgent", "owner"), ("2026-12-30T10:05:00Z", "low", "agents"), ("2026-12-30T10:06:30Z", "urgent", "agents"))
         self.run_it()
         self.assertEqual(self.sent(), told)
 
