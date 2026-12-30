@@ -107,6 +107,7 @@ const worse = await daily();
 const key = caseRows().find(r => r.run === worse.run && r.case === 'board').key;
 eq(worse.moved, [{agent:'lead', case:'board', model:'claude-sonnet-5-5 high', key, before:3, beforeTotal:3, now:0, nowTotal:3}]);
 assert.equal(last().thread, 'coordinator');
+assert(last().text.endsWith('\nJob: checks\nSeat: as coordinator'));
 has(last().text.split('\n')[0], 'lead', 'board', '3', '0');
 commit('o/rules', { 'lead.md': 'Say compare, carry on' });
 assert.equal((await daily()).moved[0].now, 3);

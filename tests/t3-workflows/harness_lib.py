@@ -757,7 +757,6 @@ process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 const t3Calls = () => (fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 // `t3 thread configure` (a steward giving its saved thread today's model) is kept apart, so a scenario that counts messages counts messages only.
 const isConfigure = (c) => c.args[1] === 'configure';
-// Every message must say its job and seat. For Main and the Coordinator the two lines are taken off here, so a scenario compares what a person reads there.
 const withoutJob = (c) => {
   if (!c.args.includes('send') || c.args.includes('--wait')) return c;
   const found = /^(?:Job: .+\nSeat: as \S+\n)|\nJob: .+\nSeat: as \S+\s*$/.exec(c.stdin);

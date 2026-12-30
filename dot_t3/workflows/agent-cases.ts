@@ -23,7 +23,7 @@ async function finish(p: Payload, runId: string, outcome: string, text: string, 
   if (daily && outcome === "done" && !alert) return;
   const { threadId, source } = readThreadId(daily ? undefined : p.notifyThreadId);
   const about = p.base ? p.repo + " " + p.base.slice(0, 9) + " to " + p.head!.slice(0, 9) : "main";
-  await endNoticeOnce(runCommand, "agent-cases", runId, { run: runId, threadId, threadSource: source, job: jobAt(threadId, p.askedAt) },
+  await endNoticeOnce(runCommand, "agent-cases", runId, { run: runId, threadId, threadSource: source, job: daily ? "checks" : jobAt(threadId, p.askedAt) },
     { outcome, message: alert + "[agent-cases, " + about + "] " + outcome + "\n" + text });
 }
 

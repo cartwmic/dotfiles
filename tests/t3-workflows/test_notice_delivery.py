@@ -284,8 +284,8 @@ with sqlite3.connect(Path.home()/'.t3/userdata/statev2.sqlite') as db:
     first = db.execute('select count(*) from received').fetchone()[0] == 1
 sys.exit(int(first))
 """)
-        self.send('coordinator','routine',text='old estimate')
-        self.send('coordinator','routine','--job','AGENT-7',text='new estimate')
+        self.send('coordinator','routine','--job','AGENT-7',text='old estimate')
+        self.send('coordinator','routine',text='new estimate')
         self.send('flush',ok=False)
         with sqlite3.connect(db) as conn:
             self.assertIn('new estimate', conn.execute('select payload_json from received').fetchone()[0])
@@ -299,8 +299,10 @@ sys.exit(int(first))
         with sqlite3.connect(db) as conn:
             rows = [json.loads(r[0])['text'] for r in conn.execute("select payload_json from received where thread_id='coord'")]
         self.assertEqual(len(rows), 2)
+        self.assertRegex(rows[0], r'\nJob: AGENT-7, as source at \S+Z\nSeat: as coord\n\Z')
         self.assertIn('old estimate', rows[0])
         self.assertIn('new estimate', rows[0])
+        self.assertNotIn('estimate', rows[1])
         self.assertRegex(rows[1], r'Agent update from source:\nlater update\nJob: as source at \S+Z\nSeat: as coord\n\Z')
         self.assertNotIn('old estimate', rows[1])
         self.assertNotIn('new estimate', rows[1])

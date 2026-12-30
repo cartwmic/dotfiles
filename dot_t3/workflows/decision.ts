@@ -139,7 +139,6 @@ export interface ForwardInput {
   runId: string;
   key: string;
   item: string;
-  /** The item, when it is a board key. */
   job?: string;
   links: Array<{ label: string; url: string }>;
   choice: string;

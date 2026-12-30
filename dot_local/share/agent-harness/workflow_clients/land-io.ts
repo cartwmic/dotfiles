@@ -76,7 +76,6 @@ export function actionLines(): string[] {
   return unlessMissing(() => fs.readFileSync(path.join(stateDir(), "actions.jsonl"), "utf8").split("\n"), []);
 }
 
-// When a change was asked for: its first line in that log.
 export function askedAt(change: string): string | undefined {
   try {
     const first = actionLines().find(line => line.includes(change));
