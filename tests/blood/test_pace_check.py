@@ -420,10 +420,11 @@ class PaceCheckCli(unittest.TestCase):
         mover = self.dir / "mover_t3.py"
         mover.write_text(
             "import json, sys\n"
+            "from pathlib import Path\n"
             f"sys.path.insert(0, {json.dumps(str(REPO / 'tests/support'))})\n"
             "import t3_store\n"
             f"log_path = {json.dumps(str(self.sends_log))}\n"
-            f"t3_home = {json.dumps(str(self.t3_home))}\n"
+            f"t3_home = Path({json.dumps(str(self.t3_home))})\n"
             "tid = sys.argv[3]\n"
             "body = sys.stdin.read()\n"
             "open(log_path, 'a').write(json.dumps({'thread': tid, 'body': body}) + '\\n')\n"
