@@ -11,7 +11,6 @@ export type Intent = {
   exceptions: string[];
   /** What the owner will be able to do. Absent only on intents approved before the field existed. */
   examples?: string[];
-  /** A small repair of our own tests or agent set-up that nobody asks the owner about: why he would not notice it, and what he reads afterwards. */
   small?: { reason: string; repaired: string };
   /** What the owner's card advises. It is not hashed, and only `change intent --ask` needs it. */
   recommendation?: string;
@@ -74,7 +73,7 @@ export function intentBody(input: Intent): string {
     requireText(small.repaired, "one line in small.repaired: what was repaired, as the owner reads it afterwards");
     if (exceptions.length) throw Error("A request with exceptions is not small. Take out small and run change intent <file> --ask");
   }
-  // JSON.stringify drops an undefined field, so an intent without examples or small keeps its hash.
+  // JSON.stringify drops an undefined field, so an intent without examples keeps its hash.
   return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples, small: small && { reason: small.reason, repaired: small.repaired } });
 }
 

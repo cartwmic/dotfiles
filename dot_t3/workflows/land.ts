@@ -557,8 +557,13 @@ workflow("land", {
         const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));
         if (catchUp && (toOwner || routineCoordinator)) {
           const chat = toOwner ? "main" : "coordinator";
-          if (!await collectUpdate(ownerRun, chat, message) && !(repairs.length && (await sendToThread(ownerRun, await thread(), repairs.join("\n"))).ok))
+          if (!await collectUpdate(ownerRun, chat, message)) {
             failures.push("Could not save the merge for " + chat);
+            if (repairs.length) {
+              const { ok, detail } = await sendToThread(ownerRun, await thread(), repairs.join("\n"));
+              if (!ok) failures.push(detail);
+            }
+          }
           continue;
         }
         let sent = target !== usual && !(await io.evidence("open-thread", target).catch(() => ""))

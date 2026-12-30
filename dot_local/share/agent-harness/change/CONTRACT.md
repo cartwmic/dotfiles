@@ -615,7 +615,7 @@ happens in two rare cases:
    in timed or direct mode only when a serious finding was declined or, after an override, not
    marked, or when a small repair landed. It names only those, with the reason, and
    what was repaired. In catch-up mode, Main saves every receipt with both. If
-   that fails, Main gets only what was repaired, at once. When no open lead takes a PR with unmarked
+   that fails, the landing reports it, and Main gets only what was repaired, at once. When no open lead takes a PR with unmarked
    serious findings from the final review of the landed head, the Coordinator
    gets that warning at once. Declined
    serious findings and follow-ups stay in the Coordinator's regular bundle

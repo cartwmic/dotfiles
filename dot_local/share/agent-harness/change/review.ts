@@ -393,7 +393,7 @@ export function shownDoubts(record: ReviewRecord): Finding[] {
   return open.filter((item, i) => !open.slice(i + 1).some(({ reviewer }) => reviewer === item.reviewer));
 }
 
-// The owner is asked when a doubt is open and two reviewers raised one. On a small repair he has not seen, one is enough. The key names every doubt raised, not the head or
+// The owner is asked when a doubt is open and two reviewers (one on a small repair) raised one. The key names every doubt raised, not the head or
 // what is still open, so the answer holds until there is a new doubt. The advice is why the lead would merge all the same.
 // The question and the advice each start with one short sentence: the check-in shows only that (workflow_clients/plain_sentence.py).
 export function fitsQuestion(record: ReviewRecord, small = false) {

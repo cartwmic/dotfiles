@@ -355,7 +355,6 @@ async function settle() {
     if (approved) {
       if (choice === "wrong" && extra.length === 1 && !owner) given.proof = extra[0];
       else if (choice === "cut" && extra.length === 3) {
-        // Nobody asked the owner about a small repair, so he decides every cut of it.
         const { small } = JSON.parse(fs.readFileSync(path.join(state, "intents", record.rounds.at(-1).intent + ".json"), "utf8"));
         owner = owner || detail !== "small" || finding.serious || !!small;
         given.cut = { impact: detail, loss: extra[0], recommendation: extra[2], list: sittingItem(), comment: "pending" };

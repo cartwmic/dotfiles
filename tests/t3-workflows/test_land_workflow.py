@@ -1165,7 +1165,6 @@ addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(second,{fits:false
 await tried('no, then another doubt',stops(fitWhy));
 for(const about of [doubt(first),doubt(second),'2-'+second.name+'-fits']) addEntry(repo,7,()=>({type:'mark',id:about,mark:mark('fixed')}));
 await tried('no, then every doubt fixed','merged');
-// On a small repair one reviewer is enough for a question, so the no to that one counts as well.
 forget(); reviewed(7,doubted([first,'declined'])); answer('unfit',R.fitsQuestion(readRecord(repo,7),true),'reject',after);
 await tried('later no to the doubt of one reviewer',stops(fitWhy));
 // A no without a time may be the newest answer.
@@ -2740,6 +2739,7 @@ fs.rmSync(news); fs.mkdirSync(news); reviewed(7);
 const direct=await land('',[7],'',{change:null});
 same(direct.sends.map(s=>s.thread),[mainThread]);
 assert.match(direct.sends[0].body,/^(?!.*Merged)[^]*Small repair: Repaired the price test\.$/);
+assert.match(JSON.stringify(direct),/Could not save the merge for main/);
 // Ordinary work is not sent to Main then.
 const ownText=data[7].body; data[7].body=pin(data[7].head).body; reviewed(7);
 const ordinary=await land('',[7],'',{change:null});
