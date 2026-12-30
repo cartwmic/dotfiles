@@ -52,7 +52,16 @@ pub struct StoppedPlan {
 }
 
 @derive(std.Json)
+pub struct NamedTurn {
+    pub thread: str
+    pub plan: str
+    pub body: str
+    pub through: u64
+}
+
+@derive(std.Json)
 pub struct HoldQueue {
+    pub named_turns: Vec<NamedTurn> = []
     pub held_threads: Vec<str> = []
     pub next_seq: u64 = 1
     pub held: Vec<HeldChat> = []
@@ -559,6 +568,16 @@ pub fn start_blocked(q: HoldQueue, plan: str, id: str) -> bool {
     thread_held(q, id) || is_plan_stopped(q, plan).is_some()
 }
 
+pub fn revoke_turns(turns: Vec<NamedTurn>, id: str, plan: str) -> Vec<NamedTurn> {
+    let kept: Vec<NamedTurn> = []
+    for turn in turns {
+        if !id.is_empty() && turn.thread == id { continue }
+        if !plan.is_empty() && turn.plan == plan { continue }
+        kept.push(turn.clone())
+    }
+    kept
+}
+
 pub fn without_thread(ids: [str], id: str) -> Vec<str> {
     let result: Vec<str> = []
     for t in ids { if t != id { result.push(t.clone()) } }
@@ -669,8 +688,10 @@ pub fn format_resume_message(chat: HeldChat, release_note: Option<str>, nonce: O
     if nonce is .Some(n) && !n.is_empty() {
         out.push("${release_marker(n)}\n")
     }
-    if (nonce ?? "").starts_with("once-") {
+    if (nonce ?? "").starts_with("once-stop-") {
         out.push("Pace check: only this turn is released. The plan remains stopped.\n")
+    } else if (nonce ?? "").starts_with("once-") {
+        out.push("Pace check: the Coordinator released this chat.\n")
     } else {
         out.push("Pace check: this chat was held since ${chat.held_since} while ${chat.plan} was over pace; room is open now.\n")
     }

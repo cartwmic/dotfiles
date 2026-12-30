@@ -270,7 +270,7 @@ priv fn decode_queue(path: str) -> Result<HoldQueue, str> needs { std.sys.Fs } {
     } catch { std.json.Bad { .. } => .Err("corrupt JSON in queue.json") }
 }
 
-priv fn write_queue(paths: Paths, q: HoldQueue) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+priv fn write_queue(paths: Paths, q: HoldQueue) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let backup = "${paths.queue_file}.backup"
     let bytes = std.bytes.of_str("${std.json.encode(q)}\n")
     let committed = try {
@@ -283,7 +283,13 @@ priv fn write_queue(paths: Paths, q: HoldQueue) -> bool needs { std.sys.Stdio, s
     } catch { std.sys.IoError { .. } => false }
     if !committed { return false }
     let copied = try { std.sys.Fs.write_atomic(backup, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
-    if !copied { std.sys.Stdio.eprintln("Warning: queue saved but could not refresh $backup. Do not resend.") }
+    if !copied {
+        let warning = "Warning: queue saved but could not refresh $backup. Do not resend."
+        std.sys.Stdio.eprintln(warning)
+        let row = simple_log(std.time.format_rfc3339(std.sys.Clock.wall()), "queue", "backup-failed", 0)
+        row.error = .Some(warning)
+        append_log(paths, row)
+    }
     true
 }
 
@@ -437,6 +443,21 @@ priv fn read_last_nonempty_line(path: str) -> str needs { std.sys.Fs } {
     }
     std.sys.Fs.close_quiet(move fd)
     result.trim().clone()
+}
+
+priv fn previous_gemini_input(path: str, prompt: str) -> bool needs { std.sys.Fs } {
+    if prompt.trim().is_empty() { return true }
+    let .Some(tail) = read_tail(path, WORKFLOWS_TAIL_BYTES) else { return false }
+    let previous = ""
+    for line in tail.lines() {
+        if !line.contains("USER_INPUT") { continue }
+        let cursor = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let kind = try { cursor.field("type")?.as_str()? } catch { std.json.Bad { .. } => "" }
+        if kind == "USER_INPUT" {
+            previous = try { cursor.field("content")?.as_str()?.clone() } catch { std.json.Bad { .. } => "" }
+        }
+    }
+    previous.trim() == prompt.trim()
 }
 
 priv fn last_transcript_step_info(path: str) -> (str, str) needs { std.sys.Fs } {
@@ -923,7 +944,7 @@ priv fn prune_sent_messages(xs: Vec<HeldChat>, thread_id: str, max_sent_seq: u64
 
 // One rule for saved messages: a message leaves queue.held only when the run carrying it
 // has been seen started. Cancelled runs clear pending_nonce so the next tick retries them.
-priv fn reconcile_held_locked(paths: Paths, mut q: HoldQueue, now_ms: i64) -> bool needs { std.sys.Stdio, std.sys.Fs, sqlite.SqlShim } {
+priv fn reconcile_held_locked(paths: Paths, mut q: HoldQueue, now_ms: i64) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, sqlite.SqlShim } {
     let changed = false
     let next_held: Vec<HeldChat> = []
     for h in q.held {
@@ -937,32 +958,21 @@ priv fn reconcile_held_locked(paths: Paths, mut q: HoldQueue, now_ms: i64) -> bo
                 changed = true
             }
         }
+        if hc_cur.pending_nonce.starts_with("once-") {
+            hc_cur.pending_nonce = ""
+            hc_cur.pending_max_seq = 0
+            hc_cur.pending_sent_ms = 0
+            changed = true
+        }
         if hc_cur.pending_nonce.is_empty() {
             next_held.push(hc_cur)
             continue
         }
         let st = t3_release_run_state(paths, hc_cur.thread, release_marker(hc_cur.pending_nonce))
-        if st == "started" && !hc_cur.pending_nonce.starts_with("once-") {
+        if st == "started" {
             changed = true
-            let remaining: Vec<QueuedMessage> = []
-            for m in hc_cur.messages {
-                if m.seq > hc_cur.pending_max_seq { remaining.push(m.clone()) }
-            }
-            if !remaining.is_empty() {
-                let first_ts = remaining[0].ts.clone()
-                let first_ms = parse_iso_ms(first_ts) ?? hc_cur.held_since_ms
-                next_held.push(HeldChat {
-                    thread: hc_cur.thread.clone(),
-                    plan: hc_cur.plan.clone(),
-                    harness: hc_cur.harness.clone(),
-                    held_since: first_ts,
-                    held_since_ms: first_ms,
-                    pending_nonce: "",
-                    pending_max_seq: 0,
-                    pending_sent_ms: 0,
-                    messages: remaining,
-                })
-            }
+            let remaining = prune_sent_messages([hc_cur.clone()], hc_cur.thread, hc_cur.pending_max_seq)
+            for chat in remaining { next_held.push(chat.clone()) }
         } else if st == "cancelled" || ((now_ms - hc_cur.pending_sent_ms) >= 60_000 && st == "pending" && !t3_has_queued_run(paths, hc_cur.thread, release_marker(hc_cur.pending_nonce))) {
             let c = hc_cur.clone()
             c.pending_nonce = ""
@@ -988,7 +998,7 @@ priv fn t3_has_queued_run(paths: Paths, thread_id: str, needle: str) -> bool nee
     !rows.is_empty()
 }
 
-priv fn drain_held_for_passing_turn(paths: Paths, mut queue: HoldQueue, thread_id: str, harness: str) -> str needs { std.sys.Stdio, std.sys.Fs } {
+priv fn drain_held_for_passing_turn(paths: Paths, mut queue: HoldQueue, thread_id: str, harness: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let .Some(chat) = find_held(queue.held.view_of(), thread_id) else {
         return format_hook_output(harness, .None)
     }
@@ -1087,13 +1097,33 @@ priv fn release_one_chat(
                     }
                 }
                 let stopped = is_plan_stopped(q, check_plan).is_some() || stopped_chat_ids(q).contains(thread_id)
-                let one_turn = stopped && !skip_if_empty && !(note ?? "").trim().is_empty()
+                let manual = q.held_threads.contains(thread_id)
+                let has_note = !(note ?? "").trim().is_empty()
+                let one_turn = !skip_if_empty && ((stopped && has_note) || (!stopped && manual && (has_note || find_held(q.held.view_of(), thread_id).is_some())))
                 if stopped && !one_turn {
                     let advice = release_advice(q, check_plan, thread_id)
                     std.sys.Fs.Lock.release(move lk)
                     return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "Plan stopped. For this chat only, run pace-check release $thread_id --message \"instructions\". To resume normally, run $advice")
                 }
-                if q.held_threads.contains(thread_id) {
+                q.named_turns = revoke_turns(q.named_turns, thread_id, "")
+                if one_turn {
+                    let chat = find_held(q.held.view_of(), thread_id) ?? HeldChat {
+                        thread: thread_id.clone(), plan: check_plan.clone(), harness: "", held_since: utc.clone(), held_since_ms: now_ms
+                    }
+                    for m in chat.messages {
+                        if m.seq > max_sent_seq { max_sent_seq = m.seq }
+                    }
+                    let seq = q.next_seq
+                    q.next_seq += 1u64
+                    nonce = if stopped { "once-stop-$seq-$now_ms" } else { "once-$seq-$now_ms" }
+                    let body = format_resume_message(chat, note, .Some(nonce.clone()))
+                    q.named_turns.push(NamedTurn { thread: thread_id.clone(), plan: check_plan.clone(), body: body.trim().clone(), through: max_sent_seq })
+                    let saved = write_queue(paths, q)
+                    std.sys.Fs.Lock.release(move lk)
+                    if !saved { return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "failed to save named release") }
+                    return dispatch_release(paths, thread_id, body, nonce, max_sent_seq, .Some(chat), utc, timer)
+                }
+                if manual {
                     if skip_if_empty {
                         std.sys.Fs.Lock.release(move lk)
                         return release_refused(paths, utc, thread_id, timer.elapsed_ms(), "chat is held")
@@ -1156,7 +1186,7 @@ priv fn release_one_chat(
                         }
                         let seq = q.next_seq
                         q.next_seq += 1u64
-                        nonce = if one_turn { "once-$seq-$now_ms" } else { "$seq-$now_ms" }
+                        nonce = "$seq-$now_ms"
                         q.held = set_pending_release(q.held, thread_id, nonce, max_sent_seq, now_ms)
                         if !write_queue(paths, q) {
                             std.sys.Fs.Lock.release(move lk)
@@ -1180,8 +1210,12 @@ priv fn release_one_chat(
         .Some(chat) => format_resume_message(chat, .None, .Some(nonce.clone()))
         .None => "${release_marker(nonce)}\nPace check: released by Coordinator; continue."
     }
+    dispatch_release(paths, thread_id, body, nonce, max_sent_seq, held_opt, utc, timer)
+}
+
+priv fn dispatch_release(paths: Paths, thread_id: str, body: str, nonce: str, max_sent_seq: u64, held_opt: Option<HeldChat>, utc: str, timer: std.time.Timer) -> (bool, str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let (ok, send_err) = send_t3_message(paths, thread_id, body, false)
-    if !ok {
+    if !ok && !nonce.starts_with("once-") {
         // Send failed or timed out: clear pending_sent_ms while keeping pending_nonce so the next
         // tick prunes if T3 actually started it, or clears and retries if T3 never queued it.
         if acquire_lock(paths) is .Some(lk2) {
@@ -1232,7 +1266,7 @@ test "only the pending release at the start of an unwrapped message resumes the 
     assert !is_pending_resume(chat, resume)
 }
 
-priv fn save_held_message(paths: Paths, mut queue: HoldQueue, thread_id: str, harness: str, plan: str, utc: str, now_ms: i64, prompt: str, latest_msg: LatestMessage, coord_id: str, ag_step_id: str) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+priv fn save_held_message(paths: Paths, mut queue: HoldQueue, thread_id: str, harness: str, plan: str, utc: str, now_ms: i64, prompt: str, latest_msg: LatestMessage, coord_id: str, ag_step_id: str) -> Option<str> needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let base_clean = strip_t3_wrapper(prompt)
     let base_key = base_clean.trim()
     let msg_matches_sql = !latest_msg.message_id.is_empty()
@@ -1342,17 +1376,16 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     if strip_t3_wrapper(prompt).starts_with("[pace-check-release:once-") {
         let accepted = false
         let reason = "This one-time release is no longer pending."
-        if find_held(q_stop.held.view_of(), thread_id) is .Some(chat) && chat.pending_nonce.starts_with("once-") && is_pending_resume(chat, prompt) {
-            let sent = chat.clone()
-            sent.messages = []
-            for msg in chat.messages {
-                if msg.seq <= chat.pending_max_seq { sent.messages.push(msg.clone()) }
-            }
-            if strip_t3_wrapper(prompt) == format_resume_message(sent, .None, .Some(chat.pending_nonce.clone())).trim() {
-                q_stop.held = prune_sent_messages(q_stop.held, thread_id, chat.pending_max_seq)
-                accepted = write_queue(paths, q_stop)
-                reason = "Held. Cannot save release to ${paths.queue_file}."
-            }
+        let through: Option<u64> = .None
+        for turn in q_stop.named_turns {
+            if turn.thread == thread_id && turn.body == strip_t3_wrapper(prompt) { through = .Some(turn.through) }
+        }
+        if through is .Some(seq) {
+            q_stop.held = prune_sent_messages(q_stop.held, thread_id, seq)
+            q_stop.held_threads = without_thread(q_stop.held_threads.view_of(), thread_id)
+            q_stop.named_turns = revoke_turns(q_stop.named_turns, thread_id, "")
+            accepted = write_queue(paths, q_stop)
+            reason = "Held. Cannot save release to ${paths.queue_file}."
         }
         std.sys.Fs.Lock.release(move lk_stop)
         let row = simple_log(utc, "hook", if accepted { "pass-release" } else { "blocked-release" }, timer.elapsed_ms())
@@ -1367,7 +1400,19 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     if harness == "antigravity" {
         if !payload.transcript_path.is_empty() {
             let (last_step, step_id) = last_transcript_step_info(payload.transcript_path)
-            ag_step_id = step_id
+            if last_step == "USER_INPUT" { ag_step_id = step_id }
+            let matching = !latest_msg.message_id.is_empty() && strip_t3_wrapper(latest_msg.text) == strip_t3_wrapper(prompt)
+            let incoming = prompt.trim().starts_with("[T3 Code:") || (matching && (latest_msg.is_scheduled || !latest_msg.sender_thread.is_empty() || latest_msg.created_by == "agent"))
+            if blocked && !last_step.is_empty() && last_step != "USER_INPUT" && !incoming && previous_gemini_input(payload.transcript_path, payload.prompt) {
+                std.sys.Fs.Lock.release(move lk_stop)
+                let row = simple_log(utc, "hook", "blocked-reactive-wakeup", timer.elapsed_ms())
+                row.thread = .Some(thread_id.clone())
+                row.detail = .Some("Ignored previous input on internal Gemini wake, step=$last_step id=$step_id")
+                append_log(paths, row)
+                let output = format_hook_output(harness, .Some("Held. Ignored internal background wake. No new order saved."))
+                let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
+                return 0
+            }
             if last_step != "USER_INPUT" && !blocked {
                 let env_tid = env_or("T3CODE_THREAD_ID", "")
                 let step_label = if last_step.is_empty() { "unreadable" } else { last_step.clone() }
@@ -1385,12 +1430,11 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     }
 
     if blocked {
-        let scheduled_stop = meta.is_scheduled || latest_msg.is_scheduled
         if !thread_id.is_empty() && !codex_non_codex_parent && !thread_id.starts_with("thread:subagent:") {
             let _ = promote_pending_item_rank(paths, thread_id, prompt)
         }
         let save_ok = true
-        if !thread_id.is_empty() && !codex_non_codex_parent && !thread_id.starts_with("thread:subagent:") && !scheduled_stop {
+        if !thread_id.is_empty() && !codex_non_codex_parent && !thread_id.starts_with("thread:subagent:") {
             save_ok = save_held_message(paths, mut q_stop, thread_id, harness, plan, utc, now_ms, prompt, latest_msg, coord_id, ag_step_id).is_some()
         }
         std.sys.Fs.Lock.release(move lk_stop)
@@ -1594,9 +1638,7 @@ priv fn hold_thread(paths: Paths, id: str) -> bool needs { std.sys.Stdio, std.sy
     let saved = false
     if read_queue_strict(paths) is .Ok(q) {
         if !q.held_threads.contains(id) { q.held_threads.push(id.clone()) }
-        if find_held(q.held.view_of(), id) is .Some(chat) && chat.pending_nonce.starts_with("once-") {
-            q.held = set_pending_release(q.held, id, "", 0, 0)
-        }
+        q.named_turns = revoke_turns(q.named_turns, id, "")
         saved = write_queue(paths, q)
     }
     std.sys.Fs.Lock.release(move lk)
@@ -2221,12 +2263,18 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: boo
                 if is_plan_stopped(q, plan) is .Some(old) {
                     if capture && (old.stopped_at != utc || old.reason != reason) {
                         std.sys.Fs.Lock.release(move lk)
+                        let row = simple_log(utc, "stop", "replaced-during-discovery", timer.elapsed_ms())
+                        row.plan = .Some(plan.clone())
+                        append_log(paths, row)
                         std.sys.Stdio.eprintln("Stop replaced during discovery")
                         return 1
                     }
                     members = old.threads.clone()
                 } else if capture {
                     std.sys.Fs.Lock.release(move lk)
+                    let row = simple_log(utc, "stop", "released-during-discovery", timer.elapsed_ms())
+                    row.plan = .Some(plan.clone())
+                    append_log(paths, row)
                     std.sys.Stdio.eprintln("Stop released during discovery")
                     return 1
                 }
@@ -2234,17 +2282,8 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: boo
                 next_stopped.push(StoppedPlan { threads: members.clone(), plan: plan.clone(), stopped_at: utc.clone(), reason: reason.clone() })
                 q.stopped_plans = next_stopped
                 if !capture {
-                    let held: Vec<HeldChat> = []
-                    for h in q.held {
-                        let chat = h.clone()
-                        if chat.pending_nonce.starts_with("once-") && (chat.plan == plan || members.contains(chat.thread)) {
-                            chat.pending_nonce = ""
-                            chat.pending_max_seq = 0
-                            chat.pending_sent_ms = 0
-                        }
-                        held.push(chat)
-                    }
-                    q.held = held
+                    q.named_turns = revoke_turns(q.named_turns, "", plan)
+                    for member in members { q.named_turns = revoke_turns(q.named_turns, member, "") }
                 }
                 let saved = write_queue(paths, q)
                 std.sys.Fs.Lock.release(move lk)
@@ -2577,6 +2616,10 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
                 for sp in q.stopped_plans {
                     if sp.plan != plan { next_stopped.push(sp.clone()) }
                 }
+                if is_plan_stopped(q, plan) is .Some(old) {
+                    for member in old.threads { q.named_turns = revoke_turns(q.named_turns, member, "") }
+                }
+                q.named_turns = revoke_turns(q.named_turns, "", plan)
                 q.stopped_plans = next_stopped
                 let ranks = read_ranks(paths)
                 next_tid = pick_highest_ranked_held(q, ranks.entries.view_of(), plan)

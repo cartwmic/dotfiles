@@ -100,11 +100,20 @@ class PaceCheckCli(unittest.TestCase):
             "    sys.stderr.write('Unrecognized flag or bad args: ' + repr(args) + '\\n')\n"
             "    sys.exit(2)\n"
             "body = sys.stdin.read()\n"
+            "def checkpoint(stage):\n"
+            "    if os.environ.get('PACE_TEST_STAGE') != stage: return\n"
+            "    import socket\n"
+            "    with socket.socket(socket.AF_UNIX) as sock:\n"
+            "        sock.connect(os.environ['PACE_TEST_SOCKET'])\n"
+            "        sock.settimeout(15)\n"
+            "        sock.recv(1)\n"
+            "checkpoint('before-send')\n"
             "if os.path.exists(fail_flag):\n"
             "    sys.stderr.write('simulated t3 delivery outage\\n')\n"
             "    sys.exit(1)\n"
             "first_delivery = not os.path.exists(log_path)\n"
             "open(log_path, 'a').write(json.dumps({'thread': args[2], 'body': body}) + '\\n')\n"
+            "checkpoint('after-send')\n"
             "if body.startswith('URGENT: STOP codex'):\n"
             "    with open(os.path.join(os.environ['PACE_CHECK_STATE_DIR'], 'queue.json')) as queue:\n"
             "        state = json.load(queue)\n"
@@ -187,13 +196,15 @@ class PaceCheckCli(unittest.TestCase):
     def _write_history(self, rows: list[dict]) -> None:
         (self.allow_dir / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 
-    def run_cli(
+    def run_cli(self, *args, now="2026-12-28T06:00:00Z", stdin="", extra_env=None):
+        env = self.cli_env(now, extra_env)
+        return subprocess.run([str(self._binary), *args], input=stdin, capture_output=True, text=True, timeout=15 if args[0] == "hook" else 30, env=env)
+
+    def cli_env(
         self,
-        *args: str,
         now: str = "2026-12-28T06:00:00Z",
-        stdin: str = "",
         extra_env: dict[str, str] | None = None,
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> dict[str, str]:
         assert self._binary is not None
         env = {
             **os.environ,
@@ -213,7 +224,7 @@ class PaceCheckCli(unittest.TestCase):
         }
         if extra_env:
             env.update(extra_env)
-        return subprocess.run([str(self._binary), *args], input=stdin, capture_output=True, text=True, timeout=15 if args[0] == "hook" else 30, env=env)
+        return env
 
     def test_plain_shell_gemini_holds_before_interrupt_and_preserves_queued_work(self):
         for tid in ("busy", "waiting", "coord-thread-1", "thread:delegated-task:helper"):
@@ -377,6 +388,7 @@ class PaceCheckCli(unittest.TestCase):
         sent, = self.sends_log.read_text().splitlines()
         self.assertEqual(json.loads(sent)["thread"], "one")
         body = json.loads(sent)["body"]
+        self.assertIn("The plan remains stopped", body)
         self.assertEqual(body.count("special instruction"), 1)
         self.assertEqual(body.count("work for one"), 1)
         def hook(tid, msg):
@@ -394,6 +406,112 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(len(state["stopped_plans"]), 1)
         self.assertEqual({h["thread"]: [m["prompt"] for m in h["messages"]] for h in state["held"]},
                          {"one": ["later"], "two": ["work for two", "another"]})
+
+    def test_named_delivery_restarts(self):
+        import socket
+        for case in ("background", "queue-fault", "send-failure", "manual-hold", "before-send", "after-send", "after-receipt"):
+            with self.subTest(case=case):
+                self.state_dir = self.dir / case
+                self.sends_log.unlink(missing_ok=True)
+                self.fail_flag.unlink(missing_ok=True)
+                tid = "recipient-" + case
+                self._add_thread(tid, "antigravity", "gemini-4-neon", tid)
+                bridge = _write_fake_bin(self.dir / "empty", """echo '{"structuredContent":{"threads":[]}}'""")
+                stopped = self.run_cli("stop", "gemini", extra_env={"T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": ""})
+                self.assertEqual(stopped.returncode, 0, stopped.stderr)
+                self.assertEqual(self.run_cli("hold", tid).returncode, 0)
+                queue = self.state_dir / "queue.json"
+                transcript = self.dir / "transcript.jsonl"
+                transcript.write_text('{"type":"USER_INPUT","content":"already answered","step_index":1}\n'
+                                      '{"type":"PLANNER_RESPONSE","content":"answer","step_index":2}\n')
+
+                def hook(text):
+                    result = self.run_cli("hook", "antigravity", stdin=json.dumps({
+                        "invocationNum": 0, "lastUserInput": text, "transcriptPath": str(transcript),
+                    }), extra_env={"T3CODE_THREAD_ID": tid})
+                    return json.loads(result.stdout)
+
+                def named():
+                    return self.run_cli("release", tid, "--message", "one instruction")
+
+                def held():
+                    state = json.loads(queue.read_text())
+                    self.assertIn(tid, state["held_threads"])
+                    self.assertEqual([m["prompt"] for h in state["held"] for m in h["messages"]], orders)
+
+                self.assertEqual(hook("already answered")["terminationBehavior"], "terminate")
+                row = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])
+                self.assertEqual(row["outcome"], "blocked-reactive-wakeup")
+                self.assertIn("PLANNER_RESPONSE", row["detail"])
+                orders = ["new order", "[run-and-wake k:alarm] job finished", "[review · example] ended", "agent order"]
+                for order in orders:
+                    self.assertEqual(hook(order)["terminationBehavior"], "terminate")
+                held()
+                if case in ("send-failure", "manual-hold"):
+                    self.fail_flag.touch()
+                if case in ("before-send", "after-send", "after-receipt"):
+                    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server:
+                        endpoint = tmp + "/ready"
+                        server.bind(endpoint)
+                        server.listen()
+                        server.settimeout(15)
+                        stage = "before-send" if case == "before-send" else "after-send"
+                        env = self.cli_env(extra_env={"PACE_TEST_STAGE": stage, "PACE_TEST_SOCKET": endpoint})
+                        with subprocess.Popen([str(self._binary), "release", tid, "--message", "one instruction"], env=env) as sender:
+                            try:
+                                connection, _ = server.accept()
+                                with connection:
+                                    held()
+                                    if case == "after-receipt":
+                                        received = json.loads(self.sends_log.read_text())["body"]
+                                        self.assertEqual(hook(received), {})
+                                    sender.kill()
+                                    sender.wait(timeout=5)
+                            finally:
+                                if sender.poll() is None:
+                                    sender.kill()
+                    if case == "after-receipt":
+                        self.assertEqual(hook(received)["terminationBehavior"], "terminate")
+                        self.assertEqual(json.loads(queue.read_text())["held"], [])
+                        self.assertEqual(json.loads(queue.read_text())["held_threads"], [])
+                        continue
+                else:
+                    first = named()
+                    self.assertEqual(first.returncode, int(self.fail_flag.exists()), first.stderr)
+                held()
+                old = json.loads(queue.read_text())["named_turns"][0]["body"]
+                self.fail_flag.unlink(missing_ok=True)
+                if case == "manual-hold":
+                    self.assertEqual(self.run_cli("release-next", "gemini").returncode, 0)
+                    self.assertFalse(self.sends_log.exists())
+                    held()
+                if case == "queue-fault":
+                    queue.write_text("{")
+                    self.assertEqual(hook(old)["terminationBehavior"], "terminate")
+                    self.assertEqual(self.run_cli("repair").returncode, 0)
+                    held()
+                    t3_store.add(self.t3_home, "orchestration_v2_projection_messages",
+                                 message_id="blocked-order", thread_id=tid, role="user", created_at="2026-12-28T06:00:00Z",
+                                 payload_json=json.dumps({"text": old}))
+                    t3_store.add(self.t3_home, "orchestration_v2_projection_runs", run_id="blocked-run",
+                                 thread_id=tid, provider_instance_id="antigravity", requested_at="2026-12-28T06:00:00Z",
+                                 completed_at="2026-12-28T06:00:01Z", status="completed",
+                                 payload_json=json.dumps({"startedAt": "2026-12-28T06:00:00Z", "userMessageId": "blocked-order"}))
+                retry = named()
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                held()
+                body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+                self.assertNotEqual(body.strip(), old)
+                self.assertEqual(hook(old)["terminationBehavior"], "terminate")
+                for expected in [*orders, "one instruction"]:
+                    self.assertEqual(body.count(expected), 1)
+                self.assertNotIn("already answered", body)
+                self.assertEqual(hook(body), {})
+                self.assertEqual(hook(body)["terminationBehavior"], "terminate")
+                final = json.loads(queue.read_text())
+                self.assertEqual(final["held_threads"], [])
+                self.assertEqual(final["held"], [])
+                self.assertEqual(final["named_turns"], [])
 
     def test_backup_failure_does_not_reverse_primary_commit(self):
         self.assertEqual(self.run_cli("hold", "fixture").returncode, 0)
@@ -514,7 +632,10 @@ class PaceCheckCli(unittest.TestCase):
         for text in ("first order", "second order", "final instruction"):
             self.assertEqual(body.count(text), 1)
         self.assertLess(body.index("first order"), body.index("second order"))
-        self.assertEqual(json.loads((self.state_dir / "queue.json").read_text())["held_threads"], [])
+        self.assertEqual(json.loads(queue.read_text())["held_threads"], ["one"])
+        accepted = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": body}), extra_env={"T3CODE_THREAD_ID": "one"})
+        self.assertEqual(accepted.stdout, "")
+        self.assertEqual(json.loads(queue.read_text())["held_threads"], [])
 
     def test_stop_during_history_read_keeps_the_message(self) -> None:
         self._add_thread("racing", "codex", "gpt-6.3-astra", "Racing")
