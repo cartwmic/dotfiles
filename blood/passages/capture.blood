@@ -4,9 +4,13 @@ namespace passages
 pub struct CaptureSummary {
     pub thread_id: str
     pub tagged_messages: u64
+    pub promoted_messages: u64
     pub skipped_messages: u64
+    pub skipped_work: u64
+    pub failed_messages: u64
     pub total_tags: u64
     pub total_candidates: u64
+    pub last_error: str
 }
 
 priv fn default_db_path() -> str needs { std.sys.Env } {
@@ -33,16 +37,32 @@ priv fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { CaptureErr } 
     }
 }
 
-priv fn thread_messages_dir(thread_id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { CaptureErr } {
+priv fn thread_root_dir(thread_id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { CaptureErr } {
     let root = "${common.state_dir()}/passages"
     ensure_private_dir(root)?
     let threads = "${root}/threads"
     ensure_private_dir(threads)?
     let tdir = "${threads}/${thread_dir_name(thread_id)}"
     ensure_private_dir(tdir)?
-    let mdir = "${tdir}/messages"
-    ensure_private_dir(mdir)?
-    mdir
+    tdir
+}
+
+priv fn load_work_terms() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = match std.sys.Env.var("PASSAGES_WORK_TERMS_FILE") {
+        .Some(v) if !v.is_empty() => v
+        _ => "${std.sys.Env.var("HOME") ?? ""}/.config/public-text-check/terms"
+    }
+    if !common.is_regular_file(path) { return [] }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => return []
+    }
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("#") { out.push(t) }
+    }
+    out
 }
 
 /// Load recent completed authenticated messages from T3's SQLite DB (read-only, WAL-safe).
@@ -179,6 +199,18 @@ priv fn classify_tasks_live(tasks: Vec<Task>, action_id: str) -> Vec<Decision> n
     out
 }
 
+priv fn read_valid_record(path: str) -> Option<Record> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let txt = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    try { .Some(std.json.decode<Record>(txt)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
 priv fn save_message_record(mdir: str, message_id: str, record: Record) needs { std.sys.Fs } fails { CaptureErr } {
     let path = "${mdir}/${message_record_name(message_id)}"
     let json = "${std.json.encode(record)}\n"
@@ -187,6 +219,32 @@ priv fn save_message_record(mdir: str, message_id: str, record: Record) needs { 
     } catch {
         std.sys.IoError { .. } => fail CaptureErr { detail: "cannot save passage record" }
     }
+}
+
+priv fn promote_hook_record(mdir: str, m: Message) -> Option<Record> needs { std.sys.Fs, std.sys.Stdio } fails { CaptureErr } {
+    if m.message_id.starts_with("hook:") { return .None }
+    let hook_prefix = if m.role == "assistant" { "hook:stop:" } else { "hook:user:" }
+    let hook_id = "${hook_prefix}${content_key(m.role, m.text)}"
+    let hook_path = "${mdir}/${message_record_name(hook_id)}"
+    let .Some(rec) = read_valid_record(hook_path) else { return .None }
+    for i in 0u64..rec.tags.len() {
+        if rec.tags[i].passage.message_id == hook_id {
+            rec.tags[i].passage.message_id = m.message_id.clone()
+            rec.tags[i].passage.run_id = m.run_id.clone()
+            rec.tags[i].passage.created_at = m.created_at.clone()
+        }
+    }
+    for i in 0u64..rec.replies.len() {
+        if rec.replies[i].message_id == hook_id {
+            rec.replies[i].message_id = m.message_id.clone()
+            rec.replies[i].run_id = m.run_id.clone()
+        }
+    }
+    save_message_record(mdir, m.message_id, rec)?
+    try { std.sys.Fs.remove(hook_path)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("passages: hook temp remove failed")
+    }
+    .Some(rec)
 }
 
 priv fn tag_single_message(thread_id: str, context_msgs: Vec<Message>, target_id: str, action_id: str) -> Record needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CaptureErr } {
@@ -203,8 +261,16 @@ priv fn tag_single_message(thread_id: str, context_msgs: Vec<Message>, target_id
 }
 
 /// Tag untagged messages (or all in window with `rebuild=true`) in a thread and save private records.
-pub fn capture_thread(db_path: str, thread_id: str, limit: u64, rebuild: bool, extra_msg: Option<Message>, action_id: str) -> CaptureSummary needs { sqlite.SqlShim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CaptureErr } {
-    let mdir = thread_messages_dir(thread_id)?
+priv fn capture_thread(db_path: str, thread_id: str, limit: u64, rebuild: bool, newest_first: bool, extra_msg: Option<Message>, action_id: str) -> CaptureSummary needs { sqlite.SqlShim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CaptureErr } {
+    let tdir = thread_root_dir(thread_id)?
+    let mdir = "${tdir}/messages"
+    ensure_private_dir(mdir)?
+    let lock = try { std.sys.Fs.lock_path("${tdir}/.lock")? } catch {
+        std.sys.IoError { .. } => fail CaptureErr { detail: "cannot lock thread store" }
+    }
+    defer { lock.release() }
+
+    let work_terms = load_work_terms()
     let messages = load_thread_messages(db_path, thread_id, limit)?
     if extra_msg is .Some(em) {
         let already_present = false
@@ -222,27 +288,67 @@ pub fn capture_thread(db_path: str, thread_id: str, limit: u64, rebuild: bool, e
     let summary = CaptureSummary {
         thread_id: thread_id.clone(),
         tagged_messages: 0u64,
+        promoted_messages: 0u64,
         skipped_messages: 0u64,
+        skipped_work: 0u64,
+        failed_messages: 0u64,
         total_tags: 0u64,
         total_candidates: 0u64,
+        last_error: "",
     }
-    for idx in 0u64..messages.len() {
+
+    let order: Vec<u64> = []
+    if newest_first {
+        let i = messages.len()
+        while i > 0u64 {
+            i -= 1u64
+            order.push(i)
+        }
+    } else {
+        for i in 0u64..messages.len() { order.push(i) }
+    }
+
+    for idx in order {
         let m = messages[idx]
         let rec_path = "${mdir}/${message_record_name(m.message_id)}"
-        let exists = try { std.sys.Fs.exists(rec_path)? } catch { std.sys.IoError { .. } => false }
-        if exists && !rebuild {
+        if !rebuild && read_valid_record(rec_path).is_some() {
             summary.skipped_messages += 1u64
             continue
         }
+        if !rebuild {
+            let promoted = promote_hook_record(mdir, m)?
+            if promoted is .Some(rec) {
+                summary.promoted_messages += 1u64
+                summary.total_tags += rec.tags.len()
+                summary.total_candidates += rec.candidates.len()
+                continue
+            }
+        }
+        if contains_work_material(m.text, work_terms) {
+            summary.skipped_work += 1u64
+            continue
+        }
+        // Build clean prefix excluding any earlier messages containing work material.
         let prefix: Vec<Message> = []
         for k in 0u64..=idx {
-            prefix.push(messages[k].clone())
+            if k == idx || !contains_work_material(messages[k].text, work_terms) {
+                prefix.push(messages[k].clone())
+            }
         }
-        let rec = tag_single_message(thread_id, prefix, m.message_id, action_id)?
-        save_message_record(mdir, m.message_id, rec)?
-        summary.tagged_messages += 1u64
-        summary.total_tags += rec.tags.len()
-        summary.total_candidates += rec.candidates.len()
+        let res = try {
+            let rec = tag_single_message(thread_id, prefix, m.message_id, action_id)?
+            save_message_record(mdir, m.message_id, rec)?
+            summary.tagged_messages += 1u64
+            summary.total_tags += rec.tags.len()
+            summary.total_candidates += rec.candidates.len()
+            ""
+        } catch {
+            CaptureErr { detail } => detail
+        }
+        if !res.is_empty() {
+            summary.failed_messages += 1u64
+            summary.last_error = res
+        }
     }
     summary
 }
@@ -256,15 +362,7 @@ pub fn read_saved_records(thread_id: str, message_id: Option<str>) -> Vec<Record
     match message_id {
         .Some(mid) => {
             let p = "${mdir}/${message_record_name(mid)}"
-            let ok = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
-            if !ok { return out }
-            let txt = try { std.sys.Fs.read_text(p)? } catch {
-                _ => fail CaptureErr { detail: "cannot read saved passage record" }
-            }
-            let rec = try { std.json.decode<Record>(txt)? } catch {
-                std.json.Bad { .. } => fail CaptureErr { detail: "corrupt saved passage record" }
-            }
-            out.push(rec)
+            if read_valid_record(p) is .Some(rec) { out.push(rec) }
         }
         .None => {
             let entries = try { std.sys.Fs.list(mdir)? } catch {
@@ -273,13 +371,7 @@ pub fn read_saved_records(thread_id: str, message_id: Option<str>) -> Vec<Record
             for e in entries {
                 if !e.name.ends_with(".json") { continue }
                 let p = "${mdir}/${e.name}"
-                let txt = try { std.sys.Fs.read_text(p)? } catch {
-                    _ => fail CaptureErr { detail: "cannot read saved passage record" }
-                }
-                let rec = try { std.json.decode<Record>(txt)? } catch {
-                    std.json.Bad { .. } => fail CaptureErr { detail: "corrupt saved passage record" }
-                }
-                out.push(rec)
+                if read_valid_record(p) is .Some(rec) { out.push(rec) }
             }
         }
     }

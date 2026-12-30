@@ -110,6 +110,69 @@ pub fn thread_dir_name(thread_id: str) -> str {
     std.enc.hex_32(std.hash.blake3(std.bytes.of_str(thread_id).view_of()))
 }
 
+/// Deterministic key for matching a temporary hook record to its finalized DB message.
+pub fn content_key(role: str, text: str) -> str {
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str("${role}\n${text.trim()}").view_of()))
+}
+
+/// True when a user-role prompt is actually an automated T3/workflow notice, not the owner's words.
+pub fn is_automated_prompt(text: str) -> bool {
+    let t = text.trim()
+    t.starts_with("[T3 Code:")
+        || t.starts_with("[run-and-wake ")
+        || t.starts_with("[review ")
+        || t.starts_with("[land ")
+        || t.starts_with("[dotfiles-apply]")
+        || t.starts_with("Delegated task ")
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Screen text for work-computer material or secret tokens before any external model call.
+pub fn contains_work_material(text: str, extra_terms: Vec<str>) -> bool {
+    let low = ascii_lower(text)
+    for marker in [
+        "axon-work-computer",
+        "work-mac",
+        "work laptop",
+        "work computer",
+        "op://",
+        "sk-or-v1-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "-----begin ",
+    ] {
+        if low.contains(marker) { return true }
+    }
+    for term in extra_terms {
+        let t = ascii_lower(term.trim())
+        if t.len() >= 3u64 && low.contains(t) { return true }
+    }
+    false
+}
+
+/// Extract a verbatim conditional clause from a promise passage when present.
+pub fn extract_promise_condition(words: str) -> str {
+    let low = ascii_lower(words)
+    let best = words.len()
+    for kw in [" if ", " when ", " once ", " unless ", " until "] {
+        let pos = low.find(kw) ?? words.len()
+        if pos < best { best = pos + 1u64 }
+    }
+    for prefix in ["if ", "when ", "once ", "unless ", "until "] {
+        if low.starts_with(prefix) { best = 0u64 }
+    }
+    if best >= words.len() || !words.is_char_boundary(best) { return "" }
+    words[best..words.len()].trim()
+}
+
 /// Extract an optional message from Claude Code hook stdin JSON (`prompt` on user, `last_assistant_message` on stop).
 pub fn hook_payload_message(event: str, stdin_json: str, now_utc: str) -> Option<Message> {
     if stdin_json.trim().is_empty() { return .None }
@@ -120,7 +183,7 @@ pub fn hook_payload_message(event: str, stdin_json: str, now_utc: str) -> Option
         if event == "stop" {
             let text = root.field("last_assistant_message")?.as_str()?
             if text.trim().is_empty() { return .None }
-            let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("${session}\n${text}").view_of()))
+            let digest = content_key("assistant", text)
             .Some(Message {
                 message_id: "hook:stop:${digest}",
                 run_id: session,
@@ -130,8 +193,8 @@ pub fn hook_payload_message(event: str, stdin_json: str, now_utc: str) -> Option
             })
         } else if event == "user" {
             let text = root.field("prompt")?.as_str()?
-            if text.trim().is_empty() { return .None }
-            let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("${session}\n${text}").view_of()))
+            if text.trim().is_empty() || is_automated_prompt(text) { return .None }
+            let digest = content_key("user", text)
             .Some(Message {
                 message_id: "hook:user:${digest}",
                 run_id: session,

@@ -1,6 +1,6 @@
 # Passage references
 
-`resolve` joins a reading to a single conversation. Run it from this package with `blood run passages.main` and one JSON object on standard input. It is a library with a replay command. It has no live subscription, model or permission to act.
+`passages` is a record-only Blood program for tagging passages in personal Main. Its replay modes (`resolve`, `--split`, `--plan`, `--classify`, `--obligations`) operate offline on JSON from standard input; its live modes (`capture`, `hook`, `read`) record private passage tags for personal Main with zero authority to act.
 
 The caller authenticates the speaker, excludes work material and supplies the unmodified messages for this conversation. An automated notice that uses the user role is not a human reply. The caller must resolve that distinction before constructing a reading.
 
@@ -24,7 +24,7 @@ Keep the private correction index as one row per authenticated owner message wit
 
 Use `--split` on a single original message to generate candidate quotes and byte offsets before redaction. It splits at line breaks and sentence punctuation followed by whitespace, keeping a leading list number and decimal digits together. The reader can attach several kinds to one quote. A split does not decide what the passage means.
 
-For a decision replay, pass a chronological reading with empty `marks` to `--plan`. The result contains a revision and numbered tasks. The caller handles privacy screening, sends each task with its own question and keeps its answer with this revision. Pass `--classify` the same `reading`, its `revision` and a `decisions` list of `{id, yes}` pairs. Missing, repeated or unexpected decisions and changed readings are rejected. One passage may supply both a report of delegation and a factual assertion. Candidate links must be checked against the original offer before acting. None of the commands installs a hook or executes a model.
+For a decision replay, pass a chronological reading with empty `marks` to `--plan`. The result contains a revision and numbered tasks. The caller handles privacy screening, sends each task with its own question and keeps its answer with this revision. Pass `--classify` the same `reading`, its `revision` and a `decisions` list of `{id, yes}` pairs. Missing, repeated or unexpected decisions and changed readings are rejected. One passage may supply both a report of delegation and a factual assertion. Candidate links must be checked against the original offer before acting. The replay commands do not contact a model or change live checks.
 
 Only a complete `--classify` reading supplies `replies`. Each nonempty assistant message has one entry with its message and run IDs. `practice` lists the standing promise tag IDs for a single writer review of that reply. `proof` lists the claim tag IDs for the separate evidence check. Keep the original reply and turn evidence for verification and retries. An empty list within a completed entry means the reader found no matching passage. An absent entry gives no decision. A partial or manually marked reading cannot clear a reply. The replay does not start either check.
 

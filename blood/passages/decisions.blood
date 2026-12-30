@@ -48,7 +48,7 @@ priv fn context(text: str, offset: u64) -> str {
 }
 
 priv fn steps(role: str) -> Vec<str> {
-    if role == "user" { return ["ask","question","decision","rule","idea","seen","correction","immaterial"] }
+    if role == "user" { return ["ask","question","decision","answer","rule","idea","seen","correction","immaterial"] }
     ["state","number","cause","promise","delegation","standing","answer","advice","question","correction","schedule"]
 }
 
@@ -139,9 +139,12 @@ priv fn classify_scoped(a: Answers, only_message_id: Option<str>) -> Record fail
                 for step in steps(m.role) {
                     if step == "standing" || (!yes.contains("$i-$step") && !(step == "promise" && standing)) { continue }
                     let mark = Mark {quote:q.clone(),kind:step.clone()}
-                    if step == "promise" { mark.scope = if standing { "standing" } else { "next" } }
+                    if step == "promise" {
+                        mark.scope = if standing { "standing" } else { "next" }
+                        mark.condition = extract_promise_condition(q.words)
+                    }
                     let linked = false
-                    if step == "decision" || step == "seen" {
+                    if step == "decision" || step == "seen" || step == "answer" || step == "correction" || step == "immaterial" {
                         for j in 0..i {
                             if !yes.contains("$i-link-$j") { continue }
                             let copy = mark.clone()

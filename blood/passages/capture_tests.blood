@@ -17,7 +17,8 @@ test "scoped plan and classify tags only target message while linking earlier ch
     }
     let r = Reading { thread_id: "t1", messages: [m1, m2], marks: [] }
     let p = plan_for_message(r, "u1")?
-    assert p.tasks.len() == 9u64
+    // 9 user steps (including answer) + 1 link to index 0 = 10 tasks
+    assert p.tasks.len() == 10u64
     let decs: Vec<Decision> = []
     for t in p.tasks {
         assert t.id.starts_with("1-")
@@ -74,11 +75,24 @@ test "systemone request and response parser validate model and bounds" {
     assert oob
 }
 
-test "hook payload parses stop and user safely" {
+test "hook payload parses stop and user safely and rejects automated prompts" {
     let stop = hook_payload_message("stop", "{\"session_id\":\"s1\",\"last_assistant_message\":\"Done.\"}", "2026-12-30T06:00:00Z")
     assert stop is .Some(m) && m.role == "assistant" && m.text == "Done." && m.message_id.starts_with("hook:stop:")
     let user = hook_payload_message("user", "{\"session_id\":\"s1\",\"prompt\":\"Check the build\"}", "2026-12-30T06:00:00Z")
     assert user is .Some(m) && m.role == "user" && m.text == "Check the build" && m.message_id.starts_with("hook:user:")
+    let auto_t3 = hook_payload_message("user", "{\"session_id\":\"s1\",\"prompt\":\"[T3 Code: automated notice]\"}", "2026-12-30T06:00:00Z")
+    assert auto_t3.is_none()
     let empty = hook_payload_message("stop", "{\"session_id\":\"s1\",\"last_assistant_message\":\"   \"}", "2026-12-30T06:00:00Z")
     assert empty.is_none()
+}
+
+test "work material screen and promise condition extraction work" {
+    assert contains_work_material("Please check my work computer tomorrow", [])
+    assert contains_work_material("Token sk-or-v1-abc leaked", [])
+    assert contains_work_material("Mentioned CustomSecretCorp here", ["CustomSecretCorp"])
+    assert !contains_work_material("Run the nightly backup on home server", ["CustomSecretCorp"])
+
+    assert extract_promise_condition("I will retry once capacity returns.") == "once capacity returns."
+    assert extract_promise_condition("If the check fails, I will revert it.") == "If the check fails, I will revert it."
+    assert extract_promise_condition("I will check tomorrow.") == ""
 }

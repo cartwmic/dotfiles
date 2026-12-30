@@ -272,10 +272,74 @@ class PassagesLiveTests(unittest.TestCase):
                 self.assertEqual(len(recs), 3)
                 self.assertTrue(any(t["kind"] == "promise" and t["scope"] == "next" for rec in recs for t in rec["tags"]))
 
+                # When the DB finalizes the exact same stop reply, capture promotes it with zero extra HTTP calls
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "a2-final",
+                        tid,
+                        "r3",
+                        "n3",
+                        "assistant",
+                        0,
+                        "2026-12-30T01:02:00Z",
+                        "2026-12-30T01:02:00Z",
+                        json.dumps({"text": "I will verify it tomorrow.", "createdBy": "assistant"}),
+                    ),
+                )
+                conn.commit()
+                req_before_promote = len(_MockSystemOneHandler.requests_seen)
+                rp = subprocess.run([str(self._binary), "capture", "--thread", tid], env=main_env, capture_output=True, text=True, check=False)
+                self.assertEqual(rp.returncode, 0, rp.stderr)
+                sp = json.loads(rp.stdout)
+                self.assertEqual(sp["promoted_messages"], 1)
+                self.assertEqual(sp["tagged_messages"], 0)
+                self.assertEqual(len(_MockSystemOneHandler.requests_seen), req_before_promote)
+                # No orphan hook file remains (still 3 message files, not 4)
+                self.assertEqual(len(list((state_dir / "passages" / "threads").rglob("*.json"))), 3)
+
+                # Automated prompt on user hook is ignored with zero HTTP calls
+                req_before_auto = len(_MockSystemOneHandler.requests_seen)
+                ra = subprocess.run(
+                    [str(self._binary), "hook", "--event", "user"],
+                    input=json.dumps({"session_id": "s2", "prompt": "[T3 Code: scheduled task notice]"}),
+                    env=main_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ra.returncode, 0)
+                self.assertEqual(ra.stdout, "")
+                self.assertEqual(len(_MockSystemOneHandler.requests_seen), req_before_auto)
+
+                # Work material is screened and never sent to external endpoint
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "u-work",
+                        tid,
+                        "r4",
+                        "n4",
+                        "user",
+                        0,
+                        "2026-12-30T01:03:00Z",
+                        "2026-12-30T01:03:00Z",
+                        json.dumps({"text": "Do not touch my work computer today.", "createdBy": "user"}),
+                    ),
+                )
+                conn.commit()
+                req_before_work = len(_MockSystemOneHandler.requests_seen)
+                rw = subprocess.run([str(self._binary), "capture", "--thread", tid], env=main_env, capture_output=True, text=True, check=False)
+                self.assertEqual(rw.returncode, 0, rw.stderr)
+                sw = json.loads(rw.stdout)
+                self.assertEqual(sw["skipped_work"], 1)
+                self.assertEqual(len(_MockSystemOneHandler.requests_seen), req_before_work)
+
+                # Fail open on HTTP 500: still exits 0 with empty stdout
                 _MockSystemOneHandler.fail_mode = True
                 rf = subprocess.run(
                     [str(self._binary), "hook", "--event", "stop"],
-                    input=json.dumps({"session_id": "s2", "last_assistant_message": "Another secret reply."}),
+                    input=json.dumps({"session_id": "s3", "last_assistant_message": "Another secret reply."}),
                     env=main_env,
                     capture_output=True,
                     text=True,
