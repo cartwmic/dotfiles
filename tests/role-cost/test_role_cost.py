@@ -717,6 +717,13 @@ for line in {lines!r}:
             th_cx_d1 = self.run_it("--since", d1, "--until", d1, "--thread", "th-cx", *extra)
             self.assertEqual(th_cx_d1.returncode, 0, th_cx_d1.stderr)
             self.assertEqual(json.loads(th_cx_d1.stdout), {"dollarsWithoutHelpers": 0.0, "turns": 0, "helperTokens": 0, "turnsWithoutTokens": 0})
+        # --breakdown --thread th-cx on d1 alone charges day-1 calls ($4) AND counts turns == 1 (never dollars beside 0 turns).
+        self.cost(dict(bucket("codex", "gpt-6.3-astra", 0, 4, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=4))
+        self.tasks(("turn-cx-1", "AGENT-2"), since=d1, until=d1)
+        bd_cx_d1 = self.run_it("--since", d1, "--until", d1, "--breakdown", "--thread", "th-cx")
+        self.assertEqual(bd_cx_d1.returncode, 0, bd_cx_d1.stderr)
+        rep_cx_d1 = json.loads(bd_cx_d1.stdout)
+        self.assertEqual((rep_cx_d1["totalCents"], rep_cx_d1["turns"]), (400, 1))
 
         # Cross-midnight turn whose ONLY call ran on d1 (complete in SQLite on d2): running d2 alone must NOT double-count via SQLite!
         with sqlite3.connect(self.store) as db:

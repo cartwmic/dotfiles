@@ -4,7 +4,7 @@ priv const USAGE: str = """
 task-cost --since DAY [--until DAY] [--rows | --turns]: what each board task cost and which models worked on it.
 
 Every dollar is T3's own figure from `t3 usage cost` (API-equivalent, UTC days). Each row of it (day, provider,
-model) goes to the chats whose finished turns used that model that day, each for its part of the tokens T3 counted.
+model) goes to the chats whose calls used that model that day (from local usage caches when present, else finished turns), each for its part of the tokens T3 counted.
 A chat is placed on a task by its links, and each cost says which link placed it:
   given to       the board item has a "Given to: <chat>" line
   pull request   a pull request linked to the chat has a "Plane: KEY" line
@@ -18,7 +18,7 @@ comments and messages), which holds for a day unless renewed, and the line says 
 tasks or one that only names another task, or during which the task changed stay "several tasks", also in a chat that
 only a dated comment or message ties to a task. Main and the Coordinator with their helpers
 ("all tasks") and workflow checks and landings ("checks") are shared. They, "several tasks", chats with
-no link, and cost that no counted turn accounts for ("no turn", such as helpers inside a program) stand on lines of their own; nothing is spread by guess. Lines add up to T3's total.
+no link, and cost that no counted turn accounts for ("no turn", such as use outside T3 or unmapped sessions) stand on lines of their own; nothing is spread by guess. Lines add up to T3's total.
 
 --rows prints tab-separated lines: day, task, link, provider/model, micro-dollars, chat.
 --turns prints the provider turn ID and job for each counted turn, separated by a tab.

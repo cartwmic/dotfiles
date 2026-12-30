@@ -4,7 +4,7 @@
 An estimate. Every dollar comes from `t3 usage cost`; there is no price here. T3's cost for a day, provider and model is shared out over the roles by the
 tokens of their calls that day (from local usage caches when present, else finished turns), each kind of token (new input, cache read, cache write, output) by itself. A turn without a model counts for every model of its provider in the role summary.
 The breakdown follows task-cost and counts it only for a provider with one priced model that day. Cost with no matching turn has job "unassigned" and role "not placed", so the rows always add up to T3's total.
-T3's `otherUsage` (helper work inside a turn) names no model. The breakdown shows helper input and output separately without pricing them.
+Helper calls found in local usage caches are priced in the breakdown; any remaining T3 `otherUsage` (which names no model) is shown separately as unpriced helper input and output.
 A thread's role is the `Seat:` line at the top of its first user message, else the T3 instance it ran on.
 
 role-cost --breakdown: JSON rows by UTC day, job, role and token kind with counts and estimated cents, followed by helper usage, missing turn counts and unpriced records.
@@ -16,7 +16,7 @@ With --thread ID, restrict the breakdown to that chat. Check spending and unpric
 Filtered estimates round each row independently. Full reports reconcile to each UTC day.
 With --through TIME, include only turns finished by that instant. Use the daily cost per priced token where reported, otherwise allocate the daily cost across all matching turns before filtering. Unpriced record counts cover whole days.
 
-role-cost --thread ID [--after TIME]: one line of JSON, what one thread cost, for a job that logs its own runs. With TIME, only turns that finished at or after it count. `dollarsWithoutHelpers` is the thread's own turns. `helperTokens` is T3's `otherUsage` of the same turns: helper work, for which T3 names no model, so it has no price here.
+role-cost --thread ID [--after TIME]: one line of JSON, what one thread cost, for a job that logs its own runs. With TIME, only turns that finished at or after it count. `dollarsWithoutHelpers` is the thread's own turns. `helperTokens` is T3's `otherUsage` of the same turns: helper work, excluded from `dollarsWithoutHelpers`.
 
 It reads T3's database without writing to it, and shows no message text. Exit 0: done, or T3 has no cost for those days. Exit 1: T3 is
 missing or keeps its records in another way; it says what is missing and prints no figure. Exit 2: a day it cannot read.
@@ -382,7 +382,7 @@ def read_turns(since, until, one=None, detail=None, through=None):
         cached_providers.update(("claude", "codex"))
     tokens = collections.defaultdict(lambda: collections.defaultdict(lambda: collections.defaultdict(collections.Counter)))
     roles, found, empty_turns, one_empty_turns, named, unnamed = {}, False, set(), set(), set(), set()
-    included = 0
+    included_turns = set()
     where = "the turnTokenUsage of a turn in T3's database"
     prev_day = (since - datetime.timedelta(days=1)).isoformat()
     since_iso, next_iso = since.isoformat(), next_day.isoformat()
@@ -417,7 +417,7 @@ def read_turns(since, until, one=None, detail=None, through=None):
             excluded = (through is not None and datetime.datetime.fromisoformat(done) > through) or (
                 detail is not None and detail["thread"] is not None and thread != detail["thread"])
             if not excluded:
-                included += 1
+                included_turns.add(turn)
             this = one and thread == one["thread"] and done >= one["after"]
             if this:
                 one["turns"] += 1
@@ -484,6 +484,8 @@ def read_turns(since, until, one=None, detail=None, through=None):
                 if excluded:
                     role = None
                 else:
+                    if not is_subagent:
+                        included_turns.add(pturn)
                     group = (call_day, detail["jobs"].get(pturn, "unassigned"), roles[th])
                     for kind, amount in counts.items():
                         if amount:
@@ -539,7 +541,7 @@ def read_turns(since, until, one=None, detail=None, through=None):
         if provider in unnamed - named:
             raise Stop("%s has no field models any more (%s)" % (where, provider))
     empty = len(empty_turns - recovered_turns)
-    return tokens, included, empty
+    return tokens, len(included_turns), empty
 
 
 def share(costs, tokens, units=None, partial=False, nearest_out=None):
@@ -662,7 +664,7 @@ def report(since, until, total, costs, unpriced, tokens, turns, empty):
     print("\nT3's own total: $%s" % format(total, ",.2f"))
     print("An estimate: T3's cost at list price, shared out by the tokens of each turn.")
     if cents.get("not placed"):
-        print("Not placed: T3 counted this cost, but no finished turn in its database has tokens for it.")
+        print("Not placed: T3 counted this cost, but no matched turn in its database or local caches has tokens for it.")
     if nearest[0] >= 0.005:
         print("Placed on the nearest reply: $%s." % format(nearest[0], ",.2f"))
     if empty:
