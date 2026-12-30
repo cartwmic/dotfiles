@@ -143,8 +143,8 @@ priv fn allowed(role: str, kind: str) -> bool {
     if assertion(kind) { return role == "assistant" }
     match kind {
         "answer" | "question" | "correction" | "chatter" => true
-        "ask" | "decision" | "rule" | "idea" | "seen" | "immaterial" | "dismissal" => role == "user"
-        "promise" | "delegation" | "advice" | "doc" | "possibility" | "schedule" => role == "assistant"
+        "ask" | "decision" | "rule" | "idea" | "seen" | "immaterial" => role == "user"
+        "promise" | "delegation" | "advice" | "possibility" | "schedule" => role == "assistant"
         _ => false
     }
 }

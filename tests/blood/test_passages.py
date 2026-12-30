@@ -210,6 +210,32 @@ class PassagesLiveTests(unittest.TestCase):
                 s3 = json.loads(r3.stdout)
                 self.assertEqual(s3["tagged_messages"], 2)
 
+                # Voice-assistant message authenticated via owner-sign-in is captured (unlike unauthenticated agent notice)
+                sign_in_file = root / "owner-sign-in"
+                sign_in_file.write_text("voice-client-99\n", encoding="utf-8")
+                voice_env = env.copy()
+                voice_env["PASSAGES_SIGN_IN"] = str(sign_in_file)
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "message:mcp:client%3Avoice-client-99:thread-send:v1",
+                        tid,
+                        "r-voice",
+                        "n-voice",
+                        "user",
+                        0,
+                        "2026-12-30T01:02:00Z",
+                        "2026-12-30T01:02:00Z",
+                        json.dumps({"text": "1 yes", "createdBy": "agent"}),
+                    ),
+                )
+                conn.commit()
+                rv = subprocess.run([str(self._binary), "capture", "--thread", tid], env=voice_env, capture_output=True, text=True, check=False)
+                self.assertEqual(rv.returncode, 0, rv.stderr)
+                sv = json.loads(rv.stdout)
+                self.assertEqual(sv["tagged_messages"], 1)
+
+                # Read saved records and verify linked decision tag + private file mode 0600
                 rr = subprocess.run([str(self._binary), "read", "--thread", tid, "--message", "u1"], env=env, capture_output=True, text=True, check=False)
                 self.assertEqual(rr.returncode, 0, rr.stderr)
                 recs = json.loads(rr.stdout)
@@ -222,7 +248,7 @@ class PassagesLiveTests(unittest.TestCase):
                 self.assertNotIn("1 yes", runs_log)
 
                 msg_files = list((state_dir / "passages" / "threads").rglob("*.json"))
-                self.assertEqual(len(msg_files), 2)
+                self.assertEqual(len(msg_files), 3)
                 for mf in msg_files:
                     self.assertEqual(stat.S_IMODE(mf.stat().st_mode), 0o600)
             finally:

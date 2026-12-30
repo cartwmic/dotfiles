@@ -65,25 +65,58 @@ priv fn load_work_terms() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     out
 }
 
+priv fn load_sign_in_prefix() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = match std.sys.Env.var("PASSAGES_SIGN_IN") {
+        .Some(v) if !v.is_empty() => v
+        _ => "${std.sys.Env.var("HOME") ?? ""}/.config/agent-harness/owner-sign-in"
+    }
+    if !common.is_regular_file(path) { return .None }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { .None } else { .Some("message:mcp:client%3A${trimmed}:") }
+}
+
 /// Load recent completed authenticated messages from T3's SQLite DB (read-only, WAL-safe).
-pub fn load_thread_messages(db_path: str, thread_id: str, limit: u64) -> Vec<Message> needs { sqlite.SqlShim } fails { CaptureErr } {
-    let sql = "SELECT message_id, COALESCE(run_id, ''), role, created_at, json_extract(payload_json, '$.text') FROM (SELECT message_id, run_id, role, created_at, payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND streaming = 0 AND json_valid(payload_json) AND length(trim(COALESCE(json_extract(payload_json, '$.text'), ''))) > 0 AND (role = 'assistant' OR (role = 'user' AND COALESCE(json_extract(payload_json, '$.createdBy'), 'user') = 'user' AND json_extract(payload_json, '$.scheduledTaskId') IS NULL)) ORDER BY created_at DESC, message_id DESC LIMIT CAST(?2 AS INTEGER)) ORDER BY created_at ASC, message_id ASC"
+/// Includes typed owner messages and owner voice-assistant messages matching the configured sign-in prefix.
+pub fn load_thread_messages(db_path: str, thread_id: str, limit: u64, sign_in_prefix: Option<str>) -> Vec<Message> needs { sqlite.SqlShim } fails { CaptureErr } {
+    let sql = "SELECT message_id, COALESCE(run_id, ''), role, created_at, json_extract(payload_json, '$.text'), COALESCE(json_extract(payload_json, '$.createdBy'), 'user'), COALESCE(json_extract(payload_json, '$.scheduledTaskId'), '') FROM (SELECT message_id, run_id, role, created_at, payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND streaming = 0 AND json_valid(payload_json) AND length(trim(COALESCE(json_extract(payload_json, '$.text'), ''))) > 0 AND (role = 'assistant' OR role = 'user') ORDER BY created_at DESC, message_id DESC LIMIT CAST(?2 AS INTEGER)) ORDER BY created_at ASC, message_id ASC"
     let fields = try {
-        sqlite.query(db_path, sql, thread_id, "${limit}", 2, 5)?
+        sqlite.query(db_path, sql, thread_id, "${limit}", 2, 7)?
     } catch {
         sqlite.DbErr { detail, .. } => fail CaptureErr { detail: detail }
     }
     let out: Vec<Message> = []
     let i = 0u64
-    while i + 4u64 < fields.len() {
-        out.push(Message {
-            message_id: fields[i].clone(),
-            run_id: fields[i + 1u64].clone(),
-            role: fields[i + 2u64].clone(),
-            created_at: fields[i + 3u64].clone(),
-            text: fields[i + 4u64].clone(),
-        })
-        i += 5u64
+    while i + 6u64 < fields.len() {
+        let mid = fields[i].clone()
+        let role = fields[i + 2u64].clone()
+        let created_by = fields[i + 5u64].clone()
+        let sched = fields[i + 6u64].clone()
+        let include = if role == "assistant" {
+            true
+        } else if !sched.is_empty() {
+            false
+        } else if created_by == "user" {
+            true
+        } else {
+            match sign_in_prefix {
+                .Some(p) => mid.starts_with(p)
+                .None => false
+            }
+        }
+        if include {
+            out.push(Message {
+                message_id: mid,
+                run_id: fields[i + 1u64].clone(),
+                role: role,
+                created_at: fields[i + 3u64].clone(),
+                text: fields[i + 4u64].clone(),
+            })
+        }
+        i += 7u64
     }
     out
 }
@@ -271,7 +304,8 @@ priv fn capture_thread(db_path: str, thread_id: str, limit: u64, rebuild: bool, 
     defer { lock.release() }
 
     let work_terms = load_work_terms()
-    let messages = load_thread_messages(db_path, thread_id, limit)?
+    let sign_in = load_sign_in_prefix()
+    let messages = load_thread_messages(db_path, thread_id, limit, sign_in)?
     if extra_msg is .Some(em) {
         let already_present = false
         if !messages.is_empty() {
