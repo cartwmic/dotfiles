@@ -363,17 +363,23 @@ class T(unittest.TestCase):
         self.assertEqual([r["reason"] for r in w.cycle(6 / 24, chat=False)[2]], ["changed"], "a run for his message judges it too")
 
     def test_a_finding_told_shortly_before_midnight_is_not_repeated_an_hour_later(self):
-        w, late = self.w, -30 / 1440   # 23:30 local
-        _, s, new = w.cycle(late, new=[("late finding", None)])
+        w, late = self.w, -30 / 1440
+        _, s, new = w.cycle(late - 10 / 1440, new=[("late finding", None)], now=w.day(late))
         self.assertEqual((s.returncode, [r["reason"] for r in new]), (0, ["new"]))
         self.assertFalse(w.inputs(late + 1 / 24)["wake"], "00:30 next day must not repeat a finding told an hour earlier")
-        self.assertFalse(w.inputs(late + 7 / 24)["wake"], "06:30 next day is still under 8 hours")
-        self.assertTrue(w.inputs(late + 8 / 24)["wake"], "07:30 next day is due again after 8 hours")
+        self.assertFalse(w.inputs(late + 7 / 24 + 50 / 1440)["wake"], "07:20 next day is 7h50m after send even though 8h after start")
+        self.assertTrue(w.inputs(late + 8 / 24)["wake"], "07:30 next day is due again 8 hours after send")
         _, s2, new2 = w.cycle(late + 8 / 24, chat=False)
         self.assertEqual((s2.returncode, [r["reason"] for r in new2]), (0, ["standing"]))
         self.assertFalse(w.inputs(late + 9 / 24)["wake"], "08:30 same day must not repeat again")
-        self.assertTrue(standing.is_due({"state": "open", "last_sent": standing.day_of(N0 - datetime.timedelta(days=1))}, N0))
-        self.assertFalse(standing.is_due({"state": "open", "last_sent": standing.day_of(N0)}, N0))
+        midnight = N0.astimezone().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(datetime.timezone.utc)
+        sent_late = midnight - datetime.timedelta(minutes=30)
+        self.assertFalse(standing.is_due({"state": "open", "last_sent": iso(sent_late)}, sent_late + datetime.timedelta(hours=7, minutes=59, seconds=59)))
+        self.assertTrue(standing.is_due({"state": "open", "last_sent": iso(sent_late)}, sent_late + datetime.timedelta(hours=8)))
+        sent_early = midnight + datetime.timedelta(hours=1)
+        self.assertFalse(standing.is_due({"state": "open", "last_sent": iso(sent_early)}, sent_early + datetime.timedelta(hours=9)))
+        self.assertTrue(standing.is_due({"state": "open", "last_sent": standing.day_of(midnight - datetime.timedelta(days=1))}, midnight))
+        self.assertFalse(standing.is_due({"state": "open", "last_sent": standing.day_of(midnight)}, midnight))
 
     def test_two_silent_days_get_one_look_each_also_when_the_last_run_ended_after_midnight(self):
         w, late = self.w, -6 / 1440   # 23:54, as on 24 December; it ended at 00:05

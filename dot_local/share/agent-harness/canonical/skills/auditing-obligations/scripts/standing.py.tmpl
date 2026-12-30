@@ -793,7 +793,7 @@ def cmd_settle(a, stats):
 
         def send(row, reason, verdict):
             sent.append({"id": row["id"], "reason": reason, "thread": row["thread"], "target": row["target"], "words": row["words"], "verdict": verdict["verdict"], "evidence": verdict["evidence"]})
-            row["last_sent"], row["pending"] = {{ if eq .profile "personal" }}win["now"]{{ else }}today{{ end }}, run_id
+            row["last_sent"], row["pending"] = {{ if eq .profile "personal" }}fmt(now.replace(microsecond=0)){{ else }}today{{ end }}, run_id
 
         dropped = set()
         for r in reg:
