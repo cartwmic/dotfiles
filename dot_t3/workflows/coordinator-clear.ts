@@ -363,17 +363,20 @@ export function buildUpdateBrief(statePath: string, runKey: string, keep: readon
     "Standing instructions go under `## Standing instructions`. A note with any other heading, or with other text above the first of these four headings than a `# ` title, is refused. Under them, write only bullets.",
     "No open work: put it on the board with plane-item, in the owner's words, before you write the note. Write `None.` under a heading that has nothing, never a blank file.",
     "Then reply with one line: `STATE updated: <line count> lines`.",
+    "Job: checks",
+    "Seat: Coordinator",
   ].join("\n");
 }
 
 export function buildFreshContextMessage(statePath: string, runKey: string): string {
-  return `${updateMarker(runKey)} Fresh start after the scheduled context clear. Read your playbook (~/.local/share/agent-harness/seats/coordinator.md) and ${statePath}, then run fleet-view.`;
+  return `${updateMarker(runKey)} Fresh start after the scheduled context clear. Read your playbook (~/.local/share/agent-harness/seats/coordinator.md) and ${statePath}, then run fleet-view.\nJob: checks\nSeat: Coordinator`;
 }
 
 // The helper's whole job: check the thread is idle and the note was the last prompt, then send once. Its reply is `sent`, `skipped` or `failed`; the code checks the thread again after it.
 export function buildSendBrief(label: string, threadId: string, runKey: string, marker: string, freshMessage: string): string {
   return [
     `Seat: Builder — ${label}`,
+    "Job: checks",
     "One scheduled step of the Coordinator's context clear. Do these steps in order and nothing else.",
     `1. Run in Bash: ${t3Bin()} thread show --messages ${READ_MESSAGES} --json ${threadId}`,
     `2. If thread.activeRunId is not null, or thread.status is one of ${BUSY_STATUSES.join(", ")}, or thread.pendingRequestCount is above 0, or thread.blockedOnThreadWait is true, or thread.pendingBackgroundTasks is not empty, or the last message whose role is not "assistant" does not contain ${marker}: do NOT send. Reply with exactly {"status":"skipped","detail":"new turn or busy during helper startup"}.`,

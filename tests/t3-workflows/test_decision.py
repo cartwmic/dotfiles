@@ -149,7 +149,7 @@ const answerArgs = (choice, note, runId = 'run-x', name = 'decision', n = 1) => 
   const at = (flag) => argv[argv.indexOf(flag) + 1];
   return { run: at('--run'), wait: at('--wait'), id: at('--id'), value: argv[argv.length - 1] };
 };
-const calls = () => (fs.existsSync(flog) ? fs.readFileSync(flog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const calls = () => (fs.existsSync(flog) ? fs.readFileSync(flog, 'utf8').trim().split('\n').filter(Boolean).map((l) => { const c = JSON.parse(l); const jobs = (/^Job: .*\nSeat: .*\n|\nJob: .*\nSeat: .*\s*$/.exec(c.stdin) ?? [''])[0]; return { ...c, jobs, stdin: c.stdin.replace(jobs, '') }; }) : []);
 const toThread = (id) => calls().filter((c) => c.id === id);
 const isNewCard = (c) => c.stdin.startsWith('New decision: ');
 const newCards = (id) => toThread(id).filter(isNewCard);      // the messages about a new card that a thread got
@@ -291,6 +291,7 @@ same([r.code, r.stdout], [0, 'Delivered.'], 'signal');
 same(script.journal.reply.release, true, 'a delivered answer releases its board waits');
 const lines = toThread(REPLY).map((c) => c.stdin);
 if (lines.length !== 1 || lines[0] !== 'Decision k1: pick. because' + BY) fail(`the reply thread got ${JSON.stringify(lines)}`);
+if (!/^Job: as reply-thread at \S+Z\nSeat: as reply-thread\n$/.test(toThread(REPLY)[0].jobs)) fail(`no job above the answer: ${toThread(REPLY)[0].jobs}`);
 same(toThread('coord-thread').length, 1, 'the Coordinator is told once: when the card opens, not again on the answer');
 same(toThread(MAIN).length, 0, 'Main is not woken');
 same(sim.questions('decision').length, 0, 'the card is closed');
@@ -436,11 +437,12 @@ const coordLines = () => besides(COORD).map((c) => c.stdin);
 // 1. route: the card's reply thread is the Coordinator. The answer arrives once (from reply) and the forward sends only the routing line.
 fresh();
 matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
-const s1 = await sim.start('k1', base({ replyThreadId: COORD }));
+const s1 = await sim.start('k1', base({ replyThreadId: COORD, item: 'AGENT-7' }));
 const q1 = sim.questions('decision')[0];
 await sim.signal(s1.runId, q1.name, `ans-${s1.runId}-1`, '{"choice":"pick","reason":"because"}');
 const c1 = coordLines();
 same(c1.length, 2, 'route: the Coordinator gets the reply and the routing line, nothing else');
+same(toThread(COORD).map((c) => c.jobs.trim()), Array(3).fill(`Job: AGENT-7\nSeat: as ${COORD}`), 'the new card, the answer and the routing line name the item');
 same(c1[0], 'Decision k1: pick. because' + BY, 'route: the answer once, from reply');
 same(c1[1], `Card ${s1.runId} answers gate ${GATE} with the answer above; deliver it once with: ${SEND}`, 'route: the routing line');
 same(forwardRows().map((x) => [x.outcome, x.mode, x.card, x.gate]), [['card-answer-forwarded', 'route', s1.runId, GATE]], 'route: one forwarded row');
@@ -930,7 +932,7 @@ for (const mode of ['explicit','off','failed','fallback']) {
   }
   const count = calls().length;
   send(['flush'],'');
-  if (calls().length !== count+1 || !calls().at(-1).stdin.endsWith('Earlier estimate\n') || calls().at(-1).stdin.includes('Prior card')) errors.push(mode+' stale retry');
+  if (calls().length !== count+1 || !calls().at(-1).stdin.endsWith('Earlier estimate') || calls().at(-1).stdin.includes('Prior card')) errors.push(mode+' stale retry');
 }
 same(errors,[],'all correction routes');
 """)
@@ -1113,7 +1115,7 @@ same([sim.questions('decision').length, script.openCards.length], [0, 1], 'no ne
 
     def test_seeded_fault_skipping_the_reply_step_fails_the_happy_path(self):
         src = workflow_source("decision.ts")
-        anchor = "yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered));"
+        anchor = "yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered, job ?? jobAt(replyThreadId, opened.startedAtMs)));"
         self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
         mutant = src.replace(anchor, '{ state: "delivered", detail: "" };')
         scenario("decision-seeded-real-reply", HAPPY)

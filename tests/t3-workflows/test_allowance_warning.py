@@ -40,7 +40,7 @@ async function scan(input = {}) {
   const before = sends().length;
   const { result } = await runAsync(WD, input);
   const sent = sends().slice(before);
-  const strip = (s) => s.stdin.replace(/\n\n\[wd-allowance-[^\]]+\]$/, '');
+  const strip = (s) => s.stdin.replace(/\n\n\[wd-allowance-[^\]]+\](?:\nJob: as .+\nSeat: as \S+)$/, '');
   const allowed = input.allowanceTest ? [MAIN_THREAD_ID] : [MAIN_THREAD_ID, process.env.AGENT_COORDINATOR_THREAD_ID];
   for (const s of sent) if (!allowed.some((t) => s.args.includes(t))) fail(`sent to unexpected thread: ${JSON.stringify(s)}`);
   const main = sent.filter((s) => s.args.includes(MAIN_THREAD_ID)).map(strip);

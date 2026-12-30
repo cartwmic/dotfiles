@@ -28,7 +28,7 @@
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, bareId, collectNotices, deliverToThread, makeAskOwner, messageRecord, stageRows, THREAD_ID_SHAPE } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, deliverToThread, jobAt, makeAskOwner, messageRecord, stageRows, THREAD_ID_SHAPE } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step } = T3;
@@ -139,6 +139,7 @@ export interface ForwardInput {
   runId: string;
   key: string;
   item: string;
+  job?: string;
   links: Array<{ label: string; url: string }>;
   choice: string;
   text: string;
@@ -181,7 +182,7 @@ async function forwardGateAnswer(p: ForwardInput): Promise<{ mode: string }> {
     const message = mode === "route"
       ? `Card ${p.runId} answers gate ${gate} with the answer above; deliver it once with: ${sendLine}`
       : `Card ${p.runId} answers gate ${gate} (ask ${name}):\n${sendLine}\n${p.text}`;
-    const sent = await deliverToThread(runCommand, p.coordinatorId, message);
+    const sent = await deliverToThread(runCommand, p.coordinatorId, message, false, p.job);
     if (sent.state !== "delivered") return fail(sent.detail, { thread: p.coordinatorId });
     appendWorkflowRow({ workflow: "decision", run: p.runId, stage: "forward-gate", key: p.key, outcome: "card-answer-forwarded", card: p.runId, gate, mode });
     return { mode };
@@ -300,6 +301,7 @@ workflow(
     const decision = payload.correction ? `${payload.decision}\n${quote}` : payload.decision;
     // The open item this card is about (S1, stalled-items.ts): the watchdog reads it back from `request.data.item` and then sends nothing more about that item while the card is open.
     const itemKey = String(payload.item ?? "").trim();
+    const job = /^[A-Z]{2,}-\d+$/.test(itemKey) ? itemKey : undefined;
     const missing = String(payload.missing ?? "").replace(/\s+/g, " ").trim();
     const noAnswerOutcome = payload.timeout ? "timeout" : "withdrawn";
     const { links, dropped: droppedLinks } = usableLinks(payload.links);
@@ -331,12 +333,12 @@ workflow(
         { returns: Schema.Struct({ delivered: Schema.Boolean, detail: Schema.String }) },
         Effect.gen(function* () {
           const text = offNoticeText({ key, decision, recommendation: payload.recommendation, ...(payload.background ? { background: payload.background } : {}), ...(missing !== "" ? { missing } : {}), replyThreadId, links, choices: normChoices });
-          const res = yield* Effect.promise(() => deliverToThread(runCommand, mainThreadId, text));
+          const res = yield* Effect.promise(() => deliverToThread(runCommand, mainThreadId, text, false, job));
           const delivered = res.state === "delivered";
           row({ outcome: "off", delivered, detail: res.detail });
           if (!delivered && replyThreadId !== "") {
             // Main could not be reached: say so to the reply thread. A failure here is only logged.
-            const told = yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, `Decision ${key} could not reach Main (the inbox is off): ${payload.decision}`));
+            const told = yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, `Decision ${key} could not reach Main (the inbox is off): ${payload.decision}`, false, job));
             if (told.state !== "delivered") row({ outcome: "off-notice-undelivered", detail: told.detail });
           }
           return { delivered, detail: res.detail };
@@ -355,10 +357,10 @@ workflow(
         }
         // A restart runs this step again, so each thread is searched for its own message before it is sent there. When the record cannot be read it is sent: a card shown twice is better than one not shown.
         const about = { key, runId, decision, recommendation: payload.recommendation, ...(payload.background ? { background: payload.background } : {}), ...(missing !== "" ? { missing } : {}), links, choices: normChoices };
-        const toCoordinator = thread.threadId === "" ? { state: "absent", detail: "no Coordinator thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, thread.threadId, newCardText(about)));
+        const toCoordinator = thread.threadId === "" ? { state: "absent", detail: "no Coordinator thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, thread.threadId, newCardText(about), false, job));
         let postedIn = "coordinator";
         if (toCoordinator.state !== "delivered") {
-          const toMain = yield* Effect.promise(() => deliverToThread(runCommand, mainThreadId, newCardText(about, true)));
+          const toMain = yield* Effect.promise(() => deliverToThread(runCommand, mainThreadId, newCardText(about, true), false, job));
           postedIn = toMain.state === "delivered" ? "main" : "nowhere";
         }
         row({ outcome: "opened", urgent, postedIn, ...(postedIn === "coordinator" ? {} : { postDetail: toCoordinator.detail }), ...(droppedLinks > 0 ? { droppedLinks } : {}), ...(itemKey !== "" ? { item: itemKey } : {}) });
@@ -429,7 +431,7 @@ workflow(
         const asked = justAnswered ? "" : String(stageRows("decision", "reply").filter((r) => r.run === runId).at(-1)?.thread ?? "");
         let res = { state: "unknown", detail: "a restart cut the first try short, after somebody was asked to pass the answer on" };
         const release = given.release ?? (given.answered && Boolean(given.choice?.trim()) && given.choice.trim().toLowerCase() !== "dismissed" && !given.text.includes("REASON MISSING") && !given.text.includes("NOT A LISTED CHOICE"));
-        if (asked === "") res = replyThreadId === "" ? { state: "absent", detail: replyBad ? "bad reply thread id" : "no reply thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered));
+        if (asked === "") res = replyThreadId === "" ? { state: "absent", detail: replyBad ? "bad reply thread id" : "no reply thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered, job ?? jobAt(replyThreadId, opened.startedAtMs)));
         if (res.state === "delivered") return { ok: true, release };
         const task = replyThreadId === "" ? "Find who is waiting for it and pass it on once" : "Look there first. If it is not there, pass it on once";
         const warning = `${opening} (${res.detail}). ${task}, exactly as it stands below:\n${given.text}`;
@@ -437,7 +439,7 @@ workflow(
           // The first try gave another reason in the brackets, so its message is found by its opening.
           const heard = id === asked && (yield* Effect.promise(() => messageRecord(runCommand, id, opening))) === "here";
           if (!heard) row({ stage: "reply", outcome: "asking", thread: id });
-          const { state } = heard ? { state: "delivered" } : yield* Effect.promise(() => deliverToThread(runCommand, id, warning));
+          const { state } = heard ? { state: "delivered" } : yield* Effect.promise(() => deliverToThread(runCommand, id, warning, false, job));
           told.push({ thread: id, state });
           if (state !== "absent") break;
         }
@@ -458,6 +460,7 @@ workflow(
             runId,
             key,
             item: itemKey,
+            job,
             links,
             choice: given.choice,
             text: given.text,
