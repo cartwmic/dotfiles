@@ -123,7 +123,7 @@ priv fn resolve_model_spec(req: Request) -> Option<ModelSpec> needs { std.sys.En
     load_seat_model(req.seat, cfg)
 }
 
-priv fn run_share(args: Vec<str>, mut record: LogRecord) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+priv fn run_share(args: Vec<str>, mut record: LogRecord) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
     let default_base = resolve_default_base()
     let default_project = std.sys.Env.var("SHX_SHARE_PROJECT") ?? "."
     let default_seat = std.sys.Env.var("SHX_SHARE_SEAT") ?? "planner"
