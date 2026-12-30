@@ -305,20 +305,7 @@ class PureRoundChoiceTest(unittest.TestCase):
                 self.assertEqual(got["choice"], choice)
                 self.assertEqual(got["ran"], ran)
                 self.assertEqual(got["one_at_a_time_with_reason"], with_reason)
-                if reasons:
-                    self.assertEqual(got["choice_reasons"], reasons)
-        # Reused-name refusal rows (owned by another assignment; refused for A then later used by B)
-        for aid, climb_rows, action_opened in (
-            ("name-owned-by-other", [], True),
-            ("refused-then-name-reused-by-b", [{"kind": "refused", "assignment": "refused-then-name-reused-by-b", "why": "guard failed"}], True),
-        ):
-            with self.subTest(case=aid):
-                got = climb.classify_assignment(aid, climb_rows, [])
-                if action_opened:
-                    got["used_tool"] = True
-                self.assertTrue(got["used_tool"])
-                self.assertEqual(got["ran"], "unknown")
-                self.assertFalse(got["one_at_a_time_with_reason"])
+                self.assertEqual(got["choice_reasons"], reasons)
 
     def test_guide_examples_parse_against_cli(self):
         import shlex
@@ -558,6 +545,32 @@ class RoundChoiceJourneyTest(unittest.TestCase):
         self.assertEqual(by_id["JOB-DUP-NAME"]["ran"], "unknown")
         self.assertTrue(by_id["JOB-REUSED-NAME"]["used_tool"])
         self.assertEqual(by_id["JOB-REUSED-NAME"]["ran"], "unknown")
+
+        fresh = self.tmp / "fresh-repo"
+        fresh.mkdir()
+        git(fresh, "init", "-q", "-b", "main")
+        git(fresh, "config", "user.email", "test@example.com")
+        git(fresh, "config", "user.name", "Test")
+        (fresh / "x.txt").write_text("1\n")
+        git(fresh, "add", ".")
+        git(fresh, "commit", "-q", "-m", "init")
+        bad_first = run_climb_cli(
+            fresh, self.env,
+            "init", "BAD_UPPER", "--goal", "g", "--check", "echo 1",
+            "--direction", "min", "--assignment", "JOB-FRESH-REFUSED",
+        )
+        self.assertEqual(bad_first.returncode, 1)
+        fresh_assign = self.tmp / "fresh-assign.json"
+        fresh_assign.write_text(json.dumps([{"id": "JOB-FRESH-REFUSED"}]))
+        fresh_rep = run_climb_cli(fresh, self.env, "report", "--assignments", str(fresh_assign), "--json")
+        self.assertEqual(fresh_rep.returncode, 0, fresh_rep.stdout + fresh_rep.stderr)
+        fresh_item = json.loads(fresh_rep.stdout)["items"][0]
+        self.assertTrue(fresh_item["used_tool"])
+        self.assertEqual(fresh_item["ran"], "unknown")
+
+        reuse = run_climb_cli(fresh, self.env, "reuse", "speed")
+        self.assertEqual(reuse.returncode, 0, reuse.stdout + reuse.stderr)
+        self.assertIn("--assignment", reuse.stdout)
 
     def test_example_3_missed_starts_dedupe_multirepo_and_action_log(self):
         extra_repo = self.tmp / "extra"

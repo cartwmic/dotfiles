@@ -605,6 +605,7 @@ def init_command(meta):
             words.append(f"--{flag}")
     for lock in meta["lock"]:
         words += ["--lock", lock]
+    words += ["--assignment", "<id>"]
     return shlex.join(words)
 
 
@@ -1393,7 +1394,7 @@ def discover_climb_logs():
 
 
 def discover_action_logs(log_paths):
-    candidates = []
+    candidates = [Path(os.environ.get("HILL_CLIMB_HOME") or Path.home() / ".hill-climb") / "actions.jsonl"]
     try:
         candidates.append(climb_home_dir() / "actions.jsonl")
     except Fail:
