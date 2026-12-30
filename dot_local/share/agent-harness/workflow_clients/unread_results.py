@@ -1125,7 +1125,10 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             if isinstance(oq, bool):
                 rec["open_question"] = oq
                 if item_id in by_id:
-                    by_id[item_id]["open_work"] = oq
+                    if oq:
+                        by_id[item_id]["open_work"] = True
+                    elif "open_work" not in op and not by_id[item_id].get("open_work"):
+                        by_id[item_id]["open_work"] = False
             elif "open_question" in prev:
                 rec["open_question"] = prev["open_question"]
             counts["board_links"][item_id] = rec
@@ -1160,7 +1163,13 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 continue
             store["seq"] = int(store.get("seq", 0)) + 1
             new_id = f"m-{store['seq']:04d}"
-            kind_u = "doc" if (u.get("kind") == "doc" or any(is_doc_url(l) for l in links_u)) else "answer"
+            raw_u_kind = str(u.get("kind") or "answer").strip().lower()
+            if raw_u_kind == "doc" or any(is_doc_url(l) for l in links_u):
+                kind_u = "doc"
+            elif raw_u_kind in ("news", "chore", "question", "unresolved"):
+                kind_u = raw_u_kind
+            else:
+                kind_u = "answer"
             eff_at = upd_at or now_s
             new_item = {
                 "id": new_id,
@@ -1170,6 +1179,8 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 "request": req_u,
                 "result": new_res or "Updated link.",
                 **({"background": u["background"]} if u.get("background") else {}),
+                **({"open_work": True} if u.get("open_work") else {}),
+                **({"author_thread": str(u["author_thread"]).strip()} if u.get("author_thread") else {}),
                 "links": links_u,
                 "asked_at": eff_at,
                 "asked_message_id": src_u,
@@ -1319,12 +1330,13 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 if a.get(fld):
                     dup[fld] = a[fld]
             cleared_ver = str(dup.get("seen_version_at") or dup.get("auto_cleared_version_at") or dup.get("seen_at") or dup.get("auto_cleared_at") or "")
-            if dup_changed and (dup.get("status") == "unread" or (upd_at and upd_at > cleared_ver)):
+            if dup_changed and (dup.get("status") == "unread" or (upd_at and upd_at >= cleared_ver)):
                 dup["status"] = "unread"
                 dup["in_backlog"] = False
                 dup["shown_count"] = 0
                 dup["kept_until_next"] = False
                 dup.pop("auto_cleared_at", None)
+                dup.pop("auto_cleared_version_at", None)
                 dup.pop("cleared_how", None)
                 dup.pop("cutover_id", None)
                 dup["seen_at"] = None
