@@ -757,6 +757,11 @@ Library/Preferences/pnpm/**
 .pi/agent/extensions/axon-playbook/**
 {{- end }}
 
+{{- if or (ne .profile "axon-work-computer") (ne (printf "%v" (dig "workChatCheck" "enabled" true .)) "true") }}
+# work-chat-check (fail-closed standalone chat check pinned to the work Pi gateway): deployed by default on the work profile (set workChatCheck.enabled to false to opt out); never deployed on personal or termux (docs/profiles.md).
+.local/bin/work-chat-check
+{{- end }}
+
 {{- if and (ne .profile "personal") (ne .profile "axon-work-computer") }}
 # System One docs accompany the desktop Git package; never deploy on Termux.
 .pi/agent/extensions/system-one

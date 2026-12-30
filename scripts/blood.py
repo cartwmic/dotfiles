@@ -832,6 +832,21 @@ def _write_deterministic_tar_gz(tar_path: Path, member_name: str, binary: Path,
             gz.write(buf.getvalue())
 
 
+def report_helpers(source_dir: Path) -> dict[str, Path]:
+    """The standalone download carries the same helpers the installed report uses."""
+    scripts = source_dir / "scripts/blood-release"
+    skills = source_dir / "dot_local/share/agent-harness/canonical/skills"
+    helpers = {
+        "repo-facts": scripts / "repo-facts",
+        "libexec/designing-the-smallest-version/scripts/repo_facts.py": scripts / "repo_facts.py",
+    }
+    for script in ("deriving-readable-docs/scripts/surfaces.py",
+                   "designing-the-smallest-version/scripts/rust_imports.py",
+                   "designing-the-smallest-version/scripts/repo_facts_io.py"):
+        helpers[f"libexec/{script}"] = skills / script
+    return helpers
+
+
 def cmd_package(out_dir: Path, tag: str, source_dir: Path = REPO) -> int:
     if not re.fullmatch(r"blood-bins-[0-9a-f]{12}", tag):
         print(f"[blood] ERROR: tag must match blood-bins-<commit12> (got {tag!r})", file=sys.stderr)
@@ -907,15 +922,8 @@ def cmd_package(out_dir: Path, tag: str, source_dir: Path = REPO) -> int:
             member = name
             extra = {}
             if name == "repo-facts":
-                # Installed commands already have these helpers. A standalone download needs them too.
                 member = "libexec/repo-facts"
-                extra[name] = source_dir / "scripts/blood-release/repo-facts"
-                extra["libexec/designing-the-smallest-version/scripts/repo_facts.py"] = source_dir / "scripts/blood-release/repo_facts.py"
-                skills = source_dir / "dot_local/share/agent-harness/canonical/skills"
-                for script in ("deriving-readable-docs/scripts/surfaces.py",
-                               "designing-the-smallest-version/scripts/rust_imports.py",
-                               "designing-the-smallest-version/scripts/repo_facts_io.py"):
-                    extra[f"libexec/{script}"] = skills / script
+                extra = report_helpers(source_dir)
             _write_deterministic_tar_gz(tar_path, member, out_exe, extra)
             digest = sha256_file(tar_path)
             pin_rows.append(f"{name} {tag} {plat} cartwmic/dotfiles {tar_name} {digest} {member}")
