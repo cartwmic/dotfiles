@@ -22,14 +22,14 @@ test "antigravity cache deduplicates across days before date filtering and skips
 }
 
 test "match_turn prefers exact unpadded window over earlier padded window and picks closest nearest reply" {
-    let w1 = TurnWindow { start_ms: 10_000, end_ms: 20_000, has_end: true, id: "t1", thread: "th1", start_iso: "s1", end_iso: "e1" }
-    let w2 = TurnWindow { start_ms: 21_000, end_ms: 30_000, has_end: true, id: "t2", thread: "th1", start_iso: "s2", end_iso: "e2" }
-    let w3 = TurnWindow { start_ms: 60_000, end_ms: 70_000, has_end: true, id: "t3", thread: "th1", start_iso: "s3", end_iso: "e3" }
+    let w1 = TurnWindow { start_ms: 10_000, end_ms: 20_000, has_end: true, id: "t1" }
+    let w2 = TurnWindow { start_ms: 21_000, end_ms: 30_000, has_end: true, id: "t2" }
+    let w3 = TurnWindow { start_ms: 60_000, end_ms: 70_000, has_end: true, id: "t3" }
     // ts = 21_500 is inside w2's exact window AND within w1's +2s pad: exact unpadded w2 must win!
     let exact2 = match_turn([w1.clone(), w2.clone()], 21_500)
     assert(exact2 is .Some(m) && m.id == "t2" && !m.nearest)
     // Open queued turn starting at 20_500 must beat w1's +2s pad for a call at 21_000!
-    let w_open = TurnWindow { start_ms: 20_500, end_ms: -1, has_end: false, id: "t-open", thread: "th1", start_iso: "s-open", end_iso: "" }
+    let w_open = TurnWindow { start_ms: 20_500, end_ms: -1, has_end: false, id: "t-open" }
     let open_hit = match_turn([w1, w_open], 21_000)
     assert(open_hit is .Some(m) && m.id == "t-open" && !m.nearest)
     // ts = 55_000 is 25s after w2 and 5s before w3: nearest must pick closer w3!
@@ -42,22 +42,20 @@ test "match_turn prefers exact unpadded window over earlier padded window and pi
 
 test "unmapped turns stay in no turn under cap, nearest-reply dollars are reported, and distinct turns are counted" {
     let costs = [CostRow { day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", kinds: [0.0, 10.0, 0.0, 0.0], tokens: [0u64, 100u64, 0u64, 0u64], t3_cap: 10.0, outside: 0.0 }]
-    let turns: Vec<Turn> = [
-        Turn { thread: "lead", day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", tokens: [0u64, 100u64, 0u64, 0u64], nearest: false },
-        Turn { thread: "lead", day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", tokens: [0u64, 50u64, 0u64, 0u64], nearest: true },
-        Turn { thread: "", day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", tokens: [0u64, 50u64, 0u64, 0u64], nearest: false },
-    ]
-    let spans: Vec<Span> = [
-        Span { id: "t1", start: "2026-12-27T10:00:00Z", end: "2026-12-27T10:01:00Z" },
-        Span { id: "t1", start: "2026-12-27T10:00:00Z", end: "2026-12-27T10:01:00Z" },
-        Span { id: "", start: "", end: "" },
-    ]
-    let c = Chats { parents: Map.new(), links: Map.new(), prs: Map.new(), seen: Set.new(), created: Map.new(), shared: Set.new(), checks: Set.new(), reviews: Map.new() }
-    take(mut c, ["lead", "", "Work (AGENT-1)", "", "2026-12-27T09:00:00Z", "0"])
-    let w = written("2026-12-27", "2026-12-27", false, false, 10.0, "0", costs, Read { turns: turns, spans: spans, no_count: 0u64 }, move c, Map.new())
+    let call = Turn { payer: "t1", day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", tokens: [0u64, 50u64, 0u64, 0u64] }
+    let near = call.clone()
+    near.nearest = true
+    let unmapped = call.clone()
+    unmapped.payer = ""
+    let spans: Map<str, Span> = Map.new()
+    spans.insert("t1", Span { thread: "lead", run: "r1", start: "2026-12-27T10:00:00Z" })
+    let book: Map<str, Chat> = Map.new()
+    take_chats(mut book, ["lead", "", "Work", "2026-12-27T09:00:00Z", "chat", ""])
+    take_messages(mut book, ["lead", "r1", "2026-12-27T10:00:00Z", "chat", "Job: AGENT-1"])
+    let w = written("2026-12-27", "2026-12-27", false, 10.0, "0", costs, Read { turns: [call.clone(), call, near, unmapped], spans: spans, no_count: 0u64 }, book)
     assert(!w.off)
     assert(w.text.contains("AGENT-1         $7.50"))
-    assert(w.text.contains("no turn                     $2.50"))
+    assert(w.text.contains("No turn                             $2.50"))
     assert(w.text.contains("Placed on the nearest reply: $2.50."))
     assert(w.text.contains("turns with tokens 1,"))
 }

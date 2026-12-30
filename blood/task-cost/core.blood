@@ -1,4 +1,4 @@
-/// Pure part of task-cost: share T3's daily cost over chats by tokens, and place each chat on a task by its links.
+/// Pure part of task-cost: share T3's daily cost over turns by their tokens.
 namespace taskcost
 
 /// One row of `t3 usage cost`: a day, provider and model with bucket dollars and tokens per kind, T3's dollar cap, and purely outside dollars.
@@ -12,10 +12,10 @@ pub struct CostRow {
     pub outside: f64,
 }
 
-/// One finished turn with its token counts per kind (fresh input, cache read, cache write, output). `thread` is whatever
-/// the cost is to be shared by: the program puts the chat and its placement there.
+/// One finished turn with its token counts per kind (fresh input, cache read, cache write, output). `payer` is whatever
+/// the cost is to be shared by: the program reads the turn's id into it and shares by chat and placement.
 pub struct Turn {
-    pub thread: str,
+    pub payer: str,
     pub day: str,
     pub provider: str,
     pub model: str,
@@ -23,35 +23,14 @@ pub struct Turn {
     pub nearest: bool = false,
 }
 
-/// Dollars of one cost row that went to one chat. `thread` is empty when no turn matched.
+/// Dollars of one cost row that went to one payer. `payer` is OUTSIDE for use outside T3 and empty when no turn matched.
 pub struct Share {
     pub day: str,
-    pub thread: str,
+    pub payer: str,
     pub provider: str,
     pub model: str,
     pub dollars: f64,
     pub nearest: bool = false,
-}
-
-/// A chat's direct tie to a task: the task key and which link gave it.
-pub struct Link {
-    pub item: str,
-    pub how: str,
-}
-
-/// From `at` on the chat worked on `item` ("several tasks" when one message named several). It holds until `until`, a day
-/// later: a long-lived chat moves on without saying so.
-pub struct Event {
-    pub at: str,
-    pub until: str,
-    pub item: str,
-    pub how: str,
-}
-
-/// What resolution found for a chat: a task key, "several tasks" or "no link", and how.
-pub struct Placed {
-    pub bucket: str,
-    pub how: str,
 }
 
 pub const KINDS: u64 = 4
@@ -116,7 +95,7 @@ priv fn has_row(costs: [CostRow], day: str, provider: str, model: str) -> bool {
 
 /// Shares every cost row over the turns of its day, provider and model, each kind of token by itself (`costs` as `merged` gives them).
 /// A turn pays for its own part of the tokens T3 counted. What no turn accounts for (helpers inside a program, turns
-/// without a count) goes to thread "". A turn with no model counts only when its provider had one model that day.
+/// without a count) goes to payer "", and what T3 says was used outside it to OUTSIDE. A turn with no model counts only when its provider had one model that day.
 pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
     let out: Vec<Share> = []
     for c in costs {
@@ -125,7 +104,7 @@ pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
             if t.day != c.day || t.provider != c.provider { continue }
             let name = if t.model.is_empty() { only_model(costs, t.day, t.provider) } else if has_row(costs, t.day, t.provider, t.model) { t.model.clone() } else { plain_model(t.model) }
             if name != c.model { continue }
-            let wkey = if t.nearest { "${t.thread}\x01near" } else { t.thread.clone() }
+            let wkey = if t.nearest { "${t.payer}\x01near" } else { t.payer.clone() }
             let w = weights.lookup(wkey) ?? [0u64, 0u64, 0u64, 0u64]
             for k in 0u64..KINDS { w[k] = w[k] + t.tokens[k] }
             weights.insert(wkey, w)
@@ -156,254 +135,14 @@ pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
             if sd > 0.0 {
                 kept = kept + sd
                 let is_near = wkey.ends_with("\x01near")
-                let real_th = if is_near { wkey[0u64..(wkey.len() - 5u64)].clone() } else { wkey.clone() }
-                out.push(Share { day: c.day.clone(), thread: real_th, provider: c.provider.clone(), model: c.model.clone(), dollars: sd, nearest: is_near })
+                let real_payer = if is_near { wkey[0u64..(wkey.len() - 5u64)].clone() } else { wkey.clone() }
+                out.push(Share { day: c.day.clone(), payer: real_payer, provider: c.provider.clone(), model: c.model.clone(), dollars: sd, nearest: is_near })
             }
         }
-        let unplaced = row_total - kept
-        if unplaced > 0.0 {
-            out.push(Share { day: c.day.clone(), thread: "", provider: c.provider.clone(), model: c.model.clone(), dollars: unplaced })
+        let outside = std.num.max(0.0, row_total - c.t3_cap)
+        for rest in [(OUTSIDE, outside), ("", row_total - outside - kept)] {
+            if rest.1 > 0.0 { out.push(Share { day: c.day.clone(), payer: rest.0.clone(), provider: c.provider.clone(), model: c.model.clone(), dollars: rest.1 }) }
         }
     }
     out
-}
-
-priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
-priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
-
-/// Board keys such as AGENT-713 in a text, in order, each once. A key is 2+ capitals, a dash and digits, standing alone.
-pub fn item_keys(text: str) -> Vec<str> {
-    let keys: Vec<str> = []
-    let n = text.len()
-    let i = 0u64
-    while i < n {
-        let start = i
-        while i < n && is_upper(text.byte(i)) { i = i + 1u64 }
-        let letters = i - start
-        let before_ok = start == 0u64 || !(is_upper(text.byte(start - 1u64)) || is_digit(text.byte(start - 1u64)) || text.byte(start - 1u64) == '-' || (text.byte(start - 1u64) >= 'a' && text.byte(start - 1u64) <= 'z'))
-        if letters >= 2u64 && i < n && text.byte(i) == '-' && before_ok {
-            let d = i + 1u64
-            while d < n && is_digit(text.byte(d)) { d = d + 1u64 }
-            let after_ok = d >= n || !(is_digit(text.byte(d)) || is_upper(text.byte(d)) || (text.byte(d) >= 'a' && text.byte(d) <= 'z'))
-            if d > i + 1u64 && after_ok {
-                let prefix = text[start..(i + 1u64)].clone()
-                let key = text[start..d].clone()
-                if !keys.contains(key) { keys.push(key) }
-                i = d
-                // Expand shorthand like AGENT-7/8 or AGENT-7/8/9 into each key.
-                while i + 1u64 < n && text.byte(i) == '/' && is_digit(text.byte(i + 1u64)) {
-                    let s = i + 1u64
-                    let e = s
-                    while e < n && is_digit(text.byte(e)) { e = e + 1u64 }
-                    let more_ok = e >= n || !(is_digit(text.byte(e)) || is_upper(text.byte(e)) || (text.byte(e) >= 'a' && text.byte(e) <= 'z'))
-                    if !more_ok { break }
-                    let more = "${prefix}${text[s..e]}"
-                    if !keys.contains(more) { keys.push(more) }
-                    i = e
-                }
-                continue
-            }
-        }
-        if i == start { i = i + 1u64 }
-    }
-    keys
-}
-
-/// The keys on lines that start with `prefix` (for a pull request: "Plane:").
-pub fn keys_on_lines(text: str, prefix: str) -> Vec<str> {
-    let keys: Vec<str> = []
-    for line in text.lines() {
-        let l = line.trim()
-        if !l.starts_with(prefix) { continue }
-        for k in item_keys(l) {
-            if !keys.contains(k) { keys.push(k.clone()) }
-        }
-    }
-    keys
-}
-
-/// The chat ids after "Given to:" in a text.
-pub fn given_to(text: str) -> Vec<str> {
-    let ids: Vec<str> = []
-    let tag = "Given to:"
-    let from = 0u64
-    loop {
-        let at = text.find_from(tag, from) catch { _ => break }
-        let i = at + tag.len()
-        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i = i + 1u64 }
-        let s = i
-        while i < text.len() && !(text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\r' || text.byte(i) == '\t' || text.byte(i) == ',' || text.byte(i) == '"') { i = i + 1u64 }
-        if i > s {
-            let id = text[s..i].clone()
-            if !ids.contains(id) { ids.push(id) }
-        }
-        from = i
-    }
-    ids
-}
-
-/// What a message says about the chat's task: the key, and whether it gives the task or only names it.
-/// A task is given by an "Item:" or "Board item:" line, by a key the message addresses ("AGENT-7: ...", "one job more, AGENT-7,
-/// ..."), or by the only key in the opening of a chat's first message. Any other key in the first 120 bytes is only named
-/// ("close AGENT-7 when he has read it"). An address or item line with several keys gives "several tasks".
-pub fn subject(text: str, first: bool) -> Option<Event> {
-    for line in text.lines() {
-        let l = line.trim()
-        if !l.starts_with("Item:") && !l.starts_with("Board item:") { continue }
-        let keys = item_keys(l)
-        if keys.is_empty() { continue }
-        return .Some(Event { at: "", until: "", item: if keys.len() == 1u64 { keys[0u64].clone() } else { "several tasks" }, how: "message" })
-    }
-    let end = std.num.min(120u64, text.len())
-    while end < text.len() && text.byte(end) != ' ' && text.byte(end) != '\n' { end = end + 1u64 }
-    let head = text[0u64..end].trim()
-    let keys = item_keys(head)
-    if keys.is_empty() { return .None }
-    let key = keys[0u64].clone()
-    let at = head.find(key) catch { _ => return .None }
-    let after = at + key.len()
-    // "AGENT-7/8: ..." is about both.
-    if after + 1u64 < head.len() && head.byte(after) == '/' && is_digit(head.byte(after + 1u64)) {
-        return .Some(Event { at: "", until: "", item: "several tasks", how: "message" })
-    }
-    let before = at
-    while before > 0u64 && head.byte(before - 1u64) == ' ' { before = before - 1u64 }
-    let opens = before == 0u64 || head.byte(before - 1u64) == ',' || head.byte(before - 1u64) == ':' || head.byte(before - 1u64) == '.' || head.byte(before - 1u64) == ']'
-    let closes = after < head.len() && (head.byte(after) == ',' || head.byte(after) == ':')
-    let given = (opens && closes) || (keys.len() == 1u64 && (before == 0u64 || first))
-    .Some(Event { at: "", until: "", item: key, how: if given { "message" } else { "named" } })
-}
-
-/// What is known about the chats.
-pub struct Book {
-    pub links: Map<str, Vec<Link>>,
-    pub events: Map<str, Vec<Event>>,
-    pub parents: Map<str, str>,
-    pub created: Map<str, str>,
-    /// Chats that run all tasks at once (Main, the Coordinator).
-    pub shared: Set<str>,
-    /// Chats that a workflow started to check or land something.
-    pub checks: Set<str>,
-}
-
-/// The lines that are no task.
-pub fn is_rest(bucket: str) -> bool {
-    bucket == "all tasks" || bucket == "checks" || bucket == "several tasks" || bucket == "no link" || bucket == "no turn"
-}
-
-/// The pull request ("owner/repo#12") that a review chat's title names, else empty.
-pub fn reviewed(title: str) -> str {
-    if !title.starts_with("Review ") { return "" }
-    for w in title.split(" ") {
-        let hash = w.find("#") catch { _ => continue }
-        if hash == 0u64 || !w[0u64..hash].contains("/") { continue }
-        let end = hash + 1u64
-        while end < w.len() && is_digit(w.byte(end)) { end = end + 1u64 }
-        if end > hash + 1u64 { return w[0u64..end].clone() }
-    }
-    ""
-}
-
-/// Whether a workflow's chat is a check or a landing, by the names our workflows give them.
-pub fn is_check(title: str) -> bool {
-    for name in ["Vouch ", "Intent check ", "Dropped-asks ", "Diff review ", "Land ", "steward-"] {
-        if title.starts_with(name) { return true }
-    }
-    false
-}
-
-/// Places one turn. A chat tied to one task puts all its turns there, but when only a dated message or
-/// comment ties it, the turns before that stay "several tasks". In a chat that several tasks were given to or named in, a turn goes to the task given last before it began (`events` are in order of time). That holds for a day, and a
-/// message that names the task again renews it. A turn before the first known time, one after a message that only named another task, and one during which the task changed stay "several tasks".
-/// Main and the Coordinator serve "all tasks", and workflow checks and landings are "checks", whatever they are linked to. A chat with no tie is placed where its parent chat stood when it was made.
-pub fn place(thread: str, start: str, end: str, book: Book) -> Placed {
-    let cur = thread.clone()
-    let from = start.clone()
-    let to = end.clone()
-    let via_parent = false
-    for _ in 0u64..32u64 {
-        if book.shared.contains(cur) {
-            return Placed { bucket: "all tasks", how: if via_parent { "helper of Main or the Coordinator" } else { "Main or the Coordinator" } }
-        }
-        if book.checks.contains(cur) { return Placed { bucket: "checks", how: "workflow" } }
-        let own = book.links.lookup(cur) ?? []
-        let events = book.events.lookup(cur) ?? []
-        let items: Vec<str> = []
-        let hows: Vec<str> = []
-        for l in own.view_of() {
-            if !items.contains(l.item) { items.push(l.item.clone()) }
-            if !hows.contains(l.how) { hows.push(l.how.clone()) }
-        }
-        let mixed = false
-        for e in events.view_of() {
-            if e.item == "several tasks" { mixed = true }
-            if e.item == "several tasks" || e.how == "named" { continue }
-            if !items.contains(e.item) { items.push(e.item.clone()) }
-            if own.is_empty() && !hows.contains(e.how) { hows.push(e.how.clone()) }
-        }
-        // A name alone is no tie, but beside a tie that only messages gave it is a reason to doubt.
-        if own.is_empty() && !items.is_empty() {
-            for e in events.view_of() { if e.how == "named" && !items.contains(e.item) { mixed = true } }
-        }
-        if !items.is_empty() || mixed {
-            hows.sort()
-            let how = std.text.join(hows, "+")
-            let bucket = if items.is_empty() { "several tasks" } else { items[0u64].clone() }
-            if own.is_empty() && !mixed && items.len() == 1u64 {
-                let first_given = ""
-                for e in events.view_of() {
-                    if e.how != "named" {
-                        first_given = e.at.clone()
-                        break
-                    }
-                }
-                if !first_given.is_empty() && first_given > from {
-                    bucket = "several tasks"
-                    how = "before the first known time: ${items[0u64]}"
-                }
-            }
-            if items.len() > 1u64 || mixed {
-                items.sort()
-                bucket = "several tasks"
-                how = "before the first known time"
-                let until = ""
-                for e in events.view_of() {
-                    if e.at > from { break }
-                    if e.how != "named" || e.item == bucket { until = e.until.clone() }
-                    if e.how == "named" {
-                        if e.item != bucket && bucket != "several tasks" {
-                            bucket = "several tasks"
-                            how = "a message only named another task"
-                        }
-                    } else {
-                        bucket = e.item.clone()
-                        how = if e.item == "several tasks" { "one message for several" } else { "by time, ${e.how} (since ${e.at})" }
-                    }
-                }
-                if bucket != "several tasks" && from > until {
-                    bucket = "several tasks"
-                    how = "nothing newer than a day"
-                }
-                for e in events.view_of() {
-                    if e.at > from && e.at <= to && e.item != bucket && bucket != "several tasks" {
-                        bucket = "several tasks"
-                        how = "changed during the turn"
-                    }
-                }
-                if bucket == "several tasks" { how = "${how}: ${std.text.join(items, " ")}" }
-            }
-            if via_parent { how = "parent chat (${how})" }
-            return Placed { bucket: bucket, how: how }
-        }
-        let p = book.parents.lookup(cur) ?? ""
-        if p.is_empty() || p == cur { break }
-        let made = book.created.lookup(cur) ?? ""
-        if !made.is_empty() {
-            from = made.clone()
-            to = made
-        }
-        cur = p
-        via_parent = true
-    }
-    Placed { bucket: "no link", how: "none" }
 }
