@@ -40,12 +40,13 @@ pub struct LogRow {
     pub pick_item: Option<str>
     pub pick_model: Option<str>
     pub reading_utc: Option<str>
+    pub running_plans: Map<str, str> = Map.new()
+    pub over_pace_plans: Vec<str> = []
     pub running_count: u64 = 0
     pub backlog_total: u64 = 0
     pub backlog_available: u64 = 0
     pub paused_count: u64 = 0
     pub finished_count: u64 = 0
-    pub pause: Option<str> = .None
     pub wake: Option<str> = .None
     pub move_first: Option<str> = .None
     pub wake_model: Option<str> = .None
@@ -179,7 +180,10 @@ pub fn net_new_from_rows(rows: Vec<SqlThreadRow>, since_by_driver: Map<str, i64>
 
 pub fn format_table(r: PickReport) -> str {
     let out = "${r.summary}\nLast allowance scan: ${r.reading_utc ?? "none"}\n"
-    if r.pause is .Some(k) { out.push("Pause $k first.\n") }
+    for key in r.running {
+        if r.running_plans.lookup(key) is .Some(plan) { out.push("  $key running on $plan\n") }
+    }
+    for plan in r.over_pace_plans { out.push("  $plan: over pace\n") }
     if r.move_first is .Some(k) { out.push("Consider moving $k to the account with room.\n") }
     out.push("${r.running.len()} running, ${r.paused.len()} paused, ${r.finished} finished.\n\nModels:\n")
     for m in r.models { out.push("  ${m.name} (${m.model}): ${if m.eligible { "ready" } else { "wait" }} — ${m.reason}\n") }
@@ -476,7 +480,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
                 .Some(rs)
             } else { .None }
             let logged_waits: Option<Vec<str>> = if rep.owner_waits.is_empty() { .None } else { .Some(rep.owner_waits.clone()) }
-            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome, pick_item: item_key, pick_model: model_name, reading_utc: rep.reading_utc.clone(), running_count: rep.running.len(), backlog_total: rep.backlog_total, backlog_available: rep.backlog_available, paused_count: rep.paused.len(), finished_count: rep.finished, pause: rep.pause.clone(), wake: rep.wake.clone(), move_first: rep.move_first.clone(), wake_model: rep.wake_model.clone(), waiting_count: rep.waiting.len(), owner_wait_count: rep.owner_wait_count, owner_waits: logged_waits, duration_ms: timer.elapsed_ms(), wait_reasons: reasons, error: .None })
+            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome, pick_item: item_key, pick_model: model_name, reading_utc: rep.reading_utc.clone(), running_count: rep.running.len(), running_plans: rep.running_plans.clone(), over_pace_plans: rep.over_pace_plans.clone(), backlog_total: rep.backlog_total, backlog_available: rep.backlog_available, paused_count: rep.paused.len(), finished_count: rep.finished, wake: rep.wake.clone(), move_first: rep.move_first.clone(), wake_model: rep.wake_model.clone(), waiting_count: rep.waiting.len(), owner_wait_count: rep.owner_wait_count, owner_waits: logged_waits, duration_ms: timer.elapsed_ms(), wait_reasons: reasons, error: .None })
             let text = if cli.as_json { "${std.json.encode(rep)}\n" } else { format_table(rep) }
             try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
         },

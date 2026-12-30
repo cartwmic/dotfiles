@@ -555,9 +555,21 @@ def day_of(when):
     return when.astimezone().date().isoformat()
 
 
-def is_due(row, today):
+{{ if eq .profile "personal" }}def is_due(row, now):
     """An open row is due once a day: for its first message, or for its line that says how long it is open, until it is done or closed."""
-    return row["state"] == "open" and row["last_sent"] < today
+    if row["state"] != "open":
+        return False
+    sent = row["last_sent"]
+    if not sent:
+        return True
+    today = day_of(now)
+    if len(sent) == 10:
+        return sent < today
+    sent_at = parse(sent)
+    return day_of(sent_at) < today and (now - sent_at) >= datetime.timedelta(hours=8)
+{{ else }}def is_due(row, today):
+    """An open row is due once a day: for its first message, or for its line that says how long it is open, until it is done or closed."""
+    return row["state"] == "open" and row["last_sent"] < today{{ end }}
 
 
 def read_window(out):
@@ -569,7 +581,7 @@ def read_window(out):
 
 def to_judge(row, win):
     """Is this row judged again in this run? A tracked one always, because the work on it can stop at any time. One the Coordinator knows only when its line of the day is due, or was not delivered."""
-    return row["state"] == "tracked" or is_due(row, win["today"]) or (row["state"] == "open" and row["pending"] not in ("", win["run_id"]))
+    return row["state"] == "tracked" or is_due(row, {{ if eq .profile "personal" }}parse(win["now"]){{ else }}win["today"]{{ end }}) or (row["state"] == "open" and row["pending"] not in ("", win["run_id"]))
 
 
 def cmd_inputs(a, stats):
@@ -594,7 +606,7 @@ def cmd_inputs(a, stats):
         stats["ignored_internal_promises"] = len(internal)
         rows = [r for r in rows if r["type"] != "promise" or (r["thread"], r["time"]) not in internal]
 {{ else }}        threads = db.execute(THREADS_SQL, window).fetchall() if start < end else []
-{{ end }}        due = [r["id"] for r in rows if is_due(r, today)]
+{{ end }}        due = [r["id"] for r in rows if is_due(r, {{ if eq .profile "personal" }}now{{ else }}today{{ end }})]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]
         look = tracked and day_of(parse(start)) < today   # once a day also without a message of the owner: work that has stopped makes none. `start` is when the last run looked, not when it ended, which can be after midnight
@@ -781,7 +793,7 @@ def cmd_settle(a, stats):
 
         def send(row, reason, verdict):
             sent.append({"id": row["id"], "reason": reason, "thread": row["thread"], "target": row["target"], "words": row["words"], "verdict": verdict["verdict"], "evidence": verdict["evidence"]})
-            row["last_sent"], row["pending"] = today, run_id
+            row["last_sent"], row["pending"] = {{ if eq .profile "personal" }}fmt(now.replace(microsecond=0)){{ else }}today{{ end }}, run_id
 
         dropped = set()
         for r in reg:
@@ -813,7 +825,7 @@ def cmd_settle(a, stats):
                 elif led["pending"] and led["pending"] != run_id:   # before the line of the day: a finding nobody received is told in full
                     c["redeliver"] += 1
                     send(led, "redeliver", v)
-                elif is_due(led, today):
+                elif is_due(led, {{ if eq .profile "personal" }}parse(win["now"]){{ else }}today{{ end }}):
                     c["resend"] += 1
                     send(led, "standing", v)
                 continue
@@ -1425,13 +1437,17 @@ def cmd_merge_verdicts(a, stats):
 # ---- ack, close ----
 
 def cmd_ack(a, stats):
-    with locked():
+{{ if eq .profile "personal" }}    ack_now = (parse(a.now) if a.now else utcnow()).replace(microsecond=0)
+    sent_at = fmt(ack_now)
+{{ end }}    with locked():
         header, rows = read_ledger()
         n = 0
         for r in rows:
             if r["pending"] == a.run_id:
                 r["pending"] = ""
-                n += 1
+{{ if eq .profile "personal" }}                if not r["last_sent"] or len(r["last_sent"]) == 10 or parse(r["last_sent"]) <= ack_now:
+                    r["last_sent"] = sent_at
+{{ end }}                n += 1
         if n:
             write_ledger(header, rows)
     stats.update(cleared=n, run_id=a.run_id)
@@ -1505,7 +1521,8 @@ def cli(argv, stats):
     p.add_argument("--now")
 {{ end }}    p = sub.add_parser("ack")
     p.add_argument("--run-id", required=True)
-    p = sub.add_parser("close")
+{{ if eq .profile "personal" }}    p.add_argument("--now")
+{{ end }}    p = sub.add_parser("close")
     p.add_argument("id")
     p.add_argument("--why", required=True)
     p.add_argument("--false", action="store_true")
