@@ -1829,61 +1829,72 @@ process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
 const replyFile=path.join(bin,'wrong-check-reply.json');
 const callsFile=path.join(bin,'wrong-check-calls.jsonl');
 const readCalls=()=>fs.existsSync(callsFile)?fs.readFileSync(callsFile,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];
+const parsePayload=call=>{
+  const text=call.app==='agy'?JSON.parse(call.stdin).message.content:call.stdin;
+  const idx=text.indexOf('\n\nINPUT:\n');
+  return {prompt:idx>=0?text.slice(0,idx):call.argv.join(' '), data:JSON.parse(idx>=0?text.slice(idx+9):text)};
+};
 says=name=>name===first.name?{fits:false,fitsReason:'It drops line 2.'}:{};
 await review();
-// 1. Raising reviewer failure must NOT fall back to the other reviewer seat, and --owner still allows escalating directly to the owner
+// 1. Raising reviewer failure must NOT fall back to the other reviewer seat
 fs.writeFileSync(replyFile,JSON.stringify({fail:true}));
-assert.throws(()=>cli('settle','7',doubt(first),'wrong','Lead says wrong.','price.py:1'),/No reviewer answered/);
+assert.throws(()=>cli('settle','7',doubt(first),'wrong','Lead says wrong.','ev-ref-001'),/No reviewer answered/);
 const failCalls=readCalls();
 assert.equal(failCalls.length,1,'must only call the raising reviewer, never fall back to another seat');
 assert(failCalls[0].argv.includes(first.model),'must invoke the raising reviewer model');
-assert(failCalls[0].stdin.includes('It drops line 2.') && failCalls[0].stdin.includes('Lead says wrong.') && failCalls[0].stdin.includes('price.py:1'),'reviewer must receive finding, rebuttal, and proof');
-// 2. Raising reviewer disagrees -> saves disagreement cleanly, prints all three choices, blocks land
-fs.rmSync(callsFile,{force:true});
-fs.writeFileSync(replyFile,JSON.stringify({agreed:false,reason:'Agent order is not owner approval.'}));
-const out=cli('settle','7',doubt(first),'wrong','Coordinator ordered this cut.','msg-1');
-assert.match(out,/disagreed.*Saved the disagreement.*`fixed`.*`cut`.*--owner/);
-const disCalls=readCalls();
-assert.equal(disCalls.length,1);
-assert(disCalls[0].argv.includes(first.model));
-assert(disCalls[0].stdin.includes('Coordinator ordered this cut.') && disCalls[0].stdin.includes('msg-1'));
-await reject('',/Reviewer .* disagreed/,[7],'',{change:null});
-// 3. Before any owner card is opened, a valid proof that the raising reviewer agrees with clears the single-reviewer fits mark and merges with no extra owner card
+const failParsed=parsePayload(failCalls[0]);
+assert.equal(failParsed.data.finding.breaks,'It drops line 2.');
+assert.equal(failParsed.data.reason,'Lead says wrong.');
+assert.equal(failParsed.data.proof,'ev-ref-001');
+assert(failParsed.prompt.includes('is NOT proof') && failParsed.prompt.includes('owner decision card'));
+// 2. Raising reviewer agrees -> clears single-reviewer fits mark and merges with no extra owner card
 fs.rmSync(callsFile,{force:true});
 fs.rmSync(file('decision'),{force:true});
 fs.writeFileSync(replyFile,JSON.stringify({agreed:true,reason:'Owner decision card covers this.'}));
-const agreeOut=cli('settle','7',doubt(first),'wrong','Owner approved this on card 123.','card 123');
+const agreeOut=cli('settle','7',doubt(first),'wrong','The shared version stamp is approved.','owner-card-ref-999');
 assert.match(agreeOut,/agreed/);
 const agreeCalls=readCalls();
 assert.equal(agreeCalls.length,1);
 assert(agreeCalls[0].argv.includes(first.model));
-assert(agreeCalls[0].stdin.includes('Owner approved this on card 123.') && agreeCalls[0].stdin.includes('card 123'));
+const agreeParsed=parsePayload(agreeCalls[0]);
+assert.equal(agreeParsed.data.finding.breaks,'It drops line 2.');
+assert.equal(agreeParsed.data.reason,'The shared version stamp is approved.');
+assert.equal(agreeParsed.data.proof,'owner-card-ref-999');
 const got=await land('',[7],'',{change:null});
 assert.equal(got.outcome,'merged',JSON.stringify(got));
 assert(!fs.existsSync(file('decision')),'no owner card should open when raising reviewer agrees on a single-reviewer fits finding');
-// 4. Retrying a saved disagreement with --owner reuses the saved verdict without a second reviewer call, and --owner also works when the reviewer is unavailable
+// 3. On round 2, raising reviewer disagrees -> saves disagreement cleanly, refuses retrying wrong without --owner, blocks land, and --owner reuses saved verdict + existing card
 git('switch','-q','price'); fs.writeFileSync(file('price.py'),"print('a  b')\n"); git('commit','-qam','round2'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD'));
 await review();
 const r2Doubt='2-'+first.name+'-fits';
 fs.rmSync(callsFile,{force:true});
 fs.writeFileSync(replyFile,JSON.stringify({agreed:false,reason:'Agent order is not owner approval.'}));
-assert.match(cli('settle','7',r2Doubt,'wrong','Coordinator ordered this cut.','msg-1'),/Saved the disagreement/);
-assert.equal(readCalls().length,1);
-const retryOut=cli('settle','7',r2Doubt,'wrong','Coordinator ordered this cut.','msg-1','--owner',
+const out=cli('settle','7',r2Doubt,'wrong','Coordinator ordered this cut.','coord-msg-42');
+assert.match(out,/disagreed.*Saved the disagreement.*`fixed`.*`cut`.*--owner/);
+const disCalls=readCalls();
+assert.equal(disCalls.length,1);
+assert.equal(parsePayload(disCalls[0]).data.proof,'coord-msg-42');
+await reject('',/Reviewer .* disagreed/,[7],'',{change:null});
+assert.throws(()=>cli('settle','7',r2Doubt,'wrong','Tweaked rebuttal.','different-proof'),/already disagreed/);
+assert.equal(readCalls().length,1,'must not re-call reviewer to fish for agreement after disagreement');
+const ownerArgs=['settle','7',r2Doubt,'wrong','Coordinator ordered this cut.','coord-msg-42','--owner',
   '--happened','2026-12-30 The reviewer rejected the agent-order rebuttal.',
   '--today','The change stays held until you decide.',
   '--question','Merge even though the reviewer still says line 2 is dropped?',
   '--approve','Merge as it is without restoring line 2',
-  '--reject','Hold the merge until line 2 is restored');
+  '--reject','Hold the merge until line 2 is restored'];
+const retryOut=cli(...ownerArgs);
 assert.match(retryOut,/Asked the owner: card /);
 assert.equal(readCalls().length,1,'retrying with --owner must reuse saved disagreement without calling the reviewer again');
-// 5. Direct --owner escalation when the raising reviewer is unavailable (fail: true) succeeds without calling the unavailable seat
+const dupOut=cli(...ownerArgs);
+assert.match(dupOut,/Already asked the owner: card /);
+// 4. On round 3, direct --owner escalation works when the raising reviewer is unavailable (0 calls)
 git('switch','-q','price'); fs.writeFileSync(file('price.py'),"print('a   b')\n"); git('commit','-qam','round3'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD'));
 await review();
 const r3Doubt='3-'+first.name+'-fits';
 fs.rmSync(callsFile,{force:true});
 fs.writeFileSync(replyFile,JSON.stringify({fail:true}));
-const directOwnerOut=cli('settle','7',r3Doubt,'wrong','Reviewer seat unavailable, escalating to owner.','price.py:1','--owner',
+const directOwnerOut=cli('settle','7',r3Doubt,'wrong','Reviewer seat unavailable, escalating to owner.','ev-ref-003','--owner',
   '--happened','2026-12-30 Raising reviewer seat was unavailable.',
   '--today','The change stays held until you decide.',
   '--question','Merge even though the raising reviewer seat could not re-check line 2?',
@@ -1892,6 +1903,23 @@ const directOwnerOut=cli('settle','7',r3Doubt,'wrong','Reviewer seat unavailable
 assert.match(directOwnerOut,/Asked the owner: card /);
 assert.equal(readCalls().length,0,'direct --owner escalation must not block on an unavailable reviewer seat');
 """)
+
+    def test_accept_wrong_check_parser(self):
+        import importlib.util, sys
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        spec = importlib.util.spec_from_file_location("reviewer_read", root / "dot_local/share/agent-harness/workflow_clients/reviewer_read.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(root / "dot_local/share/agent-harness/workflow_clients"))
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.path.pop(0)
+        self.assertEqual(mod.accept_wrong_check({"agreed": True, "reason": "  Owner   card.  "}), {"agreed": True, "reason": "Owner card."})
+        self.assertEqual(mod.accept_wrong_check({"agreed": False, "reason": "Not proof."}), {"agreed": False, "reason": "Not proof."})
+        for bad in [{"agreed": "yes", "reason": "x"}, {"agreed": True, "reason": "   "}, {}]:
+            with self.assertRaises(ValueError):
+                mod.accept_wrong_check(bad)
 
     def test_what_closes_a_doubt_without_the_question(self):
         self.journey(r"""

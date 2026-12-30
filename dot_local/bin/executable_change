@@ -370,19 +370,19 @@ async function settle() {
     const given = { mark, reason, at: new Date().toISOString(), card: "" };
     let intentDoc = {};
     try { intentDoc = JSON.parse(fs.readFileSync(path.join(state, "intents", record.rounds.at(-1).intent + ".json"), "utf8")); } catch {}
+    let wrongLogMsg = "";
     if (approved) {
       if (choice === "wrong" && extra.length === 1) {
         given.proof = extra[0];
         if (needsWrongCheck(record, finding)) {
           const prev = record.marks[id];
-          const sameDisagreement = prev?.wrongCheck && !prev.wrongCheck.agreed && prev.wrongCheck.reviewer === finding.reviewer &&
-            prev.reason === reason && prev.proof === given.proof;
-          if (sameDisagreement) {
+          const priorDisagreement = prev?.wrongCheck && !prev.wrongCheck.agreed && prev.wrongCheck.reviewer === finding.reviewer;
+          if (priorDisagreement) {
+            if (!owner) {
+              throw Error("Reviewer " + prev.wrongCheck.reviewer + " already disagreed that " + id + " is wrong (" + prev.wrongCheck.reason + "). Fix it (`fixed`), mark it `cut`, or rerun with --owner and the story/question flags.");
+            }
             given.wrongCheck = prev.wrongCheck;
             Object.assign(cutAction, { repo, pr: record.pr, finding: id, wrong_check_agreed: false, wrong_check_reviewer: given.wrongCheck.reviewer, wrong_check_reused: true });
-            if (!owner) {
-              console.log("Reviewer " + given.wrongCheck.reviewer + " already disagreed that " + id + " is wrong (" + given.wrongCheck.reason + "). Fix it (`fixed`), mark it `cut`, or rerun with --owner and the story/question flags.");
-            }
           } else if (!owner) {
             const payload = JSON.stringify({
               reviewer: finding.reviewer,
@@ -395,11 +395,9 @@ async function settle() {
             const checkedWrong = JSON.parse(out.trim());
             given.wrongCheck = { agreed: !!checkedWrong.agreed, reviewer: checkedWrong.reviewer || finding.reviewer, reason: checkedWrong.reason || "", at: new Date().toISOString() };
             Object.assign(cutAction, { repo, pr: record.pr, finding: id, wrong_check_agreed: given.wrongCheck.agreed, wrong_check_reviewer: given.wrongCheck.reviewer, wrong_check_model: checkedWrong.model || "", wrong_check_s: checkedWrong.reader_s ?? null });
-            if (given.wrongCheck.agreed) {
-              console.log("Reviewer " + given.wrongCheck.reviewer + " agreed " + id + " is wrong: " + given.wrongCheck.reason);
-            } else {
-              console.log("Reviewer " + given.wrongCheck.reviewer + " disagreed that " + id + " is wrong (" + given.wrongCheck.reason + "). Saved the disagreement. Fix it (`fixed`), mark it `cut`, or rerun with --owner and the story/question flags.");
-            }
+            wrongLogMsg = given.wrongCheck.agreed
+              ? "Reviewer " + given.wrongCheck.reviewer + " agreed " + id + " is wrong: " + given.wrongCheck.reason
+              : "Reviewer " + given.wrongCheck.reviewer + " disagreed that " + id + " is wrong (" + given.wrongCheck.reason + "). Saved the disagreement. Fix it (`fixed`), mark it `cut`, or rerun with --owner and the story/question flags.";
           }
         } else if (owner) {
           throw Error("Use fixed 'repair', wrong 'claim and rebuttal' 'evidence reference', or cut small|noticeable|safety|proof|cost 'loss' 'reason' 'recommendation'");
@@ -453,7 +451,11 @@ async function settle() {
       checked(record);
       const retry = given.cut && record.marks[id]?.cut && !closed && old.reason === reason && previous.loss === given.cut.loss &&
         previous.impact === detail && previous.recommendation === given.cut.recommendation && previous.list === given.cut.list && !!old.card === owner;
-      if (owner && (!retry || old.card === "asking")) {
+      const wrongOwnerRetry = !given.cut && owner && old?.card && !closed && old.mark === "declined" &&
+        old.reason === reason && old.proof === given.proof &&
+        old.question === given.question && old.approveText === given.approveText && old.rejectText === given.rejectText;
+      if (wrongOwnerRetry) Object.assign(given, { at: old.at, card: old.card });
+      if (owner && ((!retry && !wrongOwnerRetry) || old.card === "asking")) {
         if (answer && answer.choice !== "approve") throw Error("The owner said no to " + id + ". Fix it");
         const again = (await refusedBefore(record, key => key === prefix ? answer : io.evidence("answer", key))).find(item => item.id === id);
         if (again) throw Error(id + " is " + again.before + " again, and the owner said no to this fault. Fix it");
@@ -472,7 +474,9 @@ async function settle() {
         }
       }
       if (owner) {
-        if (given.card === "asking") {
+        if (wrongOwnerRetry) {
+          console.log("Already asked the owner: card " + given.card);
+        } else if (given.card === "asking") {
           const background = formatStory(settleStory);
           given.card = askCard({ ...markQuestion(record, id, given), story: settleStory, background });
           console.log("Asked the owner: card " + given.card);
@@ -484,7 +488,8 @@ async function settle() {
         given.cut.comment = recordCut(record, finding, given);
         console.log("Recorded on " + given.cut.list + " comment " + given.cut.comment);
       }
-      if (!retry || previous.comment !== given.cut.comment) record = await io.addUnlessHeld(record.pr, checked);
+      if (!wrongOwnerRetry && (!retry || previous.comment !== given.cut.comment)) record = await io.addUnlessHeld(record.pr, checked);
+      if (wrongLogMsg) console.log(wrongLogMsg);
     } finally { if (lock) lock.close(); }
     const { serious, already } = record.findings.find(item => item.id === id);
     if (!approved && !owner && mark !== "fixed" && serious && !already) {
