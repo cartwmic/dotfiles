@@ -148,6 +148,7 @@ class LeadNextCli(unittest.TestCase):
         env.update({
             "HOME": str(self.dir),
             "TZ": "UTC",
+            "XDG_STATE_HOME": str(self.dir / ".local/state"),
             "LEAD_NEXT_NOW": now,
             "LEAD_NEXT_STATE_DIR": str(self.state_dir),
             "LEAD_NEXT_LOG": str(self.log_path),
@@ -744,6 +745,30 @@ fi
         self.assertIn("Resume JOB-6", resumed["summary"])
         self.assertIn("Backlog: 5 items, 1 with no recorded block", resumed["summary"])
 
+    def test_running_plan_outside_rotation(self):
+        seats = json.loads(self.seat_models.read_text())
+        seats["lead_rotation"] = [m for m in seats["lead_rotation"] if m["instanceId"] != "codex"]
+        self.seat_models.write_text(json.dumps(seats))
+        self._add_thread("current", "codex", "2026-12-24T01:00:00Z", title="JOB-4")
+        self.plane_file.write_text(json.dumps([dict(key="JOB-4", group="started", handoff="Given to: current")]))
+        self._write_allowances("2026-12-25T06:58:00Z", [
+            dict(driver="codex", key="kx", kind="weekly", state="ok", left=50, headroomPerHour=-0.5),
+            dict(driver="codex", key="ky", kind="weekly", state="ok", left=40, overPace=True)])
+        report = json.loads(self.run_cli("--json").stdout)
+        text = self.run_cli().stdout
+        self.assertEqual(report["running_plans"], {"JOB-4": "codex"})
+        self.assertNotIn("codex", [m["instanceId"] for m in report["models"]])
+        self.assertEqual(text.count("codex: over pace"), 1)
+        self.assertEqual(report["over_pace_plans"], ["codex"])
+        rows = self._log_rows()
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(row["running_plans"], report["running_plans"])
+            self.assertEqual(row["over_pace_plans"], ["codex"])
+            self.assertNotIn("pause", row)
+        stale = json.loads(self.run_cli("--json", now="2026-12-25T10:00:00Z").stdout)
+        self.assertEqual(stale["over_pace_plans"], [])
+
     def test_wait_end_and_lead_replacement(self):
         self._add_thread("old", "codex", "2026-12-23T02:00:00Z", "2026-12-24T02:00:00Z", title="JOB-3")
         self._add_thread("new", "codex", "2026-12-24T01:00:00Z", title="JOB-4")
@@ -764,7 +789,16 @@ fi
         r = read()
         with self.subTest("stale assignment"):
             self.assertEqual(r["running"], ["JOB-4"])
-            self.assertEqual(r["pause"], "JOB-4")
+            text = self.run_cli().stdout
+            self.assertNotIn("pause", r)
+            for row in self._log_rows()[-2:]:
+                self.assertNotIn("pause", row)
+            self.assertEqual([line.strip() for line in text.splitlines() if "JOB-4" in line],
+                             ["JOB-4 running on codex"])
+            self.assertEqual(r["running_plans"], {"JOB-4": "codex"})
+            self.assertTrue(any(m["instanceId"] == "codex" and m["over_pace"] for m in r["models"]))
+            self.assertIn("codex: over pace", text)
+            self.assertIn("JOB-4 running on codex", text)
         with self.subTest("ended waits"):
             self.assertEqual([j["key"] for j in r["waiting"]], ["JOB-5","JOB-6"])
         with self.subTest("settled account"):
