@@ -11,6 +11,7 @@ wrote it?", then "could not open a new TTY"), and it stops there, leaving every 
      never from a status code: a path is applied only when that loses nothing, that is, when
        - it does not exist here (a new file, or one chezmoi itself removed and the source has again), or
        - it is exactly what chezmoi last wrote (same type, same bytes, same permissions), or
+       - a restored ordinary file matches a previous main release at this path (saved first, unless kept), or
        - it is a directory that stays a directory (applied as itself, never its contents), or
        - it is a directory the source drops, and every file in it is unedited work of chezmoi.
      Everything else is HELD, with the reason: edited here, a file chezmoi never wrote is in the way, you deleted it here, a directory
@@ -153,7 +154,7 @@ def managed_dirs():
 
 
 def recorded():
-    """What chezmoi last wrote, per absolute path: {type, mode, contentsSHA256}. It is the only proof a path holds chezmoi's own work."""
+    """What chezmoi last wrote, per absolute path: {type, mode, contentsSHA256}."""
     return json.loads(chezmoi("state", "dump", "--format=json", check=True).stdout).get("entryState", {})
 
 
@@ -245,6 +246,58 @@ def classify(entries, state, dirs, home):
     return clean, held, scripts, waiting
 
 
+def released_copy(path, entry, record):
+    if not entry or record.get("type") != "file":
+        return None
+    rel = entry.get("sourceRelative") or ""
+    name = os.path.basename(rel)
+    plain = name.removeprefix("private_").removeprefix("executable_")
+    target = "." + plain[4:] if plain.startswith("dot_") else plain
+    if name.endswith(".tmpl") or target != os.path.basename(path):
+        return None
+    mode = 0o755 if name.removeprefix("private_").startswith("executable_") else 0o644
+    if name.startswith("private_"):
+        mode &= 0o700
+    if record.get("mode") != mode:
+        return None
+    source = entry.get("sourceAbsolute") or ""
+    root = source.removesuffix(rel)
+
+    def git(*args):
+        return subprocess.check_output(["git", "--no-replace-objects", "--literal-pathspecs", "-C", root, *args],
+                                       stderr=subprocess.DEVNULL, env=dict(os.environ, GIT_NO_LAZY_FETCH="1"))
+
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != mode:
+            return None
+        if not stat.S_ISREG(os.lstat(source).st_mode) or git("status", "--porcelain", "--", rel):
+            return None
+        head = git("rev-parse", "HEAD").strip()
+        if head not in git("rev-list", "--first-parent", "origin/main").splitlines():
+            return None
+        blob = git("hash-object", "--no-filters", "--", path).strip()
+        history = git("log", "--no-color", "--first-parent", "--no-renames", "--raw", "--no-abbrev", "--format=%H", head, "--", rel)
+        commit = None
+        for line in history.splitlines():
+            if not line:
+                continue
+            if not line.startswith(b":"):
+                commit = line.decode("ascii")
+                continue
+            _, git_mode, _, new, change = line.split(b"\t", 1)[0].split()
+            if change == b"D":
+                break
+            if git_mode in (b"100644", b"100755") and new == blob and commit != head.decode():
+                with open(path, "rb") as handle:
+                    data = handle.read()
+                    if data == git("cat-file", "blob", new):
+                        return commit, dict(record, contentsSHA256=sha256(data))
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return None
+    return None
+
+
 def describe(path, state, dirs, managed_paths):
     """What an apply would do to a held path, for the report, and the counts as (added, removed) for a text file else None."""
     if not os.path.lexists(path):
@@ -289,6 +342,8 @@ def backup(path, home, stamp):
     rel = os.path.relpath(path, home) if path.startswith(home + os.sep) else path.lstrip(os.sep)
     target = os.path.join(home, ".local/state/dotfiles-update", stamp, rel)
     os.makedirs(os.path.dirname(target), exist_ok=True)
+    if os.path.lexists(target):
+        raise RuntimeError("backup already exists: " + target)
     if os.path.isdir(path) and not os.path.islink(path):
         shutil.copytree(path, target, symlinks=True)
     else:
@@ -422,10 +477,19 @@ def run(args, record):
 
     def managed_paths():  # `chezmoi managed` is read at most once, and only when a held file needs its diff counted
         if not managed_cache:
-            managed_cache.append(set(chezmoi("managed", "--path-style", "absolute", check=True).stdout.splitlines()))
+            entries = json.loads(chezmoi("managed", "--path-style=all", "--format=json", check=True).stdout)
+            managed_cache.append({entry["absolute"]: entry for entry in entries.values()})
         return managed_cache[0]
 
     try:
+        restored, expected = {}, {}
+        for path in unresolved.copy():
+            if held[path] == "edited here":
+                release = released_copy(path, managed_paths().get(path), state[path])
+                if release:
+                    restored[path], expected[path] = release
+                    unresolved.remove(path)
+                    taken.append(path)
         summaries = {p: describe(p, state, dirs, managed_paths)[0] for p in unresolved + taken}
     except RuntimeError as error:
         print("dotfiles-update: %s" % error)
@@ -467,6 +531,11 @@ def run(args, record):
             try:
                 for path in taken:
                     counts[path] = (backup(path, home, stamp),)
+                for path in taken:
+                    if path in restored:
+                        saved = counts[path][0]
+                        if not saved or not is_chezmoi_own(saved, expected[path]) or not is_chezmoi_own(path, expected[path]):
+                            raise RuntimeError("restored file or backup changed before apply: " + path)
                 targets = clean + taken
                 if targets:
                     # --recursive=false: a pending directory is applied as itself, never as everything inside it, which could hold an edited file
@@ -508,7 +577,8 @@ def run(args, record):
                 return 1
     finally:
         record.update(applied=[tilde(p, home) for p in (applied_paths if not args.dry_run else clean + taken + follow)],
-                      taken=[{"path": tilde(p, home), "saved": counts[p][0] if counts[p] else None} for p in taken], kept=[tilde(p, home) for p in kept],
+                      taken=[{"path": tilde(p, home), "saved": counts[p][0] if counts[p] else None,
+                              **({"release": restored[p]} if p in restored else {})} for p in taken], kept=[tilde(p, home) for p in kept],
                       held=[{"path": tilde(p, home), "reason": held[p]} for p in unresolved], waiting=[tilde(p, home) for p in still_waiting],
                       externals=[tilde(p, home) for p in externals])
 
@@ -541,6 +611,8 @@ def run(args, record):
         print("  %s %d always-run script(s): %s (run_after_/run_before_: chezmoi lists them on every apply and they run on every apply, so they are not a pending change)"
               % (script_verb, len(always), script_names(always)))
     for path in taken:
+        if path in restored:
+            print("  %s matches earlier release %s" % (tilde(path, home), restored[path]))
         saved = counts[path][0] if counts[path] else None
         where = "<on a real run>" if args.dry_run else (tilde(saved, home) if saved else None)
         print("  took the source version of %s%s" % (tilde(path, home), (" (your copy saved as %s)" % where) if where else " (you had no copy here to save)"))

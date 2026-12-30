@@ -725,7 +725,7 @@ chezmoi apply
 `dotfiles-update` (deployed to `~/.local/bin` on both desktop profiles) is the one command that brings a machine up to date, with no TTY.
 Plain `chezmoi update` stops with exit 1 at the first file that was edited on the machine and that the source also wants to change
 ("has changed since chezmoi last wrote it?", then "could not open a new TTY"), and applies nothing past it. This command instead pulls the
-source and decides each pending path from chezmoi's own record of what it last wrote (`chezmoi state dump`), never from a status code
+source and checks pending paths against chezmoi's record and released files on main, never from a status code
 (`chezmoi status` shows a blank first column for a path chezmoi never recorded even when a different file is already there, and shows
 only the directory itself for a directory it would remove). **It applies a path only when that loses nothing, and holds everything else:**
 
@@ -733,6 +733,7 @@ only the directory itself for a directory it would remove). **It applies a path 
 |---|---|
 | does not exist here (a new file, or one chezmoi itself removed and the source has again, as after an undo) | applies it |
 | exactly what chezmoi last wrote (same type, bytes and permissions) | applies it |
+| ordinary file matching an earlier release on main at the same source path, with recorded permissions intact | backs it up before replacing it and logs the matching commit, even for an intentional rollback (use `--keep-local PATH` to skip it this run) |
 | a directory that stays a directory | applies it as itself, never its contents |
 | a directory the source drops, every file in it unedited chezmoi work | applies it (removes it) |
 | edited here, or a file chezmoi never wrote is in the way, or you deleted it here | HOLDS it, with the reason and what an apply would add and remove |
