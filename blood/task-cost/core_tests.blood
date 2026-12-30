@@ -174,7 +174,7 @@ test "a message gives a task when it addresses it, and otherwise only names it" 
     assert(told("Board item: AGENT-7/8", false) == "message several tasks")
     assert(told("${std.text.repeat("word ", 30u64)}AGENT-9", false) == " nothing")
     // Real openings of 27 December that were taken for a new task and were none.
-    assert(told("Close AGENT-709 when Michael has read it. Now the main job, AGENT-654: 8 of 13", false) == "named AGENT-709")
+    assert(told("Close AGENT-709 when the reviewer has read it. Now the main job, AGENT-654: 8 of 13", false) == "named AGENT-709")
     assert(told("Do not widen AGENT-485: its approved text lists its files", false) == "named AGENT-485")
     assert(told("The council on the browser check is AGENT-672.", false) == "named AGENT-672")
     assert(told("One small addition: AGENT-547 (setup errors) is proven", false) == "named AGENT-547")
