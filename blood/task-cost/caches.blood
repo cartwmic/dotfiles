@@ -359,10 +359,10 @@ priv fn parse_scan_into(bytes: [u8], mut merged: Map<str, ScanFile>) fails { std
     }
 }
 
-pub fn parse_scan_bytes(base_bytes: Option<[u8]>, changes_bytes: Option<[u8]>, t0_ms: i64, t1_ms: i64) -> Vec<CachedCall> fails { std.json.Bad } {
+pub fn parse_scan_bytes(base_bytes: [u8], changes_bytes: [u8], t0_ms: i64, t1_ms: i64) -> Vec<CachedCall> fails { std.json.Bad } {
     let merged: Map<str, ScanFile> = Map.new()
-    if base_bytes is .Some(b) { parse_scan_into(b, mut merged)? }
-    if changes_bytes is .Some(c) { parse_scan_into(c, mut merged)? }
+    if !base_bytes.is_empty() { parse_scan_into(base_bytes, mut merged)? }
+    if !changes_bytes.is_empty() { parse_scan_into(changes_bytes, mut merged)? }
     let by_key: Map<str, CachedCall> = Map.new()
     merged.for_each { _p, sf =>
         for r in sf.calls.view_of() {
@@ -422,13 +422,11 @@ pub fn load_scan_cache(userdata: str, t0_ms: i64, t1_ms: i64) -> Option<Vec<Cach
         let base_ms = try { std.sys.Fs.stat(base)?.modified.ns / 1_000_000 } catch { _ => t0_ms }
         base_ms >= t0_ms - DAY_MS
     }
-    let base_buf: Option<Vec<u8>> = if read_base {
-        try { .Some(std.sys.Fs.read(base)?) } catch { _ => return .None }
-    } else { .None }
-    let changes_buf: Option<Vec<u8>> = if has_changes {
-        try { .Some(std.sys.Fs.read(changes)?) } catch { _ => return .None }
-    } else { .None }
-    let bview: Option<[u8]> = match base_buf { .Some(v) => .Some(v.view_of()), .None => .None }
-    let cview: Option<[u8]> = match changes_buf { .Some(v) => .Some(v.view_of()), .None => .None }
-    try { .Some(parse_scan_bytes(bview, cview, t0_ms, t1_ms)?) } catch { _ => .None }
+    let base_buf: Vec<u8> = if read_base {
+        try { std.sys.Fs.read(base)? } catch { _ => return .None }
+    } else { [] }
+    let changes_buf: Vec<u8> = if has_changes {
+        try { std.sys.Fs.read(changes)? } catch { _ => return .None }
+    } else { [] }
+    try { .Some(parse_scan_bytes(base_buf.view_of(), changes_buf.view_of(), t0_ms, t1_ms)?) } catch { _ => .None }
 }

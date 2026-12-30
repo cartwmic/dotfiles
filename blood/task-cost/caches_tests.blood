@@ -65,8 +65,8 @@ test "scan cache merges changes over base, deduplicates across days, and marks C
     let changes_json = "{\"models\":[\"gpt-6.3-astra\",\"claude-haiku-5-5\"],\"sessions\":[\"s-cx\",\"s-cl\"],\"files\":{\"/tmp/cx.jsonl\":{\"p\":\"codex\",\"r\":[[${ts27},0,0,10,100,0,2,0,\"cx-1\",null,0,null],[${ts28},0,0,10,100,0,2,0,\"cx-1\",null,0,null],[${ts28},0,0,20,200,0,4,0,\"cx-2\",null,0,null],[${ts28},null,0,1,1,0,1,0,\"bad\",null,0,null]]},\"/tmp/gone.jsonl\":null,\"/tmp/cl/s-cl/subagents/agent-1.jsonl\":{\"p\":\"claude\",\"r\":[[${ts27},1,1,3,30,0,5,0,\"cl-h1\",null,0,null]]}}}"
     let b = std.bytes.of_str(base_json)
     let c = std.bytes.of_str(changes_json)
-    let only27 = parse_scan_bytes(.Some(b.view_of()), .Some(c.view_of()), t0_27, t0_28)?
-    let only28 = parse_scan_bytes(.Some(b.view_of()), .Some(c.view_of()), t0_28, t1_29)?
+    let only27 = parse_scan_bytes(b.view_of(), c.view_of(), t0_27, t0_28)?
+    let only28 = parse_scan_bytes(b.view_of(), c.view_of(), t0_28, t1_29)?
     // /tmp/gone.jsonl was deleted (null), /tmp/cx.jsonl was overridden, cx-1 deduped to Dec 27 (earliest ts), null model skipped.
     assert(only27.len() == 2u64)
     assert(only28.len() == 1u64 && only28[0u64].day == "2026-12-28" && only28[0u64].tokens[1u64] == 200u64)
