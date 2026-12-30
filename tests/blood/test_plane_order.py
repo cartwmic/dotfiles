@@ -152,6 +152,28 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(self.run_it(board="/bin/false").returncode, 1)
         self.assert_put_back()
 
+    def test_a_change_undone_before_the_first_read_is_put_back(self):
+        self.came_and_went()
+        self.assertEqual(self.run_it().returncode, 0)
+        calls = (self.dir / "calls").read_text()
+        self.assertIn("--priorities-since 2026-12-30T17:48:00Z", calls)
+        self.assertIn("--put-back urgent --from low", calls)
+
+    def test_a_note_about_a_put_back_survives_an_order_that_cannot_be_written(self):
+        self.run_it()
+        self.came_and_went()
+        order, saved = self.ranks, self.ranks.read_text()
+        order.unlink()
+        order.mkdir()
+        self.assertEqual(self.run_it().returncode, 1)
+        self.assertEqual(self.sent(), "")
+        order.rmdir()
+        order.write_text(saved)
+        self.jobs[0]["priority"] = "urgent"
+        self.history("urgent", ("2026-12-30T10:05:10Z", "urgent", "owner"), ("2026-12-30T10:05:40Z", "low", "agents"), ("2026-12-30T10:06:30Z", "urgent", "agents"))
+        self.run_it()
+        self.assertIn("mcp:changer\n", self.sent())
+
     def test_the_whole_board_is_read_only_after_a_change(self):
         for _ in range(3):
             self.run_it()
@@ -175,16 +197,25 @@ class PlaneOrder(unittest.TestCase):
         notice = self.dir / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
         notice.parent.mkdir(parents=True)
         notice.write_text("import sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + sys.stdin.read())\n" % str(self.dir / "warned"))
-        self.run_it(board="/bin/false")
+        self.half_an_hour(board="/bin/false")
+        self.assertEqual(self.ranks.read_text(), order)
+        # The same when only a history stays unreadable: Plane answers, but nobody can tell whose a change is.
+        self.run_it()
+        (self.dir / "warned").unlink()
+        self.jobs[0].update(priority="urgent", history_failed=True)
+        self.newest = "2026-12-30T10:06:00Z"
+        self.half_an_hour()
+
+    def half_an_hour(self, **board):
+        self.run_it(**board)
         self.assertFalse((self.dir / "warned").exists())
         state = self.dir / "state/plane-order/state.json"
         saved = json.loads(state.read_text())
         saved["failing_since_ms"] -= 1_800_000
         state.write_text(json.dumps(saved))
         for _ in range(2):
-            self.run_it(board="/bin/false")
+            self.run_it(**board)
         self.assertEqual((self.dir / "warned").read_text().count("coordinator now"), 1)
-        self.assertEqual(self.ranks.read_text(), order)
 
     def test_a_rank_given_by_hand_is_replaced_and_a_start_under_way_is_kept(self):
         self.ranks.parent.mkdir(parents=True)

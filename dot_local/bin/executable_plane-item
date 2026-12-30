@@ -86,7 +86,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DEFAULT_BASE = "https://plane.internal.cartwmic.com"
@@ -898,8 +898,7 @@ def add(plane, args, extra):
             if state.get("group") in ("completed", "cancelled"):
                 raise Usage("a new item cannot be %s: finish or cancel it with transition" % state["name"])
             fields["state"] = state["id"]
-        if args.priority:
-            fields["priority"] = args.priority
+        fields["priority"] = args.priority if args.priority not in (None, "none") else "low"  # an item without one would stand behind all others unseen
     check_handoff(plane, args.item, "\n".join(filter(None, [args.finished_when, args.who])), extra)
     elsewhere, told = places(plane, args.elsewhere, parse_message_pointers(args.said), item["id"] if old else None)
     words, answering, source = owner_words(args)
@@ -1238,7 +1237,7 @@ def newest_change(plane, project):
 PRIORITIES = ("urgent", "high", "medium", "low", "none")
 AGENTS_ACCOUNT = "plane-agents@cartwmic.internal"
 AGENTS_SINCE = os.environ.get("PLANE_AGENTS_SINCE", "2026-12-30T17:48:00Z")  # before this the agents wrote as the owner, so an earlier change proves nothing
-OWNER_PRIORITY = re.compile(r"\APriority for the owner: (urgent|high|medium|low|none)\. (?:t3:\S+/\S+(?:, t3:\S+/\S+)*|off-t3: [^\n]+)\Z|\A(?:Now|Later): owner's choice, .* Priority for the owner: (medium|low)\.\Z")  # the whole notes of `priority --set` and of the board page; a comment that quotes them counts for nobody
+OWNER_PRIORITY = re.compile(r"\APriority for the owner: (urgent|high|medium|low|none)\. (?:t3:\S+/\S+(?:, t3:\S+/\S+)*|off-t3: [^\n.;]{1,80})\Z|\A(?:Now|Later): owner's choice, .* Priority for the owner: (medium|low)\.\Z")  # the whole notes of `priority --set` and of the board page; a comment that quotes them counts for nobody
 
 
 def agents_ids(plane, project_id):
@@ -1294,15 +1293,16 @@ def sets_priority(given, item_ref, item_id, priority):
     return bool(re.search(r"plane-item\s+priority\s+%s\s[^;&|]*--set[= ]%s\b" % (re.escape(canonical(item_ref)), priority), str(command), re.I))
 
 
-def who_set_priority(item_ref, item_id, priority):
-    """The chat on this computer whose call was the last to set this priority, within 15 minutes. Empty when none is found; a chat that only read it is never named."""
+def who_set_priority(item_ref, item_id, priority, at):
+    """The chat on this computer whose call set this priority within a minute of `at`, when Plane says it changed. Empty when none is found; a chat that only read it is never named."""
     store = Path(os.environ.get("T3_STATE_DB") or Path.home() / ".t3/userdata/statev2.sqlite")
-    since = datetime.fromtimestamp(time.time() - 900, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    moment = datetime.fromisoformat(at.replace("Z", "+00:00"))
+    since, until = ((moment + timedelta(seconds=s)).strftime("%Y-%m-%dT%H:%M:%S") for s in (-60, 60))
     try:
         with closing(sqlite3.connect("file:%s?mode=ro" % store, uri=True, timeout=3)) as db:
             rows = db.execute("""SELECT thread_id, payload_json FROM orchestration_v2_projection_turn_items
-                WHERE rowid > (SELECT max(rowid) FROM orchestration_v2_projection_turn_items) - 20000 AND updated_at >= ?
-                AND type IN ('dynamic_tool', 'command_execution') AND status = 'completed' AND payload_json LIKE '%priority%' ORDER BY updated_at DESC""", (since,)).fetchall()
+                WHERE rowid > (SELECT max(rowid) FROM orchestration_v2_projection_turn_items) - 20000 AND updated_at >= ? AND updated_at < ?
+                AND type IN ('dynamic_tool', 'command_execution') AND status = 'completed' AND payload_json LIKE '%priority%' ORDER BY updated_at DESC""", (since, until)).fetchall()
     except sqlite3.Error:
         return []
     for thread, payload in rows:
@@ -1320,7 +1320,7 @@ def set_for_owner(plane, item_ref, priority, said):
     """The note goes first, because `plane-order` reads it before it judges the change. When the change fails, the note goes again."""
     text = "Priority for the owner: %s. %s" % (priority, said)
     if not OWNER_PRIORITY.match(text):
-        raise Usage("--said takes only the pointer here, t3:<thread_id>/<message_id>, or 'off-t3: <where>'")
+        raise Usage("--said takes only the pointer here, t3:<thread_id>/<message_id>, or 'off-t3: <where>' in at most 80 characters without a full stop")
     project_id, item = plane.lookup(item_ref)
     note = plane.add_comment(project_id, item["id"], comment_to_html(text))
     try:
@@ -1335,13 +1335,14 @@ def put_back(plane, item_ref, priority, wrong):
     project_id, item = plane.lookup(item_ref)
     if (item.get("priority") or "none") != wrong:
         raise Failure("%s has another priority by now, so nothing was put back" % item_ref)
+    at = next((e["at"] for e in reversed(priority_events(plane, project_id, item, agents_ids(plane, project_id))["events"]) if e["to"] == wrong and e["by"] == "agents"), None)
     note = plane.add_comment(project_id, item["id"], comment_to_html("An agent changed the priority the owner had set from %s to %s. It is %s again. Ask the owner before changing it, then use: plane-item priority %s --set PRIORITY --said MESSAGE" % (priority, wrong, priority, canonical(item_ref))))
     try:
         plane.change(project_id, item["id"], {"priority": priority})
     except Failure:
         plane.delete_comment(project_id, item["id"], note["id"])
         raise
-    return who_set_priority(item_ref, item["id"], wrong)
+    return who_set_priority(item_ref, item["id"], wrong, at) if at else []
 
 
 def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None):
@@ -1589,7 +1590,7 @@ def parser():
     p.add_argument("--who", help="who does it (a new item needs it)")
     p.add_argument("--parent", help="the goal it belongs to, an item of the same project")
     p.add_argument("--state", help="a state's name; without it the project's own first state")
-    p.add_argument("--priority", choices=("urgent", "high", "medium", "low", "none"))
+    p.add_argument("--priority", choices=("urgent", "high", "medium", "low", "none"), help="its place in the order; without one a new item gets low")
     p = sub.add_parser("nightly", help="record Linux test failures, one board entry per test")
     p.add_argument("item", metavar="project")
     p.add_argument("--log", required=True)
@@ -1720,11 +1721,8 @@ def main(argv=None):
             outcome = comment(plane, args.item, text, extra)
             print("%s %s" % (args.item, outcome))
         elif args.command == "add":
-            new = not re.search(r"-\d+\Z", args.item)
             args.item, outcome = add(plane, args, extra), "added"
             print("%s %s" % (args.item, outcome))
-            if new and args.priority in (None, "none"):
-                print("%s has no priority yet, so it goes last. Give it one in Plane." % args.item, file=sys.stderr)
         else:
             extra = {"closed_by": "goes-on" if args.goes_on else "owner"} if args.goes_on or args.signed_off else {}
             outcome = transition(plane, args.item, args.state, args.group, args.owner_has, args.signed_off, args.goes_on, extra)

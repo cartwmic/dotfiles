@@ -16,6 +16,8 @@ pub struct Job {
     pub lead: str = ""
     pub handoff: str = ""
     pub waits_for_owner: bool = false
+    /// The item this job waits for is finished.
+    pub dependency_done: bool = false
     pub updated_at: str = ""
     /// Given for a job changed since the last check, unless reading it failed.
     pub priority_history: Option<History> = .None
@@ -58,6 +60,8 @@ pub struct Notice {
     /// The job that moved and its earlier priority; empty for a note about a priority that was put back.
     pub key: str = ""
     pub was: str = ""
+    /// How often a note about a put-back failed to arrive.
+    pub tries: u64 = 0
 }
 
 pub fn priority_rank(priority: str) -> u64 {
@@ -96,6 +100,32 @@ pub fn is_paused(job: Job) -> bool {
     true
 }
 
+priv fn has_pass(job: Job) -> bool { is_open(job) && !is_paused(job) && job.labels.contains(PASS_LABEL) }
+
+priv fn has_passed(end: str, utc: str) -> bool {
+    try {
+        if end.len() == 10 {
+            let _ = std.time.parse_date(end)?
+            return std.text.cmp(end, utc[0u64..10u64]) != .Greater
+        }
+        let time = if end.len() == 17 && end.ends_with("Z") { "${end[0u64..16u64]}:00Z" } else { end.clone() }
+        std.time.parse_rfc3339(time)?.ns <= std.time.parse_rfc3339(utc)?.ns
+    } catch { std.Malformed { .. } => false }
+}
+
+/// Takes away each wait that is over: its day or time has come, or the item it waited for is finished. `lead-next` counts such a job as ready too (its `current_waits`).
+pub fn end_waits(mut jobs: Vec<Job>, utc: str) {
+    let done: Set<str> = Set.new()
+    for job in jobs { if job.group == "completed" { let _ = done.insert(job.key.clone()) } }
+    for i in 0..jobs.len() {
+        if !std.text.ascii_lower_str(jobs[i].handoff).starts_with("waits for:") { continue }
+        let parts = jobs[i].handoff.split(", until ")
+        if parts.len() < 2u64 { continue }
+        let end = parts[parts.len() - 1].trim().clone()
+        if !end.starts_with("card ") && (jobs[i].dependency_done || done.contains(end) || has_passed(end, utc)) { jobs[i].handoff = "" }
+    }
+}
+
 priv fn find(entries: [RankEntry], thread: str) -> Option<RankEntry> {
     for e in entries { if e.thread == thread { return .Some(e.clone()) } }
     .None
@@ -107,20 +137,23 @@ priv fn age_ms(since: str, utc: str) -> i64 {
 
 /// How long a chat that never had a job on the board keeps the place and the pass it was started with. A new lead needs them until its job names it, a test player for its whole life.
 pub const START_PLACE_MS: i64 = 86_400_000
-/// A chat without a job stays last this long. `pace-check` lets a chat it does not know run, so it is not dropped sooner.
-pub const FORGET_MS: i64 = 1_209_600_000
 
 /// One entry per chat. A chat takes the highest priority among its jobs that are not paused. When all are paused, and when an open lead has no job, it goes last.
 /// `old` gives each unchanged entry its date and keeps the places saved for a start that is under way ("item:KEY").
 pub fn order(jobs: [Job], unranked: [str], had_job: Vec<str>, old: [RankEntry], utc: str) -> Vec<RankEntry> {
     let best: Map<str, RankEntry> = Map.new()
+    // A pass given at a start ends at the latest when no marked job is open any more.
+    let passes = false
+    for job in jobs { if has_pass(job) { passes = true } }
     for job in jobs {
         if !is_open(job) || job.lead.is_empty() { continue }
         let rank = if is_paused(job) { priority_rank("none") } else { priority_rank(job.priority) }
-        let top = job.labels.contains(PASS_LABEL) && !is_paused(job)
+        let top = has_pass(job)
         let known = best.lookup(job.lead)
         let entry = match known {
-            .Some(e) => RankEntry { thread: job.lead.clone(), rank: std.num.min(e.rank, rank), top: e.top || top }
+            // The pass counts only while the chat works on the marked job first: with an ordinary job in front it would let that one past the pace.
+            .Some(e) if rank < e.rank => RankEntry { thread: job.lead.clone(), rank, top }
+            .Some(e) => RankEntry { thread: job.lead.clone(), rank: e.rank, top: e.top || (top && rank == e.rank) }
             .None => RankEntry { thread: job.lead.clone(), rank, top }
         }
         best.insert(job.lead.clone(), entry)
@@ -135,12 +168,11 @@ pub fn order(jobs: [Job], unranked: [str], had_job: Vec<str>, old: [RankEntry], 
             best.insert(e.thread.clone(), e.clone())
             continue
         }
-        let age = age_ms(e.since, utc)
-        let last = priority_rank("none")
-        if best.contains(e.thread) || (e.rank == last && age >= FORGET_MS) { continue }
-        if had_job.contains(e.thread) || e.rank < RANK_SPACING || age >= START_PLACE_MS {
-            best.insert(e.thread.clone(), RankEntry { thread: e.thread.clone(), rank: last })
-        } else { best.insert(e.thread.clone(), e.clone()) }
+        if best.contains(e.thread) { continue }
+        // It stays in the list, last: `pace-check` lets a chat it does not know run.
+        if had_job.contains(e.thread) || e.rank < RANK_SPACING || age_ms(e.since, utc) >= START_PLACE_MS {
+            best.insert(e.thread.clone(), RankEntry { thread: e.thread.clone(), rank: priority_rank("none") })
+        } else { best.insert(e.thread.clone(), RankEntry { thread: e.thread.clone(), rank: e.rank, top: e.top && passes, since: e.since.clone() }) }
     }
     let out: Vec<RankEntry> = []
     for thread in best.keys_view() {
@@ -254,8 +286,12 @@ pub const SETTLE_MS: i64 = 10_000
 /// Plane writes a change into the history a moment after the change (10 to 80 ms, measured 2026-12-30), so the last changes before a check are looked at again.
 pub const OVERLAP_MS: i64 = 120_000
 
+/// From this time on the agents write to Plane with an account of their own; an earlier change proves nothing.
+pub const AGENTS_SINCE: str = "2026-12-30T17:48:00Z"
+
 /// From when on the changed jobs are judged.
 pub fn check_from(checked: str) -> str fails { std.Malformed } {
+    if checked.is_empty() { return AGENTS_SINCE.clone() }
     std.time.format_rfc3339(std.time.Timestamp { ns: std.time.parse_rfc3339(checked)?.ns - OVERLAP_MS * 1_000_000 })
 }
 

@@ -101,13 +101,8 @@ priv fn command(program: str, args: [str], limit_ns: u64) -> str needs { std.sys
 }
 
 priv fn read_jobs(p: Paths, checked: str) -> Vec<Job> needs { std.sys.Process } fails { Bad } {
-    let args: Vec<str> = ["list", BOARD, "--leads", "--include-backlog", "--state", "Todo", "--json"]
-    // The first read only learns the priorities; there is nothing earlier to compare with.
-    if !checked.is_empty() {
-        args.push("--priorities-since")
-        args.push(try { check_from(checked)? } catch { std.Malformed { .. } => fail Bad { detail: "Plane named no readable time" } })
-    }
-    let text = command(p.plane_item, args, FULL_NS)?
+    let since = try { check_from(checked)? } catch { std.Malformed { .. } => fail Bad { detail: "Plane named no readable time" } }
+    let text = command(p.plane_item, ["list", BOARD, "--leads", "--include-backlog", "--state", "Todo", "--json", "--priorities-since", since], FULL_NS)?
     let jobs = try { std.json.decode<Vec<Job>>(text)? } catch { std.json.Bad { .. } => fail Bad { detail: "the board list is not readable" } }
     if jobs.is_empty() { fail Bad { detail: "the board list is empty" } }
     for i in 0..jobs.len() { jobs[i].lead = chat_id(jobs[i].lead) }
@@ -217,8 +212,11 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     row.newest = newest.clone()
     if needs_full_read(state, newest, now_ms) {
         let jobs = read_jobs(p, state.checked)?
+        end_waits(mut jobs, row.utc)
         // The read takes seconds, so a change is as old as it is now, not as it was at the start.
         let again = keep_owner_priorities(p, mut jobs, state.priorities, std.sys.Clock.wall().ns / 1_000_000, mut state.unsent, mut row)
+        // The notes about a put-back are saved first: when the order cannot be written, the next read no longer sees what was put back.
+        save(p, state)?
         row.chats = write_order(p, jobs, state.leads, row.utc)?
         let after = priorities(jobs)
         for key in after.keys_view() {
@@ -238,14 +236,24 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         if send(p.t3, ["thread", "send", n.thread.clone(), "-"], n.text) { row.told += 1 }
         else {
             row.failed.push("tell ${n.thread}")
-            waiting.push(n.clone())
+            let again = n.clone()
+            again.tries += 1
+            if !again.key.is_empty() || again.tries < 60 { waiting.push(again) }
         }
     }
     state.unsent = waiting
     state.read_at_ms = now_ms
-    state.failing_since_ms = 0
-    state.told_stale = false
+    if blind(row) is .None {
+        state.failing_since_ms = 0
+        state.told_stale = false
+    }
     save(p, state)?
+}
+
+/// Whose change it is cannot be told while a history is unreadable, so that priority stays in force like all of them do when Plane is away.
+priv fn blind(row: LogRow) -> Option<str> {
+    for what in row.failed { if what.starts_with("history ") { return .Some("the $what cannot be read") } }
+    .None
 }
 
 priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -256,15 +264,19 @@ priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, 
     let state = try { std.json.decode<State>(read_or(p.state, "{}"))? } catch { std.json.Bad { .. } => State {} }
     let row = LogRow { utc: std.time.format_rfc3339(now), action_id: started.action_id.clone(), action: "run", outcome: "unchanged" }
     let failed: Option<str> = try { read_board(p, mut state, mut row, now_ms)?; .None } catch { Bad { detail } => .Some(detail.clone()) }
-    if failed is .Some(why) {
-        row.outcome = "kept"
+    let trouble: Option<str> = match failed {
+        .Some(why) => .Some(why.clone())
+        .None => blind(row)
+    }
+    if trouble is .Some(why) {
+        if failed.is_some() { row.outcome = "kept" }
         row.error = .Some(why.clone())
         if state.failing_since_ms == 0 {
             state.failing_since_ms = now_ms
             let _ = try { save(p, state)?; true } catch { Bad { .. } => false }
         }
         if should_tell_stale(state, now_ms) {
-            let text = "URGENT: Plane could not be read for 30 minutes ($why). The last order of the jobs stays in force; a priority changed since then has no effect yet.\nJob: checks"
+            let text = "URGENT: Plane could not be read in full for 30 minutes ($why). The last order stays in force for what could not be read; a priority changed since then has no effect yet.\nJob: checks"
             if send("python3", ["-IB", p.notice.clone(), "coordinator", "now"], text) {
                 state.told_stale = true
                 row.told = 1

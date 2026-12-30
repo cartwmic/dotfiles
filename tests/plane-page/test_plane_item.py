@@ -248,6 +248,9 @@ class PlaneItemTests(unittest.TestCase):
         call("other item", {"action": "update", "workitem_id": "item-2", "priority": "low"})
         call("longer number", {"command": "plane-item priority WORK-12 --set low --said t3:a/b"})
         call("yesterday", {"action": "update", "workitem_id": "item-1", "priority": "low"}, minutes=1500)
+        call("same time next day", {"action": "update", "workitem_id": "item-1", "priority": "low"}, minutes=-1440)
+        self.state["items"][0].update(created_at="2026-12-01T10:00:00Z", created_by="u-owner")
+        self.state["activities"] = [{"field": "priority", "created_at": (now - timedelta(minutes=1)).isoformat(), "old_value": "high", "new_value": "low", "actor": "u-agents"}]
         back = ("priority", "WORK-1", "--put-back", "high", "--from", "low")
         done = inproc.run(SCRIPT, *back, env=self.env(T3_STATE_DB=str(home / "userdata/statev2.sqlite")))
         self.assertEqual((done.returncode, json.loads(done.stdout)), (0, ["changer"]), done.stderr)
@@ -276,7 +279,7 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_a_quoted_note_is_not_the_owners_word(self):
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
-        notes = ["Earlier: Priority for the owner: urgent. t3:a/b", "Priority for the owner: urgent. t3:a/b was the note I found.", "Priority for the owner: urgent.", "Later: owner's choice, 2 January 2027, on the board page. Priority for the owner: low."]
+        notes = ["Earlier: Priority for the owner: urgent. t3:a/b", "Priority for the owner: urgent. t3:a/b was the note I found.", "Priority for the owner: urgent. off-t3: phone. That is the note I found.", "Priority for the owner: urgent.", "Later: owner's choice, 2 January 2027, on the board page. Priority for the owner: low."]
         self.state["comments"]["item-1"] = [{"id": str(n), "created_at": "2027-01-0%dT10:00:00Z" % (n + 2), "comment_html": "<p>%s</p>" % text} for n, text in enumerate(notes)]
         read = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)
         self.assertEqual([(e["to"], e["by"]) for e in read["events"]], [("low", "owner")])
@@ -879,9 +882,10 @@ class PlaneItemTests(unittest.TestCase):
         return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "t3:thread-1/msg-1",
                                "--finished-when", "a text gets the money back", "--who", "the refund lead", *more)
 
-    def test_a_new_item_without_a_priority_is_named_as_last_in_the_order(self):
-        self.assertIn("WORK-6 has no priority yet", self.add().stderr)
-        self.assertNotIn("priority", self.add("--priority", "low").stderr)
+    def test_a_new_item_without_a_priority_gets_low(self):
+        for given, saved in (((), "low"), (("--priority", "none"), "low"), (("--priority", "high"), "high")):
+            self.assertEqual(self.add(*given).returncode, 0)
+            self.assertEqual(self.state["items"][-1]["priority"], saved)
 
     def test_add_puts_a_request_on_the_board_that_starts_with_the_owners_words_under_its_goal(self):
         r = self.add("--parent", "WORK-2", "--state", "In Progress", "--priority", "high")
@@ -938,9 +942,10 @@ class PlaneItemTests(unittest.TestCase):
         self.assertIn("t3:<thread_id>/<message_id>", bad.stderr)
         self.assertIn("off-t3:", bad.stderr)
 
-    def test_add_without_options_sends_only_the_title_and_the_text_and_a_bad_request_writes_nothing(self):
+    def test_add_without_options_sends_only_the_title_the_text_and_low_and_a_bad_request_writes_nothing(self):
         self.assertEqual(self.add().returncode, 0)
-        self.assertEqual({"parent", "priority"} & set(self.state["items"][-1]), set())
+        self.assertNotIn("parent", self.state["items"][-1])
+        self.assertEqual(self.state["items"][-1]["priority"], "low")
         self.assertEqual(self.add(project="WORK 1").returncode, 2)
         self.assertEqual(self.add("--parent", "OTH-1").returncode, 2, "a goal in another project")
         self.assertEqual(self.add("--parent", "WORK-99").returncode, 1)
