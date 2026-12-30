@@ -212,10 +212,25 @@ def parent_selection(call, raw):
 
 def assignment_targets(call):
     if call.tool == "Agent":
-        return [] if call.args.get("subagent_type") == "fork" else [(call.args, None)]
+        return [(call.args, None)]
     if call.tool == "create_threads":
         return [(row, "target") for row in call.args["threads"]]
     return [(call.args, "modelSelection" if call.tool == "t3_thread_launch" else "target")]
+
+
+def provider(target):
+    return target.get("driverKind") or target.get("providerInstanceId") or target.get("instanceId")
+
+
+def cursor_levels():
+    home = os.environ.get("T3CODE_HOME") or os.path.expanduser("~/.t3")
+    try:
+        with open(os.path.join(home, "caches", "cursor.json"), encoding="utf-8") as source:
+            models = json.load(source)["models"]
+        return {model["slug"]: model["capabilities"]["optionDescriptors"] for model in models
+                if model.get("capabilities", {}).get("optionDescriptors")}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
 
 
 def assignment_level(target, native, seats):
@@ -229,39 +244,63 @@ def assignment_level(target, native, seats):
         return None
     if native:
         return ("effort", efforts[family]) if family == "opus" else None
-    driver = target.get("driverKind") or target.get("instanceId") or target.get("providerInstanceId")
+    driver = provider(target)
     driver = {"claudeAgent": "claude", "claude-hub": "claude", "codex-hub": "codex"}.get(driver, driver)
-    driver = driver or {"opus": "claude", "neon": "antigravity", "astra": "codex"}.get(family)
-    if driver == "cursor" and family == "opus":
-        return "effort", efforts[family]
+    if driver == "cursor":
+        for descriptor in seats.get("cursor_levels", {}).get(model, []):
+            if descriptor["id"] in ("effort", "reasoning_effort", "reasoning") and any(
+                    choice["id"] == efforts[family] for choice in descriptor.get("options", [])):
+                return descriptor["id"], efforts[family]
+        return None
     key = seats["harnesses"].get(driver, {}).get("effort_option")
     return (key, efforts[family]) if key else None
 
 
-def apply_assignment(row, field, parent, seats, record, index):
+def apply_assignment(row, field, parent, seats, record, index, linked_delegate=False):
     native = field is None
     target = row.get(field, {}) if field else row
-    selection = target
-    if not target.get("model") or target.get("model") == "inherit":
-        driver = target.get("providerInstanceId") or target.get("driverKind")
-        if not parent.get("model") or (driver and driver != parent.get("instanceId")) or (native and target.get("subagent_type") not in (None, "general-purpose")):
+    if native and target.get("subagent_type") == "fork":
+        record.setdefault("fork_inherits_effort", []).append(index)
+        return
+    driver = provider(target) or parent.get("instanceId")
+    model = target.get("model")
+    if not model or model == "inherit":
+        if driver != parent.get("instanceId") or (native and target.get("subagent_type") not in (None, "general-purpose")):
             record.setdefault("unresolved", []).append(index)
             return
-        selection = {**target, "model": parent["model"], "instanceId": parent["instanceId"]}
-    level = assignment_level(selection, native, seats)
+        model = parent.get("model")
+    if not model or (not native and not driver):
+        record.setdefault("unresolved", []).append(index)
+        return
+    level = assignment_level({"model": model, "driverKind": driver}, native, seats)
     if not level:
+        if driver == "cursor":
+            record.setdefault("unresolved", []).append(index)
         return
     key, value = level
     options = target if native else target.get("options", {})
+    if field == "target" and not linked_delegate and "options" in target and options in ({}, []):
+        record.setdefault("cleared_options", []).append(index)
+        return
     if options == []:
         options = {}
+    inherited_launch = field == "modelSelection" and not target.get("model")
+    if linked_delegate and "options" not in target and not parent:
+        record.setdefault("unresolved", []).append(index)
+        return
+    if inherited_launch or (linked_delegate and "options" not in target and
+                            driver == parent.get("instanceId") and model == parent.get("model")):
+        held = {o["id"]: o["value"] for o in parent.get("options", [])}
+        if "_t3/session-mode" in held:
+            record.setdefault("unresolved", []).append(index)
+            return
+        options = {**held, **options}
     if isinstance(options, dict) and options.get(key) != value:
-        record["changes"].append({"index": index, "model": selection["model"], "option": key, "from": options.get(key), "to": value})
+        record["changes"].append({"index": index, "model": model, "option": key, "from": options.get(key), "to": value})
         options[key] = value
         if field:
-            if field == "modelSelection" and not target.get("model"):
-                target.update(selection)
-                options = {**{o["id"]: o["value"] for o in parent.get("options", [])}, **options}
+            if inherited_launch:
+                target.update(model=model, instanceId=driver)
             row[field] = {**target, "options": options}
 
 
@@ -285,12 +324,16 @@ def assignment_input(call, raw, record):
             if env not in remote:
                 record.setdefault("remote_skipped", []).append(index)
                 continue
-        if parent is None and (not target.get("model") or target.get("model") == "inherit"):
+        linked = bool(env and call.tool == "delegate_task")
+        if parent is None and (not target.get("model") or target.get("model") == "inherit" or
+                               (field and not provider(target)) or (linked and "options" not in target)):
             try:
                 parent = parent_selection(call, raw)
             except (ImportError, sqlite3.Error, OSError, ValueError):
                 parent = {}
-        apply_assignment(row, field, parent or {}, seats, record, index)
+        if (provider(target) or (parent or {}).get("instanceId")) == "cursor" and "cursor_levels" not in seats:
+            seats["cursor_levels"] = cursor_levels()
+        apply_assignment(row, field, parent or {}, seats, record, index, linked)
     return call.args if record["changes"] else None
 
 
@@ -346,7 +389,7 @@ def check_start(call, action_id, started):
     return decision("allow", "permitted")
 
 
-def decide(harness, raw, updates=None):
+def decide(harness, raw, updates):
     try:
         call = read_call(harness, raw)
     except ValueError as exc:
@@ -361,8 +404,6 @@ def decide(harness, raw, updates=None):
             refusal = check_start(call, action_id, started)
             if refusal:
                 return refusal
-        if updates is None:
-            return None
         record = {"action_id": action_id, "rule": "assignment-level", "tool": call.tool, "harness": harness, "changes": []}
         try:
             updated = assignment_input(call, raw, record)
