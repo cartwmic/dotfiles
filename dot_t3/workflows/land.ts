@@ -21,7 +21,7 @@ type Payload = {
   notifyThreadId?: string;
 };
 // What the steps after the merge need of a PR, as it was when the merge was sent.
-const noteOf = (repo: string, { pr, head, title, branch, body }: Pin) => ({ pr, head, title, plane: field(body, "Plane"),
+const noteOf = (repo: string, { pr, head, title, branch, body, small }: Pin) => ({ pr, head, title, small, plane: field(body, "Plane"),
   left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "", caused: causedBy({ title, branch, body }, repo) });
 
 export function clients(p: Payload) {
@@ -399,7 +399,11 @@ workflow("land", {
       // In order, so of two batches with the same PRs one gets them all.
       for (const pr of prs.toSorted((a, b) => a - b)) await about(pr, io.take(pr, run.id));
       let personal = true;
-      for (const item of pins) if ((await io.admit(item, base, override)).bar !== "personal") personal = false;
+      for (const item of pins) {
+        const { bar, intent } = await io.admit(item, base, override);
+        if (bar !== "personal") personal = false;
+        if (intent.small) item.small = field(item.body, "New for you");
+      }
       return { pins, override, personal, base };
     });
     const required = await check("protection", "compose", () => io.protection(personal));
@@ -503,7 +507,7 @@ workflow("land", {
       // An override needs no review, but the message still says what a review found.
       const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
       const catchUp = noticeSetting() === "catch-up";
-      if (toOwner && !catchUp && !leftOpen(records, true).length) return;
+      if (toOwner && !catchUp && !leftOpen(records, true).length && !pins.some(item => item.small)) return;
       const usual = catchUp && toOwner ? "main" : await thread();
       const main = !toOwner ? await io.evidence("main").catch(() => "") : "";
       const groups = new Map<string, ReturnType<typeof noteOf>[]>();
@@ -545,6 +549,7 @@ workflow("land", {
           "Merged " + items.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
           ...(left.length && !toOwner ? [said(left)] : []),
           ...(closeNote && !toOwner ? [closeNote] : []),
+          ...(toOwner ? items.filter(item => item.small).map(item => "Small repair: " + item.small) : []),
           ...leftOpen(included, toOwner),
         ].join("\n");
         const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));

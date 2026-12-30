@@ -13,7 +13,8 @@ import { mustHold, replay } from "../change/review.ts";
 import type { Entry, ReviewRecord } from "../change/review.ts";
 import { loadBars, normalizeRemote, resolveBarWithPaths } from "../seats/load-bars.ts";
 
-export type Pin = { pr: number; head: string; branch: string; title: string; body: string };
+/** `small`: what a small repair changed, for the owner nobody asked. */
+export type Pin = { pr: number; head: string; branch: string; title: string; body: string; small?: string };
 export type Loaded = Pin & { intent: RecordFile; bar: "personal" | "shared"; fork: string };
 type Tolerated = "protection" | "workflows";
 

@@ -2016,14 +2016,16 @@ await reject('',/fixed but not rechecked/,[7],'',{change:null});
 
     def test_every_cut_of_a_small_repair_goes_to_the_owner(self):
         self.cut_journey(r"""
+const {card:_,sha256:__,...rest}=record, small={...rest,small:'It repairs one of our own tests.'}, sha256=hashIntent(small);
+fs.writeFileSync(path.join(dir,'intents',sha256+'.json'),JSON.stringify({...small,sha256,card:''}));
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+sha256)+'\nNew for you: Repaired the price test.';
 reviewed(7,withFinding({key:'line-1'}));
 await reject('',/is not marked/,[7],'',{change:null});
-fs.writeFileSync(saved,JSON.stringify({...record,small:'It repairs one of our own tests.'}));
 fs.rmSync(file('decision'),{force:true});
 cut(id);
 assert.equal(questionAsked().key,R.markQuestion(readRecord(repo,7),id,readRecord(repo,7).marks[id]).key);
 assert.deepEqual(sitting().waiting,[id]);
-fs.writeFileSync(saved,JSON.stringify(record));
+await reject('',/Await owner decision/,[7],'',{change:null});
 """)
 
     def test_cut_corrections_keep_independent_finding_links(self):
@@ -2702,11 +2704,33 @@ const ask=JSON.parse(fs.readFileSync(file('decision')));
 assert.match(ask.decision,/^Merge change 7 although a reviewer objects\? You were not asked before, because the lead called it a small repair\./);
 decision('fits',ask,'reject','no');
 await reject('',/answered owner card/,[7],'',{change:null});
-// Without an objection it lands, and nobody was asked.
-fs.rmSync(file('decision'),{force:true}); sql("DELETE FROM transcript WHERE event->>'$.id'='fits'");
-reviewed(7);
-assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+sql("DELETE FROM transcript WHERE event->>'$.id'='fits'");
+// Each way out lands it, and saves what was repaired for his next catch-up. Without that setting Main gets it at once.
+const ops=path.join(tmpState,'agent-ops'), news=path.join(ops,'waiting-main.json'); fs.mkdirSync(ops,{recursive:true});
+const lands=async()=>{
+ fs.rmSync(news,{force:true});
+ const got=await land('',[7],'',{change:null});
+ assert.equal(got.outcome,'merged',JSON.stringify(got.summary));
+ assert.match(JSON.parse(fs.readFileSync(news)).map(item=>item.text).join(),/\nSmall repair: Repaired the price test\.$/);
+ return got;
+};
+// Nobody objects, and nobody is asked.
+fs.rmSync(file('decision'),{force:true}); reviewed(7);
+const told=await land('',[7],'',{change:null});
+same(told.sends.map(s=>s.thread),['coord-thread',mainThread]);
+assert.match(told.sends[1].body,/\nSmall repair: Repaired the price test\.$/);
 assert.equal(fs.existsSync(file('decision')),false);
+fs.writeFileSync(path.join(ops,'notice-minutes'),'catch-up');
+await lands();
+// The lead changes the work, and the reviewer takes the objection back.
+reviewed(7,doubted([first,'fixed']));
+addEntry(repo,7,now=>({type:'round',...now.rounds[0]}));
+for (const seat of reviewers()) addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(seat),findings:[]}));
+await lands();
+// The owner says yes to it.
+reviewed(7,doubted([first,'declined'])); decision('fits',ask,'approve','yes');
+const yes=await land('',[7],'',{change:null});
+assert.equal(yes.outcome,'merged',JSON.stringify(yes.summary));
 """)
 
     def test_a_small_repair_on_a_shared_path_still_needs_a_card(self):

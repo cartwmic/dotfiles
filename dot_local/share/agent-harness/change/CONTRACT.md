@@ -33,7 +33,8 @@ owner does not want to be asked about such repairs. Personal work needs no
 card anyway, so `small` is refused there. It is hashed when present.
 It is refused together with `exceptions` or `--ask`, on a path listed in
 `shared_paths`, and when the PR has no `New for you:` line that says what was
-repaired. The catch-up shows that line by default under "Small repairs". A cut
+repaired. `land` saves that line for his next catch-up,
+where it stays until he has acknowledged it. A cut
 of a small repair always goes to the owner. The reviewers get the reason and
 the list of what is never small. One of them who says it does not fit is enough:
 the lead repairs that, or `land` asks the owner. Undo: revert the commit.

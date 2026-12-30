@@ -83,7 +83,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
       if (record.marks[id]?.mark === "fixed" || (override && Date.parse(answeredAt) < Date.parse(override.answeredAt!))) continue;
       reasons.push(id + " is " + before + " again, and the owner said no to this fault. Fix it");
     }
-    // The lead settles the doubt of one reviewer, and every doubt on personal work.
+    // The lead settles the doubt of one reviewer, except on a small repair, and every doubt on personal work.
     // The last look before an override merges has no request at hand. Any later "no" of the owner counts then.
     const small = !!override || !!item.intent.small;
     const request = item.bar === "shared" && fitsQuestion(record, small);
