@@ -1,4 +1,8 @@
-"""Screen and publish the reviewed Blood release on the publishing computer."""
+"""Screen and publish the reviewed Blood release on the publishing computer.
+
+Run prepare before pushing the build tag, then publish RUN PR from the
+reviewed checkout containing the download pins.
+"""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -11,10 +15,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
-from blood import expected_source_hashes, report_helpers, sha256_file
+from blood import expected_source_hashes, log_jsonl, report_helpers, sha256_file
 
 
 def instruction_ranges(data: bytes):
@@ -32,19 +37,18 @@ def instruction_ranges(data: bytes):
         pos, length = headers[index][4:6]
         names = data[pos:pos + length]
         for i, section_type, flags, _, start, size in headers:
-            # SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, never writable data.
             if section_type == 1 and flags == 6 and names.startswith(b".text\0", i):
                 yield start, start + size
     elif data.startswith(b"\xcf\xfa\xed\xfe"):
         cpu, _, kind, count, size = struct.unpack_from("<5I", data, 4)
-        if cpu != 0x0100000C or kind != 2:  # arm64 MH_EXECUTE
+        if cpu != 0x0100000C or kind != 2:
             return
         offset = 32
         for _ in range(count):
             command, width = struct.unpack_from("<II", data, offset)
             if width < 8 or offset + width > size + 32 or offset + width > len(data):
                 raise ValueError("Invalid Mach-O load command")
-            if command == 0x19:  # LC_SEGMENT_64
+            if command == 0x19:
                 sections, = struct.unpack_from("<I", data, offset + 64)
                 if width != 72 + 80 * sections:
                     raise ValueError("Invalid Mach-O section table")
@@ -52,7 +56,7 @@ def instruction_ranges(data: bytes):
                     name, segment, length, start, flags = struct.unpack_from(
                         "<16s16s8xQI12xI", data, offset + 72 + 80 * i)
                     if (segment.rstrip(b"\0") == b"__TEXT" and name.rstrip(b"\0") == b"__text"
-                            and flags & 0x80000000):  # S_ATTR_PURE_INSTRUCTIONS
+                            and flags & 0x80000000):
                         yield start, start + length
             offset += width
 
@@ -66,8 +70,6 @@ def release_text(data: bytes) -> bytes:
     if not 0 < start < end <= len(data):
         raise ValueError("Invalid instruction range")
     strings = []
-    # Some compilers put literal pools inside code. Keep ordinary email domains
-    # (including punycode) even without a terminator. Never use a length cutoff.
     domain = re.compile(rb"@[^@\s]+\.(?:[A-Za-z]+(?![A-Za-z0-9-])|[Xx][Nn]--)")
     for match in re.compile(rb"[\x20-\x7e\x80-\xff]+").finditer(data, start, end):
         if data[match.end():match.end() + 1] == b"\0" or domain.search(match[0]):
@@ -107,11 +109,20 @@ def check_inputs(root: Path, commit: str) -> None:
 
 
 def prepare_release(root: Path) -> None:
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    check_inputs(root, commit)
-    tag = "blood-bins-" + commit[:12]
-    subprocess.run(["git", "tag", "-a", tag, commit, "-m", f"Checked release inputs {commit}"],
-                   cwd=root, check=True)
+    start = int(time.time() * 1000)
+    commit = None
+    stage = "resolve"
+    outcome = "failed"
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+        stage = "screen"
+        check_inputs(root, commit)
+        stage = "tag"
+        tag = "blood-bins-" + commit[:12]
+        subprocess.run(["git", "tag", "--no-sign", tag, commit], cwd=root, check=True)
+        outcome = "ok"
+    finally:
+        log_jsonl("release.jsonl", "blood_prepare", outcome, start, commit=commit, stage=stage)
     print(f"Checked {commit}. Start the build with git push origin refs/tags/{tag}")
 
 
@@ -131,6 +142,8 @@ def screening():
 
 def check_release_text(archives: list[Path]) -> None:
     with screening() as (folder, env):
+        terms_only = folder / "terms-only.json"
+        terms_only.write_text('{"classes":[]}')
         for archive in archives:
             with tarfile.open(archive) as bundle:
                 if not bundle.getmembers():
@@ -139,7 +152,11 @@ def check_release_text(archives: list[Path]) -> None:
                     if not member.isfile() or not member.size:
                         raise SystemExit(f"Unexpected archive entry in {archive.name}")
                     print(f"Checking {archive.name} / {member.name}", flush=True)
-                    check_text(release_text(bundle.extractfile(member).read()), folder, env)
+                    raw = bundle.extractfile(member).read()
+                    text = release_text(raw)
+                    if text != raw:
+                        check_text(raw, folder, dict(env, PUBLIC_TEXT_CLASSES_FILE=str(terms_only)))
+                    check_text(text, folder, env)
 
 
 def require_reviewed_build(root: Path, pr: str, head: str) -> None:

@@ -36,10 +36,8 @@ jobs:
             exit 1
           fi
 
-          # The publisher screens the committed inputs before creating this tag.
           git fetch --no-tags origin "refs/tags/$expected:refs/verified/$expected"
-          test "$(git rev-parse "refs/verified/$expected^{commit}")" = "$(git rev-parse HEAD)"
-          test "$(git for-each-ref --format='%(contents:subject)' "refs/verified/$expected")" = "Checked release inputs $(git rev-parse HEAD)"
+          test "$(git rev-parse "refs/verified/$expected")" = "$(git rev-parse HEAD)"
 
       - name: Verify C compiler and readelf
         shell: bash
@@ -122,7 +120,3 @@ jobs:
           name: blood-bins-${{ matrix.plat }}
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
-
-# Run python3 -IB scripts/blood_release.py prepare on the publisher before pushing the tag.
-# Publish from the reviewed checkout containing the download pins with python3 scripts/blood_release.py publish RUN PR.
-# The personal machine checks the text of each archive member before uploading.

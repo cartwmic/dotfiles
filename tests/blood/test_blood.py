@@ -222,31 +222,33 @@ class PinAndChangedTests(unittest.TestCase):
                     self.assertIsNotNone(row)
                     self.assertEqual(row[2], f"{name}-{stamp[:12]}-{platform}.tar.gz")
 
-    def test_release_preserves_data_and_embedded_addresses(self):
+    @staticmethod
+    def release_image(machine, code):
         import struct
+        image = bytearray(512)
+        if machine is None:
+            struct.pack_into("<8I", image, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 152, 0, 0)
+            struct.pack_into("<II56xI", image, 32, 0x19, 152, 1)
+            struct.pack_into("<16s16s8xQI12xI", image, 104, b"__text", b"__TEXT",
+                             len(code), 512, 0x80000000)
+        else:
+            struct.pack_into("<7s9xHH20xQ10xHHH", image, 0, b"\x7fELF\x02\x01\x01",
+                             3, machine, 64, 64, 3, 1)
+            struct.pack_into("<IIQQQQ", image, 128, 0, 3, 0, 0, 256, 7)
+            struct.pack_into("<IIQQQQ", image, 192, 1, 1, 6, 0, 512, len(code))
+            image[256:263] = b"\0.text\0"
+        return bytes(image) + code
+
+    def test_release_preserves_data_and_embedded_addresses(self):
         import runpy
         release_text = runpy.run_path(str(ROOT / "scripts/blood_release.py"))["release_text"]
 
-        # Minimal sections for each release target. The printable bytes between
-        # instructions have no terminator and are not a public email domain.
         noise = b"\x01x@2.ab3c\x01"
         address = b"person@domain.test"
         code = noise + b"\x01" + address + b"\x01a@b.co\x01literal\x00"
         for machine in (62, 183, None):
             with self.subTest(machine=machine):
-                image = bytearray(512)
-                if machine is None:
-                    struct.pack_into("<8I", image, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 152, 0, 0)
-                    struct.pack_into("<II56xI", image, 32, 0x19, 152, 1)
-                    struct.pack_into("<16s16s8xQI12xI", image, 104, b"__text", b"__TEXT",
-                                     len(code), 512, 0x80000000)
-                else:
-                    struct.pack_into("<7s9xHH20xQ10xHHH", image, 0, b"\x7fELF\x02\x01\x01",
-                                     3, machine, 64, 64, 3, 1)
-                    struct.pack_into("<IIQQQQ", image, 128, 0, 3, 0, 0, 256, 7)
-                    struct.pack_into("<IIQQQQ", image, 192, 1, 1, 6, 0, 512, len(code))
-                    image[256:263] = b"\0.text\0"
-                raw = bytes(image) + code + b"\x01" + address + b"\x01"
+                raw = self.release_image(machine, code) + b"\x01" + address + b"\x01"
                 text = release_text(raw)
                 self.assertNotIn(noise[1:-1], text)
                 self.assertEqual(text.count(address), 2)
@@ -294,10 +296,18 @@ class PinAndChangedTests(unittest.TestCase):
                 source.write_text("clean working copy")
                 result = subprocess.run([sys.executable, "-IB", "scripts/blood_release.py", "prepare"],
                                         cwd=repo, env=env, capture_output=True, text=True)
+                log = home / ".local/state/blood/release.jsonl"
+                record = json.loads(log.read_text().splitlines()[-1])
+                self.assertEqual(record["commit"], git("rev-parse", "HEAD"))
+                self.assertGreaterEqual(record["duration_ms"], 0)
+                self.assertNotIn(value, log.read_text())
                 if value == "clean":
+                    self.assertEqual(record["outcome"], "ok")
+                    self.assertEqual(git("cat-file", "-t", git("tag")), "commit")
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(git("tag"), "blood-bins-" + git("rev-parse", "HEAD")[:12])
                 else:
+                    self.assertEqual(record["outcome"], "failed")
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("body:", result.stderr)
                     self.assertNotIn(value, result.stderr)
@@ -311,7 +321,7 @@ class PinAndChangedTests(unittest.TestCase):
             (home / ".gitconfig").write_text("[user]\nname = Redtoken Bluetoken\n")
             terms = home / ".config/public-text-check/terms"
             terms.parent.mkdir(parents=True)
-            terms.write_text("greentoken\n")
+            terms.write_text("greentoken\nsynthetic\n")
             classes = home / "classes.json"
             classes.write_text('{"classes":[]}')
             exe(home / "gh", "echo false")
@@ -320,12 +330,13 @@ class PinAndChangedTests(unittest.TestCase):
                        PUBLIC_TEXT_CLASSES_FILE=str(classes), PUBLIC_TEXT_SKIP="ignored")
             archive = home / "release.tar.gz"
             program = home / "program"
-            for word, expected in [("redtokens", 0), ("REDtoken", 1), ("bluetoken", 1), ("greentoken", 1)]:
+            for word, expected in [("redtokens", 0), ("REDtoken", 1), ("bluetoken", 1), ("greentoken", 1), ("synthetic", 1)]:
                 with self.subTest(word=word):
                     with tarfile.open(archive, "w:gz") as bundle:
                         program.write_bytes(b"clean")
                         bundle.add(program, arcname="first")
-                        program.write_bytes(b"binary\xff\x00" + word.encode() + b"!")
+                        code = b"\x01" + word.encode() + b"!\x01x@2.ab3c\x01"
+                        program.write_bytes(code if word == "synthetic" else self.release_image(None, code))
                         bundle.add(program, arcname="second")
                     result = subprocess.run(
                         [sys.executable, "-I", "-c",
@@ -337,7 +348,7 @@ class PinAndChangedTests(unittest.TestCase):
                     if expected:
                         self.assertIn("body:", result.stderr)
                         self.assertNotIn(word.lower(), (result.stderr + result.stdout).lower())
-            self.assertEqual(terms.read_text(), "greentoken\n")
+            self.assertEqual(terms.read_text(), "greentoken\nsynthetic\n")
 
     def test_blood_pins_cover_all_three_personal_architectures_at_one_version(self):
         rows = [
