@@ -340,7 +340,7 @@ class TaskCostCli(unittest.TestCase):
         ])
         chosen = self.run_it("--hours", "--since", "2026-01-01", "--like", "Report:")
         self.assertEqual(chosen.stdout.splitlines()[-1], "2 earlier similar jobs: they took between 2 hours and 4 hours from start to finish.")
-        none = self.run_it("--hours", "--since", "2026-01-01", "--until", "2026-01-01", "--like", "Report:")
+        none = self.run_it("--like", "Report:", "--since", "2026-01-01", "--until", "2026-01-01", "--hours")
         self.assertEqual(none.stdout.splitlines()[-1], "No similar finished job found from 2026-01-01 to 2026-01-01.")
         self.assertEqual(self.run_it("--hours", "--rows", "--since", "2026-01-01").returncode, 2)
         log = [json.loads(line) for line in (self.dir / ".local/state/agent-ops/task-cost.jsonl").read_text().splitlines()]

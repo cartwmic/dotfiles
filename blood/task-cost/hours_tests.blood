@@ -22,7 +22,7 @@ test "few jobs or none are said as they are" {
 }
 
 test "only chats for one item count, and only the kinds asked for" {
-    let flat: Vec<str> = ["Report: slow tests (AGENT-1)", "66", "0", "600", "Council on tests (AGENT-2)", "30", "0", "60", "Two at once (AGENT-3, AGENT-4)", "6", "0", "6", "Main", "6", "0", "6", "Build it (AGENT-5)", "6", "0", "120"]
+    let flat: Vec<str> = ["Report: slow tests (AGENT-1)", "66", "0", "600", "Council on tests (AGENT-2)", "30", "0", "60", "Two at once (AGENT-3, AGENT-4)", "6", "0", "6", "Three more (AGENT-6, 7, 8)", "6", "0", "6", "Main", "6", "0", "6", "Build it (AGENT-5)", "6", "0", "120"]
     let all = jobs(flat, [])
     assert(all.len() == 3u64 && all[0u64].item == "AGENT-2" && all[2u64].item == "AGENT-1")
     assert(hours_text(jobs(flat, ["Report:", "Council"]), "Done.") == "hours at work\tstart to finish\titem\tchat\n0.5\t1.0\tAGENT-2\tCouncil on tests (AGENT-2)\n1.1\t10.0\tAGENT-1\tReport: slow tests (AGENT-1)\n\nDone.\n")

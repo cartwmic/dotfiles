@@ -213,7 +213,7 @@ priv fn cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         else if a == "--rows" && !assignments && !by_hours { rows = true }
         else if a == "--turns" && !rows && !by_hours { assignments = true }
         else if a == "--hours" && !rows && !assignments { by_hours = true }
-        else if a == "--like" && by_hours && i + 1u64 < args.len() && !args[i + 1u64].is_empty() {
+        else if a == "--like" && i + 1u64 < args.len() && !args[i + 1u64].is_empty() {
             like.push(args[i + 1u64].clone())
             i = i + 1u64
         }
@@ -225,6 +225,10 @@ priv fn cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             return 2u8
         }
         i = i + 1u64
+    }
+    if !like.is_empty() && !by_hours {
+        std.sys.Stdio.eprintln("task-cost: --like goes with --hours\n${USAGE}")
+        return 2u8
     }
     if until.is_empty() && !by_hours { until = since.clone() }
     if since.len() != 10u64 || (!until.is_empty() && (until.len() != 10u64 || until < since)) {

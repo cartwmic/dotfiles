@@ -25,6 +25,13 @@ pub struct HoursRun {
 
 pub fn whole(j: Job) -> u64 { j.end - j.start }
 
+/// A title such as "(AGENT-668, 603, 795)" names more items than its one full key.
+priv fn shortened(title: str, key: str) -> bool {
+    let at = title.find("${key}, ") catch { _ => return false }
+    let next = at + key.len() + 2u64
+    next < title.len() && title.byte(next) >= '0' && title.byte(next) <= '9'
+}
+
 /// Reads rows of HOUR_ROWS: title, minutes at work, start and end in minutes. Chosen chats of one item are one job: a second chat often goes on where the first stopped.
 pub fn jobs(flat: [str], like: [str]) -> Vec<Job> {
     let out: Vec<Job> = []
@@ -34,7 +41,7 @@ pub fn jobs(flat: [str], like: [str]) -> Vec<Job> {
         let keys = item_keys(flat[k])
         let wanted = like.is_empty()
         for text in like { if flat[k].contains(text) { wanted = true } }
-        if keys.len() == 1u64 && wanted {
+        if keys.len() == 1u64 && wanted && !shortened(flat[k], keys[0u64]) {
             let j = Job { item: keys[0u64].clone(), title: flat[k].clone(), work: u64_of(flat[k + 1u64]), start: u64_of(flat[k + 2u64]), end: u64_of(flat[k + 3u64]) }
             let i = if like.is_empty() { out.len() } else { at.lookup(j.item) ?? out.len() }
             if i == out.len() {
