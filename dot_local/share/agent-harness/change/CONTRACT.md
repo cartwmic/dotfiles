@@ -403,10 +403,13 @@ one, use `change settle 42 <finding-id>` with one answer.
 - `wrong "claim and rebuttal" "evidence reference"` needs a checkable fact or
   an applicable owner decision. For `fits` findings and repeats of an earlier
   finding raised by two or more reviewers in the same round, `change settle`
-  asks the reviewer who raised it whether the cited evidence settles that one
-  finding (an order from an agent or a lead's opinion is not proof). If the
-  reviewer agrees, the mark passes with no owner card; if the reviewer
-  disagrees, `change settle` opens an owner card.
+  asks only the reviewer who raised it whether the cited evidence settles that
+  one finding (an order from an agent or a lead's opinion is not proof). If
+  that reviewer agrees, `change settle` clears the `wrong` mark without opening
+  a per-finding card (standing fit-doubt rules still apply when two reviewers
+  doubt fit or on a small repair); if that reviewer disagrees, `change settle`
+  records the disagreement and holds the change until the lead fixes it, marks
+  it `cut`, or reruns with `--owner` and story/question flags.
 - `cut small|noticeable|safety|proof|cost "loss" "why" "recommendation"` reads
   the shared list named in the Coordinator's private STATE.md. It writes one
   comment for the finding and reads it back before completing the answer.

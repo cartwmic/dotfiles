@@ -100,7 +100,7 @@ for (const name of ['comment-sync','change','land','public-text-check','agent-re
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
 for (const name of ['hooks/pr_plane_key.py','hooks/parity_table.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py','workflow_clients/reviewer_read.py']) copy(path.join(harnessDir,name),path.join(installed,name));
 // Stand-in reviewer CLIs for reviewer_read.py wrong-check (default: reviewer agrees unless wrong-check-reply.json overrides).
-const wrongStub = '#!/usr/bin/env python3\nimport json, pathlib, sys\nname = pathlib.Path(sys.argv[0]).name\nreply_file = pathlib.Path(' + JSON.stringify(bin) + ') / "wrong-check-reply.json"\nans = json.loads(reply_file.read_text()) if reply_file.exists() else {"agreed": True, "reason": "Verified in test."}\ntext = json.dumps(ans)\nif name == "claude":\n    print(json.dumps({"result": text}))\nelif name == "codex":\n    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(text)\nelse:\n    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": text}}))\n';
+const wrongStub = '#!/usr/bin/env python3\nimport json, pathlib, sys\nname = pathlib.Path(sys.argv[0]).name\nbin_dir = pathlib.Path(' + JSON.stringify(bin) + ')\nwith (bin_dir / "wrong-check-calls.jsonl").open("a") as log:\n    log.write(json.dumps({"app": name, "argv": sys.argv[1:]}) + "\\n")\nreply_file = bin_dir / "wrong-check-reply.json"\nans = json.loads(reply_file.read_text()) if reply_file.exists() else {"agreed": True, "reason": "Verified in test."}\nif ans.get("fail"):\n    sys.exit(1)\ntext = json.dumps(ans)\nif name == "claude":\n    print(json.dumps({"result": text}))\nelif name == "codex":\n    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(text)\nelse:\n    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": text}}))\n';
 for (const name of ['claude','codex','agy']) { const p = path.join(bin, name); fs.writeFileSync(p, wrongStub); fs.chmodSync(p, 0o755); }
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
@@ -258,7 +258,7 @@ const marked=(kind,extra={},finding={})=>r=>R.addMark(withFinding(finding)(r),'1
 const doubt=seat=>'1-'+seat.name+'-fits';
 const doubted=(...rows)=>r=>rows.reduce((all,[seat,kind])=>{
  const next=R.addReview(all,1,answerOf(seat,{fits:false,fitsReason:seat.name+' misses line 2.'}),[]);
- return kind?R.addMark(next,doubt(seat),mark(kind)):next;
+ return kind?R.addMark(next,doubt(seat),mark(kind,kind==='declined'?{wrongCheck:{agreed:true,reviewer:seat.name,reason:'verified',at:'2026-12-19T00:00:00Z'}}:{})):next;
 },r);
 const openDoubt=(id,why)=>'one reviewer says #7 does not fit ('+why+'). Run change settle 7 '+id+' with fixed, wrong or cut';
 // What a reviewer says: by default a row for every key it was asked for and no finding.
@@ -1821,6 +1821,53 @@ assert.equal(told(await review(),second),no);
 const last=await merges(); assert(!fs.existsSync(file('decision')));
 // Both took their doubts back: Main hears nothing, and the Coordinator only how many the lead had declined.
 same(last.sends.map(s=>s.thread),['coord-thread']); assert.match(last.sends[0].body,/pull\/7\.\n#7: 3 solved doubts about the fit left out\. Read with: change settle 7$/);
+""")
+
+    def test_wrong_check_disagreement_saves_and_blocks_until_owner_or_agreement(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+const replyFile=path.join(bin,'wrong-check-reply.json');
+const callsFile=path.join(bin,'wrong-check-calls.jsonl');
+const readCalls=()=>fs.existsSync(callsFile)?fs.readFileSync(callsFile,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];
+says=name=>name===first.name?{fits:false,fitsReason:'It drops line 2.'}:{};
+await review();
+// 1. Raising reviewer failure must NOT fall back to the other reviewer seat
+fs.writeFileSync(replyFile,JSON.stringify({fail:true}));
+assert.throws(()=>cli('settle','7',doubt(first),'wrong','Lead says wrong.','price.py:1'),/No reviewer answered/);
+assert.equal(readCalls().length,1,'must only call the raising reviewer, never fall back to another seat');
+// 2. Raising reviewer disagrees -> saves disagreement cleanly, blocks land, and --owner reuses saved verdict without a second call
+fs.rmSync(callsFile,{force:true});
+fs.writeFileSync(replyFile,JSON.stringify({agreed:false,reason:'Agent order is not owner approval.'}));
+const out=cli('settle','7',doubt(first),'wrong','Coordinator ordered this cut.','msg-1');
+assert.match(out,/disagreed.*Saved the disagreement.*--owner/);
+assert.equal(readCalls().length,1);
+await reject('',/Reviewer .* disagreed/,[7],'',{change:null});
+// 3. Before any owner card is opened, a valid proof that the raising reviewer agrees with clears the single-reviewer fits mark and merges with no extra owner card
+fs.rmSync(callsFile,{force:true});
+fs.rmSync(file('decision'),{force:true});
+fs.writeFileSync(replyFile,JSON.stringify({agreed:true,reason:'Owner decision card covers this.'}));
+const agreeOut=cli('settle','7',doubt(first),'wrong','Owner approved this on card 123.','card 123');
+assert.match(agreeOut,/agreed/);
+assert.equal(readCalls().length,1);
+const got=await land('',[7],'',{change:null});
+assert.equal(got.outcome,'merged',JSON.stringify(got));
+assert(!fs.existsSync(file('decision')),'no owner card should open when raising reviewer agrees on a single-reviewer fits finding');
+// 4. Retrying a saved disagreement with --owner reuses the saved verdict without a second reviewer call and opens the owner card
+git('switch','-q','price'); fs.writeFileSync(file('price.py'),"print('a  b')\n"); git('commit','-qam','round2'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD'));
+await review();
+const r2Doubt='2-'+first.name+'-fits';
+fs.rmSync(callsFile,{force:true});
+fs.writeFileSync(replyFile,JSON.stringify({agreed:false,reason:'Agent order is not owner approval.'}));
+assert.match(cli('settle','7',r2Doubt,'wrong','Coordinator ordered this cut.','msg-1'),/Saved the disagreement/);
+assert.equal(readCalls().length,1);
+const retryOut=cli('settle','7',r2Doubt,'wrong','Coordinator ordered this cut.','msg-1','--owner',
+  '--happened','2026-12-30 The reviewer rejected the agent-order rebuttal.',
+  '--today','The change stays held until you decide.',
+  '--question','Merge even though the reviewer still says line 2 is dropped?',
+  '--approve','Merge as it is without restoring line 2',
+  '--reject','Hold the merge until line 2 is restored');
+assert.match(retryOut,/Asked the owner: card /);
+assert.equal(readCalls().length,1,'retrying with --owner must reuse saved disagreement without calling the reviewer again');
 """)
 
     def test_what_closes_a_doubt_without_the_question(self):
@@ -3986,7 +4033,7 @@ const at=(head,text='text')=>({head:head.repeat(40),fork:'f'.repeat(40),intent:t
 const done=(seat,extra={})=>({...seat,executedModel:seat.model,kind:'full',covered:[],skipped:[],fits:true,fitsReason:'yes',...extra});
 const found={key:'principle-1',where:'price.py:1',breaks:'It loses a space.',serious:false};
 const risk={...found,serious:true};
-const mark=(kind,reason='because',card='')=>({mark:kind,...(kind==='declined'?{proof:'price.py:1'}:{}),reason,at:'2026-12-22T00:00:00Z',card});
+const mark=(kind,reason='because',card='',reviewer='astra')=>({mark:kind,...(kind==='declined'?{proof:'price.py:1',wrongCheck:{agreed:true,reviewer,reason:'verified',at:'2026-12-22T00:00:00Z'}}:{}),reason,at:'2026-12-22T00:00:00Z',card});
 const open=(record,head='a',text='text',seats=[a,b])=>R.openReasons(record,head.repeat(40),text,seats);
 """ + code + "\nconsole.log(JSON.stringify({ok:true}));")["ok"])
 
@@ -4062,7 +4109,7 @@ same(R.repairList(changed).findings.flatMap(row=>row.checks),
 const fit={fits:false,fitsReason:'It moves the job.'};
 const original=R.addReview(R.newRound(empty,at('a')),1,done(a,fit),[risk]);
 const fixed=R.addMark(R.addMark(original,'1-astra-fits',mark('fixed')),'1-astra-1',mark('fixed'));
-const declined=R.addMark(original,'1-astra-fits',mark('declined'));
+const declined=R.addMark(original,'1-astra-fits',{...mark('declined'),wrongCheck:{agreed:true,reviewer:'astra',reason:'verified',at:'2026-12-19T00:00:00Z'}});
 const repeated=R.addReview(R.newRound(declined,at('b')),2,done(a,fit),[]);
 assert(R.repairList(repeated).findings.some(r=>r.active && r.item.id==='1-astra-fits'));
 const checks=[{key:'1-astra-fits',checked:'Followed the job.'},{key:'1-astra-1',checked:'Read the save path.'}];
@@ -4521,7 +4568,7 @@ same(R.addReview(start,1,no(a,'no'),[{...own,happens:''}]).findings,[doubt(1,a,'
         self.check(r"""
 const no=(seat,why='It drops line 2.')=>done(seat,{fits:false,fitsReason:why});
 const round=(record,head,text,...answers)=>answers.reduce((all,answer)=>R.addReview(all,all.rounds.length,answer,[]),R.newRound(record,at(head,text)));
-const marks=(record,kind,...ids)=>ids.reduce((all,id)=>R.addMark(all,id,mark(kind)),record);
+const marks=(record,kind,...ids)=>ids.reduce((all,id)=>R.addMark(all,id,mark(kind,'because','',id.split('-')[1])),record);
 const key=record=>R.fitsQuestion(record)?.key.replace('land-fits-text-cartwmic/scratch#7-','');
 const both=round(empty,'a','text',no(a),no(b)), asked='1-astra-fits-1-nova-fits';
 const rows=[
@@ -4564,7 +4611,7 @@ same(R.leftOpen(both),[
         self.check(r"""
 const no=(seat,why)=>done(seat,{fits:false,fitsReason:why});
 const round=(record,head,found,...answers)=>answers.reduce((all,answer,i)=>R.addReview(all,all.rounds.length,answer,i?[]:found),R.newRound(record,at(head)));
-const marks=(record,kind,card,...ids)=>ids.reduce((all,id)=>R.addMark(all,id,{...mark(kind,'because',card),...(kind==='follow-up'?{cut:{impact:'noticeable',loss:'missing line',recommendation:'wait',list:'TASK-8',comment:'1'}}:{})}),record);
+const marks=(record,kind,card,...ids)=>ids.reduce((all,id)=>R.addMark(all,id,{...mark(kind,'because',card,id.split('-')[1]),...(kind==='follow-up'?{cut:{impact:'noticeable',loss:'missing line',recommendation:'wait',list:'TASK-8',comment:'1'}}:{})}),record);
 const left='Findings left as they are:', count=n=>'#7: '+n+' solved doubt'+(n>1?'s':'')+' about the fit left out. Read with: change settle 7';
 const both=(record,coordinator,main)=>{ same(R.leftOpen([record]),coordinator); same(R.leftOpen([record],true),main); };
 // astra holds its doubt over two rounds and nova takes its own back. A finding that is no doubt stays.

@@ -219,7 +219,9 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   if (!finding) throw Error("No finding " + id);
   if (!["fixed", "declined", "follow-up"].includes(mark.mark)) throw Error("Mark " + id + " fixed, declined or follow-up");
   const problem = answerProblem(finding, mark, record);
-  if (problem) throw Error(problem);
+  const savedDisagreement = mark.mark === "declined" && !!mark.proof?.trim() && !!mark.wrongCheck &&
+    !mark.wrongCheck.agreed && mark.wrongCheck.reviewer === finding.reviewer && !mark.card;
+  if (problem && !savedDisagreement) throw Error(problem);
   const next = putMark(record, id, mark);
   if (next.marks[id].card && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
   // A follow-up leaves a real risk in place. Declined says the risk is not real, and the owner reads that after the merge.
@@ -276,7 +278,11 @@ export function answerProblem(item: Finding, answer: Omit<Mark, "round">, record
   if (answer.mark === "declined") {
     if (!answer.proof?.trim()) return "Use wrong 'claim and rebuttal' 'evidence reference'";
     if (record && needsWrongCheck(record, item)) {
-      if (answer.wrongCheck?.agreed || answer.card) return "";
+      if (answer.wrongCheck?.agreed && answer.wrongCheck.reviewer === item.reviewer) return "";
+      if (answer.card) return "";
+      if (answer.wrongCheck && answer.wrongCheck.reviewer !== item.reviewer) {
+        return "Wrong proof for " + item.id + " must be confirmed by " + item.reviewer + ", not " + answer.wrongCheck.reviewer;
+      }
       return answer.wrongCheck
         ? "Reviewer " + answer.wrongCheck.reviewer + " disagreed that " + item.id + " is wrong; fix it, mark it cut, or ask the owner"
         : "Reviewer must check the proof before marking " + item.id + " wrong";

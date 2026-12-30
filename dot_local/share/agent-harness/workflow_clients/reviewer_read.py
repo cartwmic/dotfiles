@@ -133,11 +133,15 @@ def _antigravity(seat, request, data, folder):
 RUN = {"claudeAgent": _claude, "codex": _codex, "antigravity": _antigravity}
 
 
-def ask(request, data, accept, prefer=None):
+def ask(request, data, accept, prefer=None, only=None):
     """-> (what `accept` made of the answer, {"model", "seat", "tried": [(seat, why it failed)], "cost_usd" (None when the app names no price), "reader_s"}). `accept` gets the JSON object of the answer and raises ValueError, KeyError or TypeError when it is unusable."""
     tried, started = [], time.monotonic()
     ordered = by_room(seats())
-    if prefer:
+    if only:
+        ordered = [s for s in ordered if s["name"] == only]
+        if not ordered:
+            raise NoAnswer([(only, "seat not configured")], 0.0)
+    elif prefer:
         ordered = [s for s in ordered if s["name"] == prefer] + [s for s in ordered if s["name"] != prefer]
     for seat in ordered:
         try:
@@ -176,9 +180,12 @@ if __name__ == "__main__":
 
     if len(sys.argv) > 1 and sys.argv[1] == "wrong-check":
         payload = json.loads(sys.stdin.read())
-        prefer = payload.get("reviewer")
+        only = str(payload.get("reviewer") or "").strip()
+        if not only:
+            sys.stderr.write("wrong-check requires reviewer name\n")
+            sys.exit(2)
         try:
-            found, rec = ask(WRONG_CHECK_REQUEST, payload, accept_wrong_check, prefer=prefer)
+            found, rec = ask(WRONG_CHECK_REQUEST, payload, accept_wrong_check, only=only)
         except NoAnswer as exc:
             sys.stderr.write("No reviewer answered the wrong-proof check: %s\n" % exc)
             sys.exit(1)

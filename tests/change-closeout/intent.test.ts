@@ -313,15 +313,23 @@ test("wrong marks on fits and multi-reviewer repeats require reviewer confirmati
   assert.match(answerProblem(repeatAstra, bareWrong, rec), /Reviewer must check the proof/);
   assert.throws(() => addMark(rec, "1-astra-fits", bareWrong), /Reviewer must check the proof/);
 
+  // A different reviewer cannot confirm the original reviewer's objection
+  const otherRev = { ...bareWrong, wrongCheck: { agreed: true, reviewer: "opus", reason: "Looks fine.", at: "2026-12-30T10:01:00Z" } };
+  assert.match(answerProblem(fitsFinding, otherRev, rec), /must be confirmed by astra, not opus/);
+  assert.throws(() => addMark(rec, "1-astra-fits", otherRev), /must be confirmed by astra, not opus/);
+
   // Reviewer agrees -> passes with no owner card
   const agreed = { ...bareWrong, wrongCheck: { agreed: true, reviewer: "astra", reason: "Owner card allows it.", at: "2026-12-30T10:01:00Z" } };
   assert.equal(answerProblem(fitsFinding, agreed, rec), "");
   const afterAgree = addMark(rec, "1-astra-fits", agreed);
   assert.equal(afterAgree.marks["1-astra-fits"].card, "");
 
-  // Reviewer disagrees -> blocked unless owner card is attached, and markQuestion explains the disagreement
+  // Reviewer disagrees -> addMark saves the disagreement, but answerProblem and openReasons still block until fixed, cut, or owner card
   const disagreed = { ...bareWrong, wrongCheck: { agreed: false, reviewer: "astra", reason: "Coordinator order is not owner approval.", at: "2026-12-30T10:01:00Z" } };
   assert.match(answerProblem(repeatAstra, disagreed, rec), /disagreed/);
+  const savedDisagreed = addMark(rec, "2-astra-1", disagreed);
+  assert.equal(savedDisagreed.marks["2-astra-1"].wrongCheck?.agreed, false);
+  assert.ok(openReasons(savedDisagreed, head2, intent, [{ name: "astra", model: "m" }, { name: "opus", model: "m" }]).some(r => r.includes("2-astra-1: Reviewer astra disagreed")));
   const q = markQuestion(rec, "2-astra-1", disagreed);
   assert.match(q.decision, /reviewer astra still stands by this finding/);
   assert.match(q.decision, /Coordinator order is not owner approval/);
