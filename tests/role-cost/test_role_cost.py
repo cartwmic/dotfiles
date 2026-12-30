@@ -2,6 +2,7 @@
 
     python3 tests/role-cost/test_role_cost.py -v
 """
+import collections
 import datetime
 import hashlib
 import json
@@ -578,6 +579,278 @@ for line in {lines!r}:
                 result = self.run_it(*args)
                 self.assertEqual((result.returncode, result.stdout), (2, ""))
         self.assertFalse((self.bin / "asked").exists())
+
+    def test_recovers_usage_from_local_caches_with_call_day_bucketing_and_nearest_reply(self):
+        # Day 1 and Day 2: a cross-midnight Codex turn, an unavailable Antigravity turn, a nearest-reply Antigravity call,
+        # an unmapped T3-owned Antigravity conversation, and a Claude subagent helper from scan cache.
+        d1, d2 = "2026-12-27", "2026-12-28"
+        # Set up threads & turns in SQLite directly so we have nativeThreadRef / nativeTurnRef and started_at/completed_at.
+        with sqlite3.connect(self.store) as db:
+            db.execute("alter table %sprovider_threads add column thread_id text" % TABLES)
+            db.execute("alter table %sprovider_threads add column payload_json text" % TABLES)
+            db.execute("alter table %sprovider_turns add column started_at text" % TABLES)
+            # Lead thread on Antigravity (turn 1 unavailable in SQLite)
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("pt-ag", "antigravity", "seat-lead", d2 + "T12:00:00Z", "th-ag",
+                        json.dumps({"nativeThreadRef": {"nativeId": "conv-ag"}})))
+            db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("turn-ag-1", "th-ag", "pt-ag", d1 + "T10:00:00Z", d1 + "T10:01:00Z",
+                        json.dumps({"nativeTurnRef": {"nativeId": "conv-ag:turn:1"},
+                                    "turnTokenUsage": {"usageStatus": "unavailable", "models": ["gemini-4-neon-medium"]}})))
+            db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
+                       ("m-ag", "th-ag", "user", d1 + "T09:59:00Z", json.dumps({"text": "Seat: Lead\nwork"})))
+            # Reviewer thread on Codex (cross-midnight turn: started d1 23:59, completed d2 00:02)
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("pt-cx", "codex", "seat-reviewer", d2 + "T12:00:00Z", "th-cx",
+                        json.dumps({"nativeThreadRef": {"nativeId": "sess-cx"}})))
+            db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("turn-cx-1", "th-cx", "pt-cx", d1 + "T23:59:00Z", d2 + "T00:02:00Z",
+                        json.dumps({"turnTokenUsage": {"usageStatus": "unavailable", "models": ["gpt-6.3-astra"]}})))
+            db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
+                       ("m-cx", "th-cx", "user", d1 + "T23:58:00Z", json.dumps({"text": "Seat: Reviewer\nreview"})))
+            # Scout thread on Claude (helper subagent in scan cache)
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("pt-cl", "claudeAgent", "seat-scout", d2 + "T12:00:00Z", "th-cl",
+                        json.dumps({"nativeThreadRef": {"nativeId": "sess-cl"}})))
+            db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("turn-cl-1", "th-cl", "pt-cl", d1 + "T11:00:00Z", d1 + "T11:05:00Z",
+                        json.dumps({"turnTokenUsage": {"usageStatus": "complete", "inputTokens": 100, "cachedInputTokens": 0,
+                                                       "cacheCreationTokens": 0, "outputTokens": 10, "models": ["claude-opus-5-6"]}})))
+            db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
+                       ("m-cl", "th-cl", "user", d1 + "T10:59:00Z", json.dumps({"text": "Seat: Scout\nread"})))
+
+        def ms(iso):
+            return int(datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1000)
+
+        # Antigravity cache: rid-1 has a named copy on Dec 26 and an unnamed duplicate copy on d1 (max(ts) keeps d1, matching t3 usage cost!),
+        # rid-2 is nearest reply before start on d1, rid-3 is unmapped conv on d1.
+        ag_cache = {
+            "strings": ["", "gemini-4-neon"],
+            "databases": {
+                "/tmp/t3/userdata/providers/antigravity/p/conversations/conv-ag.db": {
+                    "m": [[0, 1]],
+                    "c": [
+                        [ms("2026-12-26T23:59:50Z"), 1, 0, 0, 100, 0, 0, 0, 0, 0, 4, 1, [7, "rid-1"]],
+                        [ms(d1 + "T10:00:30Z"), 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 2, [7, "rid-1"]],
+                        [ms(d1 + "T09:59:50Z"), 1, 0, 0, 50, 0, 0, 0, 0, 0, 4, 1, [7, "rid-2"]],
+                    ],
+                },
+                "/tmp/t3/userdata/providers/antigravity/p/conversations/conv-unmapped.db": {
+                    "m": [[0, 1]],
+                    "c": [[ms(d1 + "T10:00:30Z"), 1, 0, 0, 50, 0, 0, 0, 0, 0, 4, 1, [7, "rid-3"]]],
+                },
+            },
+        }
+        (self.userdata / "usage-antigravity-cache-v1.json").write_text(json.dumps(ag_cache))
+
+        # Scan cache (.changes): Codex cross-midnight (call on d1 and call on d2) + Claude subagent helper ONLY (parent stays in SQLite!).
+        scan_cache = {
+            "models": ["gpt-6.3-astra", "claude-haiku-5-5"],
+            "sessions": ["sess-cx", "sess-cl"],
+            "files": {
+                "/tmp/codex/rollout.jsonl": {
+                    "p": "codex",
+                    "r": [
+                        [ms(d1 + "T23:59:30Z"), 0, 0, 0, 100, 0, 0, 0, "cx-1", None, 0, None],
+                        [ms(d2 + "T00:01:00Z"), 0, 0, 0, 100, 0, 0, 0, "cx-2", None, 0, None],
+                    ],
+                },
+                "/tmp/claude/sess-cl/subagents/agent-1.jsonl": {
+                    "p": "claude",
+                    "r": [
+                        [ms(d1 + "T11:02:00Z"), 1, 1, 0, 100, 0, 0, 0, "cl-h1", None, 0, None],
+                    ],
+                },
+            },
+        }
+        (self.userdata / "usage-scan-cache-v23.json.changes").write_text(json.dumps(scan_cache))
+
+        self.cost(
+            dict(bucket("antigravity", "gemini-4-neon", 0, 10, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 200, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=10),
+            dict(bucket("codex", "gpt-6.3-astra", 0, 4, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=4),
+            dict(bucket("codex", "gpt-6.3-astra", 0, 6, 0, 0, day=d2), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=6),
+            dict(bucket("claude", "claude-opus-5-6", 3, 0, 0, 0, day=d1), totals={"uncachedInputTokens": 100, "cachedInputTokens": 0, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=3),
+            dict(bucket("claude", "claude-haiku-5-5", 0, 2, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=2),
+        )
+        self.tasks(("turn-ag-1", "AGENT-1"), ("turn-cx-1", "AGENT-2"), ("turn-cl-1", "AGENT-3"), since=d1, until=d2)
+
+        # Default role summary: Antigravity $10 split 150/200 ($7.50) lead (of which $2.50 nearest) + 50/200 ($2.50) not placed;
+        # Codex $4 (d1) + $6 (d2) = $10 reviewer; Claude parent ($3 from SQLite!) + helper ($2 from scan cache) = $5 scout. Total = $25.00 exact.
+        res = self.run_it("--since", d1, "--until", d2)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Placed on the nearest reply: $2.50.", res.stdout)
+        self.assertIn("lead                     7.50", res.stdout)
+        self.assertIn("reviewer                10.00", res.stdout)
+        self.assertIn("scout                    5.00", res.stdout)
+        self.assertIn("not placed               2.50", res.stdout)
+        self.assertIn("total                   25.00", res.stdout)
+
+        # Breakdown JSON: exact daily totals ($19 on d1, $6 on d2), nearestReplyCents = 250, and each job placed accurately.
+        bd = self.run_it("--since", d1, "--until", d2, "--breakdown")
+        self.assertEqual(bd.returncode, 0, bd.stderr)
+        rep = json.loads(bd.stdout)
+        self.assertEqual(rep["totalCents"], 2500)
+        self.assertEqual(rep["nearestReplyCents"], 250)
+        by_job = collections.Counter()
+        for r in rep["rows"]:
+            by_job[(r["day"], r["job"])] += r["cents"]
+        self.assertEqual(by_job[(d1, "AGENT-1")], 750)
+        self.assertEqual(by_job[(d1, "unassigned")], 250)
+        self.assertEqual(by_job[(d1, "AGENT-2")], 400)
+        self.assertEqual(by_job[(d2, "AGENT-2")], 600)
+        self.assertEqual(by_job[(d1, "AGENT-3")], 500)
+
+        # --breakdown --thread th-ag must exclude unmapped Antigravity calls!
+        bd_th = self.run_it("--since", d1, "--until", d2, "--breakdown", "--thread", "th-ag")
+        self.assertEqual(bd_th.returncode, 0, bd_th.stderr)
+        rep_th = json.loads(bd_th.stdout)
+        self.assertEqual(rep_th["totalCents"], 750)
+        self.assertTrue(all(r["job"] == "AGENT-1" for r in rep_th["rows"]))
+
+        # --thread th-cl dollarsWithoutHelpers must include parent ($3) and EXCLUDE subagent helper ($2)!
+        th_cl = self.run_it("--since", d1, "--until", d1, "--thread", "th-cl")
+        self.assertEqual(th_cl.returncode, 0, th_cl.stderr)
+        self.assertEqual(json.loads(th_cl.stdout)["dollarsWithoutHelpers"], 3.0)
+
+        # --thread th-cx: day 1 ($4, 1 turn) + day 2 ($6, 1 turn) == combined ($10, 1 turn), matching every other view!
+        th_cx_both = json.loads(self.run_it("--since", d1, "--until", d2, "--thread", "th-cx").stdout)
+        self.assertEqual((th_cx_both["dollarsWithoutHelpers"], th_cx_both["turns"]), (10.0, 1))
+        self.cost(dict(bucket("codex", "gpt-6.3-astra", 0, 4, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=4))
+        for extra in ((), ("--after", d1 + "T23:00:00Z")):
+            th_cx_d1 = self.run_it("--since", d1, "--until", d1, "--thread", "th-cx", *extra)
+            self.assertEqual(th_cx_d1.returncode, 0, th_cx_d1.stderr)
+            self.assertEqual(json.loads(th_cx_d1.stdout), {"dollarsWithoutHelpers": 4.0, "turns": 1, "helperTokens": 0, "turnsWithoutTokens": 0})
+        # --breakdown --thread th-cx on d1 alone charges day-1 calls ($4) AND counts turns == 1 (never dollars beside 0 turns).
+        self.tasks(("turn-cx-1", "AGENT-2"), since=d1, until=d1)
+        bd_cx_d1 = self.run_it("--since", d1, "--until", d1, "--breakdown", "--thread", "th-cx")
+        self.assertEqual(bd_cx_d1.returncode, 0, bd_cx_d1.stderr)
+        rep_cx_d1 = json.loads(bd_cx_d1.stdout)
+        self.assertEqual((rep_cx_d1["totalCents"], rep_cx_d1["turns"]), (400, 1))
+        self.cost(dict(bucket("codex", "gpt-6.3-astra", 0, 6, 0, 0, day=d2), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=6))
+        th_cx_d2 = json.loads(self.run_it("--since", d2, "--until", d2, "--thread", "th-cx").stdout)
+        self.assertEqual((th_cx_d2["dollarsWithoutHelpers"], th_cx_d2["turns"]), (6.0, 1))
+        self.assertEqual(4.0 + th_cx_d2["dollarsWithoutHelpers"], th_cx_both["dollarsWithoutHelpers"])
+
+        # Cross-midnight turn whose ONLY call ran on d1 (complete in SQLite on d2): running d2 alone must NOT double-count via SQLite!
+        with sqlite3.connect(self.store) as db:
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("pt-xm", "codex", "seat-builder", d2 + "T12:00:00Z", "th-xm",
+                        json.dumps({"nativeThreadRef": {"nativeId": "sess-xm"}})))
+            db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("turn-xm-1", "th-xm", "pt-xm", d1 + "T23:59:00Z", d2 + "T00:01:00Z",
+                        json.dumps({"turnTokenUsage": {"usageStatus": "complete", "inputTokens": 500, "cachedInputTokens": 500,
+                                                       "cacheCreationTokens": 0, "outputTokens": 0, "models": ["gpt-6.3-astra"]}})))
+            db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
+                       ("m-xm", "th-xm", "user", d1 + "T23:58:00Z", json.dumps({"text": "Seat: Builder\nwork"})))
+        scan_cache["sessions"].append("sess-xm")
+        scan_cache["files"]["/tmp/codex/xm.jsonl"] = {
+            "p": "codex",
+            "r": [[ms(d1 + "T23:59:30Z"), 0, 2, 0, 500, 0, 0, 0, "xm-1", None, 0, None]],
+        }
+        (self.userdata / "usage-scan-cache-v23.json.changes").write_text(json.dumps(scan_cache))
+        self.cost(dict(bucket("codex", "gpt-6.3-astra", 0, 6, 0, 0, day=d2), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=6))
+        d2_only = self.run_it("--since", d2, "--until", d2)
+        self.assertEqual(d2_only.returncode, 0, d2_only.stderr)
+        self.assertIn("reviewer                 6.00", d2_only.stdout)
+        self.assertNotIn("builder", d2_only.stdout)
+
+        # Open/in-progress turn + unmapped Antigravity call must be excluded by --through and --thread --after,
+        # and a helper-only cache must NOT clear parent turnsWithoutTokens or suppress unpriced otherUsage.
+        with sqlite3.connect(self.store) as db:
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("pt-open", "codex", "seat-lead", d2 + "T12:00:00Z", "th-open",
+                        json.dumps({"nativeThreadRef": {"nativeId": "sess-open"}})))
+            db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("turn-open-1", "th-open", "pt-open", d2 + "T10:00:00Z", None,
+                        json.dumps({"turnTokenUsage": {"usageStatus": "unavailable"}})))
+            db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
+                       ("m-open", "th-open", "user", d2 + "T09:59:00Z", json.dumps({"text": "Seat: Lead\nopen"})))
+            # Claude turn with unavailable parent, unpriced helper in cache, and otherUsage in SQLite
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("pt-cl2", "claudeAgent", "seat-scout", d2 + "T12:00:00Z", "th-cl2",
+                        json.dumps({"nativeThreadRef": {"nativeId": "sess-cl2"}})))
+            db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("turn-cl2-1", "th-cl2", "pt-cl2", d2 + "T11:00:00Z", d2 + "T11:05:00Z",
+                        json.dumps({"turnTokenUsage": {"usageStatus": "unavailable", "otherUsage": {"inputTokens": 40, "outputTokens": 5}}})))
+            db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
+                       ("m-cl2", "th-cl2", "user", d2 + "T10:59:00Z", json.dumps({"text": "Seat: Scout\nhelper-only"})))
+        scan_cache["models"].append("claude-unpriced")
+        scan_cache["sessions"].extend(["sess-open", "sess-cl2"])
+        scan_cache["files"]["/tmp/codex/open.jsonl"] = {
+            "p": "codex",
+            "r": [[ms(d2 + "T10:01:00Z"), 0, 3, 0, 100, 0, 0, 0, "open-1", None, 0, None]],
+        }
+        scan_cache["files"]["/tmp/claude/sess-cl2/subagents/agent-2.jsonl"] = {
+            "p": "claude",
+            "r": [[ms(d2 + "T11:02:00Z"), 2, 4, 0, 40, 0, 5, 0, "cl2-h1", None, 0, None]],
+        }
+        (self.userdata / "usage-scan-cache-v23.json.changes").write_text(json.dumps(scan_cache))
+        self.cost(
+            dict(bucket("codex", "gpt-6.3-astra", 0, 6, 0, 0, day=d2), totals={"uncachedInputTokens": 0, "cachedInputTokens": 200, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=6),
+        )
+        self.tasks(("turn-cx-1", "AGENT-2"), ("turn-cl2-1", "AGENT-4"), since=d2, until=d2)
+        # --thread th-open --after before the call counts the finished call ($3, 1 turn); --after after the call returns $0, 0 turns.
+        th_open = self.run_it("--since", d2, "--until", d2, "--thread", "th-open", "--after", d2 + "T09:00:00Z")
+        self.assertEqual(th_open.returncode, 0, th_open.stderr)
+        self.assertEqual(json.loads(th_open.stdout), {"dollarsWithoutHelpers": 3.0, "turns": 1, "helperTokens": 0, "turnsWithoutTokens": 0})
+        th_open_late = self.run_it("--since", d2, "--until", d2, "--thread", "th-open", "--after", d2 + "T10:05:00Z")
+        self.assertEqual(th_open_late.returncode, 0, th_open_late.stderr)
+        self.assertEqual(json.loads(th_open_late.stdout), {"dollarsWithoutHelpers": 0.0, "turns": 0, "helperTokens": 0, "turnsWithoutTokens": 0})
+        # --breakdown --through must exclude the open turn AND preserve turnsWithoutTokens=1 and unpricedHelpers for th-cl2!
+        bd_thru = self.run_it("--since", d2, "--until", d2, "--breakdown", "--through", d2 + "T11:30:00Z")
+        self.assertEqual(bd_thru.returncode, 0, bd_thru.stderr)
+        rep_thru = json.loads(bd_thru.stdout)
+        self.assertTrue(all(r["job"] != "unassigned" for r in rep_thru["rows"]))
+        self.assertEqual(rep_thru["turnsWithoutTokens"], 1)
+        self.assertEqual(rep_thru["unpricedHelpers"], [{"day": d2, "job": "AGENT-4", "role": "scout", "inputTokens": 40, "outputTokens": 5}])
+        # --thread th-cl2 must still report turnsWithoutTokens == 1 (helper alone did not recover parent).
+        th_cl2 = self.run_it("--since", d2, "--until", d2, "--thread", "th-cl2")
+        self.assertEqual(th_cl2.returncode, 0, th_cl2.stderr)
+        self.assertEqual(json.loads(th_cl2.stdout)["turnsWithoutTokens"], 1)
+
+        # Real Dec 28 pattern: running chat after midnight where only a priced helper has called (00:00:13) before any parent call must report turns == 1 alongside helper dollars (never >$0 beside 0 turns).
+        with sqlite3.connect(self.store) as db:
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("pt-midh", "claudeAgent", "seat-lead", d2 + "T00:05:00Z", "th-midh",
+                        json.dumps({"nativeThreadRef": {"nativeId": "sess-midh"}})))
+            db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("turn-midh-1", "th-midh", "pt-midh", d2 + "T00:00:00Z", None,
+                        json.dumps({"turnTokenUsage": {"usageStatus": "unavailable"}})))
+            db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
+                       ("m-midh", "th-midh", "user", d1 + "T23:59:55Z", json.dumps({"text": "Seat: Lead\nmidnight helper"})))
+        scan_cache["sessions"].append("sess-midh")
+        scan_cache["files"]["/tmp/claude/sess-midh/subagents/agent-mid.jsonl"] = {
+            "p": "claude",
+            "r": [[ms(d2 + "T00:00:13Z"), 1, len(scan_cache["sessions"]) - 1, 0, 100, 0, 0, 0, "midh-1", None, 0, None]],
+        }
+        (self.userdata / "usage-scan-cache-v23.json.changes").write_text(json.dumps(scan_cache))
+        self.cost(dict(bucket("claude", "claude-haiku-5-5", 0, 2, 0, 0, day=d2), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=2))
+        self.tasks(("turn-midh-1", "AGENT-5"), since=d2, until=d2)
+        bd_midh = self.run_it("--since", d2, "--until", d2, "--breakdown", "--thread", "th-midh")
+        self.assertEqual(bd_midh.returncode, 0, bd_midh.stderr)
+        rep_midh = json.loads(bd_midh.stdout)
+        self.assertEqual((rep_midh["totalCents"], rep_midh["turns"]), (200, 1))
+
+        # Codex-only scan cache must NOT suppress the missing-models refusal for a Claude SQLite turn!
+        (self.userdata / "usage-scan-cache-v23.json.changes").write_text(json.dumps({
+            "models": ["gpt-6.3-astra"], "sessions": ["sess-cx"],
+            "files": {"/tmp/codex/rollout.jsonl": {"p": "codex", "r": [[ms(d2 + "T00:01:00Z"), 0, 0, 0, 100, 0, 0, 0, "cx-2", None, 0, None]]}},
+        }))
+        with sqlite3.connect(self.store) as db:
+            db.execute("update %sprovider_turns set payload_json = ? where provider_turn_id = 'turn-cl2-1'" % TABLES,
+                       (json.dumps({"turnTokenUsage": {"usageStatus": "complete", "inputTokens": 50, "cachedInputTokens": 0, "cacheCreationTokens": 0, "outputTokens": 10}}),))
+        bad_models = self.run_it("--since", d2, "--until", d2)
+        self.assertEqual(bad_models.returncode, 1)
+        self.assertIn("models", bad_models.stderr)
+
+    def test_today_summary_footer_describes_running_replies_accurately(self):
+        today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        self.turn("Seat: Lead", "claudeAgent", "claudeAgent", usage(10, 0, 0, 5, "claude-a"), at=today + "T12:00:00.000Z")
+        self.cost(bucket("claude", "claude-a", 1, 0, 0, 1, day=today))
+        res = self.run_it("--since", today, "--until", today)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Replies still running are counted only up to their last finished call.", res.stdout)
+        self.assertNotIn("Turns that are still running are not counted yet", res.stdout)
 
 
 if __name__ == "__main__":

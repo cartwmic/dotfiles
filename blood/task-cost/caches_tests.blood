@@ -1,0 +1,90 @@
+/// Unit tests for Part A: Antigravity and Claude/Codex local usage caches, cross-day dedup, call-day bucketing, nearest-reply selection, and distinct turn counts.
+namespace taskcost
+
+test "antigravity cache deduplicates across days before date filtering and skips outside paths" {
+    let t0_27 = parse_iso_ms("2026-12-27")
+    let t0_28 = parse_iso_ms("2026-12-28")
+    let t1_29 = parse_iso_ms("2026-12-29")
+    let ts27 = parse_iso_ms("2026-12-27T23:59:50Z")
+    let ts28 = parse_iso_ms("2026-12-28T00:00:10Z")
+    // rid-1 has a named copy on Dec 27 and an unnamed duplicate copy on Dec 28; max(ts) keeps Dec 28 (matching t3 usage cost) and Dec 27 alone must NOT count rid-1!
+    let json = "{\"strings\":[\"\",\"gemini-4-neon\"],\"databases\":{\"/tmp/u/.t3/userdata/providers/antigravity/x/conversations/conv1.db\":{\"m\":[[0,1]],\"c\":[[${ts27},1,0,10,100,0,5,0,0,0,4,1,[7,\"rid-1\"]],[${ts28},0,0,10,100,0,5,0,0,0,0,2,[7,\"rid-1\"]],[${ts28},1,0,20,200,0,8,0,0,0,4,1,[7,\"rid-2\"]]]},\"/tmp/u/.gemini/antigravity-cli/conversations/outside.db\":{\"m\":[[0,1]],\"c\":[[${ts27},1,0,999,999,0,999,0,0,0,4,1,[7,\"rid-out\"]]]}}}"
+    let bytes = std.bytes.of_str(json)
+    let both = parse_antigravity_bytes(bytes.view_of(), t0_27, t1_29)?
+    let only27 = parse_antigravity_bytes(bytes.view_of(), t0_27, t0_28)?
+    let only28 = parse_antigravity_bytes(bytes.view_of(), t0_28, t1_29)?
+    assert(both.len() == 2u64)
+    assert(only27.len() == 0u64)
+    assert(only28.len() == 2u64)
+    let sum28 = 0u64
+    for row in only28 { sum28 = sum28 + row.tokens[1u64] }
+    assert(sum28 == 300u64)
+}
+
+test "match_turn prefers exact unpadded window over earlier padded window and picks closest nearest reply" {
+    let w1 = TurnWindow { start_ms: 10_000, end_ms: 20_000, has_end: true, id: "t1", thread: "th1", start_iso: "s1", end_iso: "e1" }
+    let w2 = TurnWindow { start_ms: 21_000, end_ms: 30_000, has_end: true, id: "t2", thread: "th1", start_iso: "s2", end_iso: "e2" }
+    let w3 = TurnWindow { start_ms: 60_000, end_ms: 70_000, has_end: true, id: "t3", thread: "th1", start_iso: "s3", end_iso: "e3" }
+    // ts = 21_500 is inside w2's exact window AND within w1's +2s pad: exact unpadded w2 must win!
+    let exact2 = match_turn([w1.clone(), w2.clone()], 21_500)
+    assert(exact2 is .Some(m) && m.id == "t2" && !m.nearest)
+    // Open queued turn starting at 20_500 must beat w1's +2s pad for a call at 21_000!
+    let w_open = TurnWindow { start_ms: 20_500, end_ms: -1, has_end: false, id: "t-open", thread: "th1", start_iso: "s-open", end_iso: "" }
+    let open_hit = match_turn([w1, w_open], 21_000)
+    assert(open_hit is .Some(m) && m.id == "t-open" && !m.nearest)
+    // ts = 55_000 is 25s after w2 and 5s before w3: nearest must pick closer w3!
+    let closer = match_turn([w2.clone(), w3.clone()], 55_000)
+    assert(closer is .Some(m) && m.id == "t3" && m.nearest)
+    // ts = 35_000 is 5s after w2 and 25s before w3: nearest must pick closer w2!
+    let closer2 = match_turn([w2, w3], 35_000)
+    assert(closer2 is .Some(m) && m.id == "t2" && m.nearest)
+}
+
+test "unmapped turns stay in no turn under cap, nearest-reply dollars are reported, and distinct turns are counted" {
+    let costs = [CostRow { day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", kinds: [0.0, 10.0, 0.0, 0.0], tokens: [0u64, 100u64, 0u64, 0u64], t3_cap: 10.0, outside: 0.0 }]
+    let turns: Vec<Turn> = [
+        Turn { thread: "lead", day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", tokens: [0u64, 100u64, 0u64, 0u64], nearest: false },
+        Turn { thread: "lead", day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", tokens: [0u64, 50u64, 0u64, 0u64], nearest: true },
+        Turn { thread: "", day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", tokens: [0u64, 50u64, 0u64, 0u64], nearest: false },
+    ]
+    let spans: Vec<Span> = [
+        Span { id: "t1", start: "2026-12-27T10:00:00Z", end: "2026-12-27T10:01:00Z" },
+        Span { id: "t1", start: "2026-12-27T10:00:00Z", end: "2026-12-27T10:01:00Z" },
+        Span { id: "", start: "", end: "" },
+    ]
+    let c = Chats { parents: Map.new(), links: Map.new(), prs: Map.new(), seen: Set.new(), created: Map.new(), shared: Set.new(), checks: Set.new(), reviews: Map.new() }
+    take(mut c, ["lead", "", "Work (AGENT-1)", "", "2026-12-27T09:00:00Z", "0"])
+    let w = written("2026-12-27", "2026-12-27", false, false, 10.0, "0", costs, Read { turns: turns, spans: spans, no_count: 0u64 }, move c, Map.new())
+    assert(!w.off)
+    assert(w.text.contains("AGENT-1         $7.50"))
+    assert(w.text.contains("no turn                     $2.50"))
+    assert(w.text.contains("Placed on the nearest reply: $2.50."))
+    assert(w.text.contains("turns with tokens 1,"))
+}
+
+test "scan cache merges changes over base, deduplicates across days, and marks Claude subagents" {
+    let t0_27 = parse_iso_ms("2026-12-27")
+    let t0_28 = parse_iso_ms("2026-12-28")
+    let t1_29 = parse_iso_ms("2026-12-29")
+    let ts27 = parse_iso_ms("2026-12-27T23:59:30Z")
+    let ts28 = parse_iso_ms("2026-12-28T00:01:00Z")
+    let base_json = "{\"models\":[\"gpt-6.3-astra\"],\"sessions\":[\"s-cx\"],\"files\":{\"/tmp/cx.jsonl\":{\"p\":\"codex\",\"r\":[[${ts27},0,0,5,999,0,1,0,\"dup-old\",null,0,null]]},\"/tmp/gone.jsonl\":{\"p\":\"codex\",\"r\":[[${ts27},0,0,1,1,0,1,0,\"gone-1\",null,0,null]]}}}"
+    let changes_json = "{\"models\":[\"gpt-6.3-astra\",\"claude-haiku-5-5\"],\"sessions\":[\"s-cx\",\"s-cl\"],\"files\":{\"/tmp/cx.jsonl\":{\"p\":\"codex\",\"r\":[[${ts27},0,0,10,100,0,2,0,\"cx-1\",null,0,null],[${ts28},0,0,10,100,0,2,0,\"cx-1\",null,0,null],[${ts28},0,0,20,200,0,4,0,\"cx-2\",null,0,null],[${ts28},null,0,1,1,0,1,0,\"bad\",null,0,null]]},\"/tmp/gone.jsonl\":null,\"/tmp/cl/s-cl/subagents/agent-1.jsonl\":{\"p\":\"claude\",\"r\":[[${ts27},1,1,3,30,0,5,0,\"cl-h1\",null,0,null]]}}}"
+    let b = std.bytes.of_str(base_json)
+    let c = std.bytes.of_str(changes_json)
+    let only27 = parse_scan_bytes(b.view_of(), c.view_of(), t0_27, t0_28)?
+    let only28 = parse_scan_bytes(b.view_of(), c.view_of(), t0_28, t1_29)?
+    // /tmp/gone.jsonl was deleted (null), /tmp/cx.jsonl was overridden, cx-1 deduped to Dec 27 (earliest ts), null model skipped.
+    assert(only27.len() == 2u64)
+    assert(only28.len() == 1u64 && only28[0u64].day == "2026-12-28" && only28[0u64].tokens[1u64] == 200u64)
+    let saw_sub = false
+    for row in only27 {
+        if row.provider == "claude" {
+            assert(row.is_subagent && row.model == "claude-haiku-5-5" && row.tokens[1u64] == 30u64)
+            saw_sub = true
+        } else {
+            assert(!row.is_subagent && row.tokens[1u64] == 100u64)
+        }
+    }
+    assert(saw_sub)
+}

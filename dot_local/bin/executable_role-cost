@@ -2,9 +2,9 @@
 """role-cost [--since DAY] [--until DAY]: what each agent role cost, from T3's own cost. DAY is a UTC day (YYYY-MM-DD); both count, and both default to today.
 
 An estimate. Every dollar comes from `t3 usage cost`; there is no price here. T3's cost for a day, provider and model is shared out over the roles by the
-tokens of their finished turns that day, each kind of token (new input, cache read, cache write, output) by itself. A turn without a model counts for every model of its provider in the role summary.
+tokens of their calls that day (from local usage caches when present, else finished turns), each kind of token (new input, cache read, cache write, output) by itself. A turn without a model counts for every model of its provider in the role summary.
 The breakdown follows task-cost and counts it only for a provider with one priced model that day. Cost with no matching turn has job "unassigned" and role "not placed", so the rows always add up to T3's total.
-T3's `otherUsage` (helper work inside a turn) names no model. The breakdown shows helper input and output separately without pricing them.
+Helper calls found in local usage caches are priced in the breakdown; any remaining T3 `otherUsage` (which names no model) is shown separately as unpriced helper input and output.
 A thread's role is the `Seat:` line at the top of its first user message, else the T3 instance it ran on.
 
 role-cost --breakdown: JSON rows by UTC day, job, role and token kind with counts and estimated cents, followed by helper usage, missing turn counts and unpriced records.
@@ -16,7 +16,7 @@ With --thread ID, restrict the breakdown to that chat. Check spending and unpric
 Filtered estimates round each row independently. Full reports reconcile to each UTC day.
 With --through TIME, include only turns finished by that instant. Use the daily cost per priced token where reported, otherwise allocate the daily cost across all matching turns before filtering. Unpriced record counts cover whole days.
 
-role-cost --thread ID [--after TIME]: one line of JSON, what one thread cost, for a job that logs its own runs. With TIME, only turns that finished at or after it count. `dollarsWithoutHelpers` is the thread's own turns. `helperTokens` is T3's `otherUsage` of the same turns: helper work, for which T3 names no model, so it has no price here.
+role-cost --thread ID [--after TIME]: one line of JSON, what one thread cost, for a job that logs its own runs. With TIME, only calls at or after it count (or finished turns when local caches are absent). `dollarsWithoutHelpers` is the thread's own turns. `helperTokens` is T3's `otherUsage` of the same turns: helper work, excluded from `dollarsWithoutHelpers`.
 
 It reads T3's database without writing to it, and shows no message text. Exit 0: done, or T3 has no cost for those days. Exit 1: T3 is
 missing or keeps its records in another way; it says what is missing and prints no figure. Exit 2: a day it cannot read.
@@ -46,6 +46,15 @@ TURNS = """
     select t.thread_id, substr(t.completed_at, 1, 10), json_extract(t.payload_json, '$.turnTokenUsage'), p.driver, p.provider_instance_id, t.completed_at, t.provider_turn_id
     from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id
     where p.updated_at >= ? and t.completed_at >= ? and t.completed_at < ?"""
+TURNS_EXT = """
+    select t.thread_id, substr(t.completed_at, 1, 10), json_extract(t.payload_json, '$.turnTokenUsage'), p.driver, p.provider_instance_id, t.completed_at, t.provider_turn_id,
+           t.provider_thread_id, t.started_at, json_extract(t.payload_json, '$.nativeTurnRef.nativeId')
+    from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id
+    where p.updated_at >= ? and (t.completed_at >= ? or t.completed_at is null) and coalesce(t.started_at, t.completed_at) < ?"""
+PROVIDER_THREADS = """
+    select provider_thread_id, thread_id, driver, provider_instance_id, json_extract(payload_json, '$.nativeThreadRef.nativeId')
+    from orchestration_v2_projection_provider_threads
+    where updated_at >= ?"""
 FIRST_MESSAGE = """
     select substr(json_extract(payload_json, '$.text'), 1, 2000) from orchestration_v2_projection_messages
     where thread_id = ? and role = 'user' order by created_at, message_id limit 1"""
@@ -197,30 +206,226 @@ def token_counts(usage):
     return dict(input=max(0, total - cached - written), cacheRead=cached, cacheWrite=written, output=output)
 
 
+def iso_to_ms(stamp):
+    if not stamp:
+        return None
+    return int(datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+def match_call_turn(turns_list, ts_ms):
+    """Match a call timestamp to (provider_turn_id, thread_id, is_nearest, end_ms) on its provider thread."""
+    if not turns_list:
+        return None
+    for s_ms, e_ms, pturn, thread in turns_list:
+        if s_ms is not None and e_ms is not None and s_ms <= ts_ms <= e_ms:
+            return pturn, thread, False, e_ms
+    for s_ms, e_ms, pturn, thread in reversed(turns_list):
+        if s_ms is not None and e_ms is None and s_ms <= ts_ms:
+            return pturn, thread, False, None
+    padded = None
+    for s_ms, e_ms, pturn, thread in turns_list:
+        if s_ms is not None and e_ms is not None and (s_ms - 2000) <= ts_ms <= (e_ms + 2000):
+            dist = (s_ms - ts_ms) if ts_ms < s_ms else (ts_ms - e_ms)
+            if padded is None or dist < padded[0]:
+                padded = (dist, pturn, thread, e_ms)
+    if padded is not None:
+        return padded[1], padded[2], False, padded[3]
+    for s_ms, e_ms, pturn, thread in reversed(turns_list):
+        if s_ms is not None and e_ms is None and (s_ms - 2000) <= ts_ms:
+            return pturn, thread, False, None
+    best = None
+    for s_ms, e_ms, pturn, thread in turns_list:
+        if s_ms is None:
+            continue
+        if e_ms is not None:
+            dist = (s_ms - ts_ms) if ts_ms < s_ms else ((ts_ms - e_ms) if ts_ms > e_ms else 0)
+        else:
+            dist = abs(ts_ms - s_ms)
+        if best is None or dist < best[0]:
+            best = (dist, pturn, thread, e_ms)
+    if best is not None:
+        return best[1], best[2], True, best[3]
+    return turns_list[0][2], turns_list[0][3], True, turns_list[0][1]
+
+
+def load_antigravity_cache(userdata, t0_ms, t1_ms):
+    """Return deduplicated T3-owned Antigravity calls [(ts_ms, day, model, conv_id, counts)] or None if cache absent."""
+    path = os.path.join(userdata, "usage-antigravity-cache-v1.json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        strings = data["strings"]
+        databases = data["databases"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    by_rid = {}
+    for db_path, dbv in databases.items():
+        if "/providers/antigravity/" not in db_path or not isinstance(dbv, dict):
+            continue
+        conv_id = os.path.basename(db_path).removesuffix(".db")
+        default_model = None
+        for pair in dbv.get("m") or ():
+            if isinstance(pair, list) and len(pair) > 1 and isinstance(pair[1], int) and 0 <= pair[1] < len(strings):
+                if strings[pair[1]]:
+                    default_model = strings[pair[1]]
+                    break
+        for c in dbv.get("c") or ():
+            if not isinstance(c, list) or len(c) < 7:
+                continue
+            ts = c[0]
+            raw_m = strings[c[1]] if isinstance(c[1], int) and 0 <= c[1] < len(strings) else ""
+            model = raw_m or default_model
+            if not model:
+                continue
+            rid = c[12][1] if len(c) > 12 and isinstance(c[12], list) and len(c[12]) > 1 else None
+            key = rid or (conv_id, ts, c[3], c[4], c[6])
+            prev = by_rid.get(key)
+            if prev is None:
+                by_rid[key] = [bool(raw_m), model, ts, conv_id,
+                               dict(input=c[3], cacheRead=c[4], cacheWrite=c[5], output=c[6])]
+            else:
+                if not prev[0] and raw_m:
+                    prev[0] = True
+                    prev[1] = model
+                if ts > prev[2]:
+                    prev[2] = ts
+    out = []
+    lookback = t0_ms - 86_400_000
+    for _, model, ts, conv_id, counts in by_rid.values():
+        if not (lookback <= ts < t1_ms):
+            continue
+        day = datetime.datetime.fromtimestamp(ts / 1000, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
+        out.append((ts, day, model, conv_id, counts))
+    return out
+
+
+def load_scan_cache(userdata, t0_ms, t1_ms):
+    """Return deduplicated Claude/Codex calls [(ts_ms, day, provider, model, session_id, is_subagent, counts)] or None if caches absent."""
+    base = os.path.join(userdata, "usage-scan-cache-v23.json")
+    changes = base + ".changes"
+    has_base, has_changes = os.path.isfile(base), os.path.isfile(changes)
+    if not has_base and not has_changes:
+        return None
+    sources = []
+    try:
+        # If .changes exists and base predates the window by >1 day, every file touched in the window is in .changes.
+        if has_base and (not has_changes or os.path.getmtime(base) * 1000 >= t0_ms - 86_400_000):
+            sources.append(base)
+        if has_changes:
+            sources.append(changes)
+    except OSError:
+        return None
+    merged_files = {}
+    for src in sources:
+        try:
+            with open(src, encoding="utf-8") as handle:
+                data = json.load(handle)
+            models = data["models"]
+            sessions = data["sessions"]
+            files = data["files"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        for fpath, entry in files.items():
+            if not isinstance(entry, dict):
+                merged_files.pop(fpath, None)
+            elif entry.get("p") in ("claude", "codex"):
+                merged_files[fpath] = (entry, models, sessions)
+    by_key = {}
+    for fpath, (entry, models, sessions) in merged_files.items():
+        prov = entry.get("p")
+        is_subagent = prov == "claude" and "/subagents/" in fpath
+        for r in entry.get("r") or ():
+            if not isinstance(r, list) or len(r) < 7:
+                continue
+            ts = r[0]
+            model = models[r[1]] if isinstance(r[1], int) and 0 <= r[1] < len(models) else None
+            sess = sessions[r[2]] if isinstance(r[2], int) and 0 <= r[2] < len(sessions) else None
+            if not model or not sess:
+                continue
+            dedup = r[8] if len(r) > 8 else None
+            dkey = (prov, dedup) if dedup else (prov, sess, ts, r[3], r[4], r[5], r[6])
+            prev = by_key.get(dkey)
+            if prev is None or ts < prev[0]:
+                by_key[dkey] = (ts, prov, model, sess, is_subagent,
+                                dict(input=r[3], cacheRead=r[4], cacheWrite=r[5], output=r[6]))
+    out = []
+    lookback = t0_ms - 86_400_000
+    for ts, prov, model, sess, is_subagent, counts in by_key.values():
+        if not (lookback <= ts < t1_ms):
+            continue
+        day = datetime.datetime.fromtimestamp(ts / 1000, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
+        out.append((ts, day, prov, model, sess, is_subagent, counts))
+    return out
+
+
 def read_turns(since, until, one=None, detail=None, through=None):
-    """{(day, provider): {model or None: {role: {kind: tokens}}}}, the number of finished turns, and how many of them have no token count.
+    """{(day, provider): {model or None: {(role, is_nearest): {kind: tokens}}}}, the number of counted turns, and how many of them have no token count.
     With `one` (a Counter with a thread and a time) that thread's turns since then have the role "this", every other turn "others", and it counts them and the tokens of their helpers."""
-    path = os.path.join(os.environ.get("T3CODE_HOME") or os.path.expanduser("~/.t3"), "userdata", "statev2.sqlite")
+    userdata = os.path.join(os.environ.get("T3CODE_HOME") or os.path.expanduser("~/.t3"), "userdata")
+    path = os.path.join(userdata, "statev2.sqlite")
     if not os.path.isfile(path):
         raise Stop("T3's database is not at %s" % path)
+    t0_ms = int(datetime.datetime(since.year, since.month, since.day, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+    next_day = until + datetime.timedelta(days=1)
+    t1_ms = int(datetime.datetime(next_day.year, next_day.month, next_day.day, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+    through_ms = int(through.timestamp() * 1000) if through is not None else None
+    after_ms = iso_to_ms(one["after"] + "Z" if one and "T" in one["after"] and not one["after"].endswith("Z") else
+                         (one["after"] + "T00:00:00Z" if one else None))
+    ag_calls = load_antigravity_cache(userdata, t0_ms, t1_ms)
+    scan_calls = load_scan_cache(userdata, t0_ms, t1_ms)
+    cached_providers = set()
+    if ag_calls is not None:
+        cached_providers.add("antigravity")
+    if scan_calls is not None:
+        cached_providers.update(("claude", "codex"))
     tokens = collections.defaultdict(lambda: collections.defaultdict(lambda: collections.defaultdict(collections.Counter)))
-    roles, found, empty, named, unnamed = {}, False, 0, set(), set()
-    included = 0
+    roles, found, empty_turns, one_empty_turns, named, unnamed = {}, False, set(), set(), set(), set()
+    included_turns = set()
+    one_turns = set()
     where = "the turnTokenUsage of a turn in T3's database"
+    prev_day = (since - datetime.timedelta(days=1)).isoformat()
+    since_iso, next_iso = since.isoformat(), next_day.isoformat()
+    pthreads = {}
+    turns_by_pth = collections.defaultdict(list)
+    ag_conv_to_pth = {}
+    recovered_turns = set()
+    main_cached_turns = set()
+    priced_helper_tokens = collections.defaultdict(collections.Counter)
+    sqlite_turns = []
+    sqlite_helpers = []
     try:
         db = sqlite3.connect("file:%s?mode=ro" % path.replace("%", "%25").replace("?", "%3f").replace("#", "%23"), uri=True)
-        turns = db.execute(TURNS, (since.isoformat(), since.isoformat(), (until + datetime.timedelta(days=1)).isoformat()))
-        for thread, day, raw, driver, instance, done, turn in turns:
+        if cached_providers:
+            for pth, th, drv, inst, nid in db.execute(PROVIDER_THREADS, (prev_day,)):
+                prov = PROVIDERS.get(drv, drv)
+                if nid:
+                    pthreads.setdefault((prov, nid), (pth, th, drv, inst))
+            turns = db.execute(TURNS_EXT, (prev_day, prev_day, next_iso))
+        else:
+            turns = ((*row, None, None, None) for row in db.execute(TURNS, (since_iso, since_iso, next_iso)))
+        for thread, day, raw, driver, instance, done, turn, pth, started, nat_turn in turns:
+            provider = PROVIDERS.get(driver, driver)
+            if cached_providers:
+                if provider == "antigravity" and nat_turn and ":" in nat_turn:
+                    ag_conv_to_pth[nat_turn.split(":", 1)[0]] = (pth, thread, driver, instance)
+                turns_by_pth[pth].append((iso_to_ms(started or done), iso_to_ms(done), turn, thread))
+            in_range = done is not None and since_iso <= done < next_iso
+            if not in_range:
+                continue
             usage = json.loads(raw) if raw else None
             excluded = (through is not None and datetime.datetime.fromisoformat(done) > through) or (
                 detail is not None and detail["thread"] is not None and thread != detail["thread"])
             if not excluded:
-                included += 1
+                included_turns.add(turn)
             this = one and thread == one["thread"] and done >= one["after"]
             if this:
-                one["turns"] += 1
-                one["turnsWithoutTokens"] += usage is None or usage.get("usageStatus") == "unavailable"
+                one_turns.add(turn)
+                if usage is None or usage.get("usageStatus") == "unavailable":
+                    one_empty_turns.add(turn)
                 one["helperTokens"] += sum(((usage or {}).get("otherUsage") or {}).values())
+            group = None
             if detail is not None and not excluded:
                 if thread not in roles:
                     roles[thread], has_message = role_of(db, thread, driver, instance)
@@ -228,17 +433,89 @@ def read_turns(since, until, one=None, detail=None, through=None):
                 group = (day, detail["jobs"].get(turn, "unassigned"), roles[thread])
                 helpers = (usage or {}).get("otherUsage") or {}
                 if helpers.get("inputTokens") or helpers.get("outputTokens"):
-                    detail["helpers"][group].update(helpers)
+                    sqlite_helpers.append((turn, group, helpers))
             if usage is None or need(usage, "usageStatus", where) == "unavailable":
-                empty += int(not excluded)
+                if not excluded:
+                    empty_turns.add(turn)
                 continue
             counts = token_counts(usage)
-            provider = PROVIDERS.get(driver, driver)
-            if any(counts.values()):
-                (named if usage.get("models") else unnamed).add(provider)
             if one is None and detail is None and thread not in roles:
                 roles[thread], has_message = role_of(db, thread, driver, instance)
                 found = found or has_message
+            sqlite_turns.append((turn, day, provider, usage.get("models") or [None], counts, excluded, group, this, roles.get(thread)))
+        for pth in turns_by_pth:
+            turns_by_pth[pth].sort(key=lambda x: (x[0] or 0, x[1] or 0))
+
+        def add_cached_call(ts_ms, call_day, prov, model, pt_info, counts, keep_unmapped, is_subagent=False):
+            nonlocal found
+            in_window = t0_ms <= ts_ms < t1_ms
+            matched = match_call_turn(turns_by_pth.get(pt_info[0]), ts_ms) if pt_info is not None else None
+            if matched is None:
+                if not keep_unmapped or not in_window:
+                    return
+                excluded = (through_ms is not None) or (detail is not None and detail["thread"] is not None)
+                if detail is not None:
+                    role = None if excluded else (call_day, "no turn", "not placed")
+                elif one is not None:
+                    role = "others"
+                else:
+                    role = "not placed"
+                tokens[call_day, prov][model][role, False].update(counts)
+                return
+            pth, th, drv, inst = pt_info
+            pturn, th, is_nearest, end_ms = matched
+            if is_subagent:
+                if detail is not None and in_window:
+                    pm = priced_model(model, call_day, prov, detail["costs"])
+                    if (call_day, prov, pm) in detail["costs"]:
+                        priced_helper_tokens[pturn]["inputTokens"] += counts["input"] + counts["cacheRead"] + counts["cacheWrite"]
+                        priced_helper_tokens[pturn]["outputTokens"] += counts["output"]
+            else:
+                if any(counts.values()):
+                    recovered_turns.add(pturn)
+                main_cached_turns.add(pturn)
+            if not in_window:
+                return
+            excluded = (through_ms is not None and (end_ms is None or end_ms > through_ms)) or (
+                detail is not None and detail["thread"] is not None and th != detail["thread"])
+            if detail is not None:
+                if not excluded and th not in roles:
+                    roles[th], has_message = role_of(db, th, drv, inst)
+                    found = found or has_message
+                if excluded:
+                    role = None
+                else:
+                    included_turns.add(pturn)
+                    group = (call_day, detail["jobs"].get(pturn, "unassigned"), roles[th])
+                    for kind, amount in counts.items():
+                        if amount:
+                            detail["tokens"][(group, kind)] += amount
+                    role = group
+            elif one is not None:
+                this = (not is_subagent) and th == one["thread"] and (after_ms is None or ts_ms >= after_ms)
+                if this:
+                    one_turns.add(pturn)
+                role = "this" if this else "others"
+            else:
+                included_turns.add(pturn)
+                if th not in roles:
+                    roles[th], has_message = role_of(db, th, drv, inst)
+                    found = found or has_message
+                role = roles[th]
+            tokens[call_day, prov][model][role, is_nearest].update(counts)
+
+        if ag_calls is not None:
+            for ts_ms, call_day, model, conv_id, counts in ag_calls:
+                pt_info = ag_conv_to_pth.get(conv_id) or pthreads.get(("antigravity", conv_id))
+                add_cached_call(ts_ms, call_day, "antigravity", model, pt_info, counts, keep_unmapped=True)
+        if scan_calls is not None:
+            for ts_ms, call_day, prov, model, sess, is_subagent, counts in scan_calls:
+                add_cached_call(ts_ms, call_day, prov, model, pthreads.get((prov, sess)), counts, keep_unmapped=False, is_subagent=is_subagent)
+        for turn, day, provider, models_list, counts, excluded, group, this, thread_role in sqlite_turns:
+            if turn in main_cached_turns:
+                continue
+            if any(counts.values()):
+                (named if models_list != [None] else unnamed).add(provider)
             if detail is not None and not excluded:
                 for kind, amount in counts.items():
                     if amount:
@@ -246,9 +523,19 @@ def read_turns(since, until, one=None, detail=None, through=None):
             if detail is not None:
                 role = None if excluded else group
             else:
-                role = ("this" if this else "others") if one else roles[thread]
-            for model in usage.get("models") or [None]:
-                tokens[day, provider][model][role].update(counts)
+                role = ("this" if this else "others") if one else thread_role
+            for model in models_list:
+                tokens[day, provider][model][role, False].update(counts)
+        for turn, group, helpers in sqlite_helpers:
+            sub = priced_helper_tokens.get(turn)
+            rem_in = max(0, helpers.get("inputTokens", 0) - (sub["inputTokens"] if sub else 0))
+            rem_out = max(0, helpers.get("outputTokens", 0) - (sub["outputTokens"] if sub else 0))
+            if rem_in or rem_out:
+                detail["helpers"][group]["inputTokens"] += rem_in
+                detail["helpers"][group]["outputTokens"] += rem_out
+        if one is not None:
+            one["turns"] = len(one_turns)
+            one["turnsWithoutTokens"] = len(one_empty_turns - recovered_turns)
         db.close()
     except sqlite3.Error as error:
         raise Stop("T3's database cannot be read as before: %s" % error)
@@ -257,31 +544,50 @@ def read_turns(since, until, one=None, detail=None, through=None):
     for provider in ALWAYS_NAME_A_MODEL:
         if provider in unnamed - named:
             raise Stop("%s has no field models any more (%s)" % (where, provider))
-    return tokens, included, empty
+    empty = len(empty_turns - recovered_turns)
+    return tokens, len(included_turns), empty
 
 
-def share(costs, tokens, units=None, partial=False):
+def share(costs, tokens, units=None, partial=False, nearest_out=None):
     """{role: dollars}, with "not placed" for the cost of tokens that no turn has."""
     dollars = collections.Counter()
+    nearest = 0.0
     models = collections.Counter((day, provider) for day, provider, _ in costs)
     for (day, provider, model), kinds in costs.items():
         weights = collections.defaultdict(collections.Counter)
         for name, roles in tokens.get((day, provider), {}).items():
             name = priced_model(name, day, provider, costs)
             if name == model or (name is None and (units is None or models[day, provider] == 1)):
-                for role, counts in roles.items():
-                    weights[role].update(counts)
+                for role_key, counts in roles.items():
+                    weights[role_key].update(counts)
         if units is not None:
-            dollars.update(bucket_share(day, kinds, weights, units[day, provider, model],
-                                        tokens.get((day, provider), {}).get(None, {}), partial))
+            raw = bucket_share(day, kinds, weights, units[day, provider, model],
+                               tokens.get((day, provider), {}).get(None, {}), partial)
+            for (group_key, kind), amount in raw.items():
+                if isinstance(group_key, tuple) and len(group_key) == 2 and isinstance(group_key[1], bool):
+                    group, is_near = group_key
+                    if is_near:
+                        nearest += amount
+                else:
+                    group = group_key
+                dollars[group, kind] += amount
             continue
         for kind, cost in kinds.items():
             everyone = sum(counts[kind] for counts in weights.values())
             if not everyone:
                 dollars["not placed"] += cost
             else:
-                for role, counts in weights.items():
-                    dollars[role] += cost * counts[kind] / everyone
+                for role_key, counts in weights.items():
+                    if isinstance(role_key, tuple) and len(role_key) == 2 and isinstance(role_key[1], bool):
+                        role, is_near = role_key
+                    else:
+                        role, is_near = role_key, False
+                    amount = cost * counts[kind] / everyone
+                    if is_near:
+                        nearest += amount
+                    dollars[role] += amount
+    if nearest_out is not None:
+        nearest_out[0] = nearest
     return dollars
 
 
@@ -295,9 +601,10 @@ def bucket_share(day, kinds, weights, units, unnamed, partial):
         if partial and billed and not any(c[kind] for c in unnamed.values()):
             divisor = billed
         if divisor:
-            for group, counts in weights.items():
+            for group_key, counts in weights.items():
+                group = group_key[0] if isinstance(group_key, tuple) and len(group_key) == 2 and isinstance(group_key[1], bool) else group_key
                 if group is not None:
-                    dollars[group, kind] += cost * counts[kind] / divisor
+                    dollars[group_key, kind] += cost * counts[kind] / divisor
     placed = sum(dollars.values())
     cap = units["cap"]
     if placed > cap:
@@ -350,7 +657,8 @@ def report(since, until, total, costs, unpriced, tokens, turns, empty):
         return
     if not tokens:
         raise Stop("T3 has a cost of $%.2f for %s, but its database has no turn with a token count (turnTokenUsage) for it" % (total, period))
-    cents = in_cents(share(costs, tokens), total)
+    nearest = [0.0]
+    cents = in_cents(share(costs, tokens, nearest_out=nearest), total)
     print("Cost per agent role, %s (UTC)\n" % period)
     line = "%-16s %12s %7s"
     print(line % ("role", "dollars", "share"))
@@ -360,13 +668,15 @@ def report(since, until, total, costs, unpriced, tokens, turns, empty):
     print("\nT3's own total: $%s" % format(total, ",.2f"))
     print("An estimate: T3's cost at list price, shared out by the tokens of each turn.")
     if cents.get("not placed"):
-        print("Not placed: T3 counted this cost, but no finished turn in its database has tokens for it.")
+        print("Not placed: T3 counted this cost, but no matched turn in its database or local caches has tokens for it.")
+    if nearest[0] >= 0.005:
+        print("Placed on the nearest reply: $%s." % format(nearest[0], ",.2f"))
     if empty:
         print("%s of %s turns have no token count, so their roles get too little." % (format(empty, ","), format(turns, ",")))
     if unpriced:
         print(no_price)
     if until >= today():
-        print("Turns that are still running are not counted yet, so their roles get too little.")
+        print("Replies still running are counted only up to their last finished call.")
     days = [(since + datetime.timedelta(days=n)).isoformat() for n in range((until - since).days + 1)]
     without = [day for day in days if day not in {key[0] for key in costs}]
     if without:
@@ -396,7 +706,7 @@ def run(action):
         parser.add_argument(name, metavar="DAY", type=datetime.date.fromisoformat, default=today(), help=text + ", YYYY-MM-DD (default: today)")
     parser.add_argument("--breakdown", action="store_true", help="JSON by day, job, role and token kind")
     parser.add_argument("--thread", metavar="ID", help="only this thread, as one line of JSON")
-    parser.add_argument("--after", metavar="TIME", type=datetime.datetime.fromisoformat, help="with --thread: only turns that finished at or after TIME")
+    parser.add_argument("--after", metavar="TIME", type=datetime.datetime.fromisoformat, help="with --thread: only calls at or after TIME (or finished turns without caches)")
     # On the original reports even --t uniquely meant --thread.
     parser.set_defaults(through=None)
     if breakdown or "--help" in sys.argv or "-h" in sys.argv:
@@ -436,7 +746,7 @@ def run(action):
         if days.breakdown:
             units = collections.defaultdict(collections.Counter)
             total, costs, unpriced = read_cost(t3, units)
-            detail = dict(thread=days.thread, jobs=jobs,
+            detail = dict(thread=days.thread, jobs=jobs, costs=costs,
                           tokens=collections.Counter(), helpers=collections.defaultdict(collections.Counter))
         turns = read_turns(days.since, days.until, one, detail, days.through)
         if days.breakdown:
@@ -444,7 +754,8 @@ def run(action):
             if missing:
                 raise Stop("T3 has a cost but no turn with a token count for " + ", ".join(sorted(missing)))
             partial = bool(days.through or days.thread)
-            amounts = share(costs, turns[0], units=units, partial=partial)
+            nearest = [0.0]
+            amounts = share(costs, turns[0], units=units, partial=partial, nearest_out=nearest)
             combined = collections.Counter()
             for ((day, job, role), kind), dollars in amounts.items():
                 if job in ("outside T3", "no turn"):
@@ -462,7 +773,8 @@ def run(action):
             warnings = []
             checks = check_spend(days.since, days.until, days.through, warnings)
             action["report"] = dict(rows=rows, loggedCheckUSD=checks, warnings=warnings, totalTokens=sum(counts.values()),
-                                    totalCents=sum(cents.values()), unpricedHelpers=helpers, turns=turns[1],
+                                    totalCents=sum(cents.values()), nearestReplyCents=round(nearest[0] * 100),
+                                    unpricedHelpers=helpers, turns=turns[1],
                                     turnsWithoutTokens=turns[2], unpricedRecords=unpriced)
             print(json.dumps(action["report"]))
             action["step"] = "printed"
