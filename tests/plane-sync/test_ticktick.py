@@ -319,9 +319,14 @@ class CompleteTest(Base):
         self.plane.projects["TT"].labels.append({"id": "lb-filed", "name": "ticktick-filed"})
         self.plane.no_new_labels = True
         self.tasks([task("a", "A", "p1", tags=["known", "fresh"])])
-        for _ in range(2):
+        for run in (1, 2):
+            if run == 2:   # somebody creates the label, but the ticket still lacks it
+                self.plane.projects["TT"].labels.append({"id": "lb-fresh", "name": "tt:fresh"})
             self.assertEqual(self.run_sync()[0], 0)
-            self.assertEqual((self.results(), posts(self.tick)), ({"a": "complete_failed:label-missing"}, []))
+            self.assertEqual([line["result"] for line in self.lines()], ["complete_failed:label-missing"] * run)
+            self.assertEqual(posts(self.tick), [])
+            self.assertEqual(self.undone(), ["a"])
+            self.assertEqual(self.plane.label_names("TT", "a", "ticktick") & {"tt:known", "tt:fresh", "ticktick-filed"}, {"tt:known"})
 
     def test_a_bad_path_id_is_a_logged_failure_not_a_failed_sync(self):
         self.tasks([task("..", "Odd", "p1")])
