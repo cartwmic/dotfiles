@@ -791,8 +791,9 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.add_msg("2030-05-01T09:06:00Z", "Another thread")
         home = self.t3 / "home"
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([]), "HOME": str(home)}
-        path = home / ".gemini/antigravity/brain/agy/.system_generated/logs/transcript.jsonl"
+        path = home / ".codex/sessions/2030/05/01/rollout-standalone.jsonl"
         path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"timestamp": "2030-05-01T09:08:00Z", "type": "session_meta", "payload": {"id": "codex-standalone", "source": "cli"}}) + "\n")
 
         def run(*args):
             result = stand(*args, env=env)
@@ -800,9 +801,11 @@ class RealCallerJourneyTest(unittest.TestCase):
             return result.stdout.strip()
 
         def append(n, time, text):
+            item = ({"type": "UserMessage", "id": f"u{n}", "content": [{"type": "text", "text": text, "text_elements": []}]}
+                    if n == 1 else
+                    {"type": "AgentMessage", "id": f"a{n}", "phase": "final_answer", "content": [{"type": "Text", "text": text}]})
             with path.open("a") as stream:
-                print(json.dumps(dict(step_index=n, created_at=time, type="PLANNER_RESPONSE",
-                                      source="USER_EXPLICIT" if n == 1 else "MODEL", content=text)), file=stream)
+                print(json.dumps({"timestamp": time, "type": "event_msg", "payload": {"type": "item_completed", "item": item}}), file=stream)
             stamp = datetime.datetime.fromisoformat(time.replace("Z", "+00:00")).timestamp()
             os.utime(path, (stamp, stamp))
 
@@ -824,7 +827,7 @@ class RealCallerJourneyTest(unittest.TestCase):
         append(4, "2030-05-02T09:15:00Z", "Correction: exports still fail")
         out = Path(json.loads(run("inputs", "--now", "2030-05-02T10:00:00Z", "--run-id", "601", "--t3-home", str(self.t3)))["out"])
         source, = (out / "threads").glob("standalone-*.json")
-        found = json.loads(run("earlier", "--out", str(out), str(source), "4", "will fix", "--t3-home", str(self.t3)))
+        found = json.loads(run("earlier", "--out", str(out), str(source), "5", "will fix", "--t3-home", str(self.t3)))
         self.assertEqual(found["earlier"]["text"], "I will fix exports")
         self.assertNotEqual(found["correction"], found["earlier"]["message_id"])
         row.update(source=str(source), ref=f"correction {found['correction']} promise {found['earlier']['message_id']}",

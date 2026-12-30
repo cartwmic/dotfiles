@@ -100,30 +100,11 @@ class OwnerSide(unittest.TestCase):
             p.write_text(json.dumps({"type": "user", "entrypoint": ep, "timestamp": self.at(2), "message": {"role": "user", "content": text}}) + "\n")
             os.utime(p, (world.N0.timestamp(), world.N0.timestamp()))
 
-        pi_dir = root / ".pi/agent/sessions/--work--"
-        pi_dir.mkdir(parents=True)
-        pi_linked = pi_dir / "linked.jsonl"
-        pi_standalone = pi_dir / "standalone.jsonl"
-        for p, pid, utext, atext in (
-            (pi_linked, "pi-hdr-linked", "T3 Pi prompt", "T3 Pi reply"),
-            (pi_standalone, "pi-hdr-alone", "Standalone Pi ask", "I will follow up on Pi."),
-        ):
-            rows = [
-                {"type": "session", "id": pid, "timestamp": self.at(1)},
-                {"type": "message", "id": "m1", "timestamp": self.at(2), "message": {"role": "user", "content": [{"type": "text", "text": utext}]}},
-                {"type": "message", "id": "m2", "timestamp": self.at(3), "message": {"role": "assistant", "content": [{"type": "text", "text": atext}]}},
-            ]
-            p.write_text("".join(json.dumps(r) + "\n" for r in rows))
-            os.utime(p, (world.N0.timestamp(), world.N0.timestamp()))
-        world.t3_store.add(self.w.t3, world.TABLES + "provider_threads", provider_thread_id="p-pi", thread_id="t-main",
-                           driver="pi", provider_instance_id="pi", updated_at=self.at(1),
-                           payload_json=json.dumps({"nativeThreadRef": {"nativeId": str(pi_linked)}}))
         self.owner(1, "one T3 message")
         info = self.w.inputs(0, env={"HOME": str(root)})
         got = sorted(v for k, v in self.read(info).items() if k != "t-main")
         self.assertEqual(got, sorted([
             [("cannot tell", "Please check backups"), ("answer to possible owner", "I will check backups today.")],
-            [("cannot tell", "Standalone Pi ask"), ("answer to possible owner", "I will follow up on Pi.")],
             [("cannot tell", "Standalone Claude ask")],
         ]))
 

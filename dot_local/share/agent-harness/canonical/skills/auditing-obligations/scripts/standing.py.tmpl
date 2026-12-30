@@ -233,11 +233,8 @@ def standalone_sessions(start, stats, positions):
     patterns = {
         "claude": [".claude/projects/*/*.jsonl"],
         "codex": [".codex/sessions/*/*/*/rollout-*.jsonl"],
-        "pi": [".pi/agent/sessions/*/*.jsonl"],
         "cursor": [root + "/projects/*/agent-transcripts/" + pattern
                    for root in (".cursor", "Library/Application Support/Cursor") for pattern in ("*.jsonl", "*/*.jsonl")],
-        "antigravity": [".gemini/" + app + "/brain/*/.system_generated/logs/transcript*.jsonl"
-                        for app in ("antigravity", "antigravity-ide", "antigravity-cli")],
     }
     for kind, globs in patterns.items():
         for pattern in globs:
@@ -245,11 +242,6 @@ def standalone_sessions(start, stats, positions):
                 if path.is_symlink() or not path.is_file() or path.stat().st_mtime < start.timestamp():
                     continue
                 native = path.stem
-                if kind == "antigravity":
-                    full = path.with_name("transcript_full.jsonl")
-                    if path != full and (full.exists() or path.name != "transcript.jsonl"):
-                        continue
-                    native = path.parents[2].name
                 if kind == "claude":
                     skip_claude = False
                     with path.open("rb") as source:
@@ -266,18 +258,18 @@ def standalone_sessions(start, stats, positions):
                                 break
                     if skip_claude:
                         continue
-                if kind in ("codex", "pi"):
+                if kind == "codex":
                     with path.open("rb") as source:
                         try:
                             header = json.loads(source.readline() or b"{}")
                         except ValueError:
                             header = None
-                    meta = header.get("payload") if kind == "codex" and isinstance(header, dict) else header
+                    meta = header.get("payload") if isinstance(header, dict) else header
                     if not isinstance(meta, dict) or not isinstance(meta.get("id"), str):
                         note_unread(positions, path, 1, stats)
                         continue
                     origin = meta.get("source")
-                    if kind == "codex" and (meta.get("originator") == "T3 Code" or origin == "exec"):
+                    if meta.get("originator") == "T3 Code" or origin == "exec":
                         continue
                     if isinstance(origin, dict) and "subagent" in origin:
                         continue
