@@ -419,17 +419,17 @@ class PaceCheckCli(unittest.TestCase):
         }), encoding="utf-8")
         mover = self.dir / "mover_t3.py"
         mover.write_text(
-            "import json, sqlite3, sys\n"
+            "import json, sys\n"
+            f"sys.path.insert(0, {json.dumps(str(REPO / 'tests/support'))})\n"
+            "import t3_store\n"
             f"log_path = {json.dumps(str(self.sends_log))}\n"
-            f"db_path = {json.dumps(str(self.t3_db))}\n"
+            f"t3_home = {json.dumps(str(self.t3_home))}\n"
             "tid = sys.argv[3]\n"
             "body = sys.stdin.read()\n"
             "open(log_path, 'a').write(json.dumps({'thread': tid, 'body': body}) + '\\n')\n"
             "if tid == 'mid-c':\n"
-            "    con = sqlite3.connect(db_path)\n"
-            "    con.execute(\"UPDATE orchestration_v2_projection_threads SET payload_json=? WHERE thread_id='mid-d'\", "
-            "(json.dumps({'title':'Mid D','createdBy':'agent','providerInstanceId':'codex','modelSelection':{'instanceId':'codex','model':'gpt-6.3-astra'},'lineage':{'parentThreadId':None},'settledAt':None}),))\n"
-            "    con.commit(); con.close()\n",
+            "    t3_store.update(t3_home, 'orchestration_v2_projection_threads', 'thread_id', 'mid-d', "
+            "payload_json=json.dumps({'title':'Mid D','createdBy':'agent','providerInstanceId':'codex','modelSelection':{'instanceId':'codex','model':'gpt-6.3-astra'},'lineage':{'parentThreadId':None},'settledAt':None}))\n",
             encoding="utf-8",
         )
         mover_bin = _write_fake_bin(self.dir / "mover-t3", f'exec "{sys.executable}" "{mover}" "$@"')
