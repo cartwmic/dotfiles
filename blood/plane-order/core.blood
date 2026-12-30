@@ -16,6 +16,10 @@ pub struct Job {
     pub lead: str = ""
     pub handoff: str = ""
     pub waits_for_owner: bool = false
+    pub updated_at: str = ""
+    /// Given for a job changed since the last check, unless reading it failed.
+    pub priority_history: Option<History> = .None
+    pub history_failed: bool = false
 }
 
 /// The format `pace-check` reads.
@@ -35,6 +39,8 @@ pub struct RankStore {
 @derive(std.Json)
 pub struct State {
     pub newest: str = ""
+    /// Every change up to this time was judged. It stands still while Plane is away, the program is off or a history cannot be read, so the next good read catches up.
+    pub checked: str = ""
     pub full_at_ms: i64 = 0
     pub read_at_ms: i64 = 0
     pub failing_since_ms: i64 = 0
@@ -210,18 +216,30 @@ pub enum Verdict {
     PutBack(str),
     /// As PutBack, but the change is so new that the note about the owner's word may still be on its way.
     Wait(str),
+    /// Plane shows a priority its history does not have yet: nobody can tell whose it is.
+    Unknown,
 }
 
 pub const SETTLE_MS: i64 = 10_000
+/// Plane writes a change into the history a moment after the change (10 to 80 ms, measured 2026-12-30), so the last changes before a check are looked at again.
+pub const OVERLAP_MS: i64 = 120_000
+
+/// From when on the changed jobs are judged.
+pub fn check_from(checked: str) -> str fails { std.Malformed } {
+    std.time.format_rfc3339(std.time.Timestamp { ns: std.time.parse_rfc3339(checked)?.ns - OVERLAP_MS * 1_000_000 })
+}
+
+priv fn ms(at: str) -> i64 { try { std.time.parse_rfc3339(at)?.ns / 1_000_000 } catch { std.Malformed { .. } => 0 } }
 
 /// Only the owner changes a priority the owner set. What an agent sets on the owner's word is already the owner's in `history`.
-pub fn judge(history: History, now_ms: i64) -> Verdict {
+pub fn judge(history: History, changed_at: str, now_ms: i64) -> Verdict {
     let owner: Option<str> = .None
     let last_ms: i64 = 0
     for e in history.events {
         if e.by == "owner" { owner = .Some(e.to.clone()) }
-        else { last_ms = try { std.time.parse_rfc3339(e.at)?.ns / 1_000_000 } catch { std.Malformed { .. } => 0 } }
+        else { last_ms = ms(e.at) }
     }
+    if history.events.len() > 0 && history.events[history.events.len() - 1].to != history.priority && now_ms - ms(changed_at) < FULL_READ_MS { return .Unknown }
     let .Some(theirs) = owner else { return .Keep }
     if theirs == "none" || theirs == history.priority { return .Keep }
     if now_ms - last_ms < SETTLE_MS { .Wait(theirs) } else { .PutBack(theirs) }

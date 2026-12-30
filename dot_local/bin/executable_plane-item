@@ -1241,13 +1241,16 @@ AGENTS_SINCE = os.environ.get("PLANE_AGENTS_SINCE", "2026-12-30T17:48:00Z")  # b
 OWNER_PRIORITY = re.compile(r"\APriority for the owner: (urgent|high|medium|low|none)\. (?:t3:|off-t3:)|\A(?:Now|Later): owner's choice, .* Priority for the owner: (medium|low)\.\Z")  # the whole notes of `priority --set` and of the board page; a comment that quotes them counts for nobody
 
 
-def priority_history(plane, item_ref):
-    """The item's priority and who set each earlier one, oldest first. `by` is "agents" only for the agents' own account; what that account sets on the owner's word counts as the owner's."""
-    project_id, item = plane.lookup(item_ref)
+def agents_ids(plane, project_id):
     members = plane.results(plane.call("GET", "/api/v1/workspaces/%s/projects/%s/members/" % (quote(plane.workspace), quote(project_id))))
     agents = {m.get("id") for m in members if m.get("email") == AGENTS_ACCOUNT}
     if not agents:
         raise Failure("the agents' account is not a member of this project, so nobody can tell whose change it is")
+    return agents
+
+
+def priority_events(plane, project_id, item, agents):
+    """The item's priority and who set each earlier one, oldest first. `by` is "agents" only for the agents' own account; what that account sets on the owner's word counts as the owner's."""
     changes = sorted((e for e in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])) if e.get("field") == "priority"), key=lambda e: str(e.get("created_at")))
     now = item.get("priority") or "none"
     first = (changes[0].get("old_value") or "none") if changes else now
@@ -1257,7 +1260,30 @@ def priority_history(plane, item_ref):
         word = OWNER_PRIORITY.match(plain_text(note.get("comment_html")).strip())
         if word:
             events.append({"at": str(note.get("created_at") or ""), "to": word[1] or word[2], "by": "owner"})
-    return {"key": canonical(item_ref), "priority": now, "events": sorted((e for e in events if e["at"] >= AGENTS_SINCE), key=lambda e: e["at"])}
+    return {"priority": now, "events": sorted((e for e in events if e["at"] >= AGENTS_SINCE), key=lambda e: e["at"])}
+
+
+def priority_history(plane, item_ref):
+    project_id, item = plane.lookup(item_ref)
+    return {"key": canonical(item_ref), **priority_events(plane, project_id, item, agents_ids(plane, project_id))}
+
+
+def add_priority_histories(plane, project_id, rows, by_key, since):
+    """Gives each open row changed at or after `since` its `priority_history`, or `history_failed` when it cannot be read."""
+    changed = [row for row in rows if row["group"] not in ("completed", "cancelled") and row["updated_at"] >= since]
+    try:
+        agents = agents_ids(plane, project_id) if changed else set()
+    except Failure:
+        agents = set()
+
+    def read(row):
+        try:
+            row.update({"priority_history": priority_events(plane, project_id, by_key[row["key"]], agents)} if agents else {"history_failed": True})
+        except Failure:
+            row["history_failed"] = True
+
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(read, changed))
 
 
 def sets_priority(given, item_ref, item_id, priority):
@@ -1312,7 +1338,7 @@ def put_back(plane, item_ref, priority, wrong):
     return who_set_priority(item_ref, item["id"], wrong)
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None):
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
@@ -1383,6 +1409,8 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
             for row, info in zip(owner_rows, read_handoffs(plane, project_id, owner_rows, {}, by_key), strict=True):
                 if info.get("owner_released") and wait_kind(info["handoff"]) != "card":
                     row["waits_for_owner"] = False
+    if priorities_since:
+        add_priority_histories(plane, project_id, rows, by_key, priorities_since)
     if snapshot:
         return snapshot_items(rows, entries)
     if comments_since:
@@ -1582,6 +1610,7 @@ def parser():
     p.add_argument("--newest", action="store_true", help="print only when anything in the project last changed")
     p.add_argument("--snapshot", action="store_true", help="return open items with descriptions and no comments as JSON in one pass")
     p.add_argument("--comments-since", metavar="DAY", help="return the items changed since YYYY-MM-DD with their text and comments as JSON in one pass")
+    p.add_argument("--priorities-since", metavar="TIME", help="for plane-order: with --json, add who set the priority to each open item changed since this UTC time")
     p = sub.add_parser("priority", help="print who set the item's priority, or change it on the owner's word")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--set", choices=PRIORITIES, help="set it because the owner said so; needs --said")
@@ -1655,7 +1684,7 @@ def main(argv=None):
                 return 0
             if args.snapshot or args.comments_since:
                 args.json = True
-            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since)
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
             extra["released"] = [row["key"] for row in rows if row.get("released")]

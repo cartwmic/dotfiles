@@ -35,14 +35,14 @@ class PlaneOrder(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.dir = Path(folder.name)
         self.ranks = self.dir / "state/pace-check/ranks.json"
-        self.newest = "n1"
+        self.newest = "2026-12-30T09:00:00Z"
         self.jobs = [
             dict(key="JOB-1", title="One", group="started", priority="low", labels=[], lead="mcp:a"),
             dict(key="JOB-2", title="Two", group="started", priority="medium", labels=[], lead="mcp:a, for part B"[:6]),
             dict(key="JOB-3", title="Three", group="started", priority="high", labels=[], lead="mcp:b"),
             {"key": "JOB-4", "group": "completed"},
         ]
-        self.script("plane-item", 'echo "$*" >> "$D/calls"; case "$*" in *--newest*) cat "$D/newest";; *--put-back*) echo \'["mcp:changer"]\';; priority*) cat "$D/history";; *) cat "$D/board";; esac')
+        self.script("plane-item", 'echo "$*" >> "$D/calls"; case "$*" in *--newest*) cat "$D/newest";; *--put-back*) echo \'["mcp:changer"]\';; *) cat "$D/board";; esac')
         self.script("pace-check", 'echo \'{"unranked":[{"thread":"mcp:loose"}]}\'')
         self.script("t3", 'echo "$3" >> "$D/sent"; cat >> "$D/sent"')
 
@@ -59,7 +59,7 @@ class PlaneOrder(unittest.TestCase):
         return subprocess.run([str(self.binary), *(args or ("run",))], env=env, capture_output=True, text=True, timeout=30)
 
     def history(self, priority, *events):
-        (self.dir / "history").write_text(json.dumps(dict(key="JOB-1", priority=priority, events=[dict(at=at, to=to, by=by) for at, to, by in events])))
+        self.jobs[0].update(updated_at=self.newest, history_failed=False, priority_history=dict(priority=priority, events=[dict(at=at, to=to, by=by) for at, to, by in events]))
 
     def order(self):
         return [e["thread"] for e in json.loads(self.ranks.read_text())["entries"]]
@@ -72,20 +72,20 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(self.run_it().returncode, 0)
         self.assertEqual(self.order(), ["mcp:b", "mcp:a", "mcp:loose"])
         self.assertEqual(self.sent(), "")
-        self.jobs[0]["priority"], self.newest = "urgent", "n2"
+        self.jobs[0]["priority"], self.newest = "urgent", "2026-12-30T10:06:00Z"
         self.history("urgent", ("2026-12-30T10:00:00Z", "urgent", "owner"))
         self.run_it()
         self.assertEqual(self.order(), ["mcp:a", "mcp:b", "mcp:loose"])
         self.assertIn("JOB-1 changed in Plane from low to urgent", self.sent())
         told = self.sent()
-        self.newest = "n3"
+        self.newest = "2026-12-30T10:08:00Z"
         self.run_it()
         self.assertEqual(self.sent(), told)
 
     def test_a_priority_the_owner_set_is_put_back_after_an_agent_changed_it(self):
         self.jobs[2]["priority"], self.jobs[0]["priority"] = "medium", "urgent"
         self.run_it()
-        self.jobs[0]["priority"], self.newest = "low", "n2"
+        self.jobs[0]["priority"], self.newest = "low", "2026-12-30T10:06:00Z"
         self.history("low", ("2026-12-30T10:00:00Z", "urgent", "owner"), ("2026-12-30T10:05:00Z", "low", "agents"))
         self.assertEqual(self.run_it().returncode, 0)
         self.assertEqual(self.order()[0], "mcp:a")
@@ -101,7 +101,7 @@ class PlaneOrder(unittest.TestCase):
     def test_an_order_that_did_not_reach_its_chat_is_sent_again(self):
         self.run_it()
         self.script("t3", "exit 1")
-        self.jobs[0]["priority"], self.newest = "urgent", "n2"
+        self.jobs[0]["priority"], self.newest = "urgent", "2026-12-30T10:06:00Z"
         self.history("urgent", ("2026-12-30T10:00:00Z", "urgent", "owner"))
         self.assertEqual(self.run_it().returncode, 0)
         self.script("t3", 'echo "$3" >> "$D/sent"; cat >> "$D/sent"')
@@ -112,12 +112,44 @@ class PlaneOrder(unittest.TestCase):
     def test_a_change_whose_history_cannot_be_read_waits(self):
         self.jobs[0]["priority"] = "urgent"
         self.run_it()
-        self.jobs[0]["priority"], self.newest = "low", "n2"
+        self.jobs[0].update(priority="low", history_failed=True)
+        self.newest = "2026-12-30T10:06:00Z"
         self.run_it()
         self.assertEqual(self.order()[0], "mcp:a")
         self.history("low", ("2026-12-30T10:00:00Z", "urgent", "owner"), ("2026-12-30T10:05:00Z", "low", "agents"))
         self.run_it()
         self.assertIn("--put-back urgent --from low", (self.dir / "calls").read_text())
+
+    def came_and_went(self):
+        """The owner set urgent, an agent set low again, and the board shows low as before."""
+        self.newest = "2026-12-30T10:06:00Z"
+        self.history("low", ("2026-12-30T10:05:10Z", "urgent", "owner"), ("2026-12-30T10:05:40Z", "low", "agents"))
+
+    def assert_put_back(self):
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertEqual(self.order()[0], "mcp:a")
+        calls = (self.dir / "calls").read_text()
+        self.assertIn("--put-back urgent --from low", calls)
+        self.assertIn("--priorities-since 2026-12-30T08:58:00Z", calls, "from the last good check, two minutes earlier")
+
+    def test_a_change_of_the_owner_undone_within_the_minute_is_put_back(self):
+        self.run_it()
+        self.came_and_went()
+        self.assert_put_back()
+
+    def test_a_change_of_the_owner_undone_while_the_program_was_off_is_put_back(self):
+        self.run_it()
+        self.run_it("off")
+        self.came_and_went()
+        self.run_it()
+        self.run_it("on")
+        self.assert_put_back()
+
+    def test_a_change_of_the_owner_undone_while_plane_was_away_is_put_back(self):
+        self.run_it()
+        self.came_and_went()
+        self.assertEqual(self.run_it(board="/bin/false").returncode, 1)
+        self.assert_put_back()
 
     def test_the_whole_board_is_read_only_after_a_change(self):
         for _ in range(3):
@@ -132,7 +164,7 @@ class PlaneOrder(unittest.TestCase):
         for bad in ("/bin/false", str(self.dir / "missing")):
             self.assertEqual(self.run_it(board=bad).returncode, 1)
         self.assertGreater(json.loads((self.dir / "state/plane-order/state.json").read_text())["failing_since_ms"], 0)
-        self.jobs, self.newest = [], "n2"
+        self.jobs, self.newest = [], "2026-12-30T10:06:00Z"
         self.assertEqual(self.run_it().returncode, 1)
         self.assertEqual(self.ranks.read_text(), before)
 
@@ -147,7 +179,7 @@ class PlaneOrder(unittest.TestCase):
         self.run_it()
         before = self.ranks.read_text()
         self.run_it("off")
-        self.jobs[0]["priority"], self.newest = "urgent", "n2"
+        self.jobs[0]["priority"], self.newest = "urgent", "2026-12-30T10:06:00Z"
         self.assertEqual(self.run_it().returncode, 0)
         self.assertEqual(self.ranks.read_text(), before)
         self.run_it("on")

@@ -100,8 +100,14 @@ priv fn command(program: str, args: [str], limit_ns: u64) -> str needs { std.sys
     out.stdout.clone()
 }
 
-priv fn read_jobs(p: Paths) -> Vec<Job> needs { std.sys.Process } fails { Bad } {
-    let text = command(p.plane_item, ["list", BOARD, "--leads", "--include-backlog", "--state", "Todo", "--json"], FULL_NS)?
+priv fn read_jobs(p: Paths, checked: str) -> Vec<Job> needs { std.sys.Process } fails { Bad } {
+    let args: Vec<str> = ["list", BOARD, "--leads", "--include-backlog", "--state", "Todo", "--json"]
+    // The first read only learns the priorities; there is nothing earlier to compare with.
+    if !checked.is_empty() {
+        args.push("--priorities-since")
+        args.push(try { check_from(checked)? } catch { std.Malformed { .. } => fail Bad { detail: "Plane named no readable time" } })
+    }
+    let text = command(p.plane_item, args, FULL_NS)?
     let jobs = try { std.json.decode<Vec<Job>>(text)? } catch { std.json.Bad { .. } => fail Bad { detail: "the board list is not readable" } }
     if jobs.is_empty() { fail Bad { detail: "the board list is empty" } }
     for i in 0..jobs.len() { jobs[i].lead = chat_id(jobs[i].lead) }
@@ -160,29 +166,26 @@ priv fn append(path: str, row: LogRow) needs { std.sys.Fs } {
 }
 
 /// Puts back a priority the owner had set and an agent changed. The order never uses the agent's value. `again` asks for a new read in the next minute.
+/// Every job changed since the last check is judged, also when it shows the same priority as before: the owner's change may have come and gone in between.
 priv fn keep_owner_priorities(p: Paths, mut jobs: Vec<Job>, before: Map<str, str>, now_ms: i64, mut row: LogRow) -> bool needs { std.sys.Process } {
     let again = false
     for i in 0..jobs.len() {
         let key = jobs[i].key.clone()
-        let .Some(was) = before.lookup(key) else { continue }
-        if was == jobs[i].priority { continue }
-        let history = try { std.json.decode<History>(command(p.plane_item, ["priority", key.clone()], QUICK_NS)?)? } catch {
+        let was = before.lookup(key) ?? jobs[i].priority.clone()
+        if jobs[i].history_failed {
             // Not known whose change it is: the earlier priority stays in force until the next read tells.
-            Bad { .. } => {
-                jobs[i].priority = was.clone()
-                row.failed.push("history $key")
-                again = true
-                continue
-            }
-            std.json.Bad { .. } => {
-                jobs[i].priority = was.clone()
-                row.failed.push("history $key")
-                again = true
-                continue
-            }
+            jobs[i].priority = was.clone()
+            row.failed.push("history $key")
+            again = true
+            continue
         }
-        match judge(history, now_ms) {
+        let .Some(history) = jobs[i].priority_history.clone() else { continue }
+        match judge(history, jobs[i].updated_at, now_ms) {
             .Keep => {}
+            .Unknown => {
+                jobs[i].priority = was.clone()
+                again = true
+            }
             .Wait(theirs) => {
                 jobs[i].priority = theirs.clone()
                 again = true
@@ -216,7 +219,7 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     if newest.is_empty() { fail Bad { detail: "Plane named no newest change" } }
     row.newest = newest.clone()
     if needs_full_read(state, newest, now_ms) {
-        let jobs = read_jobs(p)?
+        let jobs = read_jobs(p, state.checked)?
         let again = keep_owner_priorities(p, mut jobs, state.priorities, now_ms, mut row)
         row.chats = write_order(p, jobs, row.utc)?
         let after = priorities(jobs)
@@ -228,7 +231,8 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
             state.unsent = state.unsent.filter { old => old.thread != n.thread }
             state.unsent.push(n.clone())
         }
-        state.newest = if again { "" } else { newest }
+        state.newest = if again { "" } else { newest.clone() }
+        if !again { state.checked = newest }
         state.full_at_ms = now_ms
         state.priorities = after
         save(p, state)?

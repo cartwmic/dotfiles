@@ -76,7 +76,7 @@ class FakePlane(BaseHTTPRequestHandler):
         if parsed.path == BASE + PROJECT + "/states/":
             return self.reply(200, {"results": state.get("states", STATES)})
         if parsed.path == BASE + PROJECT + "/members/":
-            return self.reply(200, [{"id": "u-owner", "email": "owner@example.com"}, {"id": "u-agents", "email": "plane-agents@cartwmic.internal"}])
+            return self.reply(200, state["members"] if "members" in state else [{"id": "u-owner", "email": "owner@example.com"}, {"id": "u-agents", "email": "plane-agents@cartwmic.internal"}])
         if parsed.path == BASE + PROJECT + "/labels/":
             return self.reply(200, {"results": state.get("labels", [])})
         if parsed.path == BASE + PROJECT + "/issues/" and method == "GET":
@@ -216,6 +216,21 @@ class PlaneItemTests(unittest.TestCase):
         self.state["comments"]["item-1"][0]["created_at"] = "2027-01-05T10:00:00Z"
         self.assertEqual(read()["events"][-1], {"at": "2027-01-05T10:00:00Z", "to": "medium", "by": "owner"})
         self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", env=self.env()).returncode, 2)
+
+    def test_the_list_brings_the_history_of_each_open_item_changed_since_a_time(self):
+        for n, item in enumerate(self.state["items"]):
+            item.update(created_at="2026-12-01T10:00:00Z", created_by="u-owner", updated_at="2027-01-0%dT10:00:00Z" % (3 if n == 0 else 1))
+        self.state["activities"] = [{"field": "priority", "created_at": "2027-01-02T10:00:00Z", "old_value": "none", "new_value": "high", "actor": "u-owner"}]
+        def read():
+            done = inproc.run(SCRIPT, "list", "WORK", "--leads", "--include-backlog", "--json", "--priorities-since", "2027-01-02T00:00:00Z", env=self.env())
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return {row["key"]: row for row in json.loads(done.stdout)}
+        rows = read()
+        self.assertEqual([key for key, row in rows.items() if "priority_history" in row], ["WORK-1"])
+        self.assertEqual(rows["WORK-1"]["priority_history"]["events"], [{"at": "2027-01-02T10:00:00Z", "to": "high", "by": "owner"}])
+        self.state["members"] = []
+        rows = read()
+        self.assertEqual([key for key, row in rows.items() if row.get("history_failed")], ["WORK-1"], "one that cannot be read is said to be so, and the list still comes")
 
     def test_putting_back_names_the_chat_that_changed_it(self):
         self.state["items"][0]["priority"] = "low"
