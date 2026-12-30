@@ -36,8 +36,10 @@ or `--ask`, and on a path listed in `shared_paths`. `land` saves `repaired` from
 the request for his next catch-up, where it stays until he has acknowledged it.
 A cut of a small repair always goes to the owner. The reviewers get both
 sentences and the list of what is never small. One of them who says it does not
-fit is enough: the lead repairs that, or `land` asks the owner. Undo: revert the
-commit.
+fit is enough: the lead repairs that, or `land` asks the owner. If the repair
+turns out differently, correct the request, run `change intent` again and cite
+the new `Intent:` line. That needs no card either while it stays small. Undo:
+revert the commit.
 
 `examples` is hashed only when present, so an intent approved before
 the field existed keeps its hash. `change intent` refuses a new or edited
