@@ -382,6 +382,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
     let url_arg: Option<str> = .None
     let keep_archive = false
     let page_file_arg: Option<str> = .None
+    let expect_count_arg: Option<u64> = .None
     let label_arg = "19 December backlog"
     let pos: Vec<str> = []
 
@@ -426,6 +427,13 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             else if a == "--url" { url_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--archive" { keep_archive = true }
             else if a == "--page-file" { page_file_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--expect-count" {
+                let raw_ec = next_val(raw_args.view_of(), mut i, a)?
+                let .Some(ec_val) = parse_u64_digits(raw_ec) else {
+                    fail DomainErr { detail: "--expect-count requires an integer", code: 2u8 }
+                }
+                expect_count_arg = .Some(ec_val)
+            }
             else if a == "--label" { label_arg = next_val(raw_args.view_of(), mut i, a)? }
             else if a.starts_with("-") { fail DomainErr { detail: "unknown option: ${a}", code: 2u8 } }
             else { pos.push(a.clone()) }
@@ -602,7 +610,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
                 std.Malformed { .. } => fail DomainErr { detail: "invalid UTF-8 in cutover page ${pf}", code: 1u8 },
             }
             let page_entries_opt: Option<Vec<PageEntry>> = .Some(extract_page_entries(raw_pg))
-            let out = apply_cutover(mut store, cid, u, lbl, utc, page_entries_opt)?
+            let out = apply_cutover(mut store, cid, u, lbl, utc, page_entries_opt, expect_count_arg)?
             save_store(sp, store)?
             let archived = out.ids.len()
             let _ = try { std.sys.Stdio.write_out("Archived ${archived} items into cutover ${cid}.\n")? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }

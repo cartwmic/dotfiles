@@ -728,7 +728,7 @@ pub fn render_show(store: Store, subject: Option<str>, show_all: bool, show_seen
         for i in 0u64..matched.len() {
             let it = matched[i]
             let tag = if it.status == "auto_cleared" { " [auto-cleared]" } else { "" }
-            lines.push("${i + 1u64}. [${it.id}] (${it.subject})${tag} ${flat(it.title)} — ${flat(it.request)}")
+            lines.push("- [${it.id}] (${it.subject})${tag} ${flat(it.title)} — ${flat(it.request)}")
             lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
         }
         return RenderOut { lines, shown_ids: [], versions: Map.new() }
@@ -785,7 +785,7 @@ pub fn render_show(store: Store, subject: Option<str>, show_all: bool, show_seen
     if numbered {
         lines.push("Clear with \"seen 1\", \"seen all\" (this list only), or \"seen <subject>\".")
     } else {
-        lines.push("Clear with \"seen --id <id>\", \"keep --id <id>\", or \"seen <subject>\".")
+        lines.push("Use \"unread-results seen --id <id> --owner-message <messageId>\" (or \"--subject <subject>\") to clear, or \"unread-results keep --id <id>\" to hold.")
     }
     RenderOut { lines, shown_ids, versions }
 }
@@ -1122,22 +1122,26 @@ pub fn reply_carries_item(reply_low: str, reply_raw_low: str, it: Item, num_opt:
     if title_low.len() >= 6u64 && reply_low.contains(title_low) { return true }
     let twords = significant_words(it.title)
     if twords.len() >= 2u64 {
-        let need = if twords.len() < 3u64 { twords.len() } else { 3u64 }
-        let matched = 0u64
-        for i in 0u64..need {
-            if reply_low.contains(twords[i]) { matched = matched + 1u64 }
+        let all_ok = true
+        for w in twords {
+            if !reply_low.contains(w) { all_ok = false; break }
         }
-        if matched == need { return true }
+        if all_ok { return true }
     }
     if num_opt is .Some(n) {
         let has_num = reply_low.contains("${n}.") || reply_low.contains("#${n}")
         if has_num {
-            for w in twords {
-                if reply_low.contains(w) { return true }
-            }
-            let swords = significant_words(it.subject)
-            for w in swords {
-                if reply_low.contains(w) { return true }
+            if !twords.is_empty() {
+                let all_ok = true
+                for w in twords {
+                    if !reply_low.contains(w) { all_ok = false; break }
+                }
+                if all_ok { return true }
+            } else {
+                let swords = significant_words(it.subject)
+                for w in swords {
+                    if reply_low.contains(w) { return true }
+                }
             }
         }
     }
@@ -1487,6 +1491,19 @@ priv fn merge_repeat_into_kept(mut store: Store, kept_idx: u64, dup_idx: u64, cu
     }
 }
 
+priv fn is_link_punct(ch: u8) -> bool {
+    ch == 46u8 || ch == 44u8 || ch == 59u8 || ch == 40u8 || ch == 41u8 || ch == 91u8 || ch == 93u8 || ch == 60u8 || ch == 62u8 || ch == 34u8 || ch == 39u8
+}
+
+priv fn strip_link_punct(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let lo = 0u64
+    let hi = b.len()
+    while lo < hi && is_link_punct(b[lo]) { lo = lo + 1u64 }
+    while hi > lo && is_link_punct(b[hi - 1u64]) { hi = hi - 1u64 }
+    try { std.text.from_utf8_slice(b[lo..hi])? } catch { _ => s.clone() }
+}
+
 pub fn apply_cutover(
     mut store: Store,
     cutover_id: str,
@@ -1494,6 +1511,7 @@ pub fn apply_cutover(
     label: str,
     now_utc: str,
     page_entries: Option<Vec<PageEntry>> = .None,
+    expect_count: Option<u64> = .None,
 ) -> IdVersionsOut fails { DomainErr } {
     if std.text.trim(cutover_id).is_empty() || std.text.trim(url).is_empty() {
         fail DomainErr { detail: "cutover requires --id and --url", code: 2u8 }
@@ -1531,16 +1549,17 @@ pub fn apply_cutover(
                 undated_bad.push(ent.id.clone())
             }
             let ln_low = ascii_lower(ent.line_text)
-            let res_words = significant_words(store.items[ix].result)
-            let need_n = if res_words.len() < 4u64 { res_words.len() } else { 4u64 }
-            let has_res = true
-            for wi in 0u64..need_n {
-                if !ln_low.contains(res_words[wi]) { has_res = false; break }
+            let ln_toks = Set.new<str>()
+            for raw_t in std.text.split(ln_low, " ") {
+                let t = strip_link_punct(raw_t)
+                if !t.is_empty() { let _ = ln_toks.insert(t.clone()) }
             }
+            let res_low = ascii_lower(flat(store.items[ix].result))
+            let has_res = res_low.is_empty() || ln_low.contains(res_low)
             let has_link = true
             for l in store.items[ix].links {
                 let lu = ascii_lower(std.text.trim(l))
-                if !lu.is_empty() && !ln_low.contains(lu) { has_link = false; break }
+                if !lu.is_empty() && !ln_toks.contains(lu) { has_link = false; break }
             }
             if !has_res || !has_link {
                 content_bad.push(ent.id.clone())
@@ -1601,6 +1620,9 @@ pub fn apply_cutover(
     }
     if archived_ids.is_empty() {
         fail DomainErr { detail: "cutover page matched 0 unread items to archive", code: 2u8 }
+    }
+    if expect_count is .Some(exp) && archived_ids.len() != exp {
+        fail DomainErr { detail: "cutover page archived ${archived_ids.len()} items, expected ${exp}", code: 2u8 }
     }
     store.cutover = .Some(CutoverMeta {
         id: cutover_id.clone(),

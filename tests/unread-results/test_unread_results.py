@@ -1668,10 +1668,23 @@ else:
                 2,
             )
 
-            idx_only_page = self.tmp / f"idx-only-page-{Path(runner[0]).name}.md"
-            idx_only_page.write_text("- [m-0001] (2026-12-30T01:05:00Z) Backup ok\n- [m-0002] (2026-12-29T09:00:00Z) Trust audit old — Old audit copy. https://shartifacts.example.invalid/view/ta1\n", encoding="utf-8")
+            # Separate negative tests: missing result text, missing secondary link, --before rejected
+            no_res_page = self.tmp / f"no-res-page-{Path(runner[0]).name}.md"
+            no_res_page.write_text("- [m-0001] (2026-12-30T01:05:00Z) Backup ok\n", encoding="utf-8")
             self.assertEqual(
-                self.run_cli(runner, ["cutover", "--id", "cut-idx", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(idx_only_page)], state=st, log=lg).returncode,
+                self.run_cli(runner, ["cutover", "--id", "cut-nores", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(no_res_page)], state=st, log=lg).returncode,
+                2,
+            )
+
+            no_link_page = self.tmp / f"no-link-page-{Path(runner[0]).name}.md"
+            no_link_page.write_text("- [m-0002] (2026-12-29T09:00:00Z) Trust audit old — Old audit copy. https://shartifacts.example.invalid/view/ta1-extra\n", encoding="utf-8")
+            self.assertEqual(
+                self.run_cli(runner, ["cutover", "--id", "cut-nolink", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(no_link_page)], state=st, log=lg).returncode,
+                2,
+            )
+
+            self.assertEqual(
+                self.run_cli(runner, ["cutover", "--id", "cut-bef", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(no_res_page), "--before", "2026-12-29T00:00:00Z"], state=st, log=lg).returncode,
                 2,
             )
 

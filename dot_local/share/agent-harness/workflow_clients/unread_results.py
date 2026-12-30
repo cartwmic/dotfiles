@@ -127,7 +127,7 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
 }
 
 Rules:
-1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER emit UPDATE to rewrite their text — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question; ONLY when a later fix resolves a READ-ONLY `unresolved` failure notice, emit an UPDATE with `"open_work": false, "kind": "news"` and the fix text so the original failure leaves open-work while a new resolved entry is recorded. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
+1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER emit UPDATE to rewrite their text — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question; ONLY emit a classification UPDATE for a READ-ONLY entry when (a) a later fix resolves a READ-ONLY `unresolved` failure notice (`"open_work": false, "kind": "news"` plus the fix text) or (b) a READ-ONLY notice asks the owner to do a manual chore (`"kind": "chore", "open_work": true`, omitting `result` so no duplicate is added). If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
 2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="chore" with "open_work": true for any step or action that only the owner can do (even in ordinary words without a "Chore:" prefix, e.g. plugging in a cable, rebooting a device, or approving a physical task). Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
 3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet." and "open_question": true.
 4. NEVER auto-clear items. Clearing happens only through the explicit seen command.
@@ -641,7 +641,7 @@ def render_show(store: dict, subject: str | None, show_all: bool, show_seen: boo
         for i, it in enumerate(matched, 1):
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             tag = " [auto-cleared]" if it.get("status") == "auto_cleared" else ""
-            lines.append(f"{i}. [{it['id']}] ({it.get('subject')}){tag} {flat(it.get('title'))} — {flat(it.get('request'))}")
+            lines.append(f"- [{it['id']}] ({it.get('subject')}){tag} {flat(it.get('title'))} — {flat(it.get('request'))}")
             lines.append(f"   {display_result(it)}{lnk}")
         return lines, [], {}
 
@@ -674,7 +674,7 @@ def render_show(store: dict, subject: str | None, show_all: bool, show_seen: boo
     if numbered:
         lines.append('Clear with "seen 1", "seen all" (this list only), or "seen <subject>".')
     else:
-        lines.append('Clear with "seen --id <id>", "keep --id <id>", or "seen <subject>".')
+        lines.append('Use "unread-results seen --id <id> --owner-message <messageId>" (or "--subject <subject>") to clear, or "unread-results keep --id <id>" to hold.')
     return lines, shown_ids, versions
 
 
@@ -971,18 +971,16 @@ def reply_carries_item(reply_low: str, reply_raw_low: str, it: dict, num_opt: in
     if len(title_low) >= 6 and title_low in reply_low:
         return True
     twords = _significant_words(it.get("title") or "")
-    if len(twords) >= 2:
-        need = min(3, len(twords))
-        if all(w in reply_low for w in twords[:need]):
-            return True
+    if len(twords) >= 2 and all(w in reply_low for w in twords):
+        return True
     if num_opt is not None:
         if f"{num_opt}." in reply_low or f"#{num_opt}" in reply_low:
-            for w in twords:
-                if w in reply_low:
-                    return True
-            for w in _significant_words(it.get("subject") or ""):
-                if w in reply_low:
-                    return True
+            if twords and all(w in reply_low for w in twords):
+                return True
+            if not twords:
+                for w in _significant_words(it.get("subject") or ""):
+                    if w in reply_low:
+                        return True
     return False
 
 
@@ -1264,6 +1262,7 @@ def apply_cutover(
     label: str,
     now_utc: str,
     page_entries: list[tuple[str, str | None, str]] | None = None,
+    expect_count: int | None = None,
 ) -> tuple[list[str], dict[str, str], list[str]]:
     if not cutover_id.strip() or not url.strip():
         raise Failure("cutover requires --id and --url", 2)
@@ -1296,11 +1295,11 @@ def apply_cutover(
         if cur_ts > pub_ts:
             stale_bad.append(pid)
         ln_low = line_txt.lower()
-        res_words = _significant_words(it.get("result") or "")
-        need_words = res_words[:4]
+        ln_tokens = {tok.strip(".,;()[]<>\"'") for tok in ln_low.split()}
+        res_low = flat(it.get("result") or "").lower()
         links_i = [str(l).strip().lower() for l in (it.get("links") or []) if str(l).strip()]
-        has_res = (not need_words) or all(w in ln_low for w in need_words)
-        has_link = (not links_i) or all(lu in ln_low for lu in links_i)
+        has_res = (not res_low) or (res_low in ln_low)
+        has_link = (not links_i) or all(lu in ln_tokens for lu in links_i)
         if not (has_res and has_link):
             content_bad.append(pid)
     if undated_bad:
@@ -1340,6 +1339,8 @@ def apply_cutover(
         archived_versions[it["id"]] = ts
     if not archived_ids:
         raise Failure("cutover page matched 0 unread items to archive", 2)
+    if expect_count is not None and len(archived_ids) != expect_count:
+        raise Failure(f"cutover page archived {len(archived_ids)} items, expected {expect_count}", 2)
     store["cutover"] = {
         "id": cutover_id,
         "label": flat(label) or "Older finished work archive",
@@ -2140,7 +2141,7 @@ def build_bounded_state(
             lnk = f" | links={s_links}" if s_links else ""
             lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) {item_time(it)[:16]} | Q: {sc(it['request'], 140)} | A: {sc(it['result'], 180)}{lnk}")
     if verbatim_unread:
-        lines.append("ALREADY STORED VERBATIM UPDATES (read-only; emit a separate ADD for any correction, newer state, repeat failure, or distinct new question/answer; ONLY for an `unresolved` entry whose failure is now fixed, emit UPDATE with open_work=false and kind='news' plus the fix):")
+        lines.append("ALREADY STORED VERBATIM UPDATES (read-only; emit a separate ADD for any correction, newer state, repeat failure, or distinct new question/answer; ONLY emit a classification UPDATE for an `unresolved` entry whose failure is now fixed (`open_work=false, kind='news'`) or a notice asking the owner to do a manual chore (`kind='chore', open_work=true`)):")
         for it in verbatim_unread:
             s_links = [sc(u) for u in (it.get("links") or [])]
             lnk = f" | links={s_links}" if s_links else ""
@@ -2436,6 +2437,9 @@ def _append_verbatim_notice_item(
     sender: str,
     clean_body: str,
     now_s: str,
+    *,
+    explicit_kind: str | None = None,
+    resolves_id: str | None = None,
 ) -> str:
     raw_lines = clean_body.splitlines()
     notes = [flat(line) for line in raw_lines if line.startswith("Background: ")]
@@ -2475,45 +2479,60 @@ def _append_verbatim_notice_item(
     author_thread = sender.strip() if _is_thread_id_token(sender) else None
     is_unresolved = any(ln.strip().lower().startswith("unresolved:") for ln in raw_lines)
     low_body = clean_body.lower()
+    explicit_chore = any(
+        ln.strip().lower().startswith(("chore:", "to-do:", "todo:", "only you can:")) for ln in raw_lines
+    )
     no_action_disclaimer = "no action needed" in low_body or "nothing needed from you" in low_body
-    is_chore = (not no_action_disclaimer) and (
-        any(
-            ln.strip().lower().startswith(("chore:", "to-do:", "todo:", "only you can:", "please ", "remember to ", "don't forget to ")) for ln in raw_lines
-        )
-        or any(
-            tok in low_body
-            for tok in (
-                "only you can",
-                "action needed from you",
-                "needs you to ",
-                "waiting on you to ",
-                "you need to ",
-                "you'll need to ",
-                "when you get ",
-                "could you ",
-                "can you ",
-                "please plug ",
-                "please reboot ",
-                "please run ",
-                "please check ",
+    is_chore = explicit_chore or (
+        (not no_action_disclaimer)
+        and (
+            any(ln.strip().lower().startswith(("please ", "remember to ", "don't forget to ")) for ln in raw_lines)
+            or any(
+                tok in low_body
+                for tok in (
+                    "only you can",
+                    "action needed from you",
+                    "needs you to ",
+                    "waiting on you to ",
+                    "you need to ",
+                    "you'll need to ",
+                    "when you get ",
+                    "could you ",
+                    "can you ",
+                    "please plug ",
+                    "please reboot ",
+                    "please run ",
+                    "please check ",
+                )
             )
         )
     )
     if any(ln.strip().lower().startswith(("resolved:", "fixed:")) for ln in raw_lines):
         fix_keys = set(_extract_board_keys(clean_body))
-        fix_words = set(_significant_words(clean_body))
+        fix_ids = {f"m-{m.group(1)}" for m in re.finditer(r"(?<![A-Za-z0-9_])[mM]-(\d{4,})(?![A-Za-z0-9_])", clean_body)}
         for prev_it in store.get("items") or []:
             if prev_it.get("status") != "unread" or prev_it.get("kind") != "unresolved":
                 continue
             prev_keys = set(_extract_board_keys(f"{prev_it.get('title') or ''} {prev_it.get('result') or ''}"))
-            prev_words = set(_significant_words(prev_it.get("result") or ""))
-            if (fix_keys and (fix_keys & prev_keys)) or (len(fix_words & prev_words) >= 2):
+            if (prev_it.get("id") in fix_ids) or (fix_keys and (fix_keys & prev_keys)):
                 prev_it["open_work"] = False
                 prev_it["kind"] = "news"
-    if is_unresolved and kind != "doc":
+    ek = str(explicit_kind or "").strip().lower()
+    if ek in ("doc", "chore", "question", "unresolved", "news", "answer"):
+        kind = ek
+        if ek in ("chore", "question", "unresolved"):
+            is_chore = is_chore or (ek == "chore")
+            is_unresolved = is_unresolved or (ek == "unresolved")
+    elif is_unresolved and kind != "doc":
         kind = "unresolved"
     elif is_chore and kind != "doc":
         kind = "chore"
+    if resolves_id:
+        for prev_it in store.get("items") or []:
+            if prev_it.get("id") == resolves_id and (prev_it.get("kind") == "unresolved" or prev_it.get("open_work")):
+                prev_it["open_work"] = False
+                if prev_it.get("kind") == "unresolved":
+                    prev_it["kind"] = "news"
     store["items"].append({
         "id": new_id,
         "subject": "Saved news",
@@ -2589,7 +2608,11 @@ def ingest_saved_notices_deterministic(
         if matched is not None:
             item_id = matched["id"]
         else:
-            item_id = _append_verbatim_notice_item(store, key, ts, sender, clean_body, now_s)
+            item_id = _append_verbatim_notice_item(
+                store, key, ts, sender, clean_body, now_s,
+                explicit_kind=str(entry.get("kind") or "").strip() or None,
+                resolves_id=str(entry.get("resolves") or "").strip() or None,
+            )
             added_ids.append(item_id)
         cursors[key] = {"created_at": ts, "message_id": item_id, "done": True}
         dirty = True
@@ -3506,6 +3529,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.add_argument("--id", required=True)
             ap.add_argument("--url", required=True)
             ap.add_argument("--page-file", required=True)
+            ap.add_argument("--expect-count", type=int)
             ap.add_argument("--label", default="Older finished work archive")
             ap.add_argument("--check-in-id")
             ap.add_argument("--state")
@@ -3523,6 +3547,7 @@ def main(argv: list[str] | None = None) -> int:
                 archived_ids, archived_versions, _ = apply_cutover(
                     store, ns.id, ns.url, ns.label, now_utc_str(),
                     page_entries=page_entries,
+                    expect_count=ns.expect_count,
                 )
                 save_store(sp, store)
             archived = len(archived_ids)
