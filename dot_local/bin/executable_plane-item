@@ -1316,32 +1316,39 @@ def who_set_priority(item_ref, item_id, priority, at):
     return []
 
 
+def change_priority(plane, item_ref, project_id, item_id, priority, note, *, keep_note):
+    """Changes the priority after its note. A refusal takes the note away again. When only the answer was lost, Plane is asked what it saved: a saved change counts, and one that cannot be read keeps its note.
+    `keep_note`: the note also stays without the change, because it is the owner's choice and `plane-order` then carries it out."""
+    try:
+        plane.change(project_id, item_id, {"priority": priority})
+    except Failure as exc:
+        refused = 400 <= getattr(exc.__cause__, "code", 0) < 500
+        if not refused:
+            if (plane.lookup(item_ref)[1].get("priority") or "none") == priority:
+                return
+        if refused or not keep_note:
+            plane.delete_comment(project_id, item_id, note["id"])
+        raise
+
+
 def set_for_owner(plane, item_ref, priority, said):
-    """The note goes first, because `plane-order` reads it before it judges the change. When the change fails, the note goes again."""
+    """The note goes first, because `plane-order` reads it before it judges the change."""
     text = "Priority for the owner: %s. %s" % (priority, said)
     if not OWNER_PRIORITY.match(text):
         raise Usage("--said takes only the pointer here, t3:<thread_id>/<message_id>, or 'off-t3: <where>' in at most 80 characters without a full stop")
     project_id, item = plane.lookup(item_ref)
     note = plane.add_comment(project_id, item["id"], comment_to_html(text))
-    try:
-        plane.change(project_id, item["id"], {"priority": priority})
-    except Failure:
-        plane.delete_comment(project_id, item["id"], note["id"])
-        raise
+    change_priority(plane, item_ref, project_id, item["id"], priority, note, keep_note=True)
 
 
 def put_back(plane, item_ref, priority, wrong):
-    """Sets the owner's priority again, only while the item still has the `wrong` one, and says so on the item: the note goes first and goes again when the change fails, so no change is without one. -> the chat that had set it"""
+    """Sets the owner's priority again, only while the item still has the `wrong` one, and says so on the item: the note goes first, so no change is without one. -> the chat that had set it"""
     project_id, item = plane.lookup(item_ref)
     if (item.get("priority") or "none") != wrong:
         raise Failure("%s has another priority by now, so nothing was put back" % item_ref)
     at = next((e["at"] for e in reversed(priority_events(plane, project_id, item, agents_ids(plane, project_id))["events"]) if e["to"] == wrong and e["by"] == "agents"), None)
     note = plane.add_comment(project_id, item["id"], comment_to_html("An agent changed the priority the owner had set from %s to %s. It is %s again. Ask the owner before changing it, then use: plane-item priority %s --set PRIORITY --said MESSAGE" % (priority, wrong, priority, canonical(item_ref))))
-    try:
-        plane.change(project_id, item["id"], {"priority": priority})
-    except Failure:
-        plane.delete_comment(project_id, item["id"], note["id"])
-        raise
+    change_priority(plane, item_ref, project_id, item["id"], priority, note, keep_note=False)
     return who_set_priority(item_ref, item["id"], wrong, at) if at else []
 
 

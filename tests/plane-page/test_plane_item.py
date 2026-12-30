@@ -123,6 +123,8 @@ class FakePlane(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
             if state.pop("busy", None):
                 return self.reply(429, {"error": "too many requests"})
+            if state.get("not saved, answer lost"):
+                return self.reply(502, {"error": "bad gateway"})
             if state.get("fail_patch"):
                 return self.reply(400, {"error": "refused"})
             state["patches"].append((item_id, body))
@@ -264,6 +266,22 @@ class PlaneItemTests(unittest.TestCase):
         self.state["fail_patch"] = True
         self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--put-back", "high", "--from", "low", env=self.env()).returncode, 1)
         self.assertEqual(self.state["comments"].get("item-1", []), [])
+
+    def test_a_lost_answer_never_costs_a_saved_change_its_note(self):
+        put_back = ("priority", "WORK-1", "--put-back", "high", "--from", "low")
+        for wanted, command in (("high", put_back), ("urgent", ("priority", "WORK-1", "--set", "urgent", "--said", "t3:a/b"))):
+            self.state["items"][0]["priority"] = "low"
+            self.state["comments"].clear()
+            self.state["answer lost"] = True
+            done = inproc.run(SCRIPT, *command, env=self.env())
+            self.assertEqual((done.returncode, self.state["items"][0]["priority"], len(self.state["comments"]["item-1"])), (0, wanted, 1), done.stderr)
+        # Nothing was saved: the owner's choice stays on the item, a put-back leaves nothing.
+        self.state["not saved, answer lost"] = True
+        for command, notes in ((command, 1), (put_back, 0)):
+            self.state["items"][0]["priority"] = "low"
+            self.state["comments"].clear()
+            self.assertEqual(inproc.run(SCRIPT, *command, env=self.env()).returncode, 1)
+            self.assertEqual(len(self.state["comments"]["item-1"]), notes)
 
     def test_the_notes_of_the_board_page_count_as_the_owners(self):
         def load(name):

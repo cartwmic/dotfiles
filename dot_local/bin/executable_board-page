@@ -1314,10 +1314,15 @@ def cmd_apply(args, progress):
                     if patch_body and not patched_done:
                         try:
                             pl.patch_issue(pid, act["uuid"], patch_body)
-                        except Failure:
-                            if note:
-                                pl.delete_comment(pid, act["uuid"], note["id"])
-                            raise
+                        except Failure as exc:
+                            if exc.status and 400 <= exc.status < 500:
+                                if note:
+                                    pl.delete_comment(pid, act["uuid"], note["id"])
+                                raise
+                            # Only the answer was lost: Plane says what it saved. The note stays either way, because it is the owner's choice.
+                            saved = pl.get_issue(pid, act["uuid"])
+                            if any(saved.get(field) != value for field, value in patch_body.items()):
+                                raise
                         patched_done = True
                         exp_state, exp_prio = new_state_name, act["new_priority"]
                         progress["applied"] += 1
