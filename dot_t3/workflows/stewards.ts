@@ -1243,7 +1243,7 @@ for (const spec of STEWARDS) {
       // Scout is a model setting with no role file, so the brief itself carries the standing rules of a daily read.
       const dailyRule = seatTitle === "Scout" ? "This is one thread, continued on every run: read your earlier turns first and report only what changed. Give the source of every number.\n" : "";
       const findingRule = spec.name === "steward-retro-mistakes-report" ? RETRO_FINDING_RULE : FINDING_RULE;
-      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${spec.ack ? "" : ` ${findingRule}`}${tryOut ? `\n\n${tryOutRule(seat === "scout")}` : ""}\n\n${RESULT_RULE}\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\nJob: checks\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${spec.ack ? "" : ` ${findingRule}`}${tryOut ? `\n\n${tryOutRule(seat === "scout")}` : ""}\n\n${RESULT_RULE}\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
       const fresh = { project: spec.project, model: seatModel, title: tryOut ? `${spec.name} (try-out)` : spec.name, brief, returns: StewardResult, quiet, timeout: turnTimeout };
 
       // Continue the saved thread.

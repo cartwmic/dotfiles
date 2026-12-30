@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
 import type { RelayRead } from "./ask-owner.ts";
-import { appendWorkflowRow, bareId, collectNotices, collectUpdate, deliverToThread, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, collectUpdate, deliverToThread, isRelayTarget, jobLines, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
 import { planeItemBin } from "./plane-item.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
@@ -2803,7 +2803,7 @@ function scanOpenPausedRuns(now: number, deps: OpenDeps): Promise<OpenResult> {
                 failed.push({ role, threadId: "", detail: "no Coordinator thread id" });
                 continue;
               }
-              const res = await deps.sendToThread(t.threadId, build(role === "coordinator"));
+              const res = await deps.sendToThread(t.threadId, build(role === "coordinator") + (role === "coordinator" ? "" : jobLines(t.threadId)));
               if (res.ok) {
                 delivered.push(t.threadId);
                 deliveredRoles.push(role);

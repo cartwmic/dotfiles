@@ -353,6 +353,11 @@ async function sendViaRelay(run: OwnerRunner, relay: { relayThreadId: string; en
   return answered(reply);
 }
 
+/** The last lines of a message that starts or wakes a chat: the board item its turn works on, else whatever that chat worked on at a time. The cost reports read them (blood/task-cost). */
+export function jobLines(threadId: string, job = "as " + threadId + " at " + new Date().toISOString()): string {
+  return "\nJob: " + job + "\nSeat: as " + threadId;
+}
+
 /**
  * Sends `message` to `threadId`. Never throws or rejects. `route` says how: "relay" when a relay file exists and `threadId` is the Coordinator's own thread (see `readRelay`), else "direct".
  * Direct: `t3 thread send <id> -`, message on stdin. A bare id can be a real thread, so the id is tried as given first. If t3 fails and its first stderr line suggests another id (`Did you mean \`mcp:<id>\`?`),
@@ -451,9 +456,10 @@ export function lostNotice(res: { detail: string; queued?: QueuedRelay; early?: 
 /**
  * The run-end notice, as a plain promise with no T3 step in it: the body of `notifyRunEnd`'s journaled step, and the one a workflow's `onEnd` calls directly (T3 runs `onEnd` as its own reserved step,
  * outside the run's context, so `T3.step` cannot be called there). Writes the same rows either way (`run-end-notified`, `notify-failed`, `relay-queued-timeout`, `notify-skipped`, with `runOutcome`). Never throws or rejects.
+ * `result.lines`: what `jobLines` gives, for a run that may end in a lead's chat.
  * `result.message`: the whole text to send, instead of the standard one with its cut summary.
  */
-export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
+export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string; lines?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "ask-owner", outcome, ...extra });
@@ -461,7 +467,7 @@ export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerC
       row("notify-skipped", { detail: "no Coordinator thread id", runOutcome: result.outcome });
       return { ok: false, detail: "no Coordinator thread id" };
     }
-    const res = await sendToThread(run, ctx.threadId, result.message ?? runEndNoticeText(workflow, ctx.run, result));
+    const res = await sendToThread(run, ctx.threadId, (result.message ?? runEndNoticeText(workflow, ctx.run, result)) + (result.lines ?? ""));
     if (res.ok) row("run-end-notified", { runOutcome: result.outcome, threadId: ctx.threadId, threadIdSource: ctx.threadSource, ...retryFields(res), ...res.early });
     else {
       const [outcome, extra] = lostNotice(res);
@@ -804,7 +810,7 @@ function replaceNotice(file: string, record: NoticeRecord): void {
 }
 
 /** The run-end notice, at most once per T3 run id: identity, exclusive durable reservation, `sendRunEndNotice`, then confirmation. Never rejects. */
-export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: string | undefined, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
+export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: string | undefined, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string; lines?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "end-notice", outcome, run_id: t3RunId ?? null, thread_source: ctx.threadSource, ...extra });

@@ -374,6 +374,7 @@ export function buildFreshContextMessage(statePath: string, runKey: string): str
 export function buildSendBrief(label: string, threadId: string, runKey: string, marker: string, freshMessage: string): string {
   return [
     `Seat: Builder — ${label}`,
+    "Job: checks",
     "One scheduled step of the Coordinator's context clear. Do these steps in order and nothing else.",
     `1. Run in Bash: ${t3Bin()} thread show --messages ${READ_MESSAGES} --json ${threadId}`,
     `2. If thread.activeRunId is not null, or thread.status is one of ${BUSY_STATUSES.join(", ")}, or thread.pendingRequestCount is above 0, or thread.blockedOnThreadWait is true, or thread.pendingBackgroundTasks is not empty, or the last message whose role is not "assistant" does not contain ${marker}: do NOT send. Reply with exactly {"status":"skipped","detail":"new turn or busy during helper startup"}.`,

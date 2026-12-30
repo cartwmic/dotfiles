@@ -422,6 +422,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           "\nBoard item: " +
           item +
           (kind === "lead" && next.hard ? " (hard-build)" : "") +
+          "\nJob: " +
+          item +
           "\n" +
           body;
         // Save pending item rank BEFORE starting the thread so turn 1 is already ranked and

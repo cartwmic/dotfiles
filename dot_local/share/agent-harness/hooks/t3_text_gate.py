@@ -339,7 +339,39 @@ def assignment_input(call, raw, record):
         if field and instance and instance not in seats["catalogs"]:
             seats["catalogs"][instance] = model_catalog(instance)
         apply_assignment(row, field, parent or {}, seats, record, index, linked)
-    return call.args if record["changes"] else None
+
+
+JOB_LINE = re.compile(r"^(?:Job:|(?:Board )?[Ii]tem:.*[A-Z]{2,}-\d)", re.M)
+SEAT_LINE = re.compile(r"(?:.*\n){0,4}?Seat:", re.I)   # as role-cost reads it
+
+
+def write_job(call, raw, record):
+    """A new top-level chat has no parent to take its job from, so the start writes it down for the cost reports: the one board item its title names, and the Lead seat
+    when the Coordinator starts it without one. Never a refusal. A title with several items, or none, gets no line: the dated `Given to:` comment says it later."""
+    if call.tool == "delegate_task" or call.tool == "Agent":
+        return
+    import caller_limits
+    caller = caller_limits.codex_thread_id(raw) if call.harness == "codex" else os.environ.get("T3CODE_THREAD_ID")
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    try:
+        with open(os.path.join(state, "agent-ops/coordinator-thread-id"), encoding="utf-8") as saved:
+            coordinator = bool(caller) and saved.read().strip().removeprefix("mcp:") == caller.removeprefix("mcp:")
+    except OSError:
+        coordinator = False
+    rows, field = (call.args["threads"], "prompt") if call.tool == "create_threads" else ([call.args], "message")
+    for index, row in enumerate(rows):
+        text = row.get(field)
+        if not isinstance(text, str) or not text.strip():
+            continue
+        lines = [] if SEAT_LINE.match(text) or not coordinator else ["Seat: Lead"]
+        keys = set(re.findall(r"(?<![\w-])[A-Z]{2,}-\d+(?![\w/])", str(row.get("title") or "")))
+        several = re.search(r"[A-Z]{2,}-\d+(?:/|,\s*)\d", str(row.get("title") or ""))
+        if len(keys) == 1 and not several and not JOB_LINE.search("\n".join(text.split("\n")[:8])):
+            lines.append("Job: " + keys.pop())
+        if lines:
+            first, _, rest = text.partition("\n")
+            row[field] = "\n".join([first, *lines, rest] if first.startswith("Seat:") else [*lines, text])
+            record["changes"].append({"index": index, "wrote": lines})
 
 
 def cursor_input(raw, updated):
@@ -411,7 +443,9 @@ def decide(harness, raw, updates):
                 return refusal
         record = {"action_id": action_id, "rule": "assignment-level", "tool": call.tool, "harness": harness, "changes": []}
         try:
-            updated = assignment_input(call, raw, record)
+            assignment_input(call, raw, record)
+            write_job(call, raw, record)
+            updated = call.args if record["changes"] else None
             if updated:
                 if harness == "antigravity":
                     updates["overwrite"] = overwrite_args(raw, updated)
