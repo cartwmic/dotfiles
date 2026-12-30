@@ -402,7 +402,8 @@ fs.mkdirSync(opsDir, {recursive: true});
 const file = path.join(opsDir, 'watchdog-alerted.json');
 fs.writeFileSync(file, JSON.stringify({quiet: {old: {key: 'm|60', msgId: 'm', verdict: 'handoff'}}, quietTries: {old: {key: 'm|60', msgId: 'm', n: 1, attempts: 1, retryAfter: 1}}}));
 chats = {old: lead()};
-const [[to, text]] = await look(300);
+const [[to, text], ...rest] = await look(300);
+same(rest, [], 'one reminder and nobody else');
 same([to, ...text.split('\n').slice(-2)], ['old', 'Job: as old at ' + at(-5), 'Seat: as old'], 'the first scan, hours after the stop: the job of its last message, not of the scan');
 same(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).filter((k) => k.startsWith('quiet')), [], 'what the old check saved is dropped');
 """)
