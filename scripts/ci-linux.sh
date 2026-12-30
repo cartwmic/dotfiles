@@ -572,6 +572,7 @@ python3 scripts/ci-par.py \
   tests/cursor \
   tests/harness-parity \
   tests/leak-guard \
+  tests/work-chat-check \
   tests/support \
   tests/hill-climb \
   tests/t3-hub \
