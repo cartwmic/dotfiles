@@ -975,7 +975,79 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         self.assertTrue((rev_dir / "1.json").is_file())
         self.assertTrue((rev_dir / "2.json").is_file())
 
-        # 3. Verify interrupted combined-merge resume: failed close is logged in actions.jsonl, and retry closes source PR #51.
+        # 3. Run an uninterrupted combined Gitea landing from start to finish: PR #53 is behind the newly merged main,
+        # so land.ts synthesizes integration PR #54, merges #54, confirms parent+tree, and closes source PR #53.
+        self.assertEqual(self.run_cmd(["git", "checkout", "-q", "-b", "feat/behind-main", self.main_sha]).returncode, 0)
+        (self.work / "SECOND.md").write_text("second change\n")
+        self.assertEqual(self.run_cmd(["git", "add", "SECOND.md"]).returncode, 0)
+        self.assertEqual(self.run_cmd(["git", "commit", "-q", "-m", "feat: behind main"]).returncode, 0)
+        self.assertEqual(self.run_cmd(["git", "push", "-q", "origin", "HEAD:refs/heads/feat/behind-main"]).returncode, 0)
+        pr53_head = self.run_cmd(["git", "rev-parse", "HEAD"]).stdout.strip()
+        self.gitea_state.git("update-ref", "refs/pull/53/head", pr53_head)
+        new_main = self.gitea_state.main_sha()
+        combined_tree = self.gitea_state.git("merge-tree", "--write-tree", new_main, pr53_head)
+        with kgate_log.open("a") as fh:
+            fh.write(json.dumps({"repo": "budget-steward", "tree": combined_tree, "ran": True, "cmd": "npm run typecheck && npm test", "exit": 0, "id": "job-comb"}) + "\n")
+        self.gitea_state.pulls[53] = {
+            "number": 53,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "title": "feat: behind main",
+            "body": f"Plane: AGENT-139\nIntent: {intent_sha}\nBuilder: gemini-4-neon\n",
+            "html_url": f"http://{self.host}/cartwmic/budget-steward/pulls/53",
+            "head": {"ref": "feat/behind-main", "sha": pr53_head, "repo": {"full_name": "cartwmic/budget-steward"}},
+            "base": {"ref": "main", "sha": self.main_sha},
+        }
+        self.gitea_state.next_pr = 54
+        (self.bin / "t3").write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = workflow ] && [ \"$2\" = show ] && [ \"$3\" = run-land-comb-1 ]; then echo '{\"run\":{\"status\":\"running\",\"endedAt\":null,\"retired\":false}}'; exit 0; fi\n"
+            "if [ \"$1\" = workflow ] && [ \"$2\" = show ] && [ \"$3\" = run-rev-comb-1 ]; then echo '{\"run\":{\"status\":\"running\",\"endedAt\":null,\"retired\":false}}'; exit 0; fi\n"
+            "if [ \"$1\" = workflow ] && [ \"$2\" = show ]; then echo '{\"run\":{\"status\":\"completed\",\"endedAt\":\"2026-12-29T00:00:00Z\",\"retired\":false}}'; exit 0; fi\n"
+            "echo '{}'\n"
+        )
+        (self.bin / "t3").chmod(0o755)
+        comb_script = (
+            "const handlers = {};\n"
+            "const eff = run => ({ _run: run, [Symbol.iterator]() { const s = this; return (function*() { return yield s; })(); } });\n"
+            "const runEff = async e => (e && e._run ? await e._run() : await e);\n"
+            "const { lineKeys } = await import(" + json.dumps(str(wf_root / ".local/share/agent-harness/change/review.ts")) + ");\n"
+            "const fs = await import('node:fs');\n"
+            "const principles = fs.readFileSync(" + json.dumps(str(ROOT / "dot_local/share/agent-harness/design-principles.md")) + ", 'utf8');\n"
+            "const allKeys = lineKeys(" + json.dumps(intent_obj) + ", principles);\n"
+            "globalThis.T3 = {\n"
+            "  workflow(n, _o, fn) { handlers[n] = fn; },\n"
+            "  step(_n, a, b) { const x = b ?? a; return eff(() => runEff(typeof x === 'function' ? x() : x)); },\n"
+            "  agent: { try(name, _opts) { return eff(async () => ({ outcome: 'done', thread: { threadId: 'th-' + name }, value: { findings: [], fits: true, fitsReason: '', rows: allKeys.map(key => ({ key, checked: 'checked on gitea' })) } })); } },\n"
+            "};\n"
+            "globalThis.Effect = {\n"
+            "  promise: f => eff(() => f()),\n"
+            "  all: (xs) => eff(async () => Promise.all(xs.map(runEff))),\n"
+            "  gen: f => eff(async () => { const g = f(); let v; for (;;) { const r = g.next(v); if (r.done) return r.value; v = await runEff(r.value); } }),\n"
+            "  fn: f => (...a) => globalThis.Effect.gen(() => f(...a)),\n"
+            "};\n"
+            "globalThis.Schema = { Struct: x => x, Array: x => x, String: 's', Number: 'n', Boolean: 'b', optionalKey: x => x, Literal: (...x) => x, Union: (...x) => x };\n"
+            "await import(" + json.dumps(str(wf_root / ".t3/workflows/review.ts")) + ");\n"
+            "await import(" + json.dumps(str(wf_root / ".t3/workflows/land.ts")) + ");\n"
+            "const revOut = await runEff(handlers.review({ repo: 'cartwmic/budget-steward', project: 'proj-gitea-1', projectPath: process.cwd(), pr: 53, change_id: 'cid-rev-c' }, { id: 'run-rev-comb-1' }));\n"
+            "const t3Bin = " + json.dumps(str(self.bin / "t3")) + ";\n"
+            "fs.writeFileSync(t3Bin, fs.readFileSync(t3Bin, 'utf8').replace('run-rev-comb-1', 'run-rev-comb-done'));\n"
+            "const landOut = await runEff(handlers.land({ repo: 'cartwmic/budget-steward', project: 'proj-gitea-1', projectPath: process.cwd(), prs: [53], heads: [" + json.dumps(pr53_head) + "], override: '', change_id: 'cid-comb' }, { id: 'run-land-comb-1' }));\n"
+            "console.log(JSON.stringify({ revOut, landOut }));\n"
+        )
+        res_comb = self.run_cmd(
+            ["node", "--experimental-strip-types", "--input-type=module", "-e", comb_script],
+            extra_env={"GITEA_HOST": "gitea.internal.cartwmic.com", "CI_MAIN_STATUS_KGATE_LOG": str(kgate_log), "MERGE_GATE_WAIT_MS": "5000"},
+        )
+        self.assertEqual(res_comb.returncode, 0, res_comb.stdout + res_comb.stderr)
+        comb_data = json.loads(res_comb.stdout)
+        self.assertEqual(comb_data["revOut"]["outcome"], "reviewed", comb_data)
+        self.assertEqual(comb_data["landOut"]["outcome"], "merged", comb_data)
+        self.assertTrue(self.gitea_state.pulls[54]["merged"], "uninterrupted combined landing must merge integration PR #54")
+        self.assertEqual(self.gitea_state.pulls[53]["state"], "closed", "uninterrupted combined landing must close source PR #53")
+
+        # 4. Verify interrupted combined-merge resume: failed close is logged in actions.jsonl, and retry closes source PR #51.
         merge_sha = self.gitea_state.pulls[47]["merge_commit_sha"]
         self.gitea_state.pulls[51] = {
             "number": 51,
