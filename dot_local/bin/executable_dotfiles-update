@@ -271,7 +271,7 @@ def released_copy(path, entry, record, heads):
 
     try:
         info = os.lstat(path)
-        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != mode:
+        if not stat.S_ISREG(info.st_mode) or not info.st_size or stat.S_IMODE(info.st_mode) != mode:
             return None
         if not stat.S_ISREG(os.lstat(source).st_mode) or git("status", "--porcelain", "--", rel):
             return None
@@ -495,14 +495,14 @@ def run(args, record):
 
     try:
         restored, expected, heads = {}, {}, {}
+        modifications = {path for code, path in entries if code[1] == "M"}
         for path in unresolved.copy():
-            if held[path] == "edited here":
+            if path in modifications and held[path] == "edited here":
                 release = released_copy(path, managed_paths().get(path), state[path], heads)
                 if release:
                     restored[path], expected[path] = release
                     unresolved.remove(path)
                     taken.append(path)
-        summaries = {p: describe(p, state, dirs, managed_paths)[0] for p in unresolved + taken}
     except RuntimeError as error:
         print("dotfiles-update: %s" % error)
         record["error"] = str(error)
@@ -524,6 +524,12 @@ def run(args, record):
                 unresolved.append(path)
                 held[path] += "; its directory %s is held too, so take that as well in the same run" % tilde(missing[0], home)
                 moved = True
+    try:
+        summaries = {p: describe(p, state, dirs, managed_paths)[0] for p in unresolved}
+    except RuntimeError as error:
+        print("dotfiles-update: %s" % error)
+        record["error"] = str(error)
+        return 1
     # Paths inside a held directory follow it: applied right after it when every held ancestor is taken, otherwise they wait (round 4 f4, round 5 f2).
     follow = sorted(p for p in waiting if all(h in taken for h in ancestors(p)))
     still_waiting = sorted(p for p in waiting if p not in follow)

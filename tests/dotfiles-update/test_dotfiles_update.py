@@ -152,6 +152,24 @@ class DotfilesUpdate(unittest.TestCase):
         self.assertEqual(saved["release"][:12], release)
         self.assertEqual(Path(saved["saved"]).read_text(), "restored\n")
 
+    def test_empty_source_cannot_remove_a_restored_file(self):
+        self.restore_release()
+        self.write("dot_a", "")
+        self.commit("remove by empty source")
+        result = self.update()
+        self.assertEqual(result.returncode, 3, result.stdout)
+        self.assertEqual(self.read(".a"), "restored\n")
+
+    def test_past_removal_is_not_a_release_of_an_empty_file(self):
+        self.write("dot_a", "")
+        self.commit("remove by empty source")
+        self.write("dot_a", "back\n")
+        self.commit("bring file back")
+        (self.home / ".a").write_bytes(b"")
+        result = self.update()
+        self.assertEqual(result.returncode, 3, result.stdout)
+        self.assertEqual(self.read(".a"), "")
+
     def test_former_child_is_not_a_release_of_its_parent(self):
         folder = self.src / "dot_dd"
         folder.mkdir()
