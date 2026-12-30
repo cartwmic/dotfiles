@@ -11,9 +11,9 @@ hook environment to require `land` everywhere on personal, or
 ## Before code
 
 Run `change intent intent.json` outside version control. Fill in the template
-and run the command again. Add `--ask` for shared repositories and changes
-to `shared_paths` in personal repositories. Other personal changes need
-a hashed intent without an owner card. The command hashes the following
+and run the command again. Add `--ask` for shared repositories,
+except for a small repair (`small` below), and for changes to `shared_paths`
+in personal repositories. Other personal changes need a hashed intent without an owner card. The command hashes the following
 fields in order as compact UTF-8 JSON with SHA-256.
 
 | Field | Required value |
@@ -26,8 +26,20 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
+| `small` | Only for a small repair of our own tests or agent set-up that the owner would not notice: `{"reason": "why the owner would not notice it", "repaired": "what was repaired, in one plain sentence"}`. Leave it out otherwise |
 
-`examples` is hashed last and only when present, so an intent approved before
+A request with `small` needs no card, also in a shared repository, because the
+owner does not want to be asked about such repairs. Personal work needs no
+card anyway, so `small` is refused there. It is hashed when present.
+It is refused when `reason` or `repaired` is empty, together with `exceptions`
+or `--ask`, and on a path listed in `shared_paths`. `land` saves `repaired` from
+the request for his next catch-up, where it stays until he has acknowledged it.
+A cut of a small repair always goes to the owner. The reviewers get both
+sentences and the list of what is never small. One of them who says it does not
+fit is enough: the lead repairs that, or `land` asks the owner. Undo: revert the
+commit.
+
+`examples` is hashed only when present, so an intent approved before
 the field existed keeps its hash. `change intent` refuses a new or edited
 intent without it. `change brief` prints the examples first, and
 `change review` shows them to each reviewer.
@@ -118,7 +130,8 @@ shows after the merge: `New for you: <one plain sentence>`, or `New for you:
 nothing new`. The sentence has at most 120 characters and says what the owner
 gets from the change, as a fact, with no ids, paths or code. Write what the
 change gives, not "you can now", because merged is not installed. Nothing
-refuses or stops a PR without the line; fleet-view only counts it.
+refuses or stops a PR without the line; fleet-view only counts it. A small
+repair takes the sentence from its request, and `change brief` prints it.
 
 ### The fault a repair names
 
@@ -553,7 +566,7 @@ happens in two rare cases:
    threads. Comments from bots and other people do not block.
 2. The review must be complete for each PR's head. On shared work an
    owner card opens when two different reviewers raised a doubt under the
-   approved text and one is still open: it is not marked `fixed`, has no owner
+   approved text (one is enough on a small repair) and one is still open: it is not marked `fixed`, has no owner
    card of its own, and its reviewer's latest answer still says that the work
    does not fit. The card shows only the open doubts, why the lead would merge
    all the same, and the number of other ones. Its key names every doubt

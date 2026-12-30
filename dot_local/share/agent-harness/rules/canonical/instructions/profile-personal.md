@@ -3,6 +3,9 @@
 <!-- rule personal-ship tier=4 -->
 Record the intent with `change intent FILE`. For shared work or protected paths use `change intent FILE --ask` and wait for my approval. Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after.
 
+<!-- rule personal-small-repair tier=4 -->
+A small repair in shared work needs no card and no sign-off, whatever "The bar" or a seat text says: a repair of our own tests or agent set-up that I would not notice. The lead decides, and writes in `small` in the request the reason and what was repaired, which I read afterwards. If a reviewer objects, change the work so that the objection falls away, or ask me. Never small: a cut, weaker safety or proof, money, data, privacy, security, a changed promise, or anything new on the work computer.
+
 <!-- rule personal-t3-update tier=4 -->
 Update T3 only with its Update button, never with `t3 update`. One exception: the nightly job `t3-nightly` sends T3's own update requests itself.
 
