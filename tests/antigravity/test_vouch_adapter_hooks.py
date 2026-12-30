@@ -13,7 +13,6 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -26,6 +25,7 @@ from agy_apply import HARNESS, HOOKS_TMPL, access  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shartifact-vouch"))
 import support  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import t3_store  # noqa: E402
 import hooks_render  # noqa: E402
 
 ADAPTER = HARNESS / "hooks/executable_vouch_adapter.py"
@@ -291,11 +291,8 @@ class AntigravityVouchCalls(unittest.TestCase):
                 self.assertEqual(outcomes, ["absent"])
 
         # T3's shared process names no thread: the page's writer comes from T3's record.
-        t3 = self.home / "t3/userdata"
-        t3.mkdir(parents=True)
-        with contextlib.closing(sqlite3.connect(t3 / "statev2.sqlite")) as db, db:
-            db.execute("CREATE TABLE orchestration_v2_projection_provider_threads (thread_id, driver, provider_instance_id, updated_at, payload_json)")
-            db.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, 'antigravity', 'antigravity', '1', ?)", (thread, json.dumps({"nativeThreadRef": {"nativeId": "chat-1"}})))
+        t3_store.add(self.home / "t3", "orchestration_v2_projection_provider_threads", thread_id=thread, driver="antigravity", provider_instance_id="antigravity", updated_at="1",
+                     payload_json=json.dumps({"nativeThreadRef": {"nativeId": "chat-1"}}))
         out = self.call("mcp_shartifacts_create_artifact", vouched, env=dict(self.env, T3CODE_HOME=str(self.home / "t3")), rootConversationId="chat-1")
         self.assertEqual(out, {"overwrite": {"writer_thread": thread}})
 

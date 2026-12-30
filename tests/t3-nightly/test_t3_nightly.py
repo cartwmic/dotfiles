@@ -23,11 +23,11 @@ import tempfile
 import threading
 import time
 import unittest
-import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
+import t3_store  # noqa: E402
 import source_tree  # noqa: E402  (the source with its archives replaced: chezmoi downloads nothing)
 SCRIPT = ROOT / "dot_local/share/agent-harness/t3-nightly/t3_nightly.py"
 CONFIG = "dot_config/private_agent-harness/"
@@ -322,19 +322,15 @@ class Nights(Case):
         self.assertEqual(self.told, [])
 
     def test_a_google_job_no_hook_could_name_is_told_and_holds_nothing_up(self):
-        base = self.home / "t3/userdata"
-        base.mkdir(parents=True)
-        with contextlib.closing(sqlite3.connect(base / "statev2.sqlite")) as db, db:
-            db.execute("CREATE TABLE orchestration_v2_projection_runs (thread_id, provider_instance_id, status, completed_at)")
-            db.executemany("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?)", [("workflow:old", "antigravity", "completed", "1"), ("workflow:new", "antigravity", "completed", "2"),
-                           ("workflow:stopped", "antigravity", "interrupted", "3"), ("workflow:claude", "claudeAgent", "completed", "4"), ("mcp:main", "antigravity", "completed", "5")])
+        for at, (thread, program, status) in enumerate([("workflow:old", "antigravity", "completed"), ("workflow:new", "antigravity", "completed"), ("workflow:stopped", "antigravity", "interrupted"),
+                                                        ("workflow:claude", "claudeAgent", "completed"), ("mcp:main", "antigravity", "completed")], 1):
+            t3_store.add(self.home / ".t3", "orchestration_v2_projection_runs", thread_id=thread, provider_instance_id=program, status=status, completed_at=str(at))
         rows = self.home / ".local/state/pace-check/log.jsonl"
         rows.parent.mkdir(parents=True)
-        with unittest.mock.patch.object(self.job, "BASE", base.parent), unittest.mock.patch.object(self.job, "HOME", self.home):
-            rows.write_text('{"thread": "workflow:old"}\n{"thread": null}\n')
-            self.assertIn("did not know the chat of its last job (2)", self.job.google_chats_unknown())
-            rows.write_text('{"thread": "workflow:new"}\n')
-            self.assertIsNone(self.job.google_chats_unknown())
+        rows.write_text('{"thread": "workflow:old"}\n{"thread": null}\n')
+        self.assertIn("did not know the chat of its last job (2)", self.job.google_chats_unknown())
+        rows.write_text('{"thread": "workflow:new"}\n')
+        self.assertIsNone(self.job.google_chats_unknown())
         def broken():
             raise OSError("no disk")
         for self.unknown, words in ((lambda: "Nobody knew."), "Nobody knew."), (broken, "OSError: no disk"):
