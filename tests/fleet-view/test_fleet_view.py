@@ -1908,10 +1908,15 @@ class InFlightCLI(FleetCase):
             "observations": {"inst": {"kind": "installation", "result": ""}}
         }), encoding="utf-8")
 
+        (coord_dir / "intents" / "sha4.json").write_text(json.dumps({"plane": "AGENT-804", "sha256": "sha4"}), encoding="utf-8")
+        (coord_dir / "closeouts" / "sha4.json").write_text(json.dumps({
+            "observations": {"inst_r": {"kind": "instructions", "result": "Fresh reader passed 3/3."}}
+        }), encoding="utf-8")
+
         unread_store = self.state / "unread-results.json"
         unread_store.write_text(json.dumps({
             "version": 1,
-            "seq": 4,
+            "seq": 5,
             "items": [
                 {
                     "id": "m-0001", "subject": "Pump", "kind": "answer", "title": "Pump live [AGENT-801]",
@@ -1938,6 +1943,12 @@ class InFlightCLI(FleetCase):
                     "links": [], "asked_at": "2026-12-08T12:00:00Z", "updated_at": "2026-12-08T12:00:00Z",
                     "in_backlog": False, "status": "unread",
                 },
+                {
+                    "id": "m-0005", "subject": "Docs", "kind": "answer", "title": "Docs check [AGENT-804]",
+                    "request": "Check docs", "result": "Docs updated. [AGENT-804]",
+                    "links": [], "asked_at": "2026-12-07T10:00:00Z", "updated_at": "2026-12-08T19:00:00Z",
+                    "in_backlog": False, "status": "unread",
+                },
             ],
             "cursors": {}, "last_shown": {}, "backlog": None,
         }), encoding="utf-8")
@@ -1945,9 +1956,18 @@ class InFlightCLI(FleetCase):
         plane_cache.write_text(json.dumps({
             "version": 1,
             "items": {
-                "AGENT-801": {"key": "AGENT-801", "name": "Pump repair", "state_name": "In Progress", "description": ""},
-                "AGENT-802": {"key": "AGENT-802", "name": "Valve check", "state_name": "In Progress", "description": ""},
+                "AGENT-801": {
+                    "key": "AGENT-801", "name": "Pump repair", "state_name": "In Progress",
+                    "description": "",
+                    "description_html": '<p>Michael, 5 December 2026, 01:23Z: "Fix the pump."</p>',
+                },
+                "AGENT-802": {
+                    "key": "AGENT-802", "name": "Valve check", "state_name": "In Progress",
+                    "description": "",
+                    "description_html": '<p>Michael, 12 December 2026, 01:23Z: "Check the valve."</p>',
+                },
                 "AGENT-803": {"key": "AGENT-803", "name": "Filter draft", "state_name": "In Progress", "description": ""},
+                "AGENT-804": {"key": "AGENT-804", "name": "Docs check", "state_name": "In Progress", "description": ""},
             },
         }), encoding="utf-8")
 
@@ -1960,9 +1980,9 @@ class InFlightCLI(FleetCase):
         card1_block = text.split("**1. ", 1)[1].split("**2. ", 1)[0]
         card2_block = text.split("**2. ", 1)[1].split("# Unread results and answers", 1)[0]
         self.assertIn("Card opened: 8 Dec", card1_block)
-        self.assertIn("Next step owner: not recorded", card1_block)
+        self.assertIn("After your answer: not recorded", card1_block)
         self.assertIn("Card opened: 7 Dec", card2_block)
-        self.assertIn("Next step owner: Pump repair lead (AGENT-801)", card2_block)
+        self.assertIn("After your answer: Pump repair lead (AGENT-801)", card2_block)
 
         unread_sec = text.split("# Unread results and answers", 1)[1].split("\n# ", 1)[0]
         blocks = {}
@@ -1971,21 +1991,41 @@ class InFlightCLI(FleetCase):
                 continue
             head = chunk.splitlines()[0].lstrip("# ").strip()
             blocks[head.split(" (", 1)[0].split(" — ", 1)[0].strip()] = chunk
-        self.assertIn("Earliest unread ask: 5 Dec", blocks["Pump repair"])
+        self.assertIn("First asked: 5 Dec", blocks["Pump repair"])
         self.assertIn("Proof: seen in real use (installed)", blocks["Pump repair"])
-        self.assertIn("Earliest unread ask: 6 Dec", blocks["Valve check"])
+        self.assertIn("First asked: 12 Dec", blocks["Valve check"])
         self.assertIn("Proof: seen in real use\n", blocks["Valve check"])
-        self.assertIn("Proof: no proof recorded", blocks["Filter draft"])
-        self.assertNotIn("Earliest unread ask:", blocks["Notice only"])
+        self.assertIn("Proof: no evidence found", blocks["Filter draft"])
+        self.assertIn("Proof: checked by fresh reader", blocks["Docs check"])
+        self.assertNotIn("First asked:", blocks["Notice only"])
         self.assertNotIn("Proof:", blocks["Notice only"])
 
-        # Corrupt closeout file is surfaced as an error rather than silently dropped.
+        self.assertEqual(
+            min([{"date": "12 Dec"}, {"date": "5 Dec"}], key=fleet_view.ic._date_sort_key)["date"],
+            "5 Dec",
+        )
+        self.assertEqual(
+            min(
+                [{"date": "2 Jan", "sort_date": "2027-01-02"}, {"date": "29 Dec", "sort_date": "2026-12-29"}],
+                key=fleet_view.ic._date_sort_key,
+            )["date"],
+            "29 Dec",
+        )
+
         (coord_dir / "closeouts" / "sha2.json").write_text("{bad json", encoding="utf-8")
         proof_map, proof_errs = fleet_view.ic.read_proof_by_board_key(coord_dir)
         self.assertEqual(proof_map.get("AGENT-801"), "seen in real use (installed)")
         self.assertNotIn("AGENT-802", proof_map)
         self.assertNotIn("AGENT-803", proof_map)
+        self.assertEqual(proof_map.get("AGENT-804"), "checked by fresh reader")
         self.assertTrue(any("sha2.json" in e for e in proof_errs), proof_errs)
+        corrupt_text = self.view(
+            HOME=str(self.dir / "home"),
+            FLEET_VIEW_PACE_CHECK_BIN=str(pc),
+            FLEET_VIEW_PLANE_CACHE=str(plane_cache),
+            FLEET_VIEW_WATCHDOG_ALERTED=str(handoffs),
+        )
+        self.assertIn("Could not be read: proof records.", corrupt_text)
 
 
 if __name__ == "__main__":

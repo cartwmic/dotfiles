@@ -3424,17 +3424,41 @@ def _unread_result(item: dict) -> str:
     return f"{note} {result}" if note and note not in result else result
 
 
+_MONTH_NUM = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def _date_sort_key(entry: dict) -> tuple[int, int, int, str]:
+    """Chronological sort key for a first_ask dict (prefers ISO sort_date/ts, then parsed day/month)."""
+    for k in ("sort_date", "ts", "created_at"):
+        raw = str(entry.get(k) or "").strip()
+        m_iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})", raw)
+        if m_iso:
+            return (int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)), raw)
+    disp = str(entry.get("date") or "").strip()
+    first_tok = disp.split(",", 1)[0].strip()
+    m_dm = re.match(r"^(\d{1,2})\s+([A-Za-z]{3,9})(?:\s+(\d{4}))?", first_tok)
+    if m_dm:
+        day = int(m_dm.group(1))
+        mon = _MONTH_NUM.get(m_dm.group(2)[:3].lower(), 99)
+        yr = int(m_dm.group(3)) if m_dm.group(3) else 0
+        return (yr, mon, day, first_tok)
+    return (9999, 99, 99, disp)
+
+
 def read_proof_by_board_key(coordinator_state_dir: Path | None = None) -> tuple[dict[str, str], list[str]]:
     """Read conservative structured proof status per Plane board key from coordinator intents + closeouts.
 
     Reads `<sha>.json.new.json` before `<sha>.json` to match land-io.ts.
-    Returns `(proof_by_key, errors)` where a board key is labeled:
-      - 'seen in real use (installed)' only when every intent for that key has a closeout with
-        a non-empty installation observation and no empty/pending installation observation;
-      - 'seen in real use' only when every intent for that key has a closeout with a non-empty
-        use or installation observation;
-      - omitted (callers render 'no proof recorded') otherwise, so an earlier installed intent
-        never masks a newer unproved intent on the same board key.
+    Returns `(proof_by_key, errors)` where a board key is labeled only when every intent for that
+    key has a complete closeout (no non-empty `not_done` lines/examples, no empty installation
+    observation, and no unreadable intent/closeout file):
+      - 'seen in real use (installed)' when every intent has a non-empty installation observation;
+      - 'seen in real use' when every intent has a non-empty use or installation observation;
+      - 'checked by fresh reader' when every intent has a non-empty instructions observation;
+      - omitted (callers render 'no evidence found') otherwise.
     """
     base = coordinator_state_dir
     if base is None:
@@ -3451,13 +3475,17 @@ def read_proof_by_board_key(coordinator_state_dir: Path | None = None) -> tuple[
         return {}, [f"intents dir: {exc}"]
 
     by_plane: dict[str, list[str]] = {}
+    unreadable_intents = False
     for p in intent_files:
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             errors.append(f"{p.name}: {exc}")
+            unreadable_intents = True
             continue
         if not isinstance(doc, dict):
+            errors.append(f"{p.name}: not a JSON object")
+            unreadable_intents = True
             continue
         planes = extract_plane_keys(str(doc.get("plane") or ""))
         sha = str(doc.get("sha256") or p.stem).strip()
@@ -3468,33 +3496,44 @@ def read_proof_by_board_key(coordinator_state_dir: Path | None = None) -> tuple[
             if sha not in shas:
                 shas.append(sha)
 
+    if unreadable_intents:
+        return {}, errors
+
     out: dict[str, str] = {}
     for plane, shas in by_plane.items():
-        all_have_use_or_inst = True
         all_installed_clean = True
+        all_have_use_or_inst = True
+        all_have_instructions = True
         for sha in shas:
             cp_new = closeouts_dir / f"{sha}.json.new.json"
             cp_old = closeouts_dir / f"{sha}.json"
             cp = cp_new if cp_new.is_file() else (cp_old if cp_old.is_file() else None)
             if cp is None:
-                all_have_use_or_inst = False
-                all_installed_clean = False
+                all_installed_clean = all_have_use_or_inst = all_have_instructions = False
                 break
             try:
                 cd = json.loads(cp.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 errors.append(f"{cp.name}: {exc}")
-                all_have_use_or_inst = False
-                all_installed_clean = False
+                all_installed_clean = all_have_use_or_inst = all_have_instructions = False
                 break
-            obs = cd.get("observations") if isinstance(cd, dict) else None
-            if not isinstance(obs, dict) or not obs:
-                all_have_use_or_inst = False
-                all_installed_clean = False
+            if not isinstance(cd, dict):
+                errors.append(f"{cp.name}: not a JSON object")
+                all_installed_clean = all_have_use_or_inst = all_have_instructions = False
                 break
-            has_use_or_inst = False
+            has_not_done = any(
+                isinstance(entry, dict) and str(entry.get("not_done") or "").strip()
+                for sec in ("lines", "examples")
+                for entry in (cd.get(sec) or [])
+            )
+            obs = cd.get("observations")
+            if has_not_done or not isinstance(obs, dict) or not obs:
+                all_installed_clean = all_have_use_or_inst = all_have_instructions = False
+                break
             has_nonempty_inst = False
             has_empty_inst = False
+            has_use_or_inst = False
+            has_instructions = False
             for rec in obs.values():
                 if not isinstance(rec, dict):
                     continue
@@ -3508,14 +3547,20 @@ def read_proof_by_board_key(coordinator_state_dir: Path | None = None) -> tuple[
                         has_empty_inst = True
                 elif kind == "use" and res:
                     has_use_or_inst = True
-            if not has_use_or_inst:
-                all_have_use_or_inst = False
+                elif kind == "instructions" and res:
+                    has_instructions = True
             if not has_nonempty_inst or has_empty_inst:
                 all_installed_clean = False
+            if not has_use_or_inst:
+                all_have_use_or_inst = False
+            if not (has_instructions or has_use_or_inst):
+                all_have_instructions = False
         if all_installed_clean:
             out[plane] = "seen in real use (installed)"
         elif all_have_use_or_inst:
             out[plane] = "seen in real use"
+        elif all_have_instructions:
+            out[plane] = "checked by fresh reader"
     return out, errors
 
 
@@ -3752,37 +3797,40 @@ def consolidate_unread_lines(
                 "ending": it_end_fp,
             })
         newest_ending_display = item_endings.get(str(newest.get("id") or ""), ("", ""))[0]
-        ctx_first_dates = [
-            str((c.get("first_ask") or {}).get("date") or "")
+        ctx_first_asks = [
+            c["first_ask"]
             for c in ctxs
-            if isinstance(c, dict) and isinstance(c.get("first_ask"), dict) and (c.get("first_ask") or {}).get("date")
+            if isinstance(c, dict) and isinstance(c.get("first_ask"), dict) and (c["first_ask"].get("date") or c["first_ask"].get("sort_date"))
         ]
-        if ctx_first_dates:
-            first_asked_label = f"First asked: {min(ctx_first_dates)}"
+        if ctx_first_asks:
+            earliest_fa = min(ctx_first_asks, key=_date_sort_key)
+            first_date_str = str(earliest_fa.get("date") or "").split(",", 1)[0].strip()
+            first_asked_label = f"First asked: {first_date_str}" if first_date_str else ""
         else:
-            owner_ask_ts = min(
-                (
-                    str(x.get("asked_at") or "")
-                    for x in kept_items
-                    if x.get("asked_at")
-                    and not str(x.get("source_message_id") or "").startswith("notice:")
-                    and not flat(x.get("request")).lower().startswith("saved update from ")
-                ),
-                default="",
-            )
-            first_asked_label = f"Earliest unread ask: {fmt_date(owner_ask_ts)}" if owner_ask_ts else ""
+            verified_owner_dates = []
+            for x in kept_items:
+                _o_txt, o_date = _owner_ask_from_t3(x, t3_messages, full=False)
+                if o_date:
+                    verified_owner_dates.append({"date": o_date, "ts": str(x.get("asked_at") or "")})
+            if verified_owner_dates:
+                earliest_vo = min(verified_owner_dates, key=_date_sort_key)
+                first_asked_label = f"First asked: {earliest_vo['date']}"
+            else:
+                first_asked_label = ""
         proof_label = ""
         if g_board_keys:
             key_statuses = [
-                str((proof_by_key or {}).get(str(bk).upper()) or "no proof recorded")
+                str((proof_by_key or {}).get(str(bk).upper()) or "no evidence found")
                 for bk in g_board_keys
             ]
             if all(s == "seen in real use (installed)" for s in key_statuses):
                 proof_label = "seen in real use (installed)"
             elif all(s in ("seen in real use", "seen in real use (installed)") for s in key_statuses):
                 proof_label = "seen in real use"
+            elif all(s in ("checked by fresh reader", "seen in real use", "seen in real use (installed)") for s in key_statuses):
+                proof_label = "checked by fresh reader"
             else:
-                proof_label = "no proof recorded"
+                proof_label = "no evidence found"
         fp_payload = {
             "kind": "unread_subject",
             "id": memo_id,

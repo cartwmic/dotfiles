@@ -66,6 +66,7 @@ UNREAD = {
     "unread_results": "unread reports and answers", "plane_context": "owner ask context from Plane",
     "background": "older card background",
     "owner_context": "owner ask context", "pace_check": "allowance holds", "handoffs": "board wait lines",
+    "proof": "proof records",
 }
 
 
@@ -507,11 +508,11 @@ def need_lines(need, now, *, expand_cached=False):
     if need.get("missing"):
         out.append("Missing: %s" % need["missing"])
     out += [line.rstrip() for text in need["also"] for line in ("Also: " + text).splitlines()] + need["links"]
-    if asked:
+    if asked and need.get("reply_to") is None:
         asked_u = asked.astimezone(timezone.utc)
         out.append("Card opened: %d %s" % (asked_u.day, asked_u.strftime("%b")))
     if need.get("owner"):
-        out.append("Next step owner: %s" % need["owner"])
+        out.append("After your answer: %s" % need["owner"])
     if need.get("context_lines"):
         out += [""] + list(need["context_lines"])
     answers = ["- %s%s%s" % (c.get("value"), ": " + flat(c["description"]) if c.get("description") else "", " (needs a reason)" if c.get("requireReason") else "")
@@ -1367,6 +1368,44 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     except (OSError, ValueError):
         pass
     unread_state_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
+    thread_titles = {}
+    for t in list((data.get("db") or {}).get("threads") or []) + list((data.get("db") or {}).get("running_threads") or []) + list(((data.get("db") or {}).get("unsettled_thread_meta") or {}).values()):
+        if isinstance(t, dict) and t.get("threadId"):
+            title_t = flat(t.get("title") or "")
+            if title_t:
+                thread_titles.setdefault(str(t["threadId"]), title_t)
+
+    _RAW_ID_RE = re.compile(r"^(?:mcp:|thread-|[0-9a-f]{8}-[0-9a-f]{4}-|[0-9a-f]{16,})", re.I)
+
+    def _resolve_need_owner(need):
+        handoffs_map = data.get("handoffs") if isinstance(data.get("handoffs"), dict) else {}
+        bks = [str(k).upper() for k in (need.get("board_keys") or []) if str(k).strip()]
+        for bk in bks:
+            h = handoffs_map.get(bk) if isinstance(handoffs_map.get(bk), dict) else {}
+            tid = str(h.get("lead") or "").strip()
+            if tid and tid in thread_titles:
+                return thread_titles[tid]
+            ho = str(h.get("handoff") or "").strip()
+            if ho.startswith("Given to:"):
+                who = ho.removeprefix("Given to:").strip().rstrip(".")
+                if who in thread_titles:
+                    return thread_titles[who]
+                if who and not _RAW_ID_RE.match(who):
+                    return who
+            pe = plane_items_map.get(bk) if isinstance(plane_items_map.get(bk), dict) else {}
+            desc = str(pe.get("description") or "")
+            m_who = re.search(r"(?im)^Who does it:\s*(.+)$", desc)
+            if m_who:
+                who = flat(m_who.group(1))
+                if who in thread_titles:
+                    return thread_titles[who]
+                if who and not _RAW_ID_RE.match(who):
+                    return who
+        reply_tid = str(need.get("reply_to") or "").strip()
+        if reply_tid and reply_tid in thread_titles:
+            return thread_titles[reply_tid]
+        return "not recorded"
+
     if ic is not None and os.environ.get("FLEET_VIEW_OWNER_CONTEXT", "1") != "0":
         db_path = Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB)
         ctx_bundle = ic.resolve_all_context(
@@ -1385,41 +1424,6 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         combined_ctx_err = "; ".join(x for x in (pre_context_error, ctx_bundle.get("context_error"), memo_err) if x)
         if combined_ctx_err:
             errors["owner_context"] = combined_ctx_err
-        thread_titles = {}
-        for t in list((data.get("db") or {}).get("threads") or []) + list((data.get("db") or {}).get("running_threads") or []) + list(((data.get("db") or {}).get("unsettled_thread_meta") or {}).values()):
-            if isinstance(t, dict) and t.get("threadId"):
-                title_t = flat(t.get("title") or "")
-                if title_t:
-                    thread_titles.setdefault(str(t["threadId"]), title_t)
-
-        def _resolve_need_owner(need):
-            handoffs_map = data.get("handoffs") if isinstance(data.get("handoffs"), dict) else {}
-            bks = [str(k).upper() for k in (need.get("board_keys") or []) if str(k).strip()]
-            for bk in bks:
-                h = handoffs_map.get(bk) if isinstance(handoffs_map.get(bk), dict) else {}
-                tid = str(h.get("lead") or "").strip()
-                if tid and tid in thread_titles:
-                    return thread_titles[tid]
-                ho = str(h.get("handoff") or "").strip()
-                if ho.startswith("Given to:"):
-                    who = ho.removeprefix("Given to:").strip().rstrip(".")
-                    if who in thread_titles:
-                        return thread_titles[who]
-                    if who and not who.startswith("mcp:"):
-                        return who
-                pe = plane_items_map.get(bk) if isinstance(plane_items_map.get(bk), dict) else {}
-                desc = str(pe.get("description") or "")
-                m_who = re.search(r"(?im)^Who does it:\s*(.+)$", desc)
-                if m_who:
-                    who = flat(m_who.group(1))
-                    if who in thread_titles:
-                        return thread_titles[who]
-                    if who and not who.startswith("mcp:"):
-                        return who
-            reply_tid = str(need.get("reply_to") or "").strip()
-            if reply_tid and reply_tid in thread_titles:
-                return thread_titles[reply_tid]
-            return "not recorded"
 
         plane_err = ctx_bundle.get("plane_error")
         plane_global_err = ctx_bundle.get("plane_global_error")
@@ -1439,8 +1443,11 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             else:
                 memo_stats["misses"] += 1
             need["context_lines"] = ic.format_context_block(n_ctxs, plane_err, seen_keys=seen_keys)
-    elif pre_context_error:
-        errors["owner_context"] = pre_context_error
+    else:
+        for need in needs:
+            need["owner"] = _resolve_need_owner(need)
+        if pre_context_error:
+            errors["owner_context"] = pre_context_error
     coordinator_id, _ = fs.coordinator_thread_id(state_dir())
     steward_ids, _ = fs.load_steward_ids(state_dir())
     in_flight = fs.build_in_flight(
@@ -1466,7 +1473,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         )
         proof_by_key, proof_errors = ic.read_proof_by_board_key(state_dir().parent / "coordinator")
         if proof_errors:
-            errors["proof"] = "; ".join(proof_errors[:3])
+            errors["proof"] = "%d error(s): %s" % (len(proof_errors), "; ".join(proof_errors))
         unread_lines, covered_pr_refs, _covered_board_keys, u_stats = ic.consolidate_unread_lines(
             unread_lines, ctx_bundle, seen_keys=seen_keys, memo_store=memo_store, use_memo=use_memo,
             ending_for=ending_for, proof_by_key=proof_by_key,
