@@ -58,32 +58,33 @@ _INT_RE = re.compile(r"(?<![A-Za-z0-9_])#?(\d+)(?![A-Za-z0-9_]|\.\d)")
 _WRITER_HEADER_RE = re.compile(r"^\*\*\d+\.\s+(?:Question|Request|Approval|Gate)\b.*\*\*\s*$")
 _WRITER_MARKER_RE = re.compile(r"^\[(?:VERBATIM|WRITE NEW)\b.*\]\s*$")
 
-# --- Temporary low-number (1-20) name matching; delete this entire block once legacy cards 1-20 are answered. ---
-# New questions start at 201+ and use bare-number matching unchanged.
-_LEGACY_MAX = 20
-_NUM_LIST = r"#?\d+(?:\s*(?:,|and|or|[-–—]|to|through)\s*#?\d+)*"
+# --- Temporary low-number (< 201) name matching; delete this entire block once legacy cards 1-21 are answered. ---
+# New questions start at 201+ (CARD_NUMBER_MIN = 201) and use bare-number matching unchanged.
+_LEGACY_MAX = 200
+_NUM_LIST = r"#?\d+(?:(?:\s*,\s*(?:and|or)\s*|\s*(?:,|[-–—])\s*|\s+(?:and|or|to|through)\s+)#?\d+)*"
 _LOW_LABEL_RE = re.compile(
-    rf"\b(?:question|card|item|number|approval|gate|request)s?\s+({_NUM_LIST})",
+    rf"\b(?:question|card|item|number|approval|gate|request)s?\s*[:#]?\s*({_NUM_LIST})",
     re.I,
 )
 _LOW_PHRASE_RE = re.compile(
-    rf"\b(?:yes\s+to|no\s+to|right\s+about|story\s+behind|except|answer(?:ing|ed)?(?:\s+to)?|advice\s+on|waiting\s+on|waiting\s+for\s+you\s+(?:is|are)|need|call\s+it)\s+({_NUM_LIST})",
+    rf"\b(?:yes\s+to|no\s+to|right\s+about|story\s+behind|except|answer(?:ing|ed)?(?:\s+to)?|advice\s+on|waiting\s+on|still\s+waiting\s*:|waiting\s+for\s+you\s+(?:is|are)|need|call\s+it)\s+({_NUM_LIST})",
     re.I,
 )
+_LOW_HASH_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
 _LOW_SUBJECT_RE = re.compile(
     rf"(?<![A-Za-z0-9_])({_NUM_LIST})\s+(?:is|are|was|were)\s+(?:still\s+)?(?:waiting|open|pending|pressing|ready|missing|blocked|answered|closed|things?\s+only\s+you|a\s+(?:yes|no))\b",
     re.I,
 )
 _LOW_IS_YES_RE = re.compile(r"\b(?:is|are)\s+#?(\d+)\s+a\s+(?:yes|no)\b", re.I)
 _LOW_QUOTED_CMD_RE = re.compile(
-    r"""["']([^"'\n]{1,120})["']""",
+    r"""["']([^"'\n]{1,200})["']""",
 )
 _LOW_CMD_PAIR_RE = re.compile(
-    r"\b(\d+)\s+(?:yes|no|block|approve|reject|done|cannot|skip|rule[- ]only|round[- ]two[- ]complete|only[- ]one)\b",
+    r"\b(\d+)\s+(?:yes|no|block|approve|reject|done|cannot|skip|rule[- ]only|round[- ]two[- ]complete|only[- ]one|no[- ]change|repairs[- ]only|final[- ]read)\b",
     re.I,
 )
 _LOW_HEADING_RE = re.compile(r"(?m)^(?:#{1,4}\s+(?:(?:Card|Question|Item|#)\s*)?(\d+)[.,):\s]|\s*[-*]\s+\*\*(\d+)[:.)])")
-_LIST_ITEM_LINE_RE = re.compile(r"^\s*(?:\*\*)?(\d+)\.\s+(.*)$")
+_LIST_ITEM_LINE_RE = re.compile(r"^\s*(?:\*\*)?(\d+)\.(?:\*\*)?\s+(.*)$")
 _EXPLICIT_CARD_LABEL_RE = re.compile(r"^(?:\*\*)?(?:Question|Card|Request|Approval|Gate)\b", re.I)
 _STOPWORDS = frozenset({
     "about", "after", "again", "against", "already", "also", "always", "another", "answer", "answers",
@@ -138,7 +139,7 @@ def _expand_num_list(snippet: str, allowed: set[int]) -> set[int]:
     return out
 
 
-def strip_non_card_numbers(text: str, rendered_cards: dict[int, str] | None = None) -> str:
+def strip_non_card_numbers(text: str) -> str:
     """Remove URLs, code spans, timestamps, dates, percentages, ratios, PR/ticket refs, and unit quantities."""
     s = _URL_OR_CODE_RE.sub(" ", text)
     for pat in (_ISO_DATE_RE, _TIME_RE, _PCT_RE, _DECIMAL_RE, _CURRENCY_RE, _TICKET_RE, _PR_OR_ISSUE_RE, _RATIO_RE, _DATE_MD_RE, _UNIT_RE):
@@ -151,12 +152,12 @@ def _extract_legacy_low_numbers(
     low_open: set[int],
     rendered_cards: dict[int, str] | None = None,
 ) -> tuple[set[int], set[int]]:
-    """Temporary for legacy numbers 1-20; delete once legacy cards 1-20 are answered.
+    """Temporary for legacy numbers < 201; delete once legacy cards 1-21 are answered.
 
     Returns `(named_low, ambiguous_low)`:
-    - `named_low`: low numbers (1-20) used as a question's name (explicit label, decision/waiting phrase,
+    - `named_low`: low numbers (< 201) used as a question's name (explicit label, `#N`, decision/waiting phrase,
       heading, quoted answer command, or list step carrying the card's subject).
-    - `ambiguous_low`: bare low numbers (1-20) present in `cleaned` that were NOT used as a question name
+    - `ambiguous_low`: bare low numbers (< 201) present in `cleaned` that were NOT used as a question name
       (logged without blocking Main so counts like 'at most 3' never cause false alarms).
     """
     if not low_open:
@@ -165,6 +166,10 @@ def _extract_legacy_low_numbers(
     for pat in (_LOW_LABEL_RE, _LOW_PHRASE_RE, _LOW_SUBJECT_RE):
         for m in pat.finditer(cleaned):
             named |= _expand_num_list(m.group(1), low_open)
+    for m in _LOW_HASH_RE.finditer(cleaned):
+        n = int(m.group(1))
+        if n in low_open:
+            named.add(n)
     for m in _LOW_IS_YES_RE.finditer(cleaned):
         n = int(m.group(1))
         if n in low_open:
@@ -212,7 +217,7 @@ def extract_open_numbers_with_ambiguous(
     """Return `(referenced, ambiguous_low)` open card numbers in `reply_text`."""
     if not reply_text or not open_numbers:
         return [], []
-    cleaned = strip_non_card_numbers(reply_text, rendered_cards=rendered_cards)
+    cleaned = strip_non_card_numbers(reply_text)
     high_open = {n for n in open_numbers if n > _LEGACY_MAX}
     low_open = {n for n in open_numbers if 1 <= n <= _LEGACY_MAX}
     found: set[int] = set()
@@ -248,9 +253,13 @@ def find_missing_cards(
             matched_raw.append(raw_owner)
     if not matched_raw:
         return initial, initial, ambiguous_low
-    remainder = norm_reply
+    # Remove matched pasted card bodies directly from the multiline reply_text so any subsequent
+    # headings (`## 15.`), bullets (`- **15:**`), or list items (`1. Indoor freezer...`) keep their line starts.
+    remainder = reply_text
     for raw_owner in matched_raw:
-        remainder = remainder.replace(normalize_ws(raw_owner), " ")
+        tokens = [re.escape(tok) for tok in raw_owner.split()]
+        if tokens:
+            remainder = re.sub(r"\s+".join(tokens), " ", remainder)
     outside_refs, amb_after = extract_open_numbers_with_ambiguous(remainder, open_numbers, rendered_cards=rendered_cards)
     mentioned = sorted(present | set(outside_refs))
     missing = [n for n in mentioned if n not in present]

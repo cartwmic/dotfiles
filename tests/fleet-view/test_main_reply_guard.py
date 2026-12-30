@@ -109,15 +109,16 @@ class MainReplyGuardPureTests(unittest.TestCase):
         }
         open_nums = set(rendered.keys())
 
-        # Low numbers (1-20) ONLY match when used as a question name, NOT as counts ("at most 3", "all 9 incomplete ones", "wrongly stopped 11")
-        self.assertEqual(g.extract_referenced_open_numbers("question 9 and number 15 are waiting.", open_nums, rendered), [9, 15])
+        # Low numbers (< 201) ONLY match when used as a question name, NOT as counts ("at most 3", "all 9 incomplete ones", "wrongly stopped 11")
+        self.assertEqual(g.extract_referenced_open_numbers("Questions 3, 8, and 15 need answers.", open_nums, rendered), [3, 8, 15])
+        self.assertEqual(g.extract_referenced_open_numbers("Still waiting: 3, 8, 15. Also #9.", open_nums, rendered), [3, 8, 9, 15])
         self.assertEqual(g.extract_referenced_open_numbers("15 is still waiting for you.", open_nums, rendered), [15])
         self.assertEqual(g.extract_referenced_open_numbers("I need 3, 8 and 15 from you.", open_nums, rendered), [3, 8, 15])
         self.assertEqual(g.extract_referenced_open_numbers("Passing on your yes to 9.", open_nums, rendered), [9])
         self.assertEqual(g.extract_referenced_open_numbers("Items 201-203 need answers.", open_nums, rendered), [201, 202, 203])
         self.assertEqual(g.extract_referenced_open_numbers("201. Short summary without full text.", open_nums, rendered), [201])
-        # Legacy numbered summary WITH title word IS caught
-        self.assertEqual(g.extract_referenced_open_numbers("1. Indoor freezer — battery dead.", open_nums, rendered), [1])
+        # Legacy numbered summary WITH title word IS caught (plain and bolded index)
+        self.assertEqual(g.extract_referenced_open_numbers("1. Indoor freezer — battery dead.\n**15.** Reviewers reread?", open_nums, rendered), [1, 15])
         # Counts and Main's live false-alarm message MUST pass and log ambiguous low numbers without blocking
         fa_text = (
             'With this morning\'s question numbers, it caught all 9 incomplete ones and stopped none wrongly. '
@@ -176,6 +177,16 @@ class MainReplyGuardPureTests(unittest.TestCase):
         mentioned, missing, _ = g.find_missing_cards(multi_reply, rendered)
         self.assertEqual(mentioned, [201, 202])
         self.assertEqual(missing, [])
+
+        # Pasted card followed by an UNFINISHED heading/list for another open question MUST still catch the unfinished one (1-neon-1 / 1-astra-2)
+        mixed_reply = (
+            "Here is 201 in full:\n\n"
+            + CARD_201_RENDERED
+            + "\n\n## 15. How much should reviewers reread?\nShort summary only.\n\n1. Indoor freezer — battery dead."
+        )
+        mentioned_mix, missing_mix, _ = g.find_missing_cards(mixed_reply, {**rendered, 15: CARD_15_RENDERED})
+        self.assertEqual(mentioned_mix, [1, 15, 201])
+        self.assertEqual(missing_mix, [1, 15])
 
     def test_truncated_or_altered_card_fails(self) -> None:
         rendered = {201: CARD_201_RENDERED}
@@ -305,6 +316,7 @@ sys.exit(1)
                 self.assertEqual(e["action"], "main-reply-guard")
                 self.assertTrue(e["id"])
                 self.assertIn("duration_ms", e)
+                self.assertIn("ambiguous_low_numbers", e)
 
     def test_agent_check_stop_logs_cards_json_failure(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
