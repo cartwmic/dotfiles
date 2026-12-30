@@ -5,6 +5,7 @@ Run: python3 tests/auditing-obligations/test_standing_threads.py
 import support  # first: keeps every run out of the real log and the real HOME
 import datetime
 import json
+import os
 import shlex
 import unittest
 from pathlib import Path
@@ -40,6 +41,123 @@ class OwnerSide(unittest.TestCase):
         """Run k, done: the next window starts where its window ends."""
         _, s, _ = self.w.cycle(k, new=[("an ask", None)], verdicts={"an ask": "DONE"})
         self.assertEqual(s.returncode, 0, s.stderr)
+
+    def test_standalone_promise_is_read_once_without_subagent_or_t3_copies(self):
+        root = self.w.t3 / "home"
+        sessions = root / ".codex/sessions/2030/01/01"
+        sessions.mkdir(parents=True)
+        world.t3_store.add(self.w.t3, world.TABLES + "provider_threads", provider_thread_id="p", thread_id="t-main",
+                           driver="codex", provider_instance_id="codex", updated_at=self.at(1),
+                           payload_json=json.dumps({"nativeThreadRef": {"nativeId": "linked"}}))
+        for native in ("standalone", "linked", "child"):
+            events = [{"timestamp": self.at(1), "type": "session_meta", "payload": {"id": native, "source": {"subagent": {}} if native == "child" else "cli"}},
+                      {"timestamp": self.at(2), "type": "event_msg", "payload": {"type": "user_message", "message": "Can you batch updates?"}},
+                      {"timestamp": self.at(3), "type": "event_msg", "payload": {"type": "agent_message", "message": "From now on we reply less often."}},
+                      {"timestamp": self.at(4), "type": "event_msg", "payload": {"type": "user_message", "message": "Seat: Builder. Please review this pasted brief."}},
+                      {"timestamp": self.at(5), "type": "event_msg", "payload": {"type": "agent_message", "message": "I will review it."}}]
+            path = sessions / f"rollout-{native}.jsonl"
+            path.write_text("".join(json.dumps(event) + "\n" for event in events))
+            os.utime(path, (world.N0.timestamp(), world.N0.timestamp()))
+        self.owner(1, "one T3 message")
+        info = self.w.inputs(0, env={"HOME": str(root)})
+        self.assertIn("owner or possible owner messages: 3", info["text"])
+        self.assertIn("Use standing.py capture --t3-home", info["text"])
+        native = [v for k,v in self.read(info).items() if k != "t-main"]
+        self.assertEqual(native, [[("cannot tell", "Can you batch updates?"), ("answer to possible owner", "From now on we reply less often."),
+                                    ("cannot tell", "Seat: Builder. Please review this pasted brief."), ("answer to possible owner", "I will review it.")]])
+
+    def test_only_new_unread_lines_are_reported_after_settlement(self):
+        root = self.w.t3 / "home"
+        env = {"HOME": str(root)}
+        path = root / ".cursor/projects/project/agent-transcripts/sample.jsonl"
+        path.parent.mkdir(parents=True)
+        for k, damaged in enumerate((True, False, True)):
+            with path.open("a") as stream:
+                if damaged:
+                    print("broken", file=stream)
+                print(json.dumps({"role": "user", "message": {"content": "Another question"}}), file=stream)
+            stamp = (world.N0 + k * world.DAY).timestamp() - 10
+            os.utime(path, (stamp, stamp))
+            self.owner(2, "check", run=str(k))
+            out = self.w.inputs(k, env=env)["out"]
+            self.assertEqual((Path(out) / "NOT-READ.txt").read_text(),
+                             "1 unread standalone records or headers\n" if damaged else "")
+            self.assertEqual(world.stand("settle", "--empty", "--out", out, "--now", self.w.day(k), env=env).returncode, 0)
+
+    def test_standalone_untimed_append_and_unread_header(self):
+        root = self.w.t3 / "home"
+        env = {"HOME": str(root)}
+        path = root / ".cursor/projects/project/agent-transcripts/sample.jsonl"
+        path.parent.mkdir(parents=True)
+        for k, word in enumerate(("Coordinator, can you follow up?", "Only this new turn")):
+            with path.open("a") as f:
+                f.write(json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": word}]}}) + "\n")
+            stamp = (world.N0 + k * world.DAY).timestamp() - 10
+            os.utime(path, (stamp, stamp))
+            self.owner(2, "check", run=str(k))
+            info = self.w.inputs(k, env=env)
+            self.assertEqual([v for t,v in self.read(info).items() if t != "t-main"], [[("cannot tell", word)]])
+            settled = world.stand("settle", "--empty", "--out", info["out"], "--now", self.w.day(k), env=env)
+            self.assertEqual(settled.returncode, 0, settled.stderr)
+        bad = root / ".codex/sessions/2030/01/01/rollout-bad.jsonl"
+        bad.parent.mkdir(parents=True)
+        bad.write_text("broken\n")
+        os.utime(bad, (stamp+100, stamp+100))
+        unread = self.w.inputs(2, env=env)
+        self.assertTrue(unread["wake"])
+        self.assertIn("unread", (Path(unread["out"]) / "NOT-READ.txt").read_text())
+
+    def test_untimed_correction_preserves_prior_file_time(self):
+        root = self.w.t3 / "home"
+        env = {"HOME": str(root)}
+        path = root / ".cursor/projects/project/agent-transcripts/sample.jsonl"
+        path.parent.mkdir(parents=True)
+        for k, turns in enumerate(([("user", "Fix exports"), ("assistant", "I will fix exports")],
+                                   [("assistant", "Correction: exports still fail")])):
+            with path.open("a") as stream:
+                for role, text in turns:
+                    print(json.dumps({"role": role, "message": {"content": [{"type": "text", "text": text}]}}), file=stream)
+            stamp = (world.N0 + k * world.DAY).timestamp() - 10
+            os.utime(path, (stamp, stamp))
+            self.owner(2, "check", run=str(k))
+            out = self.w.inputs(k, env=env)["out"]
+            source, = (Path(out) / "threads").glob("standalone-*.json")
+            if not k:
+                first = json.loads(source.read_text())["messages"][-1]
+                self.assertEqual(world.stand("settle", "--empty", "--out", out, "--now", self.w.day(k), env=env).returncode, 0)
+        result = world.stand("earlier", "--out", out, str(source), "3", "fix exports", "--t3-home", str(self.w.t3), env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        earlier = json.loads(result.stdout)["earlier"]
+        self.assertEqual(earlier["text"], first["text"])
+        self.assertEqual(earlier["time"], first["time"])
+
+    def test_standalone_chats_wake_the_reader_without_a_t3_message(self):
+        root = self.w.t3 / "home"
+        records = {
+            ".pi/agent/sessions/project/time_pi.jsonl": [{"type": "session", "version": 3, "id": "pi"}],
+            ".claude/projects/project/claude.jsonl": [],
+            ".cursor/projects/project/agent-transcripts/cursor/cursor.jsonl": [],
+            ".gemini/antigravity/brain/agy/.system_generated/logs/transcript.jsonl": [],
+        }
+        for name, entries in records.items():
+            path = root / name
+            path.parent.mkdir(parents=True)
+            for n, (role, text) in enumerate((("user", "Please batch updates"), ("assistant", "I will batch them.")), 1):
+                message = {"role": role, "content": [{"type": "text", "text": text}]}
+                if name.startswith(".gemini"):
+                    entries.append({"step_index": n, "created_at": self.at(n), "type": "PLANNER_RESPONSE",
+                                    "source": "USER_EXPLICIT" if n == 1 else "MODEL", "content": text})
+                else:
+                    entries.append({"type": role if name.startswith(".claude") else "message", "timestamp": self.at(n),
+                                    "role": role, "message": message})
+            path.write_text("".join(json.dumps(event) + "\n" for event in entries))
+            os.utime(path, (world.N0.timestamp(), world.N0.timestamp()))
+        pages = support.page_server(self, {}, {})
+        result = self.w.inputs(0, env={"HOME": str(root), "SHARTIFACTS_URL": pages})
+        self.assertTrue(result["wake"])
+        self.assertEqual(len(self.read(result)), 4)
+        for exchange in self.read(result).values():
+            self.assertEqual([text for _, text in exchange], ["Please batch updates", "I will batch them."])
 
     def test_only_the_threads_the_owner_wrote_in_are_read_whatever_their_title(self):
         self.owner(1, "move the export", run="r-a")

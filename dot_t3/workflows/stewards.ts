@@ -103,7 +103,9 @@ function countBy(words: string[]): string {
 const ALL_CLEAR = "HEALTHY";
 // The message for the rows a settled run has to send, or ALL_CLEAR when there are none. Like every finding it starts with what was found and what it needs; the counts and the rows follow. `first_seen` is the day the finding was found. `notRead` is what the audit could not read; undefined means that is not known, which is not the same as none.
 export function findingsMessage(send: LedgerRow[], notRead: string[] | undefined, ledgerFile: string): string {
-  if (!send.length) return ALL_CLEAR;
+  if (!send.length) return notRead?.length
+    ? ["The audit could not read every source. Check what was missed.", ...notRead].join("\n")
+    : ALL_CLEAR;
   // What the Coordinator was told on an earlier day stands in one line each, with the day it was found.
   const standing = send.filter((r) => r.reason === "standing");
   const news = send.filter((r) => r.reason !== "standing");
@@ -770,7 +772,7 @@ const STEWARDS: StewardSpec[] = [
     },
     task:
       "Audit, every hour, of what the owner asked and was promised, with the auditing-obligations skill (its scripts are in ~/.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/; read its SKILL.md, step list and `Standing audits` section first). " +
-      "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests, one file per thread, with ADAPT-ARGS.txt, THREADS.tsv and NOT-READ.txt, into OUT. For the register read no other thread and no session record as a source. " +
+      "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages in any thread, completed replies to the owner, and follow-ups delivered in Main, including answers to earlier requests, one file per thread, with ADAPT-ARGS.txt, THREADS.tsv and NOT-READ.txt, into OUT. Include the supplied standalone exchanges with uncertain authorship as the skill directs. Read no additional threads or raw session files for the register. Keep unread entries in NOT-READ.txt. " +
       "1. Save, as JSON per references/inputs.md into OUT/extra/, the owner's shartifacts comments that changed in the window (the `comments` key alone, not the page). Pull requests and Plane items are no source. Name anything you could not fetch in OUT/NOT-READ.txt. " +
       "2. Run `python3 -I <skill>/scripts/standing.py carry --out OUT`. " +
       "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/ when there are inputs. Keep wish-finding small and replaceable (shared message tags will replace it later): extract owner asks and agent promises from OUT/sources/ with one read-only small-model helper per file (or do it yourself when there is one short file), giving every helper `What is a request` in `Standing audits`, word for word. When a reply corrects a delivery report, you or your helper may use `standing.py earlier --out OUT SOURCE NUMBER TERM` now to find the original promise in the same conversation, including Main. Follow the skill for both message ids or a missing match. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing). Join, drop or reword no row yourself, by hand or with a script. When there is nothing to extract, merge carry.tsv alone; when both are empty, continue to step 4 with `--allow-empty` so changed standing rules are still checked. " +
