@@ -356,10 +356,13 @@ async function sendViaRelay(run: OwnerRunner, relay: { relayThreadId: string; en
 }
 
 /** The owner's Main thread. decision.ts has the same value; test_watchdog_tells.py fails if the two differ. */
-export const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
+const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
+export { MAIN_THREAD_ID };
 
 /** The job of a turn that goes on with what `threadId` worked on at that time. */
-export const jobAt = (threadId: string, at: string | number = Date.now()): string => "as " + threadId + " at " + new Date(at).toISOString();
+export function jobAt(threadId: string, at: string | number = Date.now()): string {
+  return "as " + threadId + " at " + new Date(at).toISOString();
+}
 
 /**
  * `message` with the job and seat of the turn it starts, for the cost reports. Main and the Coordinator serve every job, so messages to them stay as they are.

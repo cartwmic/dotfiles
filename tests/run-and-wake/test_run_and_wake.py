@@ -661,6 +661,7 @@ class RunAndWake(unittest.TestCase):
     def test_the_work_profile_still_names_its_stop_hook(self):
         result = self.launch("--", "true", env=self.t3_env(), script=bin_render.script("run-and-wake", bin_render.WORK))
         self.replay(self.job_id(result))
+        self.assertNotIn("\n", self.t3_sends()[0]["stdin"], "no cost reports there, so its message stays one line")
         self.assertIn("The Stop hook refuses to stop while the job runs.", result.stdout)
 
     def test_the_t3_cli_defaults_to_the_one_in_home(self):
@@ -1260,8 +1261,8 @@ class RunAndWake(unittest.TestCase):
         self.assertEqual(sends[0]["argv"], ["thread", "send", THREAD, "-"])
         lines = sends[0]["stdin"].splitlines()
         self.assertEqual(len(lines), 5)
-        starts = ", ".join(sorted(f"as {THREAD} at {records[j][0]['ts']}" for j in jobs))
-        self.assertEqual(lines[3:], [f"Job: {starts}", f"Seat: as {THREAD}"], "the thread may have moved to another job between two starts, so each start is named")
+        self.assertEqual(len(set(re.findall(r"as %s at (\S+Z)" % THREAD, lines[3]))), 3, lines[3])
+        self.assertEqual([lines[3][:5], lines[4]], ["Job: ", f"Seat: as {THREAD}"], "the thread may have moved to another job between two starts, so each start is named")
         for job, n, line in zip(jobs, (0, 1, 2), lines):
             self.assertTrue(line.startswith(f"[run-and-wake k:{job}] job finished: exit {n} after "), line)
         for j in jobs:

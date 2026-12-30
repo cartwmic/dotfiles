@@ -266,7 +266,7 @@ class LeadNextCli(unittest.TestCase):
         self.plane_file.write_text(json.dumps([dict(key="JOB-1", title="Work", priority="urgent", labels=[],
                                                    waits_for_owner=False, created_at=at(-160))]))
         brief = self.dir / "brief"
-        brief.write_text("Seat: Lead\nBoard item: JOB-1\nDo the work")
+        brief.write_text("Seat: Lead\nBoard item: JOB-1\nJob: JOB-1\nDo the work")
         meters = self.dir / "steward-checks/allowances"
         meters.mkdir(parents=True)
         readings, accounts = [], []
@@ -424,7 +424,7 @@ import json, os, subprocess, sys
 from pathlib import Path
 brief = sys.stdin.read()
 item = next(line.removeprefix("Board item: ") for line in brief.splitlines() if line.startswith("Board item: "))
-assert "Job: JOB-1" in brief.splitlines(), brief
+assert brief.splitlines().count("Job: JOB-1") == 1, brief
 os.environ["T3CODE_THREAD_ID"] = sys.argv[1]
 args = {"task": "Seat: Builder" + chr(10) + "Check " + item}
 payload = dict(tool_name="mcp__t3_code_direct__delegate_task", tool_input=args)
