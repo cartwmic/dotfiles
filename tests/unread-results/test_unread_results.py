@@ -1648,36 +1648,39 @@ else:
             ],
         }
         # Equal-timestamp content correction reopens auto-cleared item and resets shown_count
-        ur.apply_ops(
+        UR.apply_ops(
             store,
             {"updates": [{"id": "m-0001", "result": "Fan speed adjusted to 40%.", "source_message_id": "s2", "updated_at": "2026-12-30T01:05:00Z"}], "adds": []},
-            "2026-12-30T02:05:00Z",
+            self.db,
+            self.sign_in,
         )
         self.assertEqual(store["items"][0]["status"], "unread")
         self.assertEqual(store["items"][0]["shown_count"], 0)
 
         # Chore add stays protected as open work
-        ur.apply_ops(
+        UR.apply_ops(
             store,
             {"updates": [], "adds": [{"subject": "Chores", "kind": "chore", "title": "Plug cable", "request": "Plug in patch cable", "result": "Waiting on you.", "open_work": True, "source_message_id": "s3", "asked_at": "2026-12-30T02:10:00Z"}]},
-            "2026-12-30T02:10:00Z",
+            self.db,
+            self.sign_in,
         )
         chore_item = [it for it in store["items"] if it["title"] == "Plug cable"][0]
         self.assertEqual(chore_item["kind"], "chore")
-        self.assertTrue(ur.is_open_work(chore_item))
+        self.assertTrue(UR.is_open_work(chore_item))
 
         # Unresolved notice stays protected as open work, then resolves via update
-        nid = ur._append_verbatim_notice_item(store, "mcp:lead-1", "Unresolved: backup failed on node 2.", "2026-12-30T02:15:00Z", "n-1", "2026-12-30T02:15:00Z")
+        nid = UR._append_verbatim_notice_item(store, "n-1", "2026-12-30T02:15:00Z", "mcp:lead-1", "Unresolved: backup failed on node 2.", "2026-12-30T02:15:00Z")
         unres = [it for it in store["items"] if it["id"] == nid][0]
         self.assertEqual(unres["kind"], "unresolved")
-        self.assertTrue(ur.is_open_work(unres))
-        ur.apply_ops(
+        self.assertTrue(UR.is_open_work(unres))
+        UR.apply_ops(
             store,
             {"updates": [{"id": nid, "kind": "answer", "open_work": False, "result": "Backup on node 2 now succeeded.", "source_message_id": "s4", "updated_at": "2026-12-30T02:20:00Z"}], "adds": []},
-            "2026-12-30T02:20:00Z",
+            self.db,
+            self.sign_in,
         )
         self.assertEqual(unres["kind"], "answer")
-        self.assertFalse(ur.is_open_work(unres))
+        self.assertFalse(UR.is_open_work(unres))
 
 
 if __name__ == "__main__":
