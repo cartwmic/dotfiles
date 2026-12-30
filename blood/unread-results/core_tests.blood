@@ -156,7 +156,7 @@ test "two-showing last call, keep, auto_cleared restore, doc persistence, and de
     let _ = apply_confirm_shown(mut store, "main", partial_reps.view_of(), "2026-12-30T02:06:00Z")
     assert store.items[0u64].shown_count == 0u64
     // Normal finished reply carrying the item advances 0 -> 1
-    let reps1: Vec<str> = ["1. Backup check — Backup passed."]
+    let reps1: Vec<str> = ["2. Backup finished — Backup succeeded."]
     let ac1 = apply_confirm_shown(mut store, "main", reps1.view_of(), "2026-12-30T02:10:00Z")
     assert ac1.ids.is_empty()
     assert store.items[0u64].shown_count == 1u64
@@ -168,7 +168,7 @@ test "two-showing last call, keep, auto_cleared restore, doc persistence, and de
     assert t2.contains("LAST TIME SHOWN")
     assert t2.contains("keep 1")
     let _ = apply_save_shown(mut store, "main", ShownShot { utc: "2026-12-30T03:00:00Z", ids: r2.shown_ids.clone(), versions: r2.versions.clone() }, "2026-12-30T03:00:00Z")
-    let reps2: Vec<str> = ["1. Backup check — LAST TIME SHOWN."]
+    let reps2: Vec<str> = ["1. Backup finished — LAST TIME SHOWN."]
     let ac2 = apply_confirm_shown(mut store, "main", reps2.view_of(), "2026-12-30T03:10:00Z")
     assert ac2.ids.len() == 1u64
     assert ac2.ids[0u64] == "m-0010"
