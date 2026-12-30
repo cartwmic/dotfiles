@@ -52,14 +52,20 @@ fi
 rc=0
 python3 -I "$check" enabled || rc=$?
 if [ "$rc" = 1 ]; then
-  launchctl disable "gui/$uid/$label" >/dev/null 2>&1 || :
+  if ! launchctl disable "gui/$uid/$label"; then
+    log ERROR "could not disable $label; run from a GUI login session and chezmoi apply again"
+    exit 1
+  fi
   log INFO "the approval row (qmd-refresh in ~/.config/agent-harness/schedule-approvals.yaml) does not allow qmd-refresh on this host: $label disabled and left unloaded"
   exit 0
 elif [ "$rc" != 0 ]; then
   log ERROR "$check enabled exited $rc, so the approval row was not read; $label left unloaded; fix that, then apply again"
   exit 1
 fi
-launchctl enable "gui/$uid/$label" >/dev/null 2>&1 || :
+if ! launchctl enable "gui/$uid/$label"; then
+  log ERROR "could not enable $label; run from a GUI login session and chezmoi apply again"
+  exit 1
+fi
 {{- end }}
 mkdir -p "$HOME/Library/Logs/qmd-refresh"
 launchd_bootstrap "$label" "$plist" || exit 1

@@ -211,8 +211,8 @@ case $1 in
     [ -f "$FAKE/loaded" ] || exit 113 ;;
   bootout) [ -f "$FAKE/loaded" ] || exit 3; [ -z "${FAKE_BOOTOUT_STUCK:-}" ] || exit 5
     if [ -n "${FAKE_TEARDOWN:-}" ]; then echo "$FAKE_TEARDOWN" > "$FAKE/teardown"; else rm -f "$FAKE/loaded"; fi ;;
-  disable) : > "$FAKE/disabled" ;;
-  enable) rm -f "$FAKE/disabled" ;;
+  disable) [ "${FAKE_DISABLE_RC:-0}" = 0 ] || exit "$FAKE_DISABLE_RC"; : > "$FAKE/disabled" ;;
+  enable) [ "${FAKE_ENABLE_RC:-0}" = 0 ] || exit "$FAKE_ENABLE_RC"; rm -f "$FAKE/disabled" ;;
   bootstrap) [ ! -f "$FAKE/disabled" ] || exit 125; [ ! -f "$FAKE/teardown" ] || exit 5; [ "${FAKE_BOOTSTRAP_RC:-0}" = 0 ] || exit "$FAKE_BOOTSTRAP_RC"; [ ! -f "$FAKE/loaded" ] || exit 5; : > "$FAKE/loaded" ;;
   *) exit 64 ;;
 esac
@@ -339,6 +339,13 @@ class LoaderTest(unittest.TestCase):
         self.assertNotIn("bootstrap", calls)
         self.assertFalse(self.loaded)
 
+    def test_disable_failure_fails_apply_and_never_bootstraps(self):
+        p, calls, _, h, _ = self.run_loader(approvals=APPROVED_YAML, STEWARD_HOSTNAME="unapproved-mac", FAKE_DISABLE_RC="1")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("could not disable", p.stdout)
+        self.assertNotIn("bootstrap", calls)
+        self.assertFalse((h.parent / "fake/disabled").exists())
+
     def test_work_profile_loads_without_approval_file(self):
         p, calls, _, _, _ = self.run_loader(profile="axon-work-computer", approvals=None, install_check=False)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -356,10 +363,13 @@ class LoaderTest(unittest.TestCase):
     def test_only_print_bootout_and_bootstrap(self):
         for data in ("", "qmd: {refresh: {enabled: false}}"):
             s = render(LOADER, data=data)[0].stdout
-            # The bootstrap is the shared helper's (launchd_bootstrap); the script itself only asks and boots out.
-            self.assertEqual(set(re.findall(r"launchctl (\w+)", s)), {"print", "bootout"})
+            # The bootstrap is the shared helper's (launchd_bootstrap); personal also uses disable/enable for the approval gate when enabled.
+            expected = {"print", "bootout", "disable", "enable"} if data == "" else {"print", "bootout"}
+            self.assertEqual(set(re.findall(r"launchctl (\w+)", s)), expected)
             self.assertEqual("launchd_bootstrap" in s, data == "")
             self.assertNotIn("qmd-refresh --", s)
+        work_s = render(LOADER, profile="axon-work-computer")[0].stdout
+        self.assertEqual(set(re.findall(r"launchctl (\w+)", work_s)), {"print", "bootout"})
 
 
 FAKE_REFRESH = r"""#!/bin/sh

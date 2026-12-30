@@ -172,7 +172,7 @@ data:
 ```
 
 Both keys are optional; the defaults are `true` and `60`. Change a value and run `chezmoi apply`: the plist is rewritten and
-`run_onchange_after_71_qmd_refresh_launchd.sh` runs again (its hash covers the plist template, the setting, and on the personal profile the approval check and `qmd-refresh` row). On personal Macs, the loader checks `~/.local/user_scripts/qmd_refresh_check.py enabled` against `~/.config/agent-harness/schedule-approvals.yaml` before calling `launchctl bootstrap`: if the host is not approved (for example, not listed in `hosts:` or `enabled: false`), the loader leaves `local.qmd-refresh` unloaded and exits 0; add the host to the `qmd-refresh` row and re-apply to load it. On `axon-work-computer` (which has no `schedule-approvals.yaml`), it does `launchctl bootout gui/$UID/local.qmd-refresh`, then `launchctl bootstrap gui/$UID ~/Library/LaunchAgents/local.qmd-refresh.plist`,
+`run_onchange_after_71_qmd_refresh_launchd.sh` runs again (its hash covers the plist template, the setting, and on the personal profile the approval check and `qmd-refresh` row). On personal Macs, the loader checks `~/.local/user_scripts/qmd_refresh_check.py enabled` against `~/.config/agent-harness/schedule-approvals.yaml` before calling `launchctl bootstrap`: if the host is not approved (for example, not listed in `hosts:` or `enabled: false`), the loader runs `launchctl disable gui/$UID/local.qmd-refresh`, leaves `local.qmd-refresh` unloaded (so login will not reload it), and exits 0; when approved, it runs `launchctl enable gui/$UID/local.qmd-refresh` before `launchctl bootstrap` (add the host to the `qmd-refresh` row and re-apply to load it). On `axon-work-computer` (which has no `schedule-approvals.yaml`), it does `launchctl bootout gui/$UID/local.qmd-refresh`, then `launchctl bootstrap gui/$UID ~/Library/LaunchAgents/local.qmd-refresh.plist`,
 or, when disabled, removes the plist and loads nothing. If launchd does not end up as the setting asks (the unload or load fails;
 loading needs a GUI login session, so an apply over ssh alone fails here), the script fails the apply and chezmoi runs it again on the
 next apply. Any other value (`5`, `90.5`, `hourly`, `enabled: "yes"`) fails the render,
@@ -184,7 +184,7 @@ on TERM); the next run starts one interval after the load.
 | `Library/LaunchAgents/local.qmd-refresh.plist.tmpl` | `StartInterval` = interval; `RunAtLoad` false, so an apply or a login does not start a heavy job; `PATH` with the mise shims first (qmd, node, python3) |
 | `~/.local/bin/qmd-refresh-scheduled` | what the agent runs: `qmd-refresh --wait <interval in seconds>`, and the log |
 | `.chezmoitemplates/qmd_refresh_minutes` | reads and checks the setting; used by the plist and the load script |
-| `run_onchange_after_71_qmd_refresh_launchd.sh.tmpl` | `print` (is it loaded?), bootout, then bootstrap (or remove when off). No other `launchctl` verb |
+| `run_onchange_after_71_qmd_refresh_launchd.sh.tmpl` | `print` (is it loaded?), `bootout`, then on personal Macs `disable` on approval refusal or `enable` + `bootstrap` on approval (on work Macs, `bootstrap` directly, or remove when off). No other `launchctl` verb |
 
 **No second gate.** The agent adds no heavy-gate, `nice`, lock or launchd `Nice` of its own: `qmd-refresh` already runs its job as
 `nice -n 10 heavy-gate --wait N --` under its `flock`. heavy-gate may wait up to one interval for a quiet Mac, then gives up (75, or 76 when a disk is under heavy-gate's free-space floor or `/Volumes/Workshop` is not mounted)
