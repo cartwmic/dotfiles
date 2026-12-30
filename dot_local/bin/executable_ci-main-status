@@ -2144,12 +2144,15 @@ def kgate_log_path():
 
 
 def kgate_verdict(name, tree, require_suite=GITEA_SUITE):
-    """The newest full-suite kgate run of repo `name` on git tree `tree` (holding every token in require_suite, if any), as ("pass" | "fail", job id), or None."""
+    """The newest kgate verdict for repo `name` on git tree `tree`.
+    When require_suite is non-empty, only runs whose cmd holds every token count and the newest decides.
+    When require_suite is empty (ad-hoc Gitea repos), the newest finished run of each command decides and any unresolved failure keeps the gate RED."""
     try:
         lines = kgate_log_path().read_text(errors="replace").splitlines()
     except OSError:
         return None   # no log: no evidence
     found = None
+    by_cmd = {}
     for line in lines:
         try:
             r = json.loads(line)
@@ -2158,12 +2161,25 @@ def kgate_verdict(name, tree, require_suite=GITEA_SUITE):
         if not isinstance(r, dict) or r.get("repo") != name or r.get("tree") != tree or r.get("ran") is not True or r.get("cancelled"):
             continue
         cmd = r.get("cmd")
-        if require_suite and (not isinstance(cmd, str) or not all(w in cmd for w in require_suite)):
+        if not isinstance(cmd, str) or not cmd.strip():
+            continue
+        if require_suite and not all(w in cmd for w in require_suite):
             continue
         code = r.get("exit")
         if isinstance(code, int) and not isinstance(code, bool):
-            found = ("pass" if code == 0 else "fail", str(r.get("id")))   # file order is time order: the newest run decides
-    return found
+            verdict = ("pass" if code == 0 else "fail", str(r.get("id")))
+            if require_suite:
+                found = verdict   # file order is time order: the newest run decides
+            else:
+                by_cmd[cmd] = verdict
+    if require_suite:
+        return found
+    if not by_cmd:
+        return None
+    for verdict, job_id in by_cmd.values():
+        if verdict == "fail":
+            return ("fail", job_id)
+    return list(by_cmd.values())[-1]
 
 
 def kgate_runs(name, tree, head):

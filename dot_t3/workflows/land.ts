@@ -122,15 +122,7 @@ export function clients(p: Payload) {
         pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : [])).catch(error => { failed = error; });
     }
     // gh or Gitea can fail after merging.
-    const mergeSha = await confirm(target, combined).catch(error => { throw failed ?? error; });
-    if (f.forge === "gitea") {
-      for (const item of pins) {
-        if (item.pr !== target.pr) {
-          await io.giteaApi("pulls/" + item.pr, { method: "PATCH", body: { state: "closed" } }).catch(() => {});
-        }
-      }
-    }
-    return mergeSha;
+    return confirm(target, combined).catch(error => { throw failed ?? error; });
   };
   const confirm = async (target: { pr: number; head: string }, combined: Combined): Promise<string> => {
     const f = await io.forge();
@@ -337,7 +329,7 @@ workflow("land", {
       if (!sent) throw Error("No merge is on record");
       const merged = await io.confirm(sent, sent);
       if (!sent.pins) throw Error("It merged as " + merged + ", but the log does not say what was in it");
-      return { merged, pins: sent.pins, override: sent.override, start: Date.parse(sent.ts) };
+      return { merged, mergedPr: sent.pr, pins: sent.pins, override: sent.override, start: Date.parse(sent.ts) };
     } catch (error) { throw Error("Interrupted. " + (error as Error).message + ". Check GitHub, then run land again"); }
     finally { await cleanup(); }
   });
@@ -413,7 +405,7 @@ workflow("land", {
       });
       await check("premerge", "merge", () => io.premerge(target, combined, pins, override, personal, required));
       const merged = await check("merge", "merge", () => io.merge(target, combined, pins, override, personal, hold));
-      return { merged, pins: pins.map(item => noteOf(p.repo, item)), override, start };
+      return { merged, mergedPr: target.pr, pins: pins.map(item => noteOf(p.repo, item)), override, start };
     }).catch(async error => {
       if (!p.ready || !error.red) throw error;
       throw Object.assign(error, { pr: await culprit(pins, required), message: (pins.length > 1 ? "The tests fail when it is added to the others. " : "") + error.message });
@@ -443,7 +435,7 @@ workflow("land", {
   const body = Effect.gen(function* () {
     const landed = yield* attempt("land", "land", land);
     if (landed.reason) return { outcome: "refused", summary: landed.reason };
-    const { merged, pins, override, start }: Awaited<ReturnType<typeof land>> = landed.value;
+    const { merged, mergedPr, pins, override, start }: Awaited<ReturnType<typeof land>> = landed.value;
     prs = pins.map(item => item.pr);
     const left = leftOut();
     // The merge stands whatever happens here. Each step logs its own row.
@@ -454,6 +446,22 @@ workflow("land", {
     const once = (name: string, task: () => Promise<unknown>) => attempt(name, "after-merge", async () => {
       if (!rows().some(row => row.step === name && row.outcome === "ok")) await task();
     });
+    if (f.forge === "gitea") {
+      const sources = pins.filter(item => item.pr !== mergedPr);
+      if (sources.length) {
+        yield* once("close-gitea-sources", async () => {
+          const failed: string[] = [];
+          for (const item of sources) {
+            try {
+              await io.giteaApi("pulls/" + item.pr, { method: "PATCH", body: { state: "closed" } });
+            } catch (err) {
+              failed.push("#" + item.pr + " (" + String((err as Error)?.message || err) + ")");
+            }
+          }
+          if (failed.length) throw Error("Could not close merged Gitea source PR(s): " + failed.join(", "));
+        });
+      }
+    }
     // One row for each serious finding the lead declined, for the digest.
     yield* once("serious-declined", async () => {
       for (const { pr, head } of pins) {
