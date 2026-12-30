@@ -379,7 +379,7 @@ def raise_flush(_signum, _frame):
     raise FlushNow()
 
 
-def wake_thread_merged(job, thread, text, window, held):
+def wake_thread_merged(job, thread, text, window, held, started_at):
     """Queue this job's wake for its thread and, after `window` seconds, send everything queued as one message. Whichever watcher wakes first sends the whole
     queue and writes every merged job's `wake` record; a watcher that finds its job already sent has nothing left to do. The queue lock is held across the send, so a
     job that ends while T3 is being waited for joins the next message, not a second concurrent send."""
@@ -396,7 +396,7 @@ def wake_thread_merged(job, thread, text, window, held):
             # the handlers killed the watcher and left its line in the spool for a later burst.
             signal.pthread_sigmask(signal.SIG_BLOCK, handled)
             with open(spool, "a", encoding="utf-8") as queue:
-                queue.write(json.dumps({"job": job, "text": text, "held": held}, ensure_ascii=False) + "\n")
+                queue.write(json.dumps({"job": job, "text": text, "held": held, "started_at": started_at}, ensure_ascii=False) + "\n")
         for signum in handled:
             signal.signal(signum, raise_flush)
         try:
@@ -426,7 +426,7 @@ def wake_thread_merged(job, thread, text, window, held):
                 send.append(e)
         if send:
             started = time.monotonic()
-            error, attempts = t3_send_when_up(thread, "\n".join(e["text"] for e in send), started if flush_now else started + T3_RETRY[1])
+            error, attempts = t3_send_when_up(thread, "\n".join(e["text"] for e in send) + job_lines(thread, max(e.get("started_at") or "" for e in send)), started if flush_now else started + T3_RETRY[1])
             for e in send:
                 record_wake(e["job"], started, error, attempts, **held_field(e.get("held") or 0), **({"merged_with": [o["job"] for o in send if o is not e]} if len(send) > 1 else {}))
         open(spool, "w").close()
@@ -434,7 +434,6 @@ def wake_thread_merged(job, thread, text, window, held):
 
 def deliver(job, thread, text, stopped, started_at):
     """Send this job's wake once the thread can act on it, unless it would say nothing new (see the docstring)."""
-    text += job_lines(thread, started_at)
     if kgate_cancelled(job):
         record(job, "skip", reason="cancelled", detail="stopped by kgate cancel, which printed its end line to the caller")
     elif result_read(job):
@@ -449,9 +448,9 @@ def deliver(job, thread, text, stopped, started_at):
             return
         window = coalesce_window()
         if stopped or window <= 0:
-            wake_thread(job, thread, text, stopped, **held_field(held))
+            wake_thread(job, thread, text + job_lines(thread, started_at), stopped, **held_field(held))
         else:
-            wake_thread_merged(job, thread, text, window, held)
+            wake_thread_merged(job, thread, text, window, held, started_at)
 
 
 # --- launch ---

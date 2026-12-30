@@ -37,7 +37,7 @@ same(first.calls.map((c) => c.name), ['run-steward'], 'first run agent calls');
 const c1 = first.calls[0].opts;
 same(c1.model, scoutModel, 'steward runs on the scout seat model from ~/.config/agent-harness/seat-models.json');
 if (c1.thread !== undefined || !c1.project || c1.title !== 'steward-board-grooming') fail(`first run must start a new thread: ${JSON.stringify(c1)}`);
-if (!c1.brief.startsWith(`Seat: Scout — ${seatModels.scout.label}\n`)) fail(`brief does not open with the scout seat line: ${c1.brief.slice(0, 80)}`);
+if (!c1.brief.startsWith(`Seat: Scout — ${seatModels.scout.label}\nJob: checks\n`)) fail(`brief does not open with the scout seat line: ${c1.brief.slice(0, 80)}`);
 const id1 = saved()['steward-board-grooming'];
 if (!id1) fail(`first run did not save the thread id: ${JSON.stringify(saved())}`);
 const savedRows = (key) => logRows().filter((r) => r.outcome === 'thread-saved' && r.threadKey === key);
@@ -465,7 +465,7 @@ same(r.calls.map((c) => c.name), ['run-steward'], 'one audit turn, and no second
 const c = r.calls[0].opts;
 same([c.timeout, c.model], ['120 minutes', modelOf(seatModels.lead)], 'two hours on the lead seat model');
 checkResultOptions(NAME, c);
-if (!c.brief.startsWith(`Seat: Lead — ${seatModels.lead.label}\n`)) fail(`brief must open with the lead seat line: ${c.brief.slice(0, 80)}`);
+if (!c.brief.startsWith(`Seat: Lead — ${seatModels.lead.label}\nJob: checks\n`)) fail(`brief must open with the lead seat line: ${c.brief.slice(0, 80)}`);
 if (!c.brief.includes('OUT: /tmp/OUT-SENTINEL')) fail('the check text (it names the run folder) must reach the brief');
 if (/line 1 of your reply/.test(c.brief)) fail('its reply is not the report, so it is not told how a finding starts');
 if (c.brief.includes('--model')) fail('the brief must not contain --model');

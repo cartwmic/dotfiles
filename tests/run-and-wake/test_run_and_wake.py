@@ -1028,7 +1028,7 @@ class RunAndWake(unittest.TestCase):
             self.assertNotIn("job finished", text)
             self.assertIn("amz-check.sh plus3h", text)
             self.assertIn(f"Partial output: /o/{job}.log", text)
-            self.assertNotIn("\n", text)
+            self.assertRegex(text, r"\A[^\n]+\nJob: as %s at 2026-11-15T[\d:.]+Z\nSeat: as %s\Z" % (THREAD, THREAD), "the job it had when the command started, not at the restart")
         self.assertIn("an end at 2026-11-15T19:46:25.454Z (killed by SIGTERM), is not a result either", texts["[run-and-wake k:20261115T180502Z-57edd4"])
         self.assertNotIn("is not a result either", texts["[run-and-wake k:20261115T200510Z-60a37c"], "no status was written, so none is quoted")
         no_end = self.records_of("20261115T200510Z-60a37c")
@@ -1259,7 +1259,8 @@ class RunAndWake(unittest.TestCase):
         self.assertEqual(len(sends), 1, "three jobs, one message")
         self.assertEqual(sends[0]["argv"], ["thread", "send", THREAD, "-"])
         lines = sends[0]["stdin"].splitlines()
-        self.assertEqual(len(lines), 3)
+        self.assertEqual(len(lines), 5)
+        self.assertEqual([lines[3].split(" at ")[0], lines[4]], [f"Job: as {THREAD}", f"Seat: as {THREAD}"], "once for the whole message")
         for job, n, line in zip(jobs, (0, 1, 2), lines):
             self.assertTrue(line.startswith(f"[run-and-wake k:{job}] job finished: exit {n} after "), line)
         for j in jobs:
@@ -1278,7 +1279,7 @@ class RunAndWake(unittest.TestCase):
         sends = self.t3_sends()
         self.assertEqual(len(sends), 1)
         self.assertTrue(sends[0]["stdin"].startswith(f"[run-and-wake k:{job}] job finished: exit 7 after "))
-        self.assertEqual(len(sends[0]["stdin"].splitlines()), 1)
+        self.assertEqual(len(sends[0]["stdin"].splitlines()), 3, "the line, and its job and seat")
 
     def test_jobs_of_two_threads_are_not_merged(self):
         a = self.job_id(self.launch("--", "true", env=self.merged()))
@@ -1309,7 +1310,7 @@ class RunAndWake(unittest.TestCase):
         os.kill(self.records_of(a)[0]["watcher"], signal.SIGTERM)  # A's watcher finds its job handled by B's send and ends
         sends = self.t3_sends()
         self.assertEqual(len(sends), 1)
-        self.assertEqual(len(sends[0]["stdin"].splitlines()), 1, "only B is in the message")
+        self.assertEqual(sends[0]["stdin"].count("[run-and-wake k:"), 1, "only B is in the message")
         self.assertIn(f"k:{b}]", sends[0]["stdin"])
         self.assertNotIn("merged_with", records_b[-1])
         records_a = self.records_of(a)

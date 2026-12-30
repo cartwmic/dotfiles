@@ -657,6 +657,7 @@ const beforeLead=coordNews().length;
 const warning=await land('',[7],'',{notifyThreadId:'lead-thread',change:withFinding({serious:true,already:true})});
 same(warning.sends.map(s=>s.thread),['my-lead']);
 assert.match(warning.sends[0].body,/It loses a space/);
+assert(warning.sends[0].body.endsWith('\nJob: '+intent.plane.slice(7)+'\nSeat: as my-lead'),'the turn it wakes is work on the item of the change');
 same(coordNews().length,beforeLead);
 assert.equal(savedNews().length,2);
 const small=await land('',[7],'',{change:withFinding({breaks:'Small but unresolved.'})});
@@ -1407,7 +1408,7 @@ const small=['It is slow.','The name is odd.','A comment is stale.','The help is
 fs.rmSync(file('decision'),{force:true});
 says=()=>({findings:[...small.map(breaks=>note({breaks})),note({breaks:loss,serious:true})]});
 const seen=await review();
-assert.match(seen.sends.at(-1).body,/: 1 findings to answer, 4 that stop nothing\. .*change settle 7 and mark each one that says NOT MARKED\. Repair the cause in every place where it does harm, not only the example\.$/);
+assert.match(seen.sends.at(-1).body,/: 1 findings to answer, 4 that stop nothing\. .*change settle 7 and mark each one that says NOT MARKED\. Repair the cause in every place where it does harm, not only the example\.\nJob: AGENT-467\nSeat: as coord-thread$/);
 const id='1-'+first.name+'-5', list=cli('settle','7');
 for(const [i,breaks] of small.entries()) assert.match(list,new RegExp('1-'+first.name+'-'+(i+1)+' \\| no mark needed \\| .*'+breaks));
 assert.match(list,new RegExp(id+' \\| NOT MARKED \\| serious \\| .*'+loss));
@@ -1434,6 +1435,7 @@ const bodies=async(...rows)=>{ says=name=>({findings:name===first.name?rows:[]})
  same([...new Set(sends.map(s=>s.thread))],['lead-thread']); return sends.map(s=>s.body); };
 const [one,end,...rest]=await bodies(note({serious:true}),note({breaks:'It is slow.'}));
 assert.match(one,early); assert(one.startsWith(repo+'#7: '+first.name)); assert.match(end,/ended: reviewed/); same(rest,[]);
+for(const body of [one,end]) assert(body.endsWith('\nJob: '+intent.plane.slice(7)+'\nSeat: as lead-thread'),body);
 // Not for a small one, one that was there before, one that never happens, or when nobody else reads.
 data[7]=pin(commit('again',head,{'price.py':"print('a  b')\n"}));
 assert.equal((await bodies(note({breaks:'It is odd.'}),note({serious:true,already:true}),note({serious:true,happens:''}))).length,1);
@@ -3821,7 +3823,7 @@ says=(name,brief,again)=>again?{rows:[{key:'line-1',checked:' '}],findings:[note
  :{...without('line-1','line-2'),findings:[note()]};
 const result=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.deepEqual(result.agents.map(c=>c.name).sort(),['review-'+first.name,'review-'+first.name+'-again','review-'+second.name].sort());
-assert(result.agents.find(c=>c.name.endsWith('-again')).brief.endsWith('line-1, line-2'));
+assert(result.agents.find(c=>c.name.endsWith('-again')).brief.endsWith('line-1, line-2\nJob: '+intent.plane.slice(7)));
 assert.equal(result.outcome,'incomplete');
 assert.match(result.sends.at(-1).body,new RegExp('Not finished: '+first.name+'\\. '+first.name+' skipped line-2\\. Run change review 7 again'));
 assert(result.trace.some(r=>r.outcome==='incomplete'&&r.reviewer===first.name&&r.skipped.join()==='line-2'));

@@ -424,6 +424,7 @@ import json, os, subprocess, sys
 from pathlib import Path
 brief = sys.stdin.read()
 item = next(line.removeprefix("Board item: ") for line in brief.splitlines() if line.startswith("Board item: "))
+assert "Job: JOB-1" in brief.splitlines(), brief
 os.environ["T3CODE_THREAD_ID"] = sys.argv[1]
 args = {"task": "Seat: Builder" + chr(10) + "Check " + item}
 payload = dict(tool_name="mcp__t3_code_direct__delegate_task", tool_input=args)
