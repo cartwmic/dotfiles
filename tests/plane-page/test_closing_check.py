@@ -96,7 +96,7 @@ class ClosingTests(unittest.TestCase):
         for key in ("WORK-2", "WORK-3", "WORK-77", "WORK-1"):
             with self.subTest(key=key):
                 self.reviewers.answer(moved("the last 55 tasks", key))
-                self.stays_open(self.close("220 read, the rest is in %s. See UTF-8 and GPT-6." % key), "the last 55 tasks (%s is not another open item)" % key)
+                self.stays_open(self.close("220 read, the rest is in %s. See UTF-8 and GPT-6." % key), "the last 55 tasks (%s is %s" % (key, "done: say what it delivered" if key == "WORK-2" else "not another open item"))
 
     def test_what_he_agreed_to_leave_out_names_his_message(self):
         self.store(("agent", "May the last 55 stay unread?"), ("user", "yes, leave them"))
