@@ -372,7 +372,7 @@ def write_job(call, raw, record):
             lines.append("Job: " + keys.pop())
         if lines:
             first, _, rest = text.partition("\n")
-            row[field] = "\n".join([first, *lines, rest] if first.startswith("Seat:") else [*lines, text])
+            row[field] = "\n".join([first, *lines, rest] if first.lower().startswith("seat:") else [*lines, text])
             record["changes"].append({"index": index, "wrote": lines})
 
 

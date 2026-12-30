@@ -304,8 +304,6 @@ sys.exit(int(first))
         self.assertIn('new estimate', rows[0])
         self.assertNotIn('estimate', rows[1])
         self.assertRegex(rows[1], r'Agent update from source:\nlater update\nJob: as source at \S+Z\nSeat: as coord\n\Z')
-        self.assertNotIn('old estimate', rows[1])
-        self.assertNotIn('new estimate', rows[1])
 
     def test_real_tick_retries_and_measures_both_chats(self):
         data = self.home/'.t3/userdata'

@@ -261,6 +261,7 @@ writeJsonl(logFile, [
   row({pr:14, run:'r-missing'}),
 ]);
 await runAsync(WD, {});
+same(decodeReply(stepReturns['scan-recent-logs'], script.journal['scan-recent-logs'], 'scan').circlesToTell[0].at, now, 'T3 keeps the time of the review in the saved scan');
 const allSends = sends();
 const leadSends = allSends.filter(s => s.args[2] === 'mcp:open-lead');
 const coordSends = allSends.filter(s => s.args[2] === 'coord-thread');
@@ -279,9 +280,10 @@ ev('review', {id: 'r-outage', request: {notifyThreadId: 'mcp:open-lead'}});
 fs.appendFileSync(logFile, JSON.stringify(row({pr:15, run:'r-outage'})) + '\n');
 await runAsync(WD, {});
 setSendMode('ok');
+const failed = sends().length;
 await runAsync(WD, {});
-const afterRecover = sends().filter(s => s.stdin.includes('o/r#15') && s.args[2] === 'coord-thread');
-same(afterRecover.length >= 1, true, 'warning survives a full delivery outage via untold and delivers on recovery');
+const afterRecover = sends().slice(failed).filter(s => s.stdin.includes('o/r#15') && s.args[2] === 'coord-thread');
+same(afterRecover.length, 1, 'warning survives a full delivery outage via untold and delivers on recovery');
 """ + WATCHDOG_END)
 
     def test_workflow_list_queries_only_needed_runs_within_five_seconds_and_keeps_waiting_runs(self):

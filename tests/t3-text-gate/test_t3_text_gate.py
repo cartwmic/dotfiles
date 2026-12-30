@@ -436,7 +436,7 @@ class Starts(Gate):
     def updated(self, harness, tool, args):
         payload = payload_of(harness, tool, args, str(self.work))
         env = dict(os.environ, HOME=str(self.home), PATH=f"{self.home}/bin:{os.environ['PATH']}")
-        env.update(T3CODE_THREAD_ID="parent", T3CODE_HOME=str(Path(__file__).resolve().parent / "catalogs"), AGENT_HARNESS_GUARD_LOG=str(self.home / "assignments"))
+        env.update(T3CODE_THREAD_ID="parent", XDG_STATE_HOME=str(self.home / ".local/state"), T3CODE_HOME=str(Path(__file__).resolve().parent / "catalogs"), AGENT_HARNESS_GUARD_LOG=str(self.home / "assignments"))
         run = self._run_hook_real(harness, json.dumps(payload), env)
         self.assertEqual(run.returncode, 10 if harness == "pi" else 0, run.stderr)
         data = json.loads(run.stdout or "{}")
@@ -482,6 +482,7 @@ class Starts(Gate):
         for harness in ("claude", "codex"):
             self.assertEqual(message("Pace fits (AGENT-713)", "Seat: Builder — x\nGo", harness), "Seat: Builder — x\nJob: AGENT-713\nGo")
         self.assertEqual(message("Pace fits (AGENT-713)", "Do it"), "Seat: Lead\nJob: AGENT-713\nDo it")
+        self.assertEqual(message("Pace fits (AGENT-713)", "SEAT: LEAD\nGo"), "SEAT: LEAD\nJob: AGENT-713\nGo", "the seat stays the first line, which the watchdog and the pace check read in any case")
         self.assertEqual(message("Pace fits (AGENT-713)", "Do it", caller="somebody-else"), "Job: AGENT-713\nDo it")
         for title, text in [("Backlog (AGENT-718, 703)", "Seat: Lead\nGo"), ("Two (AGENT-7/8)", "Seat: Lead\nGo"), ("AGENT-7 and AGENT-8", "Seat: Lead\nGo"), ("No item", "Seat: Lead\nGo"),
                             ("One (AGENT-7)", "Seat: Lead\nJob: AGENT-9\nGo"), ("AGENT-7/AGENT-8", "Seat: Lead\nGo"),
