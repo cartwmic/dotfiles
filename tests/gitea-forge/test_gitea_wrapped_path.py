@@ -304,6 +304,9 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         (self.home / ".local/share/agent-harness/workflow_clients").mkdir(parents=True)
         (self.home / ".local/share/agent-harness/hooks/profile").write_text("personal\n")
         shutil.copy2(PR_PLANE_KEY, self.home / ".local/share/agent-harness/hooks/pr_plane_key.py")
+        parity_table = ROOT / "dot_local/share/agent-harness/hooks/parity_table.py"
+        if parity_table.is_file():
+            shutil.copy2(parity_table, self.home / ".local/share/agent-harness/hooks/parity_table.py")
         shutil.copy2(GITEA_HELPER, self.home / ".local/share/agent-harness/workflow_clients/gitea_forge.py")
         (self.home / ".local/share/agent-harness/public-text-classes.json").write_text(public_text_table.render("personal"))
 
@@ -712,20 +715,6 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         seed = subprocess.run(["sh", "-c", mod], input=seed, capture_output=True, text=True, check=True).stdout
         (self.home / ".config/agent-harness/seat-models.json").write_text(seed)
 
-        rev_dir = self.state_dir / "coordinator/reviews/cartwmic-budget-steward-47"
-        rev_dir.mkdir(parents=True, exist_ok=True)
-        (rev_dir / "1.json").write_text(json.dumps({
-            "type": "round", "head": self.head_sha, "fork": self.main_sha, "intent": "a" * 64, "run": "r1",
-        }))
-        (rev_dir / "2.json").write_text(json.dumps({
-            "type": "answer", "round": 1,
-            "reviewer": {"name": "neon", "model": "m", "executedModel": "m", "kind": "full", "covered": [], "skipped": [], "fits": True, "fitsReason": ""},
-            "findings": [{"key": "line-4", "where": "a:1", "breaks": "bug", "happens": "when", "serious": True, "already": False}],
-        }))
-        res_settle = self.run_cmd(["node", str(change_bin), "settle", "47", "1-neon-1", "fixed", "repaired and verified"])
-        self.assertEqual(res_settle.returncode, 0, res_settle.stdout + res_settle.stderr)
-        self.assertTrue((rev_dir / "3.json").is_file(), "change settle must write mark entry on Gitea without gh")
-
         (self.home / ".local/bin").mkdir(parents=True, exist_ok=True)
         local_change = self.home / ".local/bin/change"
         shutil.copy2(change_bin, local_change)
@@ -744,6 +733,20 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
             "if kind == 'project': print(json.dumps('proj-gitea-1'))\n"
             "else: print(json.dumps(None))\n"
         )
+
+        rev_dir = self.state_dir / "coordinator/reviews/cartwmic-budget-steward-47"
+        rev_dir.mkdir(parents=True, exist_ok=True)
+        (rev_dir / "1.json").write_text(json.dumps({
+            "type": "round", "head": self.head_sha, "fork": self.main_sha, "intent": "a" * 64, "run": "r1",
+        }))
+        (rev_dir / "2.json").write_text(json.dumps({
+            "type": "answer", "round": 1,
+            "reviewer": {"name": "neon", "model": "m", "executedModel": "m", "kind": "full", "covered": [], "skipped": [], "fits": True, "fitsReason": ""},
+            "findings": [{"key": "line-4", "where": "a:1", "breaks": "bug", "happens": "when", "serious": True, "already": False}],
+        }))
+        res_settle = self.run_cmd(["node", str(local_change), "settle", "47", "1-neon-1", "fixed", "repaired and verified"])
+        self.assertEqual(res_settle.returncode, 0, res_settle.stdout + res_settle.stderr)
+        self.assertTrue((rev_dir / "3.json").is_file(), "change settle must write mark entry on Gitea without gh")
 
         res_rev = self.run_cmd(["node", str(local_change), "review", "47"])
         self.assertEqual(res_rev.returncode, 0, res_rev.stdout + res_rev.stderr)
