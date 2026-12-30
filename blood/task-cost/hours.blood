@@ -1,12 +1,17 @@
 /// How long finished jobs really took, for the sentence beside an estimated date.
 namespace taskcost
 
+/// All chats of one item: a job often goes on in a second chat with another title.
 pub struct Job {
     pub item: str,
     pub title: str,
+    pub chats: u64,
     pub work: u64,
     pub start: u64,
     pub end: u64,
+    pub closed: bool,
+    pub in_period: bool,
+    pub wanted: bool,
 }
 
 /// One line of the program's own log.
@@ -18,6 +23,7 @@ pub struct HoursRun {
     pub until: str,
     pub like: str,
     pub jobs: u64,
+    pub shown: str,
     pub answer: str,
     pub outcome: str,
     pub duration_ms: u64,
@@ -32,31 +38,45 @@ priv fn shortened(title: str, key: str) -> bool {
     next < title.len() && title.byte(next) >= '0' && title.byte(next) <= '9'
 }
 
-/// Reads rows of HOUR_ROWS: title, minutes at work, start and end in minutes. Chosen chats of one item are one job: a second chat often goes on where the first stopped.
+/// Reads rows of HOUR_ROWS: title, minutes at work, start and end in minutes, whether the chat is closed and whether it ended in the period.
+/// An item is a finished job when all its chats are closed and the last one ended in the period.
 pub fn jobs(flat: [str], like: [str]) -> Vec<Job> {
-    let out: Vec<Job> = []
+    let all: Vec<Job> = []
     let at: Map<str, u64> = Map.new()
     let k = 0u64
-    while k + 4u64 <= flat.len() {
+    while k + 6u64 <= flat.len() {
         let keys = item_keys(flat[k])
         let wanted = like.is_empty()
         for text in like { if flat[k].contains(text) { wanted = true } }
-        if keys.len() == 1u64 && wanted && !shortened(flat[k], keys[0u64]) {
-            let j = Job { item: keys[0u64].clone(), title: flat[k].clone(), work: u64_of(flat[k + 1u64]), start: u64_of(flat[k + 2u64]), end: u64_of(flat[k + 3u64]) }
-            let i = if like.is_empty() { out.len() } else { at.lookup(j.item) ?? out.len() }
-            if i == out.len() {
+        if keys.len() == 1u64 && !shortened(flat[k], keys[0u64]) {
+            let j = Job { item: keys[0u64].clone(), title: flat[k].clone(), chats: 1u64, work: u64_of(flat[k + 1u64]), start: u64_of(flat[k + 2u64]), end: u64_of(flat[k + 3u64]), closed: flat[k + 4u64] == "1", in_period: flat[k + 5u64] == "1", wanted: wanted }
+            let i = at.lookup(j.item) ?? all.len()
+            if i == all.len() {
                 at.insert(j.item.clone(), i)
-                out.push(j)
+                all.push(j)
             } else {
-                out[i].work = out[i].work + j.work
-                out[i].start = std.num.min(out[i].start, j.start)
-                out[i].end = std.num.max(out[i].end, j.end)
+                if j.end > all[i].end {
+                    all[i].end = j.end
+                    all[i].title = j.title.clone()
+                    all[i].in_period = j.in_period
+                }
+                all[i].chats = all[i].chats + 1u64
+                all[i].work = all[i].work + j.work
+                all[i].start = std.num.min(all[i].start, j.start)
+                all[i].closed = all[i].closed && j.closed
+                all[i].wanted = all[i].wanted || j.wanted
             }
         }
-        k = k + 4u64
+        k = k + 6u64
     }
-    out.sort_by { a, b => if whole(a) < whole(b) { Ordering.Less } else if whole(a) > whole(b) { Ordering.Greater } else { Ordering.Equal } }
-    out
+    let done: Vec<Job> = []
+    let i = 0u64
+    while i < all.len() {
+        if all[i].closed && all[i].in_period && all[i].wanted { done.push(all[i].clone()) }
+        i = i + 1u64
+    }
+    done.sort_by { a, b => if whole(a) < whole(b) { Ordering.Less } else if whole(a) > whole(b) { Ordering.Greater } else { Ordering.Equal } }
+    done
 }
 
 priv fn spoken(minutes: u64) -> str {
@@ -78,21 +98,31 @@ priv fn quarter(sorted: [Job], part: u64) -> u64 {
     if rest == 0u64 { low } else { low + (whole(sorted[at / 4u64]) - low) * rest / 4u64 }
 }
 
-/// Fewer than eight jobs give their full range: "about half" would say too much.
+/// Two ends that read the same are said once.
+priv fn range(low: u64, high: u64) -> str {
+    if spoken(low) == spoken(high) { "about ${spoken(low)}" } else { "between ${spoken(low)} and ${spoken(high)}" }
+}
+
+/// Fewer than eight jobs give their full range. From eight on, the range between the quarters always holds at least half of them.
 pub fn sentence(sorted: [Job], since: str, until: str) -> str {
     let n = sorted.len()
     if n == 0u64 { return "No similar finished job found from ${since} to ${until}." }
     if n == 1u64 { return "1 earlier similar job: it took ${spoken(whole(sorted[0u64]))} from start to finish." }
-    if n < 8u64 {
-        let ends = "${n} earlier similar jobs: they took between ${spoken(whole(sorted[0u64]))} and ${spoken(whole(sorted[n - 1u64]))} from start to finish"
-        return if n == 2u64 { "${ends}." } else { "${ends}, the middle one ${spoken(quarter(sorted, 2u64))}." }
-    }
-    "${n} earlier similar jobs: about half took between ${spoken(quarter(sorted, 1u64))} and ${spoken(quarter(sorted, 3u64))} from start to finish, the middle one ${spoken(quarter(sorted, 2u64))}."
+    let middle = if n == 2u64 { "" } else { ", the middle one ${spoken(quarter(sorted, 2u64))}" }
+    if n < 8u64 { return "${n} earlier similar jobs: they took ${range(whole(sorted[0u64]), whole(sorted[n - 1u64]))} from start to finish${middle}." }
+    "${n} earlier similar jobs: at least half took ${range(quarter(sorted, 1u64), quarter(sorted, 3u64))} from start to finish${middle}."
+}
+
+/// The jobs of a list for the log: item, hours at work, hours from start to finish.
+pub fn shown(sorted: [Job]) -> str {
+    let all: Vec<str> = []
+    for j in sorted { all.push("${j.item} ${tenths(j.work)} ${tenths(whole(j))}") }
+    std.text.join(all, "; ")
 }
 
 pub fn hours_text(sorted: [Job], answer: str) -> str {
-    let text = "hours at work\tstart to finish\titem\tchat\n"
-    for j in sorted { text.push("${tenths(j.work)}\t${tenths(whole(j))}\t${j.item}\t${j.title}\n") }
+    let text = "hours at work\tstart to finish\titem\tchats\tlast chat\n"
+    for j in sorted { text.push("${tenths(j.work)}\t${tenths(whole(j))}\t${j.item}\t${j.chats}\t${j.title}\n") }
     if !answer.is_empty() { text.push("\n${answer}\n") }
     text
 }
