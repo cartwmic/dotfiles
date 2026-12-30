@@ -214,6 +214,132 @@ class PureRoundChoiceTest(unittest.TestCase):
         self.assertEqual(job_then_seq_step["ran"], "one_at_a_time")
         self.assertTrue(job_then_seq_step["one_at_a_time_with_reason"])
 
+    def test_line_3_complete_state_table(self):
+        cases = [
+            ("never-opened-no-jobs", [], [], False, None, "unknown", False, []),
+            (
+                "never-opened-seq-jobs",
+                [],
+                [
+                    {"assignment": "never-opened-seq-jobs", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:04:00Z"},
+                    {"assignment": "never-opened-seq-jobs", "started": "2026-12-29T10:05:00Z", "ended": "2026-12-29T10:09:00Z"},
+                ],
+                False, None, "one_at_a_time", False, [],
+            ),
+            (
+                "never-opened-overlapping-jobs",
+                [],
+                [
+                    {"assignment": "never-opened-overlapping-jobs", "job": "a", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:04:00Z"},
+                    {"assignment": "never-opened-overlapping-jobs", "job": "b", "started": "2026-12-29T10:01:00Z", "ended": "2026-12-29T10:05:00Z"},
+                ],
+                False, None, "together", False, [],
+            ),
+            (
+                "refused-init",
+                [{"kind": "refused", "why": "A guard already fails", "assignment": "refused-init", "ts": "2026-12-29T10:00:00Z"}],
+                [],
+                True, None, "unknown", False, [],
+            ),
+            (
+                "init-and-try-no-choose",
+                [
+                    {"kind": "baseline", "score": 10, "ts": "2026-12-29T10:00:00Z"},
+                    {"kind": "step", "step": 1, "ts": "2026-12-29T10:02:00Z"},
+                ],
+                [],
+                True, None, "one_at_a_time", False, [],
+            ),
+            (
+                "choose-seq-and-try",
+                [
+                    {"kind": "choice", "recommendation": "sequential", "reasons": ["saves only 3.3% elapsed time (needs at least 33.3%)"], "ts": "2026-12-29T10:00:00Z"},
+                    {"kind": "step", "step": 1, "ts": "2026-12-29T10:02:00Z"},
+                ],
+                [],
+                True, "sequential", "one_at_a_time", True, ["saves only 3.3% elapsed time (needs at least 33.3%)"],
+            ),
+            (
+                "choose-par-no-jobs",
+                [{"kind": "choice", "recommendation": "parallel", "inputs": {"ideas": 3}, "reasons": [], "ts": "2026-12-29T10:00:00Z"}],
+                [],
+                True, "parallel", "unknown", False, [],
+            ),
+            (
+                "choose-par-partial-jobs",
+                [{"kind": "choice", "recommendation": "parallel", "inputs": {"ideas": 3}, "reasons": [], "ts": "2026-12-29T10:00:00Z"}],
+                [{"assignment": "choose-par-partial-jobs", "job": "j1", "started": "2026-12-29T10:01:00Z", "ended": "2026-12-29T10:04:00Z"}],
+                True, "parallel", "unknown", False, [],
+            ),
+            (
+                "choose-par-serialized-jobs-then-combined-try",
+                [
+                    {"kind": "choice", "recommendation": "parallel", "inputs": {"ideas": 3}, "reasons": [], "ts": "2026-12-29T10:00:00Z"},
+                    {"kind": "step", "step": 1, "ts": "2026-12-29T10:20:00Z"},
+                ],
+                [
+                    {"assignment": "choose-par-serialized-jobs-then-combined-try", "job": "j1", "started": "2026-12-29T10:01:00Z", "ended": "2026-12-29T10:05:00Z"},
+                    {"assignment": "choose-par-serialized-jobs-then-combined-try", "job": "j2", "started": "2026-12-29T10:06:00Z", "ended": "2026-12-29T10:10:00Z"},
+                    {"assignment": "choose-par-serialized-jobs-then-combined-try", "job": "j3", "started": "2026-12-29T10:11:00Z", "ended": "2026-12-29T10:15:00Z"},
+                ],
+                True, "parallel", "one_at_a_time", True, ["the queue ran them in turn"],
+            ),
+            (
+                "choose-par-overlapping-jobs-then-combined-try",
+                [
+                    {"kind": "choice", "recommendation": "parallel", "inputs": {"ideas": 3}, "reasons": [], "ts": "2026-12-29T10:00:00Z"},
+                    {"kind": "step", "step": 1, "ts": "2026-12-29T10:08:00Z"},
+                ],
+                [
+                    {"assignment": "choose-par-overlapping-jobs-then-combined-try", "job": "j1", "started": "2026-12-29T10:01:00Z", "ended": "2026-12-29T10:05:00Z"},
+                    {"assignment": "choose-par-overlapping-jobs-then-combined-try", "job": "j2", "started": "2026-12-29T10:02:00Z", "ended": "2026-12-29T10:06:00Z"},
+                    {"assignment": "choose-par-overlapping-jobs-then-combined-try", "job": "j3", "started": "2026-12-29T10:03:00Z", "ended": "2026-12-29T10:07:00Z"},
+                ],
+                True, "parallel", "together", False, [],
+            ),
+        ]
+        for aid, climb_rows, job_rows, used, choice, ran, with_reason, reasons in cases:
+            with self.subTest(case=aid):
+                got = climb.classify_assignment(aid, climb_rows, job_rows)
+                self.assertEqual(got["used_tool"], used)
+                self.assertEqual(got["choice"], choice)
+                self.assertEqual(got["ran"], ran)
+                self.assertEqual(got["one_at_a_time_with_reason"], with_reason)
+                if reasons:
+                    self.assertEqual(got["choice_reasons"], reasons)
+
+    def test_guide_examples_parse_against_cli(self):
+        import shlex
+        skill_text = (SKILL_DIR / "SKILL.md").read_text()
+        blocks = []
+        in_block = False
+        buf = []
+        for line in skill_text.splitlines():
+            if line.strip() == "```":
+                if in_block:
+                    blocks.append("\n".join(buf))
+                    buf = []
+                in_block = not in_block
+            elif in_block:
+                buf.append(line)
+        parsed_init = 0
+        for block in blocks:
+            joined = block.replace("\\\n", " ")
+            if 'python3 "$CLIMB" init ' in joined:
+                argv = shlex.split(joined.replace("<id>", "JOB-EX"))[2:]
+                args = climb.parse(argv)
+                self.assertEqual(args.command, "init")
+                self.assertEqual(args.assignment, "JOB-EX")
+                parsed_init += 1
+        self.assertEqual(parsed_init, 2)
+        for sample in (
+            ["try", "my idea", "--name", "speed-b"],
+            ["choose", "--name", "speed-b", "--ideas", "3", "--independent", "yes", "--slots", "3",
+             "--setup", "0", "--wait", "0", "--combine", "240", "--seq-cpu", "960", "--par-cpu", "960"],
+            ["record-job", "--name", "speed-b", "--job", "j1", "--started", "2026-12-29T10:00:00Z", "--ended", "2026-12-29T10:04:00Z"],
+        ):
+            climb.parse(sample)
+
 
 class RoundChoiceJourneyTest(unittest.TestCase):
     def setUp(self):
@@ -362,6 +488,39 @@ class RoundChoiceJourneyTest(unittest.TestCase):
         self.assertEqual(data["used_tool"], 1)
         self.assertEqual(data["ran_one_at_a_time"], 1)
         self.assertEqual(data["ran_one_at_a_time_with_reason"], 1)
+
+        git(self.repo, "switch", "-q", "main")
+        res = run_climb_cli(
+            self.repo, self.env,
+            "init", "speed-b", "--goal", "second climb", "--check", "sh check.sh",
+            "--direction", "min", "--lock", "check.sh", "--assignment", "JOB-2B",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        res = run_climb_cli(
+            self.repo, self.env,
+            "choose", "--name", "speed-b", "--ideas", "3", "--independent", "yes", "--slots", "3",
+            "--setup", "9", "--wait", "5", "--combine", "5", "--seq-cpu", "30", "--par-cpu", "35",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        (self.repo / "part_b.txt").write_text("8\n")
+        res = run_climb_cli(self.repo, self.env, "try", "second climb win", "--name", "speed-b")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        refused = run_climb_cli(
+            self.repo, self.env,
+            "init", "speed-refused", "--goal", "bad guard", "--check", "sh check.sh",
+            "--guard", "false", "--direction", "min", "--assignment", "JOB-REFUSED",
+        )
+        self.assertEqual(refused.returncode, 1)
+
+        assignments.write_text(json.dumps([{"id": "JOB-2"}, {"id": "JOB-2B"}, {"id": "JOB-REFUSED"}]))
+        rep = run_climb_cli(self.repo, self.env, "report", "--assignments", str(assignments), "--json")
+        self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
+        by_id = {item["id"]: item for item in json.loads(rep.stdout)["items"]}
+        self.assertEqual(by_id["JOB-2B"]["ran"], "one_at_a_time")
+        self.assertTrue(by_id["JOB-2B"]["one_at_a_time_with_reason"])
+        self.assertTrue(by_id["JOB-REFUSED"]["used_tool"])
+        self.assertEqual(by_id["JOB-REFUSED"]["ran"], "unknown")
 
     def test_example_3_missed_starts_dedupe_multirepo_and_action_log(self):
         extra_repo = self.tmp / "extra"

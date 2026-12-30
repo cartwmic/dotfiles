@@ -48,7 +48,9 @@ fit, as shown in step 2.
 2. `init <name> --goal "..." --check "<command>" --lock <check files> [--assignment <id>]`.
    `init` commits the new check files as the first step on the climb
    branch and attaches `--assignment` to every logged choice and step. Add a
-   `--check` and a `--repo` for each other repo the work touches.
+   `--check` and a `--repo` for each other repo the work touches. When more
+   than one climb exists in the same checkout, pass `--name <name>` to
+   `choose`, `try`, and `record-job`.
 3. For multiple ideas, run `choose` before editing so the round mode and any
    sequential reason are recorded (see [step 4](#4-climb)). Then change,
    `try`, repeat. Review the whole diff yourself. Then the report.
@@ -303,7 +305,7 @@ python3 "$CLIMB" init build-speed --goal "cold build 2x faster" \
   --check ./scripts/bench-build.sh --direction min --target 2x --after stop \
   --runs 3 --paired --min-gain 3% --guard "npm test" --guard "npm run typecheck" \
   --holdout ./scripts/bench-holdout.sh --lock scripts --lock test \
-  --lock .hill-climb/build-speed/holdout
+  --lock .hill-climb/build-speed/holdout --assignment <id>
 ```
 
 An audit over a backend and a frontend looks like this:
@@ -313,7 +315,7 @@ python3 "$CLIMB" init billing-audit --goal "every billing finding fixed" \
   --check "pytest tests/billing -q" --check "cd ../web && npx vitest run billing" \
   --score '(\d+) failed' --direction min --target 0 --repo ../web \
   --guard "cd ../web && npx tsc --noEmit" \
-  --lock tests/billing --lock ../web/src/billing/__tests__
+  --lock tests/billing --lock ../web/src/billing/__tests__ --assignment <id>
 ```
 
 Set `--max-hours` or `--max-steps` only when I name a limit. Without one,
@@ -348,8 +350,9 @@ files or state overlap, or checks cannot be reproduced, it records why ordinary
 steps are better or which estimate is missing.
 
 One climb belongs to one assignment: set `--assignment <id>` at `init` (a
-second assignment gets its own climb). Every `choose`, `try`, and `record-job`
-inherits that assignment automatically. Keep the choice and what actually ran
+second assignment gets its own climb; when two climbs share a checkout, pass
+`--name <name>` to `choose`, `try`, and `record-job`). Every `choose`, `try`,
+and `record-job` inherits that assignment automatically. Keep the choice and what actually ran
 separate: `choose` logs the recommendation, `record-job` logs each observed
 worktree job's start/end receipt, and `report` checks real assignments against
 observed job records without inferring parallel runs from a recommendation or
@@ -520,10 +523,10 @@ mid-climb, the next one starts at step 0.
 
 | Command | Does |
 | --- | --- |
-| `init <name> --goal --check --direction min\|max` | Card, baseline, branch, kit. Options: `--check` (repeat, runs at once, scores add), `--score '<regex>'`, `--perf` with `--errors '<regex>'` and `--work '<regex>'` (speed climbs: undo a step that raises errors or lowers work), `--repo <path>` (repeat), `--guard` (repeat), `--target` (number or `2x`), `--after stop\|raise`, `--runs`, `--paired` (old and new code in turns), `--min-gain`, `--timeout`, `--holdout`, `--lock` (repeat), `--max-hours` and `--max-steps` (only when I set a limit, soft unless `--hard`), `--here` (no new branch) |
-| `try "<idea>" [--fix]` | Score the edit, keep or undo it. `--fix` keeps a repair that holds the score |
-| `choose --ideas N --independent yes\|no --slots N --setup S --wait S --combine S --seq-cpu S --par-cpu S [--seq-extra S]` | Use the measured check time and whole-round estimates to recommend `parallel` or `sequential` and log the reason or missing estimates |
-| `record-job --job NAME --started ISO --ended ISO` | Record an observed worktree job receipt separately from the round choice |
+| `init <name> --goal --check --direction min\|max [--assignment ID]` | Card, baseline, branch, kit. Options: `--check` (repeat, runs at once, scores add), `--score '<regex>'`, `--perf` with `--errors '<regex>'` and `--work '<regex>'` (speed climbs: undo a step that raises errors or lowers work), `--repo <path>` (repeat), `--guard` (repeat), `--target` (number or `2x`), `--after stop\|raise`, `--runs`, `--paired` (old and new code in turns), `--min-gain`, `--timeout`, `--holdout`, `--lock` (repeat), `--max-steps` and `--max-hours` (only when I set a limit, soft unless `--hard`), `--here` (no new branch), `--assignment ID` (links this climb's logs to one assignment) |
+| `try "<idea>" [--fix] [--name NAME]` | Score the edit, keep or undo it. `--fix` keeps a repair that holds the score; `--name` selects the climb when several exist |
+| `choose [--name NAME] --ideas N --independent yes\|no --slots N --setup S --wait S --combine S --seq-cpu S --par-cpu S [--seq-extra S]` | Use the measured check time and whole-round estimates to recommend `parallel` or `sequential` and log the reason or missing estimates |
+| `record-job [--name NAME] --job NAME --started ISO --ended ISO` | Record an observed worktree job receipt separately from the round choice |
 | `report --assignments FILE [--jobs FILE] [--logs FILE] [--json]` | Compare eligible assignments (`[{"id": "..."}]`) against observed job records (`[{"assignment": "...", "started": ISO, "ended": ISO}]`), including missed starts and unknowns |
 | `status [name]` | Score, trail, last steps, PLATEAU or STUCK |
 | `holdout --why "..."` | Run the holdout now |

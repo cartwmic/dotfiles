@@ -616,10 +616,13 @@ def run_holdout(folder, card, reason):
     return score
 
 
-def refuse(folder, why):
+def refuse(folder, why, assignment=None):
     """Log an init that was turned away, in the climb's own log, then stop."""
     folder.mkdir(parents=True, exist_ok=True)
-    append(folder, {"kind": "refused", "why": why.splitlines()[0]})
+    row = {"kind": "refused", "why": why.splitlines()[0]}
+    if assignment:
+        row["assignment"] = assignment
+    append(folder, row)
     raise Fail(why)
 
 
@@ -633,7 +636,7 @@ def cmd_init(args):
     if args.perf and not (args.errors and args.work):
         refuse(folder, "--perf needs --errors and --work. A faster run that fails more requests, or skips the work, is not a win. "
                        "Print each count in the check output and name it with a regex, like "
-                       "--errors 'errors: (\\d+)' --work 'processed: (\\d+)'.")
+                       "--errors 'errors: (\\d+)' --work 'processed: (\\d+)'.", assignment=args.assignment)
     threshold(args.min_gain, 1)
     lock = [os.path.relpath(os.path.abspath(path), repo()) for path in args.lock or []]
     roots = [repo()]
@@ -645,14 +648,16 @@ def cmd_init(args):
     changed = changed_files(roots)
     stray = outside(changed, lock)
     if stray:
-        raise Fail(
+        refuse(
+            folder,
             "Commit or set aside changes outside the locked check files first: "
-            + ", ".join(stray[:5])
+            + ", ".join(stray[:5]),
+            assignment=args.assignment,
         )
     big = too_big(changed)
     if big:
-        raise Fail(f"A file is over {COMMIT_LIMIT // 1_000_000} MB and would be committed: {big[0]}. "
-                   f"Move big data under .hill-climb/{args.name}/data/.")
+        refuse(folder, f"A file is over {COMMIT_LIMIT // 1_000_000} MB and would be committed: {big[0]}. "
+                       f"Move big data under .hill-climb/{args.name}/data/.", assignment=args.assignment)
     folder.mkdir(parents=True, exist_ok=True)
     trees = snapshot(roots)
     try:
@@ -668,7 +673,7 @@ def cmd_init(args):
             raise Fail(f"Can't start: {edited_while_scoring(edited, lock)}. A check and its guards must not edit files.")
         drop_new(trees)
     except Fail as error:
-        refuse(folder, str(error))
+        refuse(folder, str(error), assignment=args.assignment)
     finally:
         forget(trees)
     locked = fingerprint(lock) if lock else None
@@ -1353,26 +1358,35 @@ def classify_assignment(aid, a_climb, a_jobs_raw):
 
     if a_jobs and len(valid_jobs) >= 2 and intervals_overlap(valid_jobs):
         ran = "together"
-    elif latest_is_step:
-        ran = "unknown" if choice == "parallel" else "one_at_a_time"
-    elif a_jobs:
-        if len(valid_jobs) == len(a_jobs):
-            round_jobs = [pair for pair in valid_jobs if choice_ts is None or pair[0] >= choice_ts]
-            if choice == "parallel" and planned_ideas and len(round_jobs) < planned_ideas:
-                ran = "unknown"
-            else:
-                ran = "one_at_a_time"
+        one_with_reason = False
+    elif a_jobs and len(valid_jobs) == len(a_jobs) and choice == "parallel":
+        round_jobs = [pair for pair in valid_jobs if choice_ts is None or pair[0] >= choice_ts]
+        if planned_ideas and len(round_jobs) >= planned_ideas:
+            ran = "one_at_a_time"
+            choice_reasons = ["the queue ran them in turn"]
+            one_with_reason = True
         else:
             ran = "unknown"
+            one_with_reason = False
+    elif latest_is_step:
+        ran = "unknown" if choice == "parallel" else "one_at_a_time"
+        one_with_reason = (
+            ran == "one_at_a_time"
+            and applicable_choice is not None
+            and applicable_choice.get("recommendation") == "sequential"
+            and bool(choice_reasons)
+        )
+    elif a_jobs:
+        ran = "one_at_a_time" if len(valid_jobs) == len(a_jobs) else "unknown"
+        one_with_reason = (
+            ran == "one_at_a_time"
+            and applicable_choice is not None
+            and applicable_choice.get("recommendation") == "sequential"
+            and bool(choice_reasons)
+        )
     else:
         ran = "unknown"
-
-    one_with_reason = (
-        ran == "one_at_a_time"
-        and applicable_choice is not None
-        and applicable_choice.get("recommendation") == "sequential"
-        and bool(applicable_choice.get("reasons"))
-    )
+        one_with_reason = False
     return {
         "id": aid,
         "used_tool": used_tool,
@@ -1604,8 +1618,9 @@ def main(argv=None):
         os.chdir(repo() if args.command == "init" else climb_home_dir().parent)
         held = None if args.command in ("status", "list", "kits") else hold_lock()
     except Fail as error:
-        if args.command in ("init", "try", "choose", "record-job", "report"):
-            log_action(action_id, args.command, started_mono, "error", error=str(error))
+        if args.command in ("init", "try", "choose", "record-job"):
+            log_action(action_id, args.command, started_mono, "error",
+                       error=str(error), assignment=getattr(args, "assignment", None))
         print(error, file=sys.stderr)
         return 1
     handlers = {
@@ -1618,8 +1633,9 @@ def main(argv=None):
     try:
         handlers[args.command](args)
     except (Fail, ValueError) as error:
-        if args.command in ("init", "try", "choose", "record-job", "report"):
-            log_action(action_id, args.command, started_mono, "error", error=str(error))
+        if args.command in ("init", "try", "choose", "record-job"):
+            log_action(action_id, args.command, started_mono, "error",
+                       error=str(error), assignment=getattr(args, "assignment", None))
         print(error, file=sys.stderr)
         return 1
     return 0

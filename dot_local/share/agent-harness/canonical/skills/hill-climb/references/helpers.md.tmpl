@@ -41,7 +41,8 @@ Good moments for helpers:
 
 1. Start from the clean climb tree at the current best commit. One climb
    belongs to one assignment: pass `--assignment <id>` at `init` (a second
-   assignment gets its own climb). Run `python3 "$CLIMB" choose` with the
+   assignment gets its own climb; when two climbs share a checkout, pass
+   `--name <name>` to `choose`, `try`, and `record-job`). Run `python3 "$CLIMB" choose` with the
    measured check time and whole-round estimates (`--ideas`, `--independent`,
    `--slots`, `--setup`, `--wait`, `--combine`, `--seq-cpu`, `--par-cpu`, and
    `--seq-extra` when ordinary steps also need a final check), and record the
@@ -73,8 +74,9 @@ Good moments for helpers:
    regression. If the group fails, try smaller groups or
    individual ideas through the same checks.
 5. Track each job in the notes from launch to verdict and log its observed
-   start/end receipt with `python3 "$CLIMB" record-job --job <name> --started
-   <ISO> --ended <ISO>` (kept separate from the `choose` entry). Include scores, guards, elapsed and CPU time, overlap, waits and the
+   start/end receipt with `python3 "$CLIMB" record-job [--name <name>] --job
+   <name> --started <ISO> --ended <ISO>` (kept separate from the `choose`
+   entry). Include scores, guards, elapsed and CPU time, overlap, waits and the
    limiting resource. Report each idea and the combination together, and check
    eligible assignments (`[{"id": "<id>"}]`) against job records
    (`[{"assignment": "<id>", "started": "<ISO>", "ended": "<ISO>"}]`) with
