@@ -156,28 +156,6 @@ pub fn cost_rows(flat: [str], total: f64) -> Vec<CostRow> fails { Stop } {
     costs
 }
 
-/// Reads rows of TURNS.
-pub fn turn_rows(tflat: [str]) -> Read {
-    let turns: Vec<Turn> = []
-    let spans: Vec<Span> = []
-    let no_count = 0u64
-    let j = 0u64
-    while j + 12u64 <= tflat.len() {
-        if tflat[j + 8u64] == "1" {
-            no_count = no_count + 1u64
-        } else {
-            let all_in = u64_of(tflat[j + 4u64])
-            let cached = u64_of(tflat[j + 5u64])
-            let written = u64_of(tflat[j + 6u64])
-            let fresh = if all_in > cached + written { all_in - cached - written } else { 0u64 }
-            turns.push(Turn { thread: tflat[j].clone(), day: tflat[j + 1u64].clone(), provider: cost_provider(tflat[j + 2u64]), model: tflat[j + 3u64].clone(), tokens: [fresh, cached, written, u64_of(tflat[j + 7u64])] })
-            spans.push(Span { id: tflat[j + 11u64].clone(), start: tflat[j + 9u64].clone(), end: tflat[j + 10u64].clone() })
-        }
-        j = j + 12u64
-    }
-    Read { turns: turns, spans: spans, no_count: no_count }
-}
-
 /// Reads number and text of a repository's pull requests: their "Plane:" lines tie the chats linked to them.
 pub fn take_pulls(mut c: Chats, repo: str, pflat: [str]) {
     let k = 0u64
@@ -233,9 +211,11 @@ pub fn written(since: str, until: str, rows: bool, assignments: bool, total: f64
     let emitted: Set<str> = Set.new()
     let placed: Map<str, Placed> = Map.new()
     let chat_of: Map<str, str> = Map.new()
+    let distinct_turns: Set<str> = Set.new()
     for t in 0u64..turns.len() {
         let th = turns[t].thread.clone()
         if th.is_empty() { continue }
+        if !spans[t].id.is_empty() { let _ = distinct_turns.insert(spans[t].id.clone()) }
         let p = place(th, spans[t].start, spans[t].end, book)
         if assignments {
             // TURNS has a row per model, but a turn has one assignment.
@@ -303,7 +283,7 @@ pub fn written(since: str, until: str, rows: bool, assignments: bool, total: f64
     }
     if !by_why.is_empty() { text.push("Why several tasks stay together:\n") }
     by_why.for_each { why, d => text.push(line(why, d, total)) }
-    text.push("\nChats ${seen}, turns with tokens ${turns.len()}, turns without a token count ${no_count}.\n")
+    text.push("\nChats ${seen}, turns with tokens ${distinct_turns.len()}, turns without a token count ${no_count}.\n")
     if nearest_total >= 0.005 {
         text.push("Placed on the nearest reply: ${money(nearest_total)}.\n")
     }

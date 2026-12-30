@@ -622,15 +622,16 @@ for line in {lines!r}:
         def ms(iso):
             return int(datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1000)
 
-        # Antigravity cache: duplicate rid-1 (empty + named, exact window), rid-2 (nearest reply before start), rid-3 (unmapped conv)
+        # Antigravity cache: rid-1 has a named copy on d1 and an unnamed duplicate copy on d2 (must NOT count on d2!),
+        # rid-2 is nearest reply before start on d1, rid-3 is unmapped conv on d1.
         ag_cache = {
             "strings": ["", "gemini-4-neon"],
             "databases": {
                 "/tmp/t3/userdata/providers/antigravity/p/conversations/conv-ag.db": {
                     "m": [[0, 1]],
                     "c": [
-                        [ms(d1 + "T10:00:30Z"), 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 2, [7, "rid-1"]],
                         [ms(d1 + "T10:00:30Z"), 1, 0, 0, 100, 0, 0, 0, 0, 0, 4, 1, [7, "rid-1"]],
+                        [ms(d2 + "T00:00:10Z"), 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 2, [7, "rid-1"]],
                         [ms(d1 + "T09:59:50Z"), 1, 0, 0, 50, 0, 0, 0, 0, 0, 4, 1, [7, "rid-2"]],
                     ],
                 },
@@ -642,7 +643,7 @@ for line in {lines!r}:
         }
         (self.userdata / "usage-antigravity-cache-v1.json").write_text(json.dumps(ag_cache))
 
-        # Scan cache (.changes): Codex cross-midnight (call on d1 and call on d2) + Claude helper on d1 (haiku)
+        # Scan cache (.changes): Codex cross-midnight (call on d1 and call on d2) + Claude subagent helper ONLY (parent stays in SQLite!).
         scan_cache = {
             "models": ["gpt-6.3-astra", "claude-haiku-5-5"],
             "sessions": ["sess-cx", "sess-cl"],
@@ -665,34 +666,51 @@ for line in {lines!r}:
         (self.userdata / "usage-scan-cache-v23.json.changes").write_text(json.dumps(scan_cache))
 
         self.cost(
-            dict(bucket("antigravity", "gemini-4-neon", 0, 10, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=10),
+            dict(bucket("antigravity", "gemini-4-neon", 0, 10, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 200, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=10),
             dict(bucket("codex", "gpt-6.3-astra", 0, 4, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=4),
             dict(bucket("codex", "gpt-6.3-astra", 0, 6, 0, 0, day=d2), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=6),
+            dict(bucket("claude", "claude-opus-5-6", 3, 0, 0, 0, day=d1), totals={"uncachedInputTokens": 100, "cachedInputTokens": 0, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=3),
             dict(bucket("claude", "claude-haiku-5-5", 0, 2, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=2),
         )
         self.tasks(("turn-ag-1", "AGENT-1"), ("turn-cx-1", "AGENT-2"), ("turn-cl-1", "AGENT-3"), since=d1, until=d2)
 
         # Default role summary: Antigravity $10 split 150/200 ($7.50) lead (of which $2.50 nearest) + 50/200 ($2.50) not placed;
-        # Codex $4 (d1) + $6 (d2) = $10 reviewer; Claude helper $2 scout. Total = $22.00 exact.
+        # Codex $4 (d1) + $6 (d2) = $10 reviewer; Claude parent ($3 from SQLite!) + helper ($2 from scan cache) = $5 scout. Total = $25.00 exact.
         res = self.run_it("--since", d1, "--until", d2)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("Placed on the nearest reply: $2.50.", res.stdout)
         self.assertIn("lead                     7.50", res.stdout)
         self.assertIn("reviewer                10.00", res.stdout)
-        self.assertIn("scout                    2.00", res.stdout)
+        self.assertIn("scout                    5.00", res.stdout)
         self.assertIn("not placed               2.50", res.stdout)
-        self.assertIn("total                   22.00", res.stdout)
+        self.assertIn("total                   25.00", res.stdout)
 
-        # Breakdown JSON: exact daily totals ($16 on d1, $6 on d2), nearestReplyCents = 250.
+        # Breakdown JSON: exact daily totals ($19 on d1, $6 on d2), nearestReplyCents = 250, and each job placed accurately.
         bd = self.run_it("--since", d1, "--until", d2, "--breakdown")
         self.assertEqual(bd.returncode, 0, bd.stderr)
         rep = json.loads(bd.stdout)
-        self.assertEqual(rep["totalCents"], 2200)
+        self.assertEqual(rep["totalCents"], 2500)
         self.assertEqual(rep["nearestReplyCents"], 250)
-        by_day = collections.Counter()
+        by_job = collections.Counter()
         for r in rep["rows"]:
-            by_day[r["day"]] += r["cents"]
-        self.assertEqual(dict(by_day), {d1: 1600, d2: 600})
+            by_job[(r["day"], r["job"])] += r["cents"]
+        self.assertEqual(by_job[(d1, "AGENT-1")], 750)
+        self.assertEqual(by_job[(d1, "unassigned")], 250)
+        self.assertEqual(by_job[(d1, "AGENT-2")], 400)
+        self.assertEqual(by_job[(d2, "AGENT-2")], 600)
+        self.assertEqual(by_job[(d1, "AGENT-3")], 500)
+
+        # --breakdown --thread th-ag must exclude unmapped Antigravity calls!
+        bd_th = self.run_it("--since", d1, "--until", d2, "--breakdown", "--thread", "th-ag")
+        self.assertEqual(bd_th.returncode, 0, bd_th.stderr)
+        rep_th = json.loads(bd_th.stdout)
+        self.assertEqual(rep_th["totalCents"], 750)
+        self.assertTrue(all(r["job"] == "AGENT-1" for r in rep_th["rows"]))
+
+        # --thread th-cl dollarsWithoutHelpers must include parent ($3) and EXCLUDE subagent helper ($2)!
+        th_cl = self.run_it("--since", d1, "--until", d1, "--thread", "th-cl")
+        self.assertEqual(th_cl.returncode, 0, th_cl.stderr)
+        self.assertEqual(json.loads(th_cl.stdout)["dollarsWithoutHelpers"], 3.0)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ pub struct CachedCall {
     pub session: str,
     pub tokens: Vec<u64>,
     pub keep_unmapped: bool,
+    pub is_subagent: bool = false,
 }
 
 pub struct TurnWindow {
@@ -53,16 +54,29 @@ pub fn day_of_ms(ts_ms: i64) -> str {
 }
 
 /// Match a call timestamp to a turn window on its provider thread.
-/// 1. Exact turn window [start - 2s, end + 2s] (nearest = false).
+/// 1a. Exact unpadded window [start, end] (nearest = false).
+/// 1b. Padded window [start - 2s, end + 2s], picking closest boundary (nearest = false).
 /// 2. Open turn with no end time and start - 2s <= ts (nearest = false).
-/// 3. Nearest reply fallback on the same thread (nearest = true): last turn started <= ts, else first turn.
+/// 3. Nearest reply fallback on the same thread (nearest = true): smallest distance to any turn window.
 pub fn match_turn(windows: [TurnWindow], ts_ms: i64) -> Option<MatchedTurn> {
     if windows.is_empty() { return .None }
     for w in windows {
-        if w.has_end && w.start_ms >= 0 && w.end_ms >= 0 && (w.start_ms - 2000) <= ts_ms && ts_ms <= (w.end_ms + 2000) {
+        if w.has_end && w.start_ms >= 0 && w.end_ms >= 0 && w.start_ms <= ts_ms && ts_ms <= w.end_ms {
             return .Some(MatchedTurn { id: w.id.clone(), thread: w.thread.clone(), start_iso: w.start_iso.clone(), end_iso: w.end_iso.clone(), nearest: false })
         }
     }
+    let pad_best: Option<MatchedTurn> = .None
+    let pad_dist: i64 = 0
+    for w in windows {
+        if w.has_end && w.start_ms >= 0 && w.end_ms >= 0 && (w.start_ms - 2000) <= ts_ms && ts_ms <= (w.end_ms + 2000) {
+            let d = if ts_ms < w.start_ms { w.start_ms - ts_ms } else { ts_ms - w.end_ms }
+            if pad_best is .None || d < pad_dist {
+                pad_dist = d
+                pad_best = .Some(MatchedTurn { id: w.id.clone(), thread: w.thread.clone(), start_iso: w.start_iso.clone(), end_iso: w.end_iso.clone(), nearest: false })
+            }
+        }
+    }
+    if pad_best is .Some(m) { return .Some(m) }
     let idx = windows.len()
     while idx > 0u64 {
         idx = idx - 1u64
@@ -71,13 +85,21 @@ pub fn match_turn(windows: [TurnWindow], ts_ms: i64) -> Option<MatchedTurn> {
             return .Some(MatchedTurn { id: w.id.clone(), thread: w.thread.clone(), start_iso: w.start_iso.clone(), end_iso: w.end_iso.clone(), nearest: false })
         }
     }
-    let prev: Option<MatchedTurn> = .None
+    let best: Option<MatchedTurn> = .None
+    let best_dist: i64 = 0
     for w in windows {
-        if w.start_ms >= 0 && w.start_ms <= ts_ms {
-            prev = .Some(MatchedTurn { id: w.id.clone(), thread: w.thread.clone(), start_iso: w.start_iso.clone(), end_iso: w.end_iso.clone(), nearest: true })
+        if w.start_ms < 0 { continue }
+        let d = if w.has_end && w.end_ms >= 0 {
+            if ts_ms < w.start_ms { w.start_ms - ts_ms } else if ts_ms > w.end_ms { ts_ms - w.end_ms } else { 0 }
+        } else {
+            if ts_ms < w.start_ms { w.start_ms - ts_ms } else { ts_ms - w.start_ms }
+        }
+        if best is .None || d < best_dist {
+            best_dist = d
+            best = .Some(MatchedTurn { id: w.id.clone(), thread: w.thread.clone(), start_iso: w.start_iso.clone(), end_iso: w.end_iso.clone(), nearest: true })
         }
     }
-    if prev is .Some(m) { return .Some(m) }
+    if best is .Some(m) { return .Some(m) }
     let first = windows[0u64]
     .Some(MatchedTurn { id: first.id.clone(), thread: first.thread.clone(), start_iso: first.start_iso.clone(), end_iso: first.end_iso.clone(), nearest: true })
 }
@@ -180,9 +202,10 @@ pub fn parse_antigravity_bytes(bytes: [u8], t0_ms: i64, t1_ms: i64) -> Vec<Cache
                     let .Some(row) = carr.next_elem()? else { break }
                     if row.kind()? != .Array { continue }
                     let .Some(e0) = row.next_elem()? else { continue }
+                    if e0.kind()? != .Number { continue }
                     let ts = e0.as_i64()?
-                    if ts < t0_ms || ts >= t1_ms { continue }
                     let .Some(e1) = row.next_elem()? else { continue }
+                    if e1.kind()? != .Number { continue }
                     let midx = e1.as_u64()?
                     let raw_m = if midx < strings.len() { strings[midx].clone() } else { "" }
                     let model = if !raw_m.is_empty() { raw_m.clone() } else { default_model.clone() }
@@ -192,6 +215,7 @@ pub fn parse_antigravity_bytes(bytes: [u8], t0_ms: i64, t1_ms: i64) -> Vec<Cache
                     let .Some(e4) = row.next_elem()? else { continue }
                     let .Some(e5) = row.next_elem()? else { continue }
                     let .Some(e6) = row.next_elem()? else { continue }
+                    if e3.kind()? != .Number || e4.kind()? != .Number || e5.kind()? != .Number || e6.kind()? != .Number { continue }
                     let unc = e3.as_u64()?
                     let cac = e4.as_u64()?
                     let cw = e5.as_u64()?
@@ -213,7 +237,7 @@ pub fn parse_antigravity_bytes(bytes: [u8], t0_ms: i64, t1_ms: i64) -> Vec<Cache
                     let has_named = !raw_m.is_empty()
                     let keep = match by_rid.lookup(dkey) {
                         .None => true
-                        .Some(prev) => !prev.has_named && has_named
+                        .Some(prev) => (!prev.has_named && has_named) || (prev.has_named == has_named && ts < prev.ts_ms)
                     }
                     if keep {
                         by_rid.insert(dkey, AgEntry { has_named: has_named, model: model, ts_ms: ts, conv_id: conv_id.clone(), tokens: [unc, cac, cw, outp] })
@@ -224,6 +248,7 @@ pub fn parse_antigravity_bytes(bytes: [u8], t0_ms: i64, t1_ms: i64) -> Vec<Cache
     }
     let out: Vec<CachedCall> = []
     by_rid.for_each { _k, e =>
+        if e.ts_ms < t0_ms || e.ts_ms >= t1_ms { return }
         out.push(CachedCall {
             ts_ms: e.ts_ms,
             day: day_of_ms(e.ts_ms),
@@ -239,6 +264,7 @@ pub fn parse_antigravity_bytes(bytes: [u8], t0_ms: i64, t1_ms: i64) -> Vec<Cache
 
 priv struct ScanFile {
     pub provider: str,
+    pub is_subagent: bool,
     pub calls: Vec<ScanRow>,
 }
 
@@ -250,7 +276,7 @@ priv struct ScanRow {
     pub dedup: str,
 }
 
-priv fn parse_scan_into(bytes: [u8], t0_ms: i64, t1_ms: i64, mut merged: Map<str, ScanFile>) fails { std.json.Bad } {
+priv fn parse_scan_into(bytes: [u8], mut merged: Map<str, ScanFile>) fails { std.json.Bad } {
     let root = std.json.Cursor.new(bytes)
     let models: Vec<str> = []
     let sessions: Vec<str> = []
@@ -288,6 +314,7 @@ priv fn parse_scan_into(bytes: [u8], t0_ms: i64, t1_ms: i64, mut merged: Map<str
                 }
             }
             if prov != "claude" && prov != "codex" { continue }
+            let is_subagent = prov == "claude" && fpath.contains("/subagents/")
             let rows: Vec<ScanRow> = []
             if r_cursor is .Some(rarr_val) {
                 let rarr = rarr_val
@@ -297,7 +324,6 @@ priv fn parse_scan_into(bytes: [u8], t0_ms: i64, t1_ms: i64, mut merged: Map<str
                     let .Some(e0) = row.next_elem()? else { continue }
                     if e0.kind()? != .Number { continue }
                     let ts = e0.as_i64()?
-                    if ts < t0_ms || ts >= t1_ms { continue }
                     let .Some(e1) = row.next_elem()? else { continue }
                     let .Some(e2) = row.next_elem()? else { continue }
                     if e1.kind()? != .Number || e2.kind()? != .Number { continue }
@@ -328,9 +354,56 @@ priv fn parse_scan_into(bytes: [u8], t0_ms: i64, t1_ms: i64, mut merged: Map<str
                     })
                 }
             }
-            merged.insert(fpath, ScanFile { provider: prov, calls: rows })
+            merged.insert(fpath, ScanFile { provider: prov, is_subagent: is_subagent, calls: rows })
         }
     }
+}
+
+pub fn parse_scan_bytes(base_bytes: Option<[u8]>, changes_bytes: Option<[u8]>, t0_ms: i64, t1_ms: i64) -> Vec<CachedCall> fails { std.json.Bad } {
+    let merged: Map<str, ScanFile> = Map.new()
+    if base_bytes is .Some(b) { parse_scan_into(b, mut merged)? }
+    if changes_bytes is .Some(c) { parse_scan_into(c, mut merged)? }
+    let by_key: Map<str, CachedCall> = Map.new()
+    merged.for_each { _p, sf =>
+        for r in sf.calls.view_of() {
+            let dkey = if !r.dedup.is_empty() {
+                "${sf.provider}\t${r.dedup}"
+            } else {
+                "${sf.provider}\t${r.session}\t${r.ts_ms}\t${r.tokens[0u64]}\t${r.tokens[1u64]}\t${r.tokens[2u64]}\t${r.tokens[3u64]}"
+            }
+            let keep = match by_key.lookup(dkey) {
+                .None => true
+                .Some(prev) => r.ts_ms < prev.ts_ms
+            }
+            if keep {
+                by_key.insert(dkey, CachedCall {
+                    ts_ms: r.ts_ms,
+                    day: "",
+                    provider: sf.provider.clone(),
+                    model: r.model.clone(),
+                    session: r.session.clone(),
+                    tokens: r.tokens.clone(),
+                    keep_unmapped: false,
+                    is_subagent: sf.is_subagent,
+                })
+            }
+        }
+    }
+    let out: Vec<CachedCall> = []
+    by_key.for_each { _k, c =>
+        if c.ts_ms < t0_ms || c.ts_ms >= t1_ms { return }
+        out.push(CachedCall {
+            ts_ms: c.ts_ms,
+            day: day_of_ms(c.ts_ms),
+            provider: c.provider.clone(),
+            model: c.model.clone(),
+            session: c.session.clone(),
+            tokens: c.tokens.clone(),
+            keep_unmapped: false,
+            is_subagent: c.is_subagent,
+        })
+    }
+    out
 }
 
 /// Load deduplicated Claude/Codex calls in [t0_ms, t1_ms) from usage-scan-cache-v23.json (+ .changes).
@@ -349,37 +422,13 @@ pub fn load_scan_cache(userdata: str, t0_ms: i64, t1_ms: i64) -> Option<Vec<Cach
         let base_ms = try { std.sys.Fs.stat(base)?.modified.ns / 1_000_000 } catch { _ => t0_ms }
         base_ms >= t0_ms - DAY_MS
     }
-    let merged: Map<str, ScanFile> = Map.new()
-    if read_base {
-        let bytes = try { std.sys.Fs.read(base)? } catch { _ => return .None }
-        let ok = try { parse_scan_into(bytes.view_of(), t0_ms, t1_ms, mut merged)?; true } catch { _ => false }
-        if !ok { return .None }
-    }
-    if has_changes {
-        let bytes = try { std.sys.Fs.read(changes)? } catch { _ => return .None }
-        let ok = try { parse_scan_into(bytes.view_of(), t0_ms, t1_ms, mut merged)?; true } catch { _ => false }
-        if !ok { return .None }
-    }
-    let seen: Set<str> = Set.new()
-    let out: Vec<CachedCall> = []
-    merged.for_each { _p, sf =>
-        for r in sf.calls.view_of() {
-            let dkey = if !r.dedup.is_empty() {
-                "${sf.provider}\t${r.dedup}"
-            } else {
-                "${sf.provider}\t${r.session}\t${r.ts_ms}\t${r.tokens[0u64]}\t${r.tokens[1u64]}\t${r.tokens[2u64]}\t${r.tokens[3u64]}"
-            }
-            if !seen.insert(dkey) { continue }
-            out.push(CachedCall {
-                ts_ms: r.ts_ms,
-                day: day_of_ms(r.ts_ms),
-                provider: sf.provider.clone(),
-                model: r.model.clone(),
-                session: r.session.clone(),
-                tokens: r.tokens.clone(),
-                keep_unmapped: false,
-            })
-        }
-    }
-    .Some(out)
+    let base_buf: Option<Vec<u8>> = if read_base {
+        try { .Some(std.sys.Fs.read(base)?) } catch { _ => return .None }
+    } else { .None }
+    let changes_buf: Option<Vec<u8>> = if has_changes {
+        try { .Some(std.sys.Fs.read(changes)?) } catch { _ => return .None }
+    } else { .None }
+    let bview: Option<[u8]> = match base_buf { .Some(v) => .Some(v.view_of()), .None => .None }
+    let cview: Option<[u8]> = match changes_buf { .Some(v) => .Some(v.view_of()), .None => .None }
+    try { .Some(parse_scan_bytes(bview, cview, t0_ms, t1_ms)?) } catch { _ => .None }
 }

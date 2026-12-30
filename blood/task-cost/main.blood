@@ -55,7 +55,7 @@ priv fn q(db: str, sql: str, p1: str, p2: str, nparams: i32, ncols: i32) -> Vec<
 priv const COST_HEAD: str = "select json_extract(?1,'$.contractVersion'), json_extract(?1,'$.timeZone'), coalesce(json_extract(?1,'$.costUsd'),0), coalesce(json_extract(?1,'$.unpricedRecords'),0)"
 priv const COST_ROWS: str = "select json_extract(value,'$.day'), json_extract(value,'$.provider'), json_extract(value,'$.model'), coalesce(json_extract(value,'$.costUsd'),0), coalesce(json_extract(value,'$.categoryCostUsd.input'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheRead'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheWrite'),0), coalesce(json_extract(value,'$.categoryCostUsd.output'),0), coalesce(json_extract(value,'$.totals.uncachedInputTokens'),0), coalesce(json_extract(value,'$.totals.cachedInputTokens'),0), coalesce(json_extract(value,'$.totals.cacheCreationTokens'),0), coalesce(json_extract(value,'$.totals.outputTokens'),0), coalesce(json_extract(value,'$.t3CostUsd'),0) from json_each(?1,'$.buckets')"
 /// Turns have no index on time: start from the provider threads updated since the day before `since` so cross-midnight and open turns are found.
-priv const TURNS_EXT: str = "with x as (select t.provider_turn_id id, t.provider_thread_id pth, t.thread_id th, coalesce(substr(t.completed_at,1,10), substr(t.started_at,1,10), '') d, coalesce(t.started_at,t.completed_at,'') st, coalesce(t.completed_at,'') en, p.driver dr, json_extract(t.payload_json,'$.turnTokenUsage') u, coalesce(json_extract(t.payload_json,'$.nativeTurnRef.nativeId'),'') nat from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id where p.updated_at >= ?1 and (t.completed_at >= ?1 or (t.completed_at is null and t.started_at >= ?1)) and coalesce(t.started_at,t.completed_at) < ?2) select th, d, dr, coalesce(m.value,''), coalesce(json_extract(u,'$.inputTokens'),0), coalesce(json_extract(u,'$.cachedInputTokens'),0), coalesce(json_extract(u,'$.cacheCreationTokens'),0), coalesce(json_extract(u,'$.outputTokens'),0), case when u is null or json_extract(u,'$.usageStatus') = 'unavailable' then 1 else 0 end, st, en, x.id, x.pth, x.nat from x left join json_each(json_extract(x.u,'$.models')) m"
+priv const TURNS_EXT: str = "with x as (select t.provider_turn_id id, t.provider_thread_id pth, t.thread_id th, coalesce(substr(t.completed_at,1,10), substr(t.started_at,1,10), '') d, coalesce(t.started_at,t.completed_at,'') st, coalesce(t.completed_at,'') en, p.driver dr, json_extract(t.payload_json,'$.turnTokenUsage') u, coalesce(json_extract(t.payload_json,'$.nativeTurnRef.nativeId'),'') nat from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id where p.updated_at >= ?1 and (t.completed_at >= ?1 or t.completed_at is null) and coalesce(t.started_at,t.completed_at) < ?2) select th, d, dr, coalesce(m.value,''), coalesce(json_extract(u,'$.inputTokens'),0), coalesce(json_extract(u,'$.cachedInputTokens'),0), coalesce(json_extract(u,'$.cacheCreationTokens'),0), coalesce(json_extract(u,'$.outputTokens'),0), case when u is null or json_extract(u,'$.usageStatus') = 'unavailable' then 1 else 0 end, st, en, x.id, x.pth, x.nat from x left join json_each(json_extract(x.u,'$.models')) m"
 priv const PROVIDER_THREADS: str = "select provider_thread_id, thread_id, driver, coalesce(json_extract(payload_json,'$.nativeThreadRef.nativeId'),'') from orchestration_v2_projection_provider_threads where updated_at >= ?1"
 priv const THREAD_COLS: str = "select thread_id, coalesce(json_extract(payload_json,'$.lineage.parentThreadId'),''), title, coalesce((select group_concat(json_extract(value,'$.repository') || '#' || json_extract(value,'$.number'), ' ') from json_each(payload_json,'$.pullRequests')),''), created_at, coalesce(json_extract(payload_json,'$.lineage.workflowStep'),0) from orchestration_v2_projection_threads"
 priv const PR_ROWS: str = "select json_extract(value,'$.number'), coalesce(json_extract(value,'$.body'),'') from json_each(?1)"
@@ -121,13 +121,16 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
     }
 
     // Turns and their windows (from prev_day so cross-midnight and open turns are included).
-    let tflat = q(db, TURNS_EXT, prev_day, "${until}~", 2, 14)?
+    let tflat = q(db, TURNS_EXT, prev_day, next_day, 2, 14)?
     let turns: Vec<Turn> = []
     let spans: Vec<Span> = []
+    let sqlite_turns: Vec<Turn> = []
+    let sqlite_spans: Vec<Span> = []
     let windows_by_pth: Map<str, Vec<TurnWindow>> = Map.new()
     let seen_win: Set<str> = Set.new()
     let empty_turns: Set<str> = Set.new()
     let recovered_turns: Set<str> = Set.new()
+    let main_cached_turns: Set<str> = Set.new()
     let j = 0u64
     while j + 14u64 <= tflat.len() {
         let th = tflat[j].clone()
@@ -162,25 +165,18 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
         }
         let in_range = if !en.is_empty() { en >= since && en < next_day } else { st >= since && st < next_day }
         if assignments {
-            // Emit every turn overlapping [since, until], including unavailable and cross-midnight turns.
-            let overlaps = (st >= prev_day && st < next_day) && (en.is_empty() || en >= since)
-            if overlaps {
-                turns.push(Turn { thread: th, day: day, provider: prov, model: model, tokens: [0u64, 0u64, 0u64, 0u64] })
-                spans.push(Span { id: tid, start: st.clone(), end: if en.is_empty() { st } else { en } })
-            }
+            turns.push(Turn { thread: th, day: day, provider: prov, model: model, tokens: [0u64, 0u64, 0u64, 0u64] })
+            spans.push(Span { id: tid, start: st.clone(), end: if en.is_empty() { st } else { en } })
         } else if in_range {
             if unavail {
                 let _ = empty_turns.insert(tid)
             } else {
-                let use_cache = (prov == "antigravity" && has_ag) || ((prov == "claude" || prov == "codex") && has_scan)
-                if !use_cache {
-                    let all_in = u64_of(tflat[j + 4u64])
-                    let cached = u64_of(tflat[j + 5u64])
-                    let written_tok = u64_of(tflat[j + 6u64])
-                    let fresh = if all_in > cached + written_tok { all_in - cached - written_tok } else { 0u64 }
-                    turns.push(Turn { thread: th, day: day, provider: prov, model: model, tokens: [fresh, cached, written_tok, u64_of(tflat[j + 7u64])] })
-                    spans.push(Span { id: tid, start: st.clone(), end: if en.is_empty() { st } else { en } })
-                }
+                let all_in = u64_of(tflat[j + 4u64])
+                let cached = u64_of(tflat[j + 5u64])
+                let written_tok = u64_of(tflat[j + 6u64])
+                let fresh = if all_in > cached + written_tok { all_in - cached - written_tok } else { 0u64 }
+                sqlite_turns.push(Turn { thread: th, day: day, provider: prov, model: model, tokens: [fresh, cached, written_tok, u64_of(tflat[j + 7u64])] })
+                sqlite_spans.push(Span { id: tid, start: st.clone(), end: if en.is_empty() { st } else { en } })
             }
         }
         j = j + 14u64
@@ -219,21 +215,26 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
                     match match_turn(ws.view_of(), call.ts_ms) {
                         .Some(m) => {
                             let _ = recovered_turns.insert(m.id.clone())
+                            if !call.is_subagent { let _ = main_cached_turns.insert(m.id.clone()) }
                             turns.push(Turn { thread: m.thread, day: cday, provider: cprov, model: cmodel, tokens: ctoks, nearest: m.nearest })
                             spans.push(Span { id: m.id, start: m.start_iso, end: m.end_iso })
                         }
                         .None => {
-                            let th = pth_to_th.lookup(pth) ?? ""
-                            if !th.is_empty() {
-                                turns.push(Turn { thread: th, day: cday.clone(), provider: cprov, model: cmodel, tokens: ctoks })
-                                spans.push(Span { id: "", start: "${cday}T00:00:00Z", end: "${cday}T00:00:00Z" })
-                            } else if call.keep_unmapped {
+                            if call.keep_unmapped {
                                 turns.push(Turn { thread: "", day: cday, provider: cprov, model: cmodel, tokens: ctoks })
                                 spans.push(Span { id: "", start: "", end: "" })
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+    if !assignments {
+        for si in 0u64..sqlite_turns.len() {
+            if !main_cached_turns.contains(sqlite_spans[si].id) {
+                turns.push(sqlite_turns[si].clone())
+                spans.push(sqlite_spans[si].clone())
             }
         }
     }
