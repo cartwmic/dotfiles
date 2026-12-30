@@ -454,18 +454,15 @@ async function settle() {
       const retry = given.cut && record.marks[id]?.cut && !closed && old.reason === reason && previous.loss === given.cut.loss &&
         previous.impact === detail && previous.recommendation === given.cut.recommendation && previous.list === given.cut.list && !!old.card === owner;
       const cur = record.marks[id];
-      const wrongOwnerRetry = wrongOwner && cur?.card && !closed && (!answer || answer.choice === "approve") && cur.mark === "declined" &&
+      const wrongOwnerRetry = wrongOwner && cur?.card && cur.card !== "asking" && !closed && (!answer || answer.choice === "approve") && cur.mark === "declined" &&
         cur.reason === reason && cur.proof === given.proof &&
         cur.question === given.question && cur.approveText === given.approveText && cur.rejectText === given.rejectText &&
         JSON.stringify(cur.story ?? null) === JSON.stringify(settleStory);
       if (wrongOwnerRetry) Object.assign(given, { at: cur.at, card: cur.card });
-      const recovered = wrongOwner && !wrongOwnerRetry && !pending && answer?.choice === "approve" && answer.key?.startsWith(prefix) &&
-        answer.decision === markQuestion(record, id, given).decision ? answer : null;
-      if (recovered) Object.assign(given, { at: recovered.key.slice(prefix.length), card: recovered.id });
-      if (wrongOwner && !wrongOwnerRetry && !recovered && pending) {
-        throw Error("Resolve the earlier owner request first. Withdraw the pending request before opening a new one");
+      if (wrongOwner && !wrongOwnerRetry && pending) {
+        throw Error("An owner request for " + id + " is already pending; wait for the owner's answer before retrying");
       }
-      if (owner && ((!retry && !wrongOwnerRetry && !recovered) || old?.card === "asking")) {
+      if (owner && ((!retry && !wrongOwnerRetry) || old?.card === "asking")) {
         if (answer && answer.choice !== "approve") throw Error("The owner said no to " + id + ". Fix it");
         const again = (await refusedBefore(record, key => key === prefix ? answer : io.evidence("answer", key))).find(item => item.id === id);
         if (again) throw Error(id + " is " + again.before + " again, and the owner said no to this fault. Fix it");
@@ -486,8 +483,6 @@ async function settle() {
       if (owner) {
         if (wrongOwnerRetry) {
           console.log("Already asked the owner: card " + given.card);
-        } else if (recovered) {
-          console.log("Recovered approved owner card " + given.card);
         } else if (given.card === "asking") {
           const background = formatStory(settleStory);
           given.card = askCard({ ...markQuestion(record, id, given), story: settleStory, background });
