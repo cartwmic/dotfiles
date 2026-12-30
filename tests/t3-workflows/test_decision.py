@@ -678,13 +678,15 @@ same(rows.find((x) => x.outcome === 'answered').hasReason, true, 'hasReason');
 // a start input written the Coordinator's way: the command of `decision-open --help` (quoted heredoc, validated and compacted by jq, then `t3 workflow start`), read out of that text and run
 fresh();
 const c = RULES.c16;
-const body = '{"key":"k2","decision":"Don\'t merge \\"it\\"?","recommendation":"hold","choices":["yes","no"],"links":[{"label":"PR","url":"https://example.test/pr/2"}],"replyThreadId":"reply-thread"}';
+const body = '{"key":"k2","background":"2026-01-01 A large list delayed 3 searches. No fix proved.","decision":"Don\'t merge \\"it\\"?","recommendation":"hold","choices":["yes","no"],"links":[{"label":"PR","url":"https://example.test/pr/2"}],"replyThreadId":"reply-thread"}';
 const argv = runRuleCommand(`${c.open}\n${body}\n${c.close}`);
 same(argv.slice(0, 4), ['workflow', 'start', 'decision', '--key'], 'the start command');
 same(argv[argv.indexOf('--key') + 1], 'k2', 'the key');
 const input = argv[argv.indexOf('--input') + 1];
 const s = await sim.start('k2', JSON.parse(input));
 const q = sim.questions('decision')[0];
+same(q.request.data.background, JSON.parse(body).background, 'writer notes survive');
+if (q.request.title.includes('A large list')) fail('background in card title');
 if (!q.request.title.includes('Don\'t merge "it"?')) fail(`the title lost the quotes: ${q.request.title}`);
 // the gate command (`decision-answer --help`): the same recipe with a note, ending in the cleanup
 const g = runRuleCommand(`${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}\n${OUT_NOTE}\n${RULES.p26.close}`);
@@ -999,7 +1001,10 @@ same(toThread(REPLY).length, 0, 'no reply on a timeout');
 if (rows.some((x) => x.outcome === 'answered')) fail('answered row on a timeout');
 // withdraw on a card with no timeout records withdrawn, not timeout; missing travels in data when given
 fresh();
-const s = await sim.start('k1', base({ missing: 'Drops the off switch.' }));
+const background = '2026-01-01 One test failed. Its cause is unknown.';
+const s = await sim.start('k1', base({ background, missing: 'Drops the off switch.' }));
+if (!newCards('coord-thread')[0].stdin.includes(background)) fail('announcement lost the background');
+if (!decMod.offNoticeText({ ...base(), background, links: [], choices: [] }).includes(background)) fail('inbox-off message lost the background');
 const q = sim.questions('decision')[0];
 same(q.request.data.missing, 'Drops the off switch.', 'missing in request.data');
 if (!q.request.title.endsWith(' Missing: Drops the off switch.')) fail(`title missing Missing line: ${q.request.title}`);

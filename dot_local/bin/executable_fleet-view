@@ -10,6 +10,7 @@ Outside a chat the default covers the last day.
 
 fleet.jsonl records UTC, thread, action, duration, outcome and source errors.
 Check-ins include decision and group counts, chat span, merges and output size.
+Catch-ups also log pace_scan and pace_outcome from the last non-test scan or a missing or unreadable source.
 An item lookup records the check-in and run it refers to.
 
 Gate counts (null when the read behind one failed, never 0):
@@ -27,6 +28,7 @@ import fcntl
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import json
 import os
 from pathlib import Path
@@ -62,6 +64,7 @@ UNREAD = {
     "actions": "refused merges", "workflows": "alerts", "notes": "notes from the Coordinator",
     "paused_since": "how long jobs were paused", "talk": "what was said in this chat",
     "unread_results": "unread reports and answers", "plane_context": "owner ask context from Plane",
+    "background": "older card background",
     "owner_context": "owner ask context", "pace_check": "allowance holds", "handoffs": "board wait lines",
 }
 
@@ -273,7 +276,7 @@ def strip_card_key(question, card_key=None):
     return CARD_KEY.sub("", question)
 
 
-def need_of(row):
+def need_of(row, paragraphs=None):
     question, recommendation = str(row.get("question") or "").strip(), str(row.get("recommendation") or "").strip()
     missing = flat(row.get("missing")) if isinstance(row.get("missing"), str) and row.get("missing").strip() else ""
     also = [flat(a["text"]) for a in row.get("also_recommended") or [] if isinstance(a, dict) and a.get("text")]
@@ -326,6 +329,10 @@ def need_of(row):
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
+        "background": list(dict.fromkeys(
+            note for card in [row, *(row.get("folded_cards") or [])] if isinstance(card, dict)
+            if isinstance(note := card.get("background") or (paragraphs or {}).get(card.get("runId")), str) and note.strip()
+        )),
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
         "choices": [c if isinstance(c, dict) else {"value": c} for c in row.get("choices") or []],
@@ -340,6 +347,7 @@ def undelivered_row(decision):
     asked = decision["asked"]
     return {"kind": "card", "runId": decision["runId"], "question": "%s: %s" % (decision["key"] or "question", asked.get("decision") or decision["title"]),
             "recommendation": asked.get("recommendation"), "missing": asked.get("missing"), "choices": asked.get("choices"), "links": asked.get("links"),
+            "background": asked.get("background"),
             "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or "",
             **({"card_key": decision["key"]} if decision.get("key") else {}),
             **({"intent": asked["intent"]} if isinstance(asked.get("intent"), dict) else {})}
@@ -455,7 +463,7 @@ def gather_view(data, now, compact=False, results_since=None):
     lost = [undelivered_row(d) for d in db["decisions_ended"] if d["outcome"] == "off-undelivered"]
     chat = [d for d in db["decisions_ended"] if d["outcome"] == "off"]
     answered = [d for d in db["decisions_ended"] if d["outcome"] not in ("off", "off-undelivered")]
-    needs = order_needs([need_of(row) for row in [r for r in rows if r["section"] == "needs"] + lost])
+    needs = order_needs([need_of(row, data.get("paragraphs")) for row in [r for r in rows if r["section"] == "needs"] + lost])
     groups = {
         "Working": threads["working"],
         "Active jobs": [run_name(run) for run in jobs],
@@ -485,6 +493,7 @@ def need_lines(need, now, *, expand_cached=False):
     out = ["**%d. %s%s**%s" % (need["n"], need["kind"].capitalize(), age, suffix)]
     if saved:
         out.append("[CACHED — check against full item; key=%s] %s" % (tag, saved))
+    out.extend(need.get("background", []))
     if need["request"]:
         out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
         for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
@@ -516,6 +525,7 @@ def answer_lines(need, shot):
                 % (need["reply_to"] or "the Coordinator, who finds out who asked")]
     asked = fs.parse_time(shot["utc"]).astimezone().strftime("%H:%M")
     return ["", "From the check-in of %s. To answer it, with <n> 1 for the first try and <choice> copied from the answers above:" % asked, "",
+            "For an approval or override on a decision card, append --owner-message '<messageId>' from the owner's reply in Main.",
             "    decision-answer send --run %s --wait %s --id ans-%s-<n> --choice '<choice>'" % (quote_shell(need["runId"]), quote_shell(need["name"]), need["runId"])]
 
 
@@ -1322,6 +1332,15 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         errors["talk"] = talk_error
     if unread_error:
         errors["unread_results"] = unread_error
+    try:
+        paragraphs = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
+        if not isinstance(paragraphs, dict):
+            raise ValueError
+        data["paragraphs"] = paragraphs
+    except FileNotFoundError:
+        pass
+    except (ValueError, OSError):
+        errors["background"] = "Could not read older card paragraphs."
     view = gather_view(data, now, compact, since)
     needs, groups = view["needs"], view["groups"]
     ctx_bundle = None
@@ -1572,6 +1591,11 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += in_flight_lines
+    if main or thread == "cli":
+        entry, read_error = last_allowances(state_dir() / "workflows.jsonl")
+        row["pace_scan"] = entry.get("checkedAt") or entry.get("utc")
+        row["pace_outcome"] = "unreadable" if read_error else entry.get("outcome", "ok" if entry else "missing")
+        lines += pace_table(entry, now)
     lines += rendered_group_sections
     lines += held_section_lines
     if omitted_counts:
@@ -1721,13 +1745,82 @@ def last_allowances(path):
                 if "allowances" not in line:
                     continue
                 entry = fs.json_object(line)
-                if entry.get("action") == "allowances" and not entry.get("test"):
+                if entry.get("action") == "allowances" and not (entry.get("test") or entry.get("isTest")):
                     last = entry
     except FileNotFoundError:
         pass
     except (OSError, UnicodeError) as error:
         return {}, "%s: %s" % (path.name, one_line(error, 200))
     return last, None
+
+
+def pace_table(entry, now):
+    pacific = ZoneInfo("America/Los_Angeles")
+
+    def when(t):
+        return t.astimezone(pacific).strftime("%b %-d %-I:%M %p").replace("AM", "am").replace("PM", "pm") if t else "—"
+
+    def number(n):
+        if type(n) not in (float, int) or not 0 <= n < float("inf"):
+            return "—"
+        return "<0.01" if 0 < n < .01 else f"{n:.2f}".rstrip("0").rstrip(".")
+
+    providers = {"claudeAgent": "Claude", "codex": "Codex", "antigravity": "Google", "cursor": "Cursor"}
+    primary = ["Claude", "Codex", "Google", "Claude on Google's plan"]
+    plans = {name: [] for name in primary}
+    items = entry.get("allowances")
+    if isinstance(items, list) and entry.get("outcome") != "off":
+        for a in items:
+            if not isinstance(a, dict) or a.get("kind") not in ("weekly", "monthly"):
+                continue
+            driver = str(a.get("driver") or "Unknown")
+            scope = str(a.get("scope") or "")
+            if driver == "antigravity" and scope == "Claude and GPT":
+                name = "Claude on Google's plan"
+            else:
+                provider = providers.get(driver, driver)
+                name = scope if scope.startswith(provider + " ") else (provider + " " + scope).strip()
+            if a["kind"] == "monthly":
+                name += " monthly"
+            name = one_line(name, 100).replace("|", "／")
+            plans.setdefault(name, []).append(a)
+    stamp = fs.parse_time(entry.get("checkedAt") or entry.get("utc"))
+    lines = ["", "# Allowance pace",
+             "Pacific time. Last scan %s. Claude and Codex report whole points." % when(stamp),
+             "", "| Plan | Left | Renews | Target | Used per hour (points, last period) | May use per hour (points) | Lasts until | Read at |",
+             "|---|---|---|---|---|---|---|---|"]
+    rows = [(name if len(group) < 2 else f"{name} {i}", a)
+            for name, group in plans.items() for i, a in enumerate(group or [{}], 1)]
+    for name, a in rows:
+        read = fs.parse_time(a.get("readingAt"))
+        reset = fs.parse_time(a.get("resetsAt"))
+        left = number(a.get("left"))
+        if (a.get("state") == "not known" or left == "—" or not read
+                or not timedelta() <= now - read <= timedelta(hours=2) or (reset and reset <= now)):
+            lines.append(f"| {name} | — | — | — | — | — | too few readings to say | {when(read)} |")
+            continue
+        order = a["expected"] if isinstance(a.get("expected"), dict) else {}
+        target = fs.parse_time(order.get("resetsAt"))
+        goal = f"{number(order.get('keep'))}% by {when(target)}" if target else "Renewal"
+        if not target and a.get("heldBack"):
+            goal = f"{number(a['heldBack'])}% at renewal"
+        budget = number(a.get("mayUsePerHour"))
+        recent = a["recent"] if isinstance(a.get("recent"), dict) else {}
+        rate = number(recent.get("perHour"))
+        minutes = recent.get("minutes")
+        used = f"{rate} ({minutes} min)" if rate != "—" and type(minutes) is int and 30 <= minutes <= 60 else "—"
+        lasts = when(fs.parse_time(recent.get("lastsUntil"))) if used != "—" else "too few readings to say"
+        if target and recent.get("aboveTarget") and used != "—":
+            lasts = f"Above {number(order.get('keep'))}% at {when(target)}"
+        if now - read >= timedelta(hours=1):
+            lasts = "Reading at least an hour old" + (f", {lasts}" if used == "—" else "")
+            used, budget = "—", "—"
+        if target and target <= now:
+            goal, budget = "Target ended", "—"
+            if used != "—":
+                lasts = "Awaiting next scan"
+        lines.append(f"| {name} | {left}% | {when(reset)} | {goal} | {used} | {budget} | {lasts} | {when(read)} |")
+    return lines
 
 
 LEAD_ALLOWANCE_ORDER = ("Claude weekly allowance", "Antigravity weekly allowance", "Codex weekly allowance")

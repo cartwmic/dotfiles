@@ -30,6 +30,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from collections import namedtuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves it out
@@ -51,7 +52,11 @@ def has_local_reading():
     state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     try:
         with open(os.path.join(state, "steward-checks/allowances/history.jsonl"), encoding="utf-8") as history:
+            damaged = False
             for raw in history:
+                if not raw.strip():
+                    continue
+                damaged = True
                 try:
                     row = json.loads(raw)
                     if isinstance(row, dict) and isinstance(row.get("account"), str) and isinstance(row.get("at"), str):
@@ -59,7 +64,9 @@ def has_local_reading():
                         return True
                 except ValueError:
                     continue
-    except (OSError, UnicodeError):
+            if damaged:
+                raise ValueError("no valid allowance reading")
+    except FileNotFoundError:
         pass
     return False
 
@@ -187,24 +194,36 @@ def decide(harness, raw):
     if call is None:
         return None
     if call.tool in STARTS:
+        started = time.monotonic()
+
+        def decision(action, reason, refusal=None):
+            vouch_adapter.log_row({"action_id": str(uuid.uuid4()), "action": action, "rule": "lead-next", "tool": call.tool, "harness": harness,
+                                   "reason": reason, "duration_s": round(time.monotonic() - started, 3)})
+            return refusal
+
         picker = os.path.expanduser("~/.local/share/blood/bin/lead-next")
         command = shutil.which("lead-next")
         try:
-            if not command or not os.path.samefile(command, picker) or not has_local_reading():
-                return None
+            if not command or not os.path.samefile(command, picker):
+                return decision("allow", "picker unavailable")
+            if not has_local_reading():
+                return decision("allow", "no local reading")
+            state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+            manual = os.path.exists(os.path.join(state, "steward-checks/allowances/manual"))
             out = subprocess.check_output(
                 [picker, "--check-launch", call.tool],
                 input=json.dumps(call.args).encode("utf-8"),
                 timeout=5,
                 stderr=subprocess.DEVNULL,
             )
-        except (OSError, subprocess.SubprocessError):
-            return None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return decision("error", "check failed")
         reason = out.decode("utf-8", "replace").strip()
-        if not reason:
-            return None
-        vouch_adapter.log_row({"action": "refuse", "rule": "lead-next", "tool": call.tool, "harness": harness})
-        return reason
+        if reason:
+            return decision("refuse", "redirect", reason)
+        if manual:
+            return decision("override", "manual")
+        return decision("allow", "permitted")
     if call.tool == "t3_thread_send":
         folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workflow_clients")
         if not os.path.isfile(os.path.join(folder, "notice_delivery.py")):

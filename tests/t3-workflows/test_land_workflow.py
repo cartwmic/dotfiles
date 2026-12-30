@@ -52,7 +52,10 @@ git('config', 'url.' + origin + '.insteadOf', 'https://github.com/'+repo+'.git')
 const base = git('rev-parse','HEAD');
 function commit(branch, parent, files) {
   git('switch','-q','-c',branch,parent);
-  for (const [name, body] of Object.entries(files)) fs.writeFileSync(file(name), body);
+  for (const [name, body] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(file(name)), {recursive:true});
+    fs.writeFileSync(file(name), body);
+  }
   git('add',...Object.keys(files)); git('commit','-qm',branch); git('push','-q','origin',branch);
   return git('rev-parse','HEAD');
 }
@@ -95,7 +98,7 @@ writeClient(path.join(ghDirForLand,'gh'));
 for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
-for (const name of ['hooks/pr_plane_key.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py']) copy(path.join(harnessDir,name),path.join(installed,name));
+for (const name of ['hooks/pr_plane_key.py','hooks/parity_table.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py']) copy(path.join(harnessDir,name),path.join(installed,name));
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
@@ -172,7 +175,7 @@ const saveRecord=r=>{
  });
 };
 const recordDir=pr=>path.join(tmpState,'coordinator/reviews',repo.replace('/','-')+'-'+pr);
-const record={repo,source:'owner-1',lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
+const record={repo,source:'owner-1',background:"2026-01-01 A large list delayed 3 searches. No fix proved.",lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
   plane:'Plane: AGENT-467',design:'design: skipped A revert undoes it.',exceptions:[],recommendation:'Yes: one revert undoes it.',card:'card'};
 record.sha256=hashIntent(record);
 function decision(id, request, choice, message, reason='', evidence={}) {
@@ -554,6 +557,47 @@ data[7].head.sha=member;
 await reject('',/answered owner card/);
 """)
 
+    def test_parity_board_item_gate_in_land(self):
+        self.journey(r"""
+const parityRel = 'dot_local/share/agent-harness/hooks/parity_table.py';
+const tableWithGap = item => [
+  'ACCEPTED_CARD = "4c28954e"',
+  'NO_JOBS = "Read-only jobs never start here."',
+  'LACKS = {',
+  item ? `    "claude": {"shartifact-vouch/Monitor": Gap(reason="tracked gap", item="${item}")},` : '    "claude": {},',
+  '    "codex": {"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD)},',
+  '}',
+  '',
+].join('\n');
+const closedHead = commit('parity-closed', base, {[parityRel]: tableWithGap('AGENT-9001')});
+const missingHead = commit('parity-missing', base, {[parityRel]: tableWithGap('AGENT-9002')});
+const unknownHead = commit('parity-unknown', base, {[parityRel]: tableWithGap('AGENT-9003')});
+const openHead = commit('parity-open', base, {[parityRel]: tableWithGap('AGENT-9004')});
+data.plane_items = {
+  'AGENT-9001': {group: 'completed'},
+  'AGENT-9002': {exit: 3},
+  'AGENT-9003': {exit: 1},
+  'AGENT-9004': {group: 'started'},
+};
+for (const sha of [closedHead, missingHead, unknownHead]) {
+  data[7].head.sha = sha;
+  await reject('', /Parity board-item check failed for #7/);
+}
+// An un-rebased PR branched before main removed a closed gap must still merge when combined.head is clean.
+const oldMain = commit('old-main-with-closed-gap', base, {[parityRel]: tableWithGap('AGENT-9001')});
+const unrelatedPr = commit('unrelated-pr-from-old-main', oldMain, {'unrelated.txt': 'ok\n'});
+const cleanMain = commit('clean-main-without-gap', oldMain, {[parityRel]: tableWithGap(null)});
+data.base = cleanMain;
+data[7].head.sha = unrelatedPr;
+const rebasedOk = await land();
+assert.equal(rebasedOk.outcome, 'merged', JSON.stringify(rebasedOk));
+// Reset base and verify an open board item on the composed head merges.
+data.base = base;
+data[7].head.sha = openHead;
+const ok = await land();
+assert.equal(ok.outcome, 'merged', JSON.stringify(ok));
+""")
+
     def test_shared_path_and_required_workflows(self):
         self.journey(r"""
 const bars=JSON.parse(fs.readFileSync(process.env.BARS_PATH));
@@ -850,6 +894,7 @@ await reject('race',/Fix-forward/);
 const fixCard=JSON.parse(fs.readFileSync(file('decision')));
 const snap7=JSON.parse(fs.readFileSync(file('snapshot')))[7];
 assert.equal(fixCard.key,'land-fix-'+snap7.merge_commit_sha);
+assert.match(fixCard.background,/^\d{4}-\d\d-\d\d .*merge check.*not verified/);
 assert.equal(fixCard.decision,'Fix forward '+repo+'? The merged commit did not match what was tested.');
 const failed=await reject('race',/Fix forward/,[7,8]);
 const tested=failed.trace.find(r=>r.outcome==='tested');
@@ -1183,7 +1228,8 @@ data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
 process.env.AGENT_COORDINATOR_THREAD_ID='coordinator-thread';
 for(const notifyThreadId of ['lead-thread','mcp:launch:lead']){
  await reject('',/Await owner decision/,[7],'',{notifyThreadId});
- assert.match(asked().decision,/spend/); assert.equal(asked().replyThreadId,notifyThreadId);
+ assert.match(asked().decision,/spend/);
+assert.match(asked().background,/^\d{4}-\d\d-\d\d .*change 7.*separate approval/); assert.equal(asked().replyThreadId,notifyThreadId);
 }
 for(const extra of [{},{notifyThreadId:'not a thread'}]){
  await reject('',/Await owner decision/,[7],'',extra);
@@ -1193,6 +1239,7 @@ reviewed(7,withFinding({serious:true}));
 const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner'],{cwd:projectPath,env:{...process.env,...env}});
 settle({T3CODE_THREAD_ID:'lead-thread'});
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
+assert.match(asked().background,/^\d{4}-\d\d-\d\d .*change 7.*unresolved/);
 settle({});
 assert.match(asked().key,/^land-finding-/); assert(!('replyThreadId' in asked()));
 const request=(source,env)=>{ fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source,examples:['You type a price and its spaces stay.']}));
@@ -1424,6 +1471,60 @@ cli('settle','7','2-'+first.name+'-1','fixed','Repaired.');
 assert.equal(await early(()=>({findings:[note({key:'2-'+first.name+'-1',breaks:'It is still so.',serious:false})]})),0);
 fs.rmSync(recordDir(7),{recursive:true});
 assert.equal(await early(again=>again?{findings:[note({serious:true})]}:{rows:[]}),1);
+""")
+
+    def test_review_reads_the_early_report_without_private_asks(self):
+        self.journey(r"""
+cli('brief');
+const form=path.join(dir,'closeouts',record.sha256+'.json');
+const out=JSON.parse(fs.readFileSync(form));
+out.asked[0].words='private fixture ask 721';
+out.seconds=52;
+out.observations.personal={kind:'use',version:head,action:'private fixture ask 721',result:'private fixture value 947'};
+out.asked[0].evidence=['personal'];
+out.observations.use={kind:'use',version:head,action:'Opened the saved price',result:'Both spaces remained'};
+out.lines[0].evidence=['use'];
+out.observations.live={kind:'installation',version:base,action:'Check installed price',result:''};
+out.lines[1].evidence=['live'];
+fs.writeFileSync(form,JSON.stringify(out));
+const seen=await review();
+assert.equal(seen.outcome,'reviewed',JSON.stringify(seen));
+assert(seen.agents.length);
+for(const {brief} of seen.agents){
+ assert(brief.includes('Both spaces remained'));
+ assert(brief.includes('Different from this head: '+base));
+ assert(brief.includes('OPEN until installation is observed'));
+ assert(!brief.includes('private fixture ask 721') && !brief.includes('private fixture value 947'));
+}
+assert(log().some(row=>row.stage==='evidence'&&row.report_seconds===52&&row.pending===1&&row.other_versions===1));
+out.observations.use.result='Both spaces disappeared';
+fs.writeFileSync(form,JSON.stringify(out));
+const changed=await review();
+assert(changed.agents.length>0,'changed evidence was skipped');
+assert(changed.agents.every(agent=>agent.brief.includes('Both spaces disappeared')));
+out.asked[0].words='different private wording';
+fs.writeFileSync(form,JSON.stringify(out));
+assert.equal((await review()).agents.length,0);
+const problems=[];
+for(const length of [109000,121000]){
+ out.observations.use.result='y'.repeat(length)+' remaining spaces';
+ fs.writeFileSync(form,JSON.stringify(out));
+ const long=await review();
+ assert(long.agents.length);
+ for(const {brief} of long.agents){
+  if(brief.length>110000) problems.push('oversize');
+  if(brief.includes(form)) problems.push('private file');
+  const match=/Review evidence file: (.+)/.exec(brief);
+  if(!match){problems.push('no separate evidence');continue;}
+  const evidence=fs.readFileSync(match[1],'utf8');
+  assert(evidence.includes(out.observations.use.result));
+  assert(!evidence.includes('private fixture value 947')&&!evidence.includes('different private wording'));
+ }
+}
+assert.deepEqual(problems,[]);
+fs.writeFileSync(form,'{');
+const broken=await review();
+assert(broken.summary.includes(form),broken.summary);
 """)
 
     def test_the_diff_and_the_principles_come_with_the_brief(self):
@@ -1676,6 +1777,7 @@ data.base=commit('main-moved',base,{unrelated:'from main\n'});
 git('switch','-q','price'); git('merge','-q','--no-edit',data.base); push();
 assert.equal((await review()).agents.length,0);
 await merges(); assert.equal(asked().key,ask.key);
+assert.match(asked().background,/^\d{4}-\d\d-\d\d .*change 7.*reviewers/);
 settle('fixed',doubt(first));
 change("print('a  b')\n");
 says=name=>name===second.name?unfit('It adds two pages.'):{};
@@ -3843,6 +3945,17 @@ same(R.repairList(both).repairs.flatMap(r=>r.checks).map(x=>[x.reviewer,x.key,x.
 const personal=R.addReview(R.newRound(fixed,at('c','changed')),2,done(b,fit),[
  {...risk,key:'fits',breaks:'1-astra-1: Still missing the text.'}]);
 same(R.repairList(personal).findings.filter(r=>r.active).map(r=>r.item.id),['2-nova-1','1-astra-1']);
+""")
+
+    def test_report_edits_need_a_read_even_on_the_same_commit(self):
+        self.check(r"""
+const first={...at('a'),report:'original'};
+const read=R.addReview(R.newRound(empty,first),1,done(a),[]);
+same(R.newRound(read,first).rounds.length,1);
+const changed=R.newRound(read,{...first,report:'edited'});
+same(changed.rounds.length,2);
+assert.equal(R.assignment(changed,a).since,undefined);
+same(R.assignment(R.newRound(read,{...at('b'),report:'original'}),a).since.head,first.head);
 """)
 
     def test_the_mark_dates_the_fix_and_the_finding_identifies_its_reviewer(self):

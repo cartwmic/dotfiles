@@ -66,6 +66,118 @@ def add_thread(t3_home: Path, tid: str, project_id: str, title: str, updated_at:
 
 
 class PureDomainTests(unittest.TestCase):
+    def test_background_never_assigned_to_multiple_answers_or_a_pending_question(self):
+        source = {"id": "source", "at": NOW, "speaker": "MAIN", "text": "Background: Pump failed.\nPump replaced. Valve inspected."}
+        for answers in (["Pump replaced.", "Valve inspected."], ["Waiting — no answer yet."]):
+            ops = [{"source_message_id": "source", "result": answer} for answer in answers]
+            added = UR.normalize_chunk_ops({"adds": ops}, {"source": source}, {}, [source])["adds"]
+            self.assertEqual([op["result"] for op in added], answers)
+            self.assertFalse(any(op.get("background") for op in added))
+
+    def test_background_survives_a_correction_and_a_saved_notice(self):
+        note = "Background: Two tests stopped. The cause is unknown."
+        store = UR.empty_store()
+        with tempfile.TemporaryDirectory() as directory:
+            db, sign_in = Path(directory) / "none.sqlite", Path(directory) / "si"
+            UR.apply_ops(store, {"adds": [{"request": "What happened?", "result": "First answer.",
+                                           "background": note, "source_message_id": "first"}]}, db, sign_in)
+            item = store["items"][0]
+            UR.apply_ops(store, {"updates": [{"id": item["id"], "result": "Correction.",
+                                               "source_message_id": "second"}]}, db, sign_in)
+            self.assertEqual(UR.display_result(item), note + " Correction.")
+            notices = Path(directory) / "notes.json"
+            notices.write_text(json.dumps([{"id": "notice", "text": note + "\nThey stopped again."}]))
+            UR.ingest_saved_notices_deterministic(store, notices, extra_terms=[])
+            notice = store["items"][-1]
+            self.assertEqual(notice["background"], note)
+            self.assertEqual(UR.display_result(notice), note + " They stopped again.")
+
+    def test_newer_background_replaces_old_on_update_and_replay(self):
+        old_bg = "Background: Two tests stopped. The cause is unknown."
+        new_bg = "Background: Root cause found in valve. Valve replaced."
+        replayed_bg = "Background: Replayed with updated diagnosis."
+        store = UR.empty_store()
+        with tempfile.TemporaryDirectory() as directory:
+            db, sign_in = Path(directory) / "none.sqlite", Path(directory) / "si"
+            UR.apply_ops(
+                store,
+                {
+                    "adds": [
+                        {
+                            "request": "What happened?",
+                            "result": "First answer.",
+                            "background": old_bg,
+                            "source_message_id": "first",
+                            "asked_at": "2026-12-28T10:00:00Z",
+                            "updated_at": "2026-12-28T10:00:00Z",
+                        }
+                    ]
+                },
+                db,
+                sign_in,
+            )
+            item = store["items"][0]
+            # Mark seen, then deliver a newer result with its own background
+            item["status"] = "seen"
+            item["seen_at"] = "2026-12-28T11:00:00Z"
+            item["seen_version_at"] = "2026-12-28T11:00:00Z"
+            UR.apply_ops(
+                store,
+                {
+                    "updates": [
+                        {
+                            "id": item["id"],
+                            "result": "Valve fixed.",
+                            "background": new_bg,
+                            "source_message_id": "second",
+                            "updated_at": "2026-12-28T12:00:00Z",
+                        }
+                    ]
+                },
+                db,
+                sign_in,
+            )
+            self.assertEqual(item["background"], new_bg)
+            self.assertEqual(UR.display_result(item), new_bg + " Valve fixed.")
+            self.assertNotIn(old_bg, UR.display_result(item))
+
+            # Replayed add with same source_message_id/request/result and newer background
+            UR.apply_ops(
+                store,
+                {
+                    "adds": [
+                        {
+                            "request": "What happened?",
+                            "result": "Valve fixed.",
+                            "background": replayed_bg,
+                            "source_message_id": "second",
+                            "asked_at": "2026-12-28T12:00:00Z",
+                            "updated_at": "2026-12-28T12:30:00Z",
+                        }
+                    ]
+                },
+                db,
+                sign_in,
+            )
+            self.assertEqual(item["background"], replayed_bg)
+            self.assertEqual(UR.display_result(item), replayed_bg + " Valve fixed.")
+
+    def test_result_keeps_its_authors_background(self):
+        note = "On 2 Dec the pump stopped. Two restarts failed. The cause is unknown."
+        source = {"id": "source", "at": NOW, "speaker": "MAIN", "text": "Background: " + note + "\nPump replaced."}
+        for kind in ("adds", "updates"):
+            op = {"source_message_id": "source", "result": "Pump replaced."}
+            def result():
+                return UR.display_result(UR.normalize_chunk_ops({kind: [op]}, {"source": source}, {}, [source])[kind][0])
+            self.assertEqual(result(), "Background: " + note + " Pump replaced.")
+            op["result"] = result()
+            self.assertEqual(result().count(note), 1)
+            op["result"] = "Pump replaced."
+            source["speaker"] = "OWNER"
+            self.assertEqual(result(), "Pump replaced.")
+            source["speaker"] = "MAIN"
+
+
     def test_scrub_removes_secrets_private_terms_and_voice_sign_in(self):
         raw = (
             "token ghp_1234567890abcdefghij1234 key sk-abc1234567890abcdef "

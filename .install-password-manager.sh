@@ -71,9 +71,6 @@ install_publisher_build() {
   mkdir -p "$HOME/.local/bin" && install -m 755 "$work/op" "$HOME/.local/bin/op" || refuse install "op could not be put in $HOME/.local/bin"
 }
 
-# Termux/Android: op has no native bionic build. Key bootstrap is handled by
-# run_once_after_05_provision_termux_ssh_keys.sh (proot + service-account token
-# or migrate-from-existing). Never fail chezmoi apply here.
 if [ -n "${TERMUX_VERSION:-}" ] || [ "$(uname -o 2>/dev/null || true)" = "Android" ]; then
   exit 0
 fi

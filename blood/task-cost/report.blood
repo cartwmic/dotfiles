@@ -89,6 +89,7 @@ pub struct Chats {
 }
 
 pub struct Span {
+    pub id: str,
     pub start: str,
     pub end: str,
 }
@@ -161,7 +162,7 @@ pub fn turn_rows(tflat: [str]) -> Read {
     let spans: Vec<Span> = []
     let no_count = 0u64
     let j = 0u64
-    while j + 11u64 <= tflat.len() {
+    while j + 12u64 <= tflat.len() {
         if tflat[j + 8u64] == "1" {
             no_count = no_count + 1u64
         } else {
@@ -170,9 +171,9 @@ pub fn turn_rows(tflat: [str]) -> Read {
             let written = u64_of(tflat[j + 6u64])
             let fresh = if all_in > cached + written { all_in - cached - written } else { 0u64 }
             turns.push(Turn { thread: tflat[j].clone(), day: tflat[j + 1u64].clone(), provider: cost_provider(tflat[j + 2u64]), model: tflat[j + 3u64].clone(), tokens: [fresh, cached, written, u64_of(tflat[j + 7u64])] })
-            spans.push(Span { start: tflat[j + 9u64].clone(), end: tflat[j + 10u64].clone() })
+            spans.push(Span { id: tflat[j + 11u64].clone(), start: tflat[j + 9u64].clone(), end: tflat[j + 10u64].clone() })
         }
-        j = j + 11u64
+        j = j + 12u64
     }
     Read { turns: turns, spans: spans, no_count: no_count }
 }
@@ -220,7 +221,7 @@ pub fn take_messages(mut events: Map<str, Vec<Event>>, mflat: [str]) {
 }
 
 /// Places every turn, shares the cost, and writes the report or its rows.
-pub fn written(since: str, until: str, rows: bool, total: f64, unpriced: str, costs: [CostRow], move read: Read, move c: Chats, move events: Map<str, Vec<Event>>) -> Written {
+pub fn written(since: str, until: str, rows: bool, assignments: bool, total: f64, unpriced: str, costs: [CostRow], move read: Read, move c: Chats, move events: Map<str, Vec<Event>>) -> Written {
     let text = ""
     let turns = read.turns
     let spans = read.spans
@@ -229,16 +230,24 @@ pub fn written(since: str, until: str, rows: bool, total: f64, unpriced: str, co
     // Place every turn, then share the cost over chat and place together.
     let seen = c.seen.len()
     let book = Book { links: c.links, events: events, parents: c.parents, created: c.created, shared: c.shared, checks: c.checks }
+    let emitted: Set<str> = Set.new()
     let placed: Map<str, Placed> = Map.new()
     let chat_of: Map<str, str> = Map.new()
     for t in 0u64..turns.len() {
         let th = turns[t].thread.clone()
         let p = place(th, spans[t].start, spans[t].end, book)
+        if assignments {
+            // TURNS has a row per model, but a turn has one assignment.
+            let id = spans[t].id.clone()
+            if emitted.insert(id.clone()) { text.push("${id}\t${p.bucket}\n") }
+            continue
+        }
         let key = "${th}\t${p.bucket}\t${p.how}"
         turns[t].thread = key.clone()
         chat_of.insert(key.clone(), th)
         placed.insert(key, p)
     }
+    if assignments { return Written { text: text, off: false } }
     let shares = share(merged(costs).view_of(), turns.view_of())
     let by_task: Map<str, f64> = Map.new()
     let by_how: Map<str, f64> = Map.new()

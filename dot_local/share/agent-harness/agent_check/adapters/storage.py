@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import os
-import re
+import runpy
 import sqlite3
 import tempfile
 from contextlib import closing
@@ -177,16 +177,17 @@ class FileStateAdapter:
         data[rule] = mode.value
         self._write_json(self.modes_path, data)
 
-    def clear_mode(self, rule: str) -> None:
+    def clear_mode(self, rule: str) -> bool:
         """Remove the saved mode for `rule` and the one saved under its old name (LEGACY_MODE_KEYS), in one atomic write.
         A missing file or key is a no-op: nothing is written, so a reset never creates modes.json."""
         data = self._read_json(self.modes_path)
         keys = [k for k in (rule, LEGACY_MODE_KEYS.get(rule)) if k and k in data]
         if not keys:
-            return
+            return False
         for k in keys:
             del data[k]
         self._write_json(self.modes_path, data)
+        return True
 
     def all_modes(self) -> Dict[str, CheckMode]:
         data = self._read_json(self.modes_path)
@@ -208,29 +209,9 @@ class FileStateAdapter:
         self._write_json(self.seen_path, data)
 
 
-_SEAT_LINE_RE = re.compile(r"[\s#*_-]*seat\s*:[\s*_]*([a-z][a-z /-]*)", re.I)
-_SEAT_NAME_ENDS_RE = re.compile(r"\s-\s|\s(?:for|to|on|of|at|via|with|from|model|under|by|in|and)\s", re.I)
-_SEAT_WORDS = {
-    "lead": "lead",
-    "builder": "builder",
-    "build": "builder",
-    "implementation": "builder",
-    "reviewer": "reviewer",
-    "review": "reviewer",
-    "planner": "planner",
-    "plan": "planner",
-    "coordinator": "coordinator",
-}
-
-
 def _named_seat(brief: str) -> str:
-    lines = [line for line in (brief or "").splitlines() if line.strip()][:3]
-    match = next(filter(None, map(_SEAT_LINE_RE.match, lines)), None)
-    if not match:
-        return ""
-    name = _SEAT_NAME_ENDS_RE.split(match.group(1).strip() + " ")[0].strip().lower()
-    known = [_SEAT_WORDS[word] for word in re.split(r"[ /-]+", name) if word in _SEAT_WORDS]
-    return "lead" if "lead" in known else known[0] if known else name
+    reader = Path(__file__).resolve().parents[2] / "canonical/skills/auditing-obligations/scripts/thread_seats.py"
+    return runpy.run_path(str(reader))["named_seat"](brief.lstrip().partition("\n")[0])
 
 
 def _resolve_session_thread_id(conn: sqlite3.Connection, session_id: str) -> str:
@@ -295,7 +276,7 @@ def stop_seat_skip(thread_id: Optional[str], *, session_id: Optional[str] = None
                 if not tid:
                     return None
             return _classify_thread_skip(conn, tid, set())
-    except (sqlite3.Error, ValueError, TypeError, KeyError):
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
         return None
 
 

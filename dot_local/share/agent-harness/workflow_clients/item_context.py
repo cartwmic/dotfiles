@@ -3278,6 +3278,7 @@ def build_need_memo_key_and_hash(
         "type": str(need.get("kind") or ""),
         "question": str(need.get("question") or ""),
         "request": req_canon,
+        "background": need.get("background", []),
         "recommendation": str(need.get("recommendation") or need.get("rec") or ""),
         "missing": str(need.get("missing") or ""),
         "also": list(need.get("also") or []),
@@ -3413,6 +3414,12 @@ def _extra_links(item: dict, result: str) -> list[str]:
     """Keep each link with its own result, including distinct case-sensitive paths."""
     present = {url.rstrip(".,;)") for url in URL_RE.findall(result)}
     return list(dict.fromkeys(str(url) for url in item.get("links") or [] if url and str(url) not in present))
+
+
+def _unread_result(item: dict) -> str:
+    result = flat(item.get("result"))
+    note = item.get("background")
+    return f"{note} {result}" if note and note not in result else result
 
 
 def consolidate_unread_lines(
@@ -3637,6 +3644,7 @@ def consolidate_unread_lines(
                 "title": flat(it.get("title")),
                 "request": flat(it.get("request")),
                 "result": flat(it.get("result")),
+                **({"background": it["background"]} if it.get("background") else {}),
                 "links": list(it.get("links") or []),
                 "owner_message_id": am,
                 "owner_message_date": owner_date_i,
@@ -3678,7 +3686,7 @@ def consolidate_unread_lines(
         newest_id = str(newest.get("id") or "")
         newest_num = f"#{num_by_id[newest_id]} " if newest_id in num_by_id else ""
         newest_title = flat(newest.get("title"))
-        newest_res = flat(newest.get("result"))
+        newest_res = _unread_result(newest)
         newest_req = flat(newest.get("request"))
         newest_tag = _format_open_status_tag(newest, next_asst_by_msg, looked_up_mids, prefix=" ") if newest_open_flag else ""
         req_bit = (
@@ -3703,7 +3711,7 @@ def consolidate_unread_lines(
                 onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
                 odate = fmt_date(_item_ts(old_it))
                 otitle = flat(old_it.get("title"))
-                ores = flat(old_it.get("result"))
+                ores = _unread_result(old_it)
                 oreq = flat(old_it.get("request"))
                 oopen = _is_open_item(old_it)
                 otag = _format_open_status_tag(old_it, next_asst_by_msg, looked_up_mids, prefix=" ") if oopen else ""
