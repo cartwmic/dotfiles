@@ -79,6 +79,8 @@ class FakePlane(BaseHTTPRequestHandler):
         if parsed.path == BASE + PROJECT + "/issues/" and method == "GET":
             query = urllib.parse.parse_qs(parsed.query)
             everyone, size = state["items"], state["page_size"]
+            if query.get("order_by") == ["-updated_at"]:
+                everyone, size = sorted(everyone, key=lambda i: i["updated_at"], reverse=True), int(query["per_page"][0])
             start = int((query.get("cursor") or ["0"])[0])
             more = start + size < len(everyone)
             page = everyone[start:start + size]
@@ -195,6 +197,13 @@ class PlaneItemTests(unittest.TestCase):
         self.log = Path(self.tmp.name) / "log.jsonl"
         self.state = self.server.state
         self.reviewers = reviewer_stub.Reviewers(self.tmp.name)
+
+    def test_newest_change_is_one_small_read(self):
+        for day, item in zip((3, 9, 5, 1, 2), self.state["items"]):
+            item["updated_at"] = "2026-12-0%dT10:00:00Z" % day
+        result = inproc.run(SCRIPT, "list", "WORK", "--newest", env=self.env())
+        self.assertEqual((result.returncode, result.stdout), (0, "2026-12-09T10:00:00Z\n"), result.stderr)
+        self.assertEqual(sum(path.endswith("/issues/") for _, path in self.state["requests"]), 1)
 
     def env(self, **extra):
         env = {**self.reviewers.env, "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_address[1], "PLANE_API_KEY": KEY,

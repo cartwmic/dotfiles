@@ -120,6 +120,7 @@ priv fn open_leads(p: Paths, old: [RankEntry]) -> Vec<str> needs { std.sys.Proce
 priv fn write_order(p: Paths, jobs: [Job], utc: str) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
     let before = try { std.json.decode<RankStore>(read_or(p.ranks, "{}"))? } catch { std.json.Bad { .. } => RankStore {} }
     let leads = open_leads(p, before.entries)
+    let _ = try { std.sys.Fs.make_dir_all(std.path.parent(p.lock)?)?; true } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
     let lock = try { std.sys.Fs.lock_path_within(p.lock, std.time.Duration { ns: LOCK_NS }, std.sys.Fs.Lock.Kind.Exclusive)? } catch {
         std.sys.IoError { .. } => fail Bad { detail: "the order is in use" }
     }
@@ -196,7 +197,7 @@ priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, 
         row.outcome = "kept"
         row.error = .Some(why.clone())
         if should_tell_stale(state, now_ms) {
-            let text = "URGENT: Plane could not be read for 30 minutes ($why). The last order of the jobs stays in force; a priority changed since then has no effect yet.\nJob: AGENT-840"
+            let text = "URGENT: Plane could not be read for 30 minutes ($why). The last order of the jobs stays in force; a priority changed since then has no effect yet.\nJob: checks"
             if send("python3", ["-IB", p.notice.clone(), "coordinator", "now"], text) {
                 state.told_stale = true
                 row.told = 1

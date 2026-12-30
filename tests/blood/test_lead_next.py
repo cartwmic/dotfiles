@@ -356,6 +356,7 @@ esac""")
         board.setUp()
         self.addCleanup(board.doCleanups)
         board.state.update(identifier="JOB", items=fixtures["items"](4))
+        board.state["items"][0]["priority"] = "high"
         card = "a"*32
         for n in (2, 3, 4):
             self._add_thread(f"assigned-{n}", "codex", at(-200))
@@ -381,8 +382,8 @@ esac""")
         self.plane_file.write_text(original)
         self.assertIn("Started new", started_over.stdout, started_over.stderr)
         marks = [json.loads(line) for line in marks_log.read_text().splitlines()]
-        self.assertEqual(marks[-2], ["mark", "item:JOB-1", "--rank", "10", "--top"])
-        self.assertEqual(marks[-1], ["mark", "new", "--rank", "10", "--top", "--clear-item", "JOB-1"])
+        self.assertEqual(marks[-2], ["mark", "item:JOB-1", "--rank", "20", "--top"])
+        self.assertEqual(marks[-1], ["mark", "new", "--rank", "20", "--top", "--clear-item", "JOB-1"])
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
         # An exhausted (100% used) account or one that cannot cover the job's estimated cost still waits at start.
@@ -494,12 +495,12 @@ subprocess.run([os.environ["ASK_OWNER_T3_BIN"], "delegate", "task"], input=json.
         for n in range(3, 9):
             self._add_thread(f"active-{n}", "codex", at(-200))
         queue = self.plane_file.read_text()
-        jobs = [dict(key=f"JOB-{n}", group="started", handoff=f"Given to: active-{n}", sort_order=n)
+        jobs = [dict(key=f"JOB-{n}", group="started", handoff=f"Given to: active-{n}")
                 for n in range(3, 9)]
-        jobs.append(dict(key="JOB-9", group="started", sort_order=1, handoff="Waits for: renewal: room, until tomorrow"))
-        jobs.append(dict(key="JOB-10", group="started", sort_order=0, handoff="Waits for: delivery: laptop, until tomorrow"))
+        jobs.append(dict(key="JOB-9", group="started", priority="urgent", created_at=at(-210), handoff="Waits for: renewal: room, until tomorrow"))
+        jobs.append(dict(key="JOB-10", group="started", priority="urgent", created_at=at(-220), handoff="Waits for: delivery: laptop, until tomorrow"))
         waiting = json.loads(queue)
-        waiting[0].update(sort_order=2, group="unstarted", handoff="Waits for: a free place, until JOB-3")
+        waiting[0].update(group="unstarted", handoff="Waits for: a free place, until JOB-3")
         self.plane_file.write_text(json.dumps(waiting + jobs))
         self._write_allowances(at(-1), [dict(driver="claudeAgent", key="kc", kind="weekly", scope="", state="ok",
             left=80, headroomPerHour=0.5, sessionLeft=80, resetsAt=at(60), jobReady=True)])
@@ -545,7 +546,7 @@ fi
         (meters / "dispatch.json").unlink()
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, reviewer_only])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
-        jobs[-2]["sort_order"] = 12
+        jobs[-2]["priority"] = "low"
         self.plane_file.write_text(json.dumps(waiting + jobs))
         alone = start()
         self.plane_file.write_text(queue)
