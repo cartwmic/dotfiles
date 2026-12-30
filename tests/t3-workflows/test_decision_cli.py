@@ -382,7 +382,7 @@ class Open(Base):
         stored = json.loads((Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "card-paragraphs.json").read_text(encoding="utf-8"))
         self.assertIn("Pump check", stored["a1b2c3d4deadbeef"])
         nums = json.loads((Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "card-numbers.json").read_text(encoding="utf-8"))
-        self.assertEqual(nums["by_run"]["a1b2c3d4deadbeef"], 1)
+        self.assertEqual(nums["by_run"]["a1b2c3d4deadbeef"], 201)
 
     def test_a_card_with_no_recommendation_or_only_the_generic_one_is_refused_and_nothing_opens(self):
         without = {k: v for k, v in PAYLOAD.items() if k != "recommendation"}

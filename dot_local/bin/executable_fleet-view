@@ -388,6 +388,7 @@ def need_of(row, paragraphs=None):
         "choices": [c if isinstance(c, dict) else {"value": c} for c in row.get("choices") or []],
         "runId": row["runId"], "folds": folded_ids, "is_gate": row.get("kind") != "card", "name": row.get("name") or "decision", "askedAt": row.get("askedAt"),
         "reply_to": row.get("reply_to"),
+        **({"reply_thread_id": row["replyThreadId"]} if isinstance(row.get("replyThreadId"), str) and row["replyThreadId"].strip() else {}),
     }
 
 
@@ -567,33 +568,35 @@ def _plane_description_lines(pe):
 
 
 def resolve_need_owner(need, handoffs_map, thread_titles, plane_items_map):
-    """Return a plain human-readable follow-up owner for the card's own explicit item key, or 'not recorded'."""
+    """Return a plain human-readable follow-up owner for the card's own explicit item key or reply thread, or 'not recorded'."""
     handoffs_map = handoffs_map if isinstance(handoffs_map, dict) else {}
     thread_titles = thread_titles if isinstance(thread_titles, dict) else {}
     plane_items_map = plane_items_map if isinstance(plane_items_map, dict) else {}
     bk = _item_key_from_card(need)
-    if not bk:
-        return "not recorded"
-    h = handoffs_map.get(bk) if isinstance(handoffs_map.get(bk), dict) else {}
-    tid = str(h.get("lead") or "").strip()
-    if tid and tid in thread_titles and not _RAW_ID_RE.match(thread_titles[tid]):
-        return thread_titles[tid]
-    ho = str(h.get("handoff") or "").strip()
-    if ho.startswith("Given to:"):
-        who = ho.removeprefix("Given to:").strip().rstrip(".")
-        if who in thread_titles and not _RAW_ID_RE.match(thread_titles[who]):
-            return thread_titles[who]
-        if who and not _RAW_ID_RE.match(who):
-            return who
-    pe = plane_items_map.get(bk) if isinstance(plane_items_map.get(bk), dict) else {}
-    for ln in _plane_description_lines(pe):
-        m_who = re.match(r"(?i)^Who does it:\s*(.+)$", ln)
-        if m_who:
-            who = flat(m_who.group(1))
+    if bk:
+        h = handoffs_map.get(bk) if isinstance(handoffs_map.get(bk), dict) else {}
+        tid = str(h.get("lead") or "").strip()
+        if tid and tid in thread_titles and not _RAW_ID_RE.match(thread_titles[tid]):
+            return thread_titles[tid]
+        ho = str(h.get("handoff") or "").strip()
+        if ho.startswith("Given to:"):
+            who = ho.removeprefix("Given to:").strip().rstrip(".")
             if who in thread_titles and not _RAW_ID_RE.match(thread_titles[who]):
                 return thread_titles[who]
             if who and not _RAW_ID_RE.match(who):
                 return who
+        pe = plane_items_map.get(bk) if isinstance(plane_items_map.get(bk), dict) else {}
+        for ln in _plane_description_lines(pe):
+            m_who = re.match(r"(?i)^Who does it:\s*(.+)$", ln)
+            if m_who:
+                who = flat(m_who.group(1))
+                if who in thread_titles and not _RAW_ID_RE.match(thread_titles[who]):
+                    return thread_titles[who]
+                if who and not _RAW_ID_RE.match(who):
+                    return who
+    reply_tid = str(need.get("reply_thread_id") or "").strip()
+    if reply_tid and reply_tid in thread_titles and not _RAW_ID_RE.match(thread_titles[reply_tid]):
+        return thread_titles[reply_tid]
     return "not recorded"
 
 
@@ -1839,11 +1842,40 @@ def item(now, row, n):
     return 0
 
 
-def card_cmd(now, row, n):
-    """Print one open question finished (story, choices, advice, owner) under its fixed number, using the enriched check-in renderer."""
+def gather_cards_only(now):
+    """Lightweight gather for --card N and --cards-json: skips GitHub PRs, Plane network fetch, and pace checks."""
+    errors = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        entries = pool.submit(read_entries)
+        db = pool.submit(read_t3, now, errors, now - timedelta(days=3))
+    read = entries.result()
+    handoffs, handoffs_error = fs.read_board_handoffs(state_dir())
+    if handoffs_error:
+        errors["handoffs"] = handoffs_error
+    if read["entries"] is None:
+        errors["open_items"] = read["json_error"]
+    elif read["table_missing"]:
+        errors["gate_table"] = "missing: %s" % read["table_path"]
+    paused_since, _, paused_error = read_open_items(state_dir() / "open-items.json")
+    if paused_error:
+        errors["paused_since"] = paused_error
+    return {
+        "db": db.result(), "entries": read["entries"], "merged": [], "opened": [],
+        "refused": [], "alerts": [], "notes": [], "held": None,
+        "paused_since": paused_since, "pace_check": None, "handoffs": handoffs,
+        "plane_prefetched": None, "errors": errors,
+    }
+
+
+def _prepare_numbered_cards(now):
+    """Load all numbered open cards/gates/undelivered decisions with resolved follow-up owners in one pass."""
     if card_story is None:
         raise Failure("card_story module unavailable")
-    data = gather(now, now - timedelta(days=3))
+    data = gather_cards_only(now)
+    errs = data.get("errors") or {}
+    open_err = errs.get("open_items")
+    if open_err:
+        raise Failure("Could not read open questions: %s" % open_err)
     try:
         paragraphs = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
         if not isinstance(paragraphs, dict):
@@ -1855,12 +1887,6 @@ def card_cmd(now, row, n):
         raise Failure("Could not read card-paragraphs.json: %s" % error) from error
     view = gather_view(data, now, compact=True)
     needs = view["needs"]
-    target = next((it for it in needs if it.get("n") == n or n in (it.get("folded_numbers") or [])), None)
-    if target is None:
-        row.update(outcome="usage-error", error="no such open card")
-        open_nums = ", ".join(str(it.get("n")) for it in needs if it.get("n") is not None)
-        print("fleet-view: no open question with fixed number %d (open: %s)." % (n, open_nums or "none"), file=sys.stderr)
-        return 2
     thread_titles = {}
     for t in list((data.get("db") or {}).get("threads") or []) + list((data.get("db") or {}).get("running_threads") or []) + list(((data.get("db") or {}).get("unsettled_thread_meta") or {}).values()):
         if isinstance(t, dict) and t.get("threadId"):
@@ -1868,36 +1894,44 @@ def card_cmd(now, row, n):
             if title_t and not _RAW_ID_RE.match(title_t):
                 thread_titles.setdefault(str(t["threadId"]), title_t)
     plane_items_map = {}
-    if isinstance(data.get("plane_prefetched"), dict) and isinstance(data["plane_prefetched"].get("index"), dict):
-        for k, v in data["plane_prefetched"]["index"].items():
-            if isinstance(v, dict):
-                plane_items_map[k] = dict(v)
     try:
         cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
         for k, v in (cached_plane.get("items") or {}).items():
-            if not isinstance(v, dict):
-                continue
-            if k not in plane_items_map:
+            if isinstance(v, dict):
                 plane_items_map[k] = dict(v)
-            elif not plane_items_map[k].get("description_html") and v.get("description_html"):
-                plane_items_map[k]["description_html"] = v["description_html"]
     except (OSError, ValueError):
         pass
-    if ic is not None and os.environ.get("FLEET_VIEW_OWNER_CONTEXT", "1") != "0":
-        db_path = Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB)
-        unread_state_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
-        ctx_bundle = ic.resolve_all_context(
-            data=data, view=view, now=now, state_dir=state_dir(), db_path=db_path,
-            unread_state_path=unread_state_path, main_thread_id=row.get("thread"),
-            plane_prefetched=data.get("plane_prefetched"),
-        )
-        n_ctxs = ctx_bundle["need_contexts"].get(target["n"], [])
-        ctx_lines = ic.format_context_block(n_ctxs, ctx_bundle.get("plane_error"), seen_keys=set()) if n_ctxs else []
-        if ctx_lines:
-            target["context_lines"] = ctx_lines
-    target["owner"] = resolve_need_owner(target, data.get("handoffs"), thread_titles, plane_items_map)
+    for it in needs:
+        it["owner"] = resolve_need_owner(it, data.get("handoffs"), thread_titles, plane_items_map)
+    return needs
+
+
+def card_cmd(now, row, n):
+    """Print one open question finished (story, choices, advice, owner) under its fixed number, ready to paste without writer-only notes."""
+    needs = _prepare_numbered_cards(now)
+    target = next((it for it in needs if it.get("n") == n or n in (it.get("folded_numbers") or [])), None)
+    if target is None:
+        row.update(outcome="usage-error", error="no such open card")
+        open_nums = ", ".join(str(it.get("n")) for it in needs if it.get("n") is not None)
+        print("fleet-view: no open question with fixed number %d (open: %s)." % (n, open_nums or "none"), file=sys.stderr)
+        return 2
     print_lines(need_lines(target, now, expand_cached=True))
     row.update(outcome="ok", item=target["runId"])
+    return 0
+
+
+def cards_json_cmd(now, row):
+    """Print all currently numbered open questions (including gates, folded numbers, and undelivered decisions) as JSON in one pass."""
+    needs = _prepare_numbered_cards(now)
+    cards = {}
+    for it in needs:
+        rendered = "\n".join(need_lines(it, now, expand_cached=True)).strip()
+        if it.get("n") is not None:
+            cards[str(it["n"])] = rendered
+        for fn in (it.get("folded_numbers") or []):
+            cards[str(fn)] = rendered
+    print(json.dumps({"cards": cards}, ensure_ascii=False))
+    row.update(outcome="ok", count=len(cards))
     return 0
 
 
@@ -2161,6 +2195,7 @@ def main(argv=None):
     mode.add_argument("--since", metavar="ISO_TIME", help="start of the last check-in that covered finished work, UTC unless an offset is given")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
     mode.add_argument("--card", type=int, metavar="N", help="print open question N finished (story, choices, advice) under its fixed number, ready to paste")
+    mode.add_argument("--cards-json", dest="mode", action="store_const", const="cards-json", help="print all currently numbered open questions as JSON in one pass")
     mode.add_argument("--chat-for", metavar="ITEM", help="raw Main chat history for one board item (e.g. AGENT-725) or search term")
     mode.add_argument("--gate-measures", dest="mode", action="store_const", const="gate-measures", help="the live counts about gates and cards")
     mode.add_argument("--allowances", dest="mode", action="store_const", const="allowances", help="the last allowance reading: headroom, burn rate and reset time")
@@ -2181,6 +2216,8 @@ def main(argv=None):
         row["utc"] = fs.utc_stamp(now)
         if args.card is not None:
             return finish(card_cmd(now, row, args.card))
+        if args.mode == "cards-json":
+            return finish(cards_json_cmd(now, row))
         if args.item is not None:
             return finish(item(now, row, args.item))
         if args.chat_for:

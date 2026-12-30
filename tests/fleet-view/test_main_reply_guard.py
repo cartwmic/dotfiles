@@ -1,0 +1,313 @@
+"""Tests for the AGENT-736 Part 2 plain-code Main reply guard (`main_reply_guard.py`) wired into `agent-check stop`."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "dot_local/share/agent-harness/workflow_clients"))
+import main_reply_guard as g  # noqa: E402
+
+
+CARD_201_RENDERED = """**201. Question, 2 days old**
+[VERBATIM — copy word for word]
+Must a home app get your yes before sending your text to a new company?
+
+TextFold is an app on your home server. On 25 December, agents set it to use DeepSeek, a Chinese AI company, and told you only afterwards. Today only three published test papers were found in it, so nothing stops this from happening again.
+
+→ Block. A wrong block is a quick repair, but sent text cannot be called back.
+Opened: 28 Dec
+After your answer: Home server app privacy (AGENT-610)
+
+Answers:
+- block: Require approval per company and block unapproved ones
+- rule-only: Agents must ask, no enforcement
+- no: Agents can switch and tell you afterwards
+- dismissed: Set the card aside with no answer
+- other: None of these: say what you want (needs a reason)
+"""
+
+CARD_202_RENDERED = """**202. Question, 4 hours old**
+[VERBATIM — copy word for word]
+Can the repaired stop order go live with two limits?
+
+On 28 December you asked for one order that stops your agents. Two limits were changed without asking you:
+1. It only stops agents on this computer.
+2. Waiting messages are kept, not deleted.
+
+→ Yes. Most agents run on this computer, and waiting messages can include your own orders.
+Opened: 30 Dec
+After your answer: Stop order repair (AGENT-701)
+
+Answers:
+- yes: Install after last review
+- no: Wait until both parts are added
+- only-one: Tell me which limit you accept
+- dismissed: Set the card aside with no answer
+- other: None of these: say what you want (needs a reason)
+"""
+
+CARD_1_RENDERED = """**1. Question, 6 days old**
+[VERBATIM — copy word for word]
+Restore the indoor freezer warning
+
+The YoLink sensor stopped reporting by December 2.
+
+→ Change the battery and put the sensor back within range.
+Opened: 24 Dec
+After your answer: Homelab lead
+
+Answers:
+- done: Battery changed
+- cannot: Cannot get to it
+"""
+
+CARD_15_RENDERED = """**15. Question, 7 hours old**
+[VERBATIM — copy word for word]
+How much should reviewers reread after a fix?
+
+Of 211 repeat reads, 199 covered everything.
+
+→ Round two complete.
+Opened: 30 Dec
+After your answer: Fewer review rounds (AGENT-696)
+
+Answers:
+- round-two-complete: Read everything twice, then repairs only
+- no-change: Keep full rereads
+"""
+
+
+def _write_exe(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+class MainReplyGuardPureTests(unittest.TestCase):
+    def test_extract_numbers_lists_ranges_legacy_and_201_plus(self) -> None:
+        rendered = {
+            1: CARD_1_RENDERED,
+            2: "**2. Question**\nGet a phone notice when a question is waiting\n",
+            3: "**3. Question**\nCould a timer safely switch off the curling iron?\n",
+            8: "**8. Question**\nCan you both use Sure for household budgeting?\n",
+            15: CARD_15_RENDERED,
+            18: "**18. Question**\nCard 18 title\n",
+            19: "**19. Question**\nCard 19 title\n",
+            201: CARD_201_RENDERED,
+            202: CARD_202_RENDERED,
+            203: "**203. Question**\nCard 203 title\n",
+        }
+        open_nums = set(rendered.keys())
+
+        # Bare references MUST be caught even without title words (both legacy 1-19 and 201+)
+        self.assertEqual(g.extract_referenced_open_numbers("15 is still waiting for you.", open_nums, rendered), [15])
+        self.assertEqual(g.extract_referenced_open_numbers("I need 3, 8 and 15 from you.", open_nums, rendered), [3, 8, 15])
+        self.assertEqual(g.extract_referenced_open_numbers("Items 201-203 need answers.", open_nums, rendered), [201, 202, 203])
+        self.assertEqual(g.extract_referenced_open_numbers("201. Short summary without full text.", open_nums, rendered), [201])
+        # Legacy numbered summary WITH title word IS caught
+        self.assertEqual(g.extract_referenced_open_numbers("1. Indoor freezer — battery dead.", open_nums, rendered), [1])
+        # Legacy numbered prose steps WITHOUT title word are NOT false alarms
+        self.assertEqual(
+            g.extract_referenced_open_numbers(
+                "1. You drag a card to another column in Plane.\n2. A small program checks Plane every minute.\n"
+                "**1. First, the board.** Each card also shows how far along it is.\n"
+                "18 of today's 19 questions passed. I read all 19 open questions between 7–8 am (1 to 2 hours).",
+                open_nums,
+                rendered,
+            ),
+            [],
+        )
+        # Ordinary numbers (times, percentages, PRs, tickets, dates, code spans, units) pass
+        self.assertEqual(
+            g.extract_referenced_open_numbers(
+                "At 10:06 am Claude was 201% used on PR #202 and AGENT-201 (`201` lines, 203 minutes, Dec 1).",
+                open_nums,
+                rendered,
+            ),
+            [],
+        )
+
+    def test_pasted_cards_pass_single_multiple_and_with_surrounding_prose(self) -> None:
+        rendered = {1: CARD_1_RENDERED, 2: "**2. Question**\nPhone notice\n", 201: CARD_201_RENDERED, 202: CARD_202_RENDERED}
+
+        # Single pasted card with Main's own words AND an outside numbered prose list (1., 2.) must NOT trigger open cards 1 or 2 (4-neon-2)
+        single_reply = (
+            "Two updates first:\n"
+            "1. You drag a card to another column in Plane.\n"
+            "2. A small program checks Plane every minute.\n\n"
+            "And here is the privacy question you asked about:\n\n"
+            + CARD_201_RENDERED
+            + "\nReply with `201 block` if you agree."
+        )
+        mentioned, missing = g.find_missing_cards(single_reply, rendered)
+        self.assertEqual(mentioned, [201])
+        self.assertEqual(missing, [])
+
+        # Multiple pasted cards (including 202 which has inline "1." and "2." steps!) must NOT trigger open card 1 or 2
+        multi_reply = (
+            "Two questions are waiting for you:\n\n"
+            "## 201.\n"
+            + g.owner_facing_card_text(CARD_201_RENDERED)
+            + "\n\nAnd the stop order:\n\n"
+            "## 202.\n"
+            + g.owner_facing_card_text(CARD_202_RENDERED)
+            + "\n\nLet me know your answers."
+        )
+        mentioned, missing = g.find_missing_cards(multi_reply, rendered)
+        self.assertEqual(mentioned, [201, 202])
+        self.assertEqual(missing, [])
+
+    def test_truncated_or_altered_card_fails(self) -> None:
+        rendered = {201: CARD_201_RENDERED}
+
+        # Missing Opened:
+        _, missing = g.find_missing_cards(CARD_201_RENDERED.replace("Opened: 28 Dec\n", ""), rendered)
+        self.assertEqual(missing, [201])
+
+        # Missing After your answer:
+        _, missing = g.find_missing_cards(
+            CARD_201_RENDERED.replace("After your answer: Home server app privacy (AGENT-610)\n", ""),
+            rendered,
+        )
+        self.assertEqual(missing, [201])
+
+        # Missing one choice
+        _, missing = g.find_missing_cards(
+            CARD_201_RENDERED.replace("- rule-only: Agents must ask, no enforcement\n", ""),
+            rendered,
+        )
+        self.assertEqual(missing, [201])
+
+        # Altered recommendation
+        _, missing = g.find_missing_cards(CARD_201_RENDERED.replace("→ Block.", "→ No."), rendered)
+        self.assertEqual(missing, [201])
+
+
+class AgentCheckStopIntegrationTests(unittest.TestCase):
+    def _make_env(self, td: Path, *, cards_json_exit: int = 0) -> tuple[dict[str, str], Path]:
+        st = td / "state/agent-ops"
+        st.mkdir(parents=True)
+        (st / "main-thread-id").write_text("main-tid-123\n", encoding="utf-8")
+        fake_fv = _write_exe(
+            td / "fleet-view",
+            f"""#!/usr/bin/env python3
+import json, sys
+if "--cards-json" in sys.argv:
+    if {cards_json_exit} != 0:
+        sys.stderr.write("open-items crashed\\n")
+        sys.exit({cards_json_exit})
+    print(json.dumps({{"cards": {{
+        "15": {CARD_15_RENDERED!r},
+        "201": {CARD_201_RENDERED!r},
+        "202": {CARD_202_RENDERED!r},
+    }}}}))
+    sys.exit(0)
+sys.exit(1)
+""",
+        )
+        log_path = td / "guard.jsonl"
+        ac_state = td / "ac-state"
+        ac_state.mkdir()
+        env = dict(os.environ)
+        env["XDG_STATE_HOME"] = str(td / "state")
+        env["FLEET_VIEW_STATE"] = str(st)
+        env["AGENT_OPS_STATE_DIR"] = str(st)
+        env["AGENT_CHECK_STATE_DIR"] = str(ac_state)
+        env["MAIN_REPLY_GUARD_FLEET_VIEW_BIN"] = str(fake_fv)
+        env["MAIN_REPLY_GUARD_LOG"] = str(log_path)
+        env["T3CODE_THREAD_ID"] = "main-tid-123"
+        env["AGENT_CHECK_OFF"] = "0"
+        return env, log_path
+
+    def _run_agent_check_stop(self, env: dict[str, str], payload: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-IB", str(REPO / "dot_local/bin/executable_agent-check"), "stop"],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=20,
+            check=False,
+        )
+
+    def test_agent_check_stop_refuses_incomplete_passes_corrected_retry_and_matches_cursor_regex(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "cursor_agent_check",
+            REPO / "dot_local/share/agent-harness/hooks/executable_cursor_agent_check.py",
+        )
+        assert spec and spec.loader
+        cursor_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cursor_mod)
+
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            env, log_path = self._make_env(td)
+
+            # 1. Incomplete mention of 15 and 201 is refused (exit 2) with Cursor-compatible prefix & paste-ready text
+            res = self._run_agent_check_stop(
+                env,
+                {"session_id": "s1", "last_assistant_message": "15 and 201 are still waiting for you."},
+            )
+            self.assertEqual(res.returncode, 2, msg=res.stderr)
+            self.assertIsNotNone(cursor_mod.REFUSAL_RE.search(res.stderr), msg=res.stderr)
+            self.assertIn("## 15.", res.stderr)
+            self.assertIn("## 201.", res.stderr)
+
+            # 2. Corrected retry pasting both finished cards passes (exit 0, outcome=pass-retry)
+            res_fixed_retry = self._run_agent_check_stop(
+                env,
+                {
+                    "session_id": "s1",
+                    "stop_hook_active": True,
+                    "last_assistant_message": "Here are both in full:\n\n" + CARD_15_RENDERED + "\n\n" + CARD_201_RENDERED,
+                },
+            )
+            self.assertEqual(res_fixed_retry.returncode, 0, msg=res_fixed_retry.stderr)
+
+            # 3. Still-incomplete retry logs retry-still-missing and exits 0 (no infinite loop)
+            res_bad_retry = self._run_agent_check_stop(
+                env,
+                {"session_id": "s1", "stop_hook_active": True, "last_assistant_message": "Still waiting on 201."},
+            )
+            self.assertEqual(res_bad_retry.returncode, 0)
+
+            # 4. Non-Main thread skips completely
+            env_other = dict(env, T3CODE_THREAD_ID="other-thread-999")
+            res_other = self._run_agent_check_stop(
+                env_other,
+                {"session_id": "s2", "last_assistant_message": "201 is waiting."},
+            )
+            self.assertEqual(res_other.returncode, 0)
+
+            events = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual([e["outcome"] for e in events], ["continue", "pass-retry", "retry-still-missing"])
+            for e in events:
+                self.assertEqual(e["action"], "main-reply-guard")
+                self.assertTrue(e["id"])
+                self.assertIn("duration_ms", e)
+
+    def test_agent_check_stop_logs_cards_json_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            env, log_path = self._make_env(td, cards_json_exit=1)
+            res = self._run_agent_check_stop(
+                env,
+                {"session_id": "s-err", "last_assistant_message": "201 is waiting."},
+            )
+            self.assertEqual(res.returncode, 0)
+            events = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["outcome"], "error-open-items")
+            self.assertIn("fleet-view --cards-json exited 1", events[0]["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

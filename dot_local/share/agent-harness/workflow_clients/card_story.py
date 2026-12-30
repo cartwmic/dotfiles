@@ -249,12 +249,15 @@ def load_card_stories(state_dir: str | Path) -> dict[str, str]:
     return {}
 
 
+CARD_NUMBER_MIN = 201
+
+
 def numbers_path(state_dir: str | Path) -> Path:
     return Path(state_dir) / "card-numbers.json"
 
 
 def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, prune: bool = False) -> dict[str, int]:
-    """Assign each open run ID a persistent fixed number that stays the same until it is answered (flock-protected, append-only by default)."""
+    """Assign each open run ID a persistent fixed number (new questions start at 201+; existing 1-19 stay until answered)."""
     clean_ids = [str(r).strip() for r in ordered_run_ids if str(r).strip()]
     path = numbers_path(state_dir)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -262,7 +265,7 @@ def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, pr
     with open(lock_file, "a+", encoding="utf-8") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            nxt = 1
+            nxt = CARD_NUMBER_MIN
             by_run: dict[str, int] = {}
             if path.exists():
                 raw_text = path.read_text(encoding="utf-8")
@@ -271,7 +274,7 @@ def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, pr
                 loaded = json.loads(raw_text)
                 if not isinstance(loaded, dict):
                     raise ValueError(f"{path} must contain a JSON object")
-                if isinstance(loaded.get("next"), int) and loaded["next"] >= 1:
+                if isinstance(loaded.get("next"), int) and loaded["next"] >= CARD_NUMBER_MIN:
                     nxt = loaded["next"]
                 raw_map = loaded.get("by_run")
                 if isinstance(raw_map, dict):
