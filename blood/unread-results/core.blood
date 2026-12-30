@@ -216,7 +216,16 @@ priv fn url_path_only(url: str) -> str {
 
 pub fn is_doc_url(url: str) -> bool {
     let low = ascii_lower(url)
-    if low.contains("shartifacts.") || low.contains(".apk") || low.contains("-trial.internal") || low.contains("trial.internal") {
+    if low.contains("shartifacts.")
+        || low.contains(".apk")
+        || low.contains("-trial.internal")
+        || low.contains("trial.internal")
+        || low.contains("/releases/")
+        || low.contains("ebay.com/itm/")
+        || low.contains("huggingface.co/")
+        || low.contains("plane.internal.cartwmic.com/")
+        || low.contains("filebrowser.")
+    {
         return true
     }
     let path = url_path_only(url)
@@ -262,6 +271,8 @@ pub fn is_open_work(item: Item) -> bool {
         || low.starts_with("no answer yet")
         || low.starts_with("not answered yet")
         || low.starts_with("has not been answered")
+        || low.starts_with("still waiting")
+        || low.starts_with("unanswered")
 }
 
 pub fn effective_author_thread(item: Item) -> Option<str> {
@@ -435,7 +446,7 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
             .Some(s) if !s.is_empty() => (std.text.cmp(upd, s) is .Greater) || (!rec.is_empty() && (std.text.cmp(rec, s) is .Greater)),
             _ => true,
         }
-        if is_doc_item(it) {
+        if is_page(it) || is_open_work(it) {
             if is_new { new_docs.push(it.clone()) } else { old_docs.push(it.clone()) }
         } else {
             if is_new { new_ans.push(it.clone()) } else { old_ans.push(it.clone()) }
@@ -873,7 +884,11 @@ pub fn apply_backlog_set_url(mut store: Store, url: str, label: str) -> IdVersio
     let marked_ids: Vec<str> = []
     let marked_versions = Map.new<str, str>()
     for i in 0u64..store.items.len() {
-        if store.items[i].status != "unread" || is_open_work(store.items[i]) || is_page(store.items[i]) { continue }
+        if store.items[i].status != "unread" { continue }
+        if is_open_work(store.items[i]) || is_page(store.items[i]) {
+            store.items[i].in_backlog = false
+            continue
+        }
         let .Some(draft_ver) = draft.versions.lookup(store.items[i].id) else { continue }
         if std.text.cmp(item_time(store.items[i]), draft_ver) is .Greater { continue }
         store.items[i].in_backlog = true

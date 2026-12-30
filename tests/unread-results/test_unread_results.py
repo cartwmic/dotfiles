@@ -1537,13 +1537,26 @@ else:
                 "updated_at": "2026-12-20T02:05:00Z", "recorded_at": "2026-12-20T02:05:00Z",
                 "source_message_id": "s3", "in_backlog": False, "status": "unread",
             })
+            st_doc["items"].append({
+                "id": "m-0004", "subject": "Shopping", "kind": "news", "title": "Tesla P4 eBay listing",
+                "request": "Saved update from mcp:author-ebay-1", "result": "Found listing.",
+                "links": ["https://www.ebay.com/itm/389155587813"], "asked_at": "2026-12-20T02:00:00Z",
+                "asked_message_id": "a4", "updated_at": "2026-12-20T02:05:00Z", "recorded_at": "2026-12-20T02:05:00Z",
+                "source_message_id": "s4", "in_backlog": True, "status": "unread",
+            })
             st.write_text(json.dumps(st_doc, indent=2) + "\n", encoding="utf-8")
-            st.with_suffix(".links.json").write_text(json.dumps({"items": {"m-0003": {"open_question": True}}}), encoding="utf-8")
+            # m-0001 has open_question=False in .links.json; MUST NOT clear open_work=True on chore-with-link!
+            st.with_suffix(".links.json").write_text(
+                json.dumps({"items": {"m-0001": {"open_question": False}, "m-0003": {"open_question": True}}}),
+                encoding="utf-8",
+            )
 
-            r_ren = self.run_cli(runner, ["render"], state=st, log=lg)
+            # Even with --since newer than all items, link-free open work (m-0003) and pages stay visible in full with Talk with author:
+            r_ren = self.run_cli(runner, ["render", "--since", "2026-12-25T00:00:00Z"], state=st, log=lg)
             self.assertEqual(r_ren.returncode, 0, r_ren.stderr)
             self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-chore-1", r_ren.stdout)
             self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-q-1", r_ren.stdout)
+            self.assertIn("Legacy open Q", r_ren.stdout)
             self.assertNotIn("mcp:author-ans-1", r_ren.stdout)
 
             r_bp = self.run_cli(runner, ["backlog-page", "--before", "2026-12-25T00:00:00Z", "--save-draft"], state=st, log=lg)
@@ -1551,14 +1564,17 @@ else:
             self.assertIn("Old fan check", r_bp.stdout)
             self.assertNotIn("Cable checklist", r_bp.stdout)
             self.assertNotIn("Legacy open Q", r_bp.stdout)
+            self.assertNotIn("Tesla P4 eBay listing", r_bp.stdout)
 
             r_set = self.run_cli(runner, ["backlog-page", "--set-url", "https://shartifacts.example.invalid/view/bk-open"], state=st, log=lg)
             self.assertEqual(r_set.returncode, 0, r_set.stderr)
             self.assertIn("1 unread items", r_set.stdout)
             after = {it["id"]: it for it in json.loads(st.read_text(encoding="utf-8"))["items"]}
             self.assertFalse(after["m-0001"]["in_backlog"])
+            self.assertTrue(after["m-0001"]["open_work"])
             self.assertTrue(after["m-0002"]["in_backlog"])
             self.assertFalse(after["m-0003"]["in_backlog"])
+            self.assertFalse(after["m-0004"]["in_backlog"], "previously-backlogged reading page returns to active catch-up on refresh")
 
 
 if __name__ == "__main__":

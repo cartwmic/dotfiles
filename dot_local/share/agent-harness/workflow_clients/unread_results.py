@@ -37,7 +37,10 @@ MONTHS = (
     "", "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
 )
-DOC_MARKERS = ("shartifacts.", ".apk", "-trial.internal", "trial.internal")
+DOC_MARKERS = (
+    "shartifacts.", ".apk", "-trial.internal", "trial.internal",
+    "/releases/", "ebay.com/itm/", "huggingface.co/", "plane.internal.cartwmic.com/", "filebrowser.",
+)
 DOC_EXTS = (
     ".pdf", ".html", ".htm", ".csv", ".xlsx", ".docx", ".pptx",
     ".png", ".jpg", ".jpeg", ".mp4", ".mov", ".zip", ".dmg",
@@ -188,6 +191,8 @@ def is_open_work(item: dict) -> bool:
         or low.startswith("no answer yet")
         or low.startswith("not answered yet")
         or low.startswith("has not been answered")
+        or low.startswith("still waiting")
+        or low.startswith("unanswered")
     )
 
 
@@ -203,7 +208,7 @@ def normalize_item_flags(
     cur_links = list(item.get("links") or []) if links is None else list(links)
     if inc_kind in OPEN_WORK_KINDS or prev_kind in OPEN_WORK_KINDS or open_work is True:
         item["open_work"] = True
-    elif open_work is False and inc_kind not in OPEN_WORK_KINDS:
+    elif open_work is False and inc_kind not in OPEN_WORK_KINDS and not bool(item.get("open_work")):
         item["open_work"] = False
     if inc_kind == "doc" or any(is_doc_url(u) for u in cur_links):
         item["kind"] = "doc"
@@ -385,11 +390,8 @@ def load_store(path: Path) -> dict:
         if isinstance(litems, dict):
             for it in doc["items"]:
                 rec = litems.get(it.get("id"))
-                if isinstance(rec, dict) and isinstance(rec.get("open_question"), bool):
-                    if rec["open_question"]:
-                        it["open_work"] = True
-                    elif str(it.get("kind") or "").strip().lower() not in OPEN_WORK_KINDS:
-                        it["open_work"] = False
+                if isinstance(rec, dict) and rec.get("open_question") is True:
+                    it["open_work"] = True
     return doc
 
 
@@ -463,7 +465,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
         upd = item_time(it)
         rec = str(it.get("recorded_at") or "")
         is_new = (not since) or (upd > since) or (bool(rec) and rec > since)
-        if is_doc_item(it):
+        if is_page(it) or is_open_work(it):
             (new_docs if is_new else old_docs).append(it)
         else:
             (new_ans if is_new else old_ans).append(it)
@@ -847,7 +849,10 @@ def apply_backlog_set_url(store: dict, url: str, label: str) -> tuple[list[str],
     marked_ids: list[str] = []
     marked_versions: dict[str, str] = {}
     for it in store.get("items") or []:
-        if it.get("status") != "unread" or is_open_work(it) or is_page(it):
+        if it.get("status") != "unread":
+            continue
+        if is_open_work(it) or is_page(it):
+            it["in_backlog"] = False
             continue
         draft_ver = draft_vers.get(it["id"])
         if not draft_ver or item_time(it) > str(draft_ver):

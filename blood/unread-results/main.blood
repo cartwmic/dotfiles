@@ -174,11 +174,6 @@ priv fn load_store(path: str) -> Store needs { std.sys.Fs } fails { DomainErr } 
                     if ld.items.lookup(store.items[i].id) is .Some(li) {
                         if li.open_question is .Some(true) {
                             store.items[i].open_work = true
-                        } else if li.open_question is .Some(false) {
-                            let k = ascii_lower(std.text.trim(store.items[i].kind))
-                            if k != "chore" && k != "question" && k != "unresolved" {
-                                store.items[i].open_work = false
-                            }
                         }
                     }
                 }

@@ -1170,12 +1170,19 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 "kind": "chore", "title": "Plug in patch cable", "request": "Saved update from mcp:author-chore-1",
                 "result": "Waiting on you.", "links": [], "open_work": True, "updated_at": "2026-12-30T05:01:00Z",
             },
+            {
+                "id": "m-0103", "status": "unread", "in_backlog": False, "subject": "Reading",
+                "kind": "news", "title": "Older eBay listing in same subject", "request": "Saved update from mcp:author-older-1",
+                "result": "Found listing.", "links": ["https://www.ebay.com/itm/389155587813"], "updated_at": "2026-12-30T04:00:00Z",
+            },
         ]
         unread_lines = [
             "1. [m-0101] Architecture page — Read page",
             "   Page ready. https://shartifacts.example.invalid/view/arch1",
             "2. [m-0102] Plug in patch cable — Saved update from mcp:author-chore-1",
             "   Waiting on you.",
+            "3. [m-0103] Older eBay listing in same subject — Saved update from mcp:author-older-1",
+            "   Found listing. https://www.ebay.com/itm/389155587813",
         ]
         ctx_bundle = {
             "unread_items": items,
@@ -1194,7 +1201,8 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         text = "\n".join(out)
         self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-thread-1", text)
         self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-chore-1", text)
-        self.assertIn("\n\n[ur:m-0101]: #\n", text)
+        self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-older-1", text)
+        self.assertIn("\n\n[ur:m-0101]: #\n[ur:m-0103]: #\n", text)
         self.assertIn("\n\n[ur:m-0102]: #\n", text)
 
         # Changing author_thread must invalidate the subject memo fingerprint
