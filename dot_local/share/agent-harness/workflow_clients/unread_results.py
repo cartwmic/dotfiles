@@ -807,7 +807,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
     counts: dict[str, object] = {
         "added": 0, "updated": 0, "cleared": 0, "rejected_clears": 0,
         "added_ids": [], "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
-        "board_links": {},
+        "board_links": {}, "skipped_decision_adds": [],
     }
 
     def _record_link(item_id: str, op: dict, fallback_text: str = "") -> None:
@@ -952,15 +952,22 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         links = list(dict.fromkeys(str(x).strip() for x in (a.get("links") or []) if str(x).strip()))
         asked_at = str(a.get("asked_at") or now_s)
         upd_at = str(a.get("updated_at") or asked_at)
-        if _is_waiting_result(res):
+        if _is_waiting_result(res) and str(a.get("kind") or "answer") != "doc" and not any(is_doc_url(l) for l in links):
             if decision_cards is None:
                 decision_cards = read_decision_cards(db_path)
-            if decision_cards and match_decision_card(
-                {"title": a.get("title") or "", "request": req, "result": res, "links": links},
-                decision_cards,
-                upd_at,
-            ) is not None:
-                continue
+            if decision_cards:
+                hit = match_decision_card(
+                    {"title": a.get("title") or "", "request": req, "result": res, "kind": "answer", "links": links},
+                    decision_cards,
+                    upd_at,
+                )
+                if hit is not None:
+                    card_hit, reason_hit = hit
+                    counts["skipped_decision_adds"].append({
+                        "card_run_id": card_hit["run_id"],
+                        "reason": reason_hit,
+                    })
+                    continue
         src_mid = str(a.get("source_message_id") or a.get("asked_message_id") or "")
         dup = by_replay.get((src_mid, _norm_req(req), _norm_req(res))) if src_mid else None
         if dup is not None:
@@ -1315,35 +1322,11 @@ def _is_waiting_result(result: object) -> bool:
         "no answer yet.", "no answer yet",
     ):
         return True
-    return low.startswith(("waiting — no answer yet", "waiting - no answer yet", "still waiting", "waiting for your "))
+    return low.startswith(("waiting — no answer yet", "waiting - no answer yet"))
 
 
 def _norm_match_text(text: object) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", str(text or "").lower()))
-
-
-def _extract_card_links(inp: dict) -> set[str]:
-    raw_urls: list[str] = []
-    for entry in (inp.get("links") or []):
-        if isinstance(entry, str) and entry.strip():
-            raw_urls.append(entry.strip())
-        elif isinstance(entry, dict):
-            u = str(entry.get("url") or "").strip()
-            if u:
-                raw_urls.append(u)
-    for field in ("decision", "question", "background", "context", "recommendation"):
-        val = inp.get(field)
-        if isinstance(val, str) and val:
-            raw_urls.extend(URL_RE.findall(val))
-    out: set[str] = set()
-    for u in raw_urls:
-        nu = _norm_url(u)
-        if not nu:
-            continue
-        path = urllib.parse.urlsplit(nu).path.strip("/")
-        if len(path) >= 8:
-            out.add(nu)
-    return out
 
 
 def read_decision_cards(db_path: Path | None) -> list[dict]:
@@ -1354,7 +1337,7 @@ def read_decision_cards(db_path: Path | None) -> list[dict]:
     try:
         con = sqlite3.connect(uri, uri=True, timeout=0.5)
         rows = con.execute(
-            "SELECT run_id, idempotency_key, title, status, ended_at, input_json, result_json "
+            "SELECT run_id, idempotency_key, status, ended_at, input_json, result_json "
             "FROM workflow_runs WHERE workflow = 'decision'"
         ).fetchall()
     except sqlite3.Error:
@@ -1367,7 +1350,7 @@ def read_decision_cards(db_path: Path | None) -> list[dict]:
                 pass
 
     cards: list[dict] = []
-    for run_id, idem_key, title, status, ended_at, input_json, result_json in rows:
+    for run_id, idem_key, status, ended_at, input_json, result_json in rows:
         rid = str(run_id or "").strip()
         if not rid:
             continue
@@ -1388,7 +1371,10 @@ def read_decision_cards(db_path: Path | None) -> list[dict]:
         outcome = str(res.get("outcome") or "").strip().lower()
         choice = flat(res.get("choice") or "")
         is_open = (not end_ts) and st in ("waiting", "running", "paused")
-        is_answered = bool(end_ts and outcome == "answered" and choice)
+        is_answered = bool(
+            end_ts and outcome == "answered" and choice
+            and choice.lower() not in ("dismissed", "withdraw", "withdrawn")
+        )
         q_raw = flat(inp.get("decision") or inp.get("question") or "")
         q_first = re.split(r"(?<=[.!?])\s+", q_raw, maxsplit=1)[0] if q_raw else ""
         q_norm = _norm_match_text(q_first)
@@ -1397,26 +1383,22 @@ def read_decision_cards(db_path: Path | None) -> list[dict]:
         cards.append({
             "run_id": rid,
             "key": str(idem_key or inp.get("key") or "").strip(),
-            "title": flat(title or inp.get("title") or ""),
-            "status": st,
             "ended_at": end_ts,
             "open": is_open,
-            "outcome": outcome,
-            "choice": choice,
             "answered": is_answered,
             "question_norm": q_norm,
-            "links": _extract_card_links(inp),
         })
     return cards
 
 
 def match_decision_card(item: dict, cards: list[dict], item_at: str) -> tuple[dict, str] | None:
-    if not cards or not _is_waiting_result(item.get("result") or ""):
+    if not cards or is_doc_item(item) or is_verbatim_notice_item(item):
+        return None
+    if not _is_waiting_result(item.get("result") or ""):
         return None
     item_text = f"{item.get('title') or ''} {item.get('request') or ''} {item.get('result') or ''}"
     item_low = flat(item_text).lower()
     item_norm = _norm_match_text(item_text)
-    item_links = {_norm_url(u) for u in (item.get("links") or []) if u}
     eff_at = _norm_iso_utc(item_at)
 
     open_matches: list[dict] = []
@@ -1425,12 +1407,13 @@ def match_decision_card(item: dict, cards: list[dict], item_at: str) -> tuple[di
         if not (card["open"] or card["answered"]):
             continue
         matched = False
-        short_id = card["run_id"][:8].lower()
-        if len(short_id) == 8 and re.search(r"(?<![a-z0-9])" + re.escape(short_id) + r"(?![a-z0-9])", item_low):
+        full_id = card["run_id"].lower()
+        short_id = full_id[:8]
+        if full_id and re.search(r"(?<![a-z0-9])" + re.escape(full_id) + r"(?![a-z0-9])", item_low):
+            matched = True
+        elif len(short_id) == 8 and re.search(r"(?<![a-z0-9])" + re.escape(short_id) + r"(?![a-z0-9])", item_low):
             matched = True
         elif len(card["key"]) >= 12 and card["key"].lower() in item_low:
-            matched = True
-        elif item_links and card["links"] and (item_links & card["links"]):
             matched = True
         elif card["question_norm"] and card["question_norm"] in item_norm:
             matched = True
@@ -1464,6 +1447,10 @@ def reconcile_decision_cards(
     for it in store.get("items") or []:
         if it.get("status") != "unread":
             continue
+        if it.get("restored_at"):
+            continue
+        if is_doc_item(it) or is_verbatim_notice_item(it):
+            continue
         if not _is_waiting_result(it.get("result") or ""):
             continue
         hit = match_decision_card(it, loaded, item_time(it))
@@ -1476,8 +1463,6 @@ def reconcile_decision_cards(
         it["seen_version_at"] = ver
         it["seen_message_id"] = f"card:{card['run_id']}"
         it["seen_how"] = reason
-        if reason == "decision_card_answered" and card.get("choice"):
-            it["seen_answer"] = str(card["choice"])[:200]
         cleared_ids.append(str(it["id"]))
         cleared_versions[str(it["id"])] = ver
     return {
@@ -2434,6 +2419,7 @@ def run_sync(
             "added_ids": list(det_added_ids), "updated_ids": [],
             "cleared_ids": list(reconciled["cleared_ids"]),
             "cleared_versions": dict(reconciled["cleared_versions"]),
+            "skipped_decision_adds": [],
             "cost_usd": 0.0, "model": model, "chunks": 0, "remaining_chunks": 0,
             "pending_from_utc": None, "pending_to_utc": None,
         }
@@ -2525,6 +2511,7 @@ def run_sync(
                             totals[k] = int(totals[k]) + int(c[k])
                         totals["added_ids"].extend(c["added_ids"])
                         totals["updated_ids"].extend(c["updated_ids"])
+                        totals["skipped_decision_adds"].extend(c.get("skipped_decision_adds") or [])
                         for iid, rec in (c.get("board_links") or {}).items():
                             bl_updates[iid] = rec
                     if bl_updates:

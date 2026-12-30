@@ -1569,20 +1569,28 @@ class DecisionCardCarryBackTests(unittest.TestCase):
             outcome="answered",
             choice="leave",
         )
+        self._add_card(
+            "77771111222233334444555566667777",
+            key="dismissed-card-key-5",
+            title="Dismissed card",
+            status="completed",
+            ended_at="2026-12-29T21:00:00Z",
+            question="Should we rename the backup folder on the server?",
+            outcome="answered",
+            choice="dismissed",
+        )
 
         store = UR.empty_store()
         ops = {
             "adds": [
-                # 1. Skipped: waiting item matching open card by URL
                 {
                     "title": "Backup choice",
-                    "request": "Pick backup target",
+                    "request": "See card aaaa1111222233334444555566667777 about backup target",
                     "result": "Waiting — no answer yet.",
-                    "links": ["https://shartifacts.example.invalid/view/nas-plan"],
+                    "links": [],
                     "asked_at": "2026-12-29T17:00:00Z",
-                    "source_message_id": "msg-skip-open",
+                    "source_message_id": "msg-skip-open-full-id",
                 },
-                # 2. Skipped: waiting item matching answered card (ended_at >= asked_at) by question sentence
                 {
                     "title": "Council prompt question",
                     "request": "Should the council review tool switch to the new prompt?",
@@ -1591,16 +1599,23 @@ class DecisionCardCarryBackTests(unittest.TestCase):
                     "asked_at": "2026-12-29T12:00:00Z",
                     "source_message_id": "msg-skip-ans",
                 },
-                # 3. Kept: non-waiting finished report sharing URL with open card
+                {
+                    "title": "Separate NAS cost question",
+                    "request": "How much will the second NAS cost per year?",
+                    "result": "Waiting — no answer yet.",
+                    "links": ["https://shartifacts.example.invalid/view/nas-plan"],
+                    "asked_at": "2026-12-29T17:02:00Z",
+                    "source_message_id": "msg-keep-shared-url-question",
+                },
                 {
                     "title": "NAS backup comparison",
-                    "request": "Compare NAS backup options",
-                    "result": "Second NAS is 40% faster on full runs.",
+                    "request": "Compare NAS backup options (open-card-unique-key-1)",
+                    "result": "Waiting — no answer yet.",
+                    "kind": "doc",
                     "links": ["https://shartifacts.example.invalid/view/nas-plan"],
                     "asked_at": "2026-12-29T17:05:00Z",
-                    "source_message_id": "msg-keep-report",
+                    "source_message_id": "msg-keep-doc",
                 },
-                # 4. Kept: waiting item whose matching card was withdrawn
                 {
                     "title": "Retire backup script",
                     "request": "Should we retire the old nightly backup script now?",
@@ -1609,7 +1624,14 @@ class DecisionCardCarryBackTests(unittest.TestCase):
                     "asked_at": "2026-12-29T18:30:00Z",
                     "source_message_id": "msg-keep-withdrawn",
                 },
-                # 5. Kept: waiting item newer than an earlier answered card
+                {
+                    "title": "Dismissed backup rename",
+                    "request": "Should we rename the backup folder on the server?",
+                    "result": "Waiting — no answer yet.",
+                    "links": [],
+                    "asked_at": "2026-12-29T18:30:00Z",
+                    "source_message_id": "msg-keep-dismissed",
+                },
                 {
                     "title": "Stop check follow-up",
                     "request": "Should stop checks stay enabled during overnight runs?",
@@ -1620,9 +1642,25 @@ class DecisionCardCarryBackTests(unittest.TestCase):
                 },
             ]
         }
-        UR.apply_ops(store, ops, self.db, self.sign_in)
+        counts = UR.apply_ops(store, ops, self.db, self.sign_in)
         kept_sources = [it["source_message_id"] for it in store["items"]]
-        self.assertEqual(kept_sources, ["msg-keep-report", "msg-keep-withdrawn", "msg-keep-newer"])
+        self.assertEqual(
+            kept_sources,
+            [
+                "msg-keep-shared-url-question",
+                "msg-keep-doc",
+                "msg-keep-withdrawn",
+                "msg-keep-dismissed",
+                "msg-keep-newer",
+            ],
+        )
+        self.assertEqual(
+            counts["skipped_decision_adds"],
+            [
+                {"card_run_id": "aaaa1111222233334444555566667777", "reason": "decision_card_duplicate"},
+                {"card_run_id": "bbbb1111222233334444555566667777", "reason": "decision_card_answered"},
+            ],
+        )
 
     def test_reconcile_decision_cards_closes_only_matching_waiting_items(self):
         self._add_card(
@@ -1632,6 +1670,7 @@ class DecisionCardCarryBackTests(unittest.TestCase):
             status="waiting",
             ended_at=None,
             question="Should we cap daily power usage on the rack?",
+            links=["https://shartifacts.example.invalid/view/rack-plan"],
         )
         self._add_card(
             "ffff1111222233334444555566667777",
@@ -1663,12 +1702,22 @@ class DecisionCardCarryBackTests(unittest.TestCase):
             outcome="answered",
             choice="no",
         )
+        self._add_card(
+            "66661111222233334444555566667777",
+            key="dismissed-key-6666",
+            title="Dismissed check",
+            status="completed",
+            ended_at="2026-12-29T22:00:00Z",
+            question="Should we mute weekend alerts on the backup host?",
+            outcome="answered",
+            choice="dismissed",
+        )
 
         store = UR.empty_store()
         store["items"] = [
             {
                 "id": "m-0001", "subject": "Homelab", "kind": "answer", "title": "Rack power",
-                "request": "See card eeee1111 on rack power cap",
+                "request": "See card eeee1111222233334444555566667777 on rack power cap",
                 "result": "Waiting — no answer yet.", "links": [],
                 "asked_at": "2026-12-29T10:00:00Z", "updated_at": "2026-12-29T10:00:00Z",
                 "in_backlog": False, "status": "unread",
@@ -1683,9 +1732,9 @@ class DecisionCardCarryBackTests(unittest.TestCase):
             {
                 "id": "m-0003", "subject": "Tools", "kind": "answer", "title": "Gitea report",
                 "request": "Summary of Gitea tool audit (ans-card-key-5678)",
-                "result": "Gitea token has read-only scope and passed all checks. Waiting for your yes to ship.", "links": [],
+                "result": "Waiting for your approval. The audit is complete.", "links": [],
                 "asked_at": "2026-12-29T15:00:00Z", "updated_at": "2026-12-29T16:00:00Z",
-                "in_backlog": False, "status": "unread",
+                "in_backlog": False, "status": "unread", "source_message_id": "notice:n1",
             },
             {
                 "id": "m-0004", "subject": "Git", "kind": "answer", "title": "Staging branch",
@@ -1702,11 +1751,26 @@ class DecisionCardCarryBackTests(unittest.TestCase):
                 "in_backlog": False, "status": "unread",
             },
             {
-                "id": "m-0006", "subject": "Other", "kind": "answer", "title": "Unmatched question",
-                "request": "How many power cords arrived in the box?",
+                "id": "m-0006", "subject": "Other", "kind": "answer", "title": "Dismissed question",
+                "request": "Should we mute weekend alerts on the backup host?",
                 "result": "Waiting — no answer yet.", "links": [],
                 "asked_at": "2026-12-29T20:00:00Z", "updated_at": "2026-12-29T20:00:00Z",
                 "in_backlog": False, "status": "unread",
+            },
+            {
+                "id": "m-0007", "subject": "Homelab", "kind": "answer", "title": "Separate rack question",
+                "request": "How loud are the new rack fans?",
+                "result": "Waiting — no answer yet.",
+                "links": ["https://shartifacts.example.invalid/view/rack-plan"],
+                "asked_at": "2026-12-29T11:00:00Z", "updated_at": "2026-12-29T11:00:00Z",
+                "in_backlog": False, "status": "unread",
+            },
+            {
+                "id": "m-0008", "subject": "Tools", "kind": "answer", "title": "Restored Gitea question",
+                "request": "Should agents read Gitea pull requests directly?",
+                "result": "Waiting — no answer yet.", "links": [],
+                "asked_at": "2026-12-29T15:00:00Z", "updated_at": "2026-12-29T15:00:00Z",
+                "in_backlog": False, "status": "unread", "restored_at": "2026-12-30T03:00:00Z",
             },
         ]
 
@@ -1720,10 +1784,35 @@ class DecisionCardCarryBackTests(unittest.TestCase):
         self.assertEqual(by_id["m-0002"]["status"], "seen")
         self.assertEqual(by_id["m-0002"]["seen_how"], "decision_card_answered")
         self.assertEqual(by_id["m-0002"]["seen_message_id"], "card:ffff1111222233334444555566667777")
-        for keep_id in ("m-0003", "m-0004", "m-0005", "m-0006"):
+        self.assertNotIn("seen_answer", by_id["m-0002"])
+        for keep_id in ("m-0003", "m-0004", "m-0005", "m-0006", "m-0007", "m-0008"):
             self.assertEqual(by_id[keep_id]["status"], "unread", keep_id)
 
-    def test_notices_only_sync_reconciles_waiting_items_from_workflow_runs(self):
+    def test_pure_match_decision_card_zero_io(self):
+        cards = [
+            {
+                "run_id": "1234567890abcdef1234567890abcdef",
+                "key": "unique-decision-key-1",
+                "ended_at": "",
+                "open": True,
+                "answered": False,
+                "question_norm": "should we run the nightly backup at midnight",
+            }
+        ]
+        self.assertIsNotNone(UR.match_decision_card(
+            {"title": "t", "request": "Card 1234567890abcdef1234567890abcdef", "result": "Waiting — no answer yet.", "kind": "answer", "links": []},
+            cards, "2026-12-29T10:00:00Z",
+        ))
+        self.assertIsNotNone(UR.match_decision_card(
+            {"title": "t", "request": "Card 12345678", "result": "Waiting — no answer yet.", "kind": "answer", "links": []},
+            cards, "2026-12-29T10:00:00Z",
+        ))
+        self.assertIsNone(UR.match_decision_card(
+            {"title": "t", "request": "Card 12345678", "result": "Waiting for your approval.", "kind": "answer", "links": []},
+            cards, "2026-12-29T10:00:00Z",
+        ))
+
+    def test_notices_only_sync_reconciles_and_honors_unseen_restore(self):
         add_msg(self.t3_home, "m1", "thread-cb", "user", "2026-12-29T10:00:00Z", "catch me up", created_by="message:mcp:client%3Aowner:")
         self._add_card(
             "abcd1234567890abcdef1234567890ab",
@@ -1764,6 +1853,25 @@ class DecisionCardCarryBackTests(unittest.TestCase):
         saved = UR.load_store(state)
         self.assertEqual(saved["items"][0]["status"], "seen")
         self.assertEqual(saved["items"][0]["seen_how"], "decision_card_answered")
+
+        # Bring back via unseen -> must stay unread on next sync --notices-only and appear in render!
+        r_un = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "unseen", "m-0010"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(r_un.returncode, 0, r_un.stderr)
+        proc2 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-cb", "--notices-only"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertEqual(json.loads(proc2.stdout)["cleared"], 0)
+        r_ren = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "render", "--thread", "thread-cb"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(r_ren.returncode, 0, r_ren.stderr)
+        self.assertIn("[m-0010]", r_ren.stdout)
 
 
 if __name__ == "__main__":
