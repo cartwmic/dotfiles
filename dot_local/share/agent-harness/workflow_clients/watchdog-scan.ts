@@ -86,7 +86,7 @@ export interface Candidates {
   hasInstallWaiters?: boolean;
 }
 
-export interface CircleAlert { threadId: string; line: string }
+export interface CircleAlert { threadId: string; line: string; at: number }
 
 // The watchdog tells the Coordinator when this many pull requests are open and not drafts, and nothing has merged for this many hours. Both settings are here.
 const MERGE_GAP = { hours: 3, openPullRequests: 3 };
@@ -1539,10 +1539,10 @@ function clearUntoldLine(saved: Alerted, line: string): void {
 async function tellCirclesLeads(alerts: readonly CircleAlert[]): Promise<number> {
   const p = commonPaths();
   let sent = 0;
-  for (const { threadId, line } of alerts) {
+  for (const { threadId, line, at } of alerts) {
     const told = (saved: Alerted) => clearUntoldLine(saved, line);
     if (await isOpenThread(p.t3Db, p.sqliteBin, threadId)) {
-      const { ok } = await deliverNotice("review-circles", threadId, `Watchdog: ${line}\n${CIRCLES_RULE}`, { items: [line], told });
+      const { ok } = await deliverNotice("review-circles", threadId, `Watchdog: ${line}\n${CIRCLES_RULE}`, { items: [line], told, job: jobAt(threadId, at) });
       if (ok) {
         sent += 1;
         continue;
@@ -1765,24 +1765,24 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
         latest.set(prKey, { outcome: "churn", at, line: `going in circles${sourceTag}: ${prKey}, review round ${row.round}: ${row.reason}`, run, cleared });
       }
     }
-    const freshChurn: Array<{ prKey: string; run: string; line: string }> = [];
+    const freshChurn: Array<{ prKey: string; run: string; line: string; at: number }> = [];
     for (const [prKey, state] of latest) {
       if (state.outcome === "progress") {
         delete alerted.circles[prKey];
       } else if (alerted.circles[prKey] === undefined || state.cleared) {
         alerted.circles[prKey] = String(state.at);
         found.churnAlerts += 1;
-        freshChurn.push({ prKey, run: state.run, line: state.line });
+        freshChurn.push({ prKey, run: state.run, line: state.line, at: state.at });
       } else {
         alerted.circles[prKey] = String(Math.max(Number(alerted.circles[prKey]) || 0, state.at));
       }
     }
     if (freshChurn.length > 0) {
       const leadsByRun = await openReviewLeads(p.t3Db, p.sqliteBin, freshChurn.map(c => c.run));
-      for (const { prKey, run, line } of freshChurn) {
+      for (const { prKey, run, line, at } of freshChurn) {
         const lead = run ? leadsByRun.get(run) : undefined;
         if (lead) {
-          found.circlesToTell.push({ threadId: lead, line });
+          found.circlesToTell.push({ threadId: lead, line, at });
           found.details.push(line);
         } else {
           noteStuck(found, line);

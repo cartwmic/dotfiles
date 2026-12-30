@@ -65,7 +65,7 @@ const useGradingHelper = body => {
   standIn('lookup', 'echo called >> "$HOME/lookups"\n' + body);
 };
 const lookups = () => fs.readFileSync(path.join(scratchHome, 'lookups'), 'utf8').trim().split('\n').length;
-const start = (payload = {}) => runAsync('agent-cases', { why: 'command', notifyThreadId: 'lead-thread', ...payload });
+const start = (payload = {}) => runAsync('agent-cases', { why: 'command', notifyThreadId: 'lead-thread', askedAt: '2026-12-01T00:00:00.000Z', ...payload });
 const last = () => { const all = sends(); return { thread: all.at(-1).args[2], text: all.at(-1).stdin }; };
 const has = (text, ...parts) => { for (const part of parts) assert(text.includes(part), part + ' is missing in:\n' + text); };
 """
@@ -452,7 +452,7 @@ commit('o/lists', { 'agent-cases/lead.json': list() });
 const { result, runId } = await start({ repo: 'o/rules', base: old, head: now });
 assert.equal(result.outcome, 'done');
 const { thread, text } = last();
-assert.equal(thread, 'lead-thread'); assert.equal(sends().length, 1);
+assert.equal(thread, 'lead-thread'); assert.equal(sends().length, 1); assert(sends()[0].stdin.endsWith('\nJob: as lead-thread at 2026-12-01T00:00:00.000Z\nSeat: as lead-thread'), 'the job it had when it asked');
 has(text, `[agent-cases, o/rules ${old.slice(0, 9)} to ${now.slice(0, 9)}] done`, 'lead, board, claude-sonnet-5-5 high: 0 of 3 right before, 3 of 3 right now',
   'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 3 of 3 right now', '12 runs, $0.12, 0 without a known price.', 'This blocks nothing.');
 assert(!text.includes('Worse'));
@@ -603,7 +603,7 @@ script.reply = (name, opts) => {
   const dir = opts.workspace.worktreePath;
   assert.equal(opts.workspace.type, 'existing_worktree');
   assert.match(opts.title + path.basename(dir), /^Work (\d+-\d)\1$/);
-  has(opts.brief, 'Look in ' + dir + '\n');
+  has(opts.brief, 'Look in ' + dir + '\n', '\nJob: checks\nSeat: Test reader');
   assert.equal(fs.readFileSync(path.join(dir, 'code'), 'utf8'), 'broken');
   assert.equal(git(dir, 'rev-parse', 'HEAD'), at);
   assert.throws(() => git(dir, 'cat-file', '-e', repair)); assert.equal(git(dir, 'remote'), '');

@@ -36,6 +36,7 @@ pub struct ArtifactMeta {
     pub kind: str
     pub version: u64
     pub writer_thread: Option<str>
+    pub written_at: Option<str> = .None
     pub subfile: Option<str> = .None
 }
 
@@ -1312,9 +1313,10 @@ pub fn format_print_output(meta: ArtifactMeta, base: str, extracted: Extracted) 
     out.to_str() ?? ""
 }
 
-pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message_units: u64, now: str) -> Vec<str> {
+pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message_units: u64, seat: str = "") -> Vec<str> {
     let om = format_omissions(extracted.omissions.view_of())
     let header = std.bytes.Bytes.new()
+    if !seat.is_empty() { header.push_str("Seat: $seat\n") }
     header.push_str("Shared Shartifacts page for discussion.\n")
     header.push_str("Title: ${meta.title}\n")
     if meta.subfile is .Some(sf) {
@@ -1324,9 +1326,10 @@ pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message
     }
     if meta.writer_thread is .Some(wt) && !wt.is_empty() {
         header.push_str("Writing chat: $wt\n")
-        // The cost reports read this: the talk about a page belongs to the job that wrote it.
-        header.push_str("Job: as $wt at $now\n")
     }
+    // The talk about a page belongs to the job that wrote it. Every part starts a turn or joins one.
+    let job = if meta.writer_thread is .Some(wt) && meta.written_at is .Some(at) && !wt.is_empty() { "Job: as $wt at $at\n" } else { "" }
+    header.push_str(job)
     header.push_str("Omissions: $om\n")
     let header_str = header.to_str() ?? ""
     let footer = "\n\nEnd of page: ${meta.title} (${meta.id}, version ${meta.version})."
@@ -1350,11 +1353,11 @@ pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message
             msg.push_str("Instructions: More parts follow. Do not acknowledge or summarize yet; wait for the final part.\n\n")
             msg.push_str(chunks[idx])
         } else if !is_last {
-            msg.push_str("Page: ${meta.id} (version ${meta.version}) — Part $part_num of $total.\n")
+            msg.push_str("Page: ${meta.id} (version ${meta.version}) — Part $part_num of $total.\n$job")
             msg.push_str("Instructions: More parts follow. Do not acknowledge or summarize yet; wait for the final part.\n\n")
             msg.push_str(chunks[idx])
         } else {
-            msg.push_str("Page: ${meta.id} (version ${meta.version}) — Part $part_num of $total (final part).\n")
+            msg.push_str("Page: ${meta.id} (version ${meta.version}) — Part $part_num of $total (final part).\n$job")
             msg.push_str("Instructions: Reply with one short line confirming you have all $total parts of this page and are ready for questions. Do not summarize the page.\n\n")
             msg.push_str(chunks[idx])
             msg.push_str(footer)

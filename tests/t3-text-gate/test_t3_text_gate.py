@@ -485,10 +485,11 @@ class Starts(Gate):
         self.assertEqual(message("Pace fits (AGENT-713)", "Do it", caller="somebody-else"), "Job: AGENT-713\nDo it")
         for title, text in [("Backlog (AGENT-718, 703)", "Seat: Lead\nGo"), ("Two (AGENT-7/8)", "Seat: Lead\nGo"), ("AGENT-7 and AGENT-8", "Seat: Lead\nGo"), ("No item", "Seat: Lead\nGo"),
                             ("One (AGENT-7)", "Seat: Lead\nJob: AGENT-9\nGo"), ("AGENT-7/AGENT-8", "Seat: Lead\nGo"),
-                            ("One (AGENT-7)", "Seat: Lead\nBoard item: AGENT-8, AGENT-9\nGo"), ("One (AGENT-7)", "Seat: Lead\n" + "x\n" * 12 + "Job: AGENT-9")]:
+                            ("One (AGENT-7)", "Seat: Lead\nBoard item: AGENT-8, AGENT-9\nGo"), ("One (AGENT-7)", "Seat: Lead\nItem: AGENT-8\nItem: AGENT-9\nGo"), ("One (AGENT-7)", "Seat: Lead\n" + "x\n" * 12 + "Job: AGENT-9")]:
             self.assertIsNone(message(title, text), (title, text))
         for title in ("One (AGENT-7)", "No item"):
             self.assertEqual(message(title, "Seat: Lead\nBoard item: AGENT-9 (hard-build)\nGo"), "Seat: Lead\nJob: AGENT-9\nBoard item: AGENT-9 (hard-build)\nGo", "the brief's own item, before the title")
+        self.assertIn("Job: AGENT-9\n", message("One (AGENT-7)", "Seat: Lead\n" + "x\n" * 12 + "Board item: AGENT-9\n"), "a late item line too")
         batch = self.updated("claude", "mcp__t3-code__create_threads", {"threads": [{"title": "One (AGENT-7)", "prompt": "Seat: Lead\nGo"}, {"title": "None", "prompt": "Seat: Lead\nGo"}]})
         self.assertEqual([row["prompt"] for row in batch["threads"]], ["Seat: Lead\nJob: AGENT-7\nGo", "Seat: Lead\nGo"])
         self.assertIsNone(self.updated("claude", "mcp__t3-code__delegate_task", {"title": "Read (AGENT-7)", "task": "read"}), "T3 keeps a helper's parent")
@@ -508,6 +509,7 @@ echo '[{"label":"agent-host","environmentId":"personal"},{"label":"office","envi
         self.assertEqual(result[1]["target"]["options"], {"reasoningEffort": "medium"})
         self.assertEqual(result[2:], targets[2:])
         self.assertIsNone(self.updated("claude", "mcp__t3-code__t3_thread_launch", {"environmentId": "work", "modelSelection": targets[0]["target"]}))
+        self.assertIsNone(self.updated("claude", "mcp__t3-code__t3_thread_launch", {"environmentId": "work", "title": "One (AGENT-7)", "message": "Go"}), "a message to the work computer stays as written")
         self.assertIsNone(self.updated("claude", "mcp__t3-code__t3_thread_send", {"modelSelection": targets[0]["target"]}))
 
         t3.write_text("#!/bin/sh\nexit 1\n")

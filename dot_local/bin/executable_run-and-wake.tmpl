@@ -205,7 +205,7 @@ def message(job, status, seconds, cmd, output):
 
 def job_lines(thread, *starts):
 {{- if eq .profile "personal" }}
-    """The wake continues what its thread worked on when it started each job. The cost reports read this."""
+    """The wake continues what its thread worked on when it started each job."""
     jobs = ", ".join(f"as {thread} at {at}" for at in sorted({at for at in starts if at}))
     return f"\nJob: {jobs}\nSeat: as {thread}" if thread and jobs else ""
 {{- else }}

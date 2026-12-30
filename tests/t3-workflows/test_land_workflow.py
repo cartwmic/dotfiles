@@ -1302,6 +1302,8 @@ console.log(JSON.stringify({ok:true}));
 const payload = { project: 'p', projectPath, repo, prs: [7], heads: [head], override: '', change_id: 'susp-1', notifyThreadId: 'lead-thread-susp' };
 flush(); fs.writeFileSync(file('calls'), ''); fs.rmSync(t3SendLog, { force: true });
 reviewed(7);
+const asked = '2026-12-01T00:00:00.000Z';
+fs.appendFileSync(path.join(dir, 'actions.jsonl'), JSON.stringify({ ts: asked, change_id: 'susp-1', action: 'land', stage: 'load', outcome: 'ok', duration_ms: 1 }) + '\n');
 script.suspendStepAt = name => name === 'land';
 const suspended = await runUntilSuspended('land', payload);
 assert.equal(suspended.suspended, true);
@@ -1315,6 +1317,7 @@ await endOfRun('land', payload, 'cancelled', suspended.runId);
 assert.equal(threadSends().length, 1);
 assert.equal(threadSends()[0].thread, 'lead-thread-susp');
 assert.match(threadSends()[0].body, /ended: cancelled/);
+assert(threadSends()[0].body.endsWith('\nJob: as lead-thread-susp at ' + asked + '\nSeat: as lead-thread-susp'), 'the job the lead had when it asked');
 // Unexpected failure also sends one end-notice.
 fs.rmSync(t3SendLog, { force: true });
 const failPayload = { ...payload, change_id: 'fail-1' };

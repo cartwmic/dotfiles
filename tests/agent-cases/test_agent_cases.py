@@ -60,7 +60,9 @@ class Command(unittest.TestCase):
         self.assertIn("Started. The result comes as one message. Read t3 workflow show run-1", self.run_it("run"))
         args = self.started.read_text().splitlines()
         self.assertEqual(args[:4], ["workflow", "start", "agent-cases", "--key"])
-        self.assertEqual(json.loads(args[-1]), {"why": "command", "notifyThreadId": "my-thread"})
+        asked = json.loads(args[-1])
+        self.assertRegex(asked.pop("askedAt"), r"^\d{4}-\d\d-\d\dT\S+Z$", "its result goes to the job the thread had then")
+        self.assertEqual(asked, {"why": "command", "notifyThreadId": "my-thread"})
         row = self.log()[-1]
         self.assertEqual((row["outcome"], row["started"], row["runs"]), ("started", "run-1", 6))
 

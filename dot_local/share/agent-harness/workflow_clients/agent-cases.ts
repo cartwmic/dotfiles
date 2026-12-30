@@ -182,7 +182,7 @@ async function startCases({ checkout, key, ...rest }: CasesRequest & { key: stri
     project = JSON.parse(await output("python3", ["-IB", path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/land-evidence.py"), "project", checkout ?? process.cwd()])
       .catch(() => { throw Error("A case with tools read on a model that is not Claude needs a T3 project. Run this from the checkout of one"); }));
   }
-  const started = JSON.parse(await output("t3", ["workflow", "start", "agent-cases", "--key", key, "--json", "--input", JSON.stringify({ ...rest, ...(project && { project }) })],
+  const started = JSON.parse(await output("t3", ["workflow", "start", "agent-cases", "--key", key, "--json", "--input", JSON.stringify({ ...rest, ...(project && { project }), ...(rest.notifyThreadId && { askedAt: new Date().toISOString() }) })],
     checkout ? { cwd: checkout } : {}));
   const run = started.runId ?? started.id ?? started.run?.runId;
   if (!run) throw Error("T3 did not return a run ID");

@@ -347,8 +347,8 @@ SEAT_LINE = re.compile(r"(?:.*\n){0,4}?Seat:", re.I)   # as role-cost reads it
 
 
 def write_job(call, raw, record):
-    """A new top-level chat has no parent to take its job from, so the start writes it down for the cost reports: the one board item its item line or its title names, and the Lead seat
-    when the Coordinator starts it without one. Never a refusal. With several items, or none, there is no line: the dated `Given to:` comment says it later."""
+    """Gives a new top-level chat, which has no parent to inherit from, the one board item its item lines or else its title name, and the Lead seat when the Coordinator starts it
+    without one. Never a refusal, and never a guess: several items, or none, give no line. A chat on a computer that is not personal stays as written."""
     if call.tool == "delegate_task" or call.tool == "Agent":
         return
     import caller_limits
@@ -362,11 +362,10 @@ def write_job(call, raw, record):
     rows, field = (call.args["threads"], "prompt") if call.tool == "create_threads" else ([call.args], "message")
     for index, row in enumerate(rows):
         text = row.get(field)
-        if not isinstance(text, str) or not text.strip():
+        if not isinstance(text, str) or not text.strip() or index in record.get("remote_skipped", []):
             continue
         lines = [] if SEAT_LINE.match(text) or not coordinator else ["Seat: Lead"]
-        named = ITEM_LINE.search("\n".join(text.split("\n")[:8]))
-        named = named[0] if named else str(row.get("title") or "")
+        named = "\n".join(ITEM_LINE.findall(text)) or str(row.get("title") or "")
         keys = set(re.findall(r"(?<![\w-])[A-Z]{2,}-\d+(?!\w)", named))
         several = re.search(r"[A-Z]{2,}-\d+(?:/|,\s*)\d", named)
         if len(keys) == 1 and not several and not JOB_LINE.search(text):

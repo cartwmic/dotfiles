@@ -123,7 +123,7 @@ priv fn resolve_model_spec(req: Request) -> Option<ModelSpec> needs { std.sys.En
     load_seat_model(req.seat, cfg)
 }
 
-priv fn run_share(args: Vec<str>, mut record: LogRecord) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+priv fn run_share(args: Vec<str>, mut record: LogRecord) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
     let default_base = resolve_default_base()
     let default_project = std.sys.Env.var("SHX_SHARE_PROJECT") ?? "."
     let default_seat = std.sys.Env.var("SHX_SHARE_SEAT") ?? "planner"
@@ -153,7 +153,7 @@ priv fn run_share(args: Vec<str>, mut record: LogRecord) -> str needs { std.sys.
         record.outcome = "ok"
         return format_print_output(loaded.meta, req.base, extracted)
     }
-    let messages = build_chat_messages(loaded.meta, extracted, req.max_message_units, std.time.format_rfc3339(std.sys.Clock.wall()))
+    let messages = build_chat_messages(loaded.meta, extracted, req.max_message_units, req.seat)
     record.messages = .Some(0u64)
     let model_spec = resolve_model_spec(req)
     if model_spec is .Some(ms) {

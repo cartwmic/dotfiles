@@ -145,7 +145,7 @@ standIn('plane-item', `test "$*" = "list AGENT --handoffs" || exit 1
 echo '${JSON.stringify(board)}'`);
 const running = lead({turns: [[LEAD, 'running']]});
 chats = {'AGENT-41': running, 'AGENT-42': running, assigned: running};
-const alerts = async m => (await look(m)).map(([who,text]) => [who,text.split('\nJob: ')[0]]).filter(([,text]) => text.includes('AGENT-')).map(([who,text]) => {
+const alerts = async m => (await look(m)).map(([who,text]) => { const [said, job] = text.split('\nJob: '); if (!said.includes('Check for a lead or a named wait') && !/^as \S+ at \S+Z\nSeat: as \S+$/.test(job)) throw Error('no job: ' + text); return [who, said]; }).filter(([,text]) => text.includes('AGENT-')).map(([who,text]) => {
   if (!text.includes('Waits for: count: WHAT, until YYYY-MM-DD')) throw Error(text);
   return [who,text.match(/AGENT-\d+/g)];
 });

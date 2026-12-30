@@ -178,7 +178,7 @@ pub fn load_artifact(base: str, id: str, wanted_version: Option<u64>) -> LoadedA
         } catch { std.json.Bad { .. } => fail Problem { msg: "page $id has unreadable companion files", log_msg: "unreadable companion files" } }
     }
     LoadedArtifact {
-        meta: ArtifactMeta { id: id.clone(), title, kind, version, writer_thread },
+        meta: ArtifactMeta { id: id.clone(), title, kind, version, writer_thread, written_at: json_str(chosen, "created_at") },
         raw_bytes: content.len(),
         content,
         extra_files,

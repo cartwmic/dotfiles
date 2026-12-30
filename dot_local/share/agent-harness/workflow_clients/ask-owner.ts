@@ -365,7 +365,7 @@ export function jobAt(threadId: string, at: string | number = Date.now()): strin
 }
 
 /**
- * `message` with the job and seat of the turn it starts, for the cost reports. Main and the Coordinator serve every job, so messages to them stay as they are.
+ * `message` with the job and seat of the turn it starts. Main and the Coordinator serve every job, so messages to them stay as they are.
  * The lines come last, except in a decision's answer: its reader checks that `(answered by …)` ends the message.
  */
 function withJob(threadId: string, message: string, job = jobAt(threadId)): string {
