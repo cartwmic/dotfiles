@@ -111,7 +111,11 @@ class GiteaCliTests(unittest.TestCase):
                 f"  printf '%s%s\\n' '{pad}' \"${{GITEA_TOKEN:-none}}\" >&2\n"
                 "  exit 5\n"
                 "fi\n"
-                "printf 'HOST=%s\\nTOKEN=%s\\nARGS=%s\\n' \"${GITEA_CLI_HOST:-}\" \"${GITEA_TOKEN:-}\" \"$*\"\n"
+                "stdin_val=''\n"
+                "for a in \"$@\"; do\n"
+                "  if [ \"$a\" = '-' ]; then stdin_val=$(cat); break; fi\n"
+                "done\n"
+                "printf 'HOST=%s\\nTOKEN=%s\\nARGS=%s\\nSTDIN=%s\\n' \"${GITEA_CLI_HOST:-}\" \"${GITEA_TOKEN:-}\" \"$*\" \"$stdin_val\"\n"
             )
             fake_gt.chmod(fake_gt.stat().st_mode | stat.S_IEXEC)
 
@@ -171,8 +175,8 @@ class GiteaCliTests(unittest.TestCase):
             self.assertIn("ARGS=auth status\n", res_auth.stdout)
             self.assertTrue(git_log.exists())
 
-            # T3's exact API command form targeting another host via --host must never receive the home token
-            # and must log the selected host and full operation.
+            # T3's exact API command form targeting another host via --host must never receive the home token,
+            # must forward args and stdin body intact, and must log the selected host and full operation.
             res_other = subprocess.run(
                 [
                     "sh", str(WRAPPER), "api", "--include",
@@ -183,16 +187,35 @@ class GiteaCliTests(unittest.TestCase):
                     "https://other.example.test/api/v1/repos/a/b/pulls/1/merge",
                 ],
                 env=base_env,
-                input="{}",
+                input='{"merge":"squash"}',
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(res_other.returncode, 0, res_other.stderr)
             self.assertIn("TOKEN=\n", res_other.stdout)
+            self.assertIn("ARGS=api --include --host https://other.example.test --user alice --method POST --input - https://other.example.test/api/v1/repos/a/b/pulls/1/merge\n", res_other.stdout)
+            self.assertIn('STDIN={"merge":"squash"}\n', res_other.stdout)
             self.assertNotIn("tok-from-cred", res_other.stdout)
             self.assertIn("host=other.example.test", git_log.read_text())
 
-            # T3's exact API command form targeting the home host via --host= receives the home token.
+            # Equals form (--host=<non-default>) must also override default host and never leak the home token.
+            res_eq = subprocess.run(
+                [
+                    "sh", str(WRAPPER), "api", "--include",
+                    "--host=https://eq.example.test",
+                    "--method", "GET",
+                    "https://eq.example.test/api/v1/repos/a/b/pulls",
+                ],
+                env=base_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_eq.returncode, 0, res_eq.stderr)
+            self.assertIn("TOKEN=\n", res_eq.stdout)
+            self.assertIn("ARGS=api --include --host=https://eq.example.test --method GET https://eq.example.test/api/v1/repos/a/b/pulls\n", res_eq.stdout)
+            self.assertIn("host=eq.example.test", git_log.read_text())
+
+            # T3's exact API command form targeting the home host via --host= receives the home token and matching host env.
             res_home_t3 = subprocess.run(
                 [
                     "sh", str(WRAPPER), "api", "--include",
@@ -207,6 +230,7 @@ class GiteaCliTests(unittest.TestCase):
             self.assertEqual(res_home_t3.returncode, 0, res_home_t3.stderr)
             self.assertIn("HOST=https://gitea.internal.cartwmic.com\n", res_home_t3.stdout)
             self.assertIn("TOKEN=tok-from-cred\n", res_home_t3.stdout)
+            self.assertIn("ARGS=api --include --host=https://gitea.internal.cartwmic.com --method GET https://gitea.internal.cartwmic.com/api/v1/repos/a/b/pulls\n", res_home_t3.stdout)
 
             # Short failing diagnostic with internal tab must replay stderr and preserve redacted text in JSON.
             res_fail_short = subprocess.run(["sh", str(WRAPPER), "fail-short"], env=base_env, capture_output=True, text=True)
@@ -220,18 +244,20 @@ class GiteaCliTests(unittest.TestCase):
 
             log_path = state_dir / "agent-harness/gitea-cli.jsonl"
             entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
-            self.assertEqual([e["command"] for e in entries], ["--version", "auth", "api", "api", "auth", "api", "api", "fail-short", "fail-long"])
-            self.assertEqual([e["auth"] for e in entries], ["none", "none", "env", "env", "git-credential", "none", "git-credential", "git-credential", "git-credential"])
-            self.assertEqual([e["exit"] for e in entries], [0, 0, 0, 0, 0, 0, 0, 4, 5])
+            self.assertEqual([e["command"] for e in entries], ["--version", "auth", "api", "api", "auth", "api", "api", "api", "fail-short", "fail-long"])
+            self.assertEqual([e["auth"] for e in entries], ["none", "none", "env", "env", "git-credential", "none", "none", "git-credential", "git-credential", "git-credential"])
+            self.assertEqual([e["exit"] for e in entries], [0, 0, 0, 0, 0, 0, 0, 0, 4, 5])
             self.assertEqual(entries[2]["action"], "api GET repos/a/b/pulls/1")
             self.assertEqual(entries[3]["action"], "api POST repos/a/b/pulls/1/merge")
             self.assertEqual(entries[4]["action"], "auth status")
             self.assertEqual(entries[5]["host"], "https://other.example.test")
             self.assertEqual(entries[5]["action"], "api POST https://other.example.test/api/v1/repos/a/b/pulls/1/merge")
-            self.assertEqual(entries[6]["host"], "https://gitea.internal.cartwmic.com")
-            self.assertEqual(entries[6]["action"], "api GET https://gitea.internal.cartwmic.com/api/v1/repos/a/b/pulls")
-            self.assertEqual(entries[7]["error"], "simulated\tfailure with <redacted>")
-            self.assertIn("<reda", entries[8]["error"])
+            self.assertEqual(entries[6]["host"], "https://eq.example.test")
+            self.assertEqual(entries[6]["action"], "api GET https://eq.example.test/api/v1/repos/a/b/pulls")
+            self.assertEqual(entries[7]["host"], "https://gitea.internal.cartwmic.com")
+            self.assertEqual(entries[7]["action"], "api GET https://gitea.internal.cartwmic.com/api/v1/repos/a/b/pulls")
+            self.assertEqual(entries[8]["error"], "simulated\tfailure with <redacted>")
+            self.assertIn("<reda", entries[9]["error"])
             for entry in entries:
                 self.assertTrue(entry["action_id"])
                 self.assertGreaterEqual(entry["duration_ms"], 0)
