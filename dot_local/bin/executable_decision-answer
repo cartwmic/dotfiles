@@ -301,8 +301,6 @@ def do_send(call, args):
             ur_bin = os.path.expanduser("~/.local/bin/unread-results")
         if os.path.isfile(ur_bin):
             cmd = [ur_bin, "close-card", "--run-id", args.run]
-            if args.id:
-                cmd.extend(["--card-key", args.id])
             if args.owner_message:
                 cmd.extend(["--answer-ref", args.owner_message])
             try:

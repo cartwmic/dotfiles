@@ -559,39 +559,6 @@ def resolve_need_owner(need, handoffs_map, thread_titles, plane_items_map):
     return "not recorded"
 
 
-def _choice_label(value):
-    v = str(value or "").strip()
-    if not v:
-        return ""
-    return v[:1].upper() + v[1:].replace("-", " ")
-
-
-def finished_need_entry(need, now):
-    """Ready-to-paste choices, advice, and metadata footer (paired with the question and background above, with zero duplication)."""
-    asked = fs.parse_time(need["askedAt"])
-    out = []
-    for c in need.get("choices") or []:
-        val = str(c.get("value") or "").strip().lower()
-        if val in ("dismissed", "other"):
-            continue
-        lbl = _choice_label(c.get("value"))
-        desc = flat(c.get("description") or "")
-        req = " (needs a reason)" if c.get("requireReason") else ""
-        out.append("- **%s:** %s%s" % (lbl, desc, req) if desc else "- **%s**%s" % (lbl, req))
-    rec = flat(need.get("recommendation") or "")
-    if rec:
-        out.append("- **Advice:** %s" % rec)
-    meta = []
-    if asked and need.get("reply_to") is None:
-        asked_u = asked.astimezone(timezone.utc)
-        meta.append("Opened: %d %s" % (asked_u.day, asked_u.strftime("%b")))
-    if need.get("owner"):
-        meta.append("After your answer: %s" % need["owner"])
-    if meta:
-        out.append(" · ".join(meta))
-    return out
-
-
 def need_lines(need, now, *, expand_cached=False):
     """Always include the full question. Saved wording is only a writing aid."""
     asked = fs.parse_time(need["askedAt"])
@@ -625,9 +592,7 @@ def need_lines(need, now, *, expand_cached=False):
         out += [""] + list(need["context_lines"])
     answers = ["- %s%s%s" % (c.get("value"), ": " + flat(c["description"]) if c.get("description") else "", " (needs a reason)" if c.get("requireReason") else "")
                for c in need["choices"]]
-    out += (["", "Answers:"] + answers if answers else [])
-    out += ["", "Ready-to-paste entry (copy verbatim; add only your own sentence above or below):"] + finished_need_entry(need, now)
-    return out
+    return out + (["", "Answers:"] + answers if answers else [])
 
 
 def quote_shell(text):

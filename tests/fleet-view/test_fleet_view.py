@@ -333,11 +333,8 @@ class CheckIn(FleetCase):
         card = {"kind": "card", "runId": "r-1", "question": "Where does the pump go?", "askedAt": hours_ago(2), "links": [{"label": "The pump plan", "url": "https://example.org/plan"}],
                 "choices": [{"value": "a", "description": "Move it to the pond"}, "b", {"value": "other", "description": "None of these", "requireReason": True}]}
         need = {**fleet_view.need_of(card), "n": 1}
-        lines = fleet_view.need_lines(need, THEN)
-        idx = lines.index("The pump plan: https://example.org/plan")
-        self.assertEqual(lines[idx:idx + 7], ["The pump plan: https://example.org/plan", "Opened: 8 Dec", "", "Answers:", "- a: Move it to the pond", "- b",
-                                              "- other: None of these (needs a reason)"])
-        self.assertIn("Ready-to-paste entry (copy verbatim; add only your own sentence above or below):", lines)
+        self.assertEqual(fleet_view.need_lines(need, THEN)[-7:], ["The pump plan: https://example.org/plan", "Opened: 8 Dec", "", "Answers:", "- a: Move it to the pond", "- b",
+                                                                  "- other: None of these (needs a reason)"])
 
     def test_a_request_in_full_names_its_repository_what_it_reserves_and_an_old_plan_record(self):
         request = {"repo": "someone/garden", "lines": ["1. Water the beds."], "exclusions": [], "exceptions": ["spend", "work-machine"]}
@@ -611,6 +608,7 @@ class CatchUp(FleetCase):
         self.assertIn("Garden audit ready", follow)
         self.assertIn("Roof audit ready: https://shartifacts.example.invalid/view/roof1. Backup failed.", follow, "older linked verbatim notice must keep its full text including trailing alerts")
         self.assertIn("Background chore merged", follow, "unacknowledged older ordinary saved news must stay listed in consolidated unread results on its second showing")
+        self.assertIn("LAST TIME SHOWN", follow, "second showing of finished work must carry the loud LAST TIME SHOWN warning in consolidated fleet-view output")
         self.assertIn("To clear: unread-results seen 1", follow)
 
     def test_existing_unread_answer_survives_compaction_and_new_main_chat_until_seen_and_no_save_shown(self):
@@ -1943,8 +1941,6 @@ class InFlightCLI(FleetCase):
             c2 = text.split("**2. ", 1)[1].split("# Open changes", 1)[0]
             self.assertIn("Opened: 7 Dec", c1)
             self.assertIn("After your answer: Pump repair lead (AGENT-801)", c1)
-            self.assertIn("Ready-to-paste entry (copy verbatim; add only your own sentence above or below):", c1)
-            self.assertIn("Opened: 7 Dec · After your answer: Pump repair lead (AGENT-801)", c1)
             self.assertIn("Opened: 8 Dec", c2)
             self.assertIn("After your answer: not recorded", c2)
 

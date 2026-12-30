@@ -1767,6 +1767,7 @@ def save_active_decisions_to_cache(
                 s_raw.get("item"),
                 (s_raw.get("intent") or {}).get("plane") if isinstance(s_raw.get("intent"), dict) else None,
                 *[fc.get("item") for fc in (s_raw.get("folded_cards") or []) if isinstance(fc, dict)],
+                *[(fc.get("intent") or {}).get("plane") for fc in (s_raw.get("folded_cards") or []) if isinstance(fc, dict) and isinstance(fc.get("intent"), dict)],
                 sn.get("question"),
             ):
                 for k in extract_plane_keys(src, allowed_projects=allowed_projects):
@@ -2387,6 +2388,7 @@ def resolve_all_context(
             raw.get("item"),
             (raw.get("intent") or {}).get("plane") if isinstance(raw.get("intent"), dict) else None,
             *[fc.get("item") for fc in (raw.get("folded_cards") or []) if isinstance(fc, dict)],
+            *[(fc.get("intent") or {}).get("plane") for fc in (raw.get("folded_cards") or []) if isinstance(fc, dict) and isinstance(fc.get("intent"), dict)],
             need.get("question"),
         ):
             for k in extract_plane_keys(src, allowed_projects=allowed_projects):
@@ -3528,7 +3530,7 @@ def consolidate_unread_lines(
             continue
         if line.startswith(("Note:", "Warning:", "Error:", "Could not ")):
             preamble_lines.append(line)
-        elif any(p in line.lower() for p in ("backlog", "older unread items", "all unread results", "nothing unread", "see all", "say \"seen", "say 'seen")):
+        elif any(p in line.lower() for p in ("backlog", "last time shown:", "keep archive", "older unread items", "all unread results", "nothing unread", "see all", "say \"seen", "say 'seen")):
             footer_lines.append(line)
         else:
             unrecognized_lines.append(line)
@@ -3698,7 +3700,33 @@ def consolidate_unread_lines(
         )
         # A saved notice often uses the opening words of its own body as the title.
         prefix = "" if newest_res.startswith(newest_title) and not req_bit else f"{newest_title}{req_bit} — "
+        def _delivery_meta(it_d: dict) -> list[str]:
+            meta_parts: list[str] = []
+            pk = flat(it_d.get("proof_kind") or "")
+            if pk:
+                plbl = {"real_use": "seen in real use", "tests_only": "only in tests", "unproved": "not proved yet"}.get(pk.lower(), pk)
+                pn = flat(it_d.get("proof_note") or "")
+                meta_parts.append(f"Proof: {plbl} ({pn})" if pn else f"Proof: {plbl}")
+            no = flat(it_d.get("next_owner") or "")
+            if no:
+                meta_parts.append(f"Next: {no}")
+            at = flat(it_d.get("author_thread") or "")
+            if at and (it_d.get("kind") == "doc" or any("shartifacts." in str(u).lower() for u in (it_d.get("links") or []))):
+                alink = at if (at.startswith("t3-thread://") or at.startswith("http")) else f"t3-thread://v2/local/{at}"
+                meta_parts.append(f"Talk with author: {alink}")
+            res_lines: list[str] = []
+            if meta_parts:
+                res_lines.append(" · ".join(meta_parts))
+            is_doc_d = it_d.get("kind") == "doc" or any("shartifacts." in str(u).lower() for u in (it_d.get("links") or []))
+            is_open_d = bool(it_d.get("open_work") or it_d.get("card_run_id") or _is_open_item(it_d))
+            if (not is_doc_d) and (not is_open_d) and (int(it_d.get("shown_count") or 0) >= 1 or bool(it_d.get("kept_until_next"))):
+                uid_d = str(it_d.get("id") or "")
+                keep_tok = f"keep {num_by_id[uid_d]}" if uid_d in num_by_id else f"keep --id {uid_d}"
+                res_lines.append(f'**LAST TIME SHOWN — say "{keep_tok}" to hold it for next time, otherwise it leaves the list (still findable with "bring back")**')
+            return res_lines
+
         out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {prefix}{newest_res}{newest_tag}")
+        out.extend(_delivery_meta(newest))
         if newest_ending_display:
             out.append(f"Ending: {newest_ending_display}")
         links = _extra_links(newest, newest_res)
@@ -3726,6 +3754,8 @@ def consolidate_unread_lines(
                 end_bit = f" — Ending: {old_end_disp}" if old_end_disp else ""
                 prefix = "" if ores.startswith(otitle) and not oreq_bit else f"{otitle}{oreq_bit}: "
                 out.append(f"- {onum}[{oid}] ({odate}) {prefix}{ores}{olinks}{otag}{end_bit}")
+                for ml in _delivery_meta(old_it):
+                    out.append(f"  {ml}")
                 if not ctxs:
                     old_am = str(old_it.get("asked_message_id") or "")
                     if old_am and old_am != newest_am:

@@ -244,3 +244,41 @@ test "close_card by run_id and card_key, and cutover with restore_cutover" {
     assert store.items[3u64].status == "unread"
     assert store.items[4u64].status == "unread"
 }
+
+test "open work never auto-clears or archives, restored old item is numbered, and restore_cutover keeps prior shown_count" {
+    let store = empty_store()
+    store.items.push(Item {
+        id: "m-0030", subject: "Questions", kind: "answer", title: "Open direct question",
+        request: "How many cords?", result: "Waiting — no answer yet.",
+        links: [], asked_at: "2026-12-28T01:00:00Z", updated_at: "2026-12-28T01:00:00Z",
+        in_backlog: false, status: "unread",
+    })
+    store.items.push(Item {
+        id: "m-0031", subject: "Homelab", kind: "answer", title: "Finished at last call",
+        request: "Check fan", result: "Fan ok.",
+        links: [], asked_at: "2026-12-28T02:00:00Z", updated_at: "2026-12-28T02:00:00Z",
+        shown_count: 1u64, kept_until_next: true,
+        in_backlog: false, status: "unread",
+    })
+
+    let r1 = render_catchup(store, .None)
+    let _ = apply_save_shown(mut store, "main", ShownShot { utc: "2026-12-30T01:00:00Z", ids: r1.shown_ids, versions: r1.versions }, "2026-12-30T01:00:00Z")
+    assert store.items[0u64].status == "unread"
+    assert store.items[0u64].shown_count == 0u64
+
+    store.items[1u64].kept_until_next = true
+    let cut = try { apply_cutover(mut store, "cut-open", "https://shartifacts.example.invalid/view/c2", "Archive", .Some("2026-12-27T08:00:00Z"), .None, "2026-12-30T02:00:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    assert cut.ids.len() == 1u64
+    assert cut.ids[0u64] == "m-0031"
+    assert store.items[0u64].status == "unread"
+
+    let res = try { apply_restore_cutover(mut store, "cut-open", "2026-12-30T03:00:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    assert res.ids.len() == 1u64
+    assert store.items[1u64].shown_count == 1u64
+    assert store.items[1u64].kept_until_next
+
+    store.items[1u64].status = "auto_cleared"
+    let _ = apply_unseen(mut store, .Some("m-0031"), .None, .None, "2026-12-30T04:00:00Z")
+    let r_restored = render_catchup(store, .Some("2026-12-30T03:30:00Z"))
+    assert r_restored.shown_ids.contains("m-0031")
+}

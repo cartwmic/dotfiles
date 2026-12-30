@@ -71,7 +71,7 @@ STOP_WORDS = frozenset({
     "changes", "work", "page", "list", "plan", "check", "test", "tests", "review", "reviews", "agent",
     "agents", "thread", "https", "shartifacts", "internal", "view", "whether", "waiting",
 })
-USAGE_TEXT = """unread-results: keep unread reports, pages, files and direct-question answers until seen.
+USAGE_TEXT = """unread-results: keep reports, pages, chores, and open questions until done or answered, and show finished work once more with a loud last call before archiving.
 
 Usage:
   unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]
@@ -171,8 +171,23 @@ def is_doc_item(item: dict) -> bool:
     return any(is_doc_url(u) for u in (item.get("links") or []))
 
 
+def is_open_work(item: dict) -> bool:
+    if item.get("open_work"):
+        return True
+    if str(item.get("kind") or "") in ("question", "chore", "unresolved"):
+        return True
+    if item.get("card_run_id"):
+        return True
+    low = flat(item.get("result") or "").lower()
+    return (
+        low.startswith("waiting — no answer")
+        or low.startswith("waiting - no answer")
+        or low.startswith("no answer yet")
+    )
+
+
 def is_finished_work(item: dict) -> bool:
-    return not is_doc_item(item)
+    return (not is_doc_item(item)) and (not is_open_work(item))
 
 
 def format_proof_label(kind: str, note: str | None) -> str:
@@ -425,10 +440,11 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
     for it in active:
         upd = item_time(it)
         rec = str(it.get("recorded_at") or "")
-        is_new = (not since) or (upd > since) or (bool(rec) and rec > since)
+        rest = str(it.get("restored_at") or "")
+        is_new = (not since) or (upd > since) or (bool(rec) and rec > since) or (bool(rest) and rest > since)
         if is_doc_item(it):
             (new_docs if is_new else old_docs).append(it)
-        elif int(it.get("shown_count") or 0) >= 1 or bool(it.get("kept_until_next")):
+        elif is_finished_work(it) and (int(it.get("shown_count") or 0) >= 1 or bool(it.get("kept_until_next"))):
             last_call_ans.append(it)
         else:
             (new_ans if is_new else old_ans).append(it)
@@ -882,16 +898,20 @@ def apply_keep(
         c = store.get("cutover")
         if not isinstance(c, dict):
             raise Failure("no cutover archive recorded", 2)
+        was_active = c.get("status") == "active"
         c["status"] = "active"
-        c["kept_until_next"] = True
+        c["kept_until_next"] = was_active
         return ["__cutover__"], {}, [flat(c.get("label") or "")]
     want_ids: set[str] = set()
     if id_tokens:
         want_ids.update(id_tokens)
     elif subject and subject.strip():
         want = subject.strip().lower()
+        shot = (store.get("last_shown") or {}).get(thread)
+        shown_set = set((shot.get("ids") or []) if isinstance(shot, dict) else [])
         for it in store.get("items") or []:
-            if it.get("status") in ("unread", "auto_cleared") and str(it.get("subject") or "").strip().lower() == want:
+            eligible = it.get("status") == "unread" or (it.get("status") == "auto_cleared" and it.get("id") in shown_set)
+            if eligible and str(it.get("subject") or "").strip().lower() == want:
                 want_ids.add(it["id"])
     else:
         shot = (store.get("last_shown") or {}).get(thread)
@@ -930,6 +950,12 @@ def apply_close_card(
 ) -> tuple[list[str], dict[str, str], list[str]]:
     want_run = (card_run_id or "").strip()
     want_key = (card_key or "").strip().lower()
+    closed_cards = store.setdefault("closed_cards", {})
+    rec_val = answer_ref or now_utc
+    if want_run:
+        closed_cards[f"run:{want_run}"] = rec_val
+    if want_key:
+        closed_cards[f"key:{want_key}"] = rec_val
     closed_ids, closed_titles, closed_versions = [], [], {}
     for it in store.get("items") or []:
         if it.get("status") != "unread":
@@ -965,6 +991,8 @@ def apply_cutover(
     for it in store.get("items") or []:
         if it.get("status") != "unread" or it.get("in_backlog"):
             continue
+        if is_open_work(it):
+            continue
         ts = item_time(it)
         if before and ts > before:
             continue
@@ -973,12 +1001,14 @@ def apply_cutover(
         if is_doc_item(it) and links:
             recent_enough = (not keep_doc_since) or (ts >= keep_doc_since)
             if recent_enough:
-                first_lnk = str(links[0]).strip()
-                if first_lnk and first_lnk not in seen_kept_urls:
-                    seen_kept_urls.add(first_lnk)
+                norms = [str(l).strip().split("#", 1)[0].split("?", 1)[0].lower() for l in links if str(l).strip()]
+                if any(u and u not in seen_kept_urls for u in norms):
+                    seen_kept_urls.update(u for u in norms if u)
                     keep_page = True
         if keep_page:
             continue
+        it["prev_shown_count"] = int(it.get("shown_count") or 0)
+        it["prev_kept_until_next"] = bool(it.get("kept_until_next"))
         it["status"] = "auto_cleared"
         it["auto_cleared_at"] = now_utc
         it["cleared_how"] = "cutover_archive"
@@ -1006,8 +1036,10 @@ def apply_restore_cutover(store: dict, cutover_id: str, now_utc: str) -> tuple[l
         if it.get("status") != "auto_cleared" or it.get("cutover_id") != cutover_id:
             continue
         it["status"] = "unread"
-        it["shown_count"] = 0
-        it["kept_until_next"] = False
+        it["shown_count"] = int(it.get("prev_shown_count") or 0)
+        it["kept_until_next"] = bool(it.get("prev_kept_until_next"))
+        it["prev_shown_count"] = 0
+        it["prev_kept_until_next"] = False
         it.pop("auto_cleared_at", None)
         it.pop("cleared_how", None)
         it.pop("cutover_id", None)
@@ -1198,8 +1230,13 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             by_replay[(src_u, _norm_req(it.get("request") or ""), _norm_req(it.get("result") or ""))] = it
         if upd_at:
             it["updated_at"] = max(cur_at, upd_at)
-        seen_ver = str(it.get("seen_version_at") or it.get("seen_at") or "")
-        if it.get("status") != "seen" or (upd_at and upd_at > seen_ver):
+        for fld in ("card_run_id", "card_key", "proof_kind", "proof_note", "next_owner", "author_thread"):
+            if u.get(fld):
+                it[fld] = u[fld]
+        if "open_work" in u:
+            it["open_work"] = bool(u["open_work"])
+        cleared_ver = str(it.get("seen_version_at") or it.get("seen_at") or it.get("auto_cleared_at") or "")
+        if it.get("status") == "unread" or (upd_at and upd_at > cleared_ver):
             it["status"] = "unread"
             it["in_backlog"] = False
             it["shown_count"] = 0
@@ -1249,10 +1286,18 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             if a.get("kind") == "doc" or any(is_doc_url(x) for x in dup["links"]):
                 dup["kind"] = "doc"
             dup["updated_at"] = max(cur_at, upd_at)
-            seen_ver = str(dup.get("seen_version_at") or dup.get("seen_at") or "")
-            if dup.get("status") != "seen" or upd_at > seen_ver:
+            for fld in ("card_run_id", "card_key", "proof_kind", "proof_note", "next_owner", "author_thread"):
+                if a.get(fld):
+                    dup[fld] = a[fld]
+            cleared_ver = str(dup.get("seen_version_at") or dup.get("seen_at") or dup.get("auto_cleared_at") or "")
+            if dup.get("status") == "unread" or (upd_at and upd_at > cleared_ver):
                 dup["status"] = "unread"
                 dup["in_backlog"] = False
+                dup["shown_count"] = 0
+                dup["kept_until_next"] = False
+                dup.pop("auto_cleared_at", None)
+                dup.pop("cleared_how", None)
+                dup.pop("cutover_id", None)
                 dup["seen_at"] = None
                 dup["seen_version_at"] = None
                 dup["seen_message_id"] = None
@@ -1999,6 +2044,12 @@ def _append_verbatim_notice_item(
     kind = "doc" if any(is_doc_url(u) for u in body_links) else "news"
     title = first_sentence(clean_body)[:80] or f"Update from {sender}"
     author_thread = sender.strip() if sender and (sender.startswith("mcp:") or sender.startswith("t3-thread://")) else None
+    closed_cards = store.get("closed_cards") or {}
+    pre_closed_ref = None
+    if card_run_id and f"run:{card_run_id}" in closed_cards:
+        pre_closed_ref = closed_cards[f"run:{card_run_id}"]
+    elif card_key and f"key:{card_key.lower()}" in closed_cards:
+        pre_closed_ref = closed_cards[f"key:{card_key.lower()}"]
     store["items"].append({
         "id": new_id,
         "subject": "Saved news",
@@ -2020,13 +2071,13 @@ def _append_verbatim_notice_item(
         "recorded_at": now_s,
         "source_message_id": source_id,
         "in_backlog": False,
-        "status": "unread",
+        "status": "seen" if pre_closed_ref else "unread",
         "shown_count": 0,
         "kept_until_next": False,
-        "seen_at": None,
-        "seen_version_at": None,
-        "seen_message_id": None,
-        "seen_how": None,
+        "seen_at": now_s if pre_closed_ref else None,
+        "seen_version_at": ts if pre_closed_ref else None,
+        "seen_message_id": pre_closed_ref,
+        "seen_how": "card_answered" if pre_closed_ref else None,
         "restored_at": None,
     })
     return new_id
@@ -2805,6 +2856,7 @@ def main(argv: list[str] | None = None) -> int:
             check_in_ref[0] = ns.check_in_id
             sp = resolve_state_path(ns.state)
             utc = now_utc_str()
+            ac_ids: list[str] = []
             if ns.save_shown:
                 with state_lock(sp):
                     store = load_store(sp)
@@ -2814,7 +2866,7 @@ def main(argv: list[str] | None = None) -> int:
                         shot["check_in_id"] = ns.check_in_id
                     if ns.snapshot_out:
                         write_private_json(Path(ns.snapshot_out), shot)
-                    apply_save_shown(store, ns.thread, shot, utc)
+                    ac_ids, _, _ = apply_save_shown(store, ns.thread, shot, utc)
                     save_store(sp, store)
                     sys.stdout.write("\n".join(lines) + "\n")
                     sys.stdout.flush()
@@ -2829,7 +2881,15 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.write("\n".join(lines) + "\n")
                 sys.stdout.flush()
             unread_cnt = sum(1 for it in store["items"] if it.get("status") == "unread")
-            return finish(0, "ok", count=unread_cnt, shown=len(shown_ids), item_ids=shown_ids, item_versions=versions)
+            return finish(
+                0, "ok",
+                count=unread_cnt,
+                shown=len(shown_ids),
+                cleared=len(ac_ids) if ac_ids else None,
+                auto_cleared_ids=ac_ids if ac_ids else None,
+                item_ids=shown_ids,
+                item_versions=versions,
+            )
 
         if cmd == "show":
             ap = argparse.ArgumentParser(prog="unread-results show", add_help=False)
@@ -2859,7 +2919,7 @@ def main(argv: list[str] | None = None) -> int:
                         shot["check_in_id"] = ns.check_in_id
                     if ns.snapshot_out:
                         write_private_json(Path(ns.snapshot_out), shot)
-                    apply_save_shown(store, ns.thread, shot, utc)
+                    store.setdefault("last_shown", {})[ns.thread] = shot
                     save_store(sp, store)
                     sys.stdout.write("\n".join(lines) + "\n")
                     sys.stdout.flush()
@@ -2899,6 +2959,7 @@ def main(argv: list[str] | None = None) -> int:
             return finish(
                 0, "ok",
                 cleared=len(ac_ids) if ac_ids else None,
+                auto_cleared_ids=ac_ids if ac_ids else None,
                 shown=len(shot["ids"]),
                 item_ids=shot["ids"],
                 item_versions=shot.get("versions") or {},

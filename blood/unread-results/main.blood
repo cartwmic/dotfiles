@@ -10,6 +10,8 @@ priv struct LogRow {
     pub action: str,
     pub action_id: str,
     @std.Json(omit_empty: true)
+    pub auto_cleared_ids: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true)
     pub check_in_id: Option<str>,
     @std.Json(omit_empty: true)
     pub cleared: Option<u64>,
@@ -402,15 +404,21 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             if snapshot_out is .Some(snap_path) {
                 write_private_text(snap_path, "${common.encode_pretty_ascii(shot)}\n")?
             }
+            let auto_cleared_ids_opt: Option<Vec<str>> = .None
+            let cleared_opt: Option<u64> = .None
             if save_shown {
-                let _ = apply_save_shown(mut store, thread, shot, utc)
+                let ac = apply_save_shown(mut store, thread, shot, utc)
+                if !ac.ids.is_empty() {
+                    cleared_opt = .Some(ac.ids.len())
+                    auto_cleared_ids_opt = .Some(ac.ids)
+                }
                 save_store(sp, store)?
             }
             let text = "${std.text.join(out.lines, "\n")}\n"
             let _ = try { std.sys.Stdio.write_out(text)? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
             let unread_cnt = 0u64
             for it in store.items { if it.status == "unread" { unread_cnt = unread_cnt + 1u64 } }
-            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .Some(unread_cnt), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.shown_ids.clone()), item_versions: .Some(out.versions.clone()), outcome: "ok", restored: .None, selection: .None, shown: .Some(out.shown_ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), auto_cleared_ids: auto_cleared_ids_opt, check_in_id: check_in_id.clone(), cleared: cleared_opt, count: .Some(unread_cnt), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.shown_ids.clone()), item_versions: .Some(out.versions.clone()), outcome: "ok", restored: .None, selection: .None, shown: .Some(out.shown_ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "show" {
             let sub: Option<str> = if !pos.is_empty() { .Some(pos[0u64].clone()) } else { subject_arg }
@@ -442,7 +450,8 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             let ac = apply_save_shown(mut store, thread, shot, utc)
             save_store(sp, store)?
             let cleared_opt: Option<u64> = if ac.ids.is_empty() { .None } else { .Some(ac.ids.len()) }
-            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: eff_cid, cleared: cleared_opt, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(ids.clone()), item_versions: .Some(vers), outcome: "ok", restored: .None, selection: .None, shown: .Some(ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
+            let ac_ids_opt: Option<Vec<str>> = if ac.ids.is_empty() { .None } else { .Some(ac.ids) }
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), auto_cleared_ids: ac_ids_opt, check_in_id: eff_cid, cleared: cleared_opt, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(ids.clone()), item_versions: .Some(vers), outcome: "ok", restored: .None, selection: .None, shown: .Some(ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "seen" {
             let .Some(mid) = owner_msg else {

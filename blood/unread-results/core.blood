@@ -1,6 +1,6 @@
 namespace ur
 
-pub const USAGE_TEXT: str = "unread-results: keep unread reports, pages, files and direct-question answers until seen.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results keep (<N>... | --id ID | --subject NAME | --archive) [--thread ID] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results close-card (--run-id ID | --card-key KEY) [--answer-ref REF] [--state PATH] [--log PATH]\n  unread-results cutover --id ID --url URL [--label TEXT] [--keep-doc-since ISO] [--before ISO] [--state PATH] [--log PATH]\n  unread-results restore-cutover --id ID [--state PATH] [--log PATH]\n  unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n\nScope (what this tool does not do and why):\n  - Waiting notices (including queued corrections) and flushed update bundles are stored verbatim (one notice = one entry, never rewritten, split, or merged in place by a model) so nothing in an earlier notice can be lost or duplicated.\n  - The owner's English and which list was posted are interpreted by Main (as with decision-answer); `seen` verifies only the owner/voice message id, thread, non-blank text, message time >= last shown list, and version-shown guard. Cleared titles are printed and `unseen` restores in one command.\n  - Default initial lookback for unread Main chats is 7 days (use --since for earlier history).\n"
+pub const USAGE_TEXT: str = "unread-results: keep reports, pages, chores, and open questions until done or answered, and show finished work once more with a loud last call before archiving.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results keep (<N>... | --id ID | --subject NAME | --archive) [--thread ID] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results close-card (--run-id ID | --card-key KEY) [--answer-ref REF] [--state PATH] [--log PATH]\n  unread-results cutover --id ID --url URL [--label TEXT] [--keep-doc-since ISO] [--before ISO] [--state PATH] [--log PATH]\n  unread-results restore-cutover --id ID [--state PATH] [--log PATH]\n  unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n\nScope (what this tool does not do and why):\n  - Waiting notices (including queued corrections) and flushed update bundles are stored verbatim (one notice = one entry, never rewritten, split, or merged in place by a model) so nothing in an earlier notice can be lost or duplicated.\n  - The owner's English and which list was posted are interpreted by Main (as with decision-answer); `seen` verifies only the owner/voice message id, thread, non-blank text, message time >= last shown list, and version-shown guard. Cleared titles are printed and `unseen` restores in one command.\n  - Default initial lookback for unread Main chats is 7 days (use --since for earlier history).\n"
 
 @derive(std.Json)
 pub struct PartialCursor {
@@ -86,8 +86,11 @@ pub struct Item {
     pub source_message_id: str = "",
     pub in_backlog: bool = false,
     pub status: str = "unread",
+    pub open_work: bool = false,
     pub shown_count: u64 = 0,
     pub kept_until_next: bool = false,
+    pub prev_shown_count: u64 = 0,
+    pub prev_kept_until_next: bool = false,
     @std.Json(omit_empty: true)
     pub auto_cleared_at: Option<str> = .None,
     @std.Json(omit_empty: true)
@@ -123,6 +126,7 @@ pub struct Store {
     pub backlog_draft: Option<BacklogDraft> = .None,
     @std.Json(omit_empty: true)
     pub cutover: Option<CutoverMeta> = .None,
+    pub closed_cards: Map<str, str> = Map.new(),
     pub last_shown: Map<str, ShownShot> = Map.new(),
     pub items: Vec<Item> = [],
 }
@@ -275,15 +279,18 @@ pub fn is_doc_item(item: Item) -> bool {
     false
 }
 
-pub fn has_shartifacts_link(item: Item) -> bool {
-    for l in item.links {
-        if ascii_lower(l).contains("shartifacts.") { return true }
-    }
-    false
+pub fn is_open_work(item: Item) -> bool {
+    if item.open_work { return true }
+    if item.kind == "question" || item.kind == "chore" || item.kind == "unresolved" { return true }
+    if item.card_run_id.is_some() { return true }
+    let low = ascii_lower(flat(item.result))
+    low.starts_with("waiting — no answer")
+        || low.starts_with("waiting - no answer")
+        || low.starts_with("no answer yet")
 }
 
 pub fn is_finished_work(item: Item) -> bool {
-    !is_doc_item(item)
+    !is_doc_item(item) && !is_open_work(item)
 }
 
 pub fn format_proof_label(kind: str, note: Option<str>) -> str {
@@ -301,7 +308,7 @@ pub fn format_proof_label(kind: str, note: Option<str>) -> str {
 
 pub fn item_meta_line(it: Item) -> Option<str> {
     let parts: Vec<str> = []
-    if !it.asked_at.is_empty() && (it.proof_kind.is_some() || it.next_owner.is_some() || it.author_thread.is_some()) {
+    if !it.asked_at.is_empty() && (it.proof_kind.is_some() || it.next_owner.is_some() || (is_doc_item(it) && it.author_thread.is_some())) {
         parts.push("Asked: ${format_day_month(it.asked_at)}")
     }
     if it.proof_kind is .Some(pk) && !flat(pk).is_empty() {
@@ -475,13 +482,16 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
     for it in active {
         let upd = item_time(it)
         let rec = it.recorded_at
+        let rest = it.restored_at ?? ""
         let is_new = match since {
-            .Some(s) if !s.is_empty() => (std.text.cmp(upd, s) is .Greater) || (!rec.is_empty() && (std.text.cmp(rec, s) is .Greater)),
+            .Some(s) if !s.is_empty() => (std.text.cmp(upd, s) is .Greater)
+                || (!rec.is_empty() && (std.text.cmp(rec, s) is .Greater))
+                || (!rest.is_empty() && (std.text.cmp(rest, s) is .Greater)),
             _ => true,
         }
         if is_doc_item(it) {
             if is_new { new_docs.push(it.clone()) } else { old_docs.push(it.clone()) }
-        } else if it.shown_count >= 1u64 || it.kept_until_next {
+        } else if is_finished_work(it) && (it.shown_count >= 1u64 || it.kept_until_next) {
             last_call_ans.push(it.clone())
         } else {
             if is_new { new_ans.push(it.clone()) } else { old_ans.push(it.clone()) }
@@ -999,8 +1009,9 @@ pub fn apply_keep(
             fail DomainErr { detail: "no cutover archive recorded", code: 2u8 }
         }
         let next_c = c.clone()
+        let was_active = next_c.status == "active"
         next_c.status = "active"
-        next_c.kept_until_next = true
+        next_c.kept_until_next = was_active
         store.cutover = .Some(next_c)
         kept_ids.push("__cutover__")
         kept_titles.push(flat(c.label))
@@ -1011,8 +1022,13 @@ pub fn apply_keep(
         for tok in id_tokens { let _ = want_ids.insert(tok.clone()) }
     } else if subject is .Some(sub) && !std.text.trim(sub).is_empty() {
         let want = ascii_lower(std.text.trim(sub))
+        let shown_set = Set.new<str>()
+        if store.last_shown.lookup(thread) is .Some(shot) {
+            for sid in shot.ids { let _ = shown_set.insert(sid.clone()) }
+        }
         for it in store.items {
-            if (it.status == "unread" || it.status == "auto_cleared") && ascii_lower(std.text.trim(it.subject)) == want {
+            let eligible = it.status == "unread" || (it.status == "auto_cleared" && shown_set.contains(it.id))
+            if eligible && ascii_lower(std.text.trim(it.subject)) == want {
                 let _ = want_ids.insert(it.id.clone())
             }
         }
@@ -1058,6 +1074,9 @@ pub fn apply_close_card(
     let closed_versions = Map.new<str, str>()
     let want_run = match card_run_id { .Some(r) => std.text.trim(r), .None => "" }
     let want_key = match card_key { .Some(k) => ascii_lower(std.text.trim(k)), .None => "" }
+    let rec_val = match answer_ref { .Some(a) => a.clone(), .None => now_utc.clone() }
+    if !want_run.is_empty() { store.closed_cards.insert("run:${want_run}", rec_val.clone()) }
+    if !want_key.is_empty() { store.closed_cards.insert("key:${want_key}", rec_val) }
     for i in 0u64..store.items.len() {
         if store.items[i].status != "unread" { continue }
         let hit_run = match store.items[i].card_run_id {
@@ -1101,6 +1120,7 @@ pub fn apply_cutover(
     let seen_kept_urls = Set.new<str>()
     for i in 0u64..store.items.len() {
         if store.items[i].status != "unread" || store.items[i].in_backlog { continue }
+        if is_open_work(store.items[i]) { continue }
         let ts = item_time(store.items[i])
         if before is .Some(b) && !b.is_empty() && (std.text.cmp(ts, b) is .Greater) { continue }
         let keep_page = false
@@ -1110,14 +1130,25 @@ pub fn apply_cutover(
                 _ => true,
             }
             if recent_enough {
-                let first_lnk = store.items[i].links[0u64].clone()
-                if !first_lnk.is_empty() && !seen_kept_urls.contains(first_lnk) {
-                    let _ = seen_kept_urls.insert(first_lnk)
+                let has_new_url = false
+                for l in store.items[i].links {
+                    let norm = url_path_only(l)
+                    if !norm.is_empty() && !seen_kept_urls.contains(norm) {
+                        has_new_url = true
+                    }
+                }
+                if has_new_url {
+                    for l in store.items[i].links {
+                        let norm = url_path_only(l)
+                        if !norm.is_empty() { let _ = seen_kept_urls.insert(norm) }
+                    }
                     keep_page = true
                 }
             }
         }
         if keep_page { continue }
+        store.items[i].prev_shown_count = store.items[i].shown_count
+        store.items[i].prev_kept_until_next = store.items[i].kept_until_next
         store.items[i].status = "auto_cleared"
         store.items[i].auto_cleared_at = .Some(now_utc.clone())
         store.items[i].cleared_how = .Some("cutover_archive")
@@ -1153,8 +1184,10 @@ pub fn apply_restore_cutover(mut store: Store, cutover_id: str, now_utc: str) ->
         }
         if !hit { continue }
         store.items[i].status = "unread"
-        store.items[i].shown_count = 0u64
-        store.items[i].kept_until_next = false
+        store.items[i].shown_count = store.items[i].prev_shown_count
+        store.items[i].kept_until_next = store.items[i].prev_kept_until_next
+        store.items[i].prev_shown_count = 0u64
+        store.items[i].prev_kept_until_next = false
         store.items[i].auto_cleared_at = .None
         store.items[i].cleared_how = .None
         store.items[i].cutover_id = .None
