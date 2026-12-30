@@ -528,19 +528,19 @@ def work_notice(line, previous):
 
 
 def google_job_known():
-    """(when the newest finished Google job on this computer started, whether a hook knew its chat), or None when there is none. The pace check writes a line naming every job as it starts.
-    Measured on 30 December 2026: 570 of 570 jobs named before T3's update of that day, 0 of 78 after it. A single hook that cannot find its chat is told sooner, on every machine, by caller_limits.py."""
+    """(thread, start, whether a hook knew its chat while it ran) of the newest finished Google job on this computer, or None when there is none."""
     record, rows = BASE / "userdata/statev2.sqlite", HOME / ".local/state/pace-check/log.jsonl"
     if not record.exists():
         return None
     with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % record, uri=True, timeout=10)) as db:
-        job = db.execute("SELECT thread_id, requested_at FROM orchestration_v2_projection_runs WHERE provider_instance_id = 'antigravity' AND thread_id LIKE 'workflow:%' AND status = 'completed' "
+        job = db.execute("SELECT thread_id, requested_at, completed_at FROM orchestration_v2_projection_runs WHERE provider_instance_id = 'antigravity' AND thread_id LIKE 'workflow:%' AND status = 'completed' "
                          "ORDER BY completed_at DESC LIMIT 1").fetchone()
     if not job:
         return None
+    thread, start, end = job
     lines = rows.read_text(encoding="utf-8", errors="replace").splitlines() if rows.exists() else []
-    seen = (json.loads(line) for line in lines if '"%s"' % job[0] in line)
-    return job[1], any(row.get("action") == "hook" and row.get("thread") == job[0] and row["utc"][:19] >= job[1][:19] for row in seen)
+    seen = (json.loads(line) for line in lines if '"%s"' % thread in line)
+    return thread, start, any(row.get("action") == "hook" and row.get("harness") == "antigravity" and row.get("thread") == thread and start[:19] <= row["utc"][:19] <= end[:19] for row in seen)
 
 
 def night(world, machines, work_config=None):
@@ -549,9 +549,9 @@ def night(world, machines, work_config=None):
     try:
         job = google_job_known() if work_config is None else None
         if job:
-            log(entry(world, "google-hooks", result="known" if job[1] else "unknown", job=job[0]))
-        if job and not job[1]:
-            told.append("The checks on Google did not know the chat of its last job (%s), so they may not work there. See \"Hooks and their chat\" in ~/.local/share/agent-harness/README.md." % job[0])
+            log(entry(world, "google-hooks", result="known" if job[2] else "unknown", thread=job[0], start=job[1]))
+        if job and not job[2]:
+            told.append("The checks on Google did not know the chat of its last job (%s), so they may not work there. See \"Hooks and their chat\" in ~/.local/share/agent-harness/README.md." % job[1])
     except Exception as error:   # it never holds up an update
         why = "%s: %s" % (type(error).__name__, error)
         log(entry(world, "google-hooks", result="failed", why=why))

@@ -1341,7 +1341,6 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     let unknown = false
     if harness == "antigravity" && thread_id.is_empty() {
         thread_id = lookup_native_thread_id(paths, "antigravity", payload.root_conversation_id)
-        // Never guess a chat. Only one that T3 started has a thread to find.
         unknown = thread_id.is_empty() && env_or("GEMINI_HOME", "").contains("/userdata/providers/antigravity/")
     }
     let main_id = configured_main_thread()
@@ -1382,7 +1381,6 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         row.detail = .Some(payload.root_conversation_id.clone())
         append_log(paths, row)
         let detail = if blocked { "T3's record does not name a Google chat while Google is stopped" } else { "T3's record does not name a Google chat" }
-        // The same row as in hooks/caller_limits.py: one break, one message.
         append_line(paths.workflows_log, "{\"utc\":${std.json.encode(utc)},\"workflow\":\"caller-limits\",\"action\":\"read-t3-record\",\"outcome\":\"record-read-failed\",\"detail\":${std.json.encode(detail)},\"stopped\":$blocked,\"conversation\":${std.json.encode(payload.root_conversation_id)}}\n")
     }
     let release = strip_t3_wrapper(prompt).starts_with("[pace-check-release:")
@@ -1427,7 +1425,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         }
     }
 
-    if blocked && !release {
+    if blocked && (!release || unknown) {
         if !thread_id.is_empty() && !codex_non_codex_parent && !thread_id.starts_with("thread:subagent:") {
             let _ = promote_pending_item_rank(paths, thread_id, prompt)
         }

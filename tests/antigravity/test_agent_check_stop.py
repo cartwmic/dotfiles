@@ -163,7 +163,7 @@ class AntigravityStop(unittest.TestCase):
             out = self.run_hook(self.payload(reply, rootConversationId=root),
                                 env={"AGENT_CHECK_BIN": str(check), "GEMINI_HOME": "/x/userdata/providers/antigravity/a", "T3CODE_THREAD_ID": "", "T3CODE_HOME": str(self.home / ".t3"),
                                      "FLEET_VIEW_STATE": str(self.home), "XDG_STATE_HOME": str(self.home / "state"), "MAIN_REPLY_GUARD_FLEET_VIEW_BIN": str(cards)})
-            self.assertEqual("Shall the old backup go?" in out.get("reason", ""), sent_back, out)
+            self.assertEqual((out.get("decision"), "Shall the old backup go?" in out.get("reason", "")) if sent_back else out, ("continue", True) if sent_back else {})
 
     def test_the_adapter_and_its_hook_never_reach_the_work_or_termux_profiles(self):
         block = IGNORE.split('{{- if or (ne .profile "personal") (not (dig "antigravity" "enabled" true .)) }}', 1)[1].split("{{- end }}", 1)[0]

@@ -87,7 +87,7 @@ def log(action, conversation=None, **more):
     append(os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(STATE, "agent-harness/guard.jsonl"), {"ts": now, "action": action, "rule": "caller-limits", **more})
     if action == "record-unreadable":
         row = {"utc": now, "workflow": "caller-limits", "action": "read-t3-record", "outcome": "record-read-failed", "detail": "T3's record did not say which thread made a tool call; guard.jsonl has the reason"}
-        if conversation is not None:  # the same row as in blood/pace-check: one break, one message
+        if conversation is not None:
             row.update(detail="T3's record does not name a Google chat", conversation=conversation)
         append(os.path.join(STATE, "agent-ops/workflows.jsonl"), row)
 
@@ -407,7 +407,7 @@ def main(argv):
     if thread_id or unknown or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
         kind = caller(thread_id, conversation if unknown else None)
     why = judge(kind, harness, raw) if kind != NORMAL or (thread_id and harness == "antigravity") else None
-    if why and unknown:
+    if why and unknown and kind == READ_ONLY:
         why += " T3's record does not say which chat this is, so it has the limits of a read-only job until it does. Try once more, then stop and tell your lead."
     signal.setitimer(signal.ITIMER_REAL, 0)
     out = answer(harness, kind, why, raw)

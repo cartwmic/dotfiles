@@ -27,6 +27,7 @@ from blood_toolchain import require_compiler
 REPO = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO / "blood/pace-check"
 sys.path.insert(0, str(REPO / "tests/support"))
+import google_alerts  # noqa: E402
 import t3_store  # noqa: E402
 
 
@@ -1522,8 +1523,10 @@ print(json.dumps({'structuredContent': out}))
                 self.assertIn(says, res.stdout)
                 rows = [json.loads(line) for line in log.read_text().splitlines()]
                 self.assertEqual([(r["outcome"], r.get("thread")) for r in rows], [(outcome, "shared-a" if root == "chat-a" else None) for outcome in outcomes])
-                self.assertEqual([(r["conversation"], r["stopped"]) for r in map(json.loads, self.workflows_log.read_text().splitlines())],
-                                 [("nobody", outcome.startswith("stopped")) for outcome in outcomes if "unknown" in outcome])
+                self.assertEqual([{k: v for k, v in r.items() if k != "utc"} for r in map(json.loads, self.workflows_log.read_text().splitlines())],
+                                 [google_alerts.STOPPED if outcome.startswith("stopped") else google_alerts.UNKNOWN for outcome in outcomes if "unknown" in outcome])
+            res = self.run_cli("hook", "antigravity", stdin=json.dumps({"rootConversationId": "nobody", "invocationNum": 0, "lastUserInput": "[pace-check-release: x] go"}), extra_env={"T3CODE_THREAD_ID": "", "GEMINI_HOME": t3})
+            self.assertEqual(json.loads(res.stdout).get("terminationBehavior"), "terminate", "a release queued before the full stop")
             self.assertEqual(self.run_cli("release-next", "antigravity").returncode, 0)
             self.assertEqual(json.loads((self.state_dir / "queue.json").read_text())["stopped_plans"], [])
 

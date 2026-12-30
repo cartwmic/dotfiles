@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tests/support"), str(ROOT / "tests/guard-deadline"), str(ROOT / "tests/fleet-view"), str(ROOT / "tests/t3-workflows")]
 import apps  # noqa: E402  (the rendered hook files)
 import inproc  # noqa: E402  (runs unmodified caller_limits.py in-process after first real sh -c check per harness)
+import google_alerts  # noqa: E402
 import test_watchdog_lost_notices as watchdog  # noqa: E402  (a scan of the real watchdog)
 from sqlite_fixture import add_message, add_provider_thread, add_thread, make_db  # noqa: E402
 
@@ -497,15 +498,18 @@ class AntigravityCallerLimits(Home):
             self.assertEqual(answer["decision"], "deny")
             self.assertIn("which chat this is", answer["reason"])
         self.assertEqual(self.shared("nobody", *READS[1][2:]), {})
-        self.assertEqual([(r["outcome"], r["conversation"]) for r in self.lines("agent-ops/workflows.jsonl")], [("record-read-failed", root) for root in ("nobody", "", "nobody")])
+        self.assertEqual(self.shared("nobody", "run_command", {"CommandLine": "true"}).get("decision", "allow"), "allow", "the shell stays open")
+        self.assertEqual([(r["outcome"], r["conversation"]) for r in self.lines("agent-ops/workflows.jsonl")], [("record-read-failed", root) for root in ("nobody", "", "nobody", "nobody")])
         watchdog.scenario("a-google-chat-nobody-knows", "fs.copyFileSync(%s, wfLog);" % json.dumps(str(self.home / ".local/state/agent-ops/workflows.jsonl")) + """
 oneMessage('the first unknown chat', await scan(), 'which chat a Google conversation is', 'nobody', 'Stop by hand');
 await quiet('the same break', 2);
-fs.appendFileSync(wfLog, JSON.stringify({utc:iso(1000), workflow:'caller-limits', action:'read-t3-record', outcome:'record-read-failed', detail:"T3's record does not name a Google chat while Google is stopped", stopped:true, conversation:'x'}) + '\\n');
+fs.appendFileSync(wfLog, JSON.stringify({utc:iso(2000), ...%s}) + '\\n');
+await quiet('the row of the pace check in the same break', 2);
+fs.appendFileSync(wfLog, JSON.stringify({utc:iso(1000), ...%s}) + '\\n');
 oneMessage('a full stop in the break', await scan(), 'if Main runs on Google, it is refused too', 'pace-check release-next antigravity');
-""")
+""" % (json.dumps(google_alerts.UNKNOWN), json.dumps(google_alerts.STOPPED)))
         self.assertEqual(self.shared("nobody", "schedule", {}, profile="/home/x/.gemini"), {})
-        self.assertEqual(len(self.lines("agent-ops/workflows.jsonl")), 3)
+        self.assertEqual(len(self.lines("agent-ops/workflows.jsonl")), 4)
         (self.home / CHECK).write_text("raise ValueError")
         self.assertEqual(self.shared("nobody", *READS[1][2:])["decision"], "deny", "a crashed check cannot tell a job from another chat")
         self.assertEqual(self.shared("nobody", *READS[1][2:], profile="/home/x/.gemini"), {})
