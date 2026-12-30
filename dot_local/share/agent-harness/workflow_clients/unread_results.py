@@ -906,7 +906,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         new_res = flat(u.get("result") or "")
         src_u = str(u.get("source_message_id") or "")
         if u.get("background"):
-            it.setdefault("background", u["background"])
+            it["background"] = u["background"]
         if new_res:
             old_res = flat(it.get("result") or "")
             if (
@@ -968,7 +968,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                         counts["updated_ids"].append(dup["id"])
                 continue
             if a.get("background"):
-                dup.setdefault("background", a["background"])
+                dup["background"] = a["background"]
             dup["result"] = res
             dup["links"] = prepend_unique_links(list(dup.get("links") or []), links)
             if a.get("kind") == "doc" or any(is_doc_url(x) for x in dup["links"]):
