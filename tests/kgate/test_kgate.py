@@ -1249,6 +1249,14 @@ class Black(unittest.TestCase):
              "KGATE_SSH": host, "KGATE_SSH_KEY": "/dev/null", "RUN_AND_WAKE_JOB": "20261104T000000Z-abcdef", **self.op_env(), **(env or {})}
         return subprocess.Popen([*self.launcher(), *args], cwd=self.repo, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
 
+    def assert_network_job(self):
+        """Inspect what arrived at the simulated worker before it refused to run project code."""
+        with tarfile.open(self.tmp / "sent.tar") as archive:
+            names = archive.getnames()
+            self.assertTrue(any(name.endswith("/tracked.txt") for name in names), names)
+            job, = [name for name in names if name.startswith("tmp/kgate-") and name.endswith("/job.json")]
+            self.assertEqual(json.load(archive.extractfile(job))["rule"], [0.5, 0.05])
+
     def records(self):
         return read_jsonl(self.state / "kgate" / "log.jsonl")
 

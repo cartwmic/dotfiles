@@ -191,7 +191,11 @@ exit 124
         return end
 
     def test_an_answer_from_home_stops_the_helper_even_with_the_rule_present(self):
-        self.network_refusal("may reach the home network", KGATE_KUBELET="127.0.0.1:%d" % self.names)
+        end = self.network_refusal("may reach the home network", KGATE_KUBELET="127.0.0.1:%d" % self.names,
+                                   FAKE_KEEP_SENT=str(self.tmp / "sent.tar"))
+        self.assert_network_job()
+        if end["results"]:
+            self.assertFalse((self.folder() / "change.patch").exists())
 
     def test_without_the_network_rule_nothing_starts_and_the_end_says_why(self):
         end = self.network_refusal("the network rule for helpers that build was not found", FAKE_NO_BUILDER_RULE="1")
