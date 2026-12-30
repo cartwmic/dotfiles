@@ -7,6 +7,7 @@ import datetime
 import json
 import os
 import shlex
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -103,12 +104,32 @@ class OwnerSide(unittest.TestCase):
             p.write_text("".join(json.dumps(r) + "\n" for r in rows))
             os.utime(p, (world.N0.timestamp(), world.N0.timestamp()))
 
+        pi_dir = root / ".pi/agent/sessions/proj"
+        pi_dir.mkdir(parents=True)
+        pi_linked = pi_dir / "t3-linked.jsonl"
+        pi_linked.write_text("".join(json.dumps(r) + "\n" for r in [
+            {"type": "session", "version": 3, "id": "pi-linked-id"},
+            {"type": "message", "timestamp": self.at(2), "message": {"role": "user", "content": [{"type": "text", "text": "Skip T3 Pi"}]}},
+        ]))
+        os.utime(pi_linked, (world.N0.timestamp(), world.N0.timestamp()))
+        world.t3_store.add(self.w.t3, world.TABLES + "provider_threads", provider_thread_id="p-pi", thread_id="t-main",
+                           driver="pi", provider_instance_id="pi", updated_at=self.at(1),
+                           payload_json=json.dumps({"nativeThreadRef": {"nativeId": str(pi_linked)}}))
+        pi_solo = pi_dir / "standalone.jsonl"
+        pi_solo.write_text("".join(json.dumps(r) + "\n" for r in [
+            {"type": "session", "version": 3, "id": "pi-solo-id"},
+            {"type": "message", "timestamp": self.at(2), "message": {"role": "user", "content": [{"type": "text", "text": "Standalone Pi ask"}]}},
+            {"type": "message", "timestamp": self.at(3), "message": {"role": "assistant", "content": [{"type": "text", "text": "I will handle Pi."}]}},
+        ]))
+        os.utime(pi_solo, (world.N0.timestamp(), world.N0.timestamp()))
+
         self.owner(1, "one T3 message")
         info = self.w.inputs(0, env={"HOME": str(root)})
         got = sorted(v for k, v in self.read(info).items() if k != "t-main")
         self.assertEqual(got, sorted([
             [("cannot tell", "Please check backups"), ("answer to possible owner", "I will check backups today.")],
             [("cannot tell", "Standalone Claude ask")],
+            [("cannot tell", "Standalone Pi ask"), ("answer to possible owner", "I will handle Pi.")],
         ]))
 
     def test_only_new_unread_lines_are_reported_after_settlement(self):
@@ -200,9 +221,34 @@ class OwnerSide(unittest.TestCase):
         pages = support.page_server(self, {}, {})
         result = self.w.inputs(0, env={"HOME": str(root), "SHARTIFACTS_URL": pages})
         self.assertTrue(result["wake"])
-        self.assertEqual(len(self.read(result)), 2)
+        self.assertEqual(len(self.read(result)), 3)
         for exchange in self.read(result).values():
             self.assertEqual([text for _, text in exchange], ["Please batch updates", "I will batch them."])
+
+    def test_pi_automated_keeps_sessions_out_of_owner_pi_folder(self):
+        root = self.w.t3 / "home"
+        state = self.w.t3 / "state"
+        fake_pi = self.w.t3 / "fake-pi"
+        fake_pi.write_text("#!/usr/bin/env python3\nimport json, os, sys\nfrom pathlib import Path\n"
+                           "d = Path(sys.argv[sys.argv.index('--session-dir') + 1])\n"
+                           "p = d / 'auto.jsonl'\n"
+                           "p.write_text(json.dumps({'type':'session','version':3,'id':'auto-1'}) + '\\n' + "
+                           "json.dumps({'type':'message','timestamp':os.environ['WHEN'],'message':{'role':'user','content':[{'type':'text','text':'Automated prompt'}]}}) + '\\n')\n"
+                           "os.utime(p, (float(os.environ['MTIME']), float(os.environ['MTIME'])))\n"
+                           "print(json.dumps(sys.argv[1:]))\n")
+        fake_pi.chmod(0o755)
+        launcher = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_pi-automated"
+        ran = subprocess.run(["sh", str(launcher), "-p", "check"], capture_output=True, text=True, check=True,
+                             env={**os.environ, "HOME": str(root), "XDG_STATE_HOME": str(state),
+                                  "PI_AUTOMATED_PI_BIN": str(fake_pi), "WHEN": self.at(2), "MTIME": str(world.N0.timestamp())})
+        args = json.loads(ran.stdout)
+        want_dir = str(state / "agent-harness/automated-pi-sessions")
+        self.assertEqual(args[:3], ["--session-dir", want_dir, "-p"])
+        self.assertTrue((Path(want_dir) / "auto.jsonl").is_file())
+        self.assertFalse((root / ".pi/agent/sessions").exists())
+        pages = support.page_server(self, {}, {})
+        result = self.w.inputs(0, env={"HOME": str(root), "SHARTIFACTS_URL": pages})
+        self.assertFalse(result["wake"])
 
     def test_only_the_threads_the_owner_wrote_in_are_read_whatever_their_title(self):
         self.owner(1, "move the export", run="r-a")

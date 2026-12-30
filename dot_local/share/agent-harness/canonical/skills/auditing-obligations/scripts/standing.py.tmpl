@@ -233,6 +233,7 @@ def standalone_sessions(start, stats, positions):
     patterns = {
         "claude": [".claude/projects/*/*.jsonl"],
         "codex": [".codex/sessions/*/*/*/rollout-*.jsonl"],
+        "pi": [".pi/agent/sessions/*/*.jsonl"],
         "cursor": [root + "/projects/*/agent-transcripts/" + pattern
                    for root in (".cursor", "Library/Application Support/Cursor") for pattern in ("*.jsonl", "*/*.jsonl")],
     }
@@ -258,21 +259,22 @@ def standalone_sessions(start, stats, positions):
                                 break
                     if skip_claude:
                         continue
-                if kind == "codex":
+                if kind in ("codex", "pi"):
                     with path.open("rb") as source:
                         try:
                             header = json.loads(source.readline() or b"{}")
                         except ValueError:
                             header = None
-                    meta = header.get("payload") if isinstance(header, dict) else header
+                    meta = header.get("payload") if kind == "codex" and isinstance(header, dict) else header
                     if not isinstance(meta, dict) or not isinstance(meta.get("id"), str):
                         note_unread(positions, path, 1, stats)
                         continue
-                    origin = meta.get("source")
-                    if meta.get("originator") == "T3 Code" or origin == "exec":
-                        continue
-                    if isinstance(origin, dict) and "subagent" in origin:
-                        continue
+                    if kind == "codex":
+                        origin = meta.get("source")
+                        if meta.get("originator") == "T3 Code" or origin == "exec":
+                            continue
+                        if isinstance(origin, dict) and "subagent" in origin:
+                            continue
                     native = meta["id"]
                 yield kind, native, path
 
@@ -285,13 +287,17 @@ def standalone_exchanges(db, window, stats, positions, wanted=None):
     start, end = parse(window["start"]), parse(window["end"])
     linked = set()
     if db.execute("PRAGMA table_info(orchestration_v2_projection_provider_threads)").fetchone():
-        linked.update(row[0] for row in db.execute(
+        for (raw,) in db.execute(
             "SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') "
-            "FROM orchestration_v2_projection_provider_threads WHERE json_valid(payload_json)"))
+            "FROM orchestration_v2_projection_provider_threads WHERE json_valid(payload_json)"):
+            if isinstance(raw, str) and raw:
+                linked.add(raw)
+                if raw.startswith("/"):
+                    linked.add(os.path.realpath(raw))
     sessions = {}
     stats.update(standalone=0, unread_entries=0, untimed_entries=0)
     for kind, native, path in standalone_sessions(start, stats, positions):
-        if native in linked:
+        if native in linked or str(path) in linked or os.path.realpath(path) in linked:
             continue
         tid = "standalone-" + kind + "-" + hashlib.sha256(native.encode()).hexdigest()[:32]
         if wanted is not None and tid not in wanted:
