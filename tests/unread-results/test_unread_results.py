@@ -447,6 +447,7 @@ class JourneyAndParityTests(unittest.TestCase):
         blood = compiler()
         if blood:
             bdir = Path(tempfile.mkdtemp(prefix="ur-blood-bin-"))
+            cls.addClassCleanup(shutil.rmtree, bdir, True)
             out = bdir / "unread-results"
             done = subprocess.run(
                 [blood, "--db", str(bdir / "db"), "build", "--release", "-o", str(out)],
@@ -1481,6 +1482,95 @@ else:
                 self.assertEqual(sorted(l2.get("ingested_notice_ids") or []), ["n-done-1", "n-new-2"])
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def test_last_call_keep_cutover_and_23_real_closed_card_cases(self):
+        runners = [[sys.executable, "-I", str(PY_SCRIPT)]]
+        if self.blood_bin:
+            runners.append([str(self.blood_bin)])
+        for runner in runners:
+            st = self.tmp / f"seen-lc-{Path(runner[0]).name}.json"
+            lg = self.tmp / f"seen-lc-{Path(runner[0]).name}.jsonl"
+            items = [
+                {
+                    "id": "m-0001", "subject": "Homelab", "kind": "answer", "title": "Backup ok",
+                    "request": "Check backup", "result": "Backup passed.",
+                    "links": [], "asked_at": "2026-12-30T01:00:00Z", "asked_message_id": "a1",
+                    "updated_at": "2026-12-30T01:05:00Z", "recorded_at": "2026-12-30T01:06:00Z",
+                    "source_message_id": "s1", "in_backlog": False, "status": "unread",
+                    "proof_kind": "real_use", "proof_note": "restored test file",
+                    "next_owner": "finished, nothing follows",
+                },
+                {
+                    "id": "m-0002", "subject": "Reading reviews", "kind": "doc", "title": "Trust audit",
+                    "request": "Read audit", "result": "Audit ready.",
+                    "links": ["https://shartifacts.example.invalid/view/ta1"],
+                    "asked_at": "2026-12-29T08:00:00Z", "asked_message_id": "a2",
+                    "updated_at": "2026-12-29T09:00:00Z", "recorded_at": "2026-12-29T09:05:00Z",
+                    "source_message_id": "s2", "in_backlog": False, "status": "unread",
+                    "author_thread": "mcp:author-audit",
+                },
+            ]
+            for idx in range(1, 24):
+                run_id = f"{idx:032x}"
+                items.append({
+                    "id": f"m-{100 + idx:04d}", "subject": "Questions", "kind": "answer",
+                    "title": f"Real closed question {idx}", "request": f"Question {idx}",
+                    "result": "Waiting — no answer yet.", "links": [],
+                    "asked_at": "2026-12-29T00:00:00Z", "asked_message_id": f"q{idx}",
+                    "updated_at": "2026-12-29T00:05:00Z", "recorded_at": "2026-12-29T00:06:00Z",
+                    "source_message_id": f"sq{idx}", "in_backlog": False, "status": "unread",
+                    "card_run_id": run_id, "card_key": f"case-20261229-{idx}",
+                })
+            st.write_text(json.dumps({"version": 1, "seq": 130, "cursors": {}, "backlog": None, "last_shown": {}, "items": items}), encoding="utf-8")
+
+            for idx in range(1, 24):
+                run_id = f"{idx:032x}"
+                rc = self.run_cli(runner, ["close-card", "--run-id", run_id, "--answer-ref", f"ans-{idx}"], state=st, log=lg)
+                self.assertEqual(rc.returncode, 0, rc.stderr)
+                self.assertIn("Closed 1 waiting item.", rc.stdout)
+
+            doc_after_23 = json.loads(st.read_text(encoding="utf-8"))
+            still_open_q = [it for it in doc_after_23["items"] if it["id"].startswith("m-01") and it["status"] != "seen"]
+            self.assertEqual(still_open_q, [])
+
+            r1 = self.run_cli(runner, ["render", "--thread", "thread-main", "--save-shown"], state=st, log=lg)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertIn("Proof: seen in real use (restored test file)", r1.stdout)
+            self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-audit", r1.stdout)
+            self.assertNotIn("LAST TIME SHOWN", r1.stdout)
+
+            r2 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--save-shown"], state=st, log=lg)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("LAST TIME SHOWN", r2.stdout)
+
+            rk = self.run_cli(runner, ["keep", "1", "--thread", "thread-main"], state=st, log=lg)
+            self.assertEqual(rk.returncode, 0, rk.stderr)
+            self.assertIn("Kept 1 item", rk.stdout)
+
+            r3 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--save-shown"], state=st, log=lg)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertIn("LAST TIME SHOWN", r3.stdout)
+
+            r4 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z"], state=st, log=lg)
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            self.assertNotIn("Backup ok", r4.stdout)
+            self.assertIn("Trust audit", r4.stdout)
+
+            ru = self.run_cli(runner, ["unseen", "m-0001"], state=st, log=lg)
+            self.assertEqual(ru.returncode, 0, ru.stderr)
+            self.assertIn("Restored 1 item.", ru.stdout)
+
+            rcut = self.run_cli(
+                runner,
+                ["cutover", "--id", "cut-1", "--url", "https://shartifacts.example.invalid/view/cut1", "--keep-doc-since", "2026-12-27T08:00:00Z"],
+                state=st, log=lg,
+            )
+            self.assertEqual(rcut.returncode, 0, rcut.stderr)
+            self.assertIn("Archived 1 items into cutover cut-1.", rcut.stdout)
+
+            rres = self.run_cli(runner, ["restore-cutover", "--id", "cut-1"], state=st, log=lg)
+            self.assertEqual(rres.returncode, 0, rres.stderr)
+            self.assertIn("Restored 1 cutover item.", rres.stdout)
 
 
 if __name__ == "__main__":

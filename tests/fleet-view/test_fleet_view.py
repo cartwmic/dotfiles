@@ -333,8 +333,11 @@ class CheckIn(FleetCase):
         card = {"kind": "card", "runId": "r-1", "question": "Where does the pump go?", "askedAt": hours_ago(2), "links": [{"label": "The pump plan", "url": "https://example.org/plan"}],
                 "choices": [{"value": "a", "description": "Move it to the pond"}, "b", {"value": "other", "description": "None of these", "requireReason": True}]}
         need = {**fleet_view.need_of(card), "n": 1}
-        self.assertEqual(fleet_view.need_lines(need, THEN)[-7:], ["The pump plan: https://example.org/plan", "Opened: 8 Dec", "", "Answers:", "- a: Move it to the pond", "- b",
-                                                                  "- other: None of these (needs a reason)"])
+        lines = fleet_view.need_lines(need, THEN)
+        idx = lines.index("The pump plan: https://example.org/plan")
+        self.assertEqual(lines[idx:idx + 7], ["The pump plan: https://example.org/plan", "Opened: 8 Dec", "", "Answers:", "- a: Move it to the pond", "- b",
+                                              "- other: None of these (needs a reason)"])
+        self.assertIn("Ready-to-paste entry (copy verbatim; add only your own sentence above or below):", lines)
 
     def test_a_request_in_full_names_its_repository_what_it_reserves_and_an_old_plan_record(self):
         request = {"repo": "someone/garden", "lines": ["1. Water the beds."], "exclusions": [], "exceptions": ["spend", "work-machine"]}
@@ -607,8 +610,8 @@ class CatchUp(FleetCase):
         follow = self.view("--since", NOW, **env)
         self.assertIn("Garden audit ready", follow)
         self.assertIn("Roof audit ready: https://shartifacts.example.invalid/view/roof1. Backup failed.", follow, "older linked verbatim notice must keep its full text including trailing alerts")
-        self.assertIn("Background chore merged", follow, "unacknowledged older ordinary saved news must stay listed in consolidated unread results until seen")
-        self.assertIn("unread-results seen --id", follow)
+        self.assertIn("Background chore merged", follow, "unacknowledged older ordinary saved news must stay listed in consolidated unread results on its second showing")
+        self.assertIn("To clear: unread-results seen 1", follow)
 
     def test_existing_unread_answer_survives_compaction_and_new_main_chat_until_seen_and_no_save_shown(self):
         workflows = Path(self.home()) / ".t3/workflows"
@@ -673,7 +676,7 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         saved_after_bg = json.loads((self.state / "unread-results.json").read_text())["last_shown"]["thread-main"]
         self.assertEqual(saved_before_bg, saved_after_bg, "--no-save-shown must not overwrite last_shown")
 
-        rerun = self.view("--since", hours_ago(3), **env)
+        rerun = self.view("--no-save-shown", "--since", hours_ago(3), **env)
         self.assertIn("### TextFold — 1 unread", rerun, "explicit --since rerun must keep consolidated unread subject in full")
         self.assertIn("What is TextFold", rerun)
 
@@ -1770,7 +1773,7 @@ class InFlightCLI(FleetCase):
                 blocks[subj] = re.findall(r"(?:^Ending(?: \([^)]+\))?: .*|^- .*\[m-\d+\].*— Ending: .*)", chunk, re.MULTILINE)
             return blocks
 
-        fresh = self.view(**env)
+        fresh = self.view("--no-save-shown", **env)
         fe = _subject_endings(fresh)
         self.assertEqual(len(fe["Catch-up endings"]), 2, fe)
         self.assertTrue(fe["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), fe)
@@ -1790,7 +1793,7 @@ class InFlightCLI(FleetCase):
             env=self.env(**env),
         )
         self.assertEqual(put.returncode, 0, put.stderr)
-        cached = self.view(**env)
+        cached = self.view("--no-save-shown", **env)
         ce = _subject_endings(cached)
         self.assertIn("[CACHED — check against full item", cached)
         self.assertEqual(len(ce["Catch-up endings"]), 2, ce)
@@ -1821,7 +1824,7 @@ class InFlightCLI(FleetCase):
             card_entry("11111111deadbeef", "AGENT-999: Earlier unrelated card?"),
             folded_gate,
         ])
-        renumbered = self.view(**env)
+        renumbered = self.view("--no-save-shown", **env)
         re_end = _subject_endings(renumbered)
         self.assertIn("### Catch-up endings (AGENT-736, AGENT-768) — 2 unread", renumbered)
         self.assertNotIn("[CACHED — check against full item", renumbered)
@@ -1940,6 +1943,8 @@ class InFlightCLI(FleetCase):
             c2 = text.split("**2. ", 1)[1].split("# Open changes", 1)[0]
             self.assertIn("Opened: 7 Dec", c1)
             self.assertIn("After your answer: Pump repair lead (AGENT-801)", c1)
+            self.assertIn("Ready-to-paste entry (copy verbatim; add only your own sentence above or below):", c1)
+            self.assertIn("Opened: 7 Dec · After your answer: Pump repair lead (AGENT-801)", c1)
             self.assertIn("Opened: 8 Dec", c2)
             self.assertIn("After your answer: not recorded", c2)
 

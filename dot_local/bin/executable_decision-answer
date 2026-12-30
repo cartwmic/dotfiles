@@ -295,6 +295,21 @@ def do_send(call, args):
     call.rec["t3_reply"] = line
     print(line)
     exit_code, outcome = classify_signal(line)
+    if exit_code == 0 and args.run:
+        ur_bin = os.path.join(os.path.dirname(os.path.abspath(__file__)), "unread-results")
+        if not os.path.isfile(ur_bin):
+            ur_bin = os.path.expanduser("~/.local/bin/unread-results")
+        if os.path.isfile(ur_bin):
+            cmd = [ur_bin, "close-card", "--run-id", args.run]
+            if args.id:
+                cmd.extend(["--card-key", args.id])
+            if args.owner_message:
+                cmd.extend(["--answer-ref", args.owner_message])
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                call.rec["closed_waiting_rc"] = res.returncode
+            except (OSError, subprocess.SubprocessError):
+                call.rec["closed_waiting_rc"] = -1
     return call.finish(exit_code, outcome)
 
 

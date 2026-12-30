@@ -1005,7 +1005,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 self.assertIn("Saved 4 memoized catch-up items.", r_put.stdout)
 
                 # Second run: 4/4 cached verbatim, AND all unacknowledged items remain listed!
-                out1 = run_fv()
+                out1 = run_fv("--no-save-shown")
                 self.assertIn("memo hits 4/4)", out1)
                 for k in tags:
                     self.assertIn(f"Saved finished text for {k}.", out1)
@@ -1046,7 +1046,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     input=f"=== {tag} ===\n{correction}\n", capture_output=True, text=True, env=env,
                 )
                 self.assertEqual(put.returncode, 0, put.stderr)
-                corrected = run_fv()
+                corrected = run_fv("--no-save-shown")
                 self.assertIn(correction, corrected)
                 self.assertNotIn("Saved finished text for card:run-alpha-000001.", corrected)
                 self.assertIn("Saved finished text for card:run-beta-0000002.", corrected)
@@ -1073,9 +1073,10 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     self.assertEqual(r.returncode, 0, r.stderr)
 
                 # Mutation 1: Card A recommendation changes -> ONLY card:run-alpha-000001 invalidates!
+                write_unread([unread_x, unread_y])
                 card_a["recommendation"] = "Reject: needs benchmark first."
                 write_cards([card_a, card_b])
-                out_m1 = run_fv()
+                out_m1 = run_fv("--no-save-shown")
                 self.assertEqual(write_new_keys(out_m1), {"card:run-alpha-000001"})
                 self.assertIn("memo hits 3/4)", out_m1)
                 save_new_tags(out_m1)
@@ -1083,7 +1084,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 # Mutation 2: Card B choices change -> ONLY card:run-beta-0000002 invalidates!
                 card_b["choices"] = ["approve", "defer", "reject"]
                 write_cards([card_a, card_b])
-                out_m2 = run_fv()
+                out_m2 = run_fv("--no-save-shown")
                 self.assertEqual(write_new_keys(out_m2), {"card:run-beta-0000002"})
                 self.assertIn("memo hits 3/4)", out_m2)
                 save_new_tags(out_m2)
@@ -1094,7 +1095,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     "<p>check weekly spend</p><p>Said: t3:main-1/m-ask-b</p>"
                     "<p>cap weekly spend at $20</p><p>Said: t3:main-1/m-ask-b2</p>"
                 )
-                out_m3 = run_fv()
+                out_m3 = run_fv("--no-save-shown")
                 self.assertEqual(write_new_keys(out_m3), {"card:run-beta-0000002"})
                 self.assertIn("memo hits 3/4)", out_m3)
                 save_new_tags(out_m3)
@@ -1104,7 +1105,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 unread_x["result"] = "Down to 1.8 seconds with parallel fetch."
                 unread_x["updated_at"] = "2026-12-27T05:30:00Z"
                 write_unread([unread_x, unread_y])
-                out_m4 = run_fv()
+                out_m4 = run_fv("--no-save-shown")
                 self.assertEqual(write_new_keys(out_m4), {"unread:AGENT-801", "card:run-alpha-000001"})
                 self.assertIn("memo hits 2/4)", out_m4)
                 save_new_tags(out_m4)
