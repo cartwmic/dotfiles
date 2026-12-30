@@ -712,6 +712,12 @@ for line in {lines!r}:
         self.assertEqual(th_cl.returncode, 0, th_cl.stderr)
         self.assertEqual(json.loads(th_cl.stdout)["dollarsWithoutHelpers"], 3.0)
 
+        # --thread th-cx on d1 alone (turn started d1 23:59, finished d2 00:02) must return 0 dollars and 0 turns (both with and without --after).
+        for extra in ((), ("--after", d1 + "T23:00:00Z")):
+            th_cx_d1 = self.run_it("--since", d1, "--until", d1, "--thread", "th-cx", *extra)
+            self.assertEqual(th_cx_d1.returncode, 0, th_cx_d1.stderr)
+            self.assertEqual(json.loads(th_cx_d1.stdout), {"dollarsWithoutHelpers": 0.0, "turns": 0, "helperTokens": 0, "turnsWithoutTokens": 0})
+
         # Cross-midnight turn whose ONLY call ran on d1 (complete in SQLite on d2): running d2 alone must NOT double-count via SQLite!
         with sqlite3.connect(self.store) as db:
             db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,

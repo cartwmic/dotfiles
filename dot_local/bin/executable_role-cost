@@ -2,7 +2,7 @@
 """role-cost [--since DAY] [--until DAY]: what each agent role cost, from T3's own cost. DAY is a UTC day (YYYY-MM-DD); both count, and both default to today.
 
 An estimate. Every dollar comes from `t3 usage cost`; there is no price here. T3's cost for a day, provider and model is shared out over the roles by the
-tokens of their finished turns that day, each kind of token (new input, cache read, cache write, output) by itself. A turn without a model counts for every model of its provider in the role summary.
+tokens of their calls that day (from local usage caches when present, else finished turns), each kind of token (new input, cache read, cache write, output) by itself. A turn without a model counts for every model of its provider in the role summary.
 The breakdown follows task-cost and counts it only for a provider with one priced model that day. Cost with no matching turn has job "unassigned" and role "not placed", so the rows always add up to T3's total.
 T3's `otherUsage` (helper work inside a turn) names no model. The breakdown shows helper input and output separately without pricing them.
 A thread's role is the `Seat:` line at the top of its first user message, else the T3 instance it ran on.
@@ -490,7 +490,7 @@ def read_turns(since, until, one=None, detail=None, through=None):
                             detail["tokens"][(group, kind)] += amount
                     role = group
             elif one is not None:
-                this = (not is_subagent) and (end_ms is not None) and th == one["thread"] and (after_ms is None or end_ms >= after_ms)
+                this = (not is_subagent) and (end_ms is not None) and t0_ms <= end_ms < t1_ms and th == one["thread"] and (after_ms is None or end_ms >= after_ms)
                 role = "this" if this else "others"
             else:
                 if th not in roles:
