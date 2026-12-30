@@ -206,7 +206,7 @@ class ReviewBrief(unittest.TestCase):
 
     def test_it_prints_what_a_reviewer_of_that_change_is_told(self):
         first = self.render(examples=["You see the price."], covers=[1])
-        for part in ("Bar: o/n = shared", "What the owner will be able to do.", "You see the price.", "o/n#7 at h1.", 'git -C "{{repo}}" diff f1 h1', "line-1: 1. Keep spaces.",
+        for part in ("Job: checks\nBar: o/n = shared", "What the owner will be able to do.", "You see the price.", "o/n#7 at h1.", 'git -C "{{repo}}" diff f1 h1', "line-1: 1. Keep spaces.",
                      "exclusion-1: No renames.", "The author says this PR covers approved line-1.", "Answer in this order.", "=== The design principles ===\n# Design principles"):
             self.assertIn(part, first)
         fixes = self.render(job={"kind": "fixes", "from": "g1", "fixed": [{"id": "1-x-1", "where": "a.py:1", "breaks": "It is slow.", "happens": "", "serious": False}]})

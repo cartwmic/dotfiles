@@ -20,7 +20,7 @@ const { repo, pr, head, fork, bar, lines, exclusions, examples, covers = [], hin
 import(path.join(root, "dot_t3/workflows/review.ts")).then(({ brief }) => {
   const { lineKeys } = require(path.join(root, "dot_local/share/agent-harness/change/review.ts"));
   const principles = fs.readFileSync(path.join(root, "dot_local/share/agent-harness/design-principles.md"), "utf8");
-  const intent = { lines, exclusions, examples };
+  const intent = { plane: "Plane: checks", lines, exclusions, examples }; // a case serves no single item
   process.stdout.write(brief({ repo, projectPath: "{{repo}}", pr }, { head, fork, bar, intent },
     { seat: { label: "independent" }, kind: "full", from: fork, conflict: false, fixed: [], ...job }, lineKeys(intent, principles),
     "~/.local/share/agent-harness/design-principles.md", hints, covers, { principles, diff: "", left: [] }) + "\n");
