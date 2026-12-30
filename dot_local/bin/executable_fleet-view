@@ -326,12 +326,24 @@ def need_of(row, paragraphs=None):
         [str(fid) for fid in (row.get("folds") or []) if str(fid).strip()]
         + [str(c.get("runId") or "") for c in (row.get("folded_cards") or []) if isinstance(c, dict) and str(c.get("runId") or "").strip()]
     ))
-    item_key = flat(row.get("item") or "")
+    def _board_key_from(val):
+        raw = flat(val or "").upper()
+        if not raw:
+            return ""
+        if ic is not None and hasattr(ic, "extract_plane_keys"):
+            ks = ic.extract_plane_keys(raw)
+            return ks[0] if ks else ""
+        m_k = re.search(r"\b([A-Z]{2,12})-(\d+)\b", raw)
+        return ("%s-%d" % (m_k.group(1), int(m_k.group(2)))) if (m_k and int(m_k.group(2)) > 0) else ""
+
+    item_key = _board_key_from(row.get("item"))
     if not item_key:
         for card in (row.get("folded_cards") or []):
-            if isinstance(card, dict) and flat(card.get("item") or ""):
-                item_key = flat(card.get("item") or "")
-                break
+            if isinstance(card, dict):
+                cand = _board_key_from(card.get("item"))
+                if cand:
+                    item_key = cand
+                    break
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
@@ -509,13 +521,13 @@ def resolve_need_owner(need, handoffs_map, thread_titles, plane_items_map):
     handoffs_map = handoffs_map if isinstance(handoffs_map, dict) else {}
     thread_titles = thread_titles if isinstance(thread_titles, dict) else {}
     plane_items_map = plane_items_map if isinstance(plane_items_map, dict) else {}
-    raw_item = flat(need.get("item") or "")
+    raw_item = flat(need.get("item") or "").upper()
     if ic is not None and hasattr(ic, "extract_plane_keys"):
         keys = ic.extract_plane_keys(raw_item)
         bk = keys[0] if keys else ""
     else:
-        m_k = re.search(r"\b([A-Z]{2,12}-\d+)\b", raw_item)
-        bk = m_k.group(1).upper() if m_k else ""
+        m_k = re.search(r"\b([A-Z]{2,12})-(\d+)\b", raw_item)
+        bk = ("%s-%d" % (m_k.group(1), int(m_k.group(2)))) if (m_k and int(m_k.group(2)) > 0) else ""
     if not bk:
         return "not recorded"
     h = handoffs_map.get(bk) if isinstance(handoffs_map.get(bk), dict) else {}

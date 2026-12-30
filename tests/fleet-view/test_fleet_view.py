@@ -1874,6 +1874,13 @@ class InFlightCLI(FleetCase):
             "AGENT-15": {"description_html": "<p>Who does it: 12345678-1234-1234-1234-1234567890ab</p>"},
         }
         self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-10"}, handoffs, titles, plane), "Homelab lead")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "Plane: agent-10"}, handoffs, titles, plane), "Homelab lead")
+        gate_need = fleet_view.need_of({
+            "kind": "gate", "runId": "g-1", "name": "approve-plan", "item": "g-1:approve-plan",
+            "question": "Approve?", "askedAt": "2026-12-07T14:00:00Z",
+            "folded_cards": [{"runId": "c-1", "item": "Plane: agent-10", "question": "Approve?"}],
+        })
+        self.assertEqual(fleet_view.resolve_need_owner(gate_need, handoffs, titles, plane), "Homelab lead")
         self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-11"}, handoffs, titles, plane), "Backup lead")
         self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-12"}, handoffs, titles, plane), "Ops steward")
         self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-13"}, handoffs, titles, plane), "not recorded")
