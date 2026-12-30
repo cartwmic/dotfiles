@@ -604,6 +604,7 @@ function main() {
       "Before review fill " + reportForm(record).file + ". Keep the owner’s words in asked only. In observations give each action and result a name, then use its name in the evidence arrays for every applicable line, example and ask. Write not_done for gaps.",
       'Example observation: "saved": {"kind":"use","version":"<full commit>","action":"Saved Friday and reopened the form","result":"Friday was selected"}. Use kind "instructions" with version, reader and materials as single strings for a fresh reader trying the complete instructions. For kind "installation" cite the observation and leave version and result empty until someone sees the outcome.',
       "Record each example’s test command, version and result separately. Give measured report time in seconds or leave null. Reread the owner’s words and finish this report after delivery with change closeout " + file + ".",
+      "When a command can score successive improvement ideas, open the hill-climb skill before editing to measure the check and choose between ordinary steps and separate worktree jobs (and record why if you stay sequential).",
       "Before writing, trace each affected promise through its callers and existing tests. Find the different ways it can fail and the cases that must keep working.",
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
       "Check your diff against each approved line above and fix what does not hold. The lead checks the whole change, also what a builder checked.",

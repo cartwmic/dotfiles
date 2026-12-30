@@ -6,6 +6,7 @@ commits kept steps, and writes the log. The model never grades itself.
 """
 
 import argparse
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import io
@@ -679,6 +680,7 @@ def cmd_init(args):
         print(f"Not committed, written by the check or a guard: {listed(made)}")
     print(save_kit(folder, card))
     print(f"Baseline {number(score)} ({args.direction}), check takes {seconds:.1f}s.")
+    print(f"Round choice: for multiple ideas, run: climb.py choose {args.name} --ideas N --independent yes|no --slots N --setup S --wait S --combine S")
     if counts:
         print(f"Counters {counted(counts)}. A step that raises errors or lowers work is undone, whatever it scores.")
     if holdout is not None:
@@ -1041,6 +1043,232 @@ def cmd_list(args):
         print(f"{card['name']:<20} {card['branch']:<28} {number(card['baseline'])} -> {number(card['best']['score'])}  {card['goal']}")
 
 
+def step_duration(card, log):
+    timed = [row["seconds"] for row in log if "seconds" in row and row.get("kind") in ("baseline", "step")]
+    check_s = sum(timed) / len(timed) if timed else 0.0
+    runs = card.get("runs", 1)
+    factor = 2 * (runs + runs % 2) if card.get("paired") else runs + (runs > 1)
+    return check_s, check_s * factor
+
+
+def parse_iso(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def load_records(path):
+    text = Path(path).read_text().strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in ("assignments", "jobs", "items", "records"):
+            if isinstance(data.get(key), list):
+                return data[key]
+        return [data]
+    return []
+
+
+def cmd_choose(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    log = rows(folder)
+    check_s, step_s = step_duration(card, log)
+    for flag, val in (("--setup", args.setup), ("--wait", args.wait), ("--combine", args.combine),
+                      ("--seq-extra", args.seq_extra), ("--seq-cpu", args.seq_cpu), ("--par-cpu", args.par_cpu)):
+        if val is not None and val < 0:
+            raise Fail(f"{flag} must be non-negative.")
+    required = (("ideas", args.ideas), ("independent", args.independent), ("slots", args.slots),
+                ("setup", args.setup), ("wait", args.wait), ("combine", args.combine))
+    missing = [name for name, val in required if val is None]
+    reasons = []
+    recommendation = "sequential"
+    metrics = {"measured_check_seconds": round(check_s, 2), "measured_step_seconds": round(step_s, 2)}
+    if missing:
+        reasons.append("missing estimate: " + ", ".join(missing))
+    else:
+        if args.ideas < 2:
+            reasons.append(f"only {args.ideas} idea to test")
+        if args.independent != "yes":
+            reasons.append("ideas are not independent")
+        if args.slots < 2:
+            reasons.append(f"no room to run separate jobs (slots: {args.slots})")
+        if not reasons:
+            waves = (args.ideas + args.slots - 1) // args.slots
+            seq_elapsed = args.ideas * step_s + args.seq_extra
+            par_elapsed = args.setup + args.wait + waves * step_s + args.combine
+            seq_cpu = args.seq_cpu if args.seq_cpu is not None else seq_elapsed
+            par_cpu = args.par_cpu if args.par_cpu is not None else (args.ideas * step_s + args.setup + args.combine)
+            metrics.update(seq_elapsed=round(seq_elapsed, 2), par_elapsed=round(par_elapsed, 2),
+                           seq_cpu=round(seq_cpu, 2), par_cpu=round(par_cpu, 2))
+            if seq_elapsed <= 0 or seq_cpu <= 0:
+                reasons.append("measured check time is too small to compare")
+            else:
+                time_saving = (seq_elapsed - par_elapsed) / seq_elapsed
+                cpu_increase = (par_cpu - seq_cpu) / seq_cpu
+                metrics.update(time_saving_pct=round(time_saving * 100, 1), cpu_increase_pct=round(cpu_increase * 100, 1))
+                if time_saving < (1 / 3) - 1e-9:
+                    if time_saving >= 0:
+                        reasons.append(f"saves only {time_saving * 100:.1f}% elapsed time (needs at least 33.3%)")
+                    else:
+                        reasons.append(f"adds {-time_saving * 100:.1f}% elapsed time (needs at least 33.3% saving)")
+                if cpu_increase > 0.25 + 1e-9:
+                    reasons.append(f"adds {cpu_increase * 100:.1f}% processor time (limit 25.0%)")
+                if not reasons:
+                    recommendation = "parallel"
+    if args.reason:
+        reasons.append(args.reason.strip())
+    if recommendation == "parallel":
+        why = f"parallel (saves {metrics['time_saving_pct']:.1f}% time, {metrics['cpu_increase_pct']:+.1f}% CPU)"
+    else:
+        why = f"sequential ({'; '.join(reasons)})"
+    row = {"kind": "choice", "recommendation": recommendation, "reasons": reasons, "missing": missing, "why": why, **metrics}
+    if args.assignment:
+        row["assignment"] = args.assignment
+    append(folder, row)
+    print(f"Choice: {recommendation} ({why})")
+    print(f"Measured step {step_s:.1f}s (check {check_s:.1f}s).")
+    if "seq_elapsed" in metrics:
+        print(f"Round estimate: parallel {metrics['par_elapsed']:.1f}s vs sequential {metrics['seq_elapsed']:.1f}s elapsed; "
+              f"parallel {metrics['par_cpu']:.1f}s vs sequential {metrics['seq_cpu']:.1f}s CPU.")
+    if recommendation == "parallel":
+        print("Start separate worktree jobs yourself; record each job with climb.py record-job and combine winners with one ordinary try.")
+    else:
+        print("Keep ordinary try steps.")
+
+
+def cmd_record_job(args):
+    folder = resolve(args.name)
+    start_dt, end_dt = parse_iso(args.started), parse_iso(args.ended)
+    if not start_dt or not end_dt or end_dt < start_dt:
+        raise Fail("--started and --ended must be valid ISO-8601 timestamps with ended >= started.")
+    row = {"kind": "job", "job": args.job, "started": args.started, "ended": args.ended,
+           "why": f"job {args.job} ({args.started} -> {args.ended})"}
+    if args.worktree:
+        row["worktree"] = args.worktree
+    if args.score is not None:
+        row["score"] = args.score
+    if args.guards_ok is not None:
+        row["guards_ok"] = args.guards_ok == "yes"
+    if args.kept is not None:
+        row["kept"] = args.kept == "yes"
+    if args.assignment:
+        row["assignment"] = args.assignment
+    append(folder, row)
+    print(f"Recorded job {args.job} ({args.started} -> {args.ended}).")
+
+
+def intervals_overlap(intervals):
+    ordered = sorted(intervals, key=lambda pair: (pair[0], pair[1]))
+    for index in range(len(ordered) - 1):
+        if ordered[index][1] > ordered[index + 1][0]:
+            return True
+    return False
+
+
+def cmd_report(args):
+    assignments = load_records(args.assignments)
+    job_rows = []
+    for path in args.jobs or []:
+        job_rows.extend(load_records(path))
+    log_paths = list(args.logs or [])
+    if not log_paths:
+        try:
+            log_paths = [str(p) for p in sorted(climbs_dir().glob("*/log.jsonl"))]
+        except Fail:
+            log_paths = []
+    climb_rows = []
+    loaded_logs = {}
+    for path in log_paths:
+        resolved = str(Path(path).resolve())
+        if resolved not in loaded_logs:
+            loaded_logs[resolved] = load_records(path)
+            climb_rows.extend((resolved, r) for r in loaded_logs[resolved])
+
+    items = []
+    excluded = 0
+    for entry in assignments:
+        if entry.get("eligible", True) is False:
+            excluded += 1
+            continue
+        aid = str(entry["id"])
+        extra_resolved = str(Path(entry["climb_log"]).resolve()) if entry.get("climb_log") else None
+        extra_log = loaded_logs.get(extra_resolved) if extra_resolved in loaded_logs else (
+            load_records(entry["climb_log"]) if entry.get("climb_log") else []
+        )
+        a_climb = [r for src, r in climb_rows if r.get("assignment") == aid and src != extra_resolved] + [
+            r for r in extra_log if r.get("assignment") in (None, aid)
+        ]
+        a_jobs = [r for r in job_rows if r.get("assignment") == aid] + [r for r in a_climb if r.get("kind") == "job"]
+        a_steps = [r for r in a_climb if r.get("kind") == "step"]
+        a_choices = [r for r in a_climb if r.get("kind") == "choice"]
+
+        used_tool = bool(a_climb) or any(r.get("tool") == "hill-climb" for r in a_jobs)
+        last_choice = a_choices[-1] if a_choices else None
+        choice = last_choice.get("recommendation") if last_choice else None
+        choice_reasons = list(last_choice.get("reasons") or []) if last_choice else []
+
+        if a_jobs:
+            parsed = [(parse_iso(r.get("started")), parse_iso(r.get("ended"))) for r in a_jobs]
+            valid = [(s, e) for s, e in parsed if s is not None and e is not None and e >= s]
+            if len(valid) >= 2 and intervals_overlap(valid):
+                ran = "together"
+            elif len(valid) == len(a_jobs):
+                ran = "one_at_a_time"
+            else:
+                ran = "unknown"
+        elif a_steps:
+            ran = "one_at_a_time"
+        else:
+            ran = "unknown"
+
+        one_with_reason = ran == "one_at_a_time" and choice == "sequential" and bool(choice_reasons)
+        items.append({
+            "id": aid,
+            "used_tool": used_tool,
+            "choice": choice,
+            "choice_reasons": choice_reasons,
+            "ran": ran,
+            "one_at_a_time_with_reason": one_with_reason,
+        })
+
+    summary = {
+        "eligible": len(items),
+        "excluded": excluded,
+        "used_tool": sum(1 for i in items if i["used_tool"]),
+        "missed_starts": sum(1 for i in items if not i["used_tool"]),
+        "choice_parallel": sum(1 for i in items if i["choice"] == "parallel"),
+        "choice_sequential": sum(1 for i in items if i["choice"] == "sequential"),
+        "choice_none": sum(1 for i in items if i["choice"] is None),
+        "ran_together": sum(1 for i in items if i["ran"] == "together"),
+        "ran_one_at_a_time": sum(1 for i in items if i["ran"] == "one_at_a_time"),
+        "ran_one_at_a_time_with_reason": sum(1 for i in items if i["one_at_a_time_with_reason"]),
+        "ran_unknown": sum(1 for i in items if i["ran"] == "unknown"),
+        "items": items,
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return
+    print(f"Eligible: {summary['eligible']} (used tool: {summary['used_tool']}, missed starts: {summary['missed_starts']})")
+    print(f"Choices: parallel {summary['choice_parallel']}, sequential {summary['choice_sequential']}, none {summary['choice_none']}")
+    print(f"Observed runs: together {summary['ran_together']}, one at a time {summary['ran_one_at_a_time']} "
+          f"(with reason: {summary['ran_one_at_a_time_with_reason']}), unknown {summary['ran_unknown']}")
+    for item in items:
+        reason = f" ({'; '.join(item['choice_reasons'])})" if item["choice_reasons"] else ""
+        tool = "tool" if item["used_tool"] else "missed-start"
+        print(f"  {item['id']:<14} {tool:<12} choice={item['choice'] or 'none':<10} ran={item['ran']}{reason}")
+
+
 def parse(argv):
     parser = argparse.ArgumentParser(prog="climb.py", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1120,11 +1348,51 @@ def parse(argv):
 
     reuse = sub.add_parser("reuse", help="restore a kit's files and print its init command")
     reuse.add_argument("kit", help="name, or repo/name")
+
+    choose = sub.add_parser("choose", help="recommend parallel or sequential for a round using measured check time")
+    choose.add_argument("name", nargs="?", default=argparse.SUPPRESS)
+    choose.add_argument("--name")
+    choose.add_argument("--ideas", type=int, help="number of candidate ideas in this round")
+    choose.add_argument("--independent", choices=["yes", "no"], help="whether ideas touch disjoint files/state and reproduce cleanly")
+    choose.add_argument("--slots", type=int, help="available concurrent slots with room to run")
+    choose.add_argument("--setup", type=float, help="estimated setup seconds for separate jobs")
+    choose.add_argument("--wait", type=float, help="estimated waiting/queue seconds in the parallel round")
+    choose.add_argument("--combine", type=float, help="estimated seconds to combine winners and run the final check")
+    choose.add_argument("--seq-extra", type=float, default=0.0, help="extra seconds in the sequential round beyond ideas * measured step")
+    choose.add_argument("--seq-cpu", type=float, help="override sequential total CPU seconds")
+    choose.add_argument("--par-cpu", type=float, help="override parallel total CPU seconds")
+    choose.add_argument("--assignment", help="assignment key (e.g. AGENT-688) for reporting")
+    choose.add_argument("--reason", help="optional extra reason for staying sequential")
+
+    rec = sub.add_parser("record-job", help="record an observed worktree job receipt separately from choices")
+    rec.add_argument("name", nargs="?", default=argparse.SUPPRESS)
+    rec.add_argument("--name")
+    rec.add_argument("--job", required=True, help="short job label")
+    rec.add_argument("--started", required=True, help="ISO-8601 start timestamp")
+    rec.add_argument("--ended", required=True, help="ISO-8601 end timestamp")
+    rec.add_argument("--worktree", help="worktree path used")
+    rec.add_argument("--score", type=float, help="measured score for this job")
+    rec.add_argument("--guards-ok", choices=["yes", "no"], help="whether all guards passed")
+    rec.add_argument("--kept", choices=["yes", "no"], help="whether this idea was kept in the combined try")
+    rec.add_argument("--assignment", help="assignment key for reporting")
+
+    rep = sub.add_parser("report", help="check eligible assignments against observed job records and climb logs")
+    rep.add_argument("--assignments", required=True, help="JSON or JSONL file of eligible assignments")
+    rep.add_argument("--jobs", action="append", help="JSON or JSONL file of observed job records (repeatable)")
+    rep.add_argument("--logs", action="append", help="climb log.jsonl file (repeatable)")
+    rep.add_argument("--json", action="store_true", help="print machine-readable JSON")
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse(argv)
+    if args.command == "report":
+        try:
+            cmd_report(args)
+        except (Fail, ValueError, OSError, KeyError) as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
     try:
         os.chdir(repo())
         home = Path(".hill-climb/home")
@@ -1138,6 +1406,7 @@ def main(argv=None):
         "init": cmd_init, "try": cmd_try, "status": cmd_status, "holdout": cmd_holdout,
         "raise": cmd_raise, "relock": cmd_relock, "review": cmd_review, "budget": cmd_budget, "drop": cmd_drop, "list": cmd_list,
         "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse,
+        "choose": cmd_choose, "record-job": cmd_record_job,
     }
     try:
         handlers[args.command](args)
