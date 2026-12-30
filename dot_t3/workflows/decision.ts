@@ -391,7 +391,7 @@ workflow(
     let justAnswered = false; // still false after a restart: a journaled step does not run again
     const given = yield* step(
       "log-answered",
-      { returns: Schema.Struct({ answered: Schema.Boolean, choice: Schema.String, text: Schema.String }) },
+      { returns: Schema.Struct({ answered: Schema.Boolean, choice: Schema.String, text: Schema.String, release: Schema.optionalKey(Schema.Boolean) }) },
       Effect.gen(function* () {
         justAnswered = true;
         const waitMs = Math.max(0, Date.now() - opened.startedAtMs);
@@ -412,14 +412,14 @@ workflow(
           answeredBy,
           ...(j.choiceValid ? {} : { rawChoice: j.rawChoice }),
         });
-        return { answered: true, choice: j.choice, text: replyText(key, j, answeredBy) };
+        return { answered: true, choice: j.choice, release: j.choiceValid && !j.reasonMissing && j.choice !== "dismissed", text: replyText(key, j, answeredBy) };
       }),
     );
     if (!given.answered) return done(noAnswerOutcome, "");
 
     const reply = yield* step(
       "reply",
-      { returns: Schema.Struct({ ok: Schema.Boolean }) },
+      { returns: Schema.Struct({ ok: Schema.Boolean, release: Schema.optionalKey(Schema.Boolean), forwarder: Schema.optionalKey(Schema.String), recipient: Schema.optionalKey(Schema.String) }) },
       Effect.gen(function* () {
         const opening = `Decision ${key} is answered, but it ${replyThreadId === "" ? "has no thread to go to" : `was not confirmed in thread ${replyThreadId}`}`;
         // The Coordinator hears it, or Main when the send to the Coordinator failed: two threads told to pass it on would resume the lead twice.
@@ -428,8 +428,9 @@ workflow(
         // A try that a restart cut short may have asked one of them to pass it on. The log says which, because T3's record cannot always be read. Then the waiting thread does not hear it from here, and nobody else is asked unless that one refuses.
         const asked = justAnswered ? "" : String(stageRows("decision", "reply").filter((r) => r.run === runId).at(-1)?.thread ?? "");
         let res = { state: "unknown", detail: "a restart cut the first try short, after somebody was asked to pass the answer on" };
+        const release = given.release ?? (given.answered && Boolean(given.choice?.trim()) && given.choice.trim().toLowerCase() !== "dismissed" && !given.text.includes("REASON MISSING") && !given.text.includes("NOT A LISTED CHOICE"));
         if (asked === "") res = replyThreadId === "" ? { state: "absent", detail: replyBad ? "bad reply thread id" : "no reply thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered));
-        if (res.state === "delivered") return { ok: true };
+        if (res.state === "delivered") return { ok: true, release };
         const task = replyThreadId === "" ? "Find who is waiting for it and pass it on once" : "Look there first. If it is not there, pass it on once";
         const warning = `${opening} (${res.detail}). ${task}, exactly as it stands below:\n${given.text}`;
         for (const id of others.slice(Math.max(0, others.indexOf(asked)))) {
@@ -441,7 +442,10 @@ workflow(
           if (state !== "absent") break;
         }
         row({ outcome: res.state === "absent" ? "reply-undelivered" : "reply-unconfirmed", thread: replyThreadId, detail: res.detail, told });
-        return { ok: false };
+        const relay = told.find(t => t.state !== "absent");
+        return release && replyThreadId
+          ? { ok: false, ...(relay ? { forwarder: relay.thread } : {}), recipient: replyThreadId }
+          : { ok: false };
       }),
     );
     // Step 3 (gate movers): appended after `reply`, so a run journaled before it replays unchanged. A card about an open owner gate also reaches that gate's run.
