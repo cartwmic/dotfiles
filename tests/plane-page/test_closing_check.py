@@ -177,6 +177,23 @@ class ClosingTests(unittest.TestCase):
         self.assertEqual(self.close().returncode, 0)
         self.assertIn("not on this computer", self.reviewers.asked()["final_reports"][0])
 
+    def test_what_changes_while_the_model_reads_keeps_the_job_open(self):
+        self.request("r1", ["1. Every task is read."])
+        report = Path(self.tmp.name) / ".local/state/coordinator/closeouts/r1.json"
+        happens = {"a new wish on the job": [sys.executable, str(board.SCRIPT), "comment", "WORK-1", "--text", "Also tell him the cost."],
+                   "the job that gets the drafts is stopped": [sys.executable, str(board.SCRIPT), "transition", "WORK-2", "--state", "Cancelled", "--goes-on", "WORK-3"],
+                   "a report changes": [sys.executable, "-c", "import pathlib, sys; f = pathlib.Path(sys.argv[1]); f.write_text(f.read_text().replace('\"not_done\": \"\"', '\"not_done\": \"55\"'))", str(report)]}
+        for name, command in happens.items():
+            with self.subTest(name):
+                self.reviewers.during(*command)
+                self.reviewers.answer(moved("the drafts", "WORK-2"))
+                result = self.close("Read. The drafts go on in WORK-2.")
+                self.assertEqual((result.returncode, "item-1" in dict(self.state["patches"]), "close it again" in result.stderr, self.rows()[-1]["closing"]), (1, False, True, "changed"), result.stderr)
+                self.assertNotIn("What the owner now has", json.dumps(self.state["comments"].get("item-1", [])))
+                self.state["items"][1]["state"] = "s-todo"
+        (self.reviewers.folder / "during").unlink()
+        self.assertEqual(self.close("Read. The drafts go on in WORK-2.").returncode, 0, "the next try reads what is new")
+
     def test_a_result_that_only_a_report_in_the_earlier_form_holds_reaches_the_reader_and_the_comment(self):
         self.request("r1", ["1. Every task is read."])
         report = Path(self.tmp.name) / ".local/state/coordinator/closeouts/r1.json"

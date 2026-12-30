@@ -7,7 +7,7 @@ from pathlib import Path
 NOTHING = {"missing": [], "noted": [], "moved": [], "left_out": []}
 SEATS = [("one", "claudeAgent", "model-one", "effort", "low"), ("two", "codex", "model-two", "reasoningEffort", "medium"), ("three", "antigravity", "model-three", "thought_level", "medium")]
 PROGRAM = '''#!%s
-import json, pathlib, sys
+import json, pathlib, subprocess, sys
 name, folder = pathlib.Path(sys.argv[0]).name, pathlib.Path(%r)
 if name == "t3":
     print((folder / "limits.json").read_text())
@@ -23,6 +23,8 @@ if name == "agy":
     print('{"event":"init","conversation_id":"%%s"}' %% CHAT, flush=True)
 with (folder / "calls.jsonl").open("a") as calls:
     calls.write(json.dumps({"app": name, "argv": sys.argv[1:], "stdin": sys.stdin.read()}) + "\\n")
+if (folder / "during").exists():
+    subprocess.run(json.loads((folder / "during").read_text()), check=True)
 answers = json.loads((folder / "answers.json").read_text())
 answer = answers.get(name, answers["all"])
 if answer is None:
@@ -54,6 +56,10 @@ class Reviewers:
     def answer(self, everyone, **app):
         """What each says: an object, a text, or None for a program that fails."""
         (self.folder / "answers.json").write_text(json.dumps({"all": everyone, **app}))
+
+    def during(self, *command):
+        """A command that runs while the model reads."""
+        (self.folder / "during").write_text(json.dumps(command))
 
     def limits(self, accounts):
         (self.folder / "limits.json").write_text(json.dumps({"accounts": accounts}))

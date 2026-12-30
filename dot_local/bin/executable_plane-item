@@ -634,6 +634,10 @@ def endings(plane, project_id, item_ref, item, states, parts, requests, report, 
     if missing:
         raise Failure("%s stays open: these things were asked for or approved, and nothing says how they ended:\n- %s\nEach needs one of these in --owner-has: the result he now has; another open item whose text asks for it (\"goes on in WORK-12\"; plane-item add puts it there); "
                       "or his agreement to leave it out, with his message (t3:<thread_id>/<message_id>) or \"card <run id>\". A reason of your own is not enough." % (item_ref, "\n- ".join(missing)), "things without an ending")
+    item, _, _, _, parts = family(plane, project_id, item_ref, states)
+    if closing_input(plane, project_id, item_ref, item, states, parts, requests_of(item_ref), report) != asked:
+        extra["closing"] = "changed"
+        raise Failure("%s stays open: while it was read, its text, notes, parts, requests or another task they name changed. Look at what is new and close it again" % item_ref, "changed while it was read")
     return lines
 
 
