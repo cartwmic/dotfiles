@@ -24,12 +24,12 @@ no link, and cost that no counted turn accounts for ("no turn", such as helpers 
 --rows prints tab-separated lines: day, task, link, provider/model, micro-dollars, chat.
 --turns prints the provider turn ID and job for each counted turn, separated by a tab.
 --hours lists the finished jobs of the period (until now without --until): hours at work, hours from start to finish (waiting
-included), item, number of chats, title of the last chat. One board item is one job: from the start of its first chat to the
-end of its last, and only when all its chats are closed. A chat counts when its title names that one item; work given only in a
-message does not, and helpers are not counted apart. With --like it takes the items that have a chat whose title contains one
-of the texts ("Report:", "AGENT-615") and ends with the finished sentence. You choose which jobs are similar. Each run leaves
-one line in ~/.local/state/agent-ops/task-cost.jsonl.
-It reads T3's database read-only and prints no message text.
+included), item, number of chats, name of the last chat. One board item is one job: from the start of its first chat to the
+end of its last, and only when all its chats are closed. A chat belongs to the one item that its title names or its opening
+message gives. Work given later in a chat of another item does not count, and helpers are not counted apart. With --like it
+takes the items that have a chat whose name contains one of the texts ("Report:", "AGENT-615") and ends with the finished
+sentence. You choose which jobs are similar. Each run leaves one line in ~/.local/state/agent-ops/task-cost.jsonl.
+It reads T3's database read-only and prints no message text but a job's name from its opening line.
 Exit 0: done (a repository GitHub could not read is named on stderr). 1: T3 or the board could not be read as expected. 2: bad arguments or the sum is off.
 """
 
@@ -70,8 +70,10 @@ priv const GIVEN_ROWS: str = "select k, at, tx, coalesce(strftime('%Y-%m-%dT%H:%
 /// Messages that can give work: from the owner, Main, the Coordinator or the parent chat, and each chat's first one.
 priv const MESSAGES: str = "select m.thread_id, m.created_at, substr(json_extract(m.payload_json,'$.text'),1,2000), m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id), strftime('%Y-%m-%dT%H:%M:%f',m.created_at,'+1 day') from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_threads s on s.thread_id = json_extract(m.payload_json,'$.senderThreadId') where t.title not in ('Coordinator','Main') and m.role = 'user' and substr(json_extract(m.payload_json,'$.text'),1,2000) glob '*[A-Z][A-Z]-[0-9]*' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (s.title in ('Coordinator','Main') or s.thread_id = json_extract(t.payload_json,'$.lineage.parentThreadId') or json_extract(m.payload_json,'$.createdBy') = 'user' or m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id)) order by m.created_at"
 
-/// Every chat of its own (no helper, no workflow step) that names an item. Turns that ran at the same time count once. The cross join makes SQLite choose the chats first and read only their runs.
-priv const HOUR_ROWS: str = "with r as (select t.title, coalesce(json_extract(t.payload_json,'$.settledAt'), json_extract(t.payload_json,'$.archivedAt')) is not null closed, r.thread_id th, julianday(json_extract(r.payload_json,'$.startedAt')) s, julianday(r.completed_at) e, r.completed_at at from orchestration_v2_projection_threads t cross join orchestration_v2_projection_runs r on r.thread_id = t.thread_id where json_extract(t.payload_json,'$.lineage.parentThreadId') is null and coalesce(json_extract(t.payload_json,'$.lineage.workflowStep'),0) = 0 and t.title glob '*[A-Z][A-Z]-[0-9]*' and r.completed_at is not null and json_extract(r.payload_json,'$.startedAt') is not null), b as (select *, coalesce(max(e) over (partition by th order by s, e rows between unbounded preceding and 1 preceding), s) before from r) select title, cast(round(sum(max(0, e - max(s, before))) * 1440) as integer), cast(round((min(s) - 2440587.5) * 1440) as integer), cast(round((max(e) - 2440587.5) * 1440) as integer), closed, max(at) >= ?1 and max(at) < ?2 from b group by th"
+/// Every chat of its own (no helper, no workflow step). The opening message is read only when the title names no item.
+priv const CHAT_ROWS: str = "select t.thread_id, t.title, case when t.title glob '*[A-Z][A-Z]-[0-9]*' then '' else coalesce((select substr(json_extract(m.payload_json,'$.text'),1,2000) from orchestration_v2_projection_messages m where m.thread_id = t.thread_id order by m.created_at limit 1),'') end, coalesce(json_extract(t.payload_json,'$.settledAt'), json_extract(t.payload_json,'$.archivedAt')) is not null from orchestration_v2_projection_threads t where t.title not in ('Coordinator','Main') and json_extract(t.payload_json,'$.lineage.parentThreadId') is null and coalesce(json_extract(t.payload_json,'$.lineage.workflowStep'),0) = 0"
+/// The cross join makes SQLite choose the chats first and read only their runs.
+priv const RUN_ROWS: str = "select r.thread_id, cast(round((julianday(json_extract(r.payload_json,'$.startedAt')) - 2440587.5) * 86400) as integer) s, cast(round((julianday(r.completed_at) - 2440587.5) * 86400) as integer), r.completed_at from orchestration_v2_projection_threads t cross join orchestration_v2_projection_runs r on r.thread_id = t.thread_id where t.title not in ('Coordinator','Main') and json_extract(t.payload_json,'$.lineage.parentThreadId') is null and coalesce(json_extract(t.payload_json,'$.lineage.workflowStep'),0) = 0 and r.completed_at is not null and json_extract(r.payload_json,'$.startedAt') is not null order by s"
 
 priv fn database() -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
     let home = std.sys.Env.var("HOME") ?? ""
@@ -101,7 +103,8 @@ priv fn hours(since: str, until: str, like: [str]) -> u8 needs { std.sys.Clock, 
     let last = if until.is_empty() { now[0u64..10u64].clone() } else { until.clone() }
     let run = HoursRun { utc: "${now}Z", action: "hours", since: since.clone(), until: last.clone(), like: std.text.join(like.to_vec(), " | "), jobs: 0u64, shown: "", answer: "", outcome: "failed", duration_ms: 0u64 }
     let made = try {
-        let found = jobs(q(database()?, HOUR_ROWS, since, "${last}~", 2, 6)?, like)
+        let db = database()?
+        let found = jobs(q(db, CHAT_ROWS, "", "", 0, 4)?, q(db, RUN_ROWS, "", "", 0, 4)?, like, since, last)
         run.jobs = found.len()
         run.shown = shown(found)
         run.answer = if like.is_empty() { "" } else { sentence(found, since, last) }

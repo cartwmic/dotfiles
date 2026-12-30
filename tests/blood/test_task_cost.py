@@ -330,6 +330,9 @@ class TaskCostCli(unittest.TestCase):
         self.finished("r2", "Report: logs (AGENT-21)", [(f"{day}08:00:00.000Z", f"{day}10:00:00.000Z")])
         self.finished("r3", "Build it (AGENT-22)", [(f"{day}08:00:00.000Z", f"{day}09:00:00.000Z")])
         self.finished("r3more", "What was left (AGENT-22)", [(f"{day}10:00:00.000Z", f"{day}13:00:00.000Z")])
+        # The picker's chat: its title names no item, its opening message gives one.
+        self.finished("seat", "Seat: Lead", [(f"{day}08:00:00.000Z", f"{day}14:00:00.000Z")])
+        self.message("seat", f"{day}08", "Seat: Lead\nBoard item: AGENT-25\nItem: AGENT-25 (Report: slow disks): read it")
         self.finished("open", "Report: still running (AGENT-23)", [(f"{day}08:00:00.000Z", f"{day}09:00:00.000Z")], closed=False)
         self.finished("help", "Report: helper (AGENT-24)", [(f"{day}08:00:00.000Z", f"{day}09:00:00.000Z")], parent="r1")
         listed = self.run_it("--hours", "--since", "2026-01-01")
@@ -338,15 +341,16 @@ class TaskCostCli(unittest.TestCase):
             ["2.0", "2.0", "AGENT-21", "1", "Report: logs (AGENT-21)"],
             ["2.0", "4.0", "AGENT-20", "1", "Report: tests (AGENT-20)"],
             ["4.0", "5.0", "AGENT-22", "2", "What was left (AGENT-22)"],
+            ["6.0", "6.0", "AGENT-25", "1", "Report: slow disks (AGENT-25)"],
         ])
         chosen = self.run_it("--hours", "--since", "2026-01-01", "--like", "Report:")
-        self.assertEqual(chosen.stdout.splitlines()[-1], "2 earlier similar jobs: they took between 2 hours and 4 hours from start to finish.")
+        self.assertEqual(chosen.stdout.splitlines()[-1], "3 earlier similar jobs: they took between 2 hours and 6 hours from start to finish, the middle one 4 hours.")
         none = self.run_it("--like", "Report:", "--since", "2026-01-01", "--until", "2026-01-01", "--hours")
         self.assertEqual(none.stdout.splitlines()[-1], "No similar finished job found from 2026-01-01 to 2026-01-01.")
         self.assertEqual(self.run_it("--hours", "--rows", "--since", "2026-01-01").returncode, 2)
         log = [json.loads(line) for line in (self.dir / ".local/state/agent-ops/task-cost.jsonl").read_text().splitlines()]
-        self.assertEqual([(r["like"], r["jobs"], r["outcome"]) for r in log], [("", 3, "listed"), ("Report:", 2, "listed"), ("Report:", 0, "listed"), ("--hours --rows --since 2026-01-01", 0, "refused")])
-        self.assertEqual(log[1]["shown"], "AGENT-21 2.0 2.0; AGENT-20 2.0 4.0")
+        self.assertEqual([(r["like"], r["jobs"], r["outcome"]) for r in log], [("", 4, "listed"), ("Report:", 3, "listed"), ("Report:", 0, "listed"), ("--hours --rows --since 2026-01-01", 0, "refused")])
+        self.assertEqual(log[1]["shown"], "AGENT-21 2.0 2.0; AGENT-20 2.0 4.0; AGENT-25 6.0 6.0")
         self.assertEqual(log[1]["answer"], chosen.stdout.splitlines()[-1])
         (self.t3_home / "userdata/statev2.sqlite").write_text("not a database")
         broken = self.run_it("--hours", "--since", "2026-01-01")

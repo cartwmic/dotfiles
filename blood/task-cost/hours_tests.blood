@@ -1,51 +1,66 @@
 namespace taskcost
 
+const DAY: str = "2026-12-05T"
+
+/// One closed chat with one run per length, in minutes.
 priv fn some(minutes: [u64]) -> Vec<Job> {
-    let flat: Vec<str> = []
+    let chats: Vec<str> = []
+    let runs: Vec<str> = []
     let n = 1u64
     for m in minutes {
-        for x in ["Report (AGENT-${n})", "6", "100", "${100u64 + m}", "1", "1"] { flat.push(x.clone()) }
+        for x in ["c${n}", "Report (AGENT-${n})", "", "1"] { chats.push(x.clone()) }
+        for x in ["c${n}", "6000", "${6000u64 + m * 60u64}", DAY] { runs.push(x.clone()) }
         n = n + 1u64
     }
-    jobs(flat, [])
+    jobs(chats, runs, [], "2026-12-01", "2026-12-30")
 }
 
 test "the sentence gives the real range of the chosen jobs, whatever their order" {
-    assert(sentence(some([1140u64, 60u64, 240u64, 120u64, 600u64, 60u64, 2400u64, 300u64, 30u64, 3000u64, 180u64]), "2026-12-01", "2026-12-30") == "11 earlier similar jobs: at least half took between 1 hour and 19 hours from start to finish, the middle one 4 hours.")
+    assert(sentence(some([1140u64, 60u64, 240u64, 120u64, 600u64, 60u64, 2400u64, 300u64, 30u64, 3000u64, 180u64]), "", "") == "11 earlier similar jobs: at least half took between 1 hour and 19 hours from start to finish, the middle one 4 hours.")
 }
 
 test "few jobs or none are said as they are" {
     assert(sentence(some([]), "2026-12-01", "2026-12-02") == "No similar finished job found from 2026-12-01 to 2026-12-02.")
     assert(sentence(some([45u64]), "", "") == "1 earlier similar job: it took 45 minutes from start to finish.")
     assert(sentence(some([300u64, 60u64]), "", "") == "2 earlier similar jobs: they took between 1 hour and 5 hours from start to finish.")
-    assert(sentence(some([30u64, 60u64, 90u64, 120u64]), "", "") == "4 earlier similar jobs: they took between 30 minutes and 2 hours from start to finish, the middle one 1 hour.")
+    assert(sentence(some([60u64, 60u64]), "", "") == "2 earlier similar jobs: they took about 1 hour from start to finish.")
 }
 
-test "ends that read the same are said once" {
-    assert(sentence(some([61u64, 62u64, 63u64, 64u64, 70u64, 75u64, 78u64, 80u64]), "", "") == "8 earlier similar jobs: at least half took about 1 hour from start to finish, the middle one 1 hour.")
+test "every end holds what it says and every middle is a real job" {
+    assert(sentence(some([95u64, 96u64, 97u64, 98u64, 181u64, 182u64, 183u64, 184u64]), "", "") == "8 earlier similar jobs: at least half took between 1 hour and 4 hours from start to finish, the middle two 2 hours and 3 hours.")
+    assert(sentence(some([60u64, 120u64, 480u64, 540u64]), "", "") == "4 earlier similar jobs: they took between 1 hour and 9 hours from start to finish, the middle two 2 hours and 8 hours.")
+    assert(sentence(some([232u64, 300u64, 7000u64]), "", "") == "3 earlier similar jobs: they took between 3 hours and 117 hours from start to finish, the middle one 5 hours.")
 }
 
-test "only chats for one item count, and only the kinds asked for" {
-    let flat: Vec<str> = []
-    for title in ["Two at once (AGENT-3, AGENT-4)", "Three more (AGENT-6, 7, 8)", "Main"] { for x in [title.clone(), "6", "0", "6", "1", "1"] { flat.push(x.clone()) } }
-    for x in ["Report: slow tests (AGENT-1)", "66", "0", "600", "1", "1", "Council on tests (AGENT-2)", "30", "0", "60", "1", "1", "Build it (AGENT-5)", "6", "0", "120", "1", "1"] { flat.push(x.clone()) }
-    let all = jobs(flat, [])
-    assert(all.len() == 3u64 && all[0u64].item == "AGENT-2" && all[2u64].item == "AGENT-1")
-    let chosen = jobs(flat, ["Report:", "Council"])
-    assert(hours_text(chosen, "Done.") == "hours at work\tstart to finish\titem\tchats\tlast chat\n0.5\t1.0\tAGENT-2\t1\tCouncil on tests (AGENT-2)\n1.1\t10.0\tAGENT-1\t1\tReport: slow tests (AGENT-1)\n\nDone.\n")
-    assert(shown(chosen) == "AGENT-2 0.5 1.0; AGENT-1 1.1 10.0")
+test "a chat belongs to the one item of its title or its opening message" {
+    let seat = "Seat: Lead\nBoard item: AGENT-7\nItem: AGENT-7 (report on slow disks): read it"
+    let chats: Vec<str> = ["a", "Two (AGENT-3, AGENT-4)", "", "1", "b", "Three (AGENT-6, 8, 9)", "", "1", "c", "Hello", "Close AGENT-1 when AGENT-2 is read", "1", "d", "Seat: Lead", seat.clone(), "1"]
+    let runs: Vec<str> = ["a", "0", "60", DAY, "b", "0", "60", DAY, "c", "0", "60", DAY, "d", "0", "7200", DAY]
+    for like in ["", "slow disks"] {
+        let found = jobs(chats, runs, [like.clone()], "2026-12-01", "2026-12-30")
+        assert(hours_text(found, "Done.") == "hours at work\tstart to finish\titem\tchats\tlast chat\n2.0\t2.0\tAGENT-7\t1\treport on slow disks (AGENT-7)\n\nDone.\n")
+        assert(shown(found) == "AGENT-7 2.0 2.0")
+    }
 }
 
-test "an item that went on in another chat is one job with the wait between them, in the list and in the sentence" {
-    let flat: Vec<str> = ["The rest of the logs (AGENT-1)", "30", "1600", "1660", "1", "1", "Report: logs (AGENT-1)", "60", "1000", "1060", "1", "0"]
+test "an opening message without a name for the job still shows its item" {
+    let found = jobs(["d", "Seat: Lead", "Item: AGENT-7: read the text", "1"], ["d", "0", "7200", DAY], ["AGENT-7"], "2026-12-01", "2026-12-30")
+    assert(found.len() == 1u64 && found[0u64].title == "Seat: Lead (AGENT-7)")
+}
+
+test "all chats of an item are one job, with the wait between them and overlapping work once" {
+    let chats: Vec<str> = ["a", "Report: logs (AGENT-1)", "", "1", "b", "The rest (AGENT-1)", "", "1"]
+    let runs: Vec<str> = ["a", "0", "3600", "2026-11-30T", "b", "1800", "5400", DAY, "b", "9000", "10800", DAY]
     let none: Vec<str> = []
-    for found in [jobs(flat, none), jobs(flat, ["Report:"])] {
-        assert(found.len() == 1u64 && whole(found[0u64]) == 660u64 && found[0u64].work == 90u64 && found[0u64].chats == 2u64)
-        assert(found[0u64].title == "The rest of the logs (AGENT-1)")
+    for found in [jobs(chats, runs, none, "2026-12-01", "2026-12-30"), jobs(chats, runs, ["Report:"], "2026-12-01", "2026-12-30")] {
+        assert(found.len() == 1u64 && whole(found[0u64]) == 10800u64 && found[0u64].work == 7200u64 && found[0u64].chats == 2u64)
+        assert(found[0u64].title == "The rest (AGENT-1)")
     }
 }
 
 test "an item with an open chat, or that ended outside the period, is not a finished job of it" {
-    assert(jobs(["Report (AGENT-1)", "6", "0", "60", "1", "1", "More (AGENT-1)", "6", "70", "80", "0", "1"], []).is_empty())
-    assert(jobs(["Report (AGENT-1)", "6", "0", "60", "1", "1", "More (AGENT-1)", "6", "70", "80", "1", "0"], []).is_empty())
+    let runs: Vec<str> = ["a", "0", "3600", DAY]
+    assert(jobs(["a", "Report (AGENT-1)", "", "1", "b", "More (AGENT-1)", "", "0"], runs, [], "2026-12-01", "2026-12-30").is_empty())
+    assert(jobs(["a", "Report (AGENT-1)", "", "1"], runs, [], "2026-12-06", "2026-12-30").is_empty())
+    assert(jobs(["a", "Report (AGENT-1)", "", "1"], runs, [], "2026-12-01", "2026-12-04").is_empty())
 }
