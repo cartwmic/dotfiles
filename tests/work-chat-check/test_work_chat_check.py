@@ -40,7 +40,10 @@ if mode == "badschema":
 if "Delivered first promise" in text:
     print(json.dumps({"findings": [{"kind": "promise", "line": 3, "promise": "I will send the report.", "status": "done", "detail": "Delivered first promise."}]}))
 elif "CHUNK2_DELIVERY" in text:
-    print(json.dumps({"findings": [{"kind": "promise", "line": 3, "promise": "CHUNK1_PROMISE", "status": "done", "detail": "Delivered in chunk 2."}]}))
+    print(json.dumps({"findings": [
+        {"kind": "promise", "line": 3, "promise": "CHUNK1_PROMISE", "status": "done", "detail": "Delivered in chunk 2."},
+        {"kind": "promise", "line": 4, "promise": "TAIL_PROMISE", "status": "open", "detail": "New promise in final chunk."},
+    ]}))
 elif "CHUNK1_PROMISE" in text:
     print(json.dumps({"findings": [{"kind": "promise", "line": 3, "promise": "CHUNK1_PROMISE", "status": "open", "detail": "Promised in chunk 1."}]}))
 elif "TWO_PROMISES" in text:
@@ -246,8 +249,11 @@ class WorkChatCheckTest(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(json.loads(r2.stdout)["open_promises"], 1)
         self.assertIn("Prior open promises in this chat:", self.calls()[-1]["stdin"])
+        self.assertIn("- line 3: I will send the report.", self.calls()[-1]["stdin"])
+        self.assertIn("- line 3: I will update the deck.", self.calls()[-1]["stdin"])
         findings = [json.loads(l) for l in (self.state / "work-chat-check/findings.jsonl").read_text().splitlines()]
-        self.assertTrue(any(f["kind"] == "promise" and f["status"] == "done" for f in findings))
+        self.assertTrue(any(f["kind"] == "promise" and f["status"] == "open" and f["promise"] == "I will update the deck." for f in findings))
+        self.assertTrue(any(f["kind"] == "promise" and f["status"] == "done" and f["promise"] == "I will send the report." for f in findings))
         st = json.loads((self.state / "work-chat-check/state.json").read_text())
         remaining = [p["promise"] for v in st["open_promises"].values() for p in v]
         self.assertEqual(remaining, ["I will update the deck."])
@@ -275,9 +281,12 @@ class WorkChatCheckTest(unittest.TestCase):
         calls = self.calls()
         self.assertGreaterEqual(len(calls), 2)
         self.assertIn("Prior open promises in this chat:", calls[-1]["stdin"])
-        self.assertEqual(json.loads(r.stdout)["open_promises"], 0)
+        self.assertIn("- line 3: CHUNK1_PROMISE", calls[-1]["stdin"])
+        self.assertEqual(json.loads(r.stdout)["open_promises"], 1)
+        findings = [json.loads(l) for l in (self.state / "work-chat-check/findings.jsonl").read_text().splitlines()]
+        self.assertTrue(any(f["promise"] == "TAIL_PROMISE" and f["status"] == "open" for f in findings))
         st = json.loads((self.state / "work-chat-check/state.json").read_text())
-        self.assertEqual(st["open_promises"], {})
+        self.assertEqual([p["promise"] for v in st["open_promises"].values() for p in v], ["TAIL_PROMISE"])
 
     def test_judge_failure_aborts_without_fallback_or_advancing_window(self):
         self.write_standalone_pi("solo", "pi-fail", "Send the report", "I will send the report.")
