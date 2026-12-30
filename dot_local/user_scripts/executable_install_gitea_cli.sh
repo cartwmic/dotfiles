@@ -134,8 +134,10 @@ else
   fail "neither xz nor python3 is available to decompress $file"
 fi
 
-step="mkdir"
+step="chmod"
 chmod 755 "$scratch/gt"
+
+step="mkdir"
 mkdir -p "$DEST_DIR"
 
 step="install-binary"

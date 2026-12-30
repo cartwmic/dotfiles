@@ -103,9 +103,13 @@ class GiteaCliTests(unittest.TestCase):
             fake_gt = tmp_path / "fake-gt"
             fake_gt.write_text(
                 "#!/bin/sh\n"
-                "if [ \"$1\" = fail-me ]; then\n"
-                f"  printf '%s%s\\twith-ctrl\\n' '{pad}' \"${{GITEA_TOKEN:-none}}\" >&2\n"
+                "if [ \"$1\" = fail-short ]; then\n"
+                "  printf 'simulated\\tfailure with %s\\n' \"${GITEA_TOKEN:-none}\" >&2\n"
                 "  exit 4\n"
+                "fi\n"
+                "if [ \"$1\" = fail-long ]; then\n"
+                f"  printf '%s%s\\n' '{pad}' \"${{GITEA_TOKEN:-none}}\" >&2\n"
+                "  exit 5\n"
                 "fi\n"
                 "printf 'HOST=%s\\nTOKEN=%s\\nARGS=%s\\n' \"${GITEA_CLI_HOST:-}\" \"${GITEA_TOKEN:-}\" \"$*\"\n"
             )
@@ -167,19 +171,26 @@ class GiteaCliTests(unittest.TestCase):
             self.assertIn("ARGS=auth status\n", res_auth.stdout)
             self.assertTrue(git_log.exists())
 
+            # Short failing diagnostic with internal tab must replay stderr and preserve redacted text in JSON.
+            res_fail_short = subprocess.run(["sh", str(WRAPPER), "fail-short"], env=base_env, capture_output=True, text=True)
+            self.assertEqual(res_fail_short.returncode, 4)
+            self.assertIn("simulated\tfailure", res_fail_short.stderr)
+
             # Failing command with token spanning across the 160-char boundary must redact before truncating.
-            res_fail = subprocess.run(["sh", str(WRAPPER), "fail-me"], env=base_env, capture_output=True, text=True)
-            self.assertEqual(res_fail.returncode, 4)
+            res_fail_long = subprocess.run(["sh", str(WRAPPER), "fail-long"], env=base_env, capture_output=True, text=True)
+            self.assertEqual(res_fail_long.returncode, 5)
+            self.assertIn(pad, res_fail_long.stderr)
 
             log_path = state_dir / "agent-harness/gitea-cli.jsonl"
             entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
-            self.assertEqual([e["command"] for e in entries], ["--version", "auth", "api", "api", "auth", "fail-me"])
-            self.assertEqual([e["auth"] for e in entries], ["none", "none", "env", "env", "git-credential", "git-credential"])
-            self.assertEqual([e["exit"] for e in entries], [0, 0, 0, 0, 0, 4])
+            self.assertEqual([e["command"] for e in entries], ["--version", "auth", "api", "api", "auth", "fail-short", "fail-long"])
+            self.assertEqual([e["auth"] for e in entries], ["none", "none", "env", "env", "git-credential", "git-credential", "git-credential"])
+            self.assertEqual([e["exit"] for e in entries], [0, 0, 0, 0, 0, 4, 5])
             self.assertEqual(entries[2]["action"], "api GET repos/a/b/pulls/1")
             self.assertEqual(entries[3]["action"], "api POST repos/a/b/pulls/1/merge")
             self.assertEqual(entries[4]["action"], "auth status")
-            self.assertIn("<reda", entries[5]["error"])
+            self.assertEqual(entries[5]["error"], "simulated\tfailure with <redacted>")
+            self.assertIn("<reda", entries[6]["error"])
             for entry in entries:
                 self.assertTrue(entry["action_id"])
                 self.assertGreaterEqual(entry["duration_ms"], 0)
