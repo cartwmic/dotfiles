@@ -333,7 +333,7 @@ class CheckIn(FleetCase):
         card = {"kind": "card", "runId": "r-1", "question": "Where does the pump go?", "askedAt": hours_ago(2), "links": [{"label": "The pump plan", "url": "https://example.org/plan"}],
                 "choices": [{"value": "a", "description": "Move it to the pond"}, "b", {"value": "other", "description": "None of these", "requireReason": True}]}
         need = {**fleet_view.need_of(card), "n": 1}
-        self.assertEqual(fleet_view.need_lines(need, THEN)[-7:], ["The pump plan: https://example.org/plan", "Asked: 8 Dec", "", "Answers:", "- a: Move it to the pond", "- b",
+        self.assertEqual(fleet_view.need_lines(need, THEN)[-7:], ["The pump plan: https://example.org/plan", "Card opened: 8 Dec", "", "Answers:", "- a: Move it to the pond", "- b",
                                                                   "- other: None of these (needs a reason)"])
 
     def test_a_request_in_full_names_its_repository_what_it_reserves_and_an_old_plan_record(self):
@@ -1861,7 +1861,6 @@ class InFlightCLI(FleetCase):
         self.assertEqual(ch_end["Plain answer"], ["Ending: no board item"], ch_end)
 
     def test_reader_gaps_first_asked_owner_and_proof_status(self):
-        # 1. Open decision shows calendar Asked date and Next step owner from handoffs/db.
         workflows = Path(self.dir / "home") / ".t3/workflows"
         workflows.mkdir(parents=True, exist_ok=True)
         (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";', encoding="utf-8")
@@ -1881,30 +1880,38 @@ class InFlightCLI(FleetCase):
             recommendation="Yes: saves power.",
             asked="2026-12-07T14:00:00Z",
         )
-        self.oi["json"]["stdout"] = json.dumps([card])
+        unlinked_card = card_entry(
+            "r-gap-2",
+            "Should we buy spare filters?",
+            recommendation="Yes.",
+            asked="2026-12-08T10:00:00Z",
+        )
+        self.oi["json"]["stdout"] = json.dumps([card, unlinked_card])
 
-        # 2. Coordinator intents + closeouts provide structured proof for AGENT-801 (installed)
-        #    and AGENT-802 (use only), while AGENT-803 has empty installation result -> no proof recorded.
         coord_dir = self.state.parent / "coordinator"
         (coord_dir / "intents").mkdir(parents=True, exist_ok=True)
         (coord_dir / "closeouts").mkdir(parents=True, exist_ok=True)
         (coord_dir / "intents" / "sha1.json").write_text(json.dumps({"plane": "Plane: AGENT-801", "sha256": "sha1"}), encoding="utf-8")
-        (coord_dir / "closeouts" / "sha1.json").write_text(json.dumps({
+        (coord_dir / "closeouts" / "sha1.json.new.json").write_text(json.dumps({
             "observations": {"inst": {"kind": "installation", "result": "Verified live on personal Linux."}}
         }), encoding="utf-8")
         (coord_dir / "intents" / "sha2.json").write_text(json.dumps({"plane": "AGENT-802", "sha256": "sha2"}), encoding="utf-8")
         (coord_dir / "closeouts" / "sha2.json").write_text(json.dumps({
             "observations": {"use1": {"kind": "use", "result": "Ran on live copy with 0 errors."}}
         }), encoding="utf-8")
-        (coord_dir / "intents" / "sha3.json").write_text(json.dumps({"plane": "AGENT-803", "sha256": "sha3"}), encoding="utf-8")
-        (coord_dir / "closeouts" / "sha3.json").write_text(json.dumps({
+        (coord_dir / "intents" / "sha3a.json").write_text(json.dumps({"plane": "AGENT-803", "sha256": "sha3a"}), encoding="utf-8")
+        (coord_dir / "closeouts" / "sha3a.json").write_text(json.dumps({
+            "observations": {"inst": {"kind": "installation", "result": "Old intent installed."}}
+        }), encoding="utf-8")
+        (coord_dir / "intents" / "sha3b.json").write_text(json.dumps({"plane": "AGENT-803", "sha256": "sha3b"}), encoding="utf-8")
+        (coord_dir / "closeouts" / "sha3b.json").write_text(json.dumps({
             "observations": {"inst": {"kind": "installation", "result": ""}}
         }), encoding="utf-8")
 
         unread_store = self.state / "unread-results.json"
         unread_store.write_text(json.dumps({
             "version": 1,
-            "seq": 3,
+            "seq": 4,
             "items": [
                 {
                     "id": "m-0001", "subject": "Pump", "kind": "answer", "title": "Pump live [AGENT-801]",
@@ -1922,6 +1929,13 @@ class InFlightCLI(FleetCase):
                     "id": "m-0003", "subject": "Filter", "kind": "answer", "title": "Filter draft [AGENT-803]",
                     "request": "Draft filter", "result": "Draft ready. [AGENT-803]",
                     "links": [], "asked_at": "2026-12-07T10:00:00Z", "updated_at": "2026-12-08T19:00:00Z",
+                    "in_backlog": False, "status": "unread",
+                },
+                {
+                    "id": "m-0004", "subject": "Notice only", "kind": "answer", "title": "Routine notice",
+                    "request": "Saved update from coordinator", "result": "Background job completed.",
+                    "source_message_id": "notice:n-9",
+                    "links": [], "asked_at": "2026-12-08T12:00:00Z", "updated_at": "2026-12-08T12:00:00Z",
                     "in_backlog": False, "status": "unread",
                 },
             ],
@@ -1943,12 +1957,35 @@ class InFlightCLI(FleetCase):
             FLEET_VIEW_PLANE_CACHE=str(plane_cache),
             FLEET_VIEW_WATCHDOG_ALERTED=str(handoffs),
         )
-        self.assertIn("Asked: 7 Dec", text)
-        self.assertIn("Next step owner: Pump repair lead (AGENT-801)", text)
-        self.assertIn("First asked: 5 Dec", text)
-        self.assertIn("Proof: seen in real use (installed)", text)
-        self.assertIn("Proof: seen in real use\n", text)
-        self.assertIn("Proof: no proof recorded", text)
+        card1_block = text.split("**1. ", 1)[1].split("**2. ", 1)[0]
+        card2_block = text.split("**2. ", 1)[1].split("# Unread results and answers", 1)[0]
+        self.assertIn("Card opened: 8 Dec", card1_block)
+        self.assertIn("Next step owner: not recorded", card1_block)
+        self.assertIn("Card opened: 7 Dec", card2_block)
+        self.assertIn("Next step owner: Pump repair lead (AGENT-801)", card2_block)
+
+        unread_sec = text.split("# Unread results and answers", 1)[1].split("\n# ", 1)[0]
+        blocks = {}
+        for chunk in unread_sec.split("\n### "):
+            if not chunk.strip():
+                continue
+            head = chunk.splitlines()[0].lstrip("# ").strip()
+            blocks[head.split(" (", 1)[0].split(" — ", 1)[0].strip()] = chunk
+        self.assertIn("Earliest unread ask: 5 Dec", blocks["Pump repair"])
+        self.assertIn("Proof: seen in real use (installed)", blocks["Pump repair"])
+        self.assertIn("Earliest unread ask: 6 Dec", blocks["Valve check"])
+        self.assertIn("Proof: seen in real use\n", blocks["Valve check"])
+        self.assertIn("Proof: no proof recorded", blocks["Filter draft"])
+        self.assertNotIn("Earliest unread ask:", blocks["Notice only"])
+        self.assertNotIn("Proof:", blocks["Notice only"])
+
+        # Corrupt closeout file is surfaced as an error rather than silently dropped.
+        (coord_dir / "closeouts" / "sha2.json").write_text("{bad json", encoding="utf-8")
+        proof_map, proof_errs = fleet_view.ic.read_proof_by_board_key(coord_dir)
+        self.assertEqual(proof_map.get("AGENT-801"), "seen in real use (installed)")
+        self.assertNotIn("AGENT-802", proof_map)
+        self.assertNotIn("AGENT-803", proof_map)
+        self.assertTrue(any("sha2.json" in e for e in proof_errs), proof_errs)
 
 
 if __name__ == "__main__":

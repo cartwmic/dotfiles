@@ -3424,12 +3424,17 @@ def _unread_result(item: dict) -> str:
     return f"{note} {result}" if note and note not in result else result
 
 
-def read_proof_by_board_key(coordinator_state_dir: Path | None = None) -> dict[str, str]:
-    """Read structured proof status per Plane board key from coordinator intents + closeouts.
+def read_proof_by_board_key(coordinator_state_dir: Path | None = None) -> tuple[dict[str, str], list[str]]:
+    """Read conservative structured proof status per Plane board key from coordinator intents + closeouts.
 
-    Returns 'seen in real use (installed)' when a linked closeout has a non-empty installation
-    observation result, or 'seen in real use' when a linked closeout has a non-empty use
-    observation result. Never guesses from prose; absent keys mean 'no proof recorded'.
+    Reads `<sha>.json.new.json` before `<sha>.json` to match land-io.ts.
+    Returns `(proof_by_key, errors)` where a board key is labeled:
+      - 'seen in real use (installed)' only when every intent for that key has a closeout with
+        a non-empty installation observation and no empty/pending installation observation;
+      - 'seen in real use' only when every intent for that key has a closeout with a non-empty
+        use or installation observation;
+      - omitted (callers render 'no proof recorded') otherwise, so an earlier installed intent
+        never masks a newer unproved intent on the same board key.
     """
     base = coordinator_state_dir
     if base is None:
@@ -3437,18 +3442,20 @@ def read_proof_by_board_key(coordinator_state_dir: Path | None = None) -> dict[s
         base = xdg / "coordinator"
     intents_dir = base / "intents"
     closeouts_dir = base / "closeouts"
+    errors: list[str] = []
     if not intents_dir.is_dir() or not closeouts_dir.is_dir():
-        return {}
-    rank = {"seen in real use": 1, "seen in real use (installed)": 2}
-    out: dict[str, str] = {}
+        return {}, errors
     try:
-        intent_files = list(intents_dir.glob("*.json"))
-    except OSError:
-        return {}
+        intent_files = sorted(intents_dir.glob("*.json"))
+    except OSError as exc:
+        return {}, [f"intents dir: {exc}"]
+
+    by_plane: dict[str, list[str]] = {}
     for p in intent_files:
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            errors.append(f"{p.name}: {exc}")
             continue
         if not isinstance(doc, dict):
             continue
@@ -3456,36 +3463,60 @@ def read_proof_by_board_key(coordinator_state_dir: Path | None = None) -> dict[s
         sha = str(doc.get("sha256") or p.stem).strip()
         if not planes or not sha:
             continue
-        cp = closeouts_dir / f"{sha}.json"
-        if not cp.is_file():
-            continue
-        try:
-            cd = json.loads(cp.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        obs = cd.get("observations") if isinstance(cd, dict) else None
-        if not isinstance(obs, dict):
-            continue
-        best = ""
-        for rec in obs.values():
-            if not isinstance(rec, dict):
-                continue
-            kind = str(rec.get("kind") or "").strip().lower()
-            res = str(rec.get("result") or "").strip()
-            if not res:
-                continue
-            cand = ""
-            if kind == "installation":
-                cand = "seen in real use (installed)"
-            elif kind == "use":
-                cand = "seen in real use"
-            if cand and rank.get(cand, 0) > rank.get(best, 0):
-                best = cand
-        if best:
-            for plane in planes:
-                if rank.get(best, 0) > rank.get(out.get(plane, ""), 0):
-                    out[plane] = best
-    return out
+        for plane in planes:
+            shas = by_plane.setdefault(plane, [])
+            if sha not in shas:
+                shas.append(sha)
+
+    out: dict[str, str] = {}
+    for plane, shas in by_plane.items():
+        all_have_use_or_inst = True
+        all_installed_clean = True
+        for sha in shas:
+            cp_new = closeouts_dir / f"{sha}.json.new.json"
+            cp_old = closeouts_dir / f"{sha}.json"
+            cp = cp_new if cp_new.is_file() else (cp_old if cp_old.is_file() else None)
+            if cp is None:
+                all_have_use_or_inst = False
+                all_installed_clean = False
+                break
+            try:
+                cd = json.loads(cp.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                errors.append(f"{cp.name}: {exc}")
+                all_have_use_or_inst = False
+                all_installed_clean = False
+                break
+            obs = cd.get("observations") if isinstance(cd, dict) else None
+            if not isinstance(obs, dict) or not obs:
+                all_have_use_or_inst = False
+                all_installed_clean = False
+                break
+            has_use_or_inst = False
+            has_nonempty_inst = False
+            has_empty_inst = False
+            for rec in obs.values():
+                if not isinstance(rec, dict):
+                    continue
+                kind = str(rec.get("kind") or "").strip().lower()
+                res = str(rec.get("result") or "").strip()
+                if kind == "installation":
+                    if res:
+                        has_nonempty_inst = True
+                        has_use_or_inst = True
+                    else:
+                        has_empty_inst = True
+                elif kind == "use" and res:
+                    has_use_or_inst = True
+            if not has_use_or_inst:
+                all_have_use_or_inst = False
+            if not has_nonempty_inst or has_empty_inst:
+                all_installed_clean = False
+        if all_installed_clean:
+            out[plane] = "seen in real use (installed)"
+        elif all_have_use_or_inst:
+            out[plane] = "seen in real use"
+    return out, errors
 
 
 def consolidate_unread_lines(
@@ -3721,20 +3752,37 @@ def consolidate_unread_lines(
                 "ending": it_end_fp,
             })
         newest_ending_display = item_endings.get(str(newest.get("id") or ""), ("", ""))[0]
-        first_asked_ts = min((str(x.get("asked_at") or "") for x in kept_items if x.get("asked_at")), default="")
-        first_asked_date = fmt_date(first_asked_ts) if first_asked_ts else ""
-        proof_label = "no proof recorded"
-        if proof_by_key and g_board_keys:
-            best_p = ""
-            for bk in g_board_keys:
-                cand = str(proof_by_key.get(str(bk).upper()) or "")
-                if cand == "seen in real use (installed)":
-                    best_p = cand
-                    break
-                if cand and not best_p:
-                    best_p = cand
-            if best_p:
-                proof_label = best_p
+        ctx_first_dates = [
+            str((c.get("first_ask") or {}).get("date") or "")
+            for c in ctxs
+            if isinstance(c, dict) and isinstance(c.get("first_ask"), dict) and (c.get("first_ask") or {}).get("date")
+        ]
+        if ctx_first_dates:
+            first_asked_label = f"First asked: {min(ctx_first_dates)}"
+        else:
+            owner_ask_ts = min(
+                (
+                    str(x.get("asked_at") or "")
+                    for x in kept_items
+                    if x.get("asked_at")
+                    and not str(x.get("source_message_id") or "").startswith("notice:")
+                    and not flat(x.get("request")).lower().startswith("saved update from ")
+                ),
+                default="",
+            )
+            first_asked_label = f"Earliest unread ask: {fmt_date(owner_ask_ts)}" if owner_ask_ts else ""
+        proof_label = ""
+        if g_board_keys:
+            key_statuses = [
+                str((proof_by_key or {}).get(str(bk).upper()) or "no proof recorded")
+                for bk in g_board_keys
+            ]
+            if all(s == "seen in real use (installed)" for s in key_statuses):
+                proof_label = "seen in real use (installed)"
+            elif all(s in ("seen in real use", "seen in real use (installed)") for s in key_statuses):
+                proof_label = "seen in real use"
+            else:
+                proof_label = "no proof recorded"
         fp_payload = {
             "kind": "unread_subject",
             "id": memo_id,
@@ -3743,7 +3791,7 @@ def consolidate_unread_lines(
             "related_state": rel_state,
             "contexts": _canonical_context_facts(ctxs),
             "unlinked_context": unlinked_ctx_text,
-            "first_asked": first_asked_date,
+            "first_asked": first_asked_label,
             "proof": proof_label,
             "items": fp_items,
         }
@@ -3780,9 +3828,10 @@ def consolidate_unread_lines(
         # A saved notice often uses the opening words of its own body as the title.
         prefix = "" if newest_res.startswith(newest_title) and not req_bit else f"{newest_title}{req_bit} — "
         out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {prefix}{newest_res}{newest_tag}")
-        if first_asked_date:
-            out.append(f"First asked: {first_asked_date}")
-        out.append(f"Proof: {proof_label}")
+        if first_asked_label:
+            out.append(first_asked_label)
+        if proof_label:
+            out.append(f"Proof: {proof_label}")
         if newest_ending_display:
             out.append(f"Ending: {newest_ending_display}")
         links = _extra_links(newest, newest_res)

@@ -509,7 +509,7 @@ def need_lines(need, now, *, expand_cached=False):
     out += [line.rstrip() for text in need["also"] for line in ("Also: " + text).splitlines()] + need["links"]
     if asked:
         asked_u = asked.astimezone(timezone.utc)
-        out.append("Asked: %d %s" % (asked_u.day, asked_u.strftime("%b")))
+        out.append("Card opened: %d %s" % (asked_u.day, asked_u.strftime("%b")))
     if need.get("owner"):
         out.append("Next step owner: %s" % need["owner"])
     if need.get("context_lines"):
@@ -1354,6 +1354,18 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     memo_stats = {"hits": 0, "misses": 0}
     memo_hit_ids = []
     memo_entries = {}
+    plane_items_map = {}
+    if isinstance(data.get("plane_prefetched"), dict) and isinstance(data["plane_prefetched"].get("index"), dict):
+        for k, v in data["plane_prefetched"]["index"].items():
+            if isinstance(v, dict):
+                plane_items_map[k] = v
+    try:
+        cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
+        for k, v in (cached_plane.get("items") or {}).items():
+            if k not in plane_items_map and isinstance(v, dict):
+                plane_items_map[k] = v
+    except (OSError, ValueError):
+        pass
     unread_state_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
     if ic is not None and os.environ.get("FLEET_VIEW_OWNER_CONTEXT", "1") != "0":
         db_path = Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB)
@@ -1373,19 +1385,6 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         combined_ctx_err = "; ".join(x for x in (pre_context_error, ctx_bundle.get("context_error"), memo_err) if x)
         if combined_ctx_err:
             errors["owner_context"] = combined_ctx_err
-        plane_items_map = {}
-        if isinstance(data.get("plane_prefetched"), dict) and isinstance(data["plane_prefetched"].get("index"), dict):
-            for k, v in data["plane_prefetched"]["index"].items():
-                if isinstance(v, dict):
-                    plane_items_map[k] = v
-        try:
-            cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
-            for k, v in (cached_plane.get("items") or {}).items():
-                if k not in plane_items_map and isinstance(v, dict):
-                    plane_items_map[k] = v
-        except (OSError, ValueError):
-            pass
-
         thread_titles = {}
         for t in list((data.get("db") or {}).get("threads") or []) + list((data.get("db") or {}).get("running_threads") or []) + list(((data.get("db") or {}).get("unsettled_thread_meta") or {}).values()):
             if isinstance(t, dict) and t.get("threadId"):
@@ -1394,8 +1393,6 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                     thread_titles.setdefault(str(t["threadId"]), title_t)
 
         def _resolve_need_owner(need):
-            if str(need.get("kind") or "").lower() == "chore":
-                return "you (owner chore)"
             handoffs_map = data.get("handoffs") if isinstance(data.get("handoffs"), dict) else {}
             bks = [str(k).upper() for k in (need.get("board_keys") or []) if str(k).strip()]
             for bk in bks:
@@ -1406,21 +1403,23 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                 ho = str(h.get("handoff") or "").strip()
                 if ho.startswith("Given to:"):
                     who = ho.removeprefix("Given to:").strip().rstrip(".")
-                    if who and not who.startswith("mcp:"):
-                        return who
                     if who in thread_titles:
                         return thread_titles[who]
+                    if who and not who.startswith("mcp:"):
+                        return who
                 pe = plane_items_map.get(bk) if isinstance(plane_items_map.get(bk), dict) else {}
                 desc = str(pe.get("description") or "")
                 m_who = re.search(r"(?im)^Who does it:\s*(.+)$", desc)
                 if m_who:
                     who = flat(m_who.group(1))
+                    if who in thread_titles:
+                        return thread_titles[who]
                     if who and not who.startswith("mcp:"):
                         return who
             reply_tid = str(need.get("reply_to") or "").strip()
             if reply_tid and reply_tid in thread_titles:
                 return thread_titles[reply_tid]
-            return "not recorded" if bks else ""
+            return "not recorded"
 
         plane_err = ctx_bundle.get("plane_error")
         plane_global_err = ctx_bundle.get("plane_global_error")
@@ -1444,19 +1443,6 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         errors["owner_context"] = pre_context_error
     coordinator_id, _ = fs.coordinator_thread_id(state_dir())
     steward_ids, _ = fs.load_steward_ids(state_dir())
-    if "plane_items_map" not in locals():
-        plane_items_map = {}
-        if isinstance(data.get("plane_prefetched"), dict) and isinstance(data["plane_prefetched"].get("index"), dict):
-            for k, v in data["plane_prefetched"]["index"].items():
-                if isinstance(v, dict):
-                    plane_items_map[k] = v
-        try:
-            cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
-            for k, v in (cached_plane.get("items") or {}).items():
-                if k not in plane_items_map and isinstance(v, dict):
-                    plane_items_map[k] = v
-        except (OSError, ValueError):
-            pass
     in_flight = fs.build_in_flight(
         db=data["db"],
         now=now,
@@ -1478,7 +1464,9 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             db=data["db"],
             now=now,
         )
-        proof_by_key = ic.read_proof_by_board_key(state_dir().parent / "coordinator")
+        proof_by_key, proof_errors = ic.read_proof_by_board_key(state_dir().parent / "coordinator")
+        if proof_errors:
+            errors["proof"] = "; ".join(proof_errors[:3])
         unread_lines, covered_pr_refs, _covered_board_keys, u_stats = ic.consolidate_unread_lines(
             unread_lines, ctx_bundle, seen_keys=seen_keys, memo_store=memo_store, use_memo=use_memo,
             ending_for=ending_for, proof_by_key=proof_by_key,
