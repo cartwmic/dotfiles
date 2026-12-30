@@ -144,22 +144,6 @@ pub fn is_plan_stopped(queue: HoldQueue, plan: str) -> Option<StoppedPlan> {
     .None
 }
 
-pub fn is_explicit_stop_order(prompt: str) -> bool {
-    let lower = strip_t3_wrapper(prompt).trim().lower()
-    let body = if lower.starts_with("urgent:") {
-        lower[7u64..lower.len()].trim()
-    } else if lower.starts_with("urgent ") {
-        lower[7u64..lower.len()].trim()
-    } else {
-        lower
-    }
-    let order = if body.starts_with("please ") { body[7u64..body.len()].trim() } else { body }
-    if !order.starts_with("stop") && !order.starts_with("halt") { return false }
-    if order.len() == 4u64 { return true }
-    let boundary = order.byte(4u64)
-    !(boundary >= 97u8 && boundary <= 122u8) && !(boundary >= 48u8 && boundary <= 57u8) && boundary != 95u8
-}
-
 pub fn weekly_refilled(previous: f64, current: f64, old_reset: i64, new_reset: i64) -> bool {
     previous > current + 1.0 || (old_reset > 0 && new_reset - old_reset >= 60_000)
 }
@@ -554,6 +538,21 @@ pub fn stopped_chat_ids(q: HoldQueue) -> Vec<str> {
         }
     }
     ids
+}
+
+pub fn release_advice(q: HoldQueue, plan: str, id: str) -> str {
+    let steps: Vec<str> = []
+    for sp in q.stopped_plans {
+        if sp.plan == plan || sp.threads.contains(id) {
+            let arg = if sp.plan.contains(" ") { "\"${sp.plan}\"" } else { sp.plan.clone() }
+            steps.push("pace-check release-next $arg")
+        }
+    }
+    if !steps.is_empty() {
+        steps.push("check pace-check list --json because each plan resumes its highest-ranked eligible chat")
+    }
+    if q.held_threads.contains(id) { steps.push("pace-check release $id") }
+    std.text.join(steps, ", then ")
 }
 
 pub fn start_blocked(q: HoldQueue, plan: str, id: str) -> bool {

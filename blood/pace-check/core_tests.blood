@@ -388,24 +388,24 @@ test "stopped plan blocks pick_next_release and pick_one_per_plan_release" {
     assert best_codex == .Some("t1")
 }
 
-test "coordinator and stop orders always pass a hold" {
-    assert is_explicit_stop_order("Stop everything now")
-    assert is_explicit_stop_order("stop codex")
-    assert is_explicit_stop_order("Stop!")
-    assert is_explicit_stop_order("URGENT: stop codex now")
-    assert is_explicit_stop_order("Please stop now")
-    assert is_explicit_stop_order("URGENT: Please halt immediately")
-    assert is_explicit_stop_order("Please halt!")
-    assert is_explicit_stop_order("URGENT: Please stop—allowance refilled")
-    assert is_explicit_stop_order("Halt–now")
-    assert !is_explicit_stop_order("stop_soon")
-    assert !is_explicit_stop_order("halt2")
-    assert !is_explicit_stop_order("Please stopwatch this run")
-    assert !is_explicit_stop_order("Urgent: halting later")
-    assert is_explicit_stop_order("[T3 Code: the agent in T3 thread \"coord-1\" sent this message, not the user.]\n\nPlease stop codex immediately")
-    assert !is_explicit_stop_order("URGENT: start a new build")
-    assert !is_explicit_stop_order("Yes\n(answered by Main)")
-    assert !is_explicit_stop_order("Continue the routine build")
+test "release advice uses the recorded plans and manual hold" {
+    let q = HoldQueue {
+        stopped_plans: [
+            StoppedPlan { plan: "codex", stopped_at: "now", threads: ["lead", "other"] },
+            StoppedPlan { plan: "antigravity", stopped_at: "now", threads: ["other"] },
+        ],
+        held_threads: ["lead"],
+    }
+    assert stopped_chat_ids(q).len() == 2u64
+    assert without_thread(stopped_chat_ids(q).view_of(), "lead").len() == 1u64
+    let moved = release_advice(q, "claudeAgent", "lead")
+    assert moved.starts_with("pace-check release-next codex")
+    assert moved.ends_with("then pace-check release lead")
+    assert !moved.contains("antigravity")
+    assert release_advice(q, "antigravity", "lead").contains("release-next antigravity")
+}
+
+test "unknown plan selects the highest rank" {
     // Unknown plan (no pace sample) still picks highest-ranked held chat, not first saved.
     let q_unk = HoldQueue {
         held: [
