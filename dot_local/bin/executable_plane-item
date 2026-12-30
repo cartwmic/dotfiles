@@ -1316,18 +1316,15 @@ def who_set_priority(item_ref, item_id, priority, at):
     return []
 
 
-def change_priority(plane, item_ref, project_id, item_id, priority, note, *, keep_note):
-    """Changes the priority after its note. A refusal takes the note away again. When only the answer was lost, Plane is asked what it saved: a saved change counts, and one that cannot be read keeps its note.
-    `keep_note`: the note also stays without the change, because it is the owner's choice and `plane-order` then carries it out."""
+def change_priority(plane, item_ref, project_id, item_id, priority, note):
+    """Changes the priority after its note. When the change was not saved, the note goes again. After a lost answer Plane is asked what it saved; when that cannot be read either, the note stays."""
     try:
         plane.change(project_id, item_id, {"priority": priority})
     except Failure as exc:
         refused = 400 <= getattr(exc.__cause__, "code", 0) < 500
-        if not refused:
-            if (plane.lookup(item_ref)[1].get("priority") or "none") == priority:
-                return
-        if refused or not keep_note:
-            plane.delete_comment(project_id, item_id, note["id"])
+        if not refused and (plane.lookup(item_ref)[1].get("priority") or "none") == priority:
+            return
+        plane.delete_comment(project_id, item_id, note["id"])
         raise
 
 
@@ -1338,7 +1335,7 @@ def set_for_owner(plane, item_ref, priority, said):
         raise Usage("--said takes only the pointer here, t3:<thread_id>/<message_id>, or 'off-t3: <where>' in at most 80 characters without a full stop")
     project_id, item = plane.lookup(item_ref)
     note = plane.add_comment(project_id, item["id"], comment_to_html(text))
-    change_priority(plane, item_ref, project_id, item["id"], priority, note, keep_note=True)
+    change_priority(plane, item_ref, project_id, item["id"], priority, note)
 
 
 def put_back(plane, item_ref, priority, wrong):
@@ -1346,9 +1343,11 @@ def put_back(plane, item_ref, priority, wrong):
     project_id, item = plane.lookup(item_ref)
     if (item.get("priority") or "none") != wrong:
         raise Failure("%s has another priority by now, so nothing was put back" % item_ref)
-    at = next((e["at"] for e in reversed(priority_events(plane, project_id, item, agents_ids(plane, project_id))["events"]) if e["to"] == wrong and e["by"] == "agents"), None)
-    note = plane.add_comment(project_id, item["id"], comment_to_html("An agent changed the priority the owner had set from %s to %s. It is %s again. Ask the owner before changing it, then use: plane-item priority %s --set PRIORITY --said MESSAGE" % (priority, wrong, priority, canonical(item_ref))))
-    change_priority(plane, item_ref, project_id, item["id"], priority, note, keep_note=False)
+    last = (priority_events(plane, project_id, item, agents_ids(plane, project_id))["events"] or [{}])[-1]
+    at = last["at"] if (last.get("to"), last.get("by")) == (wrong, "agents") else None  # else no agent changed it after the owner's word: that word was noted but never carried out
+    happened = "An agent changed the priority the owner had set from %s to %s. It is %s again." % (priority, wrong, priority) if at else "The owner chose %s, and Plane had not saved it. It is %s now." % (priority, priority)
+    note = plane.add_comment(project_id, item["id"], comment_to_html("%s Ask the owner before changing it, then use: plane-item priority %s --set PRIORITY --said MESSAGE" % (happened, canonical(item_ref))))
+    change_priority(plane, item_ref, project_id, item["id"], priority, note)
     return who_set_priority(item_ref, item["id"], wrong, at) if at else []
 
 

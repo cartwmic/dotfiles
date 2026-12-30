@@ -275,13 +275,23 @@ class PlaneItemTests(unittest.TestCase):
             self.state["answer lost"] = True
             done = inproc.run(SCRIPT, *command, env=self.env())
             self.assertEqual((done.returncode, self.state["items"][0]["priority"], len(self.state["comments"]["item-1"])), (0, wanted, 1), done.stderr)
-        # Nothing was saved: the owner's choice stays on the item, a put-back leaves nothing.
+        # Nothing was saved: no note stays that says otherwise.
         self.state["not saved, answer lost"] = True
-        for command, notes in ((command, 1), (put_back, 0)):
+        for command in (command, put_back):
             self.state["items"][0]["priority"] = "low"
             self.state["comments"].clear()
             self.assertEqual(inproc.run(SCRIPT, *command, env=self.env()).returncode, 1)
-            self.assertEqual(len(self.state["comments"]["item-1"]), notes)
+            self.assertEqual(self.state["comments"]["item-1"], [])
+
+    def test_a_choice_that_was_never_saved_is_carried_out_and_blames_nobody(self):
+        home = Path(self.tmp.name) / ".t3"
+        t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id="earlier writer", type="dynamic_tool", status="completed", updated_at="2027-01-02T10:00:00Z", payload_json=json.dumps({"input": {"action": "update", "workitem_id": "item-1", "priority": "low"}}))
+        self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
+        self.state["activities"] = [{"field": "priority", "created_at": "2027-01-02T10:00:00Z", "old_value": "none", "new_value": "low", "actor": "u-agents"}]
+        self.state["comments"]["item-1"] = [{"id": "c-0", "created_at": "2027-01-03T10:00:00Z", "comment_html": "<p>Priority for the owner: high. t3:a/b</p>"}]
+        done = inproc.run(SCRIPT, "priority", "WORK-1", "--put-back", "high", "--from", "low", env=self.env(T3_STATE_DB=str(home / "userdata/statev2.sqlite")))
+        self.assertEqual((done.returncode, json.loads(done.stdout), self.state["items"][0]["priority"]), (0, [], "high"), done.stderr)
+        self.assertNotIn("An agent changed", self.state["comments"]["item-1"][-1]["comment_html"])
 
     def test_the_notes_of_the_board_page_count_as_the_owners(self):
         def load(name):

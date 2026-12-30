@@ -1315,13 +1315,12 @@ def cmd_apply(args, progress):
                         try:
                             pl.patch_issue(pid, act["uuid"], patch_body)
                         except Failure as exc:
-                            if exc.status and 400 <= exc.status < 500:
+                            # After a lost answer Plane is asked what it saved. Only a change that was not saved loses its note.
+                            refused = exc.status and 400 <= exc.status < 500
+                            saved = {} if refused else pl.get_issue(pid, act["uuid"])
+                            if any(saved.get(field) != value for field, value in patch_body.items()):
                                 if note:
                                     pl.delete_comment(pid, act["uuid"], note["id"])
-                                raise
-                            # Only the answer was lost: Plane says what it saved. The note stays either way, because it is the owner's choice.
-                            saved = pl.get_issue(pid, act["uuid"])
-                            if any(saved.get(field) != value for field, value in patch_body.items()):
                                 raise
                         patched_done = True
                         exp_state, exp_prio = new_state_name, act["new_priority"]
