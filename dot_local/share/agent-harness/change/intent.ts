@@ -167,79 +167,110 @@ export function authorize(record: RecordFile, card: Card): void {
   if (card.decision !== request.decision && card.decision !== legacy) throw Error("Card does not contain the approved intent");
 }
 
-// Closing out: the owner's ask, checked against the approved record. The change command reads files and Git and writes the logs.
-export type Result = { proof: string; not_done: string };
+type Result = { evidence: string[]; not_done: string };
+type Observation = {
+  kind: "use" | "instructions" | "installation";
+  version: string; action: string; result: string; reader?: string; materials?: string;
+};
 export type Closeout = {
   intent: string;
+  observations: Record<string, Observation>;
   asked: (Result & { words: string })[];
   lines: (Result & { line: string })[];
-  examples: (Result & { example: string; test: string })[];
+  examples: (Result & { example: string; test: { command: string; version: string; result: string } })[];
+  seconds?: number | null;
   friction: string;
 };
 
 export function closeoutTemplate(record: RecordFile): Closeout {
-  const blank = { proof: "", not_done: "" };
+  const blank = () => ({ evidence: [], not_done: "" });
   return {
-    intent: record.sha256,
-    asked: [{ words: "", ...blank }],
-    lines: record.lines.map(line => ({ line, ...blank })),
-    examples: (record.examples ?? []).map(example => ({ example, test: "", ...blank })),
-    friction: "",
+    intent: record.sha256, observations: {},
+    asked: [{ words: "", ...blank() }],
+    lines: record.lines.map(line => ({ line, ...blank() })),
+    examples: (record.examples ?? []).map(example => ({ example, test: { command: "", version: "", result: "" }, ...blank() })),
+    seconds: null, friction: "",
   };
 }
 
-function checkResult(result: Result, what: string, more: string[] = []): void {
-  for (const field of ["proof", "not_done", ...more]) {
-    if (typeof (result as Record<string, unknown>)[field] !== "string") throw Error("Add the field " + field + ' (use "" when it is empty) for: ' + what);
-  }
-  const done = Boolean(result.proof.trim());
-  if (done === Boolean(result.not_done.trim())) {
-    throw Error("Fill exactly one of proof (what you saw working) or not_done (why, and where it went) for: " + what);
-  }
-  requireText(done ? result.proof : result.not_done, "one line of proof or not_done for: " + what);
-}
-
-function sameItems(rows: unknown, expected: string[], field: string, key: string): void {
-  if (!Array.isArray(rows)) throw Error("Add the field " + field);
-  rows.forEach((row, i) => {
-    if (typeof row?.[key] !== "string") throw Error("Add the field " + key + " to row " + (i + 1) + " of " + field);
-  });
-  if (JSON.stringify(rows.map(row => row[key])) !== JSON.stringify(expected)) throw Error("Closeout " + field + " must repeat the approved intent exactly, in order");
-}
-
-/** Refuse a gap. `onMain` gives the text of a file on main and throws if main has no such file. No test is run here, so none is reported as proven. */
-export function checkCloseout(record: RecordFile, input: Closeout, onMain: (path: string) => string) {
+export function checkCloseout(record: RecordFile, input: Closeout, reviewing = false) {
   if (input?.intent !== record.sha256) throw Error("This closeout is for another intent");
-  if (!Array.isArray(input.asked) || !input.asked.length) throw Error("Copy each thing the owner asked for, in the owner's words, into asked");
-  for (const part of input.asked) {
-    requireText(part?.words, "words: the owner's words, on every row of asked");
-    checkResult(part, part.words);
-  }
-  sameItems(input.lines, record.lines, "lines", "line");
-  input.lines.forEach(row => checkResult(row, row.line));
-  sameItems(input.examples, record.examples ?? [], "examples", "example");
-  requireText(input.friction, 'friction: "none" is the normal answer; one line only if something really cost time');
-  const found = input.examples.map(row => {
-    checkResult(row, row.example, ["test"]);
-    if (!row.proof.trim()) return "";
-    const [path, name, extra] = row.test.split("::");
-    if (!path || !name?.trim() || extra !== undefined) throw Error("Name the test as path::name for: " + row.example);
-    const whole = RegExp("(?<![\\p{L}\\p{N}_])" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\p{L}\\p{N}_])", "u"); // test_old_text is not test_old
-    try {
-      const text = onMain(path).split("\n");
-      const at = text.findIndex(part => whole.test(part));
-      if (at < 0) throw Error("that name is not in the file on origin/main");
-      return "\n  Test named, not run: " + row.test + "\n  Found at line " + (at + 1) + ": " + text[at].trim();
-    } catch (err) { throw Error(row.test + ": " + (err as Error).message + ". Correct the name, or run git fetch if main is behind"); }
-  });
-  const line = (text: string, row: Result) => (row.proof.trim() ? "Done: " : "NOT DONE: ") + text + "\n  " + (row.proof.trim() || row.not_done.trim());
-  return {
-    notDone: [...input.asked, ...input.lines, ...input.examples].filter(row => row.not_done.trim()).length,
-    notRun: input.examples.filter(row => row.proof.trim()).length,
-    report: [
-      ...input.asked.map(row => line(row.words, row)),
-      ...input.lines.map(row => line(row.line, row)),
-      ...input.examples.map((row, i) => line(row.example, row) + found[i]),
-    ],
+  const { observations, asked, lines, examples, friction } = input;
+  if (!observations || typeof observations !== "object" || Array.isArray(observations)) throw Error("Add observations");
+  if (!Array.isArray(lines) || JSON.stringify(lines.map(row => row?.line)) !== JSON.stringify(record.lines))
+    throw Error("The lines must repeat the intent in order");
+  if (!Array.isArray(examples) || JSON.stringify(examples.map(row => row?.example)) !== JSON.stringify(record.examples ?? []))
+    throw Error("The examples must repeat the intent in order");
+  const seconds = input.seconds ?? null;
+  if (seconds !== null && (!Number.isFinite(seconds) || seconds < 0)) throw Error("Give measured seconds or null");
+  const versions = new Set<string>(), used = new Set<string>(), pending = new Set<string>();
+  const version = (sha: string) => {
+    if (typeof sha !== "string" || !/^[a-f0-9]{40}$/.test(sha)) throw Error("Give the full commit for each version");
+    versions.add(sha);
   };
+  const report: string[] = [];
+  const visible = new Set([...lines, ...examples].flatMap(row => row.evidence));
+  for (const [key, obs] of Object.entries(observations)) {
+    if (reviewing && !visible.has(key)) continue;
+    requireText(key, "an observation name");
+    if (!["use", "instructions", "installation"].includes(obs?.kind)) throw Error("Choose use, instructions or installation for " + key);
+    requireText(obs.action, "action for " + key);
+    if (obs.kind === "installation" && obs.result === "") pending.add(key);
+    else requireText(obs.result, "observed result for " + key);
+    if (!pending.has(key) || obs.version !== "") version(obs.version);
+    const details = [key + " (" + obs.kind + (obs.version ? " at " + obs.version : "") + ")"];
+    if (obs.kind === "instructions") {
+      requireText(obs.reader, "fresh reader for " + key);
+      requireText(obs.materials, "complete materials for " + key);
+      details.push("Reader: " + obs.reader, "Materials: " + obs.materials);
+    }
+    report.push([...details, "Action: " + obs.action, "Observed: " + (obs.result || "OPEN until installation is observed")].join("\n  "));
+  }
+  let notDone = 0, missing = 0, tests = 0;
+  function account(label: string, row: Result) {
+    if (!Array.isArray(row.evidence) || typeof row.not_done !== "string") throw Error("Add evidence and not_done for " + label);
+    if (!row.evidence.length) {
+      if (!reviewing || row.not_done) requireText(row.not_done, "evidence or not_done for " + label);
+      missing++;
+      notDone++;
+      report.push("NOT DONE: " + label + "\n  " + (row.not_done || "No observation yet"));
+      return;
+    }
+    if (row.not_done) throw Error("Use evidence or not_done, never both");
+    for (const key of row.evidence) {
+      if (typeof key !== "string" || !Object.hasOwn(observations, key)) throw Error("Unknown observation for " + label);
+      used.add(key);
+    }
+    const open = row.evidence.some(key => pending.has(key));
+    if (open) notDone++;
+    report.push((open ? "OPEN: " : "Done: ") + label + "\n  Evidence: " + row.evidence.join(", "));
+  }
+  if (!reviewing) {
+    if (!Array.isArray(asked) || !asked.length) throw Error("Copy the owner's words into asked");
+    for (const row of asked) {
+      requireText(row?.words, "the owner's words");
+      account(row.words, row);
+    }
+    requireText(friction, "friction or none");
+  }
+  for (const row of lines) account(row.line, row);
+  for (const row of examples) {
+    account(row.example, row);
+    const t = row.test;
+    if ((reviewing || row.not_done) && t?.command === "" && t.version === "" && t.result === "") {
+      report.push("Test: no result recorded");
+      continue;
+    }
+    requireText(t?.command, "test command for " + row.example);
+    requireText(t.result, "test result for " + row.example);
+    version(t.version);
+    tests++;
+    report.push("Test at " + t.version + ": " + t.command + " — " + t.result);
+  }
+  if (!reviewing) for (const key of Object.keys(observations)) {
+    if (!used.has(key)) throw Error("Unreferenced observation: " + key);
+  }
+  const filled = used.size || tests || [...lines, ...examples].some(row => row.not_done);
+  const digest = filled ? createHash("sha256").update(JSON.stringify(report)).digest("hex") : undefined;
+  return { notDone, missing, seconds, tests, pending: pending.size, versions: [...versions], report, digest };
 }

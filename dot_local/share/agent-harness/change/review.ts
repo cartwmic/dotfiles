@@ -21,7 +21,7 @@ export type Reviewed = {
   thread?: string;
   answerRun?: string;
 };
-export type Round = { head: string; fork: string; intent: string; run: string; required?: Seat[]; look?: "first"; reviewers: Reviewed[] };
+export type Round = { report?: string; head: string; fork: string; intent: string; run: string; required?: Seat[]; look?: "first"; reviewers: Reviewed[] };
 export type ReviewRecord = {
   repo: string; pr: number; rounds: Round[]; findings: Finding[]; marks: Record<string, Mark>;
   // The T3 run that last took the PR. A mark clears it, so a run that stood still while the lead marked starts again.
@@ -34,7 +34,7 @@ export type Seat = { name: string; model: string };
 type Found = Omit<Finding, "id" | "round" | "reviewer">;
 export type Entry =
   | { type: "lock"; run: string }
-  | { type: "round"; head: string; fork: string; intent: string; run: string; required?: Seat[]; look?: "first" }
+  | ({ type: "round" } & Omit<Round, "reviewers">)
   | { type: "answer"; round: number; reviewer: Reviewed; findings: Found[] }
   | { type: "mark"; id: string; mark: Omit<Mark, "round"> };
 
@@ -101,14 +101,14 @@ function fixesBetween(record: ReviewRecord, from: number, to: number): Finding[]
   });
 }
 
-function openRound(record: ReviewRecord, { head, fork, intent, run, required, look }: Omit<Round, "reviewers">): ReviewRecord {
-  return { ...record, rounds: [...record.rounds, { head, fork, intent, run, ...(required?.length ? { required } : {}), ...(look ? { look } : {}), reviewers: [] }] };
+function openRound(record: ReviewRecord, { head, fork, intent, run, required, look, report }: Omit<Round, "reviewers">): ReviewRecord {
+  return { ...record, rounds: [...record.rounds, { head, fork, intent, run, ...(report ? { report } : {}), ...(required?.length ? { required } : {}), ...(look ? { look } : {}), reviewers: [] }] };
 }
 
 // Stay in the last round when it is for this head and intent and no fix is waiting for a recheck.
 export function newRound(record: ReviewRecord, at: Omit<Round, "reviewers">): ReviewRecord {
   const last = record.rounds.at(-1);
-  if (last?.head === at.head && last.intent === at.intent && last.fork === at.fork && last.look === at.look && !fixesBetween(record, record.rounds.length, Infinity).length) return record;
+  if (last?.head === at.head && last.intent === at.intent && last.fork === at.fork && last.look === at.look && last.report === at.report && !fixesBetween(record, record.rounds.length, Infinity).length) return record;
   return openRound(record, at);
 }
 
@@ -154,7 +154,8 @@ export function assignment(record: ReviewRecord, seat: Seat): { since?: Round; b
     .findLast(item => item.name === seat.name && item.model === seat.model);
   const fixed = fixesBetween(record, index + 1, count);
   const own = record.rounds[count - 1].look ? pendingRepairs(record).pending.findLast(item => item.reviewer === seat.name) : undefined;
-  return { since: record.rounds[index], before, raiser: own && raisedBy(record, own), fixed };
+  const since = record.rounds[index];
+  return { since: since?.report === record.rounds[count - 1].report ? since : undefined, before, raiser: own && raisedBy(record, own), fixed };
 }
 
 // A doubt is the finding the tool adds when a reviewer says that shared work does not fit what the owner approved.

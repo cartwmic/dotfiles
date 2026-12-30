@@ -16,7 +16,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, LONGEST, planeLine, question, verifyIntent } = require(root + "/change/intent.ts");
+const { authorize, checkAsk, hashIntent, LONGEST, planeLine, question, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 const thread = (process.env.T3CODE_THREAD_ID || "").trim();
@@ -76,29 +76,38 @@ function closeout(record) {
   const { DatabaseSync } = require("node:sqlite");
   const lock = new DatabaseSync(path.join(dir, "lock"));
   try { lock.exec("BEGIN EXCLUSIVE"); } catch { throw Error("Another closeout is running. Run this again when it ends"); }
-  try { return fillOrClose(record, path.join(dir, record.sha256 + ".json")); } finally { lock.close(); }
+  try { return fillOrClose(record); } finally { lock.close(); }
 }
-function fillOrClose(record, file) {
-  if (closed(record.sha256)) throw Error("This intent is already closed out: " + file);
-  if (!fs.existsSync(file)) {
-    write(file, closeoutTemplate(record));
-    console.log("Source: " + record.source + "\nReread the owner's own messages, not a summary. Fill " + file + " and run the command again.\nFor friction, none is the normal answer. Write one line only if something really cost time.");
+function reportForm(record) {
+  return require(root + "/workflow_clients/land-io.ts").openReport(record);
+}
+function fillOrClose(record) {
+  if (closed(record.sha256)) throw Error("This intent is already closed out: " + record.sha256);
+  const { file, created, guidance, check } = reportForm(record);
+  if (created) {
+    console.log(guidance);
     return { template: true, sha256: record.sha256 };
   }
-  const input = JSON.parse(fs.readFileSync(file, "utf8"));
-  const { notDone, notRun, report } = checkCloseout(record, input, file => git("cat-file", "blob", "origin/main:" + file));
+  const { notDone, missing, seconds, tests, pending, report, friction } = check(version => {
+    if (git("cat-file", "-t", version).trim() !== "commit") throw Error("Expected commit");
+  });
+  const counts = { sha256: record.sha256, not_done: notDone, missing, report_seconds: seconds, tests, pending };
+  if (pending) {
+    console.log([...report, "Still open. Observe each installation result in " + file + " and run this again."].join("\n"));
+    return counts;
+  }
   const off = path.join(reports, "agent-report.off");
   if (fs.existsSync(off)) throw Error("The feedback log is switched off, so this is not closed. Remove " + off + " and run this again");
   const { T3CODE_THREAD_ID, CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID, COORDINATOR_SEAT } = process.env;
   fs.mkdirSync(path.dirname(log), { recursive: true });
   // The same fields as a line from agent-report.
   fs.appendFileSync(log, JSON.stringify({ ts: new Date().toISOString().slice(0, 19) + "Z", run: record.sha256, stage: "closeout", seat: COORDINATOR_SEAT || "lead",
-    message: record.repo + ": " + input.friction.trim(), session: T3CODE_THREAD_ID || CODEX_THREAD_ID || CLAUDE_CODE_SESSION_ID || null }) + "\n");
+    message: record.repo + ": " + friction.trim(), session: T3CODE_THREAD_ID || CODEX_THREAD_ID || CLAUDE_CODE_SESSION_ID || null }) + "\n");
   if (!closed(record.sha256)) throw Error("The feedback log " + log + " did not keep the line, so this is not closed. Run this again");
-  console.log([...report, "Not done: " + notDone + ". Tests named, not run: " + notRun,
+  console.log([...report, "Not done: " + notDone + ". Test results reported separately: " + tests,
     "When the owner has everything they asked for, finish the item: plane-item transition " + record.plane.slice("Plane: ".length) +
       " --state Done --group completed --owner-has '<what the owner now has, checked against their words>'"].join("\n"));
-  return { sha256: record.sha256, not_done: notDone, not_run: notRun };
+  return counts;
 }
 /** `owner/repo` of a repository, given as a name or a URL. Without one, of this checkout. */
 function here(given) {
@@ -572,6 +581,9 @@ function main() {
     console.log([...examples, ...record.lines,
       "Reviewers refer to these promises in order as " + record.lines.map((_, i) => "line-" + (i + 1)).join(", ") + ".",
       "Exclusions", ...record.exclusions.map((line, i) => "exclusion-" + (i + 1) + ": " + line), record.design,
+      "Before review fill " + reportForm(record).file + ". Keep the owner’s words in asked only. In observations give each action and result a name, then use its name in the evidence arrays for every applicable line, example and ask. Write not_done for gaps.",
+      'Example observation: "saved": {"kind":"use","version":"<full commit>","action":"Saved Friday and reopened the form","result":"Friday was selected"}. Use kind "instructions" with version, reader and materials as single strings for a fresh reader trying the complete instructions. For kind "installation" cite the observation and leave version and result empty until someone sees the outcome.',
+      "Record each example’s test command, version and result separately. Give measured report time in seconds or leave null. Reread the owner’s words and finish this report after delivery with change closeout " + file + ".",
       "Before writing, trace each affected promise through its callers and existing tests. Find the different ways it can fail and the cases that must keep working.",
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
       "Check your diff against each approved line above and fix what does not hold. The lead checks the whole change, also what a builder checked.",
