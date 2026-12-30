@@ -345,12 +345,76 @@ class PaceCheckCli(unittest.TestCase):
             return self.run_cli("hook", "codex", stdin='{"prompt":"hi"}', extra_env={"T3CODE_THREAD_ID": "new"}).stdout
         self.assertIn("pace-check repair", hook())
         self.assertEqual(self.run_cli("repair").returncode, 0)
+        self.assertEqual(self.run_cli("repair").returncode, 0)
         self.assertIn("release-next codex", hook())
         queue.write_text("{broken")
         (self.state_dir / "queue.json.backup").unlink()
         self.assertEqual(self.run_cli("repair").returncode, 1)
         self.assertEqual(queue.read_text(), "{broken")
+        rows = [json.loads(line) for line in (self.state_dir / "log.jsonl").read_text().splitlines()]
+        self.assertEqual([row["outcome"] for row in rows if row["action"] == "repair"], ["restored", "healthy", "refused"])
         self.assertIn("pace-check repair", hook())
+
+    def test_stop_blocks_mid_discovery_and_named_release_allows_one_turn(self):
+        for tid in ("one", "two"):
+            self._add_thread(tid, "antigravity", "gemini-4-neon", tid)
+        bridge = self.dir / "observe.py"
+        bridge.write_text(
+            "import json, os, subprocess, sys\n"
+            "assert sys.argv[-2] == 't3_thread_list'\n"
+            "for tid in ['one', 'two']:\n"
+            "    p = subprocess.check_output([os.environ['BINARY'], 'hook', 'antigravity'], env=dict(os.environ, T3CODE_THREAD_ID=tid), input=json.dumps(dict(invocationNum=0, lastUserInput='work for '+tid, transcriptPath='missing')).encode())\n"
+            "    assert json.loads(p)['terminationBehavior'] == 'terminate'\n"
+            "print(json.dumps({'structuredContent': {'threads': []}}))\n"
+        )
+        stop = self.run_cli("stop", "gemini", extra_env={"T3_ACP_MCP_NODE": sys.executable,
+                            "T3_ACP_MCP_ENTRYPOINT": str(bridge), "BINARY": str(self._binary)})
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+        self.assertEqual(self.run_cli("mark", "two", "--rank", "1").returncode, 0)
+        self.assertEqual(self.run_cli("hold", "one").returncode, 0)
+        release = self.run_cli("release", "one", "--message", "special instruction")
+        self.assertEqual(release.returncode, 0, release.stderr)
+        sent, = self.sends_log.read_text().splitlines()
+        self.assertEqual(json.loads(sent)["thread"], "one")
+        body = json.loads(sent)["body"]
+        self.assertEqual(body.count("special instruction"), 1)
+        self.assertEqual(body.count("work for one"), 1)
+        def hook(tid, msg):
+            return json.loads(self.run_cli("hook", "antigravity", stdin=json.dumps({
+                "invocationNum": 0, "lastUserInput": msg, "transcriptPath": str(self.dir / "missing"),
+            }), extra_env={"T3CODE_THREAD_ID": tid}).stdout)
+        for tid, msg in (("two", body), ("one", body + "extra"), ("one", "later")):
+            self.assertEqual(hook(tid, msg)["terminationBehavior"], "terminate")
+        self.assertEqual(hook("one", body), {})
+        self.assertEqual(hook("one", body)["terminationBehavior"], "terminate")
+        self.assertEqual(hook("two", "another")["terminationBehavior"], "terminate")
+        self.assertEqual(self.run_cli("off").returncode, 0)
+        self.assertEqual(self.sends_log.read_text().splitlines(), [sent])
+        state = json.loads((self.state_dir / "queue.json").read_text())
+        self.assertEqual(len(state["stopped_plans"]), 1)
+        self.assertEqual({h["thread"]: [m["prompt"] for m in h["messages"]] for h in state["held"]},
+                         {"one": ["later"], "two": ["work for two", "another"]})
+
+    def test_backup_failure_does_not_reverse_primary_commit(self):
+        self.assertEqual(self.run_cli("hold", "fixture").returncode, 0)
+        backup = self.state_dir / "queue.json.backup"
+        backup.unlink()
+        backup.mkdir()
+        (backup / "obstruction").touch()
+        bridge = _write_fake_bin(self.dir / "empty", """echo '{"structuredContent":{"threads":[]}}'""")
+        stop = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": ""})
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+        self.assertIn("queue saved", stop.stderr)
+        hook = self.run_cli("hook", "codex", stdin='{"prompt":"save once"}', extra_env={"T3CODE_THREAD_ID": "one"})
+        self.assertEqual(json.loads(hook.stdout)["decision"], "block")
+        self.assertNotIn("not saved", hook.stdout)
+        self.assertIn("queue saved", hook.stderr)
+        result = self.run_cli("release-next", "codex")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("queue saved", result.stderr)
+        sent, = self.sends_log.read_text().splitlines()
+        self.assertEqual(json.loads(sent)["body"].count("save once"), 1)
+        self.assertEqual(json.loads(self.run_cli("list", "--json").stdout)["stopped_plans"], [])
 
     def test_unreadable_hold_prevents_interrupt(self):
         self._add_thread("fake-busy", "codex", "gpt-6.3-astra", "Busy")
@@ -362,6 +426,7 @@ class PaceCheckCli(unittest.TestCase):
             "tool = sys.argv[-2]\n"
             "if tool == 't3_thread_list':\n"
             "    q = state / 'queue.json'\n"
+            "    q.unlink()\n"
             "    q.mkdir(parents=True)\n"
             "    out = {'threads': [{'threadId': 'fake-busy', 'providerInstanceId': 'codex'}]}\n"
             "else:\n"
@@ -1303,15 +1368,9 @@ class PaceCheckCli(unittest.TestCase):
                 {"threadId": "t-cx-hi", "providerInstanceId": "codex", "model": "gpt-6.3-astra"},
                 {"threadId": "thread:delegated-task:helper-1", "providerInstanceId": "codex", "model": "gpt-6.3-astra"},
             ],
-            "remote_threads": {
-                "env-linked": [
-                    {"threadId": "t-remote-1", "providerInstanceId": "codex", "model": "gpt-6.3-astra"},
-                ],
-            },
             "queues": {
                 "t-cx-hi": ["q1", "q2"],
                 "thread:delegated-task:helper-1": ["q3"],
-                "t-remote-1": ["q4"],
             },
             "refuse_thread": "",
         }), encoding="utf-8")
@@ -1389,7 +1448,6 @@ class PaceCheckCli(unittest.TestCase):
         self.assertIn("threads=2 queues=0 run_and_wake=1", stop_ok.stdout)
         st_after = json.loads(mcp_state.read_text(encoding="utf-8"))
         self.assertEqual(st_after["local_threads"], [])
-        self.assertEqual(st_after["remote_threads"]["env-linked"][0]["threadId"], "t-remote-1")
         self.assertTrue(st_after["queues"]["t-cx-hi"])
         self.assertIn("t-cx-hi", json.loads(self.run_cli("list", "--json").stdout)["stopped_threads"])
         calls = [json.loads(line) for line in mcp_log.read_text(encoding="utf-8").splitlines()]
@@ -1401,7 +1459,6 @@ class PaceCheckCli(unittest.TestCase):
         # Tool-level JSON refusal (`isError: true` with exit 0) must fail closed (exit 1) and name the refused thread.
         mcp_state.write_text(json.dumps({
             "local_threads": [{"threadId": "t-cx-refused", "providerInstanceId": "codex", "model": "gpt-6.3-astra"}],
-            "remote_threads": {},
             "queues": {},
             "refuse_thread": "t-cx-refused",
         }), encoding="utf-8")
@@ -1491,7 +1548,7 @@ class PaceCheckCli(unittest.TestCase):
                 (self.dir / "waited").unlink(missing_ok=True)
                 mcp_state.write_text(json.dumps({
                     "local_threads": [{"threadId": "t-cx-hi", "providerInstanceId": "codex", "model": "gpt-6.3-astra"}],
-                    "remote_threads": {}, "queues": {"t-cx-hi": ["pending"]},
+                    "queues": {"t-cx-hi": ["pending"]},
                     "refuse_thread": "t-cx-hi" if signal == "partial" else "", "refuse_once": True,
                 }))
                 watch = self.run_cli("push-watch", "codex", now=f"2026-12-28T06:{minute}:00Z", extra_env={

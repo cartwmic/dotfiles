@@ -669,7 +669,11 @@ pub fn format_resume_message(chat: HeldChat, release_note: Option<str>, nonce: O
     if nonce is .Some(n) && !n.is_empty() {
         out.push("${release_marker(n)}\n")
     }
-    out.push("Pace check: this chat was held since ${chat.held_since} while ${chat.plan} was over pace; room is open now.\n")
+    if (nonce ?? "").starts_with("once-") {
+        out.push("Pace check: only this turn is released. The plan remains stopped.\n")
+    } else {
+        out.push("Pace check: this chat was held since ${chat.held_since} while ${chat.plan} was over pace; room is open now.\n")
+    }
     out.push("Messages received while held (in arrival order):\n")
     let idx: u64 = 1
     for m in chat.messages {
