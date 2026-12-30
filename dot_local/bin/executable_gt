@@ -171,8 +171,13 @@ def main(argv=None):
     raw_err = done.stderr or b""
     if raw_err:
         try:
-            sys.stderr.buffer.write(raw_err)
-            sys.stderr.buffer.flush()
+            fd = sys.stderr.fileno()
+            view = memoryview(raw_err)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    break
+                view = view[written:]
         except OSError:
             pass
         if rc != 0:

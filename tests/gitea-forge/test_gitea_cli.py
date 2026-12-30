@@ -315,6 +315,38 @@ class GiteaCliTests(unittest.TestCase):
             self.assertEqual(res_miss.returncode, 127)
             self.assertIn("binary not found", res_miss.stderr)
 
+    def test_wrapper_closed_stderr_pipe_preserves_zero_exit_and_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            fake_gt = tmp_path / "fake-gt"
+            fake_gt.write_text("#!/bin/sh\necho 'HTTP/2.0 200 OK' >&2\necho '{\"ok\":true}'\n")
+            fake_gt.chmod(fake_gt.stat().st_mode | stat.S_IEXEC)
+
+            r_fd, w_fd = os.pipe()
+            os.close(r_fd)
+            try:
+                res = subprocess.run(
+                    [sys.executable, str(WRAPPER), "--version"],
+                    env={
+                        "PATH": f"{tmp_path}:/usr/bin:/bin",
+                        "HOME": str(tmp_path),
+                        "XDG_STATE_HOME": str(state_dir),
+                        "GITEA_CLI_BIN": str(fake_gt),
+                    },
+                    stdout=subprocess.PIPE,
+                    stderr=w_fd,
+                    text=True,
+                )
+            finally:
+                os.close(w_fd)
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(res.stdout.strip(), '{"ok":true}')
+            log_path = state_dir / "agent-harness/gitea-cli.jsonl"
+            entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["exit"], 0)
+
     def test_onchange_hook_hash_changes_on_installer_edit_and_runs_installer(self):
         chezmoi = shutil.which("chezmoi")
         self.assertIsNotNone(chezmoi, "chezmoi must be on PATH to render the onchange template")
