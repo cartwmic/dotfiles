@@ -171,6 +171,7 @@ class ShxShareCli(unittest.TestCase):
                     "revisions": [
                         {
                             "version": 1,
+                            "created_at": "2026-12-01T00:00:00Z",
                             "title": "Easy Swap Plan",
                             "kind": "html",
                             "content": "<html><body><h1>Swap Plan V1</h1><p>Clean draft v1 only.</p></body></html>",
@@ -494,6 +495,12 @@ class ShxShareCli(unittest.TestCase):
         r_missing = self._run(f"{self.server.base}/view/111111111111111111111111?version=99")
         self.assertEqual(r_missing.returncode, 2)
         self.assertEqual(len(self._t3_calls()), 1)
+
+        r_chat = self._run(f"{self.server.base}/preview/111111111111111111111111/1/appendix.html")
+        self.assertEqual(r_chat.returncode, 0, r_chat.stderr)
+        sent = self._t3_calls()[-1]["stdin"]
+        self.assertTrue(sent.startswith("Seat: planner\n"), sent[:80])
+        self.assertIn("\nJob: as writer-thread-99 at 2026-12-01T00:00:00Z\n", sent)
 
     def test_ambiguous_title_refuses_without_sending_or_leaking_titles_to_log(self) -> None:
         r = self._run("Easy Swap")

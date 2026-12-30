@@ -6,8 +6,8 @@ import { appendAction } from "../../.local/share/agent-harness/change/actionlog.
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
 import { leftOpen, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { bareId, collectNotices, collectUpdate, noticeSetting, endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { actionLines, causedBy, field, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
+import { bareId, collectNotices, collectUpdate, noticeSetting, endNoticeOnce, jobAt, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { actionLines, askedAt, causedBy, field, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Pin } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import { about, landReady } from "../../.local/share/agent-harness/workflow_clients/land-ready.ts";
 import type { Combined, Left, Override, Protection, Question } from "../../.local/share/agent-harness/workflow_clients/land-ready.ts";
@@ -21,7 +21,7 @@ type Payload = {
   notifyThreadId?: string;
 };
 // What the steps after the merge need of a PR, as it was when the merge was sent.
-const noteOf = (repo: string, { pr, head, title, branch, body }: Pin) => ({ pr, head, title, plane: field(body, "Plane"),
+const noteOf = (repo: string, { pr, head, title, branch, body, repaired }: Pin) => ({ pr, head, title, ...(repaired ? { repaired } : {}), plane: field(body, "Plane"),
   left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "", caused: causedBy({ title, branch, body }, repo) });
 
 export function clients(p: Payload) {
@@ -253,6 +253,7 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
     run: p.change_id,
     threadId: notify.threadId,
     threadSource: notify.source,
+    job: jobAt(notify.threadId, askedAt(p.change_id)),
   }, { outcome, summary });
   const noticeRow = {
     ts: new Date().toISOString(),
@@ -399,7 +400,11 @@ workflow("land", {
       // In order, so of two batches with the same PRs one gets them all.
       for (const pr of prs.toSorted((a, b) => a - b)) await about(pr, io.take(pr, run.id));
       let personal = true;
-      for (const item of pins) if ((await io.admit(item, base, override)).bar !== "personal") personal = false;
+      for (const item of pins) {
+        const { bar, intent } = await io.admit(item, base, override);
+        if (bar !== "personal") personal = false;
+        if (intent.small) item.repaired = intent.small.repaired;
+      }
       return { pins, override, personal, base };
     });
     const required = await check("protection", "compose", () => io.protection(personal));
@@ -503,7 +508,7 @@ workflow("land", {
       // An override needs no review, but the message still says what a review found.
       const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
       const catchUp = noticeSetting() === "catch-up";
-      if (toOwner && !catchUp && !leftOpen(records, true).length) return;
+      if (toOwner && !catchUp && !leftOpen(records, true).length && !pins.some(item => item.repaired)) return;
       const usual = catchUp && toOwner ? "main" : await thread();
       const main = !toOwner ? await io.evidence("main").catch(() => "") : "";
       const groups = new Map<string, ReturnType<typeof noteOf>[]>();
@@ -541,24 +546,34 @@ workflow("land", {
       const failures: string[] = [];
       for (const [target, items] of groups) {
         const included = records.filter(r => items.some(item => item.pr === r.pr));
-        const message = [
+        const job = [...new Set(items.map(item => item.plane))].join(", ");
+        const repairs = toOwner ? items.filter(item => item.repaired).map(item => "Small repair: " + item.repaired) : [];
+        const open = leftOpen(included, toOwner);
+        const message = toOwner && !catchUp && !open.length ? repairs.join("\n") : [
           "Merged " + items.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
           ...(left.length && !toOwner ? [said(left)] : []),
           ...(closeNote && !toOwner ? [closeNote] : []),
-          ...leftOpen(included, toOwner),
+          ...repairs,
+          ...open,
         ].join("\n");
         const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));
         if (catchUp && (toOwner || routineCoordinator)) {
           const chat = toOwner ? "main" : "coordinator";
-          if (!await collectUpdate(ownerRun, chat, message)) failures.push("Could not save the merge for " + chat);
+          if (!await collectUpdate(ownerRun, chat, message, undefined, job)) {
+            failures.push("Could not save the merge for " + chat);
+            if (repairs.length) {
+              const { ok, detail } = await sendToThread(ownerRun, await thread(), repairs.join("\n"), job);
+              if (!ok) failures.push(detail);
+            }
+          }
           continue;
         }
         let sent = target !== usual && !(await io.evidence("open-thread", target).catch(() => ""))
           ? { ok: false, detail: "lead chat closed before send" }
-          : await sendToThread(ownerRun, target, message);
+          : await sendToThread(ownerRun, target, message, job);
         if (target !== usual) {
           safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
-          if (!sent.ok) sent = await sendToThread(ownerRun, usual, message);
+          if (!sent.ok) sent = await sendToThread(ownerRun, usual, message, job);
         }
         if (!sent.ok) failures.push(sent.detail);
       }

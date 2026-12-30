@@ -11,9 +11,9 @@ hook environment to require `land` everywhere on personal, or
 ## Before code
 
 Run `change intent intent.json` outside version control. Fill in the template
-and run the command again. Add `--ask` for shared repositories and changes
-to `shared_paths` in personal repositories. Other personal changes need
-a hashed intent without an owner card. The command hashes the following
+and run the command again. Add `--ask` for shared repositories,
+except for a small repair (`small` below), and for changes to `shared_paths`
+in personal repositories. Other personal changes need a hashed intent without an owner card. The command hashes the following
 fields in order as compact UTF-8 JSON with SHA-256.
 
 | Field | Required value |
@@ -26,25 +26,41 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
+| `small` | Only for a small repair of our own tests or agent set-up that the owner would not notice: `{"reason": "why the owner would not notice it", "repaired": "what was repaired, in one plain sentence"}`. Leave it out otherwise |
 
-`examples` is hashed last and only when present, so an intent approved before
+A request with `small` needs no card, also in a shared repository, because the
+owner does not want to be asked about such repairs. Personal work needs no
+card anyway, so `small` is refused there. It is hashed when present.
+It is refused when `reason` or `repaired` is empty, together with `exceptions`
+or `--ask`, and on a path listed in `shared_paths`. `land` saves `repaired` from
+the request for his next catch-up, where it stays until he has acknowledged it.
+A cut of a small repair always goes to the owner. The reviewers get both
+sentences and the list of what is never small. One of them who says it does not
+fit is enough: the lead repairs that, or `land` asks the owner. If the repair
+turns out differently, correct the request, run `change intent` and
+`change brief` again and put the two lines that changed in the PR body. That
+needs no card either while it stays small. Undo: revert the commit.
+
+`examples` is hashed only when present, so an intent approved before
 the field existed keeps its hash. `change intent` refuses a new or edited
 intent without it. `change brief` prints the examples first, and
 `change review` shows them to each reviewer.
 
-`--ask` also needs `recommendation` and `background`. `recommendation` is one
-plain sentence that tells the owner what you advise and why, for example "Yes:
-the page gets shorter and one revert undoes it." `background` is one short
-single-line paragraph starting with `YYYY-MM-DD` (what it is, why the owner has
-it, what happened with a number, what remains unproved and the source) or
-`Origin not found in the records, looked in …` naming the search. The owner's
-check-in shows a request as the first sentence of line 1, this background
-paragraph and this recommendation, so `--ask` also refuses a line 1 whose first
-sentence is over 120 characters. When the owner's own words start with a longer
-one, put a short sentence in front of them. Neither field is hashed, so they
-change no intent that is already approved, and only `--ask` reads them. A card
-that is already open for the same request text stays as it is, with or without
-the fields.
+`--ask` also needs `recommendation` and the four structured story fields
+(`what`, `happened`, `his_words`, `today`). `recommendation` is one plain
+sentence that tells the owner what you advise and why, for example "Yes: the
+page gets shorter and one revert undoes it." `what` says what the thing is and
+does for the owner; `happened` says what happened and when (with real
+`YYYY-MM-DD` dates); `his_words` quotes the owner with a `t3-citation://` or
+`t3-thread://` message link, or says `"he has not said anything on this, looked in …"` (or
+`"Origin not found in the records, looked in …"`) after checking; `today` says
+what is true today. The owner's check-in shows a request as the first sentence
+of line 1, this assembled story and this recommendation, so `--ask` also
+refuses a line 1 whose first sentence is over 120 characters. When the owner's
+own words start with a longer one, put a short sentence in front of them. None
+of these fields are hashed, so they change no intent that is already approved,
+and only `--ask` reads them. A card that is already open for the same request
+text stays as it is, with or without the fields.
 
 Before opening a new card, `change intent <file> --ask` runs a fresh reader
 (`workflow_clients/words_check.py`) that reads the board item's `Said:` T3
@@ -100,7 +116,7 @@ is deleted, no outside sign-in counts. Main interprets natural language and T3
 inline quotes. One message can answer several cards, also cards that opened
 after it, if it arrived before each answer. The gate checks the recorded
 choice for each card. Shared work requires fresh approval after any change
-to a hashed field.
+to a hashed field, except a small repair that stays small.
 
 `change verify-intent intent.json` and `change brief intent.json` verify
 the hash and any card and store the record under `coordinator/intents/<sha256>.json`
@@ -118,7 +134,8 @@ shows after the merge: `New for you: <one plain sentence>`, or `New for you:
 nothing new`. The sentence has at most 120 characters and says what the owner
 gets from the change, as a fact, with no ids, paths or code. Write what the
 change gives, not "you can now", because merged is not installed. Nothing
-refuses or stops a PR without the line; fleet-view only counts it.
+refuses or stops a PR without the line; fleet-view only counts it. A small
+repair takes the sentence from its request, and `change brief` prints it.
 
 ### The fault a repair names
 
@@ -349,7 +366,8 @@ own that needs its own mark.
 
 When a reviewer says that shared work does not fit what the owner approved, the
 record gets a serious finding for it, with an ID that ends in `-fits`: a doubt.
-The lead fixes it, or declines it with a reason. The owner reads a declined one
+The lead fixes it, or declines it with a reason. On a small repair a declined
+one goes to the owner before the merge. Otherwise the owner reads a declined one
 with its reason after the merge, if its reviewer still holds it. The next time that reviewer reads the change,
 the brief says how its doubt was answered. On personal work it is a finding that
 is not serious, but it is not small either: it needs a mark.
@@ -400,7 +418,13 @@ one, use `change settle 42 <finding-id>` with one answer.
   Check the linked release and keep small delays on the list until answered.
 
 Only small cuts may land without approval. Serious risks, weaker proof or
-safety, noticeable losses and added costs always need approval.
+safety, noticeable losses and added costs always need approval. When a `cut`
+or `--owner` settlement opens an owner card, pass a plain-English question and
+both answer meanings (`--question "..."`, `--approve "..."`, `--reject "..."`,
+addressed to "you" with no repo names or PR numbers) alongside the story fields
+`--happened "YYYY-MM-DD ..."` and `--today "..."` (plus optional `--what`,
+`--his-words`, or `--story-file FILE`; `what` and `his_words` default from the
+approved intent when present).
 
 Unrelated advice keeps its existing handling. Use `fixed`, `declined` with
 a reason or `follow-up` with a reason. An unrelated serious risk left for
@@ -553,7 +577,7 @@ happens in two rare cases:
    threads. Comments from bots and other people do not block.
 2. The review must be complete for each PR's head. On shared work an
    owner card opens when two different reviewers raised a doubt under the
-   approved text and one is still open: it is not marked `fixed`, has no owner
+   approved text (one is enough on a small repair) and one is still open: it is not marked `fixed`, has no owner
    card of its own, and its reviewer's latest answer still says that the work
    does not fit. The card shows only the open doubts, why the lead would merge
    all the same, and the number of other ones. Its key names every doubt
@@ -597,8 +621,9 @@ happens in two rare cases:
    reviewer took back or said again later is only
    counted, in one line for each PR. Main gets no such line. Main gets a message
    in timed or direct mode only when a serious finding was declined or, after an override, not
-   marked. It names only those, with the reason. In catch-up mode, Main saves
-   every receipt with those reasons. When no open lead takes a PR with unmarked
+   marked, or when a small repair landed. It names only those, with the reason, and
+   what was repaired. In catch-up mode, Main saves every receipt with both. If
+   that fails, the landing reports it, and Main gets only what was repaired, at once. When no open lead takes a PR with unmarked
    serious findings from the final review of the landed head, the Coordinator
    gets that warning at once. Declined
    serious findings and follow-ups stay in the Coordinator's regular bundle

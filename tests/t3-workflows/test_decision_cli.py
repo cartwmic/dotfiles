@@ -73,7 +73,13 @@ CARD = {
     },
 }
 BACKGROUND = "2026-01-01 Order search took 3 minutes. The new index is untested."
-PAYLOAD = {"background": BACKGROUND, "key": "k1", "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"], "replyThreadId": "reply-thread", "urgent": False}
+STORY = {
+    "what": "Order search indexes store receipts so queries finish in under a second.",
+    "happened": "2026-01-01 Order search took 3 minutes during peak load.",
+    "his_words": "he has not said anything on this, looked in Main chat and Plane",
+    "today": "The new index is built on the branch and untested in production.",
+}
+PAYLOAD = {"story": STORY, "key": "k1", "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"], "replyThreadId": "reply-thread", "urgent": False}
 
 
 class Base(unittest.TestCase):
@@ -337,21 +343,46 @@ class Open(Base):
         return r
 
     def test_missing_origin_preserves_the_draft_for_its_author(self):
-        bad = dict(PAYLOAD, background="No date.", choices=[{"label": "yes"}, "no"])
+        bad = dict(PAYLOAD, story=dict(STORY, his_words="No link here."), choices=[{"label": "yes"}, "no"])
         refused = self.refused_question(bad)
+        self.assertIn("his_words", refused.stderr)
         saved = Path(refused.stderr.split("Draft saved at ")[1].splitlines()[0])
         self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(saved.read_text()), bad)
-        for origin in ("2026-02-30 Invalid date", "Origin not found in the records, looked in "):
-            self.refused_question(dict(PAYLOAD, background=origin))
-        unknown = "Origin not found in the records, looked in the project notes."
-        result = self.open(json.dumps(dict(PAYLOAD, background=unknown)), env=self.replies(json.dumps({"id":"r","status":"waiting"})))
+        # Generic filler from #3388 must be refused
+        filler_3388 = "2026-12-30 The review of change 3388 in cartwmic/dotfiles left one issue unresolved. The lead needs your decision before the change can go ahead."
+        ref_filler = self.refused_question(dict(PAYLOAD, story=dict(STORY, happened=filler_3388)))
+        self.assertIn("generic filler", ref_filler.stderr)
+        # Valid citation link or top-level story fields open and propagate story in the workflow payload
+        cited = dict(STORY, his_words='He asked ["make it fast"](t3-citation://v1/env/t1/m1).')
+        top_level = {k: v for k, v in PAYLOAD.items() if k != "story"}
+        top_level.update(cited)
+        result = self.open(json.dumps(top_level), env=self.replies(json.dumps({"id": "r-story-1", "status": "waiting"})))
         self.assertEqual(result.returncode, 0, result.stderr)
+        sent_argv = json.loads(self.calls.read_text(encoding="utf-8").splitlines()[-1])["argv"]
+        sent_payload = json.loads(sent_argv[sent_argv.index("--input") + 1])
+        self.assertEqual(sent_payload["story"], cited)
 
     def test_requires_background(self):
-        for bad in [None, {}, " ", "2026-01-01", BACKGROUND + "\nextra"]:
-            with self.subTest(bad=bad):
-                self.assertIn("background", self.refused_question(dict(PAYLOAD, background=bad)).stderr)
+        for field in ("what", "happened", "his_words", "today"):
+            with self.subTest(missing=field):
+                bad_story = {k: v for k, v in STORY.items() if k != field}
+                err = self.refused_question(dict(PAYLOAD, story=bad_story)).stderr
+                self.assertIn(field, err)
+        # Import stories markdown into card-paragraphs.json + card-numbers.json
+        md_file = self.tmp / "stories.md"
+        md_file.write_text("### Pump check <!-- a1b2c3d4 -->\nWhat it is. Today it waits.\n\n**Yes** starts it. **No** skips it.\n", encoding="utf-8")
+        fake_q = json.dumps([{"runId": "a1b2c3d4deadbeef", "name": "decision"}])
+        r_imp = subprocess.run(
+            [sys.executable, str(REPO / "dot_local/bin/executable_decision-open"), "--import-stories", str(md_file)],
+            capture_output=True, text=True,
+            env={**self.env, "DECISION_T3_BIN": str(self.fake_t3(DISPATCH)), "FAKE_QUESTIONS": fake_q},
+        )
+        self.assertEqual(r_imp.returncode, 0, r_imp.stderr)
+        stored = json.loads((Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "card-paragraphs.json").read_text(encoding="utf-8"))
+        self.assertIn("Pump check", stored["a1b2c3d4deadbeef"])
+        nums = json.loads((Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "card-numbers.json").read_text(encoding="utf-8"))
+        self.assertEqual(nums["by_run"]["a1b2c3d4deadbeef"], 201)
 
     def test_a_card_with_no_recommendation_or_only_the_generic_one_is_refused_and_nothing_opens(self):
         without = {k: v for k, v in PAYLOAD.items() if k != "recommendation"}
@@ -834,7 +865,7 @@ class WordsCheckOnTheCard(Base):
             "lines": ["1. Keep it small and add an off switch."], "exclusions": [],
             "plane": "Plane: SHOP-7", "design": design, "exceptions": [],
             "examples": ["You flip the off switch and the loop stops."],
-            "recommendation": self.ADVICE, "background": BACKGROUND, **fields,
+            "recommendation": self.ADVICE, "story": STORY, **fields,
         }), encoding="utf-8")
         before = path.read_text(encoding="utf-8")
         env = {**self.env, "FAKE_START": json.dumps({"runId": "card-1"}), "FAKE_QUESTIONS": json.dumps(list(cards)), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
@@ -848,20 +879,25 @@ class WordsCheckOnTheCard(Base):
         return [call["argv"] for call in self.t3_calls() if call["argv"][1] == "start"]
 
     def test_unknown_origin_requires_places_checked_and_keeps_the_request(self):
-        for origin in ("No date", "2026-02-30 Invalid", "Origin not found in the records, looked in "):
-            r, path, before = self.request(background=origin)
-            self.assertIn("background", r.stderr)
+        for bad_story in (
+            dict(STORY, his_words="No link at all"),
+            dict(STORY, happened="The review left one issue unresolved."),
+        ):
+            r, path, before = self.request(story=bad_story)
+            self.assertNotEqual(r.returncode, 0)
             self.assertEqual(path.read_text(), before)
             self.assertFalse(self.starts())
-        note = "Origin not found in the records, looked in the decision log."
-        r, _, _ = self.request(background=note)
+        r, _, _ = self.request(story=STORY)
         self.assertEqual(r.returncode, 0, r.stderr)
         args = self.starts()[0]
-        self.assertEqual(json.loads(args[args.index("--input") + 1])["background"], note)
+        sent = json.loads(args[args.index("--input") + 1])
+        self.assertIn("Order search indexes store receipts", sent["background"])
+        self.assertEqual(sent["story"]["his_words"], "he has not said anything on this, looked in Main chat and Plane")
 
     def test_new_approval_needs_background(self):
-        r, _, _ = self.request(background="")
-        self.assertIn("background", r.stderr)
+        r, _, _ = self.request(story={"what": "", "happened": "", "his_words": "", "today": ""})
+        for field in ("what", "happened", "his_words", "today"):
+            self.assertIn(field, r.stderr)
         self.assertFalse(self.starts())
 
     def test_a_request_with_no_recommendation_opens_no_card_and_the_message_says_what_to_add(self):
@@ -988,7 +1024,7 @@ def watchdog_failure(outcome):
 
 
 def open_card_payload(key, item=None):
-    payload = {"background": BACKGROUND, "key": key, "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"]}
+    payload = {"story": STORY, "key": key, "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"]}
     if item is not None:
         payload["item"] = item
     return payload
@@ -1176,6 +1212,30 @@ class Close(SupersedeBase):
         self.assertEqual(self.close(["pr-12"]).returncode, 64)
         self.assertEqual(self.argv_calls(), [])
         self.assertEqual([r["outcome"] for r in self.workflow_rows()], ["card-close-usage", "card-close-usage"])
+
+    def test_import_stories_preserves_existing_saved_stories_and_logs_counts_and_help_names_story_fields(self):
+        help_r = self.run_cmd(OPEN, ["--help"])
+        self.assertEqual(help_r.returncode, 0)
+        for field in ('"what"', '"happened"', '"his_words"', '"today"'):
+            self.assertIn(field, help_r.stdout)
+        stories_file = self.tmp / "state" / "agent-ops" / "card-paragraphs.json"
+        stories_file.parent.mkdir(parents=True, exist_ok=True)
+        stories_file.write_text(json.dumps({"bbbbbbbb11111111": "Existing saved story stays intact."}), encoding="utf-8")
+        md = self.tmp / "stories.md"
+        md.write_text("### New card <!-- aaaaaaaa -->\n\nImported story body.\n", encoding="utf-8")
+        qs = [
+            {"runId": "aaaaaaaa11111111", "title": "A", "request": {"data": {"decision": "Old A"}}},
+            {"runId": "bbbbbbbb11111111", "title": "B", "request": {"data": {"decision": "Old B"}}},
+        ]
+        r = self.run_cmd(OPEN, ["--import-stories", str(md)], env={"FAKE_QUESTIONS": json.dumps(qs)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        saved = json.loads(stories_file.read_text(encoding="utf-8"))
+        self.assertIn("Imported story body.", saved["aaaaaaaa11111111"])
+        self.assertEqual(saved["bbbbbbbb11111111"], "Existing saved story stays intact.")
+        rec = self.records()[-1]
+        self.assertEqual(rec["outcome"], "imported")
+        self.assertEqual(rec["imported_count"], 1)
+        self.assertEqual(rec["backfilled_count"], 0)
 
     def test_no_outcome_of_decision_close_is_one_the_watchdog_counts_as_a_failure(self):
         self.cards = [listed_card("a", item="pr-12")]

@@ -181,6 +181,9 @@ const T3_SCHEMA = `
 CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, updated_at TEXT NOT NULL, archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL DEFAULT '{}', provider_instance_id TEXT);
 CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, completed_at TEXT, ordinal INTEGER, requested_at TEXT);
 CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT, role TEXT NOT NULL, streaming INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL);
+CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY, stream_id TEXT, application_event_version INTEGER, aggregate_kind TEXT, event_type TEXT, occurred_at TEXT, payload_json TEXT);
+CREATE INDEX orchestration_events_v2_run_updated_idx ON orchestration_events(stream_id, sequence) WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND event_type = 'run.updated';
+CREATE TABLE workflow_steps (run_id TEXT, name TEXT, status TEXT);
 CREATE TABLE scheduled_tasks (task_id TEXT PRIMARY KEY, thread_id TEXT, enabled INTEGER NOT NULL);
 CREATE TABLE workflow_runs (run_id TEXT PRIMARY KEY, input_json TEXT, ended_at TEXT);
 CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
@@ -233,6 +236,8 @@ function makeT3Db(file, rows = {}) {
   // messages {id, thread, role, at (ms since epoch), createdBy, text, streaming, extra (payload fields)}; tasks {thread, enabled}
   for (const m of rows.messages || []) sql.push(`INSERT INTO orchestration_v2_projection_messages VALUES (${sqlq(m.id)}, ${sqlq(m.thread)}, NULL, NULL, ${sqlq(m.role || 'assistant')}, ${m.streaming ? 1 : 0}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(JSON.stringify({ createdBy: m.createdBy ?? 'agent', text: m.text ?? 'a message', ...(m.extra || {}) }))});`);
   for (const [i, k] of (rows.tasks || []).entries()) sql.push(`INSERT INTO scheduled_tasks VALUES ('task${i}', ${sqlq(k.thread)}, ${k.enabled === false ? 0 : 1});`);
+  for (const e of rows.watchEvents ?? []) sql.push(`INSERT INTO orchestration_events VALUES (NULL, ${sqlq(e.thread)}, 2, 'thread', ${sqlq(e.type ?? 'thread.pull-request-link-updated')}, ${sqlq(e.time)}, ${sqlq(JSON.stringify(e.link))});`);
+  for (const id of rows.answered ?? []) sql.push(`INSERT INTO workflow_steps VALUES (${sqlq(id)}, 'log-answered', 'completed');`);
   // workflowRuns {input, ended}
   for (const [i, w] of (rows.workflowRuns || []).entries()) sql.push(`INSERT INTO workflow_runs VALUES ('wr${i}', ${sqlq(JSON.stringify(w.input))}, ${sqlq(w.ended ? minsAgo(1) : null)});`);
   for (const [i, q] of (rows.requests || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('rq${i}', ${sqlq(q.thread)}, ${sqlq(q.status)});`);
@@ -418,7 +423,8 @@ fs.writeFileSync(mistakesMode, 'url');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('mistakes-report', `m=$(cat '${mistakesMode}')\ncase "$m" in url) echo "building"; echo "https://shartifacts.example/a/mistakes-1";; nourl) echo "done";; fail) echo "report broke" >&2; exit 1;; esac`);
 fs.mkdirSync(path.join(os.homedir(), '.local/share/chezmoi'), { recursive: true }); // where the Monday job starts the cases
 process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases', 'exit 0');
-process.env.STEWARD_AGENT_CHECK_BIN = fakeBin('agent-check', 'exit 0');
+process.env.STEWARD_AGENT_CHECK_BIN = fakeBin('agent-check', `mkdir -p "${tmpState}/agent-ops"
+echo '{"action":"utility-sample","rule":"unverified-assertion","sampled":1,"errors":0,"outcome":"ok","action_id":"'$$'","ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}' >> "${tmpState}/agent-ops/agent-check-utility.jsonl"`);
 const setMistakes = (m) => fs.writeFileSync(mistakesMode, m);
 // `t3-link-renew --json` as link-renew-daily runs it: the mode file holds its stdout (or \`exit:N\`: no output, that exit code).
 const linkMode = path.join(tmpRoot, 'link-mode');
@@ -751,7 +757,13 @@ process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 const t3Calls = () => (fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 // `t3 thread configure` (a steward giving its saved thread today's model) is kept apart, so a scenario that counts messages counts messages only.
 const isConfigure = (c) => c.args[1] === 'configure';
-const sends = () => t3Calls().filter((c) => !isConfigure(c) && c.args[1] !== 'settle');
+const withoutJob = (c) => {
+  if (!c.args.includes('send') || c.args.includes('--wait')) return c;
+  const found = /^(?:Job: .+\nSeat: as \S+\n)|\nJob: .+\nSeat: as \S+\s*$/.exec(c.stdin);
+  if (!found) throw new Error('a message without its job and seat: ' + c.stdin);
+  return c.args.includes('coord-thread') || c.args.includes('a6ef7baf-c273-4a3e-91f8-535cef4d7aaf') ? { ...c, full: c.stdin, stdin: c.stdin.replace(found[0], '') } : c;
+};
+const sends = () => t3Calls().filter((c) => !isConfigure(c) && c.args[1] !== 'settle').map(withoutJob);
 const configures = () => t3Calls().filter(isConfigure).map((c) => c.args);
 
 const Option = {

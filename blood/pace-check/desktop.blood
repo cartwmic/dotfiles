@@ -9,9 +9,15 @@ pub fn accepts_holds(previous: Option<DesktopHolds>, incoming: DesktopHolds) -> 
     incoming.revision > old.revision || (incoming.revision == old.revision && std.json.encode(incoming.plans) == std.json.encode(old.plans))
 }
 
+pub fn effective_stops(q: HoldQueue) -> Vec<StoppedPlan> {
+    let all = q.stopped_plans.clone()
+    for sp in q.desktop_stops { all.push(sp.clone()) }
+    all
+}
+
 pub fn desktop_holds(queue: HoldQueue, plan: str) -> bool {
-    let .Some(state) = queue.desktop else { return false }
-    state.plans.contains(plan)
+    for sp in queue.desktop_stops { if sp.plan == plan { return true } }
+    false
 }
 
 @derive(std.Json)
@@ -20,16 +26,53 @@ pub struct DesktopHolds {
     pub plans: Vec<str>
 }
 
-priv fn receive_holds(paths: Paths, raw: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+priv fn receive_holds(paths: Paths, raw: str, now: std.time.Timestamp, timer: std.time.Timer) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
     let incoming = try { std.json.decode<DesktopHolds>(raw)? } catch { std.json.Bad { .. } => return false }
     let .Some(lock) = acquire_lock(paths) else { return false }
     let saved = false
-    if read_queue_strict(paths) is .Ok(q) && accepts_holds(q.desktop, incoming) {
-        q.desktop = .Some(incoming)
-        saved = write_json_atomic(paths.queue_file, q)
+    if read_queue_strict(paths) is .Ok(q) {
+        let old = DesktopHolds { revision: q.desktop_revision, plans: [] }
+        for sp in q.desktop_stops { old.plans.push(sp.plan.clone()) }
+        if accepts_holds(.Some(old), incoming) {
+            let stops: Vec<StoppedPlan> = []
+            for name in incoming.plans {
+                let hold = StoppedPlan { plan: name.clone(), stopped_at: std.time.format_rfc3339(now), reason: "stopped on desktop" }
+                for prior in q.desktop_stops { if prior.plan == name { hold = prior.clone() } }
+                stops.push(hold)
+            }
+            q.desktop_stops = stops
+            q.desktop_revision = incoming.revision
+            saved = write_queue(paths, q)
+        }
     }
     std.sys.Fs.Lock.release(move lock)
-    saved
+    if !saved { return false }
+    let confirmed = true
+    let exempt: Vec<str> = []
+    for name in incoming.plans {
+        if interrupt_plan(paths, name, "stopped on desktop", exempt, incoming.revision, now, timer) != 0 { confirmed = false }
+    }
+    let .Ok(current) = read_queue_strict(paths) else { return false }
+    confirmed && current.desktop_revision == incoming.revision
+}
+
+priv fn capture_desktop(paths: Paths, revision: u64, plan: str, ids: [str]) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(lock) = acquire_lock(paths) else { return false }
+    let ok = false
+    if read_queue_strict(paths) is .Ok(q) && q.desktop_revision == revision && desktop_holds(q, plan) {
+        let stops: Vec<StoppedPlan> = []
+        for sp in q.desktop_stops {
+            let next = sp.clone()
+            if next.plan == plan {
+                for id in ids { if !next.threads.contains(id) { next.threads.push(id.clone()) } }
+            }
+            stops.push(next)
+        }
+        q.desktop_stops = stops
+        ok = write_queue(paths, q)
+    }
+    std.sys.Fs.Lock.release(move lock)
+    ok
 }
 
 @derive(std.Json)
@@ -56,13 +99,6 @@ priv fn follows_desktop() -> bool needs { std.sys.Env, std.sys.Fs } {
     (read_opt(path) ?? "").trim() == "on"
 }
 
-priv fn confirmed_host(paths: Paths, plan: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if !follows_desktop() { return .None }
-    let .Ok(q) = read_queue_strict(paths) else { return .None }
-    if q.revision != q.confirmed_revision || q.confirmed_environment.is_empty() || is_plan_stopped(q, plan).is_none() { return .None }
-    .Some(q.confirmed_environment)
-}
-
 priv fn sync_holds(paths: Paths, timer: std.time.Timer) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if !follows_desktop() { return true }
     let home = env_or("HOME", "")
@@ -76,7 +112,7 @@ priv fn sync_holds(paths: Paths, timer: std.time.Timer) -> bool needs { std.sys.
         if read_queue_strict(paths) is .Ok(current) && current.revision == snapshot.revision {
             current.confirmed_environment = environment
             current.confirmed_revision = snapshot.revision
-            confirmed = write_json_atomic(paths.queue_file, current)
+            confirmed = write_queue(paths, current)
         }
         std.sys.Fs.Lock.release(move lock)
     }
@@ -85,4 +121,29 @@ priv fn sync_holds(paths: Paths, timer: std.time.Timer) -> bool needs { std.sys.
     append_log(paths, row)
     if !confirmed { std.sys.Stdio.eprintln("agent-host did not confirm desktop holds. Work may still be running there. The next tick will retry.") }
     confirmed
+}
+
+priv fn helper_plans(paths: Paths, id: str) -> Result<Vec<str>, str> needs { std.sys.Fs, sqlite.SqlShim } {
+    let sql = "WITH RECURSIVE family(id) AS (SELECT ?1 UNION SELECT json_extract(t.payload_json,'$.lineage.parentThreadId') FROM family f JOIN orchestration_v2_projection_threads t ON t.thread_id=f.id WHERE json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent') SELECT COALESCE(json_extract(t.payload_json,'$.providerInstanceId'),json_extract(t.payload_json,'$.modelSelection.instanceId'),''),COALESCE(json_extract(t.payload_json,'$.modelSelection.model'),'') FROM family f JOIN orchestration_v2_projection_threads t ON t.thread_id=f.id WHERE f.id<>?1"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, id, "", 1, 2)? } catch { sqlite.DbErr { .. } => return .Err("cannot verify helper ancestry") }
+    let plans: Vec<str> = []
+    let i: u64 = 0
+    while i + 1u64 < rows.len() {
+        plans.push(normalize_plan(rows[i], rows[i + 1u64]))
+        i += 2u64
+    }
+    .Ok(plans)
+}
+
+priv fn inherit_desktop_stop(paths: Paths, mut q: HoldQueue, id: str) -> bool needs { std.sys.Fs, sqlite.SqlShim } {
+    if q.desktop_stops.is_empty() || id.is_empty() { return true }
+    let .Ok(plans) = helper_plans(paths, id) else { return false }
+    let stops: Vec<StoppedPlan> = []
+    for sp in q.desktop_stops {
+        let next = sp.clone()
+        if plans.contains(next.plan) && !next.threads.contains(id) { next.threads.push(id.clone()) }
+        stops.push(next)
+    }
+    q.desktop_stops = stops
+    true
 }

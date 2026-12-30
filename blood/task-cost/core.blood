@@ -20,6 +20,7 @@ pub struct Turn {
     pub provider: str,
     pub model: str,
     pub tokens: Vec<u64>,
+    pub nearest: bool = false,
 }
 
 /// Dollars of one cost row that went to one chat. `thread` is empty when no turn matched.
@@ -29,6 +30,7 @@ pub struct Share {
     pub provider: str,
     pub model: str,
     pub dollars: f64,
+    pub nearest: bool = false,
 }
 
 /// A chat's direct tie to a task: the task key and which link gave it.
@@ -123,9 +125,10 @@ pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
             if t.day != c.day || t.provider != c.provider { continue }
             let name = if t.model.is_empty() { only_model(costs, t.day, t.provider) } else if has_row(costs, t.day, t.provider, t.model) { t.model.clone() } else { plain_model(t.model) }
             if name != c.model { continue }
-            let w = weights.lookup(t.thread) ?? [0u64, 0u64, 0u64, 0u64]
+            let wkey = if t.nearest { "${t.thread}\x01near" } else { t.thread.clone() }
+            let w = weights.lookup(wkey) ?? [0u64, 0u64, 0u64, 0u64]
             for k in 0u64..KINDS { w[k] = w[k] + t.tokens[k] }
-            weights.insert(t.thread.clone(), w)
+            weights.insert(wkey, w)
         }
         let per: Map<str, f64> = Map.new()
         let row_total = c.outside
@@ -148,11 +151,13 @@ pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
         per.for_each { _th, d => placed_total = placed_total + d }
         let scale = if placed_total > c.t3_cap && placed_total > 0.0 { c.t3_cap / placed_total } else { 1.0 }
         let kept = 0.0
-        per.for_each { th, d =>
+        per.for_each { wkey, d =>
             let sd = d * scale
             if sd > 0.0 {
                 kept = kept + sd
-                out.push(Share { day: c.day.clone(), thread: th.clone(), provider: c.provider.clone(), model: c.model.clone(), dollars: sd })
+                let is_near = wkey.ends_with("\x01near")
+                let real_th = if is_near { wkey[0u64..(wkey.len() - 5u64)].clone() } else { wkey.clone() }
+                out.push(Share { day: c.day.clone(), thread: real_th, provider: c.provider.clone(), model: c.model.clone(), dollars: sd, nearest: is_near })
             }
         }
         let unplaced = row_total - kept

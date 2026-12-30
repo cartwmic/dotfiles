@@ -73,7 +73,7 @@ class Delivery(unittest.TestCase):
 
     def deliveries(self):
         return re.sub(r'Earlier update \(.*?\). Later corrections take precedence. ', '',
-                      self.calls.read_text()).replace('Agent update from source:\n','').splitlines()
+                      re.sub(r'\nJob: .+\nSeat: as \S+(?=\n|$)', '', self.calls.read_text())).replace('Agent update from source:\n','').splitlines()
 
     def history(self):
         data = self.home/'.t3/userdata'
@@ -120,7 +120,7 @@ class Delivery(unittest.TestCase):
                            extra_env={'T3_ACP_MCP_NODE': str(bridge)})
         self.assertIn('main save-correction', result.stderr)
         self.assertIn('do not resend', result.stderr)
-        self.assertEqual(json.loads(self.calls.read_text())['message'].splitlines()[1:], text.splitlines())
+        self.assertEqual(json.loads(self.calls.read_text())['message'].splitlines()[1:-2], text.splitlines())
         queue = self.state/'waiting-main.json'
         self.assertEqual(len(json.loads(queue.read_text())), 1)
         self.send('main', 'save-correction', text=text)
@@ -224,6 +224,9 @@ print('{"structuredContent":{"delivery":"steered"}}')
         self.send('flush')
         self.send('flush')
         self.assertEqual(self.deliveries(), ['main-chat', 'first', '', 'second'])
+        named = re.findall(r'as source at (\S+Z)', self.calls.read_text().splitlines()[-2])
+        self.assertEqual(len(named), 2, 'the source may have changed its job between the two updates')
+        self.assertLess(named[0], named[1])
 
     def test_correction_reports_missing_quote_and_never_waits(self):
         self.send('main','correction',text='Revised to four')
@@ -281,7 +284,7 @@ with sqlite3.connect(Path.home()/'.t3/userdata/statev2.sqlite') as db:
     first = db.execute('select count(*) from received').fetchone()[0] == 1
 sys.exit(int(first))
 """)
-        self.send('coordinator','routine',text='old estimate')
+        self.send('coordinator','routine','--job','AGENT-7',text='old estimate')
         self.send('coordinator','routine',text='new estimate')
         self.send('flush',ok=False)
         with sqlite3.connect(db) as conn:
@@ -296,11 +299,11 @@ sys.exit(int(first))
         with sqlite3.connect(db) as conn:
             rows = [json.loads(r[0])['text'] for r in conn.execute("select payload_json from received where thread_id='coord'")]
         self.assertEqual(len(rows), 2)
+        self.assertRegex(rows[0], r'\nJob: AGENT-7, as source at \S+Z\nSeat: as coord\n\Z')
         self.assertIn('old estimate', rows[0])
         self.assertIn('new estimate', rows[0])
-        self.assertTrue(rows[1].endswith('Agent update from source:\nlater update\n'))
-        self.assertNotIn('old estimate', rows[1])
-        self.assertNotIn('new estimate', rows[1])
+        self.assertNotIn('estimate', rows[1])
+        self.assertRegex(rows[1], r'Agent update from source:\nlater update\nJob: as source at \S+Z\nSeat: as coord\n\Z')
 
     def test_real_tick_retries_and_measures_both_chats(self):
         data = self.home/'.t3/userdata'

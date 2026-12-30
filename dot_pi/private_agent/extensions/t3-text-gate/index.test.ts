@@ -58,6 +58,14 @@ test("a call the gate passes goes through", async (t) => {
 	assert.equal(await guard({ script: gate("sys.exit(10)") })(respond({ body: "text" }), ctx), undefined);
 });
 
+test("Pi passes the corrected options to the tool without changing its other arguments", async (t) => {
+	scratchHome(t);
+	const input = { task: "read", target: { model: "opus", options: { effort: "high" } } };
+	const script = gate('print(json.dumps({"input": {"target": {"model": "opus", "options": {"effort": "low"}}}})); sys.exit(10)');
+	assert.equal(await guard({ script })(respond(input, "mcp__t3-code__delegate_task"), ctx), undefined);
+	assert.deepEqual(input, { task: "read", target: { model: "opus", options: { effort: "low" } } });
+});
+
 test("when the gate did not run, a call with text is refused and one without text passes", async (t) => {
 	scratchHome(t);
 	// real-clock: the last helper must outlive the gate timeout to check which calls are refused

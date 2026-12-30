@@ -337,29 +337,71 @@ function cutReport(record, open) {
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { activeComments, approvedFinding, answerProblem, addMark, markKey, markQuestion, needsAnswer, noted, openReasons, refusedBefore, repairList } = require(root + "/change/review.ts");
+  const { activeComments, approvedFinding, answerProblem, addMark, markKey, markQuestion, needsAnswer, noted, openReasons, ownerQuestionProblem, refusedBefore, repairList } = require(root + "/change/review.ts");
   const { landIo, readRecord, requiredReviewers } = require(root + "/workflow_clients/land-io.ts");
   const { reviewers } = loadSeatModels();
   let record = readRecord(repo, Number(arg));
   if (!record?.rounds.length) throw Error("There is no review of #" + arg + ". Run change review " + arg);
   const io = landIo({ repo, projectPath: process.cwd() });
   const required = await requiredReviewers(record, reviewers, io.evidence);
-  let owner = rest.includes("--owner");
-  const [id, choice, detail = "", ...extra] = rest.filter(word => word !== "--owner");
+  const { extractStory, formatStory, storyProblem } = require(root + "/change/intent.ts");
+  let owner = false;
+  const storyFlags = {};
+  const positional = [];
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i];
+    if (w === "--owner") { owner = true; continue; }
+    if (w === "--story-file" && i + 1 < rest.length) {
+      Object.assign(storyFlags, JSON.parse(fs.readFileSync(rest[++i], "utf8")));
+      continue;
+    }
+    if ((w === "--what" || w === "--happened" || w === "--his-words" || w === "--today" || w === "--question" || w === "--approve" || w === "--reject") && i + 1 < rest.length) {
+      storyFlags[w.slice(2).replace("-", "_")] = rest[++i];
+      continue;
+    }
+    positional.push(w);
+  }
+  const [id, choice, detail = "", ...extra] = positional;
   const finding = record.findings.find(item => item.id === id);
   const approved = finding && approvedFinding(finding);
   const mark = approved && choice === "wrong" ? "declined" : approved && choice === "cut" ? "follow-up" : choice;
   const reason = approved && choice === "cut" ? extra[1] || "" : detail;
   if (id) {
     const given = { mark, reason, at: new Date().toISOString(), card: "" };
+    let intentDoc = {};
+    try { intentDoc = JSON.parse(fs.readFileSync(path.join(state, "intents", record.rounds.at(-1).intent + ".json"), "utf8")); } catch {}
     if (approved) {
       if (choice === "wrong" && extra.length === 1 && !owner) given.proof = extra[0];
       else if (choice === "cut" && extra.length === 3) {
-        owner = owner || detail !== "small" || finding.serious;
+        const { small } = intentDoc;
+        owner = owner || detail !== "small" || finding.serious || !!small;
         given.cut = { impact: detail, loss: extra[0], recommendation: extra[2], list: sittingItem(), comment: "pending" };
       } else if (choice !== "fixed" || extra.length || owner)
         throw Error("Use fixed 'repair', wrong 'claim and rebuttal' 'evidence reference', or cut small|noticeable|safety|proof|cost 'loss' 'reason' 'recommendation'");
     } else if (extra.length || (owner && mark === "fixed")) throw Error("Use change settle <pr> <finding-id> fixed|declined|follow-up [reason] [--owner] for unrelated advice");
+    let settleStory = null;
+    if (owner) {
+      const fromIntent = extractStory(intentDoc);
+      const fromFlags = extractStory(storyFlags);
+      const merged = {
+        what: fromFlags.what || fromIntent.what,
+        happened: fromFlags.happened,
+        his_words: fromFlags.his_words || fromIntent.his_words,
+        today: fromFlags.today,
+      };
+      const problem = storyProblem(merged, false);
+      if (problem) {
+        throw Error("Cannot ask the owner for " + id + ": " + problem + " Pass --what, --happened, --his-words, --today (or --story-file <json>).");
+      }
+      const qProblem = ownerQuestionProblem(storyFlags.question, storyFlags.approve, storyFlags.reject, merged);
+      if (qProblem) {
+        throw Error("Cannot ask the owner for " + id + ": " + qProblem + " Pass --question, --approve, --reject (or set them in --story-file <json>).");
+      }
+      given.question = storyFlags.question.trim();
+      given.approveText = storyFlags.approve.trim();
+      given.rejectText = storyFlags.reject.trim();
+      settleStory = merged;
+    }
     given.card = owner ? "asking" : "";
     const checked = current => {
       if (current.findings.find(item => item.id === id)?.breaks !== finding?.breaks)
@@ -399,9 +441,8 @@ async function settle() {
       }
       if (owner) {
         if (given.card === "asking") {
-          const background = given.at.slice(0, 10) + " The review of change " + record.pr + " in " + record.repo +
-            " left one issue unresolved. The lead needs your decision before the change can go ahead.";
-          given.card = askCard({ ...markQuestion(record, id, given), background });
+          const background = formatStory(settleStory);
+          given.card = askCard({ ...markQuestion(record, id, given), story: settleStory, background });
           console.log("Asked the owner: card " + given.card);
           if (given.cut) record = await io.addUnlessHeld(record.pr, checked);
         }
@@ -526,7 +567,7 @@ change brief <file>                                print what building it needs
 change verify-intent <file>                        check that an approved request is unchanged
 change closeout <file>                             account for every line of a request
 change review <pr>                                 start the review of a pull request
-change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | cut small|noticeable|safety|proof|cost "loss" "why" "recommendation"]
+change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | cut small|noticeable|safety|proof|cost "loss" "why" "recommendation" [--question "..." --approve "..." --reject "..." --happened "YYYY-MM-DD ..." --today "..."]]
 change circles-grade <pr> <round> right|wrong "<reason>" [--repo owner/repo]
 change circles-counts [--json]                     count review-circle alerts, right and wrong, per source
 change replay <id>                                 print what the log holds about one change
@@ -562,8 +603,8 @@ function main() {
       throw Error("Use change intent [file] or change intent <file> --ask [--send-with-missing]");
     }
     if (!fs.existsSync(file)) {
-      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], background: "", recommendation: "" });
-      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. An empty repo becomes the one of the checkout you run this in. For --ask, give a recommendation and background (one short paragraph starting with YYYY-MM-DD, what it is, why you have it, what happened with a number, what remains unproved and the source, or “Origin not found in the records, looked in …” naming the search). Run change intent " + file + " (add --ask for shared work).");
+      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], what: "", happened: "", his_words: "", today: "", recommendation: "" });
+      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. An empty repo becomes the one of the checkout you run this in. For --ask, give a recommendation and the four story fields: what (what it is and does), happened (what happened and when, with real YYYY-MM-DD dates), his_words (his words with a t3-citation:// or t3-thread:// link, or \"he has not said anything on this, looked in <places>\"), and today (what is true today). Run change intent " + file + " (add --ask for shared work, except for a small repair: see CONTRACT.md).");
       return { template: true };
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -572,6 +613,7 @@ function main() {
     if (!record.examples && record.sha256 !== sha256) throw Error('Add examples to ' + file + ': a few plain sentences on what the owner will be able to do, each one something a test can check. Sample:\n  "examples": ["You run undo and the last change is gone from every machine.", "You open the page on your phone and see today\'s runs."]');
     if (record.sha256 !== sha256) record.card = "";
     record.sha256 = sha256;
+    if (ask && record.small !== undefined) throw Error("A small repair is not asked about. Take out small to ask the owner");
     if (ask) record.card = askOwner(record, sendWithMissing, file);
     write(file, record);
     if (ask) store(record);
@@ -591,7 +633,8 @@ function main() {
   const bar = resolveBarWithPaths(loadBars(), remoteHost + "/" + record.repo, []);
   if (!bar) throw Error("Resolve repository bar before preparing a brief");
   // Only land has the pinned diff needed to escalate shared paths.
-  if (bar.bar === "shared" && !record.card) throw Error("Run change intent " + file + " --ask for an owner card");
+  if (record.small && bar.bar === "personal") throw Error("Work here needs no card. Take out small");
+  if (bar.bar === "shared" && !record.card && !record.small) throw Error("Run change intent " + file + " --ask for an owner card");
   const card = record.card ? evidence("card", record.card) : null;
   if (card) authorize(record, card);
   store(record);
@@ -604,13 +647,15 @@ function main() {
       "Before review fill " + reportForm(record).file + ". Keep the owner’s words in asked only. In observations give each action and result a name, then use its name in the evidence arrays for every applicable line, example and ask. Write not_done for gaps.",
       'Example observation: "saved": {"kind":"use","version":"<full commit>","action":"Saved Friday and reopened the form","result":"Friday was selected"}. Use kind "instructions" with version, reader and materials as single strings for a fresh reader trying the complete instructions. For kind "installation" cite the observation and leave version and result empty until someone sees the outcome.',
       "Record each example’s test command, version and result separately. Give measured report time in seconds or leave null. Reread the owner’s words and finish this report after delivery with change closeout " + file + ".",
+      "When a command can score successive improvement ideas, open the hill-climb skill before editing to measure the check and choose between ordinary steps and separate worktree jobs (and record why if you stay sequential).",
       "Before writing, trace each affected promise through its callers and existing tests. Find the different ways it can fail and the cases that must keep working.",
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
       "Check your diff against each approved line above and fix what does not hold. The lead checks the whole change, also what a builder checked.",
       "Then run the change once on a real case. If nothing real can run before the merge, say in the PR body why and what is checked after. Only then run change review <pr>. Read every finding with change settle <pr>, and mark each one that says NOT MARKED with change settle <pr> <finding-id> fixed, wrong with evidence, or cut on an approved line. Unrelated advice keeps fixed, declined and follow-up. Show a reported fault failing before you repair it, and run change review <pr> again after a fix.",
       "Then send the PR to the landing thread your brief names. If it names none, run land: it merges every change whose review is complete, whose owner comments are answered and whose tests pass, on its own commit and on the exact combined one. A change that should wait stays a GitHub draft.",
       "Include these lines in the PR body and replace the builder placeholder with your model ID. pr-open adds '" + record.plane + "' from the request. Add a line 'Remaining: <what is left>' if this PR leaves a part of the request open, and a line 'Covers: 1, 5, 7' if this PR covers only those approved lines.",
-      "Add one more line to the PR body: 'New for you: <one plain sentence of at most " + LONGEST + " characters that says what the owner gets from this change, as a fact; no ids, paths or code>', or 'New for you: nothing new'. Write what the change gives, not 'you can now', because merged is not installed.",
+      record.small ? "Add this line to the PR body: 'New for you: " + record.small.repaired + "'. The owner reads that sentence from the request after the merge. If the work turns out differently, change the request."
+        : "Add one more line to the PR body: 'New for you: <one plain sentence of at most " + LONGEST + " characters that says what the owner gets from this change, as a fact; no ids, paths or code>', or 'New for you: nothing new'. Write what the change gives, not 'you can now', because merged is not installed.",
       "If this change repairs a fault, put one line in the PR body: 'Caused by: #<number>, <what went wrong>. Serious: yes|no. A reviewer had named it: yes|no' with the number of the change that brought it in (OWNER/REPO#N in another repository), or 'Caused by: not a recent change'.",
       "Give each known limit to pr-open as --limit '<the limit>' --next '<what comes next>', in any words, and it writes the section.",
       "Builder: <model>"].join("\n"));

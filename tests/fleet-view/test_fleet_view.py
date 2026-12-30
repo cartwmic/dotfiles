@@ -333,7 +333,7 @@ class CheckIn(FleetCase):
         card = {"kind": "card", "runId": "r-1", "question": "Where does the pump go?", "askedAt": hours_ago(2), "links": [{"label": "The pump plan", "url": "https://example.org/plan"}],
                 "choices": [{"value": "a", "description": "Move it to the pond"}, "b", {"value": "other", "description": "None of these", "requireReason": True}]}
         need = {**fleet_view.need_of(card), "n": 1}
-        self.assertEqual(fleet_view.need_lines(need, THEN)[-6:], ["The pump plan: https://example.org/plan", "", "Answers:", "- a: Move it to the pond", "- b",
+        self.assertEqual(fleet_view.need_lines(need, THEN)[-7:], ["The pump plan: https://example.org/plan", "Opened: 8 Dec", "", "Answers:", "- a: Move it to the pond", "- b",
                                                                   "- other: None of these (needs a reason)"])
 
     def test_a_request_in_full_names_its_repository_what_it_reserves_and_an_old_plan_record(self):
@@ -350,14 +350,15 @@ class CheckIn(FleetCase):
         new = card_entry("r-new", "new: Call the plumber?", recommendation="Yes: it leaks.", asked="2026-12-01T09:00:00Z")
         self.oi["json"]["stdout"] = json.dumps([new] + json.loads(self.oi["json"]["stdout"]))
         self.assertIn("Call the plumber?", self.view(T3CODE_THREAD_ID="thread-other"))
-        text = self.view("--item", "1")
-        self.assertIn("**1. Question, 11 hours old**\nStart the pump tonight? It is dry.\n\n→ Yes: the tank is full.\n", text)
+        text = self.view("--item", "201")
+        self.assertIn("**201. Question, 11 hours old**\nStart the pump tonight? It is dry.\n\n→ Yes: the tank is full.\n", text)
         self.assertIn("From the check-in of 20:00.", text)
         self.assertIn("--owner-message '<messageId>'", text)
         self.assertEqual(self.rows()[-1]["item"], "r-pump")
         self.assertIn("    decision-answer send --run 'r-pump' --wait 'decision' --id ans-r-pump-<n> --choice '<choice>'\n", text)
-        self.assertIn("--run 'r-new' ", self.view("--item", "1", T3CODE_THREAD_ID="thread-other"))
-        for n in ("0", "8"):
+        # With persistent fixed numbers starting at 201+, r-pump keeps #201 and newly added r-new gets #208
+        self.assertIn("--run 'r-new' ", self.view("--item", "208", T3CODE_THREAD_ID="thread-other"))
+        for n in ("0", "209"):
             self.assertEqual(self.run_view("--item", n).returncode, 2)
 
     def test_a_quiet_day_says_so(self):
@@ -784,7 +785,7 @@ print(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))
         self.oi["json"]["stdout"] = json.dumps([card_entry("r-old", "Approve old plan?")])
         first = self.view(HOME=self.home(), FLEET_VIEW_UNREAD_SYNC="0")
         self.assertIn("Approve old plan?", first)
-        self.assertIn("Approve old plan?", self.view("--item", "1", HOME=self.home()))
+        self.assertIn("Approve old plan?", self.view("--item", "201", HOME=self.home()))
 
         self.oi["json"]["stdout"] = json.dumps([card_entry("r-new", "Approve new plan?")])
         broken_ur = self.dir / "broken-ur.py"
@@ -809,7 +810,7 @@ sys.exit(0)
         )
         self.assertEqual(failed.returncode, 1)
         self.assertEqual(failed.stdout, "")
-        self.assertIn("Approve old plan?", self.view("--item", "1", HOME=self.home()), "failed save-shown must not overwrite previous decision numbers")
+        self.assertIn("Approve old plan?", self.view("--item", "201", HOME=self.home()), "failed save-shown must not overwrite previous decision numbers")
 
         store_path = self.state / "unread-results.json"
         store_path.write_text(json.dumps({
@@ -1161,7 +1162,7 @@ sys.exit(0)
         self.assertIn("Is the well safe?", text)
         self.assertIn("The sample is clean.", text)
         self.assertIn("Paint the shed?", text)
-        self.assertIn("--run 'second'", self.view("--item", "1"))
+        self.assertIn("--run 'second'", self.view("--item", "201"))
 
     def test_nothing_after_the_owners_last_message_counts_as_read(self):
         self.say("08:00", "An older answer.")
@@ -1341,10 +1342,10 @@ The owner, 8 December 19:59:
         self.assertIn("# Waits for the owner: 10\n", text)
         self.assertEqual([text.count(part) for part in ("The beds are watered at seven.", "The pump stops by itself.", "It is with you.")], [9, 9, 1])
         shown = re.findall(r"^\*\*(\d+)\. (?:Question|Request)", text, re.M)
-        self.assertEqual(shown, [str(n) for n in range(1, 11)])
+        self.assertEqual(shown, [str(n) for n in range(201, 211)])
         number = next(n for n in shown if "It is with you." in text.split("**%s. " % n)[1].split("\n**")[0])
         self.assertIn("--run 'r-key'", self.view("--item", number))
-        self.assertIn("The beds are watered at seven.", self.view("--item", "9" if number != "9" else "8"))
+        self.assertIn("The beds are watered at seven.", self.view("--item", "209" if number != "209" else "208"))
 
     def test_merged_changes_go_back_to_the_last_message_also_past_a_day(self):
         add_message(self.con, "thread-main", "m-old", "user", "2026-12-06T09:00:00.000Z", "Good night.", "user")
@@ -1717,13 +1718,15 @@ class InFlightCLI(FleetCase):
                     "id": "m-901", "status": "unread", "updated_at": "2026-12-08T19:50:00Z",
                     "subject": "Catch-up endings",
                     "title": "Catch-up newer status (AGENT-736)", "request": "Status on AGENT-736",
-                    "result": "Wired endings into fleet-view.", "board_keys": ["AGENT-736"], "links": [],
+                    "result": "Wired endings into fleet-view. " + "Notes. " * 190 + "Only after a restart.",
+                    "board_keys": ["AGENT-736"], "links": ["https://example.test/new"],
                 },
                 {
                     "id": "m-900", "status": "unread", "updated_at": "2026-12-08T19:40:00Z",
                     "subject": "Catch-up endings",
                     "title": "Catch-up older check (AGENT-736)", "request": "Check AGENT-736 / AGENT-768",
-                    "result": "Waiting on card for AGENT-768.", "board_keys": ["AGENT-736", "AGENT-768"], "links": [],
+                    "result": "Waiting on card for AGENT-768. " + "Notes. " * 100 + "Only before noon.",
+                    "board_keys": ["AGENT-736", "AGENT-768"], "links": ["https://example.test/old"],
                 },
                 {
                     "id": "m-902", "status": "unread", "updated_at": "2026-12-08T19:30:00Z",
@@ -1773,10 +1776,10 @@ class InFlightCLI(FleetCase):
         self.assertEqual(len(fe["Catch-up endings"]), 2, fe)
         self.assertTrue(fe["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), fe)
         self.assertIn("[m-900]", fe["Catch-up endings"][1])
-        self.assertTrue(fe["Catch-up endings"][1].endswith("— Ending: decision for him — card #1 (ae598838)"), fe)
+        self.assertTrue(fe["Catch-up endings"][1].endswith("— Ending: decision for him — card #201 (ae598838)"), fe)
         self.assertEqual(len(fe["Held subject"]), 1, fe)
         self.assertTrue(fe["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), fe)
-        self.assertEqual(fe["Card notice"], ["Ending: decision for him — card #1 (ae598838)"], fe)
+        self.assertEqual(fe["Card notice"], ["Ending: decision for him — card #201 (ae598838)"], fe)
         self.assertEqual(fe["Plain answer"], ["Ending: no board item"], fe)
         m_tag = re.search(r"=== (unread:AGENT-736)@([0-9a-f]+) ===", fresh)
         self.assertIsNotNone(m_tag, fresh)
@@ -1790,32 +1793,47 @@ class InFlightCLI(FleetCase):
         self.assertEqual(put.returncode, 0, put.stderr)
         cached = self.view(**env)
         ce = _subject_endings(cached)
-        self.assertIn("[CACHED — unchanged, paste verbatim", cached)
+        self.assertIn("[CACHED — check against full item", cached)
         self.assertEqual(len(ce["Catch-up endings"]), 2, ce)
         self.assertTrue(ce["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), ce)
-        self.assertEqual(ce["Catch-up endings"][1], "Ending ([m-900]): decision for him — card #1 (ae598838)", ce)
+        for visit in (fresh, cached):
+            subject = visit.split("[m-901]", 1)[1].split("\n### ", 1)[0]
+            current, earlier = subject.split("Earlier unread in this subject", 1)
+            self.assertIn("Ending: next step (AGENT-736): lead running", current)
+            self.assertNotIn("Only before noon.", current)
+            self.assertIn("Only after a restart.", current)
+            self.assertIn("https://example.test/new", current)
+            self.assertNotIn("https://example.test/old", current)
+            older_line = next(line for line in earlier.splitlines() if "[m-900]" in line)
+            self.assertIn("Only before noon.", older_line)
+            self.assertIn("https://example.test/old", older_line)
+            self.assertNotIn("https://example.test/new", older_line)
+            self.assertNotIn("Only after a restart.", older_line)
+            self.assertTrue(older_line.rstrip().endswith("— Ending: decision for him — card #201 (ae598838)"))
+        self.assertIn("#2 [m-900]", fe["Catch-up endings"][1])
         self.assertEqual(len(ce["Held subject"]), 1, ce)
         self.assertTrue(ce["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ce)
-        self.assertEqual(ce["Card notice"], ["Ending: decision for him — card #1 (ae598838)"], ce)
+        self.assertEqual(ce["Card notice"], ["Ending: decision for him — card #201 (ae598838)"], ce)
         self.assertEqual(ce["Plain answer"], ["Ending: no board item"], ce)
 
-        # Pure ending-only change: add an unrelated higher-numbered card so AGENT-768's card renumbers #1 -> #2
+        # Pure ending-only change: replace AGENT-768's card with a new run ID (assigned fixed #2)
         # without touching plane-context-cache.json, SQLite, or unread-results.json -> MUST invalidate cached subject!
+        new_gate = dict(folded_gate, runId="ae598839deadbeef", folds=["f01ded9988776655"])
         self.oi["json"]["stdout"] = json.dumps([
             card_entry("11111111deadbeef", "AGENT-999: Earlier unrelated card?"),
-            folded_gate,
+            new_gate,
         ])
         renumbered = self.view(**env)
         re_end = _subject_endings(renumbered)
         self.assertIn("### Catch-up endings (AGENT-736, AGENT-768) — 2 unread", renumbered)
-        self.assertNotIn("[CACHED — unchanged, paste verbatim", renumbered)
+        self.assertNotIn("[CACHED — check against full item", renumbered)
         self.assertEqual(len(re_end["Catch-up endings"]), 2, re_end)
         self.assertTrue(re_end["Catch-up endings"][0].startswith("Ending: next step (AGENT-736): lead running"), re_end)
         self.assertIn("[m-900]", re_end["Catch-up endings"][1])
-        self.assertTrue(re_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #2 (ae598838)"), re_end)
+        self.assertTrue(re_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #203 (ae598839)"), re_end)
         self.assertEqual(len(re_end["Held subject"]), 1, re_end)
         self.assertTrue(re_end["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), re_end)
-        self.assertEqual(re_end["Card notice"], ["Ending: decision for him — card #2 (ae598838)"], re_end)
+        self.assertEqual(re_end["Card notice"], ["Ending: decision for him — card #203 (ae598839)"], re_end)
         self.assertEqual(re_end["Plain answer"], ["Ending: no board item"], re_end)
 
         # Transition AGENT-736 to Done -> finished, nothing follows!
@@ -1838,11 +1856,256 @@ class InFlightCLI(FleetCase):
         self.assertEqual(len(ch_end["Catch-up endings"]), 2, ch_end)
         self.assertEqual(ch_end["Catch-up endings"][0], "Ending: finished, nothing follows", ch_end)
         self.assertIn("[m-900]", ch_end["Catch-up endings"][1])
-        self.assertTrue(ch_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #2 (ae598838)"), ch_end)
+        self.assertTrue(ch_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #203 (ae598839)"), ch_end)
         self.assertEqual(len(ch_end["Held subject"]), 1, ch_end)
         self.assertTrue(ch_end["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ch_end)
-        self.assertEqual(ch_end["Card notice"], ["Ending: decision for him — card #2 (ae598838)"], ch_end)
+        self.assertEqual(ch_end["Card notice"], ["Ending: decision for him — card #203 (ae598839)"], ch_end)
         self.assertEqual(ch_end["Plain answer"], ["Ending: no board item"], ch_end)
+
+    def test_pure_resolve_need_owner_card_opened_and_memo_invalidation(self):
+        titles = {"lead-1": "Homelab lead", "lead-2": "Backup lead", "raw-t": "mcp:unsettled-raw"}
+        handoffs = {
+            "AGENT-10": {"lead": "lead-1"},
+            "AGENT-11": {"handoff": "Given to: lead-2."},
+            "AGENT-12": {"handoff": "Given to: Ops steward."},
+            "AGENT-13": {"handoff": "Given to: thread:abc123"},
+            "AGENT-16": {"lead": "raw-t"},
+        }
+        plane = {
+            "AGENT-14": {"description_html": "<p>Who does it: Research &amp; Design</p><p>Other line</p>"},
+            "AGENT-15": {"description_html": "<p>Who does it: 12345678-1234-1234-1234-1234567890ab</p>"},
+        }
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-10"}, handoffs, titles, plane), "Homelab lead")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "Plane: agent-10"}, handoffs, titles, plane), "Homelab lead")
+        gate_need = fleet_view.need_of({
+            "kind": "gate", "runId": "g-1", "name": "approve-plan", "item": "g-1:approve-plan",
+            "question": "Approve?", "askedAt": "2026-12-07T14:00:00Z",
+            "folded_cards": [{"runId": "c-1", "item": "Plane: agent-10", "question": "Approve?"}],
+        })
+        req_need = fleet_view.need_of({
+            "kind": "card", "runId": "r-req", "name": "decision", "question": "Approve?",
+            "askedAt": "2026-12-07T14:00:00Z", "intent": {"plane": "Plane: agent-10", "lines": ["Do X."]},
+        })
+        self.assertEqual(fleet_view.resolve_need_owner(req_need, handoffs, titles, plane), "Homelab lead")
+        self.assertEqual(fleet_view.resolve_need_owner(gate_need, handoffs, titles, plane), "Homelab lead")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-11"}, handoffs, titles, plane), "Backup lead")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-12"}, handoffs, titles, plane), "Ops steward")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-13"}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-14"}, handoffs, titles, plane), "Research & Design")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-15"}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-16"}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "", "question": "Depends on AGENT-10?"}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"reply_to": "lead-1", "question": "Unlinked?"}, handoffs, titles, plane), "not recorded")
+
+        open_need = {
+            "n": 1, "kind": "question", "askedAt": "2026-12-07T14:00:00Z", "reply_to": None,
+            "request": None, "question": "Switch pump?", "recommendation": "Yes.", "also": [],
+            "links": [], "choices": [], "owner": "Homelab lead",
+        }
+        open_lines = fleet_view.need_lines(open_need, THEN)
+        self.assertIn("Opened: 7 Dec", open_lines)
+        self.assertIn("After your answer: Homelab lead", open_lines)
+
+        undelivered_need = dict(open_need, reply_to="lead-1", owner="not recorded")
+        undel_lines = fleet_view.need_lines(undelivered_need, THEN)
+        self.assertFalse(any(l.startswith("Opened:") for l in undel_lines), undel_lines)
+        self.assertIn("After your answer: not recorded", undel_lines)
+
+        _, h1 = fleet_view.ic.build_need_memo_key_and_hash(open_need, [])
+        _, h2 = fleet_view.ic.build_need_memo_key_and_hash(dict(open_need, owner="Backup lead"), [])
+        _, h3 = fleet_view.ic.build_need_memo_key_and_hash(dict(open_need, askedAt="2026-12-08T14:00:00Z"), [])
+        self.assertNotEqual(h1, h2)
+        self.assertNotEqual(h1, h3)
+
+    def test_cli_card_opened_and_after_your_answer_with_and_without_owner_context(self):
+        self.db.unlink()
+        con = make_db(self.db)
+        add_thread(con, "lead-pump", "p-dot", "Pump repair lead (AGENT-801)", "codex", "2026-12-08T19:30:00Z", run_status="completed")
+        con.commit()
+        con.close()
+        handoffs = self.state / "watchdog-alerted.json"
+        handoffs.write_text(json.dumps({"handoffs": {"AGENT-801": {"lead": "lead-pump"}}}), encoding="utf-8")
+        pc = self.dir / "ok-pace-check-small.py"
+        pc.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'paces': [], 'held': []}))\n", encoding="utf-8")
+        pc.chmod(0o755)
+        self.oi["json"]["stdout"] = json.dumps([
+            dict(card_entry("r-sm-1", "Switch pump schedule?", recommendation="Yes.", asked="2026-12-07T14:00:00Z"), item="AGENT-801"),
+            card_entry("r-sm-2", "Depends on AGENT-801: buy spare filters?", recommendation="Yes.", asked="2026-12-08T10:00:00Z"),
+        ])
+        for ctx_flag in ("1", "0"):
+            text = self.view(
+                FLEET_VIEW_PACE_CHECK_BIN=str(pc),
+                FLEET_VIEW_WATCHDOG_ALERTED=str(handoffs),
+                FLEET_VIEW_OWNER_CONTEXT=ctx_flag,
+            )
+            c1 = text.split("**201. ", 1)[1].split("**202. ", 1)[0]
+            c2 = text.split("**202. ", 1)[1].split("# Open changes", 1)[0]
+            self.assertIn("Opened: 7 Dec", c1)
+            self.assertIn("After your answer: Pump repair lead (AGENT-801)", c1)
+            self.assertIn("Opened: 8 Dec", c2)
+            self.assertIn("After your answer: not recorded", c2)
+
+    def test_card_story_validation_fixed_numbers_and_cli_card_lookup(self):
+        from datetime import datetime, timezone
+        import shutil
+        import card_story as cs
+
+        valid = {
+            "decision": "Switch the nightly backup window?",
+            "what": "Nightly backup copies app data to S3.",
+            "happened": "2026-12-30 The 2:25 am run collided with overnight tests.",
+            "his_words": "he has not said anything on this, looked in Main chat and Plane",
+            "today": "Backups still finish after 4:45 am.",
+            "choices": ["yes", "no"],
+        }
+        self.assertIsNone(cs.story_problem(valid))
+        # Missing fields named explicitly
+        err_missing = cs.story_problem({"choices": ["yes"]})
+        for f in ("what", "happened", "his_words", "today"):
+            self.assertIn(f, err_missing)
+        # #3388 generic filler refused, while a real factual sentence naming the cause is accepted
+        filler_3388 = "2026-12-30 The review of change 3388 in cartwmic/dotfiles left one issue unresolved. The lead needs your decision before the change can go ahead."
+        self.assertIn("generic filler", cs.story_problem(dict(valid, happened=filler_3388)))
+        factual_with_phrase = "2026-12-30 The review left one issue unresolved: the backup script deletes older archives when two runs overlap."
+        self.assertIsNone(cs.story_problem(dict(valid, happened=factual_with_phrase)))
+        # Invalid calendar date, missing YYYY-MM-DD, date-only, dated-TBD, bare link, and ellipsis origin all refused
+        self.assertIn("invalid calendar date", cs.story_problem(dict(valid, happened="2026-02-30 Impossible date.")))
+        self.assertIn("YYYY-MM-DD", cs.story_problem(dict(valid, happened="Yesterday the backup failed.")))
+        self.assertIn("describe what happened", cs.story_problem(dict(valid, happened="2026-12-30")))
+        self.assertIn("describe what happened", cs.story_problem(dict(valid, happened="2026-12-30 TBD")))
+        self.assertIn("owner's words", cs.story_problem(dict(valid, his_words="t3-citation://v1/env/t/m")))
+        self.assertIn("owner's words", cs.story_problem(dict(valid, his_words="TBD t3-citation://v1/env/t/m")))
+        self.assertIn("owner's words", cs.story_problem(dict(valid, his_words="he has not said anything on this")))
+        self.assertIn("owner's words", cs.story_problem(dict(valid, his_words="Origin not found in the records, looked in ...")))
+        self.assertIsNone(cs.story_problem(dict(valid, happened="2026-12-30 The release check for change 7 needs your decision because the backup failed.")))
+        self.assertIsNone(cs.story_problem(dict(valid, his_words="Origin not found in the records, looked in Main chat and Plane.")))
+        # Persistent fixed numbers start at 201+ for new questions, while existing legacy 1-19 stay until answered
+        tmp_st = Path(tempfile.mkdtemp(prefix="card-nums-"))
+        self.addCleanup(shutil.rmtree, tmp_st, True)
+        n1 = cs.assign_card_numbers(tmp_st, ["run-a", "run-b"])
+        self.assertEqual(n1, {"run-a": 201, "run-b": 202})
+        n2 = cs.assign_card_numbers(tmp_st, ["run-b", "run-c"])
+        self.assertEqual(n2, {"run-a": 201, "run-b": 202, "run-c": 203})
+        # Legacy numbers 1-19 already on disk stay untouched while new runs start at 201+
+        legacy_st = Path(tempfile.mkdtemp(prefix="card-legacy-"))
+        self.addCleanup(shutil.rmtree, legacy_st, True)
+        (legacy_st / "card-numbers.json").write_text(json.dumps({"next": 20, "by_run": {"run-old": 15}}), encoding="utf-8")
+        n_leg = cs.assign_card_numbers(legacy_st, ["run-old", "run-new"])
+        self.assertEqual(n_leg, {"run-old": 15, "run-new": 201})
+        # Corrupt or 0-byte store files raise instead of being silently overwritten with {}
+        corrupt_st = Path(tempfile.mkdtemp(prefix="card-corrupt-"))
+        self.addCleanup(shutil.rmtree, corrupt_st, True)
+        (corrupt_st / "card-paragraphs.json").write_text("{broken json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            cs.save_card_story(corrupt_st, "run-x", "Real story")
+        (corrupt_st / "card-numbers.json").write_text("", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            cs.assign_card_numbers(corrupt_st, ["run-x"])
+        # Structured story on a card and gate keep live question visible, mark [VERBATIM], and suppress WRITE NEW
+        story_text = "Nightly backup\n\nNightly backup copies app data to S3. 2026-12-30 Collided with tests. he has not said anything on this. Still finishes late."
+        cs.save_card_story(tmp_st, "run-b", story_text)
+        gate_row = {
+            "kind": "gate", "runId": "run-gate", "name": "decision", "askedAt": "2026-12-25T10:00:00Z",
+            "question": "Approve live gate rollout?", "recommendation": "Yes: safe.",
+            "choices": [{"value": "yes", "description": "Enable"}, {"value": "no", "description": "Skip"}],
+            "links": [], "folded_cards": [{"runId": "run-b", "question": "Folded question"}],
+        }
+        need = fleet_view.need_of(gate_row, paragraphs={"run-b": story_text})
+        need["n"] = 2
+        need["memo_tag"] = "key@hash"
+        lines = "\n".join(fleet_view.need_lines(need, datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)))
+        self.assertIn("[VERBATIM — copy word for word]", lines)
+        self.assertNotIn("[WRITE NEW", lines)
+        self.assertIn("Approve live gate rollout?", lines)
+        self.assertIn("Nightly backup copies app data to S3.", lines)
+        self.assertLess(lines.index("Approve live gate rollout?"), lines.index("Nightly backup copies app data to S3."))
+        # undelivered_row preserves structured story
+        undel = fleet_view.undelivered_row({
+            "runId": "run-u", "key": "k-1", "title": "T", "endedAt": "2026-12-30T10:00:00Z",
+            "asked": {"decision": "Do X?", "recommendation": "Yes.", "choices": ["yes"], "story": valid},
+        })
+        self.assertEqual(undel["story"], valid)
+        # Real CLI test: fleet-view --card N renders enriched card (with owner, Missing, Also) and refuses retired numbers
+        self.db.unlink()
+        con = make_db(self.db)
+        add_thread(con, "lead-801", "p-dot", "Pump repair lead (AGENT-801)", "codex", "2026-12-08T19:30:00Z", run_status="completed")
+        con.commit()
+        con.close()
+        handoffs = self.state / "watchdog-alerted.json"
+        handoffs.write_text(json.dumps({"handoffs": {"AGENT-801": {"lead": "lead-801"}}}), encoding="utf-8")
+        cs.save_card_story(self.state, "run-2", story_text)
+        cs.assign_card_numbers(self.state, ["run-1", "run-2"])
+        cs.assign_card_numbers(self.state, ["run-2"])  # run-1 closed, run-2 keeps fixed number 202
+        self.oi["json"]["stdout"] = json.dumps([
+            dict(card_entry("run-2", "Switch the nightly backup window?", recommendation="Yes: safe.", asked="2026-12-25T10:00:00Z"),
+                 item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
+        ])
+        pc = self.dir / "ok-pace-card-cli.py"
+        pc.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'paces': [], 'held': []}))\n", encoding="utf-8")
+        pc.chmod(0o755)
+        extra_env = dict(
+            FLEET_VIEW_PACE_CHECK_BIN=str(pc),
+            FLEET_VIEW_WATCHDOG_ALERTED=str(handoffs),
+            FLEET_VIEW_OWNER_CONTEXT="1",
+            T3CODE_THREAD_ID="main-thread",
+        )
+        r_ok = self.run_view("--card", "202", **extra_env)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn("**202. Question", r_ok.stdout)
+        self.assertIn("[VERBATIM — copy word for word]", r_ok.stdout)
+        self.assertIn("After your answer: Pump repair lead (AGENT-801)", r_ok.stdout)
+        self.assertIn("Missing: Need cost note", r_ok.stdout)
+        self.assertIn("Also: Also check logs", r_ok.stdout)
+        self.assertNotIn("Owner context (", r_ok.stdout)
+        # --cards-json returns all numbered cards in one pass with identical rendered text
+        r_batch = self.run_view("--cards-json", **extra_env)
+        self.assertEqual(r_batch.returncode, 0, r_batch.stderr)
+        batch_cards = json.loads(r_batch.stdout)["cards"]
+        self.assertIn("202", batch_cards)
+        self.assertIn("After your answer: Pump repair lead (AGENT-801)", batch_cards["202"])
+        # replyThreadId fallback (3-astra-5) end-to-end through --card when card has no board item
+        self.oi["json"]["stdout"] = json.dumps([
+            dict(card_entry("run-2", "Switch the nightly backup window?", recommendation="Yes: safe.", asked="2026-12-25T10:00:00Z"),
+                 item="", replyThreadId="lead-801"),
+        ])
+        r_reply_owner = self.run_view("--card", "202", **extra_env)
+        self.assertEqual(r_reply_owner.returncode, 0, r_reply_owner.stderr)
+        self.assertIn("After your answer: Pump repair lead (AGENT-801)", r_reply_owner.stdout)
+        # open-items failure returns exit 1 error instead of "no open question" (1-astra-6)
+        self.oi["json"]["exit"] = 1
+        self.oi["json"]["stderr"] = "open-items unavailable"
+        r_oi_err = self.run_view("--card", "202", **extra_env)
+        self.assertEqual(r_oi_err.returncode, 1)
+        self.assertIn("Could not read open questions", r_oi_err.stderr)
+        self.oi["json"]["exit"] = 0
+        self.oi["json"]["stderr"] = ""
+        self.oi["json"]["stdout"] = json.dumps([
+            dict(card_entry("run-2", "Switch the nightly backup window?", recommendation="Yes: safe.", asked="2026-12-25T10:00:00Z"),
+                 item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
+        ])
+        r_retired = self.run_view("--card", "201", **extra_env)
+        self.assertEqual(r_retired.returncode, 2)
+        self.assertIn("no open question with fixed number 201", r_retired.stderr)
+        # Also test --item 201 refuses retired number after check-in saves fixed number 202
+        r_ci = self.run_view(**extra_env)
+        self.assertEqual(r_ci.returncode, 0, r_ci.stderr)
+        r_item1 = self.run_view("--item", "201", **extra_env)
+        self.assertEqual(r_item1.returncode, 2)
+        self.assertIn("no open item 201", r_item1.stderr)
+        r_item2 = self.run_view("--item", "202", **extra_env)
+        self.assertEqual(r_item2.returncode, 0, r_item2.stderr)
+        self.assertIn("decision-answer send --run 'run-2'", r_item2.stdout)
+        # Folded card lookup: run-2 folded into run-gate still resolves via --card 202 and --cards-json
+        self.oi["json"]["stdout"] = json.dumps([
+            dict(card_entry("run-gate", "Approve gate with folded card?", recommendation="Yes.", asked="2026-12-26T10:00:00Z"),
+                 kind="gate", mover="owner", folds=["run-2"], folded_cards=[{"runId": "run-2", "question": "Switch the nightly backup window?"}]),
+        ])
+        r_folded = self.run_view("--card", "202", **extra_env)
+        self.assertEqual(r_folded.returncode, 0, r_folded.stderr)
+        self.assertIn("Approve gate with folded card?", r_folded.stdout)
+        r_folded_batch = self.run_view("--cards-json", **extra_env)
+        self.assertEqual(r_folded_batch.returncode, 0, r_folded_batch.stderr)
+        self.assertIn("202", json.loads(r_folded_batch.stdout)["cards"])
 
 
 if __name__ == "__main__":

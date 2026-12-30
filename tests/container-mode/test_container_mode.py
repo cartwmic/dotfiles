@@ -24,7 +24,7 @@ import source_slice  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 from work_data import WORK_DATA  # noqa: E402
 LEAN = {"node", "python", "gh", "jq", "chezmoi", "aqua:1password/cli"}
-SCRIPTS = {"05_container_tools.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "68_blood.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
+SCRIPTS = {"05_container_tools.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "68_blood.sh", "69_gitea_cli.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
 CODEX_PIN, CODEX_FILE = ".config/mise/conf.d/agent-host-codex.toml", ".config/codex-system/config.toml"
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
@@ -85,7 +85,7 @@ class ContainerHome(Scratch):
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN", self.settings["env"])
         self.assertFalse((self.home / ".claude/.credentials.json").exists())
 
-    def test_only_the_nine_run_scripts_stay_and_none_runs_on_every_apply(self):   # c6: plain `chezmoi verify` has no always-pending script
+    def test_only_the_listed_run_scripts_stay_and_none_runs_on_every_apply(self):   # c6: plain `chezmoi verify` has no always-pending script
         scripts = {p for p in self.managed if p[:2].isdigit() and p.endswith(".sh") and "/" not in p}
         self.assertEqual(scripts, SCRIPTS)
         for name in SCRIPTS:   # run_onchange or run_once: recorded after the first success, so `chezmoi verify` is clean after it
@@ -452,6 +452,8 @@ if sys.argv[1:] == ["install"]:
     installed.write_text(" ".join(sorted(wanted - {os.environ.get("NOT_INSTALLED")})))
 elif sys.argv[1:] == ["ls", "--missing"]:
     print("".join(t + " (missing)\\n" for t in sorted(wanted - set(installed.read_text().split()))), end="")
+elif sys.argv[1:] == ["reshim"]:
+    (Path.home() / "rebuilt").touch()
 elif sys.argv[1:] != ["run", "install-claude"]:
     sys.exit("unexpected: %%s" %% sys.argv[1:])
 """ % sys.executable
@@ -470,6 +472,7 @@ elif sys.argv[1:] != ["run", "install-claude"]:
         done = self.setup_script()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("[container_tools] INFO: done", done.stdout)
+        self.assertEqual((self.home / "rebuilt").exists(), self.STEWARD == "agent-host")
         self.assertEqual(set((self.home / "installed").read_text().split()), LEAN | {"antigravity-cli"})
 
     def test_a_listed_tool_that_did_not_install_stops_the_setup(self):
@@ -481,6 +484,53 @@ elif sys.argv[1:] != ["run", "install-claude"]:
 class SetupScriptOnTheAgentHost(SetupScript):
     """The same script where Codex belongs: the same tools and no complaint, because script 96 installs Codex."""
     STEWARD, MORE = "agent-host", FOLLOWS
+
+    @unittest.skipUnless(shutil.which("mise") and shutil.which("codex"), "needs installed mise and Codex")
+    def test_with_the_real_mise_codex_runs_by_name_after_the_setup_ran_again(self):
+        home = self.tmp / "realmise"
+        source = self.tmp / "tool-source"
+        source.mkdir()
+        step = source / "run_onchange_after_05_container_tools.sh"
+        rendered = self.chezmoi("execute-template", (ROOT / (step.name + ".tmpl")).read_text())
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        binary = subprocess.check_output(["mise", "which", "codex"], text=True).strip()
+        version = subprocess.check_output([binary, "--version"], text=True)
+        tools = home / ".config/mise/conf.d"
+        tools.mkdir(parents=True)
+        shutil.copy(self.home / ".config/mise/conf.d/agent-host-codex.toml", tools)
+        task = tomllib.loads((self.home / ".config/mise/conf.d/container.toml").read_text())["tasks"]["install-claude"]["run"]
+        (tools / "container.toml").write_text('[tools]\njq = "1.0.0"\n[tasks.install-claude]\nrun = %s\n' % json.dumps(task))
+        mise = home / ".local/share/mise"
+        for name, path, release in (("codex", binary, version.split()[1]), ("jq", shutil.which("jq"), "1.0.0")):
+            folder = mise / "installs" / name / release / "bin"
+            folder.mkdir(parents=True)
+            (folder / name).symlink_to(path)
+        def program(name, body):
+            path = home / ".local" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\n" + body)
+            path.chmod(0o755)
+        program("bin/claude", "exit 0")
+        program("user_scripts/install_t3.sh", "exit 0")
+        (home / ".local/bin/mise").symlink_to(shutil.which("mise"))
+        env = {"HOME": str(home), "PATH": f"{home}/.local/bin:{mise}/shims:/usr/bin:/bin", "MISE_OFFLINE": "1", "MISE_SYSTEM_CONFIG_DIR": str(home / "sys")}
+        def run(*args):
+            result = subprocess.run(args, capture_output=True, text=True, env=env, cwd=home, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+        run(shutil.which("mise"), "reshim")
+        self.assertEqual(run("codex", "--version"), version)
+        failure = home / ".local/state/agent-ops/codex-last-failure"
+        for fail in (False, True, False):
+            before = failure.read_text() if failure.exists() else ""
+            script = rendered.stdout.replace("mise reshim ||", "false ||") if fail else rendered.stdout
+            step.write_text(script + f"\necho changed-{fail}\n")
+            result = run(shutil.which("chezmoi"), "--source", str(source), "--destination", str(home), "apply")
+            self.assertIn(f"changed-{fail}", result)
+            self.assertEqual("mise reshim failed" in result, fail)
+            after = failure.read_text() if failure.exists() else ""
+            self.assertEqual(before != after, fail)
+            self.assertEqual(run("codex", "--version"), version)
 
 
 class OffAndWrong(unittest.TestCase):

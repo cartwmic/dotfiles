@@ -2,6 +2,8 @@
 
 Record the intent with `change intent FILE`. For shared work or protected paths use `change intent FILE --ask` and wait for my approval. Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after.
 
+A small repair in shared work needs no card and no sign-off, whatever the paragraph above, "The bar" or a seat text says: a repair of our own tests or agent set-up that I would not notice. The lead decides, and writes two sentences in `small` in the request: the reason, and what was repaired. I read the second one afterwards. If a reviewer objects, change the work so that the objection falls away, or ask me. Never small: a cut, weaker safety or proof, money, data, privacy, security, a changed promise, or anything new on the work computer.
+
 Update T3 only with its Update button, never with `t3 update`. One exception: the nightly job `t3-nightly` sends T3's own update requests itself.
 
 Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. Respect existing access controls and task permissions.
@@ -46,7 +48,6 @@ The seat models live in `~/.config/agent-harness/seat-models.json`. Read them wi
 - A helper that builds runs on the builder model setting (`seat-models get builder`). No model is barred from building, Opus included.
 - Computer use runs through my cli proxy, like the other seats.
 - A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing.
-- The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; the file does not switch them.
 - If you are unsure of a model ID for a harness, read the file with `seat-models get <seat>`. Never guess a model ID from memory.
 - `agent-cases` tries an agent on real situations it once got wrong. `agent-cases --help` has the three steps for a new agent.
 

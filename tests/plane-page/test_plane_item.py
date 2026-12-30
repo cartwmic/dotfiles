@@ -11,6 +11,7 @@ import os
 import runpy
 import subprocess
 import sys
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_plane-item"
 sys.path.insert(0, str(ROOT / "tests/support"))
 import t3_store  # noqa: E402
+import reviewer_stub  # noqa: E402
 import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
 import sys as _sys
 from pathlib import Path as _Path
@@ -192,9 +194,10 @@ class PlaneItemTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.log = Path(self.tmp.name) / "log.jsonl"
         self.state = self.server.state
+        self.reviewers = reviewer_stub.Reviewers(self.tmp.name)
 
     def env(self, **extra):
-        env = {"PATH": os.environ["PATH"], "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_address[1], "PLANE_API_KEY": KEY,
+        env = {**self.reviewers.env, "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_address[1], "PLANE_API_KEY": KEY,
                "PLANE_ITEM_LOG": str(self.log), "HOME": self.tmp.name, "SEAT_MODELS_BIN": "false"}
         env.update(extra)
         return env
@@ -716,7 +719,8 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((self.rows()[-1]["comparison"], self.rows()[-1]["outcome"]), ("missing", "failed"))
         r = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", "He starts it. " + note, **self.reader("his wife can start it"))
         self.assertEqual((r.returncode, self.state["comments"].get("item-1", []), self.state["patches"]), (1, [], []), "nor can the closing comment")
-        for signed in ('Michael said "close it and add her phone too"', "close it and add her phone too, message 7"):
+        self.store(("user", "close it and add her phone too"))
+        for signed in ('Michael said "close it and add her phone too" t3:t/m0', "close it and add her phone too, t3:t/m0"):
             r = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", "He starts it.", "--signed-off", signed, **self.reader("her phone"))
             self.assertEqual((r.returncode, self.state["comments"].get("item-1", []), self.state["patches"]), (1, [], []), "nor can the sign-off, with or without quotation marks")
         self.assertEqual(self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "my wife should be able to use it too", "--finished-when", "his wife starts it from hers", **self.reader()).returncode, 0)
@@ -770,7 +774,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertIn("not checked", r.stderr)
         self.assertEqual((r.returncode, self.state["items"][-1]["name"], self.rows()[-1]["comparison"]), (0, "Compare", "unavailable"))
         switch = Path(self.tmp.name) / ".config/agent-harness/plane-compare.off"
-        switch.parent.mkdir(parents=True)
+        switch.parent.mkdir(parents=True, exist_ok=True)
         switch.touch()
         r = self.new(*args, **self.reader("a part"))
         self.assertEqual((r.returncode, r.stderr, self.asked(), self.rows()[-1]["comparison"]), (0, "", None, "off"))
@@ -919,8 +923,9 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((r.returncode, "--signed-off" in r.stderr), (1, True))
         self.assertEqual((done("--signed-off", " ").returncode, self.run_script("transition", "WORK-1", "--state", "In Progress", "--signed-off", "x").returncode), (2, 2))
         self.assertEqual(self.state["patches"], [])
-        self.assertEqual(done("--signed-off", "let it be, message 7").returncode, 0)
-        self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Closed by the owner: let it be, message 7</p>"))
+        self.store(("user", "let it be"))
+        self.assertEqual(done("--signed-off", "let it be t3:t/m0").returncode, 0)
+        self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Closed by the owner: let it be t3:t/m0</p>"))
 
     def cancel(self, item, *more):
         return self.run_script("transition", item, "--state", "Cancelled", *more)
@@ -1002,6 +1007,8 @@ class PlaneItemTests(unittest.TestCase):
         self.state["activities"] = [dict(field="state", old_identifier="s-gone", created_at="2026-12-25T01:04:00Z")]
         self.assertEqual(self.cancel("WORK-4", "--signed-off", "2 yes. t3:t/m1").returncode, 1)
         self.assertEqual(self.rows()[-1]["error"], "stop predates reopening")
+        # Fixed card numbers with gaps (e.g. cards 1-4 closed, card 5 is now first in shot['needs']) still authorize stop
+        shot.write_text(json.dumps(dict(utc="2026-12-25T01:00:00Z", needs=[needs[4]])))
         self.assertEqual(self.cancel("WORK-4", "--signed-off", "5 yes. t3:t/m4").returncode, 0)
 
     def test_stop_predating_a_board_reopening_is_refused_without_a_signed_comment(self):
@@ -1202,6 +1209,93 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(rows[1]["lead"], "mcp:active")
         self.assertEqual(rows[1]["handoff"], wait)
         self.assertEqual(rows[1]["wake_id"], "7")
+
+    def test_delivered_card_releases_its_waiters_without_comments(self):
+        self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]
+        self.state["items"] = items(8)
+        self.state["items"][0]["state"] = "s-prog"
+        self.state["items"][5]["description_html"] = "<p>Waits for Michael: choose (card aaaaaaaa)</p>"
+        self.state["items"][6]["description_html"] = "<p>Waits for Michael: choose (card eeeeeeee)</p>"
+        self.state["items"][7]["state"] = "s-back"
+        for n, card in enumerate("aabcdefa", 1):
+            prefix = "" if n in (5, 6, 7) else "Given to: mcp:original<br>"
+            self.state["comments"][f"item-{n}"] = [dict(id=str(n), created_at="1", comment_html=prefix + "Waits for: answer, until card " + card * 32)]
+        before = json.dumps(self.state["comments"])
+        path = Path(self.tmp.name) / ".t3/userdata/statev2.sqlite"
+        path.parent.mkdir(parents=True)
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE workflow_steps (run_id TEXT, name TEXT, status TEXT, result_json TEXT, started_at TEXT)")
+            for card in "abcd":
+                db.execute("INSERT INTO workflow_steps VALUES (?, 'reply', 'completed', ?, '1')", (card*32, json.dumps(dict(ok=card != "b", release=card != "c"))))
+            db.execute("INSERT INTO workflow_steps VALUES (?, 'reply', 'completed', ?, '1')", ("e"*32, json.dumps(dict(ok=True))))
+            db.execute("INSERT INTO workflow_steps VALUES (?, 'log-answered', 'completed', ?, '1')", ("e"*32, json.dumps(dict(answered=True, choice="yes", text="Decision x: yes."))))
+            db.execute("INSERT INTO workflow_steps VALUES (?, 'reply', 'completed', ?, '1')", ("f"*32, json.dumps(dict(ok=True))))
+            db.execute("INSERT INTO workflow_steps VALUES (?, 'log-answered', 'completed', ?, '1')", ("f"*32, json.dumps(dict(answered=True, choice="dismissed", text="Decision x: dismissed."))))
+        result = self.run_script("list", "WORK", "--state", "Todo", "--leads", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)
+        self.assertEqual([r["handoff"] for r in rows[:2]], ["Given to: mcp:original"] * 2)
+        self.assertEqual(rows[1]["group"], "started")
+        self.assertTrue(rows[2]["handoff"].endswith("b"*32))
+        self.assertTrue(rows[3]["handoff"].endswith("c"*32))
+        self.assertEqual(rows[4]["handoff"], "")
+        self.assertFalse(rows[5]["waits_for_owner"])
+        self.assertEqual(rows[5]["handoff"], "")
+        self.assertFalse(rows[6]["waits_for_owner"])
+        self.assertTrue(rows[6]["handoff"].endswith("f"*32))
+        self.assertEqual(len(rows), 7)
+        summary = self.run_script("list", "WORK", "--state", "Todo", "--leads", "--include-backlog", "--json")
+        self.assertEqual(json.loads(summary.stdout)[-1]["group"], "backlog")
+        plain = self.run_script("list", "WORK", "--state", "Todo", "--json")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        plain_by_key = {r["key"]: r for r in json.loads(plain.stdout)}
+        self.assertFalse(plain_by_key["WORK-6"]["waits_for_owner"])
+        self.assertTrue(plain_by_key["WORK-7"]["waits_for_owner"])
+        self.state["items"][7]["state"] = "s-done"
+        self.state["items"][7]["description_html"] = "<p>Waits for Michael: old (card aaaaaaaa)</p>"
+        self.state["comments"]["item-6"] = [dict(id="6", created_at="1", comment_html="Waits for: delivery: build, until 2026-12-01")]
+        whole = self.run_script("list", "WORK", "--json")
+        self.assertEqual(whole.returncode, 0, whole.stderr)
+        whole_by_key = {r["key"]: r for r in json.loads(whole.stdout)}
+        self.assertFalse(whole_by_key["WORK-6"]["waits_for_owner"])
+        self.assertTrue(whole_by_key["WORK-8"]["waits_for_owner"])
+        self.state["comments"]["item-6"] = [dict(id="6", created_at="1", comment_html="Given to: mcp:desc-lead")]
+        desc_assigned = self.run_script("list", "WORK", "--state", "Todo", "--leads", "--json")
+        desc_by_key = {r["key"]: r for r in json.loads(desc_assigned.stdout)}
+        self.assertFalse(desc_by_key["WORK-6"]["waits_for_owner"])
+        self.assertEqual(desc_by_key["WORK-6"]["group"], "started")
+        self.assertEqual(json.dumps(self.state["comments"]), json.dumps({**json.loads(before), "item-6": [dict(id="6", created_at="1", comment_html="Given to: mcp:desc-lead")]}))
+
+    def test_forwarding_requires_the_valid_answer_at_its_recipient(self):
+        script = runpy.run_path(str(SCRIPT))
+        forwarded_match = script["forwarded_match"]
+        apply_delivered = script["apply_delivered"]
+        thread_aliases = script["thread_aliases"]
+        card, newer = "a" * 32, "b" * 32
+        text = "Decision example: yes."
+        valid = ("2", {"text": text, "release": True})
+        unreleased = ("2", {"text": text, "release": False})
+        legacy_dismissed = ("2", {"answered": True, "choice": "dismissed", "text": "Decision example: dismissed."})
+        self.assertEqual(thread_aliases("mcp:lead"), {"mcp:lead", "lead"})
+        self.assertEqual(thread_aliases("lead"), {"mcp:lead", "lead"})
+        self.assertFalse(forwarded_match(valid, "mcp:coord", [("1", "mcp:coord", text), ("3", "other", text), ("3", "coord", "Decision example: no.")]))
+        self.assertFalse(forwarded_match(unreleased, "mcp:coord", [("3", "coord", text)]))
+        self.assertFalse(forwarded_match(legacy_dismissed, "mcp:coord", [("3", "coord", "Decision example: dismissed.")]))
+        self.assertTrue(forwarded_match(valid, "mcp:coord", [("3", "coord", "From Coordinator:\n" + text)]))
+        self.assertTrue(forwarded_match(valid, "", [("3", None, text)]))
+        rows = [
+            {"card": card[:8], "handoff": "Waits for: answer, until card " + card, "lead": ""},
+            {"card": card, "handoff": "", "lead": ""},
+            {"card": card[:8], "handoff": "Waits for: answer, until card " + newer, "lead": ""},
+            {"card": "", "handoff": "Waits for: answer, until card " + card, "lead": ""},
+            {"card": "", "handoff": "Waits for: answer, until card " + newer, "lead": ""},
+        ]
+        released = apply_delivered(rows, {card})
+        self.assertEqual([r.get("owner_released") for r in released[:3]], [card[:8], card, card[:8]])
+        self.assertEqual(
+            [r["handoff"] for r in released],
+            ["", "", "Waits for: answer, until card " + newer, "", "Waits for: answer, until card " + newer],
+        )
 
     def test_lead_dependency_on_another_board(self):
         self.state["comments"]["item-1"] = [{"id":"1", "created_at":"1", "comment_html":"Waits for: build, until OTH-12"}]

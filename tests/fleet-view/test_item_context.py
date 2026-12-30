@@ -349,11 +349,11 @@ class ItemContextPureTests(unittest.TestCase):
             "m-short": {"created_at": "2026-12-25T10:00:00Z", "text": "how much OpenRouter credit is left?", "is_owner": True},
             "m-multi": {"created_at": "2026-12-26T10:00:00Z", "text": "item 1 question. " * 30, "is_owner": True},
         }
-        self.assertIn("none on record", ic._format_unlinked_unread_context({"asked_message_id": "m-agent"}, t3_mix, False))
-        self.assertIn('First ask (25 Dec): "how much OpenRouter credit is left?"', ic._format_unlinked_unread_context({"asked_message_id": "m-short"}, t3_mix, False))
-        long_line = ic._format_unlinked_unread_context({"asked_message_id": "m-multi"}, t3_mix, False)
+        self.assertIn("none on record", ic._format_unlinked_unread_context({"asked_message_id": "m-agent"}, t3_mix))
+        self.assertIn('First ask (25 Dec): "how much OpenRouter credit is left?"', ic._format_unlinked_unread_context({"asked_message_id": "m-short"}, t3_mix))
+        long_line = ic._format_unlinked_unread_context({"asked_message_id": "m-multi"}, t3_mix)
         self.assertIn("is long (509 chars)", long_line)
-        self.assertIn("starts:", long_line)
+        self.assertIn(t3_mix["m-multi"]["text"].strip(), long_line)
         self.assertNotIn("covered multiple items", long_line)
 
     def test_single_open_rule_multi_quote_parser_and_shared_msg_single_answer(self):
@@ -510,7 +510,7 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
             sf.add_thread(con, "main-1", "p-hq", "Main", "prov-1", "2026-12-27T06:00:00Z", created_by="user")
             # Thread title omits AGENT-725 (resolved via linked PR #42!) so section assertion proves real context
             sf.add_thread(
-                con, "lead-725", "p-dot", "Claims check", "prov-1", "2026-12-27T06:00:00Z",
+                con, "lead-claims-725", "p-dot", "Claims check", "prov-1", "2026-12-27T06:00:00Z",
                 run_status="running", prs=[sf.pr_obj("cartwmic/dotfiles", 42)],
             )
             sf.add_workflow(
@@ -599,6 +599,7 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 "# Coordinator State\n## Unsent FYIs\n"
                 "- Second reader scored 17 of 29 in replay. [AGENT-725]\n"
                 "- Backup moved to 11 pm.\n"
+                "## Held threads\nAGENT-725 waits for the cost report. `lead-claims-725`\n"
             )
 
             ur_path = state_dir / "unread-results.json"
@@ -745,6 +746,26 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 self.assertNotIn("in replay. [AGENT-725]", notes_sec)
                 self.assertIn("Owner context (for writer only — none on record", notes_sec)
 
+                tags = re.findall(r"=== ([^@\s=]+@[0-9a-f]{16}) ===", out1)
+                saved = subprocess.run(
+                    [sys.executable, str(FLEET_VIEW), "cache-put", "--batch"],
+                    input="".join(f"=== {tag} ===\nBrief wording.\n" for tag in dict.fromkeys(tags)),
+                    capture_output=True, text=True, env=env,
+                )
+                self.assertEqual(saved.returncode, 0, saved.stderr)
+                repeat = subprocess.run(
+                    [sys.executable, str(FLEET_VIEW), "--all-sections", "--no-save-shown", "--since", "2026-12-26T20:00:00Z"],
+                    capture_output=True, text=True, env=env,
+                )
+                self.assertEqual(repeat.returncode, 0, repeat.stderr)
+                for heading, fact in (("Open changes", "second reader live."),
+                                      ("Notes from the Coordinator", "Second reader scored 17 of 29 in replay."),
+                                      ("Held threads", "AGENT-725 waits for the cost report.")):
+                    block = section(repeat.stdout, heading)
+                    self.assertIn("Brief wording.", block)
+                    self.assertIn(fact, block)
+                    self.assertIn("same subject as above", block)
+
                 # Bulk description_html fetch required ZERO /work-items/ calls even on cold cache
                 self.assertEqual([c for c in fake_plane.calls if "/work-items/" in c], [])
 
@@ -796,6 +817,34 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
     """Proof tests for AGENT-736 Part 2: item-level memoization (single-fact staleness),
     one-entry-per-subject consolidation + duplicate Merged suppression, concise Main defaults
     (--with-chat / --chat-for / --all-sections / freshness line), and deferred #2976 fixes."""
+
+    def test_context_keeps_conditions_beyond_the_short_summary(self):
+        prefix = "Can we " + "keep the complete wording and " * 55
+        first, second = prefix + "run only on weekends?", prefix + "start before noon?"
+        backup, lunch = "b" * 450 + " after the backup", "d" * 450 + " only after lunch"
+        description = "".join(f"<p>{q}</p><p>Said: t3:main/m-1</p>" for q in (first, second, second))
+        description += f"<p>Elsewhere: {first} => answered: {backup}</p><p>Elsewhere: {second} => answered: {lunch}</p>"
+        ctx = ic.build_board_context("AGENT-801", {"description_html": description},
+                                     {"m-1": {"text": first + " " + second, "is_owner": True,
+                                              "created_at": "2026-12-26T17:04:16Z"}}, [], {})
+        for rendered in ("\n".join(ic.format_context_block([ctx])), ic.format_context_inline([ctx])):
+            for q, answer in ((first, backup), (second, lunch)):
+                self.assertEqual(rendered.count(f'"{q}" -> {answer}'), 1)
+                self.assertEqual(rendered.count(q), 1)
+
+    def test_numbered_reply_keeps_entire_proposal_without_the_next_item(self):
+        question = "Keep " + "all the details " * 15 + "only until Friday?"
+        condition = "Only after saving a copy."
+        for start, end in (("**4. ", "**"), ("**4.** ", ""), ("4. ", ""), ("## 4. ", ""), ("- **4. ", "**")):
+            proposal = f"{start}{question}{end}\n\n**{condition}**\n{start.replace('4', '5')}Other choice{end}"
+            ctx = ic.build_board_context(
+                "AGENT-801", {"description_html": "<p>4 yes</p><p>Said: t3:main/m-1</p>"},
+                {"m-1": {"text": "4 yes", "is_owner": True, "created_at": "2026-12-26T17:04:16Z"}},
+                [], {}, prev_asst_by_msg={"m-1": [proposal]},
+            )
+            for rendered in ("\n".join(ic.format_context_block([ctx])), ic.format_context_inline([ctx])):
+                self.assertIn(f'"{question} {condition}"', rendered)
+                self.assertNotIn("Other choice", rendered)
 
     def test_memoization_single_fact_invalidation_and_card_renumbering(self):
         """Approved line 1 proof: mutate each fact once (ask, answer, recommendation, request lines,
@@ -961,21 +1010,57 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 for k in tags:
                     self.assertIn(f"Saved finished text for {k}.", out1)
                 self.assertNotIn("[WRITE NEW", out1)
+                def check_cards(text):
+                    for card, other in ((card_a, card_b), (card_b, card_a)):
+                        block = text.split("key=card:" + card["runId"] + "@", 1)[1].split("\n**", 1)[0].split("\n# ", 1)[0]
+                        for fact in (card["question"], card["recommendation"], "- approve", "- reject"):
+                            self.assertIn(fact, block)
+                        self.assertNotIn(other["recommendation"], block)
 
-                # Renumbering cards (swap order / ask time) keeps both cards and unrelated subjects cached,
-                # while refreshing unread:AGENT-801 because its live Ending: cites card #2.
+                check_cards(out1)
+                self.assertIn(unread_x["result"], out1)
+                self.assertIn(unread_x["links"][0], out1)
+
+                # Reordering cards (swap order / ask time) preserves persistent fixed numbers (#1 stays #1),
+                # so all 4 items stay cached and --item 1 still returns card_a.
                 write_cards([dict(card_b, askedAt="2026-12-27T01:00:00Z"), card_a])
                 out_renum = run_fv()
+                check_cards(out_renum)
                 for visit in (out0, out1, out_renum):
                     for note in (paragraph, previous):
                         self.assertEqual(visit.count(note), 1, note)
                     self.assertEqual(sum("Latency report" in line and unread_x["background"] in line for line in visit.splitlines()), 1)
-                self.assertIn(paragraph, run_fv("--item", "2"))
-                self.assertIn("memo hits 3/4)", out_renum)
+                self.assertIn(paragraph, run_fv("--item", "201"))
+                self.assertIn("memo hits 4/4)", out_renum)
                 self.assertIn("Saved finished text for card:run-alpha-000001.", out_renum)
                 self.assertIn("Saved finished text for card:run-beta-0000002.", out_renum)
                 self.assertIn("Saved finished text for subject:backups.", out_renum)
-                self.assertIn("Ending: decision for him — card #2 (run-alph)", out_renum)
+                self.assertIn("Ending: decision for him — card #201 (run-alph)", out_renum)
+                write_cards([card_a, card_b])
+
+                # Correct only one saved paragraph, using the key printed on a hit.
+                tag = re.search(r"key=(card:run-alpha-000001@[a-f0-9]+)", out1).group(1)
+                correction = "Approve fast catch-up? Approval saves 20 seconds. Rejection keeps the delay."
+                put = subprocess.run(
+                    [sys.executable, str(FLEET_VIEW), "cache-put", "--batch"],
+                    input=f"=== {tag} ===\n{correction}\n", capture_output=True, text=True, env=env,
+                )
+                self.assertEqual(put.returncode, 0, put.stderr)
+                corrected = run_fv()
+                self.assertIn(correction, corrected)
+                self.assertNotIn("Saved finished text for card:run-alpha-000001.", corrected)
+                self.assertIn("Saved finished text for card:run-beta-0000002.", corrected)
+
+                # A second card on the same subject must stand alone in detail view.
+                second = dict(card_a, runId="run-alpha-000003", askedAt="2026-12-27T03:00:00Z",
+                              question="AGENT-801: Keep this speed?", recommendation="Reject: high cost.")
+                write_cards([card_a, second])
+                repeated = run_fv()
+                self.assertIn("same subject as above", repeated)
+                detail = run_fv("--item", "203")
+                self.assertIn("make the catch-up fast", detail)
+                self.assertNotIn("same subject as above", detail)
+                self.assertIn(second["recommendation"], detail)
                 write_cards([card_a, card_b])
 
                 def write_new_keys(text: str) -> set[str]:
@@ -1039,7 +1124,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 self.assertEqual(len(write_new_keys(out_nomemo)), 4)
 
                 # Fresh relative age ("4 hours old") stays OUTSIDE the stored text on cached cards!
-                self.assertIn("; 4 hours old; key=card:run-alpha-000001@", out1)
+                self.assertRegex(out1, r"4 hours old\*\* *\n\[CACHED — check against full item; key=card:run-alpha-000001@")
 
                 # cache-put MUST refuse relative-time wording ("less than an hour old", "today", "tonight", "running now", "3 hours ago")
                 # with the offending sentence and write NOTHING; exact dates/times & quoted owner words are accepted!
@@ -1256,13 +1341,13 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             cached = json.loads((st_dir / "plane-context-cache.json").read_text(encoding="utf-8"))
             self.assertEqual((cached.get("pr_keys") or {}).get("github.com/cartwmic/budget-steward#48"), [])
 
-    def test_round1_merged_suppression_comma_folded_verbatim_and_seen_keys(self):
+    def test_round1_merged_suppression_comma_folded_verbatim_and_cached_facts(self):
         """Round 1 fixes:
         - 1-neon-1 / 1-astra-1: Merged notice for PR #2 on same board item as open question or PR #1 report is NOT suppressed;
           substantive multi-line 'Merged ...' report (>240 chars) is NOT suppressed; merged_lines skips ONLY exact PR ref.
         - 1-astra-3: Folded subject with comma ('Garden, plumbing') is parsed and NOT dropped; unrecognized lines survive.
         - 1-astra-4: Verbatim Saved news >900 chars is NOT truncated; earlier unlinked items keep requests & owner context.
-        - 1-neon-6: Cached unread/card hit does NOT add board keys to seen_keys.
+        - 1-neon-6: Cached unread items keep the original facts.
         - 1-astra-8: Unrelated plane_error does NOT change hash when item has no missing_plane.
         """
         long_news = "Verbatim alert: " + ("detail sentence about deployment step. " * 30) + "FINAL_TOKEN_END"
@@ -1331,6 +1416,11 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         out, covered_prs, _covered_keys, _stats = ic.consolidate_unread_lines(raw_lines, ctx_bundle, use_memo=False)
         joined = "\n".join(out)
         # 1-neon-1 / 1-astra-1 / 3-neon-1: PR #2999 merge notice AND substantive 'Merged analysis:' BOTH stay visible; nothing is suppressed!
+        notice = next(line for line in out if "[m-0102]" in line)
+        self.assertEqual(notice.count("Merged PR #2999"), 1)
+        self.assertEqual(notice.count("https://github.com/cartwmic/dotfiles/pull/2999"), 1)
+        self.assertIn("Long verbatim notice — Verbatim alert:", joined)
+        self.assertIn('Report on PR #2950 [Asked: "Check 2950"]', joined)
         self.assertIn("m-0102", joined)
         self.assertNotIn("also clears", joined)
         self.assertIn("SUBSTANTIVE_END", joined)
@@ -1367,13 +1457,14 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         self.assertNotEqual(h_la, h_lb, "1-astra-6: change past char 1500 in first_ask must invalidate")
         self.assertNotEqual(h_la, h_lc, "1-astra-6: change past char 420 in answer must invalidate")
 
-        # 1-neon-6: memo hit does NOT populate seen_keys!
-        seen_k: set[str] = set()
+        # 1-neon-6: memo hit still prints the original result.
         h_u = re.search(r"=== unread:AGENT-725@([0-9a-f]{16}) ===", joined).group(1)
         memo_s = {"version": 1, "entries": {"unread:AGENT-725": {"hash": h_u, "text": "Cached summary."}}}
+        seen_k = set()
         out_hit, _, _, hit_stats = ic.consolidate_unread_lines(raw_lines, ctx_bundle, seen_keys=seen_k, memo_store=memo_s, use_memo=True)
         self.assertIn("Cached summary.", "\n".join(out_hit))
-        self.assertNotIn("AGENT-725", seen_k)
+        self.assertIn("Does it cover logs?", "\n".join(out_hit))
+        self.assertIn("AGENT-725", seen_k)
         self.assertIn("unread:AGENT-725", hit_stats["hit_ids"])
 
     def test_round1_ttl_retention_backfill_multipart_gitea_legacy_approvals_and_chat_for_cli(self):
@@ -1875,6 +1966,36 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             # 2-astra-9: PR body 'New for you' change and thread last_messages change both update related_state_by_key!
             self.assertNotEqual(b1["related_state_by_key"]["AGENT-811"]["open_prs"], b2["related_state_by_key"]["AGENT-811"]["open_prs"])
             self.assertNotEqual(b1["related_state_by_key"]["AGENT-811"]["threads"], b2["related_state_by_key"]["AGENT-811"]["threads"])
+
+    def test_elsewhere_answer_matches_ignoring_case_and_punctuation_without_truncating(self):
+        long_prefix = "Please check whether the nightly backup sync covers every workspace mirror and keeps old snapshots intact "
+        q_a = long_prefix + "when only the personal Linux host is online?"
+        q_b = long_prefix + "when both Linux and Mac mini are online?"
+        desc = (
+            f"<p>{q_a}</p><p>Said: t3:main-1/m-else-1</p>"
+            f"<p>Elsewhere: {q_a.upper().rstrip('?')} => answered: Only personal Linux snapshots are kept.</p>"
+            f"<p>{q_b}</p><p>Said: t3:main-1/m-else-2</p>"
+        )
+        board_item = {
+            "key": "AGENT-915",
+            "title": "Nightly backup coverage",
+            "description_html": desc,
+            "comments": [],
+            "updated_at": "2026-12-27T06:00:00Z",
+        }
+        ctx = ic.build_board_context(
+            "AGENT-915",
+            board_item,
+            t3_messages={},
+            unread_items=[],
+            links_map={},
+            looked_up_mids={"m-else-1", "m-else-2"},
+        )
+        self.assertEqual(ctx["first_ask"].get("answer"), "Only personal Linux snapshots are kept.")
+        self.assertFalse(ctx["first_ask"].get("open"))
+        self.assertEqual(len(ctx["qa"]), 1)
+        self.assertIsNone(ctx["qa"][0].get("answer"))
+        self.assertTrue(ctx["qa"][0].get("open"))
 
 
 if __name__ == "__main__":

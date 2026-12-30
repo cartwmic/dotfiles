@@ -162,6 +162,10 @@ class Gate(unittest.TestCase):
         shutil.copy(HOOKS / "executable_vouch_adapter.py", self.hooks / "vouch_adapter.py")
         shutil.copy(HOOKS / "antigravity_payload.py", self.hooks / "antigravity_payload.py")  # how Antigravity's calls are read
         (self.hooks.parent / "public-text-classes.json").write_text(public_text_table.render())
+        (self.hooks.parent / "seats").mkdir(exist_ok=True)
+        shutil.copy(HOOKS / "caller_limits.py", self.hooks)
+        shutil.copy(ROOT / "dot_local/share/agent-harness/agents.json", self.hooks.parent)
+        shutil.copy(ROOT / "dot_local/share/agent-harness/seats/seats.json", self.hooks.parent / "seats")
         self.lib = self.home / ".local/share/gh-wrapper/lib"
         shutil.copytree(ROOT / "scripts/gh-wrapper-lib", self.lib, ignore=shutil.ignore_patterns("__pycache__"))
         self.checker = self.home / ".local/bin/public-text-check"
@@ -429,10 +433,148 @@ class Refusals(Gate):
 
 
 class Starts(Gate):
+    def updated(self, harness, tool, args):
+        payload = payload_of(harness, tool, args, str(self.work))
+        env = dict(os.environ, HOME=str(self.home), PATH=f"{self.home}/bin:{os.environ['PATH']}")
+        env.update(T3CODE_THREAD_ID="parent", XDG_STATE_HOME=str(self.home / ".local/state"), T3CODE_HOME=str(Path(__file__).resolve().parent / "catalogs"), AGENT_HARNESS_GUARD_LOG=str(self.home / "assignments"))
+        run = self._run_hook_real(harness, json.dumps(payload), env)
+        self.assertEqual(run.returncode, 10 if harness == "pi" else 0, run.stderr)
+        data = json.loads(run.stdout or "{}")
+        if harness == "pi":
+            return data.get("input")
+        if harness == "cursor":
+            self.assertNotIn("permission", data)
+            return data.get("updated_input")
+        if harness == "antigravity":
+            self.assertNotIn("decision", data)
+            return data.get("overwrite")
+        hook = data.get("hookSpecificOutput", {})
+        self.assertEqual(hook.get("permissionDecision"), "allow" if harness == "codex" and hook else None)
+        return hook.get("updatedInput")
+
+    def test_opus_starts_and_helpers(self):
+        for opts in ({}, {"effort": "high"}):
+            pick = {"instanceId": "claudeAgent", "model": "claude-opus-5-5", "options": {"other": True, **opts}}
+            for harness in ("claude", "codex"):
+                name = "mcp__t3_code__t3_thread_launch"
+                launch = self.updated(harness, name, {"modelSelection": pick, "message": "hello"})
+                self.assertEqual(launch["modelSelection"]["options"], {"other": True, "effort": "low"})
+                self.assertEqual(launch["message"], "hello")
+                self.assertIsNone(self.updated(harness, name, launch))
+            helper = self.updated("claude", "Agent", {"model": "opus", "prompt": "read", **opts})
+            self.assertEqual(helper, {"model": "opus", "prompt": "read", "effort": "low"})
+            target = {"providerInstanceId": "claudeAgent", "model": "claude-opus-5-5"}
+            if opts:
+                target["options"] = opts
+            job = self.updated("codex", "mcp__t3_code_direct__delegate_task", {"target": target})
+            self.assertEqual(job["target"]["options"]["effort"], "low")
+        self.assertTrue(re.search(installed("claude")[0][0], "Agent"))
+
+    def test_a_new_chat_gets_the_job_its_title_names(self):
+        """The cost reports take a chat's job from its own Job line. A lead the Coordinator started by hand had none until the board comment came."""
+        state = self.home / ".local/state/agent-ops"
+        state.mkdir(parents=True, exist_ok=True)
+        name = "mcp__t3-code__t3_thread_launch"
+        def message(title, text, harness="claude", caller="parent"):
+            (state / "coordinator-thread-id").write_text(caller + "\n")
+            result = self.updated(harness, name, {"title": title, "message": text})
+            return result and result["message"]
+        for harness in ("claude", "codex"):
+            self.assertEqual(message("Pace fits (AGENT-713)", "Seat: Builder — x\nGo", harness), "Seat: Builder — x\nJob: AGENT-713\nGo")
+        self.assertEqual(message("Pace fits (AGENT-713)", "Do it"), "Seat: Lead\nJob: AGENT-713\nDo it")
+        self.assertEqual(message("Pace fits (AGENT-713)", "SEAT: LEAD\nGo"), "SEAT: LEAD\nJob: AGENT-713\nGo", "the seat stays the first line, which the watchdog and the pace check read in any case")
+        self.assertEqual(message("Pace fits (AGENT-713)", "Do it", caller="somebody-else"), "Job: AGENT-713\nDo it")
+        for title, text in [("Backlog (AGENT-718, 703)", "Seat: Lead\nGo"), ("Two (AGENT-7/8)", "Seat: Lead\nGo"), ("AGENT-7 and AGENT-8", "Seat: Lead\nGo"), ("No item", "Seat: Lead\nGo"),
+                            ("One (AGENT-7)", "Seat: Lead\nJob: AGENT-9\nGo"), ("AGENT-7/AGENT-8", "Seat: Lead\nGo"),
+                            ("One (AGENT-7)", "Seat: Lead\nBoard item: AGENT-8, AGENT-9\nGo"), ("One (AGENT-7)", "Seat: Lead\nItem: AGENT-8\nItem: AGENT-9\nGo"), ("One (AGENT-7)", "Seat: Lead\n" + "x\n" * 12 + "Job: AGENT-9")]:
+            self.assertIsNone(message(title, text), (title, text))
+        for title in ("One (AGENT-7)", "No item"):
+            self.assertEqual(message(title, "Seat: Lead\nBoard item: AGENT-9 (hard-build)\nGo"), "Seat: Lead\nJob: AGENT-9\nBoard item: AGENT-9 (hard-build)\nGo", "the brief's own item, before the title")
+        self.assertIn("Job: AGENT-9\n", message("One (AGENT-7)", "Seat: Lead\n" + "x\n" * 12 + "Board item: AGENT-9\n"), "a late item line too")
+        batch = self.updated("claude", "mcp__t3-code__create_threads", {"threads": [{"title": "One (AGENT-7)", "prompt": "Seat: Lead\nGo"}, {"title": "None", "prompt": "Seat: Lead\nGo"}]})
+        self.assertEqual([row["prompt"] for row in batch["threads"]], ["Seat: Lead\nJob: AGENT-7\nGo", "Seat: Lead\nGo"])
+        self.assertIsNone(self.updated("claude", "mcp__t3-code__delegate_task", {"title": "Read (AGENT-7)", "task": "read"}), "T3 keeps a helper's parent")
+
+    def test_batch_and_remote_choices(self):
+        t3 = self.home / "bin/t3"
+        t3.write_text("""#!/bin/sh
+echo '[{"label":"agent-host","environmentId":"personal"},{"label":"office","environmentId":"work"}]'
+""")
+        t3.chmod(0o755)
+        drivers = {"thought_level": "antigravity", "effort": "claudeAgent", "reasoningEffort": "codex"}
+        targets = [{"target": {"driverKind": drivers[k], "model": m, "environmentId": env, "options": {k: "high"}}}
+                   for m, k, env in [("gemini-4-neon", "thought_level", "personal"), ("gpt-6.3-astra", "reasoningEffort", None),
+                                     ("gemini-4-neon", "thought_level", "work"), ("claude-sonnet-5-5", "effort", None)]]
+        result = self.updated("claude", "mcp__t3-code__create_threads", {"threads": targets})["threads"]
+        self.assertEqual(result[0]["target"]["options"], {"thought_level": "medium"})
+        self.assertEqual(result[1]["target"]["options"], {"reasoningEffort": "medium"})
+        self.assertEqual(result[2:], targets[2:])
+        self.assertIsNone(self.updated("claude", "mcp__t3-code__t3_thread_launch", {"environmentId": "work", "modelSelection": targets[0]["target"]}))
+        self.assertIsNone(self.updated("claude", "mcp__t3-code__t3_thread_launch", {"environmentId": "work", "title": "One (AGENT-7)", "message": "Go"}), "a message to the work computer stays as written")
+        self.assertIsNone(self.updated("claude", "mcp__t3-code__t3_thread_send", {"modelSelection": targets[0]["target"]}))
+
+        t3.write_text("#!/bin/sh\nexit 1\n")
+        result = self.updated("claude", "mcp__t3-code__create_threads", {"threads": targets})["threads"]
+        self.assertEqual(result[0], targets[0])
+        self.assertEqual(result[1]["target"]["options"], {"reasoningEffort": "medium"})
+        self.assertEqual(result[2:], targets[2:])
+
+    def test_orchestrator_neon_does_not_accept_a_thought_level(self):
+        pick = {"driverKind": "antigravity", "model": "gemini-pro-orchestrator-neon"}
+        self.assertIsNone(self.updated("claude", "mcp__t3-code__delegate_task", {"target": pick}))
+        batch = [{"target": pick}, {"target": {**pick, "model": "gemini-4-neon"}}]
+        result = self.updated("claude", "mcp__t3-code__create_threads", {"threads": batch})
+        self.assertEqual(result["threads"][0], batch[0])
+        self.assertEqual(result["threads"][1]["target"]["options"], {"thought_level": "medium"})
+
+    def test_batch_records(self):
+        parent = {"model": "claude-opus-5-5", "driverKind": "claudeAgent"}
+        batch = [{"target": parent}, {"target": {"model": "gemini-4-neon", "driverKind": "antigravity"}},
+                 {"target": {**parent, "options": {"effort": "high"}}}]
+        result = self.updated("claude", "mcp__t3-code__create_threads", {"threads": batch})
+        self.assertEqual([r["target"]["options"] for r in result["threads"]], [{"effort": "low"}, {"thought_level": "medium"}, {"effort": "low"}])
+        start, levels = [json.loads(line) for line in (self.home / "assignments").read_text().splitlines()[-2:]]
+        self.assertEqual(start["action_id"], levels["action_id"])
+        self.assertEqual([(c["index"], c["model"], c["from"], c["to"]) for c in levels["changes"]],
+                         [(0, parent["model"], None, "low"), (1, "gemini-4-neon", None, "medium"), (2, parent["model"], "high", "low")])
+
+    def test_pi_and_cursor_start_shapes(self):
+        for harness in ("pi", "cursor"):
+            for instance in ("claude-hub", "claudeAgent"):
+                pick = {"providerInstanceId": instance, "model": "claude-opus-5-5", "options": {"effort": "high"}}
+                for tool, args in shell_names(harness, "delegate_task", {"target": pick}):
+                    result = self.updated(harness, tool, args)
+                    if tool == "CallDynamicTool":
+                        self.assertEqual(result["namespace"], args["namespace"])
+                        result = result["arguments"]
+                        if isinstance(result, str):
+                            result = json.loads(result)
+                    self.assertEqual(result["target"], {**pick, "options": {"effort": "low"}})
+
+    def test_direct_choice_and_fork_are_unchanged(self):
+        pick = {"instanceId": "claudeAgent", "model": "claude-opus-5-5", "options": {"effort": "high"}}
+        self.assertIsNone(self.updated("claude", "Agent", {"subagent_type": "fork", "model": "opus", "effort": "high"}))
+        self.assertEqual(json.loads((self.home / "assignments").read_text().splitlines()[-1])["fork_inherits_effort"], [0])
+        self.assertIsNone(self.updated("codex", "thread.start", {"modelSelection": pick}))
+        self.assertIsNone(self.updated("claude", "mcp__t3-code__t3_thread_send", {"modelSelection": pick}))
+
+    def test_antigravity_wrappers_preserve_arguments(self):
+        for level in ("low", "high", None):
+            pick = {"providerInstanceId": "antigravity", "model": "gemini-4-neon"}
+            if level:
+                pick["options"] = {"thought_level": level}
+            for tool, args in shell_names("antigravity", "delegate_task", {"target": pick, "task": "read"}):
+                updated = self.updated("antigravity", tool, args)
+                for key in ("Arguments", "arguments"):
+                    if key in updated:
+                        value = updated[key]
+                        updated = json.loads(value) if isinstance(value, str) else value
+                self.assertEqual(updated, {"task": "read", "target": {**pick, "options": {"thought_level": "medium"}}})
+
     def test_only_first_line_seats_are_redirected(self):
         for harness in self.HARNESSES:
             for tool, args, flag in [
-                ("t3_thread_launch", {"message": "Seat: Lead — model\nBoard item: JOB-3"}, "--start"),
+                ("t3_thread_launch", {"message": "Seat: Lead — model\nBoard item: JOB-3\nJob: JOB-3"}, "--start"),
                 ("delegate_task", {"task": "Seat: Fresh player — model\nJOB-3"}, "--player"),
                 ("create_threads", {"threads": [{"prompt": "Seat: Test player\nJOB-3"}]}, "--player"),
             ]:
@@ -1053,6 +1195,65 @@ class Functions(unittest.TestCase):
     TOOLS = ("pull_request_create", "pull_request_update", "pull_request_respond", "pull_request_review", "create_issue", "comment_on_issue")
     UNKNOWN = "unknown.invalid/unknown"
     NOT_TEXT, NOT_COMMENTS, NOT_JSON = "a text field does not hold text", "comments is not a list of comments", "the hook payload is not a complete JSON tool call"
+
+    def test_inherited_models_keep_parent_options_and_change_only_the_child(self):
+        parent = {"model": "claude-opus-5-5", "instanceId": "claudeAgent", "options": [{"id": "effort", "value": "high"}, {"id": "other", "value": True}]}
+        seats = {"personal_efforts": {"opus": "low"}, "catalogs": {"claudeAgent": {parent["model"]: [{"id": "effort", "options": [{"id": "low"}]}]}}}
+        for tool, args, expected in [
+            ("t3_thread_launch", {}, {"modelSelection": {**parent, "options": {"effort": "low", "other": True}}}),
+            ("delegate_task", {}, {"target": {"options": {"effort": "low"}}}),
+            ("Agent", {"effort": "high"}, {"effort": "low"}),
+            ("create_threads", {"threads": [{}, {"target": {"options": {"effort": "high"}}}]},
+             {"threads": [{"target": {"options": {"effort": "low"}}}] * 2}),
+        ]:
+            call = self.gate.Call("claude", tool, [], args, None)
+            for i, (row, field) in enumerate(self.gate.assignment_targets(call)):
+                self.gate.apply_assignment(row, field, parent, seats, {"changes": []}, i)
+            self.assertEqual(args, expected)
+            self.assertEqual(parent["options"][0]["value"], "high")
+
+    def test_model_only_inherits_driver_and_linked_options(self):
+        model = "claude-opus-5-5"
+        for driver, key in [("antigravity", "thought_level"), ("pi", "thinking"), ("codex", "reasoningEffort")]:
+            seats = {"personal_efforts": {"opus": "low"}, "catalogs": {driver: {model: [{"id": key, "options": [{"id": "low"}]}]}}}
+            parent = {"model": model, "instanceId": driver, "options": [{"id": "contextWindow", "value": "1m"}]}
+            for linked, supplied, expected in [
+                (False, {"options": {key: "high"}}, {key: "low"}),
+                (True, {}, {"contextWindow": "1m", key: "low"}),
+                (True, {"options": {key: "high"}}, {key: "low"}),
+                (True, {"options": {}}, {key: "low"}),
+            ]:
+                row = {"target": {"model": model, **supplied}}
+                self.gate.apply_assignment(row, "target", parent, seats, {"changes": []}, 0, linked)
+                self.assertEqual(row["target"], {"model": model, "options": expected})
+            restricted = {**parent, "options": [{"id": "_t3/session-mode", "value": "plan"}]}
+            row = {"target": {"model": model}}
+            self.gate.apply_assignment(row, "target", restricted, seats, {"changes": []}, 0, True)
+            self.assertEqual(row, {"target": {"model": model}})
+            for clear in ([], {}):
+                row = {"target": {"model": model, "options": clear}}
+                record = {"changes": []}
+                self.gate.apply_assignment(row, "target", parent, seats, record, 0)
+                self.assertEqual(row["target"]["options"], type(clear)())
+                self.assertEqual(record, {"changes": [], "cleared_options": [0]})
+
+    def test_cursor_uses_the_selected_models_supported_option(self):
+        for model, key, level in [("claude-opus-5-5", "effort", "low"), ("claude-opus-5-6", "reasoning_effort", "low"),
+                                  ("gemini-4-neon", "reasoning_effort", "medium"), ("gpt-6.3-astra", "reasoning", "medium")]:
+            seats = {"personal_efforts": {"opus": "low", "neon": "medium", "astra": "medium"},
+                     "catalogs": {"cursor": {model: [{"id": key, "options": [{"id": level}]}]}}}
+            for options in ({}, {"options": {key: "high"}}):
+                row = {"target": {"providerInstanceId": "cursor", "model": model, **options}}
+                self.gate.apply_assignment(row, "target", {}, seats, {"changes": []}, 0)
+                self.assertEqual(row["target"]["options"], {key: level})
+            seats["catalogs"]["cursor"][model][0]["options"] = [{"id": "high"}]
+            self.assertIsNone(self.gate.assignment_level(row["target"], False, seats))
+
+    def test_assignment_level_uses_selected_driver_and_policy(self):
+        seats = {"personal_efforts": {"opus": "low"}, "catalogs": {"antigravity": {"claude-opus-5-5": [{"id": "thought_level", "options": [{"id": "low"}]}]}}}
+        target = {"driverKind": "antigravity", "providerInstanceId": "custom", "model": "claude-opus-5-5"}
+        self.assertEqual(self.gate.assignment_level(target, False, seats), ("thought_level", "low"))
+        self.assertIsNone(self.gate.assignment_level({**target, "model": "claude-sonnet-5-5"}, False, seats))
 
     def test_launch_gate_is_owned_by_lead_next_not_t3_text_gate(self):
         self.assertFalse(hasattr(self.gate, "start_reason"))

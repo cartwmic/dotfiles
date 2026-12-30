@@ -271,6 +271,7 @@ if (!r.model.opts.brief.includes("pattern 7 (recent")) fail("the daily reader lo
 for (const c of r.calls.filter(c => c.opts.environment)) if (!c.opts.brief.includes("prioritizing mistakes that repeated in the last 24 hours") || !c.opts.brief.includes("Set recent to true")) fail("helper was not asked for recent repeats");
 if (!r.model.opts.brief.includes('pattern 7') || r.model.opts.brief.includes('pattern 6')) fail('six older repeats hid a new repeat');
 same(r.calls.filter((c) => c.opts.environment).map((c) => c.name), THREE.map((n) => `read-${n}`), 'three linked computer helpers');
+for (const { opts } of r.calls.filter((c) => c.opts.environment)) same(opts.brief.split('\n')[1], 'Job: checks', 'a linked helper');
 for (const { opts } of r.calls.filter((c) => c.opts.environment)) if (!opts.brief.includes('count_days.py 7`') || !opts.brief.includes('mistakes that repeat') || opts.brief.includes('Leave `mistakes` empty')) fail(`counts of 7 days AND repeated mistakes: ${opts.brief.slice(0, 1500)}`);
 if (!r.model.opts.brief.includes(`Page of repeated failures: ${URL_LINE}`) || !r.model.opts.brief.includes('weekly retro') || !r.model.opts.brief.includes('pattern 1')) fail(`Monday brief must include page URL, weekly retro and remote mistakes: ${r.model.opts.brief}`);
 same([r.others.map((o) => Object.keys(o)), r.others[0].counts.refused], [THREE.map(() => ['name', 'counts']), { merge: 2 }], 'the numbers for the tables, and no words of a helper');
@@ -363,29 +364,56 @@ answer({});
 script.fails = () => null;
 process.env.STEWARD_AGENT_CASES_BIN = goodCases;
 const broken = async (items) => { process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-down', `echo "${items} items got no class (signed out)" >&2; exit 1`); return report(true); };
+process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases-also-broken', 'echo "Not tried: lead" >&2; exit 1');
+process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin("report-with-repair", "echo 'todo: repair W-7'; exit 1");
+const bothDown = await report(true);
+if (!sends().at(-1).stdin.includes("repair W-7")) fail("publication lost a known repair");
+same([bothDown.outcome, bothDown.messages, bothDown.summary.includes("Not tried: lead")], ["flagged", 1, true], 'publication failure preserves case failure');
+process.env.STEWARD_AGENT_CASES_BIN = goodCases;
 const down = [await broken(130), await broken(190)];
 same(down.map((x) => [x.outcome, x.messages, Boolean(x.model), x.model.opts.brief.includes('Page of repeated failures failed:')]), [['healthy', 0, true, true], ['healthy', 0, true, true]], 'a day without a page logs precheck-failed and still wakes daily retro with the error note');
 if (!down[1].rows.some((x) => x.outcome === 'precheck-failed')) fail('precheck-failed row must still be logged for the watchdog');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-daily', `'${plainBin}' "$@" >/dev/null\ncat '${said}'\necho ${URL_LINE}`);
 same(await page(ready), 0, 'it works again, and nothing else changed');
 
-// 2-astra-2: when the model fails/times out after pending news, lastTold must NOT be committed on the run-failure notice so the news is delivered on the next run
+
+const beforeMissing = process.env.STEWARD_MISTAKES_REPORT_BIN;
+const normalSampler = process.env.STEWARD_AGENT_CHECK_BIN;
+day(1);
+process.env.STEWARD_MISTAKES_REPORT_BIN = path.join(tmpRoot, "missing-report");
+process.env.STEWARD_AGENT_CHECK_BIN = fakeBin("failed-week", "echo week-failed >&2; exit 1");
+const noReport = await report(true);
+if (noReport.outcome !== "flagged" || !sends().at(-1).stdin.includes("week-failed")) fail("missing report skipped weekly check");
+process.env.STEWARD_MISTAKES_REPORT_BIN = beforeMissing;
+process.env.STEWARD_AGENT_CHECK_BIN = normalSampler;
 const nextNews = { ...ready, 'W-3': 'started' };
 script.fails = (name) => (name.startsWith('run-steward') ? 'turn timed out' : null);
 fs.writeFileSync(said, `todo: repair W-3\nstate: ${JSON.stringify(nextNews)}\n`);
+const savedSampler = process.env.STEWARD_AGENT_CHECK_BIN;
+day(1);
+process.env.STEWARD_AGENT_CHECK_BIN = fakeBin("sampler-failure", "echo sampling-failed >&2; exit 2");
+answer({ 'read-agent-host': (o) => computerRead(o, {}, [{what: "remote failure", count: 3, where: "build", fix: "restore build"}]) });
 const failedRun = await report(true);
-same([failedRun.outcome, failedRun.messages], ['failed', 1], 'model failure sends only the run-failure notice');
-if (sends().at(-1).stdin.includes('repair W-3')) fail('run-failure notice must not pretend to deliver pending news');
+if (!sends().at(-1).stdin.includes("remote failure") || !sends().at(-1).stdin.includes("restore build")) fail("timed-out summary lost remote repair");
+answer({});
+if (!sends().at(-1).stdin.includes("sampling-failed")) fail("failed model lost weekly check failure");
+process.env.STEWARD_AGENT_CHECK_BIN = savedSampler;
+day(3);
+same([failedRun.outcome, failedRun.messages], ['flagged', 1], 'pending news goes out despite a failed turn');
+if (!sends().at(-1).stdin.includes('repair W-3') || !sends().at(-1).stdin.includes('turn timed out')) fail('tell both the news and the failure');
 script.fails = () => null;
 const recoveredRun = await report(true);
-same([recoveredRun.outcome, recoveredRun.messages, recoveredRun.summary.includes('repair W-3')], ['flagged', 1, true], 'next run still delivers the uncommitted pending news');
+same([recoveredRun.outcome, recoveredRun.messages], ['healthy', 0], 'the prior message already contained the repair');
 same(await page(nextNews), 0, 'once delivered as flagged, the same news is not sent a second time');
 
 // could-not-finish with pending news preserves the model explanation alongside the news
 const incompleteNews = { ...nextNews, 'W-4': 'live' };
 script.reply = () => ({ status: 'could-not-finish', text: 'local logs locked' });
 fs.writeFileSync(said, `todo: repair W-4\nstate: ${JSON.stringify(incompleteNews)}\n`);
+answer({ "read-agent-host": (o) => computerRead(o, {}, [{what: "remote failure", count: 3, where: "build", fix: "restore build"}]) });
 const partialRun = await report(true);
+if (!sends().at(-1).stdin.includes("restore build")) fail("incomplete summary lost remote repair");
+answer({});
 same([partialRun.outcome, partialRun.messages, partialRun.summary.includes('repair W-4'), partialRun.summary.includes('local logs locked')], ['flagged', 1, true, true], 'could-not-finish preserves its explanation alongside pending news');
 script.reply = () => allClear();
 console.log(JSON.stringify({ ok: true }));

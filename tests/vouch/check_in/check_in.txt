@@ -1,0 +1,6 @@
+The calendar update has one open choice, according to the pending decision and shared comments.
+
+**Calendar**
+
+- **Case 1 · Waiting.** The agreed delay to the calendar export runs until Friday. Should the export include events you declined? Yes keeps a record of invitations you turned down. I recommend no so the export leaves out events you won’t attend. Reply “Calendar 1 yes” or “Calendar 1 no.”
+- **Case 2 · Live.** The print view shows dates only and leaves out event times. No action needed.

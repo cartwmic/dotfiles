@@ -57,7 +57,7 @@ class FirstSentence(unittest.TestCase):
         r = subprocess.run(["node", "-e", FITS, str(HARNESS / "change/review.ts")], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         question, advice = map(first_sentence, json.loads(r.stdout))
-        self.assertEqual(question, "Merge change 123456 although a reviewer says it does not fit what you approved?")
+        self.assertEqual(question, "Merge this change although a reviewer says it does not fit what you approved?")
         self.assertEqual(advice, "The lead would merge it.")
         self.assertTrue(is_plain(question) and is_plain(advice))
 

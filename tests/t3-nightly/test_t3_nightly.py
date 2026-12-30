@@ -470,7 +470,7 @@ class Checks(Case):
         up.touch()
         self.job.main([])
         self.job.main([])
-        self.assertEqual(((self.home / "sent").read_text(), unsent.exists()), ("thread send the-coordinator -\nThe nightly update stopped.\n", False))
+        self.assertEqual(((self.home / "sent").read_text(), unsent.exists()), ("thread send the-coordinator -\nThe nightly update stopped.\nJob: checks\nSeat: as the-coordinator", False))
 
     def test_a_cluster_that_does_not_answer_says_no(self):
         world = self.job.World()
@@ -1054,7 +1054,7 @@ exit %d
         self.brings = NEW
         self.update_of_our_files("~/a", code=3)
         self.night()
-        self.assertEqual(self.left("told").strip(), pending.strip())
+        self.assertEqual(self.left("told").strip(), pending.strip() + "\nJob: checks\nSeat: as the-coordinator")
         self.assertFalse((self.job.LOGS / "t3-nightly.unsent").exists())
 
     def test_a_missing_history_never_silences_a_new_warning(self):

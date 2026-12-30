@@ -8,11 +8,11 @@ import type { Answer } from "../../.local/share/agent-harness/agent_cases/cases.
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { askClaude, byClaude, caseRows, checkGradingKey, gradeAndLog, makeCopy, planCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import type { Job, Plan } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
-import { endNoticeOnce, readThreadId, safeWorkflowRow } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { endNoticeOnce, jobAt, readThreadId, safeWorkflowRow } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 
 const { workflow, agent } = T3;
-type Payload = { why: string; repo?: string; base?: string; head?: string; agent?: string; allModels?: boolean; project?: string; notifyThreadId?: string };
+type Payload = { why: string; repo?: string; base?: string; head?: string; agent?: string; allModels?: boolean; project?: string; notifyThreadId?: string; askedAt?: string };
 
 // The copies of one run. The name does not say what they are for, because the agent sees it.
 const copies = (runId: string) => path.join(os.tmpdir(), "work-" + runId.replace(/[^\w-]/g, "-"));
@@ -23,7 +23,7 @@ async function finish(p: Payload, runId: string, outcome: string, text: string, 
   if (daily && outcome === "done" && !alert) return;
   const { threadId, source } = readThreadId(daily ? undefined : p.notifyThreadId);
   const about = p.base ? p.repo + " " + p.base.slice(0, 9) + " to " + p.head!.slice(0, 9) : "main";
-  await endNoticeOnce(runCommand, "agent-cases", runId, { run: runId, threadId, threadSource: source },
+  await endNoticeOnce(runCommand, "agent-cases", runId, { run: runId, threadId, threadSource: source, job: daily ? "checks" : jobAt(threadId, p.askedAt) },
     { outcome, message: alert + "[agent-cases, " + about + "] " + outcome + "\n" + text });
 }
 
@@ -32,7 +32,7 @@ workflow("agent-cases", {
   payload: Schema.Struct({
     why: Schema.String, repo: Schema.optionalKey(Schema.String), base: Schema.optionalKey(Schema.String), head: Schema.optionalKey(Schema.String),
     agent: Schema.optionalKey(Schema.String), allModels: Schema.optionalKey(Schema.Boolean),
-    project: Schema.optionalKey(Schema.String), notifyThreadId: Schema.optionalKey(Schema.String),
+    project: Schema.optionalKey(Schema.String), notifyThreadId: Schema.optionalKey(Schema.String), askedAt: Schema.optionalKey(Schema.String),
   }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
   onEnd: Effect.fn(function* (p: Payload, end: { id?: string; outcome?: string; reason?: string }) {
@@ -73,7 +73,7 @@ workflow("agent-cases", {
     // The agent starts in the copy, not in the project's folder, where the later repair could be read.
     const tried = copied.reason ? null : yield* agent.try(name, { project: p.project, workspace: { type: "existing_worktree", worktreePath: folder },
       interactionMode: "plan", model: job.model, title: "Work " + place,
-      brief: fill(job.prompt, "repo", folder), returns: Schema.Struct({ answer: Schema.String }), timeout: "20 minutes" });
+      brief: (/^Job: /m.test(job.prompt) ? "" : "Seat: Test reader\nJob: checks\n") + fill(job.prompt, "repo", folder), returns: Schema.Struct({ answer: Schema.String }), timeout: "20 minutes" });
     return yield* attempt("grade-" + name, "case", async () => {
       fs.rmSync(folder, { recursive: true, force: true });
       return gradeAndLog(job, from, copied.value ?? Date.now(), { answer: tried?.outcome === "done" ? tried.value.answer : "", cost: null, steps: null });

@@ -37,7 +37,7 @@ same(first.calls.map((c) => c.name), ['run-steward'], 'first run agent calls');
 const c1 = first.calls[0].opts;
 same(c1.model, scoutModel, 'steward runs on the scout seat model from ~/.config/agent-harness/seat-models.json');
 if (c1.thread !== undefined || !c1.project || c1.title !== 'steward-board-grooming') fail(`first run must start a new thread: ${JSON.stringify(c1)}`);
-if (!c1.brief.startsWith(`Seat: Scout — ${seatModels.scout.label}\n`)) fail(`brief does not open with the scout seat line: ${c1.brief.slice(0, 80)}`);
+if (!c1.brief.startsWith(`Seat: Scout — ${seatModels.scout.label}\nJob: checks\n`)) fail(`brief does not open with the scout seat line: ${c1.brief.slice(0, 80)}`);
 const id1 = saved()['steward-board-grooming'];
 if (!id1) fail(`first run did not save the thread id: ${JSON.stringify(saved())}`);
 const savedRows = (key) => logRows().filter((r) => r.outcome === 'thread-saved' && r.threadKey === key);
@@ -465,7 +465,7 @@ same(r.calls.map((c) => c.name), ['run-steward'], 'one audit turn, and no second
 const c = r.calls[0].opts;
 same([c.timeout, c.model], ['120 minutes', modelOf(seatModels.lead)], 'two hours on the lead seat model');
 checkResultOptions(NAME, c);
-if (!c.brief.startsWith(`Seat: Lead — ${seatModels.lead.label}\n`)) fail(`brief must open with the lead seat line: ${c.brief.slice(0, 80)}`);
+if (!c.brief.startsWith(`Seat: Lead — ${seatModels.lead.label}\nJob: checks\n`)) fail(`brief must open with the lead seat line: ${c.brief.slice(0, 80)}`);
 if (!c.brief.includes('OUT: /tmp/OUT-SENTINEL')) fail('the check text (it names the run folder) must reach the brief');
 if (/line 1 of your reply/.test(c.brief)) fail('its reply is not the report, so it is not told how a finding starts');
 if (c.brief.includes('--model')) fail('the brief must not contain --model');
@@ -485,6 +485,7 @@ r = await runAsync(NAME, {});
 same(r.result.outcome, 'flagged', 'a finding is flagged');
 same(sends().length, 1, 'exactly one message');
 same(sends()[0].args, ['thread', 'send', 'coord-thread', '-'], 'sent to the Coordinator thread');
+same(sends()[0].full.endsWith('\nJob: checks\nSeat: as coord-thread'), true, 'its turn is about a check');
 const ledgerFile = path.join(path.dirname(settleLog), 'standing', 'open.tsv');
 // the message as sent, without the mark the shared sender puts on every notice
 const sentText = () => sends()[0].stdin.replace(/\n\n\[wd-coordinator-reply-[a-z0-9-]+\]$/, '');
@@ -593,6 +594,11 @@ setReport(NOT_DUE);
 script.reply = () => 'SETTLED';
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['healthy', 0, 0], 'no row waits for this run: nothing is sent');
+clearAll();
+setStanding(woke);
+setReport(NOT_DUE, { files: { 'runs/RUNID/NOT-READ.txt': '1 unread standalone record\n' } });
+r = await runAsync(NAME, {});
+same([r.result.outcome, sends().length, sentText().includes("1 unread standalone record")], ["flagged", 1, true], "unread survives an otherwise empty settlement");
 // several rows: each one is in the message, with the verdicts counted, and what was not read. The rows that are not due are left out. The real ack then clears exactly the rows that were sent.
 clearAll();
 setStanding(woke);
@@ -930,18 +936,18 @@ const utilityLogFile = path.join(tmpState, 'agent-ops', 'agent-check-utility.jso
 fs.mkdirSync(path.dirname(utilityLogFile), { recursive: true });
 const utilityCalls = path.join(tmpState, 'utility-calls.log');
 const fakeAgentCheck = path.join(tmpState, 'fake-agent-check');
-fs.writeFileSync(fakeAgentCheck, `#!/bin/sh\necho "$*" >> ${JSON.stringify(utilityCalls)}\necho '{"action":"utility-sample","ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}' >> ${JSON.stringify(utilityLogFile)}\n`, { mode: 0o755 });
+fs.writeFileSync(fakeAgentCheck, `#!/bin/sh\necho "$*" >> ${JSON.stringify(utilityCalls)}\necho '{"action":"utility-sample","rule":"unverified-assertion","sampled":1,"errors":0,"outcome":"ok","action_id":"'$$'","ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}' >> ${JSON.stringify(utilityLogFile)}\n`, { mode: 0o755 });
 const prevAgentCheckBin = process.env.STEWARD_AGENT_CHECK_BIN;
 process.env.STEWARD_AGENT_CHECK_BIN = fakeAgentCheck;
 clearLog();
 // Tuesday with a fresh utility sample (<7d): utility-sample is skipped, daily retro still wakes
-fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', ts: new Date().toISOString() }) + '\n');
+fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', rule: 'unverified-assertion', action_id: 'prior', sampled: 1, errors: 0, outcome: 'ok', ts: new Date().toISOString() }) + '\n');
 day(2);
 r = await runHome('steward-retro-mistakes-report');
 same([r.result.outcome, here(r)], ['healthy', 1], 'daily retro wakes on a Tuesday even with no page news');
 same(fs.existsSync(utilityCalls), false, 'utility-sample skipped on Tuesday when last sample is fresh');
 // Tuesday with a stale utility sample (>7d): utility-sample runs and daily retro wakes
-fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', ts: new Date(Date.now() - 8 * 86400_000).toISOString() }) + '\n');
+fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', rule: 'unverified-assertion', action_id: 'old', sampled: 1, errors: 0, outcome: 'ok', ts: new Date(Date.now() - 8 * 86400_000).toISOString() }) + '\n');
 r = await runHome('steward-retro-mistakes-report');
 same([r.result.outcome, here(r)], ['healthy', 1], 'daily retro wakes on a Tuesday with stale sample');
 same(fs.readFileSync(utilityCalls, 'utf8').trim().split('\n'), ['utility-sample'], 'utility-sample runs on Tuesday when last sample >7d old');
@@ -953,6 +959,12 @@ same([r.result.outcome, here(r)], ['healthy', 1], 'Monday wakes the weekly retro
 same(fs.readFileSync(utilityCalls, 'utf8').trim().split('\n'), ['utility-sample'], 'utility-sample runs on Monday');
 const mondayBrief = r.calls.find((c) => !c.opts.environment).opts.brief;
 if (!mondayBrief.includes('Page of repeated failures: https://shartifacts.example/a/mistakes-1') || !/weekly retro/i.test(mondayBrief)) fail(`Monday brief must carry page URL and weekly retro task: ${mondayBrief}`);
+process.env.STEWARD_AGENT_CHECK_BIN = fakeBin("empty-sampler", "exit 0");
+fs.writeFileSync(utilityLogFile, JSON.stringify({ action: "utility-sample", ts: new Date().toISOString() }) + "\n");
+day(2);
+r = await runHome('steward-retro-mistakes-report');
+if (!r.result.summary.includes("incomplete")) fail("a timestamp alone and a zero exit cannot prove sampling");
+day(1);
 // Missing agent-check executable when due reports a clear note instead of silent success
 process.env.STEWARD_AGENT_CHECK_BIN = '/nonexistent/agent-check';
 r = await runHome('steward-retro-mistakes-report');
