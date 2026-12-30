@@ -1100,14 +1100,26 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
             "const out = await runEff(handlers.land({ repo: 'cartwmic/budget-steward', project: 'proj-gitea-1', projectPath: process.cwd(), prs: [51], heads: [" + json.dumps(self.head_sha) + "], override: '', change_id: 'cid-res' }, { id: 'run-int-resume' }));\n"
             "console.log(JSON.stringify(out));\n"
         )
-        # First resume: inject 500 on PATCH /pulls/51 -> close-gitea-sources error is logged.
+        # First resume: inject 500 on PATCH /pulls/51 -> close-gitea-sources error is logged, in summary, and in coordinator message.
+        sent_log = self.tmp / "t3-sent.log"
+        t3_stub = (
+            "#!/bin/sh\n"
+            f"if [ \"$1\" = thread ] && [ \"$2\" = send ]; then cat >> {json.dumps(str(sent_log))}; echo '' >> {json.dumps(str(sent_log))}; exit 0; fi\n"
+            "if [ \"$1\" = workflow ] && [ \"$2\" = show ]; then echo '{\"run\":{\"status\":\"completed\",\"endedAt\":\"2026-12-29T00:00:00Z\",\"retired\":false}}'; exit 0; fi\n"
+            "echo '{}'\n"
+        )
+        for t3_path in (self.bin / "t3", self.home / ".local/bin/t3"):
+            t3_path.write_text(t3_stub)
+            t3_path.chmod(0o755)
         self.gitea_state.fail_patch_prs.add(51)
         res_fail = self.run_cmd(
             ["node", "--experimental-strip-types", "--input-type=module", "-e", resume_script],
-            extra_env={"GITEA_HOST": "gitea.internal.cartwmic.com", "CI_MAIN_STATUS_KGATE_LOG": str(kgate_log)},
+            extra_env={"GITEA_HOST": "gitea.internal.cartwmic.com", "CI_MAIN_STATUS_KGATE_LOG": str(kgate_log), "T3CODE_THREAD_ID": "coord-thread-1"},
         )
         self.assertEqual(res_fail.returncode, 0, res_fail.stdout + res_fail.stderr)
         self.assertIn("Could not close merged Gitea source PR(s): #51", json.loads(res_fail.stdout)["summary"])
+        self.assertTrue(sent_log.is_file(), "tell-coordinator must send merge message via t3 thread send")
+        self.assertIn("Could not close merged Gitea source PR(s): #51", sent_log.read_text(), "coordinator merge message must include failed source-PR close note")
         self.assertEqual(self.gitea_state.pulls[51]["state"], "open")
         log_rows = [json.loads(line) for line in actions_log.read_text().splitlines() if line.strip()]
         close_errors = [r for r in log_rows if r.get("run") == "run-int-resume" and r.get("step") == "close-gitea-sources" and r.get("outcome") == "refused"]
