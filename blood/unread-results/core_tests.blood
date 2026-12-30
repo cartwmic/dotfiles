@@ -132,7 +132,7 @@ test "separate is_chore and open_question flags, all page markers, and backlog r
     assert is_doc_url("https://github.com/org/repo/releases/tag/v1.0")
     assert is_doc_url("https://www.ebay.com/itm/389155587813")
     assert is_doc_url("https://huggingface.co/org/model")
-    assert is_doc_url("https://plane.internal.example.invalid/w/projects/1/issues/2")
+    assert is_doc_url("https://plane.internal./w/projects/1/issues/2")
     assert is_doc_url("https://filebrowser.example.invalid/files/doc")
     assert is_doc_url("https://example.invalid/files/spec.pdf")
 

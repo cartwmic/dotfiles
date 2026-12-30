@@ -1493,7 +1493,7 @@ else:
             "https://github.com/org/repo/releases/tag/v1.0",
             "https://www.ebay.com/itm/389155587813",
             "https://huggingface.co/org/model",
-            "https://plane.internal.example.invalid/w/projects/1/issues/2",
+            "https://plane.internal./w/projects/1/issues/2",
             "https://filebrowser.example.invalid/files/doc",
             "https://example.invalid/docs/report.pdf",
         ):
@@ -1570,7 +1570,7 @@ else:
             extra_pages = [
                 ("m-0005", "eBay page", "https://www.ebay.com/itm/389155587813"),
                 ("m-0006", "HF page", "https://huggingface.co/org/model"),
-                ("m-0007", "Plane page", "https://plane.internal.example.invalid/w/projects/1/issues/2"),
+                ("m-0007", "Plane page", "https://plane.internal./w/projects/1/issues/2"),
                 ("m-0008", "Filebrowser page", "https://filebrowser.example.invalid/files/doc"),
                 ("m-0009", "PDF page", "https://example.invalid/docs/report.pdf"),
             ]
