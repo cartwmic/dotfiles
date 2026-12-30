@@ -728,7 +728,7 @@ def cmd_init(args):
         print(f"Not committed, written by the check or a guard: {listed(made)}")
     print(save_kit(folder, card))
     print(f"Baseline {number(score)} ({args.direction}), check takes {seconds:.1f}s.")
-    print(f"Round choice: for multiple ideas, run: climb.py choose {args.name} --ideas N --independent yes|no --slots N --setup S --wait S --combine S --seq-cpu S --par-cpu S [--seq-extra S] [--assignment ID]")
+    print(f"Round choice: for multiple ideas, run: climb.py choose {args.name} --ideas N --independent yes|no --slots N --setup S --wait S --combine S --seq-cpu S --par-cpu S [--seq-extra S]")
     if counts:
         print(f"Counters {counted(counts)}. A step that raises errors or lowers work is undone, whatever it scores.")
     if holdout is not None:
@@ -788,9 +788,8 @@ def cmd_try(args):
     step = len(steps) + 1
     best = card["best"]["score"]
     row = {"kind": "step", "step": step, "idea": args.idea}
-    assignment = getattr(args, "assignment", None) or card.get("assignment")
-    if assignment:
-        row["assignment"] = assignment
+    if card.get("assignment"):
+        row["assignment"] = card["assignment"]
     big = too_big(changed_files(roots))
     if big:
         undo(card)
@@ -1209,10 +1208,7 @@ def cmd_choose(args, action_id=None, started_mono=None):
         seq_extra=args.seq_extra, seq_cpu=args.seq_cpu, par_cpu=args.par_cpu,
         reason=args.reason,
     )
-    assignment = args.assignment or card.get("assignment")
-    if args.assignment and args.assignment != card.get("assignment"):
-        card["assignment"] = args.assignment
-        save(folder, card)
+    assignment = card.get("assignment")
     row = {
         "kind": "choice",
         "action_id": action_id or str(uuid.uuid4()),
@@ -1241,10 +1237,7 @@ def cmd_record_job(args, action_id=None, started_mono=None):
     start_dt, end_dt = parse_iso(args.started), parse_iso(args.ended)
     if not start_dt or not end_dt or end_dt < start_dt:
         raise Fail("--started and --ended must be valid ISO-8601 timestamps with ended >= started.")
-    assignment = args.assignment or card.get("assignment")
-    if args.assignment and args.assignment != card.get("assignment"):
-        card["assignment"] = args.assignment
-        save(folder, card)
+    assignment = card.get("assignment")
     row = {"kind": "job", "action_id": action_id or str(uuid.uuid4()),
            "job": args.job, "started": args.started, "ended": args.ended,
            "why": f"job {args.job} ({args.started} -> {args.ended})"}
@@ -1319,28 +1312,36 @@ def classify_assignment(aid, a_climb, a_jobs_raw):
         key=lambda pair: (row_timestamp(pair[1]) or epoch, pair[0]),
     )
 
-    run_end = None
-    run_idx = None
     valid_jobs = []
     if a_jobs:
         parsed = [(parse_iso(r.get("started")), parse_iso(r.get("ended"))) for r in a_jobs]
         valid_jobs = [(s, e) for s, e in parsed if s is not None and e is not None and e >= s]
-        if valid_jobs:
-            run_end = max(e for _, e in valid_jobs)
-    elif a_steps:
+
+    latest_step_ts = None
+    latest_step_idx = None
+    if a_steps:
         step_keys = [((row_timestamp(r) or epoch), idx) for idx, r in a_steps]
-        latest_ts, run_idx = max(step_keys)
-        run_end = latest_ts if latest_ts != epoch else None
+        ts_val, latest_step_idx = max(step_keys)
+        latest_step_ts = ts_val if ts_val != epoch else None
+
+    latest_job_start = max((s for s, _ in valid_jobs), default=None)
+    latest_job_end = max((e for _, e in valid_jobs), default=None)
+
+    latest_is_step = bool(a_steps) and (
+        not a_jobs or (latest_step_ts is not None and (latest_job_end is None or latest_step_ts > latest_job_end))
+    )
+    anchor_ts = latest_step_ts if latest_is_step else latest_job_start
+    anchor_idx = latest_step_idx if latest_is_step else None
 
     applicable_pair = a_choices[-1] if a_choices else None
-    if a_choices and (run_end is not None or run_idx is not None):
+    if a_choices and (anchor_ts is not None or anchor_idx is not None):
         prior = []
         for c_idx, c in a_choices:
             c_ts = row_timestamp(c)
             if c_ts is None:
                 prior.append((c_idx, c))
-            elif run_end is not None:
-                if c_ts < run_end or (c_ts == run_end and (run_idx is None or c_idx < run_idx)):
+            elif anchor_ts is not None:
+                if c_ts < anchor_ts or (c_ts == anchor_ts and (anchor_idx is None or c_idx < anchor_idx)):
                     prior.append((c_idx, c))
         applicable_pair = prior[-1] if prior else None
 
@@ -1350,10 +1351,12 @@ def classify_assignment(aid, a_climb, a_jobs_raw):
     planned_ideas = (applicable_choice.get("inputs") or {}).get("ideas") if applicable_choice else None
     choice_ts = row_timestamp(applicable_choice) if applicable_choice else None
 
-    if a_jobs:
-        if len(valid_jobs) >= 2 and intervals_overlap(valid_jobs):
-            ran = "together"
-        elif len(valid_jobs) == len(a_jobs):
+    if a_jobs and len(valid_jobs) >= 2 and intervals_overlap(valid_jobs):
+        ran = "together"
+    elif latest_is_step:
+        ran = "unknown" if choice == "parallel" else "one_at_a_time"
+    elif a_jobs:
+        if len(valid_jobs) == len(a_jobs):
             round_jobs = [pair for pair in valid_jobs if choice_ts is None or pair[0] >= choice_ts]
             if choice == "parallel" and planned_ideas and len(round_jobs) < planned_ideas:
                 ran = "unknown"
@@ -1361,11 +1364,6 @@ def classify_assignment(aid, a_climb, a_jobs_raw):
                 ran = "one_at_a_time"
         else:
             ran = "unknown"
-    elif a_steps:
-        if choice == "parallel":
-            ran = "unknown"
-        else:
-            ran = "one_at_a_time"
     else:
         ran = "unknown"
 
@@ -1399,30 +1397,21 @@ def cmd_report(args, action_id=None, started_mono=None):
     for path in args.jobs or []:
         job_rows.extend(load_records(path))
     log_paths = list(args.logs or []) or discover_climb_logs()
-    loaded_logs = {}
-    log_assignments = {}
+    logs_by_owner = {}
     for path in log_paths:
-        resolved = str(Path(path).resolve())
-        if resolved not in loaded_logs:
-            recs = load_records(path)
-            loaded_logs[resolved] = recs
-            card_path = Path(resolved).parent / "card.json"
-            card_aid = None
-            if card_path.is_file():
-                try:
-                    card_aid = json.loads(card_path.read_text()).get("assignment")
-                except (OSError, json.JSONDecodeError):
-                    card_aid = None
-            tagged = {str(r["assignment"]) for r in recs if r.get("assignment")}
-            if card_aid:
-                tagged.add(str(card_aid))
-            log_assignments[resolved] = tagged
-
-    extra_log_counts = {}
-    for entry in assignments:
-        if entry.get("eligible", True) is not False and entry.get("climb_log"):
-            resolved = str(Path(entry["climb_log"]).resolve())
-            extra_log_counts[resolved] = extra_log_counts.get(resolved, 0) + 1
+        resolved = Path(path).resolve()
+        recs = load_records(resolved)
+        card_path = resolved.parent / "card.json"
+        owner = None
+        if card_path.is_file():
+            try:
+                owner = json.loads(card_path.read_text()).get("assignment")
+            except (OSError, json.JSONDecodeError):
+                owner = None
+        if not owner:
+            owner = next((r.get("assignment") for r in recs if r.get("assignment")), None)
+        if owner:
+            logs_by_owner.setdefault(str(owner), []).extend(recs)
 
     items = []
     excluded = 0
@@ -1431,17 +1420,7 @@ def cmd_report(args, action_id=None, started_mono=None):
             excluded += 1
             continue
         aid = str(entry["id"])
-        extra_resolved = str(Path(entry["climb_log"]).resolve()) if entry.get("climb_log") else None
-        if extra_resolved and extra_resolved not in loaded_logs:
-            loaded_logs[extra_resolved] = load_records(extra_resolved)
-            log_assignments[extra_resolved] = {str(r["assignment"]) for r in loaded_logs[extra_resolved] if r.get("assignment")}
-        a_climb = []
-        for src, recs in loaded_logs.items():
-            owners = log_assignments.get(src, set())
-            if owners == {aid} or (src == extra_resolved and not owners and extra_log_counts.get(src, 0) == 1):
-                a_climb.extend(r for r in recs if r.get("assignment") in (None, aid))
-            else:
-                a_climb.extend(r for r in recs if r.get("assignment") == aid)
+        a_climb = list(logs_by_owner.get(aid, []))
         a_jobs = [r for r in job_rows if r.get("assignment") == aid] + [r for r in a_climb if r.get("kind") == "job"]
         items.append(classify_assignment(aid, a_climb, a_jobs))
 
@@ -1524,7 +1503,6 @@ def parse(argv):
     attempt.add_argument("idea")
     attempt.add_argument("--fix", action="store_true", help="keep a fix that holds the score, for a break the guards missed")
     attempt.add_argument("--name")
-    attempt.add_argument("--assignment", help="assignment id for this step")
 
     status = sub.add_parser("status", help="where the climb stands")
     status.add_argument("name", nargs="?")
@@ -1581,7 +1559,6 @@ def parse(argv):
     choose.add_argument("--seq-extra", type=float, default=0.0, help="extra elapsed seconds in the sequential round beyond ideas * measured step (e.g. required final check, setup, or wait; 0 if the last step verifies the final tree)")
     choose.add_argument("--seq-cpu", type=float, help="estimated total processor seconds for the sequential round (required; never inferred from elapsed time)")
     choose.add_argument("--par-cpu", type=float, help="estimated total processor seconds for the parallel round, summing every job plus setup and combined check (required)")
-    choose.add_argument("--assignment", help="assignment key (e.g. AGENT-688) for reporting")
     choose.add_argument("--reason", help="optional extra reason for staying sequential")
 
     rec = sub.add_parser("record-job", help="record an observed worktree job receipt separately from choices")
@@ -1594,7 +1571,6 @@ def parse(argv):
     rec.add_argument("--score", type=float, help="measured score for this job")
     rec.add_argument("--guards-ok", choices=["yes", "no"], help="whether all guards passed")
     rec.add_argument("--kept", choices=["yes", "no"], help="whether this idea was kept in the combined try")
-    rec.add_argument("--assignment", help="assignment key for reporting")
 
     rep = sub.add_parser("report", help="check eligible assignments against observed job records and climb logs")
     rep.add_argument("--assignments", required=True, help="JSON or JSONL file of eligible assignments")
@@ -1628,7 +1604,7 @@ def main(argv=None):
         os.chdir(repo() if args.command == "init" else climb_home_dir().parent)
         held = None if args.command in ("status", "list", "kits") else hold_lock()
     except Fail as error:
-        if args.command in ("choose", "record-job"):
+        if args.command in ("init", "try", "choose", "record-job", "report"):
             log_action(action_id, args.command, started_mono, "error", error=str(error))
         print(error, file=sys.stderr)
         return 1
@@ -1642,7 +1618,7 @@ def main(argv=None):
     try:
         handlers[args.command](args)
     except (Fail, ValueError) as error:
-        if args.command in ("choose", "record-job"):
+        if args.command in ("init", "try", "choose", "record-job", "report"):
             log_action(action_id, args.command, started_mono, "error", error=str(error))
         print(error, file=sys.stderr)
         return 1

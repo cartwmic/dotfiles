@@ -203,6 +203,17 @@ class PureRoundChoiceTest(unittest.TestCase):
         self.assertTrue(tool_on_dup["used_tool"])
         self.assertEqual(tool_on_dup["ran"], "one_at_a_time")
 
+        job_then_seq_step = climb.classify_assignment(
+            "A-MIXED",
+            [
+                {"kind": "choice", "recommendation": "sequential", "reasons": ["short round"], "ts": "2026-12-29T10:10:00Z"},
+                {"kind": "step", "step": 1, "ts": "2026-12-29T10:12:00Z"},
+            ],
+            [{"assignment": "A-MIXED", "job": "old", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:04:00Z"}],
+        )
+        self.assertEqual(job_then_seq_step["ran"], "one_at_a_time")
+        self.assertTrue(job_then_seq_step["one_at_a_time_with_reason"])
+
 
 class RoundChoiceJourneyTest(unittest.TestCase):
     def setUp(self):
@@ -352,23 +363,6 @@ class RoundChoiceJourneyTest(unittest.TestCase):
         self.assertEqual(data["ran_one_at_a_time"], 1)
         self.assertEqual(data["ran_one_at_a_time_with_reason"], 1)
 
-        res = run_climb_cli(
-            self.repo, self.env,
-            "choose", "--ideas", "3", "--independent", "yes", "--slots", "3",
-            "--setup", "9", "--wait", "5", "--combine", "5", "--seq-cpu", "30", "--par-cpu", "35",
-            "--assignment", "JOB-2B",
-        )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        (self.repo / "part_b.txt").write_text("8\n")
-        res = run_climb_cli(self.repo, self.env, "try", "reassigned win")
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        assignments.write_text(json.dumps([{"id": "JOB-2"}, {"id": "JOB-2B"}]))
-        rep = run_climb_cli(self.repo, self.env, "report", "--assignments", str(assignments), "--json")
-        self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
-        by_id = {item["id"]: item for item in json.loads(rep.stdout)["items"]}
-        self.assertEqual(by_id["JOB-2B"]["ran"], "one_at_a_time")
-        self.assertTrue(by_id["JOB-2B"]["one_at_a_time_with_reason"])
-
     def test_example_3_missed_starts_dedupe_multirepo_and_action_log(self):
         extra_repo = self.tmp / "extra"
         extra_repo.mkdir()
@@ -404,6 +398,9 @@ class RoundChoiceJourneyTest(unittest.TestCase):
         )
         self.assertNotEqual(missing_flag.returncode, 0)
 
+        no_edit_try = run_climb_cli(extra_repo, self.env, "try", "nothing changed")
+        self.assertEqual(no_edit_try.returncode, 1)
+
         assignments = self.tmp / "assignments.json"
         jobs = self.tmp / "jobs.json"
         assignments.write_text(json.dumps([
@@ -434,6 +431,7 @@ class RoundChoiceJourneyTest(unittest.TestCase):
         self.assertTrue(any(a["command"] == "record-job" and a["outcome"] == "ok" and a["action_id"] for a in actions))
         self.assertTrue(any(a["command"] == "record-job" and a["outcome"] == "error" for a in actions))
         self.assertTrue(any(a["command"] == "record-job" and a["outcome"] == "error" and "required: --ended" in a.get("error", "") for a in actions))
+        self.assertTrue(any(a["command"] == "try" and a["outcome"] == "error" and "No change to try" in a.get("error", "") for a in actions))
         rep_action = next(a for a in actions if a["command"] == "report" and a["outcome"] == "ok")
         self.assertEqual(rep_action["eligible"], 3)
         self.assertEqual(len(rep_action["items"]), 3)
