@@ -2143,13 +2143,16 @@ def kgate_log_path():
                 or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "kgate/log.jsonl")
 
 
-def kgate_verdict(name, tree):
-    """The newest full-suite kgate run of repo `name` on git tree `tree` (its command holds GITEA_SUITE), as ("pass" | "fail", job id), or None."""
+def kgate_verdict(name, tree, require_suite=GITEA_SUITE):
+    """The newest kgate verdict for repo `name` on git tree `tree`.
+    When require_suite is non-empty, only runs whose cmd holds every token count and the newest decides.
+    When require_suite is empty (ad-hoc Gitea repos), the newest finished run of each command decides and any unresolved failure keeps the gate RED."""
     try:
         lines = kgate_log_path().read_text(errors="replace").splitlines()
     except OSError:
         return None   # no log: no evidence
     found = None
+    by_cmd = {}
     for line in lines:
         try:
             r = json.loads(line)
@@ -2158,12 +2161,25 @@ def kgate_verdict(name, tree):
         if not isinstance(r, dict) or r.get("repo") != name or r.get("tree") != tree or r.get("ran") is not True or r.get("cancelled"):
             continue
         cmd = r.get("cmd")
-        if not isinstance(cmd, str) or not all(w in cmd for w in GITEA_SUITE):
+        if not isinstance(cmd, str) or not cmd.strip():
+            continue
+        if require_suite and not all(w in cmd for w in require_suite):
             continue
         code = r.get("exit")
         if isinstance(code, int) and not isinstance(code, bool):
-            found = ("pass" if code == 0 else "fail", str(r.get("id")))   # file order is time order: the newest run decides
-    return found
+            verdict = ("pass" if code == 0 else "fail", str(r.get("id")))
+            if require_suite:
+                found = verdict   # file order is time order: the newest run decides
+            else:
+                by_cmd[cmd] = verdict
+    if require_suite:
+        return found
+    if not by_cmd:
+        return None
+    for verdict, job_id in by_cmd.values():
+        if verdict == "fail":
+            return ("fail", job_id)
+    return list(by_cmd.values())[-1]
 
 
 def kgate_runs(name, tree, head):
@@ -2221,12 +2237,31 @@ def gitea_evidence(name, spec, sha, rec):
     if not isinstance(status, dict) or not isinstance(status.get("total_count"), int):
         raise Unreadable(f"Gitea commit status of {sha[:7]} is malformed; failing closed")
     found = []   # (verdict, label)
-    rec["evidence"] = {"gitea_status": status.get("state") if status["total_count"] > 0 else None, "kgate_job": None}
-    if status["total_count"] > 0 and status.get("state") == "success":
+    raw_statuses = status.get("statuses") if isinstance(status.get("statuses"), list) else None
+    if raw_statuses is not None:
+        latest = {}
+        for item in raw_statuses:
+            if not isinstance(item, dict):
+                continue
+            ctx = item.get("context") or ""
+            if ctx == "land/reviewed" or ctx in latest:
+                continue
+            latest[ctx] = item.get("status") or item.get("state") or ""
+        states = set(latest.values())
+        if states & {"failure", "error"}:
+            eff_state = "failure" if "failure" in states else "error"
+        elif states and states == {"success"}:
+            eff_state = "success"
+        else:
+            eff_state = None
+    else:
+        eff_state = status.get("state") if status["total_count"] > 0 else None
+    rec["evidence"] = {"gitea_status": eff_state, "kgate_job": None}
+    if eff_state == "success":
         found.append(("pass", "Gitea commit status success"))
-    elif status["total_count"] > 0 and status.get("state") in ("failure", "error"):
-        found.append(("fail", f"Gitea commit status {status['state']}"))
-    kg = kgate_verdict(spec["kgate"], tree)
+    elif eff_state in ("failure", "error"):
+        found.append(("fail", f"Gitea commit status {eff_state}"))
+    kg = kgate_verdict(spec["kgate"], tree, require_suite=spec.get("kgate_suite", GITEA_SUITE))
     if kg:
         rec["evidence"]["kgate_job"] = kg[1]
         found.append((kg[0], f"kgate {kg[1]} exit {'0' if kg[0] == 'pass' else 'not 0'} on tree {tree[:7]}"))
@@ -2252,15 +2287,18 @@ def gitea_pr_gate(name, spec, pr, rec):
         return 1, [f"{name}: RED  {where} is aimed at {base}, not main"]
     verdict, what = gitea_evidence(name, spec, head, rec)
     if verdict == "pass":
-        code, lines = check_threads(repo, pr)   # this repo's only merge gate: the unresolved-thread check has no other place to run
+        code, lines = check_threads(repo, pr, force_gitea=True)   # this repo's only merge gate: the unresolved-thread check has no other place to run
         if code:   # the verdict line comes first, because log_gitea reads the verdict from it: a thread refusal is RED (or ERROR), never GREEN
             kind = "ERROR" if ": ERROR " in lines[0] else "RED"
             return code, [f"{name}: {kind}  {where}: the evidence passed ({what}), but the review threads refuse it"] + lines
         return 0, [f"{name}: GREEN  {where}: {what}"] + lines
     if verdict == "fail":
         return 1, [f"{name}: RED  {where}: {what}"]
-    return 1, [f"{name}: RED  {where}: no evidence. It needs a Gitea commit status success or a kgate run that ran `npm run typecheck` and `npm test` "
-                f"on this exact tree and exited 0 (run `kgate -- sh -c 'npm ci && npm run typecheck && npm test'` in the PR's checkout)."]
+    suite = spec.get("kgate_suite", GITEA_SUITE)
+    if suite:
+        return 1, [f"{name}: RED  {where}: no evidence. It needs a Gitea commit status success or a kgate run that ran `npm run typecheck` and `npm test` "
+                    f"on this exact tree and exited 0 (run `kgate -- sh -c 'npm ci && npm run typecheck && npm test'` in the PR's checkout)."]
+    return 1, [f"{name}: RED  {where}: no evidence. It needs a Gitea commit status success or a passing kgate run on this exact tree."]
 
 
 def gitea_check(name, spec, tip_only, pr, gate, rec):
@@ -2369,10 +2407,32 @@ def gitea_threads(repo, pr):
     return [thread(c.get("path"), None, c.get("body"), c.get("html_url")) for c, resolved in groups.values() if not resolved]
 
 
+def _load_gitea():
+    helper = os.environ.get("GITEA_FORGE_HELPER")
+    folder = Path(helper).resolve().parent if helper else Path.home() / ".local/share/agent-harness/workflow_clients"
+    if not (folder / "gitea_forge.py").is_file():
+        return None
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
+    import gitea_forge
+    return gitea_forge
+
+
 def thread_repo(arg):
-    """(OWNER/REPO, on Gitea?) for a table name, OWNER/REPO, or a bare name taken as cartwmic/NAME."""
+    """(OWNER/REPO, on Gitea?) for a table name, OWNER/REPO, HOST/OWNER/REPO, or a bare name taken as cartwmic/NAME."""
     spec = repos().get(arg)
-    slug = (spec.get("github") or spec["gitea"]) if spec else arg if "/" in arg else "cartwmic/" + arg
+    if spec:
+        return (spec.get("github") or spec["gitea"]), "gitea" in spec
+    gf = _load_gitea()
+    if gf is not None and "/" in arg:
+        try:
+            resolved = gf.resolve_repo(arg)
+            if resolved["forge"] == "gitea":
+                return resolved["slug"], True
+            return resolved["slug"], False
+        except ValueError:
+            pass
+    slug = arg if "/" in arg else "cartwmic/" + arg
     gitea = {v["gitea"].lower() for v in repos().values() if v and "gitea" in v}
     return slug, slug.lower() in gitea
 
@@ -2400,9 +2460,9 @@ def log_threads(slug, pr, forge, started, code, found, error):
                 "threads": [{"where": t["where"], "url": t["url"]} for t in found or []], "exit": code, "detail": detail[:300]})
 
 
-def check_threads(arg, pr):
+def check_threads(arg, pr, force_gitea=False):
     """One PR's review threads: (exit code, lines). A read that fails is ERROR, exit 1. Every call leaves one line in threads.jsonl."""
-    slug, on_gitea = thread_repo(arg)
+    slug, on_gitea = (arg, True) if force_gitea else thread_repo(arg)
     started = time.time()
     found, error = [], None
     try:
@@ -2751,7 +2811,30 @@ def main(argv):
     URGENT = tip_only or merge_gate
     argv = [a for a in argv if a not in ("--tip", "--merge-gate")]
     by_slug = {(v.get("github") or v["gitea"]).lower(): k for k, v in repos().items() if v}
-    argv = [by_slug.get(a.lower(), a) for a in argv]   # every table repo's OWNER/REPO is its table entry: the any-repo path reads only GitHub's required checks, a weaker gate than the table's whole-run read
+    gitea_by_slug = {v["gitea"].lower(): k for k, v in repos().items() if v and "gitea" in v}
+    gf = _load_gitea()
+    norm_argv = []
+    ad_hoc_gitea = {}
+    for a in argv:
+        if a.startswith("-"):
+            norm_argv.append(a)
+            continue
+        if gf is not None and "/" in a:
+            try:
+                resolved = gf.resolve_repo(a)
+                if resolved["forge"] == "gitea":
+                    table_hit = gitea_by_slug.get(resolved["slug"].lower())
+                    if table_hit:
+                        norm_argv.append(table_hit)
+                    else:
+                        ad_hoc_gitea[resolved["slug"]] = {"gitea": resolved["slug"], "kgate": resolved["slug"].split("/", 1)[1], "kgate_suite": ()}
+                        norm_argv.append(resolved["slug"])
+                    continue
+            except ValueError:
+                pass
+        mapped = by_slug.get(a.lower())
+        norm_argv.append(mapped if mapped else a)
+    argv = norm_argv
     pr = None
     if "--pr" in argv:
         k = argv.index("--pr")
@@ -2765,6 +2848,8 @@ def main(argv):
     if argv == ["--all"]:
         names = order()
     elif len(argv) == 1 and argv[0] in repos():
+        names = argv
+    elif len(argv) == 1 and argv[0] in ad_hoc_gitea:
         names = argv
     elif len(argv) == 1 and "/" in argv[0] and not tip_only:
         names = argv   # OWNER/REPO: a GitHub repo not in the table; --tip is not for these repos
@@ -2791,6 +2876,14 @@ def main(argv):
     for name in names:
         if name in repos():
             code, lines = describe(name, tip_only, pr, merge_gate and len(names) == 1, merge_gate)
+        elif name in ad_hoc_gitea:
+            spec = ad_hoc_gitea[name]
+            started, rec = time.time(), {}
+            try:
+                code, lines = gitea_check(name, spec, tip_only, pr, merge_gate and len(names) == 1, rec)
+            except Unreadable as e:
+                code, lines = 1, [f"{name}: ERROR  cannot read state: {e}"]
+            log_gitea(name, spec, "merge-gate" if merge_gate else "tip" if tip_only else "status", pr if merge_gate else None, started, code, lines, rec)
         else:
             code, lines = describe_any(name, pr, waiver)
         print("\n".join(lines))

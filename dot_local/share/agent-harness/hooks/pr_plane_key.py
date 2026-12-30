@@ -108,6 +108,27 @@ def gh_json(args, fields):
     return data
 
 
+def _load_gitea():
+    helper = os.environ.get("GITEA_FORGE_HELPER")
+    folder = Path(helper).resolve().parent if helper else Path(__file__).resolve().parents[1] / "workflow_clients"
+    if not (folder / "gitea_forge.py").is_file():
+        return None
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
+    import gitea_forge
+    return gitea_forge
+
+
+def _resolve_target(args):
+    gf = _load_gitea()
+    if gf is None:
+        return None, {"forge": "github", "host": "github.com", "slug": args["repo"], "repo_arg": args["repo"]}
+    try:
+        return gf, gf.resolve_repo(args["repo"])
+    except ValueError:
+        return gf, {"forge": "github", "host": "github.com", "slug": args["repo"], "repo_arg": args["repo"]}
+
+
 def read_body(args):
     if args["body_file"]:
         try:
@@ -115,6 +136,15 @@ def read_body(args):
         except (OSError, UnicodeDecodeError) as exc:
             raise Refuse("body-unreadable", "cannot read the body file %s (%s): the Plane gate does not pass on an unread body" % (args["body_file"], type(exc).__name__))
     if args["pr"]:
+        gf, target = _resolve_target(args)
+        if gf and target["forge"] == "gitea":
+            try:
+                pull = gf.request("GET", "/repos/%s/pulls/%s" % (target["slug"], args["pr"]), host=target["host"], timeout=TIMEOUT)
+            except gf.GiteaError as exc:
+                raise Refuse("gitea-failed", "could not read Gitea PR #%s (%s): the check does not pass on an unread PR" % (args["pr"], exc))
+            if not isinstance(pull, dict):
+                raise Refuse("gitea-failed", "Gitea PR #%s response is not an object" % args["pr"])
+            return str(pull.get("body") or "")
         return str(gh_json(args, "body").get("body") or "")
     raise Refuse("no-body", "no body to check: give `REPO PR`, `--pr N [--repo R]` or `--body-file F`", 2)
 
@@ -215,6 +245,19 @@ def gate(args):
 
 
 def head_runs(args):
+    gf, target = _resolve_target(args)
+    if gf and target["forge"] == "gitea":
+        cms = shutil.which("ci-main-status")
+        if not cms:
+            raise Refuse("head-runs", "ci-main-status is not on PATH: cannot verify Gitea PR #%s checks" % args["pr"])
+        try:
+            done = subprocess.run([cms, "--merge-gate", target["repo_arg"], "--pr", args["pr"]], capture_output=True, text=True, timeout=TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Refuse("head-runs", "ci-main-status failed for Gitea PR #%s (%s)" % (args["pr"], type(exc).__name__))
+        if done.returncode == 0:
+            return
+        detail = " ".join((done.stdout or done.stderr or "").split())[:240]
+        raise Refuse("head-runs", "PR head checks refused: %s" % (detail or "ci-main-status exited %d" % done.returncode))
     data = gh_json(args, "statusCheckRollup,headRefOid")
     verify_head(args["repo"], data.get("headRefOid"), data.get("statusCheckRollup"))
 
