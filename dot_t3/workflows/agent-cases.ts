@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { changes, complete, current, fill, heldNow, report, shown, tally } from "../../.local/share/agent-harness/agent_cases/cases.ts";
 import type { Answer } from "../../.local/share/agent-harness/agent_cases/cases.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { askClaude, byClaude, caseRows, gradeAndLog, makeCopy, planCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
+import { askClaude, byClaude, caseRows, checkGradingKey, gradeAndLog, makeCopy, planCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import type { Job, Plan } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
@@ -86,7 +86,13 @@ workflow("agent-cases", {
     return byClaude(job) ? claude(job, name, place) : throughT3(job, name, place);
   }));
   const concurrency = 6;
+  let stopped: string | undefined;
   for (let i = 0; i < attempts.length; i += concurrency) {
+    const check = yield* attempt("check-key-" + i, "check-key", checkGradingKey);
+    if (check.reason) {
+      stopped = check.reason;
+      break;
+    }
     const batch = yield* Effect.all(attempts.slice(i, i + concurrency), { concurrency });
     if (batch.some(({ value }) => value === true)) break;
   }
@@ -94,8 +100,8 @@ workflow("agent-cases", {
   const ended = yield* attempt("finish", "finish", async () => {
     const rows = caseRows();
     const mine = rows.filter(row => row.run === run.id);
-    const credit = mine.find(row => row.credit_issue)?.credit_issue;
-    const outcome = planned.reason || (problems.length && !jobs.length) ? "failed" : problems.length || credit ? "incomplete" : "done";
+    const credit = stopped ?? mine.find(row => row.credit_issue)?.credit_issue;
+    const outcome = planned.reason || (stopped && !mine.length) || (problems.length && !jobs.length) ? "failed" : problems.length || credit ? "incomplete" : "done";
     const graded = mine.filter(row => row.outcome === "right" || row.outcome === "wrong").length;
     const notice = credit ? (graded ? graded + " grades saved" : "no grades") + ", " + credit : "";
     const compared = credit ? entries.filter(entry => complete(entry, rows)) : entries;
@@ -104,8 +110,8 @@ workflow("agent-cases", {
     log("result", outcome, Date.now(), { problems, ...(notice && { summary: notice }), ...result, ...(p.base ? { repair: true } : { held: heldNow(entries, rows) }) });
     let alert = "";
     if (p.why === "daily") {
-      for (const move of result.moved) if (move.now < move.before) {
-        alert += `Worse: ${move.agent}, ${move.case}, ${move.model}: ${move.before} → ${move.now} right out of 3.\n`;
+      for (const move of result.moved) if (move.now * move.beforeTotal < move.before * move.nowTotal) {
+        alert += `Worse: ${move.agent}, ${move.case}, ${move.model}: ${move.before}/${move.beforeTotal} → ${move.now}/${move.nowTotal} right.\n`;
       }
       for (const entry of entries) {
         if (!credit && !complete(entry, rows)) alert += `Incomplete: ${entry.agent}, ${entry.id}, ${entry.label}: ${shown(tally(current(entry, rows), entry.now))}. The next morning asks again.\n`;

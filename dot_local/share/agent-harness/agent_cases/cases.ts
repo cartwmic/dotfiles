@@ -9,7 +9,7 @@ export type List = {
   allModels?: List["model"][]; tools: "none" | "read"; cases: Case[];
 };
 // One line of the report: a case on one model. `old` and `now` are keys of results, and `old` is "" when there is no earlier version. `since`: when main last had
-// something else; answers to `now` from before that do not count, so an old text that comes back is asked again.
+// something else; a returning version needs fresh answers for completion.
 export type Entry = { agent: string; id: string; control: boolean; label: string; old: string; oldLabel: string; now: string; slot?: string; since?: string };
 export type Row = { grader_cost_usd?: number | null; tests_key_empty?: boolean; credit_issue?: string; utc?: string; run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
 // What main had on one morning: the key of a case with its three graded answers. `slot` is what stays the same when the instructions or the model change (slotOf).
@@ -90,15 +90,15 @@ export function slotOf(agent: string, place: string, { id, given, right, at }: C
 const graded = (row: Row) => ["right", "wrong"].includes(row.outcome);
 
 export function tally(rows: Row[], key: string): Tally {
-  const mine = rows.filter(row => row.key === key), answered = mine.filter(graded).slice(-RUNS);
+  const mine = rows.filter(row => row.key === key), answered = mine.filter(graded);
   // A run without a grade counts only until another one took its place.
-  const rest = mine.filter(row => !graded(row)).reverse().slice(0, RUNS - answered.length);
+  const rest = mine.filter(row => !graded(row)).reverse().slice(0, Math.max(0, RUNS - answered.length));
   const count = (outcome: string, of: Row[]) => of.filter(row => row.outcome === outcome).length;
   return { right: count("right", answered), graded: answered.length, noAnswer: count("no-answer", rest), noGrade: count("no-grade", rest) };
 }
 
 export function missing(rows: Row[], key: string): number {
-  return RUNS - tally(rows, key).graded;
+  return Math.max(0, RUNS - tally(rows, key).graded);
 }
 
 export function shown({ right, graded, noAnswer, noGrade }: Tally): string {
@@ -112,7 +112,7 @@ function worse(old: Tally, now: Tally): boolean {
 }
 
 function compared(entry: Entry, rows: Row[]): string {
-  const now = shown(tally(current(entry, rows), entry.now));
+  const now = shown(tally(rows, entry.now));
   if (!entry.old) return now + " (no earlier version)";
   if (entry.old === entry.now) return now + ", same prompt before";
   const before = shown(tally(rows, entry.old)) + (entry.oldLabel === entry.label ? "" : " on " + entry.oldLabel);
@@ -220,24 +220,25 @@ export function heldNow(entries: Entry[], rows: Row[]): Held[] {
   return entries.filter(entry => complete(entry, rows)).map(({ agent, id, slot, label, now }) => ({ agent, case: id, slot, label, key: now }));
 }
 
-// Only what has three graded answers on both sides.
 export function changes(entries: Entry[], rows: Row[]) {
   const moved = [], agents = new Set<string>();
   let chance = 0;
   for (const entry of entries) {
     if (entry.old === entry.now || missing(rows, entry.old) || !complete(entry, rows)) continue;
-    const before = tally(rows, entry.old), now = tally(current(entry, rows), entry.now);
+    const before = tally(rows, entry.old), now = tally(rows, entry.now);
     agents.add(entry.agent);
-    const difference = Math.abs(now.right - before.right);
-    if (difference === 1) chance++;
-    if (difference >= 2) moved.push({ agent: entry.agent, case: entry.id, model: entry.label, key: entry.now, before: before.right, now: now.right });
+    const difference = Math.abs(now.right * before.graded - before.right * now.graded);
+    if (RUNS * difference >= 2 * before.graded * now.graded) {
+      moved.push({ agent: entry.agent, case: entry.id, model: entry.label, key: entry.now,
+        before: before.right, beforeTotal: before.graded, now: now.right, nowTotal: now.graded });
+    } else if (difference) chance++;
   }
   return { agents: [...agents], moved, chance };
 }
 
 export function report(entries: Entry[], rows: Row[], run: string, problems: string[]): string {
   const mine = rows.filter(row => row.run === run), priced = mine.filter(row => typeof row.cost_usd === "number");
-  const regressed = entries.filter(entry => entry.old && worse(tally(rows, entry.old), tally(current(entry, rows), entry.now)));
+  const regressed = entries.filter(entry => entry.old && worse(tally(rows, entry.old), tally(rows, entry.now)));
   return [
     ...entries.map(entry => line(entry, rows)),
     ...regressed.filter(entry => !entry.control).map(entry => "Warning: " + entry.agent + ", " + entry.id + ", " + entry.label + " misses a known fault more often than before (" + compared(entry, rows) + ")."),

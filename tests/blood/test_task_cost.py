@@ -154,17 +154,20 @@ class TaskCostCli(unittest.TestCase):
 
     def turn(self, chat: str, hour: str, tokens: int, driver: str = "claudeAgent", model: str = OPUS) -> None:
         ref = f"{chat}-{hour}-{tokens}"
-        usage = {"turnTokenUsage": {"usageStatus": "complete", "models": [model], "inputTokens": 0, "outputTokens": tokens}}
+        usage = {"turnTokenUsage": {"usageStatus": "complete", "models": [model], "inputTokens": 0, "cachedInputTokens": 0,
+                                    "cacheCreationTokens": 0, "outputTokens": tokens}}
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_provider_threads",
             provider_thread_id=ref,
             driver=driver,
+            provider_instance_id=driver,
             updated_at=self.last,
         )
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_provider_turns",
+            provider_turn_id=ref,
             provider_thread_id=ref,
             thread_id=chat,
             started_at=f"{hour}:10:00.000Z",
@@ -178,11 +181,13 @@ class TaskCostCli(unittest.TestCase):
             "orchestration_v2_projection_messages",
             thread_id=chat,
             created_at=f"{hour}:00:00.000Z",
+            message_id=f"{chat}-{hour}",
             role="user",
             payload_json=json.dumps({"text": text, "createdBy": "user"}),
         )
 
-    def run_it(self, *args: str, github: bool = True, home: Path | None = None) -> subprocess.CompletedProcess:
+    def run_it(self, *args: str, github: bool = True, home: Path | None = None,
+               command: Path = LAUNCHER) -> subprocess.CompletedProcess:
         bin_dir = self.dir / "bin"
         bin_dir.mkdir(exist_ok=True)
         (self.dir / "costs.json").write_text(json.dumps(self.costs), encoding="utf-8")
@@ -213,7 +218,9 @@ class TaskCostCli(unittest.TestCase):
             "BLOOD_EXEC": str(BLOOD_EXEC),
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
         }
-        return subprocess.run([str(LAUNCHER), *args], env=env, capture_output=True, text=True, timeout=60)
+        if command != LAUNCHER:
+            (bin_dir / "task-cost").symlink_to(LAUNCHER)
+        return subprocess.run([str(command), *args], env=env, capture_output=True, text=True, timeout=60)
 
     def rows(self, *args: str) -> list[list[str]]:
         done = self.run_it(*args, "--rows")
@@ -255,6 +262,38 @@ class TaskCostCli(unittest.TestCase):
         self.assertEqual(len(late_day2), 1)
         self.assertEqual(late_day2[0][1], "AGENT-485")
         self.assertEqual(late_day2[0][2], "given to")
+
+    def test_breakdown_joins_both_days_across_a_dated_handoff(self) -> None:
+        self.chat("switch", "Task AGENT-1")
+        self.message("switch", "2026-01-01T11", "AGENT-1: begin")
+        self.turn("switch", "2026-01-01T12", 2)
+        self.board_items[0]["comments"].append({"created_at": "2026-01-02T02:00:00Z", "text": "Given to: switch"})
+        self.turn("switch", "2026-01-02T03", 3)
+        self.turn("switch", "2026-01-02T04", 5)
+        result = self.run_it("--breakdown", "--since", "2026-01-01", "--until", "2026-01-02",
+                             "--thread", "switch", "--through", "2026-01-02T03:20:00Z",
+                             command=REPO / "dot_local/bin/executable_role-cost")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)["rows"]
+        self.assertEqual([(r["day"], r["job"], r["tokens"]) for r in rows],
+                         [("2026-01-01", "AGENT-1", 2), ("2026-01-02", "AGENT-485", 3)])
+
+    def test_turn_export_uses_same_dated_assignment_across_models(self) -> None:
+        self.chat("switch", "Task AGENT-1")
+        self.message("switch", "2026-01-02T00", "AGENT-1: begin")
+        self.turn("switch", "2026-01-02T01", 2)
+        self.board_items[0]["comments"].append({"created_at": "2026-01-02T02:00:00Z", "text": "Given to: switch"})
+        self.turn("switch", "2026-01-02T03", 3)
+        t3_store.update(self.t3_home, "orchestration_v2_projection_provider_turns", "provider_turn_id",
+                        "switch-2026-01-02T03-3", payload_json=json.dumps({"turnTokenUsage": {
+                            "models": [OPUS, "other"], "outputTokens": 3, "usageStatus": "complete"}}))
+        # Assignment lookup must not ask for prices a second time.
+        self.costs = [{"unavailable": True}]
+        result = self.run_it("--since", "2026-01-02", "--turns")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(line for line in result.stdout.splitlines() if line.startswith("switch-")),
+                         ["switch-2026-01-02T01-2\tAGENT-1", "switch-2026-01-02T03-3\tAGENT-485"])
+        self.assertEqual(self.run_it("--since", "2026-01-02", "--turns", "--rows").returncode, 2)
 
     def test_all_tasks_are_listed(self) -> None:
         self.costs.append(bucket("2026-01-01", "codex", "m", 40.0, 40, t3_dollars=40.0))

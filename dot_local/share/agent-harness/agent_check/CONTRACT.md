@@ -78,7 +78,7 @@ Per-chat Stop skip: an optional local file `~/.config/agent-harness/agent-check-
 
 **Rollback** of the graduation: one rule `agent-check mode intent-preservation count` (or any rule name); all of them `agent-check mode all count`. **Re-graduate**: `agent-check mode all default`. Roll back `intent-preservation` first if refusals are often wrong.
 
-`agent-check mode <rule>|all default` drops the saved mode so the built-in default applies again, and logs one `action: "mode"`, `outcome: "mode-reset"` row per rule with that default as its `mode`. A missing file or key is a no-op that still logs. `mode status` shows the mode in effect.
+`agent-check mode <rule>|all default` drops the saved mode so the built-in default applies again, and logs one `action: "mode"`, `outcome: "mode-reset"` row per rule with that default as its `mode`. A missing file or key for a current rule is a no-op that still logs. Resetting all also removes saved claim grading modes under either `claim-check` or `vouch`. When either was present the confirmation names `claim-check` and one reset row records its default `always`. `mode status` shows the mode in effect.
 
 ## Stop filtering and weekly utility
 
@@ -163,7 +163,7 @@ The `change` workflow once handed a *plan* to `intent` as "DELIVERED DIFF STAT" 
 - Each Stop rule ships a balanced gold set (40 positive and 40 negative examples). The intent set (50 of each) is kept outside this repository; name it with `--gold`. Run `agent-cases bench --rule <rule> --gold <path>`.
 - Gold JSONL rows: `{"text": "...", "expected": true|false}`.
 - For every new bench, eligible iff `positives >= 40`, `negatives >= 40`, `precision = tp / (tp + fp) >= 0.90` and `recall = tp / positives >= 0.90`.
-- Does not mutate modes unless `--promote` is passed (which promotes the rule to `once`).
+- Only a passing run with `--promote` saves `once` and reports `promoted=once`. Other runs report `promoted=not-requested` or `promoted=unavailable`. A failed write reports an error and exits 2.
 
 ## Logs (§14)
 - Action log: `${AGENT_OPS_LOG:-${XDG_STATE_HOME:-~/.local/state}/agent-ops/agent-check.jsonl}`.

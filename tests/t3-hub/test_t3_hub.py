@@ -1196,11 +1196,11 @@ WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gatew
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 # The skills each seat keeps (restated; the template holds the same lists and the reasons for them).
 KEEP = {
-    "coordinator": {"auditing-obligations", "correcting-repeated-mistakes", "deriving-readable-docs", "hindsight-memory", "no-ai-slop", "omarchy", "running-a-design-trial", "using-shartifacts"},
-    "lead": {"auditing-obligations", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "reading-review", "research-method", "running-a-design-trial", "statechart", "using-shartifacts"},
-    "builder": {"correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "research-method", "statechart", "systematic-debugging"},
+    "coordinator": {"auditing-obligations", "correcting-repeated-mistakes", "council", "deriving-readable-docs", "hindsight-memory", "leaving-pr-comments", "no-ai-slop", "omarchy", "running-a-design-trial", "using-shartifacts"},
+    "lead": {"auditing-obligations", "correcting-repeated-mistakes", "council", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "leaving-pr-comments", "no-ai-slop", "omarchy", "reading-review", "research-method", "running-a-design-trial", "statechart", "using-shartifacts"},
+    "builder": {"correcting-repeated-mistakes", "council", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "leaving-pr-comments", "no-ai-slop", "omarchy", "research-method", "statechart", "systematic-debugging"},
     "planner": {"correcting-repeated-mistakes", "designing-the-smallest-version", "hindsight-memory", "no-ai-slop", "research-method"},
-    "reviewer": {"correcting-repeated-mistakes", "designing-the-smallest-version", "hindsight-memory", "review-plans", "reviewing-prs"},
+    "reviewer": {"correcting-repeated-mistakes", "council", "designing-the-smallest-version", "hindsight-memory", "leaving-pr-comments", "no-ai-slop", "review-plans", "reviewing-prs"},
     "computer": {"correcting-repeated-mistakes", "hindsight-memory", "using-browse", "using-computer"},
     "scout": {"correcting-repeated-mistakes", "hindsight-memory"},
 }
@@ -1667,7 +1667,7 @@ class FleetFilesTest(unittest.TestCase):
         self.assertIn("in another harness they use its cheapest read-only helper, or read directly if it has none", text)
         self.assertIn("Wait for a pull request's checks with T3's pull request watch. For a GitHub run without a pull request, or as a helper, use `run-and-wake -- gh run watch <id> --exit-status`. Wait for long jobs with `run-and-wake`. To wait for something else, use a loop with `sleep`, in the background if your program can.", text)
         self.assertIn("Builders read the files they edit and reviewers the diffs they judge.", text)
-        advisor = "Advisor tool. If you have it, call it once per session, early, before you commit to an approach. This replaces the tool's own advice to call it again before declaring done"
+        advisor = "Advisor tool. If you have it, call it only when you are stuck. This replaces the tool's own advice to call it before you start and before declaring done"
         for profile, there in (("axon-work-computer", True), ("personal", False)):
             self.assertEqual(advisor in fleet_chezmoi(profile, "cat", "~/.claude/CLAUDE.md"), there, profile)
 

@@ -49,12 +49,10 @@ SEAT_ROWS = {
         "| Computer use | Sonnet 5.5 high, Claude Code (claude-sonnet-5-5) |",
     ),
 }
-MAIN_RULE = ("- The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; "
-             "the file does not switch them.")
 SCOUT_LINE = "- A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing."
 ADVISOR_LIMIT = (
-    "Advisor tool. If you have it, call it once per session, early, before you commit to an approach. This replaces the tool's own "
-    "advice to call it again before declaring done. Call it a second time only when you are stuck or changing approach. "
+    "Advisor tool. If you have it, call it only when you are stuck. This replaces the tool's own "
+    "advice to call it before you start and before declaring done. "
     "A helper (a sub-agent started with the Agent tool) never calls it."
 )
 CLI_PROXY_LINE = "- Computer use runs through my cli proxy, like the other seats."
@@ -139,6 +137,12 @@ class InstructionProfileTests(unittest.TestCase):
             ):
                 with self.subTest(harness=name, profile=profile):
                     text = render(template, profile)
+                    if profile == "personal":
+                        self.assertIn("`change intent FILE`", text)
+                        self.assertIn("`change intent FILE --ask`", text)
+                        self.assertNotIn("a Loop Engine run's intent", text)
+                    else:
+                        self.assertNotIn("change intent FILE", text)
                     if want:
                         self.assertEqual(text.count(want), 1)
                         self.assertNotIn(not_want, text)
@@ -171,7 +175,6 @@ class InstructionProfileTests(unittest.TestCase):
                     self.assertEqual(text.count(MAIN_INBOX_HEADING), is_personal)
                     self.assertEqual(text.count(PERSONAL_TESTS), is_personal)
                     self.assertEqual(text.split("\n").count(NO_SANDBOX), is_personal)
-                    self.assertEqual(text.count(MAIN_RULE), is_personal)
                     self.assertEqual(text.count(SCOUT_LINE), is_personal)
                     for token in MAIN_INBOX_TOKENS:
                         self.assertGreaterEqual(text.count(token), is_personal, token)
@@ -193,21 +196,22 @@ class InstructionProfileTests(unittest.TestCase):
         self.assertEqual(text.count(MAIN_INBOX_HEADING), 1)
         self.assertEqual(text.count(PERSONAL_TESTS), 1)
         self.assertEqual(text.split("\n").count(NO_SANDBOX), 1)
-        self.assertEqual(text.count(MAIN_RULE), 1)
         for token in MAIN_INBOX_TOKENS:
             self.assertIn(token, text)
         self.assertNotIn("ledger", text)
         self.assertIn(".local/share/agent-harness/canonical/skills/main-inbox", (ROOT / ".chezmoiignore").read_text(encoding="utf-8"))
 
-    def test_no_render_carries_tier_tags(self):
+    def test_no_render_carries_tier_tags_or_the_main_model_note(self):
         # The labels stay in the source rulebook. 16 renders: 5 harnesses x 3 profiles, and gemini on personal.
         cases = [(name, profile, template) for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items() for profile in ("personal", "axon-work-computer", "termux")]
         cases.append(("gemini", "personal", GEMINI))
         self.assertEqual(len(cases), 16)
         for name, profile, template in cases:
             with self.subTest(harness=name, profile=profile):
-                self.assertNotIn("<!-- rule", render(template, profile))
-                self.assertNotIn("[tier:", render(template, profile))
+                text = render(template, profile)
+                self.assertNotIn("<!-- rule", text)
+                self.assertNotIn("[tier:", text)
+                self.assertNotIn("main session is meant to run", text)
 
     def test_the_blood_default_rule_is_in_every_personal_render_only(self):
         self.assertEqual(render(GEMINI, "personal").count(BLOOD_DEFAULT), 1)
@@ -241,7 +245,7 @@ class InstructionProfileTests(unittest.TestCase):
             self.assertGreater(len(names), 100)
             self.assertNotIn(".local/share/agent-harness/canonical/instructions/profile-personal.md", names, goos)
 
-    def test_advisor_is_a_one_call_limit_at_work_and_not_named_on_personal(self):
+    def test_advisor_is_for_when_stuck_at_work_and_not_named_on_personal(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
             for profile, count in (("personal", 0), ("axon-work-computer", 1)):
                 with self.subTest(harness=name, profile=profile):

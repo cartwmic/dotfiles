@@ -72,7 +72,8 @@ CARD = {
         "links": [{"label": "PR", "url": "https://example.test/pr/12"}, {"url": "https://example.test/no-label"}],
     },
 }
-PAYLOAD = {"key": "k1", "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"], "replyThreadId": "reply-thread", "urgent": False}
+BACKGROUND = "2026-01-01 Order search took 3 minutes. The new index is untested."
+PAYLOAD = {"background": BACKGROUND, "key": "k1", "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"], "replyThreadId": "reply-thread", "urgent": False}
 
 
 class Base(unittest.TestCase):
@@ -123,8 +124,8 @@ class Base(unittest.TestCase):
 
 
 class Answer(Base):
-    def send(self, *extra, stdin="", env=None, real=False):
-        return self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1", "--choice", "pick", *extra],
+    def send(self, *extra, choice="pick", stdin="", env=None, real=False):
+        return self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1", "--choice", choice, *extra],
                             stdin=stdin, env=env, real=real)
 
     def test_list_prints_each_card_with_its_choices_descriptions_reasons_other_and_links(self):
@@ -219,8 +220,52 @@ class Answer(Base):
         self.assertEqual(json.loads(self.t3_calls()[0]["argv"][8]), {"choice": "pick"})
         self.assertFalse(self.last()["has_reason"])
 
+    def owner_message(self, mid, by="user", thread="main"):
+        self.env["HOME"] = str(self.tmp)
+        workflows = self.tmp / ".t3/workflows"
+        workflows.mkdir(parents=True, exist_ok=True)
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "main"')
+        t3_store.add(self.tmp / ".t3", "orchestration_v2_projection_messages", message_id=mid, thread_id=thread,
+                     role="user", created_at="2026-01-01T00:00:00Z",
+                     payload_json=json.dumps({"createdBy": by, "creationSource": "web", "text": "Yes"}))
+
+    def test_approval_requires_its_message_before_sending(self):
+        for choice in ("approve", "override"):
+            r = self.send(choice=choice, env=self.replies("Delivered."), real=True)
+            self.assertIn("--owner-message", r.stderr)
+            self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.calls.exists())
+
+    def test_bad_owner_message_never_signals_and_corrected_id_works(self):
+        self.owner_message("m1")
+        self.owner_message("m2", thread="elsewhere")
+        for mid in ("m1 | 2026-12-26T03:07:53.707Z", "missing", "m2"):
+            r = self.send("--owner-message", mid, choice="approve", env=self.replies("Delivered."), real=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--owner-message", r.stderr)
+            self.assertFalse(self.calls.exists())
+            self.assertEqual(self.last()["outcome"], "input-refused")
+            self.assertIn("--owner-message", self.last()["error"])
+        self.assertEqual(self.send("--owner-message", "m1", choice="approve", env=self.replies("Delivered."), real=True).returncode, 0)
+        self.assertEqual(len(self.t3_calls()), 1)
+        signal = json.loads(self.t3_calls()[0]["argv"][-1])
+        home = self.tmp / ".t3"
+        question = dict(key="k", decision="Accept?", choices=["approve", "reject"])
+        t3_store.add(home, "workflow_runs", run_id="run-1", workflow="decision", status="completed",
+                     input_json=json.dumps(question), result_json=json.dumps(dict(key="k", choice="approve", outcome="answered")))
+        t3_store.add(home, "workflow_steps", run_id="run-1", name="decision", status="completed",
+                     result_json=json.dumps(dict(signal, answeredBy="Main", answeredAt="2026-01-02T00:00:00Z")))
+        script = REPO / "dot_local/share/agent-harness/workflow_clients/land-evidence.py"
+        result = subprocess.run([sys.executable, str(script), "card", "run-1"], env=self.env, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout)["answeredBy"], "Main")
+
     def test_the_log_names_the_owners_assistant_and_t3_gets_the_full_message_id(self):
         spoken, typed = "message:mcp:client%3Amade-up-sign-in:thread-send:m1", "0f0f0f0f-0000-4000-8000-000000000001"
+        self.owner_message(spoken, "agent")
+        self.owner_message(typed)
+        config = self.tmp / ".config/agent-harness"
+        config.mkdir(parents=True)
+        (config / "owner-sign-in").write_text("made-up-sign-in")
         for sent, logged in ((spoken, "message:mcp:client%3Aowner's assistant:thread-send:m1"), (typed, typed)):
             self.assertEqual(self.send("--owner-message", sent, env=self.replies("Delivered.")).returncode, 0)
             self.assertEqual(self.last()["owner_message"], logged)
@@ -290,6 +335,23 @@ class Open(Base):
         self.assertEqual((r.returncode, len(self.t3_calls()) - before, self.last()["outcome"], self.last()["exit"]), (64, 0, "refused-question", 64), r.stderr)
         self.assertIn("decision-open --help", r.stderr)
         return r
+
+    def test_missing_origin_preserves_the_draft_for_its_author(self):
+        bad = dict(PAYLOAD, background="No date.", choices=[{"label": "yes"}, "no"])
+        refused = self.refused_question(bad)
+        saved = Path(refused.stderr.split("Draft saved at ")[1].splitlines()[0])
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(saved.read_text()), bad)
+        for origin in ("2026-02-30 Invalid date", "Origin not found in the records, looked in "):
+            self.refused_question(dict(PAYLOAD, background=origin))
+        unknown = "Origin not found in the records, looked in the project notes."
+        result = self.open(json.dumps(dict(PAYLOAD, background=unknown)), env=self.replies(json.dumps({"id":"r","status":"waiting"})))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_requires_background(self):
+        for bad in [None, {}, " ", "2026-01-01", BACKGROUND + "\nextra"]:
+            with self.subTest(bad=bad):
+                self.assertIn("background", self.refused_question(dict(PAYLOAD, background=bad)).stderr)
 
     def test_a_card_with_no_recommendation_or_only_the_generic_one_is_refused_and_nothing_opens(self):
         without = {k: v for k, v in PAYLOAD.items() if k != "recommendation"}
@@ -433,9 +495,17 @@ class Open(Base):
         self.assertEqual(len(self.t3_calls()), 1, "a refused card never reaches t3")
 
     def test_a_reply_thread_that_is_not_a_thread_id_is_refused_because_the_answer_would_be_lost(self):
-        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId="bad id")))
-        self.assertEqual((r.returncode, self.t3_calls()), (64, []))
-        self.assertIn("the answer would be lost", r.stderr)
+        for bad in ("bad id", "%", "thread:delegated-task:command%3", "x" * 201):
+            with self.subTest(bad=bad[:40]):
+                r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId=bad)))
+                self.assertEqual((r.returncode, self.t3_calls()), (64, []))
+                self.assertIn("the answer would be lost", r.stderr)
+
+    def test_the_chat_of_a_delegated_task_can_get_the_answer(self):
+        chat = "thread:delegated-task:command%3Amcp%3Aab-12%3Adelegate-task%3Acd-34"
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId=chat)), env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7])["replyThreadId"], chat)
 
     def test_the_log_line_has_the_key_and_status_but_no_card_text(self):
         self.open(env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))
@@ -764,7 +834,7 @@ class WordsCheckOnTheCard(Base):
             "lines": ["1. Keep it small and add an off switch."], "exclusions": [],
             "plane": "Plane: SHOP-7", "design": design, "exceptions": [],
             "examples": ["You flip the off switch and the loop stops."],
-            "recommendation": self.ADVICE, **fields,
+            "recommendation": self.ADVICE, "background": BACKGROUND, **fields,
         }), encoding="utf-8")
         before = path.read_text(encoding="utf-8")
         env = {**self.env, "FAKE_START": json.dumps({"runId": "card-1"}), "FAKE_QUESTIONS": json.dumps(list(cards)), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
@@ -776,6 +846,23 @@ class WordsCheckOnTheCard(Base):
 
     def starts(self):
         return [call["argv"] for call in self.t3_calls() if call["argv"][1] == "start"]
+
+    def test_unknown_origin_requires_places_checked_and_keeps_the_request(self):
+        for origin in ("No date", "2026-02-30 Invalid", "Origin not found in the records, looked in "):
+            r, path, before = self.request(background=origin)
+            self.assertIn("background", r.stderr)
+            self.assertEqual(path.read_text(), before)
+            self.assertFalse(self.starts())
+        note = "Origin not found in the records, looked in the decision log."
+        r, _, _ = self.request(background=note)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        args = self.starts()[0]
+        self.assertEqual(json.loads(args[args.index("--input") + 1])["background"], note)
+
+    def test_new_approval_needs_background(self):
+        r, _, _ = self.request(background="")
+        self.assertIn("background", r.stderr)
+        self.assertFalse(self.starts())
 
     def test_a_request_with_no_recommendation_opens_no_card_and_the_message_says_what_to_add(self):
         for given in (None, "", "  ", "Yes: it is small.\nOne revert undoes it.", 7):
@@ -901,7 +988,7 @@ def watchdog_failure(outcome):
 
 
 def open_card_payload(key, item=None):
-    payload = {"key": key, "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"]}
+    payload = {"background": BACKGROUND, "key": key, "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"]}
     if item is not None:
         payload["item"] = item
     return payload

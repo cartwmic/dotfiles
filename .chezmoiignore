@@ -156,6 +156,8 @@ bin/**
 .local/bin/unread-results
 # task-cost: cost per board task from T3 records (personal only).
 .local/bin/task-cost
+# pi-automated: shared launcher for automated Pi runs with their own session folder (personal only).
+.local/bin/pi-automated
 # homelab-chat-live-check: it runs against the shared Claude set-up of the machine that hosts the homelab chat. A copy installed earlier on the work computer is left as it is.
 .local/bin/homelab-chat-live-check
 # homelab_chat_allowlist.py: what the homelab chat may do. Only personal hosts run the chat. The copy installed earlier on the work computer is left as it is.
@@ -198,8 +200,11 @@ bin/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
-# The Gitea credential helper names the homelab Gitea host and a 1Password item: personal infrastructure, kept off the work machine (script 76 is what points git at it).
+# The Gitea credential helper and Gitea CLI (`gt`) target the homelab Gitea host and personal 1Password item: personal infrastructure, kept off the work machine (script 76 points git at the helper; script 69 installs `gt`).
 .local/bin/git-credential-gitea-op
+.local/bin/gt
+.local/user_scripts/install_gitea_cli.sh
+69_gitea_cli.sh
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -415,11 +420,13 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 .config/systemd/user/qmd-refresh.service
 .config/systemd/user/qmd-refresh.timer
 93_qmd_refresh_systemd.sh
-.local/user_scripts/qmd_refresh_check.py
 {{- else if not $qmdOn }}
 # qmd.refresh.enabled is false: chezmoi leaves the units alone; the load script (93) stops the timer and removes them.
 .config/systemd/user/qmd-refresh.service
 .config/systemd/user/qmd-refresh.timer
+{{- end }}
+{{- if or (ne .profile "personal") (includeTemplate "container" . | fromJson).enabled }}
+.local/user_scripts/qmd_refresh_check.py
 {{- end }}
 {{- if and $qmdLinux (not $qmdOn) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/qmd-refresh.timer"))) }}
 93_qmd_refresh_systemd.sh
@@ -448,6 +455,7 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 # agent-host-sync (docs/agent-host-sync.md): makes the agent host follow this computer. Only on omarchy, like the shared Plane copy above: not on a Mac, the work profile or the agent host itself.
 .local/bin/agent-host-sync
 .config/agent-harness/agent-host-follow
+.config/agent-harness/mini-follow
 {{- end }}
 
 {{- if not (includeTemplate "plane_shared" . | fromJson).host }}
@@ -829,9 +837,9 @@ Library/Preferences/pnpm/**
 {{- if (includeTemplate "container" . | fromJson).enabled }}
 # Container mode. Everything above that is not left out stays. This leaves out what needs a desktop, systemd or launchd, and the files of tools the container does not install
 # (the lean set is dot_config/mise/conf.d/container.toml.tmpl). A new path is in the pod unless it is listed here; tests/container-mode names the exact set that stays.
-# Run scripts: only the nine below run (the tools, the harness config, agent-kit, the gh wrapper, Blood prebuilt/local installs, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
+# Run scripts: only the listed scripts run (the tools, the harness config, agent-kit, the gh wrapper, Blood prebuilt/local installs, the Gitea CLI installer, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
 # script to fail on (c6). The list is computed, not written: every run_ script in the source root, minus these.
-{{- $keep := list "05_container_tools.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "68_blood.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
+{{- $keep := list "05_container_tools.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "68_blood.sh" "69_gitea_cli.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
 {{- /* Two more run only on the agent host itself (its T3 container, not a steward's pod). The second installs Codex.
      Nothing of Codex is there while the agent host does not follow this computer (agentHostSync.follow, docs/agent-host-sync.md). */}}
 {{- $agentHost := eq (includeTemplate "on_agent_host" .) "true" }}
