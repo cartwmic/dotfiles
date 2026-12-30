@@ -348,7 +348,38 @@ esac""")
         over_codex["limits"]["windows"][0]["usedPercent"] = 70
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[1], over_codex])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        # Feed the compiled start path the actual board reader's result. Two
+        # assignments share one answer. A third has since acquired a newer wait.
+        import runpy
+        import sqlite3
+        fixtures = runpy.run_path(str(REPO / "tests/plane-page/test_plane_item.py"))
+        board = fixtures["PlaneItemTests"]()
+        board.setUp()
+        self.addCleanup(board.doCleanups)
+        board.state.update(identifier="JOB", items=fixtures["items"](4))
+        card = "a"*32
+        for n in (2, 3, 4):
+            self._add_thread(f"assigned-{n}", "codex", at(-200))
+            board.state["comments"][f"item-{n}"] = [dict(id=str(n), created_at="1",
+                comment_html=f"Given to: assigned-{n}<br>Waits for: answer, until card {card}")]
+        board.state["comments"]["item-4"].append(dict(id="later",created_at="2",
+            comment_html="Waits for: answer, until card " + "b"*32))
+        receipt_db = Path(board.tmp.name) / ".t3/userdata/statev2.sqlite"
+        receipt_db.parent.mkdir(parents=True)
+        with sqlite3.connect(receipt_db) as db:
+            db.execute("CREATE TABLE workflow_steps(run_id TEXT,name TEXT,status TEXT,result_json TEXT)")
+            db.execute("INSERT INTO workflow_steps VALUES (?, 'reply','completed',?)",
+                       (card,json.dumps(dict(ok=True,release=True))))
+        original = self.plane_file.read_text()
+        result = board.run_script("list","JOB","--state","Todo","--json","--leads","--include-backlog")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.plane_file.write_text(result.stdout)
+        active = json.loads(self.run_cli("--json",now=at(0),extra_env=env).stdout)
+        self.assertCountEqual(active["running"], ["JOB-2","JOB-3"])
+        self.assertIsNone(active["wake"])
+        self.assertEqual([row["key"] for row in active["waiting"]], ["JOB-1"])
         started_over = start("--start", "--rank", "4", "--top")
+        self.plane_file.write_text(original)
         self.assertIn("Started new", started_over.stdout, started_over.stderr)
         marks = [json.loads(line) for line in marks_log.read_text().splitlines()]
         self.assertEqual(marks[-2], ["mark", "item:JOB-1", "--rank", "4", "--top"])
@@ -690,6 +721,29 @@ fi
         with self.subTest("expiry"):
             self.assertEqual([w["key"] for w in r["waiting"]], ["JOB-7","JOB-8"])
 
+    def test_empty_ready_list_reports_backlog_without_picking_it(self):
+        self._write_allowances("2026-12-25T06:58:00Z", [
+            dict(driver="claudeAgent", key="kc", kind="weekly", state="ok", left=80, headroomPerHour=0.5)])
+        self.open_items_file.write_text(json.dumps([dict(kind="card", item="JOB-3")]))
+        items = [dict(key=f"JOB-{i}", group="backlog", state="Backlog") for i in range(1, 6)]
+        items[1]["handoff"] = "Waits for: delivery: drive, until 2027-01-01"
+        items[3]["start_date"] = "2027-01-01"
+        items[4]["handoff"] = "Given to: mcp:assigned"
+        self.plane_file.write_text(json.dumps(items))
+        report = json.loads(self.run_cli("--json").stdout)
+        self.assertIsNone(report["pick"])
+        self.assertEqual(report["waiting"], [])
+        self.assertIn("--include-backlog", self.plane_calls.read_text())
+        self.assertIn("Backlog: 5 items, 1 with no recorded block", report["summary"])
+        self.assertIn("Backlog: 5 items, 1 with no recorded block", self.run_cli().stdout)
+        self.assertEqual(len(json.loads(self.run_cli("--json", "--state", "Backlog").stdout)["waiting"]), 2)
+        items.append(dict(key="JOB-6", group="started", handoff="Waits for: a place, until JOB-5"))
+        self.plane_file.write_text(json.dumps(items))
+        resumed = json.loads(self.run_cli("--json").stdout)
+        self.assertEqual(resumed["wake"], "JOB-6")
+        self.assertIn("Resume JOB-6", resumed["summary"])
+        self.assertIn("Backlog: 5 items, 1 with no recorded block", resumed["summary"])
+
     def test_wait_end_and_lead_replacement(self):
         self._add_thread("old", "codex", "2026-12-23T02:00:00Z", "2026-12-24T02:00:00Z", title="JOB-3")
         self._add_thread("new", "codex", "2026-12-24T01:00:00Z", title="JOB-4")
@@ -712,7 +766,7 @@ fi
             self.assertEqual(r["running"], ["JOB-4"])
             self.assertEqual(r["pause"], "JOB-4")
         with self.subTest("ended waits"):
-            self.assertEqual([j["key"] for j in r["waiting"]], ["JOB-5","JOB-6","JOB-7"])
+            self.assertEqual([j["key"] for j in r["waiting"]], ["JOB-5","JOB-6"])
         with self.subTest("settled account"):
             self.assertIsNone(r["wake_model"])
             self.assertIsNone(r["move_first"])
@@ -725,7 +779,7 @@ fi
         self.assertEqual(r["wake"], "JOB-11")
         self.assertEqual(r["wake_id"], "second")
         for end in ("2026-12-25", "2026-12-25T07:05Z", "2026-12-25T07:05:00Z",
-                    "2026-12-25T07:04:59.999Z", "JOB-1", "card " + "a"*32):
+                    "2026-12-25T07:04:59.999Z", "JOB-1"):
             with self.subTest(end=end):
                 queue[1].update(group="unstarted", lead="", handoff="Waits for: check, until "+end)
                 self.assertEqual(read()["pick"]["item"]["key"], "JOB-11")

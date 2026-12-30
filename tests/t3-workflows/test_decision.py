@@ -288,6 +288,7 @@ const notified = logRows().filter((x) => x.stage === 'ask-owner');
 same(notified.map((x) => [x.outcome, x.ask, x.notified, x.notifyOff]), [['ask-notified', 'decision', false, true]], 'the wrapper row the watchdog counts as a wait is still written, with no notify-skipped or notify-failed beside it');
 const r = await sim.signal(q.runId, q.name, `ans-${q.runId}-1`, '{"choice":"pick","reason":"because"}');
 same([r.code, r.stdout], [0, 'Delivered.'], 'signal');
+same(script.journal.reply.release, true, 'a delivered answer releases its board waits');
 const lines = toThread(REPLY).map((c) => c.stdin);
 if (lines.length !== 1 || lines[0] !== 'Decision k1: pick. because' + BY) fail(`the reply thread got ${JSON.stringify(lines)}`);
 same(toThread('coord-thread').length, 1, 'the Coordinator is told once: when the card opens, not again on the answer');
@@ -340,6 +341,7 @@ for (const [text, raw, reason] of bad) {
   if (lines[0] !== want) fail(`choice not on the card: the reply for ${text} is ${JSON.stringify(lines[0])}, wanted ${JSON.stringify(want)}`);
   if (/^Decision k1: (yse|PICK)\./.test(lines[0])) fail(`the reply passes on a bad choice as a real one: ${lines[0]}`);
   same(result, { outcome: 'answered', key: 'k1', choice: 'other' }, `${text}: result`);
+  same(script.journal.reply.release, false, 'an unlisted answer does not free work');
 }
 // a bare JSON string that IS a listed choice is read as that choice
 {
@@ -513,6 +515,17 @@ same([coordLines(), forwardRows().length], [['Decision k1: dismissed.' + BY], 0]
 
 # T3 restarts in the middle of the reply step, so the step runs again from its start and cannot know whether it already sent the answer. T3's own record decides.
 RESTART = r"""
+for (const [choice, wantRelease] of [['pick', true], ['dismissed', false]]) {
+  fresh();
+  const s = await sim.start('k1', base());
+  await sim.signal(s.runId, 'decision', 'a-1', JSON.stringify({ choice }));
+  const rec = recs.find((r) => r.id === s.runId);
+  const { reply, 'forward-gate': forward, ...journal } = JSON.parse(JSON.stringify({ ...rec.journal, ...script.journal }));
+  delete journal['log-answered'].release;
+  record(toThread(REPLY));
+  await resume({ ...rec, journal, ended: false }, () => {});
+  same([script.journal.reply.ok, script.journal.reply.release], [true, wantRelease], `pre-install log-answered without release (${choice})`);
+}
 for (const [what, recordIs, sends, warned] of [
   ['the record shows the answer', () => record(toThread(REPLY)), 1, 0],
   ['the record shows the answer inside a message that somebody passed on', () => record(toThread(REPLY).map((c) => ({ ...c, stdin: `Passed on by the Coordinator:\n${c.stdin}` }))), 1, 0],
@@ -1073,6 +1086,8 @@ for (const [what, failing, db, replyThreadId, outcome, told] of [
   const s = await sim.start('k1', base({ replyThreadId }));
   await sim.signal(s.runId, 'decision', 'a-1', '{"choice":"pick"}');
   const row = decRows().pop();
+  const relay = told.find(t => t.state !== 'absent');
+  same([script.journal.reply.forwarder, script.journal.reply.recipient], [relay ? relay.thread : undefined, replyThreadId], 'record recipient even when no relay accepted the warning');
   same([row.outcome, row.thread, row.told, toThread(replyThreadId).length], [outcome, replyThreadId, told, 1], what);
 }
 """)

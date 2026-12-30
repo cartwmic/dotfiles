@@ -36,6 +36,9 @@ jobs:
             exit 1
           fi
 
+          git fetch --no-tags origin "refs/tags/$expected:refs/verified/$expected"
+          test "$(git rev-parse "refs/verified/$expected")" = "$(git rev-parse HEAD)"
+
       - name: Verify C compiler and readelf
         shell: bash
         run: |
@@ -117,6 +120,3 @@ jobs:
           name: blood-bins-${{ matrix.plat }}
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
-
-# Publish from the reviewed checkout containing the download pins with python3 scripts/blood_release.py publish RUN PR.
-# The personal machine checks the text of each archive member before uploading.

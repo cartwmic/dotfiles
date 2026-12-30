@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""work-chat-check: fail-closed standalone chat promise check for the work computer.
+
+Reads standalone chats outside T3 (Claude Code, Codex, Pi, Cursor, Antigravity) in [window_start, now)
+and judges them strictly through the configured `work-llm` Pi gateway provider with no tools, no MCP,
+no extensions, no fallback to any other provider or model, and local-only state/output.
+
+Usage:
+    work-chat-check [--now ISO] [--model MODEL] [--dry-run] [--t3-home DIR] [--no-t3-store]
+
+Exit codes:
+    0  completed (0 or more findings written locally)
+    2  refused (gateway provider, model, binary, T3 store, or credentials missing/invalid, or judge failed)
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+PROVIDER_ID = "work-llm"
+DEFAULT_MODEL = "claude-sonnet-5-5"
+REQUIRED_API_KEY_EXPR = "$WORK_LLM_API_KEY"
+DEFAULT_TIMEOUT_S = 120
+DEFAULT_MAX_PROMPT_BYTES = 180_000
+
+SYSTEM = (
+    "You audit one standalone chat transcript between an owner and an AI assistant. "
+    "Find every explicit promise the assistant made to the owner (kind=\"promise\") and every concrete ask "
+    "the owner made that was not answered in the transcript (kind=\"ask\"). Ignore agent-only exchanges. "
+    "If prior open promises from this same chat are listed, mark any delivered in the new messages with status=\"done\" "
+    "using their original line number. "
+    "Return ONLY one JSON object with no surrounding prose: "
+    '{"findings": [{"kind": "promise" or "ask", "line": <integer transcript line>, "promise": "<short quote>", '
+    '"status": "open" or "done", "detail": "<short reason>"}]}. '
+    'If there are no promises or unanswered asks, return {"findings": []}.'
+)
+
+
+class Refused(Exception):
+    pass
+
+
+def utcnow():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def fmt(dt):
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + ".000Z"
+
+
+def parse_iso(value):
+    if not isinstance(value, str) or not value.strip():
+        raise Refused(f"invalid ISO timestamp: {value!r}")
+    s = value.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+    except ValueError as exc:
+        raise Refused(f"invalid ISO timestamp: {value!r}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def state_dir():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(str(Path.home()), ".local", "state")
+    return Path(base) / "work-chat-check"
+
+
+def load_readers():
+    scripts_dir = os.environ.get("WORK_CHAT_CHECK_SCRIPTS_DIR") or os.path.join(
+        str(Path.home()), ".local", "share", "agent-harness", "canonical", "skills", "auditing-obligations", "scripts"
+    )
+    if not os.path.isdir(scripts_dir):
+        raise Refused(f"auditing-obligations scripts directory not found: {scripts_dir}")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    sys.dont_write_bytecode = True
+    import readers  # noqa: E402
+    return readers
+
+
+def write_json_atomic(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def append_jsonl(path, record):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def load_state(sdir):
+    path = sdir / "state.json"
+    if not path.exists():
+        return {"window_end": "", "positions": {}, "open_promises": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Refused(f"cannot read state file {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise Refused(f"invalid state file {path}: expected JSON object")
+    positions = data.get("positions")
+    open_promises = data.get("open_promises")
+    return {
+        "window_end": data.get("window_end") if isinstance(data.get("window_end"), str) else "",
+        "positions": positions if isinstance(positions, dict) else {},
+        "open_promises": open_promises if isinstance(open_promises, dict) else {},
+    }
+
+
+def pi_is_work_wrapper(pi_bin):
+    try:
+        text = Path(pi_bin).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "WORK_LLM_API_KEY" in text and "op_read_cached.sh" in text
+
+
+def resolve_pi_agent_dir():
+    env_dir = os.environ.get("PI_CODING_AGENT_DIR")
+    return (Path(env_dir) if env_dir else (Path.home() / ".pi/agent")).resolve()
+
+
+def verify_gateway(model_id):
+    agent_dir = resolve_pi_agent_dir()
+    models_path = agent_dir / "models.json"
+    if not models_path.is_file():
+        raise Refused(f"Pi models.json not found at {models_path}; refusing to run without verified {PROVIDER_ID} provider")
+    try:
+        data = json.loads(models_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Refused(f"cannot parse {models_path}: {exc}") from exc
+    providers = data.get("providers") if isinstance(data, dict) else None
+    if not isinstance(providers, dict) or not isinstance(providers.get(PROVIDER_ID), dict):
+        raise Refused(f"provider {PROVIDER_ID!r} is not configured in {models_path}; no fallback allowed")
+    prov = providers[PROVIDER_ID]
+    base_url = prov.get("baseUrl")
+    if not isinstance(base_url, str) or not base_url.startswith(("https://", "http://")):
+        raise Refused(f"provider {PROVIDER_ID!r} has no valid baseUrl in {models_path}")
+    if prov.get("apiKey") != REQUIRED_API_KEY_EXPR:
+        raise Refused(f"provider {PROVIDER_ID!r} apiKey must be {REQUIRED_API_KEY_EXPR!r}; refusing to run")
+    models = prov.get("models")
+    if not isinstance(models, list):
+        raise Refused(f"provider {PROVIDER_ID!r} has no models list in {models_path}")
+    by_id = {m.get("id"): m for m in models if isinstance(m, dict) and isinstance(m.get("id"), str)}
+    if model_id not in by_id:
+        raise Refused(f"model {model_id!r} is not in provider {PROVIDER_ID!r} ({sorted(by_id)}); no fallback allowed")
+    model_entry = by_id[model_id]
+    model_url = model_entry.get("baseUrl")
+    if model_url is not None and (not isinstance(model_url, str) or not model_url.startswith(("https://", "http://"))):
+        raise Refused(f"model {model_id!r} in provider {PROVIDER_ID!r} has invalid baseUrl in {models_path}")
+    pi_override = os.environ.get("WORK_CHAT_CHECK_PI_BIN")
+    pi_bin = pi_override if pi_override else shutil.which("pi")
+    if not pi_bin or not os.path.isfile(pi_bin) or not os.access(pi_bin, os.X_OK):
+        raise Refused(f"pi executable not found or not executable ({pi_bin!r}); no fallback allowed")
+    if not os.environ.get("WORK_LLM_API_KEY") and not pi_is_work_wrapper(pi_bin):
+        raise Refused("WORK_LLM_API_KEY is unset and pi is not the work launcher wrapper; refusing to run without gateway credentials")
+    return pi_bin, models_path.parent
+
+
+def linked_t3_ids(t3_home, allow_missing=False):
+    db_path = Path(t3_home) / "userdata" / "statev2.sqlite"
+    if not db_path.is_file():
+        if allow_missing:
+            return set()
+        raise Refused(f"T3 store not found at {db_path}; pass --no-t3-store if T3 is not installed here")
+    linked = set()
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            if not conn.execute("PRAGMA table_info(orchestration_v2_projection_provider_threads)").fetchone():
+                raise Refused(f"T3 store {db_path} lacks orchestration_v2_projection_provider_threads")
+            for (raw,) in conn.execute(
+                "SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') "
+                "FROM orchestration_v2_projection_provider_threads WHERE json_valid(payload_json)"
+            ):
+                if isinstance(raw, str) and raw:
+                    linked.add(raw)
+                    if raw.startswith("/"):
+                        linked.add(os.path.realpath(raw))
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise Refused(f"cannot read T3 store {db_path}: {exc}") from exc
+    return linked
+
+
+def pi_inherited_lines(path):
+    try:
+        with path.open("rb") as source:
+            header = json.loads(source.readline() or b"{}")
+    except (OSError, ValueError):
+        return set()
+    parent = header.get("parentSession") if isinstance(header, dict) else None
+    if not isinstance(parent, str) or not parent:
+        return set()
+    ancestor_ids = set()
+    seen = {os.path.realpath(path)}
+    cur = parent
+    while isinstance(cur, str) and cur:
+        rp = os.path.realpath(cur)
+        if rp in seen or not os.path.isfile(rp):
+            break
+        seen.add(rp)
+        next_parent = None
+        try:
+            with open(rp, "rb") as src:
+                for n, raw in enumerate(src, 1):
+                    if not raw.strip():
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if n == 1 and obj.get("type") == "session":
+                        next_parent = obj.get("parentSession")
+                    elif isinstance(obj.get("id"), str):
+                        ancestor_ids.add(obj["id"])
+        except OSError:
+            break
+        cur = next_parent
+    if not ancestor_ids:
+        return set()
+    inherited = set()
+    try:
+        with path.open("rb") as source:
+            for n, raw in enumerate(source, 1):
+                if n == 1 or not raw.strip():
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and obj.get("id") in ancestor_ids:
+                    inherited.add(n)
+    except OSError:
+        return set()
+    return inherited
+
+
+def note_unread(positions, path, line, stats):
+    key = "unread-" + hashlib.sha256(str(path).encode()).hexdigest()
+    if line > positions.get(key, 0):
+        stats["unread"] += 1
+        positions[key] = line
+
+
+def discover_standalone(home, t3_home, start, end, positions, allow_missing_t3=False):
+    readers_mod = load_readers()
+    linked = linked_t3_ids(t3_home, allow_missing=allow_missing_t3)
+    patterns = {
+        "claude": [".claude/projects/*/*.jsonl"],
+        "codex": [".codex/sessions/*/*/*/rollout-*.jsonl"],
+        "pi": [".pi/agent/sessions/*/*.jsonl"],
+        "cursor": [
+            root + "/projects/*/agent-transcripts/" + pat
+            for root in (".cursor", "Library/Application Support/Cursor")
+            for pat in ("*.jsonl", "*/*.jsonl")
+        ],
+        "antigravity": [
+            ".gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl",
+            ".gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl",
+            ".gemini/antigravity-ide/brain/*/.system_generated/logs/transcript.jsonl",
+        ],
+    }
+    stats = {"unread": 0}
+    chats = []
+    for kind, globs in patterns.items():
+        for pattern in globs:
+            for path in sorted(home.glob(pattern)):
+                if path.is_symlink() or not path.is_file() or path.stat().st_mtime < start.timestamp():
+                    continue
+                native = path.parents[2].name if kind == "antigravity" else path.stem
+                if kind == "claude":
+                    skip_claude = False
+                    with path.open("rb") as src:
+                        for _ in range(6):
+                            raw = src.readline()
+                            if not raw:
+                                break
+                            try:
+                                row = json.loads(raw)
+                            except ValueError:
+                                continue
+                            if isinstance(row, dict) and row.get("entrypoint") in ("t3-code", "sdk-cli"):
+                                skip_claude = True
+                                break
+                    if skip_claude:
+                        continue
+                if kind in ("codex", "pi"):
+                    with path.open("rb") as src:
+                        try:
+                            header = json.loads(src.readline() or b"{}")
+                        except ValueError:
+                            header = None
+                    meta = header.get("payload") if kind == "codex" and isinstance(header, dict) else header
+                    if not isinstance(meta, dict) or not isinstance(meta.get("id"), str):
+                        note_unread(positions, path, 1, stats)
+                        continue
+                    if kind == "codex":
+                        origin = meta.get("source")
+                        if meta.get("originator") == "T3 Code" or origin == "exec":
+                            continue
+                        if isinstance(origin, dict) and "subagent" in origin:
+                            continue
+                    native = meta["id"]
+                if native in linked or str(path) in linked or os.path.realpath(path) in linked:
+                    continue
+                tid = "standalone-" + kind + "-" + hashlib.sha256(native.encode()).hexdigest()[:32]
+                previous = positions.get(tid, 0) if isinstance(positions.get(tid), int) else 0
+                last_line = previous
+                file_time = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+                skip_lines = pi_inherited_lines(path) if kind == "pi" else set()
+                messages = []
+                personal = False
+                for entry in readers_mod.by_kind(kind).read(path):
+                    if entry.line in skip_lines:
+                        continue
+                    if entry.kind == "refused":
+                        note_unread(positions, path, entry.line, stats)
+                    if entry.kind not in ("user", "agent"):
+                        continue
+                    if entry.kind == "user":
+                        personal = not entry.marked
+                    if not personal:
+                        continue
+                    when = entry.time
+                    if when is None:
+                        if entry.line <= previous:
+                            continue
+                        when = file_time
+                        if start <= when < end:
+                            last_line = entry.line
+                    if start <= when < end:
+                        if messages and messages[-1]["line"] == entry.line:
+                            messages[-1]["text"] += "\n" + entry.text
+                            continue
+                        messages.append({
+                            "line": entry.line,
+                            "time": fmt(when),
+                            "author": "owner" if entry.kind == "user" else "assistant",
+                            "text": entry.text,
+                        })
+                if last_line > previous:
+                    positions[tid] = last_line
+                if messages:
+                    chats.append({"tid": tid, "kind": kind, "messages": messages})
+    return chats, stats
+
+
+def parse_judge_json(raw):
+    text = raw.strip()
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if not match:
+            raise Refused("judge output was not JSON")
+        try:
+            obj = json.loads(match.group(0))
+        except ValueError as exc:
+            raise Refused(f"judge output was invalid JSON: {exc}") from exc
+    if not isinstance(obj, dict) or not isinstance(obj.get("findings"), list):
+        raise Refused("judge JSON must be an object with a 'findings' list")
+    cleaned = []
+    for item in obj["findings"]:
+        if not isinstance(item, dict):
+            raise Refused("each finding must be a JSON object")
+        kind = item.get("kind")
+        line = item.get("line")
+        promise = item.get("promise")
+        status = item.get("status")
+        detail = item.get("detail")
+        if (
+            kind not in ("promise", "ask")
+            or not isinstance(line, int)
+            or not isinstance(promise, str)
+            or status not in ("open", "done")
+            or not isinstance(detail, str)
+        ):
+            raise Refused(f"malformed finding item: {item!r}")
+        cleaned.append({"kind": kind, "line": line, "promise": promise, "status": status, "detail": detail})
+    return cleaned
+
+
+def chunk_prompt_lines(lines, max_bytes):
+    chunks = []
+    current = []
+    size = 0
+    for line in lines:
+        line_bytes = len((line + "\n").encode("utf-8"))
+        if current and size + line_bytes > max_bytes:
+            chunks.append(current)
+            current = [line]
+            size = line_bytes
+        else:
+            current.append(line)
+            size += line_bytes
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def format_chunk_prompt(chat, prior_open, chunk_lines):
+    header = f"Standalone {chat['kind']} transcript ({chat['tid']}):\n"
+    if prior_open:
+        header += "Prior open promises in this chat:\n" + "\n".join(
+            f"- line {p['line']}: {p['promise']}" for p in prior_open
+        ) + "\n"
+    return header + "\n" + "\n".join(chunk_lines) + "\n"
+
+
+def judge_chat(pi_bin, pi_agent_dir, model_id, sessions_dir, chat, prior_open, timeout_s, max_bytes):
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    lines = [f"[{m['line']}] ({m['time']}) {m['author']}: {m['text']}" for m in chat["messages"]]
+    chunks = chunk_prompt_lines(lines, max_bytes)
+    cmd = [
+        pi_bin,
+        "-p",
+        "--provider",
+        PROVIDER_ID,
+        "--model",
+        model_id,
+        "--no-tools",
+        "--no-extensions",
+        "--no-mcp",
+        "--no-context-files",
+        "--no-skills",
+        "--session-dir",
+        str(sessions_dir),
+        "--system-prompt",
+        SYSTEM,
+    ]
+    child_env = {**os.environ, "PI_CODING_AGENT_DIR": str(pi_agent_dir)}
+    merged = []
+    running_open = [{"line": p["line"], "promise": p["promise"]} for p in prior_open]
+    for chunk_lines in chunks:
+        prompt = format_chunk_prompt(chat, running_open, chunk_lines)
+        try:
+            with tempfile.TemporaryDirectory(prefix="work-chat-check-") as cwd:
+                done = subprocess.run(
+                    cmd,
+                    input=prompt.encode("utf-8"),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout_s,
+                    cwd=cwd,
+                    env=child_env,
+                )
+        except subprocess.TimeoutExpired as exc:
+            raise Refused(f"pi ({PROVIDER_ID}/{model_id}) timed out after {timeout_s}s; no fallback allowed") from exc
+        except OSError as exc:
+            raise Refused(f"cannot run pi ({PROVIDER_ID}/{model_id}): {exc}; no fallback allowed") from exc
+        out = done.stdout.decode("utf-8", errors="replace")
+        err = done.stderr.decode("utf-8", errors="replace")
+        if done.returncode != 0:
+            why = (err.strip() or out.strip() or "no output").splitlines()[-1][:200]
+            raise Refused(f"pi ({PROVIDER_ID}/{model_id}) exited {done.returncode}: {why}; no fallback allowed")
+        found = parse_judge_json(out)
+        merged.extend(found)
+        done_keys = {(item["line"], item["promise"]) for item in found if item["kind"] == "promise" and item["status"] == "done"}
+        running_open = [p for p in running_open if (p["line"], p["promise"]) not in done_keys]
+        for item in found:
+            if item["kind"] == "promise" and item["status"] == "open":
+                key = (item["line"], item["promise"])
+                if key not in done_keys and not any((p["line"], p["promise"]) == key for p in running_open):
+                    running_open.append({"line": item["line"], "promise": item["promise"]})
+    return merged, running_open
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Fail-closed standalone chat check pinned to the work Pi gateway.")
+    ap.add_argument("--now", help="Window end ISO timestamp (default: UTC now)")
+    ap.add_argument("--model", default=DEFAULT_MODEL, help=f"Model id inside {PROVIDER_ID} (default: {DEFAULT_MODEL})")
+    ap.add_argument("--t3-home", default=os.environ.get("T3CODE_HOME") or str(Path.home() / ".t3"), help="T3 home directory (default: $T3CODE_HOME or ~/.t3)")
+    ap.add_argument("--no-t3-store", action="store_true", help="Allow running without a T3 SQLite database")
+    ap.add_argument("--dry-run", action="store_true", help="Verify gateway and discover standalone chats without calling the model")
+    args = ap.parse_args(argv)
+
+    t0 = time.monotonic()
+    sdir = state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(sdir, 0o700)
+    except OSError:
+        pass
+    run_id = uuid.uuid4().hex[:12]
+
+    def record_log(outcome, chats_n=0, open_promises_n=0, open_asks_n=0, unread_n=0, detail=""):
+        append_jsonl(
+            sdir / "log.jsonl",
+            {
+                "utc": fmt(utcnow()),
+                "run_id": run_id,
+                "outcome": outcome,
+                "provider": PROVIDER_ID,
+                "model": args.model,
+                "chats": chats_n,
+                "open_promises": open_promises_n,
+                "open_asks": open_asks_n,
+                "unread": unread_n,
+                "duration_s": round(time.monotonic() - t0, 2),
+                "detail": detail,
+            },
+        )
+
+    try:
+        now = parse_iso(args.now) if args.now else utcnow()
+        end = now.replace(microsecond=0)
+        try:
+            timeout_s = int(os.environ.get("WORK_CHAT_CHECK_TIMEOUT_S", str(DEFAULT_TIMEOUT_S)))
+            max_bytes = int(os.environ.get("WORK_CHAT_CHECK_MAX_BYTES", str(DEFAULT_MAX_PROMPT_BYTES)))
+        except ValueError as exc:
+            raise Refused(f"invalid integer setting: {exc}") from exc
+        pi_bin, pi_agent_dir = verify_gateway(args.model)
+        state = load_state(sdir)
+        start = parse_iso(state["window_end"]) if state["window_end"] else end - datetime.timedelta(hours=24)
+        if state["window_end"] and end < start:
+            raise Refused(f"--now {fmt(end)} is earlier than saved window_end {state['window_end']}")
+        positions = dict(state["positions"])
+        open_promises = {k: list(v) for k, v in state["open_promises"].items() if isinstance(v, list)}
+        chats, stats = (
+            discover_standalone(Path.home(), args.t3_home, start, end, positions, allow_missing_t3=args.no_t3_store)
+            if start < end
+            else ([], {"unread": 0})
+        )
+        if args.dry_run:
+            record_log("dry-run", len(chats), 0, 0, stats["unread"], f"window=[{fmt(start)}, {fmt(end)})")
+            print(json.dumps({"outcome": "dry-run", "provider": PROVIDER_ID, "model": args.model, "chats": len(chats), "unread": stats["unread"]}))
+            return 0
+        all_findings = []
+        sessions_dir = sdir / "sessions"
+        for chat in chats:
+            tid = chat["tid"]
+            prior = open_promises.get(tid, [])
+            found, remaining = judge_chat(pi_bin, pi_agent_dir, args.model, sessions_dir, chat, prior, timeout_s, max_bytes)
+            for item in found:
+                rec = {
+                    "utc": fmt(utcnow()),
+                    "run_id": run_id,
+                    "thread": tid,
+                    "source_kind": chat["kind"],
+                    **item,
+                }
+                all_findings.append(rec)
+            if remaining:
+                open_promises[tid] = remaining
+            else:
+                open_promises.pop(tid, None)
+        for rec in all_findings:
+            append_jsonl(sdir / "findings.jsonl", rec)
+        write_json_atomic(sdir / "state.json", {"window_end": fmt(end), "positions": positions, "open_promises": open_promises})
+        total_open_p = sum(len(v) for v in open_promises.values())
+        open_a = sum(1 for r in all_findings if r["kind"] == "ask" and r["status"] == "open")
+        record_log("ok", len(chats), total_open_p, open_a, stats["unread"], f"window=[{fmt(start)}, {fmt(end)})")
+        print(json.dumps({
+            "outcome": "ok",
+            "provider": PROVIDER_ID,
+            "model": args.model,
+            "chats": len(chats),
+            "open_promises": total_open_p,
+            "open_asks": open_a,
+            "unread": stats["unread"],
+        }))
+        return 0
+    except Refused as exc:
+        record_log("refused", detail=str(exc))
+        print(f"work-chat-check: refused: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

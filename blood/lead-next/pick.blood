@@ -122,6 +122,8 @@ pub struct PickReport {
     pub wake_model: Option<str> = .None
     pub wake_id: str = ""
     pub running: Vec<str> = []
+    pub backlog_total: u64 = 0
+    pub backlog_available: u64 = 0
     pub paused: Vec<str> = []
     pub finished: u64 = 0
     pub pause: Option<str> = .None
@@ -378,28 +380,39 @@ priv fn room_wait(handoff: str) -> bool {
     h.starts_with("waits for: renewal:") || h.starts_with("waits for: room on ") || h.starts_with("waits for: a place") || h.starts_with("waits for: a free place")
 }
 
-pub fn current_waits(items: Vec<QueueItem>, cards: Set<str>, today: str, now_ns: i64) -> Vec<QueueItem> {
+pub fn current_waits(items: Vec<QueueItem>, today: str, now_ns: i64) -> Vec<QueueItem> {
     let done: Set<str> = Set.new()
     for item in items { if item.group == "completed" { let _ = done.insert(item.key.clone()) } }
     let out: Vec<QueueItem> = []
     for item in items {
-        if item.handoff.starts_with("Waits for:") && !room_wait(item.handoff) {
+        if item.handoff.starts_with("Waits for:") {
             let parts = item.handoff.split(", until ")
-            if parts.len() < 2 { continue }
-            let end = parts[parts.len() - 1].trim()
-            let words = end.split(" ")
-            let answered = words.len() == 2 && words[0] == "card" && !cards.contains(words[1])
-            let past = if end.len() == 10 {
-                try { let _ = std.time.parse_date(end)?; std.text.cmp(end, today) != .Greater } catch { std.Malformed { .. } => false }
-            } else {
-                let time = if end.len() == 17 && end.ends_with("Z") { "${end[0u64..16u64]}:00Z" } else { end.clone() }
-                try { std.time.parse_rfc3339(time)?.ns <= now_ns } catch { std.Malformed { .. } => false }
+            if parts.len() >= 2 && parts[parts.len() - 1].trim().starts_with("card ") { continue }
+            if !room_wait(item.handoff) {
+                if parts.len() < 2 { continue }
+                let end = parts[parts.len() - 1].trim()
+                let past = if end.len() == 10 {
+                    try { let _ = std.time.parse_date(end)?; std.text.cmp(end, today) != .Greater } catch { std.Malformed { .. } => false }
+                } else {
+                    let time = if end.len() == 17 && end.ends_with("Z") { "${end[0u64..16u64]}:00Z" } else { end.clone() }
+                    try { std.time.parse_rfc3339(time)?.ns <= now_ns } catch { std.Malformed { .. } => false }
+                }
+                if !item.dependency_done && !done.contains(end) && !past { continue }
             }
-            if !item.dependency_done && !done.contains(end) && !answered && !past { continue }
         }
         out.push(item.clone())
     }
     out
+}
+
+pub fn describe_backlog(mut report: PickReport, items: Vec<QueueItem>, eligible: Vec<QueueItem>, owners: Set<str>, today: str) {
+    let backlog = items.filter { item => item.group == "backlog" }
+    let unassigned = eligible.filter { item => item.group == "backlog" && !item.handoff.starts_with("Given to:") && !room_wait(item.handoff) }
+    let (available, _) = rank_waiting(unassigned, owners, today)
+    report.backlog_total = backlog.len()
+    report.backlog_available = available.len()
+    let lead = if report.wake.is_some() { report.summary.clone() } else { "Nothing ready in Todo." }
+    report.summary = "$lead Backlog: ${backlog.len()} items, ${available.len()} with no recorded block. Review them before starting work."
 }
 
 priv fn model_pool(m: ModelStatus) -> str {
