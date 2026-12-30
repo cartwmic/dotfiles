@@ -4,7 +4,7 @@ import os
 import sys
 from pathlib import Path
 
-NOTHING = {"missing": [], "moved": [], "left_out": []}
+NOTHING = {"missing": [], "noted": [], "moved": [], "left_out": []}
 SEATS = [("one", "claudeAgent", "model-one", "effort", "low"), ("two", "codex", "model-two", "reasoningEffort", "medium"), ("three", "antigravity", "model-three", "thought_level", "medium")]
 PROGRAM = '''#!%s
 import json, pathlib, sys

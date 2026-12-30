@@ -15,16 +15,17 @@ from pathlib import Path
 
 import words_check
 
-SECONDS = 150          # for one model: the slowest of 47 real readings took 107 s
-SHORT_WINDOW_FLOOR = 15
-FRESH_SECONDS = 2 * 3600
+# None of these stops a closing: they only decide who reads first and when the next one gets its turn.
+SECONDS = 150            # for one model. The slowest of 150 real readings took 107 s. Too short costs a second reading, too long keeps an agent waiting for a model that hangs.
+SHORT_WINDOW_FLOOR = 15  # percent, and
+FRESH_SECONDS = 2 * 3600  # the same two values with which the scheduled jobs choose (dot_t3/workflows/stewards.ts). Below the floor a reading could stop half way, and the job this plan works for as well.
 
 
 class NoAnswer(Exception):
     """No reviewer model gave a usable answer. `tried` says for each why."""
 
-    def __init__(self, tried):
-        self.tried = tried
+    def __init__(self, tried, seconds=0.0):
+        self.tried, self.seconds = tried, seconds
         super().__init__("; ".join("%s: %s" % pair for pair in tried) or "the seat file names no reviewer model")
 
 
@@ -78,7 +79,7 @@ def _run(command, text, folder):
 
 def _claude(seat, request, data, folder):
     answer = json.loads(_run(words_check.claude_command(seat["model"], seat["effort"], request), data, folder))
-    return answer["result"]
+    return answer["result"], answer.get("total_cost_usd")
 
 
 def _codex(seat, request, data, folder):
@@ -86,7 +87,7 @@ def _codex(seat, request, data, folder):
     level = ["-c", 'model_reasoning_effort="%s"' % seat["effort"]] if seat["effort"] else []
     _run(["codex", "exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "--no-subagents", "-m", seat["model"], *level,
           "-c", "project_doc_max_bytes=0", "-o", str(last), "-"], request + "\n\nINPUT:\n" + data, folder)
-    return last.read_text(encoding="utf-8")
+    return last.read_text(encoding="utf-8"), None
 
 
 def _antigravity(seat, request, data, folder):
@@ -96,24 +97,24 @@ def _antigravity(seat, request, data, folder):
     result = [json.loads(line)["result"] for line in lines.splitlines() if line.startswith('{"event":"result"')][-1]
     if result["status"] != "SUCCESS":
         raise ValueError("status " + str(result["status"]))
-    return result["response"]
+    return result["response"], None
 
 
 RUN = {"claudeAgent": _claude, "codex": _codex, "antigravity": _antigravity}
 
 
 def ask(request, data, accept):
-    """-> (what `accept` made of the answer, {"model", "tried", "reader_s"}). `accept` gets the JSON object of the answer and raises ValueError, KeyError or TypeError when it is unusable."""
+    """-> (what `accept` made of the answer, {"model", "tried": [(seat, why it failed)], "cost_usd" (None when the app names no price), "reader_s"}). `accept` gets the JSON object of the answer and raises ValueError, KeyError or TypeError when it is unusable."""
     tried, started = [], time.monotonic()
     for seat in by_room(seats()):
         try:
             with tempfile.TemporaryDirectory(prefix="reviewer-read-", ignore_cleanup_errors=True) as folder:
-                text = RUN[seat["app"]](seat, request, json.dumps(data, ensure_ascii=False), folder)
+                text, cost = RUN[seat["app"]](seat, request, json.dumps(data, ensure_ascii=False), folder)
             answer = accept(json.loads(re.search(r"\{.*\}", text, re.S)[0]))
         except subprocess.TimeoutExpired:
             tried.append((seat["name"], "no answer in %d seconds" % SECONDS))
         except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
             tried.append((seat["name"], str(exc)[:80] if type(exc) is ValueError else "no usable answer (%s)" % type(exc).__name__))
         else:
-            return answer, {"model": seat["model"], "tried": [name for name, _ in tried], "reader_s": round(time.monotonic() - started, 1)}
-    raise NoAnswer(tried)
+            return answer, {"model": seat["model"], "tried": tried, "cost_usd": cost, "reader_s": round(time.monotonic() - started, 1)}
+    raise NoAnswer(tried, round(time.monotonic() - started, 1))

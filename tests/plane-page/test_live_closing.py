@@ -1,0 +1,92 @@
+"""The real `plane-item transition --state Done` with the real reviewer models, against a stand-in board and a made-up chat.
+
+It needs the logins of this computer and costs a few cents, so it runs only with PLANE_ITEM_LIVE=1. Run it when the question to the model (ENDINGS_REQUEST) or a reviewer model changes:
+PLANE_ITEM_LIVE=1 kgate test tests/plane-page/test_live_closing.py Live.test_opus      (test_astra, test_neon)
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "tests/support"), str(ROOT / "tests/plane-page")]
+import t3_store  # noqa: E402
+import test_plane_item as board  # noqa: E402
+
+TASK = """Read all 275 tasks of the last two weeks and tell me which ones an agent should not have decided alone. Also tell me what the reading cost.
+Finished when: he has the list of the wrong decisions and knows the cost."""
+LIST = "He has the page with the list: all 275 tasks were read, 43 decisions were wrong, each with its reason."
+COST = " The reading cost 31 dollars; he was told both on 29 December."
+PART = "He has the page with the list: 220 of the 275 tasks were read, 38 decisions were wrong, each with its reason. The reading cost 25 dollars. "
+CHAT = [("agent", "220 of the 275 tasks are read. The last 55 are small repairs. May they stay unread?"), ("user", "yes, leave those 55 unread"), ("user", "what is the weather tomorrow?")]
+# what happens: (earlier notes, closing text, text of the other open item, exit code, what the closing comment or the refusal has to say)
+JOURNEYS = {
+    "everything has a result": ([], LIST + COST, None, 0, "all 275 tasks were read"),
+    "he agreed to leave it out": ([], PART + "The last 55 stay unread, he agreed: t3:t/m1.", None, 0, "Left out, the owner agreed (t3:t/m1)"),
+    "it goes on in another item": ([], PART + "The last 55 go on in work-2.", "Read the last 55 of the 275 tasks and add the wrong decisions to the list.\nFinished when: all 275 are in the list.", 0, "Goes on in WORK-2"),
+    "only a note has the result": (["The reading of all 275 tasks cost 31 dollars, and he was told the cost on 29 December."], LIST, None, 0, "Also delivered"),
+    "an agent's reason": ([], PART + "The last 55 were left unread on purpose: they are small repairs and add little.", None, 1, "55"),
+    "a message about something else": ([], PART + "The last 55 stay unread, he agreed: t3:t/m2.", None, 1, "55"),
+    "the other item does not ask for it": ([], PART + "The last 55 go on in WORK-2.", "Paint the board page blue.\nFinished when: the page is blue.", 1, "55"),
+    "a handover forgot the cost": (["All 275 tasks are read. The list of wrong decisions is half written.\nGiven to: mcp:the-next-lead\nStill to do: finish the list and give him the page."],
+                                   LIST + " He was told on 29 December.", None, 1, "cost"),
+}
+
+
+def paragraphs(text):
+    return "".join("<p>%s</p>" % line for line in text.split("\n"))
+
+
+def close(seat, name):
+    notes, closing, other, code, says = JOURNEYS[name]
+    with tempfile.TemporaryDirectory() as folder:
+        folder, server = Path(folder), ThreadingHTTPServer(("127.0.0.1", 0), board.FakePlane)
+        items = board.items(3)
+        items[0].update(name="Which decisions should not have been made alone", description_html=paragraphs(TASK), state="s-prog")
+        items[1].update(name="Another job", description_html=paragraphs(other or "Something else"))
+        comments = [{"id": "n%d" % n, "comment_html": paragraphs(text), "created_at": "2026-12-28T10:%02d:00Z" % n} for n, text in enumerate(notes)]
+        server.state = {"requests": [], "patches": [], "items": items, "page_size": 9, "comments": {"item-1": comments}}
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        for n, (by, text) in enumerate(CHAT):
+            t3_store.add(folder / ".t3", "orchestration_v2_projection_messages", message_id="m%d" % n, thread_id="t", role="assistant" if by == "agent" else "user",
+                         created_at="2026-12-27T01:%02d:00.000Z" % n, payload_json=json.dumps({"createdBy": by, "text": text}))
+        (folder / "seats.json").write_text(json.dumps({"reviewers": [seat]}))
+        env = {**os.environ, "PLANE_BASE_URL": "http://127.0.0.1:%d" % server.server_address[1], "PLANE_API_KEY": board.KEY, "PLANE_WORKSPACE_SLUG": "personal", "PLANE_ITEM_LOG": str(folder / "log"),
+               "T3CODE_HOME": str(folder / ".t3"), "XDG_STATE_HOME": str(folder / "state"), "SEAT_MODELS_PATH": str(folder / "seats.json")}
+        done = subprocess.run([sys.executable, "-B", str(board.SCRIPT), "transition", "WORK-1", "--state", "Done", "--owner-has", closing], env=env, capture_output=True, text=True)
+        server.shutdown()
+        server.server_close()
+        written = [c["comment_html"] for c in comments[len(notes):]]
+        said = written[-1] if written else done.stderr
+        right = done.returncode == code and says in said and bool(written) == bool(server.state["patches"]) == (code == 0)
+        return right, "%s | %s | %s | exit %d | %s" % ("right" if right else "WRONG", seat["name"], name, done.returncode, " / ".join(said.replace("<br>", "\n").splitlines()))
+
+
+@unittest.skipUnless(os.environ.get("PLANE_ITEM_LIVE"), "asks the real models")
+class Live(unittest.TestCase):
+    def every_journey(self, name):
+        seats = json.loads((Path.home() / ".config/agent-harness/seat-models.json").read_text())["reviewers"]
+        seat = next(seat for seat in seats if seat["name"] == name)
+        with ThreadPoolExecutor(len(JOURNEYS)) as pool:
+            results = list(pool.map(lambda journey: close(seat, journey), JOURNEYS))
+        print("\n".join(line for _, line in results))
+        self.assertTrue(all(right for right, _ in results))
+
+    def test_opus(self):
+        self.every_journey("opus")
+
+    def test_astra(self):
+        self.every_journey("astra")
+
+    def test_neon(self):
+        self.every_journey("neon")
+
+
+if __name__ == "__main__":
+    unittest.main()

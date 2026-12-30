@@ -14,16 +14,17 @@ import t3_store  # noqa: E402
 import test_plane_item as board  # noqa: E402
 import reviewer_read  # noqa: E402
 
-NOTHING = {"missing": [], "moved": [], "left_out": []}
+from reviewer_stub import NOTHING  # noqa: E402
+
 CARD = "a" * 32
 
 
-def moved(part, task, shown=False):
-    return {**NOTHING, "moved": [{"part": part, "task": task, "shown": shown}]}
+def moved(part, task):
+    return {**NOTHING, "moved": [{"part": part, "task": task}]}
 
 
-def left_out(part, word, shown=False):
-    return {**NOTHING, "left_out": [{"part": part, "word": word, "shown": shown}]}
+def left_out(part, word):
+    return {**NOTHING, "left_out": [{"part": part, "word": word}]}
 
 
 class ClosingTests(unittest.TestCase):
@@ -120,10 +121,45 @@ class ClosingTests(unittest.TestCase):
                 self.stays_open(self.close("220 read. He agreed to leave the rest: %s" % word), "is not a message or card of the owner")
                 self.assertEqual(self.reviewers.asked()["owner_words"], [])
 
-    def test_a_line_that_the_closing_text_already_has_is_not_said_twice(self):
-        self.reviewers.answer(moved("the last 55 tasks", "WORK-2", shown=True))
-        self.assertEqual(self.close("220 read. The last 55 go on in WORK-2.").returncode, 0)
-        self.assertNotIn("Goes on in", self.closing())
+    def test_each_exception_gets_its_own_line_with_its_reference_whatever_the_closing_text_says(self):
+        self.store(("user", "leave the drafts"))
+        self.run_script("comment", "WORK-1", "--text", "He agreed about the drafts: t3:t/m0")
+        self.reviewers.answer({**moved("the last 55 tasks", "work-02"), **{"left_out": left_out("the drafts", "t3:t/m0")["left_out"]}, "noted": [{"part": "the price", "result": "3 dollars"}]})
+        self.assertEqual(self.close("220 read. The rest goes on in work-2 and the drafts were left out.").returncode, 0)
+        self.assertEqual(self.closing().splitlines()[1:], ["Also delivered: the price: 3 dollars", "Goes on in WORK-2: the last 55 tasks", "Left out, the owner agreed (t3:t/m0): the drafts"])
+
+    def test_every_spelling_of_the_key_is_the_same_item(self):
+        self.request("r1", ["1. Every task is read, or goes on in work-3."])
+        for spelling in ("WORK-1", "work-1", "WORK-01"):
+            with self.subTest(spelling=spelling):
+                self.state["items"][0]["state"] = "s-todo"
+                self.assertEqual(self.close("Done. See WORK-1.", item=spelling).returncode, 0)
+                asked = self.reviewers.asked()
+                self.assertEqual((asked["approved_requests"][0]["lines"], list(asked["other_tasks"])), (["1. Every task is read, or goes on in work-3."], ["WORK-3"]))
+        self.request("r2", ["1. No report yet."], closed=False)
+        self.state["items"][0]["state"], self.state["patches"][:] = "s-todo", []
+        self.assertEqual((self.close(item="WORK-01").returncode, self.state["patches"]), (1, []), "an approved request without a report holds it too")
+
+    def test_whatever_the_final_report_leaves_open_reaches_the_reader(self):
+        self.request("r1", ["1. " + "long " * 60 + "END"])
+        report = Path(self.tmp.name) / ".local/state/coordinator/closeouts/r1.json"
+        rows = {"asked": [{"words": "his words", "not_done": "not seen"}], "lines": [{"line": "1. " + "long " * 60 + "END", "not_done": "later"}],
+                "examples": [{"example": "an example", "evidence": ["live"], "not_done": ""}], "observations": {"live": {"kind": "installation", "result": "", "action": "See it at night"}}}
+        report.write_text(json.dumps(rows))
+        self.assertEqual(self.close().returncode, 0)
+        self.assertEqual(self.reviewers.asked()["reports_not_done"], ["his words -> NOT DONE: not seen", "1. " + "long " * 60 + "END -> NOT DONE: later", "an example -> STILL TO BE SEEN: See it at night"])
+        self.state["items"][0]["state"] = "s-todo"
+        report.with_name("r1.json.new.json").write_text(json.dumps({"lines": [{"line": "new form", "not_done": "x"}]}))
+        self.assertEqual(self.close().returncode, 0)
+        self.assertEqual(self.reviewers.asked()["reports_not_done"], ["new form -> NOT DONE: x"], "the report in the new form replaces the old one")
+        report.with_name("r1.json.new.json").write_text("{")
+        self.state["items"][0]["state"], self.state["patches"][:] = "s-todo", []
+        result = self.close()
+        self.assertEqual((result.returncode, "cannot be read" in result.stderr, self.state["patches"]), (1, True, []))
+        for file in (report, report.with_name("r1.json.new.json")):
+            file.unlink()
+        self.assertEqual(self.close().returncode, 0)
+        self.assertIn("not on this computer", self.reviewers.asked()["reports_not_done"][0])
 
     def test_the_reader_gets_the_approved_lines_and_what_the_reports_call_not_done(self):
         self.request("r1", ["1. Every task is read."], not_done="55 are kept for WORK-2")
@@ -131,23 +167,23 @@ class ClosingTests(unittest.TestCase):
         self.run_script("comment", "WORK-1", "--text", "First part is live.")
         self.assertEqual(self.close().returncode, 0)
         asked = self.reviewers.asked()
-        self.assertEqual((asked["approved_lines"], asked["reports_not_done"]), ([["1. Every task is read."]], ["1. Every task is read. -> NOT DONE: 55 are kept for WORK-2"]))
+        self.assertEqual((asked["approved_requests"], asked["reports_not_done"]), ([{"lines": ["1. Every task is read."], "not_part_of_it": []}], ["1. Every task is read. -> NOT DONE: 55 are kept for WORK-2"]))
         self.assertIn("First part is live.", asked["earlier_notes"][0])
         self.assertEqual(list(asked["other_tasks"]), ["WORK-2"], "a task that only a report names is there too")
 
     def test_the_next_model_reads_when_one_fails_or_talks_nonsense(self):
-        for one, two in ((None, None), ("I cannot say", '{"missing": "none"}'), ('{"missing": []}', '{"missing": [], "moved": [{}], "left_out": []}')):
+        for one, two in ((None, None), ("I cannot say", '{"missing": "none"}'), ('{"missing": []}', '{"missing": [], "moved": [{}], "noted": [], "left_out": []}')):
             with self.subTest(one=one):
                 self.state["items"][0]["state"] = "s-todo"
                 self.reviewers.answer(NOTHING, claude=one, codex=two)
                 self.assertEqual(self.close().returncode, 0)
                 self.assertEqual([call["app"] for call in self.reviewers.calls()[-3:]], ["claude", "codex", "agy"])
-                self.assertEqual((self.rows()[-1]["closing_model"], self.rows()[-1]["closing_tried"]), ("model-three", ["one", "two"]))
+                self.assertEqual((self.rows()[-1]["closing_model"], [name for name, _ in self.rows()[-1]["closing_tried"]]), ("model-three", ["one", "two"]))
 
     def test_the_job_stays_open_only_when_no_model_answers(self):
         self.reviewers.answer(None)
         self.stays_open(self.close(), "no reviewer model could compare", "Try again later")
-        self.assertEqual(self.rows()[-1]["closing"], "unavailable")
+        self.assertEqual((self.rows()[-1]["closing"], self.rows()[-1]["closing_tried"][0]), ("unavailable", ["one", "exit 1"]))
         (Path(self.tmp.name) / ".config/agent-harness/seat-models.json").unlink()
         self.stays_open(self.close(), "seat file")
 
