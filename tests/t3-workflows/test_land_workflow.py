@@ -1165,6 +1165,8 @@ addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(second,{fits:false
 await tried('no, then another doubt',stops(fitWhy));
 for(const about of [doubt(first),doubt(second),'2-'+second.name+'-fits']) addEntry(repo,7,()=>({type:'mark',id:about,mark:mark('fixed')}));
 await tried('no, then every doubt fixed','merged');
+forget(); reviewed(7,doubted([first,'declined'])); answer('unfit',R.fitsQuestion(readRecord(repo,7),true),'reject',after);
+await tried('later no to the doubt of one reviewer',stops(fitWhy));
 // A no without a time may be the newest answer.
 forget(); answer('risk',risk(),'reject',null); answer('again',risk({at:'2026-12-22T01:00:00Z',card:'card-again'}),'approve',later);
 await tried('no without a time, then yes',stops(id+': '));
@@ -2011,6 +2013,20 @@ cli('settle','7',doubt(first),'fixed','Restored');
 await reject('',/fixed but not rechecked/,[7],'',{change:null});
 """)
 
+    def test_every_cut_of_a_small_repair_goes_to_the_owner(self):
+        self.cut_journey(r"""
+const {card:_,sha256:__,...rest}=record, small={...rest,small:{reason:'It repairs one of our own tests.',repaired:'Repaired the price test.'}}, sha256=hashIntent(small);
+fs.writeFileSync(path.join(dir,'intents',sha256+'.json'),JSON.stringify({...small,sha256,card:''}));
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+sha256);
+reviewed(7,withFinding({key:'line-1'}));
+await reject('',/is not marked/,[7],'',{change:null});
+fs.rmSync(file('decision'),{force:true});
+cut(id);
+assert.equal(questionAsked().key,R.markQuestion(readRecord(repo,7),id,readRecord(repo,7).marks[id]).key);
+assert.deepEqual(sitting().waiting,[id]);
+await reject('',/Await owner decision/,[7],'',{change:null});
+""")
+
     def test_cut_corrections_keep_independent_finding_links(self):
         self.cut_journey(r"""
 reviewed(7,r=>R.addReview(withFinding({key:'line-1'})(r),1,answerOf(second),[note({key:'line-2'})]));
@@ -2651,6 +2667,121 @@ same([first,second].map(seat=>seat.instanceId),['claudeAgent','antigravity'],'on
 const {agents}=await review();
 same(agents.map(c=>[c.name,c.interactionMode]).sort(),[['review-'+first.name,'default'],['review-'+second.name,'plan']].sort(),'mode');
 """)
+
+    def test_a_small_repair_needs_no_card_and_one_reviewer_can_send_it_to_the_owner(self):
+        self.journey(r"""
+const small=(change={})=>{
+ const {card:_,sha256:__,...rest}=record;
+ fs.writeFileSync(file('intent.json'),JSON.stringify({...rest,examples:['You type a price and its spaces stay.'],small:{reason:'It repairs one of our own tests.',repaired:'Repaired the price test.'},...change}));
+ cli('intent','intent.json');
+ assert.match(cli('brief','intent.json'),/'New for you: Repaired the price test\.'/);
+ return JSON.parse(fs.readFileSync(file('intent.json')));
+};
+const request=small();
+assert.equal(request.card,'');
+assert.throws(()=>cli('intent','intent.json','--ask'),/Take out small to ask the owner/);
+assert.throws(()=>small({exceptions:['spend']}),/exceptions is not small/);
+assert.throws(()=>small({small:{reason:'It repairs one of our own tests.',repaired:' '}}),/one line in small\.repaired/);
+small();
+// The sentence comes from the request, whatever the PR says.
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256)+'\nNew for you: nothing  new';
+const seen=await review();
+assert.equal(seen.outcome,'reviewed',JSON.stringify(seen.summary));
+for (const {brief} of seen.agents) {
+ assert.match(brief,/The owner was not asked\. The lead says this is a small repair .*"It repairs one of our own tests\.".*Afterwards he reads only this: "Repaired the price test\."/);
+ assert.doesNotMatch(brief,/Treat it as approved/);
+}
+// One reviewer who objects is enough, and his answer decides.
+reviewed(7,doubted([first,'declined']));
+await reject('',/Await owner decision fits,/,[7],'',{change:null});
+const ask=JSON.parse(fs.readFileSync(file('decision')));
+assert.match(ask.decision,/^Merge change 7 although a reviewer objects\? You were not asked before, because the lead called it a small repair\./);
+decision('fits',ask,'reject','no');
+await reject('',/answered owner card/,[7],'',{change:null});
+sql("DELETE FROM transcript WHERE event->>'$.id'='fits'");
+// Each way out lands it, and saves what was repaired for his next catch-up. Without that setting Main gets it at once.
+const ops=path.join(tmpState,'agent-ops'), news=path.join(ops,'waiting-main.json'); fs.mkdirSync(ops,{recursive:true});
+const lands=async()=>{
+ fs.rmSync(news,{force:true});
+ const got=await land('',[7],'',{change:null});
+ assert.equal(got.outcome,'merged',JSON.stringify(got.summary));
+ assert.match(JSON.parse(fs.readFileSync(news)).map(item=>item.text).join(),/\nSmall repair: Repaired the price test\.$/);
+ return got;
+};
+// Nobody objects, and nobody is asked.
+fs.rmSync(file('decision'),{force:true}); reviewed(7);
+const told=await land('',[7],'',{change:null});
+same(told.sends.map(s=>s.thread),['coord-thread',mainThread]);
+assert.match(told.sends[1].body,/^(?!.*Merged)[^]*Small repair: Repaired the price test\.$/);
+assert.equal(fs.existsSync(file('decision')),false);
+fs.writeFileSync(path.join(ops,'notice-minutes'),'catch-up');
+await lands();
+// He reads it in an ordinary catch-up.
+const catchUp=execFileSync('python3',['-c',`
+import shutil, sys
+from pathlib import Path
+sys.path.insert(0, "tests/fleet-view")
+from test_fleet_view import CatchUp
+case = CatchUp()
+try:
+    case.setUp()
+    workflows = Path(case.home()) / ".t3/workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
+    shutil.copyfile(sys.argv[1], case.state / "waiting-main.json")
+    print(case.view(HOME=case.home()))
+finally:
+    case.doCleanups()
+`,news],{cwd:repoRoot,encoding:'utf8'});
+assert.match(catchUp,/# Unread results and answers[^]*Small repair: Repaired the price test\./);
+// When it cannot be saved, Main gets it at once.
+fs.rmSync(news); fs.mkdirSync(news); reviewed(7);
+const direct=await land('',[7],'',{change:null});
+same(direct.sends.map(s=>s.thread),[mainThread]);
+assert.match(direct.sends[0].body,/^(?!.*Merged)[^]*Small repair: Repaired the price test\.$/);
+assert.match(JSON.stringify(direct),/Could not save the merge for main/);
+// Ordinary work is not sent to Main then.
+const ownText=data[7].body; data[7].body=pin(data[7].head).body; reviewed(7);
+const ordinary=await land('',[7],'',{change:null});
+same(ordinary.sends.map(s=>s.thread),[]);
+assert.match(JSON.stringify(ordinary),/Could not save the merge for main/);
+data[7].body=ownText;
+fs.rmdirSync(news);
+// A reviewer objects, the lead changes the work, and the same reviewer reads it again and takes the objection back.
+fs.rmSync(recordDir(7),{recursive:true,force:true});
+says=name=>name===first.name?{fits:false,fitsReason:'He would notice it.'}:{};
+await review();
+await reject('',/does not fit/,[7],'',{change:null});
+cli('settle','7',doubt(first),'fixed','It no longer changes what he sees.');
+git('switch','-q','price'); fs.writeFileSync(file('price.py'),"print('a      b')\n"); git('commit','-qam','Change it'); git('push','-q','origin','price');
+const kept=data[7].body; data[7]=pin(git('rev-parse','HEAD')); data[7].body=kept;
+await reject('',/review/,[7],'',{change:null});
+says=()=>({});
+const again=await review();
+assert.match(again.agents.find(c=>c.name==='review-'+first.name).brief,/Last time you said it does not fit: He would notice it\./);
+await lands();
+// The owner says yes to it.
+reviewed(7,doubted([first,'declined'])); decision('fits',ask,'approve','yes');
+const yes=await land('',[7],'',{change:null});
+assert.equal(yes.outcome,'merged',JSON.stringify(yes.summary));
+""")
+
+    def test_a_small_repair_on_a_shared_path_still_needs_a_card(self):
+        self.journey(r"""
+const bars=JSON.parse(fs.readFileSync(process.env.BARS_PATH));
+bars.shared_paths.push({remotes:['github.com/'+repo],paths:['price.py']});
+process.env.BARS_PATH=file('bars.json');
+fs.writeFileSync(process.env.BARS_PATH,JSON.stringify(bars));
+const {card:_,sha256:__,...rest}=record, small={...rest,small:{reason:'It repairs one of our own tests.',repaired:'Repaired the price test.'}};
+const request={...small,sha256:hashIntent(small),card:''};
+fs.writeFileSync(path.join(dir,'intents',request.sha256+'.json'),JSON.stringify(request));
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256);
+reviewed(7);
+await reject('',/approved intent/,[7],'',{change:null});
+// Work that needs no card at all has nothing to mark as small.
+bars.shared_paths=[]; fs.writeFileSync(process.env.BARS_PATH,JSON.stringify(bars));
+await reject('',/Work here needs no card/,[7],'',{change:null});
+""", repo="cartwmic/other")
 
     def test_a_review_may_start_before_the_owner_answers_and_a_merge_may_not(self):
         self.journey(r"""

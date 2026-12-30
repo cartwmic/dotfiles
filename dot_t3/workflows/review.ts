@@ -38,7 +38,7 @@ function fittingBrief(texts: Texts, write: (texts: Texts) => string): string {
 
 export function brief(p: Payload, item: Loaded & { evidence?: string }, job: Job, all: string[], principles: string, hints: string[], covers: number[], texts: Texts = { principles: "", diff: "", left: [] }): string {
   const git = "git -C " + JSON.stringify(p.projectPath);
-  const { lines, exclusions, examples = [] } = item.intent;
+  const { lines, exclusions, examples = [], small } = item.intent;
   const wrong = "Each finding has: key (" + (job.kind === "fixes" ? "the ID of a listed finding that is not really fixed, otherwise " : "") +
     "the line it breaks, or \"none\"), where (file:line, and every other place where the same cause does harm), breaks (one plain sentence a user would understand), " +
     "happens (what somebody does in normal use so that it occurs), " +
@@ -49,7 +49,7 @@ export function brief(p: Payload, item: Loaded & { evidence?: string }, job: Job
     "Give one finding for one cause, not one for each example of it. " +
     "Leave happens empty if it occurs only when forced with stand-ins, needs a thing we do not have, or needs a reply nobody has seen. " +
     "Empty means dropped: nobody will act on that finding.";
-  const fits = "A defect or a gap in the work is a finding, not a misfit. Set fits to false only if the work does something the owner did not approve, " +
+  const fits = "A defect or a gap in the work is a finding, not a misfit. Set fits to false only if " + (small ? "this is not a small repair as described above, or it " : "the work ") + "does something the owner did not approve, " +
     "breaks an exclusion, or leaves out an approved line it claims. Say what does not fit in fitsReason, in one plain sentence that the owner can read on its own." +
     (job.before && !job.before.fits ? " Last time you said it does not fit: " + job.before.fitsReason +
       (job.settled ? " " + job.settled : "") : "");
@@ -85,7 +85,11 @@ export function brief(p: Payload, item: Loaded & { evidence?: string }, job: Job
     "List a project folder with " + git + " show " + item.head + ":<folder>/. For installed tools, use command -v when permitted and follow the launcher. With only repository access, read the install instructions instead. " +
       "Search only a named project, install or state folder. Never scan the whole home folder or filesystem root, even with a depth or time limit. Say which evidence you could not locate.",
     "Any file as the change leaves it: " + git + " show " + item.head + ":<path>",
-    "", "What the owner approved, or was asked for and has not answered yet. Treat it as approved:",
+    "", small ? "The owner was not asked. The lead says this is a small repair of our own tests or agent set-up that he would not notice: " + JSON.stringify(small.reason) +
+      " Judge that yourself. It is not small if he would notice it, or if it cuts something, weakens safety or proof, costs money, touches data, privacy or security, " +
+      "changes a promise, or brings anything new to the work computer. Afterwards he reads only this: " + JSON.stringify(small.repaired) +
+      " Set fits to false if that does not say plainly and truly what this repairs. What the lead asks for:"
+      : "What the owner approved, or was asked for and has not answered yet. Treat it as approved:",
     ...lines.map((line, i) => "line-" + (i + 1) + ": " + line),
     ...exclusions.map((line, i) => "exclusion-" + (i + 1) + ": " + line),
     all.filter(key => key.startsWith("principle-")).join(", ") + ": the numbered sections of " + principles + (texts.principles ? ", whose text is at the end" : ""),
@@ -239,7 +243,7 @@ workflow("review", {
         return "The owner said no to the merge" + (card.reason ? " (" + card.reason + ")" : "") + ". Say it again unless this diff settles it.";
       }
       if (!mark || mark.mark === "fixed") return "";
-      if (answer && card.key === fitsQuestion(record)?.key) return "The owner approved it all the same. Say it again only if this diff adds a new misfit.";
+      if (answer && card.key === fitsQuestion(record, !!item.intent.small)?.key) return "The owner approved it all the same. Say it again only if this diff adds a new misfit.";
       return "The lead marked that " + mark.mark + " (" + mark.reason + "). Say it again only if that is wrong or this diff adds a new misfit.";
     };
     // `land` holds a fault to the owner's no by its ID, so every later round has to name it.
