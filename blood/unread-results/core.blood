@@ -95,7 +95,6 @@ pub struct Item {
     pub in_backlog: bool = false,
     pub status: str = "unread",
     pub open_work: bool = false,
-    @std.Json(omit_empty: true)
     pub needs_classify: bool = false,
     pub shown_count: u64 = 0,
     pub kept_until_next: bool = false,
@@ -1565,8 +1564,8 @@ pub fn apply_cutover(
             if is_open_work(store.items[ix]) { open_bad.push(ent.id.clone()) }
             if ent.published_at is .Some(pub_ts) && pub_ts.len() >= 19u64 {
                 let cur_ts = item_time(store.items[ix])
-                let cur_cmp = if cur_ts.ends_with("Z") { cur_ts[0u64..(cur_ts.len() - 1u64)] } else { cur_ts }
-                let pub_cmp = if pub_ts.ends_with("Z") { pub_ts[0u64..(pub_ts.len() - 1u64)] } else { pub_ts }
+                let cur_cmp = if cur_ts.ends_with("Z") { cur_ts[0u64..(cur_ts.len() - 1u64)].clone() } else { cur_ts.clone() }
+                let pub_cmp = if pub_ts.ends_with("Z") { pub_ts[0u64..(pub_ts.len() - 1u64)].clone() } else { pub_ts.clone() }
                 if std.text.cmp(cur_cmp, pub_cmp) is .Greater {
                     stale_bad.push(ent.id.clone())
                 }
