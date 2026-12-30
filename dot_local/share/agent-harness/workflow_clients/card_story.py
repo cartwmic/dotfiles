@@ -13,6 +13,8 @@ Stories for both new cards and imported already-open cards are stored in one pla
 """
 from __future__ import annotations
 
+import datetime
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -22,13 +24,14 @@ import tempfile
 STORY_FIELDS = ("what", "happened", "his_words", "today")
 NO_SAID_PHRASE = "he has not said anything on this"
 MSG_LINK_RE = re.compile(r"(?:t3-citation|t3-thread)://\S+", re.I)
+ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+ORIGIN_NOT_FOUND_RE = re.compile(r"^origin not found in the records,\s*looked in\s+\S", re.I)
 
 FILLER_PATTERNS = (
-    re.compile(r"\bleft one issue unresolved\b", re.I),
-    re.compile(r"\bthe review left\b.*\bunresolved\b", re.I),
-    re.compile(r"\bthe lead needs your decision before the change can go ahead\b", re.I),
-    re.compile(r"\bthe release check for change\s+\d+\b.*\bneeds your decision because\b", re.I),
-    re.compile(r"\bcheck the numbered lines\b", re.I),
+    re.compile(r"^(?:\d{4}-\d{2}-\d{2}\s+)?(?:the\s+)?review(?:\s+of\s+change\s+\d+(?:\s+in\s+\S+)?)?\s+left\s+(?:one|\d+)\s+issues?\s+unresolved\.?(?:\s+the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?)?$", re.I),
+    re.compile(r"^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?$", re.I),
+    re.compile(r"^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+release\s+check\s+for\s+change\s+\d+\s+needs\s+your\s+decision(?:\s+because\s+[^.]{0,80})?\.?$", re.I),
+    re.compile(r"^(?:\d{4}-\d{2}-\d{2}\s+)?check\s+the\s+numbered\s+lines(?:\s+and\s+exclusions)?(?:\s+against\s+the\s+original\s+request)?\.?$", re.I),
     re.compile(r"^(?:tbd|todo|n/?a|none|see above|as before|same as before|unknown)\.?$", re.I),
 )
 
@@ -55,7 +58,17 @@ def is_filler(text: str) -> bool:
     s = _clean_line(text)
     if not s:
         return True
-    return any(pat.search(s) for pat in FILLER_PATTERNS)
+    return any(pat.match(s) for pat in FILLER_PATTERNS)
+
+
+def _invalid_calendar_date(text: str) -> str | None:
+    for m in ISO_DATE_RE.finditer(text):
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            datetime.date(y, mo, d)
+        except ValueError:
+            return m.group(0)
+    return None
 
 
 def his_words_ok(text: str) -> bool:
@@ -63,6 +76,8 @@ def his_words_ok(text: str) -> bool:
     if not s:
         return False
     if s.lower().rstrip(".") == NO_SAID_PHRASE:
+        return True
+    if ORIGIN_NOT_FOUND_RE.match(s):
         return True
     return bool(MSG_LINK_RE.search(s))
 
@@ -89,10 +104,13 @@ def story_problem(payload: dict, *, require_choices: bool = True) -> str | None:
                 f'story field "{field}" is generic filler and does not tell the story: '
                 f'"{story[field][:120]}". Write the real plain-English facts for this item.'
             )
+    bad_date = _invalid_calendar_date(story["happened"])
+    if bad_date:
+        return f'story field "happened" has an invalid calendar date "{bad_date}". Use a real YYYY-MM-DD date.'
     if not his_words_ok(story["his_words"]):
         return (
             'story field "his_words" must include a message link (t3-citation:// or t3-thread://) '
-            'with his words, or say "he has not said anything on this" after checking.'
+            'with his words, or say "he has not said anything on this" (or "Origin not found in the records, looked in ...") after checking.'
         )
     return None
 
@@ -120,35 +138,41 @@ def stories_path(state_dir: str | Path) -> Path:
 
 
 def save_card_story(state_dir: str | Path, run_id: str, story_text: str) -> Path:
-    """Atomically store `story_text` under `run_id` in `<state_dir>/card-paragraphs.json` (mode 0600)."""
+    """Atomically store `story_text` under `run_id` in `<state_dir>/card-paragraphs.json` (mode 0600, flock-protected)."""
     rid = str(run_id or "").strip()
     text = str(story_text or "").strip()
     if not rid or not text:
         raise ValueError("run_id and story_text must be non-empty")
     path = stories_path(state_dir)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    data: dict[str, str] = {}
-    if path.exists():
+    lock_file = path.parent / ".card-store.lock"
+    with open(lock_file, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8") or "{}")
-            if isinstance(loaded, dict):
-                data = {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
-        except (OSError, ValueError):
-            data = {}
-    data[rid] = text
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".card-paragraphs-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            data: dict[str, str] = {}
+            if path.exists():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8") or "{}")
+                    if isinstance(loaded, dict):
+                        data = {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
+                except (OSError, ValueError):
+                    data = {}
+            data[rid] = text
+            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".card-paragraphs-")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(data, handle, indent=2, ensure_ascii=False)
+                    handle.write("\n")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
     return path
 
 
@@ -201,106 +225,75 @@ def resolve_story_imports(md_text: str, run_ids: list[str]) -> tuple[dict[str, s
     return mapping, errors
 
 
+def load_card_stories(state_dir: str | Path) -> dict[str, str]:
+    """Read `<state_dir>/card-paragraphs.json` safely, returning `{}` if missing or invalid."""
+    path = stories_path(state_dir)
+    if not path.exists():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8") or "{}")
+        if isinstance(loaded, dict):
+            return {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
 def numbers_path(state_dir: str | Path) -> Path:
     return Path(state_dir) / "card-numbers.json"
 
 
 def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, prune: bool = True) -> dict[str, int]:
-    """Assign each open run ID a persistent fixed number that stays the same until it is answered."""
+    """Assign each open run ID a persistent fixed number that stays the same until it is answered (flock-protected)."""
     clean_ids = [str(r).strip() for r in ordered_run_ids if str(r).strip()]
     path = numbers_path(state_dir)
-    nxt = 1
-    by_run: dict[str, int] = {}
-    if path.exists():
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_file = path.parent / ".card-store.lock"
+    with open(lock_file, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8") or "{}")
-            if isinstance(loaded, dict):
-                if isinstance(loaded.get("next"), int) and loaded["next"] >= 1:
-                    nxt = loaded["next"]
-                raw_map = loaded.get("by_run")
-                if isinstance(raw_map, dict):
-                    for k, v in raw_map.items():
-                        if isinstance(k, str) and isinstance(v, int) and v >= 1:
-                            by_run[k] = v
-                            if v >= nxt:
-                                nxt = v + 1
-        except (OSError, ValueError):
-            pass
-    open_set = set(clean_ids)
-    active: dict[str, int] = {k: v for k, v in by_run.items() if (k in open_set or not prune)}
-    changed = len(active) != len(by_run)
-    for rid in clean_ids:
-        if rid not in active:
-            active[rid] = nxt
-            nxt += 1
-            changed = True
-    if changed or not path.exists():
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".card-numbers-")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump({"next": nxt, "by_run": active}, handle, indent=2, sort_keys=True)
-                    handle.write("\n")
-                os.chmod(tmp, 0o600)
-                os.replace(tmp, path)
-            except BaseException:
+            nxt = 1
+            by_run: dict[str, int] = {}
+            if path.exists():
                 try:
-                    os.unlink(tmp)
+                    loaded = json.loads(path.read_text(encoding="utf-8") or "{}")
+                    if isinstance(loaded, dict):
+                        if isinstance(loaded.get("next"), int) and loaded["next"] >= 1:
+                            nxt = loaded["next"]
+                        raw_map = loaded.get("by_run")
+                        if isinstance(raw_map, dict):
+                            for k, v in raw_map.items():
+                                if isinstance(k, str) and isinstance(v, int) and v >= 1:
+                                    by_run[k] = v
+                                    if v >= nxt:
+                                        nxt = v + 1
+                except (OSError, ValueError):
+                    pass
+            open_set = set(clean_ids)
+            active: dict[str, int] = {k: v for k, v in by_run.items() if (k in open_set or not prune)}
+            changed = len(active) != len(by_run)
+            for rid in clean_ids:
+                if rid not in active:
+                    active[rid] = nxt
+                    nxt += 1
+                    changed = True
+            if changed or not path.exists():
+                try:
+                    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".card-numbers-")
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                            json.dump({"next": nxt, "by_run": active}, handle, indent=2, sort_keys=True)
+                            handle.write("\n")
+                        os.chmod(tmp, 0o600)
+                        os.replace(tmp, path)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+                        raise
                 except OSError:
                     pass
-                raise
-        except OSError:
-            pass
-    return active
-
-
-def format_paste_card(number: int, need: dict) -> str:
-    """Format one open question finished (story, choices, recommendation, links) under its fixed number for Main to paste."""
-    stories = [str(s).strip() for s in (need.get("background") or []) if isinstance(s, str) and s.strip()]
-    first_story = stories[0] if stories else ""
-    lines: list[str] = []
-    if first_story and "\n\n" in first_story:
-        title_line, rest = first_story.split("\n\n", 1)
-        lines.append(f"**{number}. {title_line.strip()}**")
-        lines.append(rest.strip())
-        for extra in stories[1:]:
-            lines.append("")
-            lines.append(extra)
-    else:
-        heading = _clean_line(need.get("text") or need.get("question") or "Decision")
-        lines.append(f"**{number}. {heading}**")
-        if first_story:
-            lines.append(first_story)
-        for extra in stories[1:]:
-            lines.append("")
-            lines.append(extra)
-    rec = _clean_line(need.get("recommendation") or "")
-    if rec:
-        lines.append("")
-        lines.append(f"→ {rec}")
-    links = [str(l).strip() for l in (need.get("links") or []) if isinstance(l, str) and l.strip()]
-    if links:
-        lines.append("")
-        lines.extend(links)
-    asked_at = str(need.get("askedAt") or "").strip()
-    if asked_at:
-        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", asked_at)
-        if m:
-            months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-            mon = months[int(m.group(2)) - 1] if 1 <= int(m.group(2)) <= 12 else m.group(2)
-            lines.append(f"Opened: {int(m.group(3))} {mon} {m.group(1)}")
-    choices = need.get("choices") or []
-    if choices:
-        lines.append("")
-        lines.append("Answers:")
-        for c in choices:
-            if isinstance(c, dict):
-                val = _clean_line(c.get("value") or "")
-                desc = _clean_line(c.get("description") or "")
-                req = " (needs a reason)" if c.get("requireReason") else ""
-                if val:
-                    lines.append(f"- {val}{': ' + desc if desc else ''}{req}")
-            elif isinstance(c, str) and c.strip():
-                lines.append(f"- {c.strip()}")
-    return "\n".join(lines)
+            return active
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)

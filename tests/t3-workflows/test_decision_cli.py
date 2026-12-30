@@ -1211,6 +1211,30 @@ class Close(SupersedeBase):
         self.assertEqual(self.argv_calls(), [])
         self.assertEqual([r["outcome"] for r in self.workflow_rows()], ["card-close-usage", "card-close-usage"])
 
+    def test_import_stories_preserves_existing_saved_stories_and_logs_counts_and_help_names_story_fields(self):
+        help_r = self.run_cmd(OPEN, ["--help"])
+        self.assertEqual(help_r.returncode, 0)
+        for field in ('"what"', '"happened"', '"his_words"', '"today"'):
+            self.assertIn(field, help_r.stdout)
+        stories_file = self.tmp / "state" / "agent-ops" / "card-paragraphs.json"
+        stories_file.parent.mkdir(parents=True, exist_ok=True)
+        stories_file.write_text(json.dumps({"bbbbbbbb11111111": "Existing saved story stays intact."}), encoding="utf-8")
+        md = self.tmp / "stories.md"
+        md.write_text("### New card <!-- aaaaaaaa -->\n\nImported story body.\n", encoding="utf-8")
+        qs = [
+            {"runId": "aaaaaaaa11111111", "title": "A", "request": {"data": {"decision": "Old A"}}},
+            {"runId": "bbbbbbbb11111111", "title": "B", "request": {"data": {"decision": "Old B"}}},
+        ]
+        r = self.run_cmd(OPEN, ["--import-stories", str(md)], env={"FAKE_QUESTIONS": json.dumps(qs)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        saved = json.loads(stories_file.read_text(encoding="utf-8"))
+        self.assertIn("Imported story body.", saved["aaaaaaaa11111111"])
+        self.assertEqual(saved["bbbbbbbb11111111"], "Existing saved story stays intact.")
+        rec = self.records()[-1]
+        self.assertEqual(rec["outcome"], "imported")
+        self.assertEqual(rec["imported_count"], 1)
+        self.assertEqual(rec["backfilled_count"], 0)
+
     def test_no_outcome_of_decision_close_is_one_the_watchdog_counts_as_a_failure(self):
         self.cards = [listed_card("a", item="pr-12")]
         self.close(["pr-12", "--reason", "merged"])

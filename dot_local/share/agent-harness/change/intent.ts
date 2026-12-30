@@ -12,12 +12,13 @@ const STORY_FIELDS = ["what", "happened", "his_words", "today"] as const;
 export { STORY_FIELDS };
 const NO_SAID_PHRASE = "he has not said anything on this";
 const MSG_LINK_RE = /(?:t3-citation|t3-thread):\/\/\S+/i;
+const ISO_DATE_RE = /\b(\d{4})-(\d{2})-(\d{2})\b/g;
+const ORIGIN_NOT_FOUND_RE = /^origin not found in the records,\s*looked in\s+\S/i;
 const FILLER_PATTERNS = [
-  /\bleft one issue unresolved\b/i,
-  /\bthe review left\b.*\bunresolved\b/i,
-  /\bthe lead needs your decision before the change can go ahead\b/i,
-  /\bthe release check for change\s+\d+\b.*\bneeds your decision because\b/i,
-  /\bcheck the numbered lines\b/i,
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?(?:the\s+)?review(?:\s+of\s+change\s+\d+(?:\s+in\s+\S+)?)?\s+left\s+(?:one|\d+)\s+issues?\s+unresolved\.?(?:\s+the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?)?$/i,
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?$/i,
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+release\s+check\s+for\s+change\s+\d+\s+needs\s+your\s+decision(?:\s+because\s+[^.]{0,80})?\.?$/i,
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?check\s+the\s+numbered\s+lines(?:\s+and\s+exclusions)?(?:\s+against\s+the\s+original\s+request)?\.?$/i,
   /^(?:tbd|todo|n\/?a|none|see above|as before|same as before|unknown)\.?$/i,
 ];
 
@@ -41,10 +42,20 @@ export function isFiller(text: string): boolean {
   return !s || FILLER_PATTERNS.some(pat => pat.test(s));
 }
 
+function invalidCalendarDate(text: string): string | null {
+  for (const m of text.matchAll(ISO_DATE_RE)) {
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() + 1 !== mo || dt.getUTCDate() !== d) return m[0];
+  }
+  return null;
+}
+
 export function hisWordsOk(text: string): boolean {
   const s = cleanStory(text);
   if (!s) return false;
   if (s.toLowerCase().replace(/\.+$/, "") === NO_SAID_PHRASE) return true;
+  if (ORIGIN_NOT_FOUND_RE.test(s)) return true;
   return MSG_LINK_RE.test(s);
 }
 
@@ -68,8 +79,10 @@ export function storyProblem(input: Record<string, unknown> | undefined | null, 
       return `story field "${field}" is generic filler and does not tell the story: "${story[field].slice(0, 120)}". Write the real plain-English facts for this item.`;
     }
   }
+  const badDate = invalidCalendarDate(story.happened);
+  if (badDate) return `story field "happened" has an invalid calendar date "${badDate}". Use a real YYYY-MM-DD date.`;
   if (!hisWordsOk(story.his_words)) {
-    return 'story field "his_words" must include a message link (t3-citation:// or t3-thread://) with his words, or say "he has not said anything on this" after checking.';
+    return 'story field "his_words" must include a message link (t3-citation:// or t3-thread://) with his words, or say "he has not said anything on this" (or "Origin not found in the records, looked in ...") after checking.';
   }
   return null;
 }

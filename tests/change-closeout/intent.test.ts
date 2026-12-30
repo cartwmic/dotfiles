@@ -119,7 +119,13 @@ test("reservedQuestion skips work-machine and protected-paths while keeping spen
 });
 
 test("a request to the owner needs a recommendation and a first sentence of at most 120 characters", () => {
-  const ask = (recommendation: unknown, line = "1. Refunds by text.") => () => checkAsk({ ...INTENT, background: "2026-01-01 A large list delayed 3 searches. No fix proved.", recommendation, lines: [line, "2. " + "y".repeat(300)] } as Intent);
+  const story = {
+    what: "Text refunds let the owner request a refund by SMS.",
+    happened: "2026-01-01 A large list delayed 3 searches.",
+    his_words: "he has not said anything on this",
+    today: "No fix proved yet.",
+  };
+  const ask = (recommendation: unknown, line = "1. Refunds by text.") => () => checkAsk({ ...INTENT, ...story, recommendation, lines: [line, "2. " + "y".repeat(300)] } as Intent);
   for (const missing of [undefined, null, "", "  ", "two\nlines", 7]) assert.throws(ask(missing), /^Error: Add a recommendation: one plain sentence/, String(missing));
   const sentence = (length: number) => "1. " + "x".repeat(length - 1) + ". " + "Then more. ".repeat(30);
   ask(" Yes. ", sentence(120))();

@@ -397,6 +397,7 @@ def undelivered_row(decision):
             "recommendation": asked.get("recommendation"), "missing": asked.get("missing"), "choices": asked.get("choices"), "links": asked.get("links"),
             "background": asked.get("background"), "item": flat(asked.get("item") or ""),
             "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or "",
+            **({"story": asked["story"]} if isinstance(asked.get("story"), dict) else {}),
             **({"card_key": decision["key"]} if decision.get("key") else {}),
             **({"intent": asked["intent"]} if isinstance(asked.get("intent"), dict) else {})}
 
@@ -592,28 +593,35 @@ def need_lines(need, now, *, expand_cached=False):
     """Always include the full question. Saved wording is only a writing aid."""
     asked = fs.parse_time(need["askedAt"])
     age = ", %s old" % ago(now - asked) if asked else ""
-    tag = need.get("memo_tag") if not expand_cached else None
-    saved = need.get("cached_text") if not expand_cached else None
+    has_story = bool(need.get("has_story") and need.get("background"))
+    tag = None if (expand_cached or has_story) else need.get("memo_tag")
+    saved = None if (expand_cached or has_story) else need.get("cached_text")
     suffix = " [WRITE NEW — save as === %s ===]" % tag if tag and not saved else ""
     out = ["**%d. %s%s**%s" % (need["n"], need["kind"].capitalize(), age, suffix)]
     if saved:
         out.append("[CACHED — check against full item; key=%s] %s" % (tag, saved))
-    full_story = bool(need.get("has_story") and need.get("background") and not need["request"] and any("\n\n" in s for s in need["background"]))
-    if full_story:
+    if has_story:
         out.append("[VERBATIM — copy word for word]")
         for story_block in need["background"]:
             out.extend(line.rstrip() for line in story_block.splitlines())
     else:
         out.extend(need.get("background", []))
-        if need["request"]:
-            out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
-            for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
-                if need["request"][key]:
-                    out += ["", title] + ["- " + line for line in need["request"][key]]
-            out += ["", "Repository: " + need["request"]["repo"]] if need["request"]["repo"] else []
-            out += ["Needs your yes for: " + ", ".join(need["request"]["exceptions"])] if need["request"]["exceptions"] else []
-        else:
-            out += [line.rstrip() for line in need["question"].splitlines()] or ["It has no text."]
+    if need["request"]:
+        out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
+        for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
+            if need["request"][key]:
+                out += ["", title] + ["- " + line for line in need["request"][key]]
+        out += ["", "Repository: " + need["request"]["repo"]] if need["request"]["repo"] else []
+        out += ["Needs your yes for: " + ", ".join(need["request"]["exceptions"])] if need["request"]["exceptions"] else []
+    else:
+        q_text = str(need.get("question") or "").strip()
+        story_joined = "\n".join(need.get("background") or [])
+        if q_text and not (has_story and q_text in story_joined):
+            if has_story:
+                out.append("")
+            out += [line.rstrip() for line in q_text.splitlines()]
+        elif not has_story and not q_text:
+            out += ["It has no text."]
     out += ["", "→ " + (flat(need["recommendation"]) or "No recommendation yet.")]
     if need.get("missing"):
         out.append("Missing: %s" % need["missing"])
@@ -1808,7 +1816,8 @@ def item(now, row, n):
     shot = load_shot()
     row["check_in"] = shot["id"]
     need = next((it for it in shot["needs"] if it.get("n") == n), None)
-    if need is None and 1 <= n <= len(shot["needs"]):
+    has_explicit_numbers = any(isinstance(it.get("n"), int) for it in shot["needs"])
+    if need is None and not has_explicit_numbers and 1 <= n <= len(shot["needs"]):
         need = shot["needs"][n - 1]
     if need is None:
         row.update(outcome="usage-error", error="no such item")
@@ -1822,28 +1831,50 @@ def item(now, row, n):
 
 
 def card_cmd(now, row, n):
-    """Print one open question finished (story, choices, advice) under its fixed number, ready for Main to paste."""
+    """Print one open question finished (story, choices, advice, owner) under its fixed number, using the enriched check-in renderer."""
     if card_story is None:
         raise Failure("card_story module unavailable")
-    open_rows, open_err = read_open_items()
-    if open_err:
-        raise Failure(open_err)
-    paragraphs = {}
+    data = gather(now, now - timedelta(days=3))
     try:
-        loaded = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            paragraphs = loaded
+        paragraphs = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
+        if isinstance(paragraphs, dict):
+            data["paragraphs"] = paragraphs
     except (FileNotFoundError, ValueError, OSError):
         pass
-    needs = order_needs([need_of(r, paragraphs) for r in open_rows if r.get("section") == "needs"])
-    num_map = card_story.assign_card_numbers(state_dir(), [it.get("runId") or "" for it in needs if it.get("runId")])
-    target = next((it for it in needs if num_map.get(it.get("runId") or "") == n), None)
+    view = gather_view(data, now, compact=True)
+    needs = view["needs"]
+    if needs and not card_story.numbers_path(state_dir()).exists():
+        num_map = card_story.assign_card_numbers(state_dir(), [it.get("runId") or "" for it in needs if it.get("runId")])
+        for it in needs:
+            rid = it.get("runId")
+            if rid in num_map:
+                it["n"] = num_map[rid]
+    target = next((it for it in needs if it.get("n") == n), None)
     if target is None:
         row.update(outcome="usage-error", error="no such open card")
-        open_nums = ", ".join(str(num_map[it["runId"]]) for it in needs if it.get("runId") in num_map)
+        open_nums = ", ".join(str(it.get("n")) for it in needs if it.get("n") is not None)
         print("fleet-view: no open question with fixed number %d (open: %s)." % (n, open_nums or "none"), file=sys.stderr)
         return 2
-    print(card_story.format_paste_card(n, target))
+    thread_titles = {}
+    for t in list((data.get("db") or {}).get("threads") or []) + list((data.get("db") or {}).get("running_threads") or []) + list(((data.get("db") or {}).get("unsettled_thread_meta") or {}).values()):
+        if isinstance(t, dict) and t.get("threadId"):
+            title_t = flat(t.get("title") or "")
+            if title_t and not _RAW_ID_RE.match(title_t):
+                thread_titles.setdefault(str(t["threadId"]), title_t)
+    plane_items_map = {}
+    if isinstance(data.get("plane_prefetched"), dict) and isinstance(data["plane_prefetched"].get("index"), dict):
+        for k, v in data["plane_prefetched"]["index"].items():
+            if isinstance(v, dict):
+                plane_items_map[k] = dict(v)
+    try:
+        cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
+        for k, v in (cached_plane.get("items") or {}).items():
+            if isinstance(v, dict) and k not in plane_items_map:
+                plane_items_map[k] = dict(v)
+    except (OSError, ValueError):
+        pass
+    target["owner"] = resolve_need_owner(target, data.get("handoffs"), thread_titles, plane_items_map)
+    print_lines(need_lines(target, now, expand_cached=True))
     row.update(outcome="ok", item=target["runId"])
     return 0
 
@@ -2144,6 +2175,9 @@ def main(argv=None):
     except Failure as error:
         print("fleet-view: %s" % error, file=sys.stderr)
         return finish(1, outcome="failed", error=str(error)[:300])
+    except Exception as error:
+        print("fleet-view: internal error: %s" % error, file=sys.stderr)
+        return finish(1, outcome="failed", error=("%s: %s" % (type(error).__name__, error))[:300])
 
 
 if __name__ == "__main__":

@@ -46,19 +46,21 @@ the field existed keeps its hash. `change intent` refuses a new or edited
 intent without it. `change brief` prints the examples first, and
 `change review` shows them to each reviewer.
 
-`--ask` also needs `recommendation` and `background`. `recommendation` is one
-plain sentence that tells the owner what you advise and why, for example "Yes:
-the page gets shorter and one revert undoes it." `background` is one short
-single-line paragraph starting with `YYYY-MM-DD` (what it is, why the owner has
-it, what happened with a number, what remains unproved and the source) or
-`Origin not found in the records, looked in …` naming the search. The owner's
-check-in shows a request as the first sentence of line 1, this background
-paragraph and this recommendation, so `--ask` also refuses a line 1 whose first
-sentence is over 120 characters. When the owner's own words start with a longer
-one, put a short sentence in front of them. Neither field is hashed, so they
-change no intent that is already approved, and only `--ask` reads them. A card
-that is already open for the same request text stays as it is, with or without
-the fields.
+`--ask` also needs `recommendation` and the four structured story fields
+(`what`, `happened`, `his_words`, `today`). `recommendation` is one plain
+sentence that tells the owner what you advise and why, for example "Yes: the
+page gets shorter and one revert undoes it." `what` says what the thing is and
+does for the owner; `happened` says what happened and when (with real
+`YYYY-MM-DD` dates); `his_words` quotes the owner with a `t3-citation://` or
+`t3-thread://` message link, or says `"he has not said anything on this"` (or
+`"Origin not found in the records, looked in …"`) after checking; `today` says
+what is true today. The owner's check-in shows a request as the first sentence
+of line 1, this assembled story and this recommendation, so `--ask` also
+refuses a line 1 whose first sentence is over 120 characters. When the owner's
+own words start with a longer one, put a short sentence in front of them. None
+of these fields are hashed, so they change no intent that is already approved,
+and only `--ask` reads them. A card that is already open for the same request
+text stays as it is, with or without the fields.
 
 Before opening a new card, `change intent <file> --ask` runs a fresh reader
 (`workflow_clients/words_check.py`) that reads the board item's `Said:` T3

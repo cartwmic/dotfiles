@@ -29,11 +29,15 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
   // The card with this question. Without a way to open one, only a card that has its answer counts.
   const asked = async (item: Loaded, request: Question, happenedDetail: string, todayDetail: string): Promise<string> => {
     const { pr } = item;
+    const existing = await evidence("answer", request.key);
+    if (existing?.id) return existing.id;
+    if (!openCard) throw Error("Await owner decision: only `land " + pr + "` asks for it");
     const baseStory = extractStory(item.intent as unknown as Record<string, unknown>);
+    const fallbackWhat = item.intent.small?.repaired || item.intent.background || item.intent.lines?.[0] || item.title;
     const story: CardStory = {
-      what: baseStory.what,
+      what: baseStory.what || fallbackWhat,
       happened: new Date().toISOString().slice(0, 10) + " PR #" + pr + " (" + item.title.replace(/\s+/g, " ") + "): " + happenedDetail,
-      his_words: baseStory.his_words,
+      his_words: baseStory.his_words || "he has not said anything on this",
       today: todayDetail,
     };
     const problem = storyProblem(story as unknown as Record<string, unknown>, false);
@@ -41,9 +45,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
       throw Error("Cannot open owner card for #" + pr + ": " + problem + " Add story fields (what, happened, his_words, today) on the intent first.");
     }
     const background = formatStory(story);
-    const id = openCard ? await openCard({ ...request, story, background }) : (await evidence("answer", request.key))?.id;
-    if (!id) throw Error("Await owner decision: only `land " + pr + "` asks for it");
-    return id;
+    return await openCard({ ...request, story, background });
   };
   // With `read`, the card may be worded another way, as long as the owner read each of these texts on it.
   const approved = async (id: string, request: Question, read?: string[], altDecision?: string) => {

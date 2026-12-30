@@ -364,7 +364,7 @@ def do_open(call, separate=False, send_with_missing=False):
                 print(f"Could not save the draft. Keep your original input. {error}", file=sys.stderr)
         return call.finish(EXIT_USAGE, "refused-question")
     story_obj = card_story.extract_story(payload)
-    story_text = card_story.format_story(story_obj, decision=str(payload.get("decision") or ""))
+    story_text = card_story.format_story(story_obj)
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
 
     if not separate:
@@ -426,7 +426,7 @@ def do_open(call, separate=False, send_with_missing=False):
 HELP_EPILOG = """\
 stdin JSON (quoted heredoc):
   decision-open <<'DECISION_INPUT_END'
-  {"key":"<short-name>-<yyyymmdd>-<n>","background":"YYYY-MM-DD <what it is, why you have it, what happened with a number, what remains unproved, and the source>","decision":"<question, context, answers and consequences>","recommendation":"<advice and why>","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
+  {"key":"<short-name>-<yyyymmdd>-<n>","what":"<what it is and does for the owner>","happened":"YYYY-MM-DD <what happened and when>","his_words":"<his words with t3-citation:// or t3-thread:// link, or 'he has not said anything on this'>","today":"<what is true today>","decision":"<question, context, answers and consequences>","recommendation":"<advice and why>","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
   DECISION_INPUT_END
 
 Notes:
@@ -434,7 +434,7 @@ Notes:
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
   - Before opening a card for a sign-in or manual step, first check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.
   - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
-  - Write background once as one short paragraph on one line. It is repeated unchanged in catch-ups. If the origin is unknown, write "Origin not found in the records, looked in …" and name the records checked.
+  - Required story fields (either top-level or under "story"): "what" (what it is and does), "happened" (what happened and when, with real YYYY-MM-DD dates), "his_words" (his words with a t3-citation:// or t3-thread:// link, or "he has not said anything on this" / "Origin not found in the records, looked in …"), "today" (what is true today), and "choices". Generic filler is refused.
   - Required: "decision" (first sentence at most 120 characters) and "recommendation" (advice and why).
   - Both appear as written. Assume no context. Say what changed and why it matters. Quote and answer the owner's questions. Explain each choice, including no, cost or risk and every step for chores.
   - Use "urgent":false only for routine cards. For a correction set "correction":true and include the earlier text in "original".
@@ -469,23 +469,26 @@ def do_import_stories(call, md_path):
     run_ids = [str(q.get("runId") or "").strip() for q in qs if isinstance(q, dict) and q.get("runId")]
     mapping, errors = card_story.resolve_story_imports(md_text, run_ids)
     if errors:
+        call.rec.update(error="; ".join(errors)[:300])
         for msg in errors:
             print("%s: %s" % (PROG, msg), file=sys.stderr)
         return call.finish(EXIT_USAGE, "refused-import")
+    existing = card_story.load_card_stories(state_dir())
     for rid, text in mapping.items():
         card_story.save_card_story(state_dir(), rid, text)
     backfilled = 0
+    backfilled_ids = []
     for q in qs:
         if not isinstance(q, dict):
             continue
         rid = str(q.get("runId") or "").strip()
-        if not rid or rid in mapping:
+        if not rid or rid in mapping or (rid in existing and existing[rid].strip()):
             continue
         data = (q.get("request") or {}).get("data") or {}
         if not isinstance(data, dict):
             continue
         if isinstance(data.get("story"), dict) and any(str(data["story"].get(f) or "").strip() for f in card_story.STORY_FIELDS):
-            fallback = card_story.format_story(data["story"], decision=str(data.get("decision") or ""))
+            fallback = card_story.format_story(data["story"])
         else:
             dec = str(data.get("decision") or q.get("title") or "").strip()
             bg = str(data.get("background") or "").strip()
@@ -493,7 +496,14 @@ def do_import_stories(call, md_path):
         if fallback.strip():
             card_story.save_card_story(state_dir(), rid, fallback.strip())
             backfilled += 1
-    card_story.assign_card_numbers(state_dir(), run_ids)
+            backfilled_ids.append(rid)
+    card_story.assign_card_numbers(state_dir(), run_ids, prune=False)
+    call.rec.update(
+        imported_count=len(mapping),
+        backfilled_count=backfilled,
+        imported_ids=sorted(mapping.keys()),
+        backfilled_ids=backfilled_ids,
+    )
     print("Imported %d card stories (%d additional open cards backfilled) into %s." % (len(mapping), backfilled, card_story.stories_path(state_dir())))
     return call.finish(EXIT_OK, "imported")
 

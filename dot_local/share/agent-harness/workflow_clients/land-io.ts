@@ -459,16 +459,34 @@ export function saveCardStory(runId: string, storyText: string, stateDir?: strin
   const rid = typeof runId === "string" ? runId.replace(/\s+/g, " ").trim() : "";
   const text = typeof storyText === "string" ? storyText.trim() : "";
   if (!rid || !text) return;
-  const dir = stateDir || path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops");
+  const dir = stateDir || process.env.FLEET_VIEW_STATE || path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops");
   const file = path.join(dir, "card-paragraphs.json");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  let data: Record<string, string> = {};
+  const lockPath = path.join(dir, ".card-store.lock.d");
+  const deadline = Date.now() + 5000;
+  let locked = false;
+  while (Date.now() < deadline) {
+    try {
+      fs.mkdirSync(lockPath, { mode: 0o700 });
+      locked = true;
+      break;
+    } catch {
+      try {
+        if (Date.now() - fs.statSync(lockPath).mtimeMs > 15000) fs.rmdirSync(lockPath);
+      } catch { /* race */ }
+    }
+  }
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed as Record<string, string>;
-  } catch { /* fresh file */ }
-  data[rid] = text;
-  const tmp = path.join(dir, `.card-paragraphs-${process.pid}-${Date.now()}.tmp`);
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmp, file);
+    let data: Record<string, string> = {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed as Record<string, string>;
+    } catch { /* fresh file */ }
+    data[rid] = text;
+    const tmp = path.join(dir, `.card-paragraphs-${process.pid}-${Date.now()}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } finally {
+    if (locked) try { fs.rmdirSync(lockPath); } catch { /* ignore */ }
+  }
 }
