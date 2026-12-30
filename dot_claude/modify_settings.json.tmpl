@@ -134,7 +134,7 @@ SHARTIFACT_VOUCH_MARKER='hooks/shartifact_vouch_gate.py'
 {{- if eq .profile "personal" }}
 # Personal profile only: hooks/t3_text_gate.py checks the public text in T3's own pull request and issue tools (.chezmoitemplates/t3_text_tools) before a call is sent.
 T3_TEXT_COMMAND={{ includeTemplate "shquote" (includeTemplate "t3_text_gate_command" (dict "harness" "claude")) }}
-PACE_CHECK_COMMAND='[ -f "$HOME/.config/agent-harness/pace-check.off" ] && exit 0; b="$HOME/.local/share/blood/bin/pace-check"; [ -x "$b" ] || exit 0; "$b" hook claude || exit 0'
+PACE_CHECK_COMMAND='b="$HOME/.local/share/blood/bin/pace-check"; [ -x "$b" ] || exit 0; "$b" hook claude || exit 0'
 {{- end }}
 
 # Personal only: which T3 thread calls and what it may use (hooks/caller_limits.py), and its role lines again after a shortened history.

@@ -348,7 +348,7 @@ test "latest equal mark wins unless explicitly held" {
     assert start_blocked(q, "codex", "last")
     assert !start_blocked(q, "codex", "first")
     assert pick_highest_ranked_held(q, ranks.view_of(), "codex") == .Some("first")
-    q.stopped_threads.push("first")
+    q.stopped_plans.push(StoppedPlan { plan: "other", stopped_at: "now", threads: ["first"] })
     assert pick_one_per_plan_release(q, ranks.view_of()).is_empty()
 }
 
@@ -394,6 +394,10 @@ test "coordinator and stop orders always pass a hold" {
     assert is_explicit_stop_order("Stop!")
     assert is_explicit_stop_order("URGENT: stop codex now")
     assert is_explicit_stop_order("Please stop now")
+    assert is_explicit_stop_order("URGENT: Please halt immediately")
+    assert is_explicit_stop_order("Please halt!")
+    assert !is_explicit_stop_order("Please stopwatch this run")
+    assert !is_explicit_stop_order("Urgent: halting later")
     assert is_explicit_stop_order("[T3 Code: the agent in T3 thread \"coord-1\" sent this message, not the user.]\n\nPlease stop codex immediately")
     assert !is_explicit_stop_order("URGENT: start a new build")
     assert !is_explicit_stop_order("Yes\n(answered by Main)")
