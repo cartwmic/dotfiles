@@ -622,7 +622,8 @@ def need_lines(need, now, *, expand_cached=False):
     else:
         q_text = str(need.get("question") or "").strip()
         story_joined = "\n".join(need.get("background") or [])
-        if q_text and not (has_story and q_text in story_joined):
+        replaces_old_q = has_story and need.get("kind") == "question" and any("\n\n" in s for s in need.get("background") or [])
+        if q_text and not replaces_old_q and not (has_story and q_text in story_joined):
             if has_story:
                 out.append("")
             out += [line.rstrip() for line in q_text.splitlines()]
