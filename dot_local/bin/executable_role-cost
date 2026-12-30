@@ -670,7 +670,7 @@ def report(since, until, total, costs, unpriced, tokens, turns, empty):
     if unpriced:
         print(no_price)
     if until >= today():
-        print("Turns that are still running are not counted yet, so their roles get too little.")
+        print("Replies still running are counted only up to their last finished call.")
     days = [(since + datetime.timedelta(days=n)).isoformat() for n in range((until - since).days + 1)]
     without = [day for day in days if day not in {key[0] for key in costs}]
     if without:

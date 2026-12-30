@@ -798,6 +798,15 @@ for line in {lines!r}:
         self.assertEqual(bad_models.returncode, 1)
         self.assertIn("models", bad_models.stderr)
 
+    def test_today_summary_footer_describes_running_replies_accurately(self):
+        today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        self.turn("Seat: Lead", "claudeAgent", "claudeAgent", usage(10, 0, 0, 5, "claude-a"), at=today + "T12:00:00.000Z")
+        self.cost(bucket("claude", "claude-a", 1, 0, 0, 1, day=today))
+        res = self.run_it("--since", today, "--until", today)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Replies still running are counted only up to their last finished call.", res.stdout)
+        self.assertNotIn("Turns that are still running are not counted yet", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
