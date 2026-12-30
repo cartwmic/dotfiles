@@ -454,6 +454,8 @@ const sent = await look(10);
 same(sent.map(([id]) => id), ['repeat'], 'first scan after a repeated pass');
 same(sent[0][1].includes('#17'), true, 'name the finished repeat');
 same(await who(20), [], 'same completion is not sent twice');
+const escalated = await look(60);
+same(escalated.map(([id]) => id), ['coord-thread'], 'if repeat reminder starts no turn, Coordinator hears after deadline');
 """)
 
     def test_repeat_identity_and_turn_order(self):

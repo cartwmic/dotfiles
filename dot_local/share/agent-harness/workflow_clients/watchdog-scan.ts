@@ -1279,8 +1279,10 @@ export function dueLeads(rows: LeadRow[], marks: Record<string, LeadMark>, now: 
     const mark = marks[threadId]?.stop === stop ? marks[threadId] : undefined;
     if (repeat) {
       const unseen = repeat.split(",").filter(pair => Number(pair.split(":")[1]) > (marks[threadId]?.completion ?? 0));
-      if (unseen.length) due.remind.push({ threadId, stop, repeat: unseen.join(","), minutes: Math.floor((now - at) / 60_000) });
-      continue;
+      if (unseen.length) {
+        due.remind.push({ threadId, stop, repeat: unseen.join(","), minutes: Math.floor((now - at) / 60_000) });
+        continue;
+      }
     }
     if (mark?.told || now - Math.max(at, mark?.remindedAt ?? 0) < LEAD_WAIT_MS) continue;
     due[mark ? "tell" : "remind"].push({ threadId, stop, minutes: Math.floor((now - at) / 60_000) });

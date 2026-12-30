@@ -932,7 +932,7 @@ def apply_delivered(rows, delivered):
         if card_is_delivered(row.get("card", ""), delivered):
             row["owner_released"] = row["card"]
     for row in rows:
-        if wait_kind(row["handoff"]) == "card":
+        if wait_kind(row.get("handoff", "")) == "card":
             card = row["handoff"].rsplit(" ", 1)[-1]
             if card_is_delivered(card, delivered):
                 row["handoff"] = "Given to: " + row["lead"] if row["lead"] else ""
@@ -941,9 +941,9 @@ def apply_delivered(rows, delivered):
 
 
 def release_answers(rows):
-    waits = [(row, row["handoff"].rsplit(" ", 1)[-1]) for row in rows if wait_kind(row["handoff"]) == "card"]
-    full_ids = {card for _, card in waits if len(card) == 32}
-    prefixes = {card for _, card in waits if 8 <= len(card) < 32}
+    waits = [(row, row["handoff"].rsplit(" ", 1)[-1]) for row in rows if wait_kind(row.get("handoff", "")) == "card"]
+    full_ids = {card for _, card in waits}
+    prefixes = set()
     for row in rows:
         card = row.get("card", "")
         if len(card) == 32:
@@ -1088,6 +1088,7 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
             "created_at": str(entry.get("created_at") or ""),
             "updated_at": str(entry.get("updated_at") or ""),
         })
+    by_key = {f"{project.upper()}-{e['sequence_id']}": e for e in entries}
     if leads:
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         try:
@@ -1095,7 +1096,6 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
         except (OSError, ValueError):
             cached = {}
         active = [r for r in rows if r["group"] not in ("completed", "cancelled")]
-        by_key = {f"{project.upper()}-{e['sequence_id']}": e for e in entries}
         external = {}
         for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key), strict=True):
             row["handoff"] = info["handoff"]
@@ -1104,14 +1104,24 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
                 row["waits_for_owner"] = False
             if info.get("released"):
                 row["released"] = info["released"]
-                if row["group"] == "unstarted" and row["lead"]:
-                    row["group"] = "started"
+            if (info.get("released") or info.get("owner_released")) and row["group"] == "unstarted" and row["lead"]:
+                row["group"] = "started"
             row["wake_id"] = info.get("wake_id") or row["updated_at"]
             dependency = row["handoff"].rpartition(", until ")[2]
             if wait_kind(row["handoff"]) == "item" and not dependency.startswith(project.upper() + "-"):
                 if dependency not in external:
                     external[dependency] = plane.group(*plane.lookup(dependency)) == "completed"
                 row["dependency_done"] = external[dependency]
+    elif prior is None:
+        owner_rows = [
+            (r, {"card": handoff_fields(by_key[r["key"]].get("description_html"), [])["card"]})
+            for r in rows if r.get("waits_for_owner") and r["key"] in by_key
+        ]
+        if owner_rows:
+            release_answers([info for _, info in owner_rows])
+            for row, info in owner_rows:
+                if info.get("owner_released"):
+                    row["waits_for_owner"] = False
     if snapshot:
         return snapshot_items(rows, entries)
     if comments_since:
