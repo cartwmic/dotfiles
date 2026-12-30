@@ -285,17 +285,13 @@ def standalone_exchanges(db, window, stats, positions, wanted=None):
     start, end = parse(window["start"]), parse(window["end"])
     linked = set()
     if db.execute("PRAGMA table_info(orchestration_v2_projection_provider_threads)").fetchone():
-        for (raw,) in db.execute(
+        linked.update(row[0] for row in db.execute(
             "SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') "
-            "FROM orchestration_v2_projection_provider_threads WHERE json_valid(payload_json)"):
-            if isinstance(raw, str) and raw:
-                linked.add(raw)
-                if raw.startswith("/"):
-                    linked.add(os.path.realpath(raw))
+            "FROM orchestration_v2_projection_provider_threads WHERE json_valid(payload_json)"))
     sessions = {}
     stats.update(standalone=0, unread_entries=0, untimed_entries=0)
     for kind, native, path in standalone_sessions(start, stats, positions):
-        if native in linked or str(path) in linked or os.path.realpath(path) in linked:
+        if native in linked:
             continue
         tid = "standalone-" + kind + "-" + hashlib.sha256(native.encode()).hexdigest()[:32]
         if wanted is not None and tid not in wanted:

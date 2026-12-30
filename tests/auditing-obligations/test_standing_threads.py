@@ -97,7 +97,10 @@ class OwnerSide(unittest.TestCase):
             ("cli", "cli", "Standalone Claude ask"),
         ):
             p = claude_dir / f"{name}.jsonl"
-            p.write_text(json.dumps({"type": "user", "entrypoint": ep, "timestamp": self.at(2), "message": {"role": "user", "content": text}}) + "\n")
+            rows = [{"type": "user", "entrypoint": ep, "origin": {"kind": "human"}, "timestamp": self.at(2), "message": {"role": "user", "content": text}}]
+            if name == "cli":
+                rows.append({"type": "user", "entrypoint": ep, "origin": {"kind": "task-notification"}, "timestamp": self.at(3), "message": {"role": "user", "content": "Background task done"}})
+            p.write_text("".join(json.dumps(r) + "\n" for r in rows))
             os.utime(p, (world.N0.timestamp(), world.N0.timestamp()))
 
         self.owner(1, "one T3 message")
