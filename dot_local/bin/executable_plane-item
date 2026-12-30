@@ -873,7 +873,8 @@ def valid_answer_body(body):
         return False
     if "release" in body:
         return body.get("release") is True
-    if body.get("answered") is not True or not (body.get("choice") or "").strip():
+    choice = (body.get("choice") or "").strip()
+    if body.get("answered") is not True or not choice or choice.lower() == "dismissed":
         return False
     text = body.get("text") or ""
     return "REASON MISSING" not in text and "NOT A LISTED CHOICE" not in text
@@ -892,7 +893,7 @@ def forwarded_match(answer, forwarder, messages):
     return any(
         created_at >= started_at
         and (not sender or sender in allowed)
-        and (text or "").strip() == want
+        and want in (text or "")
         for created_at, sender, text in messages
     )
 

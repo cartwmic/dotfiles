@@ -1221,11 +1221,10 @@ class PlaneItemTests(unittest.TestCase):
             db.execute("CREATE TABLE workflow_steps (run_id TEXT, name TEXT, status TEXT, result_json TEXT, started_at TEXT)")
             for card in "abcd":
                 db.execute("INSERT INTO workflow_steps VALUES (?, 'reply', 'completed', ?, '1')", (card*32, json.dumps(dict(ok=card != "b", release=card != "c"))))
-            # Legacy pre-install receipts (ok=true, no release field): e has a valid answer, f was dismissed/invalid.
             db.execute("INSERT INTO workflow_steps VALUES (?, 'reply', 'completed', ?, '1')", ("e"*32, json.dumps(dict(ok=True))))
             db.execute("INSERT INTO workflow_steps VALUES (?, 'log-answered', 'completed', ?, '1')", ("e"*32, json.dumps(dict(answered=True, choice="yes", text="Decision x: yes."))))
             db.execute("INSERT INTO workflow_steps VALUES (?, 'reply', 'completed', ?, '1')", ("f"*32, json.dumps(dict(ok=True))))
-            db.execute("INSERT INTO workflow_steps VALUES (?, 'log-answered', 'completed', ?, '1')", ("f"*32, json.dumps(dict(answered=True, choice="", text="REASON MISSING"))))
+            db.execute("INSERT INTO workflow_steps VALUES (?, 'log-answered', 'completed', ?, '1')", ("f"*32, json.dumps(dict(answered=True, choice="dismissed", text="Decision x: dismissed."))))
         result = self.run_script("list", "WORK", "--state", "Todo", "--leads", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = json.loads(result.stdout)
@@ -1252,14 +1251,14 @@ class PlaneItemTests(unittest.TestCase):
         text = "Decision example: yes."
         valid = ("2", {"text": text, "release": True})
         unreleased = ("2", {"text": text, "release": False})
+        legacy_dismissed = ("2", {"answered": True, "choice": "dismissed", "text": "Decision example: dismissed."})
         self.assertEqual(thread_aliases("mcp:lead"), {"mcp:lead", "lead"})
         self.assertEqual(thread_aliases("lead"), {"mcp:lead", "lead"})
-        # Too early, wrong sender, or altered text must not count as delivered.
-        self.assertFalse(forwarded_match(valid, "mcp:coord", [("1", "mcp:coord", text), ("3", "other", text), ("3", "coord", text + " extra")]))
+        self.assertFalse(forwarded_match(valid, "mcp:coord", [("1", "mcp:coord", text), ("3", "other", text), ("3", "coord", "Decision example: no.")]))
         self.assertFalse(forwarded_match(unreleased, "mcp:coord", [("3", "coord", text)]))
-        # Matches both bare and mcp:-prefixed forwarder as well as late direct arrival (empty sender).
-        self.assertTrue(forwarded_match(valid, "mcp:coord", [("3", "coord", "  " + text + "  ")]))
-        self.assertTrue(forwarded_match(valid, "coord", [("3", None, text)]))
+        self.assertFalse(forwarded_match(legacy_dismissed, "mcp:coord", [("3", "coord", "Decision example: dismissed.")]))
+        self.assertTrue(forwarded_match(valid, "mcp:coord", [("3", "coord", "From Coordinator:\n" + text)]))
+        self.assertTrue(forwarded_match(valid, "", [("3", None, text)]))
         rows = [
             {"card": card[:8], "handoff": "Waits for: answer, until card " + card, "lead": ""},
             {"card": card, "handoff": "", "lead": ""},

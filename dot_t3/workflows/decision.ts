@@ -428,8 +428,9 @@ workflow(
         // A try that a restart cut short may have asked one of them to pass it on. The log says which, because T3's record cannot always be read. Then the waiting thread does not hear it from here, and nobody else is asked unless that one refuses.
         const asked = justAnswered ? "" : String(stageRows("decision", "reply").filter((r) => r.run === runId).at(-1)?.thread ?? "");
         let res = { state: "unknown", detail: "a restart cut the first try short, after somebody was asked to pass the answer on" };
+        const release = given.release ?? (given.answered && Boolean(given.choice?.trim()) && given.choice.trim().toLowerCase() !== "dismissed" && !given.text.includes("REASON MISSING") && !given.text.includes("NOT A LISTED CHOICE"));
         if (asked === "") res = replyThreadId === "" ? { state: "absent", detail: replyBad ? "bad reply thread id" : "no reply thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered));
-        if (res.state === "delivered") return { ok: true, release: given.release === true };
+        if (res.state === "delivered") return { ok: true, release };
         const task = replyThreadId === "" ? "Find who is waiting for it and pass it on once" : "Look there first. If it is not there, pass it on once";
         const warning = `${opening} (${res.detail}). ${task}, exactly as it stands below:\n${given.text}`;
         for (const id of others.slice(Math.max(0, others.indexOf(asked)))) {
@@ -442,8 +443,8 @@ workflow(
         }
         row({ outcome: res.state === "absent" ? "reply-undelivered" : "reply-unconfirmed", thread: replyThreadId, detail: res.detail, told });
         const relay = told.find(t => t.state !== "absent");
-        return relay && replyThreadId && given.release
-          ? { ok: false, forwarder: relay.thread, recipient: replyThreadId }
+        return release && replyThreadId
+          ? { ok: false, ...(relay ? { forwarder: relay.thread } : {}), recipient: replyThreadId }
           : { ok: false };
       }),
     );

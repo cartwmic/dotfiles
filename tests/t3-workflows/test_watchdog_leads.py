@@ -464,22 +464,26 @@ const link = (state, number=17, passed=['build']) => ({
   watch:{startedAt:at(-30),headSha:'a',checksPending:state==='pending',passedChecks:passed}
 });
 const event = (thread,time,value) => ({thread,time:at(time),link:value});
-const turn = (thread,time) => ({...event(thread,time,{}),type:'run.updated'});
+const turn = (thread,time,status) => ({...event(thread,time,status?{status}:{}),type:'run.updated'});
 const watching = (...links) => lead({payload:{pullRequests:links}});
 chats = {early:watching(link('passing')), failed:watching(link('failing')), native:watching(link('passing')),
-         push:watching(link('passing')), gap:watching(link('passing')), twice:watching(link('passing'),link('passing',18))};
+         push:watching(link('passing')), gap:watching(link('passing')), split:watching(link('passing')),
+         midturn:watching(link('passing')), twice:watching(link('passing'),link('passing',18))};
 more = {workflowRuns:Object.keys(chats).map(replyThreadId=>({input:{replyThreadId}})),watchEvents:[]};
 for (const [id,chat] of Object.entries(chats)) {
   for (const pr of chat.payload.pullRequests) {
+    if (id==='midturn') more.watchEvents.push(turn(id,-3,'running'));
     more.watchEvents.push(event(id,-2,link('pending',pr.number,id==='push'?[]:['build'])));
     if (id==='early') more.watchEvents.push(turn(id,-1));
     if (id==='gap') more.watchEvents.push(event(id,1,{...pr,watch:{startedAt:at(-30),headSha:'a',passedChecks:['build']}}));
+    if (id==='split') more.watchEvents.push(event(id,1,{...pr,snapshot:{state:'open',checksState:'pending'},watch:{startedAt:at(-30),headSha:'a',checksPending:false,passedChecks:['build']}}));
     more.watchEvents.push(event(id,2,pr));
+    if (id==='midturn') more.watchEvents.push(turn(id,3,'completed'));
     if (id==='native'||id==='push') more.watchEvents.push(turn(id,3));
   }
 }
 const got = await look(10);
-same(got.map(([id])=>id).sort(),['early','failed','gap','twice'],'finished after stop, without native wake, even across an empty checksPending observation');
+same(got.map(([id])=>id).sort(),['early','failed','gap','midturn','split','twice'],'finished after stop or mid-turn without native wake, across empty or split observations');
 same(got.find(([id])=>id==='twice')[1].includes('#18'),true,'both repeats in one notice');
 same(await who(11),[],'no duplicate');
 more.watchEvents.push(turn('twice',12),event('twice',13,link('pending')),event('twice',17,link('passing')));

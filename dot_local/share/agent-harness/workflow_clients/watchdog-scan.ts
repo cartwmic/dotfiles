@@ -1188,7 +1188,7 @@ const LEAD_LINE = /^lead (\S+) ".*" has been idle for (\d+) min with an open cha
 const leadLine = ({ threadId, minutes }: LeadStop, title = ""): string => `lead ${threadId} "${title}" has been idle for ${minutes} min with an open chat, and set no alarm after a reminder`;
 interface LeadMark { checkHold?: boolean; completion?: number; stop: string; remindedAt: number; told: boolean }
 interface LeadStop { threadId: string; stop: string; minutes: number; repeat?: string }
-interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; paused?: number; excused: number; repeat?: string }
+interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; child?: number; excused: number; repeat?: string }
 
 function leadMarks(v: unknown): Record<string, LeadMark> {
   const out: Record<string, LeadMark> = {};
@@ -1230,17 +1230,25 @@ const finishedRepeatSql = (nowIso: string) => `SELECT group_concat(json_extract(
     AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL})
     AND e.application_event_version = 2 AND e.aggregate_kind = 'thread'
     AND e.sequence > COALESCE((SELECT MAX(sequence) FROM orchestration_events INDEXED BY orchestration_events_v2_run_updated_idx
-      WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = t.thread_id AND event_type = 'run.updated'), 0)
+      WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = t.thread_id AND event_type = 'run.updated'
+        AND COALESCE(json_extract(payload_json,'$.status'),'running') NOT IN ('completed','failed','cancelled','interrupted')), 0)
     AND e.event_type = 'thread.pull-request-link-updated' AND ${sameWatch("e")}
     AND json_extract(e.payload_json,'$.watch.checksPending') = 0
     AND json_extract(e.payload_json,'$.snapshot.checksState') IN ('passing','failing')
-    AND (SELECT json_extract(prev.payload_json,'$.watch.checksPending') = 1
-                AND json_array_length(prev.payload_json,'$.watch.passedChecks') > 0
-         FROM orchestration_events prev
-         WHERE prev.stream_id = t.thread_id AND prev.application_event_version = 2 AND prev.aggregate_kind = 'thread'
-           AND prev.event_type = 'thread.pull-request-link-updated' AND prev.sequence < e.sequence AND ${sameWatch("prev")}
-           AND json_extract(prev.payload_json,'$.watch.checksPending') IS NOT NULL
-         ORDER BY prev.sequence DESC LIMIT 1)`;
+    AND EXISTS (
+      SELECT 1 FROM orchestration_events prev
+      WHERE prev.stream_id = t.thread_id AND prev.application_event_version = 2 AND prev.aggregate_kind = 'thread'
+        AND prev.event_type = 'thread.pull-request-link-updated' AND prev.sequence < e.sequence AND ${sameWatch("prev")}
+        AND json_extract(prev.payload_json,'$.watch.checksPending') = 1
+        AND json_array_length(prev.payload_json,'$.watch.passedChecks') > 0
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_events mid
+          WHERE mid.stream_id = t.thread_id AND mid.application_event_version = 2 AND mid.aggregate_kind = 'thread'
+            AND mid.event_type = 'thread.pull-request-link-updated' AND mid.sequence > prev.sequence AND mid.sequence < e.sequence AND ${sameWatch("mid")}
+            AND json_extract(mid.payload_json,'$.watch.checksPending') = 0
+            AND json_extract(mid.payload_json,'$.snapshot.checksState') IN ('passing','failing')
+        )
+    )`;
 
 const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>, only?: string) => `SELECT t.thread_id, t.title AS title,
   (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
@@ -1579,8 +1587,6 @@ const HOLD_CAP_MS = 24 * 3_600_000;
 export function holdSnapshot(state: string | undefined, now: number, prior: Record<string, string>, ownerHolds: Record<string, unknown>[] = []) {
   const threads = new Set<string>();
   const anchors: Record<string, string> = {};
-  // A listed Held thread must not be restarted by a reminder, even when the
-  // separate escalation cap allows reporting a stalled thread to the Coordinator.
   const heldLeads = new Set<string>();
   const parked = new Map<string, boolean>();
   const stateOwner = new Set<string>();

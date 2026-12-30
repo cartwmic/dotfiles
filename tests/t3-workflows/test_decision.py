@@ -1076,7 +1076,7 @@ for (const [what, failing, db, replyThreadId, outcome, told] of [
   await sim.signal(s.runId, 'decision', 'a-1', '{"choice":"pick"}');
   const row = decRows().pop();
   const relay = told.find(t => t.state !== 'absent');
-  if (relay) same([script.journal.reply.forwarder, script.journal.reply.recipient], [relay.thread,replyThreadId], 'record where to confirm a forwarded reply');
+  same([script.journal.reply.forwarder, script.journal.reply.recipient], [relay ? relay.thread : undefined, replyThreadId], 'record recipient even when no relay accepted the warning');
   same([row.outcome, row.thread, row.told, toThread(replyThreadId).length], [outcome, replyThreadId, told, 1], what);
 }
 """)
