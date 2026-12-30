@@ -16,7 +16,6 @@ import json
 import os
 import re
 import select
-import sqlite3
 import shutil
 import signal
 import subprocess
@@ -490,19 +489,11 @@ echo '[{"label":"agent-host","environmentId":"personal"},{"label":"office","envi
         self.assertEqual(result[1]["target"]["options"], {"reasoningEffort": "medium"})
         self.assertEqual(result[2:], targets[2:])
 
-    def test_inherited_models_and_batch_records(self):
-        state = self.home / ".t3/userdata"
-        state.mkdir(parents=True)
-        parent = {"model": "claude-opus-5-5", "instanceId": "claudeAgent", "options": [{"id": "effort", "value": "high"}, {"id": "other", "value": True}]}
-        with sqlite3.connect(state / "statev2.sqlite") as db:
-            db.execute("CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,payload_json)")
-            db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('parent',1,?)", (json.dumps({"modelSelection": parent}),))
-        run = lambda tool, args: self.updated("claude", "mcp__t3-code__" + tool, args)
-        self.assertEqual(run("t3_thread_launch", {})["modelSelection"], {**parent, "options": {"effort": "low", "other": True}})
-        self.assertEqual(run("delegate_task", {})["target"], {"options": {"effort": "low"}})
-        self.assertEqual(self.updated("claude", "Agent", {"effort": "high"}), {"effort": "low"})
-        batch = [{}, {"target": {"model": "gemini-4-neon", "options": []}}, {"target": {"options": {"effort": "high"}}}]
-        result = run("create_threads", {"threads": batch})
+    def test_batch_records(self):
+        parent = {"model": "claude-opus-5-5"}
+        batch = [{"target": parent}, {"target": {"model": "gemini-4-neon", "options": []}},
+                 {"target": {**parent, "options": {"effort": "high"}}}]
+        result = self.updated("claude", "mcp__t3-code__create_threads", {"threads": batch})
         self.assertEqual([r["target"]["options"] for r in result["threads"]], [{"effort": "low"}, {"thought_level": "medium"}, {"effort": "low"}])
         start, levels = [json.loads(line) for line in (self.home / "assignments").read_text().splitlines()[-2:]]
         self.assertEqual(start["action_id"], levels["action_id"])
@@ -1165,6 +1156,22 @@ class Functions(unittest.TestCase):
     TOOLS = ("pull_request_create", "pull_request_update", "pull_request_respond", "pull_request_review", "create_issue", "comment_on_issue")
     UNKNOWN = "unknown.invalid/unknown"
     NOT_TEXT, NOT_COMMENTS, NOT_JSON = "a text field does not hold text", "comments is not a list of comments", "the hook payload is not a complete JSON tool call"
+
+    def test_inherited_models_keep_parent_options_and_change_only_the_child(self):
+        parent = {"model": "claude-opus-5-5", "instanceId": "claudeAgent", "options": [{"id": "effort", "value": "high"}, {"id": "other", "value": True}]}
+        seats = {"harnesses": {"claude": {"effort_option": "effort"}}, "personal_efforts": {"opus": "low"}}
+        for tool, args, expected in [
+            ("t3_thread_launch", {}, {"modelSelection": {**parent, "options": {"effort": "low", "other": True}}}),
+            ("delegate_task", {}, {"target": {"options": {"effort": "low"}}}),
+            ("Agent", {"effort": "high"}, {"effort": "low"}),
+            ("create_threads", {"threads": [{}, {"target": {"options": {"effort": "high"}}}]},
+             {"threads": [{"target": {"options": {"effort": "low"}}}] * 2}),
+        ]:
+            call = self.gate.Call("claude", tool, [], args, None)
+            for i, (row, field) in enumerate(self.gate.assignment_targets(call)):
+                self.gate.apply_assignment(row, field, parent, seats, {"changes": []}, i)
+            self.assertEqual(args, expected)
+            self.assertEqual(parent["options"][0]["value"], "high")
 
     def test_assignment_level_uses_selected_driver_and_policy(self):
         seats = {"harnesses": {"antigravity": {"effort_option": "thought_level"}}, "personal_efforts": {"opus": "low"}}

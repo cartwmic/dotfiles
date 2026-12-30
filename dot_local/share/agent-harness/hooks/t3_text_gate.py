@@ -238,11 +238,37 @@ def assignment_level(target, native, seats):
     return (key, efforts[family]) if key else None
 
 
+def apply_assignment(row, field, parent, seats, record, index):
+    native = field is None
+    target = row.get(field, {}) if field else row
+    selection = target
+    if not target.get("model") or target.get("model") == "inherit":
+        driver = target.get("providerInstanceId") or target.get("driverKind")
+        if not parent.get("model") or (driver and driver != parent.get("instanceId")) or (native and target.get("subagent_type") not in (None, "general-purpose")):
+            record.setdefault("unresolved", []).append(index)
+            return
+        selection = {**target, "model": parent["model"], "instanceId": parent["instanceId"]}
+    level = assignment_level(selection, native, seats)
+    if not level:
+        return
+    key, value = level
+    options = target if native else target.get("options", {})
+    if options == []:
+        options = {}
+    if isinstance(options, dict) and options.get(key) != value:
+        record["changes"].append({"index": index, "model": selection["model"], "option": key, "from": options.get(key), "to": value})
+        options[key] = value
+        if field:
+            if field == "modelSelection" and not target.get("model"):
+                target.update(selection)
+                options = {**{o["id"]: o["value"] for o in parent.get("options", [])}, **options}
+            row[field] = {**target, "options": options}
+
+
 def assignment_input(call, raw, record):
     policy = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "seats", "seats.json")
     with open(policy, encoding="utf-8") as source:
         seats = json.load(source)
-    native = call.tool == "Agent"
     remote = parent = None
     for index, (row, field) in enumerate(assignment_targets(call)):
         target = row.get(field, {}) if field else row
@@ -259,33 +285,12 @@ def assignment_input(call, raw, record):
             if env not in remote:
                 record.setdefault("remote_skipped", []).append(index)
                 continue
-        selection = target
-        if not target.get("model") or target.get("model") == "inherit":
-            if parent is None:
-                try:
-                    parent = parent_selection(call, raw)
-                except (ImportError, sqlite3.Error, OSError, ValueError):
-                    parent = {}
-            driver = target.get("providerInstanceId") or target.get("driverKind")
-            if not parent.get("model") or (driver and driver != parent.get("instanceId")) or (native and target.get("subagent_type") not in (None, "general-purpose")):
-                record.setdefault("unresolved", []).append(index)
-                continue
-            selection = {**target, "model": parent["model"], "instanceId": parent["instanceId"]}
-        level = assignment_level(selection, native, seats)
-        if not level:
-            continue
-        key, value = level
-        options = target if native else target.get("options", {})
-        if options == []:
-            options = {}
-        if isinstance(options, dict) and options.get(key) != value:
-            record["changes"].append({"index": index, "model": selection["model"], "option": key, "from": options.get(key), "to": value})
-            options[key] = value
-            if field:
-                if field == "modelSelection" and not target.get("model"):
-                    target.update(selection)
-                    options = {**{o["id"]: o["value"] for o in parent.get("options", [])}, **options}
-                row[field] = {**target, "options": options}
+        if parent is None and (not target.get("model") or target.get("model") == "inherit"):
+            try:
+                parent = parent_selection(call, raw)
+            except (ImportError, sqlite3.Error, OSError, ValueError):
+                parent = {}
+        apply_assignment(row, field, parent or {}, seats, record, index)
     return call.args if record["changes"] else None
 
 
