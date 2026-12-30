@@ -1,0 +1,260 @@
+/// Which job a turn worked on, read from what was written down: `Job:` lines in messages and dated "Given to:" comments. Never a guess.
+namespace taskcost
+
+pub const ALL_TASKS: str = "all tasks"
+pub const CHECKS: str = "checks"
+pub const SEVERAL: str = "several jobs"
+pub const NO_RECORD: str = "no record"
+pub const NO_TURN: str = "no turn"
+pub const WRITTEN: str = "written"
+pub const INHERITED: str = "inherited"
+pub const FROM_PARENT: str = "from parent"
+pub const SHARED: str = "shared"
+
+/// One job that a record names: a board key, the checks, or whatever another chat worked on at a time.
+pub enum Said {
+    Item(str),
+    Checks,
+    SameAs(str, i64),
+}
+
+/// A record may name several jobs, and then it is about one job only when they all come to the same. `run` is the run this record's message started, empty for a message into a running turn and for a board comment.
+pub struct Record {
+    pub at: i64,
+    pub said: Vec<Said>,
+    pub run: str = "",
+}
+
+/// `shared` is Main or the Coordinator, which serve all tasks. `workflow` is a chat that a workflow started.
+pub struct Chat {
+    pub parent: str = "",
+    pub created: i64 = 0,
+    pub shared: bool = false,
+    pub workflow: bool = false,
+    pub records: Vec<Record>,
+}
+
+/// A turn's job and what placed it.
+pub struct Placed {
+    pub job: str,
+    pub how: str,
+}
+
+pub struct Span {
+    pub thread: str,
+    pub run: str,
+    pub start: str,
+    pub end: str,
+}
+
+priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_word(b: u8) -> bool { is_upper(b) || is_digit(b) || (b >= 'a' && b <= 'z') }
+
+/// Board keys such as AGENT-713 in a text, in order, each once. A key is 2+ capitals, a dash and digits, standing alone; AGENT-7/8 is two keys.
+pub fn item_keys(text: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let start = i
+        while i < n && is_upper(text.byte(i)) { i = i + 1u64 }
+        let opens = start == 0u64 || !(is_word(text.byte(start - 1u64)) || text.byte(start - 1u64) == '-')
+        if i >= start + 2u64 && i < n && text.byte(i) == '-' && opens {
+            let prefix = text[start..(i + 1u64)].clone()
+            loop {
+                let from = i + 1u64
+                let to = from
+                while to < n && is_digit(text.byte(to)) { to = to + 1u64 }
+                if to == from || (to < n && is_word(text.byte(to))) { break }
+                let key = "${prefix}${text[from..to]}"
+                if !keys.contains(key) { keys.push(key) }
+                i = to
+                if i >= n || text.byte(i) != '/' { break }
+            }
+        }
+        if i == start { i = i + 1u64 }
+    }
+    keys
+}
+
+/// The chat ids after "Given to:" in a text, without the punctuation of the sentence around them.
+pub fn given_to(text: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for line in text.lines() {
+        let parts = line.split("Given to:")
+        for p in 1u64..parts.len() {
+            let words = parts[p].trim().replace(",", " ").replace("\"", " ").split(" ")
+            let id = words[0u64].clone()
+            while id.ends_with(".") || id.ends_with(":") || id.ends_with(";") || id.ends_with(")") { id = id[0u64..(id.len() - 1u64)].clone() }
+            if !id.is_empty() && !ids.contains(id) { ids.push(id) }
+        }
+    }
+    ids
+}
+
+priv fn one_job(value: str) -> Option<Said> {
+    if value == CHECKS { return .Some(.Checks) }
+    let keys = item_keys(value)
+    if keys.len() == 1u64 && keys[0u64] == value { return .Some(.Item(value.clone())) }
+    let words = value.split(" ")
+    if words.len() != 4u64 || words[0u64] != "as" || words[2u64] != "at" { return .None }
+    let at = parse_iso_ms(words[3u64])
+    if at < 0 { return .None }
+    .Some(.SameAs(words[1u64].clone(), at))
+}
+
+/// The jobs on a whole `Job:` line, empty when it is not one or has anything else on it.
+priv fn jobs_on(line: str) -> Vec<Said> {
+    let jobs: Vec<Said> = []
+    if !line.starts_with("Job:") { return jobs }
+    let value = line["Job:".len()..line.len()].trim()
+    if value.ends_with(".") { value = value[0u64..(value.len() - 1u64)].clone() }
+    for part in value.split(", ") {
+        let .Some(job) = one_job(part) else { return [] }
+        jobs.push(job)
+    }
+    jobs
+}
+
+/// The jobs a message names. Its last whole `Job:` line counts, because a held bundle holds several messages. An older brief has an
+/// "Item:" or "Board item:" line instead, which counts in the first 8 lines and only when they name one key.
+pub fn said_in(text: str) -> Vec<Said> {
+    let lines = text.lines()
+    let i = lines.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let jobs = jobs_on(lines[i])
+        if !jobs.is_empty() { return jobs }
+    }
+    let keys: Vec<str> = []
+    for k in 0u64..std.num.min(8u64, lines.len()) {
+        if !lines[k].starts_with("Item:") && !lines[k].starts_with("Board item:") { continue }
+        for key in item_keys(lines[k]) { if !keys.contains(key) { keys.push(key.clone()) } }
+    }
+    if keys.len() == 1u64 { [.Item(keys[0u64].clone())] } else { [] }
+}
+
+priv fn placed(job: str, how: str) -> Placed {
+    let told = if job == ALL_TASKS || job == CHECKS { SHARED } else if job == NO_RECORD || job == SEVERAL { job } else { how }
+    Placed { job: job.clone(), how: told.clone() }
+}
+
+priv fn job_of(said: Said, book: Map<str, Chat>, mut asked: Set<str>) -> str {
+    match said {
+        .Item(key) => key.clone()
+        .Checks => CHECKS
+        .SameAs(chat, at) => worked_on(chat, at, book, mut asked).job
+    }
+}
+
+priv fn meaning(record: Record, how: str, book: Map<str, Chat>, mut asked: Set<str>) -> Placed {
+    let job = job_of(record.said[0u64], book, mut asked)
+    for k in 1u64..record.said.len() {
+        if job_of(record.said[k], book, mut asked) != job { return placed(SEVERAL, how) }
+    }
+    placed(job, how)
+}
+
+/// What a chat worked on at a time. `asked` holds the questions still open, so chats that point at each other end with no record.
+priv fn worked_on(thread: str, at: i64, book: Map<str, Chat>, mut asked: Set<str>) -> Placed {
+    let .Some(chat) = book.get_view(thread) else { return placed(NO_RECORD, "") }
+    let question = "${thread}\t${at}"
+    if !asked.insert(question.clone()) { return placed(NO_RECORD, "") }
+    let answer = found(chat, at, book, mut asked)
+    let _ = asked.remove(question)
+    answer
+}
+
+/// The chat's last record by then, else what its parent chat worked on when it was made, else its workflow's checks.
+priv fn found(chat: Chat, at: i64, book: Map<str, Chat>, mut asked: Set<str>) -> Placed {
+    if chat.shared { return placed(ALL_TASKS, "") }
+    let i = chat.records.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if chat.records[i].at <= at { return meaning(chat.records[i], INHERITED, book, mut asked) }
+    }
+    if !chat.parent.is_empty() {
+        let above = worked_on(chat.parent, chat.created, book, mut asked)
+        if above.job != NO_RECORD { return placed(above.job, FROM_PARENT) }
+    }
+    if chat.workflow { placed(CHECKS, "") } else { placed(NO_RECORD, "") }
+}
+
+/// Places one turn: by the message that started its run, which may have waited in a queue, else by what its chat worked on when it began.
+pub fn place(turn: Span, book: Map<str, Chat>) -> Placed {
+    let asked: Set<str> = Set.new()
+    if book.get_view(turn.thread) is .Some(chat) && !chat.shared && !turn.run.is_empty() {
+        for r in chat.records.view_of() {
+            if r.run == turn.run { return meaning(r, WRITTEN, book, mut asked) }
+        }
+    }
+    worked_on(turn.thread, parse_iso_ms(turn.start), book, mut asked)
+}
+
+/// Reads rows of CHATS: chat, parent, title, time made, whether a workflow made it.
+pub fn take_chats(mut book: Map<str, Chat>, cols: [str]) {
+    let k = 0u64
+    while k + 5u64 <= cols.len() {
+        let title = cols[k + 2u64]
+        book.insert(cols[k].clone(), Chat {
+            parent: cols[k + 1u64].clone(),
+            created: parse_iso_ms(cols[k + 3u64]),
+            shared: title == "Main" || title == "Coordinator",
+            workflow: cols[k + 4u64] == "1",
+            records: [],
+        })
+        k = k + 5u64
+    }
+}
+
+priv fn add_record(mut book: Map<str, Chat>, thread: str, move record: Record) {
+    let .Some(chat) = book.remove(thread) else { return }
+    chat.records.push(record)
+    book.insert(thread.clone(), chat)
+}
+
+/// Reads rows of RECORDS: chat, the run that the message started, its time, its text.
+pub fn take_messages(mut book: Map<str, Chat>, cols: [str]) {
+    let k = 0u64
+    while k + 4u64 <= cols.len() {
+        let said = said_in(cols[k + 3u64])
+        if !said.is_empty() {
+            add_record(mut book, cols[k], Record { at: parse_iso_ms(cols[k + 2u64]), said: said, run: cols[k + 1u64].clone() })
+        }
+        k = k + 4u64
+    }
+}
+
+/// Reads rows of GIVEN_ROWS: key, time, text of a board comment.
+pub fn take_given(mut book: Map<str, Chat>, cols: [str]) {
+    let k = 0u64
+    while k + 3u64 <= cols.len() {
+        for thread in given_to(cols[k + 2u64]) {
+            add_record(mut book, thread, Record { at: parse_iso_ms(cols[k + 1u64]), said: [.Item(cols[k].clone())] })
+        }
+        k = k + 3u64
+    }
+}
+
+pub fn in_order(mut book: Map<str, Chat>) {
+    for thread in book.keys() {
+        let .Some(chat) = book.remove(thread) else { continue }
+        chat.records.sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } }
+        book.insert(thread.clone(), chat)
+    }
+}
+
+/// The chats that the known ones point to and that are not read yet.
+pub fn unread(book: Map<str, Chat>) -> Vec<str> {
+    let out: Set<str> = Set.new()
+    book.for_each { _thread, chat =>
+        if !chat.parent.is_empty() && !book.contains(chat.parent) { let _ = out.insert(chat.parent.clone()) }
+        for r in chat.records.view_of() {
+            for job in r.said.view_of() {
+                if job is .SameAs(other, _) && !book.contains(other) { let _ = out.insert(other.clone()) }
+            }
+        }
+    }
+    out.items_view().to_vec()
+}

@@ -4,26 +4,22 @@ priv const USAGE: str = """
 task-cost --since DAY [--until DAY] [--rows | --turns]: what each board task cost and which models worked on it.
 
 Every dollar is T3's own figure from `t3 usage cost` (API-equivalent, UTC days). Each row of it (day, provider,
-model) goes to the chats whose calls used that model that day (from local usage caches when present, else finished turns), each for its part of the tokens T3 counted.
-A chat is placed on a task by its links, and each cost says which link placed it:
-  given to       the board item has a "Given to: <chat>" line
-  pull request   a pull request linked to the chat has a "Plane: KEY" line
-  review title   the chat reviews a pull request named in its title, and that has a "Plane: KEY" line
-  title          the chat's title names the item, e.g. "(AGENT-713)"
-  message        a message that gave the chat work gives it an item: "AGENT-7: ..." or an "Item:" line. It counts from
-                 the owner, the chats titled Coordinator or Main, the parent chat, and as the chat's first message
-  parent chat    the chat has none of these, and a parent chat has (helpers, delegates)
-A chat tied to several tasks is split by time: each turn goes to the task given last before it began ("Given to:"
-comments and messages), which holds for a day unless renewed, and the line says since when. Turns before the first known time, after a message for several
-tasks or one that only names another task, or during which the task changed stay "several tasks", also in a chat that
-only a dated comment or message ties to a task. Main and the Coordinator with their helpers
-("all tasks") and workflow checks and landings ("checks") are shared. They, "several tasks", chats with
-no link, and cost that no counted turn accounts for ("no turn", such as use outside T3 or unmapped sessions) stand on lines of their own; nothing is spread by guess. Lines add up to T3's total.
+model) goes to the turns whose calls used that model that day (from local usage caches when present, else finished turns), each for its part of the tokens T3 counted.
+A turn's job is read from what was written down, never guessed. The first of these that is there counts:
+  written       the message that started the turn has a line "Job: AGENT-7", "Job: checks" or "Job: as CHAT at TIME"
+                (whatever that chat worked on then). The last such line counts. An older brief may have an "Item:" or
+                "Board item:" line with one key in its first 8 lines instead
+  several jobs  that line names more than one ("Job: AGENT-7, AGENT-8") and they are not the same; the cost is not split
+  inherited     the chat's last such line, or board comment "Given to: CHAT", before the turn began
+  from parent   what the parent chat worked on when it made this chat (helpers, delegates)
+  shared        Main and the Coordinator with their helpers ("all tasks"), and chats of a workflow ("checks")
+  no record     none of these. Days before 31 December 2026 have few records, so more of their cost stands here
+"no turn" is cost that no counted turn accounts for, such as use outside T3 or unmapped sessions. Lines add up to T3's total.
 
---rows prints tab-separated lines: day, task, link, provider/model, micro-dollars, chat.
---turns prints the provider turn ID and job for each counted turn, separated by a tab.
+--rows prints tab-separated lines: day, task, link (the words above), provider/model, micro-dollars, chat.
+--turns prints for each turn, separated by tabs: turn ID, job, link, start time, end time (empty while it runs).
 It reads T3's database read-only and prints no message text.
-Exit 0: done (a repository GitHub could not read is named on stderr). 1: T3 or the board could not be read as expected. 2: bad arguments or the sum is off.
+Exit 0: done. 1: T3 or the board could not be read as expected. 2: bad arguments or the sum is off.
 """
 
 priv fn out(s: str) needs { std.sys.Stdio } {
@@ -55,14 +51,42 @@ priv fn q(db: str, sql: str, p1: str, p2: str, nparams: i32, ncols: i32) -> Vec<
 priv const COST_HEAD: str = "select json_extract(?1,'$.contractVersion'), json_extract(?1,'$.timeZone'), coalesce(json_extract(?1,'$.costUsd'),0), coalesce(json_extract(?1,'$.unpricedRecords'),0)"
 priv const COST_ROWS: str = "select json_extract(value,'$.day'), json_extract(value,'$.provider'), json_extract(value,'$.model'), coalesce(json_extract(value,'$.costUsd'),0), coalesce(json_extract(value,'$.categoryCostUsd.input'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheRead'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheWrite'),0), coalesce(json_extract(value,'$.categoryCostUsd.output'),0), coalesce(json_extract(value,'$.totals.uncachedInputTokens'),0), coalesce(json_extract(value,'$.totals.cachedInputTokens'),0), coalesce(json_extract(value,'$.totals.cacheCreationTokens'),0), coalesce(json_extract(value,'$.totals.outputTokens'),0), coalesce(json_extract(value,'$.t3CostUsd'),0) from json_each(?1,'$.buckets')"
 /// Turns have no index on time: start from the provider threads updated since the day before `since` so cross-midnight and open turns are found.
-priv const TURNS_EXT: str = "with x as (select t.provider_turn_id id, t.provider_thread_id pth, t.thread_id th, coalesce(substr(t.completed_at,1,10), substr(t.started_at,1,10), '') d, coalesce(t.started_at,t.completed_at,'') st, coalesce(t.completed_at,'') en, p.driver dr, json_extract(t.payload_json,'$.turnTokenUsage') u, coalesce(json_extract(t.payload_json,'$.nativeTurnRef.nativeId'),'') nat from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id where p.updated_at >= ?1 and (t.completed_at >= ?1 or t.completed_at is null) and coalesce(t.started_at,t.completed_at) < ?2) select th, d, dr, coalesce(m.value,''), coalesce(json_extract(u,'$.inputTokens'),0), coalesce(json_extract(u,'$.cachedInputTokens'),0), coalesce(json_extract(u,'$.cacheCreationTokens'),0), coalesce(json_extract(u,'$.outputTokens'),0), case when u is null or json_extract(u,'$.usageStatus') = 'unavailable' then 1 else 0 end, st, en, x.id, x.pth, x.nat from x left join json_each(json_extract(x.u,'$.models')) m"
-priv const PROVIDER_THREADS: str = "select provider_thread_id, thread_id, driver, coalesce(json_extract(payload_json,'$.nativeThreadRef.nativeId'),'') from orchestration_v2_projection_provider_threads where updated_at >= ?1"
-priv const THREAD_COLS: str = "select thread_id, coalesce(json_extract(payload_json,'$.lineage.parentThreadId'),''), title, coalesce((select group_concat(json_extract(value,'$.repository') || '#' || json_extract(value,'$.number'), ' ') from json_each(payload_json,'$.pullRequests')),''), created_at, coalesce(json_extract(payload_json,'$.lineage.workflowStep'),0) from orchestration_v2_projection_threads"
-priv const PR_ROWS: str = "select json_extract(value,'$.number'), coalesce(json_extract(value,'$.body'),'') from json_each(?1)"
-/// The item's own text has no time ("Given to:" there is a link, not an event); each comment has one.
-priv const GIVEN_ROWS: str = "select k, at, tx, coalesce(strftime('%Y-%m-%dT%H:%M:%f',at,'+1 day'),'') from (select json_extract(i.value,'$.key') k, '' at, json_extract(i.value,'$.text') tx from json_each(?1) i union all select json_extract(i.value,'$.key'), json_extract(c.value,'$.created_at'), json_extract(c.value,'$.text') from json_each(?1) i, json_each(i.value,'$.comments') c) where tx like '%Given to:%'"
-/// Messages that can give work: from the owner, Main, the Coordinator or the parent chat, and each chat's first one.
-priv const MESSAGES: str = "select m.thread_id, m.created_at, substr(json_extract(m.payload_json,'$.text'),1,2000), m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id), strftime('%Y-%m-%dT%H:%M:%f',m.created_at,'+1 day') from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_threads s on s.thread_id = json_extract(m.payload_json,'$.senderThreadId') where t.title not in ('Coordinator','Main') and m.role = 'user' and substr(json_extract(m.payload_json,'$.text'),1,2000) glob '*[A-Z][A-Z]-[0-9]*' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (s.title in ('Coordinator','Main') or s.thread_id = json_extract(t.payload_json,'$.lineage.parentThreadId') or json_extract(m.payload_json,'$.createdBy') = 'user' or m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id)) order by m.created_at"
+priv const TURNS_EXT: str = "with x as (select t.provider_turn_id id, t.provider_thread_id pth, t.thread_id th, coalesce(substr(t.completed_at,1,10), substr(t.started_at,1,10), '') d, coalesce(t.started_at,t.completed_at,'') st, coalesce(t.completed_at,'') en, p.driver dr, coalesce(a.run_id,'') run, json_extract(t.payload_json,'$.turnTokenUsage') u, coalesce(json_extract(t.payload_json,'$.nativeTurnRef.nativeId'),'') nat from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id left join orchestration_v2_projection_run_attempts a on a.attempt_id = t.run_attempt_id where p.updated_at >= ?1 and (t.completed_at >= ?1 or t.completed_at is null) and coalesce(t.started_at,t.completed_at) < ?2) select th, d, dr, coalesce(m.value,''), coalesce(json_extract(u,'$.inputTokens'),0), coalesce(json_extract(u,'$.cachedInputTokens'),0), coalesce(json_extract(u,'$.cacheCreationTokens'),0), coalesce(json_extract(u,'$.outputTokens'),0), case when u is null or json_extract(u,'$.usageStatus') = 'unavailable' then 1 else 0 end, st, en, x.id, x.pth, x.nat, x.run from x left join json_each(json_extract(x.u,'$.models')) m"
+priv const PROVIDER_THREADS: str = "select provider_thread_id, driver, coalesce(json_extract(payload_json,'$.nativeThreadRef.nativeId'),'') from orchestration_v2_projection_provider_threads where updated_at >= ?1"
+/// The chats of a JSON list of ids.
+priv const CHATS: str = "select t.thread_id, coalesce(json_extract(t.payload_json,'$.lineage.parentThreadId'),''), t.title, t.created_at, coalesce(json_extract(t.payload_json,'$.lineage.workflowStep'),0) from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value"
+/// The messages of those chats that may name a job. A message that started a run counts from the run's start, because it may have waited; one into a running
+/// turn counts from when it came. A helper's report back is not an order, whatever lines it quotes. Main and the Coordinator need none.
+priv const RECORDS: str = "select th, run, at, tx from (select m.thread_id th, coalesce(r.run_id,'') run, case when r.run_id is null then m.created_at else json_extract(r.payload_json,'$.startedAt') end at, json_extract(m.payload_json,'$.text') tx from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_runs r on r.run_id = m.run_id and json_extract(r.payload_json,'$.userMessageId') = m.message_id where t.title not in ('Coordinator','Main') and m.role = 'user' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (instr(char(10) || json_extract(m.payload_json,'$.text'), char(10) || 'Job:') or instr(char(10) || json_extract(m.payload_json,'$.text'), char(10) || 'Item:') or instr(char(10) || json_extract(m.payload_json,'$.text'), char(10) || 'Board item:'))) where at is not null"
+priv const GIVEN_ROWS: str = "select json_extract(i.value,'$.key'), json_extract(c.value,'$.created_at'), json_extract(c.value,'$.text') from json_each(?1) i, json_each(i.value,'$.comments') c where json_extract(c.value,'$.text') like '%Given to:%'"
+
+priv fn quoted(ids: [str]) -> str {
+    let list: Vec<str> = []
+    for id in ids { list.push("\"${id}\"") }
+    "[${std.text.join(list, ",")}]"
+}
+
+/// The chats of these turns, with every chat they point to, and all their records over their whole life: the first day asked for must not change a placement.
+priv fn read_book(db: str, spans: Map<str, Span>) -> Map<str, Chat> needs { std.sys.Env, std.sys.Process, sqlite.SqlShim } fails { Stop } {
+    let book: Map<str, Chat> = Map.new()
+    let first: Set<str> = Set.new()
+    spans.for_each { _id, span => let _ = first.insert(span.thread.clone()) }
+    let ids = first.items_view().to_vec()
+    while !ids.is_empty() {
+        for id in ids { book.insert(id.clone(), Chat { records: [] }) }
+        let list = quoted(ids.view_of())
+        take_chats(mut book, q(db, CHATS, list, "", 1, 5)?)
+        take_messages(mut book, q(db, RECORDS, list, "", 1, 4)?)
+        ids = unread(book)
+    }
+    let projects = std.sys.Env.var("TASK_COST_PROJECTS") ?? "AGENT"
+    let plane_item = std.sys.Env.var("TASK_COST_PLANE_ITEM") ?? "plane-item"
+    for project in projects.split(",") {
+        take_given(mut book, q(db, GIVEN_ROWS, run(plane_item, ["list", project.trim(), "--comments-since", "2020-01-01"])?, "", 1, 3)?)
+    }
+    in_order(mut book)
+    book
+}
 
 priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } fails { Stop } {
     let home = std.sys.Env.var("HOME") ?? ""
@@ -104,33 +128,31 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
     // Provider threads: session UUID -> provider_thread_id.
     let sess_to_pth: Map<str, str> = Map.new()
     if has_ag || has_scan {
-        let ptflat = q(db, PROVIDER_THREADS, prev_day, "", 1, 4)?
+        let ptflat = q(db, PROVIDER_THREADS, prev_day, "", 1, 3)?
         let pi = 0u64
-        while pi + 4u64 <= ptflat.len() {
+        while pi + 3u64 <= ptflat.len() {
             let pth = ptflat[pi].clone()
-            let prov = cost_provider(ptflat[pi + 2u64])
-            let nid = ptflat[pi + 3u64].clone()
+            let prov = cost_provider(ptflat[pi + 1u64])
+            let nid = ptflat[pi + 2u64].clone()
             if !nid.is_empty() {
                 let sk = "${prov}\t${nid}"
                 if sess_to_pth.lookup(sk) is .None { sess_to_pth.insert(sk, pth) }
             }
-            pi = pi + 4u64
+            pi = pi + 3u64
         }
     }
 
     // Turns and their windows (from prev_day so cross-midnight and open turns are included).
-    let tflat = q(db, TURNS_EXT, prev_day, next_day, 2, 14)?
+    let tflat = q(db, TURNS_EXT, prev_day, next_day, 2, 15)?
     let turns: Vec<Turn> = []
-    let spans: Vec<Span> = []
+    let spans: Map<str, Span> = Map.new()
     let sqlite_turns: Vec<Turn> = []
-    let sqlite_spans: Vec<Span> = []
     let windows_by_pth: Map<str, Vec<TurnWindow>> = Map.new()
-    let seen_win: Set<str> = Set.new()
     let empty_turns: Set<str> = Set.new()
     let recovered_turns: Set<str> = Set.new()
     let main_cached_turns: Set<str> = Set.new()
     let j = 0u64
-    while j + 14u64 <= tflat.len() {
+    while j + 15u64 <= tflat.len() {
         let th = tflat[j].clone()
         let day = tflat[j + 1u64].clone()
         let prov = cost_provider(tflat[j + 2u64])
@@ -147,24 +169,19 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
                 sess_to_pth.insert("antigravity\t${nat[0u64..colon]}", pth.clone())
             }
         }
-        if seen_win.insert(tid.clone()) {
+        if !spans.contains(tid) {
+            spans.insert(tid.clone(), Span { thread: th, run: tflat[j + 14u64].clone(), start: st.clone(), end: en.clone() })
             let ws = windows_by_pth.lookup(pth) ?? []
             ws.push(TurnWindow {
                 start_ms: parse_iso_ms(st),
                 end_ms: parse_iso_ms(en),
                 has_end: !en.is_empty(),
                 id: tid.clone(),
-                thread: th.clone(),
-                start_iso: st.clone(),
-                end_iso: if en.is_empty() { st.clone() } else { en.clone() },
             })
             windows_by_pth.insert(pth.clone(), ws)
         }
         let in_range = if !en.is_empty() { en >= since && en < next_day } else { st >= since && st < next_day }
-        if assignments {
-            turns.push(Turn { thread: th, day: day, provider: prov, model: model, tokens: [0u64, 0u64, 0u64, 0u64] })
-            spans.push(Span { id: tid, start: st.clone(), end: if en.is_empty() { st } else { en } })
-        } else if in_range {
+        if !assignments && in_range {
             if unavail {
                 let _ = empty_turns.insert(tid)
             } else {
@@ -172,11 +189,10 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
                 let cached = u64_of(tflat[j + 5u64])
                 let written_tok = u64_of(tflat[j + 6u64])
                 let fresh = if all_in > cached + written_tok { all_in - cached - written_tok } else { 0u64 }
-                sqlite_turns.push(Turn { thread: th, day: day, provider: prov, model: model, tokens: [fresh, cached, written_tok, u64_of(tflat[j + 7u64])] })
-                sqlite_spans.push(Span { id: tid, start: st.clone(), end: if en.is_empty() { st } else { en } })
+                sqlite_turns.push(Turn { payer: tid, day: day, provider: prov, model: model, tokens: [fresh, cached, written_tok, u64_of(tflat[j + 7u64])] })
             }
         }
-        j = j + 14u64
+        j = j + 15u64
     }
 
     if !assignments && (has_ag || has_scan) {
@@ -204,8 +220,7 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
             match sess_to_pth.lookup(sk) {
                 .None => {
                     if call.keep_unmapped && in_window {
-                        turns.push(Turn { thread: "", day: cday, provider: cprov, model: cmodel, tokens: ctoks })
-                        spans.push(Span { id: "", start: "", end: "" })
+                        turns.push(Turn { payer: "", day: cday, provider: cprov, model: cmodel, tokens: ctoks })
                     }
                 }
                 .Some(pth) => {
@@ -215,14 +230,12 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
                             let _ = recovered_turns.insert(m.id.clone())
                             if !call.is_subagent { let _ = main_cached_turns.insert(m.id.clone()) }
                             if in_window {
-                                turns.push(Turn { thread: m.thread, day: cday, provider: cprov, model: cmodel, tokens: ctoks, nearest: m.nearest })
-                                spans.push(Span { id: m.id, start: m.start_iso, end: m.end_iso })
+                                turns.push(Turn { payer: m.id, day: cday, provider: cprov, model: cmodel, tokens: ctoks, nearest: m.nearest })
                             }
                         }
                         .None => {
                             if call.keep_unmapped && in_window {
-                                turns.push(Turn { thread: "", day: cday, provider: cprov, model: cmodel, tokens: ctoks })
-                                spans.push(Span { id: "", start: "", end: "" })
+                                turns.push(Turn { payer: "", day: cday, provider: cprov, model: cmodel, tokens: ctoks })
                             }
                         }
                     }
@@ -230,78 +243,18 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
             }
         }
     }
-    if !assignments {
-        for si in 0u64..sqlite_turns.len() {
-            if !main_cached_turns.contains(sqlite_spans[si].id) {
-                turns.push(sqlite_turns[si].clone())
-                spans.push(sqlite_spans[si].clone())
-            }
-        }
-    }
+    for t in sqlite_turns { if !main_cached_turns.contains(t.payer) { turns.push(t.clone()) } }
 
     let no_count = 0u64
     for tid in empty_turns.items_view() {
         if !recovered_turns.contains(tid) { no_count = no_count + 1u64 }
     }
-    let read = Read { turns: turns, spans: spans, no_count: no_count }
-
-    // Chats: parent, title, pull requests. Parents may be older; read them one by one.
-    let c = Chats { parents: Map.new(), links: Map.new(), prs: Map.new(), seen: Set.new(), created: Map.new(), shared: Set.new(), checks: Set.new(), reviews: Map.new() }
-    take(mut c, q(db, "${THREAD_COLS} where updated_at >= ?1", prev_day, "", 1, 6)?)
-    let todo: Vec<str> = []
-    for t in read.turns.view_of() { if !t.thread.is_empty() && !c.seen.contains(t.thread) { todo.push(t.thread.clone()) } }
-    c.parents.for_each { th, p => if !c.seen.contains(p) { todo.push(p.clone()) } }
-    let guard = 0u64
-    while !todo.is_empty() && guard < 100000u64 {
-        let th = todo.pop() catch { _ => break }
-        guard = guard + 1u64
-        if c.seen.contains(th) { continue }
-        take(mut c, q(db, "${THREAD_COLS} where thread_id = ?1", th, "", 1, 6)?)
-        if !c.seen.contains(th) { let _ = c.seen.insert(th.clone()) }
-        let p = c.parents.lookup(th) ?? ""
-        if !p.is_empty() && !c.seen.contains(p) { todo.push(p) }
+    let book = read_book(db, spans)?
+    if assignments {
+        out(turn_lines(spans, book))
+        return 0u8
     }
-
-    // Pull requests: their "Plane:" lines.
-    let repos: Set<str> = Set.new()
-    let named = c.prs.keys()
-    for pr in c.reviews.keys_view() { named.push(pr.clone()) }
-    for pr in named.view_of() {
-        let hash = pr.find("#") catch { _ => continue }
-        let _ = repos.insert(pr[0u64..hash].clone())
-    }
-    let unread_repos: Vec<str> = []
-    for repo in repos.items_view() {
-        let json = try { run("gh", ["pr", "list", "-R", repo.clone(), "--state", "all", "--limit", "6000", "--json", "number,body"])? } catch {
-            _ => {
-                unread_repos.push(repo.clone())
-                continue
-            }
-        }
-        let pflat = q(db, PR_ROWS, json, "", 1, 2)?
-        take_pulls(mut c, repo, pflat)
-    }
-
-    // The board: every "Given to:" line, with the time of each comment. All items, so that a period and one day of it agree.
-    let events: Map<str, Vec<Event>> = Map.new()
-    let projects = std.sys.Env.var("TASK_COST_PROJECTS") ?? "AGENT"
-    let plane_item = std.sys.Env.var("TASK_COST_PLANE_ITEM") ?? "plane-item"
-    for project in projects.split(",") {
-        let given = q(db, GIVEN_ROWS, run(plane_item, ["list", project.trim(), "--comments-since", "2020-01-01"])?, "", 1, 4)?
-        take_given(mut c, mut events, given)
-    }
-
-    // The messages that gave work.
-    // Of every chat read, parents included, and over their whole life: the first day asked for must not change a placement.
-    let ids: Vec<str> = []
-    for th in c.seen.items_view() { ids.push("\"${th}\"") }
-    let mflat = q(db, MESSAGES, "[${std.text.join(ids, ",")}]", "", 1, 5)?
-    take_messages(mut events, mflat)
-
-    if !unread_repos.is_empty() {
-        std.sys.Stdio.eprintln("task-cost: GitHub could not read ${std.text.join(unread_repos, ", ")}; their pull requests placed nothing")
-    }
-    let made = written(since, until, rows, assignments, total, unpriced, costs, move read, move c, move events)
+    let made = written(since, until, rows, total, unpriced, costs, Read { turns: turns, spans: spans, no_count: no_count }, book)
     out(made.text)
     if made.off {
         std.sys.Stdio.eprintln("task-cost: the lines do not add up to T3's total of ${money(total)}")
@@ -310,7 +263,7 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
     0u8
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     provide { sqlite.SqlShim } { cli() }
 }
 

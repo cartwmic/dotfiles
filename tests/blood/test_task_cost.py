@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blood/task-cost: end-to-end tests of the installed launcher, compiled binary, SQLite queries, board reader and GitHub wiring.
+"""blood/task-cost: end-to-end tests of the installed launcher, compiled binary, SQLite queries and board reader.
 
     python3 tests/blood/test_task_cost.py -v
 """
@@ -89,48 +89,36 @@ class TaskCostCli(unittest.TestCase):
             bucket("2026-01-02", "claude", OPUS, 10.0, 100, t3_dollars=10.0),
             bucket("2026-01-02", "antigravity", NEON, 3.0, 30, t3_dollars=3.0),
         ]
-        self.board_items = [
-            {
-                "key": "AGENT-485",
-                "text": "Board item",
-                "comments": [{"created_at": "2026-01-01T14:00:00.000Z", "text": "Given to: late"}],
-            }
-        ]
+        self.comments = [{"created_at": "2026-01-01T14:00:00.123456Z", "text": "The date is lifted. Given to: late. No new sources"}]
 
-        self.chat("lead", "Build it (AGENT-1)")
-        self.turn("lead", "2026-01-01T10", 100)  # 100/200 of $8 = $4
-        self.chat("helper", "Read files", parent="lead")
-        self.turn("helper", "2026-01-01T11", 50)  # 50/200 of $8 = $2
+        self.chat("lead", "Lead (AGENT-99)")
+        self.message("lead", "2026-01-01T10", "Seat: Lead\nBoard item: AGENT-1 (see AGENT-1)", starts="2026-01-01T10")
+        self.turn("lead", "2026-01-01T10", 100)  # 100/200 of $8 = $4, written
+        self.chat("helper", "Read files", parent="lead", created_at="2026-01-01T10:30:00.000Z")
+        self.message("lead", "2026-01-01T13", "AGENT-1 is done, now the next.\nJob: AGENT-3", starts="2026-01-01T13")
+        self.turn("helper", "2026-01-01T15", 50)  # $2 -> AGENT-1: its parent was on that when it was made
         self.chat("main", "Main")
-        self.turn("main", "2026-01-01T12", 25)  # 25/200 of $8 = $1
-
-        self.chat("review", "Review o/r#7 neon")
-        self.turn("review", "2026-01-02T12", 30, "antigravity", NEON + "-medium")  # $3 -> AGENT-1
-        self.chat("landing", "Land AGENT-1", workflow=True)
-        self.turn("landing", "2026-01-02T09", 10)  # $1 -> checks
-        # Helper given "Item: AGENT-7/8" must stay "several tasks" rather than going to AGENT-7 or its parent.
-        self.chat("multi_helper", "Helper brief", parent="lead")
-        self.message("multi_helper", "2026-01-02T08", "Item: AGENT-7/8\nDo both")
-        self.turn("multi_helper", "2026-01-02T09", 10)  # $1 -> several tasks
-        # Neutral first message, then a mention of AGENT-485 before the dated board comment:
-        # Turn 1 (11:00, before the 14:00 board comment) must stay "several tasks" (before the first known time);
-        # Turn 2 (day 2, after the 14:00 board comment) can ONLY go to AGENT-485 via the dated board comment.
+        self.message("main", "2026-01-01T12", "A card is answered.\nJob: AGENT-3", starts="2026-01-01T12")
+        self.turn("main", "2026-01-01T12", 25)  # $1 -> all tasks, whatever the message says
         self.chat("late", "Late chat")
-        self.message("late", "2026-01-01T08", "Start looking at the logs")
-        self.message("late", "2026-01-01T09", "Do not widen AGENT-485")
-        self.turn("late", "2026-01-01T11", 25)  # 25/200 of $8 = $1 -> several tasks (before 14:00 board comment)
-        self.turn("late", "2026-01-02T10", 20)  # $2 -> AGENT-485 (after 14:00 Given to comment)
-        # Older parent updated before 2026-01-02 so single-day --since 2026-01-02 must still load its history.
-        self.chat("old_parent", "Old lead", updated_at="2025-12-30T10:00:00.000Z", created_at="2025-12-30T09:00:00.000Z")
-        self.message("old_parent", "2025-12-30T10", "AGENT-9: old parent task")
-        self.chat("old_child", "Child of old", parent="old_parent", created_at="2025-12-30T11:00:00.000Z")
-        self.turn("old_child", "2026-01-02T10", 10)  # $1 -> AGENT-9
-        # Long chat given AGENT-2 on day 1, then AGENT-3/4 on day 2.
-        self.chat("long", "Long chat")
-        self.message("long", "2026-01-01T20", "AGENT-2: do this")
-        self.turn("long", "2026-01-02T10", 20)  # $2 -> AGENT-2
-        self.message("long", "2026-01-02T11", "AGENT-3/4: do both")
-        self.turn("long", "2026-01-02T12", 30)  # $3 -> several tasks
+        self.message("late", "2026-01-01T09", "Start on AGENT-486", starts="2026-01-01T11")
+        self.turn("late", "2026-01-01T11", 25)  # $1 -> no record: the board comment came after it
+
+        self.turn("late", "2026-01-02T10", 20)  # $2 -> AGENT-485, inherited from the board comment
+        self.chat("review", "Review o/r#7 neon", workflow=True)
+        self.message("review", "2026-01-02T12", "Seat: Reviewer\nJob: as lead at 2026-01-01T12:00:00Z\nRead it", starts="2026-01-02T12")
+        self.turn("review", "2026-01-02T12", 30, "antigravity", NEON + "-medium")  # $3 -> AGENT-1
+        self.chat("vouch", "Vouch AGENT-1", workflow=True)
+        self.turn("vouch", "2026-01-02T09", 10)  # $1 -> checks
+        # Asked for by a chat that had no turn on these days and was last changed before them: it must be read all the same.
+        self.chat("old_asker", "Old lead", updated_at="2025-12-30T10:00:00.000Z", created_at="2025-12-30T09:00:00.000Z")
+        self.message("old_asker", "2025-12-30T10", "Job: AGENT-9.", starts="2025-12-30T10")
+        self.chat("wake", "Woken chat")
+        self.message("wake", "2026-01-02T10", "[run-and-wake k:1] job finished: exit 0\nJob: as old_asker at 2025-12-30T11:00:00Z", starts="2026-01-02T10")
+        self.turn("wake", "2026-01-02T10", 20)  # $2 -> AGENT-9
+        self.chat("typed", "AGENT-77 by hand")
+        self.message("typed", "2026-01-02T12", "AGENT-77: look at this. Is this brief right?\n1\n2\n3\n4\n5\n6\n7\nItem: AGENT-78", starts="2026-01-02T12")
+        self.turn("typed", "2026-01-02T12", 50)  # $5 -> no record
 
     def chat(
         self,
@@ -141,7 +129,7 @@ class TaskCostCli(unittest.TestCase):
         updated_at: str | None = None,
         created_at: str = "2026-01-01T10:30:00.000Z",
     ) -> None:
-        payload = {"lineage": {"parentThreadId": parent, "workflowStep": workflow}, "pullRequests": []}
+        payload = {"lineage": {"parentThreadId": parent, "workflowStep": workflow}}
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_threads",
@@ -156,13 +144,14 @@ class TaskCostCli(unittest.TestCase):
         ref = f"{chat}-{hour}-{tokens}"
         usage = {"turnTokenUsage": {"usageStatus": "complete", "models": [model], "inputTokens": 0, "cachedInputTokens": 0,
                                     "cacheCreationTokens": 0, "outputTokens": tokens}}
+        t3_store.add(self.t3_home, "orchestration_v2_projection_run_attempts", attempt_id=ref, run_id=f"{chat}-{hour}")
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_provider_threads",
             provider_thread_id=ref,
             driver=driver,
-            provider_instance_id=driver,
             updated_at=self.last,
+            payload_json="{}",
         )
         t3_store.add(
             self.t3_home,
@@ -170,28 +159,35 @@ class TaskCostCli(unittest.TestCase):
             provider_turn_id=ref,
             provider_thread_id=ref,
             thread_id=chat,
+            run_attempt_id=ref,
             started_at=f"{hour}:10:00.000Z",
             completed_at=f"{hour}:20:00.000Z",
             payload_json=json.dumps(usage),
         )
 
-    def message(self, chat: str, hour: str, text: str) -> None:
+    def message(self, chat: str, hour: str, text: str, *, starts: str | None = None, **more: object) -> None:
+        """A message that came at `hour` and started the run that began at `starts`, or came into a running turn."""
+        message = f"{chat}-{hour}-message"
+        if starts:
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", run_id=f"{chat}-{starts}",
+                         payload_json=json.dumps({"userMessageId": message, "startedAt": f"{starts}:10:00.000Z"}))
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_messages",
             thread_id=chat,
             created_at=f"{hour}:00:00.000Z",
-            message_id=f"{chat}-{hour}",
+            message_id=message,
+            run_id=f"{chat}-{starts}" if starts else None,
             role="user",
-            payload_json=json.dumps({"text": text, "createdBy": "user"}),
+            payload_json=json.dumps({"text": text, **more}),
         )
 
-    def run_it(self, *args: str, github: bool = True, home: Path | None = None,
+    def run_it(self, *args: str, home: Path | None = None,
                command: Path = LAUNCHER) -> subprocess.CompletedProcess:
         bin_dir = self.dir / "bin"
         bin_dir.mkdir(exist_ok=True)
         (self.dir / "costs.json").write_text(json.dumps(self.costs), encoding="utf-8")
-        (self.dir / "board.json").write_text(json.dumps(self.board_items), encoding="utf-8")
+        (self.dir / "board.json").write_text(json.dumps([{"key": "AGENT-485", "text": "Given to: typed", "comments": self.comments}]), encoding="utf-8")
         self.plane_args_file = self.dir / "plane-args.json"
         programs = {
             "t3": (
@@ -201,7 +197,6 @@ class TaskCostCli(unittest.TestCase):
                 f"b = [x for x in json.load(open({str(self.dir / 'costs.json')!r})) if s <= x['day'] <= u]\n"
                 "print(json.dumps({'contractVersion': 6, 'timeZone': 'UTC', 'costUsd': sum(x['costUsd'] for x in b), 'unpricedRecords': 0, 'buckets': b}))"
             ),
-            "gh": "print('[{\"number\":7,\"body\":\"Plane: AGENT-1\"}]')" if github else "raise SystemExit('no access')",
             "plane-item": (
                 "import json, sys\n"
                 f"open({str(self.plane_args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
@@ -227,92 +222,100 @@ class TaskCostCli(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return sorted(line.split("\t") for line in done.stdout.splitlines())
 
-    def test_period_report_via_launcher_shows_tasks_models_and_reserves_outside_cost(self) -> None:
+    def placed(self, chat: str, *days: str) -> list[tuple[str, str]]:
+        """Job and link of the chat's turns, in order of time."""
+        done = self.run_it("--since", days[0], "--until", days[-1], "--turns")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        turns = sorted((line.split("\t") for line in done.stdout.splitlines()), key=lambda t: t[3])
+        return [(job, how) for turn, job, how, _start, _end in turns if turn.startswith(f"{chat}-")]
+
+    def test_period_report_shows_what_placed_the_cost_and_reserves_outside_cost(self) -> None:
         done = self.run_it("--since", "2026-01-01", "--until", "2026-01-02")
         self.assertEqual(done.returncode, 0, done.stderr)
         text = " ".join(done.stdout.split())
-        # Total: $23.00. On one task: AGENT-1 ($9) + AGENT-2 ($2) + AGENT-485 ($2) + AGENT-9 ($1) = $14.
-        # Shared: main ($1) + landing ($1) = $2. Cannot be told: several tasks ($5) + no turn ($2) = $7.
         for part in (
             "T3's total $23.00",
             "Sum of the lines $23.00",
-            "On one task $14.00",
-            "Shared $2.00",
-            "Cannot be told $7.00",
+            "Written for the turn $9.00 39.1%",  # lead $4, review $3, wake $2
+            "Inherited from the chat's last job $2.00 8.7%",  # late
+            "From the parent chat $2.00 8.7%",  # helper
+            "Shared $2.00 8.7%",
             "all tasks $1.00",
             "checks $1.00",
-            "several tasks $5.00",
-            "no turn $2.00",
-            "Tasks with cost: 4",
+            "No record $6.00 26.1%",  # late's first turn $1, typed $5
+            "No turn $2.00 8.7%",
+            "Tasks with cost: 3",
         ):
             self.assertIn(part, text)
         self.assertRegex(text, rf"AGENT-1 \$9\.00 (claude/{OPUS}, antigravity/{NEON}|antigravity/{NEON}, claude/{OPUS})")
-        self.assertIn(f"AGENT-2 $2.00 claude/{OPUS}", text)
         self.assertIn(f"AGENT-485 $2.00 claude/{OPUS}", text)
-        self.assertIn(f"AGENT-9 $1.00 claude/{OPUS}", text)
-        self.assertNotIn("AGENT-7 ", text)
+        self.assertIn(f"AGENT-9 $2.00 claude/{OPUS}", text)
+        for guess in ("AGENT-77", "AGENT-78", "AGENT-99", "AGENT-486"):
+            self.assertNotIn(guess, text)
         self.assertEqual(json.loads(self.plane_args_file.read_text(encoding="utf-8")), ["list", "AGENT", "--comments-since", "2020-01-01"])
-        # Confirm placement on both sides of the dated board comment in --rows output.
-        rows = self.rows("--since", "2026-01-01", "--until", "2026-01-02")
-        late_day1 = [r for r in rows if r[0] == "2026-01-01" and r[5] == "late"]
-        late_day2 = [r for r in rows if r[0] == "2026-01-02" and r[5] == "late"]
-        self.assertEqual(len(late_day1), 1)
-        self.assertEqual(late_day1[0][1], "several tasks")
-        self.assertIn("before the first known time: AGENT-485", late_day1[0][2])
-        self.assertEqual(len(late_day2), 1)
-        self.assertEqual(late_day2[0][1], "AGENT-485")
-        self.assertEqual(late_day2[0][2], "given to")
+
+    def test_a_message_that_waited_counts_from_its_own_run(self) -> None:
+        self.chat("queue", "Queue")
+        self.message("queue", "2026-01-02T01", "Job: AGENT-1", starts="2026-01-02T01")
+        self.message("queue", "2026-01-02T02", "Next.\nJob: AGENT-2", starts="2026-01-02T05")
+        self.message("queue", "2026-01-02T03", "Any news?", starts="2026-01-02T04")
+        for hour in ("01", "04", "05"):
+            self.turn("queue", f"2026-01-02T{hour}", 1)
+        self.assertEqual(self.placed("queue", "2026-01-02"), [("AGENT-1", "written"), ("AGENT-1", "inherited"), ("AGENT-2", "written")])
+
+    def test_a_held_bundle_takes_its_last_line_and_a_message_into_a_running_turn_counts_after_it(self) -> None:
+        self.chat("held", "Held")
+        self.message("held", "2026-01-02T01", "Messages received while held:\n\n[1] From agent:\ngreen\nJob: AGENT-1\n\n[2] From agent:\nread\nJob: AGENT-2\n",
+                     starts="2026-01-02T01")
+        self.message("held", "2026-01-02T02", "Stop, take this.\nJob: AGENT-3")
+        for hour in ("01", "03"):
+            self.turn("held", f"2026-01-02T{hour}", 1)
+        self.assertEqual(self.placed("held", "2026-01-02"), [("AGENT-2", "written"), ("AGENT-3", "inherited")])
+
+    def test_a_helpers_report_that_quotes_a_job_line_gives_no_job(self) -> None:
+        self.message("lead", "2026-01-02T01", "Delegated task [completed]:\nThe brief is\nJob: AGENT-7", starts="2026-01-02T01", delegatedCompletion={"taskId": "x"})
+        self.turn("lead", "2026-01-02T01", 1)
+        self.assertEqual(self.placed("lead", "2026-01-02")[-1], ("AGENT-3", "inherited"))
 
     def test_breakdown_joins_both_days_across_a_dated_handoff(self) -> None:
-        self.chat("switch", "Task AGENT-1")
-        self.message("switch", "2026-01-01T11", "AGENT-1: begin")
+        self.chat("switch", "Task")
+        self.message("switch", "2026-01-01T12", "Job: AGENT-1", starts="2026-01-01T12")
         self.turn("switch", "2026-01-01T12", 2)
-        self.board_items[0]["comments"].append({"created_at": "2026-01-02T02:00:00Z", "text": "Given to: switch"})
+        self.comments.append({"created_at": "2026-01-02T02:00:00Z", "text": "Given to: switch"})
         self.turn("switch", "2026-01-02T03", 3)
         self.turn("switch", "2026-01-02T04", 5)
         result = self.run_it("--breakdown", "--since", "2026-01-01", "--until", "2026-01-02",
                              "--thread", "switch", "--through", "2026-01-02T03:20:00Z",
                              command=REPO / "dot_local/bin/executable_role-cost")
         self.assertEqual(result.returncode, 0, result.stderr)
-        rows = json.loads(result.stdout)["rows"]
-        self.assertEqual([(r["day"], r["job"], r["tokens"]) for r in rows],
+        report = json.loads(result.stdout)
+        self.assertEqual([(r["day"], r["job"], r["tokens"]) for r in report["rows"]],
                          [("2026-01-01", "AGENT-1", 2), ("2026-01-02", "AGENT-485", 3)])
+        self.assertEqual({day: list(how) for day, how in report["placedUSD"].items()}, {"2026-01-01": ["written"], "2026-01-02": ["inherited"]})
 
-    def test_turn_export_uses_same_dated_assignment_across_models(self) -> None:
-        self.chat("switch", "Task AGENT-1")
-        self.message("switch", "2026-01-02T00", "AGENT-1: begin")
-        self.turn("switch", "2026-01-02T01", 2)
-        self.board_items[0]["comments"].append({"created_at": "2026-01-02T02:00:00Z", "text": "Given to: switch"})
-        self.turn("switch", "2026-01-02T03", 3)
+    def test_turn_export_has_one_line_per_turn_with_its_times_and_asks_no_prices(self) -> None:
         t3_store.update(self.t3_home, "orchestration_v2_projection_provider_turns", "provider_turn_id",
-                        "switch-2026-01-02T03-3", payload_json=json.dumps({"turnTokenUsage": {
+                        "wake-2026-01-02T10-20", completed_at=None, payload_json=json.dumps({"turnTokenUsage": {
                             "models": [OPUS, "other"], "outputTokens": 3, "usageStatus": "complete"}}))
-        # Assignment lookup must not ask for prices a second time.
         self.costs = [{"unavailable": True}]
         result = self.run_it("--since", "2026-01-02", "--turns")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(sorted(line for line in result.stdout.splitlines() if line.startswith("switch-")),
-                         ["switch-2026-01-02T01-2\tAGENT-1", "switch-2026-01-02T03-3\tAGENT-485"])
+        self.assertEqual([line for line in result.stdout.splitlines() if line.startswith(("wake-", "vouch-"))], [
+            "vouch-2026-01-02T09-10\tchecks\tshared\t2026-01-02T09:10:00.000Z\t2026-01-02T09:20:00.000Z",
+            "wake-2026-01-02T10-20\tAGENT-9\twritten\t2026-01-02T10:10:00.000Z\t"])
         self.assertEqual(self.run_it("--since", "2026-01-02", "--turns", "--rows").returncode, 2)
 
-    def test_all_tasks_are_listed(self) -> None:
-        self.costs.append(bucket("2026-01-01", "codex", "m", 40.0, 40, t3_dollars=40.0))
-        for n in range(100, 140):
-            self.chat(f"c{n}", f"Work (AGENT-{n})")
-            self.turn(f"c{n}", "2026-01-01T10", 1, "codex", "m")
-        done = self.run_it("--since", "2026-01-01")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        for n in range(100, 140):
-            self.assertIn(f"AGENT-{n} ", done.stdout)
-
-    def test_single_day_matches_period_including_old_parent_and_board_comments(self) -> None:
+    def test_single_day_matches_period_including_old_chats_and_board_comments(self) -> None:
         alone = self.rows("--since", "2026-01-02")
         within = [r for r in self.rows("--since", "2026-01-01", "--until", "2026-01-02") if r[0] == "2026-01-02"]
         self.assertEqual(alone, within)
-        tasks = [r[1] for r in alone]
-        self.assertIn("AGENT-2", tasks)
-        self.assertIn("AGENT-485", tasks)
-        self.assertIn("AGENT-9", tasks)
+        self.assertEqual(sorted((r[1], r[2], r[4], r[5]) for r in alone), [
+            ("AGENT-1", "written", "3000000", "review"),
+            ("AGENT-485", "inherited", "2000000", "late"),
+            ("AGENT-9", "written", "2000000", "wake"),
+            ("checks", "shared", "1000000", "vouch"),
+            ("no record", "no record", "5000000", "typed"),
+        ])
 
     def test_launcher_refuses_missing_binary_and_errors_are_reported(self) -> None:
         empty_home = self.dir / "empty-home"
@@ -320,10 +323,6 @@ class TaskCostCli(unittest.TestCase):
         missing = self.run_it("--since", "2026-01-02", home=empty_home)
         self.assertEqual(missing.returncode, 1)
         self.assertIn("not installed or is stale", missing.stderr)
-
-        done = self.run_it("--since", "2026-01-02", "--rows", github=False)
-        self.assertEqual(done.returncode, 0)
-        self.assertIn("GitHub could not read o/r", done.stderr)
 
         self.assertEqual(self.run_it("--since", "yesterday").returncode, 2)
 
