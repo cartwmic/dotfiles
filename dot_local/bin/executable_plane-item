@@ -308,7 +308,7 @@ class Plane:
         """Adds paragraphs to the item's text as it is now, because Plane only takes the whole text."""
         with one_writer():
             project_id, now = self.lookup(item_ref)
-            if request_words is not None:
+            if text != NO_REQUEST:
                 refuse_closed(self, project_id, item_ref, now)
             description = now.get("description_html") or ""
             if plain_text(description).splitlines()[-1:] == [NO_REQUEST]:

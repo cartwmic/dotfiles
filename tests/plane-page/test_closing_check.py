@@ -3,6 +3,7 @@
 The real script runs against the stand-in Plane of test_plane_item.py, with made-up reviewer programs and a made-up T3 store.
 """
 import datetime
+import fcntl
 import json
 import sys
 import unittest
@@ -207,6 +208,43 @@ class ClosingTests(unittest.TestCase):
     def stays_open_after(self, result, says):
         self.assertEqual((result.returncode, self.state["items"][0]["state"] == "s-done", self.state["comments"].get("item-1", [])), (1, False, []))
         self.assertIn(says, result.stderr)
+
+    def test_a_note_sent_again_after_its_job_was_finished_leaves_no_open_part_there(self):
+        note = ("comment", "WORK-1", "--text", 'Michael said "also tell me the cost"')
+        self.assertEqual(self.run_script(*note, **self.reader("the cost")).returncode, 1)
+        self.assertEqual(self.run_script("add", "WORK-1", "--said", "off-t3: call", "--words", "make the list longer", "--finished-when", "the list is longer", **self.reader()).returncode, 0)
+        self.assertEqual(self.close().returncode, 0)
+        before = json.dumps([self.state["items"][0], self.state["comments"]])
+        result = self.run_script(*note, **self.reader("the cost"))
+        self.assertIn("open it again first", result.stderr)
+        self.assertEqual(json.dumps([self.state["items"][0], self.state["comments"]]), before)
+        self.run_script("transition", "WORK-1", "--state", "In Progress")
+        self.assertEqual(self.run_script(*note, **self.reader("the cost")).returncode, 0)
+        self.assertTrue(self.state["items"][0]["description_html"].endswith("<p>No place yet: the cost</p>"))
+
+    def test_nobody_else_can_write_from_the_last_look_to_the_end_of_a_finish(self):
+        test, seen = self, []
+
+        class Watched(board.FakePlane):
+            def handle_any(self, method):
+                with test.log.with_name("plane-item.lock").open("a") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        free = True
+                    except BlockingIOError:
+                        free = False
+                seen.append((bool(test.reviewers.calls()), method, self.path.partition("?")[0].rstrip("/").rpartition("/")[2], free))
+                return super().handle_any(method)
+        self.server.RequestHandlerClass = Watched
+        self.assertEqual(self.close().returncode, 0)
+        after = [row[1:] for row in seen if row[0]]
+        self.assertEqual([row for row in after if row[2]], [], "everything after the reading is done with the lock")
+        self.assertIn(("GET", "issues", False), after, "the last look")
+        self.assertEqual(after[-2:], [("POST", "comments", False), ("PATCH", "item-1", False)])
+        seen.clear()
+        self.run_script("transition", "WORK-1", "--state", "In Progress")
+        self.assertEqual(self.run_script("add", "WORK-1", "--said", "off-t3: call", "--words", "the cost too", "--finished-when", "he knows it", **self.reader()).returncode, 0)
+        self.assertEqual([row[1:] for row in seen[-2:]], [("GET", "states", False), ("PATCH", "item-1", False)], "adding looks at the state and writes with the same lock")
 
     def test_a_wish_for_a_job_that_is_finished_meanwhile_is_not_saved_there(self):
         env = self.reader()
