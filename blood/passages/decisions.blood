@@ -65,9 +65,12 @@ priv fn plan_scoped(r: Reading, only_message_id: Option<str>) -> Plan fails { In
     let _ = resolve(r)?
     let rev = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(std.json.encode(r)).view_of()))
     let result = Plan {revision:rev}
-    let choices: Vec<Quote> = []
-    let ids: Vec<u64> = []
-    let dates: Vec<i64> = []
+    let asst_quotes: Vec<Quote> = []
+    let asst_ids: Vec<u64> = []
+    let asst_dates: Vec<i64> = []
+    let user_quotes: Vec<Quote> = []
+    let user_ids: Vec<u64> = []
+    let user_dates: Vec<i64> = []
     let found_target = only_message_id.is_none()
     let i = 0u64
     for m in r.messages {
@@ -81,22 +84,31 @@ priv fn plan_scoped(r: Reading, only_message_id: Option<str>) -> Plan fails { In
             if include {
                 let before = context(m.text,q.start_byte ?? 0)
                 for step in steps(m.role) {
-                    let text = if step == "standing" { q.words.clone() } else {
-                        "Speaker: ${m.role}\nTarget passage: ${q.words}\nContext only: $before"
-                    }
+                    let text = "Speaker: ${m.role}\nTarget passage: ${q.words}\nContext only: $before"
                     result.tasks.push(Task {id:"$i-$step",step:step.clone(),text:text})
                 }
                 if m.role == "user" {
-                    for j in 0..choices.len() {
-                        if dates[j] >= at { continue }
-                        result.tasks.push(Task {id:"$i-link-${ids[j]}",step:"link",text:"Choice: ${choices[j].words}\nUser passage: ${q.words}"})
+                    let start_j = if asst_quotes.len() > 12u64 { asst_quotes.len() - 12u64 } else { 0u64 }
+                    for j in start_j..asst_quotes.len() {
+                        if asst_dates[j] >= at { continue }
+                        result.tasks.push(Task {id:"$i-link-${asst_ids[j]}",step:"link",text:"Earlier item: ${asst_quotes[j].words}\nPassage: ${q.words}"})
+                    }
+                } else {
+                    let start_j = if user_quotes.len() > 12u64 { user_quotes.len() - 12u64 } else { 0u64 }
+                    for j in start_j..user_quotes.len() {
+                        if user_dates[j] >= at { continue }
+                        result.tasks.push(Task {id:"$i-link-${user_ids[j]}",step:"link",text:"Earlier item: ${user_quotes[j].words}\nPassage: ${q.words}"})
                     }
                 }
             }
-            if m.role == "assistant" && offered(q.words) {
-                ids.push(i)
-                dates.push(at)
-                choices.push(q.clone())
+            if m.role == "assistant" {
+                asst_ids.push(i)
+                asst_dates.push(at)
+                asst_quotes.push(q.clone())
+            } else {
+                user_ids.push(i)
+                user_dates.push(at)
+                user_quotes.push(q.clone())
             }
             i += 1
         }
@@ -144,7 +156,9 @@ priv fn classify_scoped(a: Answers, only_message_id: Option<str>) -> Record fail
                         mark.condition = extract_promise_condition(q.words)
                     }
                     let linked = false
-                    if step == "decision" || step == "seen" || step == "answer" || step == "correction" || step == "immaterial" {
+                    let linkable = step == "decision" || step == "seen" || step == "answer" || step == "correction" || step == "immaterial"
+                        || (m.role == "assistant" && (step == "state" || step == "number" || step == "cause" || step == "promise" || step == "delegation"))
+                    if linkable {
                         for j in 0..i {
                             if !yes.contains("$i-link-$j") { continue }
                             let copy = mark.clone()
@@ -185,7 +199,7 @@ pub struct ReplyChecks {
     pub proof: Vec<str> = []
 }
 
-priv fn reply_checks(messages: Vec<Message>, tags: Vec<Tag>) -> Vec<ReplyChecks> {
+pub fn reply_checks(messages: Vec<Message>, tags: Vec<Tag>) -> Vec<ReplyChecks> {
     let replies: Vec<ReplyChecks> = []
     let index = Map.new<str,u64>()
     for m in messages {

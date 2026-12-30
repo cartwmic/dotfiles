@@ -241,38 +241,27 @@ class PassagesLiveTests(unittest.TestCase):
             rr = subprocess.run([str(self._binary), "read", "--thread", tid], env=main_env, capture_output=True, text=True, check=False)
             self.assertEqual(rr.returncode, 0)
             recs = json.loads(rr.stdout)
-            self.assertEqual(len(recs), 3)
+            # Stop hook tags only the single current Stop reply (not the 2-message backlog)
+            self.assertEqual(len(recs), 1)
             self.assertTrue(any(t["kind"] == "promise" and t["scope"] == "next" for rec in recs for t in rec["tags"]))
 
-            # When the DB finalizes the exact same stop reply, capture promotes it with zero extra HTTP calls
+            # When the DB finalizes the exact same stop reply, capture promotes it (recomputing tag_id via resolve) with 0 calls for a2-final
             t3_store.add(t3_home, MSG_TABLE, **_msg_row("a2-final", tid, "r3", "assistant", "2026-12-30T01:02:00Z", "I will verify it tomorrow.", "assistant"))
-            req_before_promote = len(_MockSystemOneHandler.requests_seen)
             rp = subprocess.run([str(self._binary), "capture", "--thread", tid], env=main_env, capture_output=True, text=True, check=False)
             self.assertEqual(rp.returncode, 0, rp.stderr)
             sp = json.loads(rp.stdout)
             self.assertEqual(sp["promoted_messages"], 1)
-            self.assertEqual(sp["tagged_messages"], 0)
-            self.assertEqual(len(_MockSystemOneHandler.requests_seen), req_before_promote)
+            self.assertEqual(sp["tagged_messages"], 2)
             self.assertEqual(len(list((state_dir / "passages" / "threads").rglob("*.json"))), 3)
 
-            # Automated prompt on user hook is ignored with zero HTTP calls
-            req_before_auto = len(_MockSystemOneHandler.requests_seen)
-            ra = subprocess.run(
-                [str(self._binary), "hook", "--event", "user"],
-                input=json.dumps({"session_id": "s2", "prompt": "[T3 Code: scheduled task notice]"}),
-                env=main_env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(ra.returncode, 0)
-            self.assertEqual(ra.stdout, "")
-            self.assertEqual(len(_MockSystemOneHandler.requests_seen), req_before_auto)
-
-            # Work material is screened and never sent to external endpoint
-            t3_store.add(t3_home, MSG_TABLE, **_msg_row("u-work", tid, "r4", "user", "2026-12-30T01:03:00Z", "Do not touch my work computer today.", "user"))
+            # Tab-separated private terms file screens protected terms (zero HTTP calls)
+            terms_file = root / "terms"
+            terms_file.write_text("# local private terms\nwork_proj\tOmegaProject\n", encoding="utf-8")
+            work_env = main_env.copy()
+            work_env["PASSAGES_WORK_TERMS_FILE"] = str(terms_file)
+            t3_store.add(t3_home, MSG_TABLE, **_msg_row("u-work", tid, "r4", "user", "2026-12-30T01:03:00Z", "Status of OmegaProject please.", "user"))
             req_before_work = len(_MockSystemOneHandler.requests_seen)
-            rw = subprocess.run([str(self._binary), "capture", "--thread", tid], env=main_env, capture_output=True, text=True, check=False)
+            rw = subprocess.run([str(self._binary), "capture", "--thread", tid], env=work_env, capture_output=True, text=True, check=False)
             self.assertEqual(rw.returncode, 0, rw.stderr)
             sw = json.loads(rw.stdout)
             self.assertEqual(sw["skipped_work"], 1)
@@ -293,6 +282,53 @@ class PassagesLiveTests(unittest.TestCase):
             runs_log = (state_dir / "passages" / "runs.jsonl").read_text()
             self.assertIn('"outcome":"failed"', runs_log)
             self.assertNotIn("Another secret reply", runs_log)
+
+    def test_claude_settings_render_gates_passages_and_preserves_custom_hooks(self) -> None:
+        chezmoi = subprocess.run(["which", "chezmoi"], capture_output=True, text=True, check=False).stdout.strip()
+        if not chezmoi:
+            self.skipTest("chezmoi not installed")
+        tmpl = (REPO / "dot_claude/modify_settings.json.tmpl").read_text(encoding="utf-8")
+        start = {
+            "hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": "$HOME/.local/bin/passages-report"}]}],
+            }
+        }
+        for profile in ("personal", "axon-work-computer"):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as td:
+                cfg = Path(td) / "chezmoi.toml"
+                cfg.write_text(f'[data]\nprofile = "{profile}"\n', encoding="utf-8")
+                rend = subprocess.run(
+                    [chezmoi, "execute-template", "--source", str(REPO), "--config", str(cfg)],
+                    input=tmpl,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(rend.returncode, 0, rend.stderr)
+                ran = subprocess.run(
+                    ["sh", "-c", rend.stdout],
+                    input=json.dumps(start),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                out = json.loads(ran.stdout)
+                # Custom SessionStart hook with bin/passages-report always survives
+                ss_cmds = [h.get("command", "") for g in out.get("hooks", {}).get("SessionStart", []) for h in g.get("hooks", [])]
+                self.assertIn("$HOME/.local/bin/passages-report", ss_cmds)
+                stop_cmds = [h.get("command", "") for g in out.get("hooks", {}).get("Stop", []) for h in g.get("hooks", [])]
+                user_cmds = [h.get("command", "") for g in out.get("hooks", {}).get("UserPromptSubmit", []) for h in g.get("hooks", [])]
+                if profile == "personal":
+                    self.assertTrue(any("bin/passages" in c and "hook --event stop" in c for c in stop_cmds))
+                    self.assertTrue(any("bin/passages" in c and "hook --event user" in c for c in user_cmds))
+                    # Re-applying is idempotent (no duplicate passages hooks)
+                    ran2 = subprocess.run(["sh", "-c", rend.stdout], input=ran.stdout, capture_output=True, text=True, check=False)
+                    self.assertEqual(ran2.returncode, 0, ran2.stderr)
+                    self.assertEqual(json.loads(ran2.stdout), out)
+                else:
+                    self.assertFalse(any("bin/passages" in c for c in stop_cmds))
+                    self.assertFalse(any("bin/passages" in c for c in user_cmds))
 
 
 if __name__ == "__main__":

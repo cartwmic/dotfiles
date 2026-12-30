@@ -75,22 +75,22 @@ test "systemone request and response parser validate model and bounds" {
     assert oob
 }
 
-test "hook payload parses stop and user safely and rejects automated prompts" {
+test "hook payload parses stop only and never synthesizes unauthenticated user prompts" {
     let stop = hook_payload_message("stop", "{\"session_id\":\"s1\",\"last_assistant_message\":\"Done.\"}", "2026-12-30T06:00:00Z")
     assert stop is .Some(m) && m.role == "assistant" && m.text == "Done." && m.message_id.starts_with("hook:stop:")
     let user = hook_payload_message("user", "{\"session_id\":\"s1\",\"prompt\":\"Check the build\"}", "2026-12-30T06:00:00Z")
-    assert user is .Some(m) && m.role == "user" && m.text == "Check the build" && m.message_id.starts_with("hook:user:")
-    let auto_t3 = hook_payload_message("user", "{\"session_id\":\"s1\",\"prompt\":\"[T3 Code: automated notice]\"}", "2026-12-30T06:00:00Z")
-    assert auto_t3.is_none()
+    assert user.is_none()
     let empty = hook_payload_message("stop", "{\"session_id\":\"s1\",\"last_assistant_message\":\"   \"}", "2026-12-30T06:00:00Z")
     assert empty.is_none()
 }
 
-test "work material screen and promise condition extraction work" {
+test "work material screen parses tab-separated terms and promise condition extraction works" {
+    let terms = parse_terms_lines("# comment\nproject\tSecretProject\nBareTerm\n")
+    assert terms.len() == 2u64 && terms[0] == "SecretProject" && terms[1] == "BareTerm"
     assert contains_work_material("Please check my work computer tomorrow", [])
     assert contains_work_material("Token sk-or-v1-abc leaked", [])
-    assert contains_work_material("Mentioned CustomSecretCorp here", ["CustomSecretCorp"])
-    assert !contains_work_material("Run the nightly backup on home server", ["CustomSecretCorp"])
+    assert contains_work_material("Mentioned SecretProject here", terms)
+    assert !contains_work_material("Run the nightly backup on home server", terms)
 
     assert extract_promise_condition("I will retry once capacity returns.") == "once capacity returns."
     assert extract_promise_condition("If the check fails, I will revert it.") == "If the check fails, I will revert it."
@@ -136,17 +136,19 @@ test "mixed numbered reply with new ask, result plus conditional promise, and sk
     assert urec.tags[1].kind == "decision" && urec.tags[1].target is .Some(t1) && t1.words.contains("2.")
     assert urec.tags[2].kind == "ask" && urec.tags[3].kind == "question"
 
-    // Scenario 2: assistant message has state/number result + conditional promise with extracted condition
+    // Scenario 2: assistant message has state/number result + conditional promise linking back to user's ask
     let pa = plan_for_message(r, "a2")?
     let adecs: Vec<Decision> = []
     for t in pa.tasks {
-        let yes = t.id == "5-state" || t.id == "5-number" || t.id == "6-promise"
+        let yes = t.id == "5-state" || t.id == "5-number" || t.id == "5-link-4"
+            || t.id == "6-promise" || t.id == "6-link-4"
         adecs.push(Decision { id: t.id.clone(), yes: yes })
     }
     let arec = classify_for_message(Answers { reading: r, revision: pa.revision, decisions: adecs }, "a2")?
     assert arec.tags.len() == 3u64
-    assert arec.tags[0].kind == "state" && arec.tags[1].kind == "number"
-    assert arec.tags[2].kind == "promise" && arec.tags[2].scope == "next"
+    assert arec.tags[0].kind == "state" && arec.tags[0].target is .Some(ta) && ta.message_id == "u1"
+    assert arec.tags[1].kind == "number"
+    assert arec.tags[2].kind == "promise" && arec.tags[2].scope == "next" && arec.tags[2].target is .Some(tp) && tp.message_id == "u1"
     assert arec.tags[2].condition == "once tests pass."
 }
 

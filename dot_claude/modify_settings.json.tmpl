@@ -295,13 +295,13 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
   def ensure_guard:
     strip("PreToolUse"; (.command? // "") | startswith($guardmarker)) | check("Bash|Monitor|Glob|Grep"; $guardcmd; 30);
   def ensure_lead_stop:
-    strip("Stop"; holds($leadmarker) or holds($acmarker){{ if eq .profile "personal" }} or holds("bin/passages"){{ end }} or holds("hooks/stop_running_jobs.py"))  # the last one is retired
+    strip("Stop"; holds($leadmarker) or holds($acmarker){{ if eq .profile "personal" }} or (holds("bin/passages") and holds("hook --event stop")){{ end }} or holds("hooks/stop_running_jobs.py"))  # the last one is retired
     | (if $leadwant then on_stop($leadcmd) else . end)
     | (if $acwant then on_stop($accmd) else . end);
   # First in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it.
   def strip_first:
-    def ours: holds($svmarker) or holds($callermarker) or holds("blood/bin/pace-check"){{ if eq .profile "personal" }} or holds("bin/passages") or holds("hooks/t3_text_gate.py"){{ end }} or holds("hooks/browse_only_hook.py") or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired
-    strip("PreToolUse"; ours) | strip("UserPromptSubmit"; ours) | strip("SessionStart"; ours);
+    def ours: holds($svmarker) or holds($callermarker) or holds("blood/bin/pace-check"){{ if eq .profile "personal" }} or holds("hooks/t3_text_gate.py"){{ end }} or holds("hooks/browse_only_hook.py") or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired
+    strip("PreToolUse"; ours) | strip("UserPromptSubmit"; ours{{ if eq .profile "personal" }} or (holds("bin/passages") and holds("hook --event user")){{ end }}) | strip("SessionStart"; ours);
   def ensure_vouch:
     if $svwant then
       check("mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page"; $svmcpcmd; 60) | check("Bash|Monitor|Write|Edit|NotebookEdit"; $svbashcmd; 60)

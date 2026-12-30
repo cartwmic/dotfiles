@@ -42,7 +42,7 @@ priv fn split_clauses(message_id: str, text: str, seg_start: u64, seg_end: u64, 
         let best_next = slice.len()
         for sep in [", but ", " but ", ", and then ", " and then ", ", also ", " also "] {
             let pos = low.find(sep) ?? slice.len()
-            if pos >= 6u64 && pos + sep.len() + 6u64 <= slice.len() && pos < best_cut {
+            if pos >= 3u64 && pos + sep.len() + 3u64 <= slice.len() && pos < best_cut {
                 best_cut = pos
                 // Advance next clause start past any leading comma/space
                 let nxt = pos

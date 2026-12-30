@@ -47,21 +47,27 @@ priv fn thread_root_dir(thread_id: str) -> str needs { std.sys.Env, std.sys.Fs }
     tdir
 }
 
-priv fn load_work_terms() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let path = match std.sys.Env.var("PASSAGES_WORK_TERMS_FILE") {
-        .Some(v) if !v.is_empty() => v
-        _ => "${std.sys.Env.var("HOME") ?? ""}/.config/public-text-check/terms"
+priv fn load_terms_file(path: str) -> Vec<str> needs { std.sys.Fs } fails { CaptureErr } {
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail CaptureErr { detail: "work terms file unreadable" }
     }
-    if !common.is_regular_file(path) { return [] }
+    if !exists { return [] }
     let raw = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => return []
-        std.Malformed { .. } => return []
+        std.sys.IoError { .. } => fail CaptureErr { detail: "work terms file unreadable" }
+        std.Malformed { .. } => fail CaptureErr { detail: "work terms file invalid UTF-8" }
     }
-    let out: Vec<str> = []
-    for line in raw.lines() {
-        let t = line.trim()
-        if !t.is_empty() && !t.starts_with("#") { out.push(t) }
+    parse_terms_lines(raw)
+}
+
+priv fn load_work_terms() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { CaptureErr } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let primary = match std.sys.Env.var("PASSAGES_WORK_TERMS_FILE") {
+        .Some(v) if !v.is_empty() => v
+        _ => "${home}/.config/public-text-check/terms"
     }
+    let out = load_terms_file(primary)?
+    let secondary = "${home}/.config/agent-harness/private-scrub-terms"
+    for t in load_terms_file(secondary)? { out.push(t.clone()) }
     out
 }
 
@@ -80,15 +86,16 @@ priv fn load_sign_in_prefix() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// Load recent completed authenticated messages from T3's SQLite DB (read-only, WAL-safe).
-/// Includes typed owner messages and owner voice-assistant messages matching the configured sign-in prefix.
+/// Requires explicit createdBy='user' or configured voice-assistant sign-in prefix; scans past automated rows.
 pub fn load_thread_messages(db_path: str, thread_id: str, limit: u64, sign_in_prefix: Option<str>) -> Vec<Message> needs { sqlite.SqlShim } fails { CaptureErr } {
-    let sql = "SELECT message_id, COALESCE(run_id, ''), role, created_at, json_extract(payload_json, '$.text'), COALESCE(json_extract(payload_json, '$.createdBy'), 'user'), COALESCE(json_extract(payload_json, '$.scheduledTaskId'), '') FROM (SELECT message_id, run_id, role, created_at, payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND streaming = 0 AND json_valid(payload_json) AND length(trim(COALESCE(json_extract(payload_json, '$.text'), ''))) > 0 AND (role = 'assistant' OR role = 'user') ORDER BY created_at DESC, message_id DESC LIMIT CAST(?2 AS INTEGER)) ORDER BY created_at ASC, message_id ASC"
+    let scan_limit = std.num.max(limit * 4u64, 200u64)
+    let sql = "SELECT message_id, COALESCE(run_id, ''), role, created_at, json_extract(payload_json, '$.text'), COALESCE(json_extract(payload_json, '$.createdBy'), ''), COALESCE(json_extract(payload_json, '$.scheduledTaskId'), '') FROM (SELECT message_id, run_id, role, created_at, payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND streaming = 0 AND json_valid(payload_json) AND length(trim(COALESCE(json_extract(payload_json, '$.text'), ''))) > 0 AND (role = 'assistant' OR role = 'user') ORDER BY created_at DESC, message_id DESC LIMIT CAST(?2 AS INTEGER)) ORDER BY created_at ASC, message_id ASC"
     let fields = try {
-        sqlite.query(db_path, sql, thread_id, "${limit}", 2, 7)?
+        sqlite.query(db_path, sql, thread_id, "${scan_limit}", 2, 7)?
     } catch {
         sqlite.DbErr { detail, .. } => fail CaptureErr { detail: detail }
     }
-    let out: Vec<Message> = []
+    let filtered: Vec<Message> = []
     let i = 0u64
     while i + 6u64 < fields.len() {
         let mid = fields[i].clone()
@@ -108,7 +115,7 @@ pub fn load_thread_messages(db_path: str, thread_id: str, limit: u64, sign_in_pr
             }
         }
         if include {
-            out.push(Message {
+            filtered.push(Message {
                 message_id: mid,
                 run_id: fields[i + 1u64].clone(),
                 role: role,
@@ -118,6 +125,10 @@ pub fn load_thread_messages(db_path: str, thread_id: str, limit: u64, sign_in_pr
         }
         i += 7u64
     }
+    if filtered.len() <= limit { return filtered }
+    let start = filtered.len() - limit
+    let out: Vec<Message> = []
+    for k in start..filtered.len() { out.push(filtered[k].clone()) }
     out
 }
 
@@ -254,30 +265,63 @@ priv fn save_message_record(mdir: str, message_id: str, record: Record) needs { 
     }
 }
 
-priv fn promote_hook_record(mdir: str, m: Message) -> Option<Record> needs { std.sys.Fs, std.sys.Stdio } fails { CaptureErr } {
-    if m.message_id.starts_with("hook:") { return .None }
-    let hook_prefix = if m.role == "assistant" { "hook:stop:" } else { "hook:user:" }
-    let hook_id = "${hook_prefix}${content_key(m.role, m.text)}"
+priv fn promote_hook_record(mdir: str, thread_id: str, prefix: Vec<Message>, m: Message) -> Option<Record> needs { std.sys.Fs, std.sys.Stdio } fails { CaptureErr } {
+    if m.message_id.starts_with("hook:") || m.role != "assistant" { return .None }
+    let hook_id = "hook:stop:${content_key(m.role, m.text)}"
     let hook_path = "${mdir}/${message_record_name(hook_id)}"
-    let .Some(rec) = read_valid_record(hook_path) else { return .None }
-    for i in 0u64..rec.tags.len() {
-        if rec.tags[i].passage.message_id == hook_id {
-            rec.tags[i].passage.message_id = m.message_id.clone()
-            rec.tags[i].passage.run_id = m.run_id.clone()
-            rec.tags[i].passage.created_at = m.created_at.clone()
+    let .Some(old_rec) = read_valid_record(hook_path) else { return .None }
+    let marks: Vec<Mark> = []
+    for t in old_rec.tags {
+        let q = Quote {
+            message_id: m.message_id.clone(),
+            words: t.passage.words.clone(),
+            start_byte: .Some(t.passage.start_byte),
         }
-    }
-    for i in 0u64..rec.replies.len() {
-        if rec.replies[i].message_id == hook_id {
-            rec.replies[i].message_id = m.message_id.clone()
-            rec.replies[i].run_id = m.run_id.clone()
+        let target_q: Option<Quote> = match t.target {
+            .Some(ts) => .Some(Quote { message_id: ts.message_id.clone(), words: ts.words.clone(), start_byte: .Some(ts.start_byte) })
+            .None => .None
         }
+        marks.push(Mark {
+            quote: q,
+            kind: t.kind.clone(),
+            actor: t.actor.clone(),
+            scope: t.scope.clone(),
+            condition: t.condition.clone(),
+            uncertain: t.uncertain,
+            target: target_q,
+            subject: t.subject.clone(),
+            board_items: t.board_items.clone(),
+            links: t.links.clone(),
+        })
     }
-    save_message_record(mdir, m.message_id, rec)?
+    let reading = Reading { thread_id: thread_id.clone(), messages: prefix.clone(), marks: marks }
+    let rebuilt = try { resolve(reading)? } catch {
+        Invalid { .. } => return .None
+    }
+    rebuilt.replies = reply_checks([m.clone()], rebuilt.tags)
+    save_message_record(mdir, m.message_id, rebuilt)?
     try { std.sys.Fs.remove(hook_path)? } catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("passages: hook temp remove failed")
     }
-    .Some(rec)
+    .Some(rebuilt)
+}
+
+priv fn purge_hook_records(mdir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let entries = try { std.sys.Fs.list(mdir)? } catch {
+        std.sys.IoError { .. } => return
+    }
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let p = "${mdir}/${e.name}"
+        let .Some(rec) = read_valid_record(p) else { continue }
+        let is_hook = (!rec.tags.is_empty() && rec.tags[0].passage.message_id.starts_with("hook:"))
+            || (!rec.replies.is_empty() && rec.replies[0].message_id.starts_with("hook:"))
+        if is_hook {
+            try { std.sys.Fs.remove(p)? } catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("passages: stale hook remove failed")
+            }
+        }
+    }
 }
 
 priv fn tag_single_message(thread_id: str, context_msgs: Vec<Message>, target_id: str, action_id: str) -> Record needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CaptureErr } {
@@ -294,7 +338,7 @@ priv fn tag_single_message(thread_id: str, context_msgs: Vec<Message>, target_id
 }
 
 /// Tag untagged messages (or all in window with `rebuild=true`) in a thread and save private records.
-priv fn capture_thread(db_path: str, thread_id: str, limit: u64, rebuild: bool, newest_first: bool, extra_msg: Option<Message>, action_id: str) -> CaptureSummary needs { sqlite.SqlShim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CaptureErr } {
+priv fn capture_thread(db_path: str, thread_id: str, limit: u64, rebuild: bool, single_newest: bool, extra_msg: Option<Message>, action_id: str) -> CaptureSummary needs { sqlite.SqlShim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CaptureErr } {
     let tdir = thread_root_dir(thread_id)?
     let mdir = "${tdir}/messages"
     ensure_private_dir(mdir)?
@@ -303,7 +347,8 @@ priv fn capture_thread(db_path: str, thread_id: str, limit: u64, rebuild: bool, 
     }
     defer { lock.release() }
 
-    let work_terms = load_work_terms()
+    if rebuild { purge_hook_records(mdir) }
+    let work_terms = load_work_terms()?
     let sign_in = load_sign_in_prefix()
     let messages = load_thread_messages(db_path, thread_id, limit, sign_in)?
     if extra_msg is .Some(em) {
@@ -332,12 +377,8 @@ priv fn capture_thread(db_path: str, thread_id: str, limit: u64, rebuild: bool, 
     }
 
     let order: Vec<u64> = []
-    if newest_first {
-        let i = messages.len()
-        while i > 0u64 {
-            i -= 1u64
-            order.push(i)
-        }
+    if single_newest {
+        if !messages.is_empty() { order.push(messages.len() - 1u64) }
     } else {
         for i in 0u64..messages.len() { order.push(i) }
     }
@@ -349,15 +390,6 @@ priv fn capture_thread(db_path: str, thread_id: str, limit: u64, rebuild: bool, 
             summary.skipped_messages += 1u64
             continue
         }
-        if !rebuild {
-            let promoted = promote_hook_record(mdir, m)?
-            if promoted is .Some(rec) {
-                summary.promoted_messages += 1u64
-                summary.total_tags += rec.tags.len()
-                summary.total_candidates += rec.candidates.len()
-                continue
-            }
-        }
         if contains_work_material(m.text, work_terms) {
             summary.skipped_work += 1u64
             continue
@@ -367,6 +399,15 @@ priv fn capture_thread(db_path: str, thread_id: str, limit: u64, rebuild: bool, 
         for k in 0u64..=idx {
             if k == idx || !contains_work_material(messages[k].text, work_terms) {
                 prefix.push(messages[k].clone())
+            }
+        }
+        if !rebuild {
+            let promoted = promote_hook_record(mdir, thread_id, prefix, m)?
+            if promoted is .Some(rec) {
+                summary.promoted_messages += 1u64
+                summary.total_tags += rec.tags.len()
+                summary.total_candidates += rec.candidates.len()
+                continue
             }
         }
         let res = try {
