@@ -1057,7 +1057,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 write_cards([card_a, second])
                 repeated = run_fv()
                 self.assertIn("same subject as above", repeated)
-                detail = run_fv("--item", "3")
+                detail = run_fv("--item", "203")
                 self.assertIn("make the catch-up fast", detail)
                 self.assertNotIn("same subject as above", detail)
                 self.assertIn(second["recommendation"], detail)

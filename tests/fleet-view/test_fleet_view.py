@@ -1856,10 +1856,10 @@ class InFlightCLI(FleetCase):
         self.assertEqual(len(ch_end["Catch-up endings"]), 2, ch_end)
         self.assertEqual(ch_end["Catch-up endings"][0], "Ending: finished, nothing follows", ch_end)
         self.assertIn("[m-900]", ch_end["Catch-up endings"][1])
-        self.assertTrue(ch_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #3 (ae598839)"), ch_end)
+        self.assertTrue(ch_end["Catch-up endings"][1].endswith("— Ending: decision for him — card #203 (ae598839)"), ch_end)
         self.assertEqual(len(ch_end["Held subject"]), 1, ch_end)
         self.assertTrue(ch_end["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ch_end)
-        self.assertEqual(ch_end["Card notice"], ["Ending: decision for him — card #3 (ae598839)"], ch_end)
+        self.assertEqual(ch_end["Card notice"], ["Ending: decision for him — card #203 (ae598839)"], ch_end)
         self.assertEqual(ch_end["Plain answer"], ["Ending: no board item"], ch_end)
 
     def test_pure_resolve_need_owner_card_opened_and_memo_invalidation(self):
