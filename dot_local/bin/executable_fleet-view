@@ -533,6 +533,18 @@ def clock(when):
     return when.astimezone().strftime("%-d %B %H:%M")
 
 
+def is_small_repair(pr):
+    """Whether this change landed as a small repair, without asking the owner: its stored request says so."""
+    digest = pr_field(pr.get("body"), "Intent")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return False
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    try:
+        return bool(json.loads((root / "coordinator/intents" / (digest + ".json")).read_text(encoding="utf-8")).get("small"))
+    except (OSError, ValueError):
+        return False
+
+
 def merged_lines(merged, since, now, compact=False, ctx_bundle=None, *, seen_keys=None):
     """What each pull request merged since then says is new for the owner, newest first (never hides a merged PR behind an unread answer)."""
     out = []
@@ -1485,6 +1497,8 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         omitted_counts.append("Said in this chat (%d messages; use --with-chat or --chat-for <ITEM>)" % len(talk["said"]))
     if not effective_all:
         omitted_counts.append("Merged PR list (%d; use --all-sections)" % merged_omitted_count)
+    # The owner was not asked about these, so he is always told.
+    small_repairs = [] if "merged" in errors else merged_lines([pr for pr in data["merged"] if is_small_repair(pr)], since, now, True)
 
     rendered_group_sections = []
     for title, items in groups.items():
@@ -1589,6 +1603,8 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         lines.insert(1, "No start time supplied. If the last full update was earlier, rerun with --since.")
     if compact:
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
+    if small_repairs:
+        lines += ["", "# Small repairs, landed without asking"] + small_repairs
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += in_flight_lines
     if main or thread == "cli":

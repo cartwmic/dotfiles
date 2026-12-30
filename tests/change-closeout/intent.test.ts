@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, intentBody, planeLine, question, reservedQuestion } from "../../dot_local/share/agent-harness/change/intent.ts";
 import { overrideTarget } from "../../dot_local/share/agent-harness/change/override.ts";
+import { addReview, fitsQuestion, newRound } from "../../dot_local/share/agent-harness/change/review.ts";
 import type { Card, Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
 
 const EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."];
@@ -29,6 +30,24 @@ test("examples are plain one-line sentences and change the hash", () => {
   }
   const { examples: _, ...before } = INTENT;
   assert.notEqual(hashIntent(before), hashIntent(INTENT));
+});
+
+test("the reason for a small repair is one line, changes the hash and allows no exception", () => {
+  const small = { ...INTENT, small: "It repairs one of our own tests." };
+  assert.notEqual(hashIntent(small), hashIntent(INTENT));
+  assert.notEqual(hashIntent(small), hashIntent({ ...small, small: "Another reason." }));
+  for (const reason of ["", " ", "two\nlines", true]) assert.throws(() => hashIntent({ ...INTENT, small: reason } as unknown as Intent), /one reason in small/);
+  assert.throws(() => hashIntent({ ...small, exceptions: ["work-machine"] }), /exceptions is not small/);
+});
+
+test("one reviewer who objects is enough for a question about a small repair, and two about approved work", () => {
+  const objects = (record: any, name: string) => addReview(record, 1, { name, model: "m", executedModel: "m", kind: "full", covered: [], skipped: [], fits: false, fitsReason: "He would notice it." } as any, []);
+  const none = newRound({ repo: "cartwmic/scratch", pr: 7, rounds: [], findings: [], marks: {} } as any, { head: "a".repeat(40), fork: "b".repeat(40), intent: "c".repeat(64), run: "r" } as any);
+  const one = objects(none, "first"), two = objects(one, "second");
+  assert.equal(fitsQuestion(none, true), undefined);
+  assert.match(fitsQuestion(one, true)!.decision, /^Merge change 7 although a reviewer objects\? You were not asked before/);
+  assert.equal(fitsQuestion(one), undefined);
+  assert.match(fitsQuestion(two)!.decision, /^Merge change 7 although a reviewer says it does not fit what you approved\?/);
 });
 
 test("a Plane item is its key, its line or its link, and anything else is left for a person to say", () => {

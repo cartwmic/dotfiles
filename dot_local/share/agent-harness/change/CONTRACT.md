@@ -29,14 +29,16 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `small` | Only for a small repair of our own tests or agent set-up that the owner would not notice: the lead's one reason. Leave it out otherwise |
 
 A request with `small` needs no card, also in a shared repository, because the
-owner does not want to be asked about such repairs. It is hashed when present.
+owner does not want to be asked about such repairs. Personal work needs no
+card anyway, so `small` is refused there. It is hashed when present.
 It is refused together with `exceptions` or `--ask`, on a path listed in
 `shared_paths`, and when the PR has no `New for you:` line that says what was
-repaired, which is how the owner hears of it. The reviewers get the reason and
+repaired. The catch-up shows that line by default under "Small repairs". A cut
+of a small repair always goes to the owner. The reviewers get the reason and
 the list of what is never small. One of them who says it does not fit is enough:
 the lead repairs that, or `land` asks the owner. Undo: revert the commit.
 
-`examples` is hashed last and only when present, so an intent approved before
+`examples` is hashed only when present, so an intent approved before
 the field existed keeps its hash. `change intent` refuses a new or edited
 intent without it. `change brief` prints the examples first, and
 `change review` shows them to each reviewer.
@@ -562,7 +564,7 @@ happens in two rare cases:
    threads. Comments from bots and other people do not block.
 2. The review must be complete for each PR's head. On shared work an
    owner card opens when two different reviewers raised a doubt under the
-   approved text and one is still open: it is not marked `fixed`, has no owner
+   approved text (one is enough on a small repair) and one is still open: it is not marked `fixed`, has no owner
    card of its own, and its reviewer's latest answer still says that the work
    does not fit. The card shows only the open doubts, why the lead would merge
    all the same, and the number of other ones. Its key names every doubt

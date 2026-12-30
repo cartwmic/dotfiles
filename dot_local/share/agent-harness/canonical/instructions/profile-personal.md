@@ -2,7 +2,7 @@
 
 Record the intent with `change intent FILE`. For shared work or protected paths use `change intent FILE --ask` and wait for my approval. Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after.
 
-A small repair needs no card and no sign-off, whatever "The bar" or a seat text says: a repair of our own tests or agent set-up that I would not notice. The lead decides, and gives one reason in `small` in the request. If a reviewer objects, repair it or ask me. Never small: a cut, weaker safety or proof, money, data, privacy, security, a changed promise, or anything new on the work computer. Tell me afterwards what was repaired, in the `New for you:` line.
+A small repair in shared work needs no card and no sign-off, whatever "The bar" or a seat text says: a repair of our own tests or agent set-up that I would not notice. The lead decides, and gives one reason in `small` in the request. If a reviewer objects, repair it or ask me. Never small: a cut, weaker safety or proof, money, data, privacy, security, a changed promise, or anything new on the work computer. Tell me afterwards what was repaired, in the `New for you:` line.
 
 Update T3 only with its Update button, never with `t3 update`. One exception: the nightly job `t3-nightly` sends T3's own update requests itself.
 

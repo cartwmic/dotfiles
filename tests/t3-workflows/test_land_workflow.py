@@ -2014,6 +2014,18 @@ cli('settle','7',doubt(first),'fixed','Restored');
 await reject('',/fixed but not rechecked/,[7],'',{change:null});
 """)
 
+    def test_every_cut_of_a_small_repair_goes_to_the_owner(self):
+        self.cut_journey(r"""
+reviewed(7,withFinding({key:'line-1'}));
+await reject('',/is not marked/,[7],'',{change:null});
+fs.writeFileSync(saved,JSON.stringify({...record,small:'It repairs one of our own tests.'}));
+fs.rmSync(file('decision'),{force:true});
+cut(id);
+assert.equal(questionAsked().key,R.markQuestion(readRecord(repo,7),id,readRecord(repo,7).marks[id]).key);
+assert.deepEqual(sitting().waiting,[id]);
+fs.writeFileSync(saved,JSON.stringify(record));
+""")
+
     def test_cut_corrections_keep_independent_finding_links(self):
         self.cut_journey(r"""
 reviewed(7,r=>R.addReview(withFinding({key:'line-1'})(r),1,answerOf(second),[note({key:'line-2'})]));
@@ -2709,6 +2721,9 @@ fs.writeFileSync(path.join(dir,'intents',request.sha256+'.json'),JSON.stringify(
 data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256)+'\nNew for you: Repaired the price test.';
 reviewed(7);
 await reject('',/approved intent/,[7],'',{change:null});
+// Work that needs no card at all has nothing to mark as small.
+bars.shared_paths=[]; fs.writeFileSync(process.env.BARS_PATH,JSON.stringify(bars));
+await reject('',/Work here needs no card/,[7],'',{change:null});
 """, repo="cartwmic/other")
 
     def test_a_review_may_start_before_the_owner_answers_and_a_merge_may_not(self):

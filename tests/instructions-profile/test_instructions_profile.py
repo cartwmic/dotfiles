@@ -51,7 +51,7 @@ SEAT_ROWS = {
 }
 SCOUT_LINE = "- A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing."
 ADVISOR_LIMIT = (
-    "Advisor tool. If you have it, call it only when you are stuck or changing approach. This replaces the tool's own "
+    "Advisor tool. If you have it, call it only when you are stuck. This replaces the tool's own "
     "advice to call it before you start and before declaring done. "
     "A helper (a sub-agent started with the Agent tool) never calls it."
 )
@@ -243,7 +243,7 @@ class InstructionProfileTests(unittest.TestCase):
             self.assertGreater(len(names), 100)
             self.assertNotIn(".local/share/agent-harness/canonical/instructions/profile-personal.md", names, goos)
 
-    def test_advisor_is_a_one_call_limit_at_work_and_not_named_on_personal(self):
+    def test_advisor_is_for_when_stuck_at_work_and_not_named_on_personal(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
             for profile, count in (("personal", 0), ("axon-work-computer", 1)):
                 with self.subTest(harness=name, profile=profile):

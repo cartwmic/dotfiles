@@ -355,7 +355,9 @@ async function settle() {
     if (approved) {
       if (choice === "wrong" && extra.length === 1 && !owner) given.proof = extra[0];
       else if (choice === "cut" && extra.length === 3) {
-        owner = owner || detail !== "small" || finding.serious;
+        // Nobody asked the owner about a small repair, so he decides every cut of it.
+        const { small } = JSON.parse(fs.readFileSync(path.join(state, "intents", record.rounds.at(-1).intent + ".json"), "utf8"));
+        owner = owner || detail !== "small" || finding.serious || !!small;
         given.cut = { impact: detail, loss: extra[0], recommendation: extra[2], list: sittingItem(), comment: "pending" };
       } else if (choice !== "fixed" || extra.length || owner)
         throw Error("Use fixed 'repair', wrong 'claim and rebuttal' 'evidence reference', or cut small|noticeable|safety|proof|cost 'loss' 'reason' 'recommendation'");
@@ -592,6 +594,7 @@ function main() {
   const bar = resolveBarWithPaths(loadBars(), remoteHost + "/" + record.repo, []);
   if (!bar) throw Error("Resolve repository bar before preparing a brief");
   // Only land has the pinned diff needed to escalate shared paths.
+  if (record.small && bar.bar === "personal") throw Error("Work here needs no card. Take out small");
   if (bar.bar === "shared" && !record.card && !record.small) throw Error("Run change intent " + file + " --ask for an owner card");
   const card = record.card ? evidence("card", record.card) : null;
   if (card) authorize(record, card);

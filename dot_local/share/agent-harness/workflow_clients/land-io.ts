@@ -346,6 +346,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
     const files = (await run("git", ["diff", "--name-only", "--no-renames", "-z", fork, item.head])).split("\0").filter(Boolean);
     const bar = resolveBarWithPaths(loadBars(), normHost + "/" + p.repo, files);
     if (!bar || bar.invalidPath) throw Error("Resolve repository bar before landing");
+    if (intent.small && bar.bar === "personal") throw Error("Work here needs no card. Take out small and run change intent <file>");
     if (bar.bar === "shared" && !intent.card) {
       if (!intent.small || bar.escalated) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
       // The owner was not asked, so the check-in has to tell him.

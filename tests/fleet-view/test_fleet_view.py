@@ -329,6 +329,22 @@ class CheckIn(FleetCase):
         self.assertNotIn("Not shown:", text)
         self.assertNotIn("plumber", self.log.read_text())
 
+    def test_an_ordinary_check_in_names_each_small_repair_nobody_asked_about(self):
+        intents = self.dir / "xdg/coordinator/intents"
+        intents.mkdir(parents=True)
+        (intents / (SHA_A + ".json")).write_text(json.dumps({"small": "It repairs one of our own tests."}))
+        (intents / (SHA_B + ".json")).write_text(json.dumps({"card": "asked"}))
+        body = "New for you: %s\nIntent: %s\n"
+        self.gh["merged"]["stdout"] = json.dumps([
+            merged_pr(1, body=body % ("Repaired the test that counts reads.", SHA_A)), merged_pr(2, body=body % ("The gate closes by itself.", SHA_B)),
+            merged_pr(3, body=body % ("No stored request.", SHA_C)), merged_pr(4)])
+        text = self.view(XDG_STATE_HOME=str(self.dir / "xdg"))
+        section = text.split("# Small repairs, landed without asking\n")[1].split("\n\n")[0]
+        self.assertEqual(section, "- Repaired the test that counts reads. ([garden #1](https://github.com/someone/garden/pull/1))")
+        self.assertNotIn("The gate closes by itself.", text)
+        (intents / (SHA_A + ".json")).write_text("{")
+        self.assertNotIn("# Small repairs", self.view(XDG_STATE_HOME=str(self.dir / "xdg")))
+
     def test_an_item_in_full_says_what_each_answer_and_link_means(self):
         card = {"kind": "card", "runId": "r-1", "question": "Where does the pump go?", "askedAt": hours_ago(2), "links": [{"label": "The pump plan", "url": "https://example.org/plan"}],
                 "choices": [{"value": "a", "description": "Move it to the pond"}, "b", {"value": "other", "description": "None of these", "requireReason": True}]}
