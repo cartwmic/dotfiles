@@ -244,7 +244,7 @@ class ClosingTests(unittest.TestCase):
         seen.clear()
         self.run_script("transition", "WORK-1", "--state", "In Progress")
         self.assertEqual(self.run_script("add", "WORK-1", "--said", "off-t3: call", "--words", "the cost too", "--finished-when", "he knows it", **self.reader()).returncode, 0)
-        self.assertEqual([row[1:] for row in seen[-2:]], [("GET", "states", False), ("PATCH", "item-1", False)], "adding looks at the state and writes with the same lock")
+        self.assertEqual([row[1:] for row in seen[-3:]], [("GET", "WORK-1", False), ("GET", "states", False), ("PATCH", "item-1", False)], "adding reads the item and its state again and writes, all with the same lock")
 
     def test_a_wish_for_a_job_that_is_finished_meanwhile_is_not_saved_there(self):
         env = self.reader()
