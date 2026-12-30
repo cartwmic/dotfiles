@@ -887,7 +887,7 @@ function latestSample(file: string): { id: string; time: number } | { unreadable
       if (row.rule !== "unverified-assertion") continue;
       const time = Date.parse(row.ts);
       if (typeof row.action_id === "string" && row.action_id && Number.isFinite(time) &&
-          row.errors === 0 && ["ok", "no-sample"].includes(row.outcome)) {
+          typeof row.sampled === "number" && row.errors === 0 && ["ok", "no-sample"].includes(row.outcome)) {
         latest = { id: row.action_id, time };
       } else {
         latest = undefined;

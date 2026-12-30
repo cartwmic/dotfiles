@@ -930,18 +930,18 @@ const utilityLogFile = path.join(tmpState, 'agent-ops', 'agent-check-utility.jso
 fs.mkdirSync(path.dirname(utilityLogFile), { recursive: true });
 const utilityCalls = path.join(tmpState, 'utility-calls.log');
 const fakeAgentCheck = path.join(tmpState, 'fake-agent-check');
-fs.writeFileSync(fakeAgentCheck, `#!/bin/sh\necho "$*" >> ${JSON.stringify(utilityCalls)}\necho '{"action":"utility-sample","rule":"unverified-assertion","errors":0,"outcome":"ok","action_id":"'$$'","ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}' >> ${JSON.stringify(utilityLogFile)}\n`, { mode: 0o755 });
+fs.writeFileSync(fakeAgentCheck, `#!/bin/sh\necho "$*" >> ${JSON.stringify(utilityCalls)}\necho '{"action":"utility-sample","rule":"unverified-assertion","sampled":1,"errors":0,"outcome":"ok","action_id":"'$$'","ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}' >> ${JSON.stringify(utilityLogFile)}\n`, { mode: 0o755 });
 const prevAgentCheckBin = process.env.STEWARD_AGENT_CHECK_BIN;
 process.env.STEWARD_AGENT_CHECK_BIN = fakeAgentCheck;
 clearLog();
 // Tuesday with a fresh utility sample (<7d): utility-sample is skipped, daily retro still wakes
-fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', rule: 'unverified-assertion', action_id: 'prior', errors: 0, outcome: 'ok', ts: new Date().toISOString() }) + '\n');
+fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', rule: 'unverified-assertion', action_id: 'prior', sampled: 1, errors: 0, outcome: 'ok', ts: new Date().toISOString() }) + '\n');
 day(2);
 r = await runHome('steward-retro-mistakes-report');
 same([r.result.outcome, here(r)], ['healthy', 1], 'daily retro wakes on a Tuesday even with no page news');
 same(fs.existsSync(utilityCalls), false, 'utility-sample skipped on Tuesday when last sample is fresh');
 // Tuesday with a stale utility sample (>7d): utility-sample runs and daily retro wakes
-fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', rule: 'unverified-assertion', action_id: 'old', errors: 0, outcome: 'ok', ts: new Date(Date.now() - 8 * 86400_000).toISOString() }) + '\n');
+fs.writeFileSync(utilityLogFile, JSON.stringify({ action: 'utility-sample', rule: 'unverified-assertion', action_id: 'old', sampled: 1, errors: 0, outcome: 'ok', ts: new Date(Date.now() - 8 * 86400_000).toISOString() }) + '\n');
 r = await runHome('steward-retro-mistakes-report');
 same([r.result.outcome, here(r)], ['healthy', 1], 'daily retro wakes on a Tuesday with stale sample');
 same(fs.readFileSync(utilityCalls, 'utf8').trim().split('\n'), ['utility-sample'], 'utility-sample runs on Tuesday when last sample >7d old');
