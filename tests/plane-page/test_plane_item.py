@@ -272,10 +272,16 @@ class PlaneItemTests(unittest.TestCase):
             loader.exec_module(module)
             return module
         page, item = load("board-page"), load("plane-item")
-        for choice, priority in (("now", "medium"), ("later", "low")):
+        for choice, priority in (("now", "medium"), ("now", "high"), ("now", "urgent"), ("later", "low")):
             found = item.OWNER_PRIORITY.match(page._choice_comment(choice, "2 January 2027", priority))
             self.assertEqual(found and found[2], priority)
         self.assertIsNone(item.OWNER_PRIORITY.match(page._choice_comment("now", "2 January 2027")))
+        # The whole decision of the page, also where it has no priority to change.
+        for choice, before, after in (("now", "none", "medium"), ("now", "high", "high"), ("now", "urgent", "urgent"), ("later", "low", "low"), ("later", "urgent", "low")):
+            base = {"WORK-1": {"writable": True, "project": "WORK", "uuid": "item-1", "priority": before, "state": "s-todo", "group": "unstarted", "content_sha": "x"}}
+            done = page.plan_apply(base, {"schema": page.SCHEMA_VERSION, "picks": {"WORK-1": choice}, "sentAt": "2027-01-02T10:00:00Z"}, [], "2 January 2027")["actions"][0]
+            self.assertEqual(done["new_priority"], after)
+            self.assertEqual(item.OWNER_PRIORITY.match(done["comment"])[2], after, (choice, before))
 
     def test_a_quoted_note_is_not_the_owners_word(self):
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
