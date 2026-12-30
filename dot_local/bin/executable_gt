@@ -1,8 +1,11 @@
 #!/bin/sh
 # Wrapper for the Gitea CLI (`gt`): defaults GITEA_CLI_HOST to the homelab server and reads GITEA_TOKEN
-# via `git credential fill` when unset (skipped for local version/help commands). Writes no token file itself;
-# git's credential helper may use its own cache. Logs each completed command outcome to gitea-cli.jsonl.
+# via `git credential fill` when unset (skipped for local version/help commands, including nested --help/-h).
+# Writes no token file itself; git's credential helper may use its own cache. Logs each outcome to gitea-cli.jsonl.
 set -eu
+
+start_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo 0)
+action_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
 bin="${GITEA_CLI_BIN:-$HOME/.local/share/gitea-cli/gt}"
 if [ ! -x "$bin" ]; then
@@ -18,6 +21,42 @@ needs_auth=1
 case "$subcmd" in
   "" | version | --version | -v | help | --help | -h) needs_auth=0 ;;
 esac
+for arg in "$@"; do
+  case "$arg" in
+    --help | -h) needs_auth=0; break ;;
+  esac
+done
+
+# Derive a safe, non-secret operation label (e.g. "api GET /repos/..." or "auth status") for the action log.
+action="$subcmd"
+if [ "$subcmd" = "api" ]; then
+  method="GET"
+  endpoint=""
+  expect_val=""
+  shift_seen=0
+  for arg in "$@"; do
+    if [ "$shift_seen" -eq 0 ]; then shift_seen=1; continue; fi
+    if [ -n "$expect_val" ]; then
+      if [ "$expect_val" = "method" ]; then method="$arg"; fi
+      expect_val=""
+      continue
+    fi
+    case "$arg" in
+      -X | --method) expect_val="method" ;;
+      -X*) method="${arg#-X}" ;;
+      --method=*) method="${arg#--method=}" ;;
+      -F | --field | -H | --header | --input | --output-file | --host | --user | --max-pages) expect_val="skip" ;;
+      -*) ;;
+      *) if [ -z "$endpoint" ]; then endpoint="${arg%%\?*}"; fi ;;
+    esac
+  done
+  action="api ${method}${endpoint:+ $endpoint}"
+elif [ "$#" -ge 2 ]; then
+  case "$2" in
+    -*) ;;
+    *) action="$subcmd $2" ;;
+  esac
+fi
 
 auth_source="none"
 if [ -n "${GITEA_TOKEN:-}" ]; then
@@ -40,19 +79,40 @@ elif [ "$needs_auth" -eq 1 ]; then
   fi
 fi
 
-start_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo 0)
+err_file=$(mktemp "${TMPDIR:-/tmp}/gt-err.XXXXXX" 2>/dev/null || echo "")
+cleanup() {
+  if [ -n "$err_file" ]; then rm -f "$err_file"; fi
+}
+trap cleanup EXIT
+
 rc=0
-"$bin" "$@" || rc=$?
+if [ -n "$err_file" ]; then
+  "$bin" "$@" 2>"$err_file" || rc=$?
+  cat "$err_file" >&2
+else
+  "$bin" "$@" || rc=$?
+fi
+
 end_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo "$start_ms")
 dur_ms=$((end_ms - start_ms))
 [ "$dur_ms" -ge 0 ] || dur_ms=0
 
+err_summary=""
+if [ "$rc" -ne 0 ] && [ -n "$err_file" ] && [ -s "$err_file" ]; then
+  first_err=$(head -n 1 "$err_file" | tr -d '"\\\r\n' | cut -c1-160)
+  if [ -n "${GITEA_TOKEN:-}" ]; then
+    first_err=$(printf '%s' "$first_err" | GITEA_TOKEN="$GITEA_TOKEN" python3 -IB -c 'import os, sys; t=os.environ.get("GITEA_TOKEN",""); s=sys.stdin.read(); print(s.replace(t,"<redacted>") if t else s, end="")' 2>/dev/null || printf '%s' "command-failed")
+  fi
+  err_summary=$(printf ',"error":"%s"' "$first_err")
+fi
+
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness"
 if (umask 077 && mkdir -p "$state_dir") 2>/dev/null; then
   safe_cmd=$(printf '%s' "$subcmd" | tr -cd 'A-Za-z0-9._-')
+  safe_action=$(printf '%s' "$action" | tr -cd 'A-Za-z0-9._:/ -' | cut -c1-120)
   safe_host=$(printf '%s' "$GITEA_CLI_HOST" | tr -d '"\\\n\r')
-  printf '{"ts":"%s","command":"%s","host":"%s","auth":"%s","duration_ms":%s,"exit":%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$safe_cmd" "$safe_host" "$auth_source" "$dur_ms" "$rc" \
+  printf '{"ts":"%s","action_id":"%s","command":"%s","action":"%s","host":"%s","auth":"%s","duration_ms":%s,"exit":%s%s}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$action_id" "$safe_cmd" "$safe_action" "$safe_host" "$auth_source" "$dur_ms" "$rc" "$err_summary" \
     >> "$state_dir/gitea-cli.jsonl" 2>/dev/null || true
 fi
 

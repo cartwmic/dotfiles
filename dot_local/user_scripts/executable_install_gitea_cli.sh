@@ -10,8 +10,12 @@ BIN_PATH="$DEST_DIR/gt"
 PIN_PATH="$DEST_DIR/.pin"
 
 start_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo 0)
+recorded=0
+scratch=""
+platform="unknown"
 
 record() { # $1 event, $2 exit_code, $3 reason (optional)
+  recorded=1
   state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness"
   (umask 077 && mkdir -p "$state_dir") 2>/dev/null || return 0
   end_ms=$(python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo "$start_ms")
@@ -22,9 +26,18 @@ record() { # $1 event, $2 exit_code, $3 reason (optional)
     reason_json=$(printf ',"reason":"%s"' "$(printf '%s' "$3" | tr -d '"\\\n\r')")
   fi
   printf '{"ts":"%s","event":"%s","version":"v%s","platform":"%s","duration_ms":%s,"exit":%s%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$VERSION" "${platform:-unknown}" "$dur_ms" "$2" "$reason_json" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$VERSION" "$platform" "$dur_ms" "$2" "$reason_json" \
     >> "$state_dir/gitea-cli-install.jsonl" 2>/dev/null || true
 }
+
+cleanup() {
+  rc=$?
+  if [ -n "$scratch" ]; then rm -rf "$scratch"; fi
+  if [ "$rc" -ne 0 ] && [ "$recorded" -eq 0 ]; then
+    record failed "$rc" "unexpected-exit"
+  fi
+}
+trap cleanup EXIT
 
 fail() {
   record failed 1 "$*"
@@ -70,10 +83,6 @@ file="gitea-cli-${VERSION}-${platform}.xz"
 url="${BASE_URL%/}/${file}"
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/install-gitea-cli.XXXXXX")
-cleanup() {
-  rm -rf "$scratch"
-}
-trap cleanup EXIT
 
 # Retry transient network/5xx errors twice; permanent 4xx errors fail immediately without waiting.
 if ! curl --fail --silent --show-error --location \

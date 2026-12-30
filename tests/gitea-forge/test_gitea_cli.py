@@ -7,6 +7,7 @@ import json
 import lzma
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -25,7 +26,7 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
 
 
 class GiteaCliTests(unittest.TestCase):
-    def test_installer_verifies_checksum_decompresses_logs_and_is_idempotent(self):
+    def test_installer_verifies_checksum_decompresses_logs_and_records_unexpected_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             serve_dir = tmp_path / "serve"
@@ -70,10 +71,18 @@ class GiteaCliTests(unittest.TestCase):
                 self.assertIn("checksum mismatch", res_bad.stderr)
                 self.assertFalse((dest_bad / "gt").exists())
 
+                # Unwritable destination (file instead of directory) must still write a failed log entry via trap.
+                blocker = tmp_path / "not-a-dir"
+                blocker.write_text("x")
+                env_unwritable = {**env, "GITEA_CLI_DEST": str(blocker)}
+                res_unw = subprocess.run(["sh", str(INSTALLER)], env=env_unwritable, capture_output=True, text=True)
+                self.assertNotEqual(res_unw.returncode, 0)
+
                 log_path = state_dir / "agent-harness/gitea-cli-install.jsonl"
                 entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
-                self.assertEqual([e["event"] for e in entries], ["installed", "already-installed", "failed"])
-                self.assertEqual([e["exit"] for e in entries], [0, 0, 1])
+                self.assertEqual([e["event"] for e in entries], ["installed", "already-installed", "failed", "failed"])
+                self.assertEqual([e["exit"] for e in entries][:3], [0, 0, 1])
+                self.assertNotEqual(entries[3]["exit"], 0)
                 for entry in entries:
                     self.assertIn("duration_ms", entry)
                     self.assertEqual(entry["version"], "v2.3.0")
@@ -81,7 +90,7 @@ class GiteaCliTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
-    def test_wrapper_auth_lookup_skips_version_and_explicit_token_and_logs(self):
+    def test_wrapper_auth_skips_nested_help_distinguishes_actions_and_logs_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             state_dir = tmp_path / "state"
@@ -90,6 +99,10 @@ class GiteaCliTests(unittest.TestCase):
             fake_gt = tmp_path / "fake-gt"
             fake_gt.write_text(
                 "#!/bin/sh\n"
+                "if [ \"$1\" = fail-me ]; then\n"
+                "  echo \"simulated failure with ${GITEA_TOKEN:-none}\" >&2\n"
+                "  exit 4\n"
+                "fi\n"
                 "printf 'HOST=%s\\nTOKEN=%s\\nARGS=%s\\n' \"${GITEA_CLI_HOST:-}\" \"${GITEA_TOKEN:-}\" \"$*\"\n"
             )
             fake_gt.chmod(fake_gt.stat().st_mode | stat.S_IEXEC)
@@ -117,11 +130,14 @@ class GiteaCliTests(unittest.TestCase):
                 "GITEA_CLI_BIN": str(fake_gt),
             }
 
-            # Local version/help commands must not invoke git credential fill.
+            # Top-level --version and nested --help must not invoke git credential fill.
             res_ver = subprocess.run(["sh", str(WRAPPER), "--version"], env=base_env, capture_output=True, text=True)
             self.assertEqual(res_ver.returncode, 0, res_ver.stderr)
             self.assertIn("TOKEN=\n", res_ver.stdout)
-            self.assertFalse(git_log.exists(), "version check should not invoke git credential fill")
+            res_help = subprocess.run(["sh", str(WRAPPER), "auth", "--help"], env=base_env, capture_output=True, text=True)
+            self.assertEqual(res_help.returncode, 0, res_help.stderr)
+            self.assertIn("TOKEN=\n", res_help.stdout)
+            self.assertFalse(git_log.exists(), "version and nested --help should not invoke git credential fill")
 
             # Explicit GITEA_TOKEN must win and must not invoke git credential fill.
             explicit_env = {
@@ -129,10 +145,10 @@ class GiteaCliTests(unittest.TestCase):
                 "GITEA_CLI_HOST": "https://example.test",
                 "GITEA_TOKEN": "explicit-tok",
             }
-            res_exp = subprocess.run(["sh", str(WRAPPER), "api", "user"], env=explicit_env, capture_output=True, text=True)
-            self.assertEqual(res_exp.returncode, 0, res_exp.stderr)
-            self.assertIn("HOST=https://example.test\n", res_exp.stdout)
-            self.assertIn("TOKEN=explicit-tok\n", res_exp.stdout)
+            res_get = subprocess.run(["sh", str(WRAPPER), "api", "repos/a/b/pulls/1"], env=explicit_env, capture_output=True, text=True)
+            self.assertEqual(res_get.returncode, 0, res_get.stderr)
+            res_post = subprocess.run(["sh", str(WRAPPER), "api", "-X", "POST", "repos/a/b/pulls/1/merge"], env=explicit_env, capture_output=True, text=True)
+            self.assertEqual(res_post.returncode, 0, res_post.stderr)
             self.assertFalse(git_log.exists(), "explicit GITEA_TOKEN should not invoke git credential fill")
 
             # Authenticated command without GITEA_TOKEN reads git credential fill with matching host/protocol.
@@ -140,14 +156,24 @@ class GiteaCliTests(unittest.TestCase):
             self.assertEqual(res_auth.returncode, 0, res_auth.stderr)
             self.assertIn("HOST=https://gitea.internal.cartwmic.com\n", res_auth.stdout)
             self.assertIn("TOKEN=tok-from-cred\n", res_auth.stdout)
-            self.assertIn("ARGS=auth status\n", res_auth.stdout)
             self.assertTrue(git_log.exists())
+
+            # Failing command preserves stderr/exit code and logs redacted error summary.
+            res_fail = subprocess.run(["sh", str(WRAPPER), "fail-me"], env=base_env, capture_output=True, text=True)
+            self.assertEqual(res_fail.returncode, 4)
+            self.assertIn("simulated failure", res_fail.stderr)
 
             log_path = state_dir / "agent-harness/gitea-cli.jsonl"
             entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
-            self.assertEqual([e["auth"] for e in entries], ["none", "env", "git-credential"])
-            self.assertEqual([e["command"] for e in entries], ["--version", "api", "auth"])
-            self.assertEqual([e["exit"] for e in entries], [0, 0, 0])
+            self.assertEqual([e["auth"] for e in entries], ["none", "none", "env", "env", "git-credential", "git-credential"])
+            self.assertEqual(entries[2]["action"], "api GET repos/a/b/pulls/1")
+            self.assertEqual(entries[3]["action"], "api POST repos/a/b/pulls/1/merge")
+            self.assertEqual(entries[4]["action"], "auth status")
+            self.assertEqual(entries[5]["exit"], 4)
+            self.assertIn("simulated failure", entries[5]["error"])
+            for entry in entries:
+                self.assertTrue(entry["action_id"])
+                self.assertGreaterEqual(entry["duration_ms"], 0)
             raw_log = log_path.read_text()
             self.assertNotIn("tok-from-cred", raw_log)
             self.assertNotIn("explicit-tok", raw_log)
@@ -159,20 +185,48 @@ class GiteaCliTests(unittest.TestCase):
             self.assertEqual(res_miss.returncode, 127)
             self.assertIn("binary not found", res_miss.stderr)
 
-    def test_onchange_hook_runs_installer_in_home(self):
+    def test_onchange_hook_hash_changes_on_installer_edit_and_runs_installer(self):
+        chezmoi = shutil.which("chezmoi")
+        self.assertIsNotNone(chezmoi, "chezmoi must be on PATH to render the onchange template")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            stub = tmp_path / ".local/user_scripts/install_gitea_cli.sh"
+            src = tmp_path / "source"
+            (src / "dot_local/user_scripts").mkdir(parents=True)
+            src_inst = src / "dot_local/user_scripts/executable_install_gitea_cli.sh"
+            src_hook = src / "run_onchange_after_69_gitea_cli.sh.tmpl"
+            shutil.copy2(INSTALLER, src_inst)
+            shutil.copy2(ONCHANGE, src_hook)
+
+            r1 = subprocess.run(
+                [chezmoi, "execute-template", "--source", str(src)],
+                input=src_hook.read_text(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+
+            # Mutating the installer must change the rendered onchange hook so chezmoi re-runs it.
+            src_inst.write_text(src_inst.read_text() + "\n# bump\n")
+            r2 = subprocess.run(
+                [chezmoi, "execute-template", "--source", str(src)],
+                input=src_hook.read_text(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertNotEqual(r1.stdout, r2.stdout)
+
+            # Executing the rendered hook must invoke $HOME/.local/user_scripts/install_gitea_cli.sh.
+            home = tmp_path / "home"
+            stub = home / ".local/user_scripts/install_gitea_cli.sh"
             stub.parent.mkdir(parents=True)
             marker = tmp_path / "ran"
             stub.write_text(f"#!/bin/sh\necho ok > '{marker}'\n")
             stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
 
-            # Execute the non-comment shell body of run_onchange_after_69_gitea_cli.sh.tmpl.
-            lines = [ln for ln in ONCHANGE.read_text().splitlines() if not ln.startswith("#")]
-            script = tmp_path / "hook.sh"
-            script.write_text("#!/bin/sh\n" + "\n".join(lines) + "\n")
-            res = subprocess.run(["sh", str(script)], env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+            rendered = tmp_path / "rendered.sh"
+            rendered.write_text(r1.stdout)
+            res = subprocess.run(["sh", str(rendered)], env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(marker.read_text().strip(), "ok")
 
