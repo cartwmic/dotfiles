@@ -1937,6 +1937,7 @@ priv fn stop_plan_run_and_wake(
     plan: str,
     stopped_threads: [str],
     exempt_threads: [str],
+    receiver: bool,
     mut failures: Vec<str>,
 ) -> (u64, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, sqlite.SqlShim } {
     let cmd = std.sys.command("systemctl")
@@ -1953,7 +1954,7 @@ priv fn stop_plan_run_and_wake(
         std.sys.Nonzero { .. } => .None
     }
     let .Some(listing) = discovery else {
-        if not_found && is_darwin_host() { return (0u64, 0u64) }
+        if not_found && (is_darwin_host() || (receiver && !file_exists("/run/systemd/system"))) { return (0u64, 0u64) }
         failures.push("systemctl could not list managed waits")
         return (0u64, 1u64)
     }
@@ -2479,7 +2480,7 @@ priv fn interrupt_plan(paths: Paths, plan: str, reason: str, exempt_threads: Vec
         }
     }
 
-    let (rw_stopped, rw_failed) = stop_plan_run_and_wake(paths, plan, stopped_threads.view_of(), exempt_threads.view_of(), mut failed_ids)
+    let (rw_stopped, rw_failed) = stop_plan_run_and_wake(paths, plan, stopped_threads.view_of(), exempt_threads.view_of(), desktop_revision != 0, mut failed_ids)
     let deadline = timer.elapsed_ms() + 5000u64
 
     loop {
@@ -2527,12 +2528,12 @@ priv fn interrupt_plan(paths: Paths, plan: str, reason: str, exempt_threads: Vec
     row.plan = .Some(plan.clone())
     row.detail = .Some("threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$waits hosts=$hosts_ok unscoped waits excluded")
     if total_failures > 0u64 {
-        let joined_fails = std.text.join(failed_ids.clone(), ",")
+        let joined_fails = std.text.join(failed_ids, ",")
         row.error = .Some("failed: hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed items=$joined_fails")
     }
     append_log(paths, row)
     if total_failures > 0u64 {
-        let joined_fails = std.text.join(failed_ids.clone(), ",")
+        let joined_fails = std.text.join(failed_ids, ",")
         let problem = if failed_hosts > 0u64 || failed_threads > 0u64 { "chats not stopped" } else { "local job cleanup incomplete" }
         std.sys.Stdio.eprintln("pace-check stop: $problem for $plan in ${elapsed}ms (stopped threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$waits; failed hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed items=$joined_fails). Programs outside T3 were not stopped. This includes unscoped background waits. $scope Local hold active on this host.")
         return 1

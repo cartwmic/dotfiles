@@ -2,7 +2,10 @@ namespace pacecheck
 
 pub fn accepts_holds(previous: Option<DesktopHolds>, incoming: DesktopHolds) -> bool {
     if incoming.revision == 0 { return false }
+    let seen: Vec<str> = []
     for name in incoming.plans {
+        if seen.contains(name) { return false }
+        seen.push(name.clone())
         if name != "codex" && name != "claudeAgent" && name != "antigravity" && name != "antigravity/Claude and GPT" { return false }
     }
     let .Some(old) = previous else { return true }
@@ -27,6 +30,15 @@ pub struct DesktopHolds {
 }
 
 priv fn receive_holds(paths: Paths, raw: str, now: std.time.Timestamp, timer: std.time.Timer) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+    let serial = paths.clone()
+    serial.lock_file = std.path.join(paths.state_dir, "desktop.lock")
+    let .Some(lock) = acquire_lock(serial) else { return false }
+    let confirmed = apply_holds(paths, raw, now, timer)
+    std.sys.Fs.Lock.release(move lock)
+    confirmed
+}
+
+priv fn apply_holds(paths: Paths, raw: str, now: std.time.Timestamp, timer: std.time.Timer) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
     let incoming = try { std.json.decode<DesktopHolds>(raw)? } catch { std.json.Bad { .. } => return false }
     let .Some(lock) = acquire_lock(paths) else { return false }
     let saved = false
@@ -123,7 +135,7 @@ priv fn sync_holds(paths: Paths, timer: std.time.Timer) -> bool needs { std.sys.
     confirmed
 }
 
-priv fn helper_plans(paths: Paths, id: str) -> Result<Vec<str>, str> needs { std.sys.Fs, sqlite.SqlShim } {
+priv fn helper_plans(paths: Paths, id: str) -> Result<Vec<str>, str> needs { sqlite.SqlShim } {
     let sql = "WITH RECURSIVE family(id) AS (SELECT ?1 UNION SELECT json_extract(t.payload_json,'$.lineage.parentThreadId') FROM family f JOIN orchestration_v2_projection_threads t ON t.thread_id=f.id WHERE json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent') SELECT COALESCE(json_extract(t.payload_json,'$.providerInstanceId'),json_extract(t.payload_json,'$.modelSelection.instanceId'),''),COALESCE(json_extract(t.payload_json,'$.modelSelection.model'),'') FROM family f JOIN orchestration_v2_projection_threads t ON t.thread_id=f.id WHERE f.id<>?1"
     let rows = try { sqlite.query(db_uri(paths.t3_db), sql, id, "", 1, 2)? } catch { sqlite.DbErr { .. } => return .Err("cannot verify helper ancestry") }
     let plans: Vec<str> = []
@@ -135,7 +147,7 @@ priv fn helper_plans(paths: Paths, id: str) -> Result<Vec<str>, str> needs { std
     .Ok(plans)
 }
 
-priv fn inherit_desktop_stop(paths: Paths, mut q: HoldQueue, id: str) -> bool needs { std.sys.Fs, sqlite.SqlShim } {
+priv fn inherit_desktop_stop(paths: Paths, mut q: HoldQueue, id: str) -> bool needs { sqlite.SqlShim } {
     if q.desktop_stops.is_empty() || id.is_empty() { return true }
     let .Ok(plans) = helper_plans(paths, id) else { return false }
     let stops: Vec<StoppedPlan> = []

@@ -318,6 +318,15 @@ class PaceCheckCli(unittest.TestCase):
                                         env=env, capture_output=True, text=True, check=True)
                 self.assertIn("desktop", result.stdout)
 
+    @unittest.skipIf(Path("/run/systemd/system").exists(), "requires a host without a system manager")
+    def test_container_receiver_without_managed_scopes(self):
+        self.idle_store(self.t3_home)
+        tools = self.dir / "empty"
+        tools.mkdir()
+        result = self.run_cli("receive-holds", json.dumps(dict(revision=1, plans=["codex"])),
+                              extra_env={"PATH": str(tools)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_desktop_stop_blocks_remote_helpers_until_confirmed_release(self):
         def receive(revision, plans):
             return self.run_cli("receive-holds", json.dumps(dict(revision=revision, plans=plans)))
