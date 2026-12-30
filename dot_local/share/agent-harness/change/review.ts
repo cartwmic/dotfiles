@@ -18,6 +18,7 @@ export type Mark = {
   question?: string;
   approveText?: string;
   rejectText?: string;
+  story?: Record<string, string>;
   withdrawn?: { card: string; reason: string };
 };
 export type Finding = {
@@ -43,6 +44,7 @@ export type ReviewRecord = {
   // Every run that ever took it. A run that had the PR and lost it never gets it back.
   runs: string[];
   lastCuts?: Record<string, Mark>;
+  disagreed?: Record<string, WrongCheck>;
 };
 export type Seat = { name: string; model: string };
 type Found = Omit<Finding, "id" | "round" | "reviewer">;
@@ -218,6 +220,10 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   const finding = record.findings.find(item => item.id === id);
   if (!finding) throw Error("No finding " + id);
   if (!["fixed", "declined", "follow-up"].includes(mark.mark)) throw Error("Mark " + id + " fixed, declined or follow-up");
+  const priorDisagreed = record.disagreed?.[id];
+  if (priorDisagreed && mark.mark === "declined" && !mark.card) {
+    throw Error("Reviewer " + priorDisagreed.reviewer + " already disagreed that " + id + " is wrong (" + priorDisagreed.reason + "). Fix it (`fixed`), mark it `cut`, or ask the owner with --owner.");
+  }
   const problem = answerProblem(finding, mark, record);
   const savedDisagreement = mark.mark === "declined" && !!mark.proof?.trim() && !!mark.wrongCheck &&
     !mark.wrongCheck.agreed && mark.wrongCheck.reviewer === finding.reviewer && !mark.card;
@@ -240,7 +246,8 @@ function putMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): R
   const card = mark.card || (previous && previous !== mark.withdrawn?.card ? previous : "");
   const saved = { ...mark, card, round: record.rounds.length };
   return { ...record, marks: { ...record.marks, [id]: saved },
-    ...(mark.cut || mark.card ? { lastCuts: { ...record.lastCuts, [id]: saved } } : {}) };
+    ...(mark.cut || mark.card ? { lastCuts: { ...record.lastCuts, [id]: saved } } : {}),
+    ...(mark.wrongCheck && !mark.wrongCheck.agreed ? { disagreed: { ...record.disagreed, [id]: mark.wrongCheck } } : {}) };
 }
 
 type Comment = { id: string; text: string };

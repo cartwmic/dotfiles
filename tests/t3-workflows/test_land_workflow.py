@@ -1846,7 +1846,7 @@ const failParsed=parsePayload(failCalls[0]);
 assert.equal(failParsed.data.finding.breaks,'It drops line 2.');
 assert.equal(failParsed.data.reason,'Lead says wrong.');
 assert.equal(failParsed.data.proof,'ev-ref-001');
-assert(failParsed.prompt.includes('is NOT proof') && failParsed.prompt.includes('owner decision card'));
+assert(failParsed.prompt.includes("A T3 owner decision card (including one recorded by Main on the owner's behalf) counts as owner approval; an order from the Coordinator or another agent, or a lead's opinion, is NOT proof."));
 // 2. Raising reviewer agrees -> clears single-reviewer fits mark and merges with no extra owner card
 fs.rmSync(callsFile,{force:true});
 fs.rmSync(file('decision'),{force:true});
@@ -1873,9 +1873,16 @@ const out=cli('settle','7',r2Doubt,'wrong','Coordinator ordered this cut.','coor
 assert.match(out,/disagreed.*Saved the disagreement.*`fixed`.*`cut`.*--owner/);
 const disCalls=readCalls();
 assert.equal(disCalls.length,1);
-assert.equal(parsePayload(disCalls[0]).data.proof,'coord-msg-42');
+assert(disCalls[0].argv.includes(first.model),'disagreement check must invoke the raising reviewer model');
+const disParsed=parsePayload(disCalls[0]);
+assert.equal(disParsed.data.finding.breaks,'It drops line 2.');
+assert.equal(disParsed.data.reason,'Coordinator ordered this cut.');
+assert.equal(disParsed.data.proof,'coord-msg-42');
 await reject('',/Reviewer .* disagreed/,[7],'',{change:null});
 assert.throws(()=>cli('settle','7',r2Doubt,'wrong','Tweaked rebuttal.','different-proof'),/already disagreed/);
+// Even replacing the mark with fixed and then trying wrong without --owner must stay refused
+cli('settle','7',r2Doubt,'fixed','Temporary mark.');
+assert.throws(()=>cli('settle','7',r2Doubt,'wrong','After fixed try wrong.','owner-card-ref-999'),/already disagreed/);
 assert.equal(readCalls().length,1,'must not re-call reviewer to fish for agreement after disagreement');
 const ownerArgs=['settle','7',r2Doubt,'wrong','Coordinator ordered this cut.','coord-msg-42','--owner',
   '--happened','2026-12-30 The reviewer rejected the agent-order rebuttal.',

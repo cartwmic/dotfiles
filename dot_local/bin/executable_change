@@ -376,12 +376,12 @@ async function settle() {
         given.proof = extra[0];
         if (needsWrongCheck(record, finding)) {
           const prev = record.marks[id];
-          const priorDisagreement = prev?.wrongCheck && !prev.wrongCheck.agreed && prev.wrongCheck.reviewer === finding.reviewer;
+          const priorDisagreement = record.disagreed?.[id] ?? (prev?.wrongCheck && !prev.wrongCheck.agreed && prev.wrongCheck.reviewer === finding.reviewer ? prev.wrongCheck : null);
           if (priorDisagreement) {
             if (!owner) {
-              throw Error("Reviewer " + prev.wrongCheck.reviewer + " already disagreed that " + id + " is wrong (" + prev.wrongCheck.reason + "). Fix it (`fixed`), mark it `cut`, or rerun with --owner and the story/question flags.");
+              throw Error("Reviewer " + priorDisagreement.reviewer + " already disagreed that " + id + " is wrong (" + priorDisagreement.reason + "). Fix it (`fixed`), mark it `cut`, or rerun with --owner and the story/question flags.");
             }
-            given.wrongCheck = prev.wrongCheck;
+            given.wrongCheck = priorDisagreement;
             Object.assign(cutAction, { repo, pr: record.pr, finding: id, wrong_check_agreed: false, wrong_check_reviewer: given.wrongCheck.reviewer, wrong_check_reused: true });
           } else if (!owner) {
             const payload = JSON.stringify({
@@ -430,6 +430,7 @@ async function settle() {
       given.question = storyFlags.question.trim();
       given.approveText = storyFlags.approve.trim();
       given.rejectText = storyFlags.reject.trim();
+      given.story = merged;
       settleStory = merged;
     }
     given.card = owner ? "asking" : "";
@@ -439,7 +440,8 @@ async function settle() {
       addMark(current, id, given);
       return { type: "mark", id, mark: given };
     };
-    const lock = given.cut && new (require("node:sqlite").DatabaseSync)(path.join(state, "cuts-" + repo.replace("/", "-") + "-" + record.pr + ".sqlite"));
+    const wrongOwner = approved && choice === "wrong" && owner;
+    const lock = (given.cut || wrongOwner) && new (require("node:sqlite").DatabaseSync)(path.join(state, "cuts-" + repo.replace("/", "-") + "-" + record.pr + ".sqlite"));
     try {
       if (lock) lock.exec("BEGIN EXCLUSIVE");
       record = await io.addUnlessHeld(record.pr, () => null);
@@ -449,14 +451,18 @@ async function settle() {
       const closed = !pending && old?.card && (withdrawn[old.card] || unopened.includes(old.card));
       if (closed?.reason && !answer && !owner) given.withdrawn = { card: old.card, reason: closed.reason };
       checked(record);
+      if (owner && answer && answer.choice !== "approve") throw Error("The owner said no to " + id + ". Fix it");
       const retry = given.cut && record.marks[id]?.cut && !closed && old.reason === reason && previous.loss === given.cut.loss &&
         previous.impact === detail && previous.recommendation === given.cut.recommendation && previous.list === given.cut.list && !!old.card === owner;
-      const wrongOwnerRetry = !given.cut && owner && old?.card && !closed && old.mark === "declined" &&
+      const wrongOwnerRetry = wrongOwner && old?.card && !closed && old.mark === "declined" &&
         old.reason === reason && old.proof === given.proof &&
-        old.question === given.question && old.approveText === given.approveText && old.rejectText === given.rejectText;
+        old.question === given.question && old.approveText === given.approveText && old.rejectText === given.rejectText &&
+        JSON.stringify(old.story ?? null) === JSON.stringify(settleStory);
       if (wrongOwnerRetry) Object.assign(given, { at: old.at, card: old.card });
+      if (wrongOwner && !wrongOwnerRetry && pending) {
+        throw Error("Resolve the earlier owner request first. Withdraw the pending request before opening a new one");
+      }
       if (owner && ((!retry && !wrongOwnerRetry) || old.card === "asking")) {
-        if (answer && answer.choice !== "approve") throw Error("The owner said no to " + id + ". Fix it");
         const again = (await refusedBefore(record, key => key === prefix ? answer : io.evidence("answer", key))).find(item => item.id === id);
         if (again) throw Error(id + " is " + again.before + " again, and the owner said no to this fault. Fix it");
       }
