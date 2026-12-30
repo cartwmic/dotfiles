@@ -1,0 +1,8 @@
+#!/bin/sh
+# pi-automated: run Pi for automated programs with its own session folder, so history is kept (AGENT-612, copied by agent-session-copy)
+# without mixing automated runs into the owner's standalone chats (~/.pi/agent/sessions). Personal only; human `pi -p` stays normal.
+set -eu
+
+dir="${PI_AUTOMATED_SESSION_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/automated-pi-sessions}"
+mkdir -p "$dir"
+exec "${PI_AUTOMATED_PI_BIN:-pi}" --session-dir "$dir" "$@"

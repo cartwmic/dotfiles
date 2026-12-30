@@ -8,6 +8,7 @@
 # What moves (only *.jsonl transcripts, plus *.jsonl.zst from the two Codex sources, which compresses some old sessions; rsync sends a file again when its size or mtime changed, nothing else):
 #   ~/.claude/projects      -> <pod>:/home/agent/desktop-sessions/claude/
 #   ~/.pi/agent/sessions    -> <pod>:/home/agent/desktop-sessions/pi/
+#   ~/.local/state/agent-harness/automated-pi-sessions -> <pod>:/home/agent/desktop-sessions/pi-automated/
 #   ~/.codex/sessions       -> <pod>:/home/agent/desktop-sessions/codex/   (kept as YYYY/MM/DD/)
 #   ~/.codex/archived_sessions -> <pod>:/home/agent/desktop-sessions/codex-archived/   (Codex moves archived threads here, flat)
 # How: rsync over `kubectl exec` through lane M's scripts/agent-host/kubectl.sh (admin kubeconfig fetched at run time, ledger grant #21).
@@ -19,6 +20,7 @@
 #   AGENT_SESSION_COPY_CONTAINER  t3                AGENT_SESSION_COPY_DEST       /home/agent/desktop-sessions
 #   AGENT_SESSION_COPY_KUBECTL    ~/git/cartwmic-homelab-v2/scripts/agent-host/kubectl.sh
 #   AGENT_SESSION_COPY_CLAUDE_SRC ~/.claude/projects   AGENT_SESSION_COPY_PI_SRC     ~/.pi/agent/sessions
+#   AGENT_SESSION_COPY_PI_AUTOMATED_SRC ~/.local/state/agent-harness/automated-pi-sessions
 #   AGENT_SESSION_COPY_CODEX_SRC  ~/.codex/sessions    AGENT_SESSION_COPY_CODEX_ARCHIVED_SRC ~/.codex/archived_sessions
 # Reproduce: install rsync, check out the homelab repo at the path above, and apply the dotfiles with agentHost.sessionCopy true.
 # Exit: 0 copied (or nothing to copy), 69 pod unreachable, other rsync's own code. Log lines: [agent-session-copy] LEVEL: message.
@@ -40,6 +42,7 @@ DEST=${AGENT_SESSION_COPY_DEST:-/home/agent/desktop-sessions}
 KUBECTL=${AGENT_SESSION_COPY_KUBECTL:-${HOME:?HOME is not set}/git/cartwmic-homelab-v2/scripts/agent-host/kubectl.sh}
 CLAUDE_SRC=${AGENT_SESSION_COPY_CLAUDE_SRC:-$HOME/.claude/projects}
 PI_SRC=${AGENT_SESSION_COPY_PI_SRC:-$HOME/.pi/agent/sessions}
+PI_AUTOMATED_SRC=${AGENT_SESSION_COPY_PI_AUTOMATED_SRC:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/automated-pi-sessions}
 CODEX_SRC=${AGENT_SESSION_COPY_CODEX_SRC:-$HOME/.codex/sessions}
 CODEX_ARCHIVED_SRC=${AGENT_SESSION_COPY_CODEX_ARCHIVED_SRC:-$HOME/.codex/archived_sessions}
 
@@ -64,7 +67,7 @@ chmod 700 "$work/rsh"
 
 pod() { sh "$KUBECTL" -n "$NS" exec -i "$TARGET" -c "$CONTAINER" -- "$@"; }
 
-if ! pod mkdir -p "$DEST/claude" "$DEST/pi" "$DEST/codex" "$DEST/codex-archived" </dev/null >"$work/mkdir.log" 2>&1; then
+if ! pod mkdir -p "$DEST/claude" "$DEST/pi" "$DEST/pi-automated" "$DEST/codex" "$DEST/codex-archived" </dev/null >"$work/mkdir.log" 2>&1; then
   log ERROR "cannot reach $TARGET (container $CONTAINER) in namespace $NS: $(tr '\n' ' ' <"$work/mkdir.log" | cut -c1-300)"
   exit 69
 fi
@@ -87,6 +90,7 @@ copy() { # name source [zst]: a third argument also sends *.jsonl.zst
 status=0
 copy claude "$CLAUDE_SRC" || status=1
 copy pi "$PI_SRC" || status=1
+copy pi-automated "$PI_AUTOMATED_SRC" || status=1
 copy codex "$CODEX_SRC" zst || status=1
 copy codex-archived "$CODEX_ARCHIVED_SRC" zst || status=1
 exit "$status"
