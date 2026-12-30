@@ -233,6 +233,8 @@ class PaceCheckCli(unittest.TestCase):
         identity = remote / ".t3/userdata/environment-id"
         identity.parent.mkdir(parents=True)
         identity.write_text(environment)
+        links = [{"label": "agent-host", "environmentId": environment}, {"label": "office", "environmentId": "other"}]
+        _write_fake_bin(self.dir / "t3", f"""test "$*" = 'environment list --json' && echo '{json.dumps(links)}'""")
         local = self.dir / ".local/bin/agent-host-sync"
         local.parent.mkdir(parents=True)
         local.write_text((REPO / "dot_local/bin/executable_agent-host-sync").read_text())
@@ -266,6 +268,14 @@ class PaceCheckCli(unittest.TestCase):
             self._add_run("done", "idle", "codex", "gpt", "2026-12-28T01:00:00Z", "2026-12-28T01:01:00Z")
         finally:
             self.t3_home = original
+
+    def test_mismatched_environment_refuses_before_writing_any_stop(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        (remote / ".t3/userdata/environment-id").write_text("other")
+        refused = self.run_cli("stop", "codex")
+        self.assertIn("hold-unconfirmed", refused.stderr)
+        self.assertFalse((remote / ".local/state/pace-check/queue.json").exists())
 
     def test_unreachable_host_reports_partial_stop_and_retries_latest_release(self):
         self.protected_chats()
