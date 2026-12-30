@@ -291,8 +291,16 @@ class SeatRules(unittest.TestCase):
 
     def test_decision_open_explains_what_the_coordinator_brief_leaves_to_it(self):
         help_text = subprocess.run([sys.executable, "-B", str(REPO / "dot_local/bin/executable_decision-open"), "--help"], capture_output=True, text=True, check=True, timeout=30).stdout
-        for words in ('copy its Item: line into "item"', '"urgent":false', "fail closed; stop and tell Main", "--send-with-missing", "inbox off"):
+        for words in ('copy its Item: line into "item"', '"urgent":false', "fail closed; stop and tell Main", "--send-with-missing", "inbox off", "Before opening a card for a sign-in or manual step, first check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission."):
             self.assertIn(words, help_text)
+
+    def test_lead_carries_approved_work_computer_wording_and_signin_check(self):
+        self.need("lead", (
+            "Set-up changes may reach the work computer through its normal update without a separate question. An agent acts on that computer directly only with the owner's yes for that one action. Ask first about anything new an employer might care about, about work logins and data, and about anything that would go around an employer control. Never copy text between work and personal systems or memory.",
+            "Before opening a card for a sign-in or manual step, first check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.",
+        ))
+        for text in (rules("lead"), (SEATS.parent / "rules/seats/lead.md").read_text(encoding="utf-8")):
+            self.assertNotIn("anything new or changed on the work computer", text)
 
 
 if __name__ == "__main__":
