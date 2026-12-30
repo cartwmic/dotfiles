@@ -227,6 +227,7 @@ class WorkChatCheckTest(unittest.TestCase):
         self.assertEqual(r1.returncode, 0, r1.stderr)
         summary = json.loads(r1.stdout)
         self.assertEqual((summary["outcome"], summary["chats"], summary["open_promises"], summary["open_asks"]), ("ok", 5, 2, 4))
+        self.assertEqual(len(self.calls()), 5)
         for c in self.calls():
             argv = c["argv"]
             self.assertEqual(argv[argv.index("--provider") + 1], "work-llm")
@@ -244,9 +245,19 @@ class WorkChatCheckTest(unittest.TestCase):
         r2 = self.run_check("--now", "2030-05-01T14:00:00Z")
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(json.loads(r2.stdout)["open_promises"], 1)
+        self.assertIn("Prior open promises in this chat:", self.calls()[-1]["stdin"])
+        findings = [json.loads(l) for l in (self.state / "work-chat-check/findings.jsonl").read_text().splitlines()]
+        self.assertTrue(any(f["kind"] == "promise" and f["status"] == "done" for f in findings))
         st = json.loads((self.state / "work-chat-check/state.json").read_text())
         remaining = [p["promise"] for v in st["open_promises"].values() for p in v]
         self.assertEqual(remaining, ["I will update the deck."])
+
+        # Earlier --now refuses without rewinding saved window_end
+        r_rewind = self.run_check("--now", "2030-05-01T11:00:00Z")
+        self.assertEqual(r_rewind.returncode, 2)
+        self.assertIn("earlier than saved window_end", r_rewind.stderr)
+        st_after = json.loads((self.state / "work-chat-check/state.json").read_text())
+        self.assertEqual(st_after["window_end"], "2030-05-01T14:00:00.000Z")
 
     def test_long_chat_carries_and_closes_promises_across_chunks(self):
         p = self.home / ".pi/agent/sessions/proj/long.jsonl"

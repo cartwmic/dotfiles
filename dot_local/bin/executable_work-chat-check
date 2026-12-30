@@ -532,6 +532,8 @@ def main(argv=None):
         pi_bin, pi_agent_dir = verify_gateway(args.model)
         state = load_state(sdir)
         start = parse_iso(state["window_end"]) if state["window_end"] else end - datetime.timedelta(hours=24)
+        if state["window_end"] and end < start:
+            raise Refused(f"--now {fmt(end)} is earlier than saved window_end {state['window_end']}")
         positions = dict(state["positions"])
         open_promises = {k: list(v) for k, v in state["open_promises"].items() if isinstance(v, list)}
         chats, stats = (
