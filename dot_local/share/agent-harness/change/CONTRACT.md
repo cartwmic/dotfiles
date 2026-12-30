@@ -419,7 +419,9 @@ one, use `change settle 42 <finding-id>` with one answer.
 
 Only small cuts may land without approval. Serious risks, weaker proof or
 safety, noticeable losses and added costs always need approval. When a `cut`
-or `--owner` settlement opens an owner card, pass the story fields
+or `--owner` settlement opens an owner card, pass a plain-English question and
+both answer meanings (`--question "..."`, `--approve "..."`, `--reject "..."`,
+addressed to "you" with no repo names or PR numbers) alongside the story fields
 `--happened "YYYY-MM-DD ..."` and `--today "..."` (plus optional `--what`,
 `--his-words`, or `--story-file FILE`; `what` and `his_words` default from the
 approved intent when present).

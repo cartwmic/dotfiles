@@ -38,6 +38,7 @@ pub struct HeldChat {
     pub held_since: str
     pub held_since_ms: i64
     pub pending_nonce: str = ""
+    pub pending_plan: str = ""
     pub pending_max_seq: u64 = 0
     pub pending_sent_ms: i64 = 0
     pub messages: Vec<QueuedMessage> = []
@@ -45,6 +46,7 @@ pub struct HeldChat {
 
 @derive(std.Json)
 pub struct StoppedPlan {
+    pub threads: Vec<str> = []
     pub plan: str
     pub stopped_at: str
     pub reason: str = ""
@@ -52,6 +54,7 @@ pub struct StoppedPlan {
 
 @derive(std.Json)
 pub struct HoldQueue {
+    pub held_threads: Vec<str> = []
     pub next_seq: u64 = 1
     pub held: Vec<HeldChat> = []
     pub stopped_plans: Vec<StoppedPlan> = []
@@ -140,26 +143,6 @@ pub fn is_plan_stopped(queue: HoldQueue, plan: str) -> Option<StoppedPlan> {
         if sp.plan == plan { return .Some(sp.clone()) }
     }
     .None
-}
-
-pub fn is_explicit_stop_order(prompt: str) -> bool {
-    let lower = strip_t3_wrapper(prompt).trim().lower()
-    let body = if lower.starts_with("urgent:") {
-        lower[7u64..lower.len()].trim()
-    } else if lower.starts_with("urgent ") {
-        lower[7u64..lower.len()].trim()
-    } else {
-        lower
-    }
-    if body == "stop" || body.starts_with("stop ") || body.starts_with("stop\n") || body.starts_with("stop.")
-        || body.starts_with("stop!") || body.starts_with("stop,") || body.starts_with("stop:") {
-        return true
-    }
-    if body.starts_with("please stop") || body == "halt" || body.starts_with("halt ")
-        || body.starts_with("halt!") || body.starts_with("halt.") {
-        return true
-    }
-    false
 }
 
 pub fn weekly_refilled(previous: f64, current: f64, old_reset: i64, new_reset: i64) -> bool {
@@ -540,6 +523,49 @@ pub fn plan_has_pending_release(queue: HoldQueue, plan: str) -> bool {
     false
 }
 
+pub fn thread_held(q: HoldQueue, id: str) -> bool {
+    if q.held_threads.contains(id) { return true }
+    for sp in q.stopped_plans {
+        if sp.threads.contains(id) { return true }
+    }
+    false
+}
+
+pub fn stopped_chat_ids(q: HoldQueue) -> Vec<str> {
+    let ids: Vec<str> = []
+    for sp in q.stopped_plans {
+        for id in sp.threads {
+            if !ids.contains(id) { ids.push(id.clone()) }
+        }
+    }
+    ids
+}
+
+pub fn release_advice(q: HoldQueue, plan: str, id: str) -> str {
+    let steps: Vec<str> = []
+    for sp in q.stopped_plans {
+        if sp.plan == plan || sp.threads.contains(id) {
+            let arg = if sp.plan.contains(" ") { "\"${sp.plan}\"" } else { sp.plan.clone() }
+            steps.push("pace-check release-next $arg")
+        }
+    }
+    if !steps.is_empty() {
+        steps.push("check pace-check list --json because each plan resumes its highest-ranked eligible chat")
+    }
+    if q.held_threads.contains(id) { steps.push("pace-check release $id") }
+    std.text.join(steps, ", then ")
+}
+
+pub fn start_blocked(q: HoldQueue, plan: str, id: str) -> bool {
+    thread_held(q, id) || is_plan_stopped(q, plan).is_some()
+}
+
+pub fn without_thread(ids: [str], id: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for t in ids { if t != id { result.push(t.clone()) } }
+    result
+}
+
 pub fn pick_highest_ranked_held(
     queue: HoldQueue,
     ranks: [RankEntry],
@@ -549,7 +575,7 @@ pub fn pick_highest_ranked_held(
     let best_thread = ""
     let best_rank: u64 = 18_446_744_073_709_551_615
     for h in queue.held {
-        if h.plan != plan || !h.pending_nonce.is_empty() { continue }
+        if h.plan != plan || !h.pending_nonce.is_empty() || thread_held(queue, h.thread) { continue }
         let rk: u64 = match find_rank(ranks, h.thread) {
             .Some(e) => e.rank
             .None => 999_999
@@ -601,7 +627,7 @@ pub fn pick_next_release(
         }
     }
     for h in queue.held {
-        if !h.pending_nonce.is_empty() { continue }
+        if !h.pending_nonce.is_empty() || thread_held(queue, h.thread) { continue }
         if is_plan_stopped(queue.clone(), h.plan).is_some() { continue }
         if plan_has_pending_release(queue.clone(), h.plan) { continue }
         let known = for p in paces {
@@ -644,7 +670,7 @@ pub fn format_resume_message(chat: HeldChat, release_note: Option<str>, nonce: O
     if nonce is .Some(n) && !n.is_empty() {
         out.push("${release_marker(n)}\n")
     }
-    out.push("Pace check: this chat was held since ${chat.held_since} while ${chat.plan} was over pace; room is open now.\n")
+    out.push("Pace check: this chat was held since ${chat.held_since}. Its saved messages follow.\n")
     out.push("${job_lines(chat.thread, chat.held_since)}\n")
     out.push("Messages received while held (in arrival order):\n")
     let idx: u64 = 1
@@ -676,6 +702,19 @@ pub fn format_hook_pass_with_context(harness: str, context: str) -> str {
     } else {
         "{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":$encoded}}"
     }
+}
+
+pub fn last_input(tail: str) -> Option<str> {
+    let previous: Option<str> = .None
+    for line in tail.lines() {
+        if !line.contains("USER_INPUT") { continue }
+        let cursor = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let kind = try { cursor.field("type")?.as_str()? } catch { std.json.Bad { .. } => "" }
+        if kind == "USER_INPUT" {
+            previous = try { .Some(cursor.field("content")?.as_str()?.clone()) } catch { std.json.Bad { .. } => .None }
+        }
+    }
+    previous
 }
 
 pub fn format_hook_output(harness: str, hold_reason: Option<str>) -> str {
