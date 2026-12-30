@@ -38,27 +38,37 @@ priv fn shortened(title: str, key: str) -> bool {
     next < title.len() && title.byte(next) >= '0' && title.byte(next) <= '9'
 }
 
-/// The one item a chat works on: its title names it, or its opening message gives it. Empty for none or several.
+/// The one item a chat works on: its title names it, or the first "Item:" or "Board item:" line of its opening message does.
+/// Any other mention is no assignment. Empty for none or several.
 priv fn item_of(title: str, opening: str) -> str {
     let keys = item_keys(title)
     if keys.len() == 1u64 && !shortened(title, keys[0u64]) { return keys[0u64].clone() }
     if !keys.is_empty() { return "" }
-    match subject(opening, true) {
-        .Some(e) => if e.how == "message" && item_keys(e.item).len() == 1u64 { e.item.clone() } else { "" },
-        .None => "",
+    let item = ""
+    for line in opening.lines() {
+        let l = line.trim()
+        if l.starts_with("Items:") || l.starts_with("Board items:") { return "" }
+        if !item.is_empty() || !(l.starts_with("Item:") || l.starts_with("Board item:")) { continue }
+        let given = item_keys(l)
+        if given.len() != 1u64 || shortened(l, given[0u64]) { return "" }
+        item = given[0u64].clone()
     }
+    item
 }
 
-/// A picker's title says only "Seat: Lead"; the item line of the opening message says what the job is.
+/// The title, and for a chat whose title names no item also what its last item line says about the job.
 priv fn name_of(title: str, opening: str, item: str) -> str {
     if title.contains(item) { return title.clone() }
+    let about = ""
     for line in opening.lines() {
-        let at = line.find("${item} (") catch { _ => continue }
-        let rest = line[(at + item.len() + 2u64)..line.len()]
-        let end = rest.find(")") catch { _ => rest.len() }
-        return "${rest[0u64..end]} (${item})"
+        let l = line.trim()
+        if !(l.starts_with("Item:") || l.starts_with("Board item:")) { continue }
+        let at = l.find(item) catch { _ => continue }
+        let end = std.num.min(at + 100u64, l.len())
+        while end < l.len() && l.byte(end) != ' ' { end = end + 1u64 }
+        about = l[at..end].clone()
     }
-    "${title} (${item})"
+    "${title}: ${about}"
 }
 
 /// `chats` are rows of CHAT_ROWS, `runs` rows of RUN_ROWS in order of their start. An item is a finished job when all its chats
@@ -149,10 +159,10 @@ priv fn tenths(secs: u64) -> str {
     "${t / 10u64}.${t % 10u64}"
 }
 
-/// The jobs of a list for the log: item, hours at work, hours from start to finish.
+/// The jobs of a list for the log, with all that the list showed.
 pub fn shown(sorted: [Job]) -> str {
     let all: Vec<str> = []
-    for j in sorted { all.push("${j.item} ${tenths(j.work)} ${tenths(whole(j))}") }
+    for j in sorted { all.push("${j.item} ${tenths(j.work)} ${tenths(whole(j))} ${j.chats} ${j.title}") }
     std.text.join(all, "; ")
 }
 

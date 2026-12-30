@@ -32,20 +32,32 @@ test "every end holds what it says and every middle is a real job" {
     assert(sentence(some([232u64, 300u64, 7000u64]), "", "") == "3 earlier similar jobs: they took between 3 hours and 117 hours from start to finish, the middle one 5 hours.")
 }
 
-test "a chat belongs to the one item of its title or its opening message" {
-    let seat = "Seat: Lead\nBoard item: AGENT-7\nItem: AGENT-7 (report on slow disks): read it"
-    let chats: Vec<str> = ["a", "Two (AGENT-3, AGENT-4)", "", "1", "b", "Three (AGENT-6, 8, 9)", "", "1", "c", "Hello", "Close AGENT-1 when AGENT-2 is read", "1", "d", "Seat: Lead", seat.clone(), "1"]
-    let runs: Vec<str> = ["a", "0", "60", DAY, "b", "0", "60", DAY, "c", "0", "60", DAY, "d", "0", "7200", DAY]
-    for like in ["", "slow disks"] {
-        let found = jobs(chats, runs, [like.clone()], "2026-12-01", "2026-12-30")
-        assert(hours_text(found, "Done.") == "hours at work\tstart to finish\titem\tchats\tlast chat\n2.0\t2.0\tAGENT-7\t1\treport on slow disks (AGENT-7)\n\nDone.\n")
-        assert(shown(found) == "AGENT-7 2.0 2.0")
-    }
+/// The names of the jobs found in one closed chat with this title and opening message.
+priv fn found_in(title: str, opening: str, like: str) -> str {
+    let names: Vec<str> = []
+    for j in jobs(["a", title.clone(), opening.clone(), "1"], ["a", "0", "7200", DAY], [like.clone()], "2026-12-01", "2026-12-30") { names.push("${j.item} ${j.title}") }
+    std.text.join(names, "; ")
 }
 
-test "an opening message without a name for the job still shows its item" {
-    let found = jobs(["d", "Seat: Lead", "Item: AGENT-7: read the text", "1"], ["d", "0", "7200", DAY], ["AGENT-7"], "2026-12-01", "2026-12-30")
-    assert(found.len() == 1u64 && found[0u64].title == "Seat: Lead (AGENT-7)")
+test "a chat belongs to the one item of its title or of its item line" {
+    assert(found_in("Report (AGENT-7)", "", "Report") == "AGENT-7 Report (AGENT-7)")
+    assert(found_in("Seat: Lead", "Seat: Lead\nBoard item: AGENT-7\nItem: AGENT-7: Report: slow disks, with AGENT-8 in mind", "Report:") == "AGENT-7 Seat: Lead: AGENT-7: Report: slow disks, with AGENT-8 in mind")
+    assert(found_in("Seat: Lead", "Item: AGENT-7 (slow disks)", "Seat: Lead") == "AGENT-7 Seat: Lead: AGENT-7 (slow disks)")
+}
+
+test "a mention is no assignment, and several items are none" {
+    assert(found_in("Memory", "Remember ZEBRA-7341 and reply with it", "") == "")
+    assert(found_in("Hello", "AGENT-1: please look", "") == "")
+    assert(found_in("Two (AGENT-3, AGENT-4)", "", "") == "")
+    assert(found_in("Three (AGENT-6, 8, 9)", "", "") == "")
+    assert(found_in("Seat: Lead", "Item: AGENT-6, 8, 9", "") == "")
+    assert(found_in("Seat: Lead", "Board item: AGENT-6\nBoard items: AGENT-6, then AGENT-8", "") == "")
+}
+
+test "the list and the log line show the jobs with their hours" {
+    let found = some([60u64])
+    assert(hours_text(found, "Done.") == "hours at work\tstart to finish\titem\tchats\tlast chat\n1.0\t1.0\tAGENT-1\t1\tReport (AGENT-1)\n\nDone.\n")
+    assert(shown(found) == "AGENT-1 1.0 1.0 1 Report (AGENT-1)")
 }
 
 test "all chats of an item are one job, with the wait between them and overlapping work once" {

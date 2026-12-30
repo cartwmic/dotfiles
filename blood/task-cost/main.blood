@@ -25,11 +25,12 @@ no link, and cost that no counted turn accounts for ("no turn", such as helpers 
 --turns prints the provider turn ID and job for each counted turn, separated by a tab.
 --hours lists the finished jobs of the period (until now without --until): hours at work, hours from start to finish (waiting
 included), item, number of chats, name of the last chat. One board item is one job: from the start of its first chat to the
-end of its last, and only when all its chats are closed. A chat belongs to the one item that its title names or its opening
-message gives. Work given later in a chat of another item does not count, and helpers are not counted apart. With --like it
+end of its last, and only when all its chats are closed. A chat belongs to the one item that its title names, or
+that the "Item:" or "Board item:" line of its opening message names. A chat that names its job in any other way does not
+count, and helpers are not counted apart. With --like it
 takes the items that have a chat whose name contains one of the texts ("Report:", "AGENT-615") and ends with the finished
 sentence. You choose which jobs are similar. Each run leaves one line in ~/.local/state/agent-ops/task-cost.jsonl.
-It reads T3's database read-only and prints no message text but a job's name from its opening line.
+It reads T3's database read-only and prints no message text but a job's item line.
 Exit 0: done (a repository GitHub could not read is named on stderr). 1: T3 or the board could not be read as expected. 2: bad arguments or the sum is off.
 """
 
