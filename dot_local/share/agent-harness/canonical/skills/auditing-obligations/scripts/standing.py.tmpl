@@ -13,8 +13,8 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
 {{ end }}       standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
 inputs  gives the window [start, end) (end is now, start is the last settled end, or 24 hours before now when there is none) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
-        owner's messages and the answers to them, {{ if eq .profile "personal" }}plus standalone conversations labelled for attribution.{{ else }}nothing else (MESSAGES_SQL).{{ end }} The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
-        "wake": false (and nothing written) when the owner wrote nothing in T3{{ if eq .profile "personal" }}, no standalone exchanges were found, and nothing was written on{{ else }} or on{{ end }} a shartifacts page, no finding is due for its line of the day, nothing sent is unacknowledged and the tracked ones were already judged today. When nothing starts a run and a page could not be read, it exits 1: that is no quiet hour.
+        owner's messages and the answers to them, nothing else (MESSAGES_SQL). The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
+        "wake": false (and nothing written) when the owner wrote nothing in T3 or on a shartifacts page, no finding is due for its line of the day, nothing sent is unacknowledged and the tracked ones were already judged today. When nothing starts a run and a page could not be read, it exits 1: that is no quiet hour.
 carry   writes OUT/carry.tsv: the findings this run judges again (tracked ones; open ones when their line of the day is due or was not delivered) as register rows, to be merged with the extract output by merge_obligations.py.
 settle  reads OUT/OBLIGATIONS.tsv and OUT/VERDICTS.tsv, writes OUT/NEW.tsv (what to send), rewrites the ledger and moves the window end, all or nothing. Twice is the same as once.
 ack     the message was delivered: clears the `pending` mark of that run.
@@ -49,7 +49,6 @@ from logged import logged  # noqa: E402
 {{ if eq .profile "personal" }}import hashlib  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
-import readers
 import standing_narrow  # noqa: E402
 import thread_seats  # noqa: E402
 {{ end }}
@@ -219,119 +218,6 @@ PROJECT_REPLY = f"""json_extract(t.payload_json, '$.createdBy') = 'user'
                   AND {OWNER.format(a='prior')})"""
 
 
-def note_unread(positions, path, line, stats):
-    # Keep only the last refused line, not the path or its contents. A run
-    # that did not settle cannot suppress the next run's warning.
-    key = "unread-" + hashlib.sha256(str(path).encode()).hexdigest()
-    if line > positions.get(key, 0):
-        stats["unread_entries"] += 1
-        positions[key] = line
-
-
-def standalone_sessions(start, stats, positions):
-    home = Path.home()
-    patterns = {
-        "claude": [".claude/projects/*/*.jsonl"],
-        "codex": [".codex/sessions/*/*/*/rollout-*.jsonl"],
-        "pi": [".pi/agent/sessions/*/*.jsonl"],
-        "cursor": [root + "/projects/*/agent-transcripts/" + pattern
-                   for root in (".cursor", "Library/Application Support/Cursor") for pattern in ("*.jsonl", "*/*.jsonl")],
-        "antigravity": [".gemini/" + app + "/brain/*/.system_generated/logs/transcript*.jsonl"
-                        for app in ("antigravity", "antigravity-ide", "antigravity-cli")],
-    }
-    for kind, globs in patterns.items():
-        for pattern in globs:
-            for path in home.glob(pattern):
-                if path.is_symlink() or not path.is_file() or path.stat().st_mtime < start.timestamp():
-                    continue
-                native = path.stem
-                if kind == "antigravity":
-                    full = path.with_name("transcript_full.jsonl")
-                    if path != full and (full.exists() or path.name != "transcript.jsonl"):
-                        continue
-                    native = path.parents[2].name
-                if kind in ("codex", "pi"):
-                    with path.open("rb") as source:
-                        try:
-                            header = json.loads(source.readline() or b"{}")
-                        except ValueError:
-                            header = None
-                    meta = header.get("payload") if kind == "codex" and isinstance(header, dict) else header
-                    if not isinstance(meta, dict) or not isinstance(meta.get("id"), str):
-                        note_unread(positions, path, 1, stats)
-                        continue
-                    origin = meta.get("source")
-                    if isinstance(origin, dict) and "subagent" in origin:
-                        continue
-                    native = meta["id"]
-                yield kind, native, path
-
-
-def untimed_positions(header):
-    return read_json_dict(os.path.join(state_dir(), "runs", header.get("run_id", ""), "untimed.json"))
-
-
-def standalone_exchanges(db, window, stats, positions, wanted=None):
-    start, end = parse(window["start"]), parse(window["end"])
-    linked = set()
-    if db.execute("PRAGMA table_info(orchestration_v2_projection_provider_threads)").fetchone():
-        linked.update(row[0] for row in db.execute(
-            "SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') "
-            "FROM orchestration_v2_projection_provider_threads WHERE json_valid(payload_json)"))
-    sessions = {}
-    stats.update(standalone=0, unread_entries=0, untimed_entries=0)
-    for kind, native, path in standalone_sessions(start, stats, positions):
-        if native in linked:
-            continue
-        tid = "standalone-" + kind + "-" + hashlib.sha256(native.encode()).hexdigest()[:32]
-        if wanted is not None and tid not in wanted:
-            continue
-        # Keep one file time per observed batch. Appending a correction must
-        # not move an older untimed promise into the correction's window.
-        batches = positions.get(tid, [])
-        previous = batches[-1][0] if batches else 0
-        batch_index = 0
-        last_line = previous
-        file_time = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
-        messages = []
-        personal = False
-        for entry in readers.by_kind(kind).read(path):
-            if entry.kind == "refused":
-                note_unread(positions, path, entry.line, stats)
-            if entry.kind not in ("user", "agent"):
-                continue
-            if entry.kind == "user":
-                # A quoted brief or tool name is not evidence of who sent it.
-                personal = not entry.marked
-            if not personal:
-                continue
-            when = entry.time
-            if when is None:
-                stats["untimed_entries"] += 1
-                if wanted is None and entry.line <= previous:
-                    continue
-                while batch_index < len(batches) and batches[batch_index][0] < entry.line:
-                    batch_index += 1
-                when = parse(batches[batch_index][1]) if batch_index < len(batches) else file_time
-                if start <= when < end:
-                    last_line = entry.line
-            if start <= when < end:
-                # One transcript row is one message even when the reader
-                # emits several text blocks separated by tool calls.
-                if messages and messages[-1]["line"] == entry.line:
-                    messages[-1]["text"] += "\n" + entry.text
-                    continue
-                messages.append({"line": entry.line, "message_id": f"{tid}-{entry.line}", "ref": f"line {entry.line}" + (" (file time)" if entry.time is None else ""),
-                                 "time": fmt(when), "author": "cannot tell" if entry.kind == "user" else "answer to possible owner",
-                                 "text": entry.text})
-        if wanted is None and last_line > previous:
-            positions[tid] = [*batches, [last_line, fmt(file_time)]]
-        if messages:
-            sessions[tid, kind + " standalone"] = messages
-    stats["standalone"] = len(sessions)
-    return sessions
-
-
 OWNER_VISIBLE = f"(m.thread_id IN (:main, 'mcp:' || :main) OR {OWNER_ANSWER} OR ({PROJECT_REPLY}))"
 
 
@@ -463,11 +349,6 @@ def cmd_inputs(a, stats):
     try:
         window = {"start": start, "end": end, "sign_in": owner_sign_in()}
 {{ if eq .profile "personal" }}        threads = owner_exchanges(db, a.t3_home, window) if start < end else {}
-        # Only a settled run can advance the position in an untimed transcript.
-        positions = untimed_positions(header)
-        if start < end:
-            threads.update(standalone_exchanges(db, window, stats, positions))
-        native_unread = stats.get("unread_entries", 0)
         internal = internal_promises(a.t3_home, ((r["thread"], r["time"]) for r in rows if r["type"] == "promise"))
         stats["ignored_internal_promises"] = len(internal)
         rows = [r for r in rows if r["type"] != "promise" or (r["thread"], r["time"]) not in internal]
@@ -477,10 +358,10 @@ def cmd_inputs(a, stats):
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]
         look = tracked and day_of(parse(start)) < today   # once a day also without a message of the owner: work that has stopped makes none. `start` is when the last run looked, not when it ended, which can be after midnight
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
-        comments, unread = (0, "") if threads or due or unacked or look or start >= end{{ if eq .profile "personal" }} or native_unread{{ end }} else page_comments(start, end)   # any run reads the pages itself
+        comments, unread = (0, "") if threads or due or unacked or look or start >= end else page_comments(start, end)   # any run reads the pages itself
         stats["page_comments"] = comments
-{{ if eq .profile "personal" }}        quiet_wake = bool(native_unread)
-        if not native_unread and not threads and not comments and not due and not unacked and start < end:
+{{ if eq .profile "personal" }}        quiet_wake = False
+        if not threads and not comments and not due and not unacked and start < end:
             prev_cache = read_json_dict(verdict_cache_path())
             carried = [register_row(r) for r in rows if r["state"] == "tracked"]
             has_rules = any(k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" for k, e in prev_cache.items())
@@ -498,8 +379,6 @@ def cmd_inputs(a, stats):
                                 raise Refused(f"the comments on pages could not all be read, and the next check looks at this window again: {unread}")
                             with locked():
                                 _, live_rows = read_ledger()
-                                if positions:
-                                    write_json_atomic(os.path.join(state_dir(), "runs", run_id, "untimed.json"), positions)
                                 write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, live_rows)
                             stats["cache_quiet"] = len(carried)
                             print(json.dumps({"wake": False, "text": f"all {len(carried)} carried requests unchanged in [{start}, {end}) (reused saved answers without starting a model)"}))
@@ -522,20 +401,15 @@ def cmd_inputs(a, stats):
 {{ end }}            path = os.path.realpath(os.path.join(out, "threads", safe(thread_id) + ".json"))
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({"thread_id": thread_id, "title": title, "messages": messages}, f, ensure_ascii=False, indent=1)
-            asked = sum(m["author"] {{ if eq .profile "personal" }}in ("owner", "cannot tell"){{ else }}== "owner"{{ end }} for m in messages)
+            asked = sum(m["author"] == "owner" for m in messages)
             tsv.append({"thread_id": thread_id, "title": title, "messages": asked, "answers": len(messages) - asked, "file": path})
         write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv)
         with open(os.path.join(out, "ADAPT-ARGS.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
-{{ if eq .profile "personal" }}        if positions:
-            write_json_atomic(os.path.join(out, "untimed.json"), positions)
-        if native_unread:
-            Path(out, "NOT-READ.txt").write_text(f"{native_unread} unread standalone records or headers\n")
-        label = "owner or possible owner messages" if stats.get("standalone") else "messages of the owner"
-{{ end }}        text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
-                          f"{{ if eq .profile "personal" }}{label}{{ else }}messages of the owner{{ end }}: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
-        print(json.dumps({"wake": True, "out": out, "text": text{{ if eq .profile "personal" }} + (f"\n{native_unread} unread standalone records or headers" if native_unread else "") + correction_task(a.t3_home, end){{ end }}, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
+        text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
+                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
+        print(json.dumps({"wake": True, "out": out, "text": text{{ if eq .profile "personal" }} + correction_task(a.t3_home, end){{ end }}, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:
         db.close()
@@ -983,7 +857,7 @@ def load_waiting_cards(t3_home, end_iso):
     return cards
 
 
-def load_direct_answers(t3_home, threads, min_time, end_iso, term=None, out=None):
+def load_direct_answers(t3_home, threads, min_time, end_iso, term=None):
     valid_threads = sorted({t for t in threads if t and t != "-"})
     if not valid_threads:
         return []
@@ -1005,19 +879,7 @@ def load_direct_answers(t3_home, threads, min_time, end_iso, term=None, out=None
                 OR ({OWNER.format(a='m')}))
             ORDER BY m.created_at, m.role DESC, m.message_id"""
         window = {"term": term, "start": since_iso, "end": end_iso, "sign_in": owner_sign_in(), "main": main_thread_id(t3_home)}
-        native = {tid for tid in valid_threads if tid.startswith("standalone-")}
-        if native:
-            bounds = {"start": since_iso or "1970-01-01T00:00:00Z", "end": end_iso}
-            positions = read_json_dict(os.path.join(out, "untimed.json")) if out else untimed_positions(read_ledger()[0])
-            exchanges = standalone_exchanges(db, bounds, {}, positions, wanted=native)
-            for (tid, _), messages in exchanges.items():
-                for m in messages:
-                    if m["author"] == "answer to possible owner" and (term is None or term.casefold() in m["text"].casefold()):
-                        answers.append({"thread_id": tid, "line": m["line"], "message_id": m["message_id"], "time": m["time"],
-                                        "text": m["text"], "run_id": "", "run_times": []})
         for tid in valid_threads:
-            if tid in native:
-                continue
             rows = db.execute(sql, {"thread": tid, **window}).fetchall()
             run_times = {}
             for _, created_at, author, _, owner_run in rows:
@@ -1043,16 +905,10 @@ def cmd_earlier(a, stats):
     if not thread or not a.term.strip():
         raise Refused("give the current thread source and a search term")
     messages = read_json_dict(thread["file"]).get("messages", [])
-    native = tid.startswith("standalone-")
-    ref = f"line {a.number}" if native else f"message {a.number}"
-    author = "answer to possible owner" if native else "answer to the owner"
-    correction = next((m for m in messages if m["ref"].removesuffix(" (file time)") == ref and m["author"] == author), None)
+    correction = next((m for m in messages if m["ref"] == f"message {a.number}" and m["author"] == "answer to the owner"), None)
     if not correction:
         raise Refused("choose the message number of an answer to the owner")
-    end = read_window(a.out)["end"] if native else correction["time"]
-    earlier = load_direct_answers(a.t3_home, [tid], None, end, a.term, out=a.out)
-    if native:
-        earlier = [m for m in earlier if standing_narrow.is_later(correction, m["time"], m["line"])]
+    earlier = load_direct_answers(a.t3_home, [tid], None, correction["time"], a.term)
     if a.before:
         index = next((i for i, m in enumerate(earlier) if m["message_id"] == a.before), None)
         if index is None:
@@ -1106,7 +962,7 @@ def earliest_request_time(reg, end_iso):
     return fmt(min(valid).replace(microsecond=0)) if valid else fmt(parse(end_iso) - datetime.timedelta(days=30))
 
 
-def plan_sources(t3_home, rows, thread_map, prev_cache, end, out=None):
+def plan_sources(t3_home, rows, thread_map, prev_cache, end):
     sources = [(thread_map.get(r["id"]), r) for r in rows]
     sources.extend((e.get("thread"), e.get("row") or {}) for k, e in prev_cache.items()
                    if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE")
@@ -1116,10 +972,6 @@ def plan_sources(t3_home, rows, thread_map, prev_cache, end, out=None):
         if tid and tid != "-" and (tid, row.get("time")) not in internal:
             requests.setdefault(tid, []).append(row)
     answers = []
-    native = [tid for tid in requests if tid.startswith("standalone-")]
-    if native:
-        entries = [r for tid in native for r in requests.pop(tid)]
-        answers.extend(load_direct_answers(t3_home, native, earliest_request_time(entries, end), end, out=out))
     for tid, entries in requests.items():
         answers.extend(load_direct_answers(t3_home, [tid], earliest_request_time(entries, end), end))
     return answers, internal
@@ -1155,7 +1007,7 @@ def cmd_prepare(a, stats):
     open_cards = load_waiting_cards(a.t3_home, end)
     thread_map = resolve_row_threads(a.out, reg)
     prev_cache = read_json_dict(verdict_cache_path())
-    answers, internal = plan_sources(a.t3_home, reg, thread_map, prev_cache, end, out=a.out)
+    answers, internal = plan_sources(a.t3_home, reg, thread_map, prev_cache, end)
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
     plan = standing_narrow.build_narrow_plan(
         reg,
@@ -1228,7 +1080,7 @@ def cmd_replies(a, stats):
     stats.update(run_id=plan["run_id"], request_id=a.id, full=a.all, replies=len(replies),
                  characters=sum(len(r["text"]) for r in replies))
     for reply in replies:
-        print(json.dumps({key: reply[key] for key in ("time", "line", "text") if key in reply}, ensure_ascii=False))
+        print(json.dumps({"time": reply["time"], "text": reply["text"]}, ensure_ascii=False))
     return 0
 
 

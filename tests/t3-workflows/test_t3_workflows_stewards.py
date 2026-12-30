@@ -593,11 +593,6 @@ setReport(NOT_DUE);
 script.reply = () => 'SETTLED';
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['healthy', 0, 0], 'no row waits for this run: nothing is sent');
-clearAll();
-setStanding(woke);
-setReport(NOT_DUE, { files: { 'runs/RUNID/NOT-READ.txt': '1 unread standalone record\n' } });
-r = await runAsync(NAME, {});
-same([r.result.outcome, sends().length, sentText().includes("1 unread standalone record")], ["flagged", 1, true], "unread survives an otherwise empty settlement");
 // several rows: each one is in the message, with the verdicts counted, and what was not read. The rows that are not due are left out. The real ack then clears exactly the rows that were sent.
 clearAll();
 setStanding(woke);
