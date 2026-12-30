@@ -571,7 +571,7 @@ echo '[{"label":"agent-host","environmentId":"personal"},{"label":"office","envi
     def test_only_first_line_seats_are_redirected(self):
         for harness in self.HARNESSES:
             for tool, args, flag in [
-                ("t3_thread_launch", {"message": "Seat: Lead — model\nBoard item: JOB-3"}, "--start"),
+                ("t3_thread_launch", {"message": "Seat: Lead — model\nBoard item: JOB-3\nJob: JOB-3"}, "--start"),
                 ("delegate_task", {"task": "Seat: Fresh player — model\nJOB-3"}, "--player"),
                 ("create_threads", {"threads": [{"prompt": "Seat: Test player\nJOB-3"}]}, "--player"),
             ]:
