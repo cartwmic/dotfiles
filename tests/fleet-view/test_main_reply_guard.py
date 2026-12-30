@@ -98,6 +98,8 @@ class MainReplyGuardPureTests(unittest.TestCase):
             2: "**2. Question**\nGet a phone notice when a question is waiting\n",
             3: "**3. Question**\nCould a timer safely switch off the curling iron?\n",
             8: "**8. Question**\nCan you both use Sure for household budgeting?\n",
+            9: "**9. Question**\nShould we enable backups?\n",
+            11: "**11. Question**\nShould we keep the nightly job?\n",
             15: CARD_15_RENDERED,
             18: "**18. Question**\nCard 18 title\n",
             19: "**19. Question**\nCard 19 title\n",
@@ -107,13 +109,24 @@ class MainReplyGuardPureTests(unittest.TestCase):
         }
         open_nums = set(rendered.keys())
 
-        # Bare references MUST be caught even without title words (both legacy 1-19 and 201+)
+        # Low numbers (< 201) ONLY match when used as a question name, NOT as counts ("at most 3", "all 9 incomplete ones", "wrongly stopped 11")
+        self.assertEqual(g.extract_referenced_open_numbers("Questions 3, 8, and 15 need answers.", open_nums, rendered), [3, 8, 15])
+        self.assertEqual(g.extract_referenced_open_numbers("Still waiting: 3, 8, 15. Also #9.", open_nums, rendered), [3, 8, 9, 15])
         self.assertEqual(g.extract_referenced_open_numbers("15 is still waiting for you.", open_nums, rendered), [15])
         self.assertEqual(g.extract_referenced_open_numbers("I need 3, 8 and 15 from you.", open_nums, rendered), [3, 8, 15])
+        self.assertEqual(g.extract_referenced_open_numbers("Passing on your yes to 9.", open_nums, rendered), [9])
         self.assertEqual(g.extract_referenced_open_numbers("Items 201-203 need answers.", open_nums, rendered), [201, 202, 203])
         self.assertEqual(g.extract_referenced_open_numbers("201. Short summary without full text.", open_nums, rendered), [201])
-        # Legacy numbered summary WITH title word IS caught
-        self.assertEqual(g.extract_referenced_open_numbers("1. Indoor freezer — battery dead.", open_nums, rendered), [1])
+        # Legacy numbered summary WITH title word IS caught (plain and bolded index)
+        self.assertEqual(g.extract_referenced_open_numbers("1. Indoor freezer — battery dead.\n**15.** Reviewers reread?", open_nums, rendered), [1, 15])
+        # Counts and Main's live false-alarm message MUST pass and log ambiguous low numbers without blocking
+        fa_text = (
+            'With this morning\'s question numbers, it caught all 9 incomplete ones and stopped none wrongly. '
+            'With the current low numbers, it would have wrongly stopped 11, for ordinary counts like "at most 3".'
+        )
+        found_fa, amb_fa = g.extract_open_numbers_with_ambiguous(fa_text, open_nums, rendered)
+        self.assertEqual(found_fa, [])
+        self.assertEqual(amb_fa, [3, 11])
         # Legacy numbered prose steps WITHOUT title word are NOT false alarms
         self.assertEqual(
             g.extract_referenced_open_numbers(
@@ -147,7 +160,7 @@ class MainReplyGuardPureTests(unittest.TestCase):
             + CARD_201_RENDERED
             + "\nReply with `201 block` if you agree."
         )
-        mentioned, missing = g.find_missing_cards(single_reply, rendered)
+        mentioned, missing, _ = g.find_missing_cards(single_reply, rendered)
         self.assertEqual(mentioned, [201])
         self.assertEqual(missing, [])
 
@@ -161,33 +174,43 @@ class MainReplyGuardPureTests(unittest.TestCase):
             + g.owner_facing_card_text(CARD_202_RENDERED)
             + "\n\nLet me know your answers."
         )
-        mentioned, missing = g.find_missing_cards(multi_reply, rendered)
+        mentioned, missing, _ = g.find_missing_cards(multi_reply, rendered)
         self.assertEqual(mentioned, [201, 202])
         self.assertEqual(missing, [])
+
+        # Pasted card followed by an UNFINISHED heading/list for another open question MUST still catch the unfinished one (1-neon-1 / 1-astra-2)
+        mixed_reply = (
+            "Here is 201 in full:\n\n"
+            + CARD_201_RENDERED
+            + "\n\n## 15. How much should reviewers reread?\nShort summary only.\n\n1. Indoor freezer — battery dead."
+        )
+        mentioned_mix, missing_mix, _ = g.find_missing_cards(mixed_reply, {**rendered, 15: CARD_15_RENDERED})
+        self.assertEqual(mentioned_mix, [1, 15, 201])
+        self.assertEqual(missing_mix, [1, 15])
 
     def test_truncated_or_altered_card_fails(self) -> None:
         rendered = {201: CARD_201_RENDERED}
 
         # Missing Opened:
-        _, missing = g.find_missing_cards(CARD_201_RENDERED.replace("Opened: 28 Dec\n", ""), rendered)
+        _, missing, _ = g.find_missing_cards(CARD_201_RENDERED.replace("Opened: 28 Dec\n", ""), rendered)
         self.assertEqual(missing, [201])
 
         # Missing After your answer:
-        _, missing = g.find_missing_cards(
+        _, missing, _ = g.find_missing_cards(
             CARD_201_RENDERED.replace("After your answer: Home server app privacy (AGENT-610)\n", ""),
             rendered,
         )
         self.assertEqual(missing, [201])
 
         # Missing one choice
-        _, missing = g.find_missing_cards(
+        _, missing, _ = g.find_missing_cards(
             CARD_201_RENDERED.replace("- rule-only: Agents must ask, no enforcement\n", ""),
             rendered,
         )
         self.assertEqual(missing, [201])
 
         # Altered recommendation
-        _, missing = g.find_missing_cards(CARD_201_RENDERED.replace("→ Block.", "→ No."), rendered)
+        _, missing, _ = g.find_missing_cards(CARD_201_RENDERED.replace("→ Block.", "→ No."), rendered)
         self.assertEqual(missing, [201])
 
 
@@ -293,6 +316,7 @@ sys.exit(1)
                 self.assertEqual(e["action"], "main-reply-guard")
                 self.assertTrue(e["id"])
                 self.assertIn("duration_ms", e)
+                self.assertIn("ambiguous_low_numbers", e)
 
     def test_agent_check_stop_logs_cards_json_failure(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
