@@ -479,13 +479,17 @@ class AntigravityCallerLimits(Home):
         return json.loads(done.stdout)
 
     def test_a_chat_in_the_shared_process_keeps_its_limits(self):
-        for thread, brief in (("s", "Seat: Scout"), ("t", "Seat: Builder")):
-            self.provider_thread(self.thread(thread, brief), "chat-" + thread, driver="antigravity", instance_id="antigravity")
+        self.thread("workflow:j", "Seat: Builder", run=("steward-x", "run-steward"))
+        self.thread("s", "Seat: Scout")
+        self.thread("t", "Seat: Builder")
+        for thread in ("workflow:j", "s", "t"):
+            self.provider_thread(thread, "chat-" + thread, driver="antigravity", instance_id="antigravity")
+        self.assertEqual(self.shared("chat-workflow:j", *WRITES[1][2:])["decision"], "deny")
         self.assertEqual(self.shared("chat-s", *WRITES[0][2:])["decision"], "deny")
         self.assertEqual(self.shared("chat-t", *WRITES[0][2:]), {})
         for root in ("chat-s", "chat-t"):
             self.assertEqual(self.shared(root, "schedule", {})["decision"], "deny")
-        self.assertEqual([r["thread"] for r in self.lines("agent-harness/guard.jsonl")], ["s", "s", "t"])
+        self.assertEqual([r["thread"] for r in self.lines("agent-harness/guard.jsonl")], ["workflow:j", "s", "s", "t"])
 
     def test_a_chat_t3_cannot_name_is_read_only_and_raises_the_alert_only_under_t3(self):
         for root in ("nobody", None):
@@ -493,7 +497,13 @@ class AntigravityCallerLimits(Home):
             self.assertEqual(answer["decision"], "deny")
             self.assertIn("which chat this is", answer["reason"])
         self.assertEqual(self.shared("nobody", *READS[1][2:]), {})
-        self.assertEqual([r["outcome"] for r in self.lines("agent-ops/workflows.jsonl")], ["record-read-failed"] * 3)
+        self.assertEqual([(r["outcome"], r["conversation"]) for r in self.lines("agent-ops/workflows.jsonl")], [("record-read-failed", root) for root in ("nobody", "", "nobody")])
+        watchdog.scenario("a-google-chat-nobody-knows", "fs.copyFileSync(%s, wfLog);" % json.dumps(str(self.home / ".local/state/agent-ops/workflows.jsonl")) + """
+oneMessage('the first unknown chat', await scan(), 'which chat a Google conversation is', 'nobody', 'Stop by hand');
+await quiet('the same break', 2);
+fs.appendFileSync(wfLog, JSON.stringify({utc:iso(1000), workflow:'caller-limits', action:'read-t3-record', outcome:'record-read-failed', detail:"T3's record does not name a Google chat while Google is stopped", stopped:true, conversation:'x'}) + '\\n');
+oneMessage('a full stop in the break', await scan(), 'if Main runs on Google, it is refused too', 'pace-check release-next antigravity');
+""")
         self.assertEqual(self.shared("nobody", "schedule", {}, profile="/home/x/.gemini"), {})
         self.assertEqual(len(self.lines("agent-ops/workflows.jsonl")), 3)
         (self.home / CHECK).write_text("raise ValueError")
@@ -523,7 +533,7 @@ class AntigravityCallerLimits(Home):
         self.assertEqual(self.ask("t", *READS[0][2:], app="antigravity"), ("", ""))
 
     def test_the_caller_check_out_of_time_is_a_refusal(self):
-        source = (self.home / CHECK).read_text().replace("DEADLINE_S = 15", "DEADLINE_S = 1").replace("def caller(thread_id):\n", "def caller(thread_id):\n    signal.pause()\n")
+        source = (self.home / CHECK).read_text().replace("DEADLINE_S = 15", "DEADLINE_S = 1").replace("def caller(thread_id, conversation=None):\n", "def caller(thread_id, conversation=None):\n    signal.pause()\n")
         self.hook("caller_limits.py", source)
         self.assertEqual(self.ask("t", *READS[0][2:], app="antigravity")[0], "deny")
         self.assertEqual([line["check"] for line in self.lines("agent-harness/guard.jsonl")], ["caller check"])

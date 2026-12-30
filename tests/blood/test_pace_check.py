@@ -1507,15 +1507,25 @@ print(json.dumps({'structuredContent': out}))
         ):
             self.assertEqual(self.run_cli("hold", "shared-a").returncode, 0)
             t3 = "/x/userdata/providers/antigravity/a"
-            for root, profile, outcome in (("chat-a", t3, "hold-stopped"), ("nobody", t3, "blocked-unknown-chat"), ("nobody", "", None)):
+            for root, profile, outcomes, says in (("chat-a", t3, ["hold-stopped"], "This chat is held"), ("nobody", t3, ["pass-unknown-chat"], "{}"), ("nobody", "", [], "{}"),
+                                                  ("nobody", t3, ["stopped-unknown-chat", "hold-stopped"], "This message was not saved: send it again after `pace-check release-next antigravity`")):
+                if "stopped-unknown-chat" in outcomes:
+                    queue = json.loads((self.state_dir / "queue.json").read_text())
+                    (self.state_dir / "queue.json").write_text(json.dumps({**queue, "stopped_plans": [{"plan": "antigravity", "stopped_at": "2026-12-28T05:00:00Z", "reason": "test"}]}))
+                self.workflows_log.write_text("")
                 log = self.state_dir / "log.jsonl"
                 log.write_text("")
                 res = self.run_cli("hook", "antigravity", stdin=json.dumps({"conversationId": "a-helper", "rootConversationId": root, "invocationNum": 0, "lastUserInput": "go"}),
                                    extra_env={"T3CODE_THREAD_ID": "", "GEMINI_HOME": profile})
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(json.loads(res.stdout).get("terminationBehavior") == "terminate", bool(outcome), res.stdout)
+                self.assertEqual(json.loads(res.stdout).get("terminationBehavior") == "terminate", "hold-stopped" in outcomes, res.stdout)
+                self.assertIn(says, res.stdout)
                 rows = [json.loads(line) for line in log.read_text().splitlines()]
-                self.assertEqual([(r["outcome"], r.get("thread")) for r in rows], [(outcome, "shared-a" if root == "chat-a" else None)] if outcome else [])
+                self.assertEqual([(r["outcome"], r.get("thread")) for r in rows], [(outcome, "shared-a" if root == "chat-a" else None) for outcome in outcomes])
+                self.assertEqual([(r["conversation"], r["stopped"]) for r in map(json.loads, self.workflows_log.read_text().splitlines())],
+                                 [("nobody", outcome.startswith("stopped")) for outcome in outcomes if "unknown" in outcome])
+            self.assertEqual(self.run_cli("release-next", "antigravity").returncode, 0)
+            self.assertEqual(json.loads((self.state_dir / "queue.json").read_text())["stopped_plans"], [])
 
     def test_manual_reset_overrides_beacon(self) -> None:
         self._write_history([

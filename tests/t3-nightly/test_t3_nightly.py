@@ -130,9 +130,6 @@ class Nights(Case):
             def release_jobs(self):
                 return super().release_jobs() if getattr(case, "check_releases", False) else []
 
-            def google_chats_unknown(self):
-                return getattr(case, "unknown", lambda: None)()
-
             def newest(self):
                 return NEW
 
@@ -322,22 +319,29 @@ class Nights(Case):
         self.assertEqual(self.told, [])
 
     def test_a_google_job_no_hook_could_name_is_told_and_holds_nothing_up(self):
-        for at, (thread, program, status) in enumerate([("workflow:old", "antigravity", "completed"), ("workflow:new", "antigravity", "completed"), ("workflow:stopped", "antigravity", "interrupted"),
-                                                        ("workflow:claude", "claudeAgent", "completed"), ("mcp:main", "antigravity", "completed")], 1):
-            t3_store.add(self.home / ".t3", "orchestration_v2_projection_runs", thread_id=thread, provider_instance_id=program, status=status, completed_at=str(at))
+        runs = "orchestration_v2_projection_runs"
+        for thread, program, status, at in [("workflow:job", "antigravity", "completed", "2026-12-30T01"), ("workflow:job", "antigravity", "completed", "2026-12-30T03"),
+                                            ("workflow:stopped", "antigravity", "interrupted", "2026-12-30T04"), ("workflow:claude", "claudeAgent", "completed", "2026-12-30T04"), ("mcp:main", "antigravity", "completed", "2026-12-30T04")]:
+            t3_store.add(self.home / ".t3", runs, thread_id=thread, provider_instance_id=program, status=status, requested_at=at + ":00:00.000Z", completed_at=at + ":10:00.000Z")
         rows = self.home / ".local/state/pace-check/log.jsonl"
-        rows.parent.mkdir(parents=True)
-        rows.write_text('{"thread": "workflow:old"}\n{"thread": null}\n')
-        self.assertIn("did not know the chat of its last job (2)", self.job.google_chats_unknown())
-        rows.write_text('{"thread": "workflow:new"}\n')
-        self.assertIsNone(self.job.google_chats_unknown())
-        def broken():
-            raise OSError("no disk")
-        for self.unknown, words in ((lambda: "Nobody knew."), "Nobody knew."), (broken, "OSError: no disk"):
-            self.told = []
-            self.night()
-            self.assertIn(words, self.told[0])
-            self.assertTrue(self.asked)
+        def line(at, action="hook"):
+            return json.dumps({"utc": at + ":00:02.5Z", "action": action, "thread": "workflow:job"}) + "\n"
+        for text, result in ((None, "unknown"), (line("2026-12-30T01"), "unknown"), (line("2026-12-30T03", "release"), "unknown"), (line("2026-12-30T03"), "known"), ("not json workflow:job \"workflow:job\"", "failed")):
+            with self.subTest(text=text):
+                rows.parent.mkdir(parents=True, exist_ok=True)
+                if text:
+                    rows.write_text(text)
+                before = len(self.lines_of_the_night())
+                self.night()
+                new = self.lines_of_the_night()[before:]
+                self.assertEqual([r["result"] for r in new if r["machine"] == "google-hooks"], [result])
+                self.assertEqual([(r["machine"], r["result"], r["after"]) for r in new if r["machine"] != "google-hooks"], [(name, "done", NEW) for name in self.names])
+                words = {"unknown": "did not know the chat of its last job (2026-12-30T03", "failed": "did not run: JSONDecodeError"}
+                self.assertEqual([words[result] in told for told in self.told], [True]) if result in words else self.assertEqual(self.told, [])
+
+    def lines_of_the_night(self):
+        log = self.home / ".local/state/agent-ops/t3-nightly.jsonl"
+        return [json.loads(text) for text in log.read_text().splitlines()] if log.exists() else []
 
     def test_a_night_without_a_new_build_restarts_nothing(self):
         self.night(versions=dict.fromkeys(ALL, NEW), launchers=dict.fromkeys(ALL, OLD))

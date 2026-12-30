@@ -81,13 +81,15 @@ def append(path, row):
         pass  # the answer stands without its log line
 
 
-def log(action, **more):
+def log(action, conversation=None, **more):
     import datetime
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
     append(os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(STATE, "agent-harness/guard.jsonl"), {"ts": now, "action": action, "rule": "caller-limits", **more})
     if action == "record-unreadable":
-        append(os.path.join(STATE, "agent-ops/workflows.jsonl"), {"utc": now, "workflow": "caller-limits", "action": "read-t3-record", "outcome": "record-read-failed",
-                                                                  "detail": "T3's record did not say which thread made a tool call; guard.jsonl has the reason"})
+        row = {"utc": now, "workflow": "caller-limits", "action": "read-t3-record", "outcome": "record-read-failed", "detail": "T3's record did not say which thread made a tool call; guard.jsonl has the reason"}
+        if conversation is not None:  # the same row as in blood/pace-check: one break, one message
+            row.update(detail="T3's record does not name a Google chat", conversation=conversation)
+        append(os.path.join(STATE, "agent-ops/workflows.jsonl"), row)
 
 
 def open_record():
@@ -187,7 +189,7 @@ def is_relay(thread_id):
     return len(lines) == 2 and all(lines) and lines[0] == thread_id
 
 
-def caller(thread_id):
+def caller(thread_id, conversation=None):
     if is_relay(thread_id):
         return NORMAL
     saved, current = saved_answer(thread_id)
@@ -202,7 +204,7 @@ def caller(thread_id):
             save_answer(thread_id, kind)
         except Exception as err:
             kind = saved or without_record(thread_id)
-            log("saved-answer-kept" if saved else "record-unreadable", thread=thread_id, caller=kind, reason=("%s: %s" % (type(err).__name__, err))[:200])
+            log("saved-answer-kept" if saved else "record-unreadable", conversation, thread=thread_id, caller=kind, reason=("%s: %s" % (type(err).__name__, err))[:200])
     return kind
 
 
@@ -304,10 +306,11 @@ def in_t3_antigravity(harness):
 
 def adopt_antigravity_thread(raw):
     """Puts the T3 thread of an Antigravity hook in T3CODE_THREAD_ID, for this hook and all it starts. Since 30 December 2026 T3 runs all Antigravity chats in one process, which cannot carry
-    one chat's id. The hook's stdin names the program's main conversation, also in a helper, and T3's record says which thread that is. When it does not, nothing is guessed: the id stays empty."""
+    one chat's id. The hook's stdin names the program's main conversation, also in a helper, and T3's record says which thread that is. When it does not, nothing is guessed: the id stays empty. Returns that conversation."""
     import json
     if os.environ.get("T3CODE_THREAD_ID") or not in_t3_antigravity("antigravity"):
-        return
+        return ""
+    root = ""
     try:
         root = json.loads(raw).get("rootConversationId")
         db = open_record()
@@ -321,6 +324,7 @@ def adopt_antigravity_thread(raw):
             os.environ["T3CODE_THREAD_ID"] = row[0]
     except Exception:
         pass  # main() gives an unknown thread the limits of a read-only job and raises the alert
+    return root if isinstance(root, str) else ""
 
 
 def restart_messages(db, thread_id):
@@ -396,12 +400,12 @@ def main(argv):
     load("guard_deadline").arm("caller check", DEADLINE_S)
     raw = sys.stdin.read()
     if harness == "antigravity":
-        adopt_antigravity_thread(raw)
+        conversation = adopt_antigravity_thread(raw)
         thread_id = os.environ.get("T3CODE_THREAD_ID", "")
     unknown = in_t3_antigravity(harness) and not thread_id
     kind = NORMAL
     if thread_id or unknown or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
-        kind = caller(thread_id)
+        kind = caller(thread_id, conversation if unknown else None)
     why = judge(kind, harness, raw) if kind != NORMAL or (thread_id and harness == "antigravity") else None
     if why and unknown:
         why += " T3's record does not say which chat this is, so it has the limits of a read-only job until it does. Try once more, then stop and tell your lead."

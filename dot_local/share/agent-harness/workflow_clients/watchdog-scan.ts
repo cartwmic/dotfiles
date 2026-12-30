@@ -389,7 +389,8 @@ async function scanWorkflowFailures(rows: AsyncIterable<Record<string, unknown>>
       }
       // The Coordinator's own clear keeps being skipped. This row exists only to say so.
       if (row.outcome === CLEAR_STALLED) found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
-      if (row.outcome === RECORD_UNREADABLE) found.stuck.push(`new T3 threads are refused tools on ${stewardHostname()}, because the check of what a thread may use cannot read T3's record. The reason is in ~/.local/state/agent-harness/guard.jsonl there, in the lines with record-unreadable`);
+      if (row.outcome === RECORD_UNREADABLE && typeof row.conversation === "string") found.stuck.push(`our checks cannot tell which chat a Google conversation is on ${stewardHostname()}: ${row.conversation || "it gave no id"}. ${row.stopped ? "Google is fully stopped and the lookup is broken; if Main runs on Google, it is refused too. `pace-check release-next antigravity` lifts the stop. See" : "Such chats start, also when they are paused, with the limits of a read-only job. Stop by hand what must not run, and see"} "Hooks and their chat" in ~/.local/share/agent-harness/README.md`);
+      else if (row.outcome === RECORD_UNREADABLE) found.stuck.push(`new T3 threads are refused tools on ${stewardHostname()}, because the check of what a thread may use cannot read T3's record. The reason is in ~/.local/state/agent-harness/guard.jsonl there, in the lines with record-unreadable`);
       return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
     },
     { alerted, prefix: "failure", repeatKey: failureKey },

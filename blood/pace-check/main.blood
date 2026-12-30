@@ -216,10 +216,12 @@ priv fn write_json_atomic<T: std.Json>(path: str, val: T) -> bool needs { std.sy
 }
 
 priv fn append_log(paths: Paths, row: LogRow) needs { std.sys.Fs } {
-    let path = std.path.join(paths.state_dir, "log.jsonl")
-    let line = "${std.json.encode(row)}\n"
+    append_line(std.path.join(paths.state_dir, "log.jsonl"), "${std.json.encode(row)}\n")
+}
+
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } {
     let _ = try {
-        std.sys.Fs.make_dir_all(paths.state_dir)?
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
         let w = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?; true } catch { std.sys.IoError { .. } => false }
         let c = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
@@ -1336,18 +1338,11 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             }
         }
     }
+    let unknown = false
     if harness == "antigravity" && thread_id.is_empty() {
         thread_id = lookup_native_thread_id(paths, "antigravity", payload.root_conversation_id)
-        // Never guess a chat, and never let one through that may be held. Only a chat T3 started has a thread to find.
-        let first_call = payload.invocation_num is .None || payload.invocation_num is .Some(0)
-        if thread_id.is_empty() && first_call && !file_exists(paths.off_file) && env_or("GEMINI_HOME", "").contains("/userdata/providers/antigravity/") {
-            let row = simple_log(utc, "hook", "blocked-unknown-chat", timer.elapsed_ms())
-            row.harness = .Some(harness.clone())
-            append_log(paths, row)
-            let reason = "T3's record does not say which chat this is, so the pace check cannot tell whether it is held. This message was not saved. Send it again in a minute. If it is refused again, tell the Coordinator; pace-check off lets every chat run without the check."
-            let _ = try { std.sys.Stdio.write_out(format_hook_output(harness, .Some(reason)))?; true } catch { std.sys.IoError { .. } => false }
-            return 0
-        }
+        // Never guess a chat. Only one that T3 started has a thread to find.
+        unknown = thread_id.is_empty() && env_or("GEMINI_HOME", "").contains("/userdata/providers/antigravity/")
     }
     let main_id = configured_main_thread()
     let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
@@ -1380,6 +1375,16 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         return 0
     }
     let blocked = start_blocked(q_stop, plan, thread_id)
+    if unknown {
+        // It may be Main, which is never held, so it starts, but not through a full stop. The watchdog tells the Coordinator.
+        let row = simple_log(utc, "hook", if blocked { "stopped-unknown-chat" } else { "pass-unknown-chat" }, timer.elapsed_ms())
+        row.harness = .Some(harness.clone())
+        row.detail = .Some(payload.root_conversation_id.clone())
+        append_log(paths, row)
+        let detail = if blocked { "T3's record does not name a Google chat while Google is stopped" } else { "T3's record does not name a Google chat" }
+        // The same row as in hooks/caller_limits.py: one break, one message.
+        append_line(paths.workflows_log, "{\"utc\":${std.json.encode(utc)},\"workflow\":\"caller-limits\",\"action\":\"read-t3-record\",\"outcome\":\"record-read-failed\",\"detail\":${std.json.encode(detail)},\"stopped\":$blocked,\"conversation\":${std.json.encode(payload.root_conversation_id)}}\n")
+    }
     let release = strip_t3_wrapper(prompt).starts_with("[pace-check-release:")
     if harness == "antigravity" {
         if !payload.transcript_path.is_empty() {
@@ -1432,6 +1437,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         }
         std.sys.Fs.Lock.release(move lk_stop)
         let stop_msg = blocked_message(q_stop, plan, thread_id, save_ok)
+        if unknown { stop_msg = "All of Google is stopped, and T3's record does not say which chat this is. This message was not saved: send it again after `pace-check release-next $plan`." }
         append_log(paths, LogRow {
             utc, action: "hook", outcome: if save_ok { "hold-stopped" } else { "hold-stopped-write-failed" },
             harness: .Some(harness.clone()),

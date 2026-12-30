@@ -498,15 +498,19 @@ class Starts(Gate):
 
     def test_a_start_from_google_knows_its_caller_in_t3s_shared_process(self):
         t3_store.add(self.home / "t3", "orchestration_v2_projection_provider_threads", thread_id="mcp:coordinator", driver="antigravity", updated_at="1", payload_json=json.dumps({"nativeThreadRef": {"nativeId": "root"}}))
+        t3_store.add(self.home / "t3", "orchestration_v2_projection_runs", thread_id="mcp:coordinator", ordinal=1,
+                     payload_json=json.dumps({"modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon", "options": [{"id": "thought_level", "value": "high"}]}}))
         state = self.home / ".local/state/agent-ops"
         state.mkdir(parents=True, exist_ok=True)
         (state / "coordinator-thread-id").write_text("mcp:coordinator\n")
-        tool, args = shell_names("antigravity", "t3_thread_launch", {"title": "One (AGENT-7)", "message": "Do it"})[0]
+        tool, args = shell_names("antigravity", "t3_thread_launch", {"title": "One (AGENT-7)", "message": "Do it", "modelSelection": {}})[0]
+        shutil.copytree(Path(__file__).resolve().parent / "catalogs", self.home / "t3", dirs_exist_ok=True)
         for root, first in (("root", "Seat: Lead\\nJob: AGENT-7"), ("nobody", "Job: AGENT-7\\nDo it")):
             env = dict(os.environ, HOME=str(self.home), T3CODE_HOME=str(self.home / "t3"), XDG_STATE_HOME=str(self.home / ".local/state"), GEMINI_HOME="/x/userdata/providers/antigravity/a")
             env.pop("T3CODE_THREAD_ID", None)
             run = self._run_hook_real("antigravity", json.dumps({**payload_of("antigravity", tool, args, str(self.work)), "rootConversationId": root}), env)
             self.assertIn(first, run.stdout.replace("\\\\n", "\\n"), run.stderr)
+            self.assertEqual(bool(re.search(r'thought_level\W+medium', run.stdout)), root == "root", "the level of the chat that starts it, at our own setting")
 
     def test_batch_and_remote_choices(self):
         t3 = self.home / "bin/t3"
