@@ -1967,6 +1967,36 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             self.assertNotEqual(b1["related_state_by_key"]["AGENT-811"]["open_prs"], b2["related_state_by_key"]["AGENT-811"]["open_prs"])
             self.assertNotEqual(b1["related_state_by_key"]["AGENT-811"]["threads"], b2["related_state_by_key"]["AGENT-811"]["threads"])
 
+    def test_elsewhere_answer_matches_ignoring_case_and_punctuation_without_truncating(self):
+        long_prefix = "Please check whether the nightly backup sync covers every workspace mirror and keeps old snapshots intact "
+        q_a = long_prefix + "when only the personal Linux host is online?"
+        q_b = long_prefix + "when both Linux and Mac mini are online?"
+        desc = (
+            f"<p>{q_a}</p><p>Said: t3:main-1/m-else-1</p>"
+            f"<p>Elsewhere: {q_a.upper().rstrip('?')} => answered: Only personal Linux snapshots are kept.</p>"
+            f"<p>{q_b}</p><p>Said: t3:main-1/m-else-2</p>"
+        )
+        board_item = {
+            "key": "AGENT-915",
+            "title": "Nightly backup coverage",
+            "description_html": desc,
+            "comments": [],
+            "updated_at": "2026-12-27T06:00:00Z",
+        }
+        ctx = ic.build_board_context(
+            "AGENT-915",
+            board_item,
+            t3_messages={},
+            unread_items=[],
+            links_map={},
+            looked_up_mids={"m-else-1", "m-else-2"},
+        )
+        self.assertEqual(ctx["first_ask"].get("answer"), "Only personal Linux snapshots are kept.")
+        self.assertFalse(ctx["first_ask"].get("open"))
+        self.assertEqual(len(ctx["qa"]), 1)
+        self.assertIsNone(ctx["qa"][0].get("answer"))
+        self.assertTrue(ctx["qa"][0].get("open"))
+
 
 if __name__ == "__main__":
     unittest.main()

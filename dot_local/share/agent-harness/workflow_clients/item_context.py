@@ -1144,9 +1144,9 @@ def build_board_context(
                     return None, None, True, str(chosen.get("updated_at") or "")
                 return clip(res, 420), res, False, None
         # Exact normalized equality ONLY for Plane `Elsewhere: <part> => answered: <words>`
-        ask_norm = flat(ask_full)
+        ask_norm = _norm_full(ask_full)
         for ans in plane_answered:
-            if flat(ans["part"]) == ask_norm and ask_norm:
+            if _norm_full(ans["part"]) == ask_norm and ask_norm:
                 full_a = flat(ans["answer"])
                 return clip(full_a, 420), full_a, False, None
         return None, None, True, None
