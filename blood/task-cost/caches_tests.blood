@@ -1,0 +1,55 @@
+/// Unit tests for Part A: Antigravity and Claude/Codex local usage caches, deduplication, call-day bucketing, and nearest-reply reporting.
+namespace taskcost
+
+test "antigravity cache deduplicates response IDs, skips outside paths, and buckets on call UTC day" {
+    let t0 = parse_iso_ms("2026-12-27")
+    let t1 = parse_iso_ms("2026-12-29")
+    let ts27 = parse_iso_ms("2026-12-27T23:59:50Z")
+    let ts28 = parse_iso_ms("2026-12-28T00:00:10Z")
+    let json = "{\"strings\":[\"\",\"gemini-4-neon\"],\"databases\":{\"/home/u/.t3/userdata/providers/antigravity/x/conversations/conv1.db\":{\"m\":[[0,1]],\"c\":[[${ts27},0,0,10,100,0,5,0,0,0,0,2,[7,\"rid-1\"]],[${ts27},1,0,10,100,0,5,0,0,0,4,1,[7,\"rid-1\"]],[${ts28},1,0,20,200,0,8,0,0,0,4,1,[7,\"rid-2\"]]]},\"/home/u/.gemini/antigravity-cli/conversations/outside.db\":{\"m\":[[0,1]],\"c\":[[${ts27},1,0,999,999,0,999,0,0,0,4,1,[7,\"rid-out\"]]]}}}"
+    let calls = parse_antigravity_bytes(std.bytes.of_str(json).view_of(), t0, t1)?
+    assert(calls.len() == 2u64)
+    let got27 = 0u64
+    let got28 = 0u64
+    for c in calls {
+        assert(c.provider == "antigravity" && c.model == "gemini-4-neon" && c.session == "conv1")
+        if c.day == "2026-12-27" { got27 = got27 + c.tokens[1u64] }
+        if c.day == "2026-12-28" { got28 = got28 + c.tokens[1u64] }
+    }
+    assert(got27 == 100u64 && got28 == 200u64)
+}
+
+test "match_turn uses exact window first, open turn second, and marks nearest-reply fallback" {
+    let w1 = TurnWindow { start_ms: 10_000, end_ms: 20_000, has_end: true, id: "t1", thread: "th1", start_iso: "s1", end_iso: "e1" }
+    let w2 = TurnWindow { start_ms: 30_000, end_ms: -1, has_end: false, id: "t2", thread: "th1", start_iso: "s2", end_iso: "s2" }
+    let exact = match_turn([w1.clone(), w2.clone()], 15_000)
+    assert(exact is .Some(m) && m.id == "t1" && !m.nearest)
+    let before = match_turn([w1.clone()], 5_000)
+    assert(before is .Some(m) && m.id == "t1" && m.nearest)
+    let after = match_turn([w1.clone()], 25_000)
+    assert(after is .Some(m) && m.id == "t1" && m.nearest)
+    let open = match_turn([w1, w2], 35_000)
+    assert(open is .Some(m) && m.id == "t2" && !m.nearest)
+}
+
+test "unmapped turns stay in no turn under cap and nearest-reply dollars are reported" {
+    let costs = [CostRow { day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", kinds: [0.0, 10.0, 0.0, 0.0], tokens: [0u64, 100u64, 0u64, 0u64], t3_cap: 10.0, outside: 0.0 }]
+    let turns: Vec<Turn> = [
+        Turn { thread: "lead", day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", tokens: [0u64, 100u64, 0u64, 0u64], nearest: false },
+        Turn { thread: "lead", day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", tokens: [0u64, 50u64, 0u64, 0u64], nearest: true },
+        Turn { thread: "", day: "2026-12-27", provider: "antigravity", model: "gemini-4-neon", tokens: [0u64, 50u64, 0u64, 0u64], nearest: false },
+    ]
+    let spans: Vec<Span> = [
+        Span { id: "t1", start: "2026-12-27T10:00:00Z", end: "2026-12-27T10:01:00Z" },
+        Span { id: "t2", start: "2026-12-27T10:00:00Z", end: "2026-12-27T10:01:00Z" },
+        Span { id: "", start: "", end: "" },
+    ]
+    let c = Chats { parents: Map.new(), links: Map.new(), prs: Map.new(), seen: Set.new(), created: Map.new(), shared: Set.new(), checks: Set.new(), reviews: Map.new() }
+    take(mut c, ["lead", "", "Work (AGENT-1)", "", "2026-12-27T09:00:00Z", "0"])
+    let w = written("2026-12-27", "2026-12-27", false, false, 10.0, "0", costs, Read { turns: turns, spans: spans, no_count: 0u64 }, move c, Map.new())
+    assert(!w.off)
+    // 100/200 ($5) exact + 50/200 ($2.50) nearest on AGENT-1 = $7.50; 50/200 ($2.50) unmapped stays in no turn!
+    assert(w.text.contains("AGENT-1         $7.50"))
+    assert(w.text.contains("no turn                     $2.50"))
+    assert(w.text.contains("Placed on the nearest reply: $2.50."))
+}

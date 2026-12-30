@@ -2,6 +2,7 @@
 
     python3 tests/role-cost/test_role_cost.py -v
 """
+import collections
 import datetime
 import hashlib
 import json
@@ -578,6 +579,120 @@ for line in {lines!r}:
                 result = self.run_it(*args)
                 self.assertEqual((result.returncode, result.stdout), (2, ""))
         self.assertFalse((self.bin / "asked").exists())
+
+    def test_recovers_usage_from_local_caches_with_call_day_bucketing_and_nearest_reply(self):
+        # Day 1 and Day 2: a cross-midnight Codex turn, an unavailable Antigravity turn, a nearest-reply Antigravity call,
+        # an unmapped T3-owned Antigravity conversation, and a Claude subagent helper from scan cache.
+        d1, d2 = "2026-12-27", "2026-12-28"
+        # Set up threads & turns in SQLite directly so we have nativeThreadRef / nativeTurnRef and started_at/completed_at.
+        with sqlite3.connect(self.store) as db:
+            db.execute("alter table %sprovider_threads add column thread_id text" % TABLES)
+            db.execute("alter table %sprovider_threads add column payload_json text" % TABLES)
+            db.execute("alter table %sprovider_turns add column started_at text" % TABLES)
+            # Lead thread on Antigravity (turn 1 unavailable in SQLite)
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("pt-ag", "antigravity", "seat-lead", d2 + "T12:00:00Z", "th-ag",
+                        json.dumps({"nativeThreadRef": {"nativeId": "conv-ag"}})))
+            db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("turn-ag-1", "th-ag", "pt-ag", d1 + "T10:00:00Z", d1 + "T10:01:00Z",
+                        json.dumps({"nativeTurnRef": {"nativeId": "conv-ag:turn:1"},
+                                    "turnTokenUsage": {"usageStatus": "unavailable", "models": ["gemini-4-neon-medium"]}})))
+            db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
+                       ("m-ag", "th-ag", "user", d1 + "T09:59:00Z", json.dumps({"text": "Seat: Lead\nwork"})))
+            # Reviewer thread on Codex (cross-midnight turn: started d1 23:59, completed d2 00:02)
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("pt-cx", "codex", "seat-reviewer", d2 + "T12:00:00Z", "th-cx",
+                        json.dumps({"nativeThreadRef": {"nativeId": "sess-cx"}})))
+            db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("turn-cx-1", "th-cx", "pt-cx", d1 + "T23:59:00Z", d2 + "T00:02:00Z",
+                        json.dumps({"turnTokenUsage": {"usageStatus": "unavailable", "models": ["gpt-6.3-astra"]}})))
+            db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
+                       ("m-cx", "th-cx", "user", d1 + "T23:58:00Z", json.dumps({"text": "Seat: Reviewer\nreview"})))
+            # Scout thread on Claude (helper subagent in scan cache)
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("pt-cl", "claudeAgent", "seat-scout", d2 + "T12:00:00Z", "th-cl",
+                        json.dumps({"nativeThreadRef": {"nativeId": "sess-cl"}})))
+            db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("turn-cl-1", "th-cl", "pt-cl", d1 + "T11:00:00Z", d1 + "T11:05:00Z",
+                        json.dumps({"turnTokenUsage": {"usageStatus": "complete", "inputTokens": 100, "cachedInputTokens": 0,
+                                                       "cacheCreationTokens": 0, "outputTokens": 10, "models": ["claude-opus-5-6"]}})))
+            db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
+                       ("m-cl", "th-cl", "user", d1 + "T10:59:00Z", json.dumps({"text": "Seat: Scout\nread"})))
+
+        def ms(iso):
+            return int(datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1000)
+
+        # Antigravity cache: duplicate rid-1 (empty + named, exact window), rid-2 (nearest reply before start), rid-3 (unmapped conv)
+        ag_cache = {
+            "strings": ["", "gemini-4-neon"],
+            "databases": {
+                "/tmp/t3/userdata/providers/antigravity/p/conversations/conv-ag.db": {
+                    "m": [[0, 1]],
+                    "c": [
+                        [ms(d1 + "T10:00:30Z"), 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 2, [7, "rid-1"]],
+                        [ms(d1 + "T10:00:30Z"), 1, 0, 0, 100, 0, 0, 0, 0, 0, 4, 1, [7, "rid-1"]],
+                        [ms(d1 + "T09:59:50Z"), 1, 0, 0, 50, 0, 0, 0, 0, 0, 4, 1, [7, "rid-2"]],
+                    ],
+                },
+                "/tmp/t3/userdata/providers/antigravity/p/conversations/conv-unmapped.db": {
+                    "m": [[0, 1]],
+                    "c": [[ms(d1 + "T10:00:30Z"), 1, 0, 0, 50, 0, 0, 0, 0, 0, 4, 1, [7, "rid-3"]]],
+                },
+            },
+        }
+        (self.userdata / "usage-antigravity-cache-v1.json").write_text(json.dumps(ag_cache))
+
+        # Scan cache (.changes): Codex cross-midnight (call on d1 and call on d2) + Claude helper on d1 (haiku)
+        scan_cache = {
+            "models": ["gpt-6.3-astra", "claude-haiku-5-5"],
+            "sessions": ["sess-cx", "sess-cl"],
+            "files": {
+                "/tmp/codex/rollout.jsonl": {
+                    "p": "codex",
+                    "r": [
+                        [ms(d1 + "T23:59:30Z"), 0, 0, 0, 100, 0, 0, 0, "cx-1", None, 0, None],
+                        [ms(d2 + "T00:01:00Z"), 0, 0, 0, 100, 0, 0, 0, "cx-2", None, 0, None],
+                    ],
+                },
+                "/tmp/claude/sess-cl/subagents/agent-1.jsonl": {
+                    "p": "claude",
+                    "r": [
+                        [ms(d1 + "T11:02:00Z"), 1, 1, 0, 100, 0, 0, 0, "cl-h1", None, 0, None],
+                    ],
+                },
+            },
+        }
+        (self.userdata / "usage-scan-cache-v23.json.changes").write_text(json.dumps(scan_cache))
+
+        self.cost(
+            dict(bucket("antigravity", "gemini-4-neon", 0, 10, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=10),
+            dict(bucket("codex", "gpt-6.3-astra", 0, 4, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=4),
+            dict(bucket("codex", "gpt-6.3-astra", 0, 6, 0, 0, day=d2), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=6),
+            dict(bucket("claude", "claude-haiku-5-5", 0, 2, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=2),
+        )
+        self.tasks(("turn-ag-1", "AGENT-1"), ("turn-cx-1", "AGENT-2"), ("turn-cl-1", "AGENT-3"), since=d1, until=d2)
+
+        # Default role summary: Antigravity $10 split 150/200 ($7.50) lead (of which $2.50 nearest) + 50/200 ($2.50) not placed;
+        # Codex $4 (d1) + $6 (d2) = $10 reviewer; Claude helper $2 scout. Total = $22.00 exact.
+        res = self.run_it("--since", d1, "--until", d2)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Placed on the nearest reply: $2.50.", res.stdout)
+        self.assertIn("lead                     7.50", res.stdout)
+        self.assertIn("reviewer                10.00", res.stdout)
+        self.assertIn("scout                    2.00", res.stdout)
+        self.assertIn("not placed               2.50", res.stdout)
+        self.assertIn("total                   22.00", res.stdout)
+
+        # Breakdown JSON: exact daily totals ($16 on d1, $6 on d2), nearestReplyCents = 250.
+        bd = self.run_it("--since", d1, "--until", d2, "--breakdown")
+        self.assertEqual(bd.returncode, 0, bd.stderr)
+        rep = json.loads(bd.stdout)
+        self.assertEqual(rep["totalCents"], 2200)
+        self.assertEqual(rep["nearestReplyCents"], 250)
+        by_day = collections.Counter()
+        for r in rep["rows"]:
+            by_day[r["day"]] += r["cents"]
+        self.assertEqual(dict(by_day), {d1: 1600, d2: 600})
 
 
 if __name__ == "__main__":

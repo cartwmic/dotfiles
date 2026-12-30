@@ -235,6 +235,7 @@ pub fn written(since: str, until: str, rows: bool, assignments: bool, total: f64
     let chat_of: Map<str, str> = Map.new()
     for t in 0u64..turns.len() {
         let th = turns[t].thread.clone()
+        if th.is_empty() { continue }
         let p = place(th, spans[t].start, spans[t].end, book)
         if assignments {
             // TURNS has a row per model, but a turn has one assignment.
@@ -254,7 +255,9 @@ pub fn written(since: str, until: str, rows: bool, assignments: bool, total: f64
     let by_why: Map<str, f64> = Map.new()
     let task_models: Map<str, Vec<str>> = Map.new()
     let sum = 0.0
+    let nearest_total = 0.0
     for s in shares.view_of() {
+        if s.nearest { nearest_total = nearest_total + s.dollars }
         let pl = if s.thread.is_empty() {
             Placed { bucket: "no turn", how: "none" }
         } else { placed.lookup(s.thread) ?? Placed { bucket: "no turn", how: "none" } }
@@ -301,6 +304,9 @@ pub fn written(since: str, until: str, rows: bool, assignments: bool, total: f64
     if !by_why.is_empty() { text.push("Why several tasks stay together:\n") }
     by_why.for_each { why, d => text.push(line(why, d, total)) }
     text.push("\nChats ${seen}, turns with tokens ${turns.len()}, turns without a token count ${no_count}.\n")
+    if nearest_total >= 0.005 {
+        text.push("Placed on the nearest reply: ${money(nearest_total)}.\n")
+    }
     text.push("T3 had no price for ${unpriced} records; what they cost is not in these figures.\n\n")
     let tasks = 0u64
     by_task.for_each { k, _d => if !is_rest(k) { tasks = tasks + 1u64 } }
