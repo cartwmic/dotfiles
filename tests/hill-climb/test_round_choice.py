@@ -6,8 +6,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+import threading
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,11 +34,22 @@ def run_climb_cli(cwd, env, *args):
 
 
 class PureRoundChoiceTest(unittest.TestCase):
-    def test_step_repetition_factor(self):
+    def test_step_repetition_factor_and_step_duration(self):
         self.assertEqual(climb.step_repetition_factor(1, False), 1)
         self.assertEqual(climb.step_repetition_factor(3, False), 4)
         self.assertEqual(climb.step_repetition_factor(3, True), 8)
         self.assertEqual(climb.step_repetition_factor(4, True), 8)
+
+        check_s, step_s = climb.step_duration(
+            {"runs": 3, "paired": False},
+            [
+                {"kind": "baseline", "seconds": 10.0},
+                {"kind": "choice", "seconds": 999.0},
+                {"kind": "step", "seconds": 20.0},
+            ],
+        )
+        self.assertEqual(check_s, 15.0)
+        self.assertEqual(step_s, 60.0)
 
     def test_evaluate_round_choice_thresholds_and_explicit_cpu(self):
         ok = climb.evaluate_round_choice(
@@ -98,10 +111,18 @@ class PureRoundChoiceTest(unittest.TestCase):
         self.assertTrue(climb.intervals_overlap([(t0, t1), (t3, t2)]))
 
         dup = climb.dedupe_jobs([
-            {"assignment": "A1", "job": "idea-1", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:04:00Z"},
+            {"assignment": "A1", "job": "idea-1", "worktree": "/tmp/wt1", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:04:00Z"},
+            {"assignment": "A1", "job": "idea-1", "started": "2026-12-29T02:00:00-08:00", "ended": "2026-12-29T02:04:00-08:00"},
             {"assignment": "A1", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:04:00Z"},
         ])
         self.assertEqual(len(dup), 1)
+
+        two_named_plus_anon = climb.dedupe_jobs([
+            {"assignment": "A2", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:04:00Z"},
+            {"assignment": "A2", "job": "idea-1", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:04:00Z"},
+            {"assignment": "A2", "job": "idea-2", "started": "2026-12-29T10:00:00Z", "ended": "2026-12-29T10:04:00Z"},
+        ])
+        self.assertEqual(len(two_named_plus_anon), 2)
 
     def test_classify_assignment_partial_and_timestamp_order(self):
         partial_par = climb.classify_assignment(
@@ -131,6 +152,18 @@ class PureRoundChoiceTest(unittest.TestCase):
         )
         self.assertEqual(late_seq_choice["ran"], "one_at_a_time")
         self.assertFalse(late_seq_choice["one_at_a_time_with_reason"])
+
+        future_par_choice = climb.classify_assignment(
+            "A-FUTURE-PAR",
+            [
+                {"kind": "choice", "recommendation": "sequential", "reasons": ["short round"], "ts": "2026-12-29T10:00:00Z"},
+                {"kind": "step", "step": 1, "ts": "2026-12-29T10:02:00Z"},
+                {"kind": "choice", "recommendation": "parallel", "inputs": {"ideas": 3}, "reasons": [], "ts": "2026-12-29T10:10:00Z"},
+            ],
+            [],
+        )
+        self.assertEqual(future_par_choice["ran"], "one_at_a_time")
+        self.assertTrue(future_par_choice["one_at_a_time_with_reason"])
 
 
 class RoundChoiceJourneyTest(unittest.TestCase):
@@ -184,31 +217,48 @@ class RoundChoiceJourneyTest(unittest.TestCase):
         self.assertIn("Choice: parallel (saves 50.0% time, +0.0% CPU)", res.stdout)
 
         best = git(self.repo, "rev-parse", "HEAD")
-        patches = []
         worktrees = []
-        for idx, (fname, new_val, start_ts, end_ts) in enumerate((
-            ("part_a.txt", "6\n", "2026-12-29T10:00:00Z", "2026-12-29T10:04:00Z"),
-            ("part_b.txt", "7\n", "2026-12-29T10:00:10Z", "2026-12-29T10:04:10Z"),
-            ("part_c.txt", "8\n", "2026-12-29T10:00:20Z", "2026-12-29T10:04:20Z"),
-        ), start=1):
+        specs = [
+            (1, "part_a.txt", "6\n"),
+            (2, "part_b.txt", "7\n"),
+            (3, "part_c.txt", "8\n"),
+        ]
+        for idx, _, _ in specs:
             wt = self.tmp / f"wt-{idx}"
             git(self.repo, "worktree", "add", "--detach", str(wt), best)
             worktrees.append(wt)
+
+        start_barrier = threading.Barrier(3)
+
+        def run_worktree_job(spec_item):
+            idx, fname, new_val = spec_item
+            wt = worktrees[idx - 1]
             (wt / fname).write_text(new_val)
             git(wt, "add", fname)
             git(wt, "commit", "-q", "-m", f"idea {idx}")
-            score_out = subprocess.run(["sh", "check.sh"], cwd=wt, check=True, capture_output=True, text=True).stdout.strip()
+            started_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            start_barrier.wait(timeout=10)
+            score_val = float(subprocess.run(["sh", "check.sh"], cwd=wt, check=True, capture_output=True, text=True).stdout.strip())
             subprocess.run(["sh", "guard.sh"], cwd=wt, check=True, capture_output=True)
+            ended_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             patch = self.tmp / f"idea-{idx}.patch"
             patch.write_bytes(subprocess.run(
                 ["git", "diff", "--binary", "--default-prefix", best, "HEAD"],
                 cwd=wt, check=True, capture_output=True,
             ).stdout)
+            return idx, wt, score_val, started_iso, ended_iso, patch
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(run_worktree_job, specs))
+
+        patches = []
+        for idx, wt, score_val, started_iso, ended_iso, patch in results:
+            self.assertLess(score_val, 30.0)
             patches.append(patch)
             rec = run_climb_cli(
                 self.repo, self.env,
-                "record-job", "--job", f"idea-{idx}", "--started", start_ts, "--ended", end_ts,
-                "--worktree", str(wt), "--score", score_out, "--guards-ok", "yes", "--kept", "yes",
+                "record-job", "--job", f"idea-{idx}", "--started", started_iso, "--ended", ended_iso,
+                "--worktree", str(wt), "--score", str(score_val), "--guards-ok", "yes",
             )
             self.assertEqual(rec.returncode, 0, rec.stdout + rec.stderr)
 
@@ -322,13 +372,16 @@ class RoundChoiceJourneyTest(unittest.TestCase):
         actions = [json.loads(line) for line in actions_path.read_text().splitlines() if line]
         self.assertTrue(any(a["command"] == "record-job" and a["outcome"] == "ok" and a["action_id"] for a in actions))
         self.assertTrue(any(a["command"] == "record-job" and a["outcome"] == "error" for a in actions))
-        self.assertTrue(any(a["command"] == "report" and a["outcome"] == "ok" for a in actions))
+        rep_action = next(a for a in actions if a["command"] == "report" and a["outcome"] == "ok")
+        self.assertEqual(rep_action["eligible"], 3)
+        self.assertEqual(len(rep_action["items"]), 3)
 
     def test_real_change_brief_and_skill_frontmatter(self):
         text = (SKILL_DIR / "SKILL.md").read_text()
         frontmatter = text.split("---", 2)[1]
-        self.assertIn("across one or many repos", frontmatter)
-        self.assertIn("without waiting to be asked", frontmatter)
+        desc_line = next(line for line in frontmatter.splitlines() if line.startswith("description:"))
+        self.assertIn("across one or many repos", desc_line)
+        self.assertIn("without waiting to be asked", desc_line)
 
         prefix = self.tmp / ".local"
         (prefix / "bin").mkdir(parents=True)

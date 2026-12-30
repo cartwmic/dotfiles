@@ -788,8 +788,9 @@ def cmd_try(args):
     step = len(steps) + 1
     best = card["best"]["score"]
     row = {"kind": "step", "step": step, "idea": args.idea}
-    if card.get("assignment"):
-        row["assignment"] = card["assignment"]
+    assignment = getattr(args, "assignment", None) or card.get("assignment")
+    if assignment:
+        row["assignment"] = assignment
     big = too_big(changed_files(roots))
     if big:
         undo(card)
@@ -1209,6 +1210,9 @@ def cmd_choose(args, action_id=None, started_mono=None):
         reason=args.reason,
     )
     assignment = args.assignment or card.get("assignment")
+    if args.assignment and not card.get("assignment"):
+        card["assignment"] = args.assignment
+        save(folder, card)
     row = {
         "kind": "choice",
         "action_id": action_id or str(uuid.uuid4()),
@@ -1238,6 +1242,9 @@ def cmd_record_job(args, action_id=None, started_mono=None):
     if not start_dt or not end_dt or end_dt < start_dt:
         raise Fail("--started and --ended must be valid ISO-8601 timestamps with ended >= started.")
     assignment = args.assignment or card.get("assignment")
+    if args.assignment and not card.get("assignment"):
+        card["assignment"] = args.assignment
+        save(folder, card)
     row = {"kind": "job", "action_id": action_id or str(uuid.uuid4()),
            "job": args.job, "started": args.started, "ended": args.ended,
            "why": f"job {args.job} ({args.started} -> {args.ended})"}
@@ -1267,26 +1274,32 @@ def intervals_overlap(intervals):
 
 
 def dedupe_jobs(jobs):
-    seen_exact = set()
-    seen_span = set()
+    named = [r for r in jobs if str(r.get("job") or "").strip()]
+    anon = [r for r in jobs if not str(r.get("job") or "").strip()]
+    seen_named = set()
+    seen_spans = set()
     unique = []
-    for row in jobs:
+    for row in named:
         s_dt, e_dt = parse_iso(row.get("started")), parse_iso(row.get("ended"))
-        s_key = s_dt.isoformat() if s_dt else str(row.get("started") or "")
-        e_key = e_dt.isoformat() if e_dt else str(row.get("ended") or "")
+        s_key = s_dt.astimezone(timezone.utc).isoformat() if s_dt else str(row.get("started") or "")
+        e_key = e_dt.astimezone(timezone.utc).isoformat() if e_dt else str(row.get("ended") or "")
         aid = str(row.get("assignment") or "")
-        job_id = str(row.get("job") or "")
-        wt = str(row.get("worktree") or "")
-        exact = (aid, job_id, wt, s_key, e_key)
+        job_id = str(row.get("job") or "").strip()
+        key = (aid, job_id, s_key, e_key)
+        if key in seen_named:
+            continue
+        seen_named.add(key)
+        seen_spans.add((aid, s_key, e_key))
+        unique.append(row)
+    for row in anon:
+        s_dt, e_dt = parse_iso(row.get("started")), parse_iso(row.get("ended"))
+        s_key = s_dt.astimezone(timezone.utc).isoformat() if s_dt else str(row.get("started") or "")
+        e_key = e_dt.astimezone(timezone.utc).isoformat() if e_dt else str(row.get("ended") or "")
+        aid = str(row.get("assignment") or "")
         span = (aid, s_key, e_key)
-        if exact in seen_exact:
+        if span in seen_spans:
             continue
-        if not (job_id or wt) and span in seen_span:
-            continue
-        if (job_id or wt) and (aid, "", "", s_key, e_key) in seen_exact:
-            continue
-        seen_exact.add(exact)
-        seen_span.add(span)
+        seen_spans.add(span)
         unique.append(row)
     return unique
 
@@ -1298,44 +1311,54 @@ def row_timestamp(row):
 def classify_assignment(aid, a_climb, a_jobs_raw):
     a_jobs = dedupe_jobs(a_jobs_raw)
     a_steps = [r for r in a_climb if r.get("kind") == "step"]
-    a_choices = [r for r in a_climb if r.get("kind") == "choice"]
+    a_choices = sorted(
+        [r for r in a_climb if r.get("kind") == "choice"],
+        key=lambda r: row_timestamp(r) or datetime.min.replace(tzinfo=timezone.utc),
+    )
 
     used_tool = bool(a_climb) or any(r.get("tool") == "hill-climb" for r in a_jobs)
-    last_choice = a_choices[-1] if a_choices else None
-    choice = last_choice.get("recommendation") if last_choice else None
-    choice_reasons = list(last_choice.get("reasons") or []) if last_choice else []
-    planned_ideas = (last_choice.get("inputs") or {}).get("ideas") if last_choice else None
 
+    run_start = None
     run_end = None
+    valid_jobs = []
     if a_jobs:
         parsed = [(parse_iso(r.get("started")), parse_iso(r.get("ended"))) for r in a_jobs]
-        valid = [(s, e) for s, e in parsed if s is not None and e is not None and e >= s]
-        if valid:
-            run_end = max(e for _, e in valid)
-        if len(valid) >= 2 and intervals_overlap(valid):
+        valid_jobs = [(s, e) for s, e in parsed if s is not None and e is not None and e >= s]
+        if valid_jobs:
+            run_start = min(s for s, _ in valid_jobs)
+            run_end = max(e for _, e in valid_jobs)
+    elif a_steps:
+        step_times = [t for t in (row_timestamp(r) for r in a_steps) if t is not None]
+        if step_times:
+            run_start = min(step_times)
+            run_end = max(step_times)
+
+    applicable_choice = a_choices[-1] if a_choices else None
+    if run_end is not None and a_choices:
+        prior = [c for c in a_choices if (row_timestamp(c) is None or row_timestamp(c) <= run_end)]
+        applicable_choice = prior[-1] if prior else None
+
+    choice = applicable_choice.get("recommendation") if applicable_choice else None
+    choice_reasons = list(applicable_choice.get("reasons") or []) if applicable_choice else []
+    planned_ideas = (applicable_choice.get("inputs") or {}).get("ideas") if applicable_choice else None
+
+    if a_jobs:
+        if len(valid_jobs) >= 2 and intervals_overlap(valid_jobs):
             ran = "together"
-        elif len(valid) == len(a_jobs):
-            if choice == "parallel" and planned_ideas and len(valid) < planned_ideas:
+        elif len(valid_jobs) == len(a_jobs):
+            if choice == "parallel" and planned_ideas and len(valid_jobs) < planned_ideas:
                 ran = "unknown"
             else:
                 ran = "one_at_a_time"
         else:
             ran = "unknown"
     elif a_steps:
-        step_times = [t for t in (row_timestamp(r) for r in a_steps) if t is not None]
-        if step_times:
-            run_end = max(step_times)
         if choice == "parallel":
             ran = "unknown"
         else:
             ran = "one_at_a_time"
     else:
         ran = "unknown"
-
-    applicable_choice = last_choice
-    if run_end is not None and a_choices:
-        prior = [c for c in a_choices if (row_timestamp(c) is None or row_timestamp(c) <= run_end)]
-        applicable_choice = prior[-1] if prior else None
 
     one_with_reason = (
         ran == "one_at_a_time"
@@ -1386,6 +1409,12 @@ def cmd_report(args, action_id=None, started_mono=None):
                 tagged.add(str(card_aid))
             log_assignments[resolved] = tagged
 
+    extra_log_counts = {}
+    for entry in assignments:
+        if entry.get("eligible", True) is not False and entry.get("climb_log"):
+            resolved = str(Path(entry["climb_log"]).resolve())
+            extra_log_counts[resolved] = extra_log_counts.get(resolved, 0) + 1
+
     items = []
     excluded = 0
     for entry in assignments:
@@ -1400,7 +1429,7 @@ def cmd_report(args, action_id=None, started_mono=None):
         a_climb = []
         for src, recs in loaded_logs.items():
             owners = log_assignments.get(src, set())
-            if src == extra_resolved and (not owners or owners == {aid}):
+            if src == extra_resolved and ((not owners and extra_log_counts.get(src, 0) == 1) or owners == {aid}):
                 a_climb.extend(r for r in recs if r.get("assignment") in (None, aid))
             elif owners == {aid}:
                 a_climb.extend(r for r in recs if r.get("assignment") in (None, aid))
@@ -1425,9 +1454,10 @@ def cmd_report(args, action_id=None, started_mono=None):
     }
     if action_id and started_mono is not None:
         log_action(action_id, "report", started_mono, "ok",
-                   eligible=summary["eligible"], used_tool=summary["used_tool"],
-                   missed_starts=summary["missed_starts"], ran_together=summary["ran_together"],
-                   ran_one_at_a_time=summary["ran_one_at_a_time"], ran_unknown=summary["ran_unknown"])
+                   assignments_file=str(args.assignments),
+                   jobs_files=[str(p) for p in (args.jobs or [])],
+                   logs_files=log_paths,
+                   **summary)
     if args.json:
         print(json.dumps(summary, indent=2))
         return
@@ -1478,6 +1508,7 @@ def parse(argv):
     attempt.add_argument("idea")
     attempt.add_argument("--fix", action="store_true", help="keep a fix that holds the score, for a break the guards missed")
     attempt.add_argument("--name")
+    attempt.add_argument("--assignment", help="assignment id for this step")
 
     status = sub.add_parser("status", help="where the climb stands")
     status.add_argument("name", nargs="?")
@@ -1558,9 +1589,16 @@ def parse(argv):
 
 
 def main(argv=None):
-    args = parse(argv)
     action_id = str(uuid.uuid4())
     started_mono = time.monotonic()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        args = parse(argv)
+    except SystemExit as exc:
+        cmd = raw_argv[0] if raw_argv else ""
+        if exc.code and cmd in ("choose", "record-job", "report"):
+            log_action(action_id, cmd, started_mono, "error", error=f"argument parse error (exit {exc.code})")
+        raise
     if args.command == "report":
         try:
             cmd_report(args, action_id=action_id, started_mono=started_mono)
@@ -1570,10 +1608,7 @@ def main(argv=None):
             return 1
         return 0
     try:
-        os.chdir(repo())
-        home = Path(".hill-climb/home")
-        if args.command != "init" and home.is_file() and not list(climbs_dir().glob("*/card.json")):
-            os.chdir(home.read_text().strip())
+        os.chdir(repo() if args.command == "init" else climb_home_dir().parent)
         held = None if args.command in ("status", "list", "kits") else hold_lock()
     except Fail as error:
         if args.command in ("choose", "record-job"):
