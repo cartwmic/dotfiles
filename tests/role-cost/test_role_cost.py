@@ -712,18 +712,24 @@ for line in {lines!r}:
         self.assertEqual(th_cl.returncode, 0, th_cl.stderr)
         self.assertEqual(json.loads(th_cl.stdout)["dollarsWithoutHelpers"], 3.0)
 
-        # --thread th-cx on d1 alone (turn started d1 23:59, finished d2 00:02) must return 0 dollars and 0 turns (both with and without --after).
+        # --thread th-cx: day 1 ($4, 1 turn) + day 2 ($6, 1 turn) == combined ($10, 1 turn), matching every other view!
+        th_cx_both = json.loads(self.run_it("--since", d1, "--until", d2, "--thread", "th-cx").stdout)
+        self.assertEqual((th_cx_both["dollarsWithoutHelpers"], th_cx_both["turns"]), (10.0, 1))
+        self.cost(dict(bucket("codex", "gpt-6.3-astra", 0, 4, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=4))
         for extra in ((), ("--after", d1 + "T23:00:00Z")):
             th_cx_d1 = self.run_it("--since", d1, "--until", d1, "--thread", "th-cx", *extra)
             self.assertEqual(th_cx_d1.returncode, 0, th_cx_d1.stderr)
-            self.assertEqual(json.loads(th_cx_d1.stdout), {"dollarsWithoutHelpers": 0.0, "turns": 0, "helperTokens": 0, "turnsWithoutTokens": 0})
+            self.assertEqual(json.loads(th_cx_d1.stdout), {"dollarsWithoutHelpers": 4.0, "turns": 1, "helperTokens": 0, "turnsWithoutTokens": 0})
         # --breakdown --thread th-cx on d1 alone charges day-1 calls ($4) AND counts turns == 1 (never dollars beside 0 turns).
-        self.cost(dict(bucket("codex", "gpt-6.3-astra", 0, 4, 0, 0, day=d1), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=4))
         self.tasks(("turn-cx-1", "AGENT-2"), since=d1, until=d1)
         bd_cx_d1 = self.run_it("--since", d1, "--until", d1, "--breakdown", "--thread", "th-cx")
         self.assertEqual(bd_cx_d1.returncode, 0, bd_cx_d1.stderr)
         rep_cx_d1 = json.loads(bd_cx_d1.stdout)
         self.assertEqual((rep_cx_d1["totalCents"], rep_cx_d1["turns"]), (400, 1))
+        self.cost(dict(bucket("codex", "gpt-6.3-astra", 0, 6, 0, 0, day=d2), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=6))
+        th_cx_d2 = json.loads(self.run_it("--since", d2, "--until", d2, "--thread", "th-cx").stdout)
+        self.assertEqual((th_cx_d2["dollarsWithoutHelpers"], th_cx_d2["turns"]), (6.0, 1))
+        self.assertEqual(4.0 + th_cx_d2["dollarsWithoutHelpers"], th_cx_both["dollarsWithoutHelpers"])
 
         # Cross-midnight turn whose ONLY call ran on d1 (complete in SQLite on d2): running d2 alone must NOT double-count via SQLite!
         with sqlite3.connect(self.store) as db:
@@ -783,10 +789,13 @@ for line in {lines!r}:
             dict(bucket("codex", "gpt-6.3-astra", 0, 6, 0, 0, day=d2), totals={"uncachedInputTokens": 0, "cachedInputTokens": 200, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=6),
         )
         self.tasks(("turn-cx-1", "AGENT-2"), ("turn-cl2-1", "AGENT-4"), since=d2, until=d2)
-        # --thread th-open --after must return 0 dollars and 0 turns for the still-open turn.
+        # --thread th-open --after before the call counts the finished call ($3, 1 turn); --after after the call returns $0, 0 turns.
         th_open = self.run_it("--since", d2, "--until", d2, "--thread", "th-open", "--after", d2 + "T09:00:00Z")
         self.assertEqual(th_open.returncode, 0, th_open.stderr)
-        self.assertEqual(json.loads(th_open.stdout), {"dollarsWithoutHelpers": 0.0, "turns": 0, "helperTokens": 0, "turnsWithoutTokens": 0})
+        self.assertEqual(json.loads(th_open.stdout), {"dollarsWithoutHelpers": 3.0, "turns": 1, "helperTokens": 0, "turnsWithoutTokens": 0})
+        th_open_late = self.run_it("--since", d2, "--until", d2, "--thread", "th-open", "--after", d2 + "T10:05:00Z")
+        self.assertEqual(th_open_late.returncode, 0, th_open_late.stderr)
+        self.assertEqual(json.loads(th_open_late.stdout), {"dollarsWithoutHelpers": 0.0, "turns": 0, "helperTokens": 0, "turnsWithoutTokens": 0})
         # --breakdown --through must exclude the open turn AND preserve turnsWithoutTokens=1 and unpricedHelpers for th-cl2!
         bd_thru = self.run_it("--since", d2, "--until", d2, "--breakdown", "--through", d2 + "T11:30:00Z")
         self.assertEqual(bd_thru.returncode, 0, bd_thru.stderr)
