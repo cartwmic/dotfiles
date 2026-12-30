@@ -1,6 +1,7 @@
 // What `land` asks of a PR before it merges, and the look that finds every PR that is ready.
 // Nothing here merges, and no question for the owner opens unless the caller gives a way to open one.
 import * as path from "node:path";
+import { execFile } from "node:child_process";
 import * as timers from "node:timers/promises";
 import { answered, legacyReservedDecision, reservedQuestion } from "../change/intent.ts";
 import type { overrideTarget } from "../change/override.ts";
@@ -190,12 +191,19 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         pending.push(...missing);
         if (f.forge === "gitea") {
           if (!pending.length) {
-            let gateOut = "";
-            const ok = await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
-              .then(() => true, err => { gateOut = String(err?.message || err); return false; });
-            if (ok) return;
-            if (Date.now() < deadline) pending.push("Gitea merge gate");
-            else throw Object.assign(Error("Gitea merge gate failed for #" + target.pr + " on " + target.head + (gateOut ? ": " + gateOut : "")), { red: results.some(r => r.state === "failure" || r.state === "error") });
+            const gate = await new Promise<{ ok: boolean; out: string }>(resolve => {
+              execFile(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)],
+                { cwd: p.projectPath, env: process.env, encoding: "utf8" },
+                (err, stdout, stderr) => resolve({ ok: !err, out: ((stdout || "") + " " + (stderr || "")).trim() }));
+            });
+            if (gate.ok) return;
+            const noEvidence = /\bno evidence\b/i.test(gate.out);
+            const testFailed = /\bexit not 0\b|Gitea commit status (?:failure|error)/i.test(gate.out) || results.some(r => r.state === "failure" || r.state === "error");
+            if (noEvidence && Date.now() < deadline) {
+              pending.push("Gitea merge gate");
+            } else {
+              throw Object.assign(Error("Gitea merge gate failed for #" + target.pr + " on " + target.head + (gate.out ? ": " + gate.out.slice(0, 200) : "")), { red: testFailed });
+            }
           }
         } else {
           if (integration && !results.length && !expected.size) pending.push("integration CI");
@@ -274,9 +282,10 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
       left.sort((a, b) => a.pr - b.pr);
     };
     let pins: Pin[] = [];
+    const f = await io.forge();
     const open = (await api("pulls?state=open&per_page=100", "--paginate", "--slurp")).flat();
     for (const info of open.toSorted((a: any, b: any) => a.number - b.number)) {
-      try { pins.push(io.toPin(info)); } catch (error) { leave(info.number, error as Error); }
+      try { pins.push(io.toPin(info, f.forge === "gitea")); } catch (error) { leave(info.number, error as Error); }
     }
     const base = await io.fetchAll(pins);
     const ready = await Promise.all(pins.map(async item => {

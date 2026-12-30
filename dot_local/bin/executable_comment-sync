@@ -311,10 +311,12 @@ def _pr_target(ref):
     if gf is not None:
         try:
             resolved = gf.resolve_repo(spec)
-            if resolved["forge"] == "gitea":
-                return gf, "gitea", resolved["host"], resolved["slug"], number
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise Usage("unsupported repository host: %s", str(exc))
+        if resolved["forge"] == "gitea":
+            return gf, "gitea", resolved["host"], resolved["slug"], number
+    elif host and host.lower() != "github.com":
+        raise Usage("unsupported repository host in --pr")
     return gf, "github", "github.com", slug, number
 
 
@@ -493,7 +495,13 @@ def ref_problem(kind, ref):
     found = PR_REF.fullmatch(ref)
     if not found:
         return "--pr must look like OWNER/REPO#123"
-    return "--pr owner and repo must not be . or .." if set(found.groups()[1:3]) & set(UNSAFE_SEGMENTS) else None
+    if set(found.groups()[1:3]) & set(UNSAFE_SEGMENTS):
+        return "--pr owner and repo must not be . or .."
+    try:
+        _pr_target(ref)
+    except Usage:
+        return "--pr host is not a supported forge"
+    return None
 
 
 def is_live_key(key):
@@ -510,7 +518,10 @@ def key_of(kind, ref):
     if kind == "pr":
         found = PR_REF.fullmatch(ref)
         if found:
-            _, forge, host, slug, number = _pr_target(ref)
+            try:
+                _, forge, host, slug, number = _pr_target(ref)
+            except Usage:
+                return "pr:%s" % ref
             if forge == "gitea":
                 return "pr:%s/%s#%s" % (host, slug, number)
             return "pr:%s#%s" % (slug, number)

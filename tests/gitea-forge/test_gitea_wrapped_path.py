@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -205,6 +206,8 @@ def start_fake_gitea(state):
             base = f"/api/v1/repos/{state.slug}"
             body = self._read_json()
             if path == f"{base}/pulls":
+                while state.next_pr in state.pulls:
+                    state.next_pr += 1
                 num = state.next_pr
                 state.next_pr += 1
                 head_sha = state.git("rev-parse", f"refs/heads/{body['head']}")
@@ -356,6 +359,10 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
             "HOME": str(self.home),
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@e",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@e",
             "XDG_STATE_HOME": str(self.state_dir),
             "PATH": f"{self.bin}{extra_path}:/usr/bin:/bin",
             "GITEA_HOST": self.host,
@@ -529,6 +536,9 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         cs2 = self.run_cmd(["comment-sync", "check", "--pr", f"{self.host}/cartwmic/budget-steward#47", "--from", "cartwmic"])
         self.assertEqual(cs2.returncode, 0, cs2.stdout + cs2.stderr)
 
+        bad_host = self.run_cmd(["comment-sync", "check", "--pr", "git.example.org/cartwmic/dotfiles#47", "--from", "cartwmic"])
+        self.assertEqual(bad_host.returncode, 2, "comment-sync must refuse unsupported explicit host")
+
     def test_land_io_status_post_merge_pin_and_github_wip_preservation(self):
         self.assertEqual(self.run_cmd(["git", "push", "-q", "origin", "HEAD:refs/heads/docs/coordinator-relay-route"]).returncode, 0)
         self.assertEqual(self.run_cmd(["git", "config", f"url.{self.origin}.insteadOf", f"http://{self.host}/cartwmic/budget-steward.git"]).returncode, 0)
@@ -603,6 +613,9 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
             "const prot = await io.protection(true);\n"
             "await io.ci(pin, prot, [pin], 0);\n"
             "const combined = await io.compose([pin], prot);\n"
+            "const synthHead = (await io.git('commit-tree', combined.tree, '-p', base, '-m', 'Integrate')).trim();\n"
+            "const intPin = await io.integrate({ base, head: synthHead, tree: combined.tree }, [pin], 'run-int');\n"
+            "await io.cleanup('run-int', synthHead);\n"
             "await io.api('statuses/' + pin.head, '-f', 'context=land/reviewed', '-f', 'state=success');\n"
             "const ghPin = io.toPin({ number: 1, draft: false, state: 'open', title: 'WIP: ready on github', body: '', base: { ref: 'main' }, head: { ref: 'b', sha: pin.head, repo: { full_name: 'cartwmic/budget-steward' } } }, false);\n"
             "let giteaDraftRejected = false, giteaWipRejected = false;\n"
@@ -648,12 +661,31 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
             "head": {"ref": "docs/coordinator-relay-route", "sha": self.head_sha, "repo": {"full_name": "cartwmic/budget-steward"}},
             "base": {"ref": "main", "sha": self.main_sha},
         }
+        self.gitea_state.pulls[48] = {
+            "number": 48,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "title": "WIP: gitea draft PR",
+            "body": "Plane: AGENT-139\n",
+            "html_url": f"http://{self.host}/cartwmic/budget-steward/pulls/48",
+            "head": {"ref": "docs/coordinator-relay-route", "sha": self.head_sha, "repo": {"full_name": "cartwmic/budget-steward"}},
+            "base": {"ref": "main", "sha": self.main_sha},
+        }
         change_bin = ROOT / "dot_local/bin/executable_change"
         res = self.run_cmd(["node", str(change_bin), "land", "--look"])
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("Left out: #47:", res.stdout)
+        self.assertIn("Left out: #48: It is a draft.", res.stdout)
         self.assertIn("Nothing is ready to merge.", res.stdout)
 
+        (self.bin / "t3").write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = workflow ] && [ \"$2\" = show ]; then echo '{\"run\":{\"status\":\"completed\",\"endedAt\":\"2026-12-29T00:00:00Z\",\"retired\":false}}'; exit 0; fi\n"
+            "if [ \"$1\" = workflow ] && [ \"$2\" = start ]; then echo '{\"runId\":\"run-gitea-1\"}'; exit 0; fi\n"
+            "exit 0\n"
+        )
+        (self.bin / "t3").chmod(0o755)
         (self.home / ".config/agent-harness").mkdir(parents=True, exist_ok=True)
         seats_dest = self.home / ".local/share/agent-harness/seats"
         if not seats_dest.exists():
@@ -666,9 +698,31 @@ class ScriptedGiteaJourneyTests(unittest.TestCase):
         seed = subprocess.run(["sh", "-c", mod], input="", capture_output=True, text=True, check=True).stdout
         seed = subprocess.run(["sh", "-c", mod], input=seed, capture_output=True, text=True, check=True).stdout
         (self.home / ".config/agent-harness/seat-models.json").write_text(seed)
-        res_settle = self.run_cmd(["node", str(change_bin), "settle", "47"])
-        self.assertEqual(res_settle.returncode, 1)
-        self.assertIn("There is no review of #47", res_settle.stderr)
+
+        rev_dir = self.state_dir / "coordinator/reviews/cartwmic-budget-steward-47"
+        rev_dir.mkdir(parents=True, exist_ok=True)
+        (rev_dir / "1.json").write_text(json.dumps({
+            "type": "round", "head": self.head_sha, "fork": self.main_sha, "intent": "a" * 64, "run": "r1",
+        }))
+        (rev_dir / "2.json").write_text(json.dumps({
+            "type": "answer", "round": 1,
+            "reviewer": {"name": "neon", "model": "m", "executedModel": "m", "kind": "full", "covered": [], "skipped": [], "fits": True, "fitsReason": ""},
+            "findings": [{"key": "line-4", "where": "a:1", "breaks": "bug", "happens": "when", "serious": True, "already": False}],
+        }))
+        res_settle = self.run_cmd(["node", str(change_bin), "settle", "47", "1-neon-1", "fixed", "repaired and verified"])
+        self.assertEqual(res_settle.returncode, 0, res_settle.stdout + res_settle.stderr)
+        self.assertTrue((rev_dir / "3.json").is_file(), "change settle must write mark entry on Gitea without gh")
+
+        t3_db = self.home / ".t3/userdata/statev2.sqlite"
+        t3_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(t3_db) as db:
+            db.execute("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
+            db.execute("INSERT INTO projection_projects VALUES (?, ?, NULL)", ("proj-gitea-1", str(self.work.resolve())))
+            db.commit()
+
+        res_rev = self.run_cmd(["node", str(change_bin), "review", "47"])
+        self.assertEqual(res_rev.returncode, 0, res_rev.stdout + res_rev.stderr)
+        self.assertIn("Started. Read t3 workflow show run-gitea-1", res_rev.stdout)
 
 
 if __name__ == "__main__":

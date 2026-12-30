@@ -186,10 +186,13 @@ export function landIo(p: { repo: string; projectPath: string }) {
     });
   };
   const git = (...args: string[]) => run("git", args).then(s => s.trimEnd());
+  const originUrl = async (): Promise<string> => {
+    const expanded = await git("remote", "get-url", "origin").catch(() => "");
+    return (expanded && /:\/\/|@[^:/]+:/.test(expanded) ? expanded : "") || await git("config", "--get", "remote.origin.url").catch(() => "");
+  };
   const forge = async (): Promise<ForgeInfo> => {
     if (cachedForge) return cachedForge;
-    const expanded = await git("remote", "get-url", "origin").catch(() => "");
-    const raw = (expanded && /:\/\/|@[^:/]+:/.test(expanded) ? expanded : "") || await git("config", "--get", "remote.origin.url").catch(() => "");
+    const raw = await originUrl();
     const norm = raw ? normalizeRemote(raw) : "";
     const host = norm.split("/")[0] || "github.com";
     const apiHost = (() => {
@@ -273,7 +276,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
   const fetchAll = async (pins: Pin[]): Promise<string> => {
     const f = await forge();
     const normHost = f.host.split(":")[0];
-    if (!/^[\w-]+\/[\w.-]+$/.test(p.repo) || normalizeRemote(await git("config", "--get", "remote.origin.url")) !== normHost + "/" + p.repo.toLowerCase()) {
+    if (!/^[\w-]+\/[\w.-]+$/.test(p.repo) || normalizeRemote(await originUrl()) !== normHost + "/" + p.repo.toLowerCase()) {
       throw Error("Repository mismatch");
     }
     const base = await current();
