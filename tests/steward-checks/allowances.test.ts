@@ -32,8 +32,24 @@ describe("when a message is due", () => {
     assert.deepEqual(r.allowances, [{
       name: "Claude weekly allowance", key: reading!.allowances[0]!.key, driver: "claudeAgent", kind: "weekly", scope: "",
       state: "low", left: 40, perDay: 24, perHour: 1, mayUsePerHour: 0.56, headroomPerHour: -0.44, basisHours: 2, recentPace: "1 point in 60 minutes (whole points)",
+      recent: { perHour: 1, minutes: 60, lastsUntil: at(40) },
       sessionLeft: 78, sessionResetsAt: at(3), range: { side: "too fast", perHour: 1, hours: 8, mayUsePerHour: 0.56 }, runsOutAt: at(40), resetsAt: RESET, readingAt: at(0), ageMinutes: 0, source: "t3",
     }]);
+  });
+
+  it("reports the last 30–60 minutes up to the reserve, independent of the longer pace", () => {
+    const reading = t3(account("codex", [{ used: 80 }]));
+    const recent = (minutes: number, usedPercent = 74, resetsAt = RESET) => run(reading, {
+      expected: { codex: { resetsAt: at(4), keep: 4 } },
+      history: [...earlier(reading, 2, 60, 7).slice(0, 1), { account: reading!.allowances[0]!.key, at: at(-minutes / 60), usedPercent, resetsAt }],
+    }).allowances[0]!.recent;
+    assert.deepEqual(recent(45), { perHour: 8, minutes: 45, lastsUntil: at(2) });
+    assert.deepEqual(recent(30, 80), { perHour: 0, minutes: 30, lastsUntil: at(4), aboveTarget: true });
+    assert.deepEqual(recent(30, 78), { perHour: 4, minutes: 30, lastsUntil: at(4) });
+    assert.deepEqual(recent(30, 79), { perHour: 2, minutes: 30, lastsUntil: at(4), aboveTarget: true });
+    assert.equal(recent(29), undefined);
+    assert.equal(recent(61), undefined);
+    assert.equal(recent(45, 74, at(1)), undefined);
   });
 
   it("shows only the last 30–60 minutes, independent of the lead picker", () => {
@@ -185,6 +201,7 @@ describe("which reading is used", () => {
       for (const driver of ["claudeAgent", "codex", "cursor", "antigravity"]) {
         const reading = t3(account(driver, [{ used: 100, ...window }], over));
         const r = run(reading);
+        assert.deepEqual(r.allowances.map(a => [a.driver, a.kind, a.readingAt]), [[driver, "weekly", over.checkedAt]]);
         assert.deepEqual([texts(r), r.keep], [[], []]);
         assert.deepEqual(r.allowances.map((a) => [a.state, a.why, a.perHour, a.mayUsePerHour, a.headroomPerHour]), [["not known", why, null, null, null]]);
         assert.equal(needsHub(reading, NOW), driver === "claudeAgent" || driver === "codex", driver);

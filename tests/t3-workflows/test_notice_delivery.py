@@ -13,11 +13,19 @@ HOOK = Path(__file__).resolve().parents[2]/"dot_local/share/agent-harness/workfl
 
 
 sys.path.insert(0, str(HOOK.parent))
-from notice_delivery import IMMEDIATE_RE, due
+from notice_delivery import IMMEDIATE_RE, due, format_correction
 from notice_usage import rates, usage
 
 
 class Policy(unittest.TestCase):
+    def test_format_correction(self):
+        self.assertEqual(format_correction('new\nOriginal: old'), 'new\nCorrection. Original: old')
+        flagged = 'new\nCorrection (original not given)'
+        for text in ('new', 'new\nOriginal: '):
+            self.assertEqual(format_correction(text), flagged + '.')
+        for text in (flagged, flagged + '.'):
+            self.assertEqual(format_correction(text), text)
+
     def test_only_a_leading_review_heading_with_a_colon_is_immediate(self):
         for text in ("ready for review: #1372", "Ready for review: first draft", "READY FOR REVIEW: first draft"):
             self.assertIsNotNone(IMMEDIATE_RE.match(text), text)
@@ -51,12 +59,17 @@ class Delivery(unittest.TestCase):
         cli.chmod(0o700)
         self.send('20')
 
-    def send(self, *args, text='', ok=True):
+    def send(self, *args, text='', ok=True, extra_env=None):
+        env = dict(os.environ, HOME=str(self.home), T3CODE_THREAD_ID='source', AGENT_COORDINATOR_THREAD_ID='coord',
+                   XDG_STATE_HOME=str(self.home), PATH=str(self.home)+':'+os.environ['PATH'])
+        env.pop('T3_ACP_MCP_NODE', None)
+        env.pop('T3_ACP_MCP_ENTRYPOINT', None)
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run([sys.executable, '-IB', HOOK, *args],
-                                env=dict(os.environ, HOME=str(self.home), T3CODE_THREAD_ID='source', AGENT_COORDINATOR_THREAD_ID='coord', XDG_STATE_HOME=str(self.home),
-                                         PATH=str(self.home)+':'+os.environ['PATH']),
-                                text=True, input=text, capture_output=True)
+                                env=env, text=True, input=text, capture_output=True)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
+        return result
 
     def deliveries(self):
         return re.sub(r'Earlier update \(.*?\). Later corrections take precedence. ', '',
@@ -97,6 +110,98 @@ class Delivery(unittest.TestCase):
         saved = json.loads((self.state/'waiting-main.json').read_text())
         self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
 
+    def test_unconfirmed_main_correction_can_be_saved_after_receipt(self):
+        self.send('main', 'routine', text='old')
+        bridge = self.home/'bridge'
+        bridge.write_text('#!/bin/sh\ncat >> "$HOME/calls"\necho truncated\n')
+        bridge.chmod(0o700)
+        text = 'revised\nCorrection (original not given).'
+        result = self.send('main', 'correction', text=text, ok=False,
+                           extra_env={'T3_ACP_MCP_NODE': str(bridge)})
+        self.assertIn('main save-correction', result.stderr)
+        self.assertIn('do not resend', result.stderr)
+        self.assertEqual(json.loads(self.calls.read_text())['message'].splitlines()[1:], text.splitlines())
+        queue = self.state/'waiting-main.json'
+        self.assertEqual(len(json.loads(queue.read_text())), 1)
+        self.send('main', 'save-correction', text=text)
+        self.assertEqual([m['text'] for m in json.loads(queue.read_text())], ['old', text])
+        self.assertEqual(self.calls.read_text().count('revised'), 1)
+
+    def test_preflagged_correction_needs_only_one_warning(self):
+        self.send('coordinator', 'correction', text='new\nCorrection (original not given)')
+        self.assertEqual(self.calls.read_text().count('original not given'), 1)
+
+    def test_native_correction_save_never_sends(self):
+        self.send('catch-up')
+        self.send('main', 'save-correction', text='no news')
+        self.assertFalse((self.state/'waiting-main.json').exists())
+        self.send('main', 'routine', text='old')
+        self.send('main', 'save-correction', text='new\nOriginal: old')
+        self.assertEqual(self.deliveries(), [])
+        saved = json.loads((self.state/'waiting-main.json').read_text())
+        self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
+        self.send('direct')
+        self.calls.write_text('')
+        self.send('main', 'save-correction', text='direct')
+        self.assertEqual(self.deliveries(), [])
+
+    def test_failed_log_does_not_prevent_save_after_delivery(self):
+        self.send('main', 'routine', text='old')
+        log = self.state/'workflows.jsonl'
+        log.unlink()
+        log.mkdir()
+        result = self.send('main', 'correction', text='new')
+        self.assertIn('Notice log unavailable', result.stderr)
+        self.assertEqual(self.deliveries(), ['main-chat', 'new', 'Correction (original not given).'])
+        saved = json.loads((self.state/'waiting-main.json').read_text())
+        self.assertEqual(len(saved), 2)
+
+    def test_failed_correction_save_retries_only_storage(self):
+        self.send('main', 'routine', text='old')
+        blocked = self.state/'waiting-main.tmp'
+        blocked.mkdir()
+        text = 'new\nOriginal: old'
+        for action in ('correction', 'save-correction'):
+            failed = self.send('main', action, text=text, ok=False)
+            self.assertIn('main save-correction', failed.stderr)
+            self.assertIn('do not resend', failed.stderr)
+        blocked.rmdir()
+        self.send('main', 'save-correction', text=text)
+        self.assertEqual(self.deliveries(), ['main-chat', 'new', 'Correction. Original: old'])
+        saved = json.loads((self.state/'waiting-main.json').read_text())
+        self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
+
+    def test_main_correction_reaches_bridge_before_routine_lock(self):
+        import fcntl
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.send('main', 'routine', text='old')
+        bridge = self.home/'bridge'
+        bridge.write_text("""#!/usr/bin/env python3
+import os, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+    sock.sendto(sys.stdin.buffer.read(), os.environ['RECEIPT'])
+print('{"structuredContent":{"delivery":"steered"}}')
+""")
+        bridge.chmod(0o700)
+        address = str(self.home/'receipt')
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receipt, ThreadPoolExecutor(1) as pool:
+            receipt.bind(address)
+            receipt.settimeout(15)
+            with (self.state/'notice.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                sent = pool.submit(self.send, 'main', 'correction', text='new\nOriginal: old',
+                                   extra_env={'T3_ACP_MCP_NODE': str(bridge), 'RECEIPT': address})
+                payload = json.loads(receipt.recv(4096))
+                self.assertEqual(payload['threadId'], 'main-chat')
+                self.assertEqual(payload['mode'], 'steer')
+                self.assertIn('new\nCorrection. Original: old', payload['message'])
+            sent.result()
+        self.assertEqual(self.deliveries(), [])
+        saved = json.loads((self.state/'waiting-main.json').read_text())
+        self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
+
     def test_correction_after_rollback_travels_with_waiting_news(self):
         self.send('catch-up')
         self.send('main','routine',text='old')
@@ -125,6 +230,16 @@ class Delivery(unittest.TestCase):
         self.send('main','correction',text='Revised to five\nOriginal: Revised to four')
         self.assertEqual(self.deliveries(), ['main-chat', 'Revised to four', 'Correction (original not given).',
                                             'main-chat', 'Revised to five', 'Correction. Original: Revised to four'])
+
+    def test_failed_send_warns_once_against_duplicate_delivery(self):
+        self.send('direct')
+        (self.home/'fail').touch()
+        for purpose in ('routine', 'now', 'correction'):
+            with self.subTest(purpose=purpose):
+                result = self.send('main', purpose, text='update', ok=False)
+                self.assertIn('t3 exit 1', result.stderr)
+                self.assertEqual(result.stderr.count('do not send again'), 1)
+                self.assertNotIn('retry', result.stderr)
 
     def test_explicit_retry_during_lock(self):
         db = self.history()
@@ -259,6 +374,50 @@ sys.exit(int(first))
         self.assertTrue(saved[0].get('chat_delivered'))
         self.send('flush')
         self.assertEqual(self.deliveries(), ['main-chat', 'keep until unread store confirms'])
+
+    def test_urgent_steers_via_acp_mcp_and_falls_back_to_cli(self):
+        attempts = self.home/'attempts'
+        node = self.home/'bridge'
+        node.write_text("""#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[1:] == ['acp-mcp-call', 't3_thread_send', '-']
+assert os.environ['ELECTRON_RUN_AS_NODE'] == '1'
+payload = json.load(sys.stdin)
+assert payload['mode'] == 'steer' and payload['threadId'] == 'coord'
+with open(os.environ['HOME']+'/attempts', 'a') as f:
+    print(payload['message'].splitlines()[1], file=f)
+print(os.environ['REPLY'])
+""")
+        node.chmod(0o700)
+        env = {'T3_ACP_MCP_NODE': str(node), 'REPLY': '{"structuredContent":{"delivery":"steered"}}'}
+        self.send('coordinator', 'routine', text='Stop completed yesterday', extra_env=env)
+        self.assertFalse(attempts.exists())
+        saved = json.loads((self.state/'waiting-coordinator.json').read_text())
+        self.assertEqual([item['text'] for item in saved], ['Stop completed yesterday'])
+        self.send('coordinator', 'now', text='Stop now', extra_env=env)
+        self.send('coordinator', 'correction', text='Corrected', extra_env=env)
+        env['REPLY'] = '{"structuredContent":{"delivery":"queued"}}'
+        queued = self.send('coordinator', 'now', text='Busy', extra_env=env)
+        self.assertIn('queued, not read yet', queued.stderr)
+        env['REPLY'] = 'truncated'
+        unknown = self.send('coordinator', 'now', text='Lost reply', extra_env=env, ok=False)
+        self.assertIn('unconfirmed', unknown.stderr)
+        self.assertIn('do not resend', unknown.stderr)
+        self.assertIn('report the failed delivery', unknown.stderr)
+        self.assertNotIn('retry', unknown.stderr)
+        self.assertEqual(self.calls.read_text(), '')
+        env['REPLY'] = '{"isError":true}'
+        fallback = self.send('coordinator', 'now', text='Rejected', extra_env=env)
+        self.assertIn('queued, not read yet', fallback.stderr)
+        self.assertEqual(attempts.read_text().splitlines(), ['Stop now', 'Corrected', 'Busy', 'Lost reply', 'Rejected'])
+        self.assertEqual(self.deliveries(), ['coord', 'Rejected'])
+        self.assertIn('queued, not read yet', self.send('coordinator', 'now', text='No bridge').stderr)
+        self.assertEqual(self.deliveries(), ['coord', 'Rejected', 'coord', 'No bridge'])
+
+        events = [json.loads(line) for line in (self.state/'workflows.jsonl').read_text().splitlines()]
+        self.assertEqual([(e['delivery_mode'], e['outcome']) for e in events if 'delivery_mode' in e], [
+            ('steered', 'sent'), ('steered', 'sent'), ('queued', 'queued'),
+            ('unknown', 'unconfirmed'), ('cli-queue', 'queued'), ('cli-queue', 'queued')])
 
     def _route_in_subproc(self, args, extra_env=None):
         env = dict(os.environ, HOME=str(self.home), T3CODE_THREAD_ID='mcp:lead-1',

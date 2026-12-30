@@ -607,7 +607,8 @@ class HiddenRed(base.Fixture):
         self.assertIn("does not name this red", err)
         self.assertIn("names no issue on record for it", err)
         self.assertIn("`flaky test` label or the `bug` label", err)   # both ways, in one sentence
-        self.assertIn('gh issue create --repo cartwmic/dotfiles --label "flaky test"', err)
+        self.assertIn('issue-open --repo cartwmic/dotfiles --label "flaky test"', err)
+        self.assertIn("--body-file FILE", err)
         self.assertIn(f"Handles: {self.c2}", err)
         row = self.log_lines()[-1]
         rules = [r["rule"] for r in row["refused"]]
