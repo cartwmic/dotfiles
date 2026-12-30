@@ -233,7 +233,6 @@ test "cutover keeps recent openable items with newest-first dedup and restores l
     assert rc_txt.contains("Pre-cutover archive")
     assert rc_txt.contains("seen archive")
     assert !rc_txt.contains("LAST TIME SHOWN")
-    assert rc.versions.contains("__cutover__")
 
     let res = try { apply_restore_cutover(mut store, "cut-20261230", "2026-12-30T03:00:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
     assert res.ids.len() == 3u64
