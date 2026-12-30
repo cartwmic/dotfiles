@@ -52,6 +52,8 @@ pub struct StoppedPlan {
 
 @derive(std.Json)
 pub struct HoldQueue {
+    pub held_threads: Vec<str> = []
+    pub stopped_threads: Vec<str> = []
     pub next_seq: u64 = 1
     pub held: Vec<HeldChat> = []
     pub stopped_plans: Vec<StoppedPlan> = []
@@ -540,6 +542,20 @@ pub fn plan_has_pending_release(queue: HoldQueue, plan: str) -> bool {
     false
 }
 
+pub fn thread_held(q: HoldQueue, id: str) -> bool {
+    q.held_threads.contains(id) || q.stopped_threads.contains(id)
+}
+
+pub fn start_blocked(q: HoldQueue, plan: str, id: str) -> bool {
+    thread_held(q, id) || is_plan_stopped(q, plan).is_some()
+}
+
+pub fn without_thread(ids: [str], id: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for t in ids { if t != id { result.push(t.clone()) } }
+    result
+}
+
 pub fn pick_highest_ranked_held(
     queue: HoldQueue,
     ranks: [RankEntry],
@@ -548,14 +564,18 @@ pub fn pick_highest_ranked_held(
     if plan_has_pending_release(queue.clone(), plan) { return .None }
     let best_thread = ""
     let best_rank: u64 = 18_446_744_073_709_551_615
+    let latest: i64 = 0
     for h in queue.held {
-        if h.plan != plan || !h.pending_nonce.is_empty() { continue }
-        let rk: u64 = match find_rank(ranks, h.thread) {
-            .Some(e) => e.rank
-            .None => 999_999
+        if h.plan != plan || !h.pending_nonce.is_empty() || thread_held(queue, h.thread) { continue }
+        let rk: u64 = 999_999
+        let marked: i64 = 0
+        if find_rank(ranks, h.thread) is .Some(e) {
+            rk = e.rank
+            marked = try { std.time.parse_rfc3339(e.since)?.ns } catch { std.Malformed { .. } => 0 }
         }
-        if rk < best_rank {
+        if rk < best_rank || (rk == best_rank && marked > latest) {
             best_rank = rk
+            latest = marked
             best_thread = h.thread.clone()
         }
     }
@@ -601,7 +621,7 @@ pub fn pick_next_release(
         }
     }
     for h in queue.held {
-        if !h.pending_nonce.is_empty() { continue }
+        if !h.pending_nonce.is_empty() || thread_held(queue, h.thread) { continue }
         if is_plan_stopped(queue.clone(), h.plan).is_some() { continue }
         if plan_has_pending_release(queue.clone(), h.plan) { continue }
         let known = for p in paces {

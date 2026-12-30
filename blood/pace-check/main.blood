@@ -115,6 +115,8 @@ pub struct TickReport {
 
 @derive(std.Json)
 pub struct ListReport {
+    pub held_threads: Vec<str> = []
+    pub stopped_threads: Vec<str> = []
     pub utc: str
     pub off: bool = false
     pub stopped_plans: Vec<StoppedPlan> = []
@@ -990,6 +992,19 @@ priv fn release_one_chat(
                     std.sys.Fs.Lock.release(move lk)
                     return (false, "$check_plan is stopped; use pace-check release-next $check_plan")
                 }
+                if thread_held(q, thread_id) {
+                    if skip_if_empty {
+                        std.sys.Fs.Lock.release(move lk)
+                        return (false, "chat is held")
+                    }
+                    q.held_threads = without_thread(q.held_threads.view_of(), thread_id)
+                    q.stopped_threads = without_thread(q.stopped_threads.view_of(), thread_id)
+                    if find_held(q.held.view_of(), thread_id).is_none() && (note ?? "").trim().is_empty() {
+                        let saved = write_json_atomic(paths.queue_file, q)
+                        std.sys.Fs.Lock.release(move lk)
+                        return if saved { (true, "") } else { (false, "failed to save queue.json") }
+                    }
+                }
                 // Coordinator's added instruction becomes part of the saved message list before sending.
                 if note is .Some(n) && !n.trim().is_empty() {
                     let note_seq = q.next_seq
@@ -1161,6 +1176,14 @@ priv fn save_held_message(paths: Paths, mut queue: HoldQueue, thread_id: str, ha
     if write_json_atomic(paths.queue_file, queue) { .Some("seq=$seq") } else { .None }
 }
 
+priv fn blocked_message(q: HoldQueue, plan: str, id: str, saved: bool) -> str {
+    let failure = if saved { "" } else { " Queue save failed. Message not saved." }
+    if is_plan_stopped(q, plan).is_some() {
+        return "$plan is stopped.$failure To resume one chat, run pace-check release-next $plan"
+    }
+    "This chat is held.$failure To resume it, run pace-check release $id"
+}
+
 priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
     let utc = std.time.format_rfc3339(now)
     let now_ms = ts_ms(now)
@@ -1217,7 +1240,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     // BEFORE off_file and BEFORE is_oneshot_helper so `codex exec` scripts are blocked while stopped.
     if acquire_lock(paths) is .Some(lk_stop) {
         if read_queue_strict(paths) is .Ok(q_stop) {
-            if is_plan_stopped(q_stop.clone(), plan).is_some() {
+            if start_blocked(q_stop.clone(), plan, thread_id) {
                 let scheduled_stop = meta.is_scheduled || latest_msg.is_scheduled
                 let exempt_stop = (!thread_id.is_empty() && (thread_id == main_id || thread_id == coord_id || meta.title == "Main" || meta.title == "Coordinator"))
                     || is_explicit_stop_order(prompt)
@@ -1240,11 +1263,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                     save_ok = save_held_message(paths, mut q_stop, thread_id, harness, plan, utc, now_ms, prompt, latest_msg, coord_id, ag_step_id).is_some()
                 }
                 std.sys.Fs.Lock.release(move lk_stop)
-                let stop_msg = if save_ok {
-                    "$plan is stopped. Nothing was started. To resume with one job: pace-check release-next $plan"
-                } else {
-                    "$plan is stopped (queue save failed; message not saved). To resume with one job: pace-check release-next $plan"
-                }
+                let stop_msg = blocked_message(q_stop, plan, thread_id, save_ok)
                 append_log(paths, LogRow {
                     utc, action: "hook", outcome: if save_ok { "hold-stopped" } else { "hold-stopped-write-failed" },
                     harness: .Some(harness.clone()),
@@ -1259,13 +1278,13 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         }
         std.sys.Fs.Lock.release(move lk_stop)
     } else if read_queue_strict(paths) is .Ok(q_ro) {
-        if is_plan_stopped(q_ro, plan).is_some() {
+        if start_blocked(q_ro, plan, thread_id) {
             let exempt_ro = (!thread_id.is_empty() && (thread_id == main_id || thread_id == coord_id || meta.title == "Main" || meta.title == "Coordinator"))
                 || is_explicit_stop_order(prompt)
             if !exempt_ro {
-                let stop_msg = "$plan is stopped. Nothing was started. To resume with one job: pace-check release-next $plan"
+                let stop_msg = blocked_message(q_ro, plan, thread_id, false)
                 append_log(paths, LogRow {
-                    utc, action: "hook", outcome: "hold-stopped", harness: .Some(harness.clone()),
+                    utc, action: "hook", outcome: "hold-stopped-write-failed", harness: .Some(harness.clone()),
                     thread: if thread_id.is_empty() { .None } else { .Some(thread_id.clone()) },
                     plan: .Some(plan.clone()), rank: .None, rate_2h: .None, allowed_rate: .None,
                     detail: .Some("plan stopped (lock timeout read-only check)"), error: .Some("queue lock timeout"), duration_ms: timer.elapsed_ms(),
@@ -1341,15 +1360,11 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             return 0
         }
     }
-    if is_plan_stopped(queue.clone(), plan).is_some() {
+    if start_blocked(queue.clone(), plan, thread_id) {
         let _ = promote_pending_item_rank(paths, thread_id, prompt)
         let save_ok = save_held_message(paths, mut queue, thread_id, harness, plan, utc, now_ms, prompt, latest_msg, coord_id, ag_step_id).is_some()
         std.sys.Fs.Lock.release(move lk)
-        let stop_msg = if save_ok {
-            "$plan is stopped. Nothing was started. To resume with one job: pace-check release-next $plan"
-        } else {
-            "$plan is stopped (queue save failed; message not saved). To resume with one job: pace-check release-next $plan"
-        }
+        let stop_msg = blocked_message(queue, plan, thread_id, save_ok)
         append_log(paths, LogRow {
             utc, action: "hook", outcome: if save_ok { "hold-stopped" } else { "hold-stopped-write-failed" }, harness: .Some(harness.clone()),
             thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: .None, rate_2h: .None, allowed_rate: .None,
@@ -1474,6 +1489,42 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     0
 }
 
+priv fn hold_threads(paths: Paths, ids: [str], manual: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(lk) = acquire_lock(paths) else { return false }
+    let saved = false
+    if read_queue_strict(paths) is .Ok(q) {
+        for id in ids {
+            if manual {
+                if !q.held_threads.contains(id) { q.held_threads.push(id.clone()) }
+            } else if !q.stopped_threads.contains(id) {
+                q.stopped_threads.push(id.clone())
+            }
+        }
+        saved = write_json_atomic(paths.queue_file, q)
+    }
+    std.sys.Fs.Lock.release(move lk)
+    saved
+}
+
+priv fn cmd_hold(paths: Paths, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if args.len() != 2u64 || args[1].trim().is_empty() || args[1].starts_with("-") {
+        std.sys.Stdio.eprintln("usage: pace-check hold <thread>")
+        return 2
+    }
+    let id = args[1]
+    if id == configured_main_thread() || id == env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim()) {
+        std.sys.Stdio.eprintln("pace-check hold: exempt chat")
+        return 1
+    }
+    let ids: Vec<str> = [id.clone()]
+    if !hold_threads(paths, ids.view_of(), true) {
+        std.sys.Stdio.eprintln("pace-check hold: failed to save hold")
+        return 1
+    }
+    let _ = try { std.sys.Stdio.write_out("Held $id until pace-check release $id\n")?; true } catch { std.sys.IoError { .. } => false }
+    0
+}
+
 priv fn cmd_mark(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
     if args.len() < 4u64 {
         std.sys.Stdio.eprintln("usage: pace-check mark <thread> --rank <N> [--top]")
@@ -1533,12 +1584,6 @@ priv fn cmd_mark(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
         plan: .None, rank: .Some(rank), rate_2h: .None, allowed_rate: .None,
         detail: .Some("top=$top"), error: .None, duration_ms: timer.elapsed_ms(),
     })
-    if top {
-        let (rel_ok, rel_err) = release_one_chat(paths, thread_id, .None, utc, ts_ms(now), true)
-        if !rel_ok {
-            std.sys.Stdio.eprintln("pace-check mark: top set, but immediate release of $thread_id failed ($rel_err); next turn or tick will deliver it")
-        }
-    }
     let _ = try { std.sys.Stdio.write_out("Marked $thread_id rank=$rank top=$top\n")?; true } catch { std.sys.IoError { .. } => false }
     0
 }
@@ -1563,7 +1608,6 @@ priv fn cmd_unmark(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer:
     let row = simple_log(utc.clone(), "unmark", "ok", timer.elapsed_ms())
     row.thread = .Some(thread_id.clone())
     append_log(paths, row)
-    let _ = release_one_chat(paths, thread_id, .None, utc, ts_ms(now), true)
     let _ = try { std.sys.Stdio.write_out("Unmarked $thread_id\n")?; true } catch { std.sys.IoError { .. } => false }
     0
 }
@@ -1841,20 +1885,122 @@ priv fn stop_external_thread_procs(
 }
 
 @derive(std.Json)
-priv struct McpEnvLink {
-    pub environmentId: str = ""
-    pub label: str = ""
-    pub status: str = ""
+priv struct ServerRuntimePort {
+    pub port: u64 = 0
 }
 
 @derive(std.Json)
-priv struct McpEnvLinksContent {
-    pub links: Vec<McpEnvLink> = []
+priv struct WsCmdResult {
+    pub ok: bool = false
 }
 
 @derive(std.Json)
-priv struct McpEnvLinksResp {
-    pub structuredContent: McpEnvLinksContent = McpEnvLinksContent {}
+priv struct WsDispatchResp {
+    pub results: Vec<WsCmdResult> = []
+}
+
+priv struct ActiveRunRow {
+    pub run_id: str
+    pub thread_id: str
+    pub status: str
+}
+
+priv fn t3_home_dir(paths: Paths) -> str needs { std.sys.Env } {
+    let ud_opt: Option<str> = try { .Some(std.path.parent(paths.t3_db)?) } catch { NotFound { .. } => .None }
+    if ud_opt is .Some(ud) {
+        let th_opt: Option<str> = try { .Some(std.path.parent(ud)?) } catch { NotFound { .. } => .None }
+        if th_opt is .Some(th) && !th.is_empty() { return th }
+    }
+    env_or("T3CODE_HOME", std.path.join(env_or("HOME", ""), ".t3"))
+}
+
+priv fn t3_ws_port(t3_home: str) -> u64 needs { std.sys.Fs } {
+    let rt_path = std.path.join(t3_home, "userdata/server-runtime.json")
+    if read_opt(rt_path) is .Some(raw) {
+        let p_opt: Option<ServerRuntimePort> = try { .Some(std.json.decode<ServerRuntimePort>(raw)?) } catch { std.json.Bad { .. } => .None }
+        if p_opt is .Some(p) && p.port > 0u64 { return p.port }
+    }
+    0u64
+}
+
+priv fn issue_t3_stop_token(paths: Paths, t3_home: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(paths.t3_bin)
+    for a in [
+        "auth", "session", "issue",
+        "--base-dir", t3_home.clone(),
+        "--token-only",
+        "--ttl", "2m",
+        "--scope", "orchestration:read",
+        "--scope", "orchestration:operate",
+        "--label", "pace-check-stop",
+    ] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    let res = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return .None, std.sys.Nonzero { .. } => return .None }
+    if res.timed_out { return .None }
+    match res.status {
+        .Code { code } if code == 0 => {
+            let tok = res.stdout.trim()
+            if tok.is_empty() { .None } else { .Some(tok) }
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_ws_commands(paths: Paths, commands_json: str) -> Option<Vec<WsCmdResult>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t3_home = t3_home_dir(paths)
+    let .Some(tok) = issue_t3_stop_token(paths, t3_home.clone()) else { return .None }
+    let port = t3_ws_port(t3_home)
+    if port == 0u64 { return .None }
+    let node_bin = env_or("PACE_CHECK_NODE_BIN", "node")
+    let js = "const {token,port,commands}=JSON.parse(require('fs').readFileSync(0,'utf8'));(async()=>{const h={authorization:'Bearer '+token,'x-t3-orchestration-protocol':'2'};const tr=await fetch(`http://127.0.0.1:${port}/api/auth/websocket-ticket`,{method:'POST',headers:h,redirect:'error'});if(!tr.ok){process.exit(1);}const {ticket}=await tr.json();const ws=new WebSocket(`ws://127.0.0.1:${port}/ws?orchestrationProtocol=2&wsTicket=`+encodeURIComponent(ticket));const results=[];let i=0;const next=()=>{if(i>=commands.length){console.log(JSON.stringify({results}));ws.close();process.exit(0);}ws.send(JSON.stringify({_tag:'Request',id:String(i+1),tag:'orchestration.dispatchCommand',payload:commands[i],headers:[]}));};ws.onopen=next;ws.onmessage=(ev)=>{const m=JSON.parse(ev.data);if(m._tag==='Ping'){ws.send(JSON.stringify({_tag:'Pong'}));return;}if(m._tag==='Defect')process.exit(1);if(m._tag==='Exit'&&m.requestId===String(i+1)){const ok=m._tag==='Exit'&&m.exit&&m.exit._tag==='Success';results.push({ok});i+=1;next();}};ws.onerror=()=>process.exit(1);})();"
+    let payload = "{\"token\":${std.json.encode(tok)},\"port\":$port,\"commands\":$commands_json}"
+    let cmd = std.sys.command(node_bin)
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, js)
+    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    let child_opt: Option<std.sys.PipeChild> = try { .Some(std.sys.spawn_stdin(cmd)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(child) = child_opt else { return .None }
+    let write_ok = try {
+        child.write_all(std.bytes.of_str(payload).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    let out_opt: Option<std.sys.Output> = try { .Some(std.sys.PipeChild.close(move child)?) } catch { std.sys.IoError { .. } => .None }
+    if !write_ok { return .None }
+    let .Some(res) = out_opt else { return .None }
+    if res.timed_out { return .None }
+    match res.status {
+        .Code { code } if code == 0 => {
+            let dec: Option<WsDispatchResp> = try { .Some(std.json.decode<WsDispatchResp>(res.stdout)?) } catch { std.json.Bad { .. } => .None }
+            match dec {
+                .Some(d) => .Some(d.results)
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn query_active_runs_for_plan(paths: Paths, plan: str, exempt_threads: [str]) -> Result<Vec<ActiveRunRow>, str> needs { std.sys.Fs, sqlite.SqlShim } {
+    if !file_exists(paths.t3_db) { return .Err("t3_db missing") }
+    let sql = "SELECT r.run_id, r.thread_id, COALESCE(r.provider_instance_id, json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId'), ''), COALESCE(json_extract(r.payload_json, '$.modelSelection.model'), json_extract(t.payload_json, '$.modelSelection.model'), ''), COALESCE(r.status, '') FROM orchestration_v2_projection_runs r LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id WHERE r.completed_at IS NULL AND r.status IN ('queued','preparing','starting','running','waiting')"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, "", "", 0, 5)? } catch { sqlite.DbErr { .. } => return .Err("sqlite query failed") }
+    let out: Vec<ActiveRunRow> = []
+    let i: u64 = 0u64
+    while i + 4u64 < rows.len() {
+        let rid = rows[i]
+        let tid = rows[i + 1u64]
+        let drv = rows[i + 2u64]
+        let mdl = rows[i + 3u64]
+        let st = rows[i + 4u64]
+        if !rid.is_empty() && !tid.is_empty() && normalize_plan(drv, mdl) == plan && !str_in(exempt_threads, tid) {
+            out.push(ActiveRunRow { run_id: rid.clone(), thread_id: tid.clone(), status: st.clone() })
+        }
+        i += 5u64
+    }
+    .Ok(out)
 }
 
 @derive(std.Json)
@@ -1873,22 +2019,6 @@ priv struct McpThreadListContent {
 @derive(std.Json)
 priv struct McpThreadListResp {
     pub structuredContent: McpThreadListContent = McpThreadListContent {}
-}
-
-@derive(std.Json)
-priv struct McpQueueItem {
-    pub queuedRunId: str = ""
-}
-
-@derive(std.Json)
-priv struct McpQueueListContent {
-    pub items: Vec<McpQueueItem> = []
-    pub nextCursor: Option<u64> = .None
-}
-
-@derive(std.Json)
-priv struct McpQueueListResp {
-    pub structuredContent: McpQueueListContent = McpQueueListContent {}
 }
 
 priv fn save_stop(paths: Paths, plan: str, reason: str, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -2066,139 +2196,114 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     let failed_ids: Vec<str> = []
     let failed_hosts: u64 = 0u64
     let failed_threads: u64 = 0u64
-    let queues_cancelled: u64 = 0u64
-    let failed_queues: u64 = 0u64
+    let queues_held: u64 = 0u64
     let hosts_ok: u64 = 0u64
-    let mcp_missing = env_or("T3_ACP_MCP_NODE", "").is_empty()
-    if mcp_missing {
-        failed_hosts += 1u64
-        failed_ids.push("mcp:T3_ACP_MCP_NODE-unset")
-    } else {
-        // Step 2: enumerate local + reachable non-excluded linked environments via T3 MCP.
-        let skip_raw = env_or("PACE_CHECK_SKIP_ENVS", "")
-        let skip_labels: Vec<str> = []
-        for part in skip_raw.split(",") {
-            let s = part.trim()
-            if !s.is_empty() { skip_labels.push(s.clone()) }
-        }
-        let skip_file = std.path.join(env_or("HOME", ""), ".config/agent-harness/stop-skip-envs")
-        if read_opt(skip_file) is .Some(sf) {
-            for line in sf.lines() {
-                let s = line.trim()
-                if !s.is_empty() && !s.starts_with("#") { skip_labels.push(s.clone()) }
-            }
-        }
-        let env_ids: Vec<str> = [""]
-        if acp_mcp_call("t3_environment_links", "{}") is .Some(links_raw) {
-            let resp_opt: Option<McpEnvLinksResp> = try { .Some(std.json.decode<McpEnvLinksResp>(links_raw)?) } catch { std.json.Bad { .. } => .None }
-            if resp_opt is .Some(resp) {
-                for item in resp.structuredContent.links {
-                    if item.status == "reachable" && !item.environmentId.is_empty() && !skip_labels.contains(item.label) {
-                        env_ids.push(item.environmentId.clone())
+    if env_or("T3_ACP_MCP_NODE", "").is_empty() {
+        match query_active_runs_for_plan(paths, plan, exempt_threads.view_of()) {
+            .Err(err) => { failed_hosts += 1u64; failed_ids.push(err) }
+            .Ok(runs) => {
+                let targets: Vec<str> = []
+                let commands: Vec<str> = []
+                let active: Vec<str> = []
+                for run in runs {
+                    if !targets.contains(run.thread_id) { targets.push(run.thread_id.clone()) }
+                    if run.status == "queued" {
+                        queues_held += 1u64
+                        continue
                     }
+                    let cid = "pc-stop-${now.ns}-${commands.len()}"
+                    commands.push("{\"type\":\"run.interrupt\",\"commandId\":${std.json.encode(cid)},\"threadId\":${std.json.encode(run.thread_id)},\"runId\":${std.json.encode(run.run_id)},\"reason\":${std.json.encode(reason)},\"holdQueue\":false}")
+                    active.push(run.thread_id.clone())
                 }
-            } else {
-                failed_hosts += 1u64
-                failed_ids.push("env:links-decode")
-            }
-        } else {
-            failed_hosts += 1u64
-            failed_ids.push("env:links-call")
-        }
-
-        // Discover all matching threads across all pages BEFORE mutating any offset-sliced list.
-        for eid in env_ids {
-            let epart = if eid.is_empty() { "" } else { "\"environmentId\":${std.json.encode(eid)}," }
-            let host_label = if eid.is_empty() { "local" } else { eid.clone() }
-            let matched_tids: Vec<str> = []
-            let cursor: Option<u64> = .None
-            let host_ok = true
-            loop {
-                let cpart = match cursor { .Some(c) => "\"cursor\":$c,", .None => "" }
-                let list_args = "{${epart}${cpart}\"allProjects\":true,\"includeSubagents\":true,\"statuses\":[\"running\",\"queued\",\"starting\",\"preparing\",\"waiting\"],\"limit\":100}"
-                let .Some(list_raw) = acp_mcp_call("t3_thread_list", list_args) else { host_ok = false; failed_ids.push("host:$host_label"); break }
-                let t_resp_opt: Option<McpThreadListResp> = try { .Some(std.json.decode<McpThreadListResp>(list_raw)?) } catch { std.json.Bad { .. } => .None }
-                let .Some(t_resp) = t_resp_opt else { host_ok = false; failed_ids.push("host:$host_label"); break }
-                for titem in t_resp.structuredContent.threads {
-                    let tid = titem.threadId
-                    let prov = titem.providerInstanceId
-                    let mod = titem.model
-                    if tid.is_empty() || normalize_plan(prov, mod) != plan { continue }
-                    if str_in(exempt_threads.view_of(), tid) { continue }
-                    if !str_in(matched_tids.view_of(), tid) { matched_tids.push(tid.clone()) }
-                }
-                match t_resp.structuredContent.nextCursor {
-                    .Some(nc) => { cursor = .Some(nc) }
-                    .None => break
-                }
-            }
-            for tid in matched_tids {
-                let etid = std.json.encode(tid)
-                // Collect all queued run IDs across all pages BEFORE cancelling any of them.
-                let qids: Vec<str> = []
-                let qcursor: Option<u64> = .None
-                loop {
-                    let qcpart = match qcursor { .Some(qc) => "\"cursor\":$qc,", .None => "" }
-                    let .Some(qraw) = acp_mcp_call("t3_queue", "{${epart}${qcpart}\"action\":\"list\",\"threadId\":$etid,\"limit\":50}") else { failed_queues += 1u64; failed_ids.push("queue-list:$tid"); break }
-                    let q_resp_opt: Option<McpQueueListResp> = try { .Some(std.json.decode<McpQueueListResp>(qraw)?) } catch { std.json.Bad { .. } => .None }
-                    let .Some(q_resp) = q_resp_opt else { failed_queues += 1u64; failed_ids.push("queue-list:$tid"); break }
-                    for qi in q_resp.structuredContent.items {
-                        if !qi.queuedRunId.is_empty() && !str_in(qids.view_of(), qi.queuedRunId) {
-                            qids.push(qi.queuedRunId.clone())
+                if !hold_threads(paths, targets.view_of(), false) {
+                    failed_hosts += 1u64
+                    failed_ids.push("save chat holds")
+                } else {
+                    let joined = std.text.join(commands, ",")
+                    let batch = "[$joined]"
+                    if dispatch_ws_commands(paths, batch) is .Some(results) && results.len() == active.len() {
+                        hosts_ok += 1u64
+                        let index: u64 = 0
+                        for reply in results {
+                            if reply.ok { stopped_threads.push(active[index].clone()) }
+                            else { failed_threads += 1u64; failed_ids.push("thread:${active[index]}") }
+                            index += 1u64
                         }
-                    }
-                    match q_resp.structuredContent.nextCursor {
-                        .Some(nc) => { qcursor = .Some(nc) }
-                        .None => break
-                    }
-                }
-                for qid in qids {
-                    if acp_mcp_call("t3_queue", "{${epart}\"action\":\"cancel\",\"threadId\":$etid,\"queuedRunId\":${std.json.encode(qid)}}").is_some() {
-                        queues_cancelled += 1u64
                     } else {
-                        failed_queues += 1u64
-                        failed_ids.push("queue:$tid/$qid")
+                        failed_hosts += 1u64
+                        failed_ids.push("local T3 connection failed")
                     }
-                }
-                let int_ok = acp_mcp_call("t3_thread_interrupt", "{${epart}\"threadId\":$etid,\"stop\":true,\"reason\":${std.json.encode(reason)}}").is_some()
-                let cancel_ok = if eid.is_empty() && tid.starts_with("thread:delegated-task:") {
-                    let rest = tid[22u64..tid.len()]
-                    let task_id = "node:delegated-task:$rest"
-                    acp_mcp_call("task_cancel", "{\"taskId\":${std.json.encode(task_id)},\"reason\":${std.json.encode(reason)}}").is_some()
-                } else {
-                    false
-                }
-                if int_ok || cancel_ok {
-                    stopped_threads.push(tid.clone())
-                } else {
-                    failed_threads += 1u64
-                    failed_ids.push("thread:$tid")
                 }
             }
-            if host_ok { hosts_ok += 1u64 } else { failed_hosts += 1u64 }
         }
+    } else {
+        let matched_tids: Vec<str> = []
+        let cursor: Option<u64> = .None
+        let host_ok = true
+        loop {
+            let cpart = match cursor { .Some(c) => "\"cursor\":$c,", .None => "" }
+            let list_args = "{${cpart}\"allProjects\":true,\"includeSubagents\":true,\"statuses\":[\"running\",\"queued\",\"starting\",\"preparing\",\"waiting\"],\"limit\":100}"
+            let .Some(list_raw) = acp_mcp_call("t3_thread_list", list_args) else { host_ok = false; failed_ids.push("host:local"); break }
+            let t_resp_opt: Option<McpThreadListResp> = try { .Some(std.json.decode<McpThreadListResp>(list_raw)?) } catch { std.json.Bad { .. } => .None }
+            let .Some(t_resp) = t_resp_opt else { host_ok = false; failed_ids.push("host:local"); break }
+            for titem in t_resp.structuredContent.threads {
+                let tid = titem.threadId
+                let prov = titem.providerInstanceId
+                let mod = titem.model
+                if tid.is_empty() || normalize_plan(prov, mod) != plan { continue }
+                if str_in(exempt_threads.view_of(), tid) { continue }
+                if !str_in(matched_tids.view_of(), tid) { matched_tids.push(tid.clone()) }
+            }
+            match t_resp.structuredContent.nextCursor {
+                .Some(nc) => { cursor = .Some(nc) }
+                .None => break
+            }
+        }
+        if !hold_threads(paths, matched_tids.view_of(), false) {
+            std.sys.Stdio.eprintln("pace-check stop: chats not stopped, failed to save holds")
+            return 1
+        }
+        for tid in matched_tids {
+            let etid = std.json.encode(tid)
+            let int_ok = acp_mcp_call("t3_thread_interrupt", "{\"threadId\":$etid,\"stop\":true,\"reason\":${std.json.encode(reason)}}").is_some()
+            let cancel_ok = if tid.starts_with("thread:delegated-task:") {
+                let rest = tid[22u64..tid.len()]
+                let task_id = "node:delegated-task:$rest"
+                acp_mcp_call("task_cancel", "{\"taskId\":${std.json.encode(task_id)},\"reason\":${std.json.encode(reason)}}").is_some()
+            } else {
+                false
+            }
+            if int_ok || cancel_ok {
+                stopped_threads.push(tid.clone())
+            } else {
+                failed_threads += 1u64
+                failed_ids.push("thread:$tid")
+            }
+        }
+        if host_ok { hosts_ok += 1u64 } else { failed_hosts += 1u64 }
     }
 
     // Step 3: ALWAYS stop waiting run-and-wake scopes and external processes owned by stopped threads on this host.
     let (rw_stopped, rw_failed) = stop_plan_run_and_wake(paths, plan, stopped_threads.view_of(), exempt_threads.view_of())
     let (procs_stopped, procs_failed) = stop_external_thread_procs(paths, plan, stopped_threads.view_of(), exempt_threads.view_of())
 
-    let total_failures = failed_hosts + failed_threads + failed_queues + rw_failed + procs_failed
+    let total_failures = failed_hosts + failed_threads + rw_failed + procs_failed
     let elapsed = timer.elapsed_ms()
-    let row = simple_log(utc, "stop", if total_failures == 0u64 { "ok" } else { "partial" }, elapsed)
+    let row = simple_log(utc, "stop", if failed_hosts > 0u64 { "chats-not-stopped" } else if total_failures == 0u64 { "ok" } else { "partial" }, elapsed)
     row.plan = .Some(plan.clone())
-    row.detail = .Some("threads=${stopped_threads.len()} queues=$queues_cancelled run_and_wake=$rw_stopped procs=$procs_stopped hosts=$hosts_ok")
+    row.detail = .Some("threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$rw_stopped procs=$procs_stopped hosts=$hosts_ok")
     if total_failures > 0u64 {
         let joined_fails = std.text.join(failed_ids.clone(), ",")
-        row.error = .Some("failed: hosts=$failed_hosts threads=$failed_threads queues=$failed_queues run_and_wake=$rw_failed procs=$procs_failed items=$joined_fails")
+        row.error = .Some("failed: hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed procs=$procs_failed items=$joined_fails")
     }
     append_log(paths, row)
     if total_failures > 0u64 {
         let joined_fails = std.text.join(failed_ids.clone(), ",")
-        std.sys.Stdio.eprintln("pace-check stop: partial stop for $plan in ${elapsed}ms (stopped threads=${stopped_threads.len()} queues=$queues_cancelled run_and_wake=$rw_stopped procs=$procs_stopped; failed hosts=$failed_hosts threads=$failed_threads queues=$failed_queues run_and_wake=$rw_failed procs=$procs_failed items=$joined_fails). Local hold active on this host.")
+        let problem = if failed_hosts > 0u64 || failed_threads > 0u64 { "chats not stopped" } else { "local job cleanup incomplete" }
+        std.sys.Stdio.eprintln("pace-check stop: $problem for $plan in ${elapsed}ms (stopped threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$rw_stopped procs=$procs_stopped; failed hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed procs=$procs_failed items=$joined_fails). Local hold active on this host.")
         return 1
     }
-    let _ = try { std.sys.Stdio.write_out("Stopped $plan in ${elapsed}ms (threads=${stopped_threads.len()} queues=$queues_cancelled run_and_wake=$rw_stopped procs=$procs_stopped hosts=$hosts_ok). Local hold active on this host until `pace-check release-next $plan`.\n")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Stdio.write_out("Stopped $plan in ${elapsed}ms (threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$rw_stopped procs=$procs_stopped hosts=$hosts_ok). Local hold active on this host until `pace-check release-next $plan`.\n")?; true } catch { std.sys.IoError { .. } => false }
     0
 }
 
@@ -2210,7 +2315,6 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
     let plan = canonical_plan_arg(args[1])
     let utc = std.time.format_rfc3339(now)
     let now_ms = ts_ms(now)
-    let ranks = read_ranks(paths)
     let next_tid: Option<str> = .None
     if acquire_lock(paths) is .Some(lk) {
         match read_queue_strict(paths) {
@@ -2221,7 +2325,13 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
                     if sp.plan != plan { next_stopped.push(sp.clone()) }
                 }
                 q.stopped_plans = next_stopped
-                next_tid = pick_highest_ranked_held(q.clone(), ranks.entries.view_of(), plan)
+                let ranks = read_ranks(paths)
+                let eligible = q.clone()
+                eligible.stopped_threads = []
+                next_tid = pick_highest_ranked_held(eligible, ranks.entries.view_of(), plan)
+                if next_tid is .Some(chosen) {
+                    q.stopped_threads = without_thread(q.stopped_threads.view_of(), chosen)
+                }
                 let saved = write_json_atomic(paths.queue_file, q)
                 std.sys.Fs.Lock.release(move lk)
                 if !saved {
@@ -2322,7 +2432,7 @@ priv fn cmd_list(paths: Paths, as_json: bool, now: std.time.Timestamp) -> u8 nee
         }
     }
     if as_json {
-        let rep = ListReport { utc, off, stopped_plans: queue.stopped_plans, paces, ranks: ranks.entries, held: queue.held, unranked }
+        let rep = ListReport { utc, off, held_threads: queue.held_threads, stopped_threads: queue.stopped_threads, stopped_plans: queue.stopped_plans, paces, ranks: ranks.entries, held: queue.held, unranked }
         let _ = try { std.sys.Stdio.write_out("${std.json.encode(rep)}\n")?; true } catch { std.sys.IoError { .. } => false }
         return 0
     }
@@ -2338,6 +2448,8 @@ priv fn cmd_list(paths: Paths, as_json: bool, now: std.time.Timestamp) -> u8 nee
         let st = if p.over_pace { "OVER" } else { "ok" }
         out.push("  ${p.plan}: $st (2h=${fmt_f2(p.short_agent_h_per_h)}h/h allowed=${fmt_f2(p.allowed_agent_h_per_h)}h/h left=${fmt_f2(p.left_pct)}% 24h=${fmt_f2(p.rolling_24h_hours)}h/${fmt_f2(p.rolling_24h_pts)}pts)\n")
     }
+    for id in queue.held_threads { out.push("Held explicitly: $id\n") }
+    for id in queue.stopped_threads { out.push("Stopped chat: $id\n") }
     out.push("\nHeld (${queue.held.len()}):\n")
     for h in queue.held {
         out.push("  ${h.thread} on ${h.plan} since ${h.held_since} (${h.messages.len()} msg)\n")
@@ -2499,7 +2611,7 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
 }
 
 priv fn usage_text() -> str {
-    "usage: pace-check <command> [args]\n\ncommands:\n  hook claude|codex|antigravity   run as a turn-start hook (reads stdin JSON)\n  push-watch <plan>               check weekly use every two minutes and hold on refill\n  stop <plan> [--reason TEXT]     stop all runs of a plan across hosts and hold locally until released\n  release-next <plan>             unhold a plan and release only its highest-ranked held chat\n  mark <thread> --rank <N> [--top]\n  unmark <thread>\n  release <thread> [--message TEXT]\n  list [--json]\n  tick [--json]\n  ack-notices                     mark delivered notices reported (reads stdin JSON)\n  off                             switch off and release at most 1 highest-ranked chat per plan\n  on                              switch on\n"
+    "usage: pace-check <command> [args]\n\ncommands:\n  hook claude|codex|antigravity   run as a turn-start hook (reads stdin JSON)\n  push-watch <plan>               check weekly use every two minutes and hold on refill\n  stop <plan> [--reason TEXT]     stop local runs and hold incoming messages\n  release-next <plan>             unhold a plan and release only its highest-ranked held chat\n  hold <thread>                   keep incoming messages until explicit release\n  mark <thread> --rank <N> [--top]\n  unmark <thread>\n  release <thread> [--message TEXT]\n  list [--json]\n  tick [--json]\n  ack-notices                     mark delivered notices reported (reads stdin JSON)\n  off                             switch off and release at most 1 highest-ranked chat per plan\n  on                              switch on\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -2530,6 +2642,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
         if cmd == "stop" { return cmd_stop(paths, args, now, timer) }
         if cmd == "release-next" { return cmd_release_next(paths, args, now, timer) }
+        if cmd == "hold" { return cmd_hold(paths, args) }
         if cmd == "mark" { return cmd_mark(paths, args, now, timer) }
         if cmd == "unmark" { return cmd_unmark(paths, args, now, timer) }
         if cmd == "release" { return cmd_release(paths, args, now) }

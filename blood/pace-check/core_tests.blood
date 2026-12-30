@@ -334,6 +334,24 @@ test "old queue entry never holds top, unranked, or highest-ranked under-pace ch
     assert rel.len() == 1u64 && rel[0] == "t_top"
 }
 
+test "latest equal mark wins unless explicitly held" {
+    let ranks: Vec<RankEntry> = [
+        RankEntry { thread: "first", rank: 1, top: false, since: "2026-12-30T01:47:49.399Z" },
+        RankEntry { thread: "last", rank: 1, top: false, since: "2026-12-30T01:47:49.401Z" },
+    ]
+    let q = HoldQueue { held: [
+        HeldChat { thread: "first", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, messages: [] },
+        HeldChat { thread: "last", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, messages: [] },
+    ] }
+    assert pick_highest_ranked_held(q, ranks.view_of(), "codex") == .Some("last")
+    q.held_threads.push("last")
+    assert start_blocked(q, "codex", "last")
+    assert !start_blocked(q, "codex", "first")
+    assert pick_highest_ranked_held(q, ranks.view_of(), "codex") == .Some("first")
+    q.stopped_threads.push("first")
+    assert pick_one_per_plan_release(q, ranks.view_of()).is_empty()
+}
+
 test "stopped plan blocks pick_next_release and pick_one_per_plan_release" {
     let ok_pace = PlanPace {
         plan: "codex", left_pct: 95.0, hours_to_reset: 160.0,
