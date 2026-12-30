@@ -1483,23 +1483,21 @@ else:
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
-    def test_separate_chore_question_flags_all_page_markers_and_consecutive_catchups(self):
+    def test_separate_chore_question_flags_older_link_merges_and_consecutive_catchups(self):
         runners = [[sys.executable, "-I", str(PY_SCRIPT)]]
         if self.blood_bin:
             runners.append([str(self.blood_bin)])
 
-        # 1. All 5 added URL markers + file extension recognized by the single page predicate
+        # 1. Existing page markers and extensions stay unchanged; ordinary/board links are not promoted to pages
         for url in (
-            "https://github.com/org/repo/releases/tag/v1.0",
-            "https://www.ebay.com/itm/389155587813",
-            "https://huggingface.co/org/model",
-            "https://plane.internal./w/projects/1/issues/2",
-            "https://filebrowser.example.invalid/files/doc",
+            "https://shartifacts.example.invalid/view/a1",
+            "https://example.invalid/app/build.apk",
             "https://example.invalid/docs/report.pdf",
         ):
             self.assertTrue(UR.is_doc_url(url), f"expected page URL: {url}")
+        self.assertFalse(UR.is_doc_url("https://example.invalid/status/123"))
 
-        # 2. Separate is_chore vs open_question lifetimes + older-link merge clearing in_backlog
+        # 2. Separate is_chore vs open_question lifetimes + older-link merge rules (3-astra-1, 3-astra-2)
         mem_store = UR.empty_store()
         UR.apply_ops(
             mem_store,
@@ -1522,8 +1520,9 @@ else:
                     "source_message_id": "s-q1", "asked_at": "2026-12-20T01:00:00Z", "updated_at": "2026-12-20T01:05:00Z",
                 },
                 {
-                    "subject": "BacklogItem", "kind": "answer", "title": "Backlogged item gets link",
-                    "request": "Find release", "result": "Checking.",
+                    "subject": "BacklogItem", "kind": "answer", "title": "Backlogged item gets PDF",
+                    "request": "Find spec", "result": "Checking.",
+                    "links": ["https://example.invalid/status/42"],
                     "in_backlog": True,
                     "source_message_id": "s-bk1", "asked_at": "2026-12-20T02:00:00Z", "updated_at": "2026-12-20T02:05:00Z",
                 },
@@ -1531,23 +1530,31 @@ else:
             self.db,
             self.sign_in,
         )
-        # Older-timestamp link merge onto chore keeps is_chore=True; onto backlogged item clears in_backlog=False
         UR.apply_ops(
             mem_store,
             {"updates": [
+                # Older-link merge onto chore keeps is_chore=True and never lets open_question=False clear it
                 {
                     "id": "m-0001", "kind": "doc", "open_question": False,
                     "links": ["https://shartifacts.example.invalid/view/cable-check-old"],
                     "updated_at": "2026-12-19T01:00:00Z", "source_message_id": "s-ch-old",
                 },
+                # Newer finished answer clears open_question=False
                 {
                     "id": "m-0003", "kind": "answer", "open_question": False,
                     "result": "Yes, deploy passed cleanly.",
                     "updated_at": "2026-12-20T01:10:00Z", "source_message_id": "s-q1-ans",
                 },
+                # 3-astra-2: older-timestamp link-only merge with waiting/chore flags must NOT reopen a newer finished answer
+                {
+                    "id": "m-0002", "kind": "chore", "open_question": True, "is_chore": True,
+                    "links": ["https://example.invalid/status/old-note"],
+                    "updated_at": "2026-12-19T01:00:00Z", "source_message_id": "s-ans1-old",
+                },
+                # 3-astra-1: older-timestamp PDF link merged onto backlogged item with an existing ordinary link puts PDF first & clears in_backlog
                 {
                     "id": "m-0004", "kind": "answer",
-                    "links": ["https://github.com/org/repo/releases/tag/v1.0"],
+                    "links": ["https://example.invalid/docs/spec.pdf"],
                     "updated_at": "2026-12-19T01:00:00Z", "source_message_id": "s-bk1-old",
                 },
             ], "adds": []},
@@ -1557,22 +1564,21 @@ else:
         by_id = {it["id"]: it for it in mem_store["items"]}
         self.assertTrue(UR.is_doc_item(by_id["m-0001"]))
         self.assertTrue(UR.is_open_work(by_id["m-0001"]), "chore stays open even after open_question=False")
+        self.assertFalse(UR.is_open_work(by_id["m-0002"]), "older-link merge must not reopen newer finished answer")
         self.assertFalse(UR.is_open_work(by_id["m-0003"]), "answered question clears open_question")
         self.assertTrue(UR.is_doc_item(by_id["m-0004"]))
+        self.assertEqual(by_id["m-0004"]["links"][0], "https://example.invalid/docs/spec.pdf")
         self.assertFalse(by_id["m-0004"]["in_backlog"], "older page link merge clears in_backlog")
 
-        # 3. Python + native Blood parity: two catch-ups in a row, all 5 URL markers, .links.json, and dismissal
+        # 3. Python + native Blood parity: two catch-ups in a row, .links.json, and dismissal
         add_msg(self.t3_home, "owner-seen-m5", "thread-main", "user", "2099-01-02T00:00:00Z", "seen m-0005", "user")
         for runner in runners:
             st = self.tmp / f"flags-{Path(runner[0]).name}.json"
             lg = self.tmp / f"flags-{Path(runner[0]).name}.jsonl"
             st_doc = json.loads(json.dumps(mem_store))
             extra_pages = [
-                ("m-0005", "eBay page", "https://www.ebay.com/itm/389155587813"),
-                ("m-0006", "HF page", "https://huggingface.co/org/model"),
-                ("m-0007", "Plane page", "https://plane.internal./w/projects/1/issues/2"),
-                ("m-0008", "Filebrowser page", "https://filebrowser.example.invalid/files/doc"),
-                ("m-0009", "PDF page", "https://example.invalid/docs/report.pdf"),
+                ("m-0005", "APK page", "https://example.invalid/app/build.apk"),
+                ("m-0006", "PDF page", "https://example.invalid/docs/report.pdf"),
             ]
             for eid, etitle, eurl in extra_pages:
                 st_doc["items"].append({
@@ -1596,7 +1602,7 @@ else:
                 encoding="utf-8",
             )
 
-            # Catch-up 1 (initial) and Catch-up 2 (subsequent --since after recorded_at): chore, open Q, and all 6 page types return in both
+            # Catch-up 1 (initial) and Catch-up 2 (subsequent --since after recorded_at)
             r_c1 = self.run_cli(runner, ["render"], state=st, log=lg)
             r_c2 = self.run_cli(runner, ["render", "--since", "2099-01-01T00:00:00Z"], state=st, log=lg)
             self.assertEqual(r_c1.returncode, 0, r_c1.stderr)
@@ -1605,19 +1611,21 @@ else:
                 self.assertNotIn("Talk with author:", out)
                 self.assertIn("Cable checklist", out)
                 self.assertIn("Still open Q", out)
-                self.assertIn("Backlogged item gets link", out)
+                self.assertIn("Backlogged item gets PDF", out)
+                self.assertIn("https://example.invalid/docs/spec.pdf", out)
                 for _, etitle, _ in extra_pages:
                     self.assertIn(etitle, out)
-            # Answered question m-0003 folds into Older unread answers on Catch-up 2
+            # Answered question m-0003 and ordinary answer m-0002 fold into Older unread answers on Catch-up 2
             self.assertNotIn("Direct question", r_c2.stdout)
+            self.assertNotIn("Old fan check", r_c2.stdout)
 
             # Dismiss m-0005 and verify Catch-up 3 omits it while keeping the rest
             r_seen = self.run_cli(runner, ["seen", "--id", "m-0005", "--owner-message", "owner-seen-m5"], state=st, log=lg)
             self.assertEqual(r_seen.returncode, 0, r_seen.stderr)
             r_c3 = self.run_cli(runner, ["render", "--since", "2099-01-01T00:00:00Z"], state=st, log=lg)
             self.assertEqual(r_c3.returncode, 0, r_c3.stderr)
-            self.assertNotIn("eBay page", r_c3.stdout)
-            self.assertIn("HF page", r_c3.stdout)
+            self.assertNotIn("APK page", r_c3.stdout)
+            self.assertIn("PDF page", r_c3.stdout)
             self.assertIn("Cable checklist", r_c3.stdout)
 
             # Mark m-0006 in_backlog=True to verify backlog-page --set-url releases previously-backlogged pages
@@ -1646,8 +1654,7 @@ else:
             self.assertTrue(after["m-0002"]["in_backlog"])
             self.assertTrue(after["m-0003"]["in_backlog"])
             self.assertFalse(after["m-0010"]["in_backlog"])
-            for eid, _, _ in extra_pages[1:]:
-                self.assertFalse(after[eid]["in_backlog"])
+            self.assertFalse(after["m-0006"]["in_backlog"])
 
 
 if __name__ == "__main__":

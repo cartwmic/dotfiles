@@ -37,10 +37,7 @@ MONTHS = (
     "", "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
 )
-DOC_MARKERS = (
-    "shartifacts.", ".apk", "-trial.internal", "trial.internal",
-    "/releases/", "ebay.com/itm/", "huggingface.co/", "plane.internal.", "filebrowser.",
-)
+DOC_MARKERS = ("shartifacts.", ".apk", "-trial.internal", "trial.internal")
 DOC_EXTS = (
     ".pdf", ".html", ".htm", ".csv", ".xlsx", ".docx", ".pptx",
     ".png", ".jpg", ".jpeg", ".mp4", ".mov", ".zip", ".dmg",
@@ -972,14 +969,11 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             if incoming_links:
                 merged = append_unique_links(list(it.get("links") or []), incoming_links)
                 if merged != list(it.get("links") or []):
-                    it["links"] = merged
-                    normalize_item_flags(
-                        it,
-                        str(u.get("kind") or ""),
-                        merged,
-                        is_chore=u.get("is_chore") if isinstance(u.get("is_chore"), bool) else None,
-                        open_question=u.get("open_question") if isinstance(u.get("open_question"), bool) else None,
-                    )
+                    doc_first = [x for x in merged if is_doc_url(x)] + [x for x in merged if not is_doc_url(x)]
+                    it["links"] = doc_first
+                    if any(is_doc_url(x) for x in doc_first):
+                        it["kind"] = "doc"
+                        it["in_backlog"] = False
                     counts["updated"] = int(counts["updated"]) + 1
                     counts["updated_ids"].append(it["id"])
             continue
@@ -1046,14 +1040,11 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 if links:
                     merged = append_unique_links(list(dup.get("links") or []), links)
                     if merged != list(dup.get("links") or []):
-                        dup["links"] = merged
-                        normalize_item_flags(
-                            dup,
-                            str(a.get("kind") or ""),
-                            merged,
-                            is_chore=a.get("is_chore") if isinstance(a.get("is_chore"), bool) else None,
-                            open_question=a.get("open_question") if isinstance(a.get("open_question"), bool) else None,
-                        )
+                        doc_first = [x for x in merged if is_doc_url(x)] + [x for x in merged if not is_doc_url(x)]
+                        dup["links"] = doc_first
+                        if any(is_doc_url(x) for x in doc_first):
+                            dup["kind"] = "doc"
+                            dup["in_backlog"] = False
                         counts["updated"] = int(counts["updated"]) + 1
                         counts["updated_ids"].append(dup["id"])
                 continue

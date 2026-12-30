@@ -215,16 +215,7 @@ priv fn url_path_only(url: str) -> str {
 
 pub fn is_doc_url(url: str) -> bool {
     let low = ascii_lower(url)
-    if low.contains("shartifacts.")
-        || low.contains(".apk")
-        || low.contains("-trial.internal")
-        || low.contains("trial.internal")
-        || low.contains("/releases/")
-        || low.contains("ebay.com/itm/")
-        || low.contains("huggingface.co/")
-        || low.contains("plane.internal.")
-        || low.contains("filebrowser.")
-    {
+    if low.contains("shartifacts.") || low.contains(".apk") || low.contains("-trial.internal") || low.contains("trial.internal") {
         return true
     }
     let path = url_path_only(url)
