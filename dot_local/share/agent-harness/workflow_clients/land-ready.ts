@@ -29,9 +29,11 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
   // The card with this question. Without a way to open one, only a card that has its answer counts.
   const asked = async (item: Loaded, request: Question, happenedDetail: string, todayDetail: string): Promise<string> => {
     const { pr } = item;
-    const existing = await evidence("answer", request.key);
-    if (existing?.id) return existing.id;
-    if (!openCard) throw Error("Await owner decision: only `land " + pr + "` asks for it");
+    if (!openCard) {
+      const id = (await evidence("answer", request.key))?.id;
+      if (!id) throw Error("Await owner decision: only `land " + pr + "` asks for it");
+      return id;
+    }
     const baseStory = extractStory(item.intent as unknown as Record<string, unknown>);
     const fallbackWhat = item.intent.small?.repaired || item.intent.background || item.intent.lines?.[0] || item.title;
     const story: CardStory = {
@@ -42,6 +44,8 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     };
     const problem = storyProblem(story as unknown as Record<string, unknown>, false);
     if (problem) {
+      const existing = await evidence("answer", request.key);
+      if (existing?.id) return existing.id;
       throw Error("Cannot open owner card for #" + pr + ": " + problem + " Add story fields (what, happened, his_words, today) on the intent first.");
     }
     const background = formatStory(story);

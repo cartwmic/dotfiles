@@ -365,10 +365,12 @@ def need_of(row, paragraphs=None):
             continue
         rid = card.get("runId")
         stored = (paragraphs or {}).get(rid) if isinstance(rid, str) else None
+        card_has_structured = card_story is not None and isinstance(card.get("story"), dict) and any(str(card["story"].get(f) or "").strip() for f in card_story.STORY_FIELDS)
         if isinstance(stored, str) and stored.strip():
             note = stored.strip()
-            has_story = True
-        elif card_story is not None and isinstance(card.get("story"), dict) and any(str(card["story"].get(f) or "").strip() for f in card_story.STORY_FIELDS):
+            if card_has_structured or "\n\n" in note:
+                has_story = True
+        elif card_has_structured:
             note = card_story.format_story(card["story"])
             has_story = True
         else:

@@ -1976,8 +1976,8 @@ class InFlightCLI(FleetCase):
         self.assertEqual(n1, {"run-a": 1, "run-b": 2})
         n2 = cs.assign_card_numbers(tmp_st, ["run-b", "run-c"])
         self.assertEqual(n2, {"run-b": 2, "run-c": 3})
-        # Single-paragraph story and gate keep live question visible, mark [VERBATIM], and suppress WRITE NEW
-        story_text = "Nightly backup copies app data to S3. 2026-12-30 Collided with tests. he has not said anything on this. Still finishes late."
+        # Structured story on a card and gate keep live question visible, mark [VERBATIM], and suppress WRITE NEW
+        story_text = "Nightly backup\n\nNightly backup copies app data to S3. 2026-12-30 Collided with tests. he has not said anything on this. Still finishes late."
         cs.save_card_story(tmp_st, "run-b", story_text)
         gate_row = {
             "kind": "gate", "runId": "run-gate", "name": "decision", "askedAt": "2026-12-25T10:00:00Z",
