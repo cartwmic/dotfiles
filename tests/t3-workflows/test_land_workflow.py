@@ -2713,7 +2713,7 @@ const lands=async()=>{
 fs.rmSync(file('decision'),{force:true}); reviewed(7);
 const told=await land('',[7],'',{change:null});
 same(told.sends.map(s=>s.thread),['coord-thread',mainThread]);
-assert.match(told.sends[1].body,/\nSmall repair: Repaired the price test\.$/);
+assert.match(told.sends[1].body,/^(?!.*Merged)[^]*Small repair: Repaired the price test\.$/);
 assert.equal(fs.existsSync(file('decision')),false);
 fs.writeFileSync(path.join(ops,'notice-minutes'),'catch-up');
 await lands();
@@ -2739,7 +2739,13 @@ assert.match(catchUp,/# Unread results and answers[^]*Small repair: Repaired the
 fs.rmSync(news); fs.mkdirSync(news); reviewed(7);
 const direct=await land('',[7],'',{change:null});
 same(direct.sends.map(s=>s.thread),[mainThread]);
-assert.match(direct.sends[0].body,/\nSmall repair: Repaired the price test\.$/);
+assert.match(direct.sends[0].body,/^(?!.*Merged)[^]*Small repair: Repaired the price test\.$/);
+// Ordinary work is not sent to Main then.
+const ownText=data[7].body; data[7].body=pin(data[7].head).body; reviewed(7);
+const ordinary=await land('',[7],'',{change:null});
+same(ordinary.sends.map(s=>s.thread),[]);
+assert.match(JSON.stringify(ordinary),/Could not save the merge for main/);
+data[7].body=ownText;
 fs.rmdirSync(news);
 // A reviewer objects, the lead changes the work, and the same reviewer reads it again and takes the objection back.
 fs.rmSync(recordDir(7),{recursive:true,force:true});

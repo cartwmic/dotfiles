@@ -545,17 +545,19 @@ workflow("land", {
       const failures: string[] = [];
       for (const [target, items] of groups) {
         const included = records.filter(r => items.some(item => item.pr === r.pr));
-        const message = [
+        const repairs = toOwner ? items.filter(item => item.repaired).map(item => "Small repair: " + item.repaired) : [];
+        const open = leftOpen(included, toOwner);
+        const message = toOwner && !catchUp && !open.length ? repairs.join("\n") : [
           "Merged " + items.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
           ...(left.length && !toOwner ? [said(left)] : []),
           ...(closeNote && !toOwner ? [closeNote] : []),
-          ...(toOwner ? items.filter(item => item.repaired).map(item => "Small repair: " + item.repaired) : []),
-          ...leftOpen(included, toOwner),
+          ...repairs,
+          ...open,
         ].join("\n");
         const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));
         if (catchUp && (toOwner || routineCoordinator)) {
           const chat = toOwner ? "main" : "coordinator";
-          if (!await collectUpdate(ownerRun, chat, message) && !(toOwner && (await sendToThread(ownerRun, await thread(), message)).ok))
+          if (!await collectUpdate(ownerRun, chat, message) && !(repairs.length && (await sendToThread(ownerRun, await thread(), repairs.join("\n"))).ok))
             failures.push("Could not save the merge for " + chat);
           continue;
         }

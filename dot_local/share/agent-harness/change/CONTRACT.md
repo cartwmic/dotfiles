@@ -612,8 +612,9 @@ happens in two rare cases:
    reviewer took back or said again later is only
    counted, in one line for each PR. Main gets no such line. Main gets a message
    in timed or direct mode only when a serious finding was declined or, after an override, not
-   marked. It names only those, with the reason. In catch-up mode, Main saves
-   every receipt with those reasons. When no open lead takes a PR with unmarked
+   marked, or when a small repair landed. It names only those, with the reason, and
+   what was repaired. In catch-up mode, Main saves every receipt with both. If
+   that fails, Main gets only what was repaired, at once. When no open lead takes a PR with unmarked
    serious findings from the final review of the landed head, the Coordinator
    gets that warning at once. Declined
    serious findings and follow-ups stay in the Coordinator's regular bundle
