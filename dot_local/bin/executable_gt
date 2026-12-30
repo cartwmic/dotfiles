@@ -1,0 +1,34 @@
+#!/bin/sh
+# Wrapper for the Gitea CLI (`gt`): defaults to the homelab Gitea host and reads the token at runtime
+# through `git credential fill` (backed by git-credential-gitea-op / 1Password) when GITEA_TOKEN is unset.
+# Never writes a token to disk or prints it. Personal profile only (.chezmoiignore).
+set -eu
+
+bin="${GITEA_CLI_BIN:-$HOME/.local/share/gitea-cli/gt}"
+if [ ! -x "$bin" ]; then
+  echo "gt: binary not found at $bin (run ~/.local/user_scripts/install_gitea_cli.sh)" >&2
+  exit 127
+fi
+
+if [ -z "${GITEA_CLI_HOST:-}" ]; then
+  export GITEA_CLI_HOST="https://gitea.internal.cartwmic.com"
+fi
+
+if [ -z "${GITEA_TOKEN:-}" ]; then
+  scheme="https"
+  host="$GITEA_CLI_HOST"
+  case "$host" in
+    http://*)  scheme="http"; host="${host#http://}" ;;
+    https://*) scheme="https"; host="${host#https://}" ;;
+  esac
+  host="${host%%/*}"
+  if [ -n "$host" ]; then
+    cred=$(printf 'protocol=%s\nhost=%s\n\n' "$scheme" "$host" | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null || true)
+    token=$(printf '%s\n' "$cred" | awk -F= '$1 == "password" { sub(/^password=/, ""); print; exit }')
+    if [ -n "$token" ]; then
+      export GITEA_TOKEN="$token"
+    fi
+  fi
+fi
+
+exec "$bin" "$@"

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Chezmoi run_onchange script: install the pinned Gitea CLI (`gt`) for T3 and personal Gitea workflows.
+# Personal profile only (desktop and container mode); excluded from work and Termux in .chezmoiignore.
+# Hash (install_gitea_cli.sh): {{ include "dot_local/user_scripts/executable_install_gitea_cli.sh" | sha256sum }}
+set -eu
+exec "$HOME/.local/user_scripts/install_gitea_cli.sh"
