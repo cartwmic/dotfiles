@@ -113,9 +113,9 @@ schedules:
     schedule: "every minute"
     enabled: true
     hosts: [omarchy]
-    approved_by: "michael (30 December 2026, Main, message 4d99cc3b-6a2e-4afc-bd82-0f1fca1fb9e0: any changes i may make to priority in plane is reflected back on running jobs)"
+    approved_by: michael
     approved_at: "2026-12-30"
-    notes: "The priority in Plane orders the agent jobs (plane-order.timer; no model call; docs/plane-order.md)."
+    notes: "Main, message 4d99cc3b-6a2e-4afc-bd82-0f1fca1fb9e0, and the approved card of the change. The priority in Plane orders the agent jobs (plane-order.timer; no model call; docs/plane-order.md)."
   mac-backup:
     kind: systemd-user-timer
     schedule: "hourly, and 2 minutes after boot"
