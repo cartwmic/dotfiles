@@ -452,7 +452,9 @@ if sys.argv[1:] == ["install"]:
     installed.write_text(" ".join(sorted(wanted - {os.environ.get("NOT_INSTALLED")})))
 elif sys.argv[1:] == ["ls", "--missing"]:
     print("".join(t + " (missing)\\n" for t in sorted(wanted - set(installed.read_text().split()))), end="")
-elif sys.argv[1:] not in (["run", "install-claude"], ["reshim"]):
+elif sys.argv[1:] == ["reshim"]:
+    (Path.home() / "rebuilt").touch()
+elif sys.argv[1:] != ["run", "install-claude"]:
     sys.exit("unexpected: %%s" %% sys.argv[1:])
 """ % sys.executable
 
@@ -470,6 +472,7 @@ elif sys.argv[1:] not in (["run", "install-claude"], ["reshim"]):
         done = self.setup_script()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("[container_tools] INFO: done", done.stdout)
+        self.assertEqual((self.home / "rebuilt").exists(), self.STEWARD == "agent-host")
         self.assertEqual(set((self.home / "installed").read_text().split()), LEAN | {"antigravity-cli"})
 
     def test_a_listed_tool_that_did_not_install_stops_the_setup(self):
@@ -509,6 +512,7 @@ class SetupScriptOnTheAgentHost(SetupScript):
             path.chmod(0o755)
         program("bin/claude", "exit 0")
         program("user_scripts/install_t3.sh", "exit 0")
+        (home / ".local/bin/mise").symlink_to(shutil.which("mise"))
         env = {"HOME": str(home), "PATH": f"{home}/.local/bin:{mise}/shims:/usr/bin:/bin", "MISE_OFFLINE": "1", "MISE_SYSTEM_CONFIG_DIR": str(home / "sys")}
         def run(*args):
             result = subprocess.run(args, capture_output=True, text=True, env=env, cwd=home, timeout=60)
@@ -516,12 +520,16 @@ class SetupScriptOnTheAgentHost(SetupScript):
             return result.stdout
         run(shutil.which("mise"), "reshim")
         self.assertEqual(run("codex", "--version"), version)
+        failure = home / ".local/state/agent-ops/codex-last-failure"
         for fail in (False, True, False):
+            before = failure.read_text() if failure.exists() else ""
             script = rendered.stdout.replace("mise reshim ||", "false ||") if fail else rendered.stdout
             step.write_text(script + f"\necho changed-{fail}\n")
             result = run(shutil.which("chezmoi"), "--source", str(source), "--destination", str(home), "apply")
             self.assertIn(f"changed-{fail}", result)
             self.assertEqual("mise reshim failed" in result, fail)
+            after = failure.read_text() if failure.exists() else ""
+            self.assertEqual(before != after, fail)
             self.assertEqual(run("codex", "--version"), version)
 
 
