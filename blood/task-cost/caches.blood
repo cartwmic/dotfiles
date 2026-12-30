@@ -18,16 +18,10 @@ pub struct TurnWindow {
     pub end_ms: i64,
     pub has_end: bool,
     pub id: str,
-    pub thread: str,
-    pub start_iso: str,
-    pub end_iso: str,
 }
 
 pub struct MatchedTurn {
     pub id: str,
-    pub thread: str,
-    pub start_iso: str,
-    pub end_iso: str,
     pub nearest: bool,
 }
 
@@ -63,7 +57,7 @@ pub fn match_turn(windows: [TurnWindow], ts_ms: i64) -> Option<MatchedTurn> {
     if windows.is_empty() { return .None }
     for w in windows {
         if w.has_end && w.start_ms >= 0 && w.end_ms >= 0 && w.start_ms <= ts_ms && ts_ms <= w.end_ms {
-            return .Some(MatchedTurn { id: w.id.clone(), thread: w.thread.clone(), start_iso: w.start_iso.clone(), end_iso: w.end_iso.clone(), nearest: false })
+            return .Some(MatchedTurn { id: w.id.clone(), nearest: false })
         }
     }
     let open_idx = windows.len()
@@ -71,7 +65,7 @@ pub fn match_turn(windows: [TurnWindow], ts_ms: i64) -> Option<MatchedTurn> {
         open_idx = open_idx - 1u64
         let w = windows[open_idx]
         if !w.has_end && w.start_ms >= 0 && w.start_ms <= ts_ms {
-            return .Some(MatchedTurn { id: w.id.clone(), thread: w.thread.clone(), start_iso: w.start_iso.clone(), end_iso: w.end_iso.clone(), nearest: false })
+            return .Some(MatchedTurn { id: w.id.clone(), nearest: false })
         }
     }
     let pad_best: Option<MatchedTurn> = .None
@@ -81,7 +75,7 @@ pub fn match_turn(windows: [TurnWindow], ts_ms: i64) -> Option<MatchedTurn> {
             let d = if ts_ms < w.start_ms { w.start_ms - ts_ms } else { ts_ms - w.end_ms }
             if pad_best is .None || d < pad_dist {
                 pad_dist = d
-                pad_best = .Some(MatchedTurn { id: w.id.clone(), thread: w.thread.clone(), start_iso: w.start_iso.clone(), end_iso: w.end_iso.clone(), nearest: false })
+                pad_best = .Some(MatchedTurn { id: w.id.clone(), nearest: false })
             }
         }
     }
@@ -91,7 +85,7 @@ pub fn match_turn(windows: [TurnWindow], ts_ms: i64) -> Option<MatchedTurn> {
         idx = idx - 1u64
         let w = windows[idx]
         if !w.has_end && w.start_ms >= 0 && (w.start_ms - 2000) <= ts_ms {
-            return .Some(MatchedTurn { id: w.id.clone(), thread: w.thread.clone(), start_iso: w.start_iso.clone(), end_iso: w.end_iso.clone(), nearest: false })
+            return .Some(MatchedTurn { id: w.id.clone(), nearest: false })
         }
     }
     let best: Option<MatchedTurn> = .None
@@ -105,12 +99,12 @@ pub fn match_turn(windows: [TurnWindow], ts_ms: i64) -> Option<MatchedTurn> {
         }
         if best is .None || d < best_dist {
             best_dist = d
-            best = .Some(MatchedTurn { id: w.id.clone(), thread: w.thread.clone(), start_iso: w.start_iso.clone(), end_iso: w.end_iso.clone(), nearest: true })
+            best = .Some(MatchedTurn { id: w.id.clone(), nearest: true })
         }
     }
     if best is .Some(m) { return .Some(m) }
     let first = windows[0u64]
-    .Some(MatchedTurn { id: first.id.clone(), thread: first.thread.clone(), start_iso: first.start_iso.clone(), end_iso: first.end_iso.clone(), nearest: true })
+    .Some(MatchedTurn { id: first.id.clone(), nearest: true })
 }
 
 priv fn read_str_array(cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {

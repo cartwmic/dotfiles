@@ -1,0 +1,180 @@
+namespace taskcost
+
+priv const LEAD_BEGAN: str = "2026-12-29T10:00:00.000Z"
+
+priv fn told(text: str) -> str {
+    let jobs: Vec<str> = []
+    for job in heard_in(text, "mcp:a", "program").said {
+        jobs.push(match job {
+            .Item(key) => key.clone()
+            .Checks => "checks"
+            .SameAs(chat, at) => "${chat} ${at}"
+        })
+    }
+    if jobs.is_empty() { "nothing" } else { std.text.join(jobs, " + ") }
+}
+
+test "item keys stand alone" {
+    let k = item_keys("Fix it (AGENT-713) and HOME-4, not xAGENT-9 or AGENT-12b, AGENT-713 again")
+    assert(std.text.join(k, " ") == "AGENT-713 HOME-4")
+    assert(std.text.join(item_keys("AGENT-7/8/9 and AGENT-1/2b"), " ") == "AGENT-7 AGENT-8 AGENT-9 AGENT-1")
+}
+
+test "given to reads chat ids, also inside a sentence" {
+    let ids = given_to("Main approved it. Given to: mcp:dc29. The date is lifted\nGiven to: mcp:launch:f470: the text of the card\nGiven to: thread:d1, more\nGiven to:")
+    assert(std.text.join(ids, " ") == "mcp:dc29 mcp:launch:f470 thread:d1")
+}
+
+test "a whole Job line gives the job, and a line with anything else on it does not" {
+    assert(told("Seat: Reviewer\nJob: AGENT-7\nRead it") == "AGENT-7")
+    assert(told("The job finished.\nJob: AGENT-7.\nSeat: as mcp:a") == "AGENT-7")
+    assert(told("Job: checks") == "checks")
+    assert(told("Job: as mcp:launch:a1 at 1970-01-01T00:00:05Z") == "mcp:launch:a1 5000")
+    assert(told("Job: AGENT-7, AGENT-8.\nThe answer is yes") == "AGENT-7 + AGENT-8")
+    assert(told("Job: as mcp:a at 1970-01-01T00:00:05Z, as mcp:b at 1970-01-01T00:00:06Z") == "mcp:a 5000 + mcp:b 6000")
+    for text in ["Job: AGENT-7, and more", "Job: AGENT-7 and more", "Job: AGENT-7/8", "Job: the board", "Job: as mcp:a1", "Job: as mcp:a1 at noon", "> Job: AGENT-7", "Your Job: AGENT-7", "AGENT-7: do this", "Fix it (AGENT-7)"] {
+        assert(told(text) == "nothing")
+    }
+}
+
+test "every message of a held bundle counts, by its header or its programs' line" {
+    let held = "[pace-check-release:x1]\nPace check: this chat was held since 1; room is open now.\nJob: as mcp:a at 1970-01-01T00:00:05Z\nSeat: as mcp:a\nMessages received while held (in arrival order):\n\n[1] From agent at 2026-12-29T04:00:00Z:\nSeat: Lead\nJob: AGENT-7\nBuild it\n\n[2] From agent at 2026-12-29T05:00:00Z:\nreview is in\nJob: AGENT-8\nSeat: as mcp:a\n"
+    assert(told(held) == "mcp:a 5000 + AGENT-7 + AGENT-8")
+    assert(told("Done.\nJob: as mcp:a at 1970-01-01T00:00:05Z\nSeat: as mcp:a\nSecond update\nJob: AGENT-8\nSeat: as mcp:a") == "mcp:a 5000 + AGENT-8")
+    assert(told("Act as the review sub-agent for this task.\n\nSeat: Scout\nRead\nJob: AGENT-7\nBuild it") == "AGENT-7")
+    assert(told("Agent update from mcp:a:\nJob: AGENT-7\nIt is done") == "AGENT-7")
+}
+
+test "a quoted Job line counts for nothing, wherever it stands" {
+    assert(told("Seat: Lead\nJob: AGENT-7\nThe old brief said:\nJob: AGENT-8") == "AGENT-7")
+    assert(told("Seat: Lead\nThe old brief said:\n\nJob: AGENT-8") == "nothing")
+    for text in ["Is this brief right?\nSeat: Lead\nJob: AGENT-7", "Is this right?\nJob: AGENT-7\n[the page](x)", "Is this right?\n\nJob: AGENT-7\n\nand more", "Why did it wake?\nJob: as mcp:b at 1970-01-01T00:00:05Z\nSeat: as mcp:b", "Why this?\n[1] From agent at 2026-12-29T04:00:00Z:\nJob: AGENT-7\nBuild it"] {
+        assert(told(text) == "nothing")
+    }
+}
+
+test "a program's line in a copied wake counts for nothing" {
+    let wake = "Why did this come?\nThe job finished.\nJob: as mcp:a at 1970-01-01T00:00:05Z\nSeat: as mcp:a"
+    assert(heard_in(wake, "mcp:a", "program").said.len() == 1u64)
+    assert(heard_in(wake, "mcp:a", "chat").said.is_empty())
+}
+
+test "each message of a release keeps its own sender" {
+    let wake = "The job finished.\nJob: AGENT-7\nSeat: as mcp:a"
+    let start = "[pace-check-release:x1]\nPace check: this chat was held since 1; room is open now.\nJob: AGENT-8\nSeat: as mcp:a\nMessages received while held (in arrival order):\n\n"
+    for sender in ["agent", "system"] { assert(told("${start}[1] From ${sender} at 2026-12-29T04:00:00Z:\n${wake}") == "AGENT-8 + AGENT-7") }
+    for sender in ["Coordinator", "mcp:b", "user", "message"] {
+        let heard = heard_in("${start}[1] From ${sender} at 2026-12-29T04:00:00Z:\nWhy did this come?\n${wake}", "mcp:a", "program")
+        assert(heard.said.len() == 1u64)
+        assert(heard.asked == (sender == "user"))
+    }
+    let old = "${start}[1] From agent at 2026-12-28T04:00:00Z:\n${wake}\n\n[2] From agent at 2026-12-28T05:00:00Z:\n${wake}"
+    assert(told("${start}[1] From mcp:b at 2026-12-29T04:00:00Z:\nWhy this?\n${old}") == "AGENT-8")
+    assert(heard_in(old, "mcp:a", "chat").said.is_empty())
+    assert(!heard_in("${start}[1] From user at 2026-12-29T04:00:00Z:\nJob: AGENT-8\nGo on", "mcp:a", "program").asked)
+}
+
+test "an older brief's item line counts anywhere under its header and with one key only" {
+    assert(told("Seat: Lead\nBoard item: AGENT-7 (see AGENT-7)\nafter AGENT-9") == "AGENT-7")
+    assert(told("Item: AGENT-7\nJob: AGENT-8") == "AGENT-8")
+    assert(told("Item: AGENT-7/8") == "nothing")
+    assert(told("Item: AGENT-7\nItem: AGENT-8") == "nothing")
+    assert(told("Seat: Lead\n1\n2\n3\n4\n5\n6\n7\n8\n9\nItem: AGENT-7") == "AGENT-7")
+    assert(told("Is this brief right?\nSeat: Lead\nItem: AGENT-7") == "nothing")
+}
+
+priv fn chat(mut book: Map<str, Chat>, name: str, title: str, parent: str, made: str, workflow: bool) {
+    take_chats(mut book, [name.clone(), parent.clone(), title.clone(), made.clone(), if workflow { "1" } else { "0" }, "${name}-first"])
+}
+
+priv fn book() -> Map<str, Chat> {
+    let b: Map<str, Chat> = Map.new()
+    chat(mut b, "main", "Main", "", "2026-12-01T00:00:00.000Z", false)
+    chat(mut b, "lead", "Lead AGENT-99", "", "2026-12-29T09:00:00.000Z", false)
+    chat(mut b, "helper", "Read files", "lead", "2026-12-29T10:30:00.000Z", false)
+    chat(mut b, "main-helper", "Look it up", "main", "2026-12-29T10:30:00.000Z", false)
+    chat(mut b, "main-builder", "Build", "main", "2026-12-29T10:30:00.000Z", false)
+    chat(mut b, "vouch", "Vouch r1", "", "2026-12-29T10:30:00.000Z", true)
+    chat(mut b, "review", "Review o/r#7", "", "2026-12-29T11:30:00.000Z", true)
+    chat(mut b, "bare", "AGENT-5: fix it", "", "2026-12-29T09:00:00.000Z", false)
+    chat(mut b, "answer", "Answer", "", "2026-12-29T09:00:00.000Z", false)
+    chat(mut b, "one", "One", "", "2026-12-29T09:00:00.000Z", false)
+    chat(mut b, "two", "Two", "", "2026-12-29T09:00:00.000Z", false)
+    take_messages(mut b, [
+        "main", "main-run", "2026-12-29T10:00:00.000Z", "chat", "Job: AGENT-1",
+        "lead", "run-1", LEAD_BEGAN, "chat", "Job: AGENT-1",
+        "lead", "run-4", "2026-12-29T13:00:00.000Z", "chat", "Job: AGENT-3",
+        "main-builder", "main-builder-first", "2026-12-29T10:31:00.000Z", "chat", "Seat: Builder\nJob: AGENT-4",
+        "review", "review-1", "2026-12-29T11:31:00.000Z", "chat", "Seat: Reviewer\nJob: as lead at 2026-12-29T11:20:00.000Z",
+        "answer", "same", "2026-12-29T12:00:00.000Z", "chat", "Job: AGENT-1, as lead at 2026-12-29T10:20:00Z, as lead at 2026-12-29T10:20:00Z",
+        "answer", "differ", "2026-12-29T13:00:00.000Z", "chat", "Job: as lead at 2026-12-29T10:20:00Z, as lead at 2026-12-29T11:20:00Z",
+        "one", "one-1", "2026-12-29T10:00:00.000Z", "chat", "Job: as two at 2026-12-29T10:00:00.000Z",
+        "two", "two-1", "2026-12-29T10:00:00.000Z", "chat", "Job: as one at 2026-12-29T10:00:00.000Z",
+    ])
+    take_messages(mut b, ["lead", "typed-1", "2026-12-29T10:15:00.000Z", "owner", "Is it done?", "lead", "typed-2", "2026-12-29T13:30:00.000Z", "owner", "Is it done?",
+        "lead", "asked-2", "2026-12-29T13:40:00.000Z", "chat", "Is it done?", "helper", "helper-2", "2026-12-29T13:00:00.000Z", "chat", "Job: AGENT-6", "helper", "typed-4", "2026-12-29T13:30:00.000Z", "owner", "Is it done?",
+        "main-builder", "typed-6", "2026-12-29T13:30:00.000Z", "owner", "Is it done?", "main-helper", "typed-5", "2026-12-29T13:30:00.000Z", "owner", "Is it done?", "lead", "typed-3", "2026-12-29T13:50:00.000Z", "owner", "Job: AGENT-3\nDo it."])
+    take_given(mut b, ["AGENT-2", "2026-12-29T11:00:00.123456Z", "Given to: lead. Now this"])
+    in_order(mut b)
+    b
+}
+
+priv fn put(thread: str, run: str, start: str) -> str {
+    let p = place(Span { thread: thread.clone(), run: run.clone(), start: "2026-12-29T${start}:00.000Z" }, book())
+    "${p.job}, ${p.how}"
+}
+
+test "a turn takes the line of the message that started it, and otherwise the chat's last job" {
+    assert(put("lead", "run-0", "09:30") == "no record, no record")
+    assert(put("lead", "run-1", "10:00") == "AGENT-1, written")
+    assert(put("lead", "run-2", "10:20") == "AGENT-1, inherited")
+    assert(put("lead", "run-3", "11:10") == "AGENT-2, inherited")
+    assert(put("lead", "run-1", "11:10") == "AGENT-1, written")
+    assert(put("lead", "run-4", "13:00") == "AGENT-3, written")
+}
+
+test "what the owner types without a line stays apart once a chat has had several jobs, and an agent's message inherits" {
+    assert(put("lead", "typed-1", "10:15") == "AGENT-1, inherited")
+    assert(put("lead", "typed-2", "13:30") == "several jobs, several jobs")
+    assert(put("lead", "asked-2", "13:40") == "AGENT-3, inherited")
+    assert(put("lead", "typed-3", "13:50") == "AGENT-3, written")
+    assert(put("helper", "typed-4", "13:30") == "several jobs, several jobs")
+    assert(put("main-builder", "typed-6", "13:30") == "AGENT-4, inherited")
+    assert(put("main-helper", "typed-5", "13:30") == "all tasks, shared")
+}
+
+test "a helper stays with what its parent worked on when it was made" {
+    assert(put("helper", "h", "12:00") == "AGENT-1, from parent")
+}
+
+test "Main serves all tasks whatever a message to it says, and its helper goes by its own line first" {
+    assert(put("main", "main-run", "10:00") == "all tasks, shared")
+    assert(put("main-helper", "h", "10:40") == "all tasks, shared")
+    assert(put("main-builder", "main-builder-first", "10:40") == "AGENT-4, written")
+}
+
+test "a workflow's chat is a check unless its message names a job" {
+    assert(put("vouch", "v", "10:40") == "checks, shared")
+    assert(put("review", "review-1", "11:40") == "AGENT-2, written")
+}
+
+test "a line that names several jobs is one job only when they come to the same" {
+    assert(put("answer", "same", "12:00") == "AGENT-1, written")
+    assert(put("answer", "differ", "13:00") == "several jobs, several jobs")
+    assert(put("answer", "later", "13:30") == "several jobs, several jobs")
+}
+
+test "titles and unknown chats place nothing, and chats that point at each other end" {
+    assert(put("bare", "b", "10:00") == "no record, no record")
+    assert(put("gone", "g", "10:00") == "no record, no record")
+    assert(put("one", "one-1", "10:00") == "no record, no record")
+}
+
+test "a chat that a line or a parent points to is still to be read" {
+    let b: Map<str, Chat> = Map.new()
+    chat(mut b, "helper", "Read", "lead", LEAD_BEGAN, false)
+    take_messages(mut b, ["helper", "r", LEAD_BEGAN, "chat", "Job: as asker at 2026-12-29T09:00:00Z"])
+    let ids = unread(b)
+    ids.sort()
+    assert(std.text.join(ids, " ") == "asker lead")
+}
