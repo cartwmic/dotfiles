@@ -11,7 +11,7 @@ priv fn cost(mut to: Vec<str>, day: str, provider: str, model: str, dollars: str
 }
 
 priv fn turn(mut to: Vec<str>, chat: str, hour: str, tokens: str, driver: str, model: str) {
-    row(mut to, "${chat}|${hour[0u64..10u64]}|${driver}|${model}|0|0|0|${tokens}|0|${hour}:10|${hour}:20")
+    row(mut to, "${chat}|${hour[0u64..10u64]}|${driver}|${model}|0|0|0|${tokens}|0|${hour}:10|${hour}:20|${chat}-${hour}")
 }
 
 priv fn chat(mut to: Vec<str>, name: str, title: str, parent: str, workflow: bool) {
@@ -20,7 +20,7 @@ priv fn chat(mut to: Vec<str>, name: str, title: str, parent: str, workflow: boo
 
 /// Two days: a lead with a helper, a review by another model, Main, a landing that names the task, a chat given one task
 /// and then two at once, and 20 of the first day's 100 tokens used outside T3. `more` adds 40 small tasks.
-priv fn made(since: str, until: str, rows: bool, more: bool) -> Written fails { Stop } {
+priv fn made(since: str, until: str, rows: bool, more: bool, assignments: bool) -> Written fails { Stop } {
     let flat: Vec<str> = []
     let total: f64 = 0.0
     if since <= "2026-01-01" {
@@ -70,11 +70,11 @@ priv fn made(since: str, until: str, rows: bool, more: bool) -> Written fails { 
         "long", "2026-01-02T11", "AGENT-3/4: do both", "0", "2026-01-03T11",
     ])
     let costs = cost_rows(flat, total)?
-    written(since, until, rows, total, "0", costs, move turn_rows(t), move c, move events)
+    written(since, until, rows, assignments, total, "0", costs, move turn_rows(t), move c, move events)
 }
 
 test "a period shows every task with its models, reviews and helpers included, and adds up" {
-    let w = made("2026-01-01", "2026-01-02", false, false)?
+    let w = made("2026-01-01", "2026-01-02", false, false, false)?
     assert(!w.off)
     for part in ["T3's total            $19.00", "Sum of the lines      $19.00", "On one task           $11.00", "Shared                $3.00", "Cannot be told        $5.00", "Tasks with cost: 2"] {
         assert(w.text.contains(part))
@@ -87,15 +87,15 @@ test "a period shows every task with its models, reviews and helpers included, a
 }
 
 test "every task is listed, however many" {
-    let w = made("2026-01-01", "2026-01-01", false, true)?
+    let w = made("2026-01-01", "2026-01-01", false, true, false)?
     for n in 100u64..140u64 { assert(w.text.contains("AGENT-${n} ")) }
 }
 
 test "a day gives the same lines alone and inside a period" {
     let alone: Vec<str> = []
-    for l in made("2026-01-02", "2026-01-02", true, false)?.text.lines() { alone.push(l.clone()) }
+    for l in made("2026-01-02", "2026-01-02", true, false, false)?.text.lines() { alone.push(l.clone()) }
     let within: Vec<str> = []
-    for l in made("2026-01-01", "2026-01-02", true, false)?.text.lines() { if l.starts_with("2026-01-02") { within.push(l.clone()) } }
+    for l in made("2026-01-01", "2026-01-02", true, false, false)?.text.lines() { if l.starts_with("2026-01-02") { within.push(l.clone()) } }
     alone.sort()
     within.sort()
     assert(alone.len() == 4u64)
@@ -107,4 +107,11 @@ test "costs that miss T3's total are refused" {
     cost(mut flat, "2026-01-01", "claude", "opus", "10", "100", "10")
     let refused = try { let _ = cost_rows(flat, 11.0)?; false } catch { _ => true }
     assert(refused)
+}
+
+test "the turn export keeps shared checks and mixed work separate from named jobs" {
+    let w = made("2026-01-02", "2026-01-02", false, false, true)?
+    assert(w.text.contains("long-2026-01-02T10\tAGENT-2\n"))
+    assert(w.text.contains("long-2026-01-02T12\tseveral tasks\n"))
+    assert(w.text.contains("landing-2026-01-02T09\tchecks\n"))
 }

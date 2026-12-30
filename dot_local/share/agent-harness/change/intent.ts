@@ -13,6 +13,8 @@ export type Intent = {
   examples?: string[];
   /** What the owner's card advises. It is not hashed, and only `change intent --ask` needs it. */
   recommendation?: string;
+  /** Writer context, outside the approved terms. Historical records may omit it. */
+  background?: string;
 };
 export type RecordFile = Intent & { sha256: string; card: string };
 export type Card = {
@@ -102,6 +104,13 @@ export function checkAsk(intent: Intent): void {
     throw Error("The first sentence of line 1 is " + length + " characters and the limit is " + LONGEST + ". Put a short sentence in front of it that says what " +
       'is asked and ends with a full stop, and start the next sentence with a capital letter. Sample:\n  "lines": ["1. Make the shop page fit one screen. It now takes three."]');
   }
+  const background = intent.background;
+  if (typeof background !== "string" || /[\r\n]/.test(background)) throw Error("Give background as one short paragraph.");
+  const dated = /^(\d{4}-\d{2}-\d{2}) +\S/.exec(background);
+  if (!/^origin not found in the records, looked in [\p{L}\p{N}_]/iu.test(background) &&
+      (!dated || !Number.isFinite(Date.parse(dated[1])) || new Date(dated[1]).toISOString().slice(0, 10) !== dated[1])) {
+    throw Error("Start background with YYYY-MM-DD and what happened, or 'Origin not found in the records, looked in …' naming the records checked");
+  }
 }
 
 function intentSummary(intent: Intent): string {
@@ -122,6 +131,7 @@ export function question(intent: Intent) {
     decision: intentSummary(intent),
     intent: JSON.parse(body),
     recommendation: intent.recommendation,
+    ...(intent.background ? { background: intent.background } : {}),
     choices: ["approve", "reject"],
   };
 }

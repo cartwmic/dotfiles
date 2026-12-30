@@ -1546,7 +1546,7 @@ class MissingLineOnCards(unittest.TestCase):
                 "request": {
                     "title": "k1: Approve design? Recommendation: Yes: small. Missing: Drops the off switch.",
                     "kind": "decision", "choices": ["yes", "no"], "choiceDetails": [{"value": "yes"}, {"value": "no"}],
-                    "data": {"key": "k1", "decision": "Approve design?", "recommendation": "Yes: small.", "missing": "Drops the off switch."},
+                    "data": {"key": "k1", "background": "2026-12-09 Two designs arrived.", "decision": "Approve design?", "recommendation": "Yes: small.", "missing": "Drops the off switch."},
                 },
             },
             {
@@ -1555,7 +1555,7 @@ class MissingLineOnCards(unittest.TestCase):
                     "title": "k2: Approve plan? Recommendation: Yes: ready. Missing: Drops the cost log.",
                     "kind": "decision", "choices": ["yes", "no"], "choiceDetails": [{"value": "yes"}, {"value": "no"}],
                     "links": page,
-                    "data": {"key": "k2", "decision": "Approve plan?", "recommendation": "Yes: ready.", "missing": "Drops the cost log."},
+                    "data": {"key": "k2", "background": "2026-12-08 One plan arrived.", "decision": "Approve plan?", "recommendation": "Yes: ready.", "missing": "Drops the cost log."},
                 },
             },
             {
@@ -1586,6 +1586,11 @@ class MissingLineOnCards(unittest.TestCase):
             entries = json.loads(r.stdout)
         view = view_of(entries=entries)
         text = "\n".join(line for need in view["needs"] for line in fleet_view.need_lines(need, THEN))
+        for need in view["needs"]:
+            lines = fleet_view.need_lines(need, THEN)
+            expected = questions[0 if need["runId"] == "run-miss" else 1]["request"]["data"]["background"]
+            self.assertEqual(lines.count(expected), 1)
+            self.assertEqual(text.count(expected), 1)
         self.assertIn("Approve design?\n\n→ Yes: small.\nMissing: Drops the off switch.", text)
         self.assertIn("Approve plan?\n\n→ Yes: ready.\nMissing: Drops the cost log.", text)
 
