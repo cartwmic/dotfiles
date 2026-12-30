@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, intentBody, planeLine, question, reservedQuestion } from "../../dot_local/share/agent-harness/change/intent.ts";
 import { overrideTarget } from "../../dot_local/share/agent-harness/change/override.ts";
-import { addReview, fitsQuestion, markQuestion, newRound, ownerQuestionProblem } from "../../dot_local/share/agent-harness/change/review.ts";
+import { addMark, addReview, answerProblem, fitsQuestion, markQuestion, needsWrongCheck, newRound, openReasons, ownerQuestionProblem } from "../../dot_local/share/agent-harness/change/review.ts";
 import type { Card, Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
 
 const EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."];
@@ -275,4 +275,59 @@ test("overrideTarget accepts plain PR question while keeping full head in key an
   const legacy = overrideTarget({ ...base, decision: "Override review for example/repo#7@" + head + "?" }, "card-ov");
   assert.equal(legacy.head, head);
   assert.throws(() => overrideTarget({ ...base, decision: "Override review for example/repo#8?" }, "card-ov"), /exact PR head/);
+});
+
+test("wrong marks on fits and multi-reviewer repeats require reviewer confirmation or an owner card", () => {
+  const head = "a".repeat(40), fork = "b".repeat(40), intent = "c".repeat(64);
+  const rev = (name: string, fits = true, fitsReason = "") =>
+    ({ name, model: "m", executedModel: "m", kind: "full", covered: [], skipped: [], fits, fitsReason }) as any;
+  let rec = newRound({ repo: "cartwmic/scratch", pr: 9, rounds: [], findings: [], marks: {}, runs: [] } as any, { head, fork, intent, run: "r1" } as any);
+  rec = addReview(rec, 1, rev("astra", false, "Approved setting was removed."), [
+    { key: "line-1", where: "a.ts:1", breaks: "Missing setting.", serious: true },
+  ]);
+  rec = addReview(rec, 1, rev("opus", true, ""), []);
+  // Round 2: both astra and opus repeat 1-astra-1 (multi-reviewer repeat of an earlier finding)
+  const head2 = "d".repeat(40);
+  rec = newRound(rec, { head: head2, fork, intent, run: "r2" } as any);
+  rec = addReview(rec, 2, rev("astra", true, ""), [
+    { key: "1-astra-1", approved: true, where: "a.ts:1", breaks: "Still missing setting.", serious: true },
+    { key: "line-2", where: "b.ts:2", breaks: "Single-reviewer line fault.", serious: true },
+  ]);
+  rec = addReview(rec, 2, rev("opus", true, ""), [
+    { key: "1-astra-1", approved: true, where: "a.ts:1", breaks: "Still missing setting.", serious: true },
+  ]);
+
+  const fitsFinding = rec.findings.find(f => f.id === "1-astra-fits")!;
+  const repeatAstra = rec.findings.find(f => f.id === "2-astra-1")!;
+  const singleLine = rec.findings.find(f => f.id === "2-astra-2")!;
+
+  assert.equal(needsWrongCheck(rec, fitsFinding), true);
+  assert.equal(needsWrongCheck(rec, repeatAstra), true);
+  assert.equal(needsWrongCheck(rec, singleLine), false);
+
+  const bareWrong = { mark: "declined" as const, reason: "Lead says wrong.", proof: "a.ts:1", at: "2026-12-30T10:00:00Z", card: "" };
+  // Single-reviewer line-* still passes with proof alone
+  assert.equal(answerProblem(singleLine, bareWrong, rec), "");
+  // fits and multi-reviewer repeat are blocked without reviewer confirmation or owner card
+  assert.match(answerProblem(fitsFinding, bareWrong, rec), /Reviewer must check the proof/);
+  assert.match(answerProblem(repeatAstra, bareWrong, rec), /Reviewer must check the proof/);
+  assert.throws(() => addMark(rec, "1-astra-fits", bareWrong), /Reviewer must check the proof/);
+
+  // Reviewer agrees -> passes with no owner card
+  const agreed = { ...bareWrong, wrongCheck: { agreed: true, reviewer: "astra", reason: "Owner card allows it.", at: "2026-12-30T10:01:00Z" } };
+  assert.equal(answerProblem(fitsFinding, agreed, rec), "");
+  const afterAgree = addMark(rec, "1-astra-fits", agreed);
+  assert.equal(afterAgree.marks["1-astra-fits"].card, "");
+
+  // Reviewer disagrees -> blocked unless owner card is attached, and markQuestion explains the disagreement
+  const disagreed = { ...bareWrong, wrongCheck: { agreed: false, reviewer: "astra", reason: "Coordinator order is not owner approval.", at: "2026-12-30T10:01:00Z" } };
+  assert.match(answerProblem(repeatAstra, disagreed, rec), /disagreed/);
+  const q = markQuestion(rec, "2-astra-1", disagreed);
+  assert.match(q.decision, /reviewer astra still stands by this finding/);
+  assert.match(q.decision, /Coordinator order is not owner approval/);
+  assert.equal(answerProblem(repeatAstra, { ...disagreed, card: "card-123" }, rec), "");
+
+  // openReasons blocks a record containing an unconfirmed wrong mark on a multi-reviewer repeat
+  const unconfirmed = { ...rec, marks: { ...rec.marks, "2-astra-1": { ...bareWrong, round: 2 } } };
+  assert.ok(openReasons(unconfirmed, head2, intent, [{ name: "astra", model: "m" }, { name: "opus", model: "m" }]).some(r => r.includes("2-astra-1: Reviewer must check")));
 });

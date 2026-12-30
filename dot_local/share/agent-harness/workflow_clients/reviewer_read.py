@@ -133,10 +133,13 @@ def _antigravity(seat, request, data, folder):
 RUN = {"claudeAgent": _claude, "codex": _codex, "antigravity": _antigravity}
 
 
-def ask(request, data, accept):
-    """-> (what `accept` made of the answer, {"model", "tried": [(seat, why it failed)], "cost_usd" (None when the app names no price), "reader_s"}). `accept` gets the JSON object of the answer and raises ValueError, KeyError or TypeError when it is unusable."""
+def ask(request, data, accept, prefer=None):
+    """-> (what `accept` made of the answer, {"model", "seat", "tried": [(seat, why it failed)], "cost_usd" (None when the app names no price), "reader_s"}). `accept` gets the JSON object of the answer and raises ValueError, KeyError or TypeError when it is unusable."""
     tried, started = [], time.monotonic()
-    for seat in by_room(seats()):
+    ordered = by_room(seats())
+    if prefer:
+        ordered = [s for s in ordered if s["name"] == prefer] + [s for s in ordered if s["name"] != prefer]
+    for seat in ordered:
         try:
             with tempfile.TemporaryDirectory(prefix="reviewer-read-", ignore_cleanup_errors=True) as folder:
                 text, cost = RUN[seat["app"]](seat, request, json.dumps(data, ensure_ascii=False), folder)
@@ -146,5 +149,40 @@ def ask(request, data, accept):
         except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
             tried.append((seat["name"], str(exc)[:80] if type(exc) is ValueError else "no usable answer (%s)" % type(exc).__name__))
         else:
-            return answer, {"model": seat["model"], "tried": tried, "cost_usd": cost, "reader_s": round(time.monotonic() - started, 1)}
+            return answer, {"model": seat["model"], "seat": seat["name"], "tried": tried, "cost_usd": cost, "reader_s": round(time.monotonic() - started, 1)}
     raise NoAnswer(tried, round(time.monotonic() - started, 1))
+
+
+WRONG_CHECK_REQUEST = (
+    "You raised a review finding on a pull request. The lead marked it wrong and gave a rebuttal and evidence reference. "
+    "Decide whether the cited evidence proves your finding is factually wrong or already approved by the owner. "
+    "A T3 owner decision card (including one recorded by Main on the owner's behalf) counts as owner approval; "
+    "an order from the Coordinator or another agent, or a lead's opinion, is NOT proof. "
+    "Return ONLY valid JSON: {\"agreed\": true or false, \"reason\": \"one short plain sentence\"}."
+)
+
+
+def accept_wrong_check(answer):
+    if not isinstance(answer.get("agreed"), bool):
+        raise ValueError("agreed must be boolean")
+    reason = " ".join(str(answer.get("reason") or "").split())
+    if not reason:
+        raise ValueError("reason must be non-empty")
+    return {"agreed": answer["agreed"], "reason": reason}
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == "wrong-check":
+        payload = json.loads(sys.stdin.read())
+        prefer = payload.get("reviewer")
+        try:
+            found, rec = ask(WRONG_CHECK_REQUEST, payload, accept_wrong_check, prefer=prefer)
+        except NoAnswer as exc:
+            sys.stderr.write("No reviewer answered the wrong-proof check: %s\n" % exc)
+            sys.exit(1)
+        print(json.dumps({**found, "reviewer": rec["seat"], "model": rec["model"], "reader_s": rec["reader_s"]}, ensure_ascii=False))
+    else:
+        sys.stderr.write("Usage: reviewer_read.py wrong-check\n")
+        sys.exit(2)

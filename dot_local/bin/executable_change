@@ -288,7 +288,7 @@ function recordCut(record, finding, given) {
 function cutReport(record, open) {
   const { activeComments, approvedFinding, answerProblem, checkDelay, delayGroup, markKey, markQuestion } = require(root + "/change/review.ts");
   const { repo, pr, findings, marks } = record;
-  const missing = findings.filter(f => approvedFinding(f) && (!marks[f.id] || answerProblem(f, marks[f.id]))).map(f => f.id);
+  const missing = findings.filter(f => approvedFinding(f) && (!marks[f.id] || answerProblem(f, marks[f.id], record))).map(f => f.id);
   const report = { missing, lost: [], duplicates: [], waiting: [], approvals: [], listed: [], manual: [] };
   const released = readActionRows().findLast(row => row.action === "land" && row.repo === repo && row.stage === "result" &&
     row.outcome === "merged" && row.prs?.includes(pr));
@@ -337,7 +337,7 @@ function cutReport(record, open) {
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { activeComments, approvedFinding, answerProblem, addMark, markKey, markQuestion, needsAnswer, noted, openReasons, ownerQuestionProblem, refusedBefore, repairList } = require(root + "/change/review.ts");
+  const { activeComments, approvedFinding, answerProblem, addMark, markKey, markQuestion, needsAnswer, needsWrongCheck, noted, openReasons, ownerQuestionProblem, refusedBefore, repairList } = require(root + "/change/review.ts");
   const { landIo, readRecord, requiredReviewers } = require(root + "/workflow_clients/land-io.ts");
   const { reviewers } = loadSeatModels();
   let record = readRecord(repo, Number(arg));
@@ -371,8 +371,34 @@ async function settle() {
     let intentDoc = {};
     try { intentDoc = JSON.parse(fs.readFileSync(path.join(state, "intents", record.rounds.at(-1).intent + ".json"), "utf8")); } catch {}
     if (approved) {
-      if (choice === "wrong" && extra.length === 1 && !owner) given.proof = extra[0];
-      else if (choice === "cut" && extra.length === 3) {
+      if (choice === "wrong" && extra.length === 1) {
+        given.proof = extra[0];
+        if (needsWrongCheck(record, finding)) {
+          const prev = record.marks[id];
+          if (owner && prev?.wrongCheck && !prev.wrongCheck.agreed && prev.reason === reason && prev.proof === given.proof) {
+            given.wrongCheck = prev.wrongCheck;
+          } else if (!owner) {
+            const payload = JSON.stringify({
+              reviewer: finding.reviewer,
+              finding: { id: finding.id, key: finding.key, where: finding.where, breaks: finding.breaks, happens: finding.happens || "" },
+              intent: { lines: intentDoc.lines || [], exclusions: intentDoc.exclusions || [] },
+              reason,
+              proof: given.proof,
+            });
+            const out = execFileSync("python3", [path.join(root, "workflow_clients", "reviewer_read.py"), "wrong-check"], { input: payload, encoding: "utf8", timeout: 180_000 });
+            const checkedWrong = JSON.parse(out.trim());
+            given.wrongCheck = { agreed: !!checkedWrong.agreed, reviewer: checkedWrong.reviewer || finding.reviewer, reason: checkedWrong.reason || "", at: new Date().toISOString() };
+            if (given.wrongCheck.agreed) {
+              console.log("Reviewer " + given.wrongCheck.reviewer + " agreed " + id + " is wrong: " + given.wrongCheck.reason);
+            } else {
+              owner = true;
+              console.log("Reviewer " + given.wrongCheck.reviewer + " disagreed that " + id + " is wrong (" + given.wrongCheck.reason + "); asking the owner.");
+            }
+          }
+        } else if (owner) {
+          throw Error("Use fixed 'repair', wrong 'claim and rebuttal' 'evidence reference', or cut small|noticeable|safety|proof|cost 'loss' 'reason' 'recommendation'");
+        }
+      } else if (choice === "cut" && extra.length === 3) {
         const { small } = intentDoc;
         owner = owner || detail !== "small" || finding.serious || !!small;
         given.cut = { impact: detail, loss: extra[0], recommendation: extra[2], list: sittingItem(), comment: "pending" };
@@ -471,7 +497,7 @@ async function settle() {
       if (!active && group.length) console.log("Other findings and earlier answers");
       for (const { item, checks } of group) {
         const given = record.marks[item.id];
-        console.log([item.id, given && !answerProblem(item, given) ? (given.cut ? "cut " + given.cut.list + "/" + given.cut.comment : given.proof ? "wrong, evidence " + given.proof : given.mark) + (given.reason ? " (" + given.reason + ")" : "") : needsAnswer(item) ? "NOT MARKED" : "no mark needed", noted(item),
+        console.log([item.id, given && !answerProblem(item, given, record) ? (given.cut ? "cut " + given.cut.list + "/" + given.cut.comment : given.proof ? "wrong, evidence " + given.proof + (given.wrongCheck ? (given.wrongCheck.agreed ? " [reviewer agreed]" : " [reviewer disagreed]") : "") : given.mark) + (given.reason ? " (" + given.reason + ")" : "") : needsAnswer(item) ? "NOT MARKED" : "no mark needed", noted(item),
           ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks,
           item.happens && "occurs when: " + item.happens].filter(Boolean).join(" | "));
         for (const { reviewer, key, checked } of checks) console.log("  " + reviewer + " checked for " + key + " " + JSON.stringify(checked));

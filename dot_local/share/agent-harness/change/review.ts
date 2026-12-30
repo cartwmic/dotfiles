@@ -5,8 +5,10 @@ import { isFiller, type Intent } from "./intent.ts";
 export type Marking = "fixed" | "declined" | "follow-up";
 // `round` is the number of rounds there were when the lead marked it. A fix needs a later round.
 export type Cut = { impact: "small" | "noticeable" | "safety" | "proof" | "cost"; loss: string; recommendation: string; list: string; comment: string; replaces?: string };
+export type WrongCheck = { agreed: boolean; reviewer: string; reason: string; at: string };
 export type Mark = {
   proof?: string;
+  wrongCheck?: WrongCheck;
   cut?: Cut;
   mark: Marking;
   reason: string;
@@ -216,7 +218,7 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   const finding = record.findings.find(item => item.id === id);
   if (!finding) throw Error("No finding " + id);
   if (!["fixed", "declined", "follow-up"].includes(mark.mark)) throw Error("Mark " + id + " fixed, declined or follow-up");
-  const problem = answerProblem(finding, mark);
+  const problem = answerProblem(finding, mark, record);
   if (problem) throw Error(problem);
   const next = putMark(record, id, mark);
   if (next.marks[id].card && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
@@ -257,11 +259,30 @@ export function approvedFinding(item: Finding): boolean {
   return !!item.approved || item.key === "fits" || /^(line|exclusion)-[1-9]\d*$/.test(item.key);
 }
 
-export function answerProblem(item: Finding, answer: Omit<Mark, "round">): string {
+// Approved-line findings where a unilateral `wrong` mark must be confirmed by the reviewer who raised it:
+// any `fits` doubt, or a repeat of an earlier finding raised by 2+ distinct reviewers in the same round.
+export function needsWrongCheck(record: ReviewRecord, item: Finding): boolean {
+  if (!approvedFinding(item)) return false;
+  if (item.key === "fits") return true;
+  if (!record.findings.some(earlier => earlier.id === item.key)) return false;
+  const reviewers = new Set(record.findings.filter(f => f.round === item.round && f.key === item.key).map(f => f.reviewer));
+  return reviewers.size >= 2;
+}
+
+export function answerProblem(item: Finding, answer: Omit<Mark, "round">, record?: ReviewRecord): string {
   if (!approvedFinding(item)) return "";
   if (!answer.reason.trim()) return "Give a reason for " + item.id;
   if (answer.mark === "fixed") return "";
-  if (answer.mark === "declined") return answer.proof?.trim() ? "" : "Use wrong 'claim and rebuttal' 'evidence reference'";
+  if (answer.mark === "declined") {
+    if (!answer.proof?.trim()) return "Use wrong 'claim and rebuttal' 'evidence reference'";
+    if (record && needsWrongCheck(record, item)) {
+      if (answer.wrongCheck?.agreed || answer.card) return "";
+      return answer.wrongCheck
+        ? "Reviewer " + answer.wrongCheck.reviewer + " disagreed that " + item.id + " is wrong; fix it, mark it cut, or ask the owner"
+        : "Reviewer must check the proof before marking " + item.id + " wrong";
+    }
+    return "";
+  }
   const cut = answer.cut;
   if (!cut || !["small", "noticeable", "safety", "proof", "cost"].includes(cut.impact) ||
       !cut.loss.trim() || !cut.recommendation.trim() || !cut.list.trim() || !cut.comment.trim()) {
@@ -291,7 +312,7 @@ export function repairList(record: ReviewRecord) {
       if (sameScope || refersTo(item, earlier)) include(earlier);
     }
   };
-  for (const item of record.findings) if (needsAnswer(item) && (!record.marks[item.id] || answerProblem(item, record.marks[item.id]))) include(item);
+  for (const item of record.findings) if (needsAnswer(item) && (!record.marks[item.id] || answerProblem(item, record.marks[item.id], record))) include(item);
   const active = ordered.size;
   for (const item of record.findings) ordered.add(item);
   const ids = new Set(record.findings.map(item => item.id));
@@ -334,7 +355,7 @@ export function openReasons(record: ReviewRecord | null, head: string, intent: s
     else if (!mark) reasons.push(id + " is not marked");
     else if (mark.cut?.comment === "pending") reasons.push(id + ": repeat the cut answer to confirm the shared entry");
     else if (mark.mark !== "fixed" && !mark.reason.trim()) reasons.push(id + " is " + mark.mark + " without a reason");
-    else if (answerProblem(finding, mark)) reasons.push(id + ": " + answerProblem(finding, mark));
+    else if (answerProblem(finding, mark, record)) reasons.push(id + ": " + answerProblem(finding, mark, record));
     else if (mark.mark === "fixed" && mark.round >= record.rounds.length) reasons.push(id + " is marked fixed but not rechecked");
   }
   return reasons;
@@ -408,7 +429,7 @@ export function markKey(record: ReviewRecord, id: string): string {
 export function markQuestion(
   record: ReviewRecord,
   id: string,
-  mark: Pick<Mark, "mark" | "reason" | "at" | "cut" | "question" | "approveText" | "rejectText">,
+  mark: Pick<Mark, "mark" | "reason" | "at" | "cut" | "proof" | "wrongCheck" | "question" | "approveText" | "rejectText">,
 ) {
   const finding = record.findings.find(item => item.id === id)!;
   if (mark.cut) {
@@ -418,6 +439,15 @@ export function markQuestion(
     const approveText = mark.approveText?.trim() || "Accept this cut and merge the change as it is";
     const rejectText = mark.rejectText?.trim() || "Hold the merge and fix this gap first";
     return ownerQuestion(markKey(record, id) + mark.at, decision, mark.cut.recommendation, approveText, rejectText);
+  }
+  if (mark.wrongCheck && !mark.wrongCheck.agreed) {
+    const decision = mark.question?.trim()
+      || ("Go ahead although reviewer " + mark.wrongCheck.reviewer + " still stands by this finding? " +
+        trimPeriod(finding.breaks) + ". The lead called it wrong (" + trimPeriod(mark.reason) + "; proof: " +
+        trimPeriod(mark.proof ?? "") + "). The reviewer replied: " + trimPeriod(mark.wrongCheck.reason) + ".");
+    const approveText = mark.approveText?.trim() || "Accept leaving this unfixed and merge the change";
+    const rejectText = mark.rejectText?.trim() || "Hold the merge until this is fixed";
+    return ownerQuestion(markKey(record, id) + mark.at, decision, "Approve only if you accept leaving this unfixed.", approveText, rejectText);
   }
   const decision = mark.question?.trim()
     || ("Go ahead with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +

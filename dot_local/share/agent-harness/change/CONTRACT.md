@@ -401,7 +401,12 @@ one, use `change settle 42 <finding-id>` with one answer.
   is optional outside approved work. Reviewers receive it as a claim to verify.
   Long accounts stay available through `change settle`.
 - `wrong "claim and rebuttal" "evidence reference"` needs a checkable fact or
-  an applicable owner decision. The lead and Coordinator judge the evidence.
+  an applicable owner decision. For `fits` findings and repeats of an earlier
+  finding raised by two or more reviewers in the same round, `change settle`
+  asks the reviewer who raised it whether the cited evidence settles that one
+  finding (an order from an agent or a lead's opinion is not proof). If the
+  reviewer agrees, the mark passes with no owner card; if the reviewer
+  disagrees, `change settle` opens an owner card.
 - `cut small|noticeable|safety|proof|cost "loss" "why" "recommendation"` reads
   the shared list named in the Coordinator's private STATE.md. It writes one
   comment for the finding and reads it back before completing the answer.
