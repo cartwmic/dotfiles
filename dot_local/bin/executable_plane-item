@@ -861,6 +861,130 @@ def handoff_fields(description, comments):
     return {"request": request, "handoff": last_handoff(written), "card": card, "words": words, "lead": lead, "wake_id": wake_id}
 
 
+def thread_aliases(tid):
+    tid = (tid or "").strip()
+    if not tid:
+        return set()
+    return {tid, tid[4:]} if tid.startswith("mcp:") else {tid, "mcp:" + tid}
+
+
+def valid_answer_body(body):
+    if not isinstance(body, dict):
+        return False
+    if "release" in body:
+        return body.get("release") is True
+    choice = (body.get("choice") or "").strip()
+    if body.get("answered") is not True or not choice or choice.lower() == "dismissed":
+        return False
+    text = body.get("text") or ""
+    return "REASON MISSING" not in text and "NOT A LISTED CHOICE" not in text
+
+
+def forwarded_match(answer, forwarder, messages):
+    if not answer:
+        return False
+    started_at, body = answer
+    if not valid_answer_body(body):
+        return False
+    want = (body.get("text") or "").strip()
+    if not want:
+        return False
+    allowed = thread_aliases(forwarder)
+    return any(
+        created_at >= started_at
+        and (not sender or sender in allowed)
+        and want in (text or "")
+        for created_at, sender, text in messages
+    )
+
+
+def load_answered_step(conn, card):
+    row = conn.execute(
+        "SELECT started_at, result_json FROM workflow_steps WHERE run_id = ? AND name = 'log-answered' AND status = 'completed' LIMIT 1",
+        (card,),
+    ).fetchone()
+    return (row[0], json.loads(row[1] or "null")) if row else None
+
+
+def forwarded_answer(conn, card, receipt):
+    answer = load_answered_step(conn, card)
+    recipients = sorted(thread_aliases(receipt.get("recipient")))
+    if not answer or not recipients:
+        return False
+    args = ",".join("?" for _ in recipients)
+    messages = conn.execute(f"""
+        SELECT created_at, json_extract(payload_json, '$.senderThreadId'), json_extract(payload_json, '$.text')
+        FROM orchestration_v2_projection_messages
+        WHERE thread_id IN ({args}) AND role = 'user'""", recipients).fetchall()
+    return forwarded_match(answer, receipt.get("forwarder"), messages)
+
+
+def card_is_delivered(card, delivered):
+    if not card:
+        return False
+    if card in delivered:
+        return True
+    return len(card) >= 8 and any(d.startswith(card) for d in delivered)
+
+
+def apply_delivered(rows, delivered):
+    for row in rows:
+        if card_is_delivered(row.get("card", ""), delivered):
+            row["owner_released"] = row["card"]
+    for row in rows:
+        if wait_kind(row.get("handoff", "")) == "card":
+            card = row["handoff"].rsplit(" ", 1)[-1]
+            if card_is_delivered(card, delivered):
+                row["handoff"] = "Given to: " + row["lead"] if row["lead"] else ""
+                row["released"] = card
+    return rows
+
+
+def release_answers(rows):
+    waits = [(row, row["handoff"].rsplit(" ", 1)[-1]) for row in rows if wait_kind(row.get("handoff", "")) == "card"]
+    full_ids = {card for _, card in waits}
+    prefixes = set()
+    for row in rows:
+        card = row.get("card", "")
+        if len(card) == 32:
+            full_ids.add(card)
+        elif 8 <= len(card) < 32:
+            prefixes.add(card)
+    db = Path.home() / ".t3/userdata/statev2.sqlite"
+    if (not full_ids and not prefixes) or not db.is_file():
+        return rows
+    delivered = set()
+    try:
+        conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+        try:
+            clauses, params = [], []
+            if full_ids:
+                clauses.append("run_id IN (" + ",".join("?" for _ in full_ids) + ")")
+                params.extend(sorted(full_ids))
+            for prefix in sorted(prefixes):
+                clauses.append("run_id LIKE ?")
+                params.append(prefix + "%")
+            where = " OR ".join(clauses)
+            for card, result in conn.execute(f"""
+                    SELECT run_id, result_json FROM workflow_steps WHERE ({where})
+                    AND name = 'reply' AND status = 'completed'""", params):
+                receipt = json.loads(result or "null") or {}
+                if receipt.get("ok") is True:
+                    if receipt.get("release") is True:
+                        delivered.add(card)
+                    elif "release" not in receipt:
+                        ans = load_answered_step(conn, card)
+                        if ans and valid_answer_body(ans[1]):
+                            delivered.add(card)
+                elif receipt.get("recipient") and forwarded_answer(conn, card, receipt):
+                    delivered.add(card)
+        finally:
+            conn.close()
+    except (sqlite3.Error, ValueError) as exc:
+        raise Failure(f"cannot read decision deliveries: {exc}") from exc
+    return apply_delivered(rows, delivered)
+
+
 def read_handoffs(plane, project_id, rows, prior, entries=None):
     def read(row):
         cached = prior.get(row["key"], {})
@@ -868,7 +992,7 @@ def read_handoffs(plane, project_id, rows, prior, entries=None):
                 and cached.get("reader") == HANDOFF_READER and cached.get("key") == row["key"]
                 and isinstance(cached.get("request"), bool) and isinstance(cached.get("handoff"), str)
                 and cached.get("words") and "lead" in cached and "wake_id" in cached):
-            return cached
+            return cached.copy()
         entry = entries[row["key"]] if entries is not None else plane.lookup(row["key"])[1]
         comments = plane.comments(project_id, entry["id"])
         fields = handoff_fields(entry.get("description_html"), comments)
@@ -876,7 +1000,8 @@ def read_handoffs(plane, project_id, rows, prior, entries=None):
                 "updated_at": row["updated_at"], "created_at": row["created_at"]}
 
     with ThreadPoolExecutor(5) as pool:
-        return list(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
+        out = list(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
+    return release_answers(out)
 
 
 def snapshot_items(rows, entries):
@@ -922,7 +1047,7 @@ def with_comments(plane, project_id, rows, entries, since):
     return [row for _, _, row in done]
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False, snapshot=False, comments_since=None):
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
@@ -937,7 +1062,7 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
     rows = []
     for entry in sorted(entries, key=lambda e: (e.get("sequence_id") is None, e.get("sequence_id") or 0)):
         state = state_by_id.get(entry.get("state"), {})
-        if wanted_state is not None and entry.get("state") != wanted_state and not (leads and state.get("group") in ("started", "completed")):
+        if wanted_state is not None and entry.get("state") != wanted_state and not (leads and state.get("group") in ("started", "completed")) and not (include_backlog and state.get("group") == "backlog"):
             continue
         if leads and state.get("group") == "completed":
             rows.append({"key": "%s-%s" % (project.upper(), entry["sequence_id"]), "group": "completed"})
@@ -963,6 +1088,7 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
             "created_at": str(entry.get("created_at") or ""),
             "updated_at": str(entry.get("updated_at") or ""),
         })
+    by_key = {f"{project.upper()}-{e['sequence_id']}": e for e in entries}
     if leads:
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         try:
@@ -970,17 +1096,28 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, snap
         except (OSError, ValueError):
             cached = {}
         active = [r for r in rows if r["group"] not in ("completed", "cancelled")]
-        by_key = {f"{project.upper()}-{e['sequence_id']}": e for e in entries}
         external = {}
         for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key), strict=True):
             row["handoff"] = info["handoff"]
             row["lead"] = info.get("lead", "")
+            if info.get("owner_released"):
+                row["waits_for_owner"] = False
+            if info.get("released"):
+                row["released"] = info["released"]
+            if (info.get("released") or info.get("owner_released")) and row["group"] == "unstarted" and row["lead"]:
+                row["group"] = "started"
             row["wake_id"] = info.get("wake_id") or row["updated_at"]
             dependency = row["handoff"].rpartition(", until ")[2]
             if wait_kind(row["handoff"]) == "item" and not dependency.startswith(project.upper() + "-"):
                 if dependency not in external:
                     external[dependency] = plane.group(*plane.lookup(dependency)) == "completed"
                 row["dependency_done"] = external[dependency]
+    elif prior is None and not snapshot and not comments_since:
+        owner_rows = [r for r in rows if r.get("waits_for_owner") and r["group"] not in ("completed", "cancelled") and r["key"] in by_key]
+        if owner_rows:
+            for row, info in zip(owner_rows, read_handoffs(plane, project_id, owner_rows, {}, by_key), strict=True):
+                if info.get("owner_released") and wait_kind(info["handoff"]) != "card":
+                    row["waits_for_owner"] = False
     if snapshot:
         return snapshot_items(rows, entries)
     if comments_since:
@@ -1175,6 +1312,7 @@ def parser():
     p.add_argument("--state", help='filter to one state name (case-insensitive), for example "Todo"')
     p.add_argument("--json", action="store_true", help="print items as a JSON array")
     p.add_argument("--leads", action="store_true", help="include started jobs with their handoffs and completed keys")
+    p.add_argument("--include-backlog", action="store_true", help="include backlog rows for the lead summary")
     p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
     p.add_argument("--snapshot", action="store_true", help="return open items with descriptions and no comments as JSON in one pass")
     p.add_argument("--comments-since", metavar="DAY", help="return the items changed since YYYY-MM-DD with their text and comments as JSON in one pass")
@@ -1208,6 +1346,8 @@ def main(argv=None):
         elif args.command == "list":
             if not re.fullmatch(PROJECT, args.item):
                 raise Usage("project must be an identifier such as WORK, not %r" % args.item)
+            if args.include_backlog and not args.leads:
+                raise Usage("--include-backlog needs --leads")
             if args.state is not None and not args.state.strip():
                 raise Usage("--state must name a state")
             if args.comments_since is not None and (not re.fullmatch(r"\d{4}-\d\d-\d\d", args.comments_since) or args.handoffs or args.leads or args.snapshot):
@@ -1239,9 +1379,10 @@ def main(argv=None):
                 args.json = True
             if args.snapshot or args.comments_since:
                 args.json = True
-            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, snapshot=args.snapshot, comments_since=args.comments_since)
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
+            extra["released"] = [row["key"] for row in rows if row.get("released")]
             if args.json:
                 print(json.dumps(rows))
             else:
