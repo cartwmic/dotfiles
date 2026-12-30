@@ -33,10 +33,10 @@ priv fn chats() -> Map<str, Chat> {
         "answer", "", "Answer", made.clone(), "0", "",
     ])
     take_messages(mut book, [
-        "lead", "lead-2026-01-01T10", "2026-01-01T10:10:00Z", "0", "Job: AGENT-1",
-        "review", "review-2026-01-02T12", "2026-01-02T12:10:00Z", "0", "Job: as lead at 2026-01-01T12:00:00Z",
+        "lead", "lead-2026-01-01T10", "2026-01-01T10:10:00Z", "chat", "Job: AGENT-1",
+        "review", "review-2026-01-02T12", "2026-01-02T12:10:00Z", "chat", "Job: as lead at 2026-01-01T12:00:00Z",
     ])
-    take_messages(mut book, ["answer", "answer-2026-01-02T13", "2026-01-02T13:10:00Z", "0", "Job: AGENT-1, AGENT-2"])
+    take_messages(mut book, ["answer", "answer-2026-01-02T13", "2026-01-02T13:10:00Z", "chat", "Job: AGENT-1, AGENT-2"])
     book
 }
 
@@ -86,8 +86,8 @@ test "every task is listed, however many" {
     let book: Map<str, Chat> = Map.new()
     for n in 100u64..140u64 {
         turn(mut m, "c${n}", "2026-01-01T10", 1u64, "codex", "m")
-        take_chats(mut book, ["c${n}", "", "Work", "2026-01-01T09:00:00Z", "0", ""])
-        take_messages(mut book, ["c${n}", "c${n}-2026-01-01T10", "2026-01-01T10:10:00Z", "0", "Item: AGENT-${n}"])
+        take_chats(mut book, ["c${n}", "", "Work", "2026-01-01T09:00:00Z", "chat", ""])
+        take_messages(mut book, ["c${n}", "c${n}-2026-01-01T10", "2026-01-01T10:10:00Z", "chat", "Item: AGENT-${n}"])
     }
     let costs = cost_rows(m.costs, m.total)?
     let w = written("2026-01-01", "2026-01-01", false, m.total, "0", costs, Read { turns: m.turns, spans: m.spans, no_count: 0u64 }, book)

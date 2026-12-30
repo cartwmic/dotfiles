@@ -287,6 +287,20 @@ class TaskCostCli(unittest.TestCase):
         self.assertEqual(self.placed("two", "2026-01-02"), [("AGENT-1", "written"), ("AGENT-1", "inherited"), ("AGENT-2", "written"),
                                                             ("several jobs", "several jobs"), ("AGENT-2", "inherited")])
 
+    def test_a_wake_copied_into_a_question_keeps_the_question_on_the_new_job(self) -> None:
+        self.chat("woken", "Woken")
+        self.message("woken", "2026-01-02T01", "Seat: Lead\nJob: AGENT-1", starts="2026-01-02T01", senderThreadId="lead")
+        self.message("woken", "2026-01-02T02", "Job: AGENT-2\nNext.", starts="2026-01-02T02", senderThreadId="lead")
+        wake = "The job finished.\nJob: as woken at 2026-01-02T01:15:00Z\nSeat: as woken"
+        self.message("woken", "2026-01-02T03", wake, starts="2026-01-02T03", createdBy="agent")
+        self.message("woken", "2026-01-02T04", "Job: AGENT-2\nGo on.", starts="2026-01-02T04", senderThreadId="lead")
+        self.message("woken", "2026-01-02T05", "Why did this come?\n" + wake, starts="2026-01-02T05", createdBy="agent", senderThreadId="lead")
+        self.message("woken", "2026-01-02T06", "Why did this come?\n" + wake, starts="2026-01-02T06", createdBy="user")
+        for hour in range(1, 7):
+            self.turn("woken", f"2026-01-02T0{hour}", 1)
+        self.assertEqual(self.placed("woken", "2026-01-02"), [("AGENT-1", "written"), ("AGENT-2", "written"), ("AGENT-1", "written"), ("AGENT-2", "written"),
+                                                              ("AGENT-2", "inherited"), ("several jobs", "several jobs")])
+
     def test_a_helpers_report_that_quotes_a_job_line_gives_no_job(self) -> None:
         self.message("lead", "2026-01-02T01", "Delegated task [completed]:\nThe brief is\nJob: AGENT-7", starts="2026-01-02T01", delegatedCompletion={"taskId": "x"})
         self.turn("lead", "2026-01-02T01", 1)
