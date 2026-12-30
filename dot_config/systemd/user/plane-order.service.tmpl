@@ -7,6 +7,6 @@ Description=plane-order (the priority in Plane orders the agent jobs)
 [Service]
 Type=oneshot
 Nice=10
-TimeoutStartSec=120
+TimeoutStartSec=240
 Environment=PATH={{ $home }}/.local/share/op-shim:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.local/share/blood/bin/plane-order run
