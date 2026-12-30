@@ -276,6 +276,8 @@ class PaceCheckCli(unittest.TestCase):
                     if len(calls) > 2:
                         t3_store.update(home, "orchestration_v2_projection_runs", "run_id", "run-" + cmd["threadId"],
                                         status="interrupted", completed_at="2026-12-28T06:00:01Z")
+                        t3_store.update(home, "orchestration_v2_projection_runs", "run_id", "run-waiting",
+                                        status="completed", completed_at="2026-12-28T06:00:01Z")
                     reply = json.dumps({"_tag": "Exit", "requestId": request["id"], "exit": {"_tag": "Success"}}).encode()
                     self.wfile.write(bytes([129, len(reply)]) + reply)
 
@@ -290,8 +292,14 @@ class PaceCheckCli(unittest.TestCase):
         pending = self.run_cli("stop", "gemini", extra_env={**env, "PATH": f"{self.dir}:{os.environ['PATH']}"})
         self.assertEqual(pending.returncode, 1, pending.stderr)
         self.assertIn("interrupt pending:busy", pending.stderr)
+        self.assertIn("interrupt pending:waiting", pending.stderr)
         self.assertIn("threads=0", pending.stderr)
         self.assertEqual(json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"], "chats-not-stopped")
+        # Release-next must refuse while a queued T3 run on the plan has not finished draining to the hold file.
+        refused_rel = self.run_cli("release-next", "gemini", extra_env=env)
+        self.assertEqual(refused_rel.returncode, 1, refused_rel.stdout)
+        self.assertIn("waiting", refused_rel.stderr)
+        self.assertEqual(json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"], "pending-queued")
         from time import monotonic
         before = monotonic()
         stop = self.run_cli("stop", "gemini", extra_env=env)
@@ -423,14 +431,18 @@ print(json.dumps({'structuredContent': out}))
                 self.assertEqual(row["outcome"], expect_outcome)
                 if expect_rc == 0:
                     self.assertIn("run_and_wake=0", stop.stdout)
+                    # Use fresh state for push-watch so it must prove a new Darwin stop rather than reusing the earlier log.
+                    self.state_dir = self.dir / ("state-watch-" + os_name)
                     self.sends_log.unlink(missing_ok=True)
                     Path(str(self.sends_log) + ".sample").unlink(missing_ok=True)
-                    watch = self.run_cli("push-watch", "codex", extra_env={
+                    watch = self.run_cli("push-watch", "codex", now="2026-12-28T06:10:00Z", extra_env={
                         "T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": "",
                         "PATH": str(no_sys), "COORD_STOP": str(self._binary),
                     })
                     self.assertEqual(watch.returncode, 0, watch.stderr)
                     self.assertEqual(len(self.sends_log.read_text().splitlines()), 1)
+                    watch_rows = [json.loads(line) for line in (self.state_dir / "log.jsonl").read_text().splitlines()]
+                    self.assertTrue(any(r["action"] == "stop" and r["outcome"] == "ok" for r in watch_rows))
                 else:
                     self.assertIn("systemctl", stop.stderr)
 
@@ -449,12 +461,20 @@ print(json.dumps({'structuredContent': out}))
         self._add_run("queued", tid, "codex", "gpt", "2026-12-28T05:55:00Z", None)
         t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "queued", status="queued")
         bridge = _write_fake_bin(self.dir / "bridge", """echo '{"structuredContent":{"threads":[]}}'""")
+        _write_fake_bin(self.dir / "sleep", "exit 1")
+        # While the queued run has not drained out of T3 yet, stop must not claim success.
+        still_queued = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": "",
+                                                                "PATH": f"{self.dir}:{os.environ['PATH']}"})
+        self.assertEqual(still_queued.returncode, 1, still_queued.stdout)
+        self.assertIn(f"interrupt pending:{tid}", still_queued.stderr)
         with subprocess.Popen([str(self._binary), "hook", "codex"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               text=True, env=self.cli_env(extra_env={"T3CODE_THREAD_ID": tid})) as hook:
             hook.stdin.write('{"prompt":"queued order"}')
             hook.stdin.flush()
-            stop = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": ""})
             output, _ = hook.communicate(timeout=15)
+        t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "queued",
+                        status="completed", completed_at="2026-12-28T06:00:01Z")
+        stop = self.run_cli("stop", "codex", extra_env={"T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": ""})
         self.assertEqual(hook.returncode, 0)
         self.assertEqual(json.loads(output)["decision"], "block")
         held, = json.loads((self.state_dir / "queue.json").read_text())["held"]
@@ -1673,8 +1693,9 @@ print(json.dumps({'structuredContent': out}))
         self.assertEqual(stop_refused.returncode, 1)
         self.assertIn("thread:t-cx-refused", stop_refused.stderr)
 
-        # Lead-spawned helper: interrupt succeeds without needing task_cancel (which only the delegating parent can call).
+        # Lead-spawned helper: interrupt (stop=false) succeeds without ever calling task_cancel.
         helper = "thread:delegated-task:lead-helper"
+        mcp_log.unlink(missing_ok=True)
         mcp_state.write_text(json.dumps({
             "local_threads": [{"threadId": helper, "providerInstanceId": "codex"}],
             "refuse_cancel": True,
@@ -1684,27 +1705,19 @@ print(json.dumps({'structuredContent': out}))
         })
         self.assertEqual(helper_ok.returncode, 0, helper_ok.stderr)
 
-        # Delegated helper fallback: when interrupt fails, task_cancel is tried; fails closed only if both fail.
+        # If interrupt fails on a delegated helper, stop fails closed without calling task_cancel (which stops descendants across plans).
         mcp_state.write_text(json.dumps({
             "local_threads": [{"threadId": helper, "providerInstanceId": "codex"}],
             "refuse_thread": helper,
             "refuse_cancel": False,
         }))
-        fallback_ok = self.run_cli("stop", "codex", extra_env={
+        helper_refused = self.run_cli("stop", "codex", extra_env={
             "T3_ACP_MCP_NODE": str(fake_mcp), "T3_ACP_MCP_ENTRYPOINT": "",
         })
-        self.assertEqual(fallback_ok.returncode, 0, fallback_ok.stderr)
-
-        mcp_state.write_text(json.dumps({
-            "local_threads": [{"threadId": helper, "providerInstanceId": "codex"}],
-            "refuse_thread": helper,
-            "refuse_cancel": True,
-        }))
-        both_refused = self.run_cli("stop", "codex", extra_env={
-            "T3_ACP_MCP_NODE": str(fake_mcp), "T3_ACP_MCP_ENTRYPOINT": "",
-        })
-        self.assertEqual(both_refused.returncode, 1, both_refused.stderr)
-        self.assertIn(helper, both_refused.stderr)
+        self.assertEqual(helper_refused.returncode, 1, helper_refused.stderr)
+        self.assertIn(helper, helper_refused.stderr)
+        helper_calls = [json.loads(line) for line in mcp_log.read_text(encoding="utf-8").splitlines()]
+        self.assertFalse(any(c["tool"] == "task_cancel" for c in helper_calls))
 
         # 4) While codex is stopped: ordinary turns, routine Coordinator tasks, AND owner card answers are blocked;
         #    Pre-assigned item rank (`item:AGENT-999` rank 1) is promoted even when first turn arrives while stopped.

@@ -2408,17 +2408,7 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
         if save_stop(paths, plan, reason, matched_tids.view_of(), true, now, timer) != 0 { return 1 }
         for tid in matched_tids {
             let etid = std.json.encode(tid)
-            let int_ok = acp_mcp_call("t3_thread_interrupt", "{\"threadId\":$etid,\"stop\":false,\"reason\":${std.json.encode(reason)}}").is_some()
-            let stopped = if int_ok {
-                true
-            } else if tid.starts_with("thread:delegated-task:") {
-                let rest = tid[22u64..tid.len()]
-                let task_id = "node:delegated-task:$rest"
-                acp_mcp_call("task_cancel", "{\"taskId\":${std.json.encode(task_id)},\"reason\":${std.json.encode(reason)}}").is_some()
-            } else {
-                false
-            }
-            if stopped {
+            if acp_mcp_call("t3_thread_interrupt", "{\"threadId\":$etid,\"stop\":false,\"reason\":${std.json.encode(reason)}}").is_some() {
                 stopped_threads.push(tid.clone())
             } else {
                 failed_threads += 1u64
@@ -2433,7 +2423,7 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     loop {
         let pending: Vec<str> = []
         if !env_or("T3_ACP_MCP_NODE", "").is_empty() {
-            match bridge_chats(plan, exempt_threads.view_of(), false) {
+            match bridge_chats(plan, exempt_threads.view_of(), true) {
                 .Ok(ids) => { pending = ids }
                 .Err(err) => {
                     failed_hosts += 1u64
@@ -2452,7 +2442,7 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
             }
             .Ok(runs) => {
                 for run in runs {
-                    if run.status != "queued" && !pending.contains(run.thread_id) {
+                    if !pending.contains(run.thread_id) {
                         pending.push(run.thread_id.clone())
                     }
                 }
@@ -2497,6 +2487,30 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
     let plan = canonical_plan_arg(args[1])
     let utc = std.time.format_rfc3339(now)
     let now_ms = ts_ms(now)
+    let exempt: Vec<str> = []
+    let main_id = env_or("PACE_CHECK_MAIN_THREAD_ID", "")
+    if !main_id.is_empty() { exempt.push(main_id) }
+    let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", "")
+    if !coord_id.is_empty() { exempt.push(coord_id) }
+    if (try { std.sys.Fs.exists(paths.t3_db)? } catch { std.sys.IoError { .. } => false }) {
+        if query_active_runs_for_plan(paths, plan, exempt.view_of()) is .Ok(runs) {
+            let queued_ids: Vec<str> = []
+            for run in runs {
+                if (run.status == "queued" || run.status == "starting" || run.status == "preparing") && !queued_ids.contains(run.thread_id) {
+                    queued_ids.push(run.thread_id.clone())
+                }
+            }
+            if !queued_ids.is_empty() {
+                let joined = std.text.join(queued_ids, ",")
+                let row = simple_log(utc, "release-next", "pending-queued", timer.elapsed_ms())
+                row.plan = .Some(plan.clone())
+                row.error = .Some("queued T3 runs still draining: $joined")
+                append_log(paths, row)
+                std.sys.Stdio.eprintln("pace-check release-next: $plan still has queued T3 runs waiting to save ($joined); retry shortly")
+                return 1
+            }
+        }
+    }
     let next_tid: Option<str> = .None
     if acquire_lock(paths) is .Some(lk) {
         match read_queue_strict(paths) {
