@@ -29,7 +29,7 @@ exec jq -s {{ if eq .profile "personal" }}--arg t3text {{ includeTemplate "shquo
 {{- if eq .profile "personal" }}
   | .["pace-check"] = {
       enabled: true,
-      PreInvocation: [{type: "command", command: "[ -f \"$HOME/.config/agent-harness/pace-check.off\" ] && { printf '{}'; exit 0; }; b=\"$HOME/.local/share/blood/bin/pace-check\"; [ -x \"$b\" ] || { printf '{}'; exit 0; }; \"$b\" hook antigravity || printf '{}'", timeout: 15}]
+      PreInvocation: [{type: "command", command: "b=\"$HOME/.local/share/blood/bin/pace-check\"; [ -x \"$b\" ] || { printf '{}'; exit 0; }; \"$b\" hook antigravity || printf '{}'", timeout: 15}]
     }
 {{- end }}
 '
