@@ -2039,7 +2039,7 @@ class InFlightCLI(FleetCase):
         extra_env = dict(
             FLEET_VIEW_PACE_CHECK_BIN=str(pc),
             FLEET_VIEW_WATCHDOG_ALERTED=str(handoffs),
-            FLEET_VIEW_OWNER_CONTEXT="0",
+            FLEET_VIEW_OWNER_CONTEXT="1",
             T3CODE_THREAD_ID="main-thread",
         )
         r_ok = self.run_view("--card", "2", **extra_env)
@@ -2050,11 +2050,26 @@ class InFlightCLI(FleetCase):
         self.assertIn("Missing: Need cost note", r_ok.stdout)
         self.assertIn("Also: Also check logs", r_ok.stdout)
         self.assertNotIn("Owner context (", r_ok.stdout)
-        # replyThreadId fallback (3-astra-5): resolves owner from thread_titles when card has no board item
-        self.assertEqual(
-            fleet_view.resolve_need_owner({"item": "", "reply_thread_id": "lead-801"}, {}, {"lead-801": "Pump repair lead (AGENT-801)"}, {}),
-            "Pump repair lead (AGENT-801)",
-        )
+        # replyThreadId fallback (3-astra-5) end-to-end through --card when card has no board item
+        self.oi["json"]["stdout"] = json.dumps([
+            dict(card_entry("run-2", "Switch the nightly backup window?", recommendation="Yes: safe.", asked="2026-12-25T10:00:00Z"),
+                 item="", replyThreadId="lead-801"),
+        ])
+        r_reply_owner = self.run_view("--card", "2", **extra_env)
+        self.assertEqual(r_reply_owner.returncode, 0, r_reply_owner.stderr)
+        self.assertIn("After your answer: Pump repair lead (AGENT-801)", r_reply_owner.stdout)
+        # open-items failure returns exit 1 error instead of "no open question" (1-astra-6)
+        self.oi["json"]["exit"] = 1
+        self.oi["json"]["stderr"] = "open-items unavailable"
+        r_oi_err = self.run_view("--card", "2", **extra_env)
+        self.assertEqual(r_oi_err.returncode, 1)
+        self.assertIn("Could not read open questions", r_oi_err.stderr)
+        self.oi["json"]["exit"] = 0
+        self.oi["json"]["stderr"] = ""
+        self.oi["json"]["stdout"] = json.dumps([
+            dict(card_entry("run-2", "Switch the nightly backup window?", recommendation="Yes: safe.", asked="2026-12-25T10:00:00Z"),
+                 item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
+        ])
         r_retired = self.run_view("--card", "1", **extra_env)
         self.assertEqual(r_retired.returncode, 2)
         self.assertIn("no open question with fixed number 1", r_retired.stderr)

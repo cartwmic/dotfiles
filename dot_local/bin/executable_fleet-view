@@ -1847,7 +1847,8 @@ def card_cmd(now, row, n):
     if card_story is None:
         raise Failure("card_story module unavailable")
     data = gather(now, now - timedelta(days=3))
-    open_err = (data.get("errors") or {}).get("open")
+    errs = data.get("errors") or {}
+    open_err = errs.get("open_items") or errs.get("open")
     if open_err:
         raise Failure("Could not read open questions: %s" % open_err)
     try:
@@ -1890,8 +1891,6 @@ def card_cmd(now, row, n):
     except (OSError, ValueError):
         pass
     target["owner"] = resolve_need_owner(target, data.get("handoffs"), thread_titles, plane_items_map)
-    # Omit writer-only Owner context block from paste-ready --card N output so Main pastes it clean.
-    target.pop("context_lines", None)
     print_lines(need_lines(target, now, expand_cached=True))
     row.update(outcome="ok", item=target["runId"])
     return 0

@@ -436,7 +436,24 @@ def main(
             else:
                 system1_rules = list(STOP_RULES.keys())
 
+            def _run_main_reply_guard(reply_text: str, *, is_retry: bool) -> str | None:
+                try:
+                    clients_dir = str(Path(__file__).resolve().parents[2] / "workflow_clients")
+                    if clients_dir not in sys.path:
+                        sys.path.insert(0, clients_dir)
+                    import main_reply_guard
+                    return main_reply_guard.check_main_reply(reply_text, session=session, is_retry=is_retry)
+                except Exception as exc:
+                    try:
+                        import main_reply_guard as _mrg
+                        _mrg.log_guard_event({"outcome": "error", "session": session, "is_retry": is_retry, "error": str(exc)[:200]})
+                    except Exception:
+                        pass
+                    return None
+
             if stop_hook_active:
+                if text.strip():
+                    _run_main_reply_guard(text, is_retry=True)
                 log.record_action(
                     action_id=_new_id(),
                     utc=_utc_now(),
@@ -458,6 +475,7 @@ def main(
                 _maybe_kick_main_turn_sync()
                 return 0
 
+            guard_reason = _run_main_reply_guard(text, is_retry=False)
             seat_skip = None if args.message_file else stop_seat_skip(
                 os.environ.get("T3CODE_THREAD_ID"),
                 session_id=stdin_session or session,
@@ -479,11 +497,14 @@ def main(
                 seat_skip=seat_skip,
             )
             refused = [o for o in outcomes if o.exit_code != 0]
+            if guard_reason:
+                print(guard_reason, file=sys.stderr)
             for o in refused:
                 print(o.message, file=sys.stderr)
-            if not refused:
-                _maybe_kick_main_turn_sync()
-            return 2 if refused else 0
+            if guard_reason or refused:
+                return 2
+            _maybe_kick_main_turn_sync()
+            return 0
 
         if args.cmd == "intent":
             asks_text = args.asks.read_text(encoding="utf-8") if args.asks else "(none provided)"

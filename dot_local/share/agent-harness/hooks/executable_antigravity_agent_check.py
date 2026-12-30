@@ -70,20 +70,8 @@ def decide(raw):
     text = last_reply(path) if isinstance(path, str) else None
     if not text:
         return {}
-    is_retry = continuing(data)
-    if not is_retry:
-        try:
-            clients_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workflow_clients")
-            if clients_dir not in sys.path:
-                sys.path.insert(0, clients_dir)
-            import main_reply_guard
-            guard_reason = main_reply_guard.check_main_reply(text)
-            if guard_reason:
-                return {"decision": "continue", "reason": guard_reason}
-        except Exception:
-            pass
     session = data.get("conversationId") if isinstance(data.get("conversationId"), str) else ""
-    payload = {"hook_event_name": "Stop", "session_id": session, "last_assistant_message": text, "stop_hook_active": is_retry}
+    payload = {"hook_event_name": "Stop", "session_id": session, "last_assistant_message": text, "stop_hook_active": continuing(data)}
     stdin = json.dumps(payload)
     result = subprocess.run([agent_check_bin(), "stop"], input=stdin, capture_output=True, text=True, timeout=TIMEOUT)
     if result.returncode == 2 and result.stderr.strip():

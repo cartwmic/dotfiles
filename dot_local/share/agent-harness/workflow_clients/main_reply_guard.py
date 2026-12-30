@@ -1,7 +1,7 @@
-"""Plain-code (no-model) guard ensuring every Main reply that mentions an open decision card number includes its full story and choices.
+"""Plain-code (no-model) guard ensuring every Main reply that mentions an open decision/gate number includes its full story, advice, and choices.
 
-Personal profile only. Called from Antigravity's Stop hook (antigravity_agent_check.py) ONLY when the active thread is Main.
-Never calls an AI model. Logs every check (pass, continue, skip, error) as one JSON line to
+Personal profile only. Called from `agent-check stop` (shared by Claude Code, Antigravity, Codex, and Cursor)
+ONLY when the active thread is Main. Never calls an AI model. Logs every check as one JSON line to
 `<state>/agent-harness/main-reply-guard.jsonl`.
 """
 from __future__ import annotations
@@ -12,7 +12,10 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
+import time
+import uuid
+
+OWNER_MOVERS = frozenset({"owner", "both", "owner-or-agent"})
 
 # Patterns that look like numbers in prose/markdown/links but are NOT open decision card numbers.
 _URL_OR_CODE_RE = re.compile(
@@ -40,16 +43,20 @@ _UNIT_RE = re.compile(
     r"drives?|disks?|bays?|ports?|cords?|outlets?|plugs?|batteries|sensors?|units?|times?|tries)\b",
     re.I,
 )
-_RANGE_RE = re.compile(r"\b(\d{1,4})\s*(?:[-–—]|to|through)\s*(\d{1,4})\b", re.I)
-_INT_RE = re.compile(r"(?<![A-Za-z0-9_])#?(\d{1,4})(?![A-Za-z0-9_]|\.\d)")
+# Numbered list steps inside a card's prose (e.g. "1. **It only stops agents...**") are not card references.
+_PROSE_LIST_STEP_RE = re.compile(r"(?m)^\s*\d+\.\s+(?!Question\b|Request\b|Approval\b|Gate\b)")
+_RANGE_RE = re.compile(r"\b(\d+)\s*(?:[-–—]|to|through)\s*(\d+)\b", re.I)
+_INT_RE = re.compile(r"(?<![A-Za-z0-9_])#?(\d+)(?![A-Za-z0-9_]|\.\d)")
 
 _CARD_SECTION_RE = re.compile(
-    r"(?m)^(?:#{1,4}\s+(?:(?:Card|Question|Item|#)\s*)?(\d{1,4})[.,):\s]+|\*\*(\d{1,4})[.,)]\s+)",
+    r"(?m)^(?:#{1,4}\s+(?:(?:Card|Question|Item|#)\s*)?(\d+)[.,):\s]+|\*\*(\d+)[.,)]\s+)",
     re.I,
 )
 _CHOICE_HEADER_RE = re.compile(r"(?im)^(?:\*\*Your choices:?\*\*|\*\*Choices:?\*\*|Answers:|Choices:)\s*$")
 _CHOICE_BULLET_RE = re.compile(r"(?m)^\s*[-*]\s+(?:\*\*)?[A-Za-z0-9][A-Za-z0-9 _',/-]{0,50}(?:\*\*)?\s*:")
+_ADVICE_RE = re.compile(r"(?:→|\*\*My advice:?\*\*|\*\*Advice:?\*\*|\bI advise\b|\brecommend(?:ation|ed)?\b)", re.I)
 
+_META_CHOICES = frozenset({"dismissed", "other"})
 _STOPWORDS = frozenset({
     "about", "after", "again", "against", "already", "always", "another", "answer", "answers",
     "because", "before", "being", "between", "cannot", "check", "choice", "choices", "could",
@@ -63,8 +70,9 @@ _STOPWORDS = frozenset({
 
 
 def strip_non_card_numbers(text: str) -> str:
-    """Remove URLs, code spans, timestamps, dates, percentages, PR/ticket refs, and unit quantities."""
+    """Remove URLs, code spans, timestamps, dates, percentages, PR/ticket refs, unit quantities, and prose list indices."""
     s = _URL_OR_CODE_RE.sub(" ", text)
+    s = _PROSE_LIST_STEP_RE.sub(" ", s)
     for pat in (_ISO_DATE_RE, _TIME_RE, _PCT_RE, _DECIMAL_RE, _CURRENCY_RE, _TICKET_RE, _PR_OR_ISSUE_RE, _DATE_MD_RE, _UNIT_RE):
         s = pat.sub(" ", s)
     return s
@@ -78,7 +86,7 @@ def extract_referenced_open_numbers(reply_text: str, open_numbers: set[int]) -> 
     found: set[int] = set()
     for m in _RANGE_RE.finditer(cleaned):
         lo, hi = int(m.group(1)), int(m.group(2))
-        if 0 < hi - lo <= 20:
+        if 0 < hi - lo <= 100:
             for n in range(lo, hi + 1):
                 if n in open_numbers:
                     found.add(n)
@@ -94,7 +102,7 @@ def _content_words(text: str) -> set[str]:
     return words - _STOPWORDS
 
 
-def _section_for_number(reply_text: str, n: int, total_referenced: int = 1) -> str:
+def _section_for_number(reply_text: str, n: int) -> str:
     """Return the section of `reply_text` dedicated to card `n` (from its heading to the next card/h2 heading), or ''."""
     matches = list(_CARD_SECTION_RE.finditer(reply_text))
     for i, m in enumerate(matches):
@@ -102,85 +110,76 @@ def _section_for_number(reply_text: str, n: int, total_referenced: int = 1) -> s
         if num != n:
             continue
         end = matches[i + 1].start() if i + 1 < len(matches) else len(reply_text)
-        # Also stop at a later unnumbered '## ' heading (e.g. '## Still waiting for you')
         next_h2 = re.search(r"(?m)^##\s+", reply_text[m.end():end])
         if next_h2:
             end = m.end() + next_h2.start()
         return reply_text[m.start():end].strip()
-    # Single-card reply with no numbered heading (e.g. "You're right about 95. I cut out the story...")
-    if total_referenced == 1 and not matches:
-        return reply_text.strip()
     return ""
 
 
-def has_requisite_contents(reply_text: str, n: int, card: dict, *, total_referenced: int = 1) -> bool:
-    """Return True iff `reply_text` includes both the story/context AND choices for open card `n`."""
-    section = _section_for_number(reply_text, n, total_referenced=total_referenced)
+def _choice_mentioned(choice_val: str, choice_desc: str, bullet_lines_lower: str) -> bool:
+    """Return True if a non-meta choice value (or its words/description) appears in the section's choice bullets."""
+    val = choice_val.strip().lower()
+    if not val:
+        return True
+    if val in bullet_lines_lower or val.replace("-", " ") in bullet_lines_lower:
+        return True
+    # Match individual words of hyphenated choice values (e.g. 'one-of-two' -> 'one' and 'two'; 'rule-only' -> 'rule')
+    tokens = [t for t in re.split(r"[^a-z0-9]+", val) if len(t) >= 3 and t not in ("the", "and", "for", "only")]
+    if tokens and all(t in bullet_lines_lower for t in tokens):
+        return True
+    desc_words = [w for w in re.findall(r"[a-z]{4,}", choice_desc.lower()) if w not in _STOPWORDS]
+    if desc_words and sum(1 for w in desc_words[:6] if w in bullet_lines_lower) >= min(2, len(desc_words)):
+        return True
+    return False
+
+
+def has_requisite_contents(reply_text: str, n: int, card: dict) -> bool:
+    """Return True iff `reply_text` has a dedicated section for card `n` with its story, advice, and non-meta choices."""
+    section = _section_for_number(reply_text, n)
     if len(section) < 220:
         return False
-    # Check choices: either an Answers:/Choices: header or >=2 choice bullets (e.g. "- **Yes:** ..." / "- done: ...")
-    choice_bullets = _CHOICE_BULLET_RE.findall(section)
-    has_choices = len(choice_bullets) >= 2
-    if not has_choices and _CHOICE_HEADER_RE.search(section):
-        after_hdr = _CHOICE_HEADER_RE.split(section, maxsplit=1)[1]
-        has_choices = len(re.findall(r"(?m)^\s*[-*]\s+\S+", after_hdr)) >= 2
-    if not has_choices:
+    # Must include advice/recommendation
+    if not _ADVICE_RE.search(section):
         return False
-    # Check story/context overlap when we know the card's title/story
+    # Must include bulleted choices
+    bullet_lines = [ln for ln in section.splitlines() if _CHOICE_BULLET_RE.match(ln)]
+    if len(bullet_lines) < 2 and _CHOICE_HEADER_RE.search(section):
+        after_hdr = _CHOICE_HEADER_RE.split(section, maxsplit=1)[1]
+        bullet_lines = [ln for ln in after_hdr.splitlines() if re.match(r"^\s*[-*]\s+\S+", ln)]
+    if len(bullet_lines) < 2:
+        return False
+    # Every non-meta choice offered by the card must appear in the choice bullets
+    bullet_blob = "\n".join(bullet_lines).lower()
+    raw_choices = card.get("choices") if isinstance(card.get("choices"), list) else []
+    for c in raw_choices:
+        if isinstance(c, dict):
+            cval = str(c.get("value") or "").strip()
+            cdesc = str(c.get("description") or "").strip()
+        elif isinstance(c, str):
+            cval, cdesc = c.strip(), ""
+        else:
+            continue
+        if not cval or cval.lower() in _META_CHOICES:
+            continue
+        if not _choice_mentioned(cval, cdesc, bullet_blob):
+            return False
+    # Must overlap with the card's story/title/question
     card_text = " ".join(
         str(card.get(k) or "") for k in ("title", "story", "question", "background") if card.get(k)
     )
     expected_words = _content_words(card_text)
     if expected_words:
         section_words = _content_words(section)
-        overlap = expected_words & section_words
-        if len(overlap) < min(2, len(expected_words)):
+        if len(expected_words & section_words) < min(2, len(expected_words)):
             return False
     return True
 
 
 def check_reply_against_open_cards(reply_text: str, open_cards: dict[int, dict]) -> list[int]:
-    """Return sorted list of referenced open card numbers in `reply_text` that are missing their full story/choices."""
+    """Return sorted list of referenced open card numbers in `reply_text` that are missing their full story/advice/choices."""
     referenced = extract_referenced_open_numbers(reply_text, set(open_cards.keys()))
-    missing: list[int] = []
-    for n in referenced:
-        if not has_requisite_contents(reply_text, n, open_cards[n], total_referenced=len(referenced)):
-            missing.append(n)
-    return missing
-
-
-# Unnumbered-ask detector (experimental/diagnostic for AGENT-736 Part 2 gap analysis)
-_DIRECT_ASK_RE = re.compile(
-    r"(?im)^(?:##\s+|\*\*)?(?:May|Should|Can|Do you want|Would you like|Which|Are you okay)\b[^?\n]{10,160}\?",
-)
-
-
-def detect_unnumbered_asks(reply_text: str, open_cards: dict[int, dict]) -> dict:
-    """Plain-code heuristic for unnumbered asks in a Main reply.
-
-    Returns {'direct_questions_missing_choices': [...], 'title_matches_missing_contents': [...]}.
-    Cannot catch implicit asks with no '?' and no open-card title overlap (e.g. 'Let me know what you prefer').
-    """
-    direct_missing: list[str] = []
-    for m in _DIRECT_ASK_RE.finditer(reply_text):
-        q = m.group(0).strip()
-        tail = reply_text[m.start(): m.start() + 1800]
-        if len(_CHOICE_BULLET_RE.findall(tail)) < 2 and not _CHOICE_HEADER_RE.search(tail):
-            direct_missing.append(q)
-    title_missing: list[int] = []
-    reply_words = _content_words(reply_text)
-    referenced = set(extract_referenced_open_numbers(reply_text, set(open_cards.keys())))
-    for n, card in sorted(open_cards.items()):
-        if n in referenced:
-            continue
-        title_words = _content_words(str(card.get("title") or ""))
-        if len(title_words) >= 3 and len(title_words & reply_words) >= max(3, int(0.6 * len(title_words))):
-            if not has_requisite_contents(reply_text, n, card):
-                title_missing.append(n)
-    return {
-        "direct_questions_missing_choices": direct_missing,
-        "title_matches_missing_contents": title_missing,
-    }
+    return [n for n in referenced if not has_requisite_contents(reply_text, n, open_cards[n])]
 
 
 def _state_dir() -> Path:
@@ -207,19 +206,24 @@ def is_main_thread(thread_id: str | None = None, state_dir: Path | None = None) 
     return bool(tid) and tid == main_thread_id(state_dir)
 
 
-def load_open_cards(state_dir: Path | None = None) -> dict[int, dict]:
-    """Load currently open decision cards keyed by their persistent fixed number."""
+def load_open_cards(state_dir: Path | None = None) -> tuple[dict[int, dict], str | None]:
+    """Load currently open decision cards AND owner gates keyed by their persistent fixed numbers.
+
+    Returns `(open_cards, error)`. `error` is non-None on read/subprocess failure so errors are never masked as empty.
+    """
     st = state_dir or _state_dir()
     nums_file = st / "card-numbers.json"
     if not nums_file.exists():
-        return {}
+        return {}, None
     try:
         nums_data = json.loads(nums_file.read_text(encoding="utf-8"))
         by_run = nums_data.get("by_run") if isinstance(nums_data, dict) else None
-        if not isinstance(by_run, dict) or not by_run:
-            return {}
-    except (OSError, ValueError):
-        return {}
+        if not isinstance(by_run, dict):
+            return {}, "card-numbers.json missing by_run map"
+        if not by_run:
+            return {}, None
+    except (OSError, ValueError) as exc:
+        return {}, f"card-numbers.json unreadable: {exc}"
     paragraphs: dict[str, str] = {}
     p_file = st / "card-paragraphs.json"
     if p_file.exists():
@@ -227,51 +231,78 @@ def load_open_cards(state_dir: Path | None = None) -> dict[int, dict]:
             loaded = json.loads(p_file.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 paragraphs = {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
-        except (OSError, ValueError):
-            pass
-    # Query currently open decision cards via t3 workflow questions (fast, local SQLite via t3)
-    t3_bin = os.environ.get("MAIN_REPLY_GUARD_T3_BIN") or "t3"
+        except (OSError, ValueError) as exc:
+            return {}, f"card-paragraphs.json unreadable: {exc}"
+    oi_bin = os.environ.get("MAIN_REPLY_GUARD_OPEN_ITEMS_BIN") or str(Path.home() / ".local/bin/open-items")
     try:
         res = subprocess.run(
-            [t3_bin, "workflow", "questions", "--kind", "decision", "--json"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, check=False,
+            [oi_bin, "--json"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False,
         )
         if res.returncode != 0:
-            return {}
-        qs = json.loads(res.stdout)
-        if not isinstance(qs, list):
-            return {}
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {}
+            return {}, f"open-items exited {res.returncode}: {(res.stderr or res.stdout).strip()[:160]}"
+        rows = json.loads(res.stdout)
+        if not isinstance(rows, list):
+            return {}, "open-items did not return a JSON list"
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return {}, f"open-items failed: {exc}"
     out: dict[int, dict] = {}
-    for q in qs:
-        if not isinstance(q, dict):
+    for row in rows:
+        if not isinstance(row, dict):
             continue
-        rid = str(q.get("runId") or "").strip()
-        if not rid or rid not in by_run:
+        if row.get("kind") != "card" and row.get("mover") not in OWNER_MOVERS:
             continue
-        n = by_run[rid]
-        if not isinstance(n, int) or n < 1:
+        rid = str(row.get("runId") or "").strip()
+        if not rid:
             continue
-        data = (q.get("request") or {}).get("data") or {}
-        if not isinstance(data, dict):
-            data = {}
         story_text = paragraphs.get(rid) or ""
-        if not story_text and isinstance(data.get("story"), dict):
-            story_text = " ".join(str(data["story"].get(k) or "") for k in ("what", "happened", "his_words", "today"))
-        out[n] = {
+        if not story_text and isinstance(row.get("story"), dict):
+            story_text = " ".join(str(row["story"].get(k) or "") for k in ("what", "happened", "his_words", "today"))
+        entry = {
             "runId": rid,
-            "title": str(q.get("title") or data.get("decision") or ""),
-            "question": str(data.get("decision") or ""),
+            "title": str(row.get("question") or ""),
+            "question": str(row.get("question") or ""),
             "story": story_text,
-            "background": str(data.get("background") or ""),
-            "choices": data.get("choices") if isinstance(data.get("choices"), list) else [],
-            "recommendation": str(data.get("recommendation") or ""),
+            "background": str(row.get("background") or ""),
+            "choices": row.get("choices") if isinstance(row.get("choices"), list) else [],
+            "recommendation": str(row.get("recommendation") or ""),
         }
-    return out
+        nums_for_row: list[int] = []
+        if rid in by_run and isinstance(by_run[rid], int) and by_run[rid] >= 1:
+            nums_for_row.append(by_run[rid])
+        for fid in (row.get("folds") or []):
+            if isinstance(fid, str) and fid in by_run and isinstance(by_run[fid], int) and by_run[fid] >= 1:
+                nums_for_row.append(by_run[fid])
+        for n in nums_for_row:
+            out[n] = entry
+    return out, None
 
 
-def render_card_paste(n: int) -> str:
+def _fallback_card_text(n: int, card: dict) -> str:
+    lines = [f"**{n}. {card.get('title') or 'Open question'}**"]
+    body = str(card.get("story") or card.get("background") or card.get("question") or "").strip()
+    if body:
+        lines.append(body)
+    rec = str(card.get("recommendation") or "").strip()
+    if rec:
+        lines.append("")
+        lines.append(f"→ {rec}")
+    choices = card.get("choices") if isinstance(card.get("choices"), list) else []
+    if choices:
+        lines.append("")
+        lines.append("Answers:")
+        for c in choices:
+            if isinstance(c, dict):
+                val = str(c.get("value") or "").strip()
+                desc = str(c.get("description") or "").strip()
+                if val:
+                    lines.append(f"- {val}{': ' + desc if desc else ''}")
+            elif isinstance(c, str) and c.strip():
+                lines.append(f"- {c.strip()}")
+    return "\n".join(lines)
+
+
+def render_card_paste(n: int) -> tuple[str, str | None]:
     fv = os.environ.get("MAIN_REPLY_GUARD_FLEET_VIEW_BIN") or str(Path.home() / ".local/bin/fleet-view")
     try:
         res = subprocess.run(
@@ -279,10 +310,10 @@ def render_card_paste(n: int) -> str:
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False,
         )
         if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return ""
+            return res.stdout.strip(), None
+        return "", f"fleet-view --card {n} exited {res.returncode}: {(res.stderr or res.stdout).strip()[:160]}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return "", f"fleet-view --card {n} failed: {exc}"
 
 
 def log_guard_event(record: dict) -> None:
@@ -290,46 +321,100 @@ def log_guard_event(record: dict) -> None:
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         path = Path(os.environ.get("MAIN_REPLY_GUARD_LOG") or root / "agent-harness/main-reply-guard.jsonl")
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        row = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), **record}
+        row = {
+            "id": uuid.uuid4().hex,
+            "action": "main-reply-guard",
+            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            **record,
+        }
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, sort_keys=True) + "\n")
     except OSError:
         pass
 
 
-def check_main_reply(reply_text: str, *, thread_id: str | None = None, state_dir: Path | None = None) -> str | None:
-    """Check a Main reply against currently open decision cards.
+def check_main_reply(
+    reply_text: str,
+    *,
+    thread_id: str | None = None,
+    state_dir: Path | None = None,
+    session: str = "",
+    is_retry: bool = False,
+) -> str | None:
+    """Check a Main reply against currently open decision cards and owner gates.
 
     Returns a continuation instruction string (including the paste-ready card text) if any referenced open card
-    is missing its story/choices, or None when the reply passes or is not from Main.
+    is missing its story/advice/choices on a first stop, or None when the reply passes, is a retry, or is not from Main.
     """
+    started = time.monotonic()
     if not is_main_thread(thread_id=thread_id, state_dir=state_dir):
         return None
-    open_cards = load_open_cards(state_dir=state_dir)
+    open_cards, load_err = load_open_cards(state_dir=state_dir)
+    dur_ms = lambda: int((time.monotonic() - started) * 1000)
+    if load_err:
+        log_guard_event({
+            "outcome": "error-open-items",
+            "session": session,
+            "is_retry": is_retry,
+            "error": load_err,
+            "reply_len": len(reply_text or ""),
+            "duration_ms": dur_ms(),
+        })
+        return None
     if not open_cards:
-        log_guard_event({"outcome": "skip-no-open-cards", "reply_len": len(reply_text or "")})
+        log_guard_event({
+            "outcome": "skip-no-open-cards",
+            "session": session,
+            "is_retry": is_retry,
+            "reply_len": len(reply_text or ""),
+            "duration_ms": dur_ms(),
+        })
         return None
     missing = check_reply_against_open_cards(reply_text, open_cards)
     if not missing:
-        log_guard_event({"outcome": "pass", "open_count": len(open_cards), "reply_len": len(reply_text or "")})
+        log_guard_event({
+            "outcome": "pass-retry" if is_retry else "pass",
+            "session": session,
+            "is_retry": is_retry,
+            "open_count": len(open_cards),
+            "reply_len": len(reply_text or ""),
+            "duration_ms": dur_ms(),
+        })
+        return None
+    if is_retry:
+        log_guard_event({
+            "outcome": "retry-still-missing",
+            "session": session,
+            "is_retry": True,
+            "missing_numbers": missing,
+            "open_count": len(open_cards),
+            "reply_len": len(reply_text or ""),
+            "duration_ms": dur_ms(),
+        })
         return None
     blocks = []
+    render_errors = []
     for n in missing:
-        pasted = render_card_paste(n)
+        pasted, r_err = render_card_paste(n)
         if pasted:
             blocks.append(pasted)
         else:
-            c = open_cards[n]
-            blocks.append(f"**{n}. {c.get('title', 'Open question')}**\n{c.get('story') or c.get('question') or ''}")
+            if r_err:
+                render_errors.append(r_err)
+            blocks.append(_fallback_card_text(n, open_cards[n]))
     log_guard_event({
         "outcome": "continue",
+        "session": session,
+        "is_retry": False,
         "missing_numbers": missing,
         "open_count": len(open_cards),
         "reply_len": len(reply_text or ""),
+        "render_errors": render_errors,
+        "duration_ms": dur_ms(),
     })
     nums_str = ", ".join(str(n) for n in missing)
     return (
-        f"Your reply mentioned open decision card(s) {nums_str} without their full story and choices. "
+        f"Your reply mentioned open decision card(s) {nums_str} without their full story, advice, and choices. "
         "Michael requires the full contents every time an open question number is mentioned (assume he has not read earlier messages). "
         "Paste the complete card text below verbatim in your continuation:\n\n"
         + "\n\n---\n\n".join(blocks)
