@@ -639,7 +639,7 @@ def render_show(store: dict, subject: str | None, show_all: bool, show_seen: boo
     if numbered:
         lines.append('Clear with "seen 1", "seen all" (this list only), or "seen <subject>".')
     else:
-        lines.append('Use "unread-results seen --id <id> --owner-message <messageId>" (or "--subject <subject>") to clear, or "unread-results keep --id <id>" to hold.')
+        lines.append('Use "unread-results seen --id <id> --owner-message <messageId>" (or "--subject <subject>") to clear.')
     return lines, shown_ids, versions
 
 
@@ -1276,8 +1276,11 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             or (it.get("background") != old_bg_before)
             or bool(upd_at and cur_at and upd_at > cur_at)
         )
+        prev_kind = str(it.get("kind") or "").strip().lower()
         u_kind = str(u.get("kind") or "").strip().lower()
         if u_kind == "doc" or any(is_doc_url(x) for x in new_links):
+            if u_kind in ("chore", "question", "unresolved") or prev_kind in ("chore", "question", "unresolved"):
+                it["open_work"] = True
             it["kind"] = "doc"
         elif u_kind in ("answer", "news", "chore", "question", "unresolved"):
             it["kind"] = u_kind
@@ -1351,6 +1354,8 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             dup["links"] = prepend_unique_links(old_dup_links, links)
             a_kind = str(a.get("kind") or "").strip().lower()
             if a_kind == "doc" or any(is_doc_url(x) for x in dup["links"]):
+                if a_kind in ("chore", "question", "unresolved") or str(old_dup_kind or "").strip().lower() in ("chore", "question", "unresolved"):
+                    dup["open_work"] = True
                 dup["kind"] = "doc"
             elif a_kind in ("answer", "news", "chore", "question", "unresolved"):
                 dup["kind"] = a_kind
@@ -1388,6 +1393,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         store["seq"] = int(store.get("seq", 0)) + 1
         new_id = f"m-{store['seq']:04d}"
         raw_kind = str(a.get("kind") or "answer").strip().lower()
+        is_open_item = bool(a.get("open_work")) or (raw_kind in ("chore", "question", "unresolved"))
         if raw_kind == "doc" or any(is_doc_url(l) for l in links):
             kind = "doc"
         elif raw_kind in ("news", "chore", "question", "unresolved"):
@@ -1402,7 +1408,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             "request": req,
             "result": res,
             **({"background": a["background"]} if a.get("background") else {}),
-            **({"open_work": True} if a.get("open_work") else {}),
+            **({"open_work": True} if is_open_item else {}),
             **({"author_thread": str(a["author_thread"]).strip()} if a.get("author_thread") else {}),
             "links": links,
             "asked_at": asked_at,

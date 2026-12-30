@@ -1568,11 +1568,46 @@ else:
             self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-chore-1", r1.stdout)
             self.assertNotIn("LAST TIME SHOWN", r1.stdout)
 
-            # Default show (without --save-shown) prints unnumbered bullets and --id clear hint
+            # Default show (without --save-shown) prints unnumbered bullets, --id clear hint, and NO removed keep hint (exact parity between Python and Blood)
             r_show_bul = self.run_cli(runner, ["show", "Homelab"], state=st, log=lg)
             self.assertEqual(r_show_bul.returncode, 0, r_show_bul.stderr)
             self.assertIn("- [m-0001]", r_show_bul.stdout)
             self.assertIn("seen --id", r_show_bul.stdout)
+            self.assertNotIn("keep", r_show_bul.stdout.lower())
+            self.assertEqual(
+                r_show_bul.stdout.splitlines()[-1],
+                'Use "unread-results seen --id <id> --owner-message <messageId>" (or "--subject <subject>") to clear.',
+            )
+
+            # Older chore that arrives with a reading link keeps open_work=True and is REFUSED by cutover on both Python and Blood
+            chore_store = json.loads(st.read_text(encoding="utf-8"))
+            UR.apply_ops(
+                chore_store,
+                {"updates": [], "adds": [{
+                    "subject": "Chores", "kind": "chore", "title": "Cable checklist",
+                    "request": "Follow the rack cabling checklist", "result": "Waiting on you to plug cables.",
+                    "links": ["https://shartifacts.example.invalid/view/cable-checklist"],
+                    "source_message_id": "s-chore-doc", "asked_at": "2026-12-20T01:00:00Z", "updated_at": "2026-12-20T01:05:00Z",
+                }]},
+                self.db,
+                self.sign_in,
+            )
+            chore_doc_item = [it for it in chore_store["items"] if it["title"] == "Cable checklist"][0]
+            self.assertEqual(chore_doc_item["kind"], "doc")
+            self.assertTrue(chore_doc_item.get("open_work"))
+            st.write_text(json.dumps(chore_store, indent=2) + "\n", encoding="utf-8")
+            chore_doc_page = self.tmp / f"chore-doc-page-{Path(runner[0]).name}.md"
+            chore_doc_page.write_text(
+                f"- [{chore_doc_item['id']}] (2026-12-20T01:05:00Z) Cable checklist — Waiting on you to plug cables. https://shartifacts.example.invalid/view/cable-checklist\n",
+                encoding="utf-8",
+            )
+            r_chore_doc_cut = self.run_cli(
+                runner,
+                ["cutover", "--id", "cut-chore-doc", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(chore_doc_page), "--expect-count", "1"],
+                state=st, log=lg,
+            )
+            self.assertEqual(r_chore_doc_cut.returncode, 2)
+            self.assertIn("open-work", r_chore_doc_cut.stderr.lower())
 
             # 2. Negative cutover guards: missing --expect-count, unknown ID, open work, undated, stale, missing result, missing link, case-mismatched link, --before
             good_page = self.tmp / f"good-page-{Path(runner[0]).name}.md"
