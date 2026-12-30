@@ -2,15 +2,16 @@
 
 The priority field in Plane is the only order. Urgent goes first, then High, Medium, Low, and jobs without a priority last. `lead-next` starts new jobs in this order. `pace-check` uses it to decide which chats wait when a plan is over its pace.
 
-`plane-order run` starts every minute (`plane-order.timer`). It asks Plane when anything changed last. Only after a change, and at least every ten minutes, it reads the whole board and writes `~/.local/state/pace-check/ranks.json`, the file `pace-check` reads. Nobody writes ranks by hand: the next run would replace them.
+`plane-order run` starts every minute (`plane-order.timer`). It asks Plane when anything changed last. After a change, or when ten minutes have passed without one, it reads the whole board and writes `~/.local/state/pace-check/ranks.json`, the file `pace-check` reads. While it runs, nobody writes ranks by hand: the next run would replace them.
 
-- A chat with several jobs takes the highest priority among them. When one of its jobs moves, it gets one message with the new order.
-- An open lead without a job goes last.
-- The label `May pass the pace` marks a job the owner let past the pace. It counts until the job is done. `lead-next --start ... --top` does the same for the first minute of a new job.
+- A chat with several jobs takes the highest priority among those that are not paused. When one of them moves, the chat gets one message with the new order; one that did not arrive is sent again a minute later.
+- A paused job stays paused whatever its priority.
+- A new chat keeps the place it was started with until a job on the board has it as its lead, for a day at most. A test player has no job of its own, so it keeps the priority its job had at the start. After that an open lead without a job goes last.
+- The label `May pass the pace` marks a job the owner let past the pace. It counts for the whole chat while that job is open and not paused, and the Coordinator takes it off when the job is live. `lead-next --start ... --top` does the same for the first ten minutes of a new job.
 - Priority changes the order only. A running turn is never cut off.
 - Only the owner changes a priority the owner set. Agents write to Plane with an account of their own, so its history shows who changed what. When an agent changes such a priority, the next run puts the owner's back, leaves a comment on the job, and tells the chat whose call it was, if T3's newest calls show it. The order never uses the agent's value. What was set before the agents had their account (30 December 2026, 20:00 UTC) counts for nobody.
-- When the owner asks for another priority in a chat: `plane-item priority ITEM --set high --said MESSAGE`. That counts as the owner's own. The board page writes the same line for a choice made there.
-- When Plane cannot be read, the last order stays in force. The Coordinator is told once after 30 minutes. The 30 minutes cost nothing in between, because the order holds.
+- When the owner asks for another priority in a chat: `plane-item priority ITEM --set high --said MESSAGE`. That counts as the owner's own. A choice on the board page counts as the owner's too.
+- When Plane cannot be read, the last order stays in force. The Coordinator is told once after 30 minutes. Until then nothing is lost, because the order holds.
 
 Commands: `plane-order show` prints the order and when Plane was last read.
 

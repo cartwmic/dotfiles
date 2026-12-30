@@ -19,6 +19,7 @@ priv struct LogRow {
     pub moved: Vec<str> = []
     pub told: u64 = 0
     pub put_back: Vec<str> = []
+    pub failed: Vec<str> = []
     @std.Json(omit_empty: true)
     pub error: Option<str> = .None
     pub duration_ms: u64 = 0
@@ -164,10 +165,21 @@ priv fn keep_owner_priorities(p: Paths, mut jobs: Vec<Job>, before: Map<str, str
     for i in 0..jobs.len() {
         let key = jobs[i].key.clone()
         let .Some(was) = before.lookup(key) else { continue }
-        if was == "none" || was == jobs[i].priority { continue }
+        if was == jobs[i].priority { continue }
         let history = try { std.json.decode<History>(command(p.plane_item, ["priority", key.clone()], QUICK_NS)?)? } catch {
-            Bad { .. } => { again = true; continue }
-            std.json.Bad { .. } => { again = true; continue }
+            // Not known whose change it is: the earlier priority stays in force until the next read tells.
+            Bad { .. } => {
+                jobs[i].priority = was.clone()
+                row.failed.push("history $key")
+                again = true
+                continue
+            }
+            std.json.Bad { .. } => {
+                jobs[i].priority = was.clone()
+                row.failed.push("history $key")
+                again = true
+                continue
+            }
         }
         match judge(history, now_ms) {
             .Keep => {}
@@ -179,11 +191,16 @@ priv fn keep_owner_priorities(p: Paths, mut jobs: Vec<Job>, before: Map<str, str
                 let changed = jobs[i].priority.clone()
                 jobs[i].priority = theirs.clone()
                 again = true
-                let out = try { command(p.plane_item, ["priority", key.clone(), "--put-back", theirs.clone()], QUICK_NS)? } catch { Bad { .. } => continue }
+                let out = try { command(p.plane_item, ["priority", key.clone(), "--put-back", theirs.clone(), "--from", changed.clone()], QUICK_NS)? } catch {
+                    Bad { .. } => {
+                        row.failed.push("put back $key")
+                        continue
+                    }
+                }
                 row.put_back.push("$key $changed>$theirs")
                 let chats = try { std.json.decode<Vec<str>>(out)? } catch { std.json.Bad { .. } => [] }
                 let text = "Job: $key\nThe priority of $key was changed from $theirs to $changed, and a recent call of this chat did that. The owner had set $theirs, so it is $theirs again. Ask the owner through the Coordinator before changing it. No answer is needed."
-                for chat in chats { if send(p.t3, ["thread", "send", chat.clone(), "-"], text) { row.told += 1 } }
+                for chat in chats { if send(p.t3, ["thread", "send", chat.clone(), "-"], text) { row.told += 1 } else { row.failed.push("tell $chat") } }
             }
         }
     }
@@ -206,16 +223,28 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         for key in after.keys_view() {
             if state.priorities.lookup(key) is .Some(was) && after.lookup(key) is .Some(is_now) && was != is_now { row.moved.push("$key $was>$is_now") }
         }
-        let messages = notices(jobs, state.priorities)
+        for n in notices(jobs, state.priorities) {
+            // The newest order of a chat replaces one that did not reach it.
+            state.unsent = state.unsent.filter { old => old.thread != n.thread }
+            state.unsent.push(n.clone())
+        }
         state.newest = if again { "" } else { newest }
         state.full_at_ms = now_ms
         state.priorities = after
-        // Saved before sending, so a chat is never told the same twice.
         save(p, state)?
-        for n in messages { if send(p.t3, ["thread", "send", n.thread.clone(), "-"], n.text) { row.told += 1 } }
         row.outcome = "written"
     }
+    let waiting: Vec<Notice> = []
+    for n in state.unsent {
+        if send(p.t3, ["thread", "send", n.thread.clone(), "-"], n.text) { row.told += 1 }
+        else {
+            row.failed.push("tell ${n.thread}")
+            waiting.push(n.clone())
+        }
+    }
+    state.unsent = waiting
     state.read_at_ms = now_ms
+    state.failing_since_ms = 0
     state.told_stale = false
     save(p, state)?
 }
@@ -231,6 +260,10 @@ priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, 
     if failed is .Some(why) {
         row.outcome = "kept"
         row.error = .Some(why.clone())
+        if state.failing_since_ms == 0 {
+            state.failing_since_ms = now_ms
+            let _ = try { save(p, state)?; true } catch { Bad { .. } => false }
+        }
         if should_tell_stale(state, now_ms) {
             let text = "URGENT: Plane could not be read for 30 minutes ($why). The last order of the jobs stays in force; a priority changed since then has no effect yet.\nJob: checks"
             if send("python3", ["-IB", p.notice.clone(), "coordinator", "now"], text) {

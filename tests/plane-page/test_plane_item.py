@@ -16,6 +16,7 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -217,12 +218,31 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", env=self.env()).returncode, 2)
 
     def test_putting_back_names_the_chat_that_changed_it(self):
-        home = Path(self.tmp.name) / ".t3"
-        for thread, given in (("changer", {"work_item_id": "item-1", "priority": "low"}), ("reader", {"work_item_id": "item-1"}), ("other", {"work_item_id": "item-2", "priority": "low"})):
-            t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id=thread, type="dynamic_tool", payload_json=json.dumps({"input": given}))
-        done = inproc.run(SCRIPT, "priority", "WORK-1", "--put-back", "high", env=self.env(T3_STATE_DB=str(home / "userdata/statev2.sqlite")))
-        self.assertEqual((done.returncode, done.stdout), (0, '["changer"]\n'), done.stderr)
+        self.state["items"][0]["priority"] = "low"
+        home, now = Path(self.tmp.name) / ".t3", datetime.now(timezone.utc)
+        def call(thread, given, minutes=1):
+            t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id=thread, type="dynamic_tool", status="completed", updated_at=(now - timedelta(minutes=minutes)).isoformat(), payload_json=json.dumps({"input": given}))
+        call("changer", {"action": "update", "workitem_id": "item-1", "priority": "low"})
+        call("by command", {"command": "plane-item priority WORK-1 --set low --said t3:a/b"})
+        call("reader", {"action": "retrieve", "workitem_id": "item-1", "fields": "priority"})
+        call("read by command", {"command": "plane-item priority WORK-1"})
+        call("other item", {"action": "update", "workitem_id": "item-2", "priority": "low"})
+        call("longer number", {"command": "plane-item priority WORK-12 --set low --said t3:a/b"})
+        call("yesterday", {"action": "update", "workitem_id": "item-1", "priority": "low"}, minutes=1500)
+        back = ("priority", "WORK-1", "--put-back", "high", "--from", "low")
+        done = inproc.run(SCRIPT, *back, env=self.env(T3_STATE_DB=str(home / "userdata/statev2.sqlite")))
+        self.assertEqual((done.returncode, json.loads(done.stdout)), (0, ["by command", "changer"]), done.stderr)
         self.assertIn("owner had set", self.state["comments"]["item-1"][0]["comment_html"])
+        # The owner has chosen again meanwhile: nothing is written.
+        self.assertEqual(inproc.run(SCRIPT, *back, env=self.env()).returncode, 1)
+        self.assertEqual(len(self.state["patches"]), 1)
+
+    def test_a_quoted_note_is_not_the_owners_word(self):
+        self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
+        notes = ["Earlier: Priority for the owner: urgent. t3:a/b", "Priority for the owner: urgent.", "Later: owner's choice, 2 January 2027, on the board page. Priority for the owner: low."]
+        self.state["comments"]["item-1"] = [{"id": str(n), "created_at": "2027-01-0%dT10:00:00Z" % (n + 2), "comment_html": "<p>%s</p>" % text} for n, text in enumerate(notes)]
+        read = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)
+        self.assertEqual([(e["to"], e["by"]) for e in read["events"]], [("low", "owner")])
 
     def test_newest_change_is_one_small_read(self):
         for day, item in zip((3, 9, 5, 1, 2), self.state["items"]):

@@ -5,7 +5,7 @@ Description=plane-order every minute
 
 [Timer]
 OnBootSec=60
-OnUnitInactiveSec=60
+OnUnitActiveSec=60
 AccuracySec=5
 
 [Install]

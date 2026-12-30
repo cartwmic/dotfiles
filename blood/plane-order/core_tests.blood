@@ -48,11 +48,35 @@ test "only a chat with several jobs is told, once, and never on the first read" 
 }
 
 test "reads fully on a change or after ten minutes, and reports once after thirty minutes without Plane" {
-    let s = State { newest: "n1", full_at_ms: 1_000, read_at_ms: 1_000 }
+    let s = State { newest: "n1", full_at_ms: 1_000, failing_since_ms: 1_000 }
     assert !needs_full_read(s, "n1", 60_000) && needs_full_read(s, "n2", 60_000) && needs_full_read(s, "n1", 601_000)
     assert !should_tell_stale(s, 1_800_999) && should_tell_stale(s, 1_801_000)
     s.told_stale = true
     assert !should_tell_stale(s, 9_000_000)
+}
+
+test "a paused job neither lifts its chat nor is handed to it" {
+    let low = job("A-1", "low", "one")
+    let paused = job("A-2", "urgent", "one")
+    paused.handoff = "Waits for: delivery: laptop, until 2027-01-02"
+    paused.labels = [PASS_LABEL.clone()]
+    let other = job("A-3", "medium", "two")
+    let now = order([low.clone(), paused.clone(), other.clone()], [], [], "t")
+    assert place(now, "two") == 0 && now[1].rank == 40 && !now[1].top
+    let before = priorities([low.clone(), paused.clone(), other.clone()])
+    paused.priority = "high"
+    assert notices([low.clone(), paused.clone(), other.clone()], before).is_empty()
+    paused.handoff = "Waits for: room on Claude, until 2027-01-02"
+    assert order([low, paused, other], [], [], "t")[0].thread == "one"
+}
+
+test "a chat without a job keeps the place of its start for a day and a pass for ten minutes" {
+    let old = [RankEntry { thread: "new", rank: 10, top: true, since: "2026-12-30T10:00:00Z" }]
+    let soon = order([], [], old, "2026-12-30T10:05:00Z")
+    assert soon[0].rank == 10 && soon[0].top
+    let later = order([], [], old, "2026-12-30T12:00:00Z")
+    assert later[0].rank == 10 && !later[0].top && later[0].since == "2026-12-30T10:00:00Z"
+    assert order([], ["new"], old, "2026-12-31T11:00:00Z")[0].rank == 50
 }
 
 test "a comma after the chat in a note is not part of its id" {
@@ -77,5 +101,5 @@ test "only a priority the owner set is put back, and only after an agent changed
     assert verdict("low", [theirs.clone(), agent.clone(), event("2026-12-30T10:06:00Z", "low", "owner")]) == "keep"
     assert verdict("urgent", [theirs.clone(), agent.clone(), event("2026-12-30T10:06:00Z", "urgent", "agents")]) == "keep"
     assert verdict("low", [event("2026-12-30T10:00:00Z", "none", "owner"), agent.clone()]) == "keep"
-    assert verdict("low", [theirs, event("2026-12-30T11:59:50Z", "low", "agents")]) == "wait urgent"
+    assert verdict("low", [theirs, event("2026-12-30T11:59:55Z", "low", "agents")]) == "wait urgent"
 }

@@ -14,6 +14,8 @@ pub struct Job {
     pub priority: str = "none"
     pub labels: Vec<str> = []
     pub lead: str = ""
+    pub handoff: str = ""
+    pub waits_for_owner: bool = false
 }
 
 /// The format `pace-check` reads.
@@ -35,10 +37,13 @@ pub struct State {
     pub newest: str = ""
     pub full_at_ms: i64 = 0
     pub read_at_ms: i64 = 0
+    pub failing_since_ms: i64 = 0
     pub told_stale: bool = false
+    pub unsent: Vec<Notice> = []
     pub priorities: Map<str, str> = Map.new()
 }
 
+@derive(std.Json)
 pub struct Notice {
     pub thread: str
     pub text: str
@@ -68,19 +73,42 @@ pub fn chat_id(raw: str) -> str {
 
 priv fn is_open(job: Job) -> bool { job.group != "completed" && job.group != "cancelled" }
 
+/// The words `lead-next` reads as waiting for room only (its `room_wait`).
+priv const ROOM_WAITS: [str; 4] = ["waits for: renewal:", "waits for: room on ", "waits for: a place", "waits for: a free place"]
+
+/// A job that waits for something else than room on a plan stays paused, whatever its priority.
+pub fn is_paused(job: Job) -> bool {
+    if job.waits_for_owner { return true }
+    let words = std.text.ascii_lower_str(job.handoff)
+    if !words.starts_with("waits for:") { return false }
+    for room in ROOM_WAITS { if words.starts_with(room) { return false } }
+    true
+}
+
 priv fn find(entries: [RankEntry], thread: str) -> Option<RankEntry> {
     for e in entries { if e.thread == thread { return .Some(e.clone()) } }
     .None
 }
 
-/// One entry per chat. A chat with several jobs takes the highest priority among them, and an open lead without a job goes last.
+priv fn age_ms(since: str, utc: str) -> i64 {
+    try { (std.time.parse_rfc3339(utc)?.ns - std.time.parse_rfc3339(since)?.ns) / 1_000_000 } catch { std.Malformed { .. } => START_PLACE_MS }
+}
+
+/// How long a chat without a job on the board keeps the place it was started with. A new lead needs it until its job names it, a test player for its whole life.
+pub const START_PLACE_MS: i64 = 86_400_000
+/// The same for a pass given at the start: after this only the label on the job counts.
+pub const START_PASS_MS: i64 = 600_000
+
+/// One entry per chat. A chat takes the highest priority among its jobs that are not paused; when all are paused, the highest of all. An open lead without a job goes last.
 /// `old` gives each unchanged entry its date and keeps the places saved for a start that is under way ("item:KEY").
 pub fn order(jobs: [Job], unranked: [str], old: [RankEntry], utc: str) -> Vec<RankEntry> {
     let best: Map<str, RankEntry> = Map.new()
+    let working: Set<str> = Set.new()
+    for job in jobs { if is_open(job) && !is_paused(job) && !job.lead.is_empty() { let _ = working.insert(job.lead.clone()) } }
     for job in jobs {
-        if !is_open(job) || job.lead.is_empty() { continue }
+        if !is_open(job) || job.lead.is_empty() || (is_paused(job) && working.contains(job.lead)) { continue }
         let rank = priority_rank(job.priority)
-        let top = job.labels.contains(PASS_LABEL)
+        let top = job.labels.contains(PASS_LABEL) && !is_paused(job)
         let known = best.lookup(job.lead)
         let entry = match known {
             .Some(e) => RankEntry { thread: job.lead.clone(), rank: std.num.min(e.rank, rank), top: e.top || top }
@@ -95,12 +123,15 @@ pub fn order(jobs: [Job], unranked: [str], old: [RankEntry], utc: str) -> Vec<Ra
     }
     for e in old {
         if e.thread.starts_with("item:") { best.insert(e.thread.clone(), e.clone()) }
+        else if !best.contains(e.thread) && e.rank >= RANK_SPACING && age_ms(e.since, utc) < START_PLACE_MS {
+            best.insert(e.thread.clone(), RankEntry { thread: e.thread.clone(), rank: e.rank, top: e.top && age_ms(e.since, utc) < START_PASS_MS, since: e.since.clone() })
+        }
     }
     let out: Vec<RankEntry> = []
     for thread in best.keys_view() {
         let .Some(e) = best.lookup(thread) else { continue }
         e.since = match find(old, thread) {
-            .Some(was) if was.rank == e.rank && was.top == e.top => was.since.clone()
+            .Some(was) if was.rank == e.rank && (was.top == e.top || !e.since.is_empty()) => was.since.clone()
             _ => utc.clone()
         }
         out.push(e)
@@ -124,11 +155,11 @@ pub fn notices(jobs: [Job], before: Map<str, str>) -> Vec<Notice> {
     let out: Vec<Notice> = []
     let told: Set<str> = Set.new()
     for moved in jobs {
-        if !is_open(moved) || moved.lead.is_empty() || told.contains(moved.lead) { continue }
+        if !is_open(moved) || is_paused(moved) || moved.lead.is_empty() || told.contains(moved.lead) { continue }
         let .Some(was) = before.lookup(moved.key) else { continue }
         if was == moved.priority { continue }
         let mine: Vec<Job> = []
-        for j in jobs { if j.lead == moved.lead && is_open(j) { mine.push(j.clone()) } }
+        for j in jobs { if j.lead == moved.lead && is_open(j) && !is_paused(j) { mine.push(j.clone()) } }
         if mine.len() < 2u64 { continue }
         mine.sort_by { a, b =>
             let x = priority_rank(a.priority)
@@ -156,7 +187,7 @@ pub fn needs_full_read(state: State, newest: str, now_ms: i64) -> bool {
 
 /// The Coordinator is told once when Plane could not be read for 30 minutes.
 pub fn should_tell_stale(state: State, now_ms: i64) -> bool {
-    !state.told_stale && state.read_at_ms > 0 && now_ms - state.read_at_ms >= STALE_MS
+    !state.told_stale && state.failing_since_ms > 0 && now_ms - state.failing_since_ms >= STALE_MS
 }
 
 @derive(std.Json)
@@ -181,7 +212,7 @@ pub enum Verdict {
     Wait(str),
 }
 
-pub const SETTLE_MS: i64 = 30_000
+pub const SETTLE_MS: i64 = 10_000
 
 /// Only the owner changes a priority the owner set. What an agent sets on the owner's word is already the owner's in `history`.
 pub fn judge(history: History, now_ms: i64) -> Verdict {

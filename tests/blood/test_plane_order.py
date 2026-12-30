@@ -98,6 +98,27 @@ class PlaneOrder(unittest.TestCase):
         self.run_it()
         self.assertEqual(self.sent(), told)
 
+    def test_an_order_that_did_not_reach_its_chat_is_sent_again(self):
+        self.run_it()
+        self.script("t3", "exit 1")
+        self.jobs[0]["priority"], self.newest = "urgent", "n2"
+        self.history("urgent", ("2026-12-30T10:00:00Z", "urgent", "owner"))
+        self.assertEqual(self.run_it().returncode, 0)
+        self.script("t3", 'echo "$3" >> "$D/sent"; cat >> "$D/sent"')
+        self.run_it()
+        self.run_it()
+        self.assertEqual(self.sent().count("JOB-1 changed in Plane from low to urgent"), 1)
+
+    def test_a_change_whose_history_cannot_be_read_waits(self):
+        self.jobs[0]["priority"] = "urgent"
+        self.run_it()
+        self.jobs[0]["priority"], self.newest = "low", "n2"
+        self.run_it()
+        self.assertEqual(self.order()[0], "mcp:a")
+        self.history("low", ("2026-12-30T10:00:00Z", "urgent", "owner"), ("2026-12-30T10:05:00Z", "low", "agents"))
+        self.run_it()
+        self.assertIn("--put-back urgent --from low", (self.dir / "calls").read_text())
+
     def test_the_whole_board_is_read_only_after_a_change(self):
         for _ in range(3):
             self.run_it()
@@ -110,6 +131,7 @@ class PlaneOrder(unittest.TestCase):
         before = self.ranks.read_text()
         for bad in ("/bin/false", str(self.dir / "missing")):
             self.assertEqual(self.run_it(board=bad).returncode, 1)
+        self.assertGreater(json.loads((self.dir / "state/plane-order/state.json").read_text())["failing_since_ms"], 0)
         self.jobs, self.newest = [], "n2"
         self.assertEqual(self.run_it().returncode, 1)
         self.assertEqual(self.ranks.read_text(), before)
@@ -129,6 +151,7 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(self.run_it().returncode, 0)
         self.assertEqual(self.ranks.read_text(), before)
         self.run_it("on")
+        self.history("urgent", ("2026-12-30T10:00:00Z", "urgent", "owner"))
         self.run_it()
         self.assertEqual(self.order()[0], "mcp:a")
 

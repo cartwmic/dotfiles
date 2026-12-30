@@ -4,6 +4,9 @@
 [Unit]
 Description=plane-order (the priority in Plane orders the agent jobs)
 
+# Only the host of its approval row: a second one would correct and write the same things.
+ConditionHost=omarchy
+
 [Service]
 Type=oneshot
 Nice=10
