@@ -293,10 +293,12 @@ class GithubSyncTest(Base):
         self.sync()
         self.plane.no_new_labels = True
         self.world(("o/r", []))
+        before = json.dumps(self.plane.by_key("GH", "o/gone#1"), sort_keys=True)
         for _ in range(2):
             self.assertEqual(self.sync()[0], 0)
             row = self.e.last()
             self.assertEqual((row["labels_left_out"], row["counts"]["warnings"]), (["upstream-vanished"], 1))
+            self.assertEqual(json.dumps(self.plane.by_key("GH", "o/gone#1"), sort_keys=True), before, "the whole ticket stays as it is")
         self.assertEqual(self.plane.projects["GH"].comments, [])
 
     def test_flagging_an_item_never_duplicates_the_owners_own_label_ids(self):
