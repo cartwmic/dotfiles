@@ -11,9 +11,9 @@ hook environment to require `land` everywhere on personal, or
 ## Before code
 
 Run `change intent intent.json` outside version control. Fill in the template
-and run the command again. Add `--ask` for shared repositories and changes
-to `shared_paths` in personal repositories. Other personal changes need
-a hashed intent without an owner card. The command hashes the following
+and run the command again. Add `--ask` for shared repositories,
+except for a small repair (`small` below), and for changes to `shared_paths`
+in personal repositories. Other personal changes need a hashed intent without an owner card. The command hashes the following
 fields in order as compact UTF-8 JSON with SHA-256.
 
 | Field | Required value |
