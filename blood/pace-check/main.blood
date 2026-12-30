@@ -4,6 +4,10 @@ priv const CMD_TIMEOUT_NS: u64 = 30_000_000_000
 priv const WORKFLOWS_TAIL_BYTES: u64 = 2_097_152
 priv const LOCK_TIMEOUT_MS: i64 = 5_000
 
+test "queue lock wait stays at five seconds" {
+    assert LOCK_TIMEOUT_MS == 5_000
+}
+
 @derive(std.Json)
 priv struct WorkflowsAllowanceItem {
     pub key: str = ""
@@ -1063,8 +1067,12 @@ priv fn release_one_chat(
         // tick prunes if T3 actually started it, or clears and retries if T3 never queued it.
         if acquire_lock(paths) is .Some(lk2) {
             if read_queue_strict(paths) is .Ok(q2) {
-                q2.held = set_pending_release(q2.held, thread_id, nonce, max_sent_seq, 0)
-                let _ = write_json_atomic(paths.queue_file, q2)
+                if find_held(q2.held.view_of(), thread_id) is .Some(current) {
+                    if current.pending_nonce == nonce {
+                        q2.held = set_pending_release(q2.held, thread_id, nonce, max_sent_seq, 0)
+                        let _ = write_json_atomic(paths.queue_file, q2)
+                    }
+                }
             }
             std.sys.Fs.Lock.release(move lk2)
         }
@@ -1084,6 +1092,73 @@ priv fn release_one_chat(
         duration_ms: timer.elapsed_ms(),
     })
     (ok, send_err)
+}
+
+priv fn is_pending_resume(chat: HeldChat, prompt: str) -> bool {
+    !chat.pending_nonce.is_empty() && strip_t3_wrapper(prompt).starts_with(release_marker(chat.pending_nonce))
+}
+
+test "only the pending release at the start of an unwrapped message resumes the chat" {
+    let chat = HeldChat { thread: "lead", plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, pending_nonce: "1-123", messages: [] }
+    let resume = format_resume_message(chat.clone(), .None, .Some("1-123"))
+    let wrapper = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
+    assert is_pending_resume(chat, resume)
+    assert is_pending_resume(chat, "$wrapper\n\n$resume")
+    assert is_pending_resume(chat, "[T3 Code: the agent in T3 thread abc sent this message, not the user.]\n$resume")
+    assert !is_pending_resume(chat, "Please explain [pace-check-release:1-123]")
+    assert !is_pending_resume(chat, "$wrapper\nQuoted message: $resume")
+    assert !is_pending_resume(chat, "[pace-check-release:1-122]\nContinue")
+    chat.pending_nonce = ""
+    assert !is_pending_resume(chat, resume)
+}
+
+priv fn save_held_message(paths: Paths, mut queue: HoldQueue, thread_id: str, harness: str, plan: str, utc: str, now_ms: i64, prompt: str, latest_msg: LatestMessage, coord_id: str, ag_step_id: str) -> Option<str> needs { std.sys.Fs } {
+    let base_clean = strip_t3_wrapper(prompt)
+    let base_key = base_clean.trim()
+    let msg_matches_sql = !latest_msg.message_id.is_empty()
+        && (latest_msg.text.is_empty() || strip_t3_wrapper(latest_msg.text).trim() == base_key)
+    let att_note = if msg_matches_sql { format_attachments_note(paths.t3_db, latest_msg.attachments_json) } else { "" }
+    let clean = if att_note.is_empty() { base_clean.clone() } else if base_key.is_empty() { att_note } else { "$base_clean\n\n$att_note" }
+    let sender = sender_label(latest_msg.sender_thread, latest_msg.created_by, coord_id)
+    let source_id = if !ag_step_id.is_empty() { ag_step_id.clone() } else if msg_matches_sql { "msg:${latest_msg.message_id}" } else { "" }
+    if find_held(queue.held.view_of(), thread_id) is .Some(h) {
+        if is_pending_resume(h, prompt) {
+            queue.held = set_pending_release(queue.held, thread_id, "", 0, 0)
+            return if write_json_atomic(paths.queue_file, queue) { .Some("release blocked") } else { .None }
+        }
+        if !source_id.is_empty() {
+            for m in h.messages {
+                if m.source_id == source_id { return .Some("duplicate") }
+            }
+        }
+    }
+    let seq = queue.next_seq
+    queue.next_seq += 1u64
+    let msg = QueuedMessage { seq, ts: utc.clone(), sender, prompt: clean, source_id }
+    let found_s = false
+    let next_held_s: Vec<HeldChat> = []
+    for h in queue.held {
+        if h.thread == thread_id {
+            let hc = h.clone()
+            hc.messages.push(msg.clone())
+            next_held_s.push(hc)
+            found_s = true
+        } else {
+            next_held_s.push(h.clone())
+        }
+    }
+    if !found_s {
+        next_held_s.push(HeldChat {
+            thread: thread_id.clone(),
+            plan: plan.clone(),
+            harness: harness.clone(),
+            held_since: utc.clone(),
+            held_since_ms: now_ms,
+            messages: [msg],
+        })
+    }
+    queue.held = next_held_s
+    if write_json_atomic(paths.queue_file, queue) { .Some("seq=$seq") } else { .None }
 }
 
 priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
@@ -1162,55 +1237,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                 }
                 let save_ok = true
                 if !thread_id.is_empty() && !codex_non_codex_parent && !thread_id.starts_with("thread:subagent:") && !scheduled_stop {
-                    let base_clean = strip_t3_wrapper(prompt)
-                    let base_key = base_clean.trim()
-                    let msg_matches_sql = !latest_msg.message_id.is_empty()
-                        && (latest_msg.text.is_empty() || strip_t3_wrapper(latest_msg.text).trim() == base_key)
-                    let att_note = if msg_matches_sql { format_attachments_note(paths.t3_db, latest_msg.attachments_json) } else { "" }
-                    let clean = if att_note.is_empty() { base_clean.clone() } else if base_key.is_empty() { att_note } else { "$base_clean\n\n$att_note" }
-                    let sender = sender_label(latest_msg.sender_thread, latest_msg.created_by, coord_id)
-                    let source_id = if !ag_step_id.is_empty() { ag_step_id.clone() } else if msg_matches_sql { "msg:${latest_msg.message_id}" } else { "" }
-                    let already_saved = if source_id.is_empty() {
-                        false
-                    } else {
-                        for h in q_stop.held {
-                            if h.thread == thread_id {
-                                let dup = for m in h.messages {
-                                    if m.source_id == source_id { break true }
-                                } else { false }
-                                if dup { break true }
-                            }
-                        } else { false }
-                    }
-                    if !already_saved {
-                        let seq = q_stop.next_seq
-                        q_stop.next_seq += 1u64
-                        let msg = QueuedMessage { seq, ts: utc.clone(), sender, prompt: clean, source_id }
-                        let found_s = false
-                        let next_held_s: Vec<HeldChat> = []
-                        for h in q_stop.held {
-                            if h.thread == thread_id {
-                                let hc = h.clone()
-                                hc.messages.push(msg.clone())
-                                next_held_s.push(hc)
-                                found_s = true
-                            } else {
-                                next_held_s.push(h.clone())
-                            }
-                        }
-                        if !found_s {
-                            next_held_s.push(HeldChat {
-                                thread: thread_id.clone(),
-                                plan: plan.clone(),
-                                harness: harness.clone(),
-                                held_since: utc.clone(),
-                                held_since_ms: now_ms,
-                                messages: [msg],
-                            })
-                        }
-                        q_stop.held = next_held_s
-                        save_ok = write_json_atomic(paths.queue_file, q_stop)
-                    }
+                    save_ok = save_held_message(paths, mut q_stop, thread_id, harness, plan, utc, now_ms, prompt, latest_msg, coord_id, ag_step_id).is_some()
                 }
                 std.sys.Fs.Lock.release(move lk_stop)
                 let stop_msg = if save_ok {
@@ -1286,6 +1313,11 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
         return 0
     }
+    let turns = query_turns(paths, now_ms)
+    let paces = compute_all_paces(paths, turns.view_of(), now_ms)
+    let pace = find_pace(paces.view_of(), plan)
+    let rate_2h: Option<f64> = match pace { .Some(p) => .Some(p.short_agent_h_per_h), .None => .None }
+    let allowed_rate: Option<f64> = match pace { .Some(p) => .Some(p.allowed_agent_h_per_h), .None => .None }
     let .Some(lk) = acquire_lock(paths) else {
         append_log(paths, LogRow {
             utc, action: "hook", outcome: "fault-lock", harness: .Some(harness.clone()),
@@ -1310,12 +1342,18 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         }
     }
     if is_plan_stopped(queue.clone(), plan).is_some() {
+        let _ = promote_pending_item_rank(paths, thread_id, prompt)
+        let save_ok = save_held_message(paths, mut queue, thread_id, harness, plan, utc, now_ms, prompt, latest_msg, coord_id, ag_step_id).is_some()
         std.sys.Fs.Lock.release(move lk)
-        let stop_msg = "$plan is stopped. Nothing was started. To resume with one job: pace-check release-next $plan"
+        let stop_msg = if save_ok {
+            "$plan is stopped. Nothing was started. To resume with one job: pace-check release-next $plan"
+        } else {
+            "$plan is stopped (queue save failed; message not saved). To resume with one job: pace-check release-next $plan"
+        }
         append_log(paths, LogRow {
-            utc, action: "hook", outcome: "hold-stopped", harness: .Some(harness.clone()),
+            utc, action: "hook", outcome: if save_ok { "hold-stopped" } else { "hold-stopped-write-failed" }, harness: .Some(harness.clone()),
             thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: .None, rate_2h: .None, allowed_rate: .None,
-            detail: .Some("plan stopped (raced)"), error: .None, duration_ms: timer.elapsed_ms(),
+            detail: .Some("plan stopped (raced)"), error: if save_ok { .None } else { .Some("failed to save held message") }, duration_ms: timer.elapsed_ms(),
         })
         let _ = try { std.sys.Stdio.write_out(format_hook_output(harness, .Some(stop_msg)))?; true } catch { std.sys.IoError { .. } => false }
         return 0
@@ -1327,7 +1365,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         return 0
     }
     if find_held(queue.held.view_of(), thread_id) is .Some(h_chat) {
-        if !h_chat.pending_nonce.is_empty() && prompt.contains(release_marker(h_chat.pending_nonce)) {
+        if is_pending_resume(h_chat, prompt) {
             let matched_nonce = h_chat.pending_nonce.clone()
             queue.held = prune_sent_messages(queue.held, thread_id, h_chat.pending_max_seq)
             let rel_out = if find_held(queue.held.view_of(), thread_id).is_some() {
@@ -1347,11 +1385,6 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         }
     }
     let ranks = promote_pending_item_rank(paths, thread_id, prompt)
-    let turns = query_turns(paths, now_ms)
-    let paces = compute_all_paces(paths, turns.view_of(), now_ms)
-    let pace = find_pace(paces.view_of(), plan)
-    let rate_2h: Option<f64> = match pace { .Some(p) => .Some(p.short_agent_h_per_h), .None => .None }
-    let allowed_rate: Option<f64> = match pace { .Some(p) => .Some(p.allowed_agent_h_per_h), .None => .None }
     let currently_held = is_held(queue, thread_id)
     // If a held chat moved to a different plan, update its queue entry to the current plan
     // and clear the old plan's hold timer so it is judged under the plan it runs on now.
@@ -1414,88 +1447,9 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             })
         }
         .Hold { reason, room_plan } => {
-            let base_clean = strip_t3_wrapper(prompt)
-            let base_key = base_clean.trim()
-            let msg_matches_sql = !latest_msg.message_id.is_empty()
-                && (latest_msg.text.is_empty() || strip_t3_wrapper(latest_msg.text).trim() == base_key)
-            let att_note = if msg_matches_sql {
-                format_attachments_note(paths.t3_db, latest_msg.attachments_json)
-            } else {
-                ""
-            }
-            let clean = if att_note.is_empty() {
-                base_clean.clone()
-            } else if base_key.is_empty() {
-                att_note
-            } else {
-                "$base_clean\n\n$att_note"
-            }
-            let sender = sender_label(latest_msg.sender_thread, latest_msg.created_by, coord_id)
-            let source_id = if !ag_step_id.is_empty() {
-                ag_step_id.clone()
-            } else if msg_matches_sql {
-                "msg:${latest_msg.message_id}"
-            } else {
-                ""
-            }
-            let already_saved = if source_id.is_empty() {
-                false
-            } else {
-                for h in queue.held {
-                    if h.thread == thread_id {
-                        let dup = for m in h.messages {
-                            if m.source_id == source_id { break true }
-                        } else { false }
-                        if dup { break true }
-                    }
-                } else { false }
-            }
-            let hold_ok = true
-            let detail_prefix = "duplicate"
-            if already_saved {
-                std.sys.Fs.Lock.release(move lk)
-            } else {
-                let seq = queue.next_seq
-                queue.next_seq += 1u64
-                detail_prefix = "seq=$seq"
-                let qmsg = QueuedMessage { seq, ts: utc.clone(), sender, prompt: clean, source_id }
-                let updated = false
-                let new_held: Vec<HeldChat> = []
-                for h in queue.held {
-                    if h.thread == thread_id {
-                        let hc = h.clone()
-                        hc.messages.push(qmsg.clone())
-                        new_held.push(hc)
-                        updated = true
-                    } else {
-                        new_held.push(h.clone())
-                    }
-                }
-                if !updated {
-                    new_held.push(HeldChat {
-                        thread: thread_id.clone(),
-                        plan: plan.clone(),
-                        harness: harness.clone(),
-                        held_since: utc.clone(),
-                        held_since_ms: now_ms,
-                        messages: [qmsg],
-                    })
-                }
-                queue.held = new_held
-                let wrote = write_json_atomic(paths.queue_file, queue)
-                std.sys.Fs.Lock.release(move lk)
-                if !wrote {
-                    hold_ok = false
-                    // Never tell a sender a message was saved when writing the queue failed: fail open.
-                    append_log(paths, LogRow {
-                        utc: utc.clone(), action: "hook", outcome: "fault-write", harness: .Some(harness.clone()),
-                        thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: rank_opt,
-                        rate_2h, allowed_rate, detail: .Some("failed to save held message; failed open"),
-                        error: .Some("write_json_atomic failed for queue.json"), duration_ms: timer.elapsed_ms(),
-                    })
-                }
-            }
-            if hold_ok {
+            let saved = save_held_message(paths, mut queue, thread_id, harness, plan, utc, now_ms, prompt, latest_msg, coord_id, ag_step_id)
+            std.sys.Fs.Lock.release(move lk)
+            if saved is .Some(detail_prefix) {
                 let room_detail = match room_plan {
                     .Some(rp) => "$detail_prefix room=$rp"
                     .None => detail_prefix
@@ -1506,6 +1460,13 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                     rate_2h, allowed_rate, detail: .Some(room_detail), error: .None, duration_ms: timer.elapsed_ms(),
                 })
                 out_text = format_hook_output(harness, .Some(reason))
+            } else {
+                append_log(paths, LogRow {
+                    utc: utc.clone(), action: "hook", outcome: "fault-write", harness: .Some(harness.clone()),
+                    thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: rank_opt,
+                    rate_2h, allowed_rate, detail: .Some("failed to save held message; failed open"),
+                    error: .Some("write_json_atomic failed for queue.json"), duration_ms: timer.elapsed_ms(),
+                })
             }
         }
     }

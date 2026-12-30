@@ -899,9 +899,10 @@ class InFlight(unittest.TestCase):
         out_hit, _, _, st_hit = ic.consolidate_unread_lines(raw_lines, bundle, memo_store=memo_store, use_memo=True, ending_for=resolve)
         txt_hit = "\n".join(out_hit)
         self.assertEqual(st_hit["hits"], 1)
-        self.assertIn("[CACHED — unchanged, paste verbatim", txt_hit)
+        self.assertIn("[CACHED — check against full item", txt_hit)
         self.assertIn("Ending: next step (AGENT-337): lead running", txt_hit)
-        self.assertIn("Ending (#2 [m-900]): decision for him — card #5 (ae598838)", txt_hit)
+        self.assertIn("#2 [m-900]", txt_hit)
+        self.assertIn("— Ending: decision for him — card #5 (ae598838)", txt_hit)
 
         # Change ONLY the ending (AGENT-337 moves from running -> Done, nothing else in bundle changes) -> cache miss!
         out_bust, _, _, st_bust = ic.consolidate_unread_lines(raw_lines, bundle, memo_store=memo_store, use_memo=True, ending_for=resolve_done)
