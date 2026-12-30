@@ -140,10 +140,21 @@ def screening():
         yield Path(tmp), env
 
 
+def instruction_checks(folder: Path, env: dict[str, str]) -> dict[str, str]:
+    """Keep every rule on raw bytes except the email branch checked on release_text."""
+    default = Path.home() / ".local/share/agent-harness/public-text-classes.json"
+    table = json.loads(Path(env.get("PUBLIC_TEXT_CLASSES_FILE") or default).expanduser().read_text())
+    for rule in table["classes"]:
+        if rule["name"] == "email address or secret reference":
+            rule["pattern"] = rule["pattern"].replace(r"[\w.+-]+@", r"(?!)[\w.+-]+@", 1)
+    path = folder / "instruction-classes.json"
+    path.write_text(json.dumps(table))
+    return dict(env, PUBLIC_TEXT_CLASSES_FILE=str(path))
+
+
 def check_release_text(archives: list[Path]) -> None:
     with screening() as (folder, env):
-        terms_only = folder / "terms-only.json"
-        terms_only.write_text('{"classes":[]}')
+        raw_env = instruction_checks(folder, env)
         for archive in archives:
             with tarfile.open(archive) as bundle:
                 if not bundle.getmembers():
@@ -155,7 +166,7 @@ def check_release_text(archives: list[Path]) -> None:
                     raw = bundle.extractfile(member).read()
                     text = release_text(raw)
                     if text != raw:
-                        check_text(raw, folder, dict(env, PUBLIC_TEXT_CLASSES_FILE=str(terms_only)))
+                        check_text(raw, folder, raw_env)
                     check_text(text, folder, env)
 
 

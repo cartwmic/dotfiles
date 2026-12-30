@@ -323,20 +323,29 @@ class PinAndChangedTests(unittest.TestCase):
             terms.parent.mkdir(parents=True)
             terms.write_text("greentoken\nsynthetic\n")
             classes = home / "classes.json"
-            classes.write_text('{"classes":[]}')
+            classes.write_text(json.dumps({"classes": [
+                {"name": "home path", "pattern": r"/home/\w+"},
+                {"name": "email address or secret reference",
+                 "pattern": r"\bop://[A-Za-z0-9_-]+/\S|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"},
+                {"name": "custom", "pattern": "marked@literal"},
+            ]}))
             exe(home / "gh", "echo false")
             (home / "public-text-check").symlink_to(ROOT / "dot_local/bin/executable_public-text-check")
             env = dict(HOME=tmp, PATH=tmp + os.pathsep + os.environ["PATH"],
                        PUBLIC_TEXT_CLASSES_FILE=str(classes), PUBLIC_TEXT_SKIP="ignored")
             archive = home / "release.tar.gz"
             program = home / "program"
-            for word, expected in [("redtokens", 0), ("REDtoken", 1), ("bluetoken", 1), ("greentoken", 1), ("synthetic", 1)]:
+            for word, expected in [
+                ("redtokens", 0), ("REDtoken", 1), ("bluetoken", 1), ("greentoken", 1),
+                ("synthetic", 1), ("/home/" + "fixture", 1), ("op:" + "//vault/item", 1),
+                ("marked@literal", 1), ("a@b.co", 1),
+            ]:
                 with self.subTest(word=word):
                     with tarfile.open(archive, "w:gz") as bundle:
                         program.write_bytes(b"clean")
                         bundle.add(program, arcname="first")
                         code = b"\x01" + word.encode() + b"!\x01x@2.ab3c\x01"
-                        program.write_bytes(code if word == "synthetic" else self.release_image(None, code))
+                        program.write_bytes(word.encode() if word == "synthetic" else self.release_image(None, code))
                         bundle.add(program, arcname="second")
                     result = subprocess.run(
                         [sys.executable, "-I", "-c",
