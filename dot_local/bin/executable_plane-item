@@ -6,7 +6,8 @@ usage: plane-item add PROJECT --title TITLE [--words WORDS | --words -] --said R
        plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT] [--goes-on PROJECT-SEQ] [--signed-off WORDS]
        plane-item exists PROJECT-SEQ
        plane-item show PROJECT-SEQ [--no-comments]
-       plane-item list PROJECT [--state STATE] [--json] [--handoffs | --comments-since DAY]
+       plane-item list PROJECT [--state STATE] [--json] [--handoffs | --comments-since DAY | --newest]
+       plane-item priority PROJECT-SEQ [--set PRIORITY --said REF]
        plane-item comment PROJECT-SEQ (--text TEXT | --text-file FILE | --text -)
 
 PROJECT-SEQ is the item's short id as Plane shows it (WORK-12: the project's identifier, a dash, the item's sequence number). STATE is the exact
