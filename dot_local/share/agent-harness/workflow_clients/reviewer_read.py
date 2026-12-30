@@ -1,0 +1,119 @@
+"""One fresh reading by a model of the reviewer seats. The caller gives a request and data; the model sees nothing else.
+
+`ask(request, data, accept)` tries the reviewer models of the seat file one after another, the one whose plan has most room first, until one gives an answer that `accept` takes.
+Room is what `t3 usage limits` says: percent of the week left for each hour until its reset. A plan that is used up, or has under 15% of its few-hours window, comes last; one without a fresh reading in between.
+No model is named here: name, app and level come from the seat file. plane-item uses it before it finishes an item.
+"""
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+import words_check
+
+SECONDS = 150          # for one model: the slowest of 47 real readings took 107 s
+SHORT_WINDOW_FLOOR = 15
+FRESH_SECONDS = 2 * 3600
+
+
+class NoAnswer(Exception):
+    """No reviewer model gave a usable answer. `tried` says for each why."""
+
+    def __init__(self, tried):
+        self.tried = tried
+        super().__init__("; ".join("%s: %s" % pair for pair in tried) or "the seat file names no reviewer model")
+
+
+def seats():
+    file = Path(os.environ.get("SEAT_MODELS_PATH") or Path.home() / ".config/agent-harness/seat-models.json")
+    try:
+        found = json.loads(file.read_text(encoding="utf-8"))["reviewers"]
+        return [{"name": s["name"], "app": s["instanceId"], "model": s["model"], "effort": (s.get("options") or [{}])[0].get("value")} for s in found if s["instanceId"] in RUN]
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+        raise NoAnswer([("seat file", type(exc).__name__)])
+
+
+def _time(text):
+    return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+
+
+def room(accounts, app, now):
+    """(2, percent of the week left for each hour) with room, (1, 0) without a fresh reading, (0, 0) used up."""
+    best = (1, 0)
+    for account in accounts:
+        try:
+            if account["driver"] != app or now - _time(account["limits"]["checkedAt"]) > FRESH_SECONDS:
+                continue
+            windows = {(w.get("kind"), w.get("label")): w for w in account["limits"]["windows"]}      # another label is for one model or for another maker's models
+            week, short = windows[("weekly", "Weekly")], windows.get(("session", "Session"))
+            hours, left = (_time(week["resetsAt"]) - now) / 3600, week["remainingPercent"]
+            low = short is not None and short["remainingPercent"] < SHORT_WINDOW_FLOOR and _time(short["resetsAt"]) > now
+        except (KeyError, TypeError, ValueError):
+            continue
+        if hours > 0:
+            best = max(best if best[0] != 1 else (0, 0), (0, 0) if left <= 0 or low else (2, left / max(hours, 1)))
+    return best
+
+
+def by_room(found, now=None):
+    try:
+        done = subprocess.run(["t3", "usage", "limits"], capture_output=True, text=True, timeout=20)
+        accounts = json.loads(done.stdout)["accounts"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        accounts = []
+    now = time.time() if now is None else now
+    return sorted(found, key=lambda seat: room(accounts, seat["app"], now), reverse=True)
+
+
+def _run(command, text, folder):
+    done = subprocess.run(command, input=text, capture_output=True, text=True, timeout=SECONDS, cwd=folder)
+    if done.returncode:
+        raise ValueError("exit %d" % done.returncode)
+    return done.stdout
+
+
+def _claude(seat, request, data, folder):
+    answer = json.loads(_run(words_check.claude_command(seat["model"], seat["effort"], request), data, folder))
+    return answer["result"]
+
+
+def _codex(seat, request, data, folder):
+    last = Path(folder) / "answer"
+    level = ["-c", 'model_reasoning_effort="%s"' % seat["effort"]] if seat["effort"] else []
+    _run(["codex", "exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "--no-subagents", "-m", seat["model"], *level,
+          "-c", "project_doc_max_bytes=0", "-o", str(last), "-"], request + "\n\nINPUT:\n" + data, folder)
+    return last.read_text(encoding="utf-8")
+
+
+def _antigravity(seat, request, data, folder):
+    message = json.dumps({"event": "user", "message": {"role": "user", "content": request + "\n\nINPUT:\n" + data}})
+    level = ["--effort", seat["effort"]] if seat["effort"] else []
+    lines = _run(["agy", "--print=", "--input-format", "stream-json", "--output-format", "stream-json", "--model", seat["model"], *level, "--disable-slash-commands"], message + "\n", folder)
+    result = [json.loads(line)["result"] for line in lines.splitlines() if line.startswith('{"event":"result"')][-1]
+    if result["status"] != "SUCCESS":
+        raise ValueError("status " + str(result["status"]))
+    return result["response"]
+
+
+RUN = {"claudeAgent": _claude, "codex": _codex, "antigravity": _antigravity}
+
+
+def ask(request, data, accept):
+    """-> (what `accept` made of the answer, {"model", "tried", "reader_s"}). `accept` gets the JSON object of the answer and raises ValueError, KeyError or TypeError when it is unusable."""
+    tried, started = [], time.monotonic()
+    for seat in by_room(seats()):
+        try:
+            with tempfile.TemporaryDirectory(prefix="reviewer-read-", ignore_cleanup_errors=True) as folder:
+                text = RUN[seat["app"]](seat, request, json.dumps(data, ensure_ascii=False), folder)
+            answer = accept(json.loads(re.search(r"\{.*\}", text, re.S)[0]))
+        except subprocess.TimeoutExpired:
+            tried.append((seat["name"], "no answer in %d seconds" % SECONDS))
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            tried.append((seat["name"], str(exc)[:80] if type(exc) is ValueError else "no usable answer (%s)" % type(exc).__name__))
+        else:
+            return answer, {"model": seat["model"], "tried": [name for name, _ in tried], "reader_s": round(time.monotonic() - started, 1)}
+    raise NoAnswer(tried)

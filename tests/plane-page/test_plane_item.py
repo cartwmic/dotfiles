@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_plane-item"
 sys.path.insert(0, str(ROOT / "tests/support"))
 import t3_store  # noqa: E402
+import reviewer_stub  # noqa: E402
 import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
 import sys as _sys
 from pathlib import Path as _Path
@@ -192,9 +193,10 @@ class PlaneItemTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.log = Path(self.tmp.name) / "log.jsonl"
         self.state = self.server.state
+        self.reviewers = reviewer_stub.Reviewers(self.tmp.name)
 
     def env(self, **extra):
-        env = {"PATH": os.environ["PATH"], "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_address[1], "PLANE_API_KEY": KEY,
+        env = {**self.reviewers.env, "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_address[1], "PLANE_API_KEY": KEY,
                "PLANE_ITEM_LOG": str(self.log), "HOME": self.tmp.name, "SEAT_MODELS_BIN": "false"}
         env.update(extra)
         return env
@@ -716,7 +718,8 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((self.rows()[-1]["comparison"], self.rows()[-1]["outcome"]), ("missing", "failed"))
         r = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", "He starts it. " + note, **self.reader("his wife can start it"))
         self.assertEqual((r.returncode, self.state["comments"].get("item-1", []), self.state["patches"]), (1, [], []), "nor can the closing comment")
-        for signed in ('Michael said "close it and add her phone too"', "close it and add her phone too, message 7"):
+        self.store(("user", "close it and add her phone too"))
+        for signed in ('Michael said "close it and add her phone too" t3:t/m0', "close it and add her phone too, t3:t/m0"):
             r = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", "He starts it.", "--signed-off", signed, **self.reader("her phone"))
             self.assertEqual((r.returncode, self.state["comments"].get("item-1", []), self.state["patches"]), (1, [], []), "nor can the sign-off, with or without quotation marks")
         self.assertEqual(self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "my wife should be able to use it too", "--finished-when", "his wife starts it from hers", **self.reader()).returncode, 0)
@@ -770,7 +773,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertIn("not checked", r.stderr)
         self.assertEqual((r.returncode, self.state["items"][-1]["name"], self.rows()[-1]["comparison"]), (0, "Compare", "unavailable"))
         switch = Path(self.tmp.name) / ".config/agent-harness/plane-compare.off"
-        switch.parent.mkdir(parents=True)
+        switch.parent.mkdir(parents=True, exist_ok=True)
         switch.touch()
         r = self.new(*args, **self.reader("a part"))
         self.assertEqual((r.returncode, r.stderr, self.asked(), self.rows()[-1]["comparison"]), (0, "", None, "off"))
@@ -919,8 +922,9 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((r.returncode, "--signed-off" in r.stderr), (1, True))
         self.assertEqual((done("--signed-off", " ").returncode, self.run_script("transition", "WORK-1", "--state", "In Progress", "--signed-off", "x").returncode), (2, 2))
         self.assertEqual(self.state["patches"], [])
-        self.assertEqual(done("--signed-off", "let it be, message 7").returncode, 0)
-        self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Closed by the owner: let it be, message 7</p>"))
+        self.store(("user", "let it be"))
+        self.assertEqual(done("--signed-off", "let it be t3:t/m0").returncode, 0)
+        self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Closed by the owner: let it be t3:t/m0</p>"))
 
     def cancel(self, item, *more):
         return self.run_script("transition", item, "--state", "Cancelled", *more)

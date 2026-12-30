@@ -421,6 +421,16 @@ def load_shartifacts(urls):
     )
 
 
+def claude_command(model, effort, system_prompt):
+    """A fresh Claude that has only its system prompt and what it reads from stdin: no tools, hooks, project files or saved session."""
+    return [
+        "claude", "-p", "--model", model, "--output-format", "json", "--tools", "",
+        "--setting-sources", "user", "--settings", '{"disableAllHooks":true}',
+        "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
+        "--system-prompt", system_prompt, *(["--effort", effort] if effort else []),
+    ]
+
+
 def invoke_reader(model, effort, prompt, system_prompt=SYSTEM_PROMPT):
     started = time.monotonic()
     runner = os.environ.get("WORDS_CHECK_RUNNER")
@@ -430,14 +440,7 @@ def invoke_reader(model, effort, prompt, system_prompt=SYSTEM_PROMPT):
         if runner:
             done = subprocess.run(shlex.split(runner), input=prompt, capture_output=True, text=True, timeout=timeout, env=env)
         else:
-            cmd = [
-                "claude", "-p", "--model", model, "--output-format", "json", "--tools", "",
-                "--setting-sources", "user", "--settings", '{"disableAllHooks":true}',
-                "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
-                "--system-prompt", system_prompt,
-            ]
-            if effort:
-                cmd += ["--effort", effort]
+            cmd = claude_command(model, effort, system_prompt)
             with tempfile.TemporaryDirectory(prefix="words-check-") as workdir:
                 done = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, env=env, cwd=workdir)
     except subprocess.TimeoutExpired:

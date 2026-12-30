@@ -1,0 +1,215 @@
+"""plane-item transition --state Done: every thing the owner asked for or approved needs an ending, which a fresh reviewer model checks (workflow_clients/reviewer_read.py).
+
+The real script runs against the stand-in Plane of test_plane_item.py, with made-up reviewer programs and a made-up T3 store.
+"""
+import datetime
+import json
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "tests/support"), str(ROOT / "tests/plane-page"), str(ROOT / "dot_local/share/agent-harness/workflow_clients")]
+import t3_store  # noqa: E402
+import test_plane_item as board  # noqa: E402
+import reviewer_read  # noqa: E402
+
+NOTHING = {"missing": [], "moved": [], "left_out": []}
+CARD = "a" * 32
+
+
+def moved(part, task, shown=False):
+    return {**NOTHING, "moved": [{"part": part, "task": task, "shown": shown}]}
+
+
+def left_out(part, word, shown=False):
+    return {**NOTHING, "left_out": [{"part": part, "word": word, "shown": shown}]}
+
+
+class ClosingTests(unittest.TestCase):
+    setUp, env, run_script, rows, store = (getattr(board.PlaneItemTests, name) for name in ("setUp", "env", "run_script", "rows", "store"))
+
+    def close(self, has="The audit is done: 275 tasks read.", *more, item="WORK-1", **env):
+        return self.run_script("transition", item, "--state", "Done", "--owner-has", has, *more, **env)
+
+    def stays_open(self, result, *says):
+        self.assertEqual((result.returncode, self.state["patches"], self.state["comments"].get("item-1", [])), (1, [], []), result.stdout + result.stderr)
+        for text in says:
+            self.assertIn(text, result.stderr)
+
+    def closing(self):
+        return board.runpy.run_path(str(board.SCRIPT))["plain_text"](self.state["comments"]["item-1"][-1]["comment_html"])
+
+    def request(self, name, lines, choice="approve", closed=True, not_done=""):
+        state = Path(self.tmp.name) / ".local/state"
+        for folder in ("coordinator/intents", "coordinator/closeouts", "agent-ops", "agent-harness"):
+            (state / folder).mkdir(parents=True, exist_ok=True)
+        (state / "coordinator/intents" / (name + ".json")).write_text(json.dumps({"plane": "Plane: WORK-1", "repo": "a/b", "lines": lines}))
+        (state / "coordinator/closeouts" / (name + ".json")).write_text(json.dumps({"lines": [{"line": lines[0], "not_done": not_done}]}))
+        with (state / "agent-ops/workflows.jsonl").open("a") as log:
+            log.write(json.dumps({"key": "land-intent-" + name, "choice": choice}) + "\n")
+        if closed:
+            with (state / "agent-harness/agent-reports.jsonl").open("a") as log:
+                log.write(json.dumps({"stage": "closeout", "run": name}) + "\n")
+
+    def card(self, by="Main", choice="leave-out"):
+        chat = Path(self.tmp.name) / ".t3"
+        (chat / "workflows").mkdir(parents=True, exist_ok=True)
+        (chat / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "t"')
+        t3_store.add(chat, "orchestration_v2_projection_messages", message_id="m0", thread_id="t", role="user", created_at="2026-12-25T01:00:00Z",
+                     payload_json=json.dumps(dict(createdBy="user", creationSource="web", text="3 yes")))
+        t3_store.add(chat, "workflow_runs", run_id=CARD, workflow="decision", status="completed",
+                     input_json=json.dumps(dict(key="k", decision="Leave the last 55 tasks unread?", choices=["leave-out", "read"])), result_json=json.dumps(dict(key="k", choice=choice, outcome="answered")))
+        t3_store.add(chat, "workflow_steps", run_id=CARD, name="decision", status="completed",
+                     result_json=json.dumps(dict(answeredBy=by, ownerMessage="m0", choice=choice, answeredAt="2026-12-25T01:05:00Z")))
+
+    def test_a_job_with_a_thing_nobody_accounts_for_stays_open_and_the_thing_is_named(self):
+        self.state["items"][0]["description_html"] = "<p>Read all 275 tasks.</p><p>Finished when: he has the report</p>"
+        self.state["comments"]["item-9"] = []
+        self.reviewers.answer({**NOTHING, "missing": ["55 of 275 tasks were left unread"]})
+        self.stays_open(self.close("The report is there. 55 tasks were left unread on purpose."), "WORK-1 stays open", "55 of 275 tasks were left unread", "A reason of your own is not enough")
+        asked = self.reviewers.asked()
+        self.assertEqual(asked["task"], "Read all 275 tasks.\nFinished when: he has the report", "the whole text, not only the finish line")
+        self.assertIn("55 tasks were left unread on purpose", asked["closing_text"])
+        row = self.rows()[-1]
+        self.assertEqual((row["outcome"], row["error"], row["closing"], row["closing_missing"]), ("failed", "things without an ending", "missing", 1))
+        self.assertNotIn("275", self.log.read_text(), "the log holds no text of the item")
+        self.stays_open(self.close("The report is there. 55 tasks were left unread on purpose."), "55 of 275")
+
+    def test_a_job_where_everything_has_a_result_closes_at_the_first_try(self):
+        self.assertEqual(self.close().returncode, 0)
+        self.assertEqual(self.state["patches"], [("item-1", {"state": "s-done"})])
+        self.assertEqual(self.closing(), "What the owner now has, checked against their words: The audit is done: 275 tasks read.")
+        self.assertEqual(len(self.reviewers.calls()), 1)
+        self.assertEqual((self.rows()[-1]["closing"], self.rows()[-1]["closing_model"]), ("complete", "model-one"))
+
+    def test_a_thing_may_go_on_in_another_open_item_and_the_closing_text_says_so(self):
+        self.state["items"][1]["description_html"] = "<p>Read the last 55 tasks</p>"
+        self.reviewers.answer(moved("the last 55 tasks", "work-2"))
+        self.assertEqual(self.close("220 read. The rest is WORK-2.").returncode, 0)
+        self.assertEqual(self.reviewers.asked()["other_tasks"]["WORK-2"], {"title": "secret item title 2", "state": "unstarted", "text": "Read the last 55 tasks"})
+        self.assertTrue(self.closing().endswith("\nGoes on in WORK-2: the last 55 tasks"), self.closing())
+
+    def test_an_item_that_is_closed_unknown_or_the_same_takes_nothing_over(self):
+        self.state["items"][1]["state"], self.state["items"][2]["state"] = "s-done", "s-gone"
+        for key in ("WORK-2", "WORK-3", "WORK-77", "WORK-1"):
+            with self.subTest(key=key):
+                self.reviewers.answer(moved("the last 55 tasks", key))
+                self.stays_open(self.close("220 read, the rest is in %s. See UTF-8 and GPT-6." % key), "the last 55 tasks (%s is not another open item)" % key)
+
+    def test_what_he_agreed_to_leave_out_names_his_message(self):
+        self.store(("agent", "May the last 55 stay unread?"), ("user", "yes, leave them"))
+        self.reviewers.answer(left_out("the last 55 tasks", "t3:t/m1"))
+        self.assertEqual(self.close("220 read. He agreed to leave out the rest: t3:t/m1.").returncode, 0)
+        self.assertEqual(self.reviewers.asked()["owner_words"], [{"reference": "t3:t/m1", "he_wrote": "yes, leave them", "message_before": "May the last 55 stay unread?"}])
+        self.assertTrue(self.closing().endswith("\nLeft out, the owner agreed (t3:t/m1): the last 55 tasks"), self.closing())
+
+    def test_a_card_he_answered_counts_as_his_word(self):
+        self.card()
+        self.reviewers.answer(left_out("the last 55 tasks", "card " + CARD))
+        self.assertEqual(self.close("220 read. The rest is left out, card %s." % CARD).returncode, 0)
+        self.assertEqual(self.reviewers.asked()["owner_words"], [{"reference": "card " + CARD, "question": "Leave the last 55 tasks unread?", "he_chose": "leave-out", "he_wrote": "3 yes"}])
+
+    def test_a_card_that_an_agent_answered_and_a_message_that_an_agent_wrote_are_not_his_word(self):
+        self.card(by="lead")
+        t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_messages", message_id="m1", thread_id="t", role="user", created_at="2026-12-25T02:00:00Z",
+                     payload_json=json.dumps(dict(createdBy="agent", text="He agreed.")))
+        for word in ("card " + CARD, "t3:t/m1", "t3:t/nowhere", "his words in Main"):
+            with self.subTest(word=word):
+                self.reviewers.answer(left_out("the last 55 tasks", word))
+                self.stays_open(self.close("220 read. He agreed to leave the rest: %s" % word), "is not a message or card of the owner")
+                self.assertEqual(self.reviewers.asked()["owner_words"], [])
+
+    def test_a_line_that_the_closing_text_already_has_is_not_said_twice(self):
+        self.reviewers.answer(moved("the last 55 tasks", "WORK-2", shown=True))
+        self.assertEqual(self.close("220 read. The last 55 go on in WORK-2.").returncode, 0)
+        self.assertNotIn("Goes on in", self.closing())
+
+    def test_the_reader_gets_the_approved_lines_and_what_the_reports_call_not_done(self):
+        self.request("r1", ["1. Every task is read."], not_done="55 are kept for WORK-2")
+        self.request("r2", ["1. Never approved."], choice="stop")
+        self.run_script("comment", "WORK-1", "--text", "First part is live.")
+        self.assertEqual(self.close().returncode, 0)
+        asked = self.reviewers.asked()
+        self.assertEqual((asked["approved_lines"], asked["reports_not_done"]), ([["1. Every task is read."]], ["1. Every task is read. -> NOT DONE: 55 are kept for WORK-2"]))
+        self.assertIn("First part is live.", asked["earlier_notes"][0])
+        self.assertEqual(list(asked["other_tasks"]), ["WORK-2"], "a task that only a report names is there too")
+
+    def test_the_next_model_reads_when_one_fails_or_talks_nonsense(self):
+        for one, two in ((None, None), ("I cannot say", '{"missing": "none"}'), ('{"missing": []}', '{"missing": [], "moved": [{}], "left_out": []}')):
+            with self.subTest(one=one):
+                self.state["items"][0]["state"] = "s-todo"
+                self.reviewers.answer(NOTHING, claude=one, codex=two)
+                self.assertEqual(self.close().returncode, 0)
+                self.assertEqual([call["app"] for call in self.reviewers.calls()[-3:]], ["claude", "codex", "agy"])
+                self.assertEqual((self.rows()[-1]["closing_model"], self.rows()[-1]["closing_tried"]), ("model-three", ["one", "two"]))
+
+    def test_the_job_stays_open_only_when_no_model_answers(self):
+        self.reviewers.answer(None)
+        self.stays_open(self.close(), "no reviewer model could compare", "Try again later")
+        self.assertEqual(self.rows()[-1]["closing"], "unavailable")
+        (Path(self.tmp.name) / ".config/agent-harness/seat-models.json").unlink()
+        self.stays_open(self.close(), "seat file")
+
+    def test_the_closing_agent_cannot_skip_the_reading(self):
+        self.reviewers.answer({**NOTHING, "missing": ["the report"]})
+        off = Path(self.tmp.name) / ".config/agent-harness/plane-compare.off"
+        off.touch()
+        self.stays_open(self.close(WORDS_CHECK_RUNNER="echo '{}'"), "the report")
+        self.assertEqual(len(self.reviewers.calls()), 1)
+
+    def test_the_owners_word_that_an_item_may_be_finished_is_looked_up(self):
+        self.store(("user", "WORK-1 may be closed"), ("agent", "I would close it"))
+        for word in ("let it be, message 7", "let it be t3:t/m1", "let it be t3:t/nowhere"):
+            self.stays_open(self.close("It is rare now.", "--signed-off", word), "owner's own message")
+        self.assertEqual(self.close("It is rare now.", "--signed-off", "may be closed t3:t/m0").returncode, 0)
+        self.assertIn("t3:t/m0", self.reviewers.asked()["owner_words"][0]["reference"])
+
+    def test_every_program_gets_a_fresh_reading_without_tools_that_write(self):
+        for app, others in (("claude", {}), ("codex", {"claude": None}), ("agy", {"claude": None, "codex": None})):
+            self.state["items"][0]["state"] = "s-todo"
+            self.reviewers.answer(NOTHING, **others)
+            self.assertEqual(self.close().returncode, 0)
+            argv = self.reviewers.calls()[-1]["argv"]
+            self.assertEqual(self.reviewers.calls()[-1]["app"], app)
+            for part in {"claude": ["model-one", "--no-session-persistence", "low"], "codex": ["model-two", "read-only", "--ephemeral", 'model_reasoning_effort="medium"'], "agy": ["model-three", "medium"]}[app]:
+                self.assertIn(part, argv)
+
+
+class RoomTests(unittest.TestCase):
+    NOW = 1_800_000_000.0
+
+    def at(self, hours):
+        return datetime.datetime.fromtimestamp(self.NOW + hours * 3600, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    def account(self, app, left, hours, session=None, read=0, label="Weekly", session_hours=1):
+        windows = [{"kind": "weekly", "label": label, "remainingPercent": left, "resetsAt": self.at(hours)}]
+        if session is not None:
+            windows.append({"kind": "session", "label": "Session", "remainingPercent": session, "resetsAt": self.at(session_hours)})
+        return {"driver": app, "limits": {"checkedAt": self.at(read), "windows": windows}}
+
+    def test_the_plan_with_most_of_its_week_left_for_each_hour_comes_first(self):
+        room = lambda *accounts: reviewer_read.room(accounts, "codex", self.NOW)  # noqa: E731
+        self.assertEqual(room(self.account("codex", 50, 100)), (2, 0.5))
+        self.assertEqual(room(self.account("codex", 50, 100), self.account("codex", 90, 90)), (2, 1.0), "the better of two accounts")
+        for text, account in (("used up", self.account("codex", 0, 50)), ("a run could stop half way", self.account("codex", 90, 50, session=14))):
+            self.assertEqual(room(account), (0, 0), text)
+        self.assertEqual(room(self.account("codex", 90, 90, session=14, session_hours=-1)), (2, 1.0), "that window has already started again")
+        for text, account in (("an old reading", self.account("codex", 90, 50, read=-3)), ("another app", self.account("agy", 90, 50)), ("one model only", self.account("codex", 90, 50, label="Large")), ("the week is over", self.account("codex", 90, -1))):
+            self.assertEqual(room(account), (1, 0), text)
+        self.assertEqual(room({"driver": "codex"}, self.account("codex", 0, 50)), (0, 0), "a damaged reading is passed over")
+
+    def test_the_order_of_the_models_follows_the_plans(self):
+        import tempfile
+        from unittest import mock
+        import reviewer_stub
+        with tempfile.TemporaryDirectory() as home:
+            reviewers = reviewer_stub.Reviewers(home)
+            with mock.patch.dict("os.environ", {**reviewers.env, "HOME": home}):
+                self.assertEqual([s["name"] for s in reviewer_read.by_room(reviewer_read.seats())], ["one", "two", "three"], "without a reading: the order of the seat file")
+                reviewers.limits([self.account("claudeAgent", 0, 50), self.account("antigravity", 60, 100)])
+                self.assertEqual([s["name"] for s in reviewer_read.by_room(reviewer_read.seats(), self.NOW)], ["three", "two", "one"])
+
+
+if __name__ == "__main__":
+    unittest.main()

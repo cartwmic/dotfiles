@@ -23,6 +23,8 @@ sys.path.insert(0, str(REPORT))
 import mistakes_report as mr  # noqa: E402
 import process_week as pw  # noqa: E402
 import rarer  # noqa: E402
+sys.path.append(str(REPO / "tests/support"))
+import reviewer_stub  # noqa: E402
 
 NOW = datetime(2026, 11, 15, 8, 0, 0, tzinfo=timezone.utc)
 WINS = mr.windows(NOW)
@@ -529,15 +531,13 @@ class CommandTest(unittest.TestCase):
             (self.bin / name).chmod(0o755)
         self.report = share / "mistakes-report"
         shutil.copytree(REPORT, self.report, ignore=shutil.ignore_patterns("__pycache__"))
-        reader = share / "agent-harness/workflow_clients/fleet_sources.py"
-        reader.parent.mkdir(parents=True)
-        shutil.copy(REPO / "dot_local/share/agent-harness/workflow_clients/fleet_sources.py", reader)
+        (share / "agent-harness").symlink_to(REPO / "dot_local/share/agent-harness")
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Plane)
         self.server.items, self.server.comments = [{"id": "i1", "sequence_id": 1, "name": "parent", "state": "todo", "parent": None}], {"i1": []}
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
-        self.env = {"HOME": str(self.home), "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "STEWARD_HOSTNAME": "omarchy", "PLANE_API_KEY": "made-up", "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_port}
+        self.env = {"HOME": str(self.home), "PATH": "%s:%s" % (self.bin, reviewer_stub.Reviewers(self.home).env["PATH"]), "STEWARD_HOSTNAME": "omarchy", "PLANE_API_KEY": "made-up", "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_port}
 
     def ago(self, days):
         return (self.now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
