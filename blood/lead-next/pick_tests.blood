@@ -143,7 +143,7 @@ test "Google Claude and Gemini have separate weekly and short limits" {
     assert choice is .Some(c) && c.account_key == "third" && c.name == "third"
 }
 
-test "one board order for starting, pausing and returning" {
+test "one board order for starting, reporting running jobs and returning" {
     let a = qi("JOB-1", "none", .None, .None, [], "")
     let b = qi("JOB-2", "urgent", .Some("2026-12-28"), .None, [], "")
     a.sort_order = .Some(1.0)

@@ -126,6 +126,7 @@ pub struct PickReport {
     pub backlog_available: u64 = 0
     pub paused: Vec<str> = []
     pub finished: u64 = 0
+    pub over_pace_plans: Vec<str> = []
     pub running_plans: Map<str, str> = Map.new()
     pub wake: Option<str> = .None
     pub move_first: Option<str> = .None
@@ -272,6 +273,17 @@ pub fn budget_id(driver: str, scope: str) -> str {
     if scope.is_empty() { driver.clone() } else { "$driver/$scope" }
 }
 
+priv fn reading_problem(row: AllowanceRow, now_ns: i64, scan_ns: Option<i64>) -> Option<str> {
+    if row.state == "not known" { return .Some("reading not known") }
+    if weekly_reset(row, now_ns) { return .Some("weekly window reset; awaiting fresh scan") }
+    if scan_ns is .Some(sn) && now_ns - row_reading_ns(row, sn) > FRESH_NS { return .Some("reading stale (>2h)") }
+    .None
+}
+
+priv fn exceeds_pace(row: AllowanceRow) -> bool {
+    row.over_pace || (row.headroom_per_hour ?? 0.0) < 0.0
+}
+
 priv fn eval_model(
     entry: RotationEntry,
     allowances: Vec<AllowanceRow>,
@@ -285,10 +297,8 @@ priv fn eval_model(
     let reason = "no weekly reading"
     for row in allowances {
         if row.driver != entry.instance_id || row.kind != "weekly" || row.scope != allowance_scope(entry.instance_id, entry.model) { continue }
-        if row.state == "not known" { reason = "reading not known"; continue }
-        if weekly_reset(row, now_ns) { reason = "weekly window reset; awaiting fresh scan"; continue }
-        if scan_ns is .Some(sn) && now_ns - row_reading_ns(row, sn) > FRESH_NS { reason = "reading stale (>2h)"; continue }
-        if row.over_pace || (row.headroom_per_hour ?? 0.0) < 0.0 { over = true }
+        if reading_problem(row, now_ns, scan_ns) is .Some(problem) { reason = problem; continue }
+        if exceeds_pace(row) { over = true }
         if (row.left ?? 0.0) <= 0.0 {
             if seen_score is .None { seen_score = .Some((0.0, false)) }
             reason = "weekly allowance used up"
@@ -356,6 +366,13 @@ pub fn pick_next(
     }
     let (ranked, held_owner_waits) = rank_waiting(items, owner_waits, today_date)
     let owner_wait_count = held_owner_waits.len()
+    let over_pace_plans: Vec<str> = []
+    for row in allowances {
+        if row.kind != "weekly" || row.driver.is_empty() || !exceeds_pace(row) { continue }
+        if reading_problem(row, now_ns, scan_ns).is_some() { continue }
+        let plan = budget_id(row.driver, row.scope)
+        if !over_pace_plans.contains(plan) { over_pace_plans.push(plan) }
+    }
     let (any_choice, models) = pick_model(rotation, allowances, net_new, now_ns, scan_ns)
     let skipped: Vec<SkippedItem> = []
     let picked: Option<PickedLead> = .None
@@ -372,7 +389,7 @@ pub fn pick_next(
         .Some(p) => "Pick ${p.item.key} on ${p.model.name} (${fmt_signed_f2(p.model.headroom_per_hour ?? 0.0)} pts/h)",
         .None => if waiting.is_empty() { "Idle: no ready waiting items" } else { "Wait: no model has spare room (${waiting.len()} waiting)" },
     }
-    PickReport { pick: picked, reading_utc: reading_utc.clone(), owner_wait_count, owner_waits: held_owner_waits, waiting, skipped, models, summary }
+    PickReport { over_pace_plans, pick: picked, reading_utc: reading_utc.clone(), owner_wait_count, owner_waits: held_owner_waits, waiting, skipped, models, summary }
 }
 
 priv fn room_wait(handoff: str) -> bool {
