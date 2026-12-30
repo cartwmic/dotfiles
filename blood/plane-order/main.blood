@@ -17,6 +17,7 @@ priv struct LogRow {
     pub chats: u64 = 0
     pub moved: Vec<str> = []
     pub told: u64 = 0
+    pub put_back: Vec<str> = []
     @std.Json(omit_empty: true)
     pub error: Option<str> = .None
     pub duration_ms: u64 = 0
@@ -156,6 +157,38 @@ priv fn append(path: str, row: LogRow) needs { std.sys.Fs } {
     } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
 }
 
+/// Puts back a priority the owner had set and an agent changed. The order never uses the agent's value. `again` asks for a new read in the next minute.
+priv fn keep_owner_priorities(p: Paths, mut jobs: Vec<Job>, before: Map<str, str>, now_ms: i64, mut row: LogRow) -> bool needs { std.sys.Process } {
+    let again = false
+    for i in 0..jobs.len() {
+        let key = jobs[i].key.clone()
+        let .Some(was) = before.lookup(key) else { continue }
+        if was == "none" || was == jobs[i].priority { continue }
+        let history = try { std.json.decode<History>(command(p.plane_item, ["priority", key.clone()], QUICK_NS)?)? } catch {
+            Bad { .. } => { again = true; continue }
+            std.json.Bad { .. } => { again = true; continue }
+        }
+        match judge(history, now_ms) {
+            .Keep => {}
+            .Wait(theirs) => {
+                jobs[i].priority = theirs.clone()
+                again = true
+            }
+            .PutBack(theirs) => {
+                let changed = jobs[i].priority.clone()
+                jobs[i].priority = theirs.clone()
+                again = true
+                let out = try { command(p.plane_item, ["priority", key.clone(), "--put-back", theirs.clone()], QUICK_NS)? } catch { Bad { .. } => continue }
+                row.put_back.push("$key $changed>$theirs")
+                let chats = try { std.json.decode<Vec<str>>(out)? } catch { std.json.Bad { .. } => [] }
+                let text = "Job: $key\nThe priority of $key was changed from $theirs to $changed, and a recent call of this chat did that. The owner had set $theirs, so it is $theirs again. Ask the owner through the Coordinator before changing it. No answer is needed."
+                for chat in chats { if send(p.t3, ["thread", "send", chat.clone(), "-"], text) { row.told += 1 } }
+            }
+        }
+    }
+    again
+}
+
 priv fn save(p: Paths, state: State) needs { std.sys.Fs } fails { Bad } {
     write_private(p.state, "${std.json.encode(state)}\n")?
 }
@@ -166,13 +199,14 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     row.newest = newest.clone()
     if needs_full_read(state, newest, now_ms) {
         let jobs = read_jobs(p)?
+        let again = keep_owner_priorities(p, mut jobs, state.priorities, now_ms, mut row)
         row.chats = write_order(p, jobs, row.utc)?
         let after = priorities(jobs)
         for key in after.keys_view() {
             if state.priorities.lookup(key) is .Some(was) && after.lookup(key) is .Some(is_now) && was != is_now { row.moved.push("$key $was>$is_now") }
         }
         let messages = notices(jobs, state.priorities)
-        state.newest = newest
+        state.newest = if again { "" } else { newest }
         state.full_at_ms = now_ms
         state.priorities = after
         // Saved before sending, so a chat is never told the same twice.

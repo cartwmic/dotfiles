@@ -8,6 +8,8 @@ The priority field in Plane is the only order. Urgent goes first, then High, Med
 - An open lead without a job goes last.
 - The label `May pass the pace` marks a job the owner let past the pace. It counts until the job is done. `lead-next --start ... --top` does the same for the first minute of a new job.
 - Priority changes the order only. A running turn is never cut off.
+- Only the owner changes a priority the owner set. Agents write to Plane with an account of their own, so its history shows who changed what. When an agent changes such a priority, the next run puts the owner's back, leaves a comment on the job, and tells the chat whose call it was, if T3's newest calls show it. The order never uses the agent's value. What was set before the agents had their account (30 December 2026, 20:00 UTC) counts for nobody.
+- When the owner asks for another priority in a chat: `plane-item priority ITEM --set high --said MESSAGE`. That counts as the owner's own. The board page writes the same line for a choice made there.
 - When Plane cannot be read, the last order stays in force. The Coordinator is told once after 30 minutes. The 30 minutes cost nothing in between, because the order holds.
 
 Commands: `plane-order show` prints the order and when Plane was last read.

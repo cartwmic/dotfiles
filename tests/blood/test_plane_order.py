@@ -42,7 +42,7 @@ class PlaneOrder(unittest.TestCase):
             dict(key="JOB-3", title="Three", group="started", priority="high", labels=[], lead="mcp:b"),
             {"key": "JOB-4", "group": "completed"},
         ]
-        self.script("plane-item", 'echo "$*" >> "$D/calls"; case "$*" in *--newest*) cat "$D/newest";; *) cat "$D/board";; esac')
+        self.script("plane-item", 'echo "$*" >> "$D/calls"; case "$*" in *--newest*) cat "$D/newest";; *--put-back*) echo \'["mcp:changer"]\';; priority*) cat "$D/history";; *) cat "$D/board";; esac')
         self.script("pace-check", 'echo \'{"unranked":[{"thread":"mcp:loose"}]}\'')
         self.script("t3", 'echo "$3" >> "$D/sent"; cat >> "$D/sent"')
 
@@ -58,6 +58,9 @@ class PlaneOrder(unittest.TestCase):
                    PLANE_ORDER_PLANE_ITEM=board or str(self.dir / "plane-item"), PACE_CHECK_BIN=str(self.dir / "pace-check"), T3_BIN=str(self.dir / "t3"))
         return subprocess.run([str(self.binary), *(args or ("run",))], env=env, capture_output=True, text=True, timeout=30)
 
+    def history(self, priority, *events):
+        (self.dir / "history").write_text(json.dumps(dict(key="JOB-1", priority=priority, events=[dict(at=at, to=to, by=by) for at, to, by in events])))
+
     def order(self):
         return [e["thread"] for e in json.loads(self.ranks.read_text())["entries"]]
 
@@ -70,11 +73,28 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(self.order(), ["mcp:b", "mcp:a", "mcp:loose"])
         self.assertEqual(self.sent(), "")
         self.jobs[0]["priority"], self.newest = "urgent", "n2"
+        self.history("urgent", ("2026-12-30T10:00:00Z", "urgent", "owner"))
         self.run_it()
         self.assertEqual(self.order(), ["mcp:a", "mcp:b", "mcp:loose"])
         self.assertIn("JOB-1 changed in Plane from low to urgent", self.sent())
         told = self.sent()
         self.newest = "n3"
+        self.run_it()
+        self.assertEqual(self.sent(), told)
+
+    def test_a_priority_the_owner_set_is_put_back_after_an_agent_changed_it(self):
+        self.jobs[2]["priority"], self.jobs[0]["priority"] = "medium", "urgent"
+        self.run_it()
+        self.jobs[0]["priority"], self.newest = "low", "n2"
+        self.history("low", ("2026-12-30T10:00:00Z", "urgent", "owner"), ("2026-12-30T10:05:00Z", "low", "agents"))
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertEqual(self.order()[0], "mcp:a")
+        self.assertIn("priority JOB-1 --put-back urgent", (self.dir / "calls").read_text())
+        self.assertTrue(self.sent().startswith("mcp:changer\n"), self.sent())
+        self.assertIn("it is urgent again", self.sent())
+        self.assertEqual(json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])["put_back"], ["JOB-1 low>urgent"])
+        # The board shows the owner's priority again, so nothing more happens and nobody is told twice.
+        self.jobs[0]["priority"], told = "urgent", self.sent()
         self.run_it()
         self.assertEqual(self.sent(), told)
 

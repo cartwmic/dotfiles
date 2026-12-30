@@ -58,3 +58,24 @@ test "reads fully on a change or after ten minutes, and reports once after thirt
 test "a comma after the chat in a note is not part of its id" {
     assert chat_id("mcp:abc,") == "mcp:abc" && chat_id("mcp:abc") == "mcp:abc" && chat_id("") == ""
 }
+
+priv fn event(at: str, to: str, by: str) -> Event { Event { at: at.clone(), to: to.clone(), by: by.clone() } }
+
+priv fn verdict(priority: str, events: Vec<Event>) -> str {
+    match judge(History { priority: priority.clone(), events: events.clone() }, 1_798_632_000_000) {
+        .Keep => "keep"
+        .Wait(p) => "wait $p"
+        .PutBack(p) => "back $p"
+    }
+}
+
+test "only a priority the owner set is put back, and only after an agent changed it" {
+    let theirs = event("2026-12-30T10:00:00Z", "urgent", "owner")
+    let agent = event("2026-12-30T10:05:00Z", "low", "agents")
+    assert verdict("low", [theirs.clone(), agent.clone()]) == "back urgent"
+    assert verdict("low", [agent.clone()]) == "keep"
+    assert verdict("low", [theirs.clone(), agent.clone(), event("2026-12-30T10:06:00Z", "low", "owner")]) == "keep"
+    assert verdict("urgent", [theirs.clone(), agent.clone(), event("2026-12-30T10:06:00Z", "urgent", "agents")]) == "keep"
+    assert verdict("low", [event("2026-12-30T10:00:00Z", "none", "owner"), agent.clone()]) == "keep"
+    assert verdict("low", [theirs, event("2026-12-30T11:59:50Z", "low", "agents")]) == "wait urgent"
+}

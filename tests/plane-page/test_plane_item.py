@@ -74,6 +74,8 @@ class FakePlane(BaseHTTPRequestHandler):
             return self.reply(200, {"results": [{"id": PROJECT, "identifier": state.get("identifier", "WORK"), "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
         if parsed.path == BASE + PROJECT + "/states/":
             return self.reply(200, {"results": state.get("states", STATES)})
+        if parsed.path == BASE + PROJECT + "/members/":
+            return self.reply(200, [{"id": "u-owner", "email": "owner@example.com"}, {"id": "u-agents", "email": "plane-agents@cartwmic.internal"}])
         if parsed.path == BASE + PROJECT + "/labels/":
             return self.reply(200, {"results": state.get("labels", [])})
         if parsed.path == BASE + PROJECT + "/issues/" and method == "GET":
@@ -197,6 +199,34 @@ class PlaneItemTests(unittest.TestCase):
         self.log = Path(self.tmp.name) / "log.jsonl"
         self.state = self.server.state
         self.reviewers = reviewer_stub.Reviewers(self.tmp.name)
+
+    def test_the_history_says_whose_priority_it_is(self):
+        self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
+        def change(at, old, new, who):
+            return {"field": "priority", "created_at": at, "old_value": old, "new_value": new, "actor": who}
+        self.state["activities"] = [change("2027-01-03T10:00:00Z", "high", "low", "u-agents"), change("2027-01-02T10:00:00Z", "none", "high", "u-owner"),
+                                    {"field": "state", "created_at": "2027-01-04T10:00:00Z", "actor": "u-owner"}]
+        read = lambda: json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)
+        # What was set before the agents had an account of their own proves nothing, so the creation is left out.
+        self.assertEqual([(e["to"], e["by"]) for e in read()["events"]], [("high", "owner"), ("low", "agents")])
+        done = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "medium", "--said", "t3:chat/message", env=self.env())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(("item-1", {"priority": "medium"}), self.state["patches"])
+        self.state["comments"]["item-1"][0]["created_at"] = "2027-01-05T10:00:00Z"
+        self.assertEqual(read()["events"][-1], {"at": "2027-01-05T10:00:00Z", "to": "medium", "by": "owner"})
+        self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", env=self.env()).returncode, 2)
+
+    def test_putting_back_names_the_chat_that_changed_it(self):
+        store = Path(self.tmp.name) / "t3.sqlite"
+        with sqlite3.connect(store) as db:
+            db.execute("CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, payload_json TEXT)")
+            db.executemany("INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?)", [
+                ("changer", "dynamic_tool", json.dumps({"input": {"work_item_id": "item-1", "priority": "low"}})),
+                ("reader", "dynamic_tool", json.dumps({"input": {"work_item_id": "item-1"}})),
+                ("other", "dynamic_tool", json.dumps({"input": {"work_item_id": "item-2", "priority": "low"}}))])
+        done = inproc.run(SCRIPT, "priority", "WORK-1", "--put-back", "high", env=self.env(T3_STATE_DB=str(store)))
+        self.assertEqual((done.returncode, done.stdout), (0, '["changer"]\n'), done.stderr)
+        self.assertIn("owner had set", self.state["comments"]["item-1"][0]["comment_html"])
 
     def test_newest_change_is_one_small_read(self):
         for day, item in zip((3, 9, 5, 1, 2), self.state["items"]):

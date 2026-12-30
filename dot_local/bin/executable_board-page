@@ -579,7 +579,7 @@ def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
             "expected_state": expected_state, "expected_priority": expected_prio,
             "expected_content_sha": expected_sha,
             "patch": patch, "new_group": new_group, "new_priority": new_prio,
-            "comment": _choice_comment(choice, date_label),
+            "comment": _choice_comment(choice, date_label) + (" Priority for the owner: %s." % new_prio if "priority" in patch else ""),
             "mirrored": base.get("project") in ("GH", "TT"), "comment_only": False,
         })
     return {"sent_at": sent_at, "actions": actions, "readonly": readonly, "skipped": skipped, "ignored": ignored}

@@ -158,3 +158,40 @@ pub fn needs_full_read(state: State, newest: str, now_ms: i64) -> bool {
 pub fn should_tell_stale(state: State, now_ms: i64) -> bool {
     !state.told_stale && state.read_at_ms > 0 && now_ms - state.read_at_ms >= STALE_MS
 }
+
+@derive(std.Json)
+pub struct Event {
+    pub at: str
+    pub to: str
+    pub by: str
+}
+
+@derive(std.Json)
+pub struct History {
+    pub priority: str = "none"
+    pub events: Vec<Event> = []
+}
+
+pub enum Verdict {
+    /// The present priority stands.
+    Keep,
+    /// The owner had set this one, and an agent changed it.
+    PutBack(str),
+    /// As PutBack, but the change is so new that the note about the owner's word may still be on its way.
+    Wait(str),
+}
+
+pub const SETTLE_MS: i64 = 30_000
+
+/// Only the owner changes a priority the owner set. What an agent sets on the owner's word is already the owner's in `history`.
+pub fn judge(history: History, now_ms: i64) -> Verdict {
+    let owner: Option<str> = .None
+    let last_ms: i64 = 0
+    for e in history.events {
+        if e.by == "owner" { owner = .Some(e.to.clone()) }
+        else { last_ms = try { std.time.parse_rfc3339(e.at)?.ns / 1_000_000 } catch { std.Malformed { .. } => 0 } }
+    }
+    let .Some(theirs) = owner else { return .Keep }
+    if theirs == "none" || theirs == history.priority { return .Keep }
+    if now_ms - last_ms < SETTLE_MS { .Wait(theirs) } else { .PutBack(theirs) }
+}
