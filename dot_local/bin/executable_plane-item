@@ -1112,11 +1112,11 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
                 if dependency not in external:
                     external[dependency] = plane.group(*plane.lookup(dependency)) == "completed"
                 row["dependency_done"] = external[dependency]
-    elif prior is None:
-        owner_rows = [r for r in rows if r.get("waits_for_owner") and r["key"] in by_key]
+    elif prior is None and not snapshot and not comments_since:
+        owner_rows = [r for r in rows if r.get("waits_for_owner") and r["group"] not in ("completed", "cancelled") and r["key"] in by_key]
         if owner_rows:
             for row, info in zip(owner_rows, read_handoffs(plane, project_id, owner_rows, {}, by_key), strict=True):
-                if info.get("owner_released") and not wait_kind(info["handoff"]):
+                if info.get("owner_released") and wait_kind(info["handoff"]) != "card":
                     row["waits_for_owner"] = False
     if snapshot:
         return snapshot_items(rows, entries)

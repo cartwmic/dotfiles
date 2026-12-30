@@ -1245,6 +1245,14 @@ class PlaneItemTests(unittest.TestCase):
         plain_by_key = {r["key"]: r for r in json.loads(plain.stdout)}
         self.assertFalse(plain_by_key["WORK-6"]["waits_for_owner"])
         self.assertTrue(plain_by_key["WORK-7"]["waits_for_owner"])
+        self.state["items"][7]["state"] = "s-done"
+        self.state["items"][7]["description_html"] = "<p>Waits for Michael: old (card aaaaaaaa)</p>"
+        self.state["comments"]["item-6"] = [dict(id="6", created_at="1", comment_html="Waits for: delivery: build, until 2026-12-01")]
+        whole = self.run_script("list", "WORK", "--json")
+        self.assertEqual(whole.returncode, 0, whole.stderr)
+        whole_by_key = {r["key"]: r for r in json.loads(whole.stdout)}
+        self.assertFalse(whole_by_key["WORK-6"]["waits_for_owner"])
+        self.assertTrue(whole_by_key["WORK-8"]["waits_for_owner"])
         self.state["comments"]["item-6"] = [dict(id="6", created_at="1", comment_html="Given to: mcp:desc-lead")]
         desc_assigned = self.run_script("list", "WORK", "--state", "Todo", "--leads", "--json")
         desc_by_key = {r["key"]: r for r in json.loads(desc_assigned.stdout)}
