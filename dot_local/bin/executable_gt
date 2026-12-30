@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.parse
 
@@ -105,9 +104,8 @@ def _lookup_git_credential(scheme, host, env):
             capture_output=True,
             text=True,
             env={**env, "GIT_TERMINAL_PROMPT": "0"},
-            timeout=20,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError:
         return None
     if done.returncode != 0:
         return None
@@ -168,30 +166,22 @@ def main(argv=None):
             auth_source = "git-credential"
 
     err_line = ""
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(prefix="gt-err.", delete=False) as tf:
-            tmp_path = tf.name
-        with open(tmp_path, "wb") as err_fh:
-            done = subprocess.run([bin_path, *args], env=child_env, stderr=err_fh)
-        rc = done.returncode
-        with open(tmp_path, "rb") as err_in:
-            raw_err = err_in.read()
-        if raw_err:
+    done = subprocess.run([bin_path, *args], env=child_env, stderr=subprocess.PIPE)
+    rc = done.returncode
+    raw_err = done.stderr or b""
+    if raw_err:
+        try:
             sys.stderr.buffer.write(raw_err)
             sys.stderr.buffer.flush()
-            if rc != 0:
-                first = raw_err.decode("utf-8", errors="replace").splitlines()[0].strip()
-                tok = child_env.get("GITEA_TOKEN", "")
-                if tok:
-                    first = first.replace(tok, "<redacted>")
-                err_line = first[:160]
-    finally:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        except OSError:
+            pass
+        if rc != 0:
+            lines = raw_err.decode("utf-8", errors="replace").splitlines()
+            first = lines[0].strip() if lines else ""
+            tok = child_env.get("GITEA_TOKEN", "")
+            if tok:
+                first = first.replace(tok, "<redacted>")
+            err_line = first[:160]
 
     dur_ms = max(0, int(time.monotonic() * 1000.0 - start_ms))
     row = {
