@@ -84,14 +84,7 @@ class SettingTest(unittest.TestCase):
         p = plistlib.loads(out.encode())
         self.assertEqual(p["Label"], "local.qmd-refresh")
         self.assertEqual(p["StartInterval"], 3600)
-        self.assertEqual(p["ProgramArguments"][:2], ["/bin/sh", "-c"])
-        self.assertEqual(
-            p["ProgramArguments"][3:],
-            ["_", home + "/.local/user_scripts/qmd_refresh_check.py", home + "/.local/bin/qmd-refresh-scheduled", "--wait", "3600"],
-        )
-        work_out, work_home = self.plist(profile="axon-work-computer")
-        work_p = plistlib.loads(work_out.encode())
-        self.assertEqual(work_p["ProgramArguments"], ["/bin/sh", work_home + "/.local/bin/qmd-refresh-scheduled", "--wait", "3600"])
+        self.assertEqual(p["ProgramArguments"], ["/bin/sh", home + "/.local/bin/qmd-refresh-scheduled", "--wait", "3600"])
 
     def test_override_renders_the_override(self):
         for value, secs in (("120", 7200), ('"90"', 5400), ("15", 900), ("1440", 86400)):
@@ -141,45 +134,34 @@ class SettingTest(unittest.TestCase):
     def test_work_gets_the_same_agent(self):
         a, home_a = self.plist(profile="personal")
         b, home_b = self.plist(profile="axon-work-computer")
-        pa = plistlib.loads(a.replace(home_a, "~").encode())
-        pb = plistlib.loads(b.replace(home_b, "~").encode())
-        for key in ("Label", "StartInterval", "RunAtLoad", "EnvironmentVariables", "StandardOutPath", "StandardErrorPath"):
-            self.assertEqual(pa[key], pb[key], key)
-        self.assertEqual(pb["ProgramArguments"], ["/bin/sh", "~/.local/bin/qmd-refresh-scheduled", "--wait", "3600"])
+        self.assertEqual(a.replace(home_a, "~"), b.replace(home_b, "~"))
         self.assertEqual(self.plist("qmd: {refresh: {enabled: false}}", "axon-work-computer")[0], "")
 
-    def test_personal_plist_gate_skips_unapproved_and_runs_approved(self):
-        # Even if macOS auto-loads the plist on login, personal ProgramArguments checks qmd_refresh_check.py enabled first.
-        out, render_home = self.plist(profile="personal")
-        p = plistlib.loads(out.encode())
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            h = root / "home"
-            (h / ".local/user_scripts").mkdir(parents=True)
-            (h / ".local/bin").mkdir(parents=True)
-            (h / ".config/agent-harness").mkdir(parents=True)
-            shutil.copy(CHECK_SCRIPT, h / ".local/user_scripts/qmd_refresh_check.py")
-            (h / ".config/agent-harness/schedule-approvals.yaml").write_text(APPROVED_YAML)
-            ran = root / "ran"
-            runner = h / ".local/bin/qmd-refresh-scheduled"
-            runner.write_text('#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\n' % ran)
-            runner.chmod(0o755)
-            argv = [arg.replace(render_home, str(h)) for arg in p["ProgramArguments"]]
-            env = dict(os.environ, HOME=str(h), QMD_REFRESH_LOG_DIR=str(root / "logs"))
+    def test_chezmoiignore_skips_plist_on_unapproved_personal_mac_only(self):
+        # Unapproved personal Macs ignore the plist so login cannot reload it and no launchctl disable is needed;
+        # approved personal Macs and work Macs keep it deployed.
+        ignore = (REPO / ".chezmoiignore").read_text()
 
-            r_unapproved = subprocess.run(argv, env=dict(env, STEWARD_HOSTNAME="unapproved-mac"), capture_output=True, text=True, timeout=30)
-            self.assertEqual(r_unapproved.returncode, 0, r_unapproved.stderr)
-            self.assertFalse(ran.exists(), "unapproved host must skip qmd-refresh-scheduled quietly")
+        def ignored(profile, hostname):
+            c = Chezmoi(profile)
+            try:
+                override = '{"chezmoi":{"os":"darwin","hostname":"%s"}}' % hostname
+                r = c.run("execute-template", "--override-data", override, stdin=ignore)
+                return set(r.stdout.splitlines())
+            finally:
+                c.close()
 
-            r_approved = subprocess.run(argv, env=dict(env, STEWARD_HOSTNAME="test-mac"), capture_output=True, text=True, timeout=30)
-            self.assertEqual(r_approved.returncode, 0, r_approved.stderr)
-            self.assertEqual(ran.read_text().splitlines(), ["--wait", "3600"])
+        unapproved = ignored("personal", "unapproved-mac")
+        self.assertIn("Library/LaunchAgents/local.qmd-refresh.plist", unapproved)
+        self.assertNotIn("71_qmd_refresh_launchd.sh", unapproved)
 
-            ran.unlink()
-            (h / ".local/user_scripts/qmd_refresh_check.py").unlink()
-            r_missing = subprocess.run(argv, env=dict(env, STEWARD_HOSTNAME="test-mac"), capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(r_missing.returncode, 0, "missing check script must fail closed")
-            self.assertFalse(ran.exists())
+        approved = ignored("personal", "omarchy")
+        self.assertNotIn("Library/LaunchAgents/local.qmd-refresh.plist", approved)
+        self.assertNotIn("71_qmd_refresh_launchd.sh", approved)
+
+        work = ignored("axon-work-computer", "work-mac")
+        self.assertNotIn("Library/LaunchAgents/local.qmd-refresh.plist", work)
+        self.assertNotIn("71_qmd_refresh_launchd.sh", work)
 
 
 class ManagedTest(unittest.TestCase):
@@ -199,10 +181,11 @@ class ManagedTest(unittest.TestCase):
         self.assertEqual([p for p in m if "qmd" in p], [])
 
     def test_the_agent_and_its_load_script_are_macos_personal_and_work_only(self):
-        for profile in ("personal", "axon-work-computer"):
-            m = self.managed(profile)
-            for p in ("Library/LaunchAgents/local.qmd-refresh.plist", "71_qmd_refresh_launchd.sh"):
-                self.assertEqual(p in m, DARWIN, (profile, p))
+        m_work = self.managed("axon-work-computer")
+        for p in ("Library/LaunchAgents/local.qmd-refresh.plist", "71_qmd_refresh_launchd.sh"):
+            self.assertEqual(p in m_work, DARWIN, ("axon-work-computer", p))
+        m_personal = self.managed("personal")
+        self.assertEqual("71_qmd_refresh_launchd.sh" in m_personal, DARWIN)
         m = self.managed("termux")
         self.assertNotIn("Library/LaunchAgents/local.qmd-refresh.plist", m)
         self.assertNotIn("71_qmd_refresh_launchd.sh", m)
@@ -213,7 +196,7 @@ class ApplyTest(unittest.TestCase):
     """chezmoi apply of the LaunchAgents directory only, scripts excluded, into a scratch HOME: no launchctl, no live file."""
 
     def test_change_the_setting_and_apply_rewrites_or_removes_the_plist(self):
-        c = Chezmoi()
+        c = Chezmoi("axon-work-computer")
         self.addCleanup(c.close)
         agents = c.home / "Library/LaunchAgents"
         plist = agents / "local.qmd-refresh.plist"
@@ -365,14 +348,16 @@ class LoaderTest(unittest.TestCase):
         self.assertNotIn("bootstrap", calls)
 
     def test_unapproved_host_leaves_job_unloaded_and_never_bootstraps(self):
-        # Personal Mac not listed in schedule-approvals.yaml (or missing the file) unloads without launchctl disable (clean revert) and never bootstraps.
-        for approvals, loaded in ((APPROVED_YAML, True), (None, False)):
-            p, calls, _, h, _ = self.run_loader(loaded=loaded, approvals=approvals, STEWARD_HOSTNAME="unapproved-mac")
+        # Personal Mac not listed in schedule-approvals.yaml (or missing the file) unloads, removes any installed plist
+        # (so login will not reload it and no launchctl disable is needed), and succeeds even when the plist is already absent.
+        for approvals, loaded, installed in ((APPROVED_YAML, True, True), (None, False, False)):
+            p, calls, plist, _, _ = self.run_loader(loaded=loaded, installed=installed, approvals=approvals, STEWARD_HOSTNAME="unapproved-mac")
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertNotIn("bootstrap", calls)
             self.assertNotIn("disable", calls)
             self.assertFalse(self.loaded)
-            self.assertIn("left unloaded", p.stdout)
+            self.assertFalse(plist.exists())
+            self.assertIn("unloaded and plist removed", p.stdout)
 
     def test_missing_check_script_fails_apply_and_never_bootstraps(self):
         p, calls, _, _, _ = self.run_loader(install_check=False)

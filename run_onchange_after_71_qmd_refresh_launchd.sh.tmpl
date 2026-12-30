@@ -38,10 +38,6 @@ fi
 rm -f "$plist"
 log INFO "qmd.refresh.enabled is false: $label is not loaded"
 {{- else }}
-if [ ! -f "$plist" ]; then
-  log ERROR "$plist is not installed; apply it too (chezmoi apply $plist), then apply again"
-  exit 1
-fi
 {{- if eq .profile "personal" }}
 # Personal Macs check the qmd-refresh approval row before bootstrapping (mirroring run_onchange_after_93_qmd_refresh_systemd.sh.tmpl).
 check="$HOME/.local/user_scripts/qmd_refresh_check.py"
@@ -52,13 +48,18 @@ fi
 rc=0
 python3 -I "$check" enabled || rc=$?
 if [ "$rc" = 1 ]; then
-  log INFO "the approval row (qmd-refresh in ~/.config/agent-harness/schedule-approvals.yaml) does not allow qmd-refresh on this host: $label left unloaded"
+  rm -f "$plist"
+  log INFO "the approval row (qmd-refresh in ~/.config/agent-harness/schedule-approvals.yaml) does not allow qmd-refresh on this host: $label unloaded and plist removed"
   exit 0
 elif [ "$rc" != 0 ]; then
   log ERROR "$check enabled exited $rc, so the approval row was not read; $label left unloaded; fix that, then apply again"
   exit 1
 fi
 {{- end }}
+if [ ! -f "$plist" ]; then
+  log ERROR "$plist is not installed; apply it too (chezmoi apply $plist), then apply again"
+  exit 1
+fi
 mkdir -p "$HOME/Library/Logs/qmd-refresh"
 launchd_bootstrap "$label" "$plist" || exit 1
 log INFO "loaded $label (every {{ includeTemplate "qmd_refresh_minutes" . }} minutes; the first run is one interval from now)"
