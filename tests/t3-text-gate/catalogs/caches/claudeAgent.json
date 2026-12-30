@@ -1,0 +1,3 @@
+{"models": [
+  {"slug": "claude-opus-5-5", "capabilities": {"optionDescriptors": [{"id": "effort", "options": [{"id": "low"}, {"id": "medium"}, {"id": "high"}, {"id": "xhigh"}, {"id": "max"}, {"id": "ultrathink"}]}]}}
+]}

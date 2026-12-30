@@ -3,8 +3,8 @@
 
     t3_text_gate.py --harness claude|codex|cursor|antigravity|pi        (the harness's hook payload on stdin)
 
-T3's server posts these texts itself, so `pr-open`, `issue-open` and the Bash hook never see them. TEXT_TOOLS names the tools and the fields that hold text. A call
-to any other tool, or one with no text (only a label, only `resolved`), passes with nothing read.
+T3's server posts these texts itself, so `pr-open`, `issue-open` and the Bash hook never see them. TEXT_TOOLS names the tools and the fields that hold text. Agent starts also pass through the assignment check. It records assignment-level changes, unresolved selections,
+skipped destinations, forks and explicit clears in the guard log. Direct chat selections do not pass through this check.
 
 Checks. CHECKS lists them by name, each with the tools it reads, the log it writes to and, if it has one, its switch. The check NAME is the file t3_text_NAME.py beside this one, with one function:
 
@@ -18,6 +18,7 @@ Off switch: T3_TEXT_NAME_OFF="reason" in the environment the harness starts with
 Log: one row per check and call in the guard log (vouch_adapter.log_row), or for `header` in the gh wrapper's policy.jsonl (policy_row): {ts, action (allow|refuse|error|off), rule: "t3-text-NAME", tool, harness, cwd, duration_s,
 reason, ...details}. A call that cannot be read is one row with rule "t3-text-gate". No row and no refusal holds the text.
 
+Successful start rewrites print JSON with the updated arguments. Cursor and Antigravity return 0 for these updates, other harnesses return 10.
 Exit status: 10 the call may go; 2 refused, with the reason on stderr; for Cursor and Antigravity a refusal is their JSON answer with exit 0. Any other status, and for these two also
 the 2 of a run past DEADLINE_S, means this script did not finish, and the hook command (.chezmoitemplates/t3_text_gate_command) or the Pi extension then refuses the calls that carry text, each with
 one row: action "error", rule "t3-text-gate", reason "did not run".
@@ -222,13 +223,19 @@ def provider(target):
     return target.get("driverKind") or target.get("providerInstanceId") or target.get("instanceId")
 
 
-def cursor_levels():
+def model_catalog(instance):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", instance):
+        return {}
     home = os.environ.get("T3CODE_HOME") or os.path.expanduser("~/.t3")
+    base = {"claude": "claudeAgent", "claude-hub": "claudeAgent", "codex-hub": "codex"}.get(instance)
+    folder = os.path.join(home, "caches")
+    path = os.path.join(folder, instance + ".json")
+    if base and not os.path.isfile(path):
+        path = os.path.join(folder, base + ".json")
     try:
-        with open(os.path.join(home, "caches", "cursor.json"), encoding="utf-8") as source:
+        with open(path, encoding="utf-8") as source:
             models = json.load(source)["models"]
-        return {model["slug"]: model["capabilities"]["optionDescriptors"] for model in models
-                if model.get("capabilities", {}).get("optionDescriptors")}
+        return {m["slug"]: m.get("capabilities", {}).get("optionDescriptors") or [] for m in models}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {}
 
@@ -244,16 +251,12 @@ def assignment_level(target, native, seats):
         return None
     if native:
         return ("effort", efforts[family]) if family == "opus" else None
-    driver = provider(target)
-    driver = {"claudeAgent": "claude", "claude-hub": "claude", "codex-hub": "codex"}.get(driver, driver)
-    if driver == "cursor":
-        for descriptor in seats.get("cursor_levels", {}).get(model, []):
-            if descriptor["id"] in ("effort", "reasoning_effort", "reasoning") and any(
-                    choice["id"] == efforts[family] for choice in descriptor.get("options", [])):
-                return descriptor["id"], efforts[family]
-        return None
-    key = seats["harnesses"].get(driver, {}).get("effort_option")
-    return (key, efforts[family]) if key else None
+    descriptors = seats["catalogs"].get(provider(target), {}).get(model, [])
+    for descriptor in descriptors:
+        if descriptor["id"] in ("effort", "reasoning_effort", "reasoning", "thought_level", "reasoningEffort", "thinking") and any(
+                choice["id"] == efforts[family] for choice in descriptor.get("options", [])):
+            return descriptor["id"], efforts[family]
+    return None
 
 
 def apply_assignment(row, field, parent, seats, record, index, linked_delegate=False):
@@ -274,7 +277,7 @@ def apply_assignment(row, field, parent, seats, record, index, linked_delegate=F
         return
     level = assignment_level({"model": model, "driverKind": driver}, native, seats)
     if not level:
-        if driver == "cursor":
+        if not native and model not in seats["catalogs"].get(driver, {}):
             record.setdefault("unresolved", []).append(index)
         return
     key, value = level
@@ -308,6 +311,7 @@ def assignment_input(call, raw, record):
     policy = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "seats", "seats.json")
     with open(policy, encoding="utf-8") as source:
         seats = json.load(source)
+    seats["catalogs"] = {}
     remote = parent = None
     for index, (row, field) in enumerate(assignment_targets(call)):
         target = row.get(field, {}) if field else row
@@ -331,8 +335,9 @@ def assignment_input(call, raw, record):
                 parent = parent_selection(call, raw)
             except (ImportError, sqlite3.Error, OSError, ValueError):
                 parent = {}
-        if (provider(target) or (parent or {}).get("instanceId")) == "cursor" and "cursor_levels" not in seats:
-            seats["cursor_levels"] = cursor_levels()
+        instance = provider(target) or (parent or {}).get("instanceId")
+        if field and instance and instance not in seats["catalogs"]:
+            seats["catalogs"][instance] = model_catalog(instance)
         apply_assignment(row, field, parent or {}, seats, record, index, linked)
     return call.args if record["changes"] else None
 

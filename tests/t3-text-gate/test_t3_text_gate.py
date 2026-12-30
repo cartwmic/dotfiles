@@ -436,7 +436,7 @@ class Starts(Gate):
     def updated(self, harness, tool, args):
         payload = payload_of(harness, tool, args, str(self.work))
         env = dict(os.environ, HOME=str(self.home), PATH=f"{self.home}/bin:{os.environ['PATH']}")
-        env.update(T3CODE_THREAD_ID="parent", T3CODE_HOME=str(self.home / ".t3"), AGENT_HARNESS_GUARD_LOG=str(self.home / "assignments"))
+        env.update(T3CODE_THREAD_ID="parent", T3CODE_HOME=str(Path(__file__).resolve().parent / "catalogs"), AGENT_HARNESS_GUARD_LOG=str(self.home / "assignments"))
         run = self._run_hook_real(harness, json.dumps(payload), env)
         self.assertEqual(run.returncode, 10 if harness == "pi" else 0, run.stderr)
         data = json.loads(run.stdout or "{}")
@@ -492,6 +492,14 @@ echo '[{"label":"agent-host","environmentId":"personal"},{"label":"office","envi
         self.assertEqual(result[0], targets[0])
         self.assertEqual(result[1]["target"]["options"], {"reasoningEffort": "medium"})
         self.assertEqual(result[2:], targets[2:])
+
+    def test_orchestrator_neon_does_not_accept_a_thought_level(self):
+        pick = {"driverKind": "antigravity", "model": "gemini-pro-orchestrator-neon"}
+        self.assertIsNone(self.updated("claude", "mcp__t3-code__delegate_task", {"target": pick}))
+        batch = [{"target": pick}, {"target": {**pick, "model": "gemini-4-neon"}}]
+        result = self.updated("claude", "mcp__t3-code__create_threads", {"threads": batch})
+        self.assertEqual(result["threads"][0], batch[0])
+        self.assertEqual(result["threads"][1]["target"]["options"], {"thought_level": "medium"})
 
     def test_batch_records(self):
         parent = {"model": "claude-opus-5-5", "driverKind": "claudeAgent"}
@@ -1164,7 +1172,7 @@ class Functions(unittest.TestCase):
 
     def test_inherited_models_keep_parent_options_and_change_only_the_child(self):
         parent = {"model": "claude-opus-5-5", "instanceId": "claudeAgent", "options": [{"id": "effort", "value": "high"}, {"id": "other", "value": True}]}
-        seats = {"harnesses": {"claude": {"effort_option": "effort"}}, "personal_efforts": {"opus": "low"}}
+        seats = {"personal_efforts": {"opus": "low"}, "catalogs": {"claudeAgent": {parent["model"]: [{"id": "effort", "options": [{"id": "low"}]}]}}}
         for tool, args, expected in [
             ("t3_thread_launch", {}, {"modelSelection": {**parent, "options": {"effort": "low", "other": True}}}),
             ("delegate_task", {}, {"target": {"options": {"effort": "low"}}}),
@@ -1181,7 +1189,7 @@ class Functions(unittest.TestCase):
     def test_model_only_inherits_driver_and_linked_options(self):
         model = "claude-opus-5-5"
         for driver, key in [("antigravity", "thought_level"), ("pi", "thinking"), ("codex", "reasoningEffort")]:
-            seats = {"harnesses": {driver: {"effort_option": key}}, "personal_efforts": {"opus": "low"}}
+            seats = {"personal_efforts": {"opus": "low"}, "catalogs": {driver: {model: [{"id": key, "options": [{"id": "low"}]}]}}}
             parent = {"model": model, "instanceId": driver, "options": [{"id": "contextWindow", "value": "1m"}]}
             for linked, supplied, expected in [
                 (False, {"options": {key: "high"}}, {key: "low"}),
@@ -1207,16 +1215,16 @@ class Functions(unittest.TestCase):
         for model, key, level in [("claude-opus-5-5", "effort", "low"), ("claude-opus-5-6", "reasoning_effort", "low"),
                                   ("gemini-4-neon", "reasoning_effort", "medium"), ("gpt-6.3-astra", "reasoning", "medium")]:
             seats = {"personal_efforts": {"opus": "low", "neon": "medium", "astra": "medium"},
-                     "cursor_levels": {model: [{"id": key, "options": [{"id": level}]}]}}
+                     "catalogs": {"cursor": {model: [{"id": key, "options": [{"id": level}]}]}}}
             for options in ({}, {"options": {key: "high"}}):
                 row = {"target": {"providerInstanceId": "cursor", "model": model, **options}}
                 self.gate.apply_assignment(row, "target", {}, seats, {"changes": []}, 0)
                 self.assertEqual(row["target"]["options"], {key: level})
-            seats["cursor_levels"][model][0]["options"] = [{"id": "high"}]
+            seats["catalogs"]["cursor"][model][0]["options"] = [{"id": "high"}]
             self.assertIsNone(self.gate.assignment_level(row["target"], False, seats))
 
     def test_assignment_level_uses_selected_driver_and_policy(self):
-        seats = {"harnesses": {"antigravity": {"effort_option": "thought_level"}}, "personal_efforts": {"opus": "low"}}
+        seats = {"personal_efforts": {"opus": "low"}, "catalogs": {"antigravity": {"claude-opus-5-5": [{"id": "thought_level", "options": [{"id": "low"}]}]}}}
         target = {"driverKind": "antigravity", "providerInstanceId": "custom", "model": "claude-opus-5-5"}
         self.assertEqual(self.gate.assignment_level(target, False, seats), ("thought_level", "low"))
         self.assertIsNone(self.gate.assignment_level({**target, "model": "claude-sonnet-5-5"}, False, seats))
