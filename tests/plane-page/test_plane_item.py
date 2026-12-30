@@ -217,14 +217,10 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", env=self.env()).returncode, 2)
 
     def test_putting_back_names_the_chat_that_changed_it(self):
-        store = Path(self.tmp.name) / "t3.sqlite"
-        with sqlite3.connect(store) as db:
-            db.execute("CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, payload_json TEXT)")
-            db.executemany("INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?)", [
-                ("changer", "dynamic_tool", json.dumps({"input": {"work_item_id": "item-1", "priority": "low"}})),
-                ("reader", "dynamic_tool", json.dumps({"input": {"work_item_id": "item-1"}})),
-                ("other", "dynamic_tool", json.dumps({"input": {"work_item_id": "item-2", "priority": "low"}}))])
-        done = inproc.run(SCRIPT, "priority", "WORK-1", "--put-back", "high", env=self.env(T3_STATE_DB=str(store)))
+        home = Path(self.tmp.name) / ".t3"
+        for thread, given in (("changer", {"work_item_id": "item-1", "priority": "low"}), ("reader", {"work_item_id": "item-1"}), ("other", {"work_item_id": "item-2", "priority": "low"})):
+            t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id=thread, type="dynamic_tool", payload_json=json.dumps({"input": given}))
+        done = inproc.run(SCRIPT, "priority", "WORK-1", "--put-back", "high", env=self.env(T3_STATE_DB=str(home / "userdata/statev2.sqlite")))
         self.assertEqual((done.returncode, done.stdout), (0, '["changer"]\n'), done.stderr)
         self.assertIn("owner had set", self.state["comments"]["item-1"][0]["comment_html"])
 
