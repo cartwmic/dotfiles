@@ -37,9 +37,9 @@ the request for his next catch-up, where it stays until he has acknowledged it.
 A cut of a small repair always goes to the owner. The reviewers get both
 sentences and the list of what is never small. One of them who says it does not
 fit is enough: the lead repairs that, or `land` asks the owner. If the repair
-turns out differently, correct the request, run `change intent` again and cite
-the new `Intent:` line. That needs no card either while it stays small. Undo:
-revert the commit.
+turns out differently, correct the request, run `change intent` and
+`change brief` again and put the two lines that changed in the PR body. That
+needs no card either while it stays small. Undo: revert the commit.
 
 `examples` is hashed only when present, so an intent approved before
 the field existed keeps its hash. `change intent` refuses a new or edited
@@ -114,7 +114,7 @@ is deleted, no outside sign-in counts. Main interprets natural language and T3
 inline quotes. One message can answer several cards, also cards that opened
 after it, if it arrived before each answer. The gate checks the recorded
 choice for each card. Shared work requires fresh approval after any change
-to a hashed field.
+to a hashed field, except a small repair that stays small.
 
 `change verify-intent intent.json` and `change brief intent.json` verify
 the hash and any card and store the record under `coordinator/intents/<sha256>.json`
@@ -364,7 +364,8 @@ own that needs its own mark.
 
 When a reviewer says that shared work does not fit what the owner approved, the
 record gets a serious finding for it, with an ID that ends in `-fits`: a doubt.
-The lead fixes it, or declines it with a reason. The owner reads a declined one
+The lead fixes it, or declines it with a reason. On a small repair a declined
+one goes to the owner before the merge. Otherwise the owner reads a declined one
 with its reason after the merge, if its reviewer still holds it. The next time that reviewer reads the change,
 the brief says how its doubt was answered. On personal work it is a finding that
 is not serious, but it is not small either: it needs a mark.
