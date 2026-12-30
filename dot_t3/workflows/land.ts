@@ -5,6 +5,7 @@ import * as timers from "node:timers/promises";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
 import { leftOpen, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { saveCardStory } from "../../.local/share/agent-harness/change/story.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { bareId, collectNotices, collectUpdate, noticeSetting, endNoticeOnce, jobAt, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { actionLines, askedAt, causedBy, field, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
@@ -32,6 +33,9 @@ export function clients(p: Payload) {
       "--json", "--input", JSON.stringify({ ...request, ...(starter.source === "payload" ? { replyThreadId: starter.threadId } : {}) })]));
     const id = started.runId ?? started.id ?? started.run?.runId;
     if (!id) throw Error("Could not open the owner decision " + request.key);
+    if (request.background) {
+      try { saveCardStory(id, request.background); } catch { /* non-fatal: card is open */ }
+    }
     return id;
   };
   const io = landReady(p, p.ready ? undefined : openCard);

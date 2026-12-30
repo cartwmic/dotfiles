@@ -175,7 +175,7 @@ const saveRecord=r=>{
  });
 };
 const recordDir=pr=>path.join(tmpState,'coordinator/reviews',repo.replace('/','-')+'-'+pr);
-const record={repo,source:'owner-1',background:"2026-01-01 A large list delayed 3 searches. No fix proved.",lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
+const record={repo,source:'owner-1',story:{what:'Order search keeps spaces across both files.',happened:'2026-01-01 A large list delayed 3 searches.',his_words:'he has not said anything on this',today:'No fix is proved yet.'},lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
   plane:'Plane: AGENT-467',design:'design: skipped A revert undoes it.',exceptions:[],recommendation:'Yes: one revert undoes it.',card:'card'};
 record.sha256=hashIntent(record);
 function decision(id, request, choice, message, reason='', evidence={}) {
@@ -1233,14 +1233,14 @@ process.env.AGENT_COORDINATOR_THREAD_ID='coordinator-thread';
 for(const notifyThreadId of ['lead-thread','mcp:launch:lead']){
  await reject('',/Await owner decision/,[7],'',{notifyThreadId});
  assert.match(asked().decision,/spend/);
-assert.match(asked().background,/^\d{4}-\d\d-\d\d .*change 7.*separate approval/); assert.equal(asked().replyThreadId,notifyThreadId);
+assert.match(asked().background,/PR #7 .*separate approval/); assert.equal(asked().replyThreadId,notifyThreadId);
 }
 for(const extra of [{},{notifyThreadId:'not a thread'}]){
  await reject('',/Await owner decision/,[7],'',extra);
  assert(!('replyThreadId' in asked()),JSON.stringify(extra));
 }
 reviewed(7,withFinding({serious:true}));
-const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner'],{cwd:projectPath,env:{...process.env,...env}});
+const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner','--happened','2026-01-02 Reviewer flagged keeping line 2 behavior on PR #7.','--today','PR #7 is waiting for owner decision on keeping this behavior.'],{cwd:projectPath,env:{...process.env,...env}});
 settle({T3CODE_THREAD_ID:'lead-thread'});
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
 assert.match(asked().background,/^\d{4}-\d\d-\d\d .*change 7.*unresolved/);
@@ -1785,7 +1785,7 @@ data.base=commit('main-moved',base,{unrelated:'from main\n'});
 git('switch','-q','price'); git('merge','-q','--no-edit',data.base); push();
 assert.equal((await review()).agents.length,0);
 await merges(); assert.equal(asked().key,ask.key);
-assert.match(asked().background,/^\d{4}-\d\d-\d\d .*change 7.*reviewers/);
+assert.match(asked().background,/PR #7 .*reviewers/);
 settle('fixed',doubt(first));
 change("print('a  b')\n");
 says=name=>name===second.name?unfit('It adds two pages.'):{};
@@ -2001,7 +2001,7 @@ fs.mkdirSync(path.dirname(stateFile),{recursive:true});
 fs.writeFileSync(stateFile,'SHARED LIST OF QUESTIONS AND CUTS (live): TASK-8;');
 const id='1-'+first.name+'-1', other='1-'+second.name+'-1';
 const sitting=()=>JSON.parse(cli('settle','7').split('Review answers and sitting: ')[1].split('\n')[0]);
-const cut=(who,impact='small',loss='Later')=>cli('settle','7',who,'cut',impact,loss,'Waiting','Accept');
+const cut=(who,impact='small',loss='Later')=>cli('settle','7',who,'cut',impact,loss,'Waiting','Accept','--happened','2026-01-02 Reviewer raised a cut on PR #7.','--today','PR #7 waits for your decision on this cut.');
 const entries=()=>JSON.parse(fs.readFileSync(file('shared-list')));
 const questionAsked=()=>JSON.parse(fs.readFileSync(file('decision')));
 """ + code)
@@ -2177,10 +2177,10 @@ assert.equal(readRecord(repo,7).marks[id],undefined);
 assert.match(cli('settle','7',id,'declined','It is meant to.'),/must name what you checked: a code line, a test or a run\.[^]*is complete/);
 assert(!fs.existsSync(file('decision')));
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
-assert.match(cli('settle','7',id,'declined','It is meant to.','--owner'),/Asked the owner: card risk/);
+assert.match(cli('settle','7',id,'declined','It is meant to.','--owner','--happened','2026-01-02 Reviewer flagged this.','--today','PR #7 awaits your decision.'),/Asked the owner: card risk/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left as it is/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
-assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner'),/Asked the owner: card risk/);
+assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner','--happened','2026-01-02 Reviewer flagged follow-up.','--today','PR #7 awaits your decision.'),/Asked the owner: card risk/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left for a follow-up/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
 assert.throws(publishCheck,/Await owner decision risk/);
@@ -2293,7 +2293,7 @@ const fix=(name,text)=>{
 };
 const tried=()=>{ fs.rmSync(file('decision'),{force:true}); return land('',[7],'',{change:null}); };
 says=()=>({findings:[note({breaks:why,serious:true})]});
-await review(); cli('settle','7',id,'follow-up','Later.','--owner');
+await review(); cli('settle','7',id,'follow-up','Later.','--owner','--happened','2026-01-02 Reviewer flagged follow-up.','--today','PR #7 awaits your decision.');
 const asked=ask();
 cli('settle','7',id,'fixed'); fix('try-1',"print('a  b')\n");
 says=()=>({findings:[note({key:id,breaks:'It still charges twice.',serious:true})]});
@@ -2303,7 +2303,7 @@ const refused=async as=>{ const out=await tried(); assert.equal(out.outcome,'ref
 assert.equal((await tried()).outcome,'merged'); Object.assign(data[7],{state:'open',merged:false});
 decision('risk',asked,'reject','no'); await refused(later+' is '+id+' again');
 // The lead cannot ask him again under the new number, whatever mark it has.
-for(const kind of ['declined','follow-up']) assert.throws(()=>cli('settle','7',later,kind,'It is rare.','--owner'),new RegExp(later+' is '+id+' again, and the owner said no to this fault\\. Fix it'));
+for(const kind of ['declined','follow-up']) assert.throws(()=>cli('settle','7',later,kind,'It is rare.','--owner','--happened','2026-01-02 Reviewer flagged this again.','--today','PR #7 awaits your decision.'),new RegExp(later+' is '+id+' again, and the owner said no to this fault\\. Fix it'));
 assert(!fs.existsSync(file('decision')));
 // A third number, and one that nobody has to mark because the fault is older than the change.
 cli('settle','7',later,'fixed'); fix('try-2',"print('a   b')\n");
@@ -3141,7 +3141,7 @@ const refused=async match=>{
  assert.equal(again.outcome,'refused'); assert.match(again.summary,match); assert.equal(again.agents.length,0);
  await reject('',match,[7],'',{change:null}); nothing();
  fs.rmSync(file('decision'),{force:true});
- assert.throws(()=>cli('settle','7',id,'declined','It is meant to.','--owner'),match);
+ assert.throws(()=>cli('settle','7',id,'declined','It is meant to.','--owner','--happened','2026-01-02 Reviewer flagged this.','--today','PR #7 awaits your decision.'),match);
  assert(!fs.existsSync(file('decision')),'no card for a mark that is not saved');
  assert.equal(fs.readdirSync(recordDir(7)).length,before,'nothing was saved');
 };
@@ -3172,7 +3172,7 @@ const lock=path.join(recordDir(7),fs.readdirSync(recordDir(7)).length+1+'.json')
 fs.mkdirSync(path.join(bin,'t3-aside')); fs.renameSync(path.join(bin,'t3'),path.join(bin,'t3-aside','t3'));
 fs.writeFileSync(path.join(bin,'t3'),'#!/bin/sh\n[ "$3" = decision ] && echo \'{"type":"lock","run":"other"}\' >'+lock+'\nexec '+path.join(bin,'t3-aside/t3')+' "$@"\n',{mode:0o755});
 t3Runs({other:{status:'running'}});
-assert.throws(()=>cli('settle','7',id,'declined','It is right.','--owner'),/Run other has #7/);
+assert.throws(()=>cli('settle','7',id,'declined','It is right.','--owner','--happened','2026-01-02 Reviewer flagged this.','--today','PR #7 awaits your decision.'),/Run other has #7/);
 assert.equal(readRecord(repo,7).marks[id].reason,'It is meant to.');
 fs.renameSync(path.join(bin,'t3-aside','t3'),path.join(bin,'t3')); t3Runs({});
 // A merge has it, from before it reads the review.

@@ -1943,6 +1943,55 @@ class InFlightCLI(FleetCase):
             self.assertIn("Opened: 8 Dec", c2)
             self.assertIn("After your answer: not recorded", c2)
 
+    def test_card_story_validation_fixed_numbers_and_paste_card(self):
+        from datetime import datetime, timezone
+        import shutil
+        import card_story as cs
+
+        valid = {
+            "decision": "Switch the nightly backup window?",
+            "what": "Nightly backup copies app data to S3.",
+            "happened": "2026-12-30 The 2:25 am run collided with overnight tests.",
+            "his_words": "he has not said anything on this",
+            "today": "Backups still finish after 4:45 am.",
+            "choices": ["yes", "no"],
+        }
+        self.assertIsNone(cs.story_problem(valid))
+        # Missing fields named explicitly
+        err_missing = cs.story_problem({"choices": ["yes"]})
+        for f in ("what", "happened", "his_words", "today"):
+            self.assertIn(f, err_missing)
+        # #3388 generic filler refused
+        filler_3388 = "2026-12-30 The review of change 3388 in cartwmic/dotfiles left one issue unresolved. The lead needs your decision before the change can go ahead."
+        self.assertIn("generic filler", cs.story_problem(dict(valid, happened=filler_3388)))
+        # Persistent fixed numbers survive an earlier card being answered
+        tmp_st = Path(tempfile.mkdtemp(prefix="card-nums-"))
+        self.addCleanup(shutil.rmtree, tmp_st, True)
+        n1 = cs.assign_card_numbers(tmp_st, ["run-a", "run-b"])
+        self.assertEqual(n1, {"run-a": 1, "run-b": 2})
+        n2 = cs.assign_card_numbers(tmp_st, ["run-b", "run-c"])
+        self.assertEqual(n2, {"run-b": 2, "run-c": 3})
+        # Finished story replaces stale card question in need_lines and renders cleanly in --card N
+        story_text = "Pump timer check\n\nWhat it is. Today it waits.\n\n**Yes** enables it. **No** skips it."
+        cs.save_card_story(tmp_st, "run-b", story_text)
+        row = {
+            "kind": "card", "runId": "run-b", "name": "decision", "askedAt": "2026-12-25T10:00:00Z",
+            "question": "Stale contradictory old card text", "recommendation": "Yes: safe.",
+            "choices": [{"value": "yes", "description": "Enable"}, {"value": "no", "description": "Skip"}],
+            "links": [], "background": "Old short background",
+        }
+        need = fleet_view.need_of(row, paragraphs={"run-b": story_text})
+        need["n"] = 2
+        lines = "\n".join(fleet_view.need_lines(need, datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)))
+        self.assertIn("[VERBATIM — copy word for word]", lines)
+        self.assertIn("Pump timer check", lines)
+        self.assertNotIn("Stale contradictory old card text", lines)
+        pasted = cs.format_paste_card(2, need)
+        self.assertIn("**2. Pump timer check**", pasted)
+        self.assertIn("Opened: 25 Dec 2026", pasted)
+        self.assertIn("→ Yes: safe.", pasted)
+        self.assertIn("- yes: Enable", pasted)
+
 
 if __name__ == "__main__":
     unittest.main()

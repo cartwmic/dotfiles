@@ -183,7 +183,12 @@ function checkWords(record, sendWithMissing, file) {
 }
 /** Opens a card. The answer goes to the thread that asked. Without one the Coordinator gets it. */
 function askCard(ask) {
-  return workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
+  const { saveCardStory } = require(root + "/change/story.ts");
+  const id = workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
+  if (ask.background) {
+    try { saveCardStory(id, ask.background); } catch { /* non-fatal: card is open */ }
+  }
+  return id;
 }
 /** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is.
  * Before opening a new card, a fresh reader compares the request against the board item's T3 owner messages; what it finds goes to the author first to repair,
@@ -344,23 +349,57 @@ async function settle() {
   if (!record?.rounds.length) throw Error("There is no review of #" + arg + ". Run change review " + arg);
   const io = landIo({ repo, projectPath: process.cwd() });
   const required = await requiredReviewers(record, reviewers, io.evidence);
-  let owner = rest.includes("--owner");
-  const [id, choice, detail = "", ...extra] = rest.filter(word => word !== "--owner");
+  const { extractStory, formatStory, storyProblem } = require(root + "/change/story.ts");
+  let owner = false;
+  const storyFlags = {};
+  const positional = [];
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i];
+    if (w === "--owner") { owner = true; continue; }
+    if (w === "--story-file" && i + 1 < rest.length) {
+      Object.assign(storyFlags, JSON.parse(fs.readFileSync(rest[++i], "utf8")));
+      continue;
+    }
+    if ((w === "--what" || w === "--happened" || w === "--his-words" || w === "--today") && i + 1 < rest.length) {
+      storyFlags[w.slice(2).replace("-", "_")] = rest[++i];
+      continue;
+    }
+    positional.push(w);
+  }
+  const [id, choice, detail = "", ...extra] = positional;
   const finding = record.findings.find(item => item.id === id);
   const approved = finding && approvedFinding(finding);
   const mark = approved && choice === "wrong" ? "declined" : approved && choice === "cut" ? "follow-up" : choice;
   const reason = approved && choice === "cut" ? extra[1] || "" : detail;
   if (id) {
     const given = { mark, reason, at: new Date().toISOString(), card: "" };
+    let intentDoc = {};
+    try { intentDoc = JSON.parse(fs.readFileSync(path.join(state, "intents", record.rounds.at(-1).intent + ".json"), "utf8")); } catch {}
     if (approved) {
       if (choice === "wrong" && extra.length === 1 && !owner) given.proof = extra[0];
       else if (choice === "cut" && extra.length === 3) {
-        const { small } = JSON.parse(fs.readFileSync(path.join(state, "intents", record.rounds.at(-1).intent + ".json"), "utf8"));
+        const { small } = intentDoc;
         owner = owner || detail !== "small" || finding.serious || !!small;
         given.cut = { impact: detail, loss: extra[0], recommendation: extra[2], list: sittingItem(), comment: "pending" };
       } else if (choice !== "fixed" || extra.length || owner)
         throw Error("Use fixed 'repair', wrong 'claim and rebuttal' 'evidence reference', or cut small|noticeable|safety|proof|cost 'loss' 'reason' 'recommendation'");
     } else if (extra.length || (owner && mark === "fixed")) throw Error("Use change settle <pr> <finding-id> fixed|declined|follow-up [reason] [--owner] for unrelated advice");
+    let settleStory = null;
+    if (owner) {
+      const fromIntent = extractStory(intentDoc);
+      const fromFlags = extractStory(storyFlags);
+      const merged = {
+        what: fromFlags.what || fromIntent.what,
+        happened: fromFlags.happened,
+        his_words: fromFlags.his_words || fromIntent.his_words,
+        today: fromFlags.today,
+      };
+      const problem = storyProblem(merged, false);
+      if (problem) {
+        throw Error("Cannot ask the owner for " + id + ": " + problem + " Pass --what, --happened, --his-words, --today (or --story-file <json>).");
+      }
+      settleStory = merged;
+    }
     given.card = owner ? "asking" : "";
     const checked = current => {
       if (current.findings.find(item => item.id === id)?.breaks !== finding?.breaks)
@@ -400,9 +439,8 @@ async function settle() {
       }
       if (owner) {
         if (given.card === "asking") {
-          const background = given.at.slice(0, 10) + " The review of change " + record.pr + " in " + record.repo +
-            " left one issue unresolved. The lead needs your decision before the change can go ahead.";
-          given.card = askCard({ ...markQuestion(record, id, given), background });
+          const background = formatStory(settleStory);
+          given.card = askCard({ ...markQuestion(record, id, given), story: settleStory, background });
           console.log("Asked the owner: card " + given.card);
           if (given.cut) record = await io.addUnlessHeld(record.pr, checked);
         }

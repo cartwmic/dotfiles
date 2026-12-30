@@ -43,10 +43,12 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
 try:
     import fleet_sources as fs
+    import card_story
     import item_context as ic
     from plain_sentence import first_sentence, is_plain
 except ImportError as error:
     fs = None
+    card_story = None
     ic = None
     SOURCE_ERROR = str(error)
 
@@ -356,14 +358,29 @@ def need_of(row, paragraphs=None):
             if cand:
                 item_key = cand
                 break
+    stories = []
+    has_story = False
+    for card in [row, *(row.get("folded_cards") or [])]:
+        if not isinstance(card, dict):
+            continue
+        rid = card.get("runId")
+        stored = (paragraphs or {}).get(rid) if isinstance(rid, str) else None
+        if isinstance(stored, str) and stored.strip():
+            note = stored.strip()
+            has_story = True
+        elif card_story is not None and isinstance(card.get("story"), dict) and any(str(card["story"].get(f) or "").strip() for f in card_story.STORY_FIELDS):
+            note = card_story.format_story(card["story"])
+            has_story = True
+        else:
+            note = card.get("background") if isinstance(card.get("background"), str) else ""
+        if note and note.strip() and note.strip() not in stories:
+            stories.append(note.strip())
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
         "item": item_key,
-        "background": list(dict.fromkeys(
-            note for card in [row, *(row.get("folded_cards") or [])] if isinstance(card, dict)
-            if isinstance(note := card.get("background") or (paragraphs or {}).get(card.get("runId")), str) and note.strip()
-        )),
+        "background": stories,
+        "has_story": has_story,
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
         "choices": [c if isinstance(c, dict) else {"value": c} for c in row.get("choices") or []],
@@ -511,6 +528,18 @@ def gather_view(data, now, compact=False, results_since=None):
         "Alerts": [flat("%s: %s. %s" % (a["workflow"], a["outcome"], a["detail"])) for a in data["alerts"]],
         "Notes from the Coordinator": data["notes"],
     }
+    if card_story is not None and card_story.numbers_path(state_dir()).exists():
+        num_map = card_story.assign_card_numbers(state_dir(), [n.get("runId") or "" for n in needs if n.get("runId")])
+        numbered = []
+        fallback_n = max(num_map.values(), default=0)
+        for need in needs:
+            rid = need.get("runId")
+            if rid and rid in num_map:
+                numbered.append(dict(need, n=num_map[rid]))
+            else:
+                fallback_n += 1
+                numbered.append(dict(need, n=fallback_n))
+        return {"needs": numbered, "groups": groups}
     return {"needs": [dict(need, n=n) for n, need in enumerate(needs, 1)], "groups": groups}
 
 
@@ -569,16 +598,22 @@ def need_lines(need, now, *, expand_cached=False):
     out = ["**%d. %s%s**%s" % (need["n"], need["kind"].capitalize(), age, suffix)]
     if saved:
         out.append("[CACHED — check against full item; key=%s] %s" % (tag, saved))
-    out.extend(need.get("background", []))
-    if need["request"]:
-        out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
-        for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
-            if need["request"][key]:
-                out += ["", title] + ["- " + line for line in need["request"][key]]
-        out += ["", "Repository: " + need["request"]["repo"]] if need["request"]["repo"] else []
-        out += ["Needs your yes for: " + ", ".join(need["request"]["exceptions"])] if need["request"]["exceptions"] else []
+    full_story = bool(need.get("has_story") and need.get("background") and not need["request"] and any("\n\n" in s for s in need["background"]))
+    if full_story:
+        out.append("[VERBATIM — copy word for word]")
+        for story_block in need["background"]:
+            out.extend(line.rstrip() for line in story_block.splitlines())
     else:
-        out += [line.rstrip() for line in need["question"].splitlines()] or ["It has no text."]
+        out.extend(need.get("background", []))
+        if need["request"]:
+            out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
+            for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
+                if need["request"][key]:
+                    out += ["", title] + ["- " + line for line in need["request"][key]]
+            out += ["", "Repository: " + need["request"]["repo"]] if need["request"]["repo"] else []
+            out += ["Needs your yes for: " + ", ".join(need["request"]["exceptions"])] if need["request"]["exceptions"] else []
+        else:
+            out += [line.rstrip() for line in need["question"].splitlines()] or ["It has no text."]
     out += ["", "→ " + (flat(need["recommendation"]) or "No recommendation yet.")]
     if need.get("missing"):
         out.append("Missing: %s" % need["missing"])
@@ -1772,14 +1807,44 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
 def item(now, row, n):
     shot = load_shot()
     row["check_in"] = shot["id"]
-    if not 1 <= n <= len(shot["needs"]):
+    need = next((it for it in shot["needs"] if it.get("n") == n), None)
+    if need is None and 1 <= n <= len(shot["needs"]):
+        need = shot["needs"][n - 1]
+    if need is None:
         row.update(outcome="usage-error", error="no such item")
-        print("fleet-view: the check-in shown in this thread has the items 1 to %d." % len(shot["needs"]) if shot["needs"]
+        nums = [str(it.get("n")) for it in shot["needs"] if it.get("n") is not None]
+        print("fleet-view: no open item %d in the check-in shown in this thread (open: %s)." % (n, ", ".join(nums)) if nums
               else "fleet-view: nothing waited for an answer in the check-in shown in this thread.", file=sys.stderr)
         return 2
-    need = shot["needs"][n - 1]
     print_lines(need_lines(need, now, expand_cached=True) + answer_lines(need, shot))
     row.update(outcome="ok", item=need["runId"])
+    return 0
+
+
+def card_cmd(now, row, n):
+    """Print one open question finished (story, choices, advice) under its fixed number, ready for Main to paste."""
+    if card_story is None:
+        raise Failure("card_story module unavailable")
+    open_rows, open_err = read_open_items()
+    if open_err:
+        raise Failure(open_err)
+    paragraphs = {}
+    try:
+        loaded = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            paragraphs = loaded
+    except (FileNotFoundError, ValueError, OSError):
+        pass
+    needs = order_needs([need_of(r, paragraphs) for r in open_rows if r.get("section") == "needs"])
+    num_map = card_story.assign_card_numbers(state_dir(), [it.get("runId") or "" for it in needs if it.get("runId")])
+    target = next((it for it in needs if num_map.get(it.get("runId") or "") == n), None)
+    if target is None:
+        row.update(outcome="usage-error", error="no such open card")
+        open_nums = ", ".join(str(num_map[it["runId"]]) for it in needs if it.get("runId") in num_map)
+        print("fleet-view: no open question with fixed number %d (open: %s)." % (n, open_nums or "none"), file=sys.stderr)
+        return 2
+    print(card_story.format_paste_card(n, target))
+    row.update(outcome="ok", item=target["runId"])
     return 0
 
 
@@ -2042,6 +2107,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--since", metavar="ISO_TIME", help="start of the last check-in that covered finished work, UTC unless an offset is given")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
+    mode.add_argument("--card", type=int, metavar="N", help="print open question N finished (story, choices, advice) under its fixed number, ready to paste")
     mode.add_argument("--chat-for", metavar="ITEM", help="raw Main chat history for one board item (e.g. AGENT-725) or search term")
     mode.add_argument("--gate-measures", dest="mode", action="store_const", const="gate-measures", help="the live counts about gates and cards")
     mode.add_argument("--allowances", dest="mode", action="store_const", const="allowances", help="the last allowance reading: headroom, burn rate and reset time")
@@ -2050,7 +2116,7 @@ def main(argv=None):
     parser.add_argument("--all-sections", action="store_true", help="include chat history plus merged PRs and historical waiting/idle/failed sections")
     parser.add_argument("--no-memo", action="store_true", help="ignore saved memoized item text and print full fresh material")
     args = parser.parse_args(raw_argv)
-    row["action"] = "item" if args.item is not None else ("chat-for" if args.chat_for else (args.mode or "check-in"))
+    row["action"] = "card" if args.card is not None else ("item" if args.item is not None else ("chat-for" if args.chat_for else (args.mode or "check-in")))
     try:
         if fs is None:
             raise Failure("could not load fleet_sources: %s" % SOURCE_ERROR)
@@ -2060,6 +2126,8 @@ def main(argv=None):
         if now is None:
             raise Failure("invalid FLEET_VIEW_NOW")
         row["utc"] = fs.utc_stamp(now)
+        if args.card is not None:
+            return finish(card_cmd(now, row, args.card))
         if args.item is not None:
             return finish(item(now, row, args.item))
         if args.chat_for:

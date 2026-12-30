@@ -268,6 +268,7 @@ workflow(
       item: Schema.optionalKey(Schema.String),
       missing: Schema.optionalKey(Schema.String),
       background: Schema.optionalKey(Schema.String),
+      story: Schema.optionalKey(Schema.Unknown),
       intent: Schema.optionalKey(Schema.Unknown),
     }),
     returns: Schema.Struct({ outcome: Schema.String, key: Schema.String, choice: Schema.String }),
@@ -289,6 +290,7 @@ workflow(
       item?: string;
       missing?: string;
       background?: string;
+      story?: unknown;
       intent?: unknown;
     },
     run?: { id: string },
@@ -381,6 +383,7 @@ workflow(
         ...(itemKey !== "" ? { item: itemKey } : {}),
         ...(missing !== "" ? { missing } : {}),
         ...(payload.background !== undefined ? { background: payload.background } : {}),
+        ...(payload.story !== undefined ? { story: payload.story } : {}),
         ...(payload.intent !== undefined ? { intent: payload.intent } : {}),
       },
       choices: normChoices,
