@@ -353,6 +353,7 @@ class CheckIn(FleetCase):
         text = self.view("--item", "1")
         self.assertIn("**1. Question, 11 hours old**\nStart the pump tonight? It is dry.\n\n→ Yes: the tank is full.\n", text)
         self.assertIn("From the check-in of 20:00.", text)
+        self.assertIn("--owner-message '<messageId>'", text)
         self.assertEqual(self.rows()[-1]["item"], "r-pump")
         self.assertIn("    decision-answer send --run 'r-pump' --wait 'decision' --id ans-r-pump-<n> --choice '<choice>'\n", text)
         self.assertIn("--run 'r-new' ", self.view("--item", "1", T3CODE_THREAD_ID="thread-other"))
@@ -488,6 +489,74 @@ class CatchUp(FleetCase):
 
     def material(self):
         return self.view(HOME=self.home())
+
+    def test_catch_up_pace_keeps_separate_accounts_and_limits(self):
+        rows = [dict(kind=kind, driver=driver, scope=scope, readingAt=NOW, left=left) for driver, kind, scope, left in (
+            ("codex", "weekly", "", 11), ("codex", "weekly", "", 22), ("codex", "monthly", "", 33),
+            ("claudeAgent", "weekly", "Fable", 44), ("cursor", "monthly", "", 55))]
+        table = "\n".join(fleet_view.pace_table({"allowances": rows}, THEN))
+        for name, left in (("Codex 1", 11), ("Codex 2", 22), ("Codex monthly", 33),
+                           ("Claude Fable", 44), ("Cursor monthly", 55)):
+            self.assertIn(f"| {name} | {left}% |", table)
+
+    def test_catch_up_pace_repeated_reading_and_expired_target(self):
+        old = dict(driver="codex", kind="weekly", readingAt=hours_ago(1.1), left=25, mayUsePerHour=1,
+                   resetsAt="2026-12-10T20:00:00Z",
+                   recent=dict(perHour=9, minutes=40, lastsUntil="2026-12-08T22:00:00Z"))
+        claude = dict(driver="claudeAgent", kind="weekly", readingAt=NOW, left=40, expected=dict(keep=4, resetsAt=NOW))
+        table = "\n".join(fleet_view.pace_table(dict(utc=NOW, allowances=[old, claude]), THEN))
+        self.assertIn("| Codex | 25% | Dec 10 12:00 pm | Renewal | — | — | Reading at least an hour old", table)
+        self.assertNotIn("9 (40 min)", table)
+        self.assertIn("Dec 8 10:54 am", table)
+        self.assertIn("Target ended | — | — | too few readings to say", table)
+
+    def test_catch_up_pace_old_reading_without_history(self):
+        now = fleet_view.fs.parse_time("2026-12-26T03:35:00Z")
+        row = dict(driver="claudeAgent", kind="weekly", readingAt="2026-12-26T02:29:00Z", left=97)
+        for target in (None, dict(keep=4, resetsAt="2026-12-26T03:00:00Z")):
+            table = fleet_view.pace_table({"allowances": [dict(row, expected=target)]}, now)
+            claude = next(line for line in table if line.startswith("| Claude |"))
+            self.assertIn("97%", claude)
+            self.assertIn("Dec 25 6:29 pm", claude)
+            self.assertIn("Reading at least an hour old", claude)
+            self.assertIn("too few readings to say", claude)
+
+    def test_catch_up_pace_records_source_and_keeps_missing_plans(self):
+        path = self.state / "workflows.jsonl"
+        for outcome in ("missing", "unavailable", "unreadable"):
+            if outcome == "unavailable":
+                path.write_text(json.dumps(dict(action="allowances", utc=NOW, outcome=outcome)) + "\n")
+            if outcome == "unreadable":
+                path.write_bytes(b"\xff")
+            self.assertIn("| Claude | — | — | — | — | — | too few readings to say", self.material())
+            self.assertEqual(self.rows()[-1]["pace_outcome"], outcome)
+            self.assertEqual(self.rows()[-1]["pace_scan"], NOW if outcome == "unavailable" else None)
+
+    def test_catch_up_pace(self):
+        weekly = dict(kind="weekly", scope="", readingAt=NOW, resetsAt="2026-12-10T20:00:00Z",
+                      left=20, perHour=99, mayUsePerHour=0.42, state="ok")
+        rows = [dict(weekly, driver="claudeAgent"), dict(weekly, driver="claudeAgent", scope="Fable"),
+                dict(weekly, driver="codex", expected=dict(keep=4, resetsAt="2026-12-09T00:00:00Z"),
+                     mayUsePerHour=4, recent=dict(perHour=8, minutes=45, lastsUntil="2026-12-08T22:00:00Z")),
+                dict(weekly, driver="antigravity", recent=dict(perHour=0, minutes=60, lastsUntil=weekly["resetsAt"])),
+                dict(weekly, driver="antigravity", scope="Claude and GPT", readingAt=hours_ago(3))]
+        path = self.state / "workflows.jsonl"
+        path.write_text(json.dumps(dict(action="allowances", utc=NOW, allowances=rows)) + "\n")
+        report = self.material()
+        self.assertIn("| Codex | 20% | Dec 10 12:00 pm | 4% by Dec 8 4:00 pm | 8 (45 min) | 4 | Dec 8 2:00 pm |", report)
+        self.assertIn("| Claude | 20% | Dec 10 12:00 pm | Renewal | — | 0.42 | too few readings to say |", report)
+        self.assertIn("| Google | 20% | Dec 10 12:00 pm | Renewal | 0 (60 min) | 0.42 | Dec 10 12:00 pm |", report)
+        self.assertIn("| Claude on Google's plan | —", report)
+        self.assertEqual(report.count("| Claude |"), 1)
+        self.assertEqual(self.rows()[-1]["pace_scan"], NOW)
+        self.assertIn("Pacific", report)
+        rows[2]["expected"]["resetsAt"] = NOW
+        rows[3]["recent"] = "bad data"
+        path.write_text(json.dumps(dict(action="allowances", utc=NOW, allowances=rows)) + "\n"
+                        + json.dumps(dict(action="allowances", utc=NOW, isTest=True, allowances=[])) + "\n")
+        report = self.material()
+        self.assertIn("Target ended | 8 (45 min) | — | Awaiting next scan", report)
+        self.assertIn("| Google | 20% | Dec 10 12:00 pm | Renewal | — | 0.42 | too few readings to say |", report)
 
     def test_main_catch_up_preserves_news_outside_chat_and_never_expires_without_ack(self):
         workflows = Path(self.home()) / ".t3/workflows"
