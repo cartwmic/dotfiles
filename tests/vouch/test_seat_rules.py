@@ -33,6 +33,37 @@ class SeatRules(unittest.TestCase):
         for token in tokens:
             self.assertIn(token, text, f"{seat}.md is missing {token!r}")
 
+    def test_check_in_instructions(self):
+        self.need("main", ("Do not open a second card",))
+        inbox = (SEATS.parent / "canonical/skills/main-inbox/SKILL.md").read_text()
+        for phrase in ("read the open comments", "small cuts already live", "agreed delays",
+                       "Match each to its existing card and latest answer", "Show each once",
+                       "only when an approval requires one and none exists",
+                       "Merge repeated comments into one entry", "only in its own entry"):
+            self.assertIn(phrase, inbox)
+
+    def test_displayed_check_in(self):
+        """Replay an offline Main turn, including the actual request directory.
+
+        To refresh, give a fresh reader main.md, main-inbox/SKILL.md and the
+        scenario in an empty folder with requests/. Set CHECK_IN_RUN to that
+        folder to check the result before saving check_in.txt and requests/.
+        The normal suite uses the captured run without model or service calls.
+        """
+        folder = Path(os.environ.get("CHECK_IN_RUN", Path(__file__).with_name("check_in")))
+        shown = (folder / "check_in.txt").read_text().lower()
+        self.assertEqual(shown.count("friday"), 1)
+        self.assertEqual(shown.count("print view"), 1)
+        waiting, = [line for line in shown.splitlines() if "friday" in line]
+        live, = [line for line in shown.splitlines() if "print view" in line]
+        self.assertNotEqual(waiting, live)
+        for phrase in ("waiting", "calendar export", "declined"):
+            self.assertIn(phrase, waiting)
+        for phrase in ("live", "dates only", "event times"):
+            self.assertIn(phrase, live)
+        self.assertNotIn("?", live)
+        self.assertEqual([f.name for f in (folder / "requests").iterdir() if f.name != ".gitkeep"], [])
+
     def test_lead_and_coordinator_inventory_live_workflows_skills_and_commands_before_planning(self):
         self.need("lead", INVENTORY)
         self.need("coordinator", ("lead.md", "inventory-before-planning"))
